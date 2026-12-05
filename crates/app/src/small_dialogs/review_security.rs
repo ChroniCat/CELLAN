@@ -1981,7 +1981,7 @@ pub(crate) fn a11y_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::
 // 6. 编辑与防篡改记录窗口及单条撤回
 // ============================================================================
 
-/// 统一编辑与防篡改记录窗口：单页展示待保存修改与已签名不可篡改提交，支持动态用户下拉筛选、跳转单元格、撤回与导出。
+/// 统一编辑与审计记录窗口：单页展示待保存修改与已签名审计提交，支持动态用户下拉筛选、跳转单元格、撤回、严格防篡改升级与导出。
 pub(crate) fn revision_panel<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::Context) {
     let mut open = {
         let ctx = host.ctx_mut();
@@ -1992,7 +1992,7 @@ pub(crate) fn revision_panel<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
     };
     let mut jump: Option<(String, u32, u32)> = None;
     let mut revert: Option<usize> = None;
-    ui_kit::window(egui_ctx, "编辑与防篡改记录", 820.0)
+    ui_kit::window(egui_ctx, "编辑与审计记录", 820.0)
         .open(&mut open)
         .resizable(true)
         .collapsible(false)

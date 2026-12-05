@@ -1704,7 +1704,10 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                                     &mut doc.state.audit.audit_state.baseline,
                                     Some(std::sync::Arc::new(doc.core.wb.clone())),
                                 );
-                            } else if !doc.state.audit.audit_state.auto_enable_disabled {
+                            } else if doc.core.wb.audit.log.is_some()
+                                || doc.core.wb.audit.has_anomaly()
+                                || !doc.state.audit.audit_state.auto_enable_disabled
+                            {
                                 let p_path = doc.core.wb.path.clone();
                                 let (audit_st, audit_banner) = audit_ui::init_audit_state_for_loaded(
                                     &mut doc.core.wb,

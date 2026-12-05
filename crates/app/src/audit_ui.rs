@@ -11,8 +11,8 @@ use crate::document_tasks::{AuditSaveContext, DocumentTasks};
 use crate::{egui, net, ui_icons, ui_kit, NoticeAction, NoticeBanner, NoticeLevel, SheetApp};
 use eframe::egui::{Color32, RichText};
 use sheetcore::audit::{
-    AuditAuthor, AuditColdArchive, AuditLog, AuditSeverity, AuditSnap, AuditVerification,
-    ColdArchiveVerifyResult, PeerAttestationInput,
+    AuditAuthor, AuditColdArchive, AuditIssueKind, AuditLog, AuditSeverity, AuditSnap,
+    AuditVerification, ColdArchiveVerifyResult, PeerAttestationInput,
 };
 use sheetcore::model::Workbook;
 use std::collections::HashMap;
@@ -72,8 +72,14 @@ pub(crate) struct DocAuditState {
     pub next_event_seq: u64,
     /// 已导入并通过 Merkle/签名验真的冷归档包（供在审计面板中展开查阅历史明细）
     pub verified_cold_archive: Option<(ColdArchiveVerifyResult, AuditColdArchive)>,
-    /// 为 `true` 时禁用保存时自动开启防篡改审计（如 `.xls` 文件、检测到审计剥离/损坏/回滚异常的文档）
+    /// 为 `true` 时禁用保存时自动开启审计（默认关闭，含 `.xls`/`.xlsb`/`.ods`、未显式开启的普通文档或存在高危异常的文档）
     pub auto_enable_disabled: bool,
+    /// 用户是否对当前工作簿显式点击开启了编辑审计（默认 `false`；按需开启后保存 `.xlsx` 时生成签名链）
+    pub opt_in_enable: bool,
+    /// 用户显式开启审计时是否同时选择了「严格防篡改告警」（外部软件修改或清除审计均触发高危红警）
+    pub pending_strict_tamper_alert: bool,
+    /// 用户是否请求将当前已开启的普通审计工作簿升级为「严格防篡改模式」（下次保存时签入链头并锁定）
+    pub pending_upgrade_strict: bool,
     /// 上次打开或保存落盘时的 `self.rev.len()` 游标，用于在统一面板中仅把「尚未落盘的新编辑」标为待保存
     pub rev_count_at_last_save: usize,
     /// 协作访客提交单元格后的延迟 ECDSA 联署时间戳（首次与最近一次变脏时刻），
@@ -82,19 +88,41 @@ pub(crate) struct DocAuditState {
     pub guest_attest_last_dirty: Option<std::time::Instant>,
 }
 
+pub(crate) fn is_ooxml_audit_unsupported_path(path: Option<&Path>) -> bool {
+    path.and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("xls")
+                || ext.eq_ignore_ascii_case("xlsb")
+                || ext.eq_ignore_ascii_case("et")
+                || ext.eq_ignore_ascii_case("ett")
+                || ext.eq_ignore_ascii_case("ods")
+                || ext.eq_ignore_ascii_case("csv")
+                || ext.eq_ignore_ascii_case("tsv")
+        })
+}
+
 impl DocAuditState {
-    /// 为新建空白工作簿初始化默认开启防篡改审计的运行态（零磁盘 I/O，首次保存 `.xlsx` 时自动生成签名基线）
-    pub(crate) fn new_for_blank(wb: &Workbook) -> Self {
+    /// 为新建空白工作簿初始化默认关闭审计的运行态（不向普通 `.xlsx` 静默写入审计数据，零克隆/零磁盘 I/O）
+    pub(crate) fn new_for_blank(_wb: &Workbook) -> Self {
         Self {
-            baseline: Some(Arc::new(wb.clone())),
-            auto_enable_disabled: false,
+            baseline: None,
+            auto_enable_disabled: true,
             ..Self::default()
         }
     }
 
-    /// 当前工作簿是否处于「默认开启、待保存自动写入审计链」状态
-    pub(crate) fn auto_enable_active(&self, wb: &Workbook) -> bool {
-        if self.auto_enable_disabled || wb.audit.log.is_some() || wb.audit.has_anomaly() {
+    /// 当前工作簿是否允许用户显式开启审计（仅限 `.xlsx`/`.xlsm`/未命名簿，且无高危异常/解析损坏/严格剥离）
+    pub(crate) fn can_opt_in(&self, wb: &Workbook) -> bool {
+        if wb.audit.log.is_some() || wb.audit.parse_error.is_some() {
+            return false;
+        }
+        if wb
+            .audit
+            .stripped_marker
+            .as_deref()
+            .is_some_and(|m| m.ends_with("|strict"))
+        {
             return false;
         }
         if self
@@ -104,14 +132,31 @@ impl DocAuditState {
         {
             return false;
         }
-        let is_xls = wb
-            .path
-            .as_deref()
-            .is_some_and(|p| p.extension().is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("xls")));
-        !is_xls
+        !is_ooxml_audit_unsupported_path(wb.path.as_deref())
     }
 
-    /// 是否需要跟踪本轮未保存的归属/样式/结构事件（已落盘审计链或默认开启待落盘）
+    /// 当前已开启普通编辑审计的工作簿是否可升级为「严格防篡改模式」
+    pub(crate) fn can_upgrade_to_strict(&self, wb: &Workbook) -> bool {
+        wb.audit
+            .log
+            .as_ref()
+            .is_some_and(|log| !log.is_strict_tamper_alert())
+            && !self.pending_upgrade_strict
+            && self
+                .verification
+                .as_ref()
+                .is_none_or(|v| v.severity != AuditSeverity::Tampered)
+    }
+
+    /// 当前工作簿是否处于「用户已显式开启、待保存写入创世审计链」状态
+    pub(crate) fn auto_enable_active(&self, wb: &Workbook) -> bool {
+        if !self.opt_in_enable || self.auto_enable_disabled || wb.audit.log.is_some() {
+            return false;
+        }
+        self.can_opt_in(wb)
+    }
+
+    /// 是否需要跟踪本轮未保存的归属/样式/结构事件（已落盘审计链或已显式开启待落盘）
     pub(crate) fn tracking_active(&self, wb: &Workbook) -> bool {
         wb.audit.log.is_some() || self.auto_enable_active(wb)
     }
@@ -269,13 +314,12 @@ pub(crate) fn init_audit_state_fast(wb: &mut Workbook, path: Option<&Path>) -> D
     if let Some(log) = wb.audit.log.as_ref().cloned() {
         log.bind_workbook_sheets(wb);
     }
-    let is_xls = path.is_some_and(|p| {
-        p.extension()
-            .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("xls"))
-    });
+    let has_log = wb.audit.log.is_some();
+    let unsupported = is_ooxml_audit_unsupported_path(path);
     DocAuditState {
-        baseline: Some(Arc::new(wb.clone())),
-        auto_enable_disabled: is_xls || wb.audit.has_anomaly(),
+        // 仅已开启审计的文档才保留 CoW 对比基线；普通未开启审计的 .xlsx 不额外整簿克隆
+        baseline: has_log.then(|| Arc::new(wb.clone())),
+        auto_enable_disabled: !has_log || unsupported || wb.audit.has_anomaly(),
         ..DocAuditState::default()
     }
 }
@@ -293,54 +337,74 @@ pub(crate) fn apply_loaded_audit_verification(
         if v.has_external_gap() {
             state.pending_external_gap = Some(v.current_state_hash.clone());
         }
-        match v.severity {
-            AuditSeverity::Tampered => {
-                let first_msg = v
-                    .issues
-                    .first()
-                    .map(|i| i.message.clone())
-                    .unwrap_or_else(|| "内嵌审计记录校验未通过".into());
-                banner = Some(NoticeBanner {
-                    level: NoticeLevel::Error,
-                    title: "防篡改审计异常警告".into(),
-                    detail: first_msg,
-                    actions: vec![("查看审计记录".into(), NoticeAction::OpenAudit)],
-                    tag: Some("audit_tamper"),
-                    target_doc_uid: Some(doc_uid),
-                });
+        // 仅在真正密码学篡改 / 严格模式红警 / 作者身份公钥指纹变化时才弹顶部横幅；
+        // 普通审计模式下的 WPS/Excel 外部编辑、历史外部衔接、外部清理 customXml 与时钟偏差均不弹窗打扰。
+        if v.should_show_top_banner() {
+            match v.severity {
+                AuditSeverity::Tampered => {
+                    let first_msg = v
+                        .issues
+                        .iter()
+                        .find(|i| i.severity == AuditSeverity::Tampered)
+                        .or_else(|| v.issues.first())
+                        .map(|i| i.message.clone())
+                        .unwrap_or_else(|| "内嵌审计记录校验未通过".into());
+                    banner = Some(NoticeBanner {
+                        level: NoticeLevel::Error,
+                        title: "防篡改审计异常警告".into(),
+                        detail: first_msg,
+                        actions: vec![("查看审计记录".into(), NoticeAction::OpenAudit)],
+                        tag: Some("audit_tamper"),
+                        target_doc_uid: Some(doc_uid),
+                    });
+                }
+                AuditSeverity::Warning => {
+                    let first_msg = v
+                        .issues
+                        .iter()
+                        .find(|i| i.kind == AuditIssueKind::IdentityKeyChanged)
+                        .or_else(|| v.issues.first())
+                        .map(|i| i.message.clone())
+                        .unwrap_or_else(|| "作者身份指纹发生变化".into());
+                    banner = Some(NoticeBanner {
+                        level: NoticeLevel::Warn,
+                        title: "作者身份指纹变化提醒".into(),
+                        detail: first_msg,
+                        actions: vec![("查看审计记录".into(), NoticeAction::OpenAudit)],
+                        tag: Some("audit_warn"),
+                        target_doc_uid: Some(doc_uid),
+                    });
+                }
+                AuditSeverity::Verified => {}
             }
-            AuditSeverity::Warning => {
-                let first_msg = v
-                    .issues
-                    .first()
-                    .map(|i| i.message.clone())
-                    .unwrap_or_else(|| "存在审计提醒事项".into());
-                banner = Some(NoticeBanner {
-                    level: NoticeLevel::Warn,
-                    title: "防篡改审计提醒".into(),
-                    detail: first_msg,
-                    actions: vec![("查看审计记录".into(), NoticeAction::OpenAudit)],
-                    tag: Some("audit_warn"),
-                    target_doc_uid: Some(doc_uid),
-                });
-            }
-            AuditSeverity::Verified => {}
         }
     }
-    let is_xls = path.is_some_and(|p| {
-        p.extension()
-            .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("xls"))
-    });
-    state.auto_enable_disabled = is_xls
-        || wb.audit.has_anomaly()
+    let unsupported = is_ooxml_audit_unsupported_path(path);
+    let blocked = unsupported
+        || wb.audit.parse_error.is_some()
+        || wb
+            .audit
+            .stripped_marker
+            .as_deref()
+            .is_some_and(|m| m.ends_with("|strict"))
         || ver
             .as_ref()
             .is_some_and(|v| v.severity == AuditSeverity::Tampered);
+    if blocked {
+        state.opt_in_enable = false;
+        state.pending_strict_tamper_alert = false;
+        state.auto_enable_disabled = true;
+    } else if wb.audit.log.is_some() {
+        state.auto_enable_disabled = false;
+    } else {
+        // 未开启审计的普通文档默认保持关闭；若异步回调前用户已主动点击开启则保留其选择
+        state.auto_enable_disabled = !state.opt_in_enable;
+    }
     state.verification = ver;
     banner
 }
 
-/// 独立初始化已加载工作簿的防篡改审计运行态与告警横幅（同时用于前台标签与后台停放标签 `ParkedDoc`）
+/// 独立初始化已加载工作簿的审计运行态与告警横幅（同时用于前台标签与后台停放标签 `ParkedDoc`）
 pub(crate) fn init_audit_state_for_loaded(
     wb: &mut Workbook,
     path: Option<&Path>,
@@ -353,7 +417,7 @@ pub(crate) fn init_audit_state_for_loaded(
     (state, banner)
 }
 
-/// 根据最新防篡改核验结果同步清除已过期的高危/提醒顶部横幅（避免保存或重新核验已恢复正常后红条仍残留）
+/// 根据最新核验结果同步清除已过期的高危/提醒顶部横幅（避免保存或重新核验已恢复正常后红条仍残留）
 pub(crate) fn sync_audit_notice_for(
     notice: &mut Option<NoticeBanner>,
     verification: Option<&AuditVerification>,
@@ -365,12 +429,21 @@ pub(crate) fn sync_audit_notice_for(
     if cur.target_doc_uid != Some(doc_uid) {
         return;
     }
-    let should_clear = match verification.map(|v| v.severity) {
-        None | Some(AuditSeverity::Verified) => {
-            matches!(cur.tag, Some("audit_tamper") | Some("audit_warn"))
-        }
-        Some(AuditSeverity::Warning) => cur.tag == Some("audit_tamper"),
-        Some(AuditSeverity::Tampered) => false,
+    let should_clear = match verification {
+        None => matches!(cur.tag, Some("audit_tamper") | Some("audit_warn")),
+        Some(v) => match v.severity {
+            AuditSeverity::Verified => {
+                matches!(cur.tag, Some("audit_tamper") | Some("audit_warn"))
+            }
+            AuditSeverity::Warning => {
+                if v.should_show_top_banner() {
+                    cur.tag == Some("audit_tamper")
+                } else {
+                    matches!(cur.tag, Some("audit_tamper") | Some("audit_warn"))
+                }
+            }
+            AuditSeverity::Tampered => false,
+        },
     };
     if should_clear {
         *notice = None;
@@ -436,13 +509,8 @@ impl SheetApp {
         self.dialogs.review.audit_archive_msg = None;
 
         let Some(log) = self.wb.audit.log.as_ref().cloned() else {
-            let is_xls = original_path.is_some_and(|p| {
-                Path::new(p)
-                    .extension()
-                    .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("xls"))
-            });
-            self.doc.audit.audit_state.baseline = Some(Arc::new(self.wb.clone()));
-            self.doc.audit.audit_state.auto_enable_disabled = is_xls || self.wb.audit.has_anomaly();
+            self.doc.audit.audit_state.baseline = None;
+            self.doc.audit.audit_state.auto_enable_disabled = true;
             self.doc.audit.audit_state.rev_count_at_last_save = 0;
             return;
         };
@@ -894,9 +962,108 @@ impl SheetApp {
         }
     }
 
-    /// 为当前工作簿显式写入创世提交 #1（供单测与显式立即初始化场景使用；常规用户已默认自动开启）
+    /// 为当前工作簿显式开启编辑审计（默认关闭；按 Ctrl+S 保存 `.xlsx`/`.xlsm` 时由后台保存线程生成签名链）。
+    /// - `strict == false`：普通编辑审计（兼容 WPS/Excel 交叉使用，外部修改温和记录不弹红警）；
+    /// - `strict == true`：严格防篡改模式（外部修改、清除审计或策略降级均触发高危红警）。
+    pub(crate) fn opt_in_audit_for_current_workbook(&mut self, strict: bool) {
+        if let Some(log) = self.wb.audit.log.as_ref() {
+            if strict && !log.is_strict_tamper_alert() {
+                self.upgrade_audit_to_strict_for_current_workbook();
+            } else {
+                self.status = if log.is_strict_tamper_alert() {
+                    "当前工作簿已开启严格防篡改审计".into()
+                } else {
+                    "当前工作簿已开启编辑审计记录".into()
+                };
+                self.open_audit_panel();
+            }
+            return;
+        }
+        if self.net.as_ref().is_some_and(|n| !n.hosting) {
+            self.status = "当前处于协作访客状态，请由协作宿主开启审计记录".into();
+            return;
+        }
+        if is_ooxml_audit_unsupported_path(self.wb.path.as_deref()) {
+            self.status = "当前文件格式不支持内嵌审计记录，请先「另存为」.xlsx 后再开启".into();
+            return;
+        }
+        if !self.doc.audit.audit_state.can_opt_in(&self.wb) {
+            self.status = "当前文档存在防篡改高危异常或审计损坏，无法直接覆盖开启审计".into();
+            return;
+        }
+        if self.doc.audit.audit_state.baseline.is_none() {
+            self.doc.audit.audit_state.baseline = Some(Arc::new(self.wb.clone()));
+        }
+        self.doc.audit.audit_state.opt_in_enable = true;
+        self.doc.audit.audit_state.auto_enable_disabled = false;
+        self.doc.audit.audit_state.pending_strict_tamper_alert = strict;
+        if self
+            .doc
+            .audit
+            .audit_state
+            .verification
+            .as_ref()
+            .is_some_and(|v| v.severity != AuditSeverity::Tampered)
+        {
+            self.doc.audit.audit_state.verification = None;
+        }
+        self.finish_post_mutation_effects(
+            &sheetcore::tx::RecalcScope::None,
+            false,
+            false,
+            false,
+            None,
+        );
+        self.status = if strict {
+            "已勾选开启「严格防篡改审计」，按 Ctrl+S 保存为 .xlsx 后生效".into()
+        } else {
+            "已勾选开启「编辑审计记录」（兼容 WPS/Excel），按 Ctrl+S 保存为 .xlsx 后生效".into()
+        };
+    }
+
+    /// 将当前已开启普通编辑审计的工作簿升级为「严格防篡改模式」（保存时签入链头并密码学锁定）
+    pub(crate) fn upgrade_audit_to_strict_for_current_workbook(&mut self) {
+        let Some(log) = self.wb.audit.log.as_ref() else {
+            self.opt_in_audit_for_current_workbook(true);
+            return;
+        };
+        if log.is_strict_tamper_alert() {
+            self.status = "当前工作簿已是严格防篡改模式".into();
+            return;
+        }
+        if self.net.as_ref().is_some_and(|n| !n.hosting) {
+            self.status = "当前处于协作访客状态，请由协作宿主升级严格防篡改模式".into();
+            return;
+        }
+        if !self.doc.audit.audit_state.can_upgrade_to_strict(&self.wb) {
+            self.status = "当前文档存在高危异常或已待保存升级，无法重复升级".into();
+            return;
+        }
+        self.doc.audit.audit_state.pending_upgrade_strict = true;
+        self.finish_post_mutation_effects(
+            &sheetcore::tx::RecalcScope::None,
+            false,
+            false,
+            false,
+            None,
+        );
+        self.status = "已标记升级为「严格防篡改模式」，按 Ctrl+S 保存后密码学锁定生效".into();
+    }
+
+    /// 为当前工作簿显式写入创世提交 #1（供单测使用，默认普通审计模式）
     #[cfg(test)]
     pub(crate) fn enable_audit_for_current_workbook(&mut self) {
+        self.enable_audit_for_current_workbook_with_policy(false);
+    }
+
+    /// 为当前工作簿显式写入严格防篡改创世提交 #1（供单测使用）
+    #[cfg(test)]
+    pub(crate) fn enable_strict_audit_for_current_workbook(&mut self) {
+        self.enable_audit_for_current_workbook_with_policy(true);
+    }
+
+    #[cfg(test)]
+    fn enable_audit_for_current_workbook_with_policy(&mut self, strict: bool) {
         if self.wb.audit.log.is_some() {
             self.status = "当前工作簿已开启防篡改审计记录（开启后不可关闭）".into();
             self.open_audit_panel();
@@ -923,7 +1090,13 @@ impl SheetApp {
             }
         };
         let author = audit_store::current_author(&self.app.my_name, &kp);
-        match AuditLog::enable(&self.wb, author, &kp, sheetcore::revision::now_ms()) {
+        match AuditLog::enable_with_policy(
+            &self.wb,
+            author,
+            &kp,
+            sheetcore::revision::now_ms(),
+            strict,
+        ) {
             Ok(log) => {
                 let arc = Arc::new(log);
                 arc.bind_workbook_sheets(&mut self.wb);
@@ -1309,6 +1482,12 @@ impl SheetApp {
         rev_len: usize,
     ) {
         let auto_enable = wb.audit.log.is_none() && audit_state.auto_enable_active(wb);
+        let upgrade_to_strict = audit_state.pending_upgrade_strict
+            && wb
+                .audit
+                .log
+                .as_ref()
+                .is_some_and(|l| !l.is_strict_tamper_alert());
         if wb.audit.log.is_none() && !auto_enable {
             tasks.next_audit_ctx = None;
             return;
@@ -1380,13 +1559,20 @@ impl SheetApp {
         let head_seq = wb.audit.log.as_ref().map(|l| l.head_seq()).unwrap_or(0);
         let action = if net.is_some() && (has_other_authors || !audit_state.peer_attestations.is_empty()) {
             "协作保存".to_string()
+        } else if upgrade_to_strict
+            && cell_attributions.is_empty()
+            && bulk_ops.is_empty()
+            && structural_ops.is_empty()
+            && merge_attributions.is_empty()
+        {
+            "升级严格防篡改".to_string()
         } else if head_seq == 1
             && cell_attributions.is_empty()
             && bulk_ops.is_empty()
             && structural_ops.is_empty()
             && merge_attributions.is_empty()
         {
-            "启用防篡改审计".to_string()
+            "启用审计记录".to_string()
         } else {
             "保存修改".to_string()
         };
@@ -1422,6 +1608,8 @@ impl SheetApp {
         tasks.next_audit_ctx = Some(AuditSaveContext {
             baseline: audit_state.baseline.clone(),
             auto_enable,
+            strict_tamper_alert: audit_state.pending_strict_tamper_alert,
+            upgrade_to_strict,
             prior_clean_verified,
             committer,
             keypair: kp,
@@ -1467,18 +1655,23 @@ impl SheetApp {
             if let Some(rcpt) = audit_rcpt {
                 drop_audit_baseline_arc(rcpt.baseline);
             }
-            *audit_state = DocAuditState::default();
-            if is_xls {
-                audit_state.auto_enable_disabled = true;
-            }
+            *audit_state = DocAuditState {
+                auto_enable_disabled: true,
+                ..DocAuditState::default()
+            };
             if is_xls && had_audit {
                 return (
-                    Some("已另存为 .xls：旧版格式不支持内嵌防篡改审计，当前文档审计链已停止并清零".into()),
+                    Some("已另存为 .xls：旧版格式不支持内嵌审计记录，当前文档审计链已停止并清零".into()),
                     true,
                 );
             }
             return (None, false);
         }
+
+        audit_state.opt_in_enable = false;
+        audit_state.pending_strict_tamper_alert = false;
+        audit_state.pending_upgrade_strict = false;
+        audit_state.auto_enable_disabled = false;
 
         let precomputed_ver = audit_rcpt
             .as_mut()
@@ -1841,8 +2034,10 @@ impl SheetApp {
             };
             let hover_tip = if self.wb.audit.log.is_some() || self.doc.audit.audit_state.auto_enable_active(&self.wb) {
                 "尚未保存落盘的编辑记录；按 Ctrl+S 保存 .xlsx 后将自动计算净变更并用 ECDSA P-256 私钥签名上链。".to_string()
+            } else if is_ooxml_audit_unsupported_path(self.wb.path.as_deref()) {
+                "本次会话编辑记录（当前文件格式不支持内嵌审计签名链）".to_string()
             } else {
-                "本次会话编辑记录（当前 .xls 格式不支持内嵌防篡改审计链）".to_string()
+                "本次会话编辑记录（尚未开启内嵌审计；如需持久化记录可在上方开启编辑审计）".to_string()
             };
             let search_haystack = format!(
                 "{} {} {} {} {}",
@@ -1914,13 +2109,22 @@ impl SheetApp {
                     };
                     tip_lines.push(format!("协作参与：{cname}（{} 格 · {ctag}）", co.change_count));
                 }
+                let strict_mode = log.is_strict_tamper_alert();
                 if commit.external_gap_hash.is_some() {
-                    tip_lines.push("警告：本次提交记录了绕过审计的外部修改/恢复状态缺口".into());
+                    if strict_mode {
+                        tip_lines.push("警告：本次提交记录了绕过严格防篡改审计的外部修改/恢复状态缺口".into());
+                    } else {
+                        tip_lines.push("说明：此版本前文件曾被外部软件（如 WPS/Excel）修改，本次保存已自动衔接记录".into());
+                    }
                 }
                 let hover_tip = tip_lines.join("\n");
 
                 let (badge_text, badge_is_warn) = if commit.external_gap_hash.is_some() {
-                    (Some("缺口".into()), true)
+                    if strict_mode {
+                        (Some("缺口".into()), true)
+                    } else {
+                        (Some("外部衔接".into()), false)
+                    }
                 } else if !commit.co_signers.is_empty() {
                     let attested = commit.co_signers.iter().filter(|c| c.attested_by_peer).count();
                     (Some(format!("联署{attested}/{}", commit.co_signers.len())), false)
@@ -2033,50 +2237,128 @@ impl SheetApp {
         rows
     }
 
-    /// 底部状态栏右侧防篡改审计状态徽章（点击直达统一编辑与防篡改记录面板）
+    /// 底部状态栏右侧审计状态徽章（未开启审计的普通文档不显示，避免打扰；点击直达统一编辑与审计记录面板）
     pub(crate) fn draw_audit_status_pill(&mut self, ui: &mut egui::Ui) {
         let pal = crate::theme::palette();
-        let normal = self.doc.audit.audit_state.verification.as_ref()
-            .is_none_or(|verification| matches!(verification.severity, AuditSeverity::Verified));
-        let (label, fg, bg, show_warn_icon, tip) = if let Some(ver) = self.doc.audit.audit_state.verification.as_ref() {
-            match ver.severity {
-                AuditSeverity::Verified => (
-                    format!("防篡改完整 #{}", ver.head_seq),
+        let pending_upgrade = self.doc.audit.audit_state.pending_upgrade_strict;
+        let (label, fg, bg, normal, show_warn_icon, tip) =
+            if let Some(ver) = self.doc.audit.audit_state.verification.as_ref() {
+                match ver.severity {
+                    AuditSeverity::Verified => {
+                        let lbl = if pending_upgrade {
+                            format!("待升严格 #{}", ver.head_seq)
+                        } else if ver.strict_tamper_alert {
+                            format!("严格防篡改 #{}", ver.head_seq)
+                        } else {
+                            format!("审计记录 #{}", ver.head_seq)
+                        };
+                        let mode_desc = if ver.strict_tamper_alert {
+                            "严格防篡改审计链完整"
+                        } else {
+                            "编辑审计记录完整（兼容 WPS/Excel）"
+                        };
+                        (
+                            lbl,
+                            pal.accent,
+                            pal.accent_tint,
+                            true,
+                            false,
+                            format!(
+                                "{mode_desc}（共 {} 版，{:.1} KB）· 点击查看记录",
+                                ver.head_seq,
+                                ver.embedded_bytes as f64 / 1024.0
+                            ),
+                        )
+                    }
+                    AuditSeverity::Warning if ver.is_external_or_info_only() => {
+                        let is_stripped = ver
+                            .issues
+                            .iter()
+                            .any(|i| i.kind == AuditIssueKind::AuditStripped);
+                        if ver.has_external_gap() {
+                            (
+                                format!("外部已改 #{}", ver.head_seq),
+                                pal.text_weak,
+                                pal.hover,
+                                true,
+                                false,
+                                "检测到 WPS/Excel 等外部软件修改过文件（普通审计模式不触发红警）；在 CELLAN 保存后将自动衔接记录 · 点击查看".to_string(),
+                            )
+                        } else if is_stripped {
+                            (
+                                "审计已清除".to_string(),
+                                pal.text_weak,
+                                pal.hover,
+                                true,
+                                false,
+                                "外部软件另存时清理了内嵌审计数据 · 点击查看或重新开启".to_string(),
+                            )
+                        } else {
+                            let lbl = if pending_upgrade {
+                                format!("待升严格 #{}", ver.head_seq)
+                            } else if ver.strict_tamper_alert {
+                                format!("严格防篡改 #{}", ver.head_seq)
+                            } else {
+                                format!("审计记录 #{}", ver.head_seq)
+                            };
+                            (
+                                lbl,
+                                pal.accent,
+                                pal.accent_tint,
+                                true,
+                                false,
+                                format!(
+                                    "审计记录已衔接（共 {} 版，含 {} 项说明）· 点击查看",
+                                    ver.head_seq,
+                                    ver.issues.len()
+                                ),
+                            )
+                        }
+                    }
+                    AuditSeverity::Warning => (
+                        format!("身份变更 #{}", ver.head_seq),
+                        pal.warn_fg,
+                        pal.warn_bg,
+                        false,
+                        true,
+                        "检测到作者签名公钥指纹发生变化（请核实是否更换设备）· 点击查看"
+                            .to_string(),
+                    ),
+                    AuditSeverity::Tampered => (
+                        "防篡改异常".to_string(),
+                        pal.err_fg,
+                        pal.err_bg,
+                        false,
+                        true,
+                        format!(
+                            "检测到 {} 项防篡改高危异常 · 立即点击查看",
+                            ver.issues.len()
+                        ),
+                    ),
+                }
+            } else if self.doc.audit.audit_state.auto_enable_active(&self.wb) {
+                let strict = self.doc.audit.audit_state.pending_strict_tamper_alert;
+                (
+                    if strict {
+                        "严格审计待保存".to_string()
+                    } else {
+                        "审计待保存".to_string()
+                    },
                     pal.accent,
                     pal.accent_tint,
+                    true,
                     false,
-                    format!(
-                        "防篡改审计链完整（共 {} 版，{:.1} KB）· 点击查看记录",
-                        ver.head_seq,
-                        ver.embedded_bytes as f64 / 1024.0
-                    ),
-                ),
-                AuditSeverity::Warning => (
-                    format!("防篡改提醒 #{}", ver.head_seq),
-                    pal.warn_fg,
-                    pal.warn_bg,
-                    true,
-                    format!("存在 {} 项审计提醒（如时钟异常或身份指纹变更）· 点击查看", ver.issues.len()),
-                ),
-                AuditSeverity::Tampered => (
-                    "防篡改异常".to_string(),
-                    pal.err_fg,
-                    pal.err_bg,
-                    true,
-                    format!("检测到 {} 项防篡改高危异常（外部修改/篡改/回退）· 立即点击查看", ver.issues.len()),
-                ),
-            }
-        } else if self.doc.audit.audit_state.auto_enable_active(&self.wb) {
-            (
-                "防篡改已开".to_string(),
-                pal.accent,
-                pal.accent_tint,
-                false,
-                "防篡改编辑记录已默认开启：保存 .xlsx 时自动生成 ECDSA P-256 签名链 · 点击查看记录".to_string(),
-            )
-        } else {
-            return;
-        };
+                    if strict {
+                        "已开启严格防篡改审计：按 Ctrl+S 保存 .xlsx 后生成签名链 · 点击查看"
+                            .to_string()
+                    } else {
+                        "已开启编辑审计记录（兼容 WPS/Excel）：按 Ctrl+S 保存 .xlsx 后生成签名链 · 点击查看"
+                            .to_string()
+                    },
+                )
+            } else {
+                return;
+            };
         ui.add_space(6.0);
         let text_col = if normal { pal.text_weak } else { fg };
         let galley = ui.painter().layout_no_wrap(
@@ -2133,19 +2415,45 @@ impl SheetApp {
         }
     }
 
-    /// Backstage「文件 → 信息」中的防篡改审计状态卡片
+    /// Backstage「文件 → 信息」中的编辑审计与防篡改状态卡片
     pub(crate) fn draw_backstage_audit_section(&mut self, ui: &mut egui::Ui, close: &mut bool) {
         let pal = crate::theme::palette();
+        let is_guest = self.net.as_ref().is_some_and(|n| !n.hosting);
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(6.0);
-        ui.label(RichText::new("编辑与防篡改记录").strong().size(13.0));
+        ui.label(RichText::new("编辑与审计记录").strong().size(13.0));
         ui.add_space(4.0);
         if let Some(ver) = self.doc.audit.audit_state.verification.clone() {
+            let is_stripped = ver
+                .issues
+                .iter()
+                .any(|i| i.kind == AuditIssueKind::AuditStripped);
             let (badge, col, warn_icon) = match ver.severity {
-                AuditSeverity::Verified => ("已保护 · 密码学核验完整", pal.accent, false),
-                AuditSeverity::Warning => ("已保护 · 存在提醒事项", pal.warn_fg, true),
-                AuditSeverity::Tampered => ("检测到疑似篡改 / 外部修改 / 回退", pal.err_fg, true),
+                AuditSeverity::Verified => (
+                    if ver.strict_tamper_alert {
+                        "严格防篡改 · 密码学核验完整"
+                    } else {
+                        "编辑审计已开启 · 核验完整（兼容 WPS/Excel）"
+                    },
+                    pal.accent,
+                    false,
+                ),
+                AuditSeverity::Warning if ver.is_external_or_info_only() => {
+                    if ver.has_external_gap() {
+                        (
+                            "编辑审计已开启 · 外部软件曾修改（保存后自动衔接）",
+                            pal.brand_ink(),
+                            false,
+                        )
+                    } else if is_stripped {
+                        ("审计记录已被外部软件清理", pal.text, false)
+                    } else {
+                        ("编辑审计已开启 · 含外部编辑衔接记录", pal.accent, false)
+                    }
+                }
+                AuditSeverity::Warning => ("审计提醒 · 作者身份指纹发生变化", pal.warn_fg, true),
+                AuditSeverity::Tampered => ("检测到防篡改高危异常", pal.err_fg, true),
             };
             ui.horizontal(|ui| {
                 if warn_icon {
@@ -2156,9 +2464,16 @@ impl SheetApp {
                 ui.label(RichText::new(badge).size(13.0).strong().color(col));
             });
             if let Some(log) = self.wb.audit.log.as_ref() {
+                let mode_tag = if log.is_strict_tamper_alert() {
+                    "严格防篡改"
+                } else if self.doc.audit.audit_state.pending_upgrade_strict {
+                    "待保存升级严格防篡改"
+                } else {
+                    "普通审计（兼容 WPS/Excel）"
+                };
                 ui.label(
                     RichText::new(format!(
-                        "文档标识：{} · 审计链高度：#{}（内嵌明细 {} 条 + 折叠归档 {} 条）· 占用 {:.1} KB / {} KB 上限",
+                        "模式：{mode_tag} · 文档标识：{} · 审计链高度：#{}（明细 {} 条 + 折叠 {} 条）· {:.1} / {} KB",
                         &log.doc_id[..log.doc_id.len().min(12)],
                         ver.head_seq,
                         ver.detailed_commit_count,
@@ -2172,35 +2487,91 @@ impl SheetApp {
             }
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                if ui_kit::primary_button(ui, "查看编辑与防篡改记录").clicked() {
+                if ui_kit::primary_button(ui, "查看编辑与审计记录").clicked() {
                     self.open_audit_panel();
                     *close = true;
                 }
-                if ui_kit::secondary_button(ui, "导出对外干净副本 (.xlsx)…").clicked() {
+                if !is_guest && self.doc.audit.audit_state.can_upgrade_to_strict(&self.wb) {
+                    if ui_kit::secondary_button(ui, "升级为严格防篡改").clicked() {
+                        self.upgrade_audit_to_strict_for_current_workbook();
+                    }
+                }
+                if !is_guest
+                    && self.wb.audit.log.is_none()
+                    && self.doc.audit.audit_state.can_opt_in(&self.wb)
+                {
+                    if ui_kit::secondary_button(ui, "重新开启编辑审计").clicked() {
+                        self.opt_in_audit_for_current_workbook(false);
+                    }
+                }
+                if self.wb.audit.log.is_some()
+                    && ui_kit::secondary_button(ui, "导出对外干净副本 (.xlsx)…").clicked()
+                {
                     *close = true;
                     self.export_clean_copy_dialog();
                 }
             });
         } else if self.doc.audit.audit_state.auto_enable_active(&self.wb) {
+            let strict = self.doc.audit.audit_state.pending_strict_tamper_alert;
             ui.label(
-                RichText::new("已默认开启 · 首次保存 .xlsx 时自动生成防篡改签名链")
-                    .size(13.0)
-                    .strong()
-                    .color(pal.accent),
+                RichText::new(if strict {
+                    "已勾选严格防篡改 · 按 Ctrl+S 保存 .xlsx 后生效"
+                } else {
+                    "已勾选编辑审计 · 按 Ctrl+S 保存 .xlsx 后生效"
+                })
+                .size(13.0)
+                .strong()
+                .color(pal.accent),
             );
             ui.label(
-                RichText::new("新建工作簿与在 CELLAN 中编辑保存的 .xlsx 默认开启去中心化防篡改审计，随文件内嵌 ECDSA P-256 签名链与单元格溯源（纯只读查看旧文件不会修改原文件）。")
+                RichText::new(if strict {
+                    "保存时将内嵌 ECDSA P-256 签名链并锁定严格告警：外部软件修改或清除审计记录将触发高危红警。"
+                } else {
+                    "保存时将内嵌 ECDSA P-256 签名链与单元格溯源；与 WPS/Excel 交叉编辑时仅温和衔接，不弹红警。"
+                })
+                .size(11.0)
+                .weak(),
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui_kit::primary_button(ui, "查看编辑与审计记录").clicked() {
+                    self.open_audit_panel();
+                    *close = true;
+                }
+                if !strict
+                    && !is_guest
+                    && ui_kit::secondary_button(ui, "改用严格防篡改").clicked()
+                {
+                    self.opt_in_audit_for_current_workbook(true);
+                }
+            });
+        } else if self.doc.audit.audit_state.can_opt_in(&self.wb) {
+            ui.label(
+                RichText::new("未开启（默认关闭，方便与 WPS / Excel 交替编辑）")
+                    .size(12.0)
+                    .color(pal.text_weak),
+            );
+            ui.label(
+                RichText::new("按需开启后，保存 .xlsx 时内嵌 ECDSA P-256 修改记录与单元格溯源；定稿跨软件防篡改也可在上方使用「整簿数字签名」。")
                     .size(11.0)
                     .weak(),
             );
             ui.add_space(4.0);
-            if ui_kit::primary_button(ui, "查看编辑与防篡改记录").clicked() {
-                self.open_audit_panel();
-                *close = true;
-            }
+            ui.horizontal_wrapped(|ui| {
+                if !is_guest && ui_kit::primary_button(ui, "开启编辑审计").clicked() {
+                    self.opt_in_audit_for_current_workbook(false);
+                }
+                if !is_guest && ui_kit::secondary_button(ui, "开启严格防篡改").clicked() {
+                    self.opt_in_audit_for_current_workbook(true);
+                }
+                if ui_kit::secondary_button(ui, "查看本次编辑记录").clicked() {
+                    self.open_audit_panel();
+                    *close = true;
+                }
+            });
         } else {
             ui.label(
-                RichText::new("当前文件格式（.xls）不支持内嵌防篡改签名链；如需开启请先另存为 .xlsx。")
+                RichText::new("当前文件格式不支持内嵌审计签名链；如需开启请先另存为 .xlsx。")
                     .size(11.0)
                     .weak(),
             );
@@ -2212,7 +2583,7 @@ impl SheetApp {
         }
     }
 
-    /// 统一的「编辑与防篡改记录」单页列表面板（融合 P2 表格体验、动态用户下拉筛选、防篡改验真与导出）
+    /// 统一的「编辑与审计记录」单页列表面板（融合 P2 表格体验、动态用户下拉筛选、审计算法验真与导出）
     pub(crate) fn draw_unified_audit_panel(
         &mut self,
         ui: &mut egui::Ui,
@@ -2220,37 +2591,66 @@ impl SheetApp {
         revert: &mut Option<usize>,
     ) {
         let pal = crate::theme::palette();
+        let is_guest = self.net.as_ref().is_some_and(|n| !n.hosting);
         let mut do_export_csv = false;
         let mut do_export_clean = false;
         let mut do_export_archive = false;
         let mut do_verify_archive = false;
         let mut do_reverify = false;
+        let mut do_opt_in_normal = false;
+        let mut do_opt_in_strict = false;
+        let mut do_upgrade_strict = false;
 
         let log_opt = self.wb.audit.log.clone();
         let ver_opt = self.doc.audit.audit_state.verification.clone();
 
-        // 1. 顶部紧凑防篡改状态横幅
+        // 1. 顶部紧凑审计状态横幅
         if let Some(ref ver) = ver_opt {
-            let (title, fg, bg) = match ver.severity {
-                AuditSeverity::Verified => (
-                    format!("防篡改核验完整（共 #{} 版）", ver.head_seq),
-                    pal.accent,
-                    pal.accent_tint,
-                ),
+            let is_stripped = ver
+                .issues
+                .iter()
+                .any(|i| i.kind == AuditIssueKind::AuditStripped);
+            let calm_info_only =
+                ver.severity == AuditSeverity::Warning && ver.is_external_or_info_only();
+            let (title, fg, bg, border_col) = match ver.severity {
+                AuditSeverity::Verified => {
+                    let t = if self.doc.audit.audit_state.pending_upgrade_strict {
+                        format!("编辑审计核验完整（共 #{} 版 · 待保存升级严格防篡改）", ver.head_seq)
+                    } else if ver.strict_tamper_alert {
+                        format!("严格防篡改核验完整（共 #{} 版）", ver.head_seq)
+                    } else {
+                        format!("编辑审计核验完整（共 #{} 版 · 兼容 WPS/Excel）", ver.head_seq)
+                    };
+                    (t, pal.accent, pal.accent_tint, pal.accent.gamma_multiply(0.45))
+                }
+                AuditSeverity::Warning if calm_info_only => {
+                    let t = if ver.has_external_gap() {
+                        format!("外部软件已修改（共 #{} 版 · 保存后自动衔接）", ver.head_seq)
+                    } else if is_stripped {
+                        "审计记录已被外部软件清理".to_string()
+                    } else if ver.strict_tamper_alert {
+                        format!("严格防篡改核验通过（共 #{} 版 · 含 {} 项说明）", ver.head_seq, ver.issues.len())
+                    } else {
+                        format!("编辑审计完整（共 #{} 版 · 含外部编辑衔接记录）", ver.head_seq)
+                    };
+                    (t, pal.brand_ink(), pal.info_bg, pal.info_border())
+                }
                 AuditSeverity::Warning => (
-                    format!("核验通过但有 {} 项提醒（共 #{} 版）", ver.issues.len(), ver.head_seq),
+                    format!("审计提醒：作者身份指纹发生变化（共 #{} 版）", ver.head_seq),
                     pal.warn_fg,
                     pal.warn_bg,
+                    pal.warn_fg.gamma_multiply(0.45),
                 ),
                 AuditSeverity::Tampered => (
                     format!("检测到 {} 项高危防篡改异常！", ver.issues.len()),
                     pal.err_fg,
                     pal.err_bg,
+                    pal.err_fg.gamma_multiply(0.45),
                 ),
             };
             egui::Frame::NONE
                 .fill(bg)
-                .stroke(egui::Stroke::new(1.0_f32, fg.gamma_multiply(0.45)))
+                .stroke(egui::Stroke::new(1.0_f32, border_col))
                 .corner_radius(6.0)
                 .inner_margin(egui::Margin::symmetric(10, 6))
                 .show(ui, |ui| {
@@ -2260,6 +2660,24 @@ impl SheetApp {
                             if ui.small_button("重新核验").clicked() {
                                 do_reverify = true;
                             }
+                            if !is_guest && self.doc.audit.audit_state.can_upgrade_to_strict(&self.wb)
+                            {
+                                if ui
+                                    .small_button("升级严格防篡改")
+                                    .on_hover_text("开启后，WPS/Excel 等外部修改或清除审计记录将触发高危红警（保存生效且不可降级）")
+                                    .clicked()
+                                {
+                                    do_upgrade_strict = true;
+                                }
+                            }
+                            if !is_guest
+                                && log_opt.is_none()
+                                && self.doc.audit.audit_state.can_opt_in(&self.wb)
+                            {
+                                if ui.small_button("重新开启编辑审计").clicked() {
+                                    do_opt_in_normal = true;
+                                }
+                            }
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 let (irect, _) = ui.allocate_exact_size(
                                     egui::Vec2::splat(14.0),
@@ -2268,6 +2686,9 @@ impl SheetApp {
                                 match ver.severity {
                                     AuditSeverity::Verified => {
                                         ui_kit::paint_check(ui.painter(), irect.center(), 11.0, fg);
+                                    }
+                                    AuditSeverity::Warning if calm_info_only => {
+                                        ui_icons::draw_info_vector(ui.painter(), irect, fg);
                                     }
                                     AuditSeverity::Warning | AuditSeverity::Tampered => {
                                         ui_icons::draw_warn_vector(ui.painter(), irect, fg);
@@ -2316,7 +2737,12 @@ impl SheetApp {
                         for issue in &ver.issues {
                             let icol = match issue.severity {
                                 AuditSeverity::Tampered => pal.err_fg,
-                                AuditSeverity::Warning => pal.warn_fg,
+                                AuditSeverity::Warning
+                                    if issue.kind == AuditIssueKind::IdentityKeyChanged =>
+                                {
+                                    pal.warn_fg
+                                }
+                                AuditSeverity::Warning => pal.text_weak,
                                 AuditSeverity::Verified => pal.accent,
                             };
                             ui.add(
@@ -2331,6 +2757,7 @@ impl SheetApp {
                     }
                 });
         } else if self.doc.audit.audit_state.auto_enable_active(&self.wb) {
+            let strict = self.doc.audit.audit_state.pending_strict_tamper_alert;
             egui::Frame::NONE
                 .fill(pal.accent_tint)
                 .stroke(egui::Stroke::new(1.0_f32, pal.accent.gamma_multiply(0.45)))
@@ -2339,17 +2766,65 @@ impl SheetApp {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if !strict && !is_guest && ui.small_button("改为严格防篡改").clicked() {
+                                do_opt_in_strict = true;
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                let (irect, _) = ui.allocate_exact_size(
+                                    egui::Vec2::splat(14.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui_kit::paint_check(ui.painter(), irect.center(), 11.0, pal.accent);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(if strict {
+                                            "已勾选「严格防篡改审计」· 按 Ctrl+S 保存 .xlsx 后生成签名链并锁定严格告警"
+                                        } else {
+                                            "已勾选「编辑审计记录」· 按 Ctrl+S 保存 .xlsx 后生成 ECDSA P-256 签名链（兼容 WPS/Excel）"
+                                        })
+                                        .size(12.0)
+                                        .color(pal.accent),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        });
+                    });
+                });
+        } else if self.doc.audit.audit_state.can_opt_in(&self.wb) {
+            egui::Frame::NONE
+                .fill(pal.info_bg)
+                .stroke(egui::Stroke::new(1.0_f32, pal.info_border()))
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_top(|ui| {
                         let (irect, _) =
                             ui.allocate_exact_size(egui::Vec2::splat(14.0), egui::Sense::hover());
-                        ui_kit::paint_check(ui.painter(), irect.center(), 11.0, pal.accent);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new("防篡改保护已默认开启 · 保存 .xlsx 时将自动生成 ECDSA P-256 不可篡改签名链")
-                                    .size(12.0)
-                                    .color(pal.accent),
-                            )
-                            .wrap(),
-                        );
+                        ui_icons::draw_info_vector(ui.painter(), irect, pal.brand_ink());
+                        ui.vertical(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("编辑审计默认关闭，方便与 WPS / Excel 自由交替编辑；按需开启后可留存签名修改历史与单元格溯源（定稿跨软件防篡改也可使用「文件 → 信息 → 整簿数字签名」）。")
+                                        .size(12.0)
+                                        .color(pal.text),
+                                )
+                                .wrap(),
+                            );
+                            if !is_guest {
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui_kit::primary_button(ui, "开启编辑审计（兼容 WPS）").clicked() {
+                                        do_opt_in_normal = true;
+                                    }
+                                    if ui_kit::secondary_button(ui, "开启严格防篡改").clicked() {
+                                        do_opt_in_strict = true;
+                                    }
+                                });
+                            }
+                        });
                     });
                 });
         } else {
@@ -2366,7 +2841,7 @@ impl SheetApp {
                         ui_icons::draw_info_vector(ui.painter(), irect, pal.brand_ink());
                         ui.add(
                             egui::Label::new(
-                                RichText::new("当前格式（.xls）不支持内嵌防篡改签名链，仅展示会话修订；另存为 .xlsx 后将自动开启防篡改保护。")
+                                RichText::new("当前格式不支持内嵌审计签名链，仅展示本次会话编辑记录；另存为 .xlsx 后可按需开启编辑审计。")
                                     .size(12.0)
                                     .color(pal.text),
                             )
@@ -2806,11 +3281,18 @@ impl SheetApp {
         if do_reverify {
             self.refresh_audit_verification_now();
         }
+        if do_opt_in_normal {
+            self.opt_in_audit_for_current_workbook(false);
+        } else if do_opt_in_strict {
+            self.opt_in_audit_for_current_workbook(true);
+        } else if do_upgrade_strict {
+            self.upgrade_audit_to_strict_for_current_workbook();
+        }
         if do_export_csv {
             let rows_to_export: Vec<&UnifiedAuditRow> =
                 filtered_indices.iter().map(|&i| &all_rows[i]).collect();
             if let Some(dest) = rfd::FileDialog::new()
-                .set_file_name("编辑与防篡改记录.csv")
+                .set_file_name("编辑与审计记录.csv")
                 .add_filter("CSV 表格", &["csv"])
                 .save_file()
             {
@@ -2845,6 +3327,7 @@ impl SheetApp {
             let mut open = true;
             let mut do_close = false;
             let mut open_full_audit = false;
+            let mut do_opt_in_from_blame = false;
             let cell_coord = format!("{sheet_name}!{}", sheetcore::model::cell_name(row, col));
             let cur_summary = self
                 .wb
@@ -3024,7 +3507,7 @@ impl SheetApp {
                         }
                         let (ok, cancel) = ui_kit::footer_ok_cancel(
                             ui,
-                            "查看全部编辑与防篡改记录",
+                            "查看全部编辑与审计记录",
                             true,
                             "关闭",
                         );
@@ -3035,10 +3518,10 @@ impl SheetApp {
                             do_close = true;
                         }
                     } else if self.doc.audit.audit_state.auto_enable_active(&self.wb) {
-                        ui.label("防篡改编辑记录已默认开启。按 Ctrl+S 保存为 .xlsx 后，将自动生成签名审计链并可查看该单元格的修改人与历史记录。");
+                        ui.label("已开启编辑审计记录。按 Ctrl+S 保存为 .xlsx 后，将自动生成签名审计链并可查看该单元格的修改人与历史记录。");
                         let (ok, cancel) = ui_kit::footer_ok_cancel(
                             ui,
-                            "查看编辑与防篡改记录",
+                            "查看编辑与审计记录",
                             true,
                             "关闭",
                         );
@@ -3048,8 +3531,20 @@ impl SheetApp {
                         if cancel {
                             do_close = true;
                         }
+                    } else if self.doc.audit.audit_state.can_opt_in(&self.wb)
+                        && !self.net.as_ref().is_some_and(|n| !n.hosting)
+                    {
+                        ui.label("当前工作簿尚未开启编辑审计（默认关闭以便与 WPS / Excel 交替编辑）。如需记录单元格修改人与历史溯源，可点击下方按钮开启并保存为 .xlsx。");
+                        let (ok, cancel) =
+                            ui_kit::footer_ok_cancel(ui, "开启编辑审计", true, "关闭");
+                        if ok {
+                            do_opt_in_from_blame = true;
+                        }
+                        if cancel {
+                            do_close = true;
+                        }
                     } else {
-                        ui.label("当前文档为 .xls 格式或存在审计异常，暂无可用的已签名单元格溯源记录；另存为 .xlsx 后将自动开启防篡改审计。");
+                        ui.label("当前文档格式不支持内嵌审计或存在审计异常，暂无可用的已签名单元格溯源记录。");
                         let (ok, cancel) =
                             ui_kit::footer_ok_cancel(ui, "查看编辑记录", true, "关闭");
                         if ok {
@@ -3060,7 +3555,10 @@ impl SheetApp {
                         }
                     }
                 });
-            if open_full_audit {
+            if do_opt_in_from_blame {
+                self.dialogs.review.audit_blame_popup = None;
+                self.opt_in_audit_for_current_workbook(false);
+            } else if open_full_audit {
                 self.dialogs.review.audit_blame_popup = None;
                 self.open_audit_panel();
             } else if do_close || !open {
@@ -3407,11 +3905,12 @@ mod tests {
         wait_open(&mut app);
         assert!(app.wb.audit.log.is_none());
 
-        app.enable_audit_for_current_workbook();
+        app.enable_strict_audit_for_current_workbook();
         app.save(false);
         wait_save(&mut app);
         let ver1 = app.doc.audit.audit_state.verification.as_ref().expect("开启审计后应有核验状态");
         assert_eq!(ver1.severity, AuditSeverity::Verified, "{:?}", ver1.issues);
+        assert!(ver1.strict_tamper_alert);
         assert_eq!(ver1.head_seq, 1);
 
         // 3. 会话内多次改写与撤回对冲：A1: 100->200->150，B1: 10->999->10
@@ -3877,94 +4376,214 @@ mod tests {
     }
 
     #[test]
-    fn ux_default_on_new_blank_workbook_auto_enables_audit_on_first_save() {
-        let env = crate::test_env::TestEnv::new("audit-default-on-blank");
-        let target = env.root().join("brand_new.xlsx");
+    fn ux_default_off_plain_and_blank_xlsx_stay_clean_across_wps_roundtrip() {
+        let env = crate::test_env::TestEnv::new("audit-default-off-clean");
+        let blank_target = env.root().join("brand_new.xlsx");
+        let legacy_target = env.root().join("legacy_book.xlsx");
 
+        let wait_open = |app: &mut SheetApp| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while (app.tasks.open_rx.is_some() || app.tasks.open_aux_rx.is_some())
+                && Instant::now() < deadline
+            {
+                app.poll_open();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(app.tasks.open_rx.is_none() && app.tasks.open_aux_rx.is_none());
+        };
+        let wait_save = |app: &mut SheetApp| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while app.has_pending_save() && Instant::now() < deadline {
+                app.poll_save();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!app.has_pending_save());
+        };
+
+        // 1. 新建空白工作簿默认关闭审计：不克隆基线，保存普通 .xlsx 不写入 customXml 也不触碰 DPAPI 密钥
         let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
         app.app.my_name = "陈会计".into();
-        assert!(
-            app.doc.audit.audit_state.auto_enable_active(&app.wb),
-            "新建空白工作簿默认应处于防篡改自动开启状态"
-        );
-        assert!(app.doc.audit.audit_state.baseline.is_some(), "新建空白工作簿应立即持有基线");
+        assert!(!app.doc.audit.audit_state.auto_enable_active(&app.wb));
+        assert!(app.doc.audit.audit_state.can_opt_in(&app.wb));
+        assert!(app.doc.audit.audit_state.baseline.is_none());
 
-        // 未手动点击任何“开启审计”按钮，直接编辑 A1=123 并保存
         app.wb.sheets[0].set(0, 0, Cell { value: Value::Number(123.0), formula: None });
-        app.wb.path = Some(target.clone());
+        app.wb.path = Some(blank_target.clone());
         app.wb.dirty = true;
         app.save(false);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while app.has_pending_save() && Instant::now() < deadline {
-            app.poll_save();
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(!app.has_pending_save());
+        wait_save(&mut app);
 
-        let reopened = sheetcore::xlsx::load(&target).unwrap();
-        let ver = verify_workbook_audit(&reopened).unwrap();
-        assert_eq!(ver.severity, AuditSeverity::Verified, "{:?}", ver.issues);
-        let log = reopened.audit.log.as_ref().expect("新建工作簿首次保存必须自动内嵌防篡改审计链");
-        assert_eq!(log.head_seq(), 2, "应自动写入创世基线 #1 + 首轮改动 #2");
-        assert_eq!(log.commits[1].total_cell_changes, 1);
-        assert_eq!(log.commits[1].cells[0].before, AuditSnap::Empty);
-        assert_eq!(log.commits[1].cells[0].after, AuditSnap::Num(123.0));
-        let blame = log.lookup_blame("Sheet1", 0, 0).expect("A1 应有 Blame 溯源");
-        assert_eq!(blame.author.display_name, "陈会计");
-        assert!(!blame.is_baseline);
+        let reopened = sheetcore::xlsx::load(&blank_target).unwrap();
+        assert!(reopened.audit.log.is_none(), "默认关闭时新建保存不得静默写入审计日志");
+        assert!(verify_workbook_audit(&reopened).is_none());
+        assert!(
+            !env.profile().join("CELLAN").join("audit_identity.dpapi").exists(),
+            "默认关闭审计的普通保存不应初始化本机审计密钥"
+        );
+
+        // 2. 打开并编辑保存已有普通 .xlsx，再经 WPS 外部改数重开 -> 全程零审计注入、零告警横幅
+        let mut raw_wb = Workbook::new_blank();
+        raw_wb.sheets[0].set(0, 0, Cell { value: Value::Number(100.0), formula: None });
+        sheetcore::xlsx::save_atomic(&legacy_target, &raw_wb).unwrap();
+
+        let mut app2 = SheetApp::new_with_context(&egui::Context::default(), None);
+        app2.open_path(legacy_target.clone());
+        wait_open(&mut app2);
+        assert!(!app2.doc.audit.audit_state.auto_enable_active(&app2.wb));
+        assert!(app2.doc.audit.audit_state.baseline.is_none());
+        app2.wb.sheets[0].set(0, 0, Cell { value: Value::Number(200.0), formula: None });
+        app2.wb.dirty = true;
+        app2.save(false);
+        wait_save(&mut app2);
+
+        // 模拟 WPS 编辑保存后在 CELLAN 重新打开
+        let mut wps_wb = sheetcore::xlsx::load(&legacy_target).unwrap();
+        assert!(wps_wb.audit.log.is_none());
+        wps_wb.sheets[0].set(0, 0, Cell { value: Value::Number(300.0), formula: None });
+        sheetcore::xlsx::save_atomic(&legacy_target, &wps_wb).unwrap();
+
+        let mut app3 = SheetApp::new_with_context(&egui::Context::default(), None);
+        app3.open_path(legacy_target.clone());
+        wait_open(&mut app3);
+        assert!(app3.doc.audit.audit_state.verification.is_none());
+        assert!(app3.doc.load.notice.is_none(), "未开启审计的普通文件经 WPS 修改后绝不能弹出告警");
     }
 
     #[test]
-    fn ux_default_on_legacy_xlsx_untouched_on_read_and_auto_enables_on_edit_save() {
-        let env = crate::test_env::TestEnv::new("audit-default-on-legacy");
-        let legacy = env.root().join("legacy_book.xlsx");
+    fn ux_opt_in_normal_audit_is_wps_friendly_and_upgrade_to_strict_locks_alerts() {
+        let env = crate::test_env::TestEnv::new("audit-optin-wps-and-strict");
+        let ledger = env.root().join("optin_book.xlsx");
+
+        let wait_open = |app: &mut SheetApp| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while (app.tasks.open_rx.is_some() || app.tasks.open_aux_rx.is_some())
+                && Instant::now() < deadline
+            {
+                app.poll_open();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(app.tasks.open_rx.is_none() && app.tasks.open_aux_rx.is_none());
+        };
+        let wait_save = |app: &mut SheetApp| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while app.has_pending_save() && Instant::now() < deadline {
+                app.poll_save();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!app.has_pending_save());
+        };
 
         let mut raw_wb = Workbook::new_blank();
         raw_wb.sheets[0].set(0, 0, Cell { value: Value::Number(100.0), formula: None });
         raw_wb.sheets[0].set(0, 1, Cell { value: Value::Number(50.0), formula: None });
-        sheetcore::xlsx::save_atomic(&legacy, &raw_wb).unwrap();
-        let orig_bytes = std::fs::read(&legacy).unwrap();
+        sheetcore::xlsx::save_atomic(&ledger, &raw_wb).unwrap();
 
+        // 1. 显式开启普通编辑审计（兼容 WPS/Excel），修改 A1=260 并保存 -> #1 基线 + #2 净变更
         let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
         app.app.my_name = "林审核".into();
-        app.open_path(legacy.clone());
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while app.tasks.open_rx.is_some() && Instant::now() < deadline {
-            app.poll_open();
-            std::thread::sleep(Duration::from_millis(10));
-        }
-
-        // 纯只读打开：既不改写磁盘原文件，也不在内存中强行变脏，但处于默认自动开启就绪态
-        assert!(app.wb.audit.log.is_none());
-        assert!(!app.wb.dirty);
+        app.open_path(ledger.clone());
+        wait_open(&mut app);
+        app.opt_in_audit_for_current_workbook(false);
         assert!(app.doc.audit.audit_state.auto_enable_active(&app.wb));
-        assert_eq!(std::fs::read(&legacy).unwrap(), orig_bytes, "只读查看旧文件绝不能改动原文件");
+        assert!(app.wb.dirty);
 
-        // 首次编辑 A1: 100 -> 260 并保存：自动生成 #1 基线 + #2 精准净变更，未改动的 B1 标为基线登记
         app.wb.sheets[0].set(0, 0, Cell { value: Value::Number(260.0), formula: None });
-        app.wb.dirty = true;
         app.save(false);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while app.has_pending_save() && Instant::now() < deadline {
-            app.poll_save();
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_save(&mut app);
 
-        let reopened = sheetcore::xlsx::load(&legacy).unwrap();
-        let ver = verify_workbook_audit(&reopened).unwrap();
-        assert_eq!(ver.severity, AuditSeverity::Verified, "{:?}", ver.issues);
-        let log = reopened.audit.log.as_ref().expect("旧文件首次编辑保存后应自动开启防篡改审计");
-        assert_eq!(log.head_seq(), 2);
-        assert_eq!(log.commits[1].total_cell_changes, 1);
-        assert_eq!(log.commits[1].cells[0].before, AuditSnap::Num(100.0));
-        assert_eq!(log.commits[1].cells[0].after, AuditSnap::Num(260.0));
+        let log2 = app.wb.audit.log.as_ref().expect("显式开启并保存后应生成审计链");
+        assert!(!log2.is_strict_tamper_alert());
+        assert_eq!(log2.head_seq(), 2);
+        assert!(log2.lookup_blame("Sheet1", 0, 1).unwrap().is_baseline);
+        assert!(!log2.lookup_blame("Sheet1", 0, 0).unwrap().is_baseline);
+
+        // 2. 模拟 WPS 修改 A1=999（保留 customXml）-> CELLAN 重开温和记为 Warning，但绝不弹顶部横幅！
+        let mut wps_edit = sheetcore::xlsx::load(&ledger).unwrap();
+        wps_edit.sheets[0].set(0, 0, Cell { value: Value::Number(999.0), formula: None });
+        sheetcore::xlsx::save_atomic(&ledger, &wps_edit).unwrap();
+
+        let mut app2 = SheetApp::new_with_context(&egui::Context::default(), None);
+        app2.app.my_name = "林审核".into();
+        app2.open_path(ledger.clone());
+        wait_open(&mut app2);
+        let ver_ext = app2.doc.audit.audit_state.verification.as_ref().unwrap();
+        assert_eq!(ver_ext.severity, AuditSeverity::Warning);
+        assert!(ver_ext.has_external_gap());
+        assert!(!ver_ext.should_show_top_banner());
         assert!(
-            log.lookup_blame("Sheet1", 0, 1).unwrap().is_baseline,
-            "旧文件中未编辑过的 B1 应标为基线登记人"
+            app2.doc.load.notice.is_none(),
+            "普通编辑审计下 WPS 外改绝不能弹红条/黄条横幅: {:?}",
+            app2.doc.load.notice
         );
-        assert!(
-            !log.lookup_blame("Sheet1", 0, 0).unwrap().is_baseline,
-            "本次编辑过的 A1 应标为修改作者"
+
+        // 在 CELLAN 继续保存 -> 自动衔接为 #3，随后重开同样不弹顶部横幅
+        app2.wb.sheets[0].set(0, 2, Cell { value: Value::Number(7.0), formula: None });
+        app2.wb.dirty = true;
+        app2.save(false);
+        wait_save(&mut app2);
+        assert_eq!(app2.wb.audit.log.as_ref().unwrap().head_seq(), 3);
+
+        let mut app3 = SheetApp::new_with_context(&egui::Context::default(), None);
+        app3.app.my_name = "林审核".into();
+        app3.open_path(ledger.clone());
+        wait_open(&mut app3);
+        let ver3 = app3.doc.audit.audit_state.verification.as_ref().unwrap();
+        assert_eq!(ver3.severity, AuditSeverity::Warning);
+        assert!(ver3.issues.iter().any(|i| i.kind == AuditIssueKind::HistoricalExternalGap));
+        assert!(app3.doc.load.notice.is_none(), "历史外部衔接记录重开时绝不能弹横幅");
+
+        // 3. 模拟 WPS 另存时彻底剥离 customXml -> 普通模式下温和提示 Warning(AuditStripped)、不弹横幅、允许一键重新开启
+        {
+            sheetcore::patch::begin_stage_for(&ledger);
+            let _ = sheetcore::patch::remove_entry(&ledger, sheetcore::audit::AUDIT_CUSTOM_XML_PART);
+            sheetcore::patch::commit_stage(&ledger).unwrap();
+        }
+        let mut app4 = SheetApp::new_with_context(&egui::Context::default(), None);
+        app4.app.my_name = "林审核".into();
+        app4.open_path(ledger.clone());
+        wait_open(&mut app4);
+        let ver4 = app4.doc.audit.audit_state.verification.as_ref().unwrap();
+        assert_eq!(ver4.severity, AuditSeverity::Warning);
+        assert!(ver4.issues.iter().any(|i| i.kind == AuditIssueKind::AuditStripped));
+        assert!(app4.doc.load.notice.is_none(), "普通模式审计被 WPS 清理时不应弹红警横幅");
+        assert!(app4.doc.audit.audit_state.can_opt_in(&app4.wb));
+
+        // 一键重新开启普通审计并保存 -> 恢复 Verified，随后再一键升级为「严格防篡改」
+        app4.opt_in_audit_for_current_workbook(false);
+        app4.save(false);
+        wait_save(&mut app4);
+        assert!(app4.wb.audit.log.is_some());
+        assert!(!app4.wb.audit.log.as_ref().unwrap().is_strict_tamper_alert());
+        assert_eq!(
+            app4.doc.audit.audit_state.verification.as_ref().map(|v| v.severity),
+            Some(AuditSeverity::Verified)
+        );
+
+        app4.upgrade_audit_to_strict_for_current_workbook();
+        assert!(app4.doc.audit.audit_state.pending_upgrade_strict);
+        app4.save(false);
+        wait_save(&mut app4);
+        let strict_log = app4.wb.audit.log.as_ref().unwrap();
+        assert!(strict_log.is_strict_tamper_alert(), "保存后必须锁定为严格防篡改模式");
+        assert!(!app4.doc.audit.audit_state.pending_upgrade_strict);
+
+        // 4. 升级严格模式后，WPS 外部改数必须立刻亮红警横幅！
+        let mut wps_edit2 = sheetcore::xlsx::load(&ledger).unwrap();
+        wps_edit2.sheets[0].set(0, 0, Cell { value: Value::Number(12345.0), formula: None });
+        sheetcore::xlsx::save_atomic(&ledger, &wps_edit2).unwrap();
+
+        let mut app5 = SheetApp::new_with_context(&egui::Context::default(), None);
+        app5.app.my_name = "林审核".into();
+        app5.open_path(ledger.clone());
+        wait_open(&mut app5);
+        assert_eq!(
+            app5.doc.audit.audit_state.verification.as_ref().map(|v| v.severity),
+            Some(AuditSeverity::Tampered)
+        );
+        assert_eq!(
+            app5.doc.load.notice.as_ref().and_then(|n| n.tag),
+            Some("audit_tamper"),
+            "严格防篡改模式下 WPS 外改必须弹出高危红警"
         );
     }
 
@@ -4127,6 +4746,7 @@ mod tests {
         app.app.my_name = "王财务".into();
         app.open_path(file.clone());
         wait_open(&mut app);
+        app.opt_in_audit_for_current_workbook(true);
 
         app.wb.sheets[0].set(0, 0, Cell { value: Value::Number(200.0), formula: None });
         app.wb.dirty = true;

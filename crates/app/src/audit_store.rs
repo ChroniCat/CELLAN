@@ -125,6 +125,7 @@ pub struct WatermarkEntry {
     pub last_seen_ms: u64,
     pub last_author: String,
     pub last_path_hash: String,
+    pub strict: bool,
 }
 
 impl WatermarkEntry {
@@ -136,6 +137,7 @@ impl WatermarkEntry {
             "last_seen_ms": self.last_seen_ms,
             "last_author": self.last_author,
             "last_path_hash": self.last_path_hash,
+            "strict": self.strict,
         })
     }
 
@@ -155,6 +157,7 @@ impl WatermarkEntry {
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string(),
+            strict: v.get("strict").and_then(|x| x.as_bool()).unwrap_or(false),
         })
     }
 }
@@ -165,6 +168,7 @@ pub struct PathWatermark {
     pub max_seq: u64,
     pub head_hash: String,
     pub last_seen_ms: u64,
+    pub strict: bool,
 }
 
 impl PathWatermark {
@@ -174,6 +178,7 @@ impl PathWatermark {
             "max_seq": self.max_seq,
             "head_hash": self.head_hash,
             "last_seen_ms": self.last_seen_ms,
+            "strict": self.strict,
         })
     }
 
@@ -183,6 +188,7 @@ impl PathWatermark {
             max_seq: v.get("max_seq")?.as_u64()?,
             head_hash: v.get("head_hash")?.as_str()?.to_string(),
             last_seen_ms: v.get("last_seen_ms").and_then(|x| x.as_u64()).unwrap_or(0),
+            strict: v.get("strict").and_then(|x| x.as_bool()).unwrap_or(false),
         })
     }
 }
@@ -309,6 +315,12 @@ pub fn record_verified_watermark(path: Option<&Path>, log: &AuditLog) {
         .map(|a| a.short_label())
         .unwrap_or_default();
 
+    let prev_doc_strict = store
+        .by_doc_id
+        .get(&log.doc_id)
+        .is_some_and(|prev| prev.strict);
+    let effective_strict = log.is_strict_tamper_alert() || prev_doc_strict;
+
     let should_update = store
         .by_doc_id
         .get(&log.doc_id)
@@ -323,6 +335,7 @@ pub fn record_verified_watermark(path: Option<&Path>, log: &AuditLog) {
                 last_seen_ms: now_ms,
                 last_author,
                 last_path_hash: path_hash.clone(),
+                strict: effective_strict,
             },
         );
     }
@@ -331,6 +344,11 @@ pub fn record_verified_watermark(path: Option<&Path>, log: &AuditLog) {
             prev.doc_id != log.doc_id || seq >= prev.max_seq
         });
         if path_ok {
+            let path_strict = effective_strict
+                || store
+                    .by_path_hash
+                    .get(&path_hash)
+                    .is_some_and(|prev| prev.doc_id == log.doc_id && prev.strict);
             store.by_path_hash.insert(
                 path_hash,
                 PathWatermark {
@@ -338,6 +356,7 @@ pub fn record_verified_watermark(path: Option<&Path>, log: &AuditLog) {
                     max_seq: seq,
                     head_hash,
                     last_seen_ms: now_ms,
+                    strict: path_strict,
                 },
             );
         }
@@ -597,10 +616,16 @@ pub fn verify_workbook_full(
 
     let Some(mut verification) = core_verification else {
         // 文件当前没有任何审计日志，但检查本机路径水印：
-        // 若此路径曾经是启用防篡改审计的文件，说明被外部工具彻底剥离了或被无审计旧备份覆盖！
+        // - 严格防篡改模式下，被剥离或旧备份覆盖属于高危红警（Tampered / RollbackDetected）；
+        // - 普通编辑审计模式下，WPS / Excel 另存往往会清理 customXml，仅温和记录为 Warning(AuditStripped)，不弹顶栏红警。
         if let Some(prev) = stripped_prev {
             let mut v = AuditVerification {
-                severity: AuditSeverity::Tampered,
+                severity: if prev.strict {
+                    AuditSeverity::Tampered
+                } else {
+                    AuditSeverity::Warning
+                },
+                strict_tamper_alert: prev.strict,
                 doc_id: Some(prev.doc_id),
                 head_seq: 0,
                 head_hash: String::new(),
@@ -612,30 +637,77 @@ pub fn verify_workbook_full(
                 blame_count: 0,
                 issues: Vec::new(),
             };
-            v.push_issue(AuditIssue {
-                severity: AuditSeverity::Tampered,
-                kind: AuditIssueKind::RollbackDetected,
-                seq: None,
-                message: format!(
-                    "高危告警：此路径文件曾启用防篡改审计（本机记录至第 #{} 版），但当前文件不含任何审计记录！可能被外部软件清除了审计数据，或被启用审计前的旧备份覆盖。",
-                    prev.max_seq
-                ),
-            });
+            if prev.strict {
+                v.push_issue(AuditIssue {
+                    severity: AuditSeverity::Tampered,
+                    kind: AuditIssueKind::RollbackDetected,
+                    seq: None,
+                    message: format!(
+                        "高危告警：此路径文件曾启用严格防篡改审计（本机记录至第 #{} 版），但当前文件不含任何审计记录！可能被外部软件清除了审计数据，或被启用审计前的旧备份覆盖。",
+                        prev.max_seq
+                    ),
+                });
+            } else {
+                v.push_issue(AuditIssue {
+                    severity: AuditSeverity::Warning,
+                    kind: AuditIssueKind::AuditStripped,
+                    seq: None,
+                    message: format!(
+                        "审计记录已被外部软件清理：此路径文件此前开启了编辑审计（本机记录至第 #{} 版），当前文件已不含审计数据（WPS / Excel 另存时常会移除扩展 XML）。如需继续记录，可在审计面板中重新开启。",
+                        prev.max_seq
+                    ),
+                });
+            }
             return Some(v);
         }
         return None;
     };
 
     let Some(log) = wb.audit.log.as_ref() else {
+        // 若核心验签检出普通模式的外部剥离，再交叉核对本机水印是否曾见证该文档/路径为严格模式，
+        // 防止外部同时剥离 customXml 并降级 _sc_audit_meta 中的 strict 标记。
+        if !verification.strict_tamper_alert
+            && verification
+                .issues
+                .iter()
+                .any(|i| i.kind == AuditIssueKind::AuditStripped)
+        {
+            let _guard = AUDIT_STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let wm_store = WatermarkStore::load();
+            let known_strict = verification
+                .doc_id
+                .as_deref()
+                .and_then(|id| wm_store.by_doc_id.get(id))
+                .is_some_and(|e| e.strict)
+                || path_hash
+                    .as_deref()
+                    .and_then(|ph| wm_store.by_path_hash.get(ph))
+                    .is_some_and(|e| e.strict);
+            if known_strict {
+                verification.strict_tamper_alert = true;
+                verification.push_issue(AuditIssue {
+                    severity: AuditSeverity::Tampered,
+                    kind: AuditIssueKind::AuditStripped,
+                    seq: None,
+                    message: "高危告警：本机水印记录此文件曾开启严格防篡改模式，但当前文件的审计数据已被清除！".to_string(),
+                });
+            }
+        }
         return Some(verification);
     };
 
     let _guard = AUDIT_STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut wm_store = WatermarkStore::load();
 
-    // 1. 去中心化防回滚 / 分叉水印核验
+    // 1. 去中心化防回滚 / 分叉 / 策略降级水印核验
     let seq = log.head_seq();
     let head_hash = log.head_hash();
+    let log_strict = log.is_strict_tamper_alert();
+    let prev_strict = wm_store
+        .by_doc_id
+        .get(&log.doc_id)
+        .is_some_and(|p| p.strict);
+    let effective_strict = log_strict || prev_strict;
     if let Some(prev) = wm_store.by_doc_id.get(&log.doc_id) {
         if seq < prev.max_seq {
             verification.push_issue(AuditIssue {
@@ -658,6 +730,15 @@ pub fn verify_workbook_full(
                     &head_hash[..head_hash.len().min(10)],
                     &prev.head_hash[..prev.head_hash.len().min(10)],
                 ),
+            });
+        }
+        if prev.strict && !log_strict {
+            verification.strict_tamper_alert = true;
+            verification.push_issue(AuditIssue {
+                severity: AuditSeverity::Tampered,
+                kind: AuditIssueKind::RollbackDetected,
+                seq: Some(seq),
+                message: "检测到严格防篡改策略被降级！本机曾见证此文档开启严格防篡改模式，但当前文件显示为普通审计模式".to_string(),
             });
         }
     }
@@ -714,9 +795,15 @@ pub fn verify_workbook_full(
                 last_seen_ms: now_ms,
                 last_author,
                 last_path_hash: ph_str.clone(),
+                strict: effective_strict,
             },
         );
         if let Some(ph) = path_hash {
+            let path_strict = effective_strict
+                || wm_store
+                    .by_path_hash
+                    .get(&ph)
+                    .is_some_and(|p| p.doc_id == log.doc_id && p.strict);
             wm_store.by_path_hash.insert(
                 ph,
                 PathWatermark {
@@ -724,6 +811,7 @@ pub fn verify_workbook_full(
                     max_seq: seq,
                     head_hash: head_hash.to_string(),
                     last_seen_ms: now_ms,
+                    strict: path_strict,
                 },
             );
         }
@@ -776,6 +864,7 @@ pub fn verify_after_clean_save(
     let embedded_bytes = log.encode_compact_bytes().map(|b| b.len()).unwrap_or(0);
     let mut verification = AuditVerification {
         severity: AuditSeverity::Verified,
+        strict_tamper_alert: log.is_strict_tamper_alert(),
         doc_id: Some(log.doc_id.clone()),
         head_seq: log.head_seq(),
         head_hash: log.head_hash().to_string(),
@@ -793,6 +882,12 @@ pub fn verify_after_clean_save(
 
     let seq = log.head_seq();
     let head_hash = log.head_hash();
+    let log_strict = log.is_strict_tamper_alert();
+    let prev_strict = wm_store
+        .by_doc_id
+        .get(&log.doc_id)
+        .is_some_and(|p| p.strict);
+    let effective_strict = log_strict || prev_strict;
     if let Some(prev) = wm_store.by_doc_id.get(&log.doc_id) {
         if seq < prev.max_seq {
             verification.push_issue(AuditIssue {
@@ -815,6 +910,15 @@ pub fn verify_after_clean_save(
                     &head_hash[..head_hash.len().min(10)],
                     &prev.head_hash[..prev.head_hash.len().min(10)],
                 ),
+            });
+        }
+        if prev.strict && !log_strict {
+            verification.strict_tamper_alert = true;
+            verification.push_issue(AuditIssue {
+                severity: AuditSeverity::Tampered,
+                kind: AuditIssueKind::RollbackDetected,
+                seq: Some(seq),
+                message: "检测到严格防篡改策略被降级！本机曾见证此文档开启严格防篡改模式，但当前文件显示为普通审计模式".to_string(),
             });
         }
     }
@@ -869,9 +973,15 @@ pub fn verify_after_clean_save(
                 last_seen_ms: now_ms,
                 last_author,
                 last_path_hash: ph_str,
+                strict: effective_strict,
             },
         );
         if let Some(ph) = path_hash {
+            let path_strict = effective_strict
+                || wm_store
+                    .by_path_hash
+                    .get(&ph)
+                    .is_some_and(|p| p.doc_id == log.doc_id && p.strict);
             wm_store.by_path_hash.insert(
                 ph,
                 PathWatermark {
@@ -879,6 +989,7 @@ pub fn verify_after_clean_save(
                     max_seq: seq,
                     head_hash: head_hash.to_string(),
                     last_seen_ms: now_ms,
+                    strict: path_strict,
                 },
             );
         }
@@ -1001,13 +1112,40 @@ mod tests {
         assert_eq!(v_rb.severity, AuditSeverity::Tampered);
         assert!(v_rb.issues.iter().any(|i| i.kind == AuditIssueKind::RollbackDetected));
 
-        // 2. 彻底剥离测试：有人用无审计的旧文件覆盖同一路径 -> 必须由路径水印捕获
+        // 2. 普通模式下路径剥离测试：WPS/Excel 另存覆盖导致无审计 -> 温和记录 Warning(AuditStripped)，不弹顶栏红警
         let clean_wb = Workbook::new_blank();
         let v_strip = verify_workbook_full(Some(&file), &clean_wb, Some(&kp1.pubkey_hex)).unwrap();
-        assert_eq!(v_strip.severity, AuditSeverity::Tampered);
-        assert!(v_strip.issues.iter().any(|i| i.kind == AuditIssueKind::RollbackDetected));
+        assert_eq!(v_strip.severity, AuditSeverity::Warning);
+        assert!(!v_strip.strict_tamper_alert);
+        assert!(!v_strip.should_show_top_banner());
+        assert!(v_strip.issues.iter().any(|i| i.kind == AuditIssueKind::AuditStripped));
 
-        // 3. TOFU 冒充测试：陌生人改名叫“李会计”并用另一把私钥提交第 3 版 -> 必须报 IdentityKeyChanged
+        // 2b. 严格防篡改模式下路径剥离 & 策略降级测试 -> 必须触发高危 Tampered 红警
+        let strict_file = env.root().join("strict_ledger.xlsx");
+        let mut swb = Workbook::new_blank();
+        swb.sheets[0].set(0, 0, Cell { value: Value::Number(300.0), formula: None });
+        let slog = AuditLog::enable_with_policy(&swb, alice.clone(), &alice_kp, 1_700_000_000_000, true).unwrap();
+        swb.audit.log = Some(Arc::new(slog.clone()));
+        let sv1 = verify_workbook_full(Some(&strict_file), &swb, Some(&kp1.pubkey_hex)).unwrap();
+        assert_eq!(sv1.severity, AuditSeverity::Verified);
+        assert!(sv1.strict_tamper_alert);
+
+        let sv_strip = verify_workbook_full(Some(&strict_file), &clean_wb, Some(&kp1.pubkey_hex)).unwrap();
+        assert_eq!(sv_strip.severity, AuditSeverity::Tampered);
+        assert!(sv_strip.strict_tamper_alert);
+        assert!(sv_strip.should_show_top_banner());
+        assert!(sv_strip.issues.iter().any(|i| i.kind == AuditIssueKind::RollbackDetected));
+
+        // 策略降级检测：同一 doc_id 在本机曾见证为 strict=true，企图加载非 strict 日志必报 Tampered
+        let mut downgraded_wb = swb.clone();
+        let mut downgraded_log = AuditLog::enable_with_policy(&downgraded_wb, alice.clone(), &alice_kp, 1_700_000_010_000, false).unwrap();
+        downgraded_log.doc_id = slog.doc_id.clone();
+        downgraded_wb.audit.log = Some(Arc::new(downgraded_log));
+        let sv_down = verify_workbook_full(Some(&strict_file), &downgraded_wb, Some(&kp1.pubkey_hex)).unwrap();
+        assert_eq!(sv_down.severity, AuditSeverity::Tampered);
+        assert!(sv_down.should_show_top_banner());
+
+        // 3. TOFU 冒充测试：陌生人改名叫“李会计”并用另一把私钥提交第 3 版 -> 必须报 IdentityKeyChanged 且触发顶栏提醒
         let imposter_kp = sheetcore::audit::generate_keypair().unwrap();
         let imposter = AuditAuthor {
             display_name: "李会计".into(),
@@ -1024,6 +1162,7 @@ mod tests {
         wb3.audit.log = Some(Arc::new(log3));
         let v3 = verify_workbook_full(Some(&file), &wb3, Some(&kp1.pubkey_hex)).unwrap();
         assert_eq!(v3.severity, AuditSeverity::Warning);
+        assert!(v3.should_show_top_banner(), "作者身份指纹变更必须触发顶部提醒横幅");
         assert!(v3.issues.iter().any(|i| i.kind == AuditIssueKind::IdentityKeyChanged));
     }
 }

@@ -806,6 +806,9 @@ pub struct AuditCommit {
     pub bulk_ops: Vec<AuditBulkOp>,
     #[serde(rename = "co", default, skip_serializing_if = "Vec::is_empty")]
     pub co_signers: Vec<CoSignerAttestation>,
+    /// 是否从此提交起启用严格防篡改告警（外部软件修改/剥离触发红警）；`false` 时跳过序列化以与旧 v2 完全兼容
+    #[serde(rename = "sa", default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict_alert: bool,
     #[serde(rename = "h")]
     pub commit_hash: String,
     #[serde(rename = "g")]
@@ -856,6 +859,9 @@ impl AuditCommit {
             write_str(&mut h, &co.changes_digest);
             write_str(&mut h, &co.sig_hex);
             h.update([u8::from(co.attested_by_peer)]);
+        }
+        if self.strict_alert {
+            h.update(b"strict-alert:1");
         }
         h.finalize().into()
     }
@@ -1005,6 +1011,8 @@ pub struct AuditLog {
     pub commits: Vec<AuditCommit>,
     /// 按 `(sheet_idx, row, col)` 严格升序排列的单元格最后修改溯源表
     pub blame: Vec<BlameRecord>,
+    /// 是否启用严格防篡改告警（`true` 时外部软件修改/剥离触发高危红警；`false` 时按 WPS/Excel 兼容的中性外部编辑提示处理）
+    pub strict_tamper_alert: bool,
     /// 最近一次压缩落盘时刚被折叠掉的详细提交（供 UI 立即导出 `.cellan-audit` 冷归档，不重复写入 `.xlsx`）
     pub last_compacted: Option<AuditColdArchive>,
 }
@@ -1034,6 +1042,8 @@ struct AuditLogHeader {
     rollups: Vec<AuditRollup>,
     #[serde(rename = "cm", default, skip_serializing_if = "Vec::is_empty")]
     commits: Vec<AuditCommit>,
+    #[serde(rename = "sa", default, skip_serializing_if = "std::ops::Not::not")]
+    strict_tamper_alert: bool,
 }
 
 /// 当前工作簿单张表相对上次已提交基线的持久槽位绑定信息
@@ -1109,6 +1119,8 @@ pub struct AuditVerification {
     pub detailed_commit_count: usize,
     pub rolled_up_commit_count: u64,
     pub blame_count: usize,
+    /// 当前核验对象是否处于严格防篡改告警模式
+    pub strict_tamper_alert: bool,
     pub issues: Vec<AuditIssue>,
 }
 
@@ -1117,6 +1129,25 @@ impl AuditVerification {
         self.issues
             .iter()
             .any(|i| i.kind == AuditIssueKind::ExternalModification)
+    }
+
+    /// 是否需要弹出顶部横幅提醒：仅在真正高危（密码学篡改/回退/分叉，或严格防篡改文档被外部修改/剥离）
+    /// 或同事签名密钥指纹突变（TOFU 身份异常）时弹横幅；普通审计文档经 WPS/Excel 修改或清除不弹顶部红/黄条。
+    pub fn should_show_top_banner(&self) -> bool {
+        self.severity == AuditSeverity::Tampered
+            || self
+                .issues
+                .iter()
+                .any(|i| i.kind == AuditIssueKind::IdentityKeyChanged)
+    }
+
+    /// 非严格模式下仅包含外部编辑/剥离/历史衔接等常规提示（无签名密钥变更等安全告警）
+    pub fn is_external_or_info_only(&self) -> bool {
+        self.severity == AuditSeverity::Warning
+            && !self
+                .issues
+                .iter()
+                .any(|i| i.kind == AuditIssueKind::IdentityKeyChanged)
     }
 
     pub fn push_issue(&mut self, issue: AuditIssue) {
@@ -2613,12 +2644,23 @@ pub fn author_contribution_digest(
 // ---------------------------------------------------------------------------
 
 impl AuditLog {
-    /// 为工作簿启用防篡改审计记录（生成唯一 `doc_id` 与创世提交 `#1`）
+    /// 为工作簿启用审计记录（生成唯一 `doc_id` 与创世提交 `#1`；默认普通追踪模式，兼容 WPS/Excel 混用）
     pub fn enable(
         wb: &Workbook,
         author: AuditAuthor,
         keypair: &AuditKeyPair,
         ts_ms: u64,
+    ) -> Result<Self> {
+        Self::enable_with_policy(wb, author, keypair, ts_ms, false)
+    }
+
+    /// 按指定策略启用审计记录：`strict_tamper_alert = true` 表示开启严格防篡改告警（外部修改/剥离触发红警）
+    pub fn enable_with_policy(
+        wb: &Workbook,
+        author: AuditAuthor,
+        keypair: &AuditKeyPair,
+        ts_ms: u64,
+        strict_tamper_alert: bool,
     ) -> Result<Self> {
         let mut raw_id = [0u8; 16];
         getrandom::fill(&mut raw_id).map_err(|e| anyhow::anyhow!("生成文档审计标识失败: {e}"))?;
@@ -2638,6 +2680,7 @@ impl AuditLog {
             rollups: Vec::new(),
             commits: Vec::new(),
             blame: Vec::new(),
+            strict_tamper_alert,
             last_compacted: None,
         };
         let committer_idx = log.intern_author(author);
@@ -2652,7 +2695,11 @@ impl AuditLog {
             state_hash,
             external_gap_hash: None,
             committer_idx,
-            action: "启用防篡改审计".into(),
+            action: if strict_tamper_alert {
+                "启用严格防篡改审计".into()
+            } else {
+                "启用编辑审计".into()
+            },
             cells: Vec::new(),
             total_cell_changes: 0,
             overflow_digest: String::new(),
@@ -2661,13 +2708,15 @@ impl AuditLog {
                 sheet_idx,
                 kind: "启用审计".into(),
                 summary: format!(
-                    "初始化基线：{} 张工作表，共 {} 个非空单元格",
+                    "初始化基线：{} 张工作表，共 {} 个非空单元格{}",
                     wb.sheets.len(),
-                    total_cells
+                    total_cells,
+                    if strict_tamper_alert { "（严格防篡改模式）" } else { "" }
                 ),
                 range_digest: String::new(),
             }],
             co_signers: Vec::new(),
+            strict_alert: strict_tamper_alert,
             commit_hash: String::new(),
             sig_hex: String::new(),
         };
@@ -2709,6 +2758,16 @@ impl AuditLog {
 
     pub fn head(&self) -> Option<&AuditCommit> {
         self.commits.last()
+    }
+
+    /// 是否处于严格防篡改告警模式（头标记或任一已签名提交开启严格模式即为 `true`，防止未签名降级）
+    pub fn is_strict_tamper_alert(&self) -> bool {
+        self.strict_tamper_alert || self.commits.iter().any(|c| c.strict_alert)
+    }
+
+    /// 将当前审计链升级为严格防篡改告警模式（下一次保存签入 `strict_alert = true` 的不可抵赖提交）
+    pub fn set_strict_tamper_alert(&mut self) {
+        self.strict_tamper_alert = true;
     }
 
     pub fn head_seq(&self) -> u64 {
@@ -3147,6 +3206,7 @@ impl AuditLog {
         }
         co_signers.sort_by_key(|c| c.author_idx);
 
+        let strict_alert = self.is_strict_tamper_alert();
         let mut commit = AuditCommit {
             seq,
             ts_ms,
@@ -3160,6 +3220,7 @@ impl AuditLog {
             overflow_digest,
             bulk_ops,
             co_signers,
+            strict_alert,
             commit_hash: String::new(),
             sig_hex: String::new(),
         };
@@ -3477,6 +3538,7 @@ impl AuditLog {
         }
         co_signers.sort_by_key(|c| c.author_idx);
 
+        let strict_alert = self.is_strict_tamper_alert();
         let mut commit = AuditCommit {
             seq,
             ts_ms,
@@ -3490,6 +3552,7 @@ impl AuditLog {
             overflow_digest,
             bulk_ops,
             co_signers,
+            strict_alert,
             commit_hash: String::new(),
             sig_hex: String::new(),
         };
@@ -3707,6 +3770,7 @@ impl AuditLog {
     pub fn verify_against_workbook(&self, wb: &Workbook) -> AuditVerification {
         let current_state_hash = workbook_state_hash(wb);
         let embedded_bytes = self.encoded_compact_len().unwrap_or(0);
+        let strict = self.is_strict_tamper_alert();
         let mut res = AuditVerification {
             severity: AuditSeverity::Verified,
             doc_id: Some(self.doc_id.clone()),
@@ -3718,6 +3782,7 @@ impl AuditLog {
             detailed_commit_count: self.commits.len(),
             rolled_up_commit_count: self.rolled_up_count(),
             blame_count: self.blame.len(),
+            strict_tamper_alert: strict,
             issues: Vec::new(),
         };
 
@@ -3889,7 +3954,11 @@ impl AuditLog {
                     severity: AuditSeverity::Warning,
                     kind: AuditIssueKind::HistoricalExternalGap,
                     seq: Some(c.seq),
-                    message: format!("提交 #{} 之前曾检测到绕过审计的外部软件修改（已永久留痕）", c.seq),
+                    message: if strict {
+                        format!("提交 #{} 之前曾检测到绕过审计的外部软件修改（已永久留痕）", c.seq)
+                    } else {
+                        format!("提交 #{} 之前曾有外部软件（如 WPS / Excel）修改衔接，期间变更未逐格记录", c.seq)
+                    },
                 }));
             }
 
@@ -3985,13 +4054,24 @@ impl AuditLog {
                         .map(|a| a.short_label())
                         .unwrap_or_else(|| "未知".into());
                     res.push_issue(AuditIssue {
-                        severity: AuditSeverity::Tampered,
+                        severity: if strict {
+                            AuditSeverity::Tampered
+                        } else {
+                            AuditSeverity::Warning
+                        },
                         kind: AuditIssueKind::ExternalModification,
                         seq: Some(self.head_seq()),
-                        message: format!(
-                            "检测到绕过审计的外部修改：当前表格数据与最新合规提交 #{}（{last_who}）不一致（可能曾用 Excel/WPS 修改或被直接篡改）",
-                            self.head_seq()
-                        ),
+                        message: if strict {
+                            format!(
+                                "检测到绕过严格防篡改审计的外部修改：当前表格数据与最新合规提交 #{}（{last_who}）不一致（可能曾用 Excel/WPS 修改或被直接篡改）",
+                                self.head_seq()
+                            )
+                        } else {
+                            format!(
+                                "该文件在提交 #{}（{last_who}）之后曾通过外部软件（如 WPS / Excel）修改，期间变更未纳入记录；在 CELLAN 中保存后将自动衔接新基线",
+                                self.head_seq()
+                            )
+                        },
                     });
                 }
             }
@@ -4232,6 +4312,8 @@ impl AuditLog {
             rollups: &'a [AuditRollup],
             #[serde(rename = "cm", skip_serializing_if = "<[_]>::is_empty")]
             commits: &'a [AuditCommit],
+            #[serde(rename = "sa", skip_serializing_if = "std::ops::Not::not")]
+            strict_tamper_alert: bool,
         }
         let header = AuditLogHeaderRef {
             version: self.version,
@@ -4245,6 +4327,7 @@ impl AuditLog {
             live_sheet_slots: &self.live_sheet_slots,
             rollups: &self.rollups,
             commits: &self.commits,
+            strict_tamper_alert: self.is_strict_tamper_alert(),
         };
         let json = serde_json::to_vec(&header).context("序列化审计日志头失败")?;
         let blame_raw = encode_blame_varint(&self.blame);
@@ -4302,6 +4385,8 @@ impl AuditLog {
         anyhow::ensure!(plain.len() >= blame_off + 4 + blame_len, "审计溯源段长度越界");
         let blame = decode_blame_varint(&plain[blame_off + 4..blame_off + 4 + blame_len])?;
 
+        let strict_tamper_alert =
+            header.strict_tamper_alert || header.commits.iter().any(|c| c.strict_alert);
         let mut log = Self {
             version: header.version,
             doc_id: header.doc_id,
@@ -4315,6 +4400,7 @@ impl AuditLog {
             rollups: header.rollups,
             commits: header.commits,
             blame,
+            strict_tamper_alert,
             last_compacted: None,
         };
         // 对旧版未开启 serde_json/float_roundtrip 时因重开再保存写入磁盘的 ±1~2 ULP 浮点漂移，
@@ -4355,8 +4441,14 @@ pub fn verify_workbook_audit(wb: &Workbook) -> Option<AuditVerification> {
         return Some(log.verify_against_workbook(wb));
     }
     if let Some(marker) = wb.audit.stripped_marker.as_ref() {
+        let strict_marker = marker.split('|').nth(3) == Some("strict");
+        let severity = if strict_marker {
+            AuditSeverity::Tampered
+        } else {
+            AuditSeverity::Warning
+        };
         let mut v = AuditVerification {
-            severity: AuditSeverity::Tampered,
+            severity,
             doc_id: marker.split('|').nth(1).map(|s| s.to_string()),
             head_seq: 0,
             head_hash: String::new(),
@@ -4366,15 +4458,20 @@ pub fn verify_workbook_audit(wb: &Workbook) -> Option<AuditVerification> {
             detailed_commit_count: 0,
             rolled_up_commit_count: 0,
             blame_count: 0,
+            strict_tamper_alert: strict_marker,
             issues: Vec::new(),
         };
         v.push_issue(AuditIssue {
-            severity: AuditSeverity::Tampered,
+            severity,
             kind: AuditIssueKind::AuditStripped,
             seq: None,
-            message: format!(
-                "审计记录被剥离！文档属性标明此文件曾启用防篡改审计（{marker}），但内嵌审计部件已丢失（可能被外部软件清除或人为删除）"
-            ),
+            message: if strict_marker {
+                format!(
+                    "审计记录被剥离！文档属性标明此文件曾启用严格防篡改审计（{marker}），但内嵌审计部件已丢失（可能被外部软件清除或人为删除）"
+                )
+            } else {
+                "该文件原有的编辑审计记录在外部软件（如 WPS / Excel）保存时已被清除；如需继续留痕，可在审计面板中重新开启。".into()
+            },
         });
         return Some(v);
     }
@@ -4390,6 +4487,7 @@ pub fn verify_workbook_audit(wb: &Workbook) -> Option<AuditVerification> {
             detailed_commit_count: 0,
             rolled_up_commit_count: 0,
             blame_count: 0,
+            strict_tamper_alert: false,
             issues: Vec::new(),
         };
         v.push_issue(AuditIssue {
@@ -4538,7 +4636,11 @@ pub fn sync_package_audit(path: &Path, wb: &Workbook) -> Result<()> {
     )?;
 
     // 5. 在 docProps/custom.xml 写入轻量防剥离标记 `_sc_audit_meta`
-    let marker = format!("v1|{}|{}", log.doc_id, log.head_seq());
+    let marker = if log.is_strict_tamper_alert() {
+        format!("v1|{}|{}|strict", log.doc_id, log.head_seq())
+    } else {
+        format!("v1|{}|{}", log.doc_id, log.head_seq())
+    };
     upsert_custom_prop(path, AUDIT_CUSTOM_PROP_NAME, Some(&marker))?;
 
     crate::patch::commit_stage(path).context("写入防篡改审计记录失败")?;
@@ -5647,26 +5749,48 @@ mod tests {
         let ok = log.verify_against_workbook(&wb);
         assert_eq!(ok.severity, AuditSeverity::Verified, "{:?}", ok.issues);
 
-        // 1. 模拟 Excel/WPS 绕过审计悄悄改数 -> 必须报 ExternalModification
+        // 1. 普通审计模式下，模拟 Excel/WPS 外部改数 -> 温和记录为 Warning(ExternalModification)，不弹顶栏红警
         let mut ext_wb = wb.clone();
         ext_wb.sheets[0].set(0, 0, Cell { value: Value::Number(999.0), formula: None });
         let ext_v = log.verify_against_workbook(&ext_wb);
-        assert_eq!(ext_v.severity, AuditSeverity::Tampered);
+        assert_eq!(ext_v.severity, AuditSeverity::Warning);
+        assert!(!ext_v.strict_tamper_alert);
+        assert!(!ext_v.should_show_top_banner());
+        assert!(ext_v.is_external_or_info_only());
         assert!(ext_v.issues.iter().any(|i| i.kind == AuditIssueKind::ExternalModification));
 
-        // 2. 模拟人为修改内嵌日志里的金额 -> 必须报 BrokenHashChain
+        // 1b. 严格防篡改模式下，外部改数必须升格为 Tampered 且触发顶部红警，且篡改 strict_alert 字段必破链/验签失败
+        let mut strict_log =
+            AuditLog::enable_with_policy(&wb, alice.clone(), &kp, 1_700_000_000_000, true).unwrap();
+        let strict_ext_v = strict_log.verify_against_workbook(&ext_wb);
+        assert_eq!(strict_ext_v.severity, AuditSeverity::Tampered);
+        assert!(strict_ext_v.strict_tamper_alert);
+        assert!(strict_ext_v.should_show_top_banner());
+        assert!(strict_ext_v.issues.iter().any(|i| i.kind == AuditIssueKind::ExternalModification));
+        // 仅改 header 标志位无法降级（commit.strict_alert 仍为 true）
+        strict_log.strict_tamper_alert = false;
+        assert!(strict_log.is_strict_tamper_alert());
+        // 企图连 commit.strict_alert 一并抹除 -> 必须触发 BrokenHashChain / InvalidCommitSignature 红警
+        strict_log.commits[0].strict_alert = false;
+        let downgrade_v = strict_log.verify_against_workbook(&wb);
+        assert_eq!(downgrade_v.severity, AuditSeverity::Tampered);
+        assert!(downgrade_v.issues.iter().any(|i| i.kind == AuditIssueKind::BrokenHashChain));
+
+        // 2. 模拟人为修改内嵌日志里的金额 -> 即使普通模式也必须报 BrokenHashChain 红警
         let mut tampered_log = log.clone();
         tampered_log.commits[1].cells[0].after = AuditSnap::Num(100.0);
         let tam_v = tampered_log.verify_against_workbook(&wb);
         assert_eq!(tam_v.severity, AuditSeverity::Tampered);
+        assert!(tam_v.should_show_top_banner());
         assert!(tam_v.issues.iter().any(|i| i.kind == AuditIssueKind::BrokenHashChain));
 
-        // 3. 模拟修改日志并重算 commit_hash 但伪造签名 -> 必须报 InvalidCommitSignature
+        // 3. 模拟修改日志并重算 commit_hash 但伪造签名 -> 必须报 InvalidCommitSignature 红警
         let mut forged = tampered_log.clone();
         let new_h = forged.commits[1].compute_hash(&forged.doc_id);
         forged.commits[1].commit_hash = hex_encode(&new_h);
         let forge_v = forged.verify_against_workbook(&wb);
         assert_eq!(forge_v.severity, AuditSeverity::Tampered);
+        assert!(forge_v.should_show_top_banner());
         assert!(forge_v.issues.iter().any(|i| i.kind == AuditIssueKind::InvalidCommitSignature));
     }
 
@@ -5877,7 +6001,8 @@ mod tests {
             AuditSeverity::Verified
         );
 
-        // 5. 模拟外部工具彻底剥离 customXml 但保留 docProps/custom.xml -> 必须检出 AuditStripped
+        // 5. 模拟外部工具彻底剥离 customXml 但保留 docProps/custom.xml：
+        // 5a. 普通审计模式下温和提示 Warning(AuditStripped)，不弹顶栏红警
         let stripped_path = dir.path().join("stripped.xlsx");
         std::fs::copy(&plain_path, &stripped_path).unwrap();
         {
@@ -5886,9 +6011,41 @@ mod tests {
             crate::patch::commit_stage(&stripped_path).unwrap();
         }
         let loaded_stripped = crate::xlsx::load(&stripped_path).unwrap();
-        let vs = verify_workbook_audit(&loaded_stripped).expect("应触发剥离告警");
-        assert_eq!(vs.severity, AuditSeverity::Tampered);
+        let vs = verify_workbook_audit(&loaded_stripped).expect("应检出外部清理审计");
+        assert_eq!(vs.severity, AuditSeverity::Warning);
+        assert!(!vs.strict_tamper_alert);
+        assert!(!vs.should_show_top_banner());
         assert!(vs.issues.iter().any(|i| i.kind == AuditIssueKind::AuditStripped));
+
+        // 5b. 严格防篡改模式下剥离 customXml -> _sc_audit_meta 带 |strict 标记，必须触发 Tampered 红警
+        let strict_path = dir.path().join("strict_audit.xlsx");
+        let mut strict_wb = Workbook::new_blank();
+        strict_wb.sheets[0].set(0, 0, Cell { value: Value::Number(888.0), formula: None });
+        let strict_log =
+            AuditLog::enable_with_policy(&strict_wb, alice.clone(), &kp, 1_700_000_200_000, true)
+                .unwrap();
+        strict_log.bind_workbook_sheets(&mut strict_wb);
+        strict_wb.audit.log = Some(Arc::new(strict_log));
+        crate::xlsx::save_atomic(&strict_path, &strict_wb).expect("保存严格防篡改 xlsx");
+        {
+            crate::patch::begin_stage_for(&strict_path);
+            let _ = crate::patch::remove_entry(&strict_path, AUDIT_CUSTOM_XML_PART);
+            crate::patch::commit_stage(&strict_path).unwrap();
+        }
+        let loaded_strict_stripped = crate::xlsx::load(&strict_path).unwrap();
+        assert!(
+            loaded_strict_stripped
+                .audit
+                .stripped_marker
+                .as_deref()
+                .is_some_and(|m| m.ends_with("|strict")),
+            "严格模式 _sc_audit_meta 必须携带 |strict 后缀"
+        );
+        let vs_strict = verify_workbook_audit(&loaded_strict_stripped).expect("严格模式剥离必报红警");
+        assert_eq!(vs_strict.severity, AuditSeverity::Tampered);
+        assert!(vs_strict.strict_tamper_alert);
+        assert!(vs_strict.should_show_top_banner());
+        assert!(vs_strict.issues.iter().any(|i| i.kind == AuditIssueKind::AuditStripped));
 
         // 6. 导出干净副本：零审计自定义部件、零 _sc_audit_meta 标记、打开干净无异常
         save_clean_copy(&clean_path, &loaded2).expect("导出干净副本");

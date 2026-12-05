@@ -31,9 +31,13 @@ impl StructuralCalculation {
 #[derive(Clone)]
 pub(crate) struct AuditSaveContext {
     pub baseline: Option<std::sync::Arc<Workbook>>,
-    /// 当工作簿尚未落盘过审计日志（新建空白簿或首次在 CELLAN 编辑保存的旧 `.xlsx`）时为 `true`，
-    /// 保存到 `.xlsx`/`.xlsm` 时自动以基线建立创世提交 `#1` 并把本轮净改动追加为 `#2`。
+    /// 当用户对当前工作簿显式开启审计且尚未落盘创世链时为 `true`，
+    /// 保存到 `.xlsx`/`.xlsm` 时以基线建立创世提交 `#1` 并把本轮净改动追加为 `#2`。
     pub auto_enable: bool,
+    /// 首次显式开启审计时是否启用「严格防篡改告警」（外部软件修改或清除审计均触发红警）
+    pub strict_tamper_alert: bool,
+    /// 是否在本次保存时将已有普通编辑审计升级为「严格防篡改模式」（升级后密码学锁定、不可降级）
+    pub upgrade_to_strict: bool,
     /// 保存前已确认原链洁净通过核验（或本次将由本机密钥首次建立创世提交），
     /// 允许保存完成后复用已算出的 `current_state_hash` 跳过重复的第 3 遍整簿 SHA-256。
     pub prior_clean_verified: bool,
@@ -989,16 +993,31 @@ impl DocumentTasks {
                 && !target.extension().is_some_and(|ext|["xlsb","et","ett"].iter().any(|fmt|ext.eq_ignore_ascii_case(fmt))) {
                 let now_ms = sheetcore::revision::now_ms();
                 let mut precomputed_cur_state_hash: Option<String> = None;
-                // 默认开启防篡改审计：对新建工作簿或首次经 CELLAN 编辑保存的旧 .xlsx，
-                // 先以打开/新建基线生成创世提交 #1，再将本轮净变更追加为 #2。
+                // 显式开启审计：仅当用户在工作簿上主动开启（`ctx.auto_enable`）且无损坏/严格剥离异常时，
+                // 先以基线生成创世提交 `#1`，再将本轮净变更追加为 `#2`。
                 // 当基线与当前快照独立时并行计算两者的状态根哈希，消除串行双倍整簿 SHA-256。
-                if snapshot.audit.log.is_none() && ctx.auto_enable && !snapshot.audit.has_anomaly() {
+                let can_init_from_opt_in = snapshot.audit.log.is_none()
+                    && ctx.auto_enable
+                    && snapshot.audit.parse_error.is_none()
+                    && snapshot
+                        .audit
+                        .stripped_marker
+                        .as_deref()
+                        .is_none_or(|m| !m.ends_with("|strict"));
+                if can_init_from_opt_in {
+                    let strict_mode = ctx.strict_tamper_alert;
                     let enable_res = if let Some(base) = ctx.baseline.as_deref() {
                         let (res, snap_hash) = std::thread::scope(|s| {
                             let committer = ctx.committer.clone();
                             let keypair = &ctx.keypair;
                             let h_enable = s.spawn(move || {
-                                sheetcore::audit::AuditLog::enable(base, committer, keypair, now_ms)
+                                sheetcore::audit::AuditLog::enable_with_policy(
+                                    base,
+                                    committer,
+                                    keypair,
+                                    now_ms,
+                                    strict_mode,
+                                )
                             });
                             let snap_hash = sheetcore::audit::workbook_state_hash(&snapshot);
                             let res = h_enable
@@ -1009,11 +1028,12 @@ impl DocumentTasks {
                         precomputed_cur_state_hash = Some(snap_hash);
                         res
                     } else {
-                        let res = sheetcore::audit::AuditLog::enable(
+                        let res = sheetcore::audit::AuditLog::enable_with_policy(
                             &snapshot,
                             ctx.committer.clone(),
                             &ctx.keypair,
                             now_ms,
+                            strict_mode,
                         );
                         if let Ok(ref init_log) = res {
                             precomputed_cur_state_hash =
@@ -1022,14 +1042,14 @@ impl DocumentTasks {
                         res
                     };
                     match enable_res {
-                        Ok(mut init_log) => {
+                        Ok(init_log) => {
                             init_log.bind_workbook_sheets(&mut snapshot);
                             snapshot.audit.log = Some(std::sync::Arc::new(init_log));
                             snapshot.audit.stripped_marker = None;
                             snapshot.audit.parse_error = None;
                         }
                         Err(e) => {
-                            let _ = tx.send(Err(format!("自动初始化防篡改审计失败: {e:#}")));
+                            let _ = tx.send(Err(format!("初始化审计记录失败: {e:#}")));
                             return;
                         }
                     }
@@ -1038,11 +1058,24 @@ impl DocumentTasks {
                     let cur_state_hash = precomputed_cur_state_hash
                         .unwrap_or_else(|| sheetcore::audit::workbook_state_hash(&snapshot));
                     let state_changed = existing_log.head_state_hash() != Some(cur_state_hash.as_str());
+                    let upgrade_strict = ctx.upgrade_to_strict && !existing_log.is_strict_tamper_alert();
+                    let mut bulk_ops = ctx.bulk_ops;
+                    if upgrade_strict {
+                        bulk_ops.push((
+                            "(工作簿)".into(),
+                            ctx.committer.clone(),
+                            "升级严格防篡改".into(),
+                            "已升级为严格防篡改模式：外部软件修改或清除审计记录将触发高危红警".into(),
+                        ));
+                    }
                     let mut effective_gap = ctx.external_gap_hash.clone();
                     let co_signers_empty = ctx.co_signers.is_empty();
                     let had_gap_before = ctx.had_external_gap || effective_gap.is_some();
                     if let Some(base) = ctx.baseline.as_deref() {
                         let mut next_log = (**existing_log).clone();
+                        if upgrade_strict {
+                            next_log.set_strict_tamper_alert();
+                        }
                         let commit_ts = now_ms.max(next_log.head().map(|c| c.ts_ms).unwrap_or(0));
                         match next_log.append_commit_from_diff_with_state_hash(
                             base,
@@ -1053,12 +1086,12 @@ impl DocumentTasks {
                             &ctx.action,
                             &ctx.cell_attributions,
                             &ctx.merge_attributions,
-                            &ctx.bulk_ops,
+                            &bulk_ops,
                             &ctx.structural_ops,
                             &ctx.co_signers,
                             effective_gap.clone(),
                             commit_ts,
-                            state_changed,
+                            state_changed || upgrade_strict,
                         ) {
                             Ok(Some(_)) => {
                                 next_log.bind_workbook_sheets(&mut snapshot);
@@ -1068,14 +1101,14 @@ impl DocumentTasks {
                             }
                             Ok(None) => {}
                             Err(e) => {
-                                let _ = tx.send(Err(format!("生成防篡改审计签名失败: {e:#}")));
+                                let _ = tx.send(Err(format!("生成审计签名失败: {e:#}")));
                                 return;
                             }
                         }
                     } else {
                         // 防御性兜底：若基线意外缺失且正文状态已变更，绝不允许静默签出“0 格修改 / 核验通过”
                         let mut delta = sheetcore::audit::PendingAuditDelta::default();
-                        for (sheet_name, author, kind, summary) in &ctx.bulk_ops {
+                        for (sheet_name, author, kind, summary) in &bulk_ops {
                             delta.bulk_ops.push((
                                 sheet_name.clone(),
                                 author.clone(),
@@ -1105,8 +1138,11 @@ impl DocumentTasks {
                                 String::new(),
                             ));
                         }
-                        if !delta.is_empty() || state_changed || effective_gap.is_some() {
+                        if !delta.is_empty() || state_changed || effective_gap.is_some() || upgrade_strict {
                             let mut next_log = (**existing_log).clone();
+                            if upgrade_strict {
+                                next_log.set_strict_tamper_alert();
+                            }
                             let commit_ts = now_ms.max(next_log.head().map(|c| c.ts_ms).unwrap_or(0));
                             match next_log.append_commit_with_state_hash(
                                 &snapshot,
@@ -1126,7 +1162,7 @@ impl DocumentTasks {
                                     snapshot.audit.parse_error = None;
                                 }
                                 Err(e) => {
-                                    let _ = tx.send(Err(format!("生成防篡改审计签名失败: {e:#}")));
+                                    let _ = tx.send(Err(format!("生成审计签名失败: {e:#}")));
                                     return;
                                 }
                             }

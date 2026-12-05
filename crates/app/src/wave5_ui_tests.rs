@@ -354,6 +354,7 @@ fn open_aux_side_channel_verifies_audit_without_blocking_loaded() {
     let env = crate::test_env::TestEnv::new("open-aux-side-channel-audit");
     let path = env.path("audited.xlsx");
     let (mut app, _ctx) = new_test_app();
+    app.opt_in_audit_for_current_workbook(false);
     app.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(42.0), formula: None });
     app.wb.dirty = true;
     app.wb.path = Some(path.clone());
