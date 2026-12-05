@@ -5567,7 +5567,10 @@ fn tab_switch_finishes_replace_broadcast_and_clears_render_caches() {
     let _env = crate::test_env::TestEnv::new("m2-tab-broadcast-caches");
     let mut app = app();
     app.workspace.has_open_workbook = true;
-    app.find_jobs.replace_broadcast.push_back((0, vec![(0, 0), (1, 0)], 0));
+    let mut dummy_peer = Peer::new(1);
+    let op1 = dummy_peer.local_set_shared(0, 0, 0, &Cell { value: Value::Number(1.0), formula: None });
+    let op2 = dummy_peer.local_set_shared(0, 1, 0, &Cell { value: Value::Number(2.0), formula: None });
+    app.doc.collab.outbox.enqueue_cells(app.doc_uid, "test-session", vec![op1, op2]);
     app.caches.error_marks.insert((0, 0));
     app.caches.cycles.push((0, 0));
     app.caches.invalid_cells.insert((0, 0));
@@ -5578,10 +5581,10 @@ fn tab_switch_finishes_replace_broadcast_and_clears_render_caches() {
     app.doc.comments.pinned_comments.insert((1, sheetcore::model::CellRef::new(0, 0)));
     app.doc.comments.comment_card_offsets.insert((1, sheetcore::model::CellRef::new(0, 0)), Vec2::new(12.0, 8.0));
 
-    // 切到新标签 B：替换广播队列必须已清空，渲染/诊断缓存已失效，A 的追踪箭头/跳转栈/固定批注均不串入 B
+    // 切到新标签 B：替换发件箱必须已排空，渲染/诊断缓存已失效，A 的追踪箭头/跳转栈/固定批注均不串入 B
     app.open_in_new_tab(PathBuf::new());
-    assert!(app.find_jobs.replace_broadcast.is_empty(), "新标签不得接管旧标签的广播队列");
-    assert!(!app.drain_replace_broadcast());
+    assert!(app.doc.collab.outbox.is_empty(), "新标签不得接管旧标签的广播队列");
+    assert_eq!(app.drain_collab_outbox_frame().dispatched_ops, 0);
     assert!(app.caches.cf_cache.is_none());
     assert_eq!(app.caches.cf_stats_gen, u64::MAX);
     assert!(app.caches.error_marks.is_empty());
@@ -5599,7 +5602,7 @@ fn tab_switch_finishes_replace_broadcast_and_clears_render_caches() {
     assert_eq!(app.doc.analysis.goto_history, vec![(0, 3, 4)]);
     assert_eq!(app.doc.comments.pinned_comments.len(), 1);
     assert_eq!(app.doc.comments.comment_card_offsets.len(), 1);
-    assert!(app.find_jobs.replace_broadcast.is_empty());
+    assert!(app.doc.collab.outbox.is_empty());
     assert_eq!(app.caches.cf_stats_gen, u64::MAX);
 }
 

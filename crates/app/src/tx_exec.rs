@@ -70,6 +70,36 @@ pub(crate) struct PreparedEdit {
     intent: CellBatchIntent,
 }
 
+/// Multi-sheet anti-drift guard captured when a Find & Replace scan begins
+/// and re-verified before preparing or committing a [`PreparedReplacement`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReplacementGuard {
+    doc_uid: u64,
+    scoped_sheet: Option<(usize, u64)>,
+    sheet_identities: Vec<u64>,
+}
+
+/// Single-use type-state token proving that document/sheet [`CommitGuard`]s,
+/// pivot-overlap checks, sheet protection (`content` + optional `FormatCells`),
+/// and collaboration lock preflight passed for a synchronous or async Replace All batch.
+///
+/// All fields are strictly private to `tx_exec.rs` so external modules cannot forge
+/// or bypass preflight before committing.
+pub(crate) struct PreparedReplacement {
+    doc_uid: u64,
+    scoped_sheet: Option<(usize, u64)>,
+    guards: Vec<CommitGuard>,
+    large: bool,
+    before: std::sync::Arc<sheetcore::Workbook>,
+    sheets: std::collections::BTreeMap<usize, (sheetcore::Sheet, Vec<(u32, u32)>)>,
+    history: Option<sheetcore::undo::PreparedAction>,
+    sample: Vec<CellDelta>,
+    changes: usize,
+    formula_edit: bool,
+    replace_style: Option<u16>,
+    status: String,
+}
+
 /// Backward-compatible alias used by staged sandbox committers (`ai_sandbox/host_ops.rs`).
 pub(crate) type PreparedCellBatch = PreparedEdit;
 
@@ -519,21 +549,19 @@ impl SheetApp {
             }
         }
         if !cells.is_empty() {
-            self.broadcast_cells(cells);
+            self.enqueue_collab_cell_ops(cells);
         }
         if !extra_cells.is_empty() {
-            self.broadcast_cells(&extra_cells);
+            self.enqueue_collab_cell_ops(&extra_cells);
         }
         if has_rich_run_additions && self.net.is_some() {
             self.status = "富文本字符格式增量需通过协作房间事务同步，已同步单元格文本内容".into();
         }
 
-        // 3. Sheet metadata updates (`Msg::SheetMeta`).
-        if !meta.is_empty()
-            && let Some(net) = self.net.as_ref()
-        {
+        // 3. Sheet metadata updates (`Msg::SheetMeta`) routed through CollabOutbox to preserve FIFO order.
+        if !meta.is_empty() && self.net.is_some() {
             for (si, kind) in meta {
-                net.broadcast_sheet_meta(*si, kind.clone());
+                self.enqueue_collab_sheet_meta(*si, kind.clone());
             }
         }
     }
@@ -1438,6 +1466,384 @@ impl SheetApp {
         };
         self.apply_tx_effects(&label, &effects);
         after_id
+    }
+
+    // --- M5.4 / M5.3c Replace & Outbox commit exits ---
+
+    /// Commit-time CRDT signing & FIFO enqueue for cell mutations.
+    ///
+    /// Hard invariant (M5.4): every committed cell op is signed synchronously at commit time via
+    /// `Peer::local_set_shared` using `Sheet::authored_input` (fixing monotonic Lamport `ts` and
+    /// capturing an immutable authored snapshot), then pushed into the document/session-bound
+    /// `CollabOutbox`. Never defers `local_set*` or live workbook reads to later frames.
+    ///
+    /// If the outbox was empty and the session is live, drains up to `COLLAB_OUTBOX_FRAME_BUDGET`
+    /// ops on the current frame; if earlier chunks remain queued, appends strictly behind them so
+    /// commit order ≡ CRDT timestamp order ≡ wire FIFO send order.
+    pub(crate) fn enqueue_collab_cell_ops(&mut self, keys: &[(usize, u32, u32)]) -> u64 {
+        if keys.is_empty() {
+            return 0;
+        }
+        let Some(net) = self.net.as_ref() else {
+            return 0;
+        };
+        let session_id = net.outbox_session_id();
+        let live = net.is_live() && !self.doc.collab.room_lost;
+        let deny_count = net.write_deny_count();
+        let Some(peer) = self.doc.collab.peer.as_mut() else {
+            return 0;
+        };
+        let blank = sheetcore::Cell::default();
+        let mut ops = Vec::with_capacity(keys.len());
+        for &(si, r, c) in keys {
+            let Some(sh) = self.wb.sheets.get(si) else {
+                continue;
+            };
+            let cell = sh.authored_input(r, c);
+            ops.push(peer.local_set_shared(si, r, c, cell.as_deref().unwrap_or(&blank)));
+        }
+        if ops.is_empty() {
+            return 0;
+        }
+        let was_empty = self.doc.collab.outbox.is_empty();
+        self.doc
+            .collab
+            .outbox
+            .record_deny_baseline_if_unset(deny_count);
+        let commit_seq = self
+            .doc
+            .collab
+            .outbox
+            .enqueue_cells(self.doc_uid, &session_id, ops);
+        if was_empty && live {
+            let _ = self.drain_collab_outbox_frame();
+        }
+        commit_seq
+    }
+
+    /// Commit-time FIFO enqueue for style updates bound to `(doc_uid, session_id)`.
+    pub(crate) fn enqueue_collab_styles(
+        &mut self,
+        sheet: usize,
+        items: Vec<(u32, u32, sheetcore::style::CellStyle)>,
+    ) -> u64 {
+        if items.is_empty() {
+            return 0;
+        }
+        let Some(net) = self.net.as_ref() else {
+            return 0;
+        };
+        let session_id = net.outbox_session_id();
+        let live = net.is_live() && !self.doc.collab.room_lost;
+        let deny_count = net.write_deny_count();
+        let was_empty = self.doc.collab.outbox.is_empty();
+        self.doc
+            .collab
+            .outbox
+            .record_deny_baseline_if_unset(deny_count);
+        let commit_seq = self
+            .doc
+            .collab
+            .outbox
+            .enqueue_styles(self.doc_uid, &session_id, sheet, items);
+        if was_empty && live {
+            let _ = self.drain_collab_outbox_frame();
+        }
+        commit_seq
+    }
+
+    /// Commit-time FIFO enqueue for sheet metadata updates bound to `(doc_uid, session_id)`.
+    pub(crate) fn enqueue_collab_sheet_meta(
+        &mut self,
+        sheet: usize,
+        kind: SheetMetaKind,
+    ) -> u64 {
+        let Some(net) = self.net.as_ref() else {
+            return 0;
+        };
+        let session_id = net.outbox_session_id();
+        let live = net.is_live() && !self.doc.collab.room_lost;
+        let deny_count = net.write_deny_count();
+        let was_empty = self.doc.collab.outbox.is_empty();
+        self.doc
+            .collab
+            .outbox
+            .record_deny_baseline_if_unset(deny_count);
+        let commit_seq =
+            self.doc
+                .collab
+                .outbox
+                .enqueue_sheet_meta(self.doc_uid, &session_id, sheet, kind);
+        if was_empty && live {
+            let _ = self.drain_collab_outbox_frame();
+        }
+        commit_seq
+    }
+
+    /// Commit-time FIFO enqueue for merge-range changes bound to `(doc_uid, session_id)`.
+    pub(crate) fn enqueue_collab_merge(
+        &mut self,
+        sheet: usize,
+        rect: (u32, u32, u32, u32),
+        on: bool,
+    ) -> u64 {
+        let Some(net) = self.net.as_ref() else {
+            return 0;
+        };
+        let session_id = net.outbox_session_id();
+        let live = net.is_live() && !self.doc.collab.room_lost;
+        let deny_count = net.write_deny_count();
+        let was_empty = self.doc.collab.outbox.is_empty();
+        self.doc
+            .collab
+            .outbox
+            .record_deny_baseline_if_unset(deny_count);
+        let commit_seq =
+            self.doc
+                .collab
+                .outbox
+                .enqueue_merge(self.doc_uid, &session_id, sheet, rect, on);
+        if was_empty && live {
+            let _ = self.drain_collab_outbox_frame();
+        }
+        commit_seq
+    }
+
+    /// Single-cell replacement commit exit (M5.3c): routes through `AccessRequirements` +
+    /// `preflight_access` (distinguishing content write vs `FormatCells` when `new_style` is set),
+    /// `CommitGuard`, `WorkbookTx`, `finalize_local_commit`, and commit-ordered `CollabOutbox`.
+    pub(crate) fn execute_single_replace_tx(
+        &mut self,
+        sheet: usize,
+        r: u32,
+        c: u32,
+        new_cell: sheetcore::Cell,
+        new_style: Option<u16>,
+    ) -> Result<bool, TxError> {
+        let write = match new_style {
+            Some(sid) => sheetcore::tx::CellWrite::cell_and_style(r, c, new_cell, sid),
+            None => sheetcore::tx::CellWrite::cell(r, c, new_cell),
+        };
+        let intent = CellBatchIntent::new(sheet, vec![write]);
+        let prepared = self.prepare_cell_batch_edit(intent, "替换")?;
+        let outcome = self.commit_prepared_edit(
+            prepared,
+            Some("替换".into()),
+            (sheet, r, c),
+            false,
+            true,
+        )?;
+        Ok(outcome.entry_id > 0)
+    }
+
+    /// Capture an anti-drift [`ReplacementGuard`] bound to `doc_uid` and live sheet identities
+    /// when a synchronous or asynchronous Replace All operation starts.
+    pub(crate) fn capture_replacement_guard(&self, scoped_sheet: Option<usize>) -> ReplacementGuard {
+        ReplacementGuard {
+            doc_uid: self.doc_uid,
+            scoped_sheet: scoped_sheet
+                .and_then(|si| self.wb.sheets.get(si).map(|sh| (si, sh.identity))),
+            sheet_identities: self.wb.sheets.iter().map(|sh| sh.identity).collect(),
+        }
+    }
+
+    /// Verify that the active document and target sheet identities still match `guard`.
+    pub(crate) fn verify_replacement_guard(&self, guard: &ReplacementGuard) -> Result<(), TxError> {
+        if self.doc_uid != guard.doc_uid {
+            return Err(TxError::InvalidSheet);
+        }
+        if let Some((si, expected_id)) = guard.scoped_sheet {
+            if self.sheet_idx != si {
+                return Err(TxError::InvalidSheet);
+            }
+            if !self
+                .wb
+                .sheets
+                .get(si)
+                .is_some_and(|sh| sh.identity == expected_id)
+            {
+                return Err(TxError::InvalidSheet);
+            }
+        }
+        if self.wb.sheets.len() != guard.sheet_identities.len()
+            || self
+                .wb
+                .sheets
+                .iter()
+                .zip(&guard.sheet_identities)
+                .any(|(sh, &id)| sh.identity != id)
+        {
+            return Err(TxError::InvalidSheet);
+        }
+        Ok(())
+    }
+
+    /// Preflight a prepared Replace All batch across all touched sheets atomically:
+    /// checks [`ReplacementGuard`], pivot overlap, and unified [`AccessRequirements`] +
+    /// [`Self::preflight_access`] (including `ProtOp::FormatCells` when `replace_style` is set),
+    /// binding a per-sheet [`CommitGuard`] before returning [`PreparedReplacement`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_replacement_tx(
+        &mut self,
+        guard: &ReplacementGuard,
+        large: bool,
+        before: std::sync::Arc<sheetcore::Workbook>,
+        sheets: std::collections::BTreeMap<usize, (sheetcore::Sheet, Vec<(u32, u32)>)>,
+        history: Option<sheetcore::undo::PreparedAction>,
+        sample: Vec<CellDelta>,
+        changes: usize,
+        formula_edit: bool,
+        replace_style: Option<u16>,
+        status: String,
+    ) -> Result<PreparedReplacement, TxError> {
+        let drop_on_err = |large: bool,
+                           before: std::sync::Arc<sheetcore::Workbook>,
+                           sheets: std::collections::BTreeMap<usize, (sheetcore::Sheet, Vec<(u32, u32)>)>,
+                           history: Option<sheetcore::undo::PreparedAction>| {
+            if large {
+                std::thread::spawn(move || {
+                    drop(before);
+                    drop(sheets);
+                    drop(history);
+                });
+            }
+        };
+
+        if let Err(err) = self.verify_replacement_guard(guard) {
+            drop_on_err(large, before, sheets, history);
+            return Err(err);
+        }
+
+        let mut guards = Vec::with_capacity(sheets.len());
+        for (&si, (_, keys)) in &sheets {
+            let Some(live_sh) = self.wb.sheets.get(si) else {
+                drop_on_err(large, before, sheets, history);
+                return Err(TxError::InvalidSheet);
+            };
+            guards.push(CommitGuard::for_live_sheet(self.doc_uid, si, live_sh.identity));
+            if keys.is_empty() {
+                continue;
+            }
+            if self.keys_overlap_any_pivot(si, keys) {
+                self.status = "全部替换命中的数据透视表单元格不可修改，请缩小替换范围".into();
+                drop_on_err(large, before, sheets, history);
+                return Err(TxError::WriteBlocked);
+            }
+            let mut req = AccessRequirements::for_sheet(si);
+            req.content_cells.extend_from_slice(keys);
+            if replace_style.is_some() {
+                req.format_cell_coords.extend_from_slice(keys);
+            }
+            if let Err(err) = self.preflight_access(&req, "全部替换") {
+                drop_on_err(large, before, sheets, history);
+                return Err(err);
+            }
+        }
+
+        Ok(PreparedReplacement {
+            doc_uid: guard.doc_uid,
+            scoped_sheet: guard.scoped_sheet,
+            guards,
+            large,
+            before,
+            sheets,
+            history,
+            sample,
+            changes,
+            formula_edit,
+            replace_style,
+            status,
+        })
+    }
+
+    /// Single authoritative commit exit for synchronous and asynchronous Replace All (M5.3c + M5.4):
+    /// re-verifies every [`CommitGuard`], mutates live sheets, records revision + undo via
+    /// `push_prepared_replacement`, runs unified [`Self::finish_post_mutation_effects`], and
+    /// synchronously signs monotonic Lamport ops into [`CollabOutbox`].
+    pub(crate) fn commit_prepared_replacement_tx(
+        &mut self,
+        mut prepared: PreparedReplacement,
+    ) -> Result<(usize, String), TxError> {
+        let guard_ok = prepared.doc_uid == self.doc_uid
+            && prepared.scoped_sheet.is_none_or(|(si, id)| {
+                self.sheet_idx == si
+                    && self
+                        .wb
+                        .sheets
+                        .get(si)
+                        .is_some_and(|sh| sh.identity == id)
+            })
+            && prepared.guards.iter().all(|g| g.verify(self).is_ok());
+        if !guard_ok {
+            if prepared.large {
+                std::thread::spawn(move || drop(prepared));
+            }
+            return Err(TxError::InvalidSheet);
+        }
+
+        let mut all_keys = Vec::with_capacity(prepared.changes);
+        for (&si, (staged, keys)) in &mut prepared.sheets {
+            let sh = &mut self.wb.sheets[si];
+            if prepared.large {
+                sh.take_row_changes(staged);
+            } else {
+                for &(r, c) in keys.iter() {
+                    let next = staged
+                        .get(r, c)
+                        .map(|cell| cell.into_owned())
+                        .unwrap_or_default();
+                    sh.set(r, c, next);
+                }
+            }
+            if let Some(sid) = prepared.replace_style {
+                for &(r, c) in keys.iter() {
+                    sh.set_style(r, c, sid);
+                }
+            }
+            for &(r, c) in keys.iter() {
+                all_keys.push((si, r, c));
+            }
+        }
+
+        let status = prepared.status.clone();
+        let changes = prepared.changes;
+        if let Some(history) = prepared.history.take() {
+            self.record_revision_sample("全部替换", &prepared.sample, prepared.changes);
+            self.undo.push_prepared_replacement(history, &prepared.before);
+            let recalc = if prepared.large {
+                let needs_full = prepared.formula_edit
+                    || !self.doc.calc.deps_built
+                    || !self.doc.calc.deps.is_empty()
+                    || self.wb.sheets.iter().any(|s| {
+                        s.has_formulas() || !s.arrays.is_empty() || !s.spilled.is_empty()
+                    });
+                if needs_full {
+                    RecalcScope::Full
+                } else {
+                    RecalcScope::None
+                }
+            } else {
+                RecalcScope::Cells(all_keys.clone())
+            };
+            self.finish_post_mutation_effects(&recalc, false, true, false, None);
+            if !all_keys.is_empty() {
+                self.enqueue_collab_cell_ops(&all_keys);
+            }
+            if let Some(sid) = prepared.replace_style {
+                let style = self.wb.styles.get(sid).clone();
+                for (&si, (_, keys)) in &prepared.sheets {
+                    if !keys.is_empty() {
+                        let items = keys.iter().map(|&(r, c)| (r, c, style.clone())).collect();
+                        self.queue_or_broadcast_style(si, items);
+                    }
+                }
+            }
+        }
+        self.status = status.clone();
+        if prepared.large {
+            std::thread::spawn(move || drop(prepared));
+        }
+        Ok((changes, status))
     }
 }
 

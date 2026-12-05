@@ -226,7 +226,7 @@ fn prepare_replace_fragments(h: &mut SheetApp, g: &mut SheetApp) {
     }
     assert_eq!(h.wb.sheets[0].value(9999, 2), Value::Text("after".into()));
     assert!(
-        !h.find_jobs.replace_broadcast.is_empty(),
+        !h.doc.collab.outbox.is_empty(),
         "must switch before delivery completes"
     );
 }
@@ -246,7 +246,7 @@ fn check_replace_disconnect(
     prepare_replace_fragments(sender, receiver);
     disconnect(sender);
     assert!(sender.net.is_none(), "the original session must actually close");
-    assert!(sender.find_jobs.replace_broadcast.is_empty());
+    assert!(sender.doc.collab.outbox.is_empty());
     assert_replace_received(name, receiver);
 }
 
@@ -323,8 +323,8 @@ fn m41_replace_disconnect_active_tab_close() {
 #[test]
 fn m41_replace_disconnect_host_after_ui_queue_drained() {
     check_replace_disconnect("m41-replace-net-flush", true, |app| {
-        while app.drain_replace_broadcast() {}
-        assert!(app.find_jobs.replace_broadcast.is_empty());
+        let _ = app.drain_collab_outbox_all();
+        assert!(app.doc.collab.outbox.is_empty());
         app.leave_session();
     });
 }

@@ -746,6 +746,12 @@ impl SheetApp {
                     if refresh_shift_styles && let Some(net) = &self.net {
                         net.request_snapshot_resync();
                     }
+                    if let Some(net) = self.net.as_ref() {
+                        self.doc
+                            .collab
+                            .outbox
+                            .acknowledge_deny_count(net.write_deny_count());
+                    }
                     self.status = if holder == 0 && holder_name == protected_axis::LIMIT_MESSAGE {
                         holder_name
                     } else if holder == 0 {
@@ -767,6 +773,13 @@ impl SheetApp {
                     self.status = "已连接".into();
                 }
                 net::NetEvent::Welcome { peers, delta_sync, clock } => {
+                    if let Some(net) = self.net.as_ref() {
+                        let session_id = net.outbox_session_id();
+                        self.doc
+                            .collab
+                            .outbox
+                            .discard_mismatched(self.doc_uid, &session_id);
+                    }
                     // Changing sites clears the old history. Keep it until the host and room are verified.
                     if let Some(peer) = self.doc.collab.peer.as_ref() {
                         self.undo.set_site(peer.site);
@@ -1476,6 +1489,7 @@ impl SheetApp {
                             }
                         }
                         self.net = None;
+                        self.doc.collab.outbox.clear();
                         self.discard_room_peer();
                         self.doc.collab.peers_list.clear();
                         self.doc.collab.pending_edit = None;
@@ -1568,6 +1582,7 @@ impl SheetApp {
                         if let Some(n) = self.net.take() {
                             n.shutdown();
                         }
+                        self.doc.collab.outbox.clear();
                         self.discard_room_peer();
                         self.doc.collab.remote.clear();
                         self.doc.collab.peers_list.clear();

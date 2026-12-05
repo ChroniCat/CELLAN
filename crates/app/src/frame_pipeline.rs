@@ -213,6 +213,7 @@ pub(crate) struct FramePipelineRef<'a> {
     pub(crate) workspace: &'a AppWorkspaceState,
     pub(crate) app: &'a AppRuntimeState,
     pub(crate) editor: &'a EditorSessionState,
+    #[allow(dead_code)]
     pub(crate) find_jobs: &'a FindJobsState,
     pub(crate) interaction: &'a GridInteractionState,
     pub(crate) chrome: &'a ChromeState,
@@ -1429,7 +1430,14 @@ pub(crate) fn update_phase2_floating_dialogs_and_popups(
         host.run_phase2_sc_probes(ctx);
     }
     host.run_phase2_chart_and_find_scan(ctx);
-    if !host.ctx().find_jobs.replace_broadcast.is_empty() {
+    let has_pending_outbox = {
+        let r = host.ctx();
+        !r.doc.collab.outbox.is_empty()
+            && r.net
+                .as_ref()
+                .is_some_and(|n| n.is_live() && !r.doc.collab.room_lost)
+    };
+    if has_pending_outbox {
         ctx.request_repaint();
     }
     host.run_phase2_find_and_data_dialogs(ctx);
