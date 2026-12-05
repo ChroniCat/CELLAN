@@ -642,7 +642,7 @@ impl SheetApp {
                     if previous != next_runs.as_ref() {
                         rich_changes.push(sheetcore::tx::CellRichDelta {
                             sheet: si, row: r, col: c,
-                            before_cell: sheet.get(r,c).map(|v|v.into_owned()).unwrap_or_default(),
+                            before_cell: sheet.authored_input(r, c).map(|v| v.into_owned()).unwrap_or_default(),
                             after_cell: cell.clone(), before_runs: previous.cloned(), after_runs: next_runs.clone(),
                         });
                     }
@@ -1335,7 +1335,7 @@ impl SheetApp {
             if let Some(before) = &before_rich {
                 let sh = self.wb.sheet_mut(si);
                 let previous = before.rich.get(&(r,c));
-                let cell = sh.get(r,c).map(|v|v.into_owned()).unwrap_or_default();
+                let cell = sh.authored_input(r, c).map(|v| v.into_owned()).unwrap_or_default();
                 let after_runs = match &cell.value {
                     Value::Text(t) if cell.formula.is_none() && fill_runs.is_some() => ed.resolved_runs(t),
                     _ => None,
@@ -1345,7 +1345,7 @@ impl SheetApp {
                     else { sh.rich.remove(&(r,c)); }
                     sh.rich_dirty = true;
                     rich_changes.push(sheetcore::tx::CellRichDelta {
-                        sheet:si,row:r,col:c,before_cell:before.get(r,c).map(|v|v.into_owned()).unwrap_or_default(),
+                        sheet:si,row:r,col:c,before_cell:before.authored_input(r, c).map(|v| v.into_owned()).unwrap_or_default(),
                         after_cell:cell,before_runs:previous.cloned(),after_runs,
                     });
                 }

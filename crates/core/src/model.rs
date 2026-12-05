@@ -297,6 +297,79 @@ impl Cell {
     }
 }
 
+/// 单元格内容的输入归属分类：单次读取即可区分真实作者输入与动态/数组公式派生尾格。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputOrigin {
+    /// 无真实作者输入且非溢出尾格（空白单元格）。
+    Empty,
+    /// 用户直接输入的字面量（数值、文本、布尔、错误等，无公式）。
+    Literal,
+    /// 用户输入的公式（普通公式、CSE 数组锚点或动态数组锚点）。
+    Formula,
+    /// 公式溢出的派生尾格（底层存储值仅为计算缓存，并非用户真实输入）。
+    SpillTail,
+}
+
+/// 单元格统一输入状态快照：作为「真实作者输入 / 归属分类 / 显式动态数组声明」的唯一事实源。
+///
+/// 不变量：
+/// - `Empty` / `SpillTail` 时，`input` 恒为 `None`，`declared_dynamic` 恒为 `false`；
+/// - `Literal` 时，`input` 恒为 `Some(...)` 且无公式，`declared_dynamic` 恒为 `false`；
+/// - `Formula` 时，`input` 恒为 `Some(...)` 且含公式，`declared_dynamic` 反映是否存在显式动态数组声明。
+#[derive(Clone, Debug, PartialEq)]
+pub struct CellInputState<'a> {
+    pub input: Option<Cow<'a, Cell>>,
+    pub origin: InputOrigin,
+    pub declared_dynamic: bool,
+}
+
+impl<'a> CellInputState<'a> {
+    /// 是否存在真实作者输入（字面量或公式）。
+    #[inline]
+    pub fn is_authored(&self) -> bool {
+        matches!(self.origin, InputOrigin::Literal | InputOrigin::Formula)
+    }
+
+    /// 是否为公式溢出的派生尾格。
+    #[inline]
+    pub fn is_spill_tail(&self) -> bool {
+        self.origin == InputOrigin::SpillTail
+    }
+
+    /// 是否为空白单元格（既无作者输入也非溢出尾格）。
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.origin == InputOrigin::Empty
+    }
+
+    /// 是否为用户直接输入的字面量。
+    #[inline]
+    pub fn is_literal(&self) -> bool {
+        self.origin == InputOrigin::Literal
+    }
+
+    /// 是否为用户输入的公式。
+    #[inline]
+    pub fn is_formula(&self) -> bool {
+        self.origin == InputOrigin::Formula
+    }
+
+    /// 是否为显式声明的动态数组公式。
+    #[inline]
+    pub fn is_declared_dynamic(&self) -> bool {
+        self.declared_dynamic
+    }
+
+    /// 比较真实作者输入是否与期望 `Cell` 一致（`Empty` 与 `SpillTail` 均视为无作者输入，匹配空白格）。
+    #[inline]
+    pub fn same_authored_input(&self, expected: &Cell) -> bool {
+        match self.input.as_deref() {
+            Some(cell) => cell.same_input(expected),
+            None => expected.is_blank(),
+        }
+    }
+}
+
 // Source formatting follows the literal through moves and copies. Reassigning
 // the same literal keeps any explicit formatting edits already made to the cell.
 fn replacement_projection(
@@ -1244,11 +1317,48 @@ impl Sheet {
         self.cells.get(r, c)
     }
 
-    /// Collaboration sends authored inputs, never the cached result of a spill.
+    /// 统一单元格输入状态读取：一次判清真实作者输入、归属（`Empty`/`Literal`/`Formula`/`SpillTail`）
+    /// 与显式动态数组声明，取代外部拼凑 `get() + spilled.contains() + is_declared_dynamic_formula()`。
+    #[inline]
+    pub fn input_state(&self, r: u32, c: u32) -> CellInputState<'_> {
+        let key = CellRef::new(r, c);
+        if self.spilled.contains(&key) {
+            return CellInputState {
+                input: None,
+                origin: InputOrigin::SpillTail,
+                declared_dynamic: false,
+            };
+        }
+        match self.get(r, c) {
+            Some(cell) if !cell.is_blank() => {
+                if cell.formula.is_some() {
+                    CellInputState {
+                        input: Some(cell),
+                        origin: InputOrigin::Formula,
+                        declared_dynamic: self.declared_dynamic_formulas.contains(&key),
+                    }
+                } else {
+                    CellInputState {
+                        input: Some(cell),
+                        origin: InputOrigin::Literal,
+                        declared_dynamic: false,
+                    }
+                }
+            }
+            _ => CellInputState {
+                input: None,
+                origin: InputOrigin::Empty,
+                declared_dynamic: false,
+            },
+        }
+    }
+
+    /// Collaboration and history send/record authored inputs, never the cached result of a spill.
     /// A blocker cleared just before a recalc must still be sent as an empty cell.
+    /// 直接复用 `input_state` 保持唯一事实源。
     #[inline]
     pub fn authored_input(&self, r: u32, c: u32) -> Option<Cow<'_, Cell>> {
-        if self.spilled.contains(&CellRef::new(r, c)) { None } else { self.get(r, c) }
+        self.input_state(r, c).input
     }
 
     /// An empty collaboration input acknowledges an absent user value. It must
@@ -2167,6 +2277,8 @@ impl Sheet {
         self.view_dirty = true;
     }
 
+    /// 单元格生效样式索引的唯一读接口（优先级：显式单元格样式 > 行样式 > 列样式 > 默认 0）。
+    /// 与仅读显式单元格样式的 [`Self::explicit_style_of`] 成对使用。
     #[inline]
     pub fn style_of(&self, r: u32, c: u32) -> u16 {
         if let Some(&id) = self.styles.get(&CellRef::new(r, c)) {

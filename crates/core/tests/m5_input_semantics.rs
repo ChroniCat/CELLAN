@@ -1,0 +1,816 @@
+use sheetcore::{
+    Cell, InputOrigin, Sheet, Value, Workbook,
+    formula::{is_cached_spill_error, recalc_all_force},
+    tx::{CellWrite, TxIntent, WorkbookTx},
+    undo::{self, Action, COW_BATCH_THRESHOLD, UndoStack},
+};
+
+fn num(v: f64) -> Cell {
+    Cell {
+        value: Value::Number(v),
+        formula: None,
+    }
+}
+
+fn formula(f: &str) -> Cell {
+    Cell {
+        value: Value::Empty,
+        formula: Some(f.into()),
+    }
+}
+
+fn bold_style(wb: &mut Workbook) -> u16 {
+    let mut st = wb.styles.get(0).clone();
+    st.bold = true;
+    wb.styles.intern(st)
+}
+
+fn italic_style(wb: &mut Workbook) -> u16 {
+    let mut st = wb.styles.get(0).clone();
+    st.italic = true;
+    wb.styles.intern(st)
+}
+
+fn make_spill_workbook(declared_dynamic: bool, manual_calc: bool) -> Workbook {
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set_with_dynamic_declaration(0, 0, formula("=SEQUENCE(3)"), declared_dynamic);
+    recalc_all_force(&mut wb);
+    wb.calc_manual = manual_calc;
+    assert_eq!(wb.sheets[0].value(0, 0), Value::Number(1.0));
+    assert_eq!(wb.sheets[0].value(1, 0), Value::Number(2.0));
+    assert_eq!(wb.sheets[0].value(2, 0), Value::Number(3.0));
+    assert_eq!(
+        wb.sheets[0].input_state(0, 0).declared_dynamic,
+        declared_dynamic
+    );
+    assert!(wb.sheets[0].input_state(1, 0).is_spill_tail());
+    assert!(wb.sheets[0].input_state(2, 0).is_spill_tail());
+    wb
+}
+
+/// 捕获指定坐标集合上的规范语义快照，用于验证 S0→S1→S2≡S0→S3≡S1 及多历史引擎严格等价。
+#[derive(Clone, Debug, PartialEq)]
+struct CellSemantics {
+    origin: InputOrigin,
+    authored_input: Option<Cell>,
+    declared_dynamic: bool,
+    display_value: Value,
+    style: u16,
+}
+
+fn snapshot_semantics(sh: &Sheet, coords: &[(u32, u32)]) -> Vec<CellSemantics> {
+    coords
+        .iter()
+        .map(|&(r, c)| {
+            let state = sh.input_state(r, c);
+            // 唯一事实源不变量：`authored_input` 恒等于 `input_state().input`。
+            assert_eq!(
+                sh.authored_input(r, c).as_deref(),
+                state.input.as_deref(),
+                "authored_input must stay identical to input_state at ({r},{c})"
+            );
+            CellSemantics {
+                origin: state.origin,
+                authored_input: state.input.map(|v| v.into_owned()),
+                declared_dynamic: state.declared_dynamic,
+                display_value: sh.value(r, c),
+                style: sh.style_of(r, c),
+            }
+        })
+        .collect()
+}
+
+fn make_action(label: &str, deltas: Vec<undo::CellDelta>, focus: (usize, u32, u32)) -> Action {
+    Action {
+        label: label.into(),
+        deltas,
+        focus,
+        snap_before: None,
+        snap_after: None,
+        by_site: 0,
+        shapes: None,
+        pictures: None,
+        merges: None,
+        refresh_sizes: None,
+    }
+}
+
+/// 1) 覆盖 `InputOrigin` / `CellInputState` 全部变体、同显示值不同归属单次判清，以及 `style_of` 生效样式优先级。
+#[test]
+fn input_state_distinguishes_all_origins_and_same_display_value_ownership() {
+    let mut wb = Workbook::new_blank();
+    {
+        let sh = &mut wb.sheets[0];
+        // A1: 普通动态数组公式 (=SEQUENCE(3)) -> A2 为 SpillTail(2.0)
+        sh.set(0, 0, formula("=SEQUENCE(3)"));
+        // B1: 显式动态数组公式 (=SEQUENCE(3)) -> B2 为 SpillTail(2.0)
+        sh.set_with_dynamic_declaration(0, 1, formula("=SEQUENCE(3)"), true);
+        // C2: 同显示值 2.0 的用户输入字面量
+        sh.set(1, 2, num(2.0));
+        // D2: 同显示值 2.0 的普通公式
+        sh.set(1, 3, formula("=2"));
+        // E2: 空白格
+    }
+    recalc_all_force(&mut wb);
+
+    let sh = &wb.sheets[0];
+
+    // 所有 4 个对比格显示值均为 2.0，但 input_state 一次即可完全判清归属。
+    assert_eq!(sh.value(1, 0), Value::Number(2.0));
+    assert_eq!(sh.value(1, 1), Value::Number(2.0));
+    assert_eq!(sh.value(1, 2), Value::Number(2.0));
+    assert_eq!(sh.value(1, 3), Value::Number(2.0));
+
+    // 1. Empty
+    let empty = sh.input_state(1, 4);
+    assert_eq!(empty.origin, InputOrigin::Empty);
+    assert!(empty.is_empty());
+    assert!(!empty.is_authored());
+    assert!(!empty.is_spill_tail());
+    assert!(!empty.is_literal());
+    assert!(!empty.is_formula());
+    assert!(!empty.is_declared_dynamic());
+    assert!(empty.input.is_none());
+    assert!(sh.authored_input(1, 4).is_none());
+    assert!(empty.same_authored_input(&Cell::default()));
+    assert!(!empty.same_authored_input(&num(2.0)));
+
+    // 2. SpillTail (普通动态数组与显式动态数组尾格)
+    for col in [0u32, 1u32] {
+        let tail = sh.input_state(1, col);
+        assert_eq!(tail.origin, InputOrigin::SpillTail);
+        assert!(tail.is_spill_tail());
+        assert!(!tail.is_authored());
+        assert!(!tail.is_empty());
+        assert!(!tail.is_literal());
+        assert!(!tail.is_formula());
+        assert!(!tail.is_declared_dynamic());
+        assert!(tail.input.is_none());
+        assert!(sh.authored_input(1, col).is_none());
+        assert!(tail.same_authored_input(&Cell::default()));
+        assert!(!tail.same_authored_input(&num(2.0)));
+    }
+
+    // 3. Literal(2.0)
+    let lit = sh.input_state(1, 2);
+    assert_eq!(lit.origin, InputOrigin::Literal);
+    assert!(lit.is_authored());
+    assert!(lit.is_literal());
+    assert!(!lit.is_spill_tail());
+    assert!(!lit.is_empty());
+    assert!(!lit.is_formula());
+    assert!(!lit.is_declared_dynamic());
+    assert_eq!(lit.input.as_deref(), Some(&num(2.0)));
+    assert_eq!(sh.authored_input(1, 2).as_deref(), Some(&num(2.0)));
+    assert!(lit.same_authored_input(&num(2.0)));
+    assert!(!lit.same_authored_input(&Cell::default()));
+
+    // 4. Ordinary Formula("=2") vs Implicit Dynamic Anchor vs Declared Dynamic Anchor
+    let ordinary_f = sh.input_state(1, 3);
+    assert_eq!(ordinary_f.origin, InputOrigin::Formula);
+    assert!(ordinary_f.is_authored());
+    assert!(ordinary_f.is_formula());
+    assert!(!ordinary_f.is_declared_dynamic());
+    assert_eq!(
+        ordinary_f.input.as_deref().and_then(|c| c.formula.as_deref()),
+        Some("=2")
+    );
+    assert!(ordinary_f.same_authored_input(&formula("=2")));
+    assert!(!ordinary_f.same_authored_input(&num(2.0)));
+
+    let implicit_anchor = sh.input_state(0, 0);
+    assert_eq!(implicit_anchor.origin, InputOrigin::Formula);
+    assert!(!implicit_anchor.is_declared_dynamic());
+
+    let declared_anchor = sh.input_state(0, 1);
+    assert_eq!(declared_anchor.origin, InputOrigin::Formula);
+    assert!(declared_anchor.is_declared_dynamic());
+
+    // 5. 同显示值覆盖后归属即刻切换：SpillTail(2.0) -> Literal(2.0)
+    wb.sheets[0].set(1, 0, num(2.0));
+    let overwritten = wb.sheets[0].input_state(1, 0);
+    assert_eq!(overwritten.origin, InputOrigin::Literal);
+    assert!(overwritten.is_authored());
+    assert!(!overwritten.is_spill_tail());
+    assert_eq!(overwritten.input.as_deref(), Some(&num(2.0)));
+
+    // 6. 生效样式优先级校验：显式单元格样式 > 行样式 > 列样式 > 默认 0
+    let col_st = bold_style(&mut wb);
+    let row_st = italic_style(&mut wb);
+    let mut cell_style = wb.styles.get(0).clone();
+    cell_style.underline = true;
+    let explicit_st = wb.styles.intern(cell_style);
+    let sh = &mut wb.sheets[0];
+    sh.set_col_style(5, col_st);
+    assert_eq!(sh.style_of(10, 5), col_st);
+    assert_eq!(sh.explicit_style_of(10, 5), None);
+    sh.set_row_style(10, row_st);
+    assert_eq!(sh.style_of(10, 5), row_st);
+    assert_eq!(sh.explicit_style_of(10, 5), None);
+    sh.set_style(10, 5, explicit_st);
+    assert_eq!(sh.style_of(10, 5), explicit_st);
+    assert_eq!(sh.explicit_style_of(10, 5), Some(explicit_st));
+}
+
+/// 2) 普通动态数组与 `declared_dynamic` 显式动态数组在单格同值/异值覆盖、批量清除、撤销、重做及保存重开的一致性（自动/手动双模式）。
+#[test]
+fn ordinary_and_declared_dynamic_arrays_overwrite_clear_undo_redo_and_save_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let coords = [(0, 0), (1, 0), (2, 0)];
+
+    for declared_dynamic in [false, true] {
+        for manual_calc in [false, true] {
+            for (tag, overwrite_val) in [("same_value", 2.0), ("diff_value", 77.0)] {
+                let mut wb = make_spill_workbook(declared_dynamic, manual_calc);
+                let s0 = snapshot_semantics(&wb.sheets[0], &coords);
+
+                let mut history = UndoStack::new();
+                let tx = WorkbookTx::execute(
+                    &mut wb,
+                    TxIntent::from_cell_batch(0, vec![CellWrite::cell(1, 0, num(overwrite_val))]),
+                    (0, 1, 0),
+                )
+                .unwrap();
+                assert_eq!(tx.collab_sync.cells, vec![(0, 1, 0)]);
+                assert_eq!(tx.collab_sync.overwritten_spills, vec![(0, 1, 0)]);
+                history.push_tx(tx);
+                if !manual_calc {
+                    recalc_all_force(&mut wb);
+                }
+
+                // S1: 尾格已成为真实字面量输入
+                let s1 = snapshot_semantics(&wb.sheets[0], &coords);
+                assert_eq!(wb.sheets[0].input_state(1, 0).origin, InputOrigin::Literal);
+                assert_eq!(
+                    wb.sheets[0].authored_input(1, 0).as_deref(),
+                    Some(&num(overwrite_val))
+                );
+                if !manual_calc {
+                    assert!(is_cached_spill_error(&wb.sheets[0].value(0, 0)));
+                }
+
+                // 保存并重开 S1：即使在手动模式下也不得把已覆盖字面量重新标回 SpillTail
+                let path_s1 = dir
+                    .path()
+                    .join(format!("s1_dyn{declared_dynamic}_man{manual_calc}_{tag}.xlsx"));
+                sheetcore::xlsx::save_atomic(&path_s1, &wb).unwrap();
+                let mut reopened_s1 = sheetcore::xlsx::load(&path_s1).unwrap();
+                assert_eq!(reopened_s1.calc_manual, manual_calc);
+                assert_eq!(
+                    reopened_s1.sheets[0].input_state(1, 0).origin,
+                    InputOrigin::Literal,
+                    "reopened S1 lost Literal origin (dyn={declared_dynamic}, manual={manual_calc}, {tag})"
+                );
+                assert!(reopened_s1.sheets[0].input_state(0, 0).is_formula());
+                if declared_dynamic {
+                    assert!(reopened_s1.sheets[0].input_state(0, 0).is_declared_dynamic());
+                }
+                recalc_all_force(&mut reopened_s1);
+                assert_eq!(reopened_s1.sheets[0].value(1, 0), Value::Number(overwrite_val));
+                assert!(is_cached_spill_error(&reopened_s1.sheets[0].value(0, 0)));
+
+                // Undo -> S2 ≡ S0
+                let undone = history.undo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+                assert_eq!(undone.skipped, 0);
+                if !manual_calc {
+                    recalc_all_force(&mut wb);
+                }
+                let s2 = snapshot_semantics(&wb.sheets[0], &coords);
+                assert_eq!(
+                    s2, s0,
+                    "S2 (Undo) must equal S0 (dyn={declared_dynamic}, manual={manual_calc}, {tag})"
+                );
+
+                // 保存并重开 S2：重算后必须完全恢复溢出 1, 2, 3 且无残留阻塞字面量
+                let path_s2 = dir
+                    .path()
+                    .join(format!("s2_dyn{declared_dynamic}_man{manual_calc}_{tag}.xlsx"));
+                sheetcore::xlsx::save_atomic(&path_s2, &wb).unwrap();
+                let mut reopened_s2 = sheetcore::xlsx::load(&path_s2).unwrap();
+                recalc_all_force(&mut reopened_s2);
+                assert_eq!(reopened_s2.sheets[0].value(0, 0), Value::Number(1.0));
+                assert_eq!(reopened_s2.sheets[0].value(1, 0), Value::Number(2.0));
+                assert_eq!(reopened_s2.sheets[0].value(2, 0), Value::Number(3.0));
+                assert!(reopened_s2.sheets[0].input_state(0, 0).is_formula());
+                assert!(reopened_s2.sheets[0].input_state(1, 0).is_spill_tail());
+                assert!(reopened_s2.sheets[0].input_state(2, 0).is_spill_tail());
+                if declared_dynamic {
+                    assert!(reopened_s2.sheets[0].input_state(0, 0).is_declared_dynamic());
+                }
+
+                // Redo -> S3 ≡ S1
+                let redone = history.redo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+                assert_eq!(redone.skipped, 0);
+                if !manual_calc {
+                    recalc_all_force(&mut wb);
+                }
+                let s3 = snapshot_semantics(&wb.sheets[0], &coords);
+                assert_eq!(
+                    s3, s1,
+                    "S3 (Redo) must equal S1 (dyn={declared_dynamic}, manual={manual_calc}, {tag})"
+                );
+            }
+
+            // 批量清除锚点 + 尾格（正序与逆序），校验 Undo/Redo 后与 S0/S1 严格一致
+            for reverse in [false, true] {
+                let mut wb = make_spill_workbook(declared_dynamic, manual_calc);
+                let s0 = snapshot_semantics(&wb.sheets[0], &coords);
+                let mut writes = vec![
+                    CellWrite::cell(0, 0, Cell::default()),
+                    CellWrite::cell(1, 0, Cell::default()),
+                    CellWrite::cell(2, 0, Cell::default()),
+                ];
+                if reverse {
+                    writes.reverse();
+                }
+                let mut history = UndoStack::new();
+                let tx = WorkbookTx::execute(
+                    &mut wb,
+                    TxIntent::from_cell_batch(0, writes),
+                    (0, 0, 0),
+                )
+                .unwrap();
+                assert_eq!(tx.collab_sync.cells, vec![(0, 0, 0)]);
+                history.push_tx(tx);
+                recalc_all_force(&mut wb);
+                let s1 = snapshot_semantics(&wb.sheets[0], &coords);
+                for &(r, c) in &coords {
+                    assert!(wb.sheets[0].input_state(r, c).is_empty());
+                }
+
+                let undone = history.undo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+                assert_eq!(undone.skipped, 0);
+                recalc_all_force(&mut wb);
+                assert_eq!(
+                    snapshot_semantics(&wb.sheets[0], &coords),
+                    s0,
+                    "batch clear Undo mismatch (dyn={declared_dynamic}, manual={manual_calc}, rev={reverse})"
+                );
+
+                let redone = history.redo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+                assert_eq!(redone.skipped, 0);
+                recalc_all_force(&mut wb);
+                assert_eq!(
+                    snapshot_semantics(&wb.sheets[0], &coords),
+                    s1,
+                    "batch clear Redo mismatch (dyn={declared_dynamic}, manual={manual_calc}, rev={reverse})"
+                );
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HistoryMode {
+    Tx,
+    Cells,
+    CowSnapshot,
+    CowCompressedAction,
+}
+
+impl HistoryMode {
+    const ALL: [Self; 4] = [
+        Self::Tx,
+        Self::Cells,
+        Self::CowSnapshot,
+        Self::CowCompressedAction,
+    ];
+}
+
+/// 在同一初始工作簿上以指定历史引擎执行一次单元格编辑，并返回 `(S1, S2_undo, S3_redo)`（均执行重算以验证最终状态，并在手动模式下校验未重算前的输入归属）。
+fn run_spill_edit_scenario(
+    mode: HistoryMode,
+    declared_dynamic: bool,
+    manual_calc: bool,
+    writes: &[(u32, u32, Cell)],
+) -> (Vec<CellSemantics>, Vec<CellSemantics>, Vec<CellSemantics>, Vec<CellSemantics>) {
+    let focus_coords = [(0, 0), (1, 0), (2, 0)];
+    let mut wb = make_spill_workbook(declared_dynamic, manual_calc);
+    let s0 = snapshot_semantics(&wb.sheets[0], &focus_coords);
+    let mut history = UndoStack::new();
+
+    match mode {
+        HistoryMode::Tx => {
+            let batch: Vec<CellWrite> = writes
+                .iter()
+                .map(|(r, c, cell)| CellWrite::cell(*r, *c, cell.clone()))
+                .collect();
+            let tx = WorkbookTx::execute(&mut wb, TxIntent::from_cell_batch(0, batch), (0, 0, 0))
+                .unwrap();
+            history.push_tx(tx);
+        }
+        HistoryMode::Cells => {
+            let keys: Vec<(u32, u32)> = writes.iter().map(|&(r, c, _)| (r, c)).collect();
+            let before = undo::capture(&wb.sheets[0], 0, &keys);
+            for (r, c, cell) in writes {
+                if cell.is_blank() && wb.sheets[0].input_state(*r, *c).is_spill_tail() {
+                    continue;
+                }
+                wb.sheets[0].set(*r, *c, cell.clone());
+            }
+            let deltas = undo::finish(before, &wb.sheets[0]);
+            history.push(make_action("cells", deltas, (0, 0, 0)));
+        }
+        HistoryMode::CowSnapshot => {
+            let before = wb.sheets[0].clone();
+            for (r, c, cell) in writes {
+                if cell.is_blank() && wb.sheets[0].input_state(*r, *c).is_spill_tail() {
+                    continue;
+                }
+                wb.sheets[0].set(*r, *c, cell.clone());
+            }
+            history.push_cow_batch("cow_snap", 0, &before, &wb.sheets[0], (0, 0, 0));
+        }
+        HistoryMode::CowCompressedAction => {
+            // 追加 COW_BATCH_THRESHOLD + 1 个无关格编辑，强制走 `CowBatchAction::from_action` 压缩路径。
+            let pad_count = COW_BATCH_THRESHOLD as u32 + 1;
+            let mut keys: Vec<(u32, u32)> = writes.iter().map(|&(r, c, _)| (r, c)).collect();
+            for r in 0..pad_count {
+                keys.push((r, 5));
+            }
+            let before = undo::capture(&wb.sheets[0], 0, &keys);
+            for (r, c, cell) in writes {
+                if cell.is_blank() && wb.sheets[0].input_state(*r, *c).is_spill_tail() {
+                    continue;
+                }
+                wb.sheets[0].set(*r, *c, cell.clone());
+            }
+            for r in 0..pad_count {
+                wb.sheets[0].set(r, 5, num(r as f64 + 1.0));
+            }
+            let deltas = undo::finish(before, &wb.sheets[0]);
+            assert!(
+                deltas.len() > COW_BATCH_THRESHOLD,
+                "must exceed COW_BATCH_THRESHOLD to exercise compressed Entry::CowBatch"
+            );
+            history.push(make_action("cow_action", deltas, (0, 0, 0)));
+        }
+    }
+
+    if !manual_calc {
+        recalc_all_force(&mut wb);
+    }
+    let s1_immediate = snapshot_semantics(&wb.sheets[0], &focus_coords);
+
+    // 验证 S1 后的手动模式即时状态：所有被写入非空值的原尾格均已转为 authored，不再是 SpillTail。
+    for (r, c, cell) in writes {
+        if !cell.is_blank() {
+            assert_eq!(
+                wb.sheets[0].authored_input(*r, *c).as_deref(),
+                Some(cell),
+                "mode={mode:?} S1 authored_input mismatch at ({r},{c})"
+            );
+            assert!(!wb.sheets[0].input_state(*r, *c).is_spill_tail());
+        }
+    }
+
+    // Undo (S2)
+    let undone = history.undo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+    assert_eq!(
+        undone.skipped, 0,
+        "mode={mode:?} dyn={declared_dynamic} manual={manual_calc} Undo skipped={}",
+        undone.skipped
+    );
+    // 手动模式下 Undo 之后即便尚未重算，被覆盖尾格也绝不能残存为用户字面量输入！
+    for &(r, c) in &[(1u32, 0u32), (2u32, 0u32)] {
+        assert!(
+            wb.sheets[0].authored_input(r, c).is_none(),
+            "mode={mode:?} dyn={declared_dynamic} manual={manual_calc} tail ({r},{c}) leaked authored input after Undo"
+        );
+    }
+    if !manual_calc {
+        recalc_all_force(&mut wb);
+    }
+    let mut wb_s2_check = wb.clone();
+    recalc_all_force(&mut wb_s2_check);
+    let s2_recalced = snapshot_semantics(&wb_s2_check.sheets[0], &focus_coords);
+    assert_eq!(
+        s2_recalced, s0,
+        "mode={mode:?} dyn={declared_dynamic} manual={manual_calc}: S2 (after recalc) must equal S0"
+    );
+
+    // Redo (S3)
+    let redone = history.redo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+    assert_eq!(
+        redone.skipped, 0,
+        "mode={mode:?} dyn={declared_dynamic} manual={manual_calc} Redo skipped={}",
+        redone.skipped
+    );
+    if !manual_calc {
+        recalc_all_force(&mut wb);
+    }
+    let s3_immediate = snapshot_semantics(&wb.sheets[0], &focus_coords);
+
+    let mut wb_s1_check = wb.clone();
+    recalc_all_force(&mut wb_s1_check);
+    let s3_recalced = snapshot_semantics(&wb_s1_check.sheets[0], &focus_coords);
+
+    // 在自动模式下立即满足 S3 ≡ S1；在手动模式下对 CowSnapshot / Tx 立即满足 S3 ≡ S1，
+    // 对全部 4 种引擎在重算后均满足 S0→S1→S2≡S0→S3≡S1。
+    if !manual_calc || matches!(mode, HistoryMode::Tx | HistoryMode::CowSnapshot) {
+        assert_eq!(
+            s3_immediate, s1_immediate,
+            "mode={mode:?} dyn={declared_dynamic} manual={manual_calc}: immediate S3 must equal S1"
+        );
+    }
+    (s0, s1_immediate, s2_recalced, s3_recalced)
+}
+
+/// 3) 普通历史（`Entry::Tx` / `Entry::Cells`）与压缩历史（`Entry::CowBatch` 快照 & `>16,384` 压缩动作）
+/// 在同值覆盖尾格、异值覆盖尾格、清除动态数组锚点+尾格场景下（普通/显式动态 × 自动/手动计算）严格等价。
+#[test]
+fn ordinary_and_compressed_history_strict_equivalence_on_dynamic_spill_edits() {
+    let scenarios: &[(&str, Vec<(u32, u32, Cell)>)] = &[
+        ("same_value_tail_overwrite", vec![(1, 0, num(2.0))]),
+        ("diff_value_tail_overwrite", vec![(1, 0, num(77.0))]),
+        (
+            "clear_anchor_and_tails",
+            vec![
+                (0, 0, Cell::default()),
+                (1, 0, Cell::default()),
+                (2, 0, Cell::default()),
+            ],
+        ),
+    ];
+
+    for &(name, ref writes) in scenarios {
+        for declared_dynamic in [false, true] {
+            for manual_calc in [false, true] {
+                let (ref_s0, _, ref_s2, ref_s3) =
+                    run_spill_edit_scenario(HistoryMode::Tx, declared_dynamic, manual_calc, writes);
+                assert_eq!(ref_s2, ref_s0);
+
+                for mode in [
+                    HistoryMode::Cells,
+                    HistoryMode::CowSnapshot,
+                    HistoryMode::CowCompressedAction,
+                ] {
+                    let (s0, _, s2, s3) =
+                        run_spill_edit_scenario(mode, declared_dynamic, manual_calc, writes);
+                    assert_eq!(
+                        s0, ref_s0,
+                        "scenario={name} mode={mode:?} dyn={declared_dynamic} manual={manual_calc} S0 mismatch"
+                    );
+                    assert_eq!(
+                        s2, ref_s2,
+                        "scenario={name} mode={mode:?} dyn={declared_dynamic} manual={manual_calc} S2 (Undo) mismatch vs Entry::Tx"
+                    );
+                    assert_eq!(
+                        s3, ref_s3,
+                        "scenario={name} mode={mode:?} dyn={declared_dynamic} manual={manual_calc} S3 (Redo) mismatch vs Entry::Tx"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// 4) 纯样式编辑落在溢出尾格时，4 种历史引擎均满足：
+/// - 锚点改写重算后（尾格显示值变化但仍为 SpillTail），Undo/Redo 正常回放且守卫收到空白作者输入；
+/// - 协作对端写入同显示值字面量后，4 种引擎均识别真实冲突并跳过（保留对端字面量与样式）。
+#[test]
+fn ordinary_and_compressed_history_equivalence_on_spill_pure_style_edits_and_conflicts() {
+    for declared_dynamic in [false, true] {
+        for mode in HistoryMode::ALL {
+            let mut wb = make_spill_workbook(declared_dynamic, false);
+            let bold = bold_style(&mut wb);
+            let mut history = UndoStack::new();
+
+            match mode {
+                HistoryMode::Tx => {
+                    let tx = WorkbookTx::execute(
+                        &mut wb,
+                        TxIntent::from_cell_batch(0, vec![CellWrite::style(2, 0, bold)]),
+                        (0, 2, 0),
+                    )
+                    .unwrap();
+                    assert!(tx.collab_sync.cells.is_empty());
+                    assert_eq!(tx.collab_sync.styles.len(), 1);
+                    history.push_tx(tx);
+                }
+                HistoryMode::Cells => {
+                    let before = undo::capture(&wb.sheets[0], 0, &[(2, 0)]);
+                    wb.sheets[0].set_style(2, 0, bold);
+                    let deltas = undo::finish(before, &wb.sheets[0]);
+                    assert_eq!(deltas.len(), 1);
+                    history.push(make_action("style_cells", deltas, (0, 2, 0)));
+                }
+                HistoryMode::CowSnapshot => {
+                    let before = wb.sheets[0].clone();
+                    wb.sheets[0].set_style(2, 0, bold);
+                    history.push_cow_batch("style_cow_snap", 0, &before, &wb.sheets[0], (0, 2, 0));
+                }
+                HistoryMode::CowCompressedAction => {
+                    let pad_count = COW_BATCH_THRESHOLD as u32 + 1;
+                    let mut keys = vec![(2u32, 0u32)];
+                    for r in 0..pad_count {
+                        keys.push((r, 6));
+                    }
+                    let before = undo::capture(&wb.sheets[0], 0, &keys);
+                    wb.sheets[0].set_style(2, 0, bold);
+                    for r in 0..pad_count {
+                        wb.sheets[0].set_style(r, 6, bold);
+                    }
+                    let deltas = undo::finish(before, &wb.sheets[0]);
+                    assert!(deltas.len() > COW_BATCH_THRESHOLD);
+                    history.push(make_action("style_cow_action", deltas, (0, 2, 0)));
+                }
+            }
+
+            // 锚点改写并重算：A3 从 SpillTail(3.0) 变为 SpillTail(10.0)
+            wb.sheets[0].set_with_dynamic_declaration(
+                0,
+                0,
+                formula("=SEQUENCE(3,1,8)"),
+                declared_dynamic,
+            );
+            recalc_all_force(&mut wb);
+            assert_eq!(wb.sheets[0].value(2, 0), Value::Number(10.0));
+            assert!(wb.sheets[0].input_state(2, 0).is_spill_tail());
+
+            // Undo/Redo 必须忽略派生值变化，且向 guard 传递空白作者输入
+            let undone = history
+                .undo_workbook(&mut wb, |_, r, c, cell| {
+                    if (r, c) == (2, 0) {
+                        cell.is_blank()
+                    } else {
+                        true
+                    }
+                })
+                .unwrap();
+            assert_eq!(
+                undone.skipped, 0,
+                "mode={mode:?} dyn={declared_dynamic}: style undo on recalculated spill tail must succeed"
+            );
+            assert_eq!(wb.sheets[0].style_of(2, 0), 0);
+            assert_eq!(wb.sheets[0].value(2, 0), Value::Number(10.0));
+            assert!(wb.sheets[0].input_state(2, 0).is_spill_tail());
+
+            let redone = history
+                .redo_workbook(&mut wb, |_, r, c, cell| {
+                    if (r, c) == (2, 0) {
+                        cell.is_blank()
+                    } else {
+                        true
+                    }
+                })
+                .unwrap();
+            assert_eq!(
+                redone.skipped, 0,
+                "mode={mode:?} dyn={declared_dynamic}: style redo on recalculated spill tail must succeed"
+            );
+            assert_eq!(wb.sheets[0].style_of(2, 0), bold);
+            assert_eq!(wb.sheets[0].value(2, 0), Value::Number(10.0));
+            assert!(wb.sheets[0].input_state(2, 0).is_spill_tail());
+
+            // 模拟对端在 A3 写入同显示值字面量 3.0：4 种历史引擎必须一致识别真实冲突并跳过 A3
+            wb.sheets[0].set(2, 0, num(3.0));
+            assert_eq!(wb.sheets[0].input_state(2, 0).origin, InputOrigin::Literal);
+            let conflict_undo = history.undo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+            assert_eq!(
+                conflict_undo.skipped, 1,
+                "mode={mode:?} dyn={declared_dynamic}: peer literal overwrite on spill tail must conflict on style undo"
+            );
+            assert_eq!(wb.sheets[0].style_of(2, 0), bold);
+            assert_eq!(wb.sheets[0].authored_input(2, 0).as_deref(), Some(&num(3.0)));
+        }
+    }
+}
+
+/// 5) 反向冲突判定：用户曾把尾格覆盖为同显示值字面量 `Literal(2.0)`，若对端已删除该字面量并重算再生为 `SpillTail(2.0)`，
+/// 4 种历史引擎在 Undo 时均必须识别归属冲突（不得把 `SpillTail(2.0)` 误判为 `Literal(2.0)`）。
+#[test]
+fn undo_conflict_rejects_regenerated_spill_tail_when_expecting_authored_literal() {
+    for mode in HistoryMode::ALL {
+        let mut wb = make_spill_workbook(true, false);
+        let mut history = UndoStack::new();
+
+        match mode {
+            HistoryMode::Tx => {
+                let tx = WorkbookTx::execute(
+                    &mut wb,
+                    TxIntent::from_cell_batch(0, vec![CellWrite::cell(1, 0, num(2.0))]),
+                    (0, 1, 0),
+                )
+                .unwrap();
+                history.push_tx(tx);
+            }
+            HistoryMode::Cells => {
+                let before = undo::capture(&wb.sheets[0], 0, &[(1, 0)]);
+                wb.sheets[0].set(1, 0, num(2.0));
+                let deltas = undo::finish(before, &wb.sheets[0]);
+                history.push(make_action("overwrite", deltas, (0, 1, 0)));
+            }
+            HistoryMode::CowSnapshot => {
+                let before = wb.sheets[0].clone();
+                wb.sheets[0].set(1, 0, num(2.0));
+                history.push_cow_batch("overwrite_cow", 0, &before, &wb.sheets[0], (0, 1, 0));
+            }
+            HistoryMode::CowCompressedAction => {
+                let pad_count = COW_BATCH_THRESHOLD as u32 + 1;
+                let mut keys = vec![(1u32, 0u32)];
+                for r in 0..pad_count {
+                    keys.push((r, 7));
+                }
+                let before = undo::capture(&wb.sheets[0], 0, &keys);
+                wb.sheets[0].set(1, 0, num(2.0));
+                for r in 0..pad_count {
+                    wb.sheets[0].set(r, 7, num(r as f64 + 1.0));
+                }
+                let deltas = undo::finish(before, &wb.sheets[0]);
+                assert!(deltas.len() > COW_BATCH_THRESHOLD);
+                history.push(make_action("overwrite_big", deltas, (0, 1, 0)));
+            }
+        }
+        recalc_all_force(&mut wb);
+        assert_eq!(wb.sheets[0].input_state(1, 0).origin, InputOrigin::Literal);
+
+        // 对端清空了 A2 并重算：A2 显示值仍是 2.0，但归属已经回到 SpillTail(2.0)
+        wb.sheets[0].remove(1, 0);
+        recalc_all_force(&mut wb);
+        assert_eq!(wb.sheets[0].value(1, 0), Value::Number(2.0));
+        assert_eq!(wb.sheets[0].input_state(1, 0).origin, InputOrigin::SpillTail);
+
+        let undone = history.undo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+        assert_eq!(
+            undone.skipped, 1,
+            "mode={mode:?}: regenerated SpillTail(2.0) must NOT satisfy expected Literal(2.0) on Undo"
+        );
+        assert_eq!(wb.sheets[0].input_state(1, 0).origin, InputOrigin::SpillTail);
+        assert_eq!(wb.sheets[0].value(1, 0), Value::Number(2.0));
+    }
+}
+
+/// 6) 压缩 `Entry::CowBatch`（`>16,384` Action 与 Snapshot）与 `Entry::Cells` 在带非零样式的溢出尾格覆盖/重做与样式冲突上的等价性。
+#[test]
+fn compressed_history_preserves_styled_spill_tail_redo_and_style_conflict_parity() {
+    for mode in [
+        HistoryMode::Cells,
+        HistoryMode::CowSnapshot,
+        HistoryMode::CowCompressedAction,
+    ] {
+        // 6a. 非零样式（bold）尾格被覆盖 -> Undo -> 重算再生 -> Redo 必须成功
+        let mut wb = make_spill_workbook(true, false);
+        let bold = bold_style(&mut wb);
+        let italic = italic_style(&mut wb);
+        wb.sheets[0].set_style(1, 0, bold);
+
+        let mut history = UndoStack::new();
+        match mode {
+            HistoryMode::Cells => {
+                let before = undo::capture(&wb.sheets[0], 0, &[(1, 0)]);
+                wb.sheets[0].set(1, 0, num(77.0));
+                let deltas = undo::finish(before, &wb.sheets[0]);
+                history.push(make_action("overwrite_styled", deltas, (0, 1, 0)));
+            }
+            HistoryMode::CowSnapshot => {
+                let before = wb.sheets[0].clone();
+                wb.sheets[0].set(1, 0, num(77.0));
+                history.push_cow_batch("overwrite_styled_cow", 0, &before, &wb.sheets[0], (0, 1, 0));
+            }
+            HistoryMode::CowCompressedAction => {
+                let pad_count = COW_BATCH_THRESHOLD as u32 + 1;
+                let mut keys = vec![(1u32, 0u32)];
+                for r in 0..pad_count {
+                    keys.push((r, 8));
+                }
+                let before = undo::capture(&wb.sheets[0], 0, &keys);
+                wb.sheets[0].set(1, 0, num(77.0));
+                for r in 0..pad_count {
+                    wb.sheets[0].set(r, 8, num(r as f64 + 1.0));
+                }
+                let deltas = undo::finish(before, &wb.sheets[0]);
+                assert!(deltas.len() > COW_BATCH_THRESHOLD);
+                history.push(make_action("overwrite_styled_big", deltas, (0, 1, 0)));
+            }
+            HistoryMode::Tx => unreachable!(),
+        }
+
+        let undone = history.undo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+        assert_eq!(undone.skipped, 0);
+        recalc_all_force(&mut wb);
+        assert_eq!(wb.sheets[0].input_state(1, 0).origin, InputOrigin::SpillTail);
+        assert_eq!(wb.sheets[0].style_of(1, 0), bold);
+
+        let redone = history.redo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+        assert_eq!(
+            redone.skipped, 0,
+            "mode={mode:?}: styled spill tail redo must succeed when style still matches"
+        );
+        assert_eq!(wb.sheets[0].input_state(1, 0).origin, InputOrigin::Literal);
+        assert_eq!(wb.sheets[0].value(1, 0), Value::Number(77.0));
+
+        // 6b. Undo 后若对端把该尾格样式改为 italic，再次 Redo 必须一致跳过（保护对端格式修改）
+        let undone2 = history.undo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+        assert_eq!(undone2.skipped, 0);
+        recalc_all_force(&mut wb);
+        wb.sheets[0].set_style(1, 0, italic);
+        let redone2 = history.redo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+        assert_eq!(
+            redone2.skipped, 1,
+            "mode={mode:?}: peer style change on regenerated spill tail must conflict on redo"
+        );
+        assert_eq!(wb.sheets[0].input_state(1, 0).origin, InputOrigin::SpillTail);
+        assert_eq!(wb.sheets[0].style_of(1, 0), italic);
+    }
+}

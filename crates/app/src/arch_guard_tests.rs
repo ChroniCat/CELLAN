@@ -24,6 +24,9 @@
 //!    - 已退场的 `ParkedDoc` 符号全仓生产代码 0 容忍回流（统一走 `doc_session::{DocSession, DocCore, DocState}`）；
 //!    - `SheetApp` 顶层字段上限锁定 `<= 28`，冻结 9 个 `DocCore` 投影字段 1:1 对齐且禁止新增散装顶层字段；
 //!    - 锁定既有 85 个存量 `impl SheetApp` 文件，并禁止任何新文件及 `doc_session.rs`/`app_state.rs` 生产代码引用 `SheetApp`。
+//! 4. **M5.1 G4 协作广播派生值误用守卫**（全局 0 容忍棘轮）：
+//!    - 协作广播路径（`local_set(` / `local_set_shared(` 调用处及其所在作用域/绑定来源）禁止使用裸 `.get(r, c)` /
+//!      `.get_view(r, c)` / `Sheet::get(...)` 等绕过 `authored_input(` / `input_state(` 读取单元格，防止派生溢出缓存泄漏上线。
 //!
 //! ## 棘轮收紧机制（Ratchet）
 //! - 存量**只减不增**：未登记的新文件默认上限为 `0`，任意文件超上限立即失败并打印全部
@@ -1612,6 +1615,268 @@ fn find_parked_doc_ident_hits(parsed: &ParsedSource<'_>) -> Vec<Hit> {
         .collect()
 }
 
+/// 判定从 `idx` 开始的 token 序列是否为裸单元格读取：
+/// - 双参数方法调用 `.get(r, c)` / `.get_view(r, c)`（排除 1 参数的 `sheets.get(si)` / `styles.get(id)` / `map.get(&k)`）；
+/// - UFCS 形式 `Sheet::get(...)` / `Sheet::get_view(...)`。
+/// 若 `include_value_reads` 为 true，则同时检出 `.value(r, c)` / `.value_ref(r, c)`（仅用于跟踪 `local_set` 单元格实参来源）。
+fn match_raw_cell_read_at(
+    tokens: &[Token<'_>],
+    idx: usize,
+    include_value_reads: bool,
+) -> Option<(usize, usize, &'static str)> {
+    if idx + 2 < tokens.len()
+        && tokens[idx].kind == TokenKind::Dot
+        && tokens[idx + 2].kind == TokenKind::Open(Delim::Paren)
+    {
+        if let TokenKind::Ident(method) = tokens[idx + 1].kind {
+            let matched = match method {
+                "get" => Some(".get(r, c)"),
+                "get_view" => Some(".get_view(r, c)"),
+                "value" if include_value_reads => Some(".value(r, c)"),
+                "value_ref" if include_value_reads => Some(".value_ref(r, c)"),
+                _ => None,
+            };
+            if let Some(detail) = matched {
+                if let Some((arg_count, close_idx)) = count_call_args(tokens, idx + 2) {
+                    if arg_count == 2 {
+                        return Some((tokens[idx + 1].line, tokens[close_idx].line, detail));
+                    }
+                }
+            }
+        }
+    }
+    if idx + 3 < tokens.len()
+        && tokens[idx].kind == TokenKind::Ident("Sheet")
+        && tokens[idx + 1].kind == TokenKind::ColonColon
+        && tokens[idx + 3].kind == TokenKind::Open(Delim::Paren)
+    {
+        if let TokenKind::Ident(method) = tokens[idx + 2].kind {
+            let matched = match method {
+                "get" => Some("Sheet::get(...)"),
+                "get_view" => Some("Sheet::get_view(...)"),
+                "value" if include_value_reads => Some("Sheet::value(...)"),
+                "value_ref" if include_value_reads => Some("Sheet::value_ref(...)"),
+                _ => None,
+            };
+            if let Some(detail) = matched {
+                if let Some((_, close_idx)) = count_call_args(tokens, idx + 3) {
+                    return Some((tokens[idx].line, tokens[close_idx].line, detail));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 从 `local_set(_, _, _, cell_arg)` 第 4 实参中提取可能绑定单元格数据的局部变量名。
+fn extract_cell_arg_idents<'a>(arg_tokens: &[Token<'a>]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    for (idx, tok) in arg_tokens.iter().enumerate() {
+        let TokenKind::Ident(name) = tok.kind else {
+            continue;
+        };
+        if matches!(
+            name,
+            "blank" | "Cell" | "Value" | "Some" | "None" | "Ok" | "Err" | "Default" | "self"
+                | "true" | "false" | "if" | "else" | "match" | "let" | "ref" | "mut"
+        ) {
+            continue;
+        }
+        let prev_is_member_or_path = idx > 0
+            && matches!(arg_tokens[idx - 1].kind, TokenKind::Dot | TokenKind::ColonColon);
+        let next_is_call_or_path = arg_tokens
+            .get(idx + 1)
+            .is_some_and(|t| matches!(t.kind, TokenKind::Open(Delim::Paren) | TokenKind::ColonColon));
+        if !prev_is_member_or_path && !next_is_call_or_path && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// G4 词法检查器：检出协作广播路径（`local_set(` / `local_set_shared(`）附近绕过
+/// `authored_input(` / `input_state(` 的裸单元格读取（双参数 `.get(r, c)` / `.get_view(r, c)` /
+/// `Sheet::get(...)` 等）。
+///
+/// 返回 `(扫描到的生产 local_set/local_set_shared 调用数, 违规命中列表)`：
+/// 1. 直接扫描第 4 实参表达式内的裸单元格读取（支持跨行链式调用）；
+/// 2. 沿当前函数体回溯第 4 实参局部变量的 `let [mut] <var> = ...;` 初始化表达式（允许跨语句/跨嵌套块）；
+/// 3. 扫描当前活跃作用域路径（内层块及紧邻父块头部，跳过已闭合的无关兄弟块，限制在 25 行窗口且不跨函数边界），
+///    捕获 `if let Some(c) = sh.get(r, c) { peer.local_set(..., &c); }` 与 `match sh.get(r, c)` 等写法。
+fn find_collab_broadcast_raw_get_hits(parsed: &ParsedSource<'_>) -> (usize, Vec<Hit>) {
+    #[derive(Clone, Copy)]
+    struct BraceScope {
+        open_idx: usize,
+        is_fn: bool,
+    }
+
+    let tokens = &parsed.tokens;
+    let mut brace_stack: Vec<BraceScope> = Vec::new();
+    let mut paren_depth = 0usize;
+    let mut pending_fn_depth: Option<usize> = None;
+    let mut local_set_sites = 0usize;
+    let mut hits: Vec<Hit> = Vec::new();
+    let mut seen: HashSet<(usize, &'static str)> = HashSet::new();
+
+    let mut record_hit = |start_line: usize, end_line: usize, detail: &'static str, call_line: usize| {
+        if parsed.has_allow_tag_in_span(start_line, end_line, "collab-raw-get")
+            || parsed.has_allow_tag(call_line, "collab-raw-get")
+        {
+            return;
+        }
+        if seen.insert((start_line, detail)) {
+            hits.push(Hit {
+                line: start_line,
+                end_line,
+                detail: format!("{detail} near collab local_set (L{call_line})"),
+            });
+        }
+    };
+
+    for i in 0..tokens.len() {
+        match tokens[i].kind {
+            TokenKind::Open(Delim::Paren | Delim::Bracket) => {
+                paren_depth += 1;
+            }
+            TokenKind::Close(Delim::Paren | Delim::Bracket) => {
+                paren_depth = paren_depth.saturating_sub(1);
+            }
+            TokenKind::Ident("fn")
+                if paren_depth == 0
+                    && matches!(tokens.get(i + 1).map(|t| t.kind), Some(TokenKind::Ident(_))) =>
+            {
+                pending_fn_depth = Some(brace_stack.len());
+            }
+            TokenKind::Semi if paren_depth == 0 => {
+                if pending_fn_depth == Some(brace_stack.len()) {
+                    pending_fn_depth = None;
+                }
+            }
+            TokenKind::Open(Delim::Brace) => {
+                let is_fn = paren_depth == 0 && pending_fn_depth == Some(brace_stack.len());
+                if is_fn {
+                    pending_fn_depth = None;
+                }
+                brace_stack.push(BraceScope { open_idx: i, is_fn });
+            }
+            TokenKind::Close(Delim::Brace) => {
+                brace_stack.pop();
+            }
+            _ => {}
+        }
+
+        // Match `.local_set(sheet, row, col, cell)` or `.local_set_shared(sheet, row, col, cell)`.
+        if i + 2 >= tokens.len()
+            || tokens[i].kind != TokenKind::Dot
+            || !matches!(
+                tokens[i + 1].kind,
+                TokenKind::Ident("local_set" | "local_set_shared")
+            )
+            || tokens[i + 2].kind != TokenKind::Open(Delim::Paren)
+        {
+            continue;
+        }
+        let Some((arg_count, close_idx)) = count_call_args(tokens, i + 2) else {
+            continue;
+        };
+        if arg_count != 4 {
+            continue;
+        }
+        local_set_sites += 1;
+        let call_line = tokens[i + 1].line;
+        let args = split_top_level_commas(&tokens[i + 3..close_idx]);
+        if args.len() != 4 {
+            continue;
+        }
+        let cell_arg = args[3];
+
+        // 1) Inline check inside the 4th argument expression.
+        for k in 0..cell_arg.len() {
+            if let Some((s, e, detail)) = match_raw_cell_read_at(cell_arg, k, true) {
+                record_hit(s, e, detail, call_line);
+            }
+        }
+
+        // Determine enclosing function body start (never cross function boundaries).
+        let fn_start = brace_stack
+            .iter()
+            .rev()
+            .find(|b| b.is_fn)
+            .map(|b| b.open_idx + 1)
+            .unwrap_or(0);
+
+        // 2) Trace `let [mut] <var> ... = <init>;` bindings for identifiers referenced in `cell_arg`.
+        let arg_idents = extract_cell_arg_idents(cell_arg);
+        if !arg_idents.is_empty() {
+            let mut k = fn_start;
+            while k < i {
+                if tokens[k].kind == TokenKind::Ident("let") {
+                    let mut name_idx = k + 1;
+                    if tokens.get(name_idx).map(|t| t.kind) == Some(TokenKind::Ident("mut")) {
+                        name_idx += 1;
+                    }
+                    if let Some(Token {
+                        kind: TokenKind::Ident(bound),
+                        ..
+                    }) = tokens.get(name_idx)
+                    {
+                        if arg_idents.contains(bound) {
+                            let stmt_end = skip_until_semi(tokens, name_idx + 1).min(i);
+                            for m in (name_idx + 1)..stmt_end {
+                                if let Some((s, e, detail)) = match_raw_cell_read_at(tokens, m, true)
+                                {
+                                    record_hit(s, e, detail, call_line);
+                                }
+                            }
+                        }
+                    }
+                }
+                k += 1;
+            }
+        }
+
+        // 3) Scan active enclosing block(s) preceding `local_set` (skipping already-closed sibling blocks).
+        let active_start = if let Some(inner) = brace_stack.last() {
+            let parent = if !inner.is_fn && brace_stack.len() >= 2 {
+                let p = brace_stack[brace_stack.len() - 2];
+                if p.open_idx + 1 >= fn_start
+                    && tokens[p.open_idx].line + 25 >= call_line
+                {
+                    p.open_idx + 1
+                } else {
+                    inner.open_idx + 1
+                }
+            } else {
+                inner.open_idx + 1
+            };
+            parent.max(fn_start)
+        } else {
+            fn_start
+        };
+        let min_line = call_line.saturating_sub(25);
+        let mut k = active_start;
+        while k < i {
+            if tokens[k].kind == TokenKind::Open(Delim::Brace) {
+                if let Some(close) = find_matching_close(tokens, k) {
+                    if close < i {
+                        // Skip closed sibling block before `local_set`.
+                        k = close + 1;
+                        continue;
+                    }
+                }
+            }
+            if tokens[k].line >= min_line {
+                if let Some((s, e, detail)) = match_raw_cell_read_at(tokens, k, false) {
+                    record_hit(s, e, detail, call_line);
+                }
+            }
+            k += 1;
+        }
+    }
+
+    (local_set_sites, hits)
+}
+
 // ============================================================================
 // 4. Generic Ratchet Baseline Engine
 // ============================================================================
@@ -3016,6 +3281,65 @@ fn sync_hello_bool_flag_governance_ratchet() {
 }
 
 // ============================================================================
+// 8c. M5.1 G4 Derived-Value Misuse Guardrail (Collab Broadcast Authored Input)
+// ============================================================================
+
+/// G4 协作广播裸 `.get(r, c)` 存量基线（全部生产广播路径已迁移至 `authored_input(` / `input_state(`，全局 0 容忍）。
+const COLLAB_BROADCAST_RAW_GET_BASELINE: &[(&str, usize)] = &[];
+
+#[test]
+fn collab_broadcast_must_use_authored_input_ratchet() {
+    let root = repo_root();
+    let app_src = root.join("crates/app/src");
+    let mut files = Vec::new();
+    collect_rs_files(&app_src, &mut files);
+    assert!(
+        !files.is_empty(),
+        "expected Rust sources under {}",
+        app_src.display()
+    );
+
+    let mut observed = Vec::new();
+    let mut total_local_set_sites = 0usize;
+
+    for path in files {
+        let rel = rel_posix(&root, &path);
+        if is_test_only_file(&rel) {
+            continue;
+        }
+        let content = fs::read_to_string(&path).expect("read app rs file");
+        if !content.contains("local_set") {
+            continue;
+        }
+        let parsed = parse_production_source(&content);
+        let (sites, hits) = find_collab_broadcast_raw_get_hits(&parsed);
+        total_local_set_sites += sites;
+        if !hits.is_empty() {
+            observed.push(FileHits {
+                rel,
+                entries: hits
+                    .into_iter()
+                    .map(|h| {
+                        let snip = parsed.snippet(h.line).to_owned();
+                        (h.line, h.detail, snip)
+                    })
+                    .collect(),
+            });
+        }
+    }
+
+    assert!(
+        total_local_set_sites >= 8,
+        "G4 守卫预期扫描到全仓 >= 8 处生产 local_set/local_set_shared 协作广播入口，实际仅 {total_local_set_sites}"
+    );
+    enforce_ratchet(
+        "collab_broadcast_raw_get_prod",
+        COLLAB_BROADCAST_RAW_GET_BASELINE,
+        &observed,
+    );
+}
+
+// ============================================================================
 // 9. Parser, Matcher & Ratchet Engine Self-Tests
 // ============================================================================
 
@@ -3118,6 +3442,80 @@ fn sample_mutations(sh: &mut Sheet, app: &mut SheetApp, path: &std::path::Path) 
 
     let display_hits = find_bare_value_display_hits(&parsed);
     assert_eq!(display_hits.len(), 3, "expected 3 multiline bare Value::display hits (ignoring Path::display), got {display_hits:?}");
+
+    // G4 collab broadcast raw `.get(r, c)` / `.get_view(r, c)` / `Sheet::get(...)` detection.
+    let g4_src = r#"
+fn safe_broadcasts(wb: &Workbook, peer: &mut Peer, si: usize, r: u32, c: u32) {
+    let blank = Cell::default();
+    if let Some(sh) = wb.sheets.get(si) {
+        let cell = sh.authored_input(r, c);
+        peer.local_set_shared(si, r, c, cell.as_deref().unwrap_or(&blank));
+        let st = sh.input_state(r, c);
+        peer.local_set(si, r, c, st.input.as_deref().unwrap_or(&blank));
+    }
+    let literal = Cell { value: Value::Number(1.0), formula: None };
+    peer.local_set(si, r, c, &literal);
+}
+
+fn bad_inline_and_binding(wb: &Workbook, peer: &mut Peer, si: usize, r: u32, c: u32) {
+    let blank = Cell::default();
+    let sh = wb.sheet(si);
+    let _ = peer.local_set(
+        si,
+        r,
+        c,
+        sh
+            .get(
+                r,
+                c,
+            )
+            .as_deref()
+            .unwrap_or(&blank),
+    );
+    let leaked = sh.get(r, c).map(|v| v.into_owned()).unwrap_or_default();
+    if let Some(p) = Some(peer) {
+        let _ = p.local_set_shared(si, r, c, &leaked);
+    }
+}
+
+fn bad_parent_scope_and_ufcs(sh: &Sheet, peer: &mut Peer, si: usize, r: u32, c: u32) {
+    if let Some(raw) = Sheet::get(sh, r, c) {
+        let _ = peer.local_set(si, r, c, raw.as_ref());
+    }
+    let v = sh.get_view(r, c).map(|x| x.to_cell()).unwrap_or_default();
+    let _ = peer.local_set(si, r, c, &v);
+}
+
+fn allow_comment_vs_string_spoof(sh: &Sheet, peer: &mut Peer, si: usize, r: u32, c: u32) {
+    let allowed = sh.get(r, c).unwrap_or_default(); // arch-allow: collab-raw-get
+    let _ = peer.local_set(si, r, c, &allowed);
+    let _spoof = "arch-allow: collab-raw-get";
+    let bad = sh.get(r, c).unwrap_or_default();
+    let _ = peer.local_set(si, r, c, &bad);
+}
+
+fn closed_sibling_block_not_flagged(sh: &Sheet, peer: &mut Peer, si: usize, r: u32, c: u32, flag: bool) {
+    if flag {
+        let _display_only = sh.get(r, c);
+    }
+    let safe = sh.authored_input(r, c).map(|v| v.into_owned()).unwrap_or_default();
+    let _ = peer.local_set(si, r, c, &safe);
+}
+
+#[cfg(test)]
+fn test_only_raw_get(sh: &Sheet, peer: &mut Peer, si: usize, r: u32, c: u32) {
+    let raw = sh.get(r, c).unwrap_or_default();
+    let _ = peer.local_set(si, r, c, &raw);
+}
+"#;
+    let g4_parsed = parse_production_source(g4_src);
+    let (g4_sites, g4_hits) = find_collab_broadcast_raw_get_hits(&g4_parsed);
+    assert_eq!(g4_sites, 10, "expected 10 production local_set/local_set_shared sites (excluding #[cfg(test)]), got {g4_sites}");
+    assert_eq!(
+        g4_hits.len(),
+        5,
+        "expected 5 G4 violations (multiline inline .get, parent-scope let .get, Sheet::get in if-let header, .get_view, and string-spoofed .get), got {g4_hits:?}"
+    );
 }
 
 #[test]
