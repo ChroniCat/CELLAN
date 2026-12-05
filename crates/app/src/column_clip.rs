@@ -424,6 +424,16 @@ impl SheetApp {
                 return;
             }
         };
+        if !self.paste_formats_allowed(si, |sheet, _| {
+            changes.iter().any(|d| {
+                let runs = if policy.strips_rich_text() { None } else {
+                    copied.sheet(0).rich.get(&(d.row, first + (d.col - dest)))
+                };
+                d.before_style != d.after_style || sheet.rich.get(&(d.row, d.col)) != runs
+            })
+        }) {
+            return;
+        }
         self.editor.last_paste = None;
         let count = changes.len();
         if count > 0 || carry_cf || carry_dv {

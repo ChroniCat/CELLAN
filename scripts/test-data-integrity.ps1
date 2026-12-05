@@ -29,6 +29,7 @@ try {
     }
 
     Invoke-RequiredTests @("-p", "sheetcore", "--lib") @(
+        "m41_rebase_keeps_conflicting_and_untargeted_spills_owned",
         "retiring_anchor_with_literal_and_style_tail_writes_replays_in_either_order",
         "manual_cut_keeps_cached_formula_results_on_wire_and_through_undo",
         "native_xlsb_import_reads_brt_calc_prop_full_precision")
@@ -54,11 +55,36 @@ try {
         "cat3_biff8_lossy_overwrite_incomplete_stream_and_inplace_guard_preserve_original_bytes",
         "cat2_xlsx_imported_pivot_structural_location_sync_and_page_fields_s0_s1_s2_s3")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "m41_integrity") @(
+        "m41_ordinary_spill_clear_all_restores_tail_style",
+        "m41_spill_style_history_ignores_recalc_but_respects_literal_conflicts",
+        "m41_rebased_spill_replacement_survives_manual_save_and_recalc",
         "m41_spill_save_after_clear",
         "m41_spill_undo_batch")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "m4_cross_invariants") @(
         "m4_core_spill_blank_noop_clear_all_blocker_undo_and_foreign_dynamic_roundtrip")
     Invoke-RequiredTests @("-p", "app", "--no-default-features", "--features", "glow", "--bin", "app") @(
+        "m41_replace_disconnect_host_leave",
+        "m41_replace_disconnect_guest_leave",
+        "m41_replace_disconnect_guest_navigation",
+        "m41_replace_disconnect_parked_tab_close",
+        "m41_replace_disconnect_direct_window_drop",
+        "m41_replace_disconnect_active_tab_close",
+        "m41_replace_disconnect_host_after_ui_queue_drained",
+        "m41_replace_spill_tail_undo_restores_formula_ownership",
+        "m41_replace_does_not_overwrite_a_concurrent_same_value_spill_edit",
+        "m41_paste_permission_format_only_respects_locked_hidden_cells",
+        "m41_paste_permission_wps_width_change_is_checked_before_cell_writes",
+        "m41_paste_permission_sparse_styles_use_effective_cross_book_ids",
+        "m41_edit_and_sort_broadcast_only_authored_spill_inputs",
+        "m41_paste_permission_dense_rejects_batch_but_allows_values_and_same_styles",
+        "m41_paste_permission_special_checks_actual_format_and_skipped_blanks",
+        "m41_paste_permission_deferred_and_streaming_do_not_clear_before_denial",
+        "m41_paste_permission_wps_and_badge_keep_the_accepted_paste",
+        "m41_paste_permission_external_formats_do_not_commit_cells_or_merges",
+        "m41_paste_permission_cut_checks_source_format_before_clearing",
+        "m41_paste_permission_merge_only_change_is_atomic",
+        "m41_paste_permission_rich_only_change_requires_format_cells",
+        "m41_paste_permission_whole_column_checks_the_changed_styles",
         "m41_ai_cross_sheet_denial_leaves_live_room_and_style_pool_untouched",
         "m41_ai_checks_value_and_format_permissions_per_target",
         "m41_ai_tab_preflight_preserves_pending_user_edit",

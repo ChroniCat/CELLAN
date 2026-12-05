@@ -1251,6 +1251,13 @@ impl Sheet {
         if self.spilled.contains(&CellRef::new(r, c)) { None } else { self.get(r, c) }
     }
 
+    /// An empty collaboration input acknowledges an absent user value. It must
+    /// not evict a generated result, especially when automatic calculation is off.
+    #[inline]
+    pub fn is_redundant_spill_clear(&self, r: u32, c: u32, input: &Cell) -> bool {
+        input.is_blank() && self.spilled.contains(&CellRef::new(r, c))
+    }
+
     #[inline]
     pub fn get_view(&self, r: u32, c: u32) -> Option<CellView<'_>> {
         self.cells.get_view(r, c)
@@ -1404,7 +1411,9 @@ impl Sheet {
     /// metadata invariants as user edits (`spilled`, dynamic declarations, rich
     /// text, BIFF projections, `cleared`, `edited`, and `formula_revision`).
     pub(crate) fn apply_collab_cell(&mut self, r: u32, c: u32, cell: Cell) {
-        self.set(r, c, cell);
+        if !self.is_redundant_spill_clear(r, c, &cell) {
+            self.set(r, c, cell);
+        }
     }
 
     /// A cached dynamic array rectangle can still include a user input if
@@ -2034,6 +2043,9 @@ impl Sheet {
         conflicts.dedup();
         result.spilled = self.spilled.iter().copied().filter(|k|
             !hit(*k) || conflicts.binary_search(&(k.row,k.col)).is_ok()).collect();
+        // Search snapshots omit spill ownership, so staged writes cannot flag
+        // a blocker until we know which live tails survived conflict filtering.
+        result.spill_tail_overwritten |= result.spilled.len() < self.spilled.len();
         Some(conflicts)
     }
 
@@ -3048,6 +3060,38 @@ mod tests {
         assert!(!sh.spilled.ptr_eq(&snap.spilled));
         assert!(!sh.spilled.contains(&CellRef::new(5, 1)));
         assert!(snap.spilled.contains(&CellRef::new(5, 1)));
+    }
+
+    #[test]
+    fn m41_rebase_keeps_conflicting_and_untargeted_spills_owned() {
+        let mut sh = Sheet::new("Rebase");
+        let mut styles = crate::style::StyleTable::new();
+        for row in 1..=3 {
+            sh.set(row, 0, Cell { value: Value::Number(2.0), formula: None });
+        }
+        sh.spilled.insert(CellRef::new(1, 0));
+        sh.spilled.insert(CellRef::new(2, 0));
+        let before = sh.search_snapshot();
+        let mut result = before.search_snapshot();
+        let targets = [(1, 0), (3, 0)];
+        for &(row, col) in &targets {
+            result.set(row, col, Cell { value: Value::Number(77.0), formula: None });
+        }
+        let old_styles = styles.clone();
+        let mut style = styles.get(0).clone();
+        style.format = "#,##0.00".into();
+        sh.set_style(1, 0, styles.intern(style));
+        let conflicts = sh.rebase_replacement(
+            &before, &mut result, &targets, true, &styles, &old_styles,
+        ).unwrap();
+        assert_eq!(conflicts, vec![(1, 0)]);
+        sh.take_row_changes(&mut result);
+        assert!(!sh.spill_tail_overwritten);
+        for row in 1..=2 {
+            assert!(sh.spilled.contains(&CellRef::new(row, 0)));
+            assert_eq!(sh.value(row, 0), Value::Number(2.0));
+        }
+        assert_eq!(sh.value(3, 0), Value::Number(77.0));
     }
 
     #[test]

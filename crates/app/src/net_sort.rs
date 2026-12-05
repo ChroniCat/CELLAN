@@ -285,7 +285,7 @@ pub(crate) fn from_sheet(
             let style = styles
                 .entry(sh.style_of(r, c))
                 .or_insert_with_key(|id| Arc::new(palette.get(*id).clone()));
-            let cell = sh.get(r, c);
+            let cell = sh.authored_input(r, c);
             (
                 cell.as_deref().map_or(ValueWire::Empty, |v| (&v.value).into()),
                 cell.as_deref().and_then(|v| v.formula.clone()),

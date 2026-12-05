@@ -1023,6 +1023,11 @@ impl SheetApp {
         for op in &batch.ops {
             if !peer.apply_shared(op.clone()) { continue; }
             let cell = sheetcore::Cell { value: (&op.value).into(), formula: op.formula.as_deref().map(Into::into) };
+            // A blank wire input is already satisfied by a live generated tail.
+            // Keep its cache even in manual calculation; styles replay below.
+            if sh.is_redundant_spill_clear(op.row, op.col, &cell) {
+                continue;
+            }
             if sample.len() < sheetcore::revision::MAX_CELLS {
                 let old = sh.get(op.row,op.col).map(|c| c.into_owned()).unwrap_or_default();
                 sample.push(sheetcore::revision::Change { r: op.row, c: op.col,
@@ -1083,7 +1088,7 @@ impl SheetApp {
         let mut style_cache: std::collections::HashMap<u16, sheetcore::style::CellStyle> =
             std::collections::HashMap::new();
         for (r,c,style) in cells {
-            let cell = sh.get(r, c);
+            let cell = sh.authored_input(r, c);
             ops.push(peer.local_set_shared(sheet, r, c, cell.as_deref().unwrap_or(&blank)));
             if style {
                 let sid = sh.style_of(r, c);

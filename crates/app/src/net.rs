@@ -218,6 +218,10 @@ pub enum NetEvent {
     Error(String),
 }
 
+// A channel with no possible messages acts as a countdown. The waiting thread
+// wakes when every writer has flushed its earlier frames or its queue has closed.
+type FlushGuard = Sender<std::convert::Infallible>;
+
 enum Cmd {
     Broadcast(String),
     BroadcastMsg(Msg),
@@ -230,6 +234,7 @@ enum Cmd {
     SendTo(u32, String),
     SendPrepared(u32, Arc<sheetcore::wire::PreparedPayload>),
     PumpUpdate,
+    Flush(FlushGuard),
     Stop,
 }
 
@@ -377,6 +382,7 @@ enum LiveFrame {
     Prepared(Arc<sheetcore::wire::PreparedPayload>),
     Sort(Arc<SortBatch>),
     Correction(Arc<SortCorrection>),
+    Flush(FlushGuard),
     PumpUpdate,
 }
 
@@ -2800,6 +2806,7 @@ impl HostOutput {
 }
 
 struct GuestSend {
+    last_cell_ts: u64,
     sess: sheetcore::wire::Session,
     batch_ops: bool,
     sort_permutation: bool,
@@ -6259,6 +6266,24 @@ impl Net {
         }
     }
 
+    /// Voluntary exit only. A drained UI queue can still have work in the
+    /// dispatcher and per-peer socket writers. One timeout covers the entire
+    /// room, without holding any locks or waiting for a peer's UI to run.
+    pub(crate) fn shutdown_after_flush(&self) {
+        if self.alive.load(Ordering::Acquire) && self.is_live() {
+            let (guard, finished) = channel();
+            if self.cmd.send(Cmd::Flush(guard)).is_ok()
+                && matches!(
+                    finished.recv_timeout(Duration::from_secs(2)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                )
+            {
+                eprintln!("[net] timed out flushing pending edits on session exit");
+            }
+        }
+        self.shutdown();
+    }
+
     pub fn shutdown(&self) {
         if !self.alive.swap(false, Ordering::SeqCst) {
             return;
@@ -6558,6 +6583,14 @@ fn host_initialized(
                         let target = roster.lock().unwrap_or_else(|e| e.into_inner()).sender_of(target_site);
                         if let Some(tx) = target {
                             let _ = tx.send_prepared(prepared);
+                        }
+                    }
+                    Cmd::Flush(guard) => {
+                        // Deliver commands ahead of this marker have already handed
+                        // their frames to these FIFO queues. Never wait on the dispatcher.
+                        let peers = lock_unpoison(&roster).all_senders();
+                        for peer in peers {
+                            let _ = peer.tx.send(LiveFrame::Flush(guard.clone()));
                         }
                     }
                     Cmd::Stop => break,
@@ -6881,6 +6914,11 @@ fn host_initialized(
                                                 && send_line(serde_json::to_string(&Msg::SortRepairDone { first_ts:correction.batch.plan.first_ts }).unwrap())
                                         }
                                         LiveFrame::Sort(batch) => send_sort(&batch, write_sort.load(Ordering::Acquire), false, true, &ack_rx, send_line),
+                                        LiveFrame::Flush(guard) => {
+                                            let ok = lock_unpoison(&write_out).writer.flush().is_ok();
+                                            drop(guard);
+                                            ok
+                                        }
                                         LiveFrame::PumpUpdate => true,
                                     };
                                     if !ok {
@@ -9486,6 +9524,9 @@ fn join_session(
     let min_saved_wm_for_reader = min_saved_watermark.clone();
     let acked_op_ts = Arc::new(AtomicU64::new(0));
     let acked_op_ts_for_reader = acked_op_ts.clone();
+    let acked_op_ts_for_writer = acked_op_ts.clone();
+    let pending_exit: Arc<Mutex<Option<(u64, FlushGuard)>>> = Default::default();
+    let pending_exit_for_writer = pending_exit.clone();
     let connected_room_id = Arc::new(Mutex::new(String::new()));
     let connected_room_id_for_reader = connected_room_id.clone();
     let connected_doc_title = Arc::new(Mutex::new(String::new()));
@@ -9524,6 +9565,7 @@ fn join_session(
                         Cmd::SharedCells(ops) => {
                             let mut session = send_sess.lock().unwrap_or_else(|e| e.into_inner());
                             if let (Some(gs), Some(w)) = (session.as_mut(), writer.lock().unwrap_or_else(|e| e.into_inner()).as_mut()) {
+                                gs.last_cell_ts = ops.iter().map(|op| op.ts).max().unwrap_or(gs.last_cell_ts);
                                 send_guest_shared_ops(gs, w, &ops);
                             }
                         }
@@ -9623,6 +9665,21 @@ fn join_session(
                             let mut session = send_sess.lock().unwrap_or_else(|e| e.into_inner());
                             if let (Some(gs), Some(w)) = (session.as_mut(), writer.lock().unwrap_or_else(|e| e.into_inner()).as_mut()) {
                                 let _ = gs.write_prepared_opt(w, &prepared, flush_now);
+                            }
+                        }
+                        Cmd::Flush(guard) => {
+                            // A local flush alone can lose the final TCP frames when
+                            // closing with unread replies. Keep the same bounded guard
+                            // until the host acknowledges the last batch. Register and
+                            // check under one lock so a racing watermark cannot be lost.
+                            let session = lock_unpoison(&send_sess);
+                            if let (Some(gs), Some(w)) = (session.as_ref(), lock_unpoison(&writer).as_mut()) {
+                                if w.flush().is_ok() {
+                                    let mut pending = lock_unpoison(&pending_exit_for_writer);
+                                    if gs.last_cell_ts > acked_op_ts_for_writer.load(Ordering::Acquire) {
+                                        *pending = Some((gs.last_cell_ts, guard));
+                                    }
+                                }
                             }
                         }
                         Cmd::PumpUpdate => {}
@@ -10109,6 +10166,7 @@ fn join_session(
                             }
                             if let Some(se) = pending_sender.take() {
                                 *send_sess.lock().unwrap_or_else(|e| e.into_inner()) = Some(GuestSend {
+                                    last_cell_ts: 0,
                                     sess: se,
                                     batch_ops: caps.batch_ops,
                                     sort_permutation: caps.sort_permutation,
@@ -10264,6 +10322,10 @@ fn join_session(
                         Msg::Watermark { seq, structure_revision, ack_site, ack_ts } => {
                             if ack_site == site && ack_ts > 0 {
                                 acked_op_ts_for_reader.fetch_max(ack_ts, Ordering::AcqRel);
+                                let mut pending = lock_unpoison(&pending_exit);
+                                if pending.as_ref().is_some_and(|(ts, _)| ack_ts >= *ts) {
+                                    pending.take();
+                                }
                             }
                             last_wm_for_reader.fetch_max(seq, Ordering::AcqRel);
                             if synced_once && !conn_room_id.is_empty() {
@@ -10713,6 +10775,7 @@ fn join_session(
                 connected_flag.store(false, Ordering::SeqCst);
                 *writer.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 *send_sess.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                lock_unpoison(&pending_exit).take();
                 {
                     let (lock, cvar) = &*guest_low_prio_for_reader;
                     let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -13524,6 +13587,7 @@ mod integrity_tests {
         for binary_v3 in [false, true] {
             let (_ack_tx, ack_rx) = channel();
             let mut gs = GuestSend {
+                last_cell_ts: 0,
                 sess: sheetcore::wire::Session::client_side(&room, b"fb-conn"),
                 batch_ops: true,
                 sort_permutation: true,

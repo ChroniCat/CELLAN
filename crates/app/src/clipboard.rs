@@ -1,6 +1,8 @@
 //! Internal clipboard snapshots, ownership and source selection.
 
 mod copy;
+mod format_access;
+pub(crate) use format_access::projected_style as paste_style;
 mod room_paste;
 pub(crate) use room_paste::QueuedPaste;
 mod rules;
@@ -20,7 +22,10 @@ mod regression_tests;
 pub(super) use sparse::{BackgroundPaste, PasteRows};
 
 use crate::{SheetApp, office_clipboard};
-use sheetcore::{Cell, Workbook};
+use sheetcore::{Cell, Sheet, Workbook};
+use sheetcore::protection::ProtOp;
+use sheetcore::style::StyleTable;
+use sheetcore::transfer::{AttributeTransferMode as Mode, CellTransferPlan, MappedRows};
 
 /// 内部剪贴板：整块格子 + 样式号
 #[derive(Clone)]
@@ -168,28 +173,36 @@ impl PasteDeclarations {
         })
     }
 
-    pub(crate) fn apply_option_runs(
-        &self, wb: &mut Workbook, si: usize, rows: &PasteRows, col: u32, width: u32, mode: u8,
-    ) {
-        use sheetcore::transfer::{CellTransferPlan, CellTransferPolicy, SourceAxis, TransferOpKind};
-        let Some(runs) = &self.runs else { return };
+    pub(crate) fn option_runs(
+        &self, si: usize, rows: &MappedRows, col: u32, width: u32, mode: u8,
+    ) -> Option<(CellTransferPlan, &sheetcore::transfer::CopiedRuns)> {
+        use sheetcore::transfer::{CellTransferPolicy, SourceAxis, TransferOpKind};
+        let runs = self.runs.as_ref()?;
         let op = match mode {
             0 | 4 | 6 | 8 => TransferOpKind::PasteAll,
             1 => TransferOpKind::PasteValues,
             2 => TransferOpKind::PasteFormulas,
             5 => TransferOpKind::PasteValuesAndNumberFormats,
             7 => TransferOpKind::PasteAllExceptBorders,
-            _ => return,
+            _ => return None,
         };
         let (h, w) = if mode == 4 { (self.tile.1, self.tile.0) } else { self.tile };
         let plan = CellTransferPlan::new(
             CellTransferPolicy::for_op(op), None, si,
             SourceAxis::Contiguous { start: 0, len: self.tile.0 },
             SourceAxis::Contiguous { start: 0, len: self.tile.1 },
-            h, w, rows.as_mapped().len() / h, width / w, rows.as_mapped().clone(),
+            h, w, rows.len() / h, width / w, rows.clone(),
             col, mode == 4, false, None,
         );
-        plan.apply_copied_runs(wb, runs);
+        Some((plan, runs))
+    }
+
+    pub(crate) fn apply_option_runs(
+        &self, wb: &mut Workbook, si: usize, rows: &PasteRows, col: u32, width: u32, mode: u8,
+    ) {
+        if let Some((plan, runs)) = self.option_runs(si, rows.as_mapped(), col, width, mode) {
+            plan.apply_copied_runs(wb, runs);
+        }
     }
 
     pub(crate) fn at(&self, row: usize, col: usize) -> bool {
@@ -296,6 +309,127 @@ pub(crate) fn current_os_clipboard_seq() -> Option<u32> {
 }
 
 impl SheetApp {
+    /// FormatCells lets users format a locked cell. It does not grant the
+    /// right to unlock it or expose a hidden formula by copying another XF.
+    pub(crate) fn paste_only_format_id(&mut self, current: u16, source: u16) -> u16 {
+        if self.wb.sheet(self.sheet_idx).protection.is_none() {
+            return source;
+        }
+        let old = self.wb.styles.get(current);
+        let mut style = self.wb.styles.get(source).clone();
+        (style.locked, style.hidden) = (old.locked, old.hidden);
+        self.wb.styles.intern_derived(source, style)
+    }
+
+    pub(crate) fn preflight_paste_widths(&mut self, left: u32, width: u32) -> bool {
+        if !self.write_preflight_op(&[], "粘贴列宽", ProtOp::FormatColumns) {
+            return false;
+        }
+        let si = self.sheet_idx;
+        let rect = (0, left, sheetcore::sync::MAX_ROWS - 1, left + width - 1);
+        let holder = self
+            .net
+            .as_ref()
+            .and_then(|n| n.host_lock_conflict_rect(si, rect))
+            .map(|(_, name, r, c)| (name, r, c))
+            .or_else(|| {
+                let site = self.net.as_ref().map_or(0, |n| n.site);
+                self.doc
+                    .collab
+                    .locks
+                    .conflicts_rect(si, rect.0, rect.1, rect.2, rect.3, site, self.lock_now())
+                    .map(|((r, c), h)| (h.name.clone(), r, c))
+            });
+        if let Some((name, r, c)) = holder {
+            self.status = format!(
+                "{name} 正在编辑 {}，不能粘贴列宽",
+                sheetcore::cell_name(r, c)
+            );
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn paste_formats_allowed(
+        &mut self,
+        si: usize,
+        changes: impl FnOnce(&Sheet, &StyleTable) -> bool,
+    ) -> bool {
+        let sheet = self.wb.sheet(si);
+        sheet
+            .protection
+            .as_ref()
+            .is_none_or(|p| p.can(ProtOp::FormatCells))
+            || !changes(sheet, &self.wb.styles)
+            || self.write_preflight_on_op(si, &[], "粘贴单元格格式", Some(ProtOp::FormatCells))
+    }
+
+    pub(crate) fn copied_runs_allowed(&mut self, plan: &CellTransferPlan) -> bool {
+        if !self.clipboard.clip_metadata_captured {
+            return true;
+        }
+        let source = self.clipboard.clip_runs.clone();
+        self.paste_formats_allowed(plan.dst_sheet, |sheet, _| plan.changes_copied_runs(sheet, &source))
+    }
+
+    pub(super) fn cut_runs_allowed(&mut self, edits: &[sheetcore::tx::CellRichDelta]) -> bool {
+        edits.iter().all(|edit| {
+            edit.before_runs == edit.after_runs || self.paste_formats_allowed(edit.sheet, |_, _| true)
+        })
+    }
+
+    pub(crate) fn paste_matrix_formats_allowed(
+        &mut self,
+        matrix: &[Vec<(Cell, u16)>],
+        rows: &MappedRows,
+        left: u32,
+        mode: Mode,
+        skip_blanks: bool,
+        staged: Option<&StyleTable>,
+    ) -> bool {
+        !mode.writes_destination()
+            || self.paste_formats_allowed(self.sheet_idx, |sheet, styles| {
+                format_access::matrix_changes(sheet, staged.unwrap_or(styles), matrix, rows, left, mode, skip_blanks)
+            })
+    }
+
+    pub(super) fn cut_source_formats_allowed(
+        &mut self,
+        si: usize,
+        keys: &[(u32, u32)],
+        plan: &CellTransferPlan,
+    ) -> bool {
+        self.paste_formats_allowed(si, |sheet, _| {
+            keys.iter().any(|&(r, c)| {
+                // Overlapping move targets get their final format from the paste.
+                let overwritten = si == plan.dst_sheet
+                    && plan.policy.writes_styles()
+                    && plan.dst_rows.contains(r)
+                    && c >= plan.dst_col
+                    && c - plan.dst_col < plan.dest_width();
+                !overwritten && sheet.style_of(r, c) != 0
+            })
+        })
+    }
+
+    /// Switching options first restores the original destination. Check the
+    /// final styles, including the part of the old rectangle left by transpose.
+    pub(crate) fn paste_option_formats_allowed(
+        &mut self,
+        lp: &LastPasteState,
+        rows: &MappedRows,
+        size: (u32, u32),
+        mode: u8,
+    ) -> bool {
+        let si = self.sheet_idx;
+        self.paste_formats_allowed(si, |sheet, styles| {
+            let runs = lp.declarations.option_runs(si, rows, lp.rect.1, size.1, mode);
+            format_access::option_changes(sheet, styles, lp, rows, size, mode)
+                || runs.as_ref().is_some_and(|(plan, source)| plan.changes_copied_runs(sheet, source))
+                || lp.before_runs.restores_outside(sheet, runs.as_ref().map(|(plan, _)| plan))
+        })
+    }
+
     pub(super) fn retire_previous_clipboard(&mut self) {
         if let Some(owner) = self.clipboard.clipboard_owner.take() {
             owner.after_replacement();
@@ -380,7 +514,7 @@ impl SheetApp {
     /// Remap a deferred snapshot's raw `u16` style IDs into the active workbook's
     /// style table when pasting across workbook tabs.
     pub(crate) fn remap_deferred_matrix_styles(
-        &mut self,
+        styles: &mut sheetcore::style::StyleTable,
         matrix: &mut [Vec<(Cell, u16)>],
         range: &office_clipboard::delayed::Range,
     ) {
@@ -397,17 +531,12 @@ impl SheetApp {
                     if cached != u16::MAX {
                         cached
                     } else {
-                        let id = self
-                            .wb
-                            .styles
-                            .intern_with_quote(src_styles.get(*sid).clone(), src_styles.quote_of(*sid));
+                        let id = styles.intern_with_quote(src_styles.get(*sid).clone(), src_styles.quote_of(*sid));
                         style_map[idx] = id;
                         id
                     }
                 } else {
-                    self.wb
-                        .styles
-                        .intern_with_quote(src_styles.get(*sid).clone(), src_styles.quote_of(*sid))
+                    styles.intern_with_quote(src_styles.get(*sid).clone(), src_styles.quote_of(*sid))
                 };
                 *sid = mapped;
             }

@@ -3,6 +3,148 @@
 use crate::{NoticeBanner, NoticeLevel, SheetApp, office_clipboard};
 use sheetcore::{Cell, Value};
 
+#[derive(Hash, PartialEq, Eq)]
+pub(super) struct OfficeStyleKey<'a> {
+    base_id: u16,
+    bold: bool,
+    italic: bool,
+    underline: (bool, bool, bool),
+    strike: bool,
+    fill: Option<[u8; 3]>,
+    color: Option<[u8; 3]>,
+    halign: u8,
+    valign: u8,
+    wrap: bool,
+    border: Option<[u8; 3]>,
+    borders: [Option<[u8; 3]>; 4],
+    font: &'a str,
+    size_bits: u32,
+    num_format: &'a str,
+}
+
+impl<'a> OfficeStyleKey<'a> {
+    fn from_cell(base_id: u16, cell: &'a office_clipboard::OfficeCell) -> Self {
+        Self {
+            base_id,
+            bold: cell.bold,
+            italic: cell.italic,
+            underline: (cell.underline, cell.double_underline, cell.accounting_underline),
+            strike: cell.strike,
+            fill: cell.fill,
+            color: cell.color,
+            halign: cell.halign,
+            valign: cell.valign,
+            wrap: cell.wrap,
+            border: cell.border,
+            borders: cell.borders,
+            font: cell.font.as_str(),
+            size_bits: if cell.size > 0.0 { cell.size.to_bits() } else { 0 },
+            num_format: cell.num_format.as_str(),
+        }
+    }
+
+    pub(super) fn from_xmlss(base_id: u16, cell: &'a sheetcore::clipboard_xmlss::Style) -> Self {
+        Self {
+            base_id,
+            bold: cell.bold,
+            italic: cell.italic,
+            underline: (cell.underline, cell.double_underline, cell.accounting_underline),
+            strike: cell.strike,
+            fill: cell.fill,
+            color: cell.color,
+            halign: cell.halign,
+            valign: cell.valign,
+            wrap: cell.wrap,
+            border: cell.border,
+            borders: cell.borders,
+            font: cell.font.as_str(),
+            size_bits: if cell.size > 0.0 { cell.size.to_bits() } else { 0 },
+            num_format: cell.num_format.as_str(),
+        }
+    }
+
+    pub(super) fn resolve(&self, styles: &mut sheetcore::style::StyleTable) -> Option<u16> {
+        let size = f32::from_bits(self.size_bits);
+        let mut st = styles.get(self.base_id).clone();
+        let mut style_changed = false;
+        if self.bold != st.bold {
+            st.bold = self.bold;
+            style_changed = true;
+        }
+        if self.italic != st.italic {
+            st.italic = self.italic;
+            style_changed = true;
+        }
+        if (st.underline, st.double_underline, st.accounting_underline)
+            != self.underline
+        {
+            st.underline = self.underline.0;
+            st.double_underline = self.underline.1;
+            st.accounting_underline = self.underline.2;
+            style_changed = true;
+        }
+        if self.strike != st.strikethrough {
+            st.strikethrough = self.strike;
+            style_changed = true;
+        }
+        if let Some(fill) = self.fill {
+            st.fill = Some(fill);
+            style_changed = true;
+        }
+        if let Some(color) = self.color {
+            st.color = color;
+            style_changed = true;
+        }
+        if self.halign != 0 && self.halign != st.halign {
+            st.halign = self.halign;
+            style_changed = true;
+        }
+        let mapped_va = match self.valign { 2 => 1, 1 => 2, _ => 0 };
+        if mapped_va != 0 && mapped_va != st.valign {
+            st.valign = mapped_va;
+            style_changed = true;
+        }
+        if self.wrap != st.wrap {
+            st.wrap = self.wrap;
+            style_changed = true;
+        }
+        if self.borders.iter().any(|b| b.is_some()) {
+            // self.borders = [Top, Bottom, Left, Right] -> st.border = [Left, Right, Top, Bottom]
+            for (src_i, dst_i) in [(0, 2), (1, 3), (2, 0), (3, 1)] {
+                if let Some(bc) = self.borders[src_i] {
+                    st.border[dst_i].style = 1;
+                    st.border[dst_i].color = bc;
+                }
+            }
+            style_changed = true;
+        } else if let Some(bc) = self.border {
+            for side in st.border.iter_mut() {
+                if side.style == 0 {
+                    side.style = 1;
+                    side.color = bc;
+                }
+            }
+            style_changed = true;
+        }
+        if !self.font.is_empty() {
+            let f = sheetcore::style::normalize_font(self.font);
+            if f != st.font {
+                st.font = f;
+                style_changed = true;
+            }
+        }
+        if size > 0.0 && (size - st.size).abs() > 0.01 {
+            st.size = size;
+            style_changed = true;
+        }
+        if !self.num_format.is_empty() && self.num_format != st.format {
+            st.format = self.num_format.to_owned();
+            style_changed = true;
+        }
+        style_changed.then(|| styles.intern(st))
+    }
+}
+
 impl SheetApp {
     /// 富格式块和 TSV 文本是否来自同一次复制（用于识别过期 HTML）。
     pub(super) fn office_block_tsv(block: &office_clipboard::OfficeBlock) -> String {
@@ -113,6 +255,28 @@ impl SheetApp {
         if !dest_rows.preflight(self, si, c0, target_rect.3, &keys, "从 Excel 粘贴") {
             return true;
         }
+        let date_system = self.wb.date_system;
+        if !self.paste_formats_allowed(si, |sh, styles| {
+            let mut preview = styles.clone();
+            placements.iter().any(|&(ri, ci, rr, cc)| {
+                let cell = &block.rows[ri][ci];
+                let old = sh.style_of(dest_rows.at(rr), c0 + cc);
+                let base = if cell.kind == 3 && cell.raw.is_none() && cell.formula.is_none()
+                    && cell.num_format.trim().is_empty()
+                    && sheetcore::clipboard_xmlss::iso_to_serial(date_system, cell.text.trim()).is_some()
+                {
+                    preview.intern(sheetcore::style::CellStyle {
+                        format: "yyyy-mm-dd".into(),
+                        ..Default::default()
+                    })
+                } else {
+                    old
+                };
+                OfficeStyleKey::from_cell(base, cell).resolve(&mut preview).unwrap_or(base) != old
+            })
+        }) {
+            return true;
+        }
         let logical_target = (r0, c0, target_rect.2, target_rect.3);
         let merge_edit = match self.paste_merge_edit(logical_target, &incoming, None, Some(&dest_rows)) {
             Ok(edit) => edit,
@@ -162,24 +326,6 @@ impl SheetApp {
                     }
                 }
             }
-        }
-        #[derive(Hash, PartialEq, Eq)]
-        struct OfficeStyleKey<'a> {
-            base_id: u16,
-            bold: bool,
-            italic: bool,
-            underline: (bool, bool, bool),
-            strike: bool,
-            fill: Option<[u8; 3]>,
-            color: Option<[u8; 3]>,
-            halign: u8,
-            valign: u8,
-            wrap: bool,
-            border: Option<[u8; 3]>,
-            borders: [Option<[u8; 3]>; 4],
-            font: &'a str,
-            size_bits: u32,
-            num_format: &'a str,
         }
         let mut style_cache: std::collections::HashMap<OfficeStyleKey<'_>, Option<u16>> =
             std::collections::HashMap::new();
@@ -274,103 +420,11 @@ impl SheetApp {
 
                 // 格式：按 (基准样式号, Office 样式属性) 缓存去重，避免 10 万格粘贴逐格克隆与重复 intern
                 let base_id = self.wb.sheet(si).style_of(r, c);
-                let cache_key = OfficeStyleKey {
-                    base_id,
-                    bold: cell.bold,
-                    italic: cell.italic,
-                    underline: (cell.underline, cell.double_underline, cell.accounting_underline),
-                    strike: cell.strike,
-                    fill: cell.fill,
-                    color: cell.color,
-                    halign: cell.halign,
-                    valign: cell.valign,
-                    wrap: cell.wrap,
-                    border: cell.border,
-                    borders: cell.borders,
-                    font: cell.font.as_str(),
-                    size_bits: if cell.size > 0.0 { cell.size.to_bits() } else { 0 },
-                    num_format: cell.num_format.as_str(),
-                };
+                let cache_key = OfficeStyleKey::from_cell(base_id, cell);
                 let resolved_id = match style_cache.get(&cache_key).copied() {
                     Some(cached) => cached,
                     None => {
-                        let mut st = self.wb.styles.get(base_id).clone();
-                        let mut style_changed = false;
-                        if cell.bold != st.bold {
-                            st.bold = cell.bold;
-                            style_changed = true;
-                        }
-                        if cell.italic != st.italic {
-                            st.italic = cell.italic;
-                            style_changed = true;
-                        }
-                        if (st.underline, st.double_underline, st.accounting_underline)
-                            != (cell.underline, cell.double_underline, cell.accounting_underline)
-                        {
-                            st.underline = cell.underline;
-                            st.double_underline = cell.double_underline;
-                            st.accounting_underline = cell.accounting_underline;
-                            style_changed = true;
-                        }
-                        if cell.strike != st.strikethrough {
-                            st.strikethrough = cell.strike;
-                            style_changed = true;
-                        }
-                        if let Some(fill) = cell.fill {
-                            st.fill = Some(fill);
-                            style_changed = true;
-                        }
-                        if let Some(color) = cell.color {
-                            st.color = color;
-                            style_changed = true;
-                        }
-                        if cell.halign != 0 && cell.halign != st.halign {
-                            st.halign = cell.halign;
-                            style_changed = true;
-                        }
-                        let mapped_va = match cell.valign { 2 => 1, 1 => 2, _ => 0 };
-                        if mapped_va != 0 && mapped_va != st.valign {
-                            st.valign = mapped_va;
-                            style_changed = true;
-                        }
-                        if cell.wrap != st.wrap {
-                            st.wrap = cell.wrap;
-                            style_changed = true;
-                        }
-                        if cell.borders.iter().any(|b| b.is_some()) {
-                            // cell.borders = [Top, Bottom, Left, Right] -> st.border = [Left, Right, Top, Bottom]
-                            for (src_i, dst_i) in [(0, 2), (1, 3), (2, 0), (3, 1)] {
-                                if let Some(bc) = cell.borders[src_i] {
-                                    st.border[dst_i].style = 1;
-                                    st.border[dst_i].color = bc;
-                                }
-                            }
-                            style_changed = true;
-                        } else if let Some(bc) = cell.border {
-                            for side in st.border.iter_mut() {
-                                if side.style == 0 {
-                                    side.style = 1;
-                                    side.color = bc;
-                                }
-                            }
-                            style_changed = true;
-                        }
-                        if !cell.font.is_empty() {
-                            let f = sheetcore::style::normalize_font(&cell.font);
-                            if f != st.font {
-                                st.font = f;
-                                style_changed = true;
-                            }
-                        }
-                        if cell.size > 0.0 && (cell.size - st.size).abs() > 0.01 {
-                            st.size = cell.size;
-                            style_changed = true;
-                        }
-                        if !cell.num_format.is_empty() && cell.num_format != st.format {
-                            st.format = cell.num_format.clone();
-                            style_changed = true;
-                        }
-                        let id_opt = style_changed.then(|| self.wb.styles.intern(st));
+                        let id_opt = cache_key.resolve(&mut self.wb.styles);
                         style_cache.insert(cache_key, id_opt);
                         id_opt
                     }
@@ -414,6 +468,7 @@ impl SheetApp {
     pub(crate) fn materialize_rich_clipboard_matrix(
         &mut self,
         rich: office_clipboard::RichClipboard,
+        styles: &mut sheetcore::style::StyleTable,
     ) -> Option<Vec<Vec<(sheetcore::model::Cell, u16)>>> {
         let date_sys = self.wb.date_system;
         match rich {
@@ -452,7 +507,7 @@ impl SheetApp {
                     } else if let Some(bc) = s.border {
                         for side in &mut st.border { side.style = 1; side.color = bc; }
                     }
-                    sty_map.push(self.wb.styles.intern(st));
+                    sty_map.push(styles.intern(st));
                 }
                 for sc in &sb.cells {
                     let (rr, cc) = (sc.row as usize, sc.col as usize);
@@ -507,7 +562,7 @@ impl SheetApp {
                         } else if let Some(bc) = cell.border {
                             for side in &mut st.border { side.style = 1; side.color = bc; }
                         }
-                        let sid = self.wb.styles.intern(st);
+                        let sid = styles.intern(st);
                         let raw_text = cell.raw.as_deref().unwrap_or(cell.text.trim());
                         let val = if raw_text.is_empty() {
                             sheetcore::model::Value::Empty

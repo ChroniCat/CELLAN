@@ -2165,6 +2165,9 @@ impl PreparedCowBatch {
 }
 
 struct CowBatchAction {
+    // A compressed replacement normally drops unchanged styles. For overwritten
+    // spill tails retain the style required by CellDelta::can_replay on redo.
+    before_spill_styles: std::collections::HashMap<CellRef, u16>,
     before_dynamic: crate::model::CellSet<CellRef>,
     after_dynamic: crate::model::CellSet<CellRef>,
     sheet: usize,
@@ -2497,6 +2500,7 @@ impl CowBatchAction {
             Self {
                 sheet,
                 from_snapshots: false,
+                before_spill_styles: Default::default(),
                 rich_only_cells: Default::default(),
                 before_dynamic,
                 after_dynamic,
@@ -2712,6 +2716,7 @@ impl CowBatchAction {
             Self {
                 sheet: sheet_idx,
                 from_snapshots: true,
+                before_spill_styles: Default::default(),
                 rich_only_cells,
                 before_dynamic: before.declared_dynamic_formulas.clone(),
                 after_dynamic: after.declared_dynamic_formulas.clone(),
@@ -3014,7 +3019,11 @@ impl CowBatchAction {
                     let k = CellRef::new(row, col);
                     let has_cell = (cell_bits[w] & bit) != 0;
                     let has_style = (style_bits[w] & bit) != 0;
-                    let cur_view = sheet_slab.and_then(|s| s.get_view(ro));
+                    let regenerated = redo && has_cell && !self.before_spill_styles.is_empty()
+                        && self.before_spill_styles.get(&k).is_some_and(|&style|
+                            sheet.spilled.contains(&k) && !sheet.rich.contains_key(&(row, col))
+                                && sheet.style_of(row, col) == style);
+                    let cur_view = if regenerated { None } else { sheet_slab.and_then(|s| s.get_view(ro)) };
                     let ok_cell = !has_cell || {
                         let exp_view = exp_slab.and_then(|s| s.get_view(ro));
                         same_input_views(cur_view, exp_view)
@@ -4685,7 +4694,16 @@ impl UndoStack {
         self.trim_history(HISTORY_PAYLOAD_BUDGET);
     }
 
-    pub fn push_prepared(&mut self, PreparedAction(action, bytes): PreparedAction) {
+    pub fn push_prepared(&mut self, prepared: PreparedAction) {
+        self.push_prepared_inner(prepared, None);
+    }
+
+    /// Preserve the identity of matched formula results across history compression.
+    pub fn push_prepared_replacement(&mut self, prepared: PreparedAction, before: &Workbook) {
+        self.push_prepared_inner(prepared, Some(before));
+    }
+
+    fn push_prepared_inner(&mut self, PreparedAction(action, bytes): PreparedAction, before: Option<&Workbook>) {
         if action.is_empty() {
             return;
         }
@@ -4694,7 +4712,18 @@ impl UndoStack {
         if action.by_site == 0 {
             action.by_site = self.site;
         }
-        if let Some((cow, cow_bytes)) = CowBatchAction::from_action(&action) {
+        if let Some((mut cow, mut cow_bytes)) = CowBatchAction::from_action(&action) {
+            if let Some(sheet) = before.and_then(|wb| wb.sheets.get(cow.sheet))
+                && !sheet.spilled.is_empty()
+            {
+                for d in &action.deltas {
+                    let k = CellRef::new(d.row, d.col);
+                    if d.before.is_blank() && sheet.spilled.contains(&k) {
+                        cow.before_spill_styles.insert(k, d.before_style);
+                    }
+                }
+                cow_bytes += cow.before_spill_styles.capacity() * size_of::<(CellRef, u16)>();
+            }
             self.done.push(Entry::CowBatch(next_entry(cow_bytes), Box::new(cow)));
         } else {
             self.done.push(Entry::Cells(next_entry(bytes), action, None, None, None));
@@ -5970,20 +5999,21 @@ impl UndoStack {
 /// 收集一组格子的当前状态，供构造 Action 用。
 /// `after` 延迟到 `finish` 中填充，避免在 `capture` 阶段把每个单元格白白深拷贝两遍。
 pub fn capture(sheet: &Sheet, sheet_idx: usize, keys: &[(u32, u32)]) -> Vec<CellDelta> {
+    capture_with(sheet, sheet_idx, keys, Sheet::get)
+}
+
+pub(crate) fn capture_with(
+    sheet: &Sheet, sheet_idx: usize, keys: &[(u32, u32)],
+    read: impl Fn(&Sheet, u32, u32) -> Option<std::borrow::Cow<'_, Cell>>,
+) -> Vec<CellDelta> {
     keys.iter()
         .map(|(r, c)| CellDelta {
             dynamic: sheet.is_declared_dynamic_formula(*r,*c).then_some((true,false)),
             sheet: sheet_idx,
             row: *r,
             col: *c,
-            before: sheet.get(*r, *c).map(|c| c.into_owned()).unwrap_or(Cell {
-                value: crate::model::Value::Empty,
-                formula: None,
-            }),
-            after: Cell {
-                value: crate::model::Value::Empty,
-                formula: None,
-            },
+            before: read(sheet, *r, *c).map(|c| c.into_owned()).unwrap_or_default(),
+            after: Cell::default(),
             before_style: sheet.style_of(*r, *c),
             after_style: 0,
         })
@@ -6352,18 +6382,16 @@ pub(crate) fn undo_values_eq(a: &crate::model::Value, b: &crate::model::Value) -
 
 /// 把 capture 出来的「体检表」补上 after，并去掉没变化的格子（零字符串格式化分配）
 pub fn finish(deltas: Vec<CellDelta>, sheet: &Sheet) -> Vec<CellDelta> {
-    finish_with_metadata(deltas, sheet, |_| false)
+    finish_with_metadata(deltas, sheet, Sheet::get, |_| false)
 }
 
 pub(crate) fn finish_with_metadata(
-    mut deltas: Vec<CellDelta>, sheet: &Sheet, metadata_changed: impl Fn(&CellDelta) -> bool,
+    mut deltas: Vec<CellDelta>, sheet: &Sheet,
+    read: impl Fn(&Sheet, u32, u32) -> Option<std::borrow::Cow<'_, Cell>>,
+    metadata_changed: impl Fn(&CellDelta) -> bool,
 ) -> Vec<CellDelta> {
     deltas.retain_mut(|d| {
-        let cur = sheet.get(d.row, d.col).map(|c| c.into_owned()).unwrap_or(Cell {
-            value: crate::model::Value::Empty,
-            formula: None,
-        });
-        d.after = cur;
+        d.after = read(sheet, d.row, d.col).map(|c| c.into_owned()).unwrap_or_default();
         d.after_style = sheet.style_of(d.row, d.col);
         let before = d.dynamic.is_some_and(|(before,_)| before);
         let after = sheet.is_declared_dynamic_formula(d.row,d.col);

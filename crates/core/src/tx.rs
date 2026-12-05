@@ -2224,19 +2224,16 @@ impl WorkbookTx {
             was_spilled.sort_unstable();
             was_spilled.dedup();
         }
-        let mut before = crate::undo::capture(sh, sheet_idx, &keys);
-        // An anchor clear can remove generated cells that the batch also touches
-        // with blank or style-only writes. Their cached values aren't user inputs.
-        let mut derived_tails = Vec::new();
-        if !sh.spilled.is_empty() && before.iter().any(|d| d.dynamic.is_some()) {
-            for (i, d) in before.iter().enumerate() {
-                if sh.spilled.contains(&CellRef::new(d.row, d.col))
-                    && was_spilled.binary_search(&(d.row, d.col)).is_err()
-                {
-                    derived_tails.push(i);
-                }
+        // Blank and style-only writes have no input at a spill tail, even when
+        // an ordinary formula keeps the cache alive until the next recalc.
+        // Only a real overwrite needs its old cached value for ownership replay.
+        let before = crate::undo::capture_with(sh, sheet_idx, &keys, |sh, r, c| {
+            if was_spilled.binary_search(&(r, c)).is_ok() {
+                sh.get(r, c)
+            } else {
+                sh.authored_input(r, c)
             }
-        }
+        });
         let mut before_rich: Vec<((u32, u32), Cell, Option<Vec<crate::richtext::RichRun>>)> =
             Vec::new();
         if !wb.sheets[sheet_idx].rich.is_empty() {
@@ -2281,20 +2278,12 @@ impl WorkbookTx {
             }
         }
         let sh = &wb.sheets[sheet_idx];
-        for i in derived_tails {
-            let d = &mut before[i];
-            if !sh.spilled.contains(&CellRef::new(d.row, d.col)) {
-                // The anchor owns regeneration. Retain any independent style
-                // delta, but never replay the old derived value as a literal.
-                d.before = Cell::default();
-            }
-        }
         let overwritten_spills: Vec<(usize, u32, u32)> = was_spilled
             .into_iter()
-            .filter(|&(r, c)| !wb.sheets[sheet_idx].spilled.contains(&CellRef::new(r, c)))
+            .filter(|&(r, c)| !sh.spilled.contains(&CellRef::new(r, c)))
             .map(|(r, c)| (sheet_idx, r, c))
             .collect();
-        let deltas = crate::undo::finish_with_metadata(before, &wb.sheets[sheet_idx], |d| {
+        let deltas = crate::undo::finish_with_metadata(before, sh, Sheet::authored_input, |d| {
             overwritten_spills
                 .binary_search(&(d.sheet, d.row, d.col))
                 .is_ok()
@@ -2405,7 +2394,7 @@ impl WorkbookTx {
             // A spilled cell has no authored user input (only derived spill cache).
             // Replaying a remote blank cell onto an already-spilled cell is a strict no-op
             // (e.g. duplicate delivery of clearing a dynamic-array blocker after recalc).
-            if was_spilled && cell.is_blank() {
+            if sh.is_redundant_spill_clear(*r, *c, cell) {
                 continue;
             }
             let before_cell = sh.get(*r, *c).map(|v| v.into_owned()).unwrap_or_default();

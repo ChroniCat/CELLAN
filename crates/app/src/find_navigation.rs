@@ -214,7 +214,10 @@ impl ReplacementPlan {
             let prior = baseline.sheet(si);
             let Some(cell) = live.get(row, col) else { result.conflicts += 1; continue };
             let old = prior.get(row,col);
-            let conflict = if opts.in_formula { old.as_deref().and_then(|c| c.formula.as_ref()) != cell.formula.as_ref() }
+            let key = sheetcore::model::CellRef::new(row, col);
+            let tail = live.spilled.contains(&key);
+            let conflict = tail != prior.spilled.contains(&key)
+                || if opts.in_formula { old.as_deref().and_then(|c| c.formula.as_ref()) != cell.formula.as_ref() }
                 else { old.as_deref() != Some(cell.as_ref()) || baseline.styles.get(prior.style_of(row,col)).format
                     != result.before.styles.get(live.style_of(row,col)).format };
             if conflict || (prior.display_style_revision() != live.display_style_revision()
@@ -225,13 +228,17 @@ impl ReplacementPlan {
             }
             if !opts.in_formula && !replace_results && cell.formula.is_some() { result.formulas += 1; continue; }
             let Some(after) = replacement(&result.before,si,row,col,cell.as_ref(),needle,opts,replace,replace_results) else { continue };
+            // Match the displayed value, but undo the input. A generated tail has
+            // no literal to restore, and clearing an absent input is a no-op.
+            if tail && after.is_blank() { continue; }
             result.formula_edit |= cell.formula != after.formula;
             let (prepared, keys) = result.sheets.entry(si).or_insert_with(||
                 (if hits.len() > 1024 { live.search_snapshot() } else { sheetcore::Sheet::default() }, Vec::new()));
             prepared.set(row,col,after.clone());
             keys.push((row,col));
             let style = live.style_of(row,col);
-            deltas.push(sheetcore::undo::CellDelta { dynamic: None, sheet: si, row, col, before: cell.into_owned(), after,
+            let before = if tail { Cell::default() } else { cell.into_owned() };
+            deltas.push(sheetcore::undo::CellDelta { dynamic: None, sheet: si, row, col, before, after,
                 before_style: style, after_style: style });
         }
         for (_, keys) in result.sheets.values_mut() {
@@ -262,6 +269,19 @@ impl ReplacementPlan {
 }
 
 impl Navigation {
+    // A peer can replace a spill result with the same literal without changing
+    // the searchable text. Reuse the index, but never reuse stale input ownership.
+    fn replacement_snapshot(&self, app: &SheetApp, now: &Query) -> Arc<Workbook> {
+        if self.query.revisions == now.revisions && now.revisions.iter().enumerate().all(|(n, _)| {
+            let i = now.sheet.unwrap_or(n);
+            self.snapshot.sheet(i).spilled.ptr_eq(&app.wb.sheet(i).spilled)
+        }) {
+            self.snapshot.clone()
+        } else {
+            app.search_workbook(now)
+        }
+    }
+
     fn current(&self, now: &Query, wb: &Workbook) -> bool {
         if self.gate.is_stale(now.gate.doc_uid, wb) { return false; }
         if *self.query == *now || self.verified.borrow().as_ref() == Some(now) { return true; }
@@ -368,11 +388,7 @@ impl SheetApp {
         // A reused index can have identical displayed hits after pre-command
         // edits (e.g. a formula replaced by the same literal value). Guard the
         // transaction with the actual input when the user requested Replace All.
-        let snapshot = if nav.query.revisions == self.navigation_query().revisions {
-            nav.snapshot.clone()
-        } else {
-            self.search_workbook(&nav.query)
-        };
+        let snapshot = nav.replacement_snapshot(self, &self.navigation_query());
         let nav = self.find_jobs.find_navigation.as_mut().unwrap();
         nav.pending = None;
         nav.summary = None;
@@ -487,8 +503,7 @@ impl SheetApp {
             }
         } else {
             let baseline = scan.snapshot.clone();
-            let live = if nav.query.revisions == current.revisions { nav.snapshot.clone() }
-                else { self.search_workbook(&scan.query) };
+            let live = nav.replacement_snapshot(self, &current);
             let needle = self.find.find.clone();
             let opts = scan.query.options.clone();
             let text = scan.text.clone();
@@ -517,8 +532,13 @@ impl SheetApp {
                 // A late style change needs the full filter predicate, which the
                 // number-format rebase below does not check. Restage off-thread
                 // before publishing any sheet, retaining the original hit set.
-                if filter_by_format
-                    && live.display_style_revision() != plan.before.sheet(si).display_style_revision()
+                let prior = plan.before.sheet(si);
+                let ownership_changed = !live.spilled.ptr_eq(&prior.spilled) && keys.iter().any(|&(r, c)| {
+                    let k = sheetcore::model::CellRef::new(r, c);
+                    live.spilled.contains(&k) != prior.spilled.contains(&k)
+                });
+                if ownership_changed || (filter_by_format
+                    && live.display_style_revision() != prior.display_style_revision())
                 {
                     self.find_jobs.find_scan.as_mut().unwrap().worker = None;
                     std::thread::spawn(move || drop(plan));
@@ -567,7 +587,7 @@ impl SheetApp {
         let status = plan.status();
         if let Some(history) = plan.history.take() {
             self.record_revision_sample("全部替换", &plan.sample, plan.changes);
-            self.undo.push_prepared(history);
+            self.undo.push_prepared_replacement(history, &plan.before);
             if large {
                 if self.net.is_some() {
                     self.enqueue_or_send_replace_broadcast(&plan.sheets);
@@ -823,6 +843,9 @@ impl SheetApp {
         snapshot.sheets = self.wb.sheets.iter().enumerate().map(|(i, sh)| {
             if query.sheet.is_none_or(|si| si == i) {
                 let mut snap = sh.search_snapshot();
+                // Read-only ownership snapshot. The worker's writable pages
+                // intentionally omit it until rebase excludes conflicting hits.
+                snap.spilled = sh.spilled.clone();
                 if query.options.skip_hidden {
                     snap.hidden_rows = sh.hidden_rows.clone();
                     snap.hidden_rows_user = sh.hidden_rows_user.clone();
@@ -1235,6 +1258,80 @@ mod tests {
         assert_eq!(app.wb.sheets[0].get(0, 1).as_deref(), Some(&text("old outside selection")));
         assert_eq!(app.wb.sheets[1].get(0, 0).as_deref(), Some(&text("old on another sheet")));
         assert!(app.status.contains("已更改的 1 处"), "{}", app.status);
+    }
+
+    #[test]
+    fn m41_replace_spill_tail_undo_restores_formula_ownership() {
+        let env = crate::test_env::TestEnv::new("m41-replace-spill-history");
+        for others in [0, 1024, sheetcore::undo::COW_BATCH_THRESHOLD as u32] {
+            let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+            app.wb.sheets[0].set_with_dynamic_declaration(
+                0, 0, Cell { formula: Some("=SEQUENCE(3)".into()), ..Cell::default() }, true,
+            );
+            for r in 0..others {
+                app.wb.sheets[0].set(r, 1, Cell { value: Value::Number(2.), formula: None });
+            }
+            sheetcore::formula::recalc_all_force(&mut app.wb);
+            app.doc.calc.manual_calc = true;
+            app.wb.calc_manual = true;
+            app.find.find = "2".into();
+            app.find.replace = "77".into();
+            app.replace_all();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while app.find_jobs.find_scan.is_some() {
+                app.poll_find_scan();
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(77.), "{}", app.status);
+            if others > 0 {
+                assert_eq!(app.wb.sheet(0).value(others - 1, 1), Value::Number(77.));
+            }
+            let path = env.path(&format!("replace-{others}.xlsx"));
+            sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+            let mut reopened = sheetcore::xlsx::load(&path).unwrap();
+            sheetcore::formula::recalc_all_force(&mut reopened);
+            assert_eq!(reopened.sheet(0).value(1, 0), Value::Number(77.));
+            assert!(app.apply_undo(false));
+            sheetcore::formula::recalc_all_force(&mut app.wb);
+            assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(2.));
+            assert!(app.wb.sheet(0).authored_input(1, 0).is_none(), "other hits: {others}");
+            assert_eq!(app.wb.sheet(0).value(2, 0), Value::Number(3.));
+            assert!(app.apply_undo(true));
+            sheetcore::formula::recalc_all_force(&mut app.wb);
+            assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(77.));
+        }
+    }
+
+    #[test]
+    fn m41_replace_does_not_overwrite_a_concurrent_same_value_spill_edit() {
+        let _env = crate::test_env::TestEnv::new("m41-replace-spill-conflict");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        app.wb.sheets[0].set(0, 0, Cell { formula: Some("=SEQUENCE(3)".into()), ..Cell::default() });
+        let two = Cell { value: Value::Number(2.), formula: None };
+        for r in 0..1024 {
+            app.wb.sheets[0].set(r, 1, two.clone());
+        }
+        sheetcore::formula::recalc_all_force(&mut app.wb);
+        app.find.find = "2".into();
+        app.find.replace = "77".into();
+        app.replace_all();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while app.find_jobs.find_scan.as_ref().unwrap().worker.is_none() {
+            app.poll_find_scan();
+            std::thread::yield_now();
+            assert!(std::time::Instant::now() < deadline);
+        }
+        app.wb.sheets[0].set(1, 0, two.clone());
+        while app.find_jobs.find_scan.is_some() {
+            app.poll_find_scan();
+            std::thread::yield_now();
+            assert!(std::time::Instant::now() < deadline);
+        }
+        assert_eq!(app.wb.sheet(0).authored_input(1, 0).as_deref(), Some(&two));
+        assert_eq!(app.wb.sheet(0).value(1023, 1), Value::Number(77.));
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.sheet(0).authored_input(1, 0).as_deref(), Some(&two));
     }
 
     #[test]

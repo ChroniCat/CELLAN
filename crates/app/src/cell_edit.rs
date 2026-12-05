@@ -888,7 +888,7 @@ impl SheetApp {
             let seeds_already_evaluated =
                 pre_broadcast_eval && seed_ok && (!self.doc.calc.deps_built || pre_eval_deps_ready);
             if is_cse && !self.doc.calc.manual_calc {
-                // CSE 数组公式立刻同步重算数组区域，使溢出结果可一起广播给协作者
+                // 先更新数组锚点和溢出归属，避免把派生结果作为独立输入广播。
                 self.fast_recalc_cells_with_deadline(
                     &touched_keys,
                     recalc_deadline,
@@ -912,7 +912,7 @@ impl SheetApp {
                     let live_cell = self
                         .wb
                         .sheet(bsi)
-                        .get(br, bc)
+                        .authored_input(br, bc)
                         .map(|c| c.into_owned())
                         .unwrap_or_default();
                     let op = peer.local_set(bsi, br, bc, &live_cell);

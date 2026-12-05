@@ -244,6 +244,14 @@ impl SheetApp {
             sheetcore::undo::COW_BATCH_THRESHOLD,
             true,
         ) == TransferExecutionStrategy::CowBatch;
+        if !clip_cut && !self.copied_runs_allowed(&plan) { return; }
+        if policy.writes_styles() && !self.paste_formats_allowed(si, |dest, styles| {
+            super::format_access::deferred_styles_change(
+                dest, styles, range.book(), clip_rect, &plan, streaming_cow,
+            )
+        }) {
+            return;
+        }
         // Fast streaming CoW batch path for non-collab huge deferred pastes:
         // stream directly from `range.book().sheet(0)` without building a multi-million-entry
         // `BTreeSet` + intermediate `Vec` in `sparse_entries_with_limit(None)`.
@@ -715,6 +723,9 @@ impl SheetApp {
             return;
         }
         if let Some((src_si, ref src_keys)) = cut_keys {
+            if !self.cut_source_formats_allowed(src_si, src_keys, &plan) {
+                return;
+            }
             if !clip_filtered {
                 if !self.check_sparse_rect_preflight(src_si, clip_rect, src_keys, "剪切") {
                     return;
@@ -763,6 +774,7 @@ impl SheetApp {
         if ref_keys.iter().any(|(&sheet, keys)| !self.write_preflight_on(sheet, keys, "剪切")) { return; }
         let cut_links = movement.as_ref().map_or_else(Vec::new, |m| m.link_changes_for_policy(&self.wb, si, &policy));
         let cut_rich = movement.as_ref().map_or_else(Vec::new, |m| m.rich_changes_for_policy(&self.wb, si, &policy));
+        if !self.cut_runs_allowed(&cut_rich) { return; }
         let copy_runs = !clip_cut && self.clipboard.clip_metadata_captured;
         let carries_runs = copy_runs && ((!policy.strips_rich_text() && !self.clipboard.clip_runs.is_empty())
             || target_keys.iter().any(|key| self.wb.sheet(si).rich.contains_key(key)));
@@ -1080,6 +1092,46 @@ impl SheetApp {
             keys
         };
 
+        let date_system = self.wb.date_system;
+        if policy.writes_styles() && !self.paste_formats_allowed(si, |sh, styles| {
+            let mut preview = styles.clone();
+            let columns = vec![use_cow.then_some(0); block.cols as usize];
+            let cleared = super::format_access::inherited_changes(sh, &plan, &columns, &Default::default());
+            let mut restored = std::collections::HashSet::new();
+            let inherited = |r, c| {
+                if use_cow { 0 } else {
+                    sh.row_styles.get(&r).or_else(|| sh.col_styles.get(&c)).copied().unwrap_or(0)
+                }
+            };
+            for sc in &block.cells {
+                let (r, c) = (dest_rows.at(sc.row), c0 + sc.col);
+                let style = block.styles.get(sc.style_idx as usize);
+                let mut base = inherited(r, c);
+                if sc.kind == Kind::DateTime && sc.r1c1_formula.is_none()
+                    && style.is_none_or(|s| s.num_format.trim().is_empty())
+                    && sheetcore::clipboard_xmlss::iso_to_serial(date_system, sc.text.trim()).is_some()
+                {
+                    base = preview.intern(sheetcore::style::CellStyle {
+                        format: "yyyy-mm-dd".into(),
+                        ..Default::default()
+                    });
+                }
+                if sc.style_idx != 0 && let Some(style) = style {
+                    base = super::office::OfficeStyleKey::from_xmlss(base, style)
+                        .resolve(&mut preview).unwrap_or(base);
+                }
+                if base != sh.style_of(r, c) {
+                    return true;
+                }
+                if inherited(r, c) != base {
+                    restored.insert((r, c));
+                }
+            }
+            cleared != restored.len() as u64
+        }) {
+            return true;
+        }
+
         let merge_edit = if !policy.writes_merges() {
             None
         } else {
@@ -1245,82 +1297,7 @@ impl SheetApp {
                     .entry((base_id, sc.style_idx))
                     .or_insert_with(|| {
                         let cell = block.styles.get(sc.style_idx as usize)?;
-                        let mut st = self.wb.styles.get(base_id).clone();
-                        let mut changed = false;
-                        if cell.bold != st.bold {
-                            st.bold = cell.bold;
-                            changed = true;
-                        }
-                        if cell.italic != st.italic {
-                            st.italic = cell.italic;
-                            changed = true;
-                        }
-                        if (st.underline, st.double_underline, st.accounting_underline)
-                            != (cell.underline, cell.double_underline, cell.accounting_underline)
-                        {
-                            st.underline = cell.underline;
-                            st.double_underline = cell.double_underline;
-                            st.accounting_underline = cell.accounting_underline;
-                            changed = true;
-                        }
-                        if cell.strike != st.strikethrough {
-                            st.strikethrough = cell.strike;
-                            changed = true;
-                        }
-                        if let Some(fill) = cell.fill {
-                            st.fill = Some(fill);
-                            changed = true;
-                        }
-                        if let Some(color) = cell.color {
-                            st.color = color;
-                            changed = true;
-                        }
-                        if cell.halign != 0 && cell.halign != st.halign {
-                            st.halign = cell.halign;
-                            changed = true;
-                        }
-                        let mapped_va = match cell.valign { 2 => 1, 1 => 2, _ => 0 };
-                        if mapped_va != 0 && mapped_va != st.valign {
-                            st.valign = mapped_va;
-                            changed = true;
-                        }
-                        if cell.wrap != st.wrap {
-                            st.wrap = cell.wrap;
-                            changed = true;
-                        }
-                        if cell.borders.iter().any(|b| b.is_some()) {
-                            for (src_i, dst_i) in [(0, 2), (1, 3), (2, 0), (3, 1)] {
-                                if let Some(bc) = cell.borders[src_i] {
-                                    st.border[dst_i].style = 1;
-                                    st.border[dst_i].color = bc;
-                                }
-                            }
-                            changed = true;
-                        } else if let Some(bc) = cell.border {
-                            for side in st.border.iter_mut() {
-                                if side.style == 0 {
-                                    side.style = 1;
-                                    side.color = bc;
-                                }
-                            }
-                            changed = true;
-                        }
-                        if !cell.font.is_empty() {
-                            let f = sheetcore::style::normalize_font(&cell.font);
-                            if f != st.font {
-                                st.font = f;
-                                changed = true;
-                            }
-                        }
-                        if cell.size > 0.0 && (cell.size - st.size).abs() > 0.01 {
-                            st.size = cell.size;
-                            changed = true;
-                        }
-                        if !cell.num_format.is_empty() && cell.num_format != st.format {
-                            st.format = cell.num_format.clone();
-                            changed = true;
-                        }
-                        changed.then(|| self.wb.styles.intern(st))
+                        super::office::OfficeStyleKey::from_xmlss(base_id, cell).resolve(&mut self.wb.styles)
                     });
                 if let Some(id) = resolved_id {
                     self.wb.sheet_mut(si).set_style(r, c, id);

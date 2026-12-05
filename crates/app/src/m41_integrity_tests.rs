@@ -209,10 +209,7 @@ fn m41_style_undo_other_value() {
     );
 }
 
-#[test]
-fn m41_replace_switch() {
-    let env = TestEnv::new("review-replace");
-    let (mut h, mut g) = sort_apps_with_baseline(&env, |_| {});
+fn prepare_replace_fragments(h: &mut SheetApp, g: &mut SheetApp) {
     h.workspace.has_open_workbook = true;
     for r in 0..10000 {
         h.wb.sheets[0].set(r, 2, text("before"));
@@ -232,6 +229,111 @@ fn m41_replace_switch() {
         !h.find_jobs.replace_broadcast.is_empty(),
         "must switch before delivery completes"
     );
+}
+
+fn check_replace_disconnect(
+    name: &str,
+    sender_is_host: bool,
+    disconnect: impl FnOnce(&mut SheetApp),
+) {
+    let env = TestEnv::new(name);
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+    let (sender, receiver) = if sender_is_host {
+        (&mut host, &mut guest)
+    } else {
+        (&mut guest, &mut host)
+    };
+    prepare_replace_fragments(sender, receiver);
+    disconnect(sender);
+    assert!(sender.net.is_none(), "the original session must actually close");
+    assert!(sender.find_jobs.replace_broadcast.is_empty());
+    assert_replace_received(name, receiver);
+}
+
+fn assert_replace_received(name: &str, receiver: &mut SheetApp) {
+    // Only pump the surviving peer. Neither another sender frame nor reopening
+    // the document should be necessary to deliver the committed replacement.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let expected = Value::Text("after".into());
+    while receiver.wb.sheet(0).value(9999, 2) != expected
+        && std::time::Instant::now() < deadline
+    {
+        receiver.poll_net();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    for row in 0..10_000 {
+        assert_eq!(
+            receiver.wb.sheet(0).value(row, 2), expected,
+            "{name}: missing replacement at C{} after disconnect", row + 1
+        );
+    }
+}
+
+#[test]
+fn m41_replace_disconnect_parked_tab_close() {
+    check_replace_disconnect("m41-replace-parked-tab-close", false, |app| {
+        let uid = app.doc_uid;
+        app.open_in_new_tab(std::path::PathBuf::new());
+        assert_ne!(app.doc_uid, uid);
+        assert!(matches!(&app.workspace.tabs[0], crate::TabSlot::Parked(doc)
+            if doc.core.doc_uid == uid && doc.core.net.is_some()));
+        app.force_close_tab(0);
+        assert_eq!(app.workspace.tabs.len(), 1);
+    });
+}
+
+#[test]
+fn m41_replace_disconnect_direct_window_drop() {
+    let name = "m41-replace-direct-window-drop";
+    let env = TestEnv::new(name);
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+    prepare_replace_fragments(&mut host, &mut guest);
+    drop(host);
+    assert_replace_received(name, &mut guest);
+}
+
+#[test]
+fn m41_replace_disconnect_host_leave() {
+    check_replace_disconnect("m41-replace-host-leave", true, SheetApp::leave_session);
+}
+
+#[test]
+fn m41_replace_disconnect_guest_leave() {
+    check_replace_disconnect("m41-replace-guest-leave", false, SheetApp::leave_session);
+}
+
+#[test]
+fn m41_replace_disconnect_guest_navigation() {
+    check_replace_disconnect(
+        "m41-replace-guest-navigation",
+        false,
+        SheetApp::detach_session_for_navigation,
+    );
+}
+
+#[test]
+fn m41_replace_disconnect_active_tab_close() {
+    check_replace_disconnect("m41-replace-tab-close", true, |app| {
+        let uid = app.doc_uid;
+        app.force_close_tab(app.workspace.active_tab);
+        assert_ne!(app.doc_uid, uid);
+    });
+}
+
+#[test]
+fn m41_replace_disconnect_host_after_ui_queue_drained() {
+    check_replace_disconnect("m41-replace-net-flush", true, |app| {
+        while app.drain_replace_broadcast() {}
+        assert!(app.find_jobs.replace_broadcast.is_empty());
+        app.leave_session();
+    });
+}
+
+#[test]
+fn m41_replace_switch() {
+    let env = TestEnv::new("review-replace");
+    let (mut h, mut g) = sort_apps_with_baseline(&env, |_| {});
+    prepare_replace_fragments(&mut h, &mut g);
     let uid = h.doc_uid;
     h.open_in_new_tab(std::path::PathBuf::new());
     assert_ne!(h.doc_uid, uid);
@@ -247,6 +349,43 @@ fn m41_replace_switch() {
             "row {row}"
         );
     }
+}
+
+#[test]
+fn m41_paste_permission_merge_only_change_is_atomic() {
+    let _env = TestEnv::new("m41-merge-permission");
+    let ctx = egui::Context::default();
+    crate::clear_test_clipboard();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let unlocked = app.wb.styles.intern(sheetcore::style::CellStyle {
+        locked: false,
+        ..Default::default()
+    });
+    let sh = &mut app.wb.sheets[0];
+    for r in 0..2 {
+        for c in 0..2 {
+            sh.set_style(r, c, unlocked);
+        }
+    }
+    sh.set(0, 0, text("source"));
+    sh.merge_range(0, 0, 0, 1);
+    sh.set(1, 0, text("target"));
+    sh.set(1, 1, text("keep"));
+    sh.protection = Some(Default::default());
+    app.sel = (0, 0);
+    app.sel_end = (0, 1);
+    app.clip_copy(false, &ctx);
+    app.sel = (1, 0);
+    app.sel_end = app.sel;
+    app.clip_paste(false, app.clipboard.clip_stamp.clone());
+    assert!(app.status.contains("受保护"), "{}", app.status);
+    assert_eq!(app.wb.sheet(0).value(1, 0), text("target").value);
+    assert_eq!(app.wb.sheet(0).value(1, 1), text("keep").value);
+    assert!(app.wb.sheet(0).merge_at(1, 0).is_none());
+    assert_eq!(app.undo.depth(), (0, 0));
+    app.wb.sheets[0].protection.as_mut().unwrap().perms.format_cells = true;
+    app.clip_paste(false, app.clipboard.clip_stamp.clone());
+    assert_eq!(app.wb.sheet(0).merge_at(1, 0), Some((1, 0, 1, 1)));
 }
 
 #[test]

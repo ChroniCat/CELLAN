@@ -142,6 +142,16 @@ impl PasteRunHistory {
         refs.install_cut_rich(wb, cut);
     }
 
+    pub(super) fn restores_outside(&self, sheet: &sheetcore::Sheet, plan: Option<&sheetcore::transfer::CellTransferPlan>) -> bool {
+        self.cells.iter().any(|edit| {
+            let overwritten = plan.is_some_and(|plan| {
+                plan.dst_rows.contains(edit.row) && edit.col >= plan.dst_col
+                    && edit.col - plan.dst_col < plan.dest_width()
+            });
+            !overwritten && sheet.rich.get(&(edit.row, edit.col)) != edit.before_runs.as_ref()
+        })
+    }
+
     pub(crate) fn restore(&self, wb: &mut Workbook) {
         for edit in &self.cells {
             let sheet = wb.sheet_mut(edit.sheet);

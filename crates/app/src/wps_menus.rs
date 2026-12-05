@@ -1078,6 +1078,8 @@ impl SheetApp {
             mode,
             PasteMode::Values | PasteMode::ValuesNumFmt | PasteMode::ValuesSourceFmt
         );
+        // Imported style IDs stay private until the entire paste passes preflight.
+        let mut paste_styles = self.wb.styles.clone();
         let mut xmlss_formulas = false;
         let (mut matrix, coords, src_col_widths) = if let Some(clip) = internal {
             if crate::office_clipboard::delayed::is_full_columns(clip.rect) {
@@ -1107,7 +1109,7 @@ impl SheetApp {
                 .flatten()
         }) {
             xmlss_formulas = matches!(rich, crate::office_clipboard::RichClipboard::Sparse(_));
-            let Some(grid) = self.materialize_rich_clipboard_matrix(rich) else {
+            let Some(grid) = self.materialize_rich_clipboard_matrix(rich, &mut paste_styles) else {
                 return;
             };
             (grid, None, Vec::new())
@@ -1128,7 +1130,7 @@ impl SheetApp {
             return;
         }
         if let Some(range) = deferred_remap {
-            self.remap_deferred_matrix_styles(&mut matrix, &range);
+            Self::remap_deferred_matrix_styles(&mut paste_styles, &mut matrix, &range);
         }
         let si = self.sheet_idx;
         let (r0, c0) = self.sel;
@@ -1265,7 +1267,27 @@ impl SheetApp {
         };
         let last_row = dst_rows.at(rows - 1);
         let keys = dst_rows.keys(c0, c0 + cols - 1);
-        if !self.write_preflight(&keys, "粘贴") {
+        use sheetcore::transfer::AttributeTransferMode as StyleMode;
+        let style_mode = match mode {
+            PasteMode::FormulasNumFmt | PasteMode::ValuesNumFmt => StyleMode::CopyNumberFormatOnly,
+            PasteMode::NoBorders => StyleMode::CopyWithoutBorders,
+            PasteMode::ValuesSourceFmt | PasteMode::ColWidths | PasteMode::Formats => StyleMode::Copy,
+            _ => StyleMode::Preserve,
+        };
+        let allowed = if mode == PasteMode::Formats {
+            self.write_preflight_op(&keys, "粘贴单元格格式", sheetcore::protection::ProtOp::FormatCells)
+        } else {
+            self.write_preflight(&keys, "粘贴")
+                && self.paste_matrix_formats_allowed(&matrix, dst_rows.as_mapped(), c0, style_mode, false, Some(&paste_styles))
+        };
+        if !allowed {
+            return;
+        }
+        let change_widths = mode == PasteMode::ColWidths && (0..cols).any(|j| {
+            src_col_widths.get((j % base_cols) as usize)
+                .is_some_and(|&w| w != self.wb.sheet(si).cols.size(c0 + j))
+        });
+        if change_widths && !self.preflight_paste_widths(c0, cols) {
             return;
         }
         let paste_before: Vec<(u32, u32, Option<Cell>, u16)> = keys
@@ -1290,7 +1312,24 @@ impl SheetApp {
             self.wb.sheet(si), &keys,
             matches!(mode, PasteMode::ValuesSourceFmt | PasteMode::NoBorders | PasteMode::ColWidths),
         );
+        let badge_mode = match mode {
+            PasteMode::Values => 1,
+            PasteMode::Formulas | PasteMode::FormulasNumFmt => 2,
+            PasteMode::Formats => 3,
+            PasteMode::ValuesNumFmt => 5,
+            PasteMode::ValuesSourceFmt => 6,
+            PasteMode::NoBorders => 7,
+            PasteMode::ColWidths => 8,
+            _ => 0,
+        };
+        if carry_runs && !self.paste_formats_allowed(si, |sheet, _| {
+            declarations.option_runs(si, dst_rows.as_mapped(), c0, cols, badge_mode)
+                .is_some_and(|(plan, runs)| plan.changes_copied_runs(sheet, runs))
+        }) {
+            return;
+        }
         let room_original = self.room_paste_original(carry_cf || carry_dv || carry_runs);
+        self.wb.styles = paste_styles;
         let before_rules = (carry_cf || carry_dv).then(|| self.wb.sheet(si).clone());
         let txn = self.txn_begin(&keys);
         let mut before_runs = crate::clipboard::PasteRunHistory::capture(&self.wb,txn.iter());
@@ -1308,9 +1347,7 @@ impl SheetApp {
                         src.formula = Some(sheetcore::clipboard_xmlss::r1c1_to_a1(f, r, c).into());
                     }
                 }
-                let src_style = self.wb.styles.get(*sid).clone();
                 let dst_sid = self.wb.sheet(si).style_of(r, c);
-                let dst_style = self.wb.styles.get(dst_sid).clone();
                 let mut cell = self.wb.sheet(si).get(r, c).map(|c| c.into_owned()).unwrap_or_default();
                 let mut write_cell = false;
                 let mut new_style_id: Option<u16> = None;
@@ -1325,9 +1362,7 @@ impl SheetApp {
                         cell.value = src.value.without_character_formatting();
                         cell.formula = None;
                         write_cell = true;
-                        let mut st = dst_style;
-                        st.format = src_style.format;
-                        new_style_id = Some(self.wb.styles.intern(st) as u16);
+                        new_style_id = Some(crate::clipboard::paste_style(&mut self.wb.styles, style_mode, dst_sid, *sid));
                     }
                     PasteMode::ValuesSourceFmt => {
                         cell.value = src.value.clone();
@@ -1340,20 +1375,16 @@ impl SheetApp {
                         cell.value = src.value.without_character_formatting();
                         write_cell = true;
                         if matches!(mode, PasteMode::FormulasNumFmt) {
-                            let mut st = dst_style;
-                            st.format = src_style.format;
-                            new_style_id = Some(self.wb.styles.intern(st) as u16);
+                            new_style_id = Some(crate::clipboard::paste_style(&mut self.wb.styles, style_mode, dst_sid, *sid));
                         }
                     }
                     PasteMode::Formats => {
-                        new_style_id = Some(*sid);
+                        new_style_id = Some(self.paste_only_format_id(dst_sid, *sid));
                     }
                     PasteMode::NoBorders => {
                         cell = src.clone();
                         write_cell = true;
-                        let mut st = src_style;
-                        st.clear_borders();
-                        new_style_id = Some(self.wb.styles.intern(st) as u16);
+                        new_style_id = Some(crate::clipboard::paste_style(&mut self.wb.styles, style_mode, dst_sid, *sid));
                     }
                     PasteMode::ColWidths => {
                         cell = src.clone();
@@ -1376,7 +1407,7 @@ impl SheetApp {
                 }
             }
         }
-        if mode == PasteMode::ColWidths && !src_col_widths.is_empty() {
+        if change_widths {
             let sh = self.wb.sheet_mut(si);
             for j in 0..cols {
                 if let Some(&w) = src_col_widths.get((j % base_cols) as usize) {
@@ -1404,16 +1435,6 @@ impl SheetApp {
             self.clipboard.clip_dv.paste(sh, c0, tile, size, |i| dst_rows.at(i), false, None);
             if let Some(dv) = &mut last_dv { dv.record_applied(sh); }
         }
-        let badge_mode = match mode {
-            PasteMode::Values => 1,
-            PasteMode::Formulas | PasteMode::FormulasNumFmt => 2,
-            PasteMode::Formats => 3,
-            PasteMode::ValuesNumFmt => 5,
-            PasteMode::ValuesSourceFmt => 6,
-            PasteMode::NoBorders => 7,
-            PasteMode::ColWidths => 8,
-            _ => 0,
-        };
         if carry_cf && let Some(rules) = &mut last_rules {
             rules.expected = std::sync::Arc::new(self.wb.sheet(si).cf.clone());
         }

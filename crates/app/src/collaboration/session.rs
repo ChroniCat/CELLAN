@@ -72,7 +72,7 @@ impl SheetApp {
             .filter(|n| n.hosting)
             .map(|n| n.session_id.clone());
         if let Some(n) = doc.core.net.take() {
-            n.shutdown();
+            n.shutdown_after_flush();
         }
         if let (Some(sess), Some(p)) = (host_session, source) {
             session_lock::remove_for_session(p, &sess);
@@ -156,6 +156,17 @@ impl SheetApp {
         }
     }
 
+    /// Finish committed edits while the original workbook and peer still match.
+    /// Parking a tab keeps its network session alive and does not come through here.
+    pub(crate) fn disconnect_active_session(&mut self) -> Option<String> {
+        while self.drain_replace_broadcast() {}
+        self.release_lock();
+        let net = self.net.take()?;
+        let host_session = net.hosting.then(|| net.session_id.clone());
+        net.shutdown_after_flush();
+        host_session
+    }
+
     /// 切换标签、关闭标签或打开新工作簿时静默释放当前活动会话，但不关闭后续自动协作开关
     pub(crate) fn detach_session_for_navigation(&mut self) {
         if self.net.is_none() && self.doc.collab.host_heartbeat.is_none() {
@@ -174,15 +185,7 @@ impl SheetApp {
         }
         self.tasks.shared_autosave = None;
         self.doc.collab.collab_ui_cache = None;
-        self.release_lock();
-        let host_session = self
-            .net
-            .as_ref()
-            .filter(|n| n.hosting)
-            .map(|n| n.session_id.clone());
-        if let Some(n) = self.net.take() {
-            n.shutdown();
-        }
+        let host_session = self.disconnect_active_session();
         if let Some(sess) = host_session {
             if let Some(p) = self.wb.path.clone() {
                 session_lock::remove_for_session(&p, &sess);
@@ -355,15 +358,7 @@ impl SheetApp {
         self.clear_doc_rejoin_outboxes();
         self.reset_room_tracking();
         self.reset_struct_history();
-        self.release_lock();
-        let host_session = self
-            .net
-            .as_ref()
-            .filter(|n| n.hosting)
-            .map(|n| n.session_id.clone());
-        if let Some(n) = self.net.take() {
-            n.shutdown();
-        }
+        let host_session = self.disconnect_active_session();
         if let (Some(sess), Some(path)) = (host_session, source) {
             session_lock::remove_for_session(path, &sess);
             session_lock::release_election_for(path, &sess);
