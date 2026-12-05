@@ -138,10 +138,12 @@ pub(crate) fn bulk_edit_touches_spill_or_array_footprint(
     wb: &Workbook,
     keys: &[(usize, u32, u32)],
 ) -> bool {
-    let any_spill_or_array = wb
-        .sheets
-        .iter()
-        .any(|s| !s.spill_shapes.is_empty() || !s.spilled.is_empty() || !s.arrays.is_empty());
+    let any_spill_or_array = wb.sheets.iter().any(|s| {
+        s.has_pending_spill_invalidation()
+            || !s.spill_shapes.is_empty()
+            || !s.spilled.is_empty()
+            || !s.arrays.is_empty()
+    });
     if !any_spill_or_array {
         return false;
     }
@@ -149,7 +151,9 @@ pub(crate) fn bulk_edit_touches_spill_or_array_footprint(
         return true;
     }
     for s in &wb.sheets {
-        if s.spill_shapes.is_empty() && !s.spilled.is_empty() {
+        if s.has_pending_spill_invalidation()
+            || (s.spill_shapes.is_empty() && !s.spilled.is_empty())
+        {
             return true;
         }
         for &(anchor, (r1, c1, r2, c2)) in &s.arrays {
@@ -192,6 +196,12 @@ pub(crate) fn bulk_edit_touches_spill_or_array_footprint(
             continue;
         }
         for (anchor, &(rows, cols)) in &sh.spill_shapes {
+            if rows == 0 || cols == 0 {
+                if anchor.row <= br2 && anchor.col <= bc2 {
+                    return true;
+                }
+                continue;
+            }
             let sr2 = anchor.row.saturating_add(rows.max(1).saturating_sub(1));
             let sc2 = anchor.col.saturating_add(cols.max(1).saturating_sub(1));
             if anchor.row <= br2 && sr2 >= br1 && anchor.col <= bc2 && sc2 >= bc1 {
@@ -884,20 +894,33 @@ pub(crate) fn fast_recalc_cells_with_deadline(
         }
     }
     let _ = flush_pending_dep_updates(host);
-    // Bulk edits (> 2,000 cells): batch-update dependencies and dispatch incremental dirty recalc
-    // instead of throwing away the graph and degrading to a full-workbook recalculation.
+    let mut seeds_already_evaluated = seeds_already_evaluated;
+    let mut deps_already_updated = deps_already_updated;
+    // Bulk edits (> 2,000 cells): batch-update dependencies and try budgeted interactive closure
+    // before falling back to background incremental dirty recalc, instead of throwing away the
+    // dependency graph or forcing a full-workbook recalculation when few/no formulas are affected.
     if keys.len() > 2_000 {
+        let mut dep_update_keys: Vec<CellKey> = Vec::new();
+        let mut run_interactive_bulk = false;
         let needs_adaptive = {
             let ctx = host.ctx_mut();
+            let mut too_many_dep_updates = false;
+            if ctx.calc.deps_built && !ctx.calc.deps.requires_full_recalc() {
+                for &k in keys {
+                    if ctx.calc.deps.cell_needs_update(ctx.wb, k) {
+                        if dep_update_keys.len() >= 512 {
+                            too_many_dep_updates = true;
+                            break;
+                        }
+                        dep_update_keys.push(k);
+                    }
+                }
+            }
             let needs_full_for_spills_or_formulas = !ctx.calc.deps_built
+                || ctx.wb.precision_as_displayed
                 || ctx.calc.deps.requires_full_recalc()
                 || bulk_edit_touches_spill_or_array_footprint(ctx.wb, keys)
-                || keys
-                    .iter()
-                    .filter(|&&k| ctx.calc.deps.cell_needs_update(ctx.wb, k))
-                    .take(513)
-                    .count()
-                    > 512;
+                || too_many_dep_updates;
             if ctx.calc.manual_calc || ctx.wb.calc_manual || needs_full_for_spills_or_formulas {
                 ctx.wb.calc_manual |= ctx.calc.manual_calc;
                 true
@@ -908,23 +931,50 @@ pub(crate) fn fast_recalc_cells_with_deadline(
         if needs_adaptive {
             recalc_all_and_deps_adaptive(host);
         } else {
-            for &k in keys {
-                update_dependency(host, k);
+            for k in &dep_update_keys {
+                update_dependency(host, *k);
             }
-            let should_cancel = {
+            enum BulkAction {
+                Done,
+                CancelSilent,
+                Interactive { no_formula_seeds: bool },
+            }
+            let action = {
                 let ctx = host.ctx_mut();
-                if !ctx.calc.deps.is_empty() && !ctx.tasks.needs_full {
+                if ctx.tasks.needs_full {
+                    if ctx.calc.bg_recalc_rx.is_some() {
+                        BulkAction::CancelSilent
+                    } else {
+                        BulkAction::Done
+                    }
+                } else if ctx.calc.deps.is_empty() && dep_update_keys.is_empty() {
+                    BulkAction::Done
+                } else if !ctx.calc.pending_dep_updates.is_empty()
+                    || !ctx.tasks.dirty_recalc_seeds.is_empty()
+                    || ctx.calc.bg_recalc_rx.is_some()
+                    || dep_update_keys.len() > 64
+                {
                     ctx.tasks.dirty_recalc_seeds.extend(keys.iter().copied());
-                    true
+                    BulkAction::CancelSilent
                 } else {
-                    false
+                    BulkAction::Interactive {
+                        no_formula_seeds: dep_update_keys.is_empty(),
+                    }
                 }
             };
-            if should_cancel {
-                cancel_silent_recalc(host);
+            match action {
+                BulkAction::Done => {}
+                BulkAction::CancelSilent => cancel_silent_recalc(host),
+                BulkAction::Interactive { no_formula_seeds } => {
+                    deps_already_updated = true;
+                    seeds_already_evaluated = no_formula_seeds;
+                    run_interactive_bulk = true;
+                }
             }
         }
-        return;
+        if !run_interactive_bulk {
+            return;
+        }
     }
     if !deps_already_updated {
         ensure_deps_ready_or_bg(host);
@@ -974,7 +1024,8 @@ pub(crate) fn fast_recalc_cells_with_deadline(
             // Guard UI thread when pasting many complex formula seeds into a large workbook:
             // `recalc_interactive_plan` evaluates all edited formula seeds synchronously before budgeting.
             let total_cells: usize = ctx.wb.sheets.iter().map(|s| s.len()).sum();
-            if total_cells > 1_200
+            if !seeds_already_evaluated
+                && total_cells > 1_200
                 && ctx.calc.deps_built
                 && !ctx.tasks.needs_full
                 && !ctx.wb.calc_manual

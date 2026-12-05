@@ -3276,8 +3276,13 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
     }
     let original_ooxml = wb.package_revision.snapshot(Some(path));
     if let Some(expected) = original_ooxml.as_ref().map(|source| source.digest) {
-        anyhow::ensure!(target.expected == Some(expected) && binary::native::digest(path).ok() == Some(expected),
-            "原文件已被其他进程修改或移走，请重新打开或另存副本");
+        // Avoid a redundant full-file read before serialization (which triggers an extra Windows
+        // Defender on-access scan on encrypted CFB files); `target.commit` (`replace_verified`)
+        // performs the authoritative SHA-256 verification under a write-denying handle before replacing.
+        anyhow::ensure!(
+            target.expected == Some(expected) && path.is_file(),
+            "原文件已被其他进程修改或移走，请重新打开或另存副本"
+        );
     }
     if std::fs::metadata(path).is_ok_and(|m| m.permissions().readonly()) {
         anyhow::bail!("替换 {} 失败：目标文件为只读属性，原文件未被修改", path.display());
@@ -3304,7 +3309,7 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
     let is_xlsb=path.extension().is_some_and(|s|s.eq_ignore_ascii_case("xlsb"));
     let mut trusted_sigs = (!is_xls && !is_xlsb && std::env::var("SC_CORRUPT_TMP").is_err())
         .then(|| collect_trusted_signatures(wb));
-    let mut pending_decrypted_cache: Option<(String, Vec<u8>, Option<(u64, [u8; 32])>)> = None;
+    let mut pending_decrypted_cache: Option<(String, Vec<u8>, Option<crate::crypto::EncryptedStageMeta>)> = None;
     let provider = office::uses_provider(wb,path);
     let patch_biff = biff8::is_original(wb, path);
     let mut receipt = if patch_biff {
@@ -3338,9 +3343,10 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
         eprintln!("  [save] package and receipt {:.3}s", start.elapsed().as_secs_f64());
     }
     let verified_encrypted_len = (!corrupt_injected)
-        .then(|| pending_decrypted_cache.as_ref().and_then(|(_, _, meta)| *meta).map(|(len, _)| len))
+        .then(|| pending_decrypted_cache.as_ref().and_then(|(_, _, meta)| meta.as_ref()).map(|m| m.len))
         .flatten();
     let mut verified_staged_digest: Option<[u8; 32]> = None;
+    let mut prebuilt_encrypted_bytes: Option<(Vec<u8>, [u8; 32])> = None;
     if let Some(expected_len) = verified_encrypted_len {
         let actual_len = std::fs::metadata(&staged)
             .with_context(|| format!("读取保存产物元数据失败：{}", staged.display()))?
@@ -3350,6 +3356,13 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
                 "保存产物完整性校验失败：加密文件长度不符（期望 {expected_len}，实际 {actual_len}），未覆盖 {}",
                 path.display()
             ));
+        }
+        if let Some((_, _, Some(meta))) = pending_decrypted_cache.as_mut() {
+            let bytes = std::mem::take(&mut meta.bytes);
+            if bytes.len() as u64 == expected_len {
+                verified_staged_digest = Some(meta.digest);
+                prebuilt_encrypted_bytes = Some((bytes, meta.digest));
+            }
         }
     } else if patch_biff {
         let d = binary::native::digest(&staged)?;
@@ -3403,7 +3416,47 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
     let mut synced_staged = false;
     let saved_digest = if need_retain {
         const ASYNC_MAX_BYTES: u64 = 64 * 1024 * 1024;
-        if std::fs::metadata(&staged).is_ok_and(|m| m.len() <= ASYNC_MAX_BYTES) {
+        if let Some((bytes, digest)) = prebuilt_encrypted_bytes.take() {
+            // `crypto::encrypt_with_fingerprint` already built `bytes` in memory, wrote `staged`,
+            // and called `sync_all()`. Reusing `bytes` + `digest` avoids immediately reopening
+            // `staged` for read (eliminating a ~120ms Defender on-access scan on encrypted CFB).
+            let scratch = private_workbook_dir()?;
+            let file = scratch
+                .path()
+                .join("base")
+                .with_extension(path.extension().unwrap_or_default());
+            if same_vol {
+                synced_staged = true;
+                deferred_retain = Some(DeferredRetain::Async {
+                    scratch,
+                    file,
+                    bytes,
+                    digest,
+                    ooxml_template: ooxml,
+                });
+                digest
+            } else {
+                let moved_to_retain = std::fs::rename(&staged, &file).is_ok();
+                if moved_to_retain {
+                    cross_vol_bytes = Some(bytes);
+                    deferred_retain = Some(DeferredRetain::Ready {
+                        scratch,
+                        file,
+                        digest,
+                        ooxml_template: ooxml,
+                    });
+                } else {
+                    deferred_retain = Some(DeferredRetain::Async {
+                        scratch,
+                        file,
+                        bytes,
+                        digest,
+                        ooxml_template: ooxml,
+                    });
+                }
+                digest
+            }
+        } else if std::fs::metadata(&staged).is_ok_and(|m| m.len() <= ASYNC_MAX_BYTES) {
             use sha2::{Digest, Sha256};
             use std::io::Read;
             let scratch = private_workbook_dir()?;
@@ -3670,7 +3723,8 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
                 }
             }
             if let Some((pw, plain, cfb_meta)) = pending_decrypted_cache {
-                decrypted_cache_put_with_meta(path, &pw, plain, cfb_meta);
+                let meta_pair = cfb_meta.map(|m| (m.len, m.fingerprint));
+                decrypted_cache_put_with_meta(path, &pw, plain, meta_pair, Some(saved_digest));
             } else {
                 decrypted_cache_invalidate(path);
             }
@@ -3880,6 +3934,7 @@ struct DecryptedCacheEntry {
     len: u64,
     modified: Option<std::time::SystemTime>,
     fingerprint: [u8; 32],
+    encrypted_digest: Option<[u8; 32]>,
     pw_digest: [u8; 32],
     plain: std::sync::Arc<Vec<u8>>,
 }
@@ -3946,8 +4001,23 @@ fn decrypted_cache_get(path: &Path, password: &str) -> Option<std::sync::Arc<Vec
     Some(plain)
 }
 
+fn decrypted_cache_get_by_digest(
+    digest: [u8; 32],
+    password: &str,
+) -> Option<std::sync::Arc<Vec<u8>>> {
+    let pw_digest = password_digest(password);
+    let mut guard = decrypted_cache().lock().ok()?;
+    let pos = guard
+        .iter()
+        .position(|e| e.encrypted_digest == Some(digest) && e.pw_digest == pw_digest)?;
+    let entry = guard.remove(pos);
+    let plain = std::sync::Arc::clone(&entry.plain);
+    guard.push(entry);
+    Some(plain)
+}
+
 fn decrypted_cache_put(path: &Path, password: &str, plain: Vec<u8>) {
-    decrypted_cache_put_with_meta(path, password, plain, None);
+    decrypted_cache_put_with_meta(path, password, plain, None, None);
 }
 
 fn decrypted_cache_put_with_meta(
@@ -3955,6 +4025,7 @@ fn decrypted_cache_put_with_meta(
     password: &str,
     plain: Vec<u8>,
     known_meta: Option<(u64, [u8; 32])>,
+    encrypted_digest: Option<[u8; 32]>,
 ) {
     if plain.len() > DECRYPTED_CACHE_MAX_BYTES {
         return;
@@ -3985,6 +4056,7 @@ fn decrypted_cache_put_with_meta(
         len,
         modified,
         fingerprint,
+        encrypted_digest,
         pw_digest,
         plain: std::sync::Arc::new(plain),
     });
@@ -4030,7 +4102,7 @@ pub fn detach_as_base_package(wb: &mut Workbook, source_path: &Path) -> Result<(
 fn write_ooxml_with_cache(
     path: &Path,
     wb: &mut Cow<'_, Workbook>,
-    pending_cache: Option<&mut Option<(String, Vec<u8>, Option<(u64, [u8; 32])>)>>,
+    pending_cache: Option<&mut Option<(String, Vec<u8>, Option<crate::crypto::EncryptedStageMeta>)>>,
     extra_trusted: Option<&mut std::collections::HashMap<String, (u32, u64)>>,
 ) -> Result<SaveReceipt> {
     if wb.encryption.is_none() && wb.source_encryption.is_none() {
@@ -4045,30 +4117,59 @@ fn write_ooxml_with_cache(
     }
     let scratch = private_workbook_dir()?;
     let base = scratch.path().join("source.xlsx");
-    let revision_path = wb
-        .package_revision
-        .template(wb.path.as_deref())
-        .and_then(|s| s.preserved.ready_path());
-    let encrypted_source = revision_path
-        .as_ref()
-        .or_else(|| wb.path.as_ref().filter(|p| wb.package_revision.expected(p).is_none()))
-        .or_else(|| wb.base_package.as_ref().map(|b| &b.path))
-        .filter(|src| {
-            wb.office_source.is_none() && !wb.load_incomplete && src.is_file() && crate::crypto::needs_password(src)
-        });
-    let base_override = if let Some(src) = encrypted_source {
-        let credentials = wb.source_encryption.as_ref().or(wb.encryption.as_ref())
-            .context("缺少原文件的打开密码")?;
-        if let Some(cached) = decrypted_cache_get(src, &credentials.password) {
-            std::fs::write(&base, cached.as_slice()).context("写临时明文基准失败")?;
-        } else {
-            let bytes = crate::crypto::decrypt(src, &credentials.password)?;
-            std::fs::write(&base, &bytes).context("写临时明文基准失败")?;
-            decrypted_cache_put(src, &credentials.password, bytes);
-        }
-        Some(base.as_path())
+    let revision_source = wb.package_revision.template(wb.path.as_deref());
+    let revision_digest = revision_source.as_ref().map(|s| s.digest);
+    // Fast path: match retained encrypted base by its verified SHA-256 digest without opening
+    // the temp CFB copy on disk (eliminates both a Defender scan and 100k-round SHA-512 decrypt).
+    let cached_by_digest = if wb.office_source.is_none()
+        && !wb.load_incomplete
+        && let Some(digest) = revision_digest
+        && let Some(credentials) = wb.source_encryption.as_ref().or(wb.encryption.as_ref())
+    {
+        decrypted_cache_get_by_digest(digest, &credentials.password)
     } else {
         None
+    };
+    let base_override = if let Some(cached) = cached_by_digest {
+        std::fs::write(&base, cached.as_slice()).context("写临时明文基准失败")?;
+        Some(base.as_path())
+    } else {
+        let revision_path = revision_source
+            .as_ref()
+            .and_then(|s| s.preserved.ready_path());
+        let encrypted_source = revision_path
+            .as_ref()
+            .or_else(|| wb.path.as_ref().filter(|p| wb.package_revision.expected(p).is_none()))
+            .or_else(|| wb.base_package.as_ref().map(|b| &b.path))
+            .filter(|src| {
+                wb.office_source.is_none()
+                    && !wb.load_incomplete
+                    && src.is_file()
+                    && crate::crypto::needs_password(src)
+            });
+        if let Some(src) = encrypted_source {
+            let credentials = wb
+                .source_encryption
+                .as_ref()
+                .or(wb.encryption.as_ref())
+                .context("缺少原文件的打开密码")?;
+            if let Some(cached) = decrypted_cache_get(src, &credentials.password) {
+                std::fs::write(&base, cached.as_slice()).context("写临时明文基准失败")?;
+            } else {
+                let bytes = crate::crypto::decrypt(src, &credentials.password)?;
+                std::fs::write(&base, &bytes).context("写临时明文基准失败")?;
+                decrypted_cache_put_with_meta(
+                    src,
+                    &credentials.password,
+                    bytes,
+                    None,
+                    revision_digest,
+                );
+            }
+            Some(base.as_path())
+        } else {
+            None
+        }
     };
     // Keep the logical file extension (including .xlsm) and isolate all helper files.
     let plain;
@@ -4104,7 +4205,11 @@ fn write_ooxml_with_cache(
     if let Some(slot) = pending_cache {
         *slot = Some((enc.password.clone(), bytes, cfb_meta));
     } else {
-        decrypted_cache_put_with_meta(path, &enc.password, bytes, cfb_meta);
+        let (meta_pair, enc_digest) = match cfb_meta {
+            Some(m) => (Some((m.len, m.fingerprint)), Some(m.digest)),
+            None => (None, None),
+        };
+        decrypted_cache_put_with_meta(path, &enc.password, bytes, meta_pair, enc_digest);
     }
     Ok(receipt)
 }
@@ -4475,7 +4580,7 @@ pub fn load_with_password_diag_with_control(
         anyhow::bail!(LOAD_CANCELLED_ERR);
     }
     if let Some(res) = try_load_ooxml_from_memory(path, &plain, ctrl.as_deref()) {
-        decrypted_cache_put_with_meta(path, password, plain, Some((len, fp)));
+        decrypted_cache_put_with_meta(path, password, plain, Some((len, fp)), Some(encrypted_digest));
         let (mut wb, diag) = res?;
         wb.path = Some(path.to_path_buf());
         let source = retain_package(path, std::fs::File::open(path)?)?;
@@ -4492,7 +4597,7 @@ pub fn load_with_password_diag_with_control(
         scratch.path().join("source").with_extension(path.extension().unwrap_or_default())
     } else {scratch.path().join(if plain.starts_with(&[0xD0,0xCF,0x11,0xE0]) {"source.xls"} else {"source.xlsx"})};
     std::fs::write(&tmp, &plain).with_context(|| "写入解密临时文件失败")?;
-    decrypted_cache_put_with_meta(path, password, plain, Some((len, fp)));
+    decrypted_cache_put_with_meta(path, password, plain, Some((len, fp)), Some(encrypted_digest));
     let (mut wb, mut diag) = load_diag_with_control(&tmp, ctrl)?;
     if wb.document_signature_source.is_some() {
         anyhow::ensure!(binary::native::digest(path)? == encrypted_digest, "打开期间加密原件发生变化，请重新打开");
@@ -7774,6 +7879,56 @@ mod tests {
         assert_eq!(back.sheets[0].cf.dxfs[0].fill, Some([17, 34, 51]));
         assert_eq!(back.sheets[0].cf.dxfs[0].color, Some([200, 210, 220]));
         assert_eq!(back.sheets[0].cf.dxfs[1].fill, Some([255, 0, 0]));
+    }
+
+    #[test]
+    fn encrypted_in_place_save_preserves_integrity_and_rejects_external_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("encrypted_in_place.xlsx");
+        let password = "secret-password-42";
+
+        let mut wb = Workbook::new_blank();
+        for r in 0..200u32 {
+            wb.sheets[0].set(r, 0, Cell { value: Value::Number(r as f64), formula: None });
+            wb.sheets[0].set(r, 1, Cell { value: Value::Text(format!("row-{r}").into()), formula: None });
+        }
+        wb.encryption = Some(crate::crypto::EncryptionSettings::new(password));
+
+        // 1. Initial save-as -> encrypted CFB package.
+        let r1 = save_atomic_with_receipt(&path, &wb).unwrap();
+        r1.adopt_document(&mut wb, &path, true);
+        assert_eq!(binary::native::digest(&path).unwrap(), r1.package_revision.as_ref().unwrap().digest);
+
+        // 2. Reopen encrypted file, edit, and perform two consecutive in-place saves.
+        let mut opened = load_with_password(&path, password).unwrap();
+        assert_eq!(opened.sheets[0].value(42, 0), Value::Number(42.0));
+        opened.sheets[0].set(42, 0, Cell { value: Value::Number(4242.0), formula: None });
+        let r2 = save_atomic_with_receipt(&path, &opened).unwrap();
+        r2.adopt_document(&mut opened, &path, true);
+        assert_eq!(binary::native::digest(&path).unwrap(), r2.package_revision.as_ref().unwrap().digest);
+
+        opened.sheets[0].set(99, 1, Cell { value: Value::Text("updated-99".into()), formula: None });
+        let r3 = save_atomic_with_receipt(&path, &opened).unwrap();
+        r3.adopt_document(&mut opened, &path, true);
+        assert_eq!(binary::native::digest(&path).unwrap(), r3.package_revision.as_ref().unwrap().digest);
+
+        let verified = load_with_password(&path, password).unwrap();
+        assert_eq!(verified.sheets[0].value(42, 0), Value::Number(4242.0));
+        assert_eq!(verified.sheets[0].value(99, 1), Value::Text("updated-99".into()));
+        assert_eq!(verified.sheets[0].value(0, 1), Value::Text("row-0".into()));
+
+        // 3. External edit to the encrypted file must be rejected without overwriting disk bytes.
+        let mut external = load_with_password(&path, password).unwrap();
+        external.sheets[0].set(0, 0, Cell { value: Value::Number(999.0), formula: None });
+        save_atomic_with_receipt(&path, &external).unwrap();
+        let disk_after_external = std::fs::read(&path).unwrap();
+
+        opened.sheets[0].set(1, 0, Cell { value: Value::Number(111.0), formula: None });
+        assert!(
+            save_atomic_with_receipt(&path, &opened).is_err(),
+            "in-place encrypted save must detect external file replacement"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), disk_after_external);
     }
 }
 

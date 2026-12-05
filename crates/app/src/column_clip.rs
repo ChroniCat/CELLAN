@@ -35,6 +35,7 @@ pub(super) fn intersects_array(sheet: &Sheet, first: u32, last: u32) -> bool {
 /// Count locked cells in an arbitrary rectangle `rect = (r1, c1, r2, c2)` in O(explicit styles)
 /// rather than O(R * C). Explicit cell styles override row styles, which override column styles,
 /// which fall back to style 0.
+#[cfg(test)]
 pub(crate) fn locked_count_in_rect(
     wb: &Workbook,
     sheet: &Sheet,
@@ -44,6 +45,7 @@ pub(crate) fn locked_count_in_rect(
 }
 
 /// Count only locked cells outside the union of edit ranges authorized for this caller.
+#[cfg(test)]
 pub(super) fn locked_count_with_ranges(
     wb: &Workbook,
     sheet: &Sheet,
@@ -63,33 +65,100 @@ pub(super) fn locked_count_with_ranges(
     remainder.into_iter().map(|rect|style_locked_count(wb,sheet,rect)).sum()
 }
 
-fn style_locked_count(wb: &Workbook, sheet: &Sheet, rect: (u32,u32,u32,u32)) -> u64 {
-    let (r1, c1) = (rect.0.min(rect.2).min(ROWS - 1), rect.1.min(rect.3).min(COLS - 1));
-    let (r2, c2) = (rect.0.max(rect.2).min(ROWS - 1), rect.1.max(rect.3).min(COLS - 1));
+/// Fast early-exit check: returns true if ANY cell in `rect` outside authorized edit ranges is locked.
+pub(super) fn rect_has_any_locked_with_ranges(
+    wb: &Workbook,
+    sheet: &Sheet,
+    rect: (u32, u32, u32, u32),
+    allowed: impl Fn(&sheetcore::protection::ProtectedRange) -> bool,
+) -> bool {
+    if sheet.protected_ranges.is_empty() {
+        return style_has_any_locked(wb, sheet, rect);
+    }
+    let mut remainder = vec![(
+        rect.0.min(rect.2),
+        rect.1.min(rect.3),
+        rect.0.max(rect.2),
+        rect.1.max(rect.3),
+    )];
+    for pr in sheet.protected_ranges.iter().filter(|p| allowed(p)) {
+        for &cut in &pr.sqref {
+            remainder = sheetcore::cf::subtract_rect(&remainder, cut);
+            if remainder.is_empty() {
+                return false;
+            }
+        }
+    }
+    remainder
+        .into_iter()
+        .any(|r| style_has_any_locked(wb, sheet, r))
+}
+
+/// Fast early-exit check: returns true if ANY cell in `rect` is unlocked (either by style or by an
+/// authorized edit range).
+pub(super) fn rect_has_any_unlocked_with_ranges(
+    wb: &Workbook,
+    sheet: &Sheet,
+    rect: (u32, u32, u32, u32),
+    allowed: impl Fn(&sheetcore::protection::ProtectedRange) -> bool,
+) -> bool {
+    let norm = (
+        rect.0.min(rect.2).min(ROWS - 1),
+        rect.1.min(rect.3).min(COLS - 1),
+        rect.0.max(rect.2).min(ROWS - 1),
+        rect.1.max(rect.3).min(COLS - 1),
+    );
+    if sheet.protected_ranges.is_empty() {
+        return style_has_any_unlocked(wb, sheet, norm);
+    }
+    let full_area = u64::from(norm.2 - norm.0 + 1) * u64::from(norm.3 - norm.1 + 1);
+    let mut remainder = vec![norm];
+    for pr in sheet.protected_ranges.iter().filter(|p| allowed(p)) {
+        for &cut in &pr.sqref {
+            remainder = sheetcore::cf::subtract_rect(&remainder, cut);
+            if remainder.is_empty() {
+                return true;
+            }
+        }
+    }
+    let rem_area: u64 = remainder
+        .iter()
+        .map(|&(a, b, c, d)| u64::from(c - a + 1) * u64::from(d - b + 1))
+        .sum();
+    if rem_area < full_area {
+        return true;
+    }
+    remainder
+        .into_iter()
+        .any(|r| style_has_any_unlocked(wb, sheet, r))
+}
+
+fn baseline_locked_and_rows(
+    wb: &Workbook,
+    sheet: &Sheet,
+    r1: u32,
+    c1: u32,
+    r2: u32,
+    c2: u32,
+) -> (i64, Vec<(u32, bool)>) {
     let total_rows = u64::from(r2 - r1 + 1);
     let total_cols = u64::from(c2 - c1 + 1);
-    let area = total_rows * total_cols;
     let is_locked = |id: u16| wb.styles.get(id).locked;
-    if area <= 256 {
-        let mut count = 0u64;
-        for r in r1..=r2 {
-            for c in c1..=c2 {
-                if is_locked(sheet.style_of(r, c)) {
-                    count += 1;
-                }
-            }
-        }
-        return count;
-    }
     let mut row_styled = 0i64;
     let mut row_locked = 0i64;
-    for (&r, &id) in &sheet.row_styles {
-        if r >= r1 && r <= r2 {
-            row_styled += 1;
-            if is_locked(id) {
-                row_locked += 1;
+    let mut sorted_rows = Vec::new();
+    if !sheet.row_styles.is_empty() {
+        for (&r, &id) in &sheet.row_styles {
+            if r >= r1 && r <= r2 {
+                let locked = is_locked(id);
+                row_styled += 1;
+                if locked {
+                    row_locked += 1;
+                }
+                sorted_rows.push((r, locked));
             }
         }
+        sorted_rows.sort_unstable_by_key(|&(r, _)| r);
     }
     let unhandled_rows = total_rows as i64 - row_styled;
     let mut col_styled = 0i64;
@@ -103,22 +172,144 @@ fn style_locked_count(wb: &Workbook, sheet: &Sheet, rect: (u32,u32,u32,u32)) -> 
         }
     }
     let unhandled_cols = total_cols as i64 - col_styled;
-    let effective_locked_cols =
-        col_locked + if is_locked(0) { unhandled_cols } else { 0 };
-    let mut locked =
-        row_locked * (total_cols as i64) + unhandled_rows * effective_locked_cols;
-    for (key, &explicit) in sheet.styles.iter() {
-        if key.row >= r1 && key.row <= r2 && key.col >= c1 && key.col <= c2 {
-            let base = sheet
-                .row_styles
-                .get(&key.row)
-                .or_else(|| sheet.col_styles.get(&key.col))
-                .copied()
-                .unwrap_or(0);
-            locked += i64::from(is_locked(explicit)) - i64::from(is_locked(base));
-        }
+    let effective_locked_cols = col_locked + if is_locked(0) { unhandled_cols } else { 0 };
+    let baseline = row_locked * (total_cols as i64) + unhandled_rows * effective_locked_cols;
+    (baseline, sorted_rows)
+}
+
+#[inline]
+fn run_base_locked(
+    sorted_rows: &[(u32, bool)],
+    run_r1: u32,
+    run_r2: u32,
+    col_locked: bool,
+) -> i64 {
+    let len = i64::from(run_r2 - run_r1 + 1);
+    if sorted_rows.is_empty() {
+        return if col_locked { len } else { 0 };
     }
+    let lo = sorted_rows.partition_point(|&(r, _)| r < run_r1);
+    let hi = sorted_rows.partition_point(|&(r, _)| r <= run_r2);
+    let hits = (hi - lo) as i64;
+    let row_locked = sorted_rows[lo..hi].iter().filter(|&&(_, l)| l).count() as i64;
+    row_locked + if col_locked { len - hits } else { 0 }
+}
+
+#[cfg(test)]
+fn style_locked_count(wb: &Workbook, sheet: &Sheet, rect: (u32, u32, u32, u32)) -> u64 {
+    let (r1, c1) = (rect.0.min(rect.2).min(ROWS - 1), rect.1.min(rect.3).min(COLS - 1));
+    let (r2, c2) = (rect.0.max(rect.2).min(ROWS - 1), rect.1.max(rect.3).min(COLS - 1));
+    let area = u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1);
+    let is_locked = |id: u16| wb.styles.get(id).locked;
+    if area <= 256 {
+        let mut count = 0u64;
+        for r in r1..=r2 {
+            for c in c1..=c2 {
+                if is_locked(sheet.style_of(r, c)) {
+                    count += 1;
+                }
+            }
+        }
+        return count;
+    }
+    let (mut locked, sorted_rows) = baseline_locked_and_rows(wb, sheet, r1, c1, r2, c2);
+    let default_locked = is_locked(0);
+    sheet.styles.visit_rect_style_runs((r1, c1, r2, c2), |col, run_r1, run_r2, explicit| {
+        let len = i64::from(run_r2 - run_r1 + 1);
+        let exp_locked = is_locked(explicit);
+        let col_locked = sheet
+            .col_styles
+            .get(&col)
+            .map_or(default_locked, |&id| is_locked(id));
+        let base_locked = run_base_locked(&sorted_rows, run_r1, run_r2, col_locked);
+        let exp_count = if exp_locked { len } else { 0 };
+        locked += exp_count - base_locked;
+        std::ops::ControlFlow::Continue(())
+    });
     locked.max(0) as u64
+}
+
+fn style_has_any_locked(wb: &Workbook, sheet: &Sheet, rect: (u32, u32, u32, u32)) -> bool {
+    let (r1, c1) = (rect.0.min(rect.2).min(ROWS - 1), rect.1.min(rect.3).min(COLS - 1));
+    let (r2, c2) = (rect.0.max(rect.2).min(ROWS - 1), rect.1.max(rect.3).min(COLS - 1));
+    let area = u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1);
+    let is_locked = |id: u16| wb.styles.get(id).locked;
+    if area <= 256 {
+        for r in r1..=r2 {
+            for c in c1..=c2 {
+                if is_locked(sheet.style_of(r, c)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    // O(1) probes: on protected sheets with whole-column/large selections, top-left or
+    // bottom-right is almost always locked and exits in nanoseconds.
+    if is_locked(sheet.style_of(r1, c1)) || is_locked(sheet.style_of(r2, c2)) {
+        return true;
+    }
+    let (mut remaining_locked, sorted_rows) = baseline_locked_and_rows(wb, sheet, r1, c1, r2, c2);
+    if remaining_locked > sheet.styles.len() as i64 {
+        return true;
+    }
+    let default_locked = is_locked(0);
+    let mut found_locked = false;
+    sheet.styles.visit_rect_style_runs((r1, c1, r2, c2), |col, run_r1, run_r2, explicit| {
+        if is_locked(explicit) {
+            found_locked = true;
+            return std::ops::ControlFlow::Break(());
+        }
+        let col_locked = sheet
+            .col_styles
+            .get(&col)
+            .map_or(default_locked, |&id| is_locked(id));
+        remaining_locked -= run_base_locked(&sorted_rows, run_r1, run_r2, col_locked);
+        std::ops::ControlFlow::Continue(())
+    });
+    found_locked || remaining_locked > 0
+}
+
+fn style_has_any_unlocked(wb: &Workbook, sheet: &Sheet, rect: (u32, u32, u32, u32)) -> bool {
+    let (r1, c1) = (rect.0.min(rect.2).min(ROWS - 1), rect.1.min(rect.3).min(COLS - 1));
+    let (r2, c2) = (rect.0.max(rect.2).min(ROWS - 1), rect.1.max(rect.3).min(COLS - 1));
+    let area = u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1);
+    let is_locked = |id: u16| wb.styles.get(id).locked;
+    if area <= 256 {
+        for r in r1..=r2 {
+            for c in c1..=c2 {
+                if !is_locked(sheet.style_of(r, c)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if !is_locked(sheet.style_of(r1, c1)) || !is_locked(sheet.style_of(r2, c2)) {
+        return true;
+    }
+    let (baseline_locked, sorted_rows) = baseline_locked_and_rows(wb, sheet, r1, c1, r2, c2);
+    let mut remaining_unlocked = area as i64 - baseline_locked;
+    if remaining_unlocked > sheet.styles.len() as i64 {
+        return true;
+    }
+    let default_locked = is_locked(0);
+    let mut found_unlocked = false;
+    sheet.styles.visit_rect_style_runs((r1, c1, r2, c2), |col, run_r1, run_r2, explicit| {
+        if !is_locked(explicit) {
+            found_unlocked = true;
+            return std::ops::ControlFlow::Break(());
+        }
+        let len = i64::from(run_r2 - run_r1 + 1);
+        let col_locked = sheet
+            .col_styles
+            .get(&col)
+            .map_or(default_locked, |&id| is_locked(id));
+        let base_locked = run_base_locked(&sorted_rows, run_r1, run_r2, col_locked);
+        remaining_unlocked -= len - base_locked;
+        std::ops::ControlFlow::Continue(())
+    });
+    found_unlocked || remaining_unlocked > 0
 }
 
 /// Sparse rectangle check: returns true if ANY cell in `rect` is locked on a protected sheet.
@@ -130,7 +321,7 @@ pub(crate) fn rect_has_any_locked(
     if sheet.protection.is_none() {
         return false;
     }
-    locked_count_in_rect(wb, sheet, rect) > 0
+    rect_has_any_locked_with_ranges(wb, sheet, rect, |pr| !pr.has_password())
 }
 
 /// Sparse rectangle check: returns true if EVERY cell in `rect` is locked on a protected sheet.
@@ -143,10 +334,7 @@ pub(crate) fn rect_all_locked(
     if sheet.protection.is_none() {
         return false;
     }
-    let (r1, c1) = (rect.0.min(rect.2).min(ROWS - 1), rect.1.min(rect.3).min(COLS - 1));
-    let (r2, c2) = (rect.0.max(rect.2).min(ROWS - 1), rect.1.max(rect.3).min(COLS - 1));
-    let area = u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1);
-    locked_count_in_rect(wb, sheet, rect) == area
+    !rect_has_any_unlocked_with_ranges(wb, sheet, rect, |pr| !pr.has_password())
 }
 
 fn matching_style(from: &StyleTable, to: &StyleTable, id: u16) -> bool {
@@ -738,5 +926,227 @@ mod tests {
         crate::data_reorder::until(&mut host,&mut guest,|h,g| [h,g].iter().all(|a| a.wb.sheet(0).value(2,1) == Value::Empty));
         guest.do_undo(false);
         crate::data_reorder::until(&mut host,&mut guest,|h,g| [h,g].iter().all(|a| a.wb.sheet(0).value(2,1) == Value::Number(10.0)));
+    }
+
+    #[test]
+    fn rect_lock_queries_match_brute_force_across_styles_uniform_pages_and_ranges() {
+        let mut wb = Workbook::new_blank();
+        let mut unlocked_st = wb.styles.get(0).clone();
+        unlocked_st.locked = false;
+        let unlocked = wb.styles.intern(unlocked_st);
+        let mut locked_st = wb.styles.get(0).clone();
+        locked_st.bold = true;
+        locked_st.locked = true;
+        let locked = wb.styles.intern(locked_st);
+
+        {
+            let sh = wb.sheet_mut(0);
+            // Column 1 defaults to unlocked; column 2 defaults to locked; row 5 and row 300 override.
+            sh.set_col_style(1, unlocked);
+            sh.set_col_style(2, locked);
+            sh.set_row_style(5, unlocked);
+            sh.set_row_style(300, locked);
+            // Create Uniform pages (0..=511 in col 0 unlocked, 256..=511 in col 1 locked) + sparse overrides.
+            sh.styles.insert_rect(0, 0, 511, 0, unlocked);
+            sh.styles.insert_rect(256, 1, 511, 1, locked);
+            sh.set_style(10, 0, locked);
+            sh.set_style(300, 1, unlocked);
+            sh.set_style(600, 3, unlocked);
+            sh.set_style(15, 2, unlocked);
+            // Authorized passwordless range covering part of col 2.
+            sh.protected_ranges
+                .push(sheetcore::protection::ProtectedRange::new(
+                    "editable",
+                    vec![(0, 2, 100, 2)],
+                    "",
+                ));
+        }
+        let sh = wb.sheet(0);
+
+        let allowed = |pr: &sheetcore::protection::ProtectedRange| !pr.has_password();
+        let brute_locked = |rect: (u32, u32, u32, u32)| -> u64 {
+            let (r1, c1, r2, c2) = (
+                rect.0.min(rect.2),
+                rect.1.min(rect.3),
+                rect.0.max(rect.2),
+                rect.1.max(rect.3),
+            );
+            let mut n = 0u64;
+            for r in r1..=r2 {
+                for c in c1..=c2 {
+                    let in_allowed = sh.protected_ranges.iter().filter(|p| allowed(p)).any(|pr| {
+                        pr.sqref
+                            .iter()
+                            .any(|&(a, b, d, e)| r >= a && r <= d && c >= b && c <= e)
+                    });
+                    if !in_allowed && wb.styles.get(sh.style_of(r, c)).locked {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+
+        let rects = [
+            (0, 0, 15, 3),
+            (0, 0, 511, 0),
+            (11, 0, 511, 0),
+            (0, 1, 255, 1),
+            (0, 1, 511, 1),
+            (256, 1, 511, 1),
+            (0, 2, 100, 2),
+            (0, 2, 650, 2),
+            (0, 0, 650, 4),
+            (512, 0, 1024, 3),
+        ];
+        for rect in rects {
+            let area = u64::from(rect.2 - rect.0 + 1) * u64::from(rect.3 - rect.1 + 1);
+            let expected = brute_locked(rect);
+            assert_eq!(locked_count_with_ranges(&wb, sh, rect, allowed), expected, "count {rect:?}");
+            assert_eq!(
+                rect_has_any_locked_with_ranges(&wb, sh, rect, allowed),
+                expected > 0,
+                "any_locked {rect:?}"
+            );
+            assert_eq!(
+                rect_has_any_unlocked_with_ranges(&wb, sh, rect, allowed),
+                expected < area,
+                "any_unlocked {rect:?}"
+            );
+        }
+        // Whole-column selection on 1,048,576 rows must stay consistent and fast.
+        assert!(rect_has_any_locked_with_ranges(&wb, sh, (0, 0, ROWS - 1, 0), allowed));
+        assert!(rect_has_any_unlocked_with_ranges(&wb, sh, (0, 0, ROWS - 1, 0), allowed));
+        // Row 5 has an unlocked row style, so col 4 contains an unlocked cell at (5, 4),
+        // whereas rows 6..ROWS in col 4 are completely locked.
+        assert!(rect_has_any_unlocked_with_ranges(&wb, sh, (0, 4, ROWS - 1, 4), |_| false));
+        assert!(!rect_has_any_unlocked_with_ranges(&wb, sh, (6, 4, ROWS - 1, 4), |_| false));
+        assert!(rect_has_any_locked_with_ranges(&wb, sh, (0, 4, ROWS - 1, 4), |_| false));
+    }
+
+    #[test]
+    fn sort_large_cow_paste_and_undo_keep_incremental_recalc_scope() {
+        let _env = TestEnv::new("recalc-scope-incremental");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.app.autosave = false;
+
+        let rows = 3_000u32;
+        {
+            let sh = app.wb.sheet_mut(0);
+            for r in 0..rows {
+                let v = ((rows - r) * 3) as f64;
+                sh.set(r, 0, num(v));
+                sh.set(
+                    r,
+                    1,
+                    sheetcore::Cell {
+                        value: Value::Empty,
+                        formula: Some(format!("=A{}*2", r + 1).into()),
+                    },
+                );
+                sh.set(
+                    r,
+                    2,
+                    sheetcore::Cell {
+                        value: Value::Empty,
+                        formula: Some(format!("=B{}+1", r + 1).into()),
+                    },
+                );
+            }
+            sh.set(
+                0,
+                5,
+                sheetcore::Cell {
+                    value: Value::Empty,
+                    formula: Some(format!("=SUM(C1:C{rows})").into()),
+                },
+            );
+        }
+        sheetcore::formula::recalc_all(&mut app.wb);
+        app.doc.calc.deps = std::sync::Arc::new(sheetcore::formula::deps::Deps::build(&app.wb));
+        app.doc.calc.deps_built = true;
+        app.tasks.needs_full = false;
+        app.tasks.dirty_recalc_seeds.clear();
+
+        let assert_formulas_match_full = |wb: &Workbook, label: &str| {
+            let mut full = wb.clone();
+            sheetcore::formula::recalc_all_force(&mut full);
+            assert_eq!(wb.sheet(0).value(0, 5), full.sheet(0).value(0, 5), "{label} F1");
+            for r in 0..25u32 {
+                assert_eq!(wb.sheet(0).value(r, 1), full.sheet(0).value(r, 1), "{label} B{}", r + 1);
+                assert_eq!(wb.sheet(0).value(r, 2), full.sheet(0).value(r, 2), "{label} C{}", r + 1);
+            }
+        };
+
+        // 1. Sort 10 rows of column A -> must stay incremental and immediately accurate.
+        app.sel = (10, 0);
+        app.sel_end = (19, 0);
+        app.sort_region_data_only((10, 0, 19, 0), 0, true);
+        while app.tasks.reorder.is_some() {
+            app.poll_reorder();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(app.doc.calc.deps_built, "sort must preserve deps_built");
+        assert!(!app.tasks.needs_full, "sort must not force full recalc");
+        assert!(!app.tasks.recalc_pending(), "small sort must complete without pending bg recalc");
+        assert_formulas_match_full(&app.wb, "after sort");
+
+        // 2. Paste 20,000 cells (> COW_BATCH_THRESHOLD) into an unreferenced region (K1:T2000).
+        let mut tsv = String::with_capacity(200_000);
+        for r in 0..2_000u32 {
+            for c in 0..10u32 {
+                if c > 0 {
+                    tsv.push('\t');
+                }
+                tsv.push_str(&(r * 10 + c).to_string());
+            }
+            tsv.push('\n');
+        }
+        app.sel = (0, 10);
+        app.sel_end = (0, 10);
+        app.clip_paste(false, Some(tsv));
+        assert!(app.doc.calc.deps_built, "20k CoW paste must preserve deps_built");
+        assert!(!app.tasks.needs_full, "20k CoW paste must not force full recalc");
+        assert!(!app.tasks.recalc_pending(), "unreferenced 20k paste must need zero bg recalc");
+        assert_eq!(app.wb.sheet(0).value(1999, 19), Value::Number(19_999.0));
+
+        // 3. Undo that 20,000-cell CoW paste -> must also stay incremental with zero bg recalc.
+        app.do_undo(false);
+        assert!(app.doc.calc.deps_built, "undo of 20k CoW paste must preserve deps_built");
+        assert!(!app.tasks.needs_full, "undo of 20k CoW paste must not force full recalc");
+        assert!(!app.tasks.recalc_pending(), "undo of unreferenced 20k paste must need zero bg recalc");
+        assert_eq!(app.wb.sheet(0).value(1999, 19), Value::Empty);
+
+        // 4. Redo that 20,000-cell CoW paste -> stays incremental with zero bg recalc.
+        app.do_undo(true);
+        assert!(app.doc.calc.deps_built, "redo of 20k CoW paste must preserve deps_built");
+        assert!(!app.tasks.needs_full, "redo of 20k CoW paste must not force full recalc");
+        assert!(!app.tasks.recalc_pending(), "redo of unreferenced 20k paste must need zero bg recalc");
+        assert_eq!(app.wb.sheet(0).value(1999, 19), Value::Number(19_999.0));
+
+        // 5. Paste 20,000 cells into referenced column A (A1:A20000) -> incremental (no needs_full)
+        //    and values match full recalc once settled.
+        let mut col_a_tsv = String::with_capacity(140_000);
+        for r in 0..20_000u32 {
+            col_a_tsv.push_str(&(r + 5).to_string());
+            col_a_tsv.push('\n');
+        }
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        app.clip_paste(false, Some(col_a_tsv));
+        assert!(app.doc.calc.deps_built, "referenced 20k paste must preserve deps_built");
+        assert!(!app.tasks.needs_full, "referenced 20k paste must not force full recalc");
+        // Settle any incremental background dirty recalc if closure exceeded 8 ms budget.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.tasks.recalc_pending() && std::time::Instant::now() < deadline {
+            app.tasks.last_edit = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+            crate::recalc_sched::start_silent_recalc(&mut app, &ctx);
+            app.poll_silent_recalc();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!app.tasks.recalc_pending());
+        assert_formulas_match_full(&app.wb, "after referenced 20k paste");
     }
 }

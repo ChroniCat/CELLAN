@@ -879,6 +879,33 @@ impl SheetApp {
         if after_id == before_id {
             return None;
         }
+        // Narrow `RecalcScope::Full` to exact incremental cell seeds from the CoW diff when
+        // no spill/array/table/precision-as-displayed condition requires a full recalculation.
+        let recalc = match recalc {
+            RecalcScope::Full => {
+                let after = self.wb.sheet(sheet_idx);
+                let safe_incremental = !self.wb.precision_as_displayed
+                    && !after.has_pending_spill_invalidation()
+                    && before_sheet.spilled == after.spilled
+                    && before_sheet.spill_shapes == after.spill_shapes
+                    && before_sheet.arrays == after.arrays
+                    && before_sheet.dynamic_formula_declarations()
+                        == after.dynamic_formula_declarations()
+                    && before_sheet.tables == after.tables;
+                if safe_incremental
+                    && let Some(keys) = self.undo.top_cow_batch_recalc_keys(200_000)
+                {
+                    if keys.is_empty() {
+                        RecalcScope::None
+                    } else {
+                        RecalcScope::Cells(keys)
+                    }
+                } else {
+                    RecalcScope::Full
+                }
+            }
+            other => other,
+        };
         let effects = TxEffects {
             invalidate_deps: matches!(recalc, RecalcScope::Full),
             recalc,
@@ -1001,7 +1028,7 @@ impl SheetApp {
         // directly instead of expanding million-row selections into coordinate vectors.
         if op.is_none()
             && self.wb.sheet(sheet).protection.is_some()
-            && self.local_locked_count(self.wb.sheet(sheet), norm) > 0
+            && self.local_has_any_locked(self.wb.sheet(sheet), norm)
         {
             let name = self.wb.sheet(sheet).name.clone();
             self.status = format!("工作表「{name}」受保护：目标区域含锁定单元格，不能{label}");

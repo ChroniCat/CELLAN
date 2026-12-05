@@ -1300,18 +1300,27 @@ pub(crate) fn cfb_fingerprint_bytes(bytes: &[u8]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// 加密写盘后的内存产物与校验摘要，供 `save_atomic_model` 直接复用，
+/// 免去写完 `staged` 后立刻重开读回（避免触发 Windows Defender 二次全量扫描与重复 `sync_all`）。
+pub(crate) struct EncryptedStageMeta {
+    pub(crate) len: u64,
+    pub(crate) fingerprint: [u8; 32],
+    pub(crate) digest: [u8; 32],
+    pub(crate) bytes: Vec<u8>,
+}
+
 /// 把明文 xlsx 加密写成 CFB 容器（Agile，AES-256-CBC/SHA-512）
 pub fn encrypt(path: &Path, plain: &[u8], settings: &EncryptionSettings) -> Result<()> {
     encrypt_with_fingerprint(path, plain, settings).map(|_| ())
 }
 
-/// 同 `encrypt`，并在内存构建 CFB 时顺手校验必要流并返回 `(file_len, cfb_fingerprint)`，
-/// 让原子保存免去立即二次 `File::open` 重读刚写出的 CFB 文件。
+/// 同 `encrypt`，并在内存构建 CFB 时顺手校验必要流并返回 `EncryptedStageMeta`，
+/// 让原子保存直接复用内存字节与 SHA-256，免去立即二次 `File::open` 重读刚写出的 CFB 文件。
 pub(crate) fn encrypt_with_fingerprint(
     path: &Path,
     plain: &[u8],
     settings: &EncryptionSettings,
-) -> Result<Option<(u64, [u8; 32])>> {
+) -> Result<Option<EncryptedStageMeta>> {
     use aes::cipher::KeyInit;
     let salt = random_bytes(16)?;      // 口令派生/验证器
     let salt_pkg = random_bytes(16)?;  // 包分段 IV
@@ -1509,11 +1518,20 @@ encryptedVerifierHashValue=\"{evh}\" encryptedKeyValue=\"{ekv}\"/>\
             );
         }
         let fp = cfb_fingerprint_bytes(&cfb_bytes);
+        let digest: [u8; 32] = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(&cfb_bytes).into()
+        };
         let total_len = cfb_bytes.len() as u64;
         staged.as_file_mut().write_all(&cfb_bytes)?;
         staged.as_file_mut().flush()?;
         staged.as_file().sync_all()?;
-        Some((total_len, fp))
+        Some(EncryptedStageMeta {
+            len: total_len,
+            fingerprint: fp,
+            digest,
+            bytes: cfb_bytes,
+        })
     } else {
         write_cfb(staged.as_file_mut())?;
         staged.as_file_mut().flush()?;

@@ -950,7 +950,7 @@ impl SheetApp {
         let sheet = &self.wb.sheets[sheet_idx];
         if let Some(protection) = &sheet.protection
             && (!protection.can(sheetcore::protection::ProtOp::PivotTables)
-                || (protection.sheet && self.local_locked_count(sheet, rect) > 0))
+                || (protection.sheet && self.local_has_any_locked(sheet, rect)))
         {
             return Err(format!("工作表「{}」的保护设置禁止修改该透视表区域", sheet.name));
         }

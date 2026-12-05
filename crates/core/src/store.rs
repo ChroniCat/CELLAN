@@ -2016,6 +2016,45 @@ impl CellStyles {
         }
     }
 
+    /// Visit style runs intersecting `rect = (r1, c1, r2, c2)`.
+    /// Uniform pages emit one `(col, r_lo, r_hi, style_id)` run in O(1);
+    /// sparse pages emit each present `(col, row, row, style_id)` in `r_lo..=r_hi`.
+    pub fn visit_rect_style_runs(
+        &self,
+        (r1, c1, r2, c2): (u32, u32, u32, u32),
+        mut visit: impl FnMut(u32, u32, u32, u16) -> std::ops::ControlFlow<()>,
+    ) {
+        if r1 > r2 || c1 > c2 || self.len == 0 {
+            return;
+        }
+        let p1 = r1 / PAGE_ROWS;
+        let p2 = r2 / PAGE_ROWS;
+        for (pi, page) in self.iter_pages_in(p1, p2) {
+            let base = pi * PAGE_ROWS;
+            let lo = r1.saturating_sub(base);
+            let hi = (r2 - base).min(PAGE_ROWS - 1);
+            for col in page.iter_nonempty_cols(c1, c2) {
+                let Some(slab) = page.get_col(col) else {
+                    continue;
+                };
+                match slab.as_ref() {
+                    StyleColumn::Uniform(id) => {
+                        if visit(col, base + lo, base + hi, *id).is_break() {
+                            return;
+                        }
+                    }
+                    sparse => {
+                        for (key, &id) in sparse.iter_entries_in(pi, col, lo, hi) {
+                            if visit(col, key.row, key.row, id).is_break() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (CellRef, &u16)> {
         self.iter_from(true, 0)
     }
@@ -2712,16 +2751,151 @@ impl CellStyles {
 /// Pure numeric 256-row column slab: 256-bit occupancy mask (32 B) + dense `Vec<f64>` (8 B/row).
 ///
 /// Invariants:
+pub(crate) const EXACT_INT_MAX_F64: f64 = 9_007_199_254_740_992.0; // 2^53
+pub(crate) const EXACT_INT_LIMIT_U128: u128 = 1u128 << 53;
+
+#[inline]
+pub(crate) fn is_exact_int_f64(n: f64) -> bool {
+    n.is_finite()
+        && n.fract() == 0.0
+        && n.abs() <= EXACT_INT_MAX_F64
+        && !(n == 0.0 && n.is_sign_negative())
+}
+
+/// Cached per-256-row slab aggregate summary used by streaming range aggregates
+/// (`SUM`, `AVERAGE`, `COUNT`, `COUNTA`, `MIN`, `MAX`) to skip clean pages in O(1).
+/// Lazily populated via `OnceLock<Box<SlabAgg>>` and cleared on any slab mutation or clone.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SlabAgg {
+    pub num_count: u16,
+    pub non_empty: u16,
+    pub all_exact_int: bool,
+    pub has_callable_cache: bool,
+    pub first_err: Option<(u16, crate::formula::ErrKind)>,
+    pub min_v: f64,
+    pub max_v: f64,
+    pub int_sum: i128,
+    pub int_abs_sum: u128,
+    pub last_num: f64,
+}
+
+impl Default for SlabAgg {
+    fn default() -> Self {
+        Self {
+            num_count: 0,
+            non_empty: 0,
+            all_exact_int: true,
+            has_callable_cache: false,
+            first_err: None,
+            min_v: f64::INFINITY,
+            max_v: f64::NEG_INFINITY,
+            int_sum: 0,
+            int_abs_sum: 0,
+            last_num: 0.0,
+        }
+    }
+}
+
+impl SlabAgg {
+    #[inline]
+    fn push_number(&mut self, n: f64) {
+        self.non_empty += 1;
+        self.num_count += 1;
+        if n < self.min_v {
+            self.min_v = n;
+        }
+        if n > self.max_v {
+            self.max_v = n;
+        }
+        self.last_num = n;
+        if self.all_exact_int {
+            if is_exact_int_f64(n) {
+                let iv = n as i128;
+                let av = iv.unsigned_abs();
+                if let Some(new_abs) = self.int_abs_sum.checked_add(av)
+                    && new_abs <= EXACT_INT_LIMIT_U128
+                {
+                    self.int_sum += iv;
+                    self.int_abs_sum = new_abs;
+                } else {
+                    self.all_exact_int = false;
+                }
+            } else {
+                self.all_exact_int = false;
+            }
+        }
+    }
+
+    #[inline]
+    fn push_value(&mut self, ro: usize, val: &Value) {
+        match val {
+            Value::Empty => {}
+            Value::Number(n) => self.push_number(*n),
+            Value::Error(e) => {
+                self.non_empty += 1;
+                if self.first_err.is_none() {
+                    self.first_err = Some((ro as u16, *e));
+                }
+            }
+            _ => {
+                self.non_empty += 1;
+            }
+        }
+    }
+}
+
 /// - `values.len() <= PAGE_ROWS as usize`
 /// - `values.len() == highest_bit_plus_one(&present)`
 /// - Any unoccupied slot inside `0..values.len()` holds `0.0`.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Debug, Default)]
 pub struct NumberSlab {
     pub present: [u64; 4],
     pub values: Vec<f64>,
+    agg_cache: OnceLock<Box<SlabAgg>>,
+}
+
+impl Clone for NumberSlab {
+    fn clone(&self) -> Self {
+        Self {
+            present: self.present,
+            values: self.values.clone(),
+            agg_cache: OnceLock::new(),
+        }
+    }
+}
+
+impl PartialEq for NumberSlab {
+    fn eq(&self, other: &Self) -> bool {
+        self.present == other.present && self.values == other.values
+    }
 }
 
 impl NumberSlab {
+    #[inline]
+    pub fn from_parts(present: [u64; 4], values: Vec<f64>) -> Self {
+        Self {
+            present,
+            values,
+            agg_cache: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn agg_summary(&self) -> &SlabAgg {
+        self.agg_cache.get_or_init(|| {
+            let mut agg = SlabAgg::default();
+            for w in 0..4 {
+                let mut bits = self.present[w];
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    agg.push_number(self.values[w * 64 + tz]);
+                }
+            }
+            Box::new(agg)
+        })
+    }
+
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.present == [0; 4]
@@ -2754,6 +2928,7 @@ impl NumberSlab {
     #[inline]
     pub fn set(&mut self, ro: u32, val: f64) -> bool {
         debug_assert!(ro < PAGE_ROWS);
+        self.agg_cache.take();
         let idx = ro as usize;
         let word = idx / 64;
         let bit = 1u64 << (idx % 64);
@@ -2777,6 +2952,7 @@ impl NumberSlab {
         if self.present[word] & bit == 0 {
             return None;
         }
+        self.agg_cache.take();
         let old = self.values[idx];
         self.present[word] &= !bit;
         self.values[idx] = 0.0;
@@ -2877,6 +3053,7 @@ impl NumberSlab {
         if removed == 0 {
             return (0, [0; 4]);
         }
+        self.agg_cache.take();
         for w in 0..4 {
             self.present[w] &= !m[w];
         }
@@ -3051,6 +3228,7 @@ pub struct ValueSlab {
     len: u16,
     pub(crate) repr: ValueSlabRepr,
     dense_cache: OnceLock<Box<[Value]>>,
+    agg_cache: OnceLock<Box<SlabAgg>>,
 }
 
 impl Default for ValueSlab {
@@ -3061,6 +3239,7 @@ impl Default for ValueSlab {
             len: 0,
             repr: ValueSlabRepr::Sparse(Vec::new()),
             dense_cache: OnceLock::new(),
+            agg_cache: OnceLock::new(),
         }
     }
 }
@@ -3072,6 +3251,7 @@ impl Clone for ValueSlab {
             len: self.len,
             repr: self.repr.clone(),
             dense_cache: OnceLock::new(),
+            agg_cache: OnceLock::new(),
         }
     }
 }
@@ -3169,6 +3349,7 @@ impl ValueSlab {
                 len: len as u16,
                 repr: ValueSlabRepr::Sparse(items),
                 dense_cache: OnceLock::new(),
+                agg_cache: OnceLock::new(),
             };
         }
         if all_text {
@@ -3197,6 +3378,7 @@ impl ValueSlab {
                     len: len as u16,
                     repr: ValueSlabRepr::Dict { codes, dict },
                     dense_cache: OnceLock::new(),
+                    agg_cache: OnceLock::new(),
                 };
             }
         }
@@ -3205,6 +3387,7 @@ impl ValueSlab {
             len: len as u16,
             repr: ValueSlabRepr::Dense(vals),
             dense_cache: OnceLock::new(),
+            agg_cache: OnceLock::new(),
         }
     }
 
@@ -3456,6 +3639,15 @@ impl ValueSlab {
         }
     }
 
+    #[inline]
+    pub(crate) fn agg_summary(&self) -> &SlabAgg {
+        self.agg_cache.get_or_init(|| {
+            let mut agg = SlabAgg::default();
+            self.for_each_occupied(|ro, v| agg.push_value(ro, v));
+            Box::new(agg)
+        })
+    }
+
     fn to_number_slab(&self) -> NumberSlab {
         let len = self.len as usize;
         let mut values = vec![0.0; len];
@@ -3464,10 +3656,7 @@ impl ValueSlab {
                 values[ro] = n;
             }
         });
-        NumberSlab {
-            present: self.present,
-            values,
-        }
+        NumberSlab::from_parts(self.present, values)
     }
 
     fn expand_to_dense(&mut self) -> &mut Vec<Value> {
@@ -3550,6 +3739,7 @@ impl ValueSlab {
     pub fn set(&mut self, ro: u32, value: Value) -> bool {
         debug_assert!(!value.is_empty() && ro < PAGE_ROWS);
         self.dense_cache.take();
+        self.agg_cache.take();
         let idx = ro as usize;
         let w = idx / 64;
         let bit = 1u64 << (idx % 64);
@@ -3604,6 +3794,7 @@ impl ValueSlab {
             return None;
         }
         self.dense_cache.take();
+        self.agg_cache.take();
         let rank = rank_in_rows(&self.present, w, bit);
         self.present[w] &= !bit;
         self.len = highest_bit_plus_one(&self.present) as u16;
@@ -3661,6 +3852,7 @@ impl ValueSlab {
             return (0, [0; 4]);
         }
         self.dense_cache.take();
+        self.agg_cache.take();
         match &mut self.repr {
             ValueSlabRepr::Sparse(items) => {
                 let lo_rank = count_bits_below(&self.present, lo as u32);
@@ -3709,6 +3901,7 @@ pub struct MixedSlab {
     dirty_mut: bool,
     pub(crate) repr: MixedSlabRepr,
     dense_cache: OnceLock<Box<[Cell]>>,
+    agg_cache: OnceLock<Box<SlabAgg>>,
 }
 
 impl Default for MixedSlab {
@@ -3721,6 +3914,7 @@ impl Default for MixedSlab {
             dirty_mut: false,
             repr: MixedSlabRepr::Sparse(Vec::new()),
             dense_cache: OnceLock::new(),
+            agg_cache: OnceLock::new(),
         }
     }
 }
@@ -3734,6 +3928,7 @@ impl Clone for MixedSlab {
             dirty_mut: self.dirty_mut,
             repr: self.repr.clone(),
             dense_cache: OnceLock::new(),
+            agg_cache: OnceLock::new(),
         }
     }
 }
@@ -3843,6 +4038,7 @@ impl MixedSlab {
                 dirty_mut: false,
                 repr: MixedSlabRepr::Sparse(items),
                 dense_cache: OnceLock::new(),
+                agg_cache: OnceLock::new(),
             };
         }
         Self {
@@ -3852,6 +4048,7 @@ impl MixedSlab {
             dirty_mut: false,
             repr: MixedSlabRepr::Dense(cells),
             dense_cache: OnceLock::new(),
+            agg_cache: OnceLock::new(),
         }
     }
 
@@ -4126,9 +4323,30 @@ impl MixedSlab {
         }
     }
 
+    #[inline]
+    pub(crate) fn agg_summary(&self) -> Option<&SlabAgg> {
+        if self.dirty_mut {
+            return None;
+        }
+        Some(self.agg_cache.get_or_init(|| {
+            let mut agg = SlabAgg::default();
+            self.for_each_occupied(|ro, cell| {
+                if cell.formula.is_some()
+                    && (matches!(cell.value, Value::Error(crate::formula::ErrKind::Calc))
+                        || matches!(&cell.value, Value::Text(t) if t.as_ref() == "#CALC!"))
+                {
+                    agg.has_callable_cache = true;
+                }
+                agg.push_value(ro, &cell.value);
+            });
+            Box::new(agg)
+        }))
+    }
+
     /// Recompute bitmaps after external `&mut Cell` mutation via legacy `get_mut`.
     pub(crate) fn refresh_masks_from_dense(&mut self) {
         self.dense_cache.take();
+        self.agg_cache.take();
         self.dirty_mut = false;
         let MixedSlabRepr::Dense(cells) = &mut self.repr else {
             return;
@@ -4154,6 +4372,7 @@ impl MixedSlab {
             self.refresh_masks_from_dense();
         }
         self.dense_cache.take();
+        self.agg_cache.take();
         self.dirty_mut = true;
         let idx = ro as usize;
         let vec = self.expand_to_dense();
@@ -4166,6 +4385,7 @@ impl MixedSlab {
             self.refresh_masks_from_dense();
         }
         self.dense_cache.take();
+        self.agg_cache.take();
         let idx = ro as usize;
         let w = idx / 64;
         let bit = 1u64 << (idx % 64);
@@ -4214,6 +4434,7 @@ impl MixedSlab {
             return false;
         }
         self.dense_cache.take();
+        self.agg_cache.take();
         let had_formula = (self.formula_mask[w] & bit) != 0;
         self.formula_mask[w] |= bit;
         match &mut self.repr {
@@ -4242,6 +4463,7 @@ impl MixedSlab {
             return false;
         }
         self.dense_cache.take();
+        self.agg_cache.take();
         match &mut self.repr {
             MixedSlabRepr::Sparse(items) => {
                 let rank = rank_in_rows(&self.present, w, bit);
@@ -4284,6 +4506,7 @@ impl MixedSlab {
             return None;
         }
         self.dense_cache.take();
+        self.agg_cache.take();
         let rank = rank_in_rows(&self.present, w, bit);
         self.present[w] &= !bit;
         self.formula_mask[w] &= !bit;
@@ -4327,6 +4550,7 @@ impl MixedSlab {
             return (0, [0; 4]);
         }
         self.dense_cache.take();
+        self.agg_cache.take();
         match &mut self.repr {
             MixedSlabRepr::Sparse(items) => {
                 let lo_rank = count_bits_below(&self.present, lo as u32);
@@ -4758,6 +4982,15 @@ impl ColSlab {
     }
 
     #[inline]
+    pub(crate) fn agg_summary(&self) -> Option<&SlabAgg> {
+        match self {
+            Self::Numbers(ns) => Some(ns.agg_summary()),
+            Self::Values(vs) => Some(vs.agg_summary()),
+            Self::Mixed(cs) => cs.agg_summary(),
+        }
+    }
+
+    #[inline]
     pub fn occupied_count(&self) -> usize {
         match self {
             Self::Numbers(ns) => ns.occupied_count(),
@@ -4885,6 +5118,7 @@ impl ColSlab {
                         len: len as u16,
                         repr: ValueSlabRepr::Sparse(items),
                         dense_cache: OnceLock::new(),
+                        agg_cache: OnceLock::new(),
                     }
                 } else {
                     let mut vals = Vec::with_capacity(len);
@@ -4900,6 +5134,7 @@ impl ColSlab {
                         len: len as u16,
                         repr: ValueSlabRepr::Dense(vals),
                         dense_cache: OnceLock::new(),
+                        agg_cache: OnceLock::new(),
                     }
                 };
                 *self = Self::Values(vs);
@@ -4938,6 +5173,7 @@ impl ColSlab {
                         dirty_mut: false,
                         repr: MixedSlabRepr::Sparse(items),
                         dense_cache: OnceLock::new(),
+                        agg_cache: OnceLock::new(),
                     }
                 } else {
                     let mut cells = Vec::with_capacity(len);
@@ -4958,6 +5194,7 @@ impl ColSlab {
                         dirty_mut: false,
                         repr: MixedSlabRepr::Dense(cells),
                         dense_cache: OnceLock::new(),
+                        agg_cache: OnceLock::new(),
                     }
                 };
                 *self = Self::Mixed(ms);
@@ -4982,6 +5219,7 @@ impl ColSlab {
                         dirty_mut: false,
                         repr: MixedSlabRepr::Sparse(items),
                         dense_cache: OnceLock::new(),
+                        agg_cache: OnceLock::new(),
                     }
                 } else {
                     let cells: Vec<Cell> = owned
@@ -4999,6 +5237,7 @@ impl ColSlab {
                         dirty_mut: false,
                         repr: MixedSlabRepr::Dense(cells),
                         dense_cache: OnceLock::new(),
+                        agg_cache: OnceLock::new(),
                     }
                 };
                 *self = Self::Mixed(ms);
@@ -5043,7 +5282,7 @@ impl ColSlab {
                             values[ro] = n;
                         }
                     });
-                    *self = Self::Numbers(NumberSlab { present, values });
+                    *self = Self::Numbers(NumberSlab::from_parts(present, values));
                 } else {
                     let owned = std::mem::take(cs);
                     let vals: Vec<Value> = owned.into_vec().into_iter().map(|c| c.value).collect();
@@ -5201,16 +5440,14 @@ impl ColSlab {
                 let tail_len = highest_bit_plus_one(&tail_present);
                 let mut tail_vals = vec![0.0; tail_len];
                 tail_vals[lo..tail_len].copy_from_slice(&ns.values[lo..tail_len]);
+                ns.agg_cache.take();
                 for w in 0..4 {
                     ns.present[w] &= !m[w];
                 }
                 ns.values[lo..].fill(0.0);
                 ns.values.truncate(highest_bit_plus_one(&ns.present));
                 Some((
-                    Self::Numbers(NumberSlab {
-                        present: tail_present,
-                        values: tail_vals,
-                    }),
+                    Self::Numbers(NumberSlab::from_parts(tail_present, tail_vals)),
                     tail_present,
                 ))
             }
@@ -5300,6 +5537,8 @@ impl ColSlab {
             return;
         }
         if let (Self::Numbers(sa), Self::Numbers(db)) = (&mut *self, &mut *dst) {
+            sa.agg_cache.take();
+            db.agg_cache.take();
             let last_src = prev_bit_before(&active, end).unwrap() as usize;
             let max_dst = dst_off + (last_src - src_start);
             if db.values.len() <= max_dst {
@@ -6994,7 +7233,7 @@ impl Store {
                             }
                         }
                         values.truncate(highest_bit_plus_one(&present));
-                        ColSlab::Numbers(NumberSlab { present, values })
+                        ColSlab::Numbers(NumberSlab::from_parts(present, values))
                     } else if !any_mixed_src {
                         let mut out_vals = vec![Value::Empty; max_dst_end];
                         for &(slab, start, end, dst_off) in &contributions {
@@ -8203,10 +8442,7 @@ impl Store {
                         occupied_masks.push((pi, present));
                     }
                     slabs.push((present != [0; 4]).then(|| GatheredSlab {
-                        cells: Arc::new(ColSlab::Numbers(NumberSlab {
-                            present,
-                            values: vals,
-                        })),
+                        cells: Arc::new(ColSlab::Numbers(NumberSlab::from_parts(present, vals))),
                         row_mask: present,
                     }));
                     continue;
@@ -8343,10 +8579,7 @@ impl Store {
                             occupied_masks.push((pi, occ_mask));
                         }
                         slabs.push((present != [0; 4]).then(|| GatheredSlab {
-                            cells: Arc::new(ColSlab::Numbers(NumberSlab {
-                                present,
-                                values: vals,
-                            })),
+                            cells: Arc::new(ColSlab::Numbers(NumberSlab::from_parts(present, vals))),
                             row_mask: present,
                         }));
                     } else {

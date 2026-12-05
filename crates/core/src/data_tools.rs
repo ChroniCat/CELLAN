@@ -925,10 +925,7 @@ impl NumericSort {
                         occupied_masks.push((pi, occ_mask));
                     }
                     new_slabs.push((present != [0; 4]).then(|| GatheredSlab {
-                        cells: Arc::new(ColSlab::Numbers(NumberSlab {
-                            present,
-                            values: out_vals,
-                        })),
+                        cells: Arc::new(ColSlab::Numbers(NumberSlab::from_parts(present, out_vals))),
                         row_mask: present,
                     }));
                 } else {
@@ -1792,10 +1789,7 @@ fn apply_horizontal_gather(
                         vals[r] = n;
                     }
                 }
-                Some(ColSlab::Numbers(NumberSlab {
-                    present: row_mask,
-                    values: vals,
-                }))
+                Some(ColSlab::Numbers(NumberSlab::from_parts(row_mask, vals)))
             } else {
                 Some(ColSlab::Values(out_vec.into_iter().map(|c| c.value).collect()))
             };

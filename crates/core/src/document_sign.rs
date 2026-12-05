@@ -149,6 +149,80 @@ pub(crate) fn replace_verified(
 }
 
 #[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WinFileIdentity {
+    volume_serial: u32,
+    index_high: u32,
+    index_low: u32,
+    size_high: u32,
+    size_low: u32,
+    write_high: u32,
+    write_low: u32,
+}
+
+#[cfg(windows)]
+fn file_identity_from_handle(file: &File) -> Option<WinFileIdentity> {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(
+            handle: *mut core::ffi::c_void,
+            info: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+    let mut info = ByHandleFileInformation::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return None;
+    }
+    if info.volume_serial_number == 0 && info.file_index_high == 0 && info.file_index_low == 0 {
+        return None;
+    }
+    Some(WinFileIdentity {
+        volume_serial: info.volume_serial_number,
+        index_high: info.file_index_high,
+        index_low: info.file_index_low,
+        size_high: info.file_size_high,
+        size_low: info.file_size_low,
+        write_high: info.last_write_time.high,
+        write_low: info.last_write_time.low,
+    })
+}
+
+#[cfg(windows)]
+fn file_identity_from_path(path: &Path) -> Option<WinFileIdentity> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_READ_ATTRIBUTES (0x80) inspects only MFT metadata without requesting data access,
+    // avoiding costly Defender on-access scans on newly renamed encrypted CFB files.
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    let file = File::options()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(1 | 2 | 4)
+        .open(path)
+        .ok()?;
+    file_identity_from_handle(&file)
+}
+
+#[cfg(windows)]
 fn replace_verified_using(
     original: &Path,
     pending: &Path,
@@ -178,20 +252,40 @@ fn replace_verified_using(
         digest_reader(&mut locked)? == expected,
         "原文件已被其他进程修改，请重新打开或另存副本"
     );
+    let locked_id = file_identity_from_handle(&locked);
+    let pending_id = file_identity_from_path(pending);
     let operation = replace(original, pending, &previous);
-    let (matches_new, matches_prev) = if operation.is_ok()
-        && std::fs::metadata(original).is_ok_and(|m| m.len() >= 1024 * 1024)
-    {
-        std::thread::scope(|s| {
-            let h_prev = s.spawn(|| digest(&previous).ok() == Some(expected));
-            let new_ok = digest(original).ok() == Some(replacement_digest);
-            let prev_ok = h_prev.join().unwrap_or(false);
-            (new_ok, prev_ok)
-        })
+    // While `locked` remains open without FILE_SHARE_WRITE, neither its contents nor its NTFS
+    // file index can change or be recycled. Matching `previous`'s kernel file identity against
+    // `locked` (and `original`'s identity against `pending`) via FILE_READ_ATTRIBUTES avoids two
+    // post-replace full-file reads (~250ms Defender scans on encrypted CFB) while still falling
+    // back to full SHA-256 verification whenever any identity check differs or is unavailable.
+    let (matches_new, matches_prev) = if operation.is_ok() {
+        let fast_prev = locked_id.is_some() && file_identity_from_path(&previous) == locked_id;
+        let fast_new = pending_id.is_some()
+            && matches!(pending.try_exists(), Ok(false))
+            && file_identity_from_path(original) == pending_id;
+        match (fast_new, fast_prev) {
+            (true, true) => (true, true),
+            (true, false) => (true, digest(&previous).ok() == Some(expected)),
+            (false, true) => (digest(original).ok() == Some(replacement_digest), true),
+            (false, false) => {
+                if std::fs::metadata(original).is_ok_and(|m| m.len() >= 1024 * 1024) {
+                    std::thread::scope(|s| {
+                        let h_prev = s.spawn(|| digest(&previous).ok() == Some(expected));
+                        let new_ok = digest(original).ok() == Some(replacement_digest);
+                        let prev_ok = h_prev.join().unwrap_or(false);
+                        (new_ok, prev_ok)
+                    })
+                } else {
+                    let new_ok = digest(original).ok() == Some(replacement_digest);
+                    let prev_ok = new_ok && digest(&previous).ok() == Some(expected);
+                    (new_ok, prev_ok)
+                }
+            }
+        }
     } else {
-        let new_ok = digest(original).ok() == Some(replacement_digest);
-        let prev_ok = operation.is_ok() && new_ok && digest(&previous).ok() == Some(expected);
-        (new_ok, prev_ok)
+        (digest(original).ok() == Some(replacement_digest), false)
     };
     if operation.is_ok() && matches_new && matches_prev {
         return Ok(());

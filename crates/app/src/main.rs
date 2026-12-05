@@ -3752,8 +3752,16 @@ impl SheetApp {
             self.doc.analysis.range_grants.iter().any(|(doc,sheet,grant)| *doc==self.doc_uid && *sheet==identity && grant==pr))
     }
 
-    fn local_locked_count(&self, sh:&sheetcore::Sheet, rect:(u32,u32,u32,u32)) -> u64 {
-        column_clip::locked_count_with_ranges(&self.wb,sh,rect,|pr|self.range_edit_allowed(sh.identity,pr))
+    fn local_has_any_locked(&self, sh: &sheetcore::Sheet, rect: (u32, u32, u32, u32)) -> bool {
+        column_clip::rect_has_any_locked_with_ranges(&self.wb, sh, rect, |pr| {
+            self.range_edit_allowed(sh.identity, pr)
+        })
+    }
+
+    fn local_has_any_unlocked(&self, sh: &sheetcore::Sheet, rect: (u32, u32, u32, u32)) -> bool {
+        column_clip::rect_has_any_unlocked_with_ranges(&self.wb, sh, rect, |pr| {
+            self.range_edit_allowed(sh.identity, pr)
+        })
     }
 
     /// 受保护表的选择权限：Excel 的「选定锁定单元格 / 选定未锁定单元格」被关掉时点不进去。
@@ -3786,9 +3794,9 @@ impl SheetApp {
         }
         let rect = (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1));
         if !p.perms.select_locked {
-            self.local_locked_count(sh, rect)>0
+            self.local_has_any_locked(sh, rect)
         } else {
-            self.local_locked_count(sh,rect) < u64::from(rect.2-rect.0+1)*u64::from(rect.3-rect.1+1)
+            self.local_has_any_unlocked(sh, rect)
         }
     }
 
@@ -3799,9 +3807,7 @@ impl SheetApp {
     /// 选区里是否含锁定单元格；走稀疏样式分层索引精确判定，消除 200k 逐格扫描与大区域误报。
     fn rects_have_locked(&self, rects: &[(u32, u32, u32, u32)]) -> bool {
         let sh = self.wb.sheet(self.sheet_idx);
-        rects
-            .iter()
-            .any(|&r| self.local_locked_count(sh,r)>0)
+        rects.iter().any(|&r| self.local_has_any_locked(sh, r))
     }
 
     /// 受保护表是否允许这项操作（未受保护一律允许）

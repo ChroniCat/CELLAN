@@ -1373,16 +1373,40 @@ impl SheetApp {
                         return;
                     }
                     self.wb.sheet_mut(pending.sheet).take_row_changes(&mut prepared);
-                    self.wb.dirty = true;
-                    self.doc_gen = self.doc_gen.wrapping_add(1);
-                    self.recalc_all_and_deps_adaptive();
+                    let recalc = {
+                        let after = self.wb.sheet(pending.sheet);
+                        let safe = !self.wb.precision_as_displayed
+                            && !after.has_pending_spill_invalidation()
+                            && source.spilled == after.spilled
+                            && source.spill_shapes == after.spill_shapes
+                            && source.arrays == after.arrays
+                            && source.dynamic_formula_declarations()
+                                == after.dynamic_formula_declarations()
+                            && source.tables == after.tables;
+                        if safe && let Some(ref b) = batch && b.cell_change_count() <= 200_000 {
+                            let keys = b.cell_change_keys();
+                            if keys.is_empty() {
+                                sheetcore::tx::RecalcScope::None
+                            } else {
+                                sheetcore::tx::RecalcScope::Cells(keys)
+                            }
+                        } else {
+                            sheetcore::tx::RecalcScope::Full
+                        }
+                    };
+                    self.finish_post_mutation_effects(
+                        &recalc,
+                        matches!(recalc, sheetcore::tx::RecalcScope::Full),
+                        false,
+                        false,
+                        None,
+                    );
                     self.recalc_filter_hidden_on(pending.sheet);
                     self.record_revision_sample(operation.label(), &sample, total);
                     if let Some(batch) = batch {
                         self.undo.push_prepared_cow_batch(batch);
                         self.undo.tag_sorted_cells(order_perm);
                     }
-                    self.tasks.last_edit = Some(std::time::Instant::now());
                     std::thread::spawn(move || drop((source, prepared)));
                 }
             }
@@ -1448,9 +1472,28 @@ impl SheetApp {
             } else {
                 changes.apply(sheet);
             }
-            self.wb.dirty = true;
-            self.doc_gen = self.doc_gen.wrapping_add(1);
-            self.recalc_all_and_deps_adaptive();
+            let mut recalc_keys: Vec<(usize, u32, u32)> = changes
+                .deltas
+                .iter()
+                .filter(|d| !d.before.same_input(&d.after) || d.before.value != d.after.value)
+                .map(|d| (d.sheet, d.row, d.col))
+                .collect();
+            let recalc = if recalc_keys.is_empty() {
+                sheetcore::tx::RecalcScope::None
+            } else if !self.wb.precision_as_displayed && recalc_keys.len() <= 200_000 {
+                recalc_keys.sort_unstable();
+                recalc_keys.dedup();
+                sheetcore::tx::RecalcScope::Cells(recalc_keys)
+            } else {
+                sheetcore::tx::RecalcScope::Full
+            };
+            self.finish_post_mutation_effects(
+                &recalc,
+                matches!(recalc, sheetcore::tx::RecalcScope::Full),
+                false,
+                false,
+                None,
+            );
             self.recalc_filter_hidden_on(focus.0);
             let ts = if self.net.is_some() && !changes.deltas.is_empty() && let Some(order) = changes.permutation.clone() {
                 self.broadcast_line_permutation(focus.0, order,

@@ -1271,36 +1271,53 @@ impl NameIndex {
     }
 }
 
-/// Packed `FxHashSet<PackedCellKey>` mirror of an incremental recalc `scope`, for O(1) fast membership tests.
+/// Packed `FxHashSet<PackedCellKey>` mirror of an incremental recalc `scope`, for O(1) fast membership tests
+/// plus per-column sorted dirty rows for O(dirty_in_col) range-aggregate pre-evaluation.
 pub(super) struct FastScope {
     packed: FxHashSet<PackedCellKey>,
     fallback: FxHashSet<deps::CellKey>,
-    dirty_cols: FxHashSet<(usize, u32)>,
+    col_rows: FxHashMap<(usize, u32), Vec<u32>>,
 }
 
 impl FastScope {
     pub(super) fn from_std(scope: &HashSet<deps::CellKey>) -> Self {
         let mut packed = FxHashSet::with_capacity_and_hasher(scope.len(), FxBuildHasher);
         let mut fallback = FxHashSet::default();
-        let mut dirty_cols = FxHashSet::default();
+        let mut col_rows: FxHashMap<(usize, u32), Vec<u32>> = FxHashMap::default();
         for &k in scope {
-            dirty_cols.insert((k.0, k.2));
+            col_rows.entry((k.0, k.2)).or_default().push(k.1);
             if let Some(pk) = PackedCellKey::pack(k) {
                 packed.insert(pk);
             } else {
                 fallback.insert(k);
             }
         }
+        for rows in col_rows.values_mut() {
+            if rows.len() > 1 {
+                rows.sort_unstable();
+                rows.dedup();
+            }
+        }
         Self {
             packed,
             fallback,
-            dirty_cols,
+            col_rows,
         }
     }
 
     #[inline]
     pub(super) fn col_may_be_dirty(&self, si: usize, col: u32) -> bool {
-        self.dirty_cols.contains(&(si, col))
+        self.col_rows.contains_key(&(si, col))
+    }
+
+    #[inline]
+    pub(super) fn dirty_rows_in_col(&self, si: usize, col: u32, r1: u32, r2: u32) -> &[u32] {
+        let Some(rows) = self.col_rows.get(&(si, col)) else {
+            return &[];
+        };
+        let lo = rows.partition_point(|&r| r < r1);
+        let hi = rows.partition_point(|&r| r <= r2);
+        &rows[lo..hi]
     }
 
     #[inline]
@@ -1868,6 +1885,100 @@ impl ExcelSum {
     }
 }
 
+/// Exact-integer associative fast path over `ExcelSum`. While all values seen so far are
+/// exact IEEE-754 integers with `sum(|v|) <= 2^53`, untouched 256-row slabs can be folded in O(1)
+/// while preserving bit-exact `ExcelSum::finish` cancellation on the final number.
+#[derive(Clone, Copy)]
+struct StreamingSum {
+    exact_ok: bool,
+    int_sum: i128,
+    int_abs_sum: u128,
+    last_exact: f64,
+    exact_count: usize,
+    fallback: ExcelSum,
+}
+
+impl Default for StreamingSum {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            exact_ok: true,
+            int_sum: 0,
+            int_abs_sum: 0,
+            last_exact: 0.0,
+            exact_count: 0,
+            fallback: ExcelSum::default(),
+        }
+    }
+}
+
+impl StreamingSum {
+    #[inline]
+    fn flush_to_fallback(&mut self) {
+        if self.exact_ok {
+            self.exact_ok = false;
+            if self.exact_count > 0 {
+                self.fallback = ExcelSum {
+                    subtotal: (self.int_sum - (self.last_exact as i128)) as f64,
+                    last: self.last_exact,
+                };
+            }
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, n: f64) {
+        if self.exact_ok {
+            if crate::store::is_exact_int_f64(n) {
+                let iv = n as i128;
+                let av = iv.unsigned_abs();
+                if let Some(new_abs) = self.int_abs_sum.checked_add(av)
+                    && new_abs <= crate::store::EXACT_INT_LIMIT_U128
+                {
+                    self.int_sum += iv;
+                    self.int_abs_sum = new_abs;
+                    self.last_exact = n;
+                    self.exact_count += 1;
+                    return;
+                }
+            }
+            self.flush_to_fallback();
+        }
+        self.fallback.push(n);
+    }
+
+    #[inline]
+    fn extend(&mut self, values: &[f64]) {
+        self.flush_to_fallback();
+        self.fallback.extend(values);
+    }
+
+    #[inline]
+    fn push_slab(&mut self, agg: &crate::store::SlabAgg) -> bool {
+        if self.exact_ok && agg.all_exact_int {
+            if let Some(new_abs) = self.int_abs_sum.checked_add(agg.int_abs_sum)
+                && new_abs <= crate::store::EXACT_INT_LIMIT_U128
+            {
+                self.int_sum += agg.int_sum;
+                self.int_abs_sum = new_abs;
+                if agg.num_count > 0 {
+                    self.last_exact = agg.last_num;
+                    self.exact_count += usize::from(agg.num_count);
+                }
+                return true;
+            }
+        }
+        self.flush_to_fallback();
+        false
+    }
+
+    #[inline]
+    fn finish(mut self) -> f64 {
+        self.flush_to_fallback();
+        self.fallback.finish()
+    }
+}
+
 #[inline]
 pub(super) fn min_f64_4way(slice: &[f64]) -> f64 {
     let mut acc = [f64::INFINITY; 4];
@@ -2371,20 +2482,6 @@ impl<'a> Calc<'a> {
             return true;
         }
         false
-    }
-
-    #[inline]
-    fn ready_dirty_value_at(&self, si: usize, abs_row: u32, col: u32) -> Option<crate::Value> {
-        let k = (si, abs_row, col);
-        if let Some(m) = self.get_memo(k) {
-            return Some(from_fvalue(&m.scalar()));
-        }
-        if let Some(pv) = self.parallel_values
-            && let Some(v) = pv.get(k)
-        {
-            return Some(from_fvalue(&v.scalar()));
-        }
-        None
     }
 
     #[inline]
@@ -8465,7 +8562,7 @@ impl<'a> Calc<'a> {
         c1: u32,
         r2: u32,
         c2: u32,
-        sum: &mut ExcelSum,
+        sum: &mut StreamingSum,
         num_count: &mut usize,
         non_empty: &mut usize,
         min_v: &mut f64,
@@ -8473,13 +8570,15 @@ impl<'a> Calc<'a> {
         earliest_err: &mut Option<((u32, u32), ErrKind)>,
         reads: &mut usize,
     ) -> bool {
-        let Some(sheet) = self.wb.sheets.get(si) else {
+        if si >= self.wb.sheets.len() {
             return false;
-        };
+        }
         let ignore_err = matches!(id, FuncId::Count | FuncId::CountA);
+        let need_sum = matches!(id, FuncId::Sum | FuncId::Average);
         // Excel sums a rectangle in row order. Column batching can change both
         // the running total and which number gets the final cancellation rule.
-        if c1 != c2 && matches!(id, FuncId::Sum | FuncId::Average) {
+        if c1 != c2 && need_sum {
+            let sheet = &self.wb.sheets[si];
             for (i, (pos, view)) in sheet.iter_rect_views((r1, c1, r2, c2)).enumerate() {
                 if i % 8192 == 8191 && self.check_abort() {
                     return false;
@@ -8487,13 +8586,29 @@ impl<'a> Calc<'a> {
                 let value = match view {
                     crate::store::CellView::Number(n) => FValue::Number(n),
                     crate::store::CellView::Value(v) => to_fvalue(v),
-                    crate::store::CellView::Cell(cell) if cell.formula.is_none() => to_fvalue(&cell.value),
+                    crate::store::CellView::Cell(cell) if cell.formula.is_none() => {
+                        to_fvalue(&cell.value)
+                    }
+                    crate::store::CellView::Cell(cell)
+                        if self.outside_scope((si, pos.row, pos.col))
+                            && !callable_cache_candidate(&cell.value) =>
+                    {
+                        to_fvalue(&cell.value)
+                    }
                     _ => self.cell_value(si, pos.row, pos.col).scalar(),
                 };
-                if self.requested.is_some() { return false; }
+                if self.requested.is_some() || self.aborted {
+                    return false;
+                }
                 match value {
-                    FValue::Number(n) => { sum.push(n); *num_count += 1; }
-                    FValue::Error(e) => { *earliest_err = Some(((pos.row, pos.col), e)); break; }
+                    FValue::Number(n) => {
+                        sum.push(n);
+                        *num_count += 1;
+                    }
+                    FValue::Error(e) => {
+                        *earliest_err = Some(((pos.row, pos.col), e));
+                        break;
+                    }
                     _ => {}
                 }
             }
@@ -8501,38 +8616,139 @@ impl<'a> Calc<'a> {
             return true;
         }
         let rows_per_col = (r2 - r1 + 1) as usize;
+        let has_scope =
+            self.use_cached_cells || self.fast_scope.is_some() || self.scope.is_some();
         for col in c1..=c2 {
-            let pages = sheet.cf_pages((r1, col, r2, col));
-            let mut check_cursor = self.parallel_values.map(|pv| pv.col_cursor(si, col, r1));
-            for p in &pages {
-                let crate::store::ColSlab::Mixed(cs) = p.cells.as_ref() else {
-                    continue;
-                };
-                for ro in p.start..p.end {
-                    let cell = &cs[ro];
-                    if cell.formula.is_some() {
-                        let abs_row = p.page * crate::store::PAGE_ROWS + ro as u32;
-                        let k = (si, abs_row, col);
-                        if self.has_memo(k) {
-                            continue;
-                        }
-                        if check_cursor.as_mut().is_some_and(|cur| cur.get(abs_row).is_some()) {
-                            continue;
-                        }
-                        let out_of_scope_valid =
-                            self.outside_scope(k) && !callable_cache_candidate(&cell.value);
-                        if !out_of_scope_valid {
+            // In incremental recalc (`has_scope`), collect ONLY the dirty rows in this column
+            // and pre-evaluate any un-memoized dirty formulas directly, avoiding both a full
+            // 200k-cell Pass 1 scan AND any fallback to `cached_grid_coords`!
+            let mut owned_dirty_rows: Vec<u32> = Vec::new();
+            let dirty_rows: &[u32] = if self.use_cached_cells {
+                &[]
+            } else if let Some(fs) = self.fast_scope {
+                fs.dirty_rows_in_col(si, col, r1, r2)
+            } else if let Some(scope) = self.scope {
+                owned_dirty_rows.extend(
+                    scope
+                        .iter()
+                        .filter(|&&(s, r, c)| s == si && c == col && r >= r1 && r <= r2)
+                        .map(|&(_, r, _)| r),
+                );
+                owned_dirty_rows.sort_unstable();
+                &owned_dirty_rows
+            } else {
+                &[]
+            };
+
+            if has_scope && !dirty_rows.is_empty() {
+                for &abs_row in dirty_rows {
+                    let k = (si, abs_row, col);
+                    if self.wb.sheets[si].formula_arc_of(abs_row, col).is_none() {
+                        continue;
+                    }
+                    if self.has_memo(k)
+                        || self.parallel_values.is_some_and(|pv| pv.get(k).is_some())
+                        || self.batch_results.is_some_and(|br| br.get(k).is_some())
+                    {
+                        continue;
+                    }
+                    if self.has_visiting(k) {
+                        return false;
+                    }
+                    let _ = self.cell_value(si, abs_row, col);
+                    if self.requested.is_some() || self.aborted || !self.has_memo(k) {
+                        return false;
+                    }
+                }
+            }
+
+            let pages = self.wb.sheets[si].cf_pages((r1, col, r2, col));
+            if !has_scope {
+                let mut check_cursor = self.parallel_values.map(|pv| pv.col_cursor(si, col, r1));
+                for p in &pages {
+                    let crate::store::ColSlab::Mixed(cs) = p.cells.as_ref() else {
+                        continue;
+                    };
+                    if !cs.has_formulas() {
+                        continue;
+                    }
+                    for ro in p.start..p.end {
+                        let cell = &cs[ro];
+                        if cell.formula.is_some() {
+                            let abs_row = p.page * crate::store::PAGE_ROWS + ro as u32;
+                            let k = (si, abs_row, col);
+                            if self.has_memo(k)
+                                || check_cursor
+                                    .as_mut()
+                                    .is_some_and(|cur| cur.get(abs_row).is_some())
+                                || self.batch_results.is_some_and(|br| br.get(k).is_some())
+                            {
+                                continue;
+                            }
                             return false;
                         }
                     }
                 }
             }
+
             let mut agg_cursor = self.parallel_values.map(|pv| pv.col_cursor(si, col, r1));
+            let mut dirty_idx = 0usize;
             for (pi, p) in pages.iter().enumerate() {
                 if (pi & 31) == 31 && self.check_abort() {
                     return false;
                 }
                 let page_base = p.page * crate::store::PAGE_ROWS;
+                let lo_abs = page_base + p.start as u32;
+                let hi_abs = page_base + p.end as u32;
+                while dirty_idx < dirty_rows.len() && dirty_rows[dirty_idx] < lo_abs {
+                    dirty_idx += 1;
+                }
+                let page_has_dirty =
+                    dirty_idx < dirty_rows.len() && dirty_rows[dirty_idx] < hi_abs;
+                let full_slab = p.start == 0 && p.end == p.cells.len();
+                let is_mixed_with_formulas = matches!(
+                    p.cells.as_ref(),
+                    crate::store::ColSlab::Mixed(cs) if cs.has_formulas()
+                );
+                let slab_uses_cached_only =
+                    !is_mixed_with_formulas || (has_scope && !page_has_dirty);
+
+                if full_slab
+                    && slab_uses_cached_only
+                    && let Some(agg) = p.cells.agg_summary()
+                {
+                    if agg.has_callable_cache {
+                        return false;
+                    }
+                    let can_fold_slab = if !need_sum {
+                        true
+                    } else if !ignore_err && agg.first_err.is_some() {
+                        // Error will terminate/override numeric sum; safe to fold stats and record error.
+                        true
+                    } else {
+                        sum.push_slab(agg)
+                    };
+                    if can_fold_slab {
+                        if !ignore_err
+                            && let Some((err_ro, e)) = agg.first_err
+                        {
+                            let pos = (page_base + u32::from(err_ro), col);
+                            if earliest_err.is_none_or(|(prev, _)| pos < prev) {
+                                *earliest_err = Some((pos, e));
+                            }
+                        }
+                        *non_empty += usize::from(agg.non_empty);
+                        *num_count += usize::from(agg.num_count);
+                        if agg.min_v < *min_v {
+                            *min_v = agg.min_v;
+                        }
+                        if agg.max_v > *max_v {
+                            *max_v = agg.max_v;
+                        }
+                        continue;
+                    }
+                }
+
                 match p.cells.as_ref() {
                     crate::store::ColSlab::Numbers(ns) => {
                         let span = p.end - p.start;
@@ -8549,7 +8765,13 @@ impl<'a> Calc<'a> {
                             let slice = &ns.values[p.start..p.end];
                             match id {
                                 FuncId::Sum | FuncId::Average => {
-                                    sum.extend(slice);
+                                    if sum.exact_ok {
+                                        for &n in slice {
+                                            sum.push(n);
+                                        }
+                                    } else {
+                                        sum.extend(slice);
+                                    }
                                 }
                                 FuncId::Max => {
                                     *max_v = (*max_v).max(max_f64_4way(slice));
@@ -8599,13 +8821,16 @@ impl<'a> Calc<'a> {
                         }
                     }
                     crate::store::ColSlab::Mixed(cs) => {
-                        for ro in p.start..p.end {
-                            let cell = &cs[ro];
-                            if cell.is_blank() {
-                                continue;
-                            }
-                            let abs_row = page_base + ro as u32;
-                            if cell.formula.is_none() {
+                        if slab_uses_cached_only {
+                            // Clean slab (no dirty/memo/parallel overrides): zero hash lookups!
+                            for ro in p.start..p.end {
+                                let cell = &cs[ro];
+                                if cell.is_blank() {
+                                    continue;
+                                }
+                                if cell.formula.is_some() && callable_cache_candidate(&cell.value) {
+                                    return false;
+                                }
                                 match &cell.value {
                                     crate::Value::Empty => {}
                                     crate::Value::Number(n) => {
@@ -8619,7 +8844,7 @@ impl<'a> Calc<'a> {
                                         if id == FuncId::CountA {
                                             *non_empty += 1;
                                         } else if !ignore_err {
-                                            let pos = (abs_row, col);
+                                            let pos = (page_base + ro as u32, col);
                                             if earliest_err.is_none_or(|(prev, _)| pos < prev) {
                                                 *earliest_err = Some((pos, *e));
                                             }
@@ -8629,38 +8854,78 @@ impl<'a> Calc<'a> {
                                         *non_empty += 1;
                                     }
                                 }
-                            } else {
-                                let k = (si, abs_row, col);
-                                let fv = if let Some(m) = self.get_memo(k) {
-                                    m.scalar()
-                                } else if let Some(val) =
-                                    agg_cursor.as_mut().and_then(|cur| cur.get(abs_row))
-                                {
-                                    val.scalar()
-                                } else {
-                                    to_fvalue(&cell.value)
-                                };
-                                match fv {
-                                    FValue::Empty => {}
-                                    FValue::Number(n) => {
-                                        *non_empty += 1;
-                                        *num_count += 1;
-                                        sum.push(n);
-                                        *min_v = (*min_v).min(n);
-                                        *max_v = (*max_v).max(n);
-                                    }
-                                    FValue::Error(e) => {
-                                        if id == FuncId::CountA {
+                            }
+                        } else {
+                            for ro in p.start..p.end {
+                                let cell = &cs[ro];
+                                if cell.is_blank() {
+                                    continue;
+                                }
+                                let abs_row = page_base + ro as u32;
+                                if cell.formula.is_none() {
+                                    match &cell.value {
+                                        crate::Value::Empty => {}
+                                        crate::Value::Number(n) => {
                                             *non_empty += 1;
-                                        } else if !ignore_err {
-                                            let pos = (abs_row, col);
-                                            if earliest_err.is_none_or(|(prev, _)| pos < prev) {
-                                                *earliest_err = Some((pos, e));
+                                            *num_count += 1;
+                                            sum.push(*n);
+                                            *min_v = (*min_v).min(*n);
+                                            *max_v = (*max_v).max(*n);
+                                        }
+                                        crate::Value::Error(e) => {
+                                            if id == FuncId::CountA {
+                                                *non_empty += 1;
+                                            } else if !ignore_err {
+                                                let pos = (abs_row, col);
+                                                if earliest_err.is_none_or(|(prev, _)| pos < prev) {
+                                                    *earliest_err = Some((pos, *e));
+                                                }
                                             }
                                         }
+                                        _ => {
+                                            *non_empty += 1;
+                                        }
                                     }
-                                    _ => {
-                                        *non_empty += 1;
+                                } else {
+                                    let k = (si, abs_row, col);
+                                    let fv = if let Some(m) = self.get_memo(k) {
+                                        m.scalar()
+                                    } else if let Some(val) =
+                                        agg_cursor.as_mut().and_then(|cur| cur.get(abs_row))
+                                    {
+                                        val.scalar()
+                                    } else if let Some(val) =
+                                        self.batch_results.and_then(|br| br.get(k))
+                                    {
+                                        val.scalar()
+                                    } else {
+                                        if callable_cache_candidate(&cell.value) {
+                                            return false;
+                                        }
+                                        to_fvalue(&cell.value)
+                                    };
+                                    match fv {
+                                        FValue::Empty => {}
+                                        FValue::Number(n) => {
+                                            *non_empty += 1;
+                                            *num_count += 1;
+                                            sum.push(n);
+                                            *min_v = (*min_v).min(n);
+                                            *max_v = (*max_v).max(n);
+                                        }
+                                        FValue::Error(e) => {
+                                            if id == FuncId::CountA {
+                                                *non_empty += 1;
+                                            } else if !ignore_err {
+                                                let pos = (abs_row, col);
+                                                if earliest_err.is_none_or(|(prev, _)| pos < prev) {
+                                                    *earliest_err = Some((pos, e));
+                                                }
+                                            }
+                                        }
+                                        _ => {
+                                            *non_empty += 1;
+                                        }
                                     }
                                 }
                             }
@@ -8675,7 +8940,7 @@ impl<'a> Calc<'a> {
 
     fn finish_streamed_agg(
         id: FuncId,
-        sum: ExcelSum,
+        sum: StreamingSum,
         num_count: usize,
         non_empty: usize,
         min_v: f64,
@@ -8728,7 +8993,7 @@ impl<'a> Calc<'a> {
         {
             return None;
         }
-        let mut sum = ExcelSum::default();
+        let mut sum = StreamingSum::default();
         let mut num_count = 0usize;
         let mut non_empty = 0usize;
         let mut min_v = f64::INFINITY;
@@ -8750,6 +9015,9 @@ impl<'a> Calc<'a> {
             &mut earliest_err,
             &mut reads,
         ) {
+            if self.requested.is_some() {
+                return Some(FValue::Error(ErrKind::Ref));
+            }
             return None;
         }
         self.range_reads += reads;
@@ -8778,7 +9046,7 @@ impl<'a> Calc<'a> {
         )) {
             return None;
         }
-        let mut sum = ExcelSum::default();
+        let mut sum = StreamingSum::default();
         let mut num_count = 0usize;
         let mut non_empty = 0usize;
         let mut min_v = f64::INFINITY;
@@ -8818,6 +9086,9 @@ impl<'a> Calc<'a> {
                     &mut arg_err,
                     &mut reads,
                 ) {
+                    if self.requested.is_some() {
+                        return Some(FValue::Error(ErrKind::Ref));
+                    }
                     return None;
                 }
                 if let Some((_, e)) = arg_err {
@@ -10972,7 +11243,9 @@ impl<'a> Calc<'a> {
             return None;
         };
         let key = (si, rr.a_row, rr.a_col, vertical);
-        if !anchored && !self.sum_prefixes.contains_key(&key) {
+        let defer_single_large_in_scope =
+            self.scope.is_some() && vertical && (end - start >= 256);
+        if (!anchored || defer_single_large_in_scope) && !self.sum_prefixes.contains_key(&key) {
             if self.sum_ends.len() >= 1024 { self.sum_ends.clear(); }
             let previous = self.sum_ends.insert(key, end);
             if previous.is_none_or(|last| last == end) { return None; }
@@ -14320,7 +14593,7 @@ fn recalc_dirty_impl(
         }
         let results = if let Some(mut batch) = parallel {
             if !batch.pending.is_empty() {
-                let fast_scope = (dirty.len() >= 16).then(|| FastScope::from_std(&dirty));
+                let fast_scope = (!dirty.is_empty()).then(|| FastScope::from_std(&dirty));
                 let mut pending_updates = Vec::with_capacity(batch.pending.len());
                 {
                     let mut calc = Calc::new(wb);
@@ -14357,7 +14630,7 @@ fn recalc_dirty_impl(
             }
             batch.values
         } else {
-            let fast_scope = (dirty.len() >= 16).then(|| FastScope::from_std(&dirty));
+            let fast_scope = (!dirty.is_empty()).then(|| FastScope::from_std(&dirty));
             let mut calc = Calc::new(wb);
             calc.scope = Some(&dirty);
             calc.fast_scope = fast_scope.as_ref();
@@ -14456,7 +14729,7 @@ fn eval_formula_seeds_until(
     formula_seeds.sort_unstable();
     formula_seeds.dedup();
     let scope: HashSet<deps::CellKey> = formula_seeds.iter().copied().collect();
-    let fast_scope = (scope.len() >= 16).then(|| FastScope::from_std(&scope));
+    let fast_scope = (!scope.is_empty()).then(|| FastScope::from_std(&scope));
     let mut results = Vec::with_capacity(formula_seeds.len());
     {
         let mut calc = Calc::new(wb);
@@ -14657,7 +14930,7 @@ pub fn recalc_interactive_plan_with_deadline(
     }
     let mut order: Vec<deps::CellKey> = dirty.iter().copied().collect();
     order.sort_unstable();
-    let fast_scope = (dirty.len() >= 16).then(|| FastScope::from_std(&dirty));
+    let fast_scope = (!dirty.is_empty()).then(|| FastScope::from_std(&dirty));
     let mut results = Vec::with_capacity(order.len());
     let mut timed_out = false;
     {
@@ -14738,10 +15011,12 @@ pub fn recalc_interactive_plan_with_deadline(
             }
             let mut next_order: Vec<deps::CellKey> = next_dirty.iter().copied().collect();
             next_order.sort_unstable();
+            let next_fast_scope = (!next_dirty.is_empty()).then(|| FastScope::from_std(&next_dirty));
             let mut follow_results = Vec::with_capacity(next_order.len());
             {
                 let mut calc = Calc::new(wb);
                 calc.scope = Some(&next_dirty);
+                calc.fast_scope = next_fast_scope.as_ref();
                 calc.deadline = Some(deadline);
                 calc.deps_watch = Some(deps);
                 for &(si, r, c) in &next_order {
@@ -15166,7 +15441,7 @@ fn recalc_selected(
                     if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                         return mark_cancelled(wb);
                     }
-                    let fast_scope = (affected.len() >= 16).then(|| FastScope::from_std(&affected));
+                    let fast_scope = (!affected.is_empty()).then(|| FastScope::from_std(&affected));
                     let sub_results = if let Some(mut batch) = sub_parallel {
                         if !batch.pending.is_empty() {
                             let mut pending_updates = Vec::with_capacity(batch.pending.len());
@@ -16078,5 +16353,91 @@ mod calc_sheet_tests {
         );
         assert_eq!(plan_dyn_follow, InteractiveRecalc::Complete);
         assert_eq!(wb.sheets[0].value(2, 2), crate::Value::Number(77.0));
+    }
+
+    #[test]
+    fn whole_column_aggregate_incremental_matches_full_recalc_across_edge_cases() {
+        let mut wb = Workbook::new_blank();
+        let rows = 3_000u32;
+        for r in 0..rows {
+            let v = match r {
+                10 => -0.0,
+                500 => 0.1,
+                501 => 0.2,
+                502 => -0.3,
+                1200 => -42.0,
+                _ => ((r as u64 * 1_664_525 + 1013904223) % 10_000) as f64,
+            };
+            wb.sheets[0].set(r, 0, Cell { value: crate::Value::Number(v), formula: None });
+            wb.sheets[0].set(r, 1, f(&format!("=A{}*2", r + 1)));
+            wb.sheets[0].set(r, 2, f(&format!("=B{}+1", r + 1)));
+        }
+        // Include a text cell and a blank gap inside column C so ValueSlab/MixedSlab paths are covered.
+        wb.sheets[0].set(2500, 2, Cell { value: crate::Value::Text("note".into()), formula: None });
+        wb.sheets[0].remove(2501, 2);
+        // Place aggregates at row 0 BEFORE edited rows in (si, r, c) order.
+        let agg_formulas = [
+            "=SUM(C1:C3000)",
+            "=SUM($C$1:C3000)",
+            "=AVERAGE(C1:C3000)",
+            "=COUNT(C1:C3000)",
+            "=COUNTA(C1:C3000)",
+            "=MIN(C1:C3000)",
+            "=MAX(C1:C3000)",
+            "=SUM(C1:C1500,C1501:C3000)",
+        ];
+        for (i, src) in agg_formulas.iter().enumerate() {
+            wb.sheets[0].set(0, 5 + i as u32, f(src));
+        }
+        recalc_all(&mut wb);
+        let mut deps = deps::Deps::build(&wb);
+
+        let assert_parity = |wb: &Workbook, label: &str| {
+            let mut full = wb.clone();
+            recalc_all_force(&mut full);
+            for i in 0..agg_formulas.len() {
+                let c = 5 + i as u32;
+                let got = wb.sheets[0].value(0, c);
+                let exp = full.sheets[0].value(0, c);
+                match (&got, &exp) {
+                    (crate::Value::Number(a), crate::Value::Number(b)) => {
+                        assert_eq!(
+                            a.to_bits(),
+                            b.to_bits(),
+                            "{label} formula {}: got {a:?} ({:#x}), expected {b:?} ({:#x})",
+                            agg_formulas[i],
+                            a.to_bits(),
+                            b.to_bits(),
+                        );
+                    }
+                    _ => assert_eq!(got, exp, "{label} formula {}", agg_formulas[i]),
+                }
+            }
+        };
+
+        // 1. Edit a single cell in the middle (row 1000 > row 0) -> populates and reuses SlabAgg.
+        for &(row, val) in &[(1000u32, 77.0), (1000, -123.5), (10, -0.0), (2000, 9_007_199_254_740_990.0)] {
+            wb.sheets[0].set(row, 0, Cell { value: crate::Value::Number(val), formula: None });
+            let plan = recalc_interactive_plan(&mut wb, &deps, &[(0, row, 0)], true);
+            assert_eq!(plan, InteractiveRecalc::Complete, "edit ({row}, 0) = {val}");
+            assert_parity(&wb, &format!("edit({row},{val})"));
+        }
+
+        // 2. Introduce a formula error mid-range and then clear it back to a number.
+        wb.sheets[0].set(777, 1, f("=1/0"));
+        deps.update_cell(&wb, (0, 777, 1));
+        assert_eq!(recalc_interactive_plan(&mut wb, &deps, &[(0, 777, 1)], true), InteractiveRecalc::Complete);
+        assert_eq!(wb.sheets[0].value(0, 5), crate::Value::Error(ErrKind::Div0));
+        assert_parity(&wb, "mid-range error");
+
+        wb.sheets[0].set(777, 1, f("=A778*2"));
+        deps.update_cell(&wb, (0, 777, 1));
+        assert_eq!(recalc_interactive_plan(&mut wb, &deps, &[(0, 777, 1)], true), InteractiveRecalc::Complete);
+        assert_parity(&wb, "after clearing mid-range error");
+
+        // 3. Direct circular reference inside the summed column must not panic or hang.
+        wb.sheets[0].set(10, 5, f("=SUM(F1:F20)"));
+        deps.update_cell(&wb, (0, 10, 5));
+        let _ = recalc_interactive_plan(&mut wb, &deps, &[(0, 10, 5)], true);
     }
 }

@@ -165,7 +165,7 @@ impl ObjectPlan {
                 && (permission.is_some_and(|op| !protection.can(op))
                     || matches!(guard.access, Access::Pivot)
                         && protection.sheet
-                        && app.local_locked_count(sh, guard.rect) > 0)
+                        && app.local_has_any_locked(sh, guard.rect))
             {
                 return Err(format!(
                     "工作表 {} 的保护设置禁止变更 {}",

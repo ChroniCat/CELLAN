@@ -4017,13 +4017,28 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
         && (applied.label == "自动调整列宽" || applied.label == "自动调整行高");
     let (recalc_scope, invalidate_deps) = if pure_size_undo {
         (RecalcScope::None, false)
-    } else if applied.structural || meta_recalc || applied.touched_count() > 2_000 {
+    } else if applied.structural || meta_recalc {
         (RecalcScope::Full, true)
-    } else {
+    } else if let Some((sh, journal)) = &applied.recalc_journal {
+        if journal.is_empty() {
+            if host.ctx_mut().wb.precision_as_displayed {
+                (RecalcScope::Full, true)
+            } else {
+                (RecalcScope::None, false)
+            }
+        } else if journal.len() <= 200_000 {
+            let keys: Vec<_> = journal.iter().map(|k| (*sh, k.row, k.col)).collect();
+            (RecalcScope::Cells(keys), false)
+        } else {
+            (RecalcScope::Full, true)
+        }
+    } else if applied.touched.len() == applied.touched_count() && applied.touched.len() <= 200_000 {
         let mut keys = applied.touched.clone();
         keys.sort_unstable();
         keys.dedup();
         (RecalcScope::Cells(keys), false)
+    } else {
+        (RecalcScope::Full, true)
     };
     host.finish_post_mutation_effects(&recalc_scope, invalidate_deps, true, true, None);
 

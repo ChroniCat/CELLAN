@@ -1403,6 +1403,11 @@ impl Sheet {
         &self.declared_dynamic_formulas
     }
 
+    /// True if a removed dynamic formula or overwritten spill tail still awaits recalculation.
+    pub fn has_pending_spill_invalidation(&self) -> bool {
+        self.removed_spill_requires_recalc || self.spill_tail_overwritten
+    }
+
     pub fn is_declared_dynamic_formula(&self, row: u32, col: u32) -> bool {
         self.declared_dynamic_formulas.contains(&CellRef::new(row, col))
     }

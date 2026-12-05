@@ -367,6 +367,9 @@ pub struct Applied {
     pub merge_conflict: bool,
     /// Exact changed cell count when offline CoW fast-swap caps `touched` to a 2,001-cell sentinel.
     total_touched: usize,
+    /// Exact `(sheet, changed_cell_value_or_formula_journal)` populated by offline CoW fast-swap so
+    /// undo/redo can run incremental recalculation instead of throwing away the dependency graph.
+    pub recalc_journal: Option<(usize, crate::model::CellJournal)>,
 }
 
 /// Format-only coordinates for the next history replay. Reuse CoW masks for
@@ -1458,6 +1461,7 @@ impl PivotUndoEdit {
             merge_changes: Vec::new(),
             merge_conflict: false,
             total_touched,
+            recalc_journal: None,
         }
     }
 }
@@ -1508,6 +1512,7 @@ impl ChartUndoEdit {
             merge_changes: Vec::new(),
             merge_conflict: false,
             total_touched: 0,
+            recalc_journal: None,
         }
     }
 }
@@ -1647,6 +1652,7 @@ impl TxAction {
             merge_changes: Vec::new(),
             merge_conflict: false,
             total_touched: 0,
+            recalc_journal: None,
         };
         if sheet_ids
             .iter()
@@ -1859,6 +1865,7 @@ impl TxAction {
             merge_changes: Vec::new(),
             merge_conflict: false,
             total_touched,
+            recalc_journal: None,
         };
         Some((applied, !deltas.is_empty() || !rich.is_empty(), touched_spilled))
     }
@@ -1897,6 +1904,7 @@ impl TxAction {
             merge_changes: Vec::new(),
             merge_conflict: false,
             total_touched,
+            recalc_journal: None,
         };
         Some((applied, !edit.is_empty(), syncs, needs_recalc))
     }
@@ -1925,6 +1933,7 @@ impl TxAction {
                         merge_changes: Vec::new(),
                         merge_conflict: false,
                         total_touched,
+                        recalc_journal: None,
                     },
                     false,
                 ))
@@ -2077,6 +2086,7 @@ impl TxAction {
                         merge_changes: Vec::new(),
                         merge_conflict: false,
                         total_touched: 0,
+                        recalc_journal: None,
                     },
                     false,
                 ))
@@ -2107,6 +2117,7 @@ impl TxAction {
                         merge_changes: Vec::new(),
                         merge_conflict: false,
                         total_touched: 0,
+                        recalc_journal: None,
                     },
                     true,
                 ))
@@ -2189,6 +2200,24 @@ impl PreparedCowBatch {
         self.action.all_mask.len()
             + self.action.row_style_deltas.len()
             + self.action.col_style_deltas.len()
+    }
+
+    /// Number of cells whose value or formula changed (excluding pure style edits).
+    pub fn cell_change_count(&self) -> usize {
+        self.action.cell_mask.len()
+    }
+
+    /// Exact `(sheet, row, col)` keys of every cell whose value or formula changed.
+    pub fn cell_change_keys(&self) -> Vec<(usize, u32, u32)> {
+        let sheet = self.action.sheet;
+        let mut keys = Vec::with_capacity(self.action.cell_mask.len());
+        keys.extend(
+            self.action
+                .cell_mask
+                .iter()
+                .map(|k| (sheet, k.row, k.col)),
+        );
+        keys
     }
 
     pub fn payload_bytes(&self) -> usize {
@@ -2888,6 +2917,7 @@ impl CowBatchAction {
             merge_changes: Vec::new(),
             merge_conflict: false,
             total_touched: 0,
+            recalc_journal: None,
         };
         let atomic_paste = self.dv.is_some() || self.paste_widths.is_some();
         let Some(sheet) = sheets.get(self.sheet) else {
@@ -3133,6 +3163,9 @@ impl CowBatchAction {
             applied.touched = Vec::with_capacity(cap);
             for k in self.all_mask.iter().take(2_001) {
                 applied.touched.push((self.sheet, k.row, k.col));
+            }
+            if !touched_spilled {
+                applied.recalc_journal = Some((self.sheet, self.cell_mask.clone()));
             }
             applied.refresh_sizes = self
                 .refresh_sizes
@@ -3814,6 +3847,7 @@ impl NumericSortAction {
             touched: Vec::new(), style_changes: Vec::new(), label: self.label.clone(), focus: self.focus,
             skipped: 0, structural: false, coord_changed: false, refresh_sizes: None, merge_changes: Vec::new(), merge_conflict: false,
             total_touched: 0,
+            recalc_journal: None,
         };
         if let Some(sheet) = sheets.get_mut(self.sort.sheet()) {
             let mut apply = |d: CellDelta| {
@@ -5156,6 +5190,21 @@ impl UndoStack {
         self.done.last().map(Entry::id)
     }
 
+    /// If the top undo entry is a CoW batch with at most `max_keys` cell changes,
+    /// returns the changed `(sheet, row, col)` keys (empty vec if only non-cell metadata/styles
+    /// changed). Returns `None` if the top entry is not a CoW batch or exceeds `max_keys`.
+    pub fn top_cow_batch_recalc_keys(&self, max_keys: usize) -> Option<Vec<(usize, u32, u32)>> {
+        let Entry::CowBatch(_, action) = self.done.last()? else {
+            return None;
+        };
+        if action.cell_mask.len() > max_keys {
+            return None;
+        }
+        let mut keys = Vec::with_capacity(action.cell_mask.len());
+        keys.extend(action.cell_mask.iter().map(|k| (action.sheet, k.row, k.col)));
+        Some(keys)
+    }
+
     /// 当前重做栈顶条目的全局唯一 ID
     pub fn top_redo_id(&self) -> Option<u64> {
         self.undone.last().map(Entry::id)
@@ -5981,6 +6030,7 @@ impl UndoStack {
                 style_changes, merge_changes,
                 merge_conflict: false,
                 total_touched: 0,
+                recalc_journal: None,
             };
             self.undone.push(Entry::Cells(id, action, permutation, arrays, notes));
             return Some(applied);
@@ -5994,7 +6044,7 @@ impl UndoStack {
             let label = action.label.clone();
             let focus = action.focus;
             self.done.push(Entry::Cells(id, action, permutation, arrays, notes));
-            return Some(Applied { touched, label, focus, skipped: 0, structural: false, coord_changed: false, refresh_sizes: None, style_changes, merge_changes, merge_conflict: true, total_touched: 0 });
+            return Some(Applied { touched, label, focus, skipped: 0, structural: false, coord_changed: false, refresh_sizes: None, style_changes, merge_changes, merge_conflict: true, total_touched: 0, recalc_journal: None });
         }
         if let Some(snap) = action.snap_before.clone() {
             if let Some(sheet) = sheets.get_mut(snap.sheet) {
@@ -6013,6 +6063,7 @@ impl UndoStack {
                 style_changes, merge_changes,
                 merge_conflict: false,
                 total_touched,
+                recalc_journal: None,
             };
             self.undone.push(Entry::Cells(id, action, permutation, arrays, notes));
             return Some(applied);
@@ -6080,6 +6131,7 @@ impl UndoStack {
             style_changes, merge_changes,
             merge_conflict: false,
             total_touched,
+            recalc_journal: None,
         };
         if !action.is_empty() || arrays.is_some() || notes.is_some() || id.move_refs.is_some() || id.link_source.is_some() { self.undone.push(Entry::Cells(id, action, permutation, arrays, notes)); }
         Some(applied)
@@ -6222,6 +6274,7 @@ impl UndoStack {
                 style_changes, merge_changes,
                 merge_conflict: false,
                 total_touched: 0,
+                recalc_journal: None,
             };
             self.done.push(Entry::Cells(id, action, permutation, arrays, notes));
             return Some(applied);
@@ -6235,7 +6288,7 @@ impl UndoStack {
             let label = action.label.clone();
             let focus = action.focus;
             self.undone.push(Entry::Cells(id, action, permutation, arrays, notes));
-            return Some(Applied { touched, label, focus, skipped: 0, structural: false, coord_changed: false, refresh_sizes: None, style_changes, merge_changes, merge_conflict: true, total_touched: 0 });
+            return Some(Applied { touched, label, focus, skipped: 0, structural: false, coord_changed: false, refresh_sizes: None, style_changes, merge_changes, merge_conflict: true, total_touched: 0, recalc_journal: None });
         }
         if let Some(snap) = action.snap_after.clone() {
             if let Some(sheet) = sheets.get_mut(snap.sheet) {
@@ -6254,6 +6307,7 @@ impl UndoStack {
                 style_changes, merge_changes,
                 merge_conflict: false,
                 total_touched,
+                recalc_journal: None,
             };
             self.done.push(Entry::Cells(id, action, permutation, arrays, notes));
             return Some(applied);
@@ -6321,6 +6375,7 @@ impl UndoStack {
             style_changes, merge_changes,
             merge_conflict: false,
             total_touched,
+            recalc_journal: None,
         };
         if !action.is_empty() || arrays.is_some() || notes.is_some() || id.move_refs.is_some() || id.link_source.is_some() { self.done.push(Entry::Cells(id, action, permutation, arrays, notes)); }
         Some(applied)
