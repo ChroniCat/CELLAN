@@ -48,23 +48,37 @@ impl SheetApp {
         dump: &mut Vec<String>,
     ) {
 
-        let sid = self.wb.sheet(self.sheet_idx).style_of(r, c);
+        let pal = theme::palette();
+        let sh = self.wb.sheet(self.sheet_idx);
+        let sid = sh.style_of(r, c);
         let st = self.wb.styles.get(sid);
-        // 表格样式（TableStyleMedium2）：标题行深绿白字、数据行隔行浅绿（直接借用，避免逐格克隆 Table）
-        let table = self
-            .wb
-            .sheet(self.sheet_idx)
+        // 表格样式：标题行与隔行条纹按当前主题适配（直接借用，避免逐格克隆 Table）
+        let table = sh
             .tables
             .iter()
             .find(|t| r >= t.range.0 && r <= t.range.2 && c >= t.range.1 && c <= t.range.3);
         let table_header = table
             .map(|t| t.header_row && r == t.range.0)
             .unwrap_or(false);
-        let table_band = table
-            .map(|t| {
-                !table_header && t.header_row && (r - t.range.0 - 1) % 2 == 1
-            })
-            .unwrap_or(false);
+        let table_fill = table.and_then(|t| {
+            if st.fill.is_some() {
+                return None;
+            }
+            let (hdr_rgb, _, stripe_even, stripe_odd, _) =
+                sheetcore::table::table_style_palette(&t.style_name);
+            if table_header {
+                super::retained::theme_table_fill(true, Some(hdr_rgb), pal)
+            } else if t.header_row {
+                let row_rgb = if (r - t.range.0 - 1) % 2 == 1 {
+                    stripe_even
+                } else {
+                    stripe_odd
+                };
+                super::retained::theme_table_fill(false, row_rgb, pal)
+            } else {
+                None
+            }
+        });
         let pivot_vis = if self.wb.pivots.is_empty() {
             None
         } else {
@@ -74,33 +88,35 @@ impl SheetApp {
                 .find(|p| p.target_sheet == self.sheet_idx && p.last_meta.contains(r, c))
                 .and_then(|p| p.render_cell_style(r, c))
         };
-        let mut has_bg_fill = st.fill.is_some() || ov.and_then(|o| o.fill).is_some();
+        let mut effective_bg: Option<Color32> = None;
         // 选中不再用整格浅蓝填充（会和真实底色混淆），改成外描边，见选区绘制
-        if table_header && st.fill.is_none() {
-            painter.rect_filled(rect, 0.0, Color32::from_rgb(33, 122, 76));
-            has_bg_fill = true;
-        } else if table_band && st.fill.is_none() {
-            painter.rect_filled(rect, 0.0, Color32::from_rgb(226, 240, 231));
-            has_bg_fill = true;
+        if let Some(tf) = table_fill {
+            painter.rect_filled(rect, 0.0, tf);
+            effective_bg = Some(tf);
         } else if st.fill.is_none()
             && ov.and_then(|o| o.fill).is_none()
             && let Some(pfill) = pivot_vis.and_then(|pv| pv.fill)
         {
-            painter.rect_filled(rect, 0.0, Color32::from_rgb(pfill[0], pfill[1], pfill[2]));
-            has_bg_fill = true;
+            let col = Color32::from_rgb(pfill[0], pfill[1], pfill[2]);
+            painter.rect_filled(rect, 0.0, col);
+            effective_bg = Some(col);
             if dumping {
                 dump.push(format!("pivot-fill ({},{}) rect=({:.0},{:.0},{:.0},{:.0}) rgb={:?}", r, c, rect.min.x, rect.min.y, rect.max.x, rect.max.y, pfill));
             }
         }
         if let Some(fill) = st.fill {
-            painter.rect_filled(rect, 0.0, Color32::from_rgb(fill[0], fill[1], fill[2]));
+            let col = Color32::from_rgb(fill[0], fill[1], fill[2]);
+            painter.rect_filled(rect, 0.0, col);
+            effective_bg = Some(col);
             if dumping {
                 dump.push(format!("fill ({},{}) rect=({:.0},{:.0},{:.0},{:.0}) rgb={:?}", r, c, rect.min.x, rect.min.y, rect.max.x, rect.max.y, fill));
             }
         }
         if let Some(ov) = ov {
             if let Some(f) = ov.fill {
-                painter.rect_filled(rect, 0.0, Color32::from_rgb(f[0], f[1], f[2]));
+                let col = Color32::from_rgb(f[0], f[1], f[2]);
+                painter.rect_filled(rect, 0.0, col);
+                effective_bg = Some(col);
                 if dumping {
                     dump.push(format!("cf-fill ({},{}) rgb={:?}", r, c, f));
                 }
@@ -112,43 +128,53 @@ impl SheetApp {
                     }
                 }
             }
-            if let Some(bar) = ov.bar_ext {
-                let x0 = rect.min.x + rect.width() * bar.start.clamp(0.0, 1.0);
-                let x1 = rect.min.x + rect.width() * bar.end.clamp(0.0, 1.0);
+            let bar_eff = ov.bar_ext.or_else(|| {
+                ov.bar.map(|(t, color)| sheetcore::cf::BarOverlay {
+                    start: 0.0,
+                    end: t.clamp(0.0, 1.0),
+                    axis: None,
+                    color,
+                    is_neg: false,
+                    show_value: true,
+                })
+            });
+            if let Some(bar) = bar_eff {
+                let inner = if rect.width() > 6.0 && rect.height() > 6.0 {
+                    rect.shrink2(Vec2::new(2.0, 2.0))
+                } else {
+                    rect.shrink(1.0)
+                };
+                let x0 = inner.min.x + inner.width() * bar.start.clamp(0.0, 1.0);
+                let x1 = inner.min.x + inner.width() * bar.end.clamp(0.0, 1.0);
                 let w = (x1 - x0).max(0.0);
-                if w > 0.5 {
+                if w > 0.5 && inner.height() > 0.5 {
+                    let bar_rect = Rect::from_min_max(egui::pos2(x0, inner.min.y), egui::pos2(x1, inner.max.y));
                     painter.rect_filled(
-                        Rect::from_min_max(egui::pos2(x0, rect.min.y + 1.5), egui::pos2(x1, rect.max.y - 1.5)),
+                        bar_rect,
                         0.0,
                         Color32::from_rgba_unmultiplied(bar.color[0], bar.color[1], bar.color[2], 165),
+                    );
+                    painter.rect_stroke(
+                        bar_rect,
+                        0.0,
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(bar.color[0], bar.color[1], bar.color[2], 230)),
+                        egui::StrokeKind::Inside,
                     );
                     if dumping {
                         dump.push(format!("cf-bar ({},{}) w={:.0} rgb={:?}", r, c, w, bar.color));
                     }
                 }
                 if let Some(ax) = bar.axis {
-                    let ax_x = rect.min.x + rect.width() * ax.clamp(0.0, 1.0);
+                    let ax_x = inner.min.x + inner.width() * ax.clamp(0.0, 1.0);
                     painter.line_segment(
-                        [egui::pos2(ax_x, rect.min.y + 0.5), egui::pos2(ax_x, rect.max.y - 0.5)],
-                        egui::Stroke::new(1.0, Color32::from_rgb(100, 108, 120)),
+                        [egui::pos2(ax_x, inner.min.y), egui::pos2(ax_x, inner.max.y)],
+                        egui::Stroke::new(1.0, pal.text_muted),
                     );
-                }
-            } else if let Some((t, col)) = ov.bar {
-                let w = (rect.width() * t).max(0.0);
-                if w > 0.5 {
-                    painter.rect_filled(
-                        Rect::from_min_size(rect.min, Vec2::new(w, rect.height())),
-                        0.0,
-                        Color32::from_rgba_unmultiplied(col[0], col[1], col[2], 150),
-                    );
-                    if dumping {
-                        dump.push(format!("cf-bar ({},{}) w={:.0} rgb={:?}", r, c, w, col));
-                    }
                 }
             }
         }
         if let Some(d) = &st.diagonal {
-            let color = Color32::from_rgb(d.color[0], d.color[1], d.color[2]);
+            let color = border_lines::resolve_border_color(d.color);
             let kind = sheetcore::style::Border::from_ooxml_name(&d.style);
             if d.up { border_lines::paint(painter, rect.left_bottom(), rect.right_top(), kind, color, 1.0); }
             if d.down { border_lines::paint(painter, rect.left_top(), rect.right_bottom(), kind, color, 1.0); }
@@ -198,8 +224,16 @@ impl SheetApp {
                 let cf_bold = ov.map(|o| o.bold).unwrap_or(false);
                 let fmt_color = sheetcore::style::format_color(&cell.value, &st.format);
                 let mut base_color = ov.and_then(|o| o.color).or(fmt_color).unwrap_or(st.color);
+                let mut explicit_color = ov.and_then(|o| o.color).is_some()
+                    || fmt_color.is_some()
+                    || st.color != [0, 0, 0];
                 if table_header && ov.is_none() {
-                    base_color = [255, 255, 255];
+                    if effective_bg.is_none_or(|bg| super::retained::relative_luminance(bg) < 0.35) {
+                        base_color = [255, 255, 255];
+                    } else {
+                        base_color = [20, 24, 31];
+                    }
+                    explicit_color = true;
                 } else if ov.and_then(|o| o.color).is_none()
                     && fmt_color.is_none()
                     && st.fill.is_none()
@@ -207,6 +241,7 @@ impl SheetApp {
                     && let Some(pfg) = pivot_vis.and_then(|pv| pv.fg)
                 {
                     base_color = pfg;
+                    explicit_color = true;
                 }
                 // 条件格式里指定的字体优先，其次单元格样式；未知字体回退默认
                 let font_name = ov.and_then(|o| o.font.as_deref()).unwrap_or(st.font.as_str());
@@ -223,23 +258,16 @@ impl SheetApp {
                     (cell_family(font_name), fs, false)
                 };
                 let font = FontId::new(fs_bold, family.clone());
-                let is_link = self
-                    .wb
-                    .sheet(self.sheet_idx)
-                    .hyperlinks
-                    .contains_key(&(r, c));
-                if is_link {
-                    base_color = [5, 99, 193];
-                }
-                let color = if !is_link
-                    && base_color == [0, 0, 0]
-                    && !has_bg_fill
-                    && theme::current_theme().is_dark()
-                {
-                    theme::palette().default_cell_text
-                } else {
-                    Color32::from_rgb(base_color[0], base_color[1], base_color[2])
-                };
+                let is_link = sh.hyperlinks.contains_key(&(r, c));
+                let is_cf_fill_only = ov.and_then(|o| o.fill).is_some() && ov.and_then(|o| o.color).is_none();
+                let color = super::retained::resolve_cell_text_color(
+                    base_color,
+                    is_link,
+                    explicit_color,
+                    is_cf_fill_only,
+                    effective_bg,
+                    pal,
+                );
                 if st.underline && st.accounting_underline {
                     for line in accounting_underlines(rect, st.double_underline, color) {
                         painter.add(line);
@@ -252,11 +280,32 @@ impl SheetApp {
                 } else {
                     0.0
                 };
+                let right_pad = if super::retained::has_filter_button_at(sh, &self.caches.cf_inputs.merges, r, c) {
+                    20.0
+                } else {
+                    6.0
+                };
+                let indent_px = st.indent as f32 * st.size * (4.0 / 3.0) * 2.0;
+                let usable_left = rect.min.x + 6.0 + icon_shift;
+                let usable_right = (rect.max.x - right_pad).max(usable_left);
+                let center_x = if icon_shift > 0.0 || right_pad > 6.0 {
+                    (usable_left + usable_right) * 0.5
+                } else {
+                    rect.center().x
+                };
+                let text_cell_rect = if icon_shift > 0.0 {
+                    Rect::from_min_max(
+                        egui::pos2((rect.min.x + 18.0).min(rect.max.x), rect.min.y),
+                        rect.max,
+                    )
+                } else {
+                    rect
+                };
                 let tx = match align {
-                    Align2::CENTER_CENTER => rect.center().x + icon_shift / 2.0,
-                    Align2::RIGHT_CENTER => rect.max.x - 6.0,
+                    Align2::CENTER_CENTER => center_x,
+                    Align2::RIGHT_CENTER => rect.max.x - right_pad,
                     // Excel 的缩进 1 级约 3 个字符宽，按字号折算成像素
-                    _ => rect.min.x + 6.0 + icon_shift + st.indent as f32 * st.size * (4.0 / 3.0) * 2.0,
+                    _ => usable_left + indent_px,
                 };
                 let ty = if st.valign == 1 {
                     rect.min.y + 4.0
@@ -346,16 +395,22 @@ impl SheetApp {
                         .collect();
                     let total: f32 = galleys.iter().map(|g| g.size().x).sum();
                     let mut x = match align {
-                        Align2::CENTER_CENTER => rect.center().x - total / 2.0,
-                        Align2::RIGHT_CENTER => rect.max.x - 6.0 - total,
+                        Align2::CENTER_CENTER => {
+                            let raw = center_x - total / 2.0;
+                            if icon_shift > 0.0 { raw.max(usable_left) } else { raw }
+                        }
+                        Align2::RIGHT_CENTER => rect.max.x - right_pad - total,
                         // Excel 的缩进 1 级约 3 个字符宽，按字号折算成像素
-                    _ => rect.min.x + 6.0 + icon_shift + st.indent as f32 * st.size * (4.0 / 3.0) * 2.0,
+                        _ => usable_left + indent_px,
                     };
-                    let spill = if self.app.text_spill {
+                    let mut spill = if self.app.text_spill {
                         self.spill_clip_indexed(r, c, rect, align, &self.caches.paint_merges, pane_clip)
                     } else {
-                        rect
+                        text_cell_rect
                     };
+                    if icon_shift > 0.0 {
+                        spill.min.x = spill.min.x.max(text_cell_rect.min.x);
+                    }
                     let clipped = painter.with_clip_rect(spill.intersect(painter.clip_rect()));
                     if dumping {
                         dump.push(format!(
@@ -392,7 +447,7 @@ impl SheetApp {
                         x += w;
                     }
                 } else if multiline && !st.vertical_text {
-                    let max_w = (rect.width() - 12.0).max(8.0);
+                    let max_w = (rect.width() - 6.0 - right_pad - icon_shift - indent_px).max(8.0);
                     let galley = Self::layout_cell_galley(
                         painter, txt.clone(), font.clone(), color, italic, st.vert_align,
                         Some(max_w), egui::Align::Min,
@@ -406,13 +461,16 @@ impl SheetApp {
                         (rect.center().y - h / 2.0).max(rect.min.y + 2.0)
                     };
                     let x = match align {
-                        Align2::CENTER_CENTER => rect.center().x - galley.size().x / 2.0,
-                        Align2::RIGHT_CENTER => rect.max.x - 6.0 - galley.size().x,
-                        _ => rect.min.x + 6.0 + st.indent as f32 * st.size * (4.0 / 3.0) * 2.0,
+                        Align2::CENTER_CENTER => {
+                            let raw = center_x - galley.size().x / 2.0;
+                            if icon_shift > 0.0 { raw.max(usable_left) } else { raw }
+                        }
+                        Align2::RIGHT_CENTER => rect.max.x - right_pad - galley.size().x,
+                        _ => usable_left + indent_px,
                     };
                     let fits = !dumping && !st.underline && !st.strikethrough &&
-                        rect.shrink(1.0).contains_rect(galley.mesh_bounds.translate(egui::vec2(x, top)));
-                    let clip = if fits { painter.clip_rect() } else { rect.intersect(painter.clip_rect()) };
+                        text_cell_rect.shrink(1.0).contains_rect(galley.mesh_bounds.translate(egui::vec2(x, top)));
+                    let clip = if fits { painter.clip_rect() } else { text_cell_rect.intersect(painter.clip_rect()) };
                     let clipped = painter.with_clip_rect(clip);
                     let uw = galley.size().x;
                     let uh = galley.size().y;
@@ -446,15 +504,18 @@ impl SheetApp {
                     );
                     let mut g = layout(txt.clone(), eff_font.clone());
                     if st.shrink_to_fit && !st.vertical_text && st.rotation == 0 && rect.width() > 8.0 {
-                        let avail_w = (rect.width() - 8.0).max(4.0);
+                        let avail_w = if icon_shift > 0.0 || right_pad > 6.0 {
+                            (rect.width() - 6.0 - right_pad - icon_shift - indent_px).max(4.0)
+                        } else {
+                            (rect.width() - 8.0).max(4.0)
+                        };
                         if g.size().x > avail_w && g.size().x > 1.0 {
                             eff_font.size = (eff_font.size * avail_w / g.size().x).max(5.0);
                             g = layout(txt.clone(), eff_font.clone());
                         }
                     }
                     if is_num_display && !st.vertical_text && st.rotation == 0 && st.halign != 4 {
-                        let indent_px = st.indent as f32 * st.size * (4.0 / 3.0) * 2.0;
-                        let available = (rect.width() - 6.0 - icon_shift - indent_px).max(0.0);
+                        let available = (rect.width() - right_pad - icon_shift - indent_px).max(0.0);
                         if g.size().x > available {
                             g = Self::overflow_hashes(
                                 painter, available, eff_font.clone(), color, italic, st.vert_align,
@@ -484,8 +545,11 @@ impl SheetApp {
                         span_rect.center().x - w / 2.0
                     } else {
                         match align {
-                            Align2::CENTER_CENTER => rect.center().x - w / 2.0,
-                            Align2::RIGHT_CENTER => rect.max.x - 6.0 - w,
+                            Align2::CENTER_CENTER => {
+                                let raw = center_x - w / 2.0;
+                                if icon_shift > 0.0 { raw.max(usable_left) } else { raw }
+                            }
+                            Align2::RIGHT_CENTER => rect.max.x - right_pad - w,
                             _ => tx,
                         }
                     };
@@ -502,16 +566,19 @@ impl SheetApp {
                     // on the original clipped path.
                     let fits = !st.vertical_text && st.rotation == 0 && st.halign < 4
                         && !st.underline && !st.strikethrough && !is_link
-                        && rect.shrink(1.0).contains_rect(g.mesh_bounds.translate(egui::vec2(x0, y0)));
-                    let clip = if fits && !dumping {
+                        && text_cell_rect.shrink(1.0).contains_rect(g.mesh_bounds.translate(egui::vec2(x0, y0)));
+                    let mut clip = if fits && !dumping {
                         painter.clip_rect()
                     } else if st.halign == 4 {
                         span_rect
                     } else if self.app.text_spill && !is_num_display {
                         self.spill_clip_indexed(r, c, rect, align, &self.caches.paint_merges, pane_clip)
                     } else {
-                        rect
+                        text_cell_rect
                     };
+                    if icon_shift > 0.0 && !(fits && !dumping) {
+                        clip.min.x = clip.min.x.max(text_cell_rect.min.x);
+                    }
                     if dumping {
                         dump.push(format!(
                             "textclip ({},{}) [{:.0},{:.0}] cell=[{:.0},{:.0}]",
@@ -545,7 +612,7 @@ impl SheetApp {
                             egui::epaint::TextShape::new(egui::pos2(px, py), g.clone(), color)
                                 .with_angle(angle),
                         ));
-                    } else if st.halign == 5 && g.job.text.chars().nth(1).is_some() && w < (rect.width() - 12.0) {
+                    } else if st.halign == 5 && g.job.text.chars().nth(1).is_some() && w < (rect.width() - 6.0 - right_pad - icon_shift) {
                         // 分散对齐：将字符按等距分布铺满单元格宽度
                         let chs: Vec<char> = g.job.text.chars().collect();
                         let cg_list: Vec<_> = chs
@@ -553,8 +620,8 @@ impl SheetApp {
                             .map(|ch| layout(ch.to_string(), eff_font.clone()))
                             .collect();
                         let sum_w: f32 = cg_list.iter().map(|gg| gg.size().x).sum();
-                        let gap = ((rect.width() - 12.0 - sum_w) / (chs.len() - 1) as f32).max(0.0);
-                        let mut dx = rect.min.x + 6.0;
+                        let gap = ((rect.width() - 6.0 - right_pad - icon_shift - sum_w) / (chs.len() - 1) as f32).max(0.0);
+                        let mut dx = usable_left;
                         for cg in cg_list {
                             let cw_g = cg.size().x;
                             clipped.galley(egui::pos2(dx, y0), cg, color);
@@ -585,18 +652,13 @@ impl SheetApp {
                         );
                     }
                     if is_link {
-                        // Excel 的超链接是蓝色 + 下划线（直接复用前面算好的 `g`，消除重复 `layout_no_wrap`）
+                        // Excel 的超链接是主题蓝色 + 下划线（直接复用前面算好的 `g`，消除重复 `layout_no_wrap`）
                         let lw = g.size().x;
-                        let lx0 = match align {
-                            Align2::CENTER_CENTER => tx - lw / 2.0,
-                            Align2::RIGHT_CENTER => tx - lw,
-                            _ => tx,
-                        };
                         let uy = y0 + gh - 2.0;
                         painter
-                            .with_clip_rect(rect.intersect(painter.clip_rect()))
+                            .with_clip_rect(text_cell_rect.intersect(painter.clip_rect()))
                             .line_segment(
-                                [egui::pos2(lx0, uy), egui::pos2(lx0 + lw, uy)],
+                                [egui::pos2(x0, uy), egui::pos2(x0 + lw, uy)],
                                 Stroke::new(1.0, color),
                             );
                     }
@@ -625,10 +687,11 @@ impl SheetApp {
         // 别人正在编辑：暖琥珀禁用底纹 + 斜纹锁定纹理 + 醒目边框（明确传达「已禁用不可改」）
         if let Some(site) = self.net.as_ref().map(|n| n.site) {
             if self.doc.collab.locks.is_locked_by_other(self.sheet_idx, r, c, site) {
+                let wf = pal.warn_fg;
                 painter.rect_filled(
                     rect.shrink(0.5),
                     0.0,
-                    egui::Color32::from_rgba_unmultiplied(245, 158, 11, 30),
+                    egui::Color32::from_rgba_unmultiplied(wf.r(), wf.g(), wf.b(), 34),
                 );
                 // 轻柔斜纹底影，不遮挡数值阅读，同时一眼区分禁用锁定态
                 let inner = rect.shrink(1.5);
@@ -636,7 +699,7 @@ impl SheetApp {
                     let stripe_p = painter.with_clip_rect(inner.intersect(painter.clip_rect()));
                     let st = egui::Stroke::new(
                         1.0,
-                        egui::Color32::from_rgba_unmultiplied(217, 119, 6, 30),
+                        egui::Color32::from_rgba_unmultiplied(wf.r(), wf.g(), wf.b(), 44),
                     );
                     let h = inner.height();
                     let mut x0 = inner.left() - h;
@@ -651,7 +714,7 @@ impl SheetApp {
                 painter.rect_stroke(
                     rect,
                     0.0,
-                    egui::Stroke::new(1.8, egui::Color32::from_rgb(217, 119, 6)),
+                    egui::Stroke::new(1.8, wf),
                     egui::StrokeKind::Inside,
                 );
                 if dumping {
@@ -687,7 +750,7 @@ impl SheetApp {
                     egui::pos2(rx, ry),
                     egui::pos2(rx, ry + 7.0),
                 ],
-                Color32::from_rgb(192, 0, 0),
+                super::retained::note_triangle_color(pal),
                 egui::Stroke::NONE,
             ));
             if dumping {
@@ -710,10 +773,15 @@ impl SheetApp {
             if dumping {
                 dump.push(format!("border ({},{}) rect=({:.0},{:.0},{:.0},{:.0}) 左{:?} 右{:?} 上{:?} 下{:?}", r, c, l, t, rr, bb, bd[0].style, bd[1].style, bd[2].style, bd[3].style));
             }
-            draw_edge(painter, egui::pos2(l, t), egui::pos2(l, bb), &bd[0]);
-            draw_edge(painter, egui::pos2(rr, t), egui::pos2(rr, bb), &bd[1]);
-            draw_edge(painter, egui::pos2(l, t), egui::pos2(rr, t), &bd[2]);
-            draw_edge(painter, egui::pos2(l, bb), egui::pos2(rr, bb), &bd[3]);
+            let resolve = |b: sheetcore::style::Border| {
+                let c = border_lines::resolve_border_color(b.color);
+                sheetcore::style::Border { style: b.style, color: [c.r(), c.g(), c.b()] }
+            };
+            let (b0, b1, b2, b3) = (resolve(bd[0]), resolve(bd[1]), resolve(bd[2]), resolve(bd[3]));
+            draw_edge(painter, egui::pos2(l, t), egui::pos2(l, bb), &b0);
+            draw_edge(painter, egui::pos2(rr, t), egui::pos2(rr, bb), &b1);
+            draw_edge(painter, egui::pos2(l, t), egui::pos2(rr, t), &b2);
+            draw_edge(painter, egui::pos2(l, bb), egui::pos2(rr, bb), &b3);
         }
         if self.app.ec.background && self.caches.error_marks.contains(&(r, c)) {
             // Excel 的背景错误标记：单元格左上角一个 5px 的绿三角

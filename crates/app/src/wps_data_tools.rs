@@ -136,7 +136,7 @@ impl SheetApp {
             {
                 continue;
             }
-            let raw = cell.value.display();
+            let raw = sheetcore::style::format_value(&cell.value, "");
             let result = match action {
                 "RmbText" => match cell.value {
                     Value::Number(n) if n.is_finite() => {
@@ -396,7 +396,9 @@ impl SheetApp {
             .open(&mut open)
             .show(ctx, |ui| {
                 if matches!(d.action.as_str(), "MergeTables" | "ManageWorksheets") {
+                    crate::ui_kit::style_list_scrollbar(ui);
                     egui::ScrollArea::vertical()
+                        .id_salt("wps_dt_sheets_scroll")
                         .max_height(170.)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
@@ -427,13 +429,22 @@ impl SheetApp {
                         }
                     }
                     let mut remove = None;
-                    for (i, p) in d.files.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.label(p.file_name().unwrap_or_default().to_string_lossy());
-                            if ui.small_button("移除").clicked() {
-                                remove = Some(i)
-                            }
-                        });
+                    if !d.files.is_empty() {
+                        crate::ui_kit::style_list_scrollbar(ui);
+                        egui::ScrollArea::vertical()
+                            .id_salt("wps_merge_files_scroll")
+                            .max_height(140.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for (i, p) in d.files.iter().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        ui.label(p.file_name().unwrap_or_default().to_string_lossy());
+                                        if ui.small_button("移除").clicked() {
+                                            remove = Some(i)
+                                        }
+                                    });
+                                }
+                            });
                     }
                     if let Some(i) = remove {
                         d.files.remove(i);
@@ -449,19 +460,32 @@ impl SheetApp {
                     });
                     if d.management != 3 {
                         ui.label("名称");
-                        ui.text_edit_singleline(&mut d.prefix);
+                        let resp = crate::ui_kit::text_input(ui, &mut d.prefix, "输入工作表名称前缀/后缀");
+                        crate::ui_kit::autofocus(ui, &resp);
                     }
                 } else {
                     let mut select =
                         |ui: &mut egui::Ui, label: &str, id: &mut u64, col: &mut u32| {
                             let current = visible.iter().find(|(i, _)| i == id).map_or("", |v| v.1);
-                            egui::ComboBox::from_label(label)
-                                .selected_text(current)
-                                .show_ui(ui, |ui| {
-                                    for &(i, n) in &visible {
-                                        ui.selectable_value(id, i, n);
-                                    }
-                                });
+                            ui.horizontal(|ui| {
+                                ui.label(label);
+                                let _ = crate::ui_kit::combo_box_custom(
+                                    ui,
+                                    ("wps_dt_sheet", label),
+                                    current,
+                                    240.0,
+                                    |ui, close| {
+                                        for &(i, n) in &visible {
+                                            if crate::ui_kit::combo_option_row(ui, n, *id == i, 228.0)
+                                                .clicked()
+                                            {
+                                                *id = i;
+                                                *close = true;
+                                            }
+                                        }
+                                    },
+                                );
+                            });
                             if let Some(sh) = self.wb.sheets.iter().find(|s| s.identity == *id) {
                                 if let Some((row, first, _, last)) = sh.used_bounds() {
                                     *col = (*col).clamp(first, last);
@@ -478,13 +502,32 @@ impl SheetApp {
                                             )
                                         )
                                     };
-                                    egui::ComboBox::from_label(format!("{label}列"))
-                                        .selected_text(caption(*col))
-                                        .show_ui(ui, |ui| {
-                                            for c in first..=last {
-                                                ui.selectable_value(col, c, caption(c));
-                                            }
-                                        });
+                                    let cur_cap = caption(*col);
+                                    ui.horizontal(|ui| {
+                                        ui.label(format!("{label}列"));
+                                        let _ = crate::ui_kit::combo_box_custom(
+                                            ui,
+                                            ("wps_dt_col", label),
+                                            &cur_cap,
+                                            240.0,
+                                            |ui, close| {
+                                                for c in first..=last {
+                                                    let cap = caption(c);
+                                                    if crate::ui_kit::combo_option_row(
+                                                        ui,
+                                                        &cap,
+                                                        *col == c,
+                                                        228.0,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        *col = c;
+                                                        *close = true;
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    });
                                 }
                             }
                         };
@@ -512,9 +555,13 @@ impl SheetApp {
                     }
                 }
                 if !d.error.is_empty() {
-                    ui.colored_label(ui.visuals().error_fg_color, &d.error);
+                    ui.colored_label(crate::theme::palette().err_fg, &d.error);
                 }
-                apply = ui.button("执行").clicked();
+                let (ok, cancel) = crate::ui_kit::footer_ok_cancel(ui, "执行", true, "取消");
+                apply = ok;
+                if cancel {
+                    open = false;
+                }
             });
         if apply {
             match self.run_data_dialog(&d) {

@@ -2,13 +2,14 @@
 
 use std::path::PathBuf;
 
-use eframe::egui::{self, Color32, Stroke, Vec2};
+use eframe::egui::{self, Stroke};
 
 use crate::doc_session::TabSlot;
 use crate::recovery;
 use crate::theme;
 use crate::ui_kit;
 use crate::update;
+use crate::{NoticeAction, NoticeBanner, NoticeLevel};
 
 use super::{DocIoHost, open, save, tabs};
 
@@ -99,21 +100,27 @@ pub(crate) fn load_diag_ui<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                         ui.add_space(6.0);
                     }
                 });
-            ui.separator();
-            ui_kit::footer(ui, |ui| {
-                if ui_kit::primary_button(ui, "关闭").clicked() {
-                    close = true;
-                }
-                let save_label = if preserved_refs || compat_inplace {
-                    "另存为副本…"
-                } else {
-                    "另存抢救副本…"
-                };
-                if ui_kit::secondary_button(ui, save_label).clicked() {
-                    do_save_as = true;
-                    close = true;
-                }
-            });
+            let save_label = if preserved_refs || compat_inplace {
+                "另存为副本…"
+            } else {
+                "另存抢救副本…"
+            };
+            let mut close_left = false;
+            ui_kit::footer_split(
+                ui,
+                |ui| {
+                    if ui_kit::secondary_button(ui, save_label).clicked() {
+                        do_save_as = true;
+                        close_left = true;
+                    }
+                },
+                |ui| {
+                    if ui_kit::primary_button(ui, "关闭").clicked() {
+                        close = true;
+                    }
+                },
+            );
+            close |= close_left;
         });
     if do_save_as {
         host.io_mut().0.doc.load.show_load_diag = false;
@@ -143,19 +150,48 @@ pub(crate) fn password_prompt_ui<H: DocIoHost>(host: &mut H, ctx: &egui::Context
     if host.security_dialogs_mut().0.is_some() {
         let mut submit = false;
         let mut copy = false;
+        let mut cancel = false;
         let mut open_win = true;
         if let Some((_, password, wrong)) = host.security_dialogs_mut().0 {
-            ui_kit::window(ctx, "输入工作簿修改密码", 360.0)
+            ui_kit::window(ctx, "输入工作簿修改密码", 380.0)
                 .open(&mut open_win)
                 .show(ctx, |ui| {
                     ui.label("原文件设置了修改密码。也可以将改动另存为副本。");
-                    let field = ui.add(egui::TextEdit::singleline(password).password(true));
+                    ui.add_space(6.0);
+                    let field = ui_kit::password_input(
+                        ui,
+                        "modify_pw_input",
+                        password,
+                        "请输入修改密码",
+                    );
                     if *wrong {
-                        ui.label("修改密码不正确");
+                        ui.add_space(6.0);
+                        ui_kit::state_banner(
+                            ui,
+                            ui_kit::StateKind::Error,
+                            "修改密码不正确",
+                            "请重新输入，或选择「另存为副本」。",
+                        );
                     }
-                    submit = ui.button("验证并保存").clicked()
-                        || (field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-                    copy = ui.button("另存为副本").clicked();
+                    if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit = true;
+                    }
+                    ui_kit::footer_split(
+                        ui,
+                        |ui| {
+                            if ui_kit::secondary_button(ui, "另存为副本").clicked() {
+                                copy = true;
+                            }
+                        },
+                        |ui| {
+                            if ui_kit::secondary_button(ui, "取消").clicked() {
+                                cancel = true;
+                            }
+                            if ui_kit::primary_button(ui, "验证并保存").clicked() {
+                                submit = true;
+                            }
+                        },
+                    );
                 });
         }
         if submit {
@@ -178,7 +214,7 @@ pub(crate) fn password_prompt_ui<H: DocIoHost>(host: &mut H, ctx: &egui::Context
             } else if let Some((_, _, wrong)) = host.security_dialogs_mut().0 {
                 *wrong = true;
             }
-        } else if !open_win || copy {
+        } else if cancel || !open_win || copy {
             *host.security_dialogs_mut().0 = None;
             if copy {
                 save::save(host, true);
@@ -211,26 +247,26 @@ pub(crate) fn password_prompt_ui<H: DocIoHost>(host: &mut H, ctx: &egui::Context
             .open(&mut open_win)
             .show(ctx, |ui| {
                 ui.label(format!("{path_name} 设置了打开密码。"));
-                ui.add_space(4.0);
-                let r = ui.add(egui::TextEdit::singleline(pw_buf).password(true));
+                ui.add_space(6.0);
+                let r = ui_kit::password_input(ui, "open_pw_input", pw_buf, "请输入打开密码");
                 if !err.is_empty() {
+                    ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(&err)
-                            .color(Color32::from_rgb(196, 43, 28))
+                            .color(theme::palette().err_fg)
                             .size(12.0),
                     );
                 }
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     go = true;
                 }
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::primary_button(ui, "确定").clicked() {
-                        go = true;
-                    }
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
-                        close = true;
-                    }
-                });
+                let (ok, cancel) = ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                if ok {
+                    go = true;
+                }
+                if cancel {
+                    close = true;
+                }
             });
     }
     if go {
@@ -268,27 +304,33 @@ pub(crate) fn encrypt_dialog_ui(host: &mut impl DocIoHost, ctx: &egui::Context) 
                 ui.label("打开这个工作簿时需要输入密码；保存时写成 Office 加密文件。");
                 ui.add_space(6.0);
                 ui.label("密码");
-                ui.add(egui::TextEdit::singleline(pw_buf).password(true));
+                ui_kit::password_input(ui, "enc_pw_input", pw_buf, "请输入密码");
+                ui.add_space(4.0);
                 ui.label("确认密码");
-                let r = ui.add(egui::TextEdit::singleline(confirm_buf).password(true));
+                let r = ui_kit::password_input(
+                    ui,
+                    "enc_pw_confirm",
+                    confirm_buf,
+                    "请再次输入密码",
+                );
                 if !err.is_empty() {
+                    ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(&err)
-                            .color(Color32::from_rgb(196, 43, 28))
+                            .color(theme::palette().err_fg)
                             .size(12.0),
                     );
                 }
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     apply = true;
                 }
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::primary_button(ui, "确定").clicked() {
-                        apply = true;
-                    }
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
-                        close = true;
-                    }
-                });
+                let (ok, cancel) = ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                if ok {
+                    apply = true;
+                }
+                if cancel {
+                    close = true;
+                }
             });
     }
     if apply {
@@ -428,6 +470,7 @@ pub(crate) fn csv_export_dialog(host: &mut impl DocIoHost, ctx: &egui::Context) 
     };
     let mut open_win = true;
     let mut do_export = false;
+    let mut cancel_export = false;
     ui_kit::window(ctx, "导出 CSV / 文本", 380.0)
         .open(&mut open_win)
         .resizable(false)
@@ -461,17 +504,19 @@ pub(crate) fn csv_export_dialog(host: &mut impl DocIoHost, ctx: &egui::Context) 
                 });
             }
             if !d.msg.is_empty() {
-                ui.colored_label(Color32::from_rgb(190, 40, 40), &d.msg);
+                ui.colored_label(theme::palette().err_fg, &d.msg);
             }
-            ui_kit::footer(ui, |ui| {
-                if ui_kit::primary_button(ui, "导出…").clicked() {
-                    do_export = true;
-                }
-                if ui_kit::secondary_button(ui, "取消").clicked() {
-                    open_win = false;
-                }
-            });
+            let (ok, cancel) = ui_kit::footer_ok_cancel(ui, "导出…", true, "取消");
+            if ok {
+                do_export = true;
+            }
+            if cancel {
+                cancel_export = true;
+            }
         });
+    if cancel_export {
+        open_win = false;
+    }
     if do_export {
         let delim = match d.delim {
             0 => ',',
@@ -578,7 +623,14 @@ pub(crate) fn csv_dlg_ui(host: &mut impl DocIoHost, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.label(format!("文件：{}", dlg.path.display()));
             if loading {
-                ui.label("正在读取 CSV…");
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        egui::RichText::new("正在读取 CSV…")
+                            .size(12.0)
+                            .color(theme::palette().text_weak),
+                    );
+                });
             }
             ui.add_enabled_ui(!loading, |ui| {
                 ui.horizontal(|ui| {
@@ -587,27 +639,33 @@ pub(crate) fn csv_dlg_ui(host: &mut impl DocIoHost, ctx: &egui::Context) {
                         None => "自动".to_string(),
                         Some(e) => e.id().to_string(),
                     };
-                    egui::ComboBox::from_id_salt("csv_enc")
-                        .selected_text(label)
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_label(dlg.enc.is_none(), "自动（BOM/UTF-8/GB18030）")
+                    ui_kit::combo_box_custom(ui, "csv_enc", &label, 148.0, |ui, close| {
+                        if ui_kit::combo_option_row(
+                            ui,
+                            "自动（BOM/UTF-8/GB18030）",
+                            dlg.enc.is_none(),
+                            184.0,
+                        )
+                        .clicked()
+                        {
+                            dlg.enc = None;
+                            changed = true;
+                            *close = true;
+                        }
+                        for e in [
+                            sheetcore::csv::Encoding::Utf8,
+                            sheetcore::csv::Encoding::Utf16Le,
+                            sheetcore::csv::Encoding::Gb18030,
+                        ] {
+                            if ui_kit::combo_option_row(ui, e.id(), dlg.enc == Some(e), 184.0)
                                 .clicked()
                             {
-                                dlg.enc = None;
+                                dlg.enc = Some(e);
                                 changed = true;
+                                *close = true;
                             }
-                            for e in [
-                                sheetcore::csv::Encoding::Utf8,
-                                sheetcore::csv::Encoding::Utf16Le,
-                                sheetcore::csv::Encoding::Gb18030,
-                            ] {
-                                if ui.selectable_label(dlg.enc == Some(e), e.id()).clicked() {
-                                    dlg.enc = Some(e);
-                                    changed = true;
-                                }
-                            }
-                        });
+                        }
+                    });
                     ui.separator();
                     ui.label("引号");
                     let mut q = dlg.quote.to_string();
@@ -651,23 +709,16 @@ pub(crate) fn csv_dlg_ui(host: &mut impl DocIoHost, ctx: &egui::Context) {
                     });
                 });
             if let Some(e) = &dlg.err {
-                ui.colored_label(Color32::RED, e);
+                ui.colored_label(theme::palette().err_fg, e);
             }
-            ui_kit::footer(ui, |ui| {
-                if !loading && !changed && dlg.err.is_none() {
-                    if ui_kit::primary_button(ui, "导入").clicked() {
-                        import = true;
-                    }
-                } else {
-                    ui.add_enabled(
-                        false,
-                        egui::Button::new("导入").min_size(Vec2::new(84.0, 32.0)),
-                    );
-                }
-                if ui_kit::secondary_button(ui, "取消").clicked() {
-                    close = true;
-                }
-            });
+            let can_import = !loading && !changed && dlg.err.is_none();
+            let (ok, cancel) = ui_kit::footer_ok_cancel(ui, "导入", can_import, "取消");
+            if ok {
+                import = true;
+            }
+            if cancel {
+                close = true;
+            }
         });
     if close || !win_open {
         return;
@@ -703,6 +754,7 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
     let mut do_install = false;
     let mut do_restart = false;
     let mut do_dismiss = false;
+    let mut do_background = false;
     let mut do_snooze: Option<String> = None;
 
     ui_kit::window(ctx, "软件更新", 456.0)
@@ -710,6 +762,7 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
         .block_background(!downloading)
         .resizable(false)
         .show(ctx, |ui| {
+            let pal = theme::palette();
             if let Some(ready_ver) = ready_version.as_deref() {
                 ui_kit::state_banner(
                     ui,
@@ -721,16 +774,19 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                     ui.add_space(8.0);
                     ui_kit::state_banner(ui, ui_kit::StateKind::Error, "重启提示", err);
                 }
-                ui.add_space(12.0);
                 ui_kit::footer(ui, |ui| {
                     if ui_kit::secondary_button(ui, "稍后手动重启").clicked() {
                         do_dismiss = true;
                     }
-                    ui.add_enabled_ui(can_restart, |ui| {
-                        if ui_kit::primary_button(ui, "立即重启生效").clicked() {
-                            do_restart = true;
-                        }
+                    let restart_btn = ui.add_enabled_ui(can_restart, |ui| {
+                        ui_kit::primary_button(ui, "立即重启生效")
                     });
+                    restart_btn
+                        .response
+                        .on_disabled_hover_text("请先保存所有已修改的工作簿后再重启应用");
+                    if restart_btn.inner.clicked() {
+                        do_restart = true;
+                    }
                 });
                 return;
             }
@@ -758,24 +814,31 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                 ui.label(
                     egui::RichText::new("更新内容")
                         .font(ui_kit::medium_in(ctx, 13.0))
-                        .color(theme::palette().text),
+                        .color(pal.text),
                 );
                 ui.add_space(3.0);
                 egui::Frame::NONE
-                    .fill(theme::palette().card_bg)
-                    .stroke(Stroke::new(1.0_f32, theme::palette().card_border))
+                    .fill(pal.card_bg)
+                    .stroke(Stroke::new(1.0_f32, pal.card_border))
                     .corner_radius(6.0)
                     .inner_margin(egui::Margin::symmetric(10, 8))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(&avail.manifest.notes)
-                                    .size(12.0)
-                                    .color(theme::palette().text),
-                            )
-                            .wrap(),
-                        );
+                        egui::ScrollArea::vertical()
+                            .id_salt("update_notes_scroll")
+                            .max_height(160.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&avail.manifest.notes)
+                                            .size(12.0)
+                                            .color(pal.text),
+                                    )
+                                    .wrap(),
+                                );
+                            });
                     });
             }
 
@@ -787,6 +850,7 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                 let mb_total = total as f64 / (1024.0 * 1024.0);
                 ui.add(
                     egui::ProgressBar::new(frac)
+                        .fill(pal.accent)
                         .text(format!(
                             "正在下载并校验… {:.0}%（{:.1} / {:.1} MB）",
                             frac * 100.0,
@@ -802,24 +866,40 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                 ui_kit::state_banner(ui, ui_kit::StateKind::Error, "更新遇到问题", err);
             }
 
-            ui.add_space(12.0);
-            ui_kit::footer(ui, |ui| {
-                if !downloading {
-                    if ui_kit::secondary_button(ui, "稍后提醒").clicked() {
-                        do_snooze = Some(avail.manifest.version.clone());
-                        do_dismiss = true;
-                    }
-                    if ui_kit::primary_button(ui, "立即更新").clicked() {
-                        do_install = true;
-                    }
-                } else {
-                    ui.label(
-                        egui::RichText::new("更新过程中仍可继续编辑当前表格，完成后将提醒应用")
-                            .size(11.0)
-                            .color(theme::palette().text_weak),
-                    );
+            if !downloading {
+                let (ok, snooze) = ui_kit::footer_ok_cancel(
+                    ui,
+                    "立即更新",
+                    avail.can_auto_install(),
+                    "稍后提醒",
+                );
+                if ok {
+                    do_install = true;
                 }
-            });
+                if snooze {
+                    do_snooze = Some(avail.manifest.version.clone());
+                    do_dismiss = true;
+                }
+            } else {
+                ui_kit::footer_split(
+                    ui,
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new("可转入后台下载，继续编辑当前表格")
+                                    .size(11.0)
+                                    .color(pal.text_weak),
+                            )
+                            .truncate(),
+                        );
+                    },
+                    |ui| {
+                        if ui_kit::secondary_button(ui, "转入后台下载").clicked() {
+                            do_background = true;
+                        }
+                    },
+                );
+            }
         });
 
     if let Some(ver) = do_snooze {
@@ -827,22 +907,46 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let (_, a) = host.io_mut();
-        a.update_ui.dismissed_version = Some(ver.clone());
-        a.prefs.update_snoozed_version = ver;
-        a.prefs.update_snoozed_until = now_secs + 24 * 3600;
-        a.prefs.save();
+        {
+            let (_, a) = host.io_mut();
+            a.update_ui.dismissed_version = Some(ver.clone());
+            a.prefs.update_snoozed_version = ver;
+            a.prefs.update_snoozed_until = now_secs + 24 * 3600;
+            a.prefs.save();
+        }
+        host.clear_notice_tag("update_available");
     }
 
     if do_install {
+        host.clear_notice_tag("update_available");
+        host.clear_notice_tag("update_check_result");
         tabs::start_update_install(host, ctx);
     } else if do_restart {
+        host.clear_notice_tag("update_ready");
         host.io_mut().1.update_ui.dialog_open = false;
         tabs::restart_for_update_now(host, ctx);
-    } else if do_dismiss || !open_win {
-        let (_, a) = host.io_mut();
-        if !a.update_ui.downloading {
+    } else if do_background || (downloading && (do_dismiss || !open_win)) {
+        let ver_hint = {
+            let (c, a) = host.io_mut();
             a.update_ui.dialog_open = false;
-        }
+            let ver_hint = a
+                .update_ui
+                .available
+                .as_ref()
+                .map(|av| format!(" v{}", av.manifest.version))
+                .unwrap_or_default();
+            *c.status = format!("正在后台下载更新{ver_hint}…");
+            ver_hint
+        };
+        host.set_notice(NoticeBanner {
+            level: NoticeLevel::Info,
+            title: format!("正在后台下载更新{ver_hint}…"),
+            detail: "下载并校验完成后将提醒应用更新，期间可正常编辑和保存当前表格。".into(),
+            actions: vec![("查看进度".into(), NoticeAction::CheckUpdate)],
+            tag: Some("update_downloading"),
+            target_doc_uid: None,
+        });
+    } else if do_dismiss || !open_win {
+        host.io_mut().1.update_ui.dialog_open = false;
     }
 }

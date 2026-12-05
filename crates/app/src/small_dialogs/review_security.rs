@@ -9,7 +9,7 @@
 use crate::app_state::{FormulaDialogsState, RenderCacheState, ReviewDialogsState, SecurityDialogsState};
 use crate::error_opts::ErrorCheckOptions;
 use crate::{debug_flags, style_visual_eq, theme, ui_kit, ui_prefs};
-use eframe::egui::{self, Align2, Color32, FontId, Key, Sense, Stroke, Vec2};
+use eframe::egui::{self, Align2, Color32, Key, Sense, Stroke, Vec2};
 use sheetcore::model::{cell_name, Cell, Value, Workbook};
 use std::time::Instant;
 
@@ -198,7 +198,7 @@ pub(crate) fn zh_preview_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &
         ui_kit::window(egui_ctx, "简转繁预览", 660.0)
             .open(&mut open)
             .show(egui_ctx, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .checkbox(&mut ctx.review.zh_preview_all_sheets, "所有工作表")
                         .changed()
@@ -211,34 +211,36 @@ pub(crate) fn zh_preview_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &
                             Some(i) => ctx.wb.sheet(i).name.clone(),
                             None => "全部表".to_string(),
                         };
-                        egui::ComboBox::from_id_salt("zh_prev_sheet")
-                            .selected_text(label)
-                            .width(96.0)
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_value(
-                                        &mut ctx.review.zh_preview_sheet,
-                                        None,
-                                        "全部表",
-                                    )
-                                    .clicked()
+                        let sheet_names: Vec<String> =
+                            ctx.wb.sheets.iter().map(|s| s.name.clone()).collect();
+                        ui_kit::combo_box_custom(ui, "zh_prev_sheet", &label, 116.0, |ui, close| {
+                            if ui_kit::combo_option_row(
+                                ui,
+                                "全部表",
+                                ctx.review.zh_preview_sheet.is_none(),
+                                104.0,
+                            )
+                            .clicked()
+                            {
+                                ctx.review.zh_preview_sheet = None;
+                                variant_changed = true;
+                                *close = true;
+                            }
+                            for (i, name) in sheet_names.iter().enumerate() {
+                                if ui_kit::combo_option_row(
+                                    ui,
+                                    name,
+                                    ctx.review.zh_preview_sheet == Some(i),
+                                    104.0,
+                                )
+                                .clicked()
                                 {
+                                    ctx.review.zh_preview_sheet = Some(i);
                                     variant_changed = true;
+                                    *close = true;
                                 }
-                                for i in 0..ctx.wb.sheets.len() {
-                                    let name = ctx.wb.sheet(i).name.clone();
-                                    if ui
-                                        .selectable_value(
-                                            &mut ctx.review.zh_preview_sheet,
-                                            Some(i),
-                                            &name,
-                                        )
-                                        .clicked()
-                                    {
-                                        variant_changed = true;
-                                    }
-                                }
-                            });
+                            }
+                        });
                     }
                     ui.separator();
                     ui.label("目标:");
@@ -329,20 +331,18 @@ pub(crate) fn zh_preview_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &
                             },
                         );
                 }
-                ui_kit::footer(ui, |ui| {
-                    if ui
-                        .add_enabled(
-                            !ctx.review.zh_preview.is_empty(),
-                            egui::Button::new("应用转换"),
-                        )
-                        .clicked()
-                    {
-                        apply = true;
-                    }
-                    if ui_kit::primary_button(ui, "取消").clicked() {
-                        ctx.review.zh_preview_dlg = false;
-                    }
-                });
+                let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
+                    ui,
+                    "应用转换",
+                    !ctx.review.zh_preview.is_empty(),
+                    "取消",
+                );
+                if ok_clicked {
+                    apply = true;
+                }
+                if cancel_clicked {
+                    ctx.review.zh_preview_dlg = false;
+                }
             });
         (open, apply, variant_changed)
     };
@@ -616,7 +616,14 @@ pub(crate) fn proof_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
                         ctx.prefs.save();
                         changed = true;
                     }
-                    ui.separator();
+                });
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new("检查项：")
+                            .size(11.0)
+                            .color(theme::palette().text_weak),
+                    );
                     changed |= ui
                         .checkbox(&mut ctx.review.proof_rules.double_space, "多个空格")
                         .changed();
@@ -711,8 +718,7 @@ pub(crate) fn proof_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
                                     ProofRow::Header(kind, n) => {
                                         ui.label(
                                             egui::RichText::new(format!("{}（{n}）", kind.detail()))
-                                                .size(11.0)
-                                                .strong()
+                                                .font(ui_kit::medium_in(egui_ctx, 11.0))
                                                 .color(theme::palette().accent),
                                         );
                                     }
@@ -781,34 +787,42 @@ pub(crate) fn proof_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
                             }
                         });
                 }
-                ui.add_space(4.0);
-                ui_kit::footer(ui, |ui| {
-                    if ui
-                        .add_enabled(
-                            !ctx.review.proof_list.is_empty(),
-                            egui::Button::new("修正全部"),
-                        )
-                        .on_hover_text("按当前规则修掉列表里的所有问题（可撤销）")
-                        .clicked()
-                    {
-                        fix_all = true;
-                    }
-                    if ui
-                        .add_enabled(
-                            !ctx.review.proof_list.is_empty(),
-                            egui::Button::new("修正此单元格"),
-                        )
-                        .clicked()
-                    {
-                        fix_one = true;
-                    }
-                    if ui.button("重新检查").clicked() {
-                        do_rescan = true;
-                    }
-                    if ui_kit::primary_button(ui, "关闭").clicked() {
-                        ctx.review.proof_dlg = false;
-                    }
-                });
+                let has_issues = !ctx.review.proof_list.is_empty();
+                ui_kit::footer_split(
+                    ui,
+                    |ui| {
+                        let pal = theme::palette();
+                        let act_btn = |ui: &mut egui::Ui, label: &str, enabled: bool| -> egui::Response {
+                            ui.add_enabled(
+                                enabled,
+                                egui::Button::new(
+                                    egui::RichText::new(label)
+                                        .size(12.0)
+                                        .color(if enabled { pal.text } else { pal.text_weak }),
+                                )
+                                .corner_radius(6.0)
+                                .min_size(egui::vec2(64.0, 32.0)),
+                            )
+                        };
+                        if act_btn(ui, "修正全部", has_issues)
+                            .on_hover_text("按当前规则修掉列表里的所有问题（可撤销）")
+                            .clicked()
+                        {
+                            fix_all = true;
+                        }
+                        if act_btn(ui, "修正此单元格", has_issues).clicked() {
+                            fix_one = true;
+                        }
+                        if act_btn(ui, "重新检查", true).clicked() {
+                            do_rescan = true;
+                        }
+                    },
+                    |ui| {
+                        if ui_kit::secondary_button(ui, "关闭").clicked() {
+                            ctx.review.proof_dlg = false;
+                        }
+                    },
+                );
             });
         (open, jump, changed, fix_all, fix_one, do_rescan, fix_cells)
     };
@@ -1097,7 +1111,8 @@ pub(crate) fn error_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
                     .error_list
                     .iter()
                     .any(|it| it.kind == sheetcore::errors::IssueKind::NumberAsText);
-                ui_kit::footer(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                     if has_num_as_text && ui.button("转换为数字").clicked() {
                         convert_nums = true;
                     }
@@ -1110,16 +1125,23 @@ pub(crate) fn error_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
                     if ui.button("重置忽略").clicked() {
                         reset_ignored = true;
                     }
-                    if ui.button("选项…").clicked() {
-                        options_clicked = true;
-                    }
                     if ui.button("重新检查").clicked() {
                         ctx.formula_dlg.error_list = scan_issues(ctx.wb, *ctx.sheet_idx, ctx.ec);
                     }
-                    if ui_kit::primary_button(ui, "关闭").clicked() {
-                        ctx.formula_dlg.error_dlg = false;
-                    }
                 });
+                ui_kit::footer_split(
+                    ui,
+                    |ui| {
+                        if ui_kit::secondary_button(ui, "选项…").clicked() {
+                            options_clicked = true;
+                        }
+                    },
+                    |ui| {
+                        if ui_kit::secondary_button(ui, "关闭").clicked() {
+                            ctx.formula_dlg.error_dlg = false;
+                        }
+                    },
+                );
             });
         (
             open,
@@ -1313,25 +1335,26 @@ pub(crate) fn draw_error_badge<H: ReviewSecurityHost>(
         .order(egui::Order::Foreground)
         .fixed_pos(btn_pos)
         .show(egui_ctx, |ui| {
+            let pal = theme::palette();
             let (r, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
             let fill = if resp.hovered() || is_open {
-                Color32::from_rgb(255, 243, 205)
+                pal.warn_bg.lerp_to_gamma(pal.warn_fg, 0.14)
             } else {
-                Color32::from_rgb(255, 249, 224)
+                pal.warn_bg
             };
             ui.painter().rect(
                 r,
                 4.0,
                 fill,
-                Stroke::new(1.0_f32, Color32::from_rgb(217, 155, 0)),
+                Stroke::new(1.0_f32, pal.warn_border()),
                 egui::StrokeKind::Inside,
             );
             ui.painter().text(
                 r.center(),
                 Align2::CENTER_CENTER,
                 "!",
-                FontId::proportional(13.0),
-                Color32::from_rgb(168, 96, 0),
+                ui_kit::medium_in(egui_ctx, 12.0),
+                pal.warn_fg,
             );
             if resp.on_hover_text(kind.detail()).clicked() {
                 toggle = true;
@@ -1354,7 +1377,7 @@ pub(crate) fn draw_error_badge<H: ReviewSecurityHost>(
         .order(egui::Order::Foreground)
         .fixed_pos(pop_pos)
         .show(egui_ctx, |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
+            ui_kit::popup_frame(ui.style()).show(ui, |ui| {
                 ui.set_width(216.0);
                 ui.label(
                     egui::RichText::new(kind.detail())
@@ -1489,10 +1512,9 @@ pub(crate) fn ec_options_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &
                     );
                 }
             });
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             ui.separator();
-            ui.add_space(2.0);
-            ui.label(egui::RichText::new("检查规则").font(ui_kit::bold(ui_kit::T_BODY)));
+            super::dlg_section(ui, "检查规则");
             if ui
                 .checkbox(
                     &mut ctx.ec.check_errors,
@@ -1508,15 +1530,19 @@ pub(crate) fn ec_options_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &
             {
                 changed = true;
             }
-            ui.add_space(6.0);
-            if ui.button("重置所有忽略的错误").clicked() {
-                reset_all = true;
-            }
-            ui_kit::footer(ui, |ui| {
-                if ui_kit::primary_button(ui, "确定").clicked() {
-                    ctx.formula_dlg.ec_options = false;
-                }
-            });
+            ui_kit::footer_split(
+                ui,
+                |ui| {
+                    if ui_kit::secondary_button(ui, "重置所有忽略的错误").clicked() {
+                        reset_all = true;
+                    }
+                },
+                |ui| {
+                    if ui_kit::primary_button(ui, "确定").clicked() {
+                        ctx.formula_dlg.ec_options = false;
+                    }
+                },
+            );
         });
     if reset_all {
         {
@@ -1574,35 +1600,41 @@ pub(crate) fn protect_dialog<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
     } else {
         "保护工作表"
     };
-    ui_kit::window(egui_ctx, title, 320.0)
+    ui_kit::window(egui_ctx, title, 400.0)
         .open(&mut open)
         .show(egui_ctx, |ui| {
+            let pal = theme::palette();
             ui.add_space(4.0);
-            ui.label(if d.unprotect {
-                "输入保护密码（没有密码直接确定）"
-            } else {
-                "设置密码后，锁定单元格将不能编辑；留空表示只防误改、不设密码"
-            });
+            ui.label(
+                egui::RichText::new(if d.unprotect {
+                    "输入保护密码（没有密码直接确定）"
+                } else {
+                    "设置密码后，锁定单元格将不能编辑；留空表示只防误改、不设密码"
+                })
+                .size(11.0)
+                .color(pal.text_weak),
+            );
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label("密码");
-                ui.add(
-                    egui::TextEdit::singleline(&mut d.pw)
-                        .password(true)
-                        .desired_width(180.0),
+            ui_kit::field(ui, "密码", |ui| {
+                let pw_resp = ui_kit::password_input(
+                    ui,
+                    "protect_sheet_pw",
+                    &mut d.pw,
+                    if d.unprotect { "输入保护密码" } else { "留空表示不设密码" },
                 );
+                ui_kit::autofocus(ui, &pw_resp);
             });
             if !d.unprotect {
-                ui.horizontal(|ui| {
-                    ui.label("确认");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut d.confirm)
-                            .password(true)
-                            .desired_width(180.0),
+                ui_kit::field(ui, "确认密码", |ui| {
+                    ui_kit::password_input(
+                        ui,
+                        "protect_sheet_confirm",
+                        &mut d.confirm,
+                        "再次输入密码",
                     );
                 });
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new("允许此工作表的所有用户进行：").strong());
+                super::dlg_section(ui, "允许此工作表的所有用户进行：");
                 egui::ScrollArea::vertical()
                     .max_height(180.0)
                     .auto_shrink([false, true])
@@ -1645,23 +1677,31 @@ pub(crate) fn protect_dialog<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
                         row(ui, "编辑方案", edit_scenarios);
                     });
                 ui.separator();
-                ui.label(egui::RichText::new("允许编辑区域（ProtectedRanges）").strong());
+                super::dlg_section(ui, "允许用户编辑的区域");
                 let mut add_pr = false;
                 let mut del_pr: Option<usize> = None;
                 ui.horizontal(|ui| {
+                    let btn_w = 96.0;
+                    let gap = ui.spacing().item_spacing.x;
+                    let name_w = (ui.available_width() - btn_w - gap).max(100.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut d.new_range_title)
                             .hint_text("区域名称（留空自动命名）")
-                            .desired_width(150.0),
+                            .desired_width(name_w),
                     );
-                    if ui.small_button("添加当前选区").clicked() {
+                    if ui
+                        .add_sized([btn_w, 24.0], egui::Button::new("添加当前选区"))
+                        .clicked()
+                    {
                         add_pr = true;
                     }
                 });
-                ui.add(
-                    egui::TextEdit::singleline(&mut d.range_password)
-                        .password(true)
-                        .hint_text("区域密码（可选）"),
+                ui.add_space(4.0);
+                ui_kit::password_input(
+                    ui,
+                    "protect_range_pw_add",
+                    &mut d.range_password,
+                    "区域密码（可选）",
                 );
                 for (i, pr) in d.ranges.iter().enumerate() {
                     ui.horizontal(|ui| {
@@ -1690,11 +1730,12 @@ pub(crate) fn protect_dialog<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
                 }
             } else if !d.ranges.is_empty() && !ctx.has_net && !ctx.room_lost {
                 ui.separator();
-                ui.label("允许编辑区域");
-                ui.add(
-                    egui::TextEdit::singleline(&mut d.range_password)
-                        .password(true)
-                        .hint_text("区域密码"),
+                super::dlg_section(ui, "允许用户编辑的区域");
+                ui_kit::password_input(
+                    ui,
+                    "protect_range_pw_unlock",
+                    &mut d.range_password,
+                    "输入区域密码",
                 );
                 for (idx, pr) in d.ranges.iter().enumerate() {
                     ui.horizontal(|ui| {
@@ -1720,27 +1761,27 @@ pub(crate) fn protect_dialog<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
                 "保护工作簿结构（禁止增删/改名/移动/隐藏工作表）",
             );
             if ctx.wb.protection.is_some() || d.lock_wb_structure {
-                ui.horizontal(|ui| {
-                    ui.label("工作簿密码");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut d.wb_pw)
-                            .password(true)
-                            .hint_text("可选")
-                            .desired_width(150.0),
+                ui.add_space(4.0);
+                ui_kit::field(ui, "工作簿密码", |ui| {
+                    ui_kit::password_input(
+                        ui,
+                        "protect_wb_pw",
+                        &mut d.wb_pw,
+                        "工作簿密码（可选）",
                     );
                 });
             }
             if !d.err.is_empty() {
-                ui.colored_label(Color32::from_rgb(200, 60, 60), &d.err);
+                ui.add_space(4.0);
+                ui.colored_label(pal.err_fg, &d.err);
             }
-            ui_kit::footer(ui, |ui| {
-                if ui_kit::primary_button(ui, "确定").clicked() {
-                    apply = true;
-                }
-                if ui_kit::secondary_button(ui, "取消").clicked() {
-                    open = false;
-                }
-            });
+            let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+            if ok_clicked {
+                apply = true;
+            }
+            if cancel_clicked {
+                open = false;
+            }
         });
     if apply {
         if !d.unprotect && d.pw != d.confirm {
@@ -1838,25 +1879,24 @@ pub(crate) fn a11y_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::
         .resizable(true)
         .default_size([560.0, 380.0])
         .show(egui_ctx, |ui| {
-            ui.horizontal(|ui| {
-                let n = list.len();
-                let a11y_pal = theme::palette();
-                let (text, color) = if n == 0 {
-                    (
-                        "一切就绪：没有发现辅助功能问题".to_string(),
-                        a11y_pal.accent,
-                    )
-                } else {
-                    (format!("发现 {n} 项需要处理"), a11y_pal.err_fg)
-                };
-                ui.label(egui::RichText::new(text).size(13.0).color(color));
-                if ui_kit::secondary_button(ui, "重新检查").clicked() {
-                    rescan = true;
-                }
-            });
+            let n = list.len();
+            let a11y_pal = theme::palette();
+            let (text, color) = if n == 0 {
+                (
+                    "一切就绪：没有发现辅助功能问题".to_string(),
+                    a11y_pal.accent,
+                )
+            } else {
+                (format!("发现 {n} 项需要处理"), a11y_pal.err_fg)
+            };
+            ui.label(
+                egui::RichText::new(text)
+                    .font(ui_kit::medium_in(egui_ctx, 12.0))
+                    .color(color),
+            );
             ui.separator();
             egui::ScrollArea::vertical()
-                .max_height(300.0)
+                .max_height(260.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     egui::Grid::new("a11y_grid")
@@ -1864,10 +1904,17 @@ pub(crate) fn a11y_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::
                         .spacing([10.0, 4.0])
                         .striped(true)
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("工作表").size(11.0).weak());
-                            ui.label(egui::RichText::new("位置").size(11.0).weak());
-                            ui.label(egui::RichText::new("问题").size(11.0).weak());
-                            ui.label(egui::RichText::new("建议").size(11.0).weak());
+                            let hdr = |ui: &mut egui::Ui, label: &str| {
+                                ui.label(
+                                    egui::RichText::new(label)
+                                        .font(ui_kit::medium_in(egui_ctx, 11.0))
+                                        .color(a11y_pal.text_weak),
+                                );
+                            };
+                            hdr(ui, "工作表");
+                            hdr(ui, "位置");
+                            hdr(ui, "问题");
+                            hdr(ui, "建议");
                             ui.end_row();
                             for it in &list {
                                 ui.label(egui::RichText::new(&it.sheet_name).size(11.0));
@@ -1894,6 +1941,19 @@ pub(crate) fn a11y_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::
                             }
                         });
                 });
+            ui_kit::footer_split(
+                ui,
+                |ui| {
+                    if ui_kit::secondary_button(ui, "重新检查").clicked() {
+                        rescan = true;
+                    }
+                },
+                |ui| {
+                    if ui_kit::secondary_button(ui, "关闭").clicked() {
+                        open = false;
+                    }
+                },
+            );
         });
     if rescan {
         a11y_scan(host);
@@ -1938,7 +1998,7 @@ pub(crate) fn revision_panel<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
         .collapsible(false)
         .anchor(Align2::CENTER_CENTER, [0.0, -30.0])
         .default_width(820.0)
-        .min_width(640.0)
+        .min_width(560.0)
         .frame(
             egui::Frame::window(&egui_ctx.style()).inner_margin(egui::Margin {
                 left: 14,
@@ -1948,7 +2008,6 @@ pub(crate) fn revision_panel<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
             }),
         )
         .show(egui_ctx, |ui| {
-            ui.set_min_width(780.0);
             host.draw_unified_audit_panel(ui, &mut jump, &mut revert);
         });
     if let Some((sheet, r, c)) = jump {

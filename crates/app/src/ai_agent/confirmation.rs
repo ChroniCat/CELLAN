@@ -49,31 +49,61 @@ fn describe_style_change(
     let fields = |s: &sheetcore::style::CellStyle| {
         let mut parts = Vec::new();
         if initial.bold != changed.bold {
-            parts.push(format!("粗体 {}", s.bold));
+            parts.push(if s.bold { "加粗" } else { "取消加粗" }.to_string());
         }
         if initial.italic != changed.italic {
-            parts.push(format!("斜体 {}", s.italic));
+            parts.push(if s.italic { "斜体" } else { "取消斜体" }.to_string());
         }
         if initial.format != changed.format {
-            parts.push(format!("格式 {}", s.format));
+            parts.push(if s.format.is_empty() {
+                "常规格式".to_string()
+            } else {
+                format!("数字格式 {}", s.format)
+            });
         }
         if initial.fill != changed.fill {
-            parts.push(format!("填充 {:?}", s.fill));
+            parts.push(match s.fill {
+                Some([r, g, b]) => format!("背景色 #{r:02X}{g:02X}{b:02X}"),
+                None => "无填充".to_string(),
+            });
         }
         if initial.color != changed.color {
-            parts.push(format!("字色 {:?}", s.color));
+            parts.push(if s.color == [0, 0, 0] {
+                "自动字色".to_string()
+            } else {
+                let [r, g, b] = s.color;
+                format!("字体色 #{r:02X}{g:02X}{b:02X}")
+            });
         }
         if initial.halign != changed.halign {
-            parts.push(format!("对齐 {}", s.halign));
+            parts.push(
+                match s.halign {
+                    0 => "常规对齐",
+                    1 => "左对齐",
+                    2 => "居中对齐",
+                    3 => "右对齐",
+                    4 => "两端对齐",
+                    _ => "其他对齐",
+                }
+                .to_string(),
+            );
         }
         if initial.border != changed.border {
-            parts.push(format!("边框 {:?}", s.border.map(|b| (b.style, b.color))));
+            let has_border = s.border.iter().any(|b| !b.is_none());
+            parts.push(if has_border { "有边框" } else { "无边框" }.to_string());
         }
         parts.join(" · ")
     };
     if initial != changed {
-        old.push_str(&format!(" [{}]", fields(initial)));
-        new.push_str(&format!(" [{}]", fields(changed)));
+        let old_desc = fields(initial);
+        let new_desc = fields(changed);
+        if !old_desc.is_empty() || !new_desc.is_empty() {
+            old.push_str(&format!(" [{old_desc}]"));
+            new.push_str(&format!(" [{new_desc}]"));
+        } else {
+            old.push_str(" [样式变化]");
+            new.push_str(" [样式变化]");
+        }
     }
 }
 
@@ -93,8 +123,8 @@ fn reorder_preview(
         let mut old = raw_cell(&delta.before);
         let mut new = raw_cell(&delta.after);
         if delta.before_style != delta.after_style {
-            old.push_str(&format!(" [样式 {}]", delta.before_style));
-            new.push_str(&format!(" [样式 {}]", delta.after_style));
+            old.push_str(" [样式变化]");
+            new.push_str(" [样式变化]");
         }
         cells.push((delta.row, delta.col, old, new));
     };
@@ -194,6 +224,32 @@ impl SheetApp {
                 _ => false,
             },
         }
+    }
+
+    /// Returns `true` when the currently pending AI confirmation represents a high-risk action
+    /// (Python disk export, clearing sheet contents, deleting rows/columns/objects/comments, or
+    /// bulk destructive overwrites of existing data).
+    pub(crate) fn pending_confirmation_is_high_risk(&self) -> bool {
+        if let Some(py) = self.ai.pending_python.as_ref() {
+            return self.effective_ai_output_dir().is_some()
+                && python_code_may_export_disk(&py.code);
+        }
+        let bulk_overwrite = self.ai.pending_preview.as_ref().is_some_and(|p| {
+            p.cells
+                .iter()
+                .filter(|(_, _, old, _)| !old.is_empty())
+                .count()
+                >= 50
+        });
+        if bulk_overwrite {
+            return true;
+        }
+        if let Some(call) = self.ai_front_pending_call() {
+            return self.ai_call_requires_confirmation_in_mode(call, AiExecutionMode::Auto);
+        }
+        self.ai.confirmation_label.as_deref().is_some_and(|lbl| {
+            lbl.starts_with("清空内容") || lbl.starts_with("删除")
+        })
     }
 
     fn ai_comment_call_deletes_existing(&self, call: &ToolCallSpec) -> bool {
@@ -598,8 +654,18 @@ impl SheetApp {
                         if let Some(fmt) = args["format"].as_str() {
                             let prev = &self.wb.styles.get(sheet.style_of(r, c)).format;
                             if fmt != prev {
-                                old.push_str(&format!(" [{prev}]"));
-                                after.push_str(&format!(" [{fmt}]"));
+                                let prev_lbl = if prev.is_empty() {
+                                    "常规格式".to_string()
+                                } else {
+                                    format!("数字格式 {prev}")
+                                };
+                                let next_lbl = if fmt.is_empty() {
+                                    "常规格式".to_string()
+                                } else {
+                                    format!("数字格式 {fmt}")
+                                };
+                                old.push_str(&format!(" [{prev_lbl}]"));
+                                after.push_str(&format!(" [{next_lbl}]"));
                             }
                         }
                         if old != after {

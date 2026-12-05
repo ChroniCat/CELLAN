@@ -1018,6 +1018,7 @@ impl SheetApp {
             return;
         }
         if !self.ai.cfg.has_api_key() && let Err(err) = self.ai.cfg.endpoint() {
+            self.ai.settings_error = Some(err.clone());
             self.ai.status_hint = err;
             self.ai.settings_open = true;
             self.ai.draft_cfg = self.ai.cfg.clone();
@@ -1077,6 +1078,7 @@ impl SheetApp {
         self.ai.round = 1;
         self.ai.status_hint = format!("{} 正在分析请求…", self.ai.cfg.display_name);
         self.ai.scroll_bottom = true;
+        self.ai.stick_bottom_active = true;
         self.launch_ai_round();
     }
 
@@ -1259,6 +1261,8 @@ impl SheetApp {
             last.reasoning.truncate(turn.reasoning_start);
         }
         self.ai.status_hint = format!("正在重试第 {} 轮…", self.ai.round);
+        self.ai.scroll_bottom = true;
+        self.ai.stick_bottom_active = true;
         self.launch_ai_round();
     }
 
@@ -1759,7 +1763,6 @@ impl SheetApp {
                 }
                 Err(TryRecvError::Empty) => break,
             }
-            self.ai.scroll_bottom = true;
         }
     }
 
@@ -1875,6 +1878,14 @@ impl SheetApp {
         }
     }
 
+    pub(super) fn ai_front_pending_call(&self) -> Option<&ToolCallSpec> {
+        self.ai
+            .active_round
+            .as_ref()
+            .and_then(|t| t.pending_calls.front())
+            .map(|call| &call.spec)
+    }
+
     pub(super) fn pending_confirmation_allows_auto(&self) -> bool {
         self.ai
             .active_round
@@ -1885,7 +1896,7 @@ impl SheetApp {
             })
     }
 
-    /// 实时切换 AI 执行模式（手动 / Auto / Turbo），持久化写入 `ai.ini`，
+    /// 实时切换 AI 执行模式（手动 / 自动 / 极速），持久化写入 `ai.ini`，
     /// 并在当前存在待确认操作且新模式允许自动放行时立即批准继续执行。
     pub(crate) fn set_ai_execution_mode(&mut self, mode: AiExecutionMode, ctx: &egui::Context) {
         let changed = self.ai.cfg.execution_mode != mode;
@@ -1910,7 +1921,12 @@ impl SheetApp {
             }
         }
         if changed && !self.ai.busy {
-            self.ai.status_hint = mode.switch_status_text().into();
+            self.ai.status_hint = match mode {
+                AiExecutionMode::Confirm => "已切换至手动模式",
+                AiExecutionMode::Auto => "已切换至自动模式",
+                AiExecutionMode::Turbo => "已切换至极速模式",
+            }
+            .into();
         }
     }
 

@@ -370,7 +370,7 @@ impl DocAuditRuntime {
     }
 }
 
-/// 单文档加载诊断与绑定横幅状态（3 字段）。
+/// 单文档加载诊断与绑定横幅状态（4 字段）。
 pub(crate) struct DocLoadState {
     /// C14：本次打开的结构化诊断。带致命问题时禁止覆盖保存，只允许另存抢救副本。
     pub(crate) load_diag: Option<sheetcore::xlsx::LoadDiag>,
@@ -378,6 +378,8 @@ pub(crate) struct DocLoadState {
     pub(crate) show_load_diag: bool,
     /// 顶部可关闭分级消息条（文档专属通知随文档停放/恢复；`target_doc_uid == None` 的全局通知跨标签保留）
     pub(crate) notice: Option<NoticeBanner>,
+    /// 同文档或全局待展示的低优先级/排队消息（高优先级 Error > Warn > Info 始终置顶，不被 Info 冲掉）
+    pub(crate) notice_queue: Vec<NoticeBanner>,
 }
 
 impl Default for DocLoadState {
@@ -386,7 +388,71 @@ impl Default for DocLoadState {
             load_diag: None,
             show_load_diag: false,
             notice: None,
+            notice_queue: Vec::new(),
         }
+    }
+}
+
+impl DocLoadState {
+    fn notice_rank(level: crate::NoticeLevel) -> u8 {
+        match level {
+            crate::NoticeLevel::Error => 3,
+            crate::NoticeLevel::Warn => 2,
+            crate::NoticeLevel::Info => 1,
+        }
+    }
+
+    fn same_notice_key(a: &NoticeBanner, b: &NoticeBanner) -> bool {
+        match (a.tag, b.tag) {
+            (Some(ta), Some(tb)) => ta == tb,
+            (None, None) => a.title == b.title,
+            _ => false,
+        }
+    }
+
+    /// 按优先级（Error > Warn > Info）推入通知并按 tag 去重，避免低优先级提示覆盖致命错误。
+    pub(crate) fn push_notice(&mut self, banner: NoticeBanner) {
+        self.notice_queue.retain(|q| !Self::same_notice_key(q, &banner));
+        match self.notice.take() {
+            None => {
+                self.notice = Some(banner);
+            }
+            Some(cur) if Self::same_notice_key(&cur, &banner) => {
+                self.notice = Some(banner);
+            }
+            Some(cur) => {
+                if Self::notice_rank(banner.level) >= Self::notice_rank(cur.level) {
+                    self.notice_queue.push(cur);
+                    self.notice = Some(banner);
+                } else {
+                    self.notice = Some(cur);
+                    self.notice_queue.push(banner);
+                }
+            }
+        }
+    }
+
+    /// 关闭当前顶部通知，若有排队通知则自动提升最高优先级的一条。
+    pub(crate) fn dismiss_notice(&mut self) {
+        self.notice = self.pop_highest_queued();
+    }
+
+    /// 按 tag 清理当前与排队中的通知；若清除了当前通知则补位下一条。
+    pub(crate) fn clear_notice_tag(&mut self, tag: &str) {
+        self.notice_queue.retain(|n| n.tag != Some(tag));
+        if self.notice.as_ref().is_some_and(|n| n.tag == Some(tag)) {
+            self.notice = self.pop_highest_queued();
+        }
+    }
+
+    fn pop_highest_queued(&mut self) -> Option<NoticeBanner> {
+        let best_idx = self
+            .notice_queue
+            .iter()
+            .enumerate()
+            .max_by_key(|(idx, b)| (Self::notice_rank(b.level), *idx))
+            .map(|(idx, _)| idx)?;
+        Some(self.notice_queue.remove(best_idx))
     }
 }
 

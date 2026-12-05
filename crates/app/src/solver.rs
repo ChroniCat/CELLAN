@@ -655,81 +655,163 @@ impl SheetApp {
             }
         }
         let mut open = true;
-        egui::Window::new("规划求解")
+        let mut want_solve = false;
+        let mut want_apply = false;
+        let pal = crate::theme::palette();
+        crate::ui_kit::window(ctx, "规划求解", 460.0)
+            .min_width(420.0)
+            .block_background(false)
+            .resizable(true)
             .open(&mut open)
             .show(ctx, |ui| {
                 let before = d.model.clone();
                 ui.add_enabled_ui(d.pending.is_none(), |ui| {
-                    egui::ComboBox::from_label("求解方法").selected_text(d.model.method.title()).show_ui(ui, |ui| {
-                        for method in [Method::Auto,Method::Linear,Method::Nonlinear,Method::Evolutionary] {
-                            ui.selectable_value(&mut d.model.method, method, method.title());
-                        }
+                    ui.horizontal(|ui| {
+                        ui.label("求解方法");
+                        let _ = crate::ui_kit::combo_box(
+                            ui,
+                            "solver_method",
+                            &mut d.model.method,
+                            &[
+                                (Method::Auto, Method::Auto.title()),
+                                (Method::Linear, Method::Linear.title()),
+                                (Method::Nonlinear, Method::Nonlinear.title()),
+                                (Method::Evolutionary, Method::Evolutionary.title()),
+                            ],
+                            220.0,
+                        );
                     });
                     ui.label("目标单元格");
-                    ui.text_edit_singleline(&mut d.model.target);
+                    let target_resp = ui.add(
+                        egui::TextEdit::singleline(&mut d.model.target)
+                            .desired_width(ui.available_width()),
+                    );
+                    crate::ui_kit::autofocus(ui, &target_resp);
                     ui.horizontal(|ui| {
                         ui.selectable_value(&mut d.model.mode, Mode::Max, "最大值");
                         ui.selectable_value(&mut d.model.mode, Mode::Min, "最小值");
                         ui.selectable_value(&mut d.model.mode, Mode::Target, "指定值");
                     });
                     if d.model.mode == Mode::Target {
-                        ui.text_edit_singleline(&mut d.model.goal);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut d.model.goal)
+                                .desired_width(ui.available_width())
+                                .hint_text("输入目标数值"),
+                        );
                     }
                     ui.label("可变单元格（如 A1:B2,D4）");
-                    ui.text_edit_singleline(&mut d.model.variables);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut d.model.variables)
+                            .desired_width(ui.available_width()),
+                    );
                     ui.label("每行一个约束，如 B5 <= 100、C4 = D4、A1 = int（32 位整数）或 A2 = bin（0/1）");
-                    ui.text_edit_multiline(&mut d.model.constraints);
+                    crate::ui_kit::style_list_scrollbar(ui);
+                    egui::ScrollArea::vertical()
+                        .id_salt("solver_constraints_scroll")
+                        .max_height(120.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut d.model.constraints)
+                                    .desired_rows(4)
+                                    .desired_width(f32::INFINITY),
+                            );
+                        });
                     ui.checkbox(&mut d.model.nonnegative, "可变单元格非负");
                 });
                 if before != d.model {
                     d.preview = None;
                     d.message.clear();
                 }
-                if ui
-                    .add_enabled(d.pending.is_none(), egui::Button::new("求解"))
-                    .clicked()
-                {
-                    if !self.finish_pending_edit() {
-                        d.message = "请先完成当前单元格编辑".into();
-                        return;
-                    }
-                    d.revision = (self.doc_uid, self.doc_gen, self.wb.sheet(self.sheet_idx).identity);
-                    d.source_revisions = sheet_revisions(&self.wb);
-                    let wb = self.wb.clone();
-                    let si = self.sheet_idx;
-                    let m = d.model.clone();
-                    let (tx, rx) = mpsc::channel();
-                    let repaint = ctx.clone();
-                    std::thread::spawn(move || {
-                        let _ = tx.send(solve(wb, si, m));
-                        repaint.request_repaint();
-                    });
-                    d.pending = Some(rx);
-                    d.preview = None;
-                    d.message.clear()
-                }
                 if d.pending.is_some() {
-                    ui.spinner();
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(egui::RichText::new("正在求解…").color(pal.text_weak));
+                    });
                 }
                 if let Some(sol) = &d.preview {
-                    ui.label(format!(
-                        "{} · {}目标值 {}，{} 个可变单元格",
-                        sol.method.title(),
-                        if sol.optimal { "最优" } else { "可行" },
-                        sol.target,
-                        sol.values.len()
-                    ));
-                    if ui.button("采用结果").clicked() {
-                        match self.apply_solver_answer(sol, d.revision, &d.source_revisions) {
-                            Ok(()) => { d.preview = None; d.message = "已采用结果".into(); }
-                            Err(reason) => { d.preview = None; d.message = reason; }
-                        }
-                    }
+                    egui::Frame::NONE
+                        .fill(pal.header_bg)
+                        .stroke(egui::Stroke::new(1.0, pal.card_border))
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} · {}目标值 {}，{} 个可变单元格",
+                                    sol.method.title(),
+                                    if sol.optimal { "最优" } else { "可行" },
+                                    sol.target,
+                                    sol.values.len()
+                                ))
+                                .color(pal.text),
+                            );
+                        });
                 }
                 if !d.message.is_empty() {
-                    ui.label(&d.message);
+                    let msg_col = if d.message == "已采用结果" {
+                        pal.accent
+                    } else {
+                        pal.err_fg
+                    };
+                    ui.label(egui::RichText::new(&d.message).color(msg_col));
                 }
+                let has_preview = d.preview.is_some();
+                let idle = d.pending.is_none();
+                crate::ui_kit::footer(ui, |ui| {
+                    if crate::ui_kit::secondary_button(ui, "关闭").clicked() {
+                        open = false;
+                    }
+                    if has_preview {
+                        ui.add_enabled_ui(idle, |ui| {
+                            if crate::ui_kit::secondary_button(ui, "重新求解").clicked() {
+                                want_solve = true;
+                            }
+                        });
+                        if crate::ui_kit::primary_button(ui, "采用结果").clicked() {
+                            want_apply = true;
+                        }
+                    } else {
+                        ui.add_enabled_ui(idle, |ui| {
+                            if crate::ui_kit::primary_button(ui, "求解").clicked() {
+                                want_solve = true;
+                            }
+                        });
+                    }
+                });
             });
+        if want_apply {
+            if let Some(sol) = d.preview.take() {
+                match self.apply_solver_answer(&sol, d.revision, &d.source_revisions) {
+                    Ok(()) => {
+                        d.message = "已采用结果".into();
+                    }
+                    Err(reason) => {
+                        d.message = reason;
+                    }
+                }
+            }
+        } else if want_solve {
+            if !self.finish_pending_edit() {
+                d.message = "请先完成当前单元格编辑".into();
+            } else {
+                d.revision = (self.doc_uid, self.doc_gen, self.wb.sheet(self.sheet_idx).identity);
+                d.source_revisions = sheet_revisions(&self.wb);
+                let wb = self.wb.clone();
+                let si = self.sheet_idx;
+                let m = d.model.clone();
+                let (tx, rx) = mpsc::channel();
+                let repaint = ctx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(solve(wb, si, m));
+                    repaint.request_repaint();
+                });
+                d.pending = Some(rx);
+                d.preview = None;
+                d.message.clear();
+            }
+        }
         if open {
             self.dialogs.what_if.solver = Some(d)
         }

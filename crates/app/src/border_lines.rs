@@ -1,5 +1,29 @@
-use eframe::egui::{self, vec2, Color32, Mesh, Painter, Pos2, Shape};
+use eframe::egui::{self, pos2, vec2, Color32, Mesh, Painter, Pos2, Shape};
 use sheetcore::style::Border;
+
+/// 将单元格边框 RGB 颜色按当前主题解析为可见颜色：
+/// 在暗黑与高对比度主题下，Excel 默认纯黑 `[0, 0, 0]` 边框在深色网格底上几乎不可见，
+/// 自动反转为可读的浅色（高对比度用 `pal.text`，暗黑主题用 `pal.text_weak`）。
+#[inline]
+pub(crate) fn resolve_border_color_for_theme(
+    rgb: [u8; 3],
+    pal: crate::theme::ThemePalette,
+) -> Color32 {
+    if rgb == [0, 0, 0] {
+        if pal.theme == crate::theme::AppTheme::HighContrast {
+            return pal.text;
+        }
+        if pal.theme.is_dark() {
+            return pal.text_weak;
+        }
+    }
+    Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+}
+
+#[inline]
+pub(crate) fn resolve_border_color(rgb: [u8; 3]) -> Color32 {
+    resolve_border_color_for_theme(rgb, crate::theme::palette())
+}
 
 pub(crate) const STYLES: &[(u8, &str)] = &[
     (7, "极细线"),
@@ -85,26 +109,81 @@ pub(crate) fn append_to_mesh(
         * scale)
         .max(0.75);
     let half_w = width * 0.5;
+    let is_horiz = (a.y - b.y).abs() < 0.01;
+    let is_vert = !is_horiz && (a.x - b.x).abs() < 0.01;
     let pattern: &[f32] = match style {
         4 => {
-            let offset = normal * (1.2 * scale);
-            let sub_hw = (half_w * 0.85).max(0.45);
-            push_quad(
-                mesh,
-                a - offset - normal * sub_hw,
-                b - offset - normal * sub_hw,
-                b - offset + normal * sub_hw,
-                a - offset + normal * sub_hw,
-                color,
-            );
-            push_quad(
-                mesh,
-                a + offset - normal * sub_hw,
-                b + offset - normal * sub_hw,
-                b + offset + normal * sub_hw,
-                a + offset + normal * sub_hw,
-                color,
-            );
+            let sub_hw = (0.45 * scale).clamp(0.45, 0.75);
+            let off_dist = (sub_hw + 0.75).max(1.25 * scale);
+            if is_horiz {
+                let line_w = (sub_hw * 2.0).max(1.0).round();
+                let c = a.y.round();
+                let y_top = (c - off_dist - sub_hw).round();
+                let y_bot = (c + off_dist - sub_hw).round().max(y_top + line_w + 1.0);
+                let x0 = (a.x.min(b.x) - off_dist - sub_hw).round();
+                let x1 = (a.x.max(b.x) + off_dist - sub_hw).round() + line_w;
+                if x1 > x0 {
+                    push_quad(
+                        mesh,
+                        pos2(x0, y_top),
+                        pos2(x1, y_top),
+                        pos2(x1, y_top + line_w),
+                        pos2(x0, y_top + line_w),
+                        color,
+                    );
+                    push_quad(
+                        mesh,
+                        pos2(x0, y_bot),
+                        pos2(x1, y_bot),
+                        pos2(x1, y_bot + line_w),
+                        pos2(x0, y_bot + line_w),
+                        color,
+                    );
+                }
+            } else if is_vert {
+                let line_w = (sub_hw * 2.0).max(1.0).round();
+                let c = a.x.round();
+                let x_left = (c - off_dist - sub_hw).round();
+                let x_right = (c + off_dist - sub_hw).round().max(x_left + line_w + 1.0);
+                let y0 = (a.y.min(b.y) - off_dist - sub_hw).round();
+                let y1 = (a.y.max(b.y) + off_dist - sub_hw).round() + line_w;
+                if y1 > y0 {
+                    push_quad(
+                        mesh,
+                        pos2(x_left, y0),
+                        pos2(x_left + line_w, y0),
+                        pos2(x_left + line_w, y1),
+                        pos2(x_left, y1),
+                        color,
+                    );
+                    push_quad(
+                        mesh,
+                        pos2(x_right, y0),
+                        pos2(x_right + line_w, y0),
+                        pos2(x_right + line_w, y1),
+                        pos2(x_right, y1),
+                        color,
+                    );
+                }
+            } else {
+                let offset = normal * off_dist;
+                push_quad(
+                    mesh,
+                    a - offset - normal * sub_hw,
+                    b - offset - normal * sub_hw,
+                    b - offset + normal * sub_hw,
+                    a - offset + normal * sub_hw,
+                    color,
+                );
+                push_quad(
+                    mesh,
+                    a + offset - normal * sub_hw,
+                    b + offset - normal * sub_hw,
+                    b + offset + normal * sub_hw,
+                    a + offset + normal * sub_hw,
+                    color,
+                );
+            }
             return;
         }
         5 | 10 => &[5., 3.],
@@ -112,14 +191,30 @@ pub(crate) fn append_to_mesh(
         8 | 11 | 13 => &[6., 2., 1.2, 2.],
         9 | 12 => &[6., 2., 1.2, 2., 1.2, 2.],
         _ => {
-            push_quad(
-                mesh,
-                a - normal * half_w,
-                b - normal * half_w,
-                b + normal * half_w,
-                a + normal * half_w,
-                color,
-            );
+            if is_horiz {
+                let snap = |v: f32| (v - half_w + 0.5).floor();
+                let y0 = snap(a.y);
+                let y1 = y0 + width;
+                let x0 = snap(a.x.min(b.x));
+                let x1 = snap(a.x.max(b.x)) + width;
+                push_quad(mesh, pos2(x0, y0), pos2(x1, y0), pos2(x1, y1), pos2(x0, y1), color);
+            } else if is_vert {
+                let snap = |v: f32| (v - half_w + 0.5).floor();
+                let x0 = snap(a.x);
+                let x1 = x0 + width;
+                let y0 = snap(a.y.min(b.y));
+                let y1 = snap(a.y.max(b.y)) + width;
+                push_quad(mesh, pos2(x0, y0), pos2(x1, y0), pos2(x1, y1), pos2(x0, y1), color);
+            } else {
+                push_quad(
+                    mesh,
+                    a - normal * half_w,
+                    b - normal * half_w,
+                    b + normal * half_w,
+                    a + normal * half_w,
+                    color,
+                );
+            }
             return;
         }
     };
@@ -187,5 +282,31 @@ mod tests {
         assert_eq!(mesh.indices.len() % 6, 0);
         // ~23 dots/edge * 4 vertices = ~138k vertices in ONE single Mesh (0 Circle shapes).
         assert!(mesh.vertices.len() < 160_000);
+    }
+
+    #[test]
+    fn solid_l_corner_miters_and_double_border_keeps_center_gap_at_low_zoom() {
+        let mut solid = Mesh::default();
+        append_to_mesh(&mut solid, pos2(10.0, 20.0), pos2(82.0, 20.0), 2, Color32::BLACK, 1.0);
+        append_to_mesh(&mut solid, pos2(10.0, 20.0), pos2(10.0, 40.0), 2, Color32::BLACK, 1.0);
+        assert_eq!(solid.vertices.len(), 8);
+        // Horizontal and vertical top-left outer corner coordinates match identically (no notch gap).
+        assert_eq!(solid.vertices[0].pos, solid.vertices[4].pos);
+
+        let mut dbl = Mesh::default();
+        append_to_mesh(&mut dbl, pos2(0.0, 20.0), pos2(72.0, 20.0), 4, Color32::BLACK, 0.5);
+        assert_eq!(dbl.vertices.len(), 8);
+        let top_bottom = dbl.vertices[2].pos.y;
+        let bot_top = dbl.vertices[4].pos.y;
+        assert!(bot_top - top_bottom >= 1.0, "expected >=1px center gap, got {}", bot_top - top_bottom);
+
+        let dark = crate::theme::palette_for(crate::theme::AppTheme::Dark);
+        let hc = crate::theme::palette_for(crate::theme::AppTheme::HighContrast);
+        assert_eq!(resolve_border_color_for_theme([0, 0, 0], dark), dark.text_weak);
+        assert_eq!(resolve_border_color_for_theme([0, 0, 0], hc), hc.text);
+        assert_eq!(
+            resolve_border_color_for_theme([200, 30, 30], dark),
+            Color32::from_rgb(200, 30, 30)
+        );
     }
 }

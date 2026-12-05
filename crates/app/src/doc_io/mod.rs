@@ -543,12 +543,8 @@ mod tests {
         fn reload_revisions(&mut self) {}
         fn on_workbook_loaded_audit(&mut self) {}
         fn views_key(&self) -> String { "mock".into() }
-        fn set_notice(&mut self, banner: NoticeBanner) { self.doc.load.notice = Some(banner); }
-        fn clear_notice_tag(&mut self, tag: &str) {
-            if self.doc.load.notice.as_ref().is_some_and(|n| n.tag == Some(tag)) {
-                self.doc.load.notice = None;
-            }
-        }
+        fn set_notice(&mut self, banner: NoticeBanner) { self.doc.load.push_notice(banner); }
+        fn clear_notice_tag(&mut self, tag: &str) { self.doc.load.clear_notice_tag(tag); }
         fn run_post_load_probes(&mut self) {}
         fn start_host(&mut self) {}
         fn join_shared_in_place(&mut self) {}

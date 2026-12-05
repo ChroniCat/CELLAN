@@ -385,6 +385,8 @@ pub(crate) struct CellCacheEpoch {
     pub tables_fp: u64,
     pub pivots_fp: u64,
     pub sparklines_len: usize,
+    pub theme: u8,
+    pub filter_fp: Option<((u32, u32, u32, u32), u64)>,
 }
 
 impl CellCacheEpoch {
@@ -409,6 +411,8 @@ impl CellCacheEpoch {
             && self.tables_fp == other.tables_fp
             && self.pivots_fp == other.pivots_fp
             && self.sparklines_len == other.sparklines_len
+            && self.theme == other.theme
+            && self.filter_fp == other.filter_fp
     }
 }
 
@@ -771,9 +775,11 @@ impl QuadrantBorderBuilder {
             if segs.is_empty() {
                 continue;
             }
-            // 按起点排序：对完全重合的共享边按 border_rank 去重，对首尾相接且同样式的边直接延长合并
+            // 按起点排序：对完全重合的共享边按 border_rank 去重；若存在部分重叠（如合并单元格跨多格相邻），
+            // 切分为原子子区间并按 border_rank 裁决胜出样式，再对首尾相接且同样式的边延长合并。
             segs.sort_unstable_by_key(|s| (s.0, s.1));
             let mut deduped: Vec<(i32, i32, Border)> = Vec::with_capacity(segs.len());
+            let mut has_partial_overlap = false;
             for &(s0, s1, bd) in segs.iter() {
                 if let Some(last) = deduped.last_mut() {
                     if last.0 == s0 && last.1 == s1 {
@@ -784,19 +790,72 @@ impl QuadrantBorderBuilder {
                         }
                         continue;
                     }
+                    if s0 < last.1 {
+                        has_partial_overlap = true;
+                    }
                 }
                 deduped.push((s0, s1, bd));
             }
-            let mut cur = deduped[0];
-            for &(s0, s1, bd) in &deduped[1..] {
-                if s0 == cur.1 && bd.style == cur.2.style && bd.color == cur.2.color {
-                    cur.1 = s1;
-                } else {
-                    Self::append_seg(mesh, fixed, cur.0, cur.1, &cur.2, horizontal);
-                    cur = (s0, s1, bd);
+            if !has_partial_overlap {
+                let mut cur = deduped[0];
+                for &(s0, s1, bd) in &deduped[1..] {
+                    if s0 == cur.1 && bd.style == cur.2.style && bd.color == cur.2.color {
+                        cur.1 = s1;
+                    } else {
+                        Self::append_seg(mesh, fixed, cur.0, cur.1, &cur.2, horizontal);
+                        cur = (s0, s1, bd);
+                    }
+                }
+                Self::append_seg(mesh, fixed, cur.0, cur.1, &cur.2, horizontal);
+            } else {
+                let mut pts: Vec<i32> = Vec::with_capacity(deduped.len() * 2);
+                for &(s0, s1, _) in &deduped {
+                    pts.push(s0);
+                    pts.push(s1);
+                }
+                pts.sort_unstable();
+                pts.dedup();
+                let mut cur: Option<(i32, i32, Border)> = None;
+                for win in pts.windows(2) {
+                    let (p0, p1) = (win[0], win[1]);
+                    if p1 <= p0 {
+                        continue;
+                    }
+                    let mut best: Option<Border> = None;
+                    for &(s0, s1, bd) in &deduped {
+                        if s0 > p0 {
+                            break;
+                        }
+                        if s1 >= p1 {
+                            match best {
+                                None => best = Some(bd),
+                                Some(prev)
+                                    if crate::border_lines::border_rank(&bd)
+                                        >= crate::border_lines::border_rank(&prev) =>
+                                {
+                                    best = Some(bd);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if let Some(bd) = best {
+                        if let Some(ref mut c) = cur {
+                            if p0 == c.1 && bd.style == c.2.style && bd.color == c.2.color {
+                                c.1 = p1;
+                                continue;
+                            }
+                            Self::append_seg(mesh, fixed, c.0, c.1, &c.2, horizontal);
+                        }
+                        cur = Some((p0, p1, bd));
+                    } else if let Some(c) = cur.take() {
+                        Self::append_seg(mesh, fixed, c.0, c.1, &c.2, horizontal);
+                    }
+                }
+                if let Some(c) = cur {
+                    Self::append_seg(mesh, fixed, c.0, c.1, &c.2, horizontal);
                 }
             }
-            Self::append_seg(mesh, fixed, cur.0, cur.1, &cur.2, horizontal);
         }
     }
 
@@ -810,7 +869,7 @@ impl QuadrantBorderBuilder {
         } else {
             (egui::pos2(f, a), egui::pos2(f, b))
         };
-        let col = Color32::from_rgb(bd.color[0], bd.color[1], bd.color[2]);
+        let col = crate::border_lines::resolve_border_color(bd.color);
         crate::border_lines::append_to_mesh(mesh, p0, p1, bd.style, col, 1.0);
     }
 
@@ -1288,10 +1347,13 @@ pub(crate) struct CellA11yKey {
     pub wb_epoch: u64,
     pub doc_gen: u64,
     pub cells: CellVersion,
+    pub style_rev: u64,
     pub merges_rev: u64,
     pub row: u32,
     pub col: u32,
     pub selected: bool,
+    pub protected: bool,
+    pub date_system: DateSystem,
     pub freeze: Option<(u32, u32)>,
     pub hidden_rows_rev: u64,
     pub hidden_rows_user_rev: u64,
@@ -2215,6 +2277,28 @@ mod tests {
     }
 
     #[test]
+    fn merged_span_partial_overlap_splits_intervals_by_rank() {
+        let mut builder = QuadrantBorderBuilder::default();
+        let none = Border::default();
+        let thin = Border { style: 1, color: [0, 0, 0] };
+        let thick_red = Border { style: 3, color: [200, 20, 20] };
+        // Merged span on left covering y=0..60 with right border = thin
+        builder.add_cell_borders(
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(72.0, 60.0)),
+            &[none, thin, none, none],
+        );
+        // Neighbor on right covering only top third y=0..20 with left border = thick_red
+        builder.add_cell_borders(
+            Rect::from_min_max(Pos2::new(72.0, 0.0), Pos2::new(144.0, 20.0)),
+            &[thick_red, none, none, none],
+        );
+        let mesh = builder.finish().expect("split border mesh");
+        // Must emit exactly 2 non-overlapping quads: [0..20 thick_red] + [20..60 thin] = 8 vertices.
+        assert_eq!(mesh.vertices.len(), 8);
+        assert_eq!(mesh.vertices[0].color, Color32::from_rgb(200, 20, 20));
+    }
+
+    #[test]
     fn dense_grid_probe_reports_tessellated_meshes_and_triangles() {
         let _env = crate::test_env::TestEnv::new("grid-mesh-probe");
         let ctx = egui::Context::default();
@@ -3026,6 +3110,8 @@ mod tests {
             sparklines_len: 0,
             protected: false,
             date_system: sheetcore::model::DateSystem::D1900,
+            theme: 0,
+            filter_fp: None,
         };
         cache.ensure_epoch(&epoch1);
         let mk = |rev: u64, dep: bool| PreparedCell {

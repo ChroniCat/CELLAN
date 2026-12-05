@@ -1278,7 +1278,7 @@ impl SheetApp {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.label(egui::RichText::new("排序选项").strong().size(12.5));
+                ui.label(egui::RichText::new("排序选项").strong().size(12.0));
                 ui.add_space(4.0);
                 ui.radio_value(&mut dlg.direction, 0, "手动（可拖拽或右键上下移动项目）");
                 ui.radio_value(&mut dlg.direction, 1, "升序 (A→Z) 排序依据：");
@@ -1293,25 +1293,47 @@ impl SheetApp {
                             .cloned()
                             .unwrap_or_else(|| format!("值字段 {}", vi + 1)),
                     };
-                    egui::ComboBox::from_id_salt("pivot_more_sort_key")
-                        .selected_text(cur_label)
-                        .width(280.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut dlg.sort_by_value, None, &dlg.field_name);
-                            for (vi, cap) in dlg.value_captions.iter().enumerate() {
-                                ui.selectable_value(&mut dlg.sort_by_value, Some(vi), cap);
+                    let mut picked: Option<Option<usize>> = None;
+                    ui_kit::combo_box_custom(
+                        ui,
+                        "pivot_more_sort_key",
+                        &cur_label,
+                        280.0,
+                        |ui, close| {
+                            if ui_kit::combo_option_row(
+                                ui,
+                                &dlg.field_name,
+                                dlg.sort_by_value.is_none(),
+                                268.0,
+                            )
+                            .clicked()
+                            {
+                                picked = Some(None);
+                                *close = true;
                             }
-                        });
-                });
-                ui.add_space(10.0);
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
-                        cancel = true;
+                            for (vi, cap) in dlg.value_captions.iter().enumerate() {
+                                if ui_kit::combo_option_row(
+                                    ui,
+                                    cap,
+                                    dlg.sort_by_value == Some(vi),
+                                    268.0,
+                                )
+                                .clicked()
+                                {
+                                    picked = Some(Some(vi));
+                                    *close = true;
+                                }
+                            }
+                        },
+                    );
+                    if let Some(p) = picked {
+                        dlg.sort_by_value = p;
                     }
-                    if ui_kit::primary_button(ui, "确定").clicked() {
-                        apply = true;
-                    }
                 });
+                let (ok_clicked, cancel_clicked) =
+                    ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                apply = ok_clicked;
+                cancel = cancel_clicked;
             });
         if cancel || !open {
             self.pivot_ui.more_sort = None;
@@ -1750,15 +1772,10 @@ impl SheetApp {
                         }
                     }
                 }
-                ui.add_space(10.0);
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
-                        cancel = true;
-                    }
-                    if ui_kit::primary_button(ui, "确定").clicked() {
-                        apply = true;
-                    }
-                });
+                let (ok_clicked, cancel_clicked) =
+                    ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                apply = ok_clicked;
+                cancel = cancel_clicked;
             });
         if cancel || !open {
             self.pivot_ui.group_dialog = None;

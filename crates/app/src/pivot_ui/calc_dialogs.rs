@@ -271,22 +271,34 @@ impl SheetApp {
                                     .desired_width(220.0),
                             );
                             if !existing_calcs.is_empty() {
-                                egui::ComboBox::from_id_salt("pcf_existing_pick")
-                                    .selected_text("已有字段 ▾")
-                                    .width(100.0)
-                                    .show_ui(ui, |ui| {
+                                let mut picked: Option<(String, String)> = None;
+                                ui_kit::combo_box_custom(
+                                    ui,
+                                    "pcf_existing_pick",
+                                    "已有字段",
+                                    108.0,
+                                    |ui, close| {
                                         for (cn, cf) in &existing_calcs {
-                                            if ui.selectable_label(false, cn).clicked() {
-                                                dlg.name = cn.clone();
-                                                dlg.formula = if cf.trim_start().starts_with('=') {
-                                                    cf.clone()
-                                                } else {
-                                                    format!("={cf}")
-                                                };
-                                                dlg.error_msg = None;
+                                            let selected =
+                                                dlg.name.trim().eq_ignore_ascii_case(cn);
+                                            if ui_kit::combo_option_row(ui, cn, selected, 110.0)
+                                                .clicked()
+                                            {
+                                                picked = Some((cn.clone(), cf.clone()));
+                                                *close = true;
                                             }
                                         }
-                                    });
+                                    },
+                                );
+                                if let Some((cn, cf)) = picked {
+                                    dlg.name = cn;
+                                    dlg.formula = if cf.trim_start().starts_with('=') {
+                                        cf
+                                    } else {
+                                        format!("={cf}")
+                                    };
+                                    dlg.error_msg = None;
+                                }
                             }
                         });
                         ui.end_row();
@@ -366,17 +378,15 @@ impl SheetApp {
                     ui.colored_label(pal.err_fg, err);
                 }
 
-                ui.add_space(8.0);
-                ui.separator();
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::secondary_button(ui, "关闭").clicked() {
-                        close_now = true;
-                    }
-                    if ui_kit::primary_button(ui, "确定").clicked() {
-                        action_add_or_modify = true;
-                        close_now = true;
-                    }
-                });
+                let (ok_clicked, close_clicked) =
+                    ui_kit::footer_ok_cancel(ui, "确定", true, "关闭");
+                if ok_clicked {
+                    action_add_or_modify = true;
+                    close_now = true;
+                }
+                if close_clicked {
+                    close_now = true;
+                }
             });
 
         if action_delete
@@ -508,22 +518,34 @@ impl SheetApp {
                         ui.horizontal(|ui| {
                             ui.add(egui::TextEdit::singleline(&mut dlg.name).desired_width(240.0));
                             if !existing_items.is_empty() {
-                                egui::ComboBox::from_id_salt("pci_existing_pick")
-                                    .selected_text("已有项 ▾")
-                                    .width(100.0)
-                                    .show_ui(ui, |ui| {
+                                let mut picked: Option<(String, String)> = None;
+                                ui_kit::combo_box_custom(
+                                    ui,
+                                    "pci_existing_pick",
+                                    "已有项",
+                                    108.0,
+                                    |ui, close| {
                                         for (cn, ce) in &existing_items {
-                                            if ui.selectable_label(false, cn).clicked() {
-                                                dlg.name = cn.clone();
-                                                dlg.formula = if ce.trim_start().starts_with('=') {
-                                                    ce.clone()
-                                                } else {
-                                                    format!("={ce}")
-                                                };
-                                                dlg.error_msg = None;
+                                            let selected =
+                                                dlg.name.trim().eq_ignore_ascii_case(cn);
+                                            if ui_kit::combo_option_row(ui, cn, selected, 110.0)
+                                                .clicked()
+                                            {
+                                                picked = Some((cn.clone(), ce.clone()));
+                                                *close = true;
                                             }
                                         }
-                                    });
+                                    },
+                                );
+                                if let Some((cn, ce)) = picked {
+                                    dlg.name = cn;
+                                    dlg.formula = if ce.trim_start().starts_with('=') {
+                                        ce
+                                    } else {
+                                        format!("={ce}")
+                                    };
+                                    dlg.error_msg = None;
+                                }
                             }
                         });
                         ui.end_row();
@@ -611,17 +633,15 @@ impl SheetApp {
                     ui.colored_label(pal.err_fg, err);
                 }
 
-                ui.add_space(8.0);
-                ui.separator();
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::secondary_button(ui, "关闭").clicked() {
-                        close_now = true;
-                    }
-                    if ui_kit::primary_button(ui, "确定").clicked() {
-                        action_add_or_modify = true;
-                        close_now = true;
-                    }
-                });
+                let (ok_clicked, close_clicked) =
+                    ui_kit::footer_ok_cancel(ui, "确定", true, "关闭");
+                if ok_clicked {
+                    action_add_or_modify = true;
+                    close_now = true;
+                }
+                if close_clicked {
+                    close_now = true;
+                }
             });
 
         if action_delete
@@ -755,13 +775,9 @@ impl SheetApp {
                         }
                     });
                 });
-                ui.add_space(8.0);
-                ui.separator();
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::primary_button(ui, "关闭").clicked() {
-                        close_now = true;
-                    }
-                });
+                if ui_kit::footer_close(ui, "关闭") {
+                    close_now = true;
+                }
             });
 
         if changed && !self.edit_blocked() {

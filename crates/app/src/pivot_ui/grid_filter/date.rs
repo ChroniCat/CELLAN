@@ -61,30 +61,62 @@ impl DateDraft {
             .map_or("无", |entry| entry.1);
         ui.horizontal(|ui| {
             ui.label("日期筛选");
-            egui::ComboBox::from_id_salt("pivot_date_filter")
-                .width(130.)
-                .height(315.)
-                .selected_text(text)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.kind, None, "无");
-                    for &(kind, label, _) in CHOICES.iter().filter(|(k, _, _)| {
-                        !matches!(k, DateFilterKind::InQuarter(_) | DateFilterKind::InMonth(_))
-                    }) {
-                        ui.selectable_value(&mut self.kind, Some(kind), label);
+            let cb_w = ui.available_width().clamp(120.0, 190.0);
+            let sub_open_id = ui.make_persistent_id("pivot_date_filter_sub_open");
+            let mut sub_open = ui
+                .ctx()
+                .data(|d| d.get_temp::<bool>(sub_open_id).unwrap_or(false));
+            let mut picked: Option<Option<DateFilterKind>> = None;
+            crate::ui_kit::combo_box_custom(ui, "pivot_date_filter", text, cb_w, |ui, close| {
+                let row_w = (cb_w - 12.0).max(128.0);
+                if crate::ui_kit::combo_option_row(ui, "无", self.kind.is_none(), row_w).clicked()
+                {
+                    picked = Some(None);
+                    *close = true;
+                }
+                for &(kind, label, _) in CHOICES.iter().filter(|(k, _, _)| {
+                    !matches!(k, DateFilterKind::InQuarter(_) | DateFilterKind::InMonth(_))
+                }) {
+                    if crate::ui_kit::combo_option_row(ui, label, self.kind == Some(kind), row_w)
+                        .clicked()
+                    {
+                        picked = Some(Some(kind));
+                        *close = true;
                     }
-                    ui.collapsing("各月和季度", |ui| {
-                        for &(kind, label, _) in CHOICES.iter().filter(|(k, _, _)| {
-                            matches!(k, DateFilterKind::InQuarter(_) | DateFilterKind::InMonth(_))
-                        }) {
-                            ui.selectable_value(&mut self.kind, Some(kind), label);
+                }
+                crate::ui_kit::disclosure_header(ui, &mut sub_open, "各月和季度");
+                if sub_open {
+                    for &(kind, label, _) in CHOICES.iter().filter(|(k, _, _)| {
+                        matches!(k, DateFilterKind::InQuarter(_) | DateFilterKind::InMonth(_))
+                    }) {
+                        if crate::ui_kit::combo_option_row(
+                            ui,
+                            label,
+                            self.kind == Some(kind),
+                            row_w,
+                        )
+                        .clicked()
+                        {
+                            picked = Some(Some(kind));
+                            *close = true;
                         }
-                    });
-                });
+                    }
+                }
+            });
+            ui.ctx().data_mut(|d| d.insert_temp(sub_open_id, sub_open));
+            if let Some(k) = picked {
+                self.kind = k;
+            }
         });
         let operands = self.kind.map_or(0, DateFilterKind::operands);
         if operands > 0 {
             ui.horizontal(|ui| {
-                let width = if operands == 2 { 105. } else { 220. };
+                let avail = ui.available_width();
+                let width = if operands == 2 {
+                    ((avail - 28.0) * 0.5).clamp(72.0, 114.0)
+                } else {
+                    avail.clamp(120.0, 256.0)
+                };
                 ui.add(
                     egui::TextEdit::singleline(&mut self.first)
                         .hint_text("年-月-日")

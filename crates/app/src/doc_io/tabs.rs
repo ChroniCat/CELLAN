@@ -284,25 +284,30 @@ pub(crate) fn create_from_template(host: &mut impl DocIoHost, k: usize) {
 
 /// 检查更新（手动点击入口）：零弹窗选目录，后台异步探测发版源，发现签名新版则打开一键更新面板。
 pub(crate) fn check_update(host: &mut impl DocIoHost) {
-    let should_spawn = {
+    let reopen_dialog = {
         let (c, a) = host.io_mut();
         if a.update_ui.installed_ready_version.is_some()
             || a.update_ui.downloading
             || a.update_ui.available.is_some()
         {
             a.update_ui.dialog_open = true;
-            return;
-        }
-        if a.update_ui.checking {
+            true
+        } else if a.update_ui.checking {
             *c.status = "正在检查更新…".into();
             return;
+        } else {
+            *c.status = "正在检查更新…".into();
+            false
         }
-        *c.status = "正在检查更新…".into();
-        true
     };
-    if should_spawn {
-        spawn_update_check(host, true, None);
+    if reopen_dialog {
+        host.clear_notice_tag("update_available");
+        host.clear_notice_tag("update_downloading");
+        host.clear_notice_tag("update_check_result");
+        host.clear_notice_tag("update_failed");
+        return;
     }
+    spawn_update_check(host, true, None);
 }
 
 pub(crate) fn spawn_update_check(
@@ -618,47 +623,101 @@ pub(crate) fn update_probe<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
     for msg in msgs {
         match msg {
             UpdateWorkerMsg::CheckDone { manual, result } => {
-                let (c, a) = host.io_mut();
-                a.update_ui.checking = false;
-                match result {
-                    Ok(None) => {
-                        if manual {
-                            *c.status = format!("已是最新版本（v{}）", update::VERSION);
-                        }
-                    }
-                    Ok(Some(avail)) => match &avail.source {
-                        update::UpdateSource::LegacyNoticeOnly { exe_path } => {
-                            *c.status = format!(
-                                "发现新版本 {}（{}）。该共享目录包未附带数字签名，请使用签名发版脚本重新发布",
-                                avail.manifest.version,
-                                exe_path.display()
-                            );
-                        }
-                        _ => {
-                            let now_secs = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_secs())
-                                .unwrap_or(0);
-                            let snoozed = a.prefs.update_snoozed_version == avail.manifest.version
-                                && now_secs < a.prefs.update_snoozed_until;
-                            let dismissed = snoozed
-                                || a.update_ui.dismissed_version.as_deref()
-                                    == Some(avail.manifest.version.as_str());
-                            *c.status = format!(
-                                "发现新版本 v{}，可在「检查更新」中一键升级",
-                                avail.manifest.version
-                            );
-                            a.update_ui.available = Some(avail);
-                            if manual || !dismissed {
-                                a.update_ui.dialog_open = true;
+                let mut notice_to_push: Option<NoticeBanner> = None;
+                let mut clear_old_update_notices = false;
+                {
+                    let (c, a) = host.io_mut();
+                    a.update_ui.checking = false;
+                    match result {
+                        Ok(None) => {
+                            if manual {
+                                let msg_txt = format!("当前已是最新版本 v{}", update::VERSION);
+                                *c.status = msg_txt.clone();
+                                notice_to_push = Some(NoticeBanner {
+                                    level: NoticeLevel::Info,
+                                    title: msg_txt,
+                                    detail: "已核对所有内网与协作更新源，当前无需升级。".into(),
+                                    actions: vec![],
+                                    tag: Some("update_check_result"),
+                                    target_doc_uid: None,
+                                });
                             }
                         }
-                    },
-                    Err(e) => {
-                        if manual {
-                            *c.status = format!("暂未发现可用更新（{e}）");
+                        Ok(Some(avail)) => match &avail.source {
+                            update::UpdateSource::LegacyNoticeOnly { exe_path } => {
+                                let detail = format!(
+                                    "发现新版本 {}（{}）。该共享目录包未附带数字签名，请使用签名发版脚本重新发布",
+                                    avail.manifest.version,
+                                    exe_path.display()
+                                );
+                                *c.status = detail.clone();
+                                if manual {
+                                    notice_to_push = Some(NoticeBanner {
+                                        level: NoticeLevel::Warn,
+                                        title: format!("发现未签名安装包 v{}", avail.manifest.version),
+                                        detail,
+                                        actions: vec![],
+                                        tag: Some("update_check_result"),
+                                        target_doc_uid: None,
+                                    });
+                                }
+                            }
+                            _ => {
+                                let now_secs = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_secs())
+                                    .unwrap_or(0);
+                                let snoozed = a.prefs.update_snoozed_version == avail.manifest.version
+                                    && now_secs < a.prefs.update_snoozed_until;
+                                let dismissed = snoozed
+                                    || a.update_ui.dismissed_version.as_deref()
+                                        == Some(avail.manifest.version.as_str());
+                                let ver = avail.manifest.version.clone();
+                                let src_label = avail.source_label();
+                                *c.status = format!(
+                                    "发现新版本 v{ver}，可在「检查更新」中一键升级"
+                                );
+                                a.update_ui.available = Some(avail);
+                                if manual {
+                                    a.update_ui.dialog_open = true;
+                                    clear_old_update_notices = true;
+                                } else if !dismissed {
+                                    notice_to_push = Some(NoticeBanner {
+                                        level: NoticeLevel::Info,
+                                        title: format!("发现新版本 v{ver}"),
+                                        detail: format!(
+                                            "当前 v{} → 最新 v{}（来源：{src_label}，已通过官方公钥数字签名校验）",
+                                            update::VERSION,
+                                            ver
+                                        ),
+                                        actions: vec![("立即更新".into(), NoticeAction::CheckUpdate)],
+                                        tag: Some("update_available"),
+                                        target_doc_uid: None,
+                                    });
+                                }
+                            }
+                        },
+                        Err(e) => {
+                            if manual {
+                                *c.status = format!("暂未发现可用更新（{e}）");
+                                notice_to_push = Some(NoticeBanner {
+                                    level: NoticeLevel::Warn,
+                                    title: "暂未发现可用更新".into(),
+                                    detail: e,
+                                    actions: vec![("重试检查".into(), NoticeAction::CheckUpdate)],
+                                    tag: Some("update_check_result"),
+                                    target_doc_uid: None,
+                                });
+                            }
                         }
                     }
+                }
+                if clear_old_update_notices {
+                    host.clear_notice_tag("update_available");
+                    host.clear_notice_tag("update_check_result");
+                }
+                if let Some(banner) = notice_to_push {
+                    host.set_notice(banner);
                 }
             }
             UpdateWorkerMsg::Progress { received, total } => {
@@ -672,6 +731,8 @@ pub(crate) fn update_probe<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                     a.update_ui.installed_ready_version = Some(version.clone());
                     *a.update_ready_restart = true;
                 }
+                host.clear_notice_tag("update_downloading");
+                host.clear_notice_tag("update_available");
                 if safe_to_restart_after_update(host) && !is_headless_probe_env() {
                     *host.io_mut().0.status = format!("v{version} 更新已完成，正在自动重启…");
                     trigger_restart_into_updated_exe(host, ctx);
@@ -680,20 +741,35 @@ pub(crate) fn update_probe<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                         level: NoticeLevel::Info,
                         title: format!("新版本 v{version} 已就地安装完成"),
                         detail: "检测到多个标签页、未保存改动或协作会话，不会强制打断。准备好后点击立即重启生效（自动恢复所有标签页）。".into(),
-                        actions: vec![("立即重启生效".into(), NoticeAction::RestartForUpdate)],
+                        actions: vec![
+                            ("立即重启生效".into(), NoticeAction::RestartForUpdate),
+                            ("查看更新".into(), NoticeAction::CheckUpdate),
+                        ],
                         tag: Some("update_ready"),
                         target_doc_uid: None,
                     });
-                    host.io_mut().1.update_ui.dialog_open = true;
                 }
             }
             UpdateWorkerMsg::Failed(err) => {
-                let (c, a) = host.io_mut();
-                a.update_ui.downloading = false;
-                a.update_ui.progress = None;
-                *c.status = format!("更新失败：{err}");
-                a.update_ui.error = Some(err);
-                a.update_ui.dialog_open = true;
+                let was_open = {
+                    let (c, a) = host.io_mut();
+                    a.update_ui.downloading = false;
+                    a.update_ui.progress = None;
+                    *c.status = format!("更新失败：{err}");
+                    a.update_ui.error = Some(err.clone());
+                    a.update_ui.dialog_open
+                };
+                host.clear_notice_tag("update_downloading");
+                if !was_open {
+                    host.set_notice(NoticeBanner {
+                        level: NoticeLevel::Error,
+                        title: "软件更新失败".into(),
+                        detail: err,
+                        actions: vec![("查看更新".into(), NoticeAction::CheckUpdate)],
+                        tag: Some("update_failed"),
+                        target_doc_uid: None,
+                    });
+                }
             }
         }
     }

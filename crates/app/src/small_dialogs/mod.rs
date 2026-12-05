@@ -42,40 +42,48 @@ pub(crate) fn dv_choice<T: Copy + PartialEq>(
     name: fn(&T) -> &'static str,
 ) {
     ui_kit::field(ui, label, |ui| {
-        let combo = egui::ComboBox::from_id_salt(label)
-            .selected_text(name(value))
-            .width(ui.available_width())
-            .show_ui(ui, |ui| {
-                let pal = theme::palette();
-                ui.visuals_mut().selection.bg_fill = pal.accent_tint;
-                ui.visuals_mut().selection.stroke.color = pal.text;
-                for choice in choices {
-                    ui.selectable_value(value, *choice, name(choice));
+        let w = ui.available_width();
+        let resp = ui_kit::combo_box_custom(ui, label, name(value), w, |ui, close| {
+            for choice in choices {
+                if ui_kit::combo_option_row(ui, name(choice), *value == *choice, 100.0).clicked() {
+                    *value = *choice;
+                    *close = true;
                 }
-            });
-        let _ = ui.ctx().accesskit_node_builder(combo.response.id, |node| {
+            }
+        });
+        let _ = ui.ctx().accesskit_node_builder(resp.id, |node| {
             node.set_label(label);
             node.set_value(name(value));
         });
     });
 }
 
-/// 对话框的小节标题（细线 + 强调色小字）。
+/// 对话框的小节标题（Medium 字重强调）。
 pub(crate) fn dlg_section(ui: &mut egui::Ui, text: &str) {
     ui.add_space(4.0);
     ui.label(
         egui::RichText::new(text)
-            .size(12.0)
-            .strong()
+            .font(ui_kit::medium_in(ui.ctx(), 12.0))
             .color(theme::palette().text),
     );
     ui.add_space(2.0);
 }
 
-/// 对话框里的字段名：固定宽度，保证多行控件对成一列。
+/// 对话框里的字段名：自适应宽度且保底 80px，避免「水平对齐（混合）」等长标签被截断。
 pub(crate) fn dlg_cell_label(ui: &mut egui::Ui, text: &str) {
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(
+            text.to_owned(),
+            egui::FontId::proportional(11.0),
+            theme::palette().text_weak,
+        )
+        .size()
+        .x
+        .ceil();
+    let w = (text_w + 4.0).max(80.0);
     ui.allocate_ui_with_layout(
-        egui::Vec2::new(42.0, 22.0),
+        egui::Vec2::new(w, 22.0),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             ui.label(

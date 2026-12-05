@@ -1,7 +1,10 @@
 //! UI-22 命令搜索：把功能区里所有可执行控件摊平成一张表，按名称/路径过滤后执行。
 //! 不另建命令清单，避免和 customUI.xml 漂移。
 
+use std::collections::HashMap;
+
 use crate::ribbon::{Menu, MenuNode, Node};
+use crate::ui_icons::Icon;
 use crate::SheetApp;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -10,6 +13,9 @@ pub struct Entry {
     pub label: String,
     pub group: String,
     pub tab: String,
+    pub icon: Option<Icon>,
+    pub shortcut: String,
+    pub order: usize,
 }
 
 impl AsRef<str> for Entry {
@@ -30,16 +36,44 @@ impl Entry {
 
 pub fn entries(app: &SheetApp) -> Vec<Entry> {
     let mut out = Vec::new();
-    for tab in &app.chrome.ribbon.tabs {
+    // 先遍历主功能区可见页签（开始/插入/页面布局/公式/数据/审阅/视图/帮助），再遍历 TabFile 与上下文页签
+    for tab in app.chrome.ribbon.tabs.iter().filter(|t| t.id != "TabFile") {
         for g in &tab.groups {
             for n in &g.children {
                 walk(app, n, &tab.label, &g.label, &mut out);
             }
         }
     }
+    for tab in app.chrome.ribbon.tabs.iter().filter(|t| t.id == "TabFile") {
+        for g in &tab.groups {
+            for n in &g.children {
+                walk(app, n, &tab.label, &g.label, &mut out);
+            }
+        }
+    }
+    for ctx_tab in &app.chrome.ribbon.context {
+        let active = match ctx_tab.set_id.as_str() {
+            "TabSetTableTools" => app.table_at_sel().is_some(),
+            "TabSetChartTools" => app.chart_at_sel().is_some(),
+            "TabSetSparklineTools" => app.spark_at_sel().is_some(),
+            "TabSetPivotAnalyze" | "TabSetPivotDesign" => app.active_pivot().is_some(),
+            _ => false,
+        };
+        if !active {
+            continue;
+        }
+        for g in &ctx_tab.tab.groups {
+            for n in &g.children {
+                walk(app, n, &ctx_tab.tab.label, &g.label, &mut out);
+            }
+        }
+    }
     // 同一动作只留第一条（功能区里可能有重复入口）
     let mut seen = std::collections::HashSet::new();
     out.retain(|e| seen.insert(e.action.clone()));
+    for (idx, e) in out.iter_mut().enumerate() {
+        e.order = idx;
+    }
     out
 }
 
@@ -123,14 +157,52 @@ fn push(app: &SheetApp, c: &crate::ribbon::Ctl, tab: &str, group: &str, out: &mu
         return;
     }
     let action = c.action();
-    if action.is_empty() {
+    // 排除需配合输入值才能生效的非无参组合框伪命令（点击后无行为）
+    if action.is_empty() || matches!(action, "FontApply" | "FontSizeApply" | "NumberFormatApply") {
         return;
     }
+    let icon = c.image.as_deref().and_then(crate::ribbon::ui::icon_of);
+    let shortcut = crate::command::by_action(action)
+        .map(|cmd| cmd.shortcut())
+        .unwrap_or_default();
+    let order = out.len();
     out.push(Entry {
         action: action.to_string(),
         label,
         group: group.to_string(),
         tab: tab.to_string(),
+        icon,
+        shortcut,
+        order,
+    });
+}
+
+/// 命令面板相关性排序：精确标签 > 前缀标签 > 标签包含 > 路径/动作包含，同档按历史使用次数降序，再按功能区自然顺序。
+pub fn rank_entries(entries: &mut [Entry], query: &str, usage: &HashMap<String, u32>) {
+    let q = query.trim().to_lowercase();
+    let match_tier = |e: &Entry| -> u8 {
+        if q.is_empty() {
+            return 0;
+        }
+        let lbl = e.label.to_lowercase();
+        if lbl == q {
+            0
+        } else if lbl.starts_with(&q) {
+            1
+        } else if lbl.contains(&q) {
+            2
+        } else {
+            3
+        }
+    };
+    entries.sort_by(|a, b| {
+        let ta = match_tier(a);
+        let tb = match_tier(b);
+        let ua = usage.get(&a.action).copied().unwrap_or(0);
+        let ub = usage.get(&b.action).copied().unwrap_or(0);
+        ta.cmp(&tb)
+            .then_with(|| ub.cmp(&ua))
+            .then_with(|| a.order.cmp(&b.order))
     });
 }
 
@@ -165,9 +237,9 @@ mod tests {
 
     fn sample() -> Vec<Entry> {
         vec![
-            Entry { action: "Bold".into(), label: "加粗".into(), group: "字体".into(), tab: "开始".into() },
-            Entry { action: "CenterAlign".into(), label: "居中".into(), group: "对齐方式".into(), tab: "开始".into() },
-            Entry { action: "FreezePanes".into(), label: "冻结窗格".into(), group: "窗口".into(), tab: "视图".into() },
+            Entry { action: "Bold".into(), label: "加粗".into(), group: "字体".into(), tab: "开始".into(), icon: None, shortcut: "Ctrl+B".into(), order: 0 },
+            Entry { action: "CenterAlign".into(), label: "居中".into(), group: "对齐方式".into(), tab: "开始".into(), icon: None, shortcut: String::new(), order: 1 },
+            Entry { action: "FreezePanes".into(), label: "冻结窗格".into(), group: "窗口".into(), tab: "视图".into(), icon: None, shortcut: String::new(), order: 2 },
         ]
     }
 

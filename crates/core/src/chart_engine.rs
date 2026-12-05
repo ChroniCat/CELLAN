@@ -48,8 +48,8 @@ pub fn theme_spec(id: ChartThemeId) -> ChartThemeSpec {
             bg: [255, 255, 255],
             plot_bg: [252, 253, 255],
             border: [222, 228, 236],
-            grid: [234, 239, 245],
-            minor_grid: [244, 247, 250],
+            grid: [216, 223, 232],
+            minor_grid: [234, 239, 245],
             axis_line: [188, 198, 212],
             title_fg: [23, 33, 47],
             subtitle_fg: [104, 118, 138],
@@ -77,8 +77,8 @@ pub fn theme_spec(id: ChartThemeId) -> ChartThemeSpec {
             bg: [253, 252, 249],
             plot_bg: [253, 252, 249],
             border: [216, 210, 199],
-            grid: [231, 227, 218],
-            minor_grid: [242, 239, 233],
+            grid: [222, 218, 208],
+            minor_grid: [236, 233, 225],
             axis_line: [120, 125, 132],
             title_fg: [26, 29, 34],
             subtitle_fg: [96, 102, 110],
@@ -106,8 +106,8 @@ pub fn theme_spec(id: ChartThemeId) -> ChartThemeSpec {
             bg: [255, 255, 255],
             plot_bg: [255, 255, 255],
             border: [208, 218, 230],
-            grid: [232, 238, 246],
-            minor_grid: [243, 246, 251],
+            grid: [214, 223, 234],
+            minor_grid: [234, 239, 246],
             axis_line: [130, 148, 172],
             title_fg: [12, 35, 64],
             subtitle_fg: [86, 106, 132],
@@ -135,8 +135,8 @@ pub fn theme_spec(id: ChartThemeId) -> ChartThemeSpec {
             bg: [252, 251, 248],
             plot_bg: [252, 251, 248],
             border: [228, 223, 216],
-            grid: [238, 234, 228],
-            minor_grid: [246, 243, 239],
+            grid: [222, 217, 210],
+            minor_grid: [237, 233, 227],
             axis_line: [182, 175, 166],
             title_fg: [62, 58, 54],
             subtitle_fg: [128, 121, 114],
@@ -164,8 +164,8 @@ pub fn theme_spec(id: ChartThemeId) -> ChartThemeSpec {
             bg: [255, 255, 255],
             plot_bg: [255, 255, 255],
             border: [215, 220, 228],
-            grid: [232, 236, 242],
-            minor_grid: [244, 246, 250],
+            grid: [216, 221, 229],
+            minor_grid: [235, 238, 244],
             axis_line: [140, 146, 156],
             title_fg: [20, 24, 30],
             subtitle_fg: [94, 102, 114],
@@ -194,8 +194,8 @@ pub fn theme_spec(id: ChartThemeId) -> ChartThemeSpec {
             bg: [18, 24, 38],
             plot_bg: [24, 32, 50],
             border: [48, 61, 88],
-            grid: [42, 54, 78],
-            minor_grid: [33, 43, 64],
+            grid: [46, 58, 84],
+            minor_grid: [35, 45, 66],
             axis_line: [94, 112, 146],
             title_fg: [241, 245, 252],
             subtitle_fg: [154, 170, 198],
@@ -223,8 +223,8 @@ pub fn theme_spec(id: ChartThemeId) -> ChartThemeSpec {
             bg: [255, 255, 255],
             plot_bg: [255, 255, 255],
             border: [190, 190, 190],
-            grid: [228, 228, 228],
-            minor_grid: [242, 242, 242],
+            grid: [220, 220, 220],
+            minor_grid: [236, 236, 236],
             axis_line: [80, 80, 80],
             title_fg: [18, 18, 18],
             subtitle_fg: [96, 96, 96],
@@ -252,8 +252,8 @@ pub fn theme_spec(id: ChartThemeId) -> ChartThemeSpec {
             bg: [255, 255, 255],
             plot_bg: [255, 255, 255],
             border: [217, 217, 217],
-            grid: [232, 232, 232],
-            minor_grid: [244, 244, 244],
+            grid: [220, 220, 220],
+            minor_grid: [237, 237, 237],
             axis_line: [176, 176, 176],
             title_fg: [51, 51, 51],
             subtitle_fg: [115, 115, 115],
@@ -356,13 +356,38 @@ fn nice_num(range: f64, round: bool) -> f64 {
     nice_frac * 10f64.powf(exp)
 }
 
-/// 根据数据极值与轴配置计算人类友好的整齐刻度（对齐 Excel/科研标准）
+/// 根据数据极值与轴配置计算人类友好的整齐刻度（对齐 Excel/科研标准；自动上限预留约 11% 顶部呼吸余量，防止最高柱顶与数据标签撞顶/撞标题）
 pub fn compute_axis_scale(
     data_min: f64,
     data_max: f64,
     cfg: &AxisConfig,
     include_zero: bool,
     target_ticks: usize,
+) -> AxisScale {
+    let is_pct_unit = cfg.num_fmt.contains('%')
+        && data_min.is_finite()
+        && data_max.is_finite()
+        && data_min >= -1e-9
+        && (data_max - 1.0).abs() < 1e-9;
+    let top_headroom = if is_pct_unit { 0.0 } else { 0.11 };
+    compute_axis_scale_with_headroom(
+        data_min,
+        data_max,
+        cfg,
+        include_zero,
+        target_ticks,
+        top_headroom,
+    )
+}
+
+/// 可显式控制顶部留白比例 `top_headroom`（例如百分比堆积图传 `0.0`，常规数值轴传 `0.11`）的刻度计算函数。
+pub fn compute_axis_scale_with_headroom(
+    data_min: f64,
+    data_max: f64,
+    cfg: &AxisConfig,
+    include_zero: bool,
+    target_ticks: usize,
+    top_headroom: f64,
 ) -> AxisScale {
     if let Some(base) = cfg.log_base.filter(|b| *b > 1.0) {
         let pos_min = cfg.min.unwrap_or(data_min).max(1e-6);
@@ -402,7 +427,16 @@ pub fn compute_axis_scale(
     }
 
     let lo_in = cfg.min.unwrap_or(dmin);
-    let mut hi_in = cfg.max.unwrap_or(dmax);
+    let add_headroom = cfg.max.is_none()
+        && top_headroom.is_finite()
+        && top_headroom > 0.0
+        && !(include_zero && dmax <= 0.0);
+    let raw_span = (dmax - lo_in).max(0.0);
+    let mut hi_in = match cfg.max {
+        Some(m) => m,
+        None if add_headroom => dmax + raw_span * top_headroom,
+        None => dmax,
+    };
     if hi_in <= lo_in {
         hi_in = lo_in + 1.0;
     }
@@ -411,8 +445,8 @@ pub fn compute_axis_scale(
     let step = if let Some(u) = cfg.major_unit.filter(|u| u.is_finite() && *u > 0.0) {
         u
     } else {
-        let nice_range = nice_num(hi_in - lo_in, false);
-        nice_num(nice_range / (tick_count.saturating_sub(1).max(1) as f64), true)
+        let span = (hi_in - lo_in).max(1e-12);
+        nice_num(span / (tick_count.saturating_sub(1).max(1) as f64), true)
     };
     let step = step.max(1e-12);
 
@@ -421,7 +455,8 @@ pub fn compute_axis_scale(
         None => (lo_in / step).floor() * step,
     };
     let max = match cfg.max {
-        Some(m) => m,
+        Some(m) if m > min => m,
+        Some(_) => min + step,
         None => {
             let ceil_hi = (hi_in / step).ceil() * step;
             // 若紧贴最大值且有余量空间，保持整洁上限
@@ -2296,9 +2331,28 @@ mod tests {
     fn nice_ticks_produces_clean_steps_and_log_scale() {
         let sc = compute_axis_scale(0.0, 97.0, &AxisConfig::default(), true, 6);
         assert_eq!(sc.min, 0.0);
-        assert_eq!(sc.max, 100.0);
+        assert_eq!(sc.max, 120.0);
         assert_eq!(sc.step, 20.0);
-        assert_eq!(sc.ticks, vec![0.0, 20.0, 40.0, 60.0, 80.0, 100.0]);
+        assert_eq!(sc.ticks, vec![0.0, 20.0, 40.0, 60.0, 80.0, 100.0, 120.0]);
+
+        // 手动固定上限与百分比堆积（0..1）不追加顶部留白
+        let fixed_cfg = AxisConfig {
+            max: Some(100.0),
+            ..Default::default()
+        };
+        let fsc = compute_axis_scale(0.0, 97.0, &fixed_cfg, true, 6);
+        assert_eq!(fsc.min, 0.0);
+        assert_eq!(fsc.max, 100.0);
+        assert_eq!(fsc.step, 20.0);
+
+        let pct_cfg = AxisConfig {
+            num_fmt: "0%".into(),
+            ..Default::default()
+        };
+        let psc = compute_axis_scale(0.0, 1.0, &pct_cfg, true, 6);
+        assert_eq!(psc.min, 0.0);
+        assert!((psc.max - 1.0).abs() < 1e-9);
+        assert_eq!(psc.ticks.len(), 6);
 
         let log_cfg = AxisConfig {
             log_base: Some(10.0),

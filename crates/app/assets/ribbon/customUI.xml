@@ -351,7 +351,7 @@
             <button id="FormatAsTableNew" label="插入表格" imageMso="Table" onAction="FormatAsTable"/>
             <menuSeparator id="FmtTableSep1"/>
             <button id="TableThemeBlue" label="商务蓝表格" imageMso="Table" onAction="TableThemeBlue"/>
-            <button id="TableThemeGreen" label="WPS 翡绿表格" imageMso="Table" onAction="TableThemeGreen"/>
+            <button id="TableThemeGreen" label="CELLAN 翡绿表格" imageMso="Table" onAction="TableThemeGreen"/>
             <button id="TableThemeForest" label="深林墨绿表格" imageMso="Table" onAction="TableThemeForest"/>
             <button id="TableThemeOrange" label="活力暖橙表格" imageMso="Table" onAction="TableThemeOrange"/>
             <button id="TableThemeNavy" label="深海藏蓝表格" imageMso="Table" onAction="TableThemeNavy"/>
@@ -596,17 +596,21 @@
               <button id="ChartMenuMgr" label="管理本表图表…" imageMso="ChartList" onAction="ChartManager"/>
             </menu>
           </splitButton>
-          <box boxStyle="vertical">
+          <box boxStyle="vertical" paddingTop="10" gap="6">
             <button id="ChartManagerBtn" label="图表管理" imageMso="ChartList" onAction="ChartManager" sizeString="92"/>
-            <button id="InsertPivotTable" label="数据透视表" imageMso="Pivot" screentip="在当前工作表创建数据透视表（无需先框选，自动识别数据区域）" onAction="InsertPivot" sizeString="92" keytip="V"/>
           </box>
         </group>
         <group id="GroupIllustrations" label="插图">
-          <button id="InsertPictureInCell" label="图片嵌入单元格" imageMso="Image" onAction="InsertCellImage"/>
           <button id="InsertPicture" label="图片" size="large" imageMso="Image" onAction="InsertPicture" keytip="P"/>
+          <box boxStyle="vertical" paddingTop="10" gap="6">
+            <button id="InsertPictureInCell" label="嵌入单元格" imageMso="Image" screentip="把本地图片嵌入当前单元格内部" onAction="InsertCellImage" sizeString="96"/>
+          </box>
         </group>
         <group id="GroupTables" label="表格">
           <button id="InsertTable" label="表格" size="large" imageMso="Table" screentip="把选区转成表格对象" onAction="InsertTable" keytip="T"/>
+          <button id="InsertPivotTable" label="数据透视表" size="large" imageMso="Pivot" screentip="在当前工作表创建数据透视表（无需先框选，自动识别数据区域）" onAction="InsertPivot" keytip="V"/>
+        </group>
+        <group id="GroupInsertComment" label="批注">
           <button id="InsertComment" label="批注" size="large" imageMso="Comment" onAction="InsertComment" keytip="Z1"/>
         </group>
         <group id="GroupSymbols" label="符号">
@@ -639,8 +643,8 @@
             <button id="PivotOptions" label="透视表选项" imageMso="PivotOptions" screentip="分组 / 排除值" onAction="PivotOptions" sizeString="110"/>
           </box>
         </group>
-        <group id="GroupLinks" label="链接">
-          <button id="InsertWorkbookLinks" label="链接" size="large" imageMso="WorkbookLinks" screentip="跨工作簿引用：查看、更新缓存" onAction="WorkbookLinks" keytip="ZL"/>
+        <group id="GroupLinks" label="外部链接">
+          <button id="InsertWorkbookLinks" label="外部链接" size="large" imageMso="WorkbookLinks" screentip="跨工作簿引用：查看、更新缓存" onAction="WorkbookLinks" keytip="ZL"/>
         </group>
         <group id="GroupFilters" label="筛选器">
           <button id="InsertSlicer" label="切片器" size="large" imageMso="Filter" screentip="给当前透视表加一个可勾选的切片器" onAction="InsertSlicer"/>
@@ -673,9 +677,9 @@
           </box>
         </group>
         <group id="GroupScale" label="调整为合适大小">
-          <box boxStyle="vertical" paddingTop="2" gap="3">
+          <box boxStyle="vertical" paddingTop="0" gap="2">
             <box boxStyle="horizontal">
-              <labelControl id="FitWidthCaption" label="宽度:" fontSize="12.5" sizeString="34"/>
+              <labelControl id="FitWidthCaption" label="宽度:" fontSize="12" sizeString="34"/>
               <comboBox id="FitToWidth" sizeString="78" onAction="FitToWidth">
                 <item id="fitw:0" label="自动"/>
                 <item id="fitw:1" label="1 页"/>
@@ -685,7 +689,7 @@
               </comboBox>
             </box>
             <box boxStyle="horizontal">
-              <labelControl id="FitHeightCaption" label="高度:" fontSize="12.5" sizeString="34"/>
+              <labelControl id="FitHeightCaption" label="高度:" fontSize="12" sizeString="34"/>
               <comboBox id="FitToHeight" sizeString="78" onAction="FitToHeight">
                 <item id="fith:0" label="自动"/>
                 <item id="fith:1" label="1 页"/>
@@ -695,7 +699,7 @@
               </comboBox>
             </box>
             <box boxStyle="horizontal">
-              <labelControl id="ScaleCaption" label="缩放:" fontSize="12.5" sizeString="34"/>
+              <labelControl id="ScaleCaption" label="缩放:" fontSize="12" sizeString="34"/>
               <comboBox id="PageScale" sizeString="78" onAction="PageScale">
                 <item id="scale:400" label="400%"/>
                 <item id="scale:200" label="200%"/>
@@ -719,12 +723,6 @@
           <box boxStyle="vertical" paddingTop="10" gap="6">
             <toggleButton id="ViewHeadings" label="查看" imageMso="ShowHeadings" onAction="ShowHeadings" sizeString="70"/>
             <toggleButton id="PrintHeadingsToggle" label="打印" imageMso="PrintHeadings" onAction="TogglePrintHeadings" sizeString="70"/>
-          </box>
-        </group>
-        <group id="GroupSheetOptions" label="工作表选项">
-          <box boxStyle="vertical" paddingTop="10" gap="6">
-            <toggleButton id="PrintPrintGridlines" label="打印网格线" imageMso="Grid" onAction="TogglePrintGridlines" sizeString="120"/>
-            <toggleButton id="PrintHeadings" label="打印行号列标" imageMso="PrintHeadings" onAction="TogglePrintHeadings" sizeString="120"/>
           </box>
         </group>
         <group id="GroupPrintPage" label="打印">
@@ -851,9 +849,11 @@
       <!-- ======================================================== 数据 -->
       <tab id="TabData" label="数据" keytip="A">
         <group id="GroupWhatIf" label="模拟分析">
-          <box boxStyle="vertical" paddingTop="0" gap="2">
+          <box boxStyle="vertical" paddingTop="10" gap="6">
             <button id="Solver" label="规划求解" imageMso="GoalSeek" screentip="在线性约束下求目标单元格的最优值" onAction="Solver" sizeString="98"/>
             <button id="GoalSeek" label="单变量求解" imageMso="GoalSeek" screentip="反推可变单元格的值" onAction="GoalSeek" sizeString="98"/>
+          </box>
+          <box boxStyle="vertical" paddingTop="10" gap="6">
             <button id="DataTable" label="模拟运算表" imageMso="WhatIf" screentip="单变量 / 双变量敏感性表" onAction="DataTable" sizeString="98"/>
             <button id="ScenarioManager" label="方案管理器" imageMso="Scenario" screentip="保存/切换多套输入值" onAction="ScenarioManager" sizeString="98"/>
           </box>
@@ -882,9 +882,9 @@
             <button id="ImportWorkbook" label="导入工作簿" imageMso="ImportBook" screentip="把另一个 xlsx 的表复制进来" onAction="ImportWorkbook" sizeString="108"/>
             <button id="LinkSheet" label="从另一张表取数" imageMso="SheetRef" onAction="LinkSheet" sizeString="108"/>
           </box>
-          <box boxStyle="vertical" paddingTop="10" gap="6">
-            <button id="TextToColumns" label="分列" imageMso="SplitColumns" onAction="TextToColumns" sizeString="84"/>
-            <button id="RefreshImport" label="刷新导入" imageMso="Refresh" onAction="RefreshImport" sizeString="84"/>
+          <box boxStyle="vertical" paddingTop="0" gap="2">
+            <button id="TextToColumns" label="分列" imageMso="SplitColumns" onAction="TextToColumns" sizeString="110"/>
+            <button id="RefreshImport" label="刷新导入" imageMso="Refresh" onAction="RefreshImport" sizeString="110"/>
             <button id="DataRefreshPivots" label="刷新全部透视表" imageMso="PivotRefresh" onAction="PivotRefreshAll" sizeString="110" screentip="刷新工作簿内的所有数据透视表 (Ctrl+Alt+F5)"/>
           </box>
         </group>
@@ -934,9 +934,9 @@
             <button id="HighlightDuplicates" label="高亮重复项" imageMso="HighlightDup" screentip="条件格式高亮选中区域内的重复值" onAction="HighlightDuplicates" sizeString="96"/>
             <button id="RejectDuplicates" label="拒绝录入重复项" imageMso="RejectDup" screentip="禁止在所选区域输入重复值" onAction="RejectDuplicates" sizeString="110"/>
           </box>
-          <box boxStyle="vertical" paddingTop="0" gap="2">
-            <splitButton id="DataValidationSplit" sizeString="92" arrowWidth="16">
-              <button id="DataValidationBtn" label="数据验证" imageMso="Validation" onAction="DataValidation" sizeString="76"/>
+          <box boxStyle="vertical" paddingTop="10" gap="6">
+            <splitButton id="DataValidationSplit" sizeString="110" arrowWidth="16">
+              <button id="DataValidationBtn" label="数据验证" imageMso="Validation" onAction="DataValidation" sizeString="94"/>
               <menu id="DataValidationMenu">
                 <button id="DvMenuOpen" label="数据验证…" imageMso="Validation" onAction="DataValidation"/>
                 <button id="DvMenuCircle" label="圈释无效数据" imageMso="ValidationCircleInvalid" onAction="DvCircleInvalid"/>
@@ -945,7 +945,6 @@
                 <button id="DvMenuClearAll" label="清除所选区域验证" imageMso="Eraser" onAction="DvClearValidation"/>
               </menu>
             </splitButton>
-            <button id="DvQuick" label="验证工具…" imageMso="ValidationCircleInvalid" screentip="圈释无效数据、清除验证" onAction="DvQuick" sizeString="92"/>
             <button id="MergeSameCells" label="合并相同单元格" imageMso="MergeSame" screentip="纵向自动合并连续相同的单元格" onAction="MergeSameCells" sizeString="110"/>
           </box>
           <box boxStyle="vertical" paddingTop="0" gap="2">
@@ -1000,8 +999,7 @@
           <button id="ProtectSheet" label="保护工作表" size="large" imageMso="Lock" onAction="ProtectSheet"/>
         </group>
         <group id="GroupChanges" label="修订">
-          <button id="ReviewTrackChanges" label="修订记录" size="large" imageMso="Revision" onAction="TrackChanges"/>
-          <button id="ShowChangesBtn" label="显示更改" size="large" imageMso="ShowChanges" screentip="逐条查看改动并可撤回" onAction="ShowChanges" keytip="G"/>
+          <button id="ReviewTrackChanges" label="修订与审计" size="large" imageMso="Revision" screentip="查看单元格修改轨迹、签名链验证与撤回变更" onAction="TrackChanges" keytip="G"/>
         </group>
         <group id="GroupReviewShare" label="共享">
           <button id="ReviewShare" label="共享" size="large" imageMso="Share" onAction="Share"/>
@@ -1031,14 +1029,12 @@
             <toggleButton id="TextSpill" label="文字溢出" imageMso="TextSpill" screentip="长文本允许越过右边界（Excel 默认）；关闭则裁剪在格子里" onAction="TextSpill" sizeString="84"/>
           </box>
           <button id="ViewPrintPreview" label="打印预览" size="large" imageMso="Print" onAction="PrintPreview"/>
-          <box boxStyle="vertical" paddingTop="10" gap="6">
-            <button id="Zoom100" label="100%" imageMso="Zoom100" screentip="回到实际大小" onAction="Zoom100" sizeString="102" keytip="J"/>
-            <button id="ToggleFileTree" label="显示文件列表" imageMso="ViewPane" screentip="左侧文件树" onAction="ToggleFileTree" sizeString="102"/>
-          </box>
+          <button id="ToggleFileTree" label="文件列表" size="large" imageMso="ViewPane" screentip="打开或隐藏左侧文件树" onAction="ToggleFileTree"/>
         </group>
         <group id="GroupZoom" label="缩放">
+          <button id="Zoom100" label="100%" size="large" imageMso="Zoom100" screentip="回到实际大小 (100%)" onAction="Zoom100" keytip="J"/>
           <box boxStyle="vertical" paddingTop="0" gap="2">
-            <button id="ZoomDialog" label="缩放..." imageMso="ZoomDialog" onAction="ZoomDialog" sizeString="96" keytip="Q"/>
+            <button id="ZoomDialog" label="缩放..." imageMso="ZoomDialog" onAction="ZoomDialog" sizeString="116" keytip="Q"/>
             <button id="ZoomToSelection" label="缩放到选定区域" imageMso="ZoomSelection" onAction="ZoomToSelection" sizeString="116" keytip="G"/>
             <box boxStyle="horizontal">
               <button id="ZoomIn" imageMso="ZoomIn" screentip="放大" onAction="ZoomIn"/>
@@ -1105,7 +1101,7 @@
           <group id="GroupTableProps" label="属性">
             <box boxStyle="vertical">
               <labelControl id="TableName" fontSize="11"/>
-              <labelControl id="TableRange" style="weak" fontSize="10.5"/>
+              <labelControl id="TableRange" style="weak" fontSize="11"/>
             </box>
           </group>
           <group id="GroupTableTools" label="工具">
@@ -1198,7 +1194,7 @@
           <group id="GroupCurrentChart" label="当前图表">
             <box boxStyle="vertical">
               <labelControl id="ChartTitle" fontSize="11"/>
-              <labelControl id="ChartMeta" style="weak" fontSize="10.5"/>
+              <labelControl id="ChartMeta" style="weak" fontSize="11"/>
             </box>
           </group>
         </tab>
@@ -1208,7 +1204,7 @@
           <group id="GroupPivotInfo" label="数据透视表">
             <box boxStyle="vertical">
               <labelControl id="PivotName" fontSize="11"/>
-              <labelControl id="PivotSourceRange" style="weak" fontSize="10.5"/>
+              <labelControl id="PivotSourceRange" style="weak" fontSize="11"/>
               <toggleButton id="PivotToggleGenerateGetPivotData" label="生成GetPivotData" imageMso="Fx" screentip="在公式中点选透视表数值格时自动生成 GETPIVOTDATA 引用" onAction="PivotToggleGenerateGetPivotData" sizeString="128"/>
             </box>
             <box boxStyle="vertical">

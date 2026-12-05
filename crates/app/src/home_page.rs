@@ -163,7 +163,7 @@ fn draw_home_page(
         match kind {
             3 => ui_icons::draw_mono(&p, ir, Icon::AiSparkle, ic_col),
             4 => ui_icons::draw_mono(&p, ir, Icon::Share, ic_col),
-            _ => ui_kit::draw_clean_icon(&p, ir, 0, ic_col),
+            _ => ui_icons::draw_mono(&p, ir, Icon::Home, ic_col),
         }
         if mini_rail {
             r.clone().on_hover_text(label);
@@ -400,9 +400,60 @@ fn draw_home_page(
         }
     }
 
-    // ---------------- 最近打开（自适应占满页面下方剩余高度，支持滚轮浏览全部记录） ----------------
+    // ---------------- 内置专业财务模板快捷条（宽屏/充足高度时展示，一键开箱使用） ----------------
     let cards_bottom = cards_top + cards_h;
-    let list_top = cards_bottom + if compact_cards { 12.0 } else { 20.0 };
+    let show_tpl_strip = !compact_cards && main.height() >= 620.0 && content_w >= 680.0;
+    let tpl_strip_bottom = if show_tpl_strip {
+        let strip_top = cards_bottom + 14.0;
+        let tpl_h = 30.0;
+        p.text(
+            egui::pos2(left, strip_top + 11.0),
+            Align2::LEFT_CENTER,
+            "常用财务模板",
+            ui_kit::medium_in(ui.ctx(), 12.0),
+            pal.text_weak,
+        );
+        let mut tx = left + 86.0;
+        for (ti, tpl) in templates::ALL.iter().enumerate().skip(1) {
+            let g = p.layout_no_wrap(tpl.name.to_owned(), FontId::proportional(12.0), pal.text);
+            let pw = g.size().x + 22.0;
+            if tx + pw > left + content_w {
+                break;
+            }
+            let pr = Rect::from_min_size(egui::pos2(tx, strip_top - 2.0), Vec2::new(pw, 26.0));
+            let resp = ui.interact(pr, egui::Id::new(("home_tpl_pill", ti)), Sense::click());
+            let hov = ui_kit::anim_hover(ui.ctx(), resp.id.with("hov"), resp.hovered());
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            p.rect(
+                pr,
+                13.0,
+                ui_kit::lerp_color(pal.card_bg, pal.accent_tint, hov),
+                Stroke::new(1.0_f32, ui_kit::lerp_color(pal.card_border, pal.accent, hov)),
+                egui::StrokeKind::Inside,
+            );
+            p.text(
+                pr.center(),
+                Align2::CENTER_CENTER,
+                tpl.name,
+                FontId::proportional(12.0),
+                ui_kit::lerp_color(pal.text, pal.accent, hov),
+            );
+            ui_kit::a11y_name(&resp, tpl.name, true, None);
+            ui_kit::focus_ring(ui, &resp, pr, 13.0);
+            if resp.on_hover_text(format!("基于「{}」新建工作簿", tpl.name)).clicked() {
+                new_template = Some(ti);
+            }
+            tx += pw + 8.0;
+        }
+        strip_top + tpl_h
+    } else {
+        cards_bottom
+    };
+
+    // ---------------- 最近打开（自适应占满页面下方剩余高度，支持滚轮浏览全部记录） ----------------
+    let list_top = tpl_strip_bottom + if compact_cards { 12.0 } else { 14.0 };
     let list_bottom = (rect.bottom() - margin).max(list_top + 80.0);
     let table_card_h = list_bottom - list_top;
 
@@ -592,18 +643,19 @@ fn draw_home_page(
         egui::pos2(list_card.right() - 1.0, list_card.bottom() - 1.0),
     );
     if filtered.is_empty() {
+        let ep = p.with_clip_rect(content_area.intersect(p.clip_rect()));
         let show_icon = content_area.height() >= 146.0;
-        let cy = content_area.center().y - if show_icon { 36.0 } else { 60.0 };
+        let cy = content_area.center().y - if show_icon { 36.0 } else { 32.0 };
         if show_icon {
             let icon_bg = Rect::from_center_size(
                 egui::pos2(content_area.center().x, cy),
                 Vec2::splat(52.0),
             );
-            p.rect_filled(icon_bg, 12.0, pal.hover);
-            ui_kit::draw_clean_icon(
-                &p,
+            ep.rect_filled(icon_bg, 12.0, pal.hover);
+            ui_icons::draw_mono(
+                &ep,
                 Rect::from_center_size(icon_bg.center(), Vec2::splat(24.0)),
-                1,
+                Icon::Open,
                 pal.text_weak,
             );
         }
@@ -613,20 +665,20 @@ fn draw_home_page(
             "没有匹配的文件"
         };
         ui_kit::paint_medium(
-            &p,
-            egui::pos2(content_area.center().x, cy + 44.0),
+            &ep,
+            egui::pos2(content_area.center().x, cy + if show_icon { 44.0 } else { 12.0 }),
             Align2::CENTER_CENTER,
             title,
             14.0,
             pal.text,
         );
         let eb = Rect::from_center_size(
-            egui::pos2(content_area.center().x, cy + 84.0),
+            egui::pos2(content_area.center().x, cy + if show_icon { 84.0 } else { 50.0 }),
             Vec2::new(112.0, 32.0),
         );
-        let re = ui.interact(eb, egui::Id::new("home_empty_new"), Sense::click());
+        let re = ui.interact(eb.intersect(content_area), egui::Id::new("home_empty_new"), Sense::click());
         let re_hov = ui_kit::anim_hover(ui.ctx(), re.id.with("hov"), re.hovered());
-        p.rect_filled(
+        ep.rect_filled(
             eb,
             6.0,
             ui_kit::lerp_color(pal.accent, pal.accent_hover, re_hov),
@@ -640,16 +692,12 @@ fn draw_home_page(
             "清除搜索"
         };
         ui_kit::paint_medium(
-            &p,
+            &ep,
             eb.center(),
             Align2::CENTER_CENTER,
             label,
             12.0,
-            if pal.theme.is_dark() {
-                Color32::BLACK
-            } else {
-                Color32::WHITE
-            },
+            pal.on_accent(),
         );
         ui_kit::a11y_name(&re, label, true, None);
         ui_kit::focus_ring(ui, &re, eb, 6.0);
@@ -920,13 +968,14 @@ fn draw_home_page(
                 || ui
                     .input(|inp| inp.pointer.hover_pos())
                     .is_some_and(|hp| interact_rect.contains(hp));
+            let sb_gutter = if max_scroll > 1.0 { 14.0 } else { 0.0 };
             let pin_btn = Rect::from_center_size(
-                egui::pos2(row.right() - 44.0, row.center().y),
+                egui::pos2(row.right() - 44.0 - sb_gutter, row.center().y),
                 Vec2::splat(22.0),
             )
             .intersect(body_rect);
             let rm_btn = Rect::from_center_size(
-                egui::pos2(row.right() - 20.0, row.center().y),
+                egui::pos2(row.right() - 20.0 - sb_gutter, row.center().y),
                 Vec2::splat(22.0),
             )
             .intersect(body_rect);
@@ -982,7 +1031,7 @@ fn draw_home_page(
             }
             if !ent.mtime_txt.is_empty() {
                 bp.text(
-                    egui::pos2(row.right() - 62.0, row.center().y),
+                    egui::pos2(row.right() - 62.0 - sb_gutter, row.center().y),
                     Align2::RIGHT_CENTER,
                     &ent.mtime_txt,
                     FontId::proportional(11.0),
@@ -1146,74 +1195,18 @@ pub(crate) fn paint_home_quick_card(
             );
         }
         1 => {
-            // 打开本地文件：柔和浅底 + 文件夹与升起的工作表页
-            pv_clip.rect_filled(pv, 6.0, pal.header_bg);
-            let cx = pv.center().x;
-            let cy = pv.center().y + 3.0;
-            // 后背文件夹页耳
-            pv_clip.rect_filled(
-                Rect::from_min_size(egui::pos2(cx - 26.0, cy - 20.0), Vec2::new(22.0, 9.0)),
-                egui::CornerRadius {
-                    nw: 4,
-                    ne: 4,
-                    sw: 0,
-                    se: 0,
-                },
-                Color32::from_rgb(217, 164, 65),
-            );
-            pv_clip.rect_filled(
-                Rect::from_min_size(egui::pos2(cx - 26.0, cy - 14.0), Vec2::new(52.0, 32.0)),
-                4.0,
-                Color32::from_rgb(234, 179, 8),
-            );
-            // 夹层升起的白色表格页
-            let sheet_r = Rect::from_min_size(egui::pos2(cx - 17.0, cy - 23.0), Vec2::new(34.0, 30.0));
-            pv_clip.rect(
-                sheet_r,
-                3.0,
-                pal.card_bg,
-                Stroke::new(1.0_f32, pal.card_border),
-                egui::StrokeKind::Inside,
-            );
-            pv_clip.rect_filled(
-                Rect::from_min_size(sheet_r.min + Vec2::new(2.0, 2.0), Vec2::new(30.0, 5.0)),
-                1.5,
-                pal.accent,
-            );
-            let lgs = Stroke::new(1.0_f32, pal.accent_tint);
-            pv_clip.line_segment(
-                [
-                    egui::pos2(sheet_r.left() + 4.0, sheet_r.top() + 12.0),
-                    egui::pos2(sheet_r.right() - 4.0, sheet_r.top() + 12.0),
-                ],
-                lgs,
-            );
-            pv_clip.line_segment(
-                [
-                    egui::pos2(sheet_r.left() + 4.0, sheet_r.top() + 17.0),
-                    egui::pos2(sheet_r.right() - 4.0, sheet_r.top() + 17.0),
-                ],
-                lgs,
-            );
-            pv_clip.line_segment(
-                [
-                    egui::pos2(sheet_r.center().x, sheet_r.top() + 8.0),
-                    egui::pos2(sheet_r.center().x, sheet_r.bottom() - 4.0),
-                ],
-                lgs,
-            );
-            // 前景文件夹口袋
-            pv_clip.rect_filled(
-                Rect::from_min_size(egui::pos2(cx - 28.0, cy - 3.0), Vec2::new(56.0, 22.0)),
-                4.5,
-                Color32::from_rgb(250, 204, 21),
-            );
-            pv_clip.line_segment(
-                [
-                    egui::pos2(cx - 26.0, cy - 2.0),
-                    egui::pos2(cx + 26.0, cy - 2.0),
-                ],
-                Stroke::new(1.0_f32, Color32::from_white_alpha(160)),
+            // 打开本地文件：与其余三卡同构的细网格 + 居中柔和文件目录圆章（主题感知，无突兀高饱和色块）
+            draw_base_grid(&pv_clip);
+            let center = egui::pos2(pv.center().x + 6.0, pv.center().y + 4.0);
+            let badge_bg = pal.surface_subtle();
+            let badge_fg = pal.text;
+            pv_clip.circle_filled(center, 15.5, badge_bg);
+            pv_clip.circle_stroke(center, 15.5, Stroke::new(1.0_f32, pal.card_border));
+            ui_icons::draw_mono(
+                &pv_clip,
+                Rect::from_center_size(center, Vec2::splat(16.0)),
+                Icon::Open,
+                badge_fg,
             );
         }
         2 => {
@@ -1301,10 +1294,112 @@ pub(crate) fn paint_template_card(
     idx: usize,
     card: Rect,
     t: &templates::Template,
-    _prev: &templates::Preview,
+    prev: &templates::Preview,
     hovered: bool,
 ) {
-    paint_home_quick_card(p, idx, card, t.name, if hovered { 1.0 } else { 0.0 });
+    if idx == 0 {
+        paint_home_quick_card(p, 0, card, t.name, if hovered { 1.0 } else { 0.0 });
+        return;
+    }
+    let pal = theme::palette();
+    let hover_t: f32 = if hovered { 1.0 } else { 0.0 };
+    let lift = egui::lerp(0.0_f32..=-2.0_f32, hover_t);
+    let draw_card = card.translate(Vec2::new(0.0, lift));
+    if pal.theme != theme::AppTheme::HighContrast {
+        let shadow_y = egui::lerp(2.0_f32..=5.0_f32, hover_t);
+        let shadow_a = egui::lerp(8.0_f32..=20.0_f32, hover_t).round() as u8;
+        p.rect_filled(
+            draw_card.translate(Vec2::new(0.0, shadow_y)),
+            10.0,
+            Color32::from_black_alpha(shadow_a),
+        );
+    }
+    p.rect(
+        draw_card,
+        10.0,
+        pal.card_bg,
+        Stroke::new(
+            egui::lerp(1.0_f32..=1.5_f32, hover_t),
+            ui_kit::lerp_color(pal.card_border, pal.accent, hover_t),
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let pv = Rect::from_min_size(
+        egui::pos2(draw_card.left() + 10.0, draw_card.top() + 10.0),
+        Vec2::new(draw_card.width() - 20.0, (draw_card.height() - 48.0).max(64.0)),
+    );
+    let pv_clip = p.with_clip_rect(pv.intersect(p.clip_rect()));
+    // 真实模板微缩电子表格预览：按 prev.cells 绘制表头色带、列头与模拟数据格
+    pv_clip.rect_filled(pv, 6.0, Color32::WHITE);
+    let rows_n = prev.cells.len().max(3);
+    let cols_n = prev.cells.first().map(|r| r.len()).unwrap_or(4).max(3);
+    let row_h = pv.height() / (rows_n as f32 + 1.0);
+    let col_w = pv.width() / cols_n as f32;
+    let grid_st = Stroke::new(0.8_f32, Color32::from_rgb(218, 224, 232));
+    for (ri, row) in prev.cells.iter().enumerate() {
+        let y0 = pv.top() + ri as f32 * row_h;
+        let y1 = y0 + row_h;
+        for (ci, cell) in row.iter().enumerate() {
+            let x0 = pv.left() + ci as f32 * col_w;
+            let cr = Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x0 + col_w, y1));
+            if let Some([r, g, b]) = cell.fill {
+                pv_clip.rect_filled(cr, 0.0, Color32::from_rgb(r, g, b));
+            }
+            pv_clip.rect_stroke(cr, 0.0, grid_st, egui::StrokeKind::Inside);
+            if !cell.text.is_empty() {
+                let fg = match cell.fill {
+                    Some([r, g, b]) => {
+                        let luma = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
+                        if luma < 140.0 {
+                            Color32::WHITE
+                        } else {
+                            Color32::from_rgb(30, 41, 59)
+                        }
+                    }
+                    None => Color32::from_rgb(51, 65, 85),
+                };
+                let mut job = egui::text::LayoutJob::simple_singleline(
+                    cell.text.clone(),
+                    FontId::proportional(if ri == 0 { 9.0 } else { 8.5 }),
+                    fg,
+                );
+                job.wrap = egui::text::TextWrapping::truncate_at_width((cr.width() - 4.0).max(6.0));
+                let g = pv_clip.layout_job(job);
+                let pos = Align2::LEFT_CENTER
+                    .anchor_size(egui::pos2(cr.left() + 2.5, cr.center().y), g.size())
+                    .min;
+                pv_clip.with_clip_rect(cr.intersect(pv_clip.clip_rect())).galley(pos, g, fg);
+            }
+        }
+    }
+    // 末行汇总示意浅灰带 + 竖线
+    let bot_y = pv.top() + rows_n as f32 * row_h;
+    let bot_r = Rect::from_min_max(egui::pos2(pv.left(), bot_y), pv.max);
+    pv_clip.rect_filled(bot_r, 0.0, Color32::from_rgb(241, 245, 249));
+    for ci in 0..cols_n {
+        let x0 = pv.left() + ci as f32 * col_w;
+        pv_clip.rect_stroke(
+            Rect::from_min_max(egui::pos2(x0, bot_y), egui::pos2(x0 + col_w, pv.bottom())),
+            0.0,
+            grid_st,
+            egui::StrokeKind::Inside,
+        );
+    }
+    p.rect_stroke(
+        pv,
+        6.0,
+        Stroke::new(1.0_f32, pal.card_border),
+        egui::StrokeKind::Inside,
+    );
+    let label_y = pv.bottom() + (draw_card.bottom() - pv.bottom()) * 0.5;
+    ui_kit::paint_medium(
+        p,
+        egui::pos2(draw_card.left() + 14.0, label_y),
+        Align2::LEFT_CENTER,
+        t.name,
+        14.0,
+        pal.text,
+    );
 }
 
 #[cfg(test)]

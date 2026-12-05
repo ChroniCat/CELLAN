@@ -52,12 +52,25 @@ impl WorkbookWindow {
                         "{} 所在的工作表已隐藏、删除或关闭，草稿仍可复制。",
                         cell_name(self.selected.0, self.selected.1)
                     ));
-                    ui.add(egui::TextEdit::multiline(&mut input.buf).desired_width(f32::INFINITY));
-                    ui.horizontal(|ui| {
-                        if ui.button("复制草稿").clicked() {
+                    crate::ui_kit::style_list_scrollbar(ui);
+                    egui::ScrollArea::vertical()
+                        .id_salt(("wb_draft_scroll", self.id))
+                        .max_height(260.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut input.buf)
+                                    .desired_rows(6)
+                                    .desired_width(f32::INFINITY),
+                            );
+                        });
+                    crate::ui_kit::footer(ui, |ui| {
+                        if crate::ui_kit::secondary_button(ui, "丢弃草稿").clicked() {
+                            discard = true;
+                        }
+                        if crate::ui_kit::primary_button(ui, "复制草稿").clicked() {
                             ctx.copy_text(input.buf.clone());
                         }
-                        discard = ui.button("丢弃草稿").clicked();
                     });
                 });
                 if ctx.input(|i| i.viewport().close_requested()) && !discard {
@@ -176,13 +189,27 @@ impl SheetApp {
                         ui.horizontal(|ui| {
                             let old = w.sheet;
                             ui.add_enabled_ui(w.draft.is_none(), |ui| {
-                                egui::ComboBox::from_id_salt(w.id)
-                                    .selected_text(&sheet.name)
-                                    .show_ui(ui, |ui| {
+                                let _ = crate::ui_kit::combo_box_custom(
+                                    ui,
+                                    ("wb_win_sheet", w.id),
+                                    &sheet.name,
+                                    148.0,
+                                    |ui, close| {
                                         for s in book.sheets.iter().filter(|s| !s.hidden) {
-                                            ui.selectable_value(&mut w.sheet, s.identity, &s.name);
+                                            if crate::ui_kit::combo_option_row(
+                                                ui,
+                                                &s.name,
+                                                w.sheet == s.identity,
+                                                136.0,
+                                            )
+                                            .clicked()
+                                            {
+                                                w.sheet = s.identity;
+                                                *close = true;
+                                            }
                                         }
-                                    });
+                                    },
+                                );
                             });
                             if old != w.sheet {
                                 w.selected = (0, 0);
@@ -238,7 +265,10 @@ impl SheetApp {
                             }
                         });
                         if !w.notice.is_empty() {
-                            ui.label(&w.notice);
+                            ui.label(
+                                egui::RichText::new(&w.notice)
+                                    .color(crate::theme::palette().warn_fg),
+                            );
                         }
                         if w.sheet == sheet.identity {
                             let canvas = w.canvas.get_or_insert_with(|| {
@@ -603,8 +633,9 @@ impl SheetApp {
             // Keep wheel scrolling responsive when another quadrant has keyboard focus.
             panes.offsets[i] = self.interaction.scroll_target.take().unwrap_or(self.doc.view.scroll);
         }
+        let split_bar_col = crate::theme::palette().card_border;
         for bar in bars {
-            ui.painter().rect_filled(bar, 0., Color32::from_gray(160));
+            ui.painter().rect_filled(bar, 0., split_bar_col);
         }
         self.doc.view.scroll = panes.offsets[panes.active];
         self.doc.view.split_scroll = panes.offsets[0];

@@ -28,7 +28,7 @@ fn file_candidates(name: &str) -> Vec<&'static str> {
         "宋体" | "simsun" | "新宋体" | "nsimsun" | "思源宋体" | "notoserifsc" | "sourcehanserifsc" => {
             vec!["simsun.ttc", "simsunb.ttf"]
         }
-        "微软雅黑" | "microsoftyahei" | "microsoftyaheiui" => vec!["msyh.ttc", "msyhbd.ttc"],
+        "微软雅黑" | "microsoftyahei" | "microsoftyaheiui" => vec!["msyh.ttc"],
         "黑体" | "simhei" => vec!["simhei.ttf"],
         "楷体" | "楷体_gb2312" | "kaiti" => vec!["simkai.ttf"],
         "仿宋" | "fangsong" => vec!["simfang.ttf"],

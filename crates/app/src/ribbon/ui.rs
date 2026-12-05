@@ -51,11 +51,37 @@ pub fn tab_file(app: &mut SheetApp, ui: &mut egui::Ui) {
         crate::theme::palette().accent,
     );
     if let Some(ch) = keytip_ch {
+        let pal = crate::theme::palette();
         let r = resp.rect;
-        let b = Rect::from_center_size(egui::pos2(r.center().x, r.top() + 7.0), Vec2::new(15.0, 14.0));
-        ui.painter().rect_filled(b, 2.0, Color32::from_rgb(68, 68, 68));
+        let b = Rect::from_center_size(
+            egui::pos2(r.center().x, r.bottom() - 3.0),
+            Vec2::new(16.0, 14.0),
+        );
+        let fill = if pal.theme == crate::theme::AppTheme::HighContrast {
+            pal.text
+        } else {
+            Color32::from_rgb(38, 43, 52)
+        };
+        let ink = if pal.theme == crate::theme::AppTheme::HighContrast {
+            pal.page_bg
+        } else {
+            Color32::WHITE
+        };
+        ui.painter().rect(
+            b,
+            3.0,
+            fill,
+            egui::Stroke::new(1.0_f32, pal.card_border),
+            egui::StrokeKind::Inside,
+        );
         let mut buf = [0u8; 4];
-        ui.painter().text(b.center(), Align2::CENTER_CENTER, ch.encode_utf8(&mut buf), FontId::proportional(11.0), Color32::WHITE);
+        ui.painter().text(
+            b.center(),
+            Align2::CENTER_CENTER,
+            ch.encode_utf8(&mut buf),
+            FontId::proportional(10.0),
+            ink,
+        );
     }
     if resp.clicked() {
         app.chrome.file_menu_anchor = Some(resp.rect.left_bottom());
@@ -139,10 +165,30 @@ pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
         ui_kit::tab_focus_ring(ui, &resp, resp.rect.shrink2(Vec2::new(2.0, 3.0)), 5.0, active);
         if app.chrome.keytips && app.chrome.keytip_tab.is_none() {
             if let Some(ch) = tab.keytip.chars().next() {
-                let b = Rect::from_center_size(egui::pos2(resp.rect.center().x, resp.rect.top() + 7.0), Vec2::new(15.0, 14.0));
-                ui.painter().rect_filled(b, 2.0, Color32::from_gray(68));
+                let pal = crate::theme::palette();
+                let b = Rect::from_center_size(
+                    egui::pos2(resp.rect.center().x, resp.rect.bottom() - 3.0),
+                    Vec2::new(16.0, 14.0),
+                );
+                let fill = if pal.theme == crate::theme::AppTheme::HighContrast {
+                    pal.text
+                } else {
+                    Color32::from_rgb(38, 43, 52)
+                };
+                let ink = if pal.theme == crate::theme::AppTheme::HighContrast {
+                    pal.page_bg
+                } else {
+                    Color32::WHITE
+                };
+                ui.painter().rect(
+                    b,
+                    3.0,
+                    fill,
+                    egui::Stroke::new(1.0_f32, pal.card_border),
+                    egui::StrokeKind::Inside,
+                );
                 let mut buf = [0u8; 4];
-                ui.painter().text(b.center(), Align2::CENTER_CENTER, ch.encode_utf8(&mut buf), FontId::proportional(11.0), Color32::WHITE);
+                ui.painter().text(b.center(), Align2::CENTER_CENTER, ch.encode_utf8(&mut buf), FontId::proportional(10.0), ink);
             }
         }
         if resp.clicked() {
@@ -156,28 +202,14 @@ pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
             select_tab(app, i, collapse);
         }
     }
-    // WPS 风格上下文分组顶栏条：「透视表分析 + 透视表设计」共用上方强调顶条与角标
+    // 上下文分组顶部细强调条（「透视表分析 + 透视表设计」共用上方强调顶条，不压字）
     if let Some(cr) = pivot_ctx_rect {
         let pal = crate::theme::palette();
         let bar = Rect::from_min_max(
-            egui::pos2(cr.left() + 2.0, cr.top()),
-            egui::pos2(cr.right() - 2.0, cr.top() + 2.5),
+            egui::pos2(cr.left() + 4.0, cr.top()),
+            egui::pos2(cr.right() - 4.0, cr.top() + 2.5),
         );
-        ui.painter().rect_filled(bar, 1.0, pal.accent);
-        if cr.width() >= 120.0 {
-            let tag_rect = Rect::from_center_size(
-                egui::pos2(cr.center().x, cr.top() + 1.5),
-                Vec2::new(78.0, 11.0),
-            );
-            ui.painter().rect_filled(tag_rect, 2.0, pal.accent);
-            ui.painter().text(
-                tag_rect.center(),
-                Align2::CENTER_CENTER,
-                "数据透视表工具",
-                FontId::proportional(8.5),
-                pal.on_accent(),
-            );
-        }
+        ui.painter().rect_filled(bar, 1.25, pal.accent);
     }
     let menu_id = ui.make_persistent_id("tab_overflow");
     if hidden.is_empty() {
@@ -396,17 +428,19 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
                 collapsed_started = true;
             }
             if avail - used >= 92.0 {
-                menu_chevron(ui, &g.label, |ui| {
+                let x0 = ui.cursor().min.x;
+                let g_icon = first_group_icon(&g.children);
+                menu_chevron(ui, &g.label, g_icon, |ui| {
                     nodes(app, ui, rc, &g.children);
                 });
-                used += 84.0;
+                used += (ui.cursor().min.x - x0).max(52.0);
                 i += 1;
                 continue;
             }
             // 连「组名 ▾」都放不下：剩下的组统一进「更多」。
             // 极端窄（首组就超宽）时把「更多」钉在裁切区右侧，别让它画到窗口外。
             let mut more = |ui: &mut egui::Ui| {
-                menu_chevron(ui, "更多", |ui| {
+                menu_chevron(ui, "更多", Icon::PivotOptions, |ui| {
                     for h in &tab.groups[i..] {
                         ui.menu_button(&h.label, |ui| {
                             nodes(app, ui, rc, &h.children);
@@ -415,12 +449,12 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
                 });
             };
             let clip = ui.clip_rect();
-            if clip.right() - ui.cursor().min.x >= 60.0 {
+            if clip.right() - ui.cursor().min.x >= 56.0 {
                 more(ui);
             } else {
                 let rect = egui::Rect::from_min_size(
-                    egui::pos2((clip.right() - 58.0).max(clip.left()), ui.cursor().min.y + 16.0),
-                    egui::Vec2::new(56.0, 24.0),
+                    egui::pos2((clip.right() - 56.0).max(clip.left()), ui.cursor().min.y),
+                    egui::Vec2::new(54.0, 76.0),
                 );
                 ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| more(ui));
             }
@@ -480,7 +514,7 @@ fn draw_pivot_style_swatch(
     let p = pivot_style_palette(Some(ooxml_name), PivotStyleTheme::Blue);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let painter = ui.painter();
-    let bg = Color32::WHITE;
+    let bg = if pal.theme.is_dark() { pal.card_bg } else { Color32::WHITE };
     let hdr = Color32::from_rgb(p.header_bg[0], p.header_bg[1], p.header_bg[2]);
     let band = Color32::from_rgb(p.banded_bg[0], p.banded_bg[1], p.banded_bg[2]);
     let tot = Color32::from_rgb(p.grand_bg[0], p.grand_bg[1], p.grand_bg[2]);
@@ -573,31 +607,73 @@ fn draw_pivot_style_gallery_group(app: &mut SheetApp, ui: &mut egui::Ui) {
                 });
             });
 
-        ui.menu_button("▾", |ui| {
-            ui.set_min_width(350.0);
-            for &(cat_id, cat_title) in &[(0u8, "浅色（Light）"), (1u8, "中等深浅（Medium）"), (2u8, "深色（Dark）")] {
-                ui.label(egui::RichText::new(cat_title).strong().size(11.5).color(pal.text_weak));
-                ui.add_space(2.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                    for preset in PIVOT_STYLE_GALLERY.iter().filter(|p| p.group == cat_id) {
-                        let active = cur_name.eq_ignore_ascii_case(preset.ooxml_name);
-                        if draw_pivot_style_swatch(ui, preset.ooxml_name, preset.label, active, Vec2::new(44.0, 34.0)).clicked() {
-                            picked = Some(preset.ooxml_name.to_string());
-                            ui.close_menu();
+        let pop_id = ui.make_persistent_id("pivot_style_gallery_pop");
+        let pass_id = pop_id.with("pass");
+        let (btn_r, btn_resp) = ui.allocate_exact_size(Vec2::new(22.0, 44.0), Sense::click());
+        let is_open = ui.memory(|m| m.is_popup_open(pop_id));
+        let hov = ui_kit::anim_hover(ui.ctx(), btn_resp.id.with("hov"), btn_resp.hovered() || is_open);
+        ui.painter().rect(
+            btn_r,
+            4.0,
+            ui_kit::lerp_color(pal.page_bg, pal.hover, hov),
+            egui::Stroke::new(1.0_f32, if is_open { pal.accent } else { pal.card_border }),
+            egui::StrokeKind::Inside,
+        );
+        ui_kit::caret(ui, btn_r.center(), pal.text_weak);
+        ui_kit::a11y_name(&btn_resp, "更多透视表样式", true, Some(is_open));
+        ui_kit::focus_ring(ui, &btn_resp, btn_r, 4.0);
+        if btn_resp
+            .on_hover_text("展开全部 21 套数据透视表内置样式（浅色 / 中等深浅 / 深色）")
+            .clicked()
+        {
+            ui.memory_mut(|m| m.toggle_popup(pop_id));
+            ui_kit::clear_popup_dismiss_pass(ui.ctx(), pass_id);
+        }
+        if ui.memory(|m| m.is_popup_open(pop_id)) {
+            let screen = ui.ctx().screen_rect();
+            let pop_w = 372.0;
+            let px = btn_r.left().clamp(screen.left() + 6.0, (screen.right() - pop_w - 6.0).max(6.0));
+            let py = (btn_r.bottom() + 4.0).min((screen.bottom() - 260.0).max(6.0));
+            let mut close_now = false;
+            let area = egui::Area::new(pop_id.with("area"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(px, py))
+                .show(ui.ctx(), |ui| {
+                    ui_kit::popup_frame(ui.style()).show(ui, |ui| {
+                        ui.set_width(pop_w - 12.0);
+                        for &(cat_id, cat_title) in &[(0u8, "浅色（Light）"), (1u8, "中等深浅（Medium）"), (2u8, "深色（Dark）")] {
+                            ui.label(
+                                egui::RichText::new(cat_title)
+                                    .font(ui_kit::medium_in(ui.ctx(), 12.0))
+                                    .color(pal.text_weak),
+                            );
+                            ui.add_space(2.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                                for preset in PIVOT_STYLE_GALLERY.iter().filter(|p| p.group == cat_id) {
+                                    let active = cur_name.eq_ignore_ascii_case(preset.ooxml_name);
+                                    if draw_pivot_style_swatch(ui, preset.ooxml_name, preset.label, active, Vec2::new(44.0, 34.0)).clicked() {
+                                        picked = Some(preset.ooxml_name.to_string());
+                                        close_now = true;
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
                         }
-                    }
+                        ui.separator();
+                        if ui_kit::secondary_button(ui, "清除样式（无底纹极简线）").clicked() {
+                            clear_style = true;
+                            close_now = true;
+                        }
+                    });
                 });
-                ui.add_space(6.0);
+            if close_now || ui_kit::should_dismiss_popup(ui.ctx(), pass_id, &[btn_r, area.response.rect]) {
+                ui.memory_mut(|m| m.close_popup());
+                ui_kit::clear_popup_dismiss_pass(ui.ctx(), pass_id);
             }
-            ui.separator();
-            if ui.button("清除样式（无底纹极简线）").clicked() {
-                clear_style = true;
-                ui.close_menu();
-            }
-        })
-        .response
-        .on_hover_text("展开全部 21 套数据透视表内置样式（浅色 / 中等深浅 / 深色）");
+        } else {
+            ui_kit::clear_popup_dismiss_pass(ui.ctx(), pass_id);
+        }
     });
 
     if let Some(name) = picked {
@@ -665,10 +741,15 @@ fn node_mid(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, n: &N
         }
         Node::Box { vertical, top, gap, children } => {
             if *vertical {
+                let (eff_top, eff_gap) = if *top == 0.0 && children.len() == 2 {
+                    (10.0, (*gap).max(6.0))
+                } else {
+                    (*top, *gap)
+                };
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = *gap;
-                    if *top > 0.0 {
-                        ui.add_space(*top);
+                    ui.spacing_mut().item_spacing.y = eff_gap;
+                    if eff_top > 0.0 {
+                        ui.add_space(eff_top);
                     }
                     nodes_auto(app, ui, rc, children);
                 });
@@ -905,10 +986,15 @@ fn node(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, n: &Node)
             children,
         } => {
             if *vertical {
+                let (eff_top, eff_gap) = if *top == 0.0 && children.len() == 2 {
+                    (10.0, (*gap).max(6.0))
+                } else {
+                    (*top, *gap)
+                };
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = *gap;
-                    if *top > 0.0 {
-                        ui.add_space(*top);
+                    ui.spacing_mut().item_spacing.y = eff_gap;
+                    if eff_top > 0.0 {
+                        ui.add_space(eff_top);
                     }
                     nodes(app, ui, rc, children);
                 });
@@ -972,19 +1058,35 @@ fn draw_keytip(ui: &egui::Ui, key: &str, rect: Rect) {
     if crate::debug_flags::keytip_log() {
         eprintln!("[keytip] draw {key} at {rect:?}");
     }
-    let w = (key.chars().count() as f32 * 6.0 + 6.0).max(15.0);
+    let pal = crate::theme::palette();
+    let w = (key.chars().count() as f32 * 6.5 + 7.0).max(16.0);
     let b = Rect::from_min_size(
-        egui::pos2(rect.right() - w - 2.0, rect.top() + 2.0),
+        egui::pos2(rect.right() - w - 1.0, rect.bottom() - 13.0),
         Vec2::new(w, 14.0),
     );
-    ui.painter()
-        .rect_filled(b, 2.0, Color32::from_rgb(68, 68, 68));
+    let fill = if pal.theme == crate::theme::AppTheme::HighContrast {
+        pal.text
+    } else {
+        Color32::from_rgb(38, 43, 52)
+    };
+    let ink = if pal.theme == crate::theme::AppTheme::HighContrast {
+        pal.page_bg
+    } else {
+        Color32::WHITE
+    };
+    ui.painter().rect(
+        b,
+        3.0,
+        fill,
+        egui::Stroke::new(1.0_f32, pal.card_border),
+        egui::StrokeKind::Inside,
+    );
     ui.painter().text(
         b.center(),
         Align2::CENTER_CENTER,
         key,
-        FontId::proportional(11.0),
-        Color32::WHITE,
+        FontId::proportional(10.0),
+        ink,
     );
 }
 
@@ -1168,7 +1270,7 @@ fn split_a11y(
             }
         }
         Size::Normal => {
-            let aw = ctl.arrow.unwrap_or(24.0).max(24.0);
+            let aw = ctl.arrow.unwrap_or(14.0).max(14.0);
             let (mr, ar) = ui
                 .horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
@@ -1212,6 +1314,23 @@ fn split_a11y(
                             r
                         })
                         .inner;
+                    if enabled && (main.inner.hovered() || ar.hovered()) {
+                        let pair_rect = main.inner.rect.union(ar.rect);
+                        let pal = crate::theme::palette();
+                        ui.painter().rect_stroke(
+                            pair_rect,
+                            4.0,
+                            egui::Stroke::new(1.0_f32, pal.card_border),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(ar.rect.left(), pair_rect.top() + 3.0),
+                                egui::pos2(ar.rect.left(), pair_rect.bottom() - 3.0),
+                            ],
+                            egui::Stroke::new(1.0_f32, pal.card_border),
+                        );
+                    }
                     (main.inner, ar)
                 })
                 .inner;
@@ -1287,24 +1406,65 @@ fn menu_a11y(
     if ctl.size == Size::Large {
         let galley = (!label.is_empty()).then(|| layout_text(ui, label, 12.0));
         let tw = galley.as_ref().map(|g| g.size().x).unwrap_or(0.0);
-        let min_large = if a11y_full.is_some() { 46.0 } else { 62.0 };
+        let min_large = if a11y_full.is_some() { 46.0 } else { 58.0 };
         let w = ctl.width.unwrap_or(min_large).max(tw + 14.0);
         let ic = icon.unwrap_or(Icon::Grid);
-        let (r, ar) = ui.add_enabled_ui(enabled, |ui| {
-            ui_kit::big_sized_split_galley(ui, ic, galley, Vec2::new(w, 76.0))
+        let r = ui.add_enabled_ui(enabled, |ui| {
+            let resp = if ctl.id == "InsertShapesMenu" {
+                let pal = crate::theme::palette();
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 76.0), Sense::click());
+                let bg = ui_kit::anim_state_bg(
+                    ui.ctx(),
+                    resp.id,
+                    enabled,
+                    false,
+                    resp.hovered(),
+                    resp.is_pointer_button_down_on(),
+                    pal.theme.is_dark(),
+                );
+                if bg != Color32::TRANSPARENT {
+                    ui.painter().rect_filled(rect, 5.0, bg);
+                }
+                ui_kit::focus_ring(ui, &resp, rect, 5.0);
+                let col = if enabled { pal.text } else { ui_kit::disabled_color(pal) };
+                let icon_rect = Rect::from_center_size(
+                    egui::pos2(rect.center().x, rect.top() + 22.0),
+                    Vec2::splat(26.0),
+                );
+                crate::ui_icons::draw_shapes_vector(ui.painter(), icon_rect, col);
+                if let Some(g) = galley {
+                    let pos = Align2::CENTER_CENTER
+                        .anchor_size(egui::pos2(rect.center().x, rect.bottom() - 23.0), g.size())
+                        .min;
+                    ui.painter().galley(pos, g, col);
+                }
+                ui_kit::caret(
+                    ui,
+                    egui::pos2(rect.center().x, rect.bottom() - 8.5),
+                    if enabled { pal.text_weak } else { ui_kit::disabled_color(pal) },
+                );
+                resp
+            } else {
+                ui_kit::big_sized_menu_galley(ui, ic, galley, Vec2::new(w, 76.0))
+            };
+            attach_lazy_tip(resp, st.tip.as_deref(), ctl)
         }).inner;
         if rc.a11y {
             let a11y_lbl = a11y_full.unwrap_or(label);
-            let mut main = r.rect;
-            main.max.y = main.max.y.min(ar.rect.top());
-            ui_kit::a11y_name_rect(&r, a11y_lbl, enabled, main, ui.ctx());
-            ui_kit::a11y_name(&ar, &format!("{a11y_lbl} 选项"), enabled, None);
+            ui_kit::a11y_name(&r, a11y_lbl, enabled, None);
         }
-        if (r.clicked() || ar.clicked()) && enabled {
+        if app.chrome.keytips && app.chrome.keytip_tab.is_some() && enabled {
+            if let Some(k) = &ctl.keytip {
+                if app.chrome.keytip_prefix.is_empty() || k.starts_with(&app.chrome.keytip_prefix) {
+                    draw_keytip(ui, k, r.rect);
+                }
+            }
+        }
+        if r.clicked() && enabled {
             app.chrome.ribbon_sub = None;
             app.chrome.ribbon_popup = Some(Popup {
                 kind: PopupKind::Menu(menu_def.clone()),
-                pos: egui::pos2(ar.rect.left(), ar.rect.bottom()),
+                pos: r.rect.left_bottom(),
                 opened_at: ui.input(|i| i.time),
             });
         }
@@ -1362,6 +1522,13 @@ fn menu_a11y(
         ui_kit::a11y_name(&clicked.inner, name, enabled, None);
     }
     ui_kit::focus_ring(ui, &clicked.inner, clicked.inner.rect, 4.0);
+    if app.chrome.keytips && app.chrome.keytip_tab.is_some() && enabled {
+        if let Some(k) = &ctl.keytip {
+            if app.chrome.keytip_prefix.is_empty() || k.starts_with(&app.chrome.keytip_prefix) {
+                draw_keytip(ui, k, clicked.inner.rect);
+            }
+        }
+    }
     if clicked.inner.clicked() {
         app.chrome.ribbon_sub = None;
         app.chrome.ribbon_popup = Some(Popup {
@@ -1452,6 +1619,13 @@ fn dropdown(
         };
         ui_kit::a11y_name(&clicked.inner, &name, enabled, None);
     }
+    if app.chrome.keytips && app.chrome.keytip_tab.is_some() && enabled {
+        if let Some(k) = &c.keytip {
+            if app.chrome.keytip_prefix.is_empty() || k.starts_with(&app.chrome.keytip_prefix) {
+                draw_keytip(ui, k, clicked.inner.rect);
+            }
+        }
+    }
     if clicked.inner.clicked() {
         app.chrome.ribbon_sub = None;
         app.chrome.ribbon_popup = Some(Popup {
@@ -1488,7 +1662,7 @@ fn combo(
     let enabled = on_enabled(c, &st);
     let clicked = ui.add_enabled_ui(enabled, |ui| {
         let w = c.width.unwrap_or(width).max(52.0);
-        let (rect, r) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click());
+        let (rect, r) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::click());
         let pal = crate::theme::palette();
         paint_value_selector(ui, &r, app.chrome.ribbon_popup.as_ref());
         let dis = ui_kit::disabled_color(pal);
@@ -1515,6 +1689,13 @@ fn combo(
             format!("{cur}，{tip}")
         };
         ui_kit::a11y_name(&clicked.inner, &name, enabled, None);
+    }
+    if app.chrome.keytips && app.chrome.keytip_tab.is_some() && enabled {
+        if let Some(k) = &c.keytip {
+            if app.chrome.keytip_prefix.is_empty() || k.starts_with(&app.chrome.keytip_prefix) {
+                draw_keytip(ui, k, clicked.inner.rect);
+            }
+        }
     }
     if clicked.inner.clicked() {
         app.chrome.ribbon_sub = None;
@@ -1620,9 +1801,9 @@ fn label(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, l: &Labe
     }
 
     if let Some(w) = l.width {
-        // 页面布局那三行「宽度:/高度:/缩放:」是定宽标签 + 定宽下拉
+        // 页面布局那三行「宽度:/高度:/缩放:」是定宽标签 + 定宽下拉（统一 24px 行高）
         ui.add_sized(
-            [w, 21.0],
+            [w, 24.0],
             egui::Label::new(egui::RichText::new(text).size(l.size)),
         );
         return;
@@ -1799,19 +1980,26 @@ fn popup_menu_row(
                 egui::pos2(rect.left() + 15.0, rect.center().y),
                 Vec2::new(13.0, 13.0),
             );
-            ui.painter().rect_filled(sw, 2.5, rgb);
+            let is_none = label == "无颜色" || rgb == Color32::TRANSPARENT;
+            ui.painter().rect_filled(sw, 2.5, if is_none { pal.card_bg } else { rgb });
             ui.painter().rect_stroke(
                 sw,
                 2.5,
-                egui::Stroke::new(1.0, Color32::from_rgb(160, 170, 184)),
+                egui::Stroke::new(1.0, pal.card_border),
                 egui::StrokeKind::Inside,
             );
+            if is_none {
+                ui.painter().line_segment(
+                    [sw.left_bottom(), sw.right_top()],
+                    egui::Stroke::new(1.2, pal.err_fg),
+                );
+            }
         } else if let Some(ic) = icon {
             let ir = Rect::from_center_size(
                 egui::pos2(rect.left() + 15.0, rect.center().y),
                 Vec2::splat(16.0),
             );
-            crate::ui_icons::draw_excel(ui.painter(), ir, ic, dis, enabled);
+            crate::ui_icons::draw_excel(ui.painter(), ir, ic, if enabled { pal.text } else { dis }, enabled);
         }
     }
     let lpos = Align2::LEFT_CENTER
@@ -1898,7 +2086,7 @@ fn paste_visual_grid(
                     ui.painter(),
                     Rect::from_center_size(tr.center(), Vec2::splat(19.0)),
                     ic,
-                    ui_kit::disabled_color(pal),
+                    if paste_on { pal.text } else { ui_kit::disabled_color(pal) },
                     paste_on,
                 );
                 ui_kit::a11y_name(&resp, &format!("快捷：{tip}"), paste_on, None);
@@ -1934,7 +2122,7 @@ fn border_preset_icon(ui: &egui::Ui, row: Rect, action: &str) {
                 (cell.left_top(),cell.right_top()), (cell.left_bottom(),cell.right_bottom()),
             ].into_iter().zip(edges) {
                 let id = style.unwrap_or(0);
-                let color = if id == 0 { Color32::from_gray(172) } else { fg };
+                let color = if id == 0 { crate::theme::palette().text_muted } else { fg };
                 crate::border_lines::paint(ui.painter(), a, b, if id == 0 { 6 } else { id }, color, 0.8);
             }
         }
@@ -2614,12 +2802,19 @@ fn slider(
         return;
     }
     let mut z = app.doc.view.zoom;
-    ui.spacing_mut().slider_width = c.width.unwrap_or(120.0);
-    let r = ui.add_enabled(
-        on_enabled(c, &st),
-        egui::Slider::new(&mut z, min..=max).show_value(false),
-    );
-    if r.changed() {
+    let enabled = on_enabled(c, &st);
+    let changed = ui
+        .add_enabled_ui(enabled, |ui| {
+            ui_kit::vector_zoom_slider(
+                ui,
+                ("ribbon_slider", &c.id),
+                &mut z,
+                c.width.unwrap_or(104.0),
+                "视图缩放百分比",
+            )
+        })
+        .inner;
+    if changed {
         app.set_zoom_interactive(z.clamp(min, max), ui.ctx());
     }
 }
@@ -2658,37 +2853,44 @@ fn gallery(
         let bg = if resp.hovered() { bg.gamma_multiply(0.94) } else { bg };
         ui.painter().rect(
             r,
-            2.0,
+            3.0,
             bg,
-            egui::Stroke::new(1.0, pal.card_border),
+            egui::Stroke::new(1.0, if resp.hovered() { pal.accent } else { pal.card_border }),
             egui::StrokeKind::Inside,
         );
-        // 像 Excel 的样式缩略图：一块样例底纹 + Aa + 两条模拟网格线
         if bg != Color32::WHITE {
-            let band = Rect::from_min_max(r.min, egui::pos2(r.right(), r.top() + 6.0));
+            let band = Rect::from_min_max(r.min, egui::pos2(r.right(), r.top() + 5.0));
             ui.painter().rect_filled(band, 0.0, bg.gamma_multiply(0.85));
         }
-        let pos = egui::pos2(r.center().x, r.top() + 22.0);
+        let pos = egui::pos2(r.center().x, r.top() + 21.0);
         let font = if bold {
             ui_kit::ui_bold_in(ui.ctx(), 13.0)
         } else {
             FontId::proportional(12.0)
         };
         ui.painter().text(pos, Align2::CENTER_CENTER, "Aa", font, fg);
-        let line = egui::Stroke::new(1.0, pal.chrome_separator());
-        for k in 0..2 {
-            let y = r.top() + 40.0 + k as f32 * 9.0;
-            ui.painter().line_segment(
-                [egui::pos2(r.left() + 6.0, y), egui::pos2(r.right() - 6.0, y)],
-                line,
-            );
-        }
+        let line = egui::Stroke::new(1.0, Color32::from_black_alpha(26));
+        let y_line = r.top() + 36.0;
+        ui.painter().line_segment(
+            [egui::pos2(r.left() + 6.0, y_line), egui::pos2(r.right() - 6.0, y_line)],
+            line,
+        );
+        // 底部主题自适应名称条，保证浅色/深色/高对比主题下样式名始终清晰可读
+        let cap_rect = Rect::from_min_max(
+            egui::pos2(r.left() + 1.0, r.bottom() - 18.0),
+            egui::pos2(r.right() - 1.0, r.bottom() - 1.0),
+        );
+        ui.painter().rect_filled(
+            cap_rect,
+            egui::CornerRadius { nw: 0, ne: 0, sw: 2, se: 2 },
+            pal.card_bg,
+        );
         ui.painter().text(
-            egui::pos2(r.center().x, r.bottom() - 8.0),
+            cap_rect.center(),
             Align2::CENTER_CENTER,
             &it.label,
             FontId::proportional(11.0),
-            pal.text_weak,
+            pal.text,
         );
         if resp.clicked() && enabled {
             fire = Some(it.id.clone());
@@ -2716,6 +2918,13 @@ fn gallery(
         egui::pos2(rect.right() - arrow_w / 2.0, rect.center().y),
         ui.visuals().text_color(),
     );
+    if app.chrome.keytips && app.chrome.keytip_tab.is_some() && enabled {
+        if let Some(k) = &c.keytip {
+            if app.chrome.keytip_prefix.is_empty() || k.starts_with(&app.chrome.keytip_prefix) {
+                draw_keytip(ui, k, arrow_rect);
+            }
+        }
+    }
     if ar.clicked() && enabled {
         app.chrome.ribbon_sub = None;
         app.chrome.ribbon_popup = Some(Popup {
@@ -2729,32 +2938,67 @@ fn gallery(
     }
 }
 
-/// 「组名 ▾」「更多 ▾」折叠按钮。内嵌字体子集里没有 U+25BE，直接写「▾」会显示成方块，
-/// 所以文字后面留空，再手画一个和「单元格样式」下拉同款的 V 形箭头。
-fn menu_chevron(ui: &mut egui::Ui, label: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
-    let mut bounds = ui.available_rect_before_wrap();
-    if bounds.height() >= 48.0 {
-        bounds.min.y += 16.0;
+fn first_group_icon(nodes: &[Node]) -> Icon {
+    for n in nodes {
+        match n {
+            Node::Button(c) | Node::Toggle(c) | Node::Split { ctl: c, .. } | Node::DropDown { ctl: c, .. } | Node::Gallery { ctl: c, .. } => {
+                if let Some(ic) = c.image.as_deref().and_then(icon_of) {
+                    return ic;
+                }
+            }
+            Node::Menu(m) => {
+                if let Some(ic) = m.ctl.image.as_deref().and_then(icon_of) {
+                    return ic;
+                }
+            }
+            Node::Box { children, .. } => {
+                let ic = first_group_icon(children);
+                if ic != Icon::Grid {
+                    return ic;
+                }
+            }
+            _ => {}
+        }
     }
-    bounds.max.y = bounds.top() + 24.0;
-    let mut row = ui.new_child(egui::UiBuilder::new().id_salt("collapsed_groups").max_rect(bounds)
-        .layout(egui::Layout::left_to_right(egui::Align::Center)));
-    row.spacing_mut().interact_size.y = 24.0;
-    let pal = crate::theme::palette();
-    if pal.theme != crate::theme::AppTheme::HighContrast {
-        let inactive = &mut row.visuals_mut().widgets.inactive;
-        inactive.weak_bg_fill = Color32::TRANSPARENT;
-        inactive.bg_stroke = egui::Stroke::NONE;
-    }
-    let response = row.menu_button(format!("{label}    "), add_contents).response;
-    let rect = response.rect;
-    ui_kit::focus_ring(&row, &response, rect, 4.0);
-    ui_kit::caret(&mut row, egui::pos2(rect.right() - 9.0, rect.center().y), pal.text_weak);
-    ui.advance_cursor_after_rect(rect);
+    Icon::Grid
 }
 
-/// 紧凑模式的样式库：整条 349px 的缩略图放不下时，收成与「条件格式 / 套用表格格式」同高的
-/// 76px 大号拆分按钮（不再是一条悬浮在顶边的 24px 裸文字按钮），三枚样式命令整齐并排。
+/// 窄屏整组折叠按钮：完整 76px 高大图标 + 组名 + 下拉箭头（与其余大按钮视觉等高，实测前进宽度）。
+fn menu_chevron(ui: &mut egui::Ui, label: &str, icon: Icon, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let pop_id = ui.make_persistent_id(("ribbon_collapsed_grp", label));
+    let pass_id = pop_id.with("pass");
+    let galley = layout_text(ui, label, 12.0);
+    let w = (galley.size().x + 16.0).max(52.0);
+    let resp = ui_kit::big_sized_menu_galley(ui, icon, Some(galley), Vec2::new(w, 76.0));
+    ui_kit::a11y_name(&resp, label, true, None);
+    if resp.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(pop_id));
+        ui_kit::clear_popup_dismiss_pass(ui.ctx(), pass_id);
+    }
+    if ui.memory(|m| m.is_popup_open(pop_id)) {
+        let screen = ui.ctx().screen_rect();
+        let px = resp.rect.left().clamp(screen.left() + 6.0, (screen.right() - 260.0).max(6.0));
+        let py = resp.rect.bottom() + 4.0;
+        let area = egui::Area::new(pop_id.with("area"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(px, py))
+            .show(ui.ctx(), |ui| {
+                ui_kit::popup_frame(ui.style()).show(ui, |ui| {
+                    ui.horizontal_top(|ui| {
+                        add_contents(ui);
+                    });
+                });
+            });
+        if ui_kit::should_dismiss_popup(ui.ctx(), pass_id, &[resp.rect, area.response.rect]) {
+            ui.memory_mut(|m| m.close_popup());
+            ui_kit::clear_popup_dismiss_pass(ui.ctx(), pass_id);
+        }
+    } else {
+        ui_kit::clear_popup_dismiss_pass(ui.ctx(), pass_id);
+    }
+}
+
+/// 紧凑模式的样式库：整条 349px 的缩略图放不下时，收成 76px 纯菜单大按钮（不画虚假拆分横线）。
 fn gallery_compact(
     app: &mut SheetApp,
     ui: &mut egui::Ui,
@@ -2779,24 +3023,29 @@ fn gallery_compact(
     };
     let enabled = on_enabled(c, &st);
     let ic = c.image.as_deref().and_then(icon_of).unwrap_or(Icon::CellStyle);
-    let (r, ar) = ui
+    let r = ui
         .add_enabled_ui(enabled, |ui| {
             let galley = layout_text(ui, vis_label, 12.0);
             let w = (galley.size().x + 14.0).max(if vis_label != full_label { 46.0 } else { 62.0 });
-            ui_kit::big_sized_split_galley(ui, ic, Some(galley), Vec2::new(w, 76.0))
+            let resp = ui_kit::big_sized_menu_galley(ui, ic, Some(galley), Vec2::new(w, 76.0));
+            attach_lazy_tip(resp, st.tip.as_deref(), c)
         })
         .inner;
     if rc.a11y {
-        let mut main = r.rect;
-        main.max.y = main.max.y.min(ar.rect.top());
-        ui_kit::a11y_name_rect(&r, full_label, enabled, main, ui.ctx());
-        ui_kit::a11y_name(&ar, &format!("{full_label} 展开"), enabled, None);
+        ui_kit::a11y_name(&r, full_label, enabled, None);
     }
-    if (r.clicked() || ar.clicked()) && enabled {
+    if app.chrome.keytips && app.chrome.keytip_tab.is_some() && enabled {
+        if let Some(k) = &c.keytip {
+            if app.chrome.keytip_prefix.is_empty() || k.starts_with(&app.chrome.keytip_prefix) {
+                draw_keytip(ui, k, r.rect);
+            }
+        }
+    }
+    if r.clicked() && enabled {
         app.chrome.ribbon_sub = None;
         app.chrome.ribbon_popup = Some(Popup {
             kind: PopupKind::Items(items.to_vec()),
-            pos: egui::pos2(r.rect.left(), ar.rect.bottom()),
+            pos: r.rect.left_bottom(),
             opened_at: ui.input(|i| i.time),
         });
     }
@@ -3174,7 +3423,7 @@ mod compact_tests {
             };
             let main = button("填充颜色");
             let arrow = button("填充颜色 选项");
-            assert!(main.right() <= arrow.left() && arrow.width() >= 24.0 && arrow.height() >= 24.0);
+            assert!(main.right() <= arrow.left() && arrow.width() >= 14.0 && arrow.height() >= 24.0);
             let click = |app: &mut SheetApp, pos| {
                 for pressed in [true, false] {
                     frame(app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
@@ -3220,17 +3469,23 @@ mod compact_tests {
                     egui::Shape::Rect(r) if r.fill == fill && r.rect.height() >= 18.0 => Some(r.rect),
                     _ => None,
                 }).expect("the selected tab or its overflow trigger needs a full surface");
+                let has_accent_bar = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                    if r.fill == pal.accent && r.rect.width() >= 14.0 && r.rect.height() <= 2.5));
                 if width > 100.0 {
                     assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
                         if t.galley.job.text == label && t.override_text_color == Some(ink)
                         && selected.contains(t.pos + 0.5 * t.galley.size()))));
+                    assert_eq!(
+                        has_accent_bar,
+                        pal.theme != crate::theme::AppTheme::HighContrast,
+                        "active visible tab should paint bottom accent bar outside HighContrast"
+                    );
                 } else {
                     assert_eq!(selected.width(), 28.0);
                     assert!(out.platform_output.accesskit_update.unwrap().nodes.iter()
                         .any(|(_, node)| node.label() == Some(overflow_name.as_str())));
+                    assert!(!has_accent_bar, "overflow trigger uses full active surface without bottom bar");
                 }
-                assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
-                    if r.fill == pal.accent && r.rect.width() >= 14.0 && r.rect.height() <= 2.5)));
             }
         }
     }

@@ -187,7 +187,7 @@ fn command_search_exposes_later_matches_and_executes_the_current_input() {
         screen_rect: Some(screen), events, ..Default::default()
     }, |ctx| app.command_palette(ctx));
     let mut matches = palette::filter(&palette::entries(&app), "");
-    cmdusage::rank(&mut matches, &cmdusage::load());
+    palette::rank_entries(&mut matches, "", &cmdusage::load());
     let _ = frame(&mut app, vec![]);
     let _ = frame(&mut app, vec![]);
     for _ in 0..43 {
@@ -3115,7 +3115,10 @@ fn comments_phase2_sidebar_filter_reply_batch_ops_and_render() {
         collect_shape_texts_with_pos(std::slice::from_ref(&cs.shape), &mut items);
     }
     let joined: String = items.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
-    assert!(joined.contains("批注管理 (2)"), "侧边栏应显示批注总数:\n{joined}");
+    assert!(
+        joined.contains("批注管理") && joined.contains("2 条"),
+        "侧边栏应显示批注标题与总数:\n{joined}"
+    );
     assert!(joined.contains("A1往来差异") && joined.contains("B3需补发票"), "侧边栏应列出全部批注与线程:\n{joined}");
 
     // 行内快速回复（将传统批注平滑升级为线程）+ 单步撤销
@@ -3510,10 +3513,10 @@ fn comments_editor_window_width_stable_and_sidebar_close_no_tofu() {
         );
     }
 
-    // 定位标题「批注管理 (2)」同行最右侧的关闭按钮并点击验证可关闭面板
+    // 定位标题「批注管理」同行最右侧的关闭按钮并点击验证可关闭面板
     let hdr_pos = items
         .iter()
-        .find(|(t, _)| t.contains("批注管理 (2)"))
+        .find(|(t, _)| t == "批注管理")
         .map(|(_, p)| *p)
         .expect("侧边栏标题应可见");
     // 面板贴屏幕右侧（right margin=8，header inner_margin.x=12，24×24 按钮中心在 1440 - 8 - 12 - 12 = 1408）
@@ -3945,9 +3948,10 @@ fn shell_geometry_and_focus_anchors_align_across_themes_and_sizes() {
                     r.fill == pal.accent && r.rect.width() >= 14.0 && r.rect.height() <= 2.5
                 })
                 .count();
+            let expected_bars = if theme == theme::AppTheme::HighContrast { 0 } else { 2 };
             assert_eq!(
-                accent_bars, 0,
-                "expected NO green selection indicator bars at {w}x{h} ({theme:?}), got {accent_bars}"
+                accent_bars, expected_bars,
+                "expected {expected_bars} accent indicator bars (active Ribbon tab + active Sheet tab) at {w}x{h} ({theme:?}), got {accent_bars}"
             );
         }
     }

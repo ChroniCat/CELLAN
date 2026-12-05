@@ -1,7 +1,12 @@
 use super::*;
 
 impl SheetApp {
-    pub(crate) fn publish_grid_a11y(&mut self, ctx: &egui::Context, resp: &egui::Response) {
+    pub(super) fn publish_grid_a11y(
+        &mut self,
+        ctx: &egui::Context,
+        resp: &egui::Response,
+        view: &GridViewport<'_>,
+    ) {
         if !ui_kit::is_accesskit_active(ctx) {
             return;
         }
@@ -10,7 +15,7 @@ impl SheetApp {
         let (r0, r1n) = (r1.min(r2), r1.max(r2));
         let (c0, c1n) = (c1.min(c2), c1.max(c2));
         let selected = r >= r0 && r <= r1n && c >= c0 && c <= c1n;
-        let bounds = egui::accesskit::Rect {
+        let grid_bounds = egui::accesskit::Rect {
             x0: resp.rect.min.x as f64,
             y0: resp.rect.min.y as f64,
             x1: resp.rect.max.x as f64,
@@ -21,15 +26,62 @@ impl SheetApp {
         let sh = wb.sheet(si);
         let doc_gen = self.doc_gen;
         let wb_epoch = self.workspace.wb_epoch;
+        let protected = sh.protection.is_some();
+        self.caches.cf_inputs.merges.ensure(sh, doc_gen, wb_epoch);
+        let (mr1, mc1, mr2, mc2) = self
+            .caches.cf_inputs
+            .merges
+            .at(r, c)
+            .unwrap_or((r, c, r, c));
+        let raw_cell = Rect::from_min_max(
+            egui::pos2(view.x.position(mc1), view.y.position(mr1)),
+            egui::pos2(view.x.end_position(mc2), view.y.end_position(mr2)),
+        );
+        let content_clip = Rect::from_min_max(
+            egui::pos2(
+                if view.x.frozen_index > 0 && !view.split && mc1 >= view.x.frozen_index {
+                    view.x.body_start
+                } else {
+                    view.rect.min.x + view.header.x
+                },
+                if view.y.frozen_index > 0 && !view.split && mr1 >= view.y.frozen_index {
+                    view.y.body_start
+                } else {
+                    view.rect.min.y + view.header.y
+                },
+            ),
+            resp.rect.max,
+        )
+        .intersect(resp.rect);
+        let clamped_cell = if raw_cell.intersects(content_clip) {
+            raw_cell.intersect(content_clip)
+        } else {
+            let cx = raw_cell
+                .left()
+                .clamp(content_clip.left(), (content_clip.right() - 1.0).max(content_clip.left()));
+            let cy = raw_cell
+                .top()
+                .clamp(content_clip.top(), (content_clip.bottom() - 1.0).max(content_clip.top()));
+            Rect::from_min_size(egui::pos2(cx, cy), Vec2::splat(1.0)).intersect(resp.rect)
+        };
+        let cell_bounds = egui::accesskit::Rect {
+            x0: clamped_cell.min.x as f64,
+            y0: clamped_cell.min.y as f64,
+            x1: clamped_cell.max.x as f64,
+            y1: clamped_cell.max.y as f64,
+        };
         let cell_key = grid_render_cache::CellA11yKey {
             sheet_id: sh.identity,
             wb_epoch,
             doc_gen,
             cells: sh.cell_version().clone(),
+            style_rev: sh.display_style_revision(),
             merges_rev: sh.merges_revision(),
             row: r,
             col: c,
             selected,
+            protected,
+            date_system: wb.date_system,
             freeze: sh.freeze,
             hidden_rows_rev: sh.hidden_rows.revision(),
             hidden_rows_user_rev: sh.hidden_rows_user.revision(),
@@ -41,30 +93,31 @@ impl SheetApp {
             .as_ref()
             .is_some_and(|cached| cached.key == cell_key);
         if !cell_cache_hit {
-            self.caches.cf_inputs.merges.ensure(sh, doc_gen, wb_epoch);
             let addr = format!("{}{}", sheetcore::model::col_label(c), r + 1);
             let mut label = addr;
+            let st = wb.styles.get(sh.style_of(r, c));
+            let formula_hidden = protected && st.hidden;
             if let Some(cell) = sh.get(r, c) {
-                let text = match &cell.value {
-                    sheetcore::Value::Number(n) => {
-                        if n.fract() == 0.0 && n.abs() < 1e15 {
-                            format!("{}", *n as i64)
-                        } else {
-                            format!("{n}")
+                let text = if matches!(cell.value, sheetcore::Value::Empty) {
+                    String::new()
+                } else if !st.format.is_empty() && !st.format.eq_ignore_ascii_case("General") {
+                    sheetcore::style::format_value_in(wb.date_system, &cell.value, &st.format)
+                } else {
+                    match &cell.value {
+                        sheetcore::Value::Number(n) => sheetcore::model::format_number(*n),
+                        sheetcore::Value::Text(t) => t.to_string(),
+                        sheetcore::Value::Bool(b) => {
+                            if *b { "TRUE".into() } else { "FALSE".into() }
                         }
+                        sheetcore::Value::Error(e) => e.text().to_string(),
+                        sheetcore::Value::Empty => String::new(),
                     }
-                    sheetcore::Value::Text(t) => t.to_string(),
-                    sheetcore::Value::Bool(b) => {
-                        if *b { "TRUE".into() } else { "FALSE".into() }
-                    }
-                    sheetcore::Value::Error(e) => format!("{e:?}"),
-                    _ => String::new(),
                 };
                 if !text.is_empty() {
                     label.push_str("，");
                     label.push_str(&text);
                 }
-                if let Some(f) = &cell.formula {
+                if !formula_hidden && let Some(f) = &cell.formula {
                     label.push_str("，公式 ");
                     label.push_str(f);
                 }
@@ -73,19 +126,16 @@ impl SheetApp {
                 label.push_str("，已选中");
             }
             let mut desc = Vec::new();
-            let (mut rspan, mut cspan) = (1usize, 1usize);
-            if let Some((mr1, mc1, mr2, mc2)) = self.caches.cf_inputs.merges.at(r, c) {
-                rspan = (mr2 - mr1 + 1) as usize;
-                cspan = (mc2 - mc1 + 1) as usize;
-                if rspan > 1 || cspan > 1 {
-                    desc.push(format!(
-                        "合并 {}{}:{}{}",
-                        sheetcore::model::col_label(mc1),
-                        mr1 + 1,
-                        sheetcore::model::col_label(mc2),
-                        mr2 + 1
-                    ));
-                }
+            let rspan = (mr2 - mr1 + 1) as usize;
+            let cspan = (mc2 - mc1 + 1) as usize;
+            if rspan > 1 || cspan > 1 {
+                desc.push(format!(
+                    "合并 {}{}:{}{}",
+                    sheetcore::model::col_label(mc1),
+                    mr1 + 1,
+                    sheetcore::model::col_label(mc2),
+                    mr2 + 1
+                ));
             }
             if let Some((fr, fc)) = sh.freeze {
                 if r < fr || c < fc {
@@ -124,8 +174,7 @@ impl SheetApp {
                     node.set_column_span(cached.cspan);
                 }
                 node.set_description(cached.desc.as_str());
-                node.set_placeholder(cached.desc.as_str());
-                node.set_bounds(bounds);
+                node.set_bounds(cell_bounds);
             });
         }
 
@@ -167,11 +216,13 @@ impl SheetApp {
             });
         }
         if let Some(cached) = self.caches.cf_inputs.grid_a11y_cache.as_ref() {
+            let active_descendant = egui::accesskit::NodeId::from(cell_id.value());
             let _ = ctx.accesskit_node_builder(resp.id, |node| {
                 node.set_role(egui::accesskit::Role::Grid);
                 node.set_label(cached.summary.as_str());
-                node.set_bounds(bounds);
+                node.set_bounds(grid_bounds);
                 node.set_multiselectable();
+                node.set_active_descendant(active_descendant);
             });
         }
     }

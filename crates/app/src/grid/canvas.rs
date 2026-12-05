@@ -23,7 +23,12 @@ impl SheetApp {
         let resp = surface.response;
         let painter = surface.painter;
         let grid_pal = theme::palette();
-        // 文本框：画在格子与表格框之上、图表之下（只借用，不克隆整份 Vec）
+        // 文本框：画在格子与表格框之上、图表之下（严格裁剪到网格正文区，滚动时绝不溢出列标/行号）
+        let grid_body_clip = Rect::from_min_max(
+            egui::pos2(view.rect.min.x + view.header.x, view.rect.min.y + view.header.y),
+            resp.rect.max,
+        )
+        .intersect(painter.clip_rect());
         let base_x = view.x.body(0);
         let base_y = view.y.body(0);
         let mut tb_rects: Vec<(usize, Rect)> =
@@ -35,10 +40,10 @@ impl SheetApp {
                 Vec2::new(w, h),
             );
             tb_rects.push((i, r));
-            if !r.intersects(resp.rect) {
+            if !r.intersects(grid_body_clip) {
                 continue;
             }
-            let clip = r.intersect(painter.clip_rect());
+            let clip = r.intersect(grid_body_clip);
             let pt = painter.with_clip_rect(clip);
             let fill_c = tb.fill.map(|f| Color32::from_rgb(f[0], f[1], f[2]));
             let line_s = tb.line.map(|l| Stroke::new(1.25, Color32::from_rgb(l[0], l[1], l[2])));
@@ -61,7 +66,7 @@ impl SheetApp {
                     }
                 }
                 sheetcore::textbox::ShapeKind::Line => {
-                    let st = line_s.unwrap_or_else(|| Stroke::new(2.0, Color32::from_rgb(47, 85, 151)));
+                    let st = line_s.unwrap_or_else(|| Stroke::new(2.0, grid_pal.info_fg));
                     pt.line_segment([egui::pos2(r.left() + 2.0, r.center().y), egui::pos2(r.right() - 2.0, r.center().y)], st);
                 }
                 sheetcore::textbox::ShapeKind::Ellipse => {
@@ -171,43 +176,46 @@ impl SheetApp {
                 ));
             }
         }
-        // 选中的文本框：虚线框 + 八个手柄（和图表同一套画法）
+        // 选中的文本框：虚线框 + 八个手柄（严格裁剪在网格正文区，绝不覆盖行/列表头）
         if let Some(i) = self.interaction.tb_sel {
             if let Some((_, r)) = tb_rects.iter().find(|(k, _)| *k == i) {
                 let r = *r;
-                painter.add(egui::Shape::dashed_line(
-                    &[
-                        r.left_top(),
-                        r.right_top(),
-                        r.right_bottom(),
-                        r.left_bottom(),
-                        r.left_top(),
-                    ],
-                    Stroke::new(1.0, grid_pal.accent),
-                    4.0,
-                    3.0,
-                ));
-                for p in [
-                    r.left_top(),
-                    egui::pos2(r.center().x, r.top()),
-                    r.right_top(),
-                    egui::pos2(r.right(), r.center().y),
-                    r.right_bottom(),
-                    egui::pos2(r.center().x, r.bottom()),
-                    r.left_bottom(),
-                    egui::pos2(r.left(), r.center().y),
-                ] {
-                    painter.rect_filled(
-                        Rect::from_center_size(p, Vec2::splat(6.0)),
-                        0.0,
-                        Color32::WHITE,
-                    );
-                    painter.rect_stroke(
-                        Rect::from_center_size(p, Vec2::splat(6.0)),
-                        0.0,
+                if r.expand(4.0).intersects(grid_body_clip) {
+                    let sel_p = painter.with_clip_rect(grid_body_clip);
+                    sel_p.add(egui::Shape::dashed_line(
+                        &[
+                            r.left_top(),
+                            r.right_top(),
+                            r.right_bottom(),
+                            r.left_bottom(),
+                            r.left_top(),
+                        ],
                         Stroke::new(1.0, grid_pal.accent),
-                        egui::StrokeKind::Inside,
-                    );
+                        4.0,
+                        3.0,
+                    ));
+                    for p in [
+                        r.left_top(),
+                        egui::pos2(r.center().x, r.top()),
+                        r.right_top(),
+                        egui::pos2(r.right(), r.center().y),
+                        r.right_bottom(),
+                        egui::pos2(r.center().x, r.bottom()),
+                        r.left_bottom(),
+                        egui::pos2(r.left(), r.center().y),
+                    ] {
+                        sel_p.rect_filled(
+                            Rect::from_center_size(p, Vec2::splat(6.0)),
+                            0.0,
+                            grid_pal.card_bg,
+                        );
+                        sel_p.rect_stroke(
+                            Rect::from_center_size(p, Vec2::splat(6.0)),
+                            0.0,
+                            Stroke::new(1.0, grid_pal.accent),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
                 }
             }
         }
@@ -392,11 +400,11 @@ impl SheetApp {
                     }
                 }
                 ImgTexState::Loading => {
-                    p2.rect_filled(rect, 2.0, Color32::from_rgb(245, 247, 250));
+                    p2.rect_filled(rect, 2.0, grid_pal.surface_subtle());
                     p2.rect_stroke(
                         rect,
                         2.0,
-                        Stroke::new(1.0, theme::palette().card_border),
+                        Stroke::new(1.0, grid_pal.card_border),
                         egui::StrokeKind::Inside,
                     );
                 }
@@ -404,7 +412,7 @@ impl SheetApp {
                     p2.rect_stroke(
                         rect,
                         0.0,
-                        Stroke::new(1.0, Color32::from_rgb(180, 120, 120)),
+                        Stroke::new(1.0, grid_pal.err_fg),
                         egui::StrokeKind::Inside,
                     );
                     if dumping {
@@ -482,10 +490,10 @@ impl SheetApp {
                         grid_render_cache::paint_translated_shapes(&p2, &shapes, rect.min.to_vec2());
                     }
                     if self.interaction.chart_sel == Some(ci) {
-                        painter.rect_stroke(
+                        p2.rect_stroke(
                             rect,
                             4.0,
-                            Stroke::new(1.5, theme::palette().accent),
+                            Stroke::new(1.5, grid_pal.accent),
                             egui::StrokeKind::Inside,
                         );
                         for p in [
@@ -498,15 +506,15 @@ impl SheetApp {
                             egui::pos2(rect.left(), rect.center().y),
                             egui::pos2(rect.right(), rect.center().y),
                         ] {
-                            painter.rect_filled(
+                            p2.rect_filled(
                                 Rect::from_center_size(p, Vec2::splat(6.0)),
                                 1.0,
-                                Color32::WHITE,
+                                grid_pal.card_bg,
                             );
-                            painter.rect_stroke(
+                            p2.rect_stroke(
                                 Rect::from_center_size(p, Vec2::splat(6.0)),
                                 1.0,
-                                Stroke::new(1.0, theme::palette().accent),
+                                Stroke::new(1.0, grid_pal.accent),
                                 egui::StrokeKind::Inside,
                             );
                         }
@@ -544,15 +552,15 @@ impl SheetApp {
                                     .unwrap_or_else(|| sheetcore::model::col_label(col))
                             };
                             let mut pills: Vec<(Rect, String, bool, sheetcore::pivot_engine::PivotFilterTarget)> = Vec::new();
-                            // 左上角：页筛选字段
+                            // 左上角：页筛选字段（使用矢量下拉箭头，杜绝字形缺字方块）
                             let mut px = rect.left() + 8.0;
                             let py = rect.top() + 6.0;
                             for (fi, ff) in model.spec.filters.iter().enumerate().take(3) {
-                                let txt = format!("{} ▾", fname_of(ff.col));
-                                let w = (txt.chars().count() as f32 * 9.5 + 14.0).clamp(46.0, 112.0);
+                                let txt = fname_of(ff.col);
+                                let w = (txt.chars().count() as f32 * 9.5 + 24.0).clamp(48.0, 118.0);
                                 if px + w > rect.right() - 8.0 { break; }
                                 pills.push((
-                                    Rect::from_min_size(egui::pos2(px, py), Vec2::new(w, 18.0)),
+                                    Rect::from_min_size(egui::pos2(px, py), Vec2::new(w, 19.0)),
                                     txt,
                                     !ff.keep.is_empty(),
                                     sheetcore::pivot_engine::PivotFilterTarget::PageFilter(fi),
@@ -561,14 +569,14 @@ impl SheetApp {
                             }
                             // 左下角：行字段
                             let mut rx = rect.left() + 8.0;
-                            let by = rect.bottom() - 24.0;
+                            let by = rect.bottom() - 25.0;
                             for (ri, rf) in model.spec.rows.iter().enumerate().take(3) {
-                                let txt = format!("{} ▾", fname_of(rf.col));
-                                let w = (txt.chars().count() as f32 * 9.5 + 14.0).clamp(46.0, 112.0);
+                                let txt = fname_of(rf.col);
+                                let w = (txt.chars().count() as f32 * 9.5 + 24.0).clamp(48.0, 118.0);
                                 if rx + w > rect.center().x + 20.0 { break; }
                                 let active = model.options.row_ext.get(ri).is_some_and(|e| e.is_filtered());
                                 pills.push((
-                                    Rect::from_min_size(egui::pos2(rx, by), Vec2::new(w, 18.0)),
+                                    Rect::from_min_size(egui::pos2(rx, by), Vec2::new(w, 19.0)),
                                     txt,
                                     active,
                                     sheetcore::pivot_engine::PivotFilterTarget::RowField(ri),
@@ -578,12 +586,12 @@ impl SheetApp {
                             // 右下角：列字段
                             let mut cx = rect.right() - 8.0;
                             for (ci_f, cf) in model.spec.cols.iter().enumerate().take(2) {
-                                let txt = format!("{} ▾", fname_of(cf.col));
-                                let w = (txt.chars().count() as f32 * 9.5 + 14.0).clamp(46.0, 112.0);
+                                let txt = fname_of(cf.col);
+                                let w = (txt.chars().count() as f32 * 9.5 + 24.0).clamp(48.0, 118.0);
                                 if cx - w < rx + 6.0 { break; }
                                 let active = model.options.col_ext.get(ci_f).is_some_and(|e| e.is_filtered());
                                 pills.push((
-                                    Rect::from_min_size(egui::pos2(cx - w, by), Vec2::new(w, 18.0)),
+                                    Rect::from_min_size(egui::pos2(cx - w, by), Vec2::new(w, 19.0)),
                                     txt,
                                     active,
                                     sheetcore::pivot_engine::PivotFilterTarget::ColField(ci_f),
@@ -595,20 +603,42 @@ impl SheetApp {
                                 let bg = if active {
                                     pal.accent_tint
                                 } else if hovered {
-                                    pal.ribbon_bg
+                                    pal.hover
                                 } else {
-                                    Color32::from_rgba_unmultiplied(pal.card_bg.r(), pal.card_bg.g(), pal.card_bg.b(), 230)
+                                    Color32::from_rgba_unmultiplied(pal.card_bg.r(), pal.card_bg.g(), pal.card_bg.b(), 236)
                                 };
                                 let border = if active || hovered { pal.accent } else { pal.card_border };
-                                let fg = if active { pal.accent } else { pal.text };
+                                let fg = if active {
+                                    if pal.theme == theme::AppTheme::HighContrast { pal.text } else { pal.accent }
+                                } else {
+                                    pal.text
+                                };
                                 p2.rect(pr, 3.0, bg, Stroke::new(1.0, border), egui::StrokeKind::Inside);
-                                p2.text(
-                                    pr.center(),
-                                    Align2::CENTER_CENTER,
+                                let text_clip = Rect::from_min_max(
+                                    egui::pos2(pr.left() + 5.0, pr.top()),
+                                    egui::pos2((pr.right() - 15.0).max(pr.left() + 6.0), pr.bottom()),
+                                )
+                                .intersect(p2.clip_rect());
+                                p2.with_clip_rect(text_clip).text(
+                                    egui::pos2(pr.left() + 6.0, pr.center().y),
+                                    Align2::LEFT_CENTER,
                                     &txt,
-                                    FontId::proportional(10.5),
+                                    FontId::proportional(11.0),
                                     fg,
                                 );
+                                let cc = egui::pos2(pr.right() - 8.5, pr.center().y);
+                                let caret_col = if active { fg } else { pal.text_weak };
+                                p2.add(egui::Shape::line(
+                                    vec![
+                                        cc + Vec2::new(-3.0, -1.3),
+                                        cc + Vec2::new(0.0, 1.7),
+                                        cc + Vec2::new(3.0, -1.3),
+                                    ],
+                                    Stroke::new(1.25, caret_col),
+                                ));
+                                if active {
+                                    p2.circle_filled(cc + Vec2::new(3.6, 3.0), 1.4, pal.accent);
+                                }
                                 if hovered {
                                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                                 }
@@ -647,25 +677,33 @@ impl SheetApp {
             }
         }
         for pi in painted_pictures..pic_count { paint_picture_idx(self, pi, dump); }
-        // 选中的图片：8 向缩放手柄 + 悬浮快捷工具条（旋转/裁剪/置顶/置底/复制/删除）
+        // 选中的图片：8 向缩放手柄（严格裁剪在网格正文区）+ 悬浮快捷工具条（旋转/裁剪/置顶/置底/复制/删除）
         let mut pic_bar_act: Option<(usize, u8)> = None;
         if let Some(i) = self.interaction.pic_sel {
             if let Some(rect) = pic_rect_for(self.wb.sheet(self.sheet_idx), i) {
-                let accent = Color32::from_rgb(64, 132, 214);
-                painter.rect_stroke(rect, 0.0, Stroke::new(1.5, accent), egui::StrokeKind::Inside);
-                for pt in [
-                    rect.left_top(),
-                    egui::pos2(rect.center().x, rect.top()),
-                    rect.right_top(),
-                    egui::pos2(rect.right(), rect.center().y),
-                    rect.right_bottom(),
-                    egui::pos2(rect.center().x, rect.bottom()),
-                    rect.left_bottom(),
-                    egui::pos2(rect.left(), rect.center().y),
-                ] {
-                    let hr = Rect::from_center_size(pt, Vec2::splat(7.0));
-                    painter.rect_filled(hr, 1.0, Color32::WHITE);
-                    painter.rect_stroke(hr, 1.0, Stroke::new(1.2, accent), egui::StrokeKind::Inside);
+                let pic_clip = Rect::from_min_max(
+                    egui::pos2(origin.x + head_w, origin.y + hh),
+                    resp.rect.max,
+                )
+                .intersect(painter.clip_rect());
+                if rect.expand(4.0).intersects(pic_clip) {
+                    let pic_sel_p = painter.with_clip_rect(pic_clip);
+                    let accent = grid_pal.accent;
+                    pic_sel_p.rect_stroke(rect, 0.0, Stroke::new(1.5, accent), egui::StrokeKind::Inside);
+                    for pt in [
+                        rect.left_top(),
+                        egui::pos2(rect.center().x, rect.top()),
+                        rect.right_top(),
+                        egui::pos2(rect.right(), rect.center().y),
+                        rect.right_bottom(),
+                        egui::pos2(rect.center().x, rect.bottom()),
+                        rect.left_bottom(),
+                        egui::pos2(rect.left(), rect.center().y),
+                    ] {
+                        let hr = Rect::from_center_size(pt, Vec2::splat(7.0));
+                        pic_sel_p.rect_filled(hr, 1.0, grid_pal.card_bg);
+                        pic_sel_p.rect_stroke(hr, 1.0, Stroke::new(1.2, accent), egui::StrokeKind::Inside);
+                    }
                 }
                 if !readonly && !dumping && !self.chrome.dialog_modal && self.interaction.pic_drag.is_none() {
                     let bar_y = (rect.top() - 30.0).max(origin.y + hh + 2.0);

@@ -560,7 +560,111 @@ pub fn draw_excel(p: &Painter, rect: Rect, icon: Icon, color: Color32, enabled: 
         return;
     }
     let pal = crate::theme::palette();
-    paint_semantic(p, rect, icon, pal.text, pal);
+    if pal.theme == AppTheme::HighContrast {
+        paint_mono(p, rect, icon, color);
+        return;
+    }
+    paint_semantic(p, rect, icon, color, pal);
+}
+
+/// 纯矢量绘制几何「形状」图标（重叠圆 + 三角 + 方块），与「文本框」彻底区分。
+pub fn draw_shapes_vector(p: &Painter, rect: Rect, color: Color32) {
+    let s = rect.width().min(rect.height());
+    if s < 6.0 {
+        return;
+    }
+    let sq = Rect::from_center_size(rect.center(), egui::Vec2::splat(s));
+    let sw = (s * 0.085).clamp(1.2, 1.8);
+    let st = egui::Stroke::new(sw, color);
+    // 左上圆形
+    p.circle_stroke(
+        egui::pos2(sq.left() + s * 0.34, sq.top() + s * 0.34),
+        s * 0.22,
+        st,
+    );
+    // 右下圆角方块
+    let box_r = Rect::from_min_max(
+        egui::pos2(sq.left() + s * 0.46, sq.top() + s * 0.48),
+        egui::pos2(sq.right() - s * 0.12, sq.bottom() - s * 0.10),
+    );
+    p.rect_stroke(box_r, (s * 0.06).max(1.5), st, egui::StrokeKind::Inside);
+    // 左下三角形
+    let tri = vec![
+        egui::pos2(sq.left() + s * 0.12, sq.bottom() - s * 0.14),
+        egui::pos2(sq.left() + s * 0.31, sq.top() + s * 0.48),
+        egui::pos2(sq.left() + s * 0.48, sq.bottom() - s * 0.14),
+    ];
+    p.add(egui::Shape::closed_line(tri, st));
+}
+
+/// 纯矢量双向交换箭头（替代易缺字豆腐块的 U+21C4 `⇄`）。
+pub fn draw_swap_vector(p: &Painter, rect: Rect, color: Color32) {
+    let s = rect.width().min(rect.height());
+    if s < 6.0 {
+        return;
+    }
+    let sq = Rect::from_center_size(rect.center(), egui::Vec2::splat(s));
+    let st = egui::Stroke::new((s * 0.10).clamp(1.1, 1.6), color);
+    let y1 = sq.top() + s * 0.34;
+    let y2 = sq.top() + s * 0.68;
+    let l = sq.left() + s * 0.14;
+    let r = sq.right() - s * 0.14;
+    let h = s * 0.16;
+    // 上向右箭头
+    p.line_segment([egui::pos2(l, y1), egui::pos2(r, y1)], st);
+    p.line_segment([egui::pos2(r - h, y1 - h), egui::pos2(r, y1)], st);
+    p.line_segment([egui::pos2(r - h, y1 + h), egui::pos2(r, y1)], st);
+    // 下向左箭头
+    p.line_segment([egui::pos2(r, y2), egui::pos2(l, y2)], st);
+    p.line_segment([egui::pos2(l + h, y2 - h), egui::pos2(l, y2)], st);
+    p.line_segment([egui::pos2(l + h, y2 + h), egui::pos2(l, y2)], st);
+}
+
+/// 纯矢量三角形警告图标（替代易缺字的 U+26A0 `⚠`）。
+pub fn draw_warn_vector(p: &Painter, rect: Rect, color: Color32) {
+    let s = rect.width().min(rect.height());
+    if s < 6.0 {
+        return;
+    }
+    let sq = Rect::from_center_size(rect.center(), egui::Vec2::splat(s));
+    let st = egui::Stroke::new((s * 0.10).clamp(1.1, 1.6), color);
+    let tri = vec![
+        egui::pos2(sq.center().x, sq.top() + s * 0.12),
+        egui::pos2(sq.right() - s * 0.10, sq.bottom() - s * 0.14),
+        egui::pos2(sq.left() + s * 0.10, sq.bottom() - s * 0.14),
+    ];
+    p.add(egui::Shape::closed_line(tri, st));
+    p.line_segment(
+        [
+            egui::pos2(sq.center().x, sq.top() + s * 0.40),
+            egui::pos2(sq.center().x, sq.top() + s * 0.64),
+        ],
+        st,
+    );
+    p.circle_filled(
+        egui::pos2(sq.center().x, sq.bottom() - s * 0.24),
+        (s * 0.065).max(0.9),
+        color,
+    );
+}
+
+/// 纯矢量圆形信息图标（替代易缺字的 U+2139 `ℹ`）。
+pub fn draw_info_vector(p: &Painter, rect: Rect, color: Color32) {
+    let s = rect.width().min(rect.height());
+    if s < 6.0 {
+        return;
+    }
+    let c = rect.center();
+    let st = egui::Stroke::new((s * 0.095).clamp(1.1, 1.6), color);
+    p.circle_stroke(c, s * 0.40, st);
+    p.circle_filled(egui::pos2(c.x, c.y - s * 0.16), (s * 0.065).max(0.9), color);
+    p.line_segment(
+        [
+            egui::pos2(c.x, c.y - s * 0.02),
+            egui::pos2(c.x, c.y + s * 0.22),
+        ],
+        st,
+    );
 }
 
 /// Inside the ribbon, reserve color for commands whose color carries semantic meaning.

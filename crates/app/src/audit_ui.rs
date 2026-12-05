@@ -8,7 +8,7 @@
 
 use crate::audit_store::{self, AuthorTrustBadge};
 use crate::document_tasks::{AuditSaveContext, DocumentTasks};
-use crate::{egui, net, ui_kit, NoticeAction, NoticeBanner, NoticeLevel, SheetApp};
+use crate::{egui, net, ui_icons, ui_kit, NoticeAction, NoticeBanner, NoticeLevel, SheetApp};
 use eframe::egui::{Color32, RichText};
 use sheetcore::audit::{
     AuditAuthor, AuditColdArchive, AuditLog, AuditSeverity, AuditSnap, AuditVerification,
@@ -1908,19 +1908,19 @@ impl SheetApp {
                         .map(|a| a.short_label())
                         .unwrap_or_else(|| "未知".into());
                     let ctag = if co.attested_by_peer {
-                        "✓ 协作者独立私钥联署已验签"
+                        "已验签：协作者独立私钥联署"
                     } else {
-                        "△ 宿主代签"
+                        "宿主代签"
                     };
                     tip_lines.push(format!("协作参与：{cname}（{} 格 · {ctag}）", co.change_count));
                 }
                 if commit.external_gap_hash.is_some() {
-                    tip_lines.push("⚠ 本次提交记录了绕过审计的外部修改/恢复状态缺口".into());
+                    tip_lines.push("警告：本次提交记录了绕过审计的外部修改/恢复状态缺口".into());
                 }
                 let hover_tip = tip_lines.join("\n");
 
                 let (badge_text, badge_is_warn) = if commit.external_gap_hash.is_some() {
-                    (Some("⚠缺口".into()), true)
+                    (Some("缺口".into()), true)
                 } else if !commit.co_signers.is_empty() {
                     let attested = commit.co_signers.iter().filter(|c| c.attested_by_peer).count();
                     (Some(format!("联署{attested}/{}", commit.co_signers.len())), false)
@@ -2038,12 +2038,13 @@ impl SheetApp {
         let pal = crate::theme::palette();
         let normal = self.doc.audit.audit_state.verification.as_ref()
             .is_none_or(|verification| matches!(verification.severity, AuditSeverity::Verified));
-        let (label, fg, bg, tip) = if let Some(ver) = self.doc.audit.audit_state.verification.as_ref() {
+        let (label, fg, bg, show_warn_icon, tip) = if let Some(ver) = self.doc.audit.audit_state.verification.as_ref() {
             match ver.severity {
                 AuditSeverity::Verified => (
                     format!("防篡改完整 #{}", ver.head_seq),
                     pal.accent,
                     pal.accent_tint,
+                    false,
                     format!(
                         "防篡改审计链完整（共 {} 版，{:.1} KB）· 点击查看记录",
                         ver.head_seq,
@@ -2054,12 +2055,14 @@ impl SheetApp {
                     format!("防篡改提醒 #{}", ver.head_seq),
                     pal.warn_fg,
                     pal.warn_bg,
+                    true,
                     format!("存在 {} 项审计提醒（如时钟异常或身份指纹变更）· 点击查看", ver.issues.len()),
                 ),
                 AuditSeverity::Tampered => (
-                    "⚠ 防篡改异常".to_string(),
+                    "防篡改异常".to_string(),
                     pal.err_fg,
                     pal.err_bg,
+                    true,
                     format!("检测到 {} 项防篡改高危异常（外部修改/篡改/回退）· 立即点击查看", ver.issues.len()),
                 ),
             }
@@ -2068,18 +2071,63 @@ impl SheetApp {
                 "防篡改已开".to_string(),
                 pal.accent,
                 pal.accent_tint,
+                false,
                 "防篡改编辑记录已默认开启：保存 .xlsx 时自动生成 ECDSA P-256 签名链 · 点击查看记录".to_string(),
             )
         } else {
             return;
         };
         ui.add_space(6.0);
-        let btn = egui::Button::new(RichText::new(label).size(11.0).color(if normal { pal.text_weak } else { fg }))
-            .fill(if normal { egui::Color32::TRANSPARENT } else { bg })
-            .stroke(if normal { egui::Stroke::NONE } else { egui::Stroke::new(1.0, fg.gamma_multiply(0.55)) })
-            .corner_radius(3.0);
-        let response = ui.add(btn);
-        crate::ui_kit::focus_ring(ui, &response, response.rect, 3.0);
+        let text_col = if normal { pal.text_weak } else { fg };
+        let galley = ui.painter().layout_no_wrap(
+            label.clone(),
+            egui::FontId::proportional(11.0),
+            text_col,
+        );
+        let icon_extra = if show_warn_icon { 15.0 } else { 0.0 };
+        let pad_x = 6.0;
+        let pill_size = egui::Vec2::new(galley.size().x + pad_x * 2.0 + icon_extra, 18.0);
+        let (rect, response) = ui.allocate_exact_size(pill_size, egui::Sense::click());
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let fill = if !normal {
+            if response.hovered() {
+                ui_kit::lerp_color(bg, fg, 0.12)
+            } else {
+                bg
+            }
+        } else if response.hovered() {
+            pal.hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        if fill != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, 3.0, fill);
+        }
+        if !normal {
+            ui.painter().rect_stroke(
+                rect,
+                3.0,
+                egui::Stroke::new(1.0, fg.gamma_multiply(0.55)),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let mut tx_x = rect.left() + pad_x;
+        if show_warn_icon {
+            let icon_r = egui::Rect::from_center_size(
+                egui::pos2(tx_x + 5.5, rect.center().y),
+                egui::Vec2::splat(11.0),
+            );
+            ui_icons::draw_warn_vector(ui.painter(), icon_r, fg);
+            tx_x += icon_extra;
+        }
+        let tpos = egui::Align2::LEFT_CENTER
+            .anchor_size(egui::pos2(tx_x, rect.center().y), galley.size())
+            .min;
+        ui.painter().galley(tpos, galley, text_col);
+        ui_kit::focus_ring(ui, &response, rect, 3.0);
+        ui_kit::a11y_name(&response, &label, true, None);
         if response.on_hover_text(tip).clicked() {
             self.open_audit_panel();
         }
@@ -2094,12 +2142,19 @@ impl SheetApp {
         ui.label(RichText::new("编辑与防篡改记录").strong().size(13.0));
         ui.add_space(4.0);
         if let Some(ver) = self.doc.audit.audit_state.verification.clone() {
-            let (badge, col) = match ver.severity {
-                AuditSeverity::Verified => ("已保护 · 密码学核验完整", pal.accent),
-                AuditSeverity::Warning => ("已保护 · 存在提醒事项", pal.warn_fg),
-                AuditSeverity::Tampered => ("⚠ 检测到疑似篡改 / 外部修改 / 回退", pal.err_fg),
+            let (badge, col, warn_icon) = match ver.severity {
+                AuditSeverity::Verified => ("已保护 · 密码学核验完整", pal.accent, false),
+                AuditSeverity::Warning => ("已保护 · 存在提醒事项", pal.warn_fg, true),
+                AuditSeverity::Tampered => ("检测到疑似篡改 / 外部修改 / 回退", pal.err_fg, true),
             };
-            ui.label(RichText::new(badge).size(13.0).strong().color(col));
+            ui.horizontal(|ui| {
+                if warn_icon {
+                    let (irect, _) =
+                        ui.allocate_exact_size(egui::Vec2::splat(14.0), egui::Sense::hover());
+                    ui_icons::draw_warn_vector(ui.painter(), irect, col);
+                }
+                ui.label(RichText::new(badge).size(13.0).strong().color(col));
+            });
             if let Some(log) = self.wb.audit.log.as_ref() {
                 ui.label(
                     RichText::new(format!(
@@ -2178,17 +2233,17 @@ impl SheetApp {
         if let Some(ref ver) = ver_opt {
             let (title, fg, bg) = match ver.severity {
                 AuditSeverity::Verified => (
-                    format!("✓ 防篡改核验完整（共 #{} 版）", ver.head_seq),
+                    format!("防篡改核验完整（共 #{} 版）", ver.head_seq),
                     pal.accent,
                     pal.accent_tint,
                 ),
                 AuditSeverity::Warning => (
-                    format!("⚠ 核验通过但有 {} 项提醒（共 #{} 版）", ver.issues.len(), ver.head_seq),
+                    format!("核验通过但有 {} 项提醒（共 #{} 版）", ver.issues.len(), ver.head_seq),
                     pal.warn_fg,
                     pal.warn_bg,
                 ),
                 AuditSeverity::Tampered => (
-                    format!("✕ 检测到 {} 项高危防篡改异常！", ver.issues.len()),
+                    format!("检测到 {} 项高危防篡改异常！", ver.issues.len()),
                     pal.err_fg,
                     pal.err_bg,
                 ),
@@ -2199,38 +2254,63 @@ impl SheetApp {
                 .corner_radius(6.0)
                 .inner_margin(egui::Margin::symmetric(10, 6))
                 .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(title).strong().size(12.0).color(fg));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("重新核验").clicked() {
                                 do_reverify = true;
                             }
-                            if let Some(ref log) = log_opt {
-                                let genesis_who = log
-                                    .commits
-                                    .first()
-                                    .and_then(|c| log.author_of(c.committer_idx))
-                                    .map(|a| a.display_name.as_str())
-                                    .unwrap_or("");
-                                let genesis_hint = if genesis_who.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!("基线:{genesis_who} · ")
-                                };
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{genesis_hint}ID:{} · {:.1}/{}KB · 溯源 {}格",
-                                        &log.doc_id[..log.doc_id.len().min(8)],
-                                        ver.embedded_bytes as f64 / 1024.0,
-                                        log.max_embedded_bytes / 1024,
-                                        ver.blame_count
-                                    ))
-                                    .size(11.0)
-                                    .color(pal.text_weak),
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                let (irect, _) = ui.allocate_exact_size(
+                                    egui::Vec2::splat(14.0),
+                                    egui::Sense::hover(),
                                 );
-                            }
+                                match ver.severity {
+                                    AuditSeverity::Verified => {
+                                        ui_kit::paint_check(ui.painter(), irect.center(), 11.0, fg);
+                                    }
+                                    AuditSeverity::Warning | AuditSeverity::Tampered => {
+                                        ui_icons::draw_warn_vector(ui.painter(), irect, fg);
+                                    }
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&title).strong().size(12.0).color(fg),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&title);
+                            });
                         });
                     });
+                    if let Some(ref log) = log_opt {
+                        let genesis_who = log
+                            .commits
+                            .first()
+                            .and_then(|c| log.author_of(c.committer_idx))
+                            .map(|a| a.display_name.as_str())
+                            .unwrap_or("");
+                        let genesis_hint = if genesis_who.is_empty() {
+                            String::new()
+                        } else {
+                            format!("基线:{genesis_who} · ")
+                        };
+                        ui.add_space(2.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "{genesis_hint}ID:{} · {:.1}/{}KB · 溯源 {}格",
+                                    &log.doc_id[..log.doc_id.len().min(8)],
+                                    ver.embedded_bytes as f64 / 1024.0,
+                                    log.max_embedded_bytes / 1024,
+                                    ver.blame_count
+                                ))
+                                .size(11.0)
+                                .color(pal.text_weak),
+                            )
+                            .wrap(),
+                        );
+                    }
                     if !ver.issues.is_empty() {
                         ui.add_space(3.0);
                         for issue in &ver.issues {
@@ -2239,7 +2319,14 @@ impl SheetApp {
                                 AuditSeverity::Warning => pal.warn_fg,
                                 AuditSeverity::Verified => pal.accent,
                             };
-                            ui.label(RichText::new(format!("• {}", issue.message)).size(11.0).color(icol));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("• {}", issue.message))
+                                        .size(11.0)
+                                        .color(icol),
+                                )
+                                .wrap(),
+                            );
                         }
                     }
                 });
@@ -2250,24 +2337,42 @@ impl SheetApp {
                 .corner_radius(6.0)
                 .inner_margin(egui::Margin::symmetric(10, 6))
                 .show(ui, |ui| {
-                    ui.label(
-                        RichText::new("✓ 防篡改保护已默认开启 · 保存 .xlsx 时将自动生成 ECDSA P-256 不可篡改签名链")
-                            .size(12.0)
-                            .color(pal.accent),
-                    );
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let (irect, _) =
+                            ui.allocate_exact_size(egui::Vec2::splat(14.0), egui::Sense::hover());
+                        ui_kit::paint_check(ui.painter(), irect.center(), 11.0, pal.accent);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("防篡改保护已默认开启 · 保存 .xlsx 时将自动生成 ECDSA P-256 不可篡改签名链")
+                                    .size(12.0)
+                                    .color(pal.accent),
+                            )
+                            .wrap(),
+                        );
+                    });
                 });
         } else {
             egui::Frame::NONE
-                .fill(pal.warn_bg)
-                .stroke(egui::Stroke::new(1.0_f32, pal.warn_fg.gamma_multiply(0.45)))
+                .fill(pal.info_bg)
+                .stroke(egui::Stroke::new(1.0_f32, pal.info_border()))
                 .corner_radius(6.0)
                 .inner_margin(egui::Margin::symmetric(10, 6))
                 .show(ui, |ui| {
-                    ui.label(
-                        RichText::new("ℹ 当前格式（.xls）不支持内嵌防篡改签名链，仅展示会话修订；另存为 .xlsx 后将自动开启防篡改保护。")
-                            .size(12.0)
-                            .color(pal.warn_fg),
-                    );
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_top(|ui| {
+                        let (irect, _) =
+                            ui.allocate_exact_size(egui::Vec2::splat(14.0), egui::Sense::hover());
+                        ui_icons::draw_info_vector(ui.painter(), irect, pal.brand_ink());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("当前格式（.xls）不支持内嵌防篡改签名链，仅展示会话修订；另存为 .xlsx 后将自动开启防篡改保护。")
+                                    .size(12.0)
+                                    .color(pal.text),
+                            )
+                            .wrap(),
+                        );
+                    });
                 });
         }
 
@@ -2319,26 +2424,42 @@ impl SheetApp {
                 ))
                 .strong(),
             );
-            egui::ComboBox::from_id_salt("audit_user_filter_combo")
-                .width(152.0)
-                .selected_text(selected_user_text)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut self.dialogs.review.rev_filter_who,
-                        String::new(),
-                        all_users_label.clone(),
-                    );
+            ui_kit::combo_box_custom(
+                ui,
+                "audit_user_filter_combo",
+                &selected_user_text,
+                168.0,
+                |ui, close| {
+                    if ui_kit::combo_option_row(
+                        ui,
+                        &all_users_label,
+                        self.dialogs.review.rev_filter_who.is_empty(),
+                        152.0,
+                    )
+                    .clicked()
+                    {
+                        self.dialogs.review.rev_filter_who.clear();
+                        *close = true;
+                    }
                     if !user_counts.is_empty() {
                         ui.separator();
                         for (uname, cnt) in &user_counts {
-                            ui.selectable_value(
-                                &mut self.dialogs.review.rev_filter_who,
-                                uname.clone(),
-                                format_user_filter_option(uname, *cnt),
-                            );
+                            let opt_label = format_user_filter_option(uname, *cnt);
+                            if ui_kit::combo_option_row(
+                                ui,
+                                &opt_label,
+                                self.dialogs.review.rev_filter_who == *uname,
+                                152.0,
+                            )
+                            .clicked()
+                            {
+                                self.dialogs.review.rev_filter_who = uname.clone();
+                                *close = true;
+                            }
                         }
                     }
-                });
+                },
+            );
             ui.add(
                 egui::TextEdit::singleline(&mut self.dialogs.review.rev_filter_kw)
                     .hint_text("按表/位置/内容筛选")
@@ -2390,63 +2511,89 @@ impl SheetApp {
 
         ui.add_space(4.0);
 
-        // 4. P2 风格 5 列表头
-        ui.horizontal(|ui| {
-            crate::dlg_col(ui, 98.0, |ui| {
-                ui.label(RichText::new("时间").size(11.0).weak());
-            });
-            crate::dlg_col(ui, 112.0, |ui| {
-                ui.label(RichText::new("用户").size(11.0).weak());
-            });
-            crate::dlg_col(ui, 108.0, |ui| {
-                ui.label(RichText::new("动作").size(11.0).weak());
-            });
-            crate::dlg_col(ui, 126.0, |ui| {
-                ui.label(RichText::new("位置").size(11.0).weak());
-            });
-            crate::dlg_col(ui, 250.0, |ui| {
-                ui.label(RichText::new("改动").size(11.0).weak());
-            });
-            ui.label(RichText::new("状态").size(11.0).weak());
-        });
-        ui.separator();
+        // 4. 响应式列宽计算（「改动」列随剩余宽度自适应，窄屏通过双向滚动兜底）
+        let ts_w = 136.0;
+        let user_w = 108.0;
+        let action_w = 104.0;
+        let loc_w = 116.0;
+        let status_w = 72.0;
+        let spacing_w = ui.spacing().item_spacing.x * 5.0;
+        let avail_w = ui.available_width();
+        let detail_w = (avail_w - (ts_w + user_w + action_w + loc_w + status_w + spacing_w + 18.0))
+            .max(180.0);
+        let table_w = ts_w + user_w + action_w + loc_w + detail_w + status_w + spacing_w;
 
         let my_pk = self.my_audit_pubkey().map(|s| s.to_string());
 
-        if filtered_indices.is_empty() && log_opt.as_ref().is_none_or(|l| l.rollups.is_empty()) {
-            ui.add_space(12.0);
-            let empty_txt = if all_rows.is_empty() {
-                "尚无编辑修改记录。修改单元格后会实时记录，按 Ctrl+S 保存 .xlsx 时自动签名保护。"
-            } else {
-                "没有匹配的编辑记录。"
-            };
-            ui.label(RichText::new(empty_txt).weak());
-            ui.add_space(12.0);
-        }
-
-        // 5. 统一记录滚动表 + 底部历史冷归档节点
-        egui::ScrollArea::vertical()
+        // 5. 统一记录双向滚动表（表头 + 行 + 历史冷归档节点对齐）
+        egui::ScrollArea::both()
             .id_salt("unified_audit_scroll")
-            .max_height(390.0)
-            .auto_shrink([false, true])
+            .max_height(410.0)
+            .auto_shrink([false, false])
             .show(ui, |ui| {
+                ui.set_min_width(table_w);
+                ui.horizontal(|ui| {
+                    crate::dlg_col(ui, ts_w, |ui| {
+                        ui.label(RichText::new("时间").size(11.0).weak());
+                    });
+                    crate::dlg_col(ui, user_w, |ui| {
+                        ui.label(RichText::new("用户").size(11.0).weak());
+                    });
+                    crate::dlg_col(ui, action_w, |ui| {
+                        ui.label(RichText::new("动作").size(11.0).weak());
+                    });
+                    crate::dlg_col(ui, loc_w, |ui| {
+                        ui.label(RichText::new("位置").size(11.0).weak());
+                    });
+                    crate::dlg_col(ui, detail_w, |ui| {
+                        ui.label(RichText::new("改动").size(11.0).weak());
+                    });
+                    crate::dlg_col(ui, status_w, |ui| {
+                        ui.label(RichText::new("状态").size(11.0).weak());
+                    });
+                });
+                ui.separator();
+
+                if filtered_indices.is_empty() && log_opt.as_ref().is_none_or(|l| l.rollups.is_empty()) {
+                    ui.add_space(12.0);
+                    let empty_txt = if all_rows.is_empty() {
+                        "尚无编辑修改记录。修改单元格后会实时记录，按 Ctrl+S 保存 .xlsx 时自动签名保护。"
+                    } else {
+                        "没有匹配的编辑记录。"
+                    };
+                    ui.label(RichText::new(empty_txt).weak());
+                    ui.add_space(12.0);
+                }
+
                 for &idx in &filtered_indices {
                     let row = &all_rows[idx];
                     ui.horizontal(|ui| {
-                        crate::dlg_col(ui, 98.0, |ui| {
-                            let ts_txt = if row.pending {
-                                crate::rel_time(row.ts_ms)
+                        crate::dlg_col(ui, ts_w, |ui| {
+                            let ts_txt = if row.ts_ms == 0 {
+                                "-".to_string()
                             } else {
-                                let full = sheetcore::audit::format_local_ms(row.ts_ms);
-                                full.get(5..16).unwrap_or(&full).to_string()
+                                sheetcore::audit::format_local_ms(row.ts_ms)
                             };
-                            let lbl = ui.label(RichText::new(ts_txt).size(11.0).weak());
-                            if !row.hover_tip.is_empty() {
+                            let lbl = ui.add(
+                                egui::Label::new(
+                                    RichText::new(&ts_txt).size(11.0).color(pal.text_weak),
+                                )
+                                .truncate(),
+                            );
+                            if row.pending && row.ts_ms > 0 {
+                                let rel = crate::rel_time(row.ts_ms);
+                                let tip = if row.hover_tip.is_empty() {
+                                    format!("{ts_txt}（{rel}）")
+                                } else {
+                                    format!("{ts_txt}（{rel}）\n{}", row.hover_tip)
+                                };
+                                lbl.on_hover_text(tip);
+                            } else if !row.hover_tip.is_empty() {
                                 lbl.on_hover_text(&row.hover_tip);
                             }
                         });
-                        crate::dlg_col(ui, 112.0, |ui| {
-                            let mut name_text = row.user_name.clone();
+                        crate::dlg_col(ui, user_w, |ui| {
+                            let mut key_changed = false;
                             let mut name_color: Option<Color32> = None;
                             let mut author_tip = String::new();
                             if let Some(ref au) = row.author {
@@ -2456,9 +2603,9 @@ impl SheetApp {
                                     AuthorTrustBadge::KnownTrusted => "已信任设备",
                                     AuthorTrustBadge::FirstSeen => "首次见设备",
                                     AuthorTrustBadge::KeyChanged => {
-                                        name_text = format!("⚠ {}", row.user_name);
+                                        key_changed = true;
                                         name_color = Some(pal.err_fg);
-                                        "⚠ 身份密钥发生变化"
+                                        "警告：身份密钥发生变化"
                                     }
                                 };
                                 author_tip = format!(
@@ -2469,16 +2616,25 @@ impl SheetApp {
                                     au.fingerprint(),
                                 );
                             }
-                            let mut rt = RichText::new(name_text).strong().size(12.0);
+                            if key_changed {
+                                let (irect, _) = ui.allocate_exact_size(
+                                    egui::Vec2::splat(12.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui_icons::draw_warn_vector(ui.painter(), irect, pal.err_fg);
+                            }
+                            let mut rt = RichText::new(&row.user_name).strong().size(12.0);
                             if let Some(c) = name_color {
                                 rt = rt.color(c);
                             }
                             let lbl = ui.add(egui::Label::new(rt).truncate());
                             if !author_tip.is_empty() {
                                 lbl.on_hover_text(author_tip);
+                            } else {
+                                lbl.on_hover_text(&row.user_name);
                             }
                         });
-                        crate::dlg_col(ui, 108.0, |ui| {
+                        crate::dlg_col(ui, action_w, |ui| {
                             let rt = if row.pending {
                                 RichText::new(&row.action).size(11.0).color(pal.warn_fg)
                             } else {
@@ -2489,7 +2645,7 @@ impl SheetApp {
                                 lbl.on_hover_text(&row.hover_tip);
                             }
                         });
-                        crate::dlg_col(ui, 126.0, |ui| {
+                        crate::dlg_col(ui, loc_w, |ui| {
                             if let Some((ref sh, r, c)) = row.jump {
                                 if ui.link(&row.location).clicked() {
                                     *jump = Some((sh.clone(), r, c));
@@ -2501,7 +2657,7 @@ impl SheetApp {
                                 );
                             }
                         });
-                        crate::dlg_col(ui, 250.0, |ui| {
+                        crate::dlg_col(ui, detail_w, |ui| {
                             let lbl = ui.add(
                                 egui::Label::new(RichText::new(&row.detail).size(11.0))
                                     .truncate(),
@@ -2512,23 +2668,35 @@ impl SheetApp {
                                 lbl.on_hover_text(&row.detail);
                             }
                         });
-                        if let Some(rev_idx) = row.revert_rev_idx {
-                            if ui.small_button("撤回").clicked() {
-                                *revert = Some(rev_idx);
+                        crate::dlg_col(ui, status_w, |ui| {
+                            if let Some(rev_idx) = row.revert_rev_idx {
+                                if ui.small_button("撤回").clicked() {
+                                    *revert = Some(rev_idx);
+                                }
+                            } else if let Some(ref btxt) = row.badge_text {
+                                let col = if row.badge_is_warn {
+                                    pal.err_fg
+                                } else if row.pending {
+                                    pal.warn_fg
+                                } else {
+                                    pal.accent
+                                };
+                                if row.badge_is_warn {
+                                    let (irect, _) = ui.allocate_exact_size(
+                                        egui::Vec2::splat(12.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui_icons::draw_warn_vector(ui.painter(), irect, pal.err_fg);
+                                }
+                                let lbl = ui.add(
+                                    egui::Label::new(RichText::new(btxt).size(11.0).color(col))
+                                        .truncate(),
+                                );
+                                if !row.hover_tip.is_empty() {
+                                    lbl.on_hover_text(&row.hover_tip);
+                                }
                             }
-                        } else if let Some(ref btxt) = row.badge_text {
-                            let col = if row.badge_is_warn {
-                                pal.err_fg
-                            } else if row.pending {
-                                pal.warn_fg
-                            } else {
-                                pal.accent
-                            };
-                            let lbl = ui.label(RichText::new(btxt).size(11.0).color(col));
-                            if !row.hover_tip.is_empty() {
-                                lbl.on_hover_text(&row.hover_tip);
-                            }
-                        }
+                        });
                     });
                     ui.separator();
                 }
@@ -2550,35 +2718,66 @@ impl SheetApp {
                             .corner_radius(5.0)
                             .inner_margin(egui::Margin::symmetric(8, 6))
                             .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "📦 历史归档折叠 #{}..#{}（{} ~ {}）",
-                                        rollup.from_seq,
-                                        rollup.to_seq,
-                                        sheetcore::audit::format_local_ms(rollup.from_ts_ms),
-                                        sheetcore::audit::format_local_ms(rollup.to_ts_ms),
-                                    ))
-                                    .strong()
-                                    .size(12.0),
-                                );
-                                ui.label(
-                                    RichText::new(format!(
-                                        "参与人：{authors_txt} · 累计 {} 格改动 · Merkle根：{}…（可导入 .cellan-audit 归档包验真）",
-                                        rollup.total_cell_changes,
-                                        &rollup.commit_merkle_root[..rollup.commit_merkle_root.len().min(14)],
-                                    ))
-                                    .size(11.0)
-                                    .weak(),
+                                ui.set_width((table_w - 18.0).max(260.0));
+                                ui.horizontal(|ui| {
+                                    let (irect, _) = ui.allocate_exact_size(
+                                        egui::Vec2::splat(14.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui_icons::draw_mono(
+                                        ui.painter(),
+                                        irect,
+                                        ui_icons::Icon::Open,
+                                        pal.text_weak,
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "历史归档折叠 #{}..#{}（{} ~ {}）",
+                                                rollup.from_seq,
+                                                rollup.to_seq,
+                                                sheetcore::audit::format_local_ms(rollup.from_ts_ms),
+                                                sheetcore::audit::format_local_ms(rollup.to_ts_ms),
+                                            ))
+                                            .strong()
+                                            .size(12.0),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "参与人：{authors_txt} · 累计 {} 格改动 · Merkle根：{}…（可导入 .cellan-audit 归档包验真）",
+                                            rollup.total_cell_changes,
+                                            &rollup.commit_merkle_root[..rollup.commit_merkle_root.len().min(14)],
+                                        ))
+                                        .size(11.0)
+                                        .weak(),
+                                    )
+                                    .wrap(),
                                 );
                                 if let Some((ref res, ref arch)) = self.doc.audit.audit_state.verified_cold_archive
                                     && res.matched_rollup_idx == Some(ridx)
                                 {
                                     ui.add_space(4.0);
-                                    ui.label(
-                                        RichText::new(format!("✓ 已加载冷归档包：{}", res.summary))
-                                            .size(11.0)
-                                            .color(pal.accent),
-                                    );
+                                    ui.horizontal(|ui| {
+                                        let (crect, _) = ui.allocate_exact_size(
+                                            egui::Vec2::splat(12.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui_kit::paint_check(
+                                            ui.painter(),
+                                            crect.center(),
+                                            10.0,
+                                            pal.accent,
+                                        );
+                                        ui.label(
+                                            RichText::new(format!("已加载冷归档包：{}", res.summary))
+                                                .size(11.0)
+                                                .color(pal.accent),
+                                        );
+                                    });
                                     for hc in arch.commits.iter().rev().take(30) {
                                         let who = arch
                                             .author_dict
@@ -2644,6 +2843,7 @@ impl SheetApp {
     pub(crate) fn draw_audit_dialogs(&mut self, ctx: &egui::Context) {
         if let Some((sheet_name, row, col)) = self.dialogs.review.audit_blame_popup.clone() {
             let mut open = true;
+            let mut do_close = false;
             let mut open_full_audit = false;
             let cell_coord = format!("{sheet_name}!{}", sheetcore::model::cell_name(row, col));
             let cur_summary = self
@@ -2685,11 +2885,11 @@ impl SheetApp {
                         };
                         if let Some(blame) = blame_opt {
                             let badge = audit_store::trust_badge_for_author(&blame.author, my_pk.as_deref());
-                            let (bt, bc) = match badge {
-                                AuthorTrustBadge::SelfDevice => ("本机签名", pal.accent),
-                                AuthorTrustBadge::KnownTrusted => ("已信任设备", pal.accent),
-                                AuthorTrustBadge::FirstSeen => ("首次见设备", pal.text_weak),
-                                AuthorTrustBadge::KeyChanged => ("⚠ 身份指纹变化", pal.err_fg),
+                            let (bt, bc, key_changed) = match badge {
+                                AuthorTrustBadge::SelfDevice => ("本机签名", pal.accent, false),
+                                AuthorTrustBadge::KnownTrusted => ("已信任设备", pal.accent, false),
+                                AuthorTrustBadge::FirstSeen => ("首次见设备", pal.text_weak, false),
+                                AuthorTrustBadge::KeyChanged => ("身份指纹变化", pal.err_fg, true),
                             };
                             let (role_title, who_prefix) = if blame.is_baseline {
                                 ("基线登记人（开启审计时已存在，尚未发生审计后修改）", "登记人")
@@ -2702,6 +2902,7 @@ impl SheetApp {
                                 .corner_radius(6.0)
                                 .inner_margin(egui::Margin::symmetric(10, 8))
                                 .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
                                     ui.label(RichText::new(role_title).strong().size(12.0));
                                     ui.label(format!(
                                         "{who_prefix}：{}（Windows 账户：{} · 设备：{}）",
@@ -2714,6 +2915,13 @@ impl SheetApp {
                                     });
                                     ui.horizontal(|ui| {
                                         ui.label(RichText::new(format!("公钥指纹：{}", blame.author.fingerprint())).size(11.0).weak());
+                                        if key_changed {
+                                            let (irect, _) = ui.allocate_exact_size(
+                                                egui::Vec2::splat(12.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            ui_icons::draw_warn_vector(ui.painter(), irect, bc);
+                                        }
                                         ui.label(RichText::new(format!("[{bt}]")).size(11.0).color(bc));
                                     });
                                 });
@@ -2735,56 +2943,127 @@ impl SheetApp {
                             ui.label(RichText::new("当前详细窗口内无逐格变动明细（早期修改已归档折叠，但上方 Blame 仍保留最后修改人）。").size(11.0).weak());
                         } else {
                             egui::ScrollArea::vertical()
-                                .max_height(200.0)
+                                .id_salt("audit_blame_history_scroll")
+                                .max_height(220.0)
                                 .auto_shrink([false, true])
                                 .show(ui, |ui| {
-                                for h in &history {
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new(format!("#{}", h.seq)).strong().color(pal.accent));
-                                        ui.label(RichText::new(sheetcore::audit::format_local_ms(h.ts_ms)).size(11.0).weak());
-                                        ui.label(RichText::new(h.author.short_label()).strong().size(12.0));
-                                        ui.label(format!("{} → {}", h.before.summary(), h.after.summary()));
-                                    });
-                                }
-                            });
+                                    ui.spacing_mut().item_spacing.y = 5.0;
+                                    for h in &history {
+                                        egui::Frame::NONE
+                                            .fill(pal.surface_subtle())
+                                            .stroke(egui::Stroke::new(1.0, pal.card_border))
+                                            .corner_radius(6.0)
+                                            .inner_margin(egui::Margin::symmetric(10, 7))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                let author_lbl = h.author.short_label();
+                                                let ts_lbl = sheetcore::audit::format_local_ms(h.ts_ms);
+                                                ui.horizontal(|ui| {
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(egui::Align::Center),
+                                                        |ui| {
+                                                            egui::Frame::NONE
+                                                                .fill(pal.accent_tint)
+                                                                .stroke(egui::Stroke::new(
+                                                                    1.0,
+                                                                    pal.accent_border(),
+                                                                ))
+                                                                .corner_radius(4.0)
+                                                                .inner_margin(egui::Margin::symmetric(6, 1))
+                                                                .show(ui, |ui| {
+                                                                    ui.label(
+                                                                        RichText::new(format!("#{}", h.seq))
+                                                                            .font(ui_kit::medium_in(ctx, 11.0))
+                                                                            .color(pal.accent),
+                                                                    );
+                                                                });
+                                                            ui.label(
+                                                                RichText::new(&ts_lbl)
+                                                                    .size(11.0)
+                                                                    .color(pal.text_weak),
+                                                            );
+                                                            ui.with_layout(
+                                                                egui::Layout::left_to_right(
+                                                                    egui::Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            RichText::new(&author_lbl)
+                                                                                .font(ui_kit::medium_in(
+                                                                                    ctx, 12.0,
+                                                                                ))
+                                                                                .color(pal.text),
+                                                                        )
+                                                                        .truncate(),
+                                                                    )
+                                                                    .on_hover_text(&author_lbl);
+                                                                },
+                                                            );
+                                                        },
+                                                    );
+                                                });
+                                                ui.add_space(3.0);
+                                                let diff_txt = format!(
+                                                    "{} → {}",
+                                                    h.before.summary(),
+                                                    h.after.summary()
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&diff_txt)
+                                                            .size(12.0)
+                                                            .color(pal.text_weak),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(&diff_txt);
+                                            });
+                                    }
+                                });
                         }
-                        ui.add_space(8.0);
-                        ui_kit::footer(ui, |ui| {
-                            if ui_kit::primary_button(ui, "查看全部编辑与防篡改记录").clicked() {
-                                open_full_audit = true;
-                            }
-                            if ui_kit::secondary_button(ui, "关闭").clicked() {
-                                open = false;
-                            }
-                        });
+                        let (ok, cancel) = ui_kit::footer_ok_cancel(
+                            ui,
+                            "查看全部编辑与防篡改记录",
+                            true,
+                            "关闭",
+                        );
+                        if ok {
+                            open_full_audit = true;
+                        }
+                        if cancel {
+                            do_close = true;
+                        }
                     } else if self.doc.audit.audit_state.auto_enable_active(&self.wb) {
                         ui.label("防篡改编辑记录已默认开启。按 Ctrl+S 保存为 .xlsx 后，将自动生成签名审计链并可查看该单元格的修改人与历史记录。");
-                        ui.add_space(8.0);
-                        ui_kit::footer(ui, |ui| {
-                            if ui_kit::primary_button(ui, "查看编辑与防篡改记录").clicked() {
-                                open_full_audit = true;
-                            }
-                            if ui_kit::secondary_button(ui, "关闭").clicked() {
-                                open = false;
-                            }
-                        });
+                        let (ok, cancel) = ui_kit::footer_ok_cancel(
+                            ui,
+                            "查看编辑与防篡改记录",
+                            true,
+                            "关闭",
+                        );
+                        if ok {
+                            open_full_audit = true;
+                        }
+                        if cancel {
+                            do_close = true;
+                        }
                     } else {
                         ui.label("当前文档为 .xls 格式或存在审计异常，暂无可用的已签名单元格溯源记录；另存为 .xlsx 后将自动开启防篡改审计。");
-                        ui.add_space(8.0);
-                        ui_kit::footer(ui, |ui| {
-                            if ui_kit::primary_button(ui, "查看编辑记录").clicked() {
-                                open_full_audit = true;
-                            }
-                            if ui_kit::secondary_button(ui, "关闭").clicked() {
-                                open = false;
-                            }
-                        });
+                        let (ok, cancel) =
+                            ui_kit::footer_ok_cancel(ui, "查看编辑记录", true, "关闭");
+                        if ok {
+                            open_full_audit = true;
+                        }
+                        if cancel {
+                            do_close = true;
+                        }
                     }
                 });
             if open_full_audit {
                 self.dialogs.review.audit_blame_popup = None;
                 self.open_audit_panel();
-            } else if !open {
+            } else if do_close || !open {
                 self.dialogs.review.audit_blame_popup = None;
             }
         }

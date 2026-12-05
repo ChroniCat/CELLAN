@@ -95,21 +95,29 @@ impl SheetApp {
         let Some(p) = self.wb.pivots.iter().find(|p| p.id == dialog.id) else {
             return;
         };
+        let mut open = true;
         let mut apply = false;
         let mut cancel = false;
-        let modal = egui::Modal::new(egui::Id::new("pivot_show_filter_pages")).show(ctx, |ui| {
-            ui.set_min_width(300.);
-            ui.heading("显示报表筛选页");
-            ui.label("选择要为其创建工作表的报表筛选字段。");
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, true])
-                .max_height(220.)
-                .show(ui, |ui| {
+        ui_kit::window(ctx, "显示报表筛选页", 340.0)
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new("选择要为其创建工作表的报表筛选字段：")
+                        .size(12.0)
+                        .color(theme::palette().text_weak),
+                );
+                ui.add_space(6.0);
+                ui_kit::scroll_list_frame(ui, "pivot_show_filter_pages_list", 220.0, |ui| {
                     for f in &p.spec.filters {
                         if ui
                             .add_sized(
-                                [ui.available_width(), 24.],
-                                egui::SelectableLabel::new(dialog.field == f.col, self.field_header_name(p, f.col))
+                                [ui.available_width(), 24.0],
+                                egui::SelectableLabel::new(
+                                    dialog.field == f.col,
+                                    self.field_header_name(p, f.col),
+                                ),
                             )
                             .clicked()
                         {
@@ -118,22 +126,22 @@ impl SheetApp {
                         }
                     }
                 });
-            if let Some(error) = &dialog.error {
-                ui.colored_label(theme::palette().err_fg, error);
-            }
-            ui.separator();
-            ui.horizontal(|ui| {
-                apply = ui.button("确定").clicked();
-                cancel = ui.button("取消").clicked();
+                if let Some(error) = &dialog.error {
+                    ui.add_space(6.0);
+                    ui.colored_label(theme::palette().err_fg, error);
+                }
+                let (ok_clicked, cancel_clicked) =
+                    ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                apply = ok_clicked;
+                cancel = cancel_clicked;
             });
-        });
         if apply {
             match self.show_pivot_filter_pages(dialog.id, dialog.field) {
                 Ok(_) => return,
                 Err(reason) => dialog.error = Some(reason),
             }
         }
-        if !cancel && !modal.should_close() {
+        if !cancel && open {
             self.pivot_ui.filter_pages = Some(dialog);
         }
     }

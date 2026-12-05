@@ -7,14 +7,32 @@ use date::DateDraft;
 use sheetcore::pivot_field_filter::date::DateFilter;
 
 pub(super) fn rank_unit_control(ui: &mut egui::Ui, mode: &mut TopNMode) {
-    egui::ComboBox::from_id_salt("pivot_ranking_unit")
-        .selected_text(mode.label())
-        .width(62.0)
-        .show_ui(ui, |ui| {
-            for unit in [TopNMode::Items, TopNMode::Percent, TopNMode::Sum] {
-                ui.selectable_value(mode, unit, unit.label());
-            }
-        });
+    let opts = [
+        (TopNMode::Items, TopNMode::Items.label()),
+        (TopNMode::Percent, TopNMode::Percent.label()),
+        (TopNMode::Sum, TopNMode::Sum.label()),
+    ];
+    ui_kit::combo_box(ui, "pivot_ranking_unit", mode, &opts, 68.0);
+}
+
+fn tree_caret_button(ui: &mut egui::Ui, expanded: bool) -> bool {
+    let pal = theme::palette();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter().rect_filled(rect, 3.0, pal.hover);
+    }
+    let col = if resp.hovered() {
+        pal.text
+    } else {
+        pal.text_weak
+    };
+    if expanded {
+        ui_kit::caret(ui, rect.center(), col);
+    } else {
+        ui_kit::caret_right(ui, rect.center(), col);
+    }
+    resp.clicked()
 }
 
 pub(super) fn selected_member_keys(
@@ -404,7 +422,7 @@ impl GridFilterField {
                             let y_exp = self.expanded_years.contains(&y);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 2.0;
-                                if ui.small_button(if y_exp { "▾" } else { "▸" }).clicked() {
+                                if tree_caret_button(ui, y_exp) {
                                     if y_exp {
                                         self.expanded_years.remove(&y);
                                     } else {
@@ -434,7 +452,7 @@ impl GridFilterField {
                                     ui.horizontal(|ui| {
                                         ui.add_space(16.0);
                                         ui.spacing_mut().item_spacing.x = 2.0;
-                                        if ui.small_button(if m_exp { "▾" } else { "▸" }).clicked() {
+                                        if tree_caret_button(ui, m_exp) {
                                             if m_exp {
                                                 self.expanded_months.remove(&(y, m));
                                             } else {
@@ -556,13 +574,32 @@ impl GridFilterField {
                 ui.label("排序依据");
                 let prev = self.sort_value_idx;
                 self.sort_value_idx = self.sort_value_idx.min(value_names.len() - 1);
-                egui::ComboBox::from_id_salt("pivot_sort_value")
-                    .selected_text(&value_names[self.sort_value_idx])
-                    .show_ui(ui, |ui| {
+                let cb_w = ui.available_width().clamp(110.0, 190.0);
+                let mut picked: Option<usize> = None;
+                ui_kit::combo_box_custom(
+                    ui,
+                    "pivot_sort_value",
+                    &value_names[self.sort_value_idx],
+                    cb_w,
+                    |ui, close| {
                         for (i, name) in value_names.iter().enumerate() {
-                            ui.selectable_value(&mut self.sort_value_idx, i, name);
+                            if ui_kit::combo_option_row(
+                                ui,
+                                name,
+                                self.sort_value_idx == i,
+                                (cb_w - 12.0).max(110.0),
+                            )
+                            .clicked()
+                            {
+                                picked = Some(i);
+                                *close = true;
+                            }
                         }
-                    });
+                    },
+                );
+                if let Some(i) = picked {
+                    self.sort_value_idx = i;
+                }
                 if self.sort_value_idx != prev {
                     self.sort = match self.sort {
                         FieldSortMode::ValueAsc(_) => FieldSortMode::ValueAsc(self.sort_value_idx),
@@ -588,13 +625,32 @@ impl GridFilterField {
                 ui.label("筛选依据");
                 let previous = self.filter_value_idx;
                 self.filter_value_idx = self.filter_value_idx.min(value_names.len() - 1);
-                egui::ComboBox::from_id_salt("pivot_filter_value")
-                    .selected_text(&value_names[self.filter_value_idx])
-                    .show_ui(ui, |ui| {
+                let cb_w = ui.available_width().clamp(110.0, 190.0);
+                let mut picked: Option<usize> = None;
+                ui_kit::combo_box_custom(
+                    ui,
+                    "pivot_filter_value",
+                    &value_names[self.filter_value_idx],
+                    cb_w,
+                    |ui, close| {
                         for (i, name) in value_names.iter().enumerate() {
-                            ui.selectable_value(&mut self.filter_value_idx, i, name);
+                            if ui_kit::combo_option_row(
+                                ui,
+                                name,
+                                self.filter_value_idx == i,
+                                (cb_w - 12.0).max(110.0),
+                            )
+                            .clicked()
+                            {
+                                picked = Some(i);
+                                *close = true;
+                            }
                         }
-                    });
+                    },
+                );
+                if let Some(i) = picked {
+                    self.filter_value_idx = i;
+                }
                 if self.filter_value_idx != previous {
                     if let Some(top) = &mut self.top_n {
                         top.value_idx = self.filter_value_idx;
@@ -638,36 +694,53 @@ impl GridFilterField {
         };
         let mut chosen = current;
         ui.horizontal(|ui| {
-            ui.label(if by_value {
-                "值筛选"
-            } else {
-                "标签筛选"
-            });
-            egui::ComboBox::from_id_salt(("pivot_comparison", by_value))
-                .selected_text(label)
-                .width(98.0)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut chosen, Choice::All, "无");
-                    if by_value {
-                        ui.selectable_value(&mut chosen, Choice::Rank(TopNKind::Top), "最大 N 项");
-                        ui.selectable_value(
-                            &mut chosen,
-                            Choice::Rank(TopNKind::Bottom),
-                            "最小 N 项",
-                        );
-                    }
-                    for &(op, inv, text, _) in
-                        OPERATORS.iter().filter(|e| !by_value || !e.0.is_text())
-                    {
-                        ui.selectable_value(&mut chosen, Choice::Compare(op, inv), text);
-                    }
-                });
-            if matches!(chosen, Choice::Rank(_)) {
-                ui.add(egui::TextEdit::singleline(&mut self.top_n_input).desired_width(48.0));
-                if let Some(top) = &mut self.top_n {
-                    rank_unit_control(ui, &mut top.mode);
+            ui.label(if by_value { "值筛选" } else { "标签筛选" });
+            let cb_w = ui.available_width().clamp(108.0, 190.0);
+            ui_kit::combo_box_custom(ui, ("pivot_comparison", by_value), label, cb_w, |ui, close| {
+                if ui_kit::combo_option_row(ui, "无", chosen == Choice::All, 120.0).clicked() {
+                    chosen = Choice::All;
+                    *close = true;
                 }
-            }
+                if by_value {
+                    if ui_kit::combo_option_row(
+                        ui,
+                        "最大 N 项",
+                        chosen == Choice::Rank(TopNKind::Top),
+                        120.0,
+                    )
+                    .clicked()
+                    {
+                        chosen = Choice::Rank(TopNKind::Top);
+                        *close = true;
+                    }
+                    if ui_kit::combo_option_row(
+                        ui,
+                        "最小 N 项",
+                        chosen == Choice::Rank(TopNKind::Bottom),
+                        120.0,
+                    )
+                    .clicked()
+                    {
+                        chosen = Choice::Rank(TopNKind::Bottom);
+                        *close = true;
+                    }
+                }
+                for &(op, inv, text, _) in
+                    OPERATORS.iter().filter(|e| !by_value || !e.0.is_text())
+                {
+                    if ui_kit::combo_option_row(
+                        ui,
+                        text,
+                        chosen == Choice::Compare(op, inv),
+                        120.0,
+                    )
+                    .clicked()
+                    {
+                        chosen = Choice::Compare(op, inv);
+                        *close = true;
+                    }
+                }
+            });
         });
         if chosen != current {
             let mut condition = filter.cloned();
@@ -699,6 +772,14 @@ impl GridFilterField {
                 self.label_filter = condition;
             }
         }
+        if by_value && let Some(top) = &mut self.top_n {
+            ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                ui.label("数量");
+                ui.add(egui::TextEdit::singleline(&mut self.top_n_input).desired_width(64.0));
+                rank_unit_control(ui, &mut top.mode);
+            });
+        }
         let pred = if by_value {
             self.value_filter.as_mut().map(|(_, f)| f)
         } else {
@@ -706,10 +787,11 @@ impl GridFilterField {
         };
         if let Some(f) = pred {
             ui.horizontal(|ui| {
+                let avail = ui.available_width();
                 let width = if f.rule.op == CmpOp::Between {
-                    96.0
+                    ((avail - 28.0) * 0.5).clamp(72.0, 114.0)
                 } else {
-                    220.0
+                    avail.clamp(120.0, 256.0)
                 };
                 ui.add(
                     egui::TextEdit::singleline(&mut f.rule.val)
@@ -905,9 +987,25 @@ impl SheetApp {
         let mut close = false;
         let child_popup_open = ctx.memory(|m| m.any_popup_open());
         let pal = theme::palette();
-        let area = egui::Area::new(egui::Id::new("pivot_grid_filter_popup"))
+        let screen = ctx.screen_rect();
+        let popup_w = 276.0_f32.min((screen.width() - 24.0).max(220.0));
+        let popup_id = egui::Id::new("pivot_grid_filter_popup");
+        let last_h = ctx
+            .data(|d| d.get_temp::<f32>(popup_id.with("h")))
+            .unwrap_or(if is_page { 320.0 } else { 420.0 });
+        let clamped_pos = Pos2::new(
+            st.anchor_pos.x.clamp(
+                screen.left() + 4.0,
+                (screen.right() - popup_w - 20.0).max(screen.left() + 4.0),
+            ),
+            st.anchor_pos.y.clamp(
+                screen.top() + 4.0,
+                (screen.bottom() - last_h - 4.0).max(screen.top() + 4.0),
+            ),
+        );
+        let area = egui::Area::new(popup_id)
             .order(egui::Order::Foreground)
-            .fixed_pos(st.anchor_pos)
+            .fixed_pos(clamped_pos)
             .constrain(true)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style())
@@ -916,7 +1014,7 @@ impl SheetApp {
                     .corner_radius(6.0)
                     .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
-                        let width = 264.0;
+                        let width = popup_w;
                         ui.set_width(width);
                         if !st.choices.is_empty() {
                             ui.horizontal(|ui| {
@@ -927,13 +1025,28 @@ impl SheetApp {
                                     .find(|(t, _)| *t == target)
                                     .map(|(_, n)| n.as_str())
                                     .unwrap_or("");
-                                egui::ComboBox::from_id_salt("pivot_filter_field")
-                                    .selected_text(current)
-                                    .show_ui(ui, |ui| {
+                                let cb_w = ui.available_width().clamp(110.0, 200.0);
+                                ui_kit::combo_box_custom(
+                                    ui,
+                                    "pivot_filter_field",
+                                    current,
+                                    cb_w,
+                                    |ui, close| {
                                         for (t, name) in &st.choices {
-                                            ui.selectable_value(&mut chosen, *t, name);
+                                            if ui_kit::combo_option_row(
+                                                ui,
+                                                name,
+                                                chosen == *t,
+                                                (cb_w - 12.0).max(110.0),
+                                            )
+                                            .clicked()
+                                            {
+                                                chosen = *t;
+                                                *close = true;
+                                            }
                                         }
-                                    });
+                                    },
+                                );
                             });
                         }
                         let field = &mut st.fields[st.active];
@@ -942,7 +1055,8 @@ impl SheetApp {
                         if ui
                             .add_enabled(
                                 has_flt,
-                                egui::Button::new(egui::RichText::new(clear_lbl).size(11.5)),
+                                egui::Button::new(egui::RichText::new(clear_lbl).size(11.0))
+                                    .truncate(),
                             )
                             .clicked()
                         {
@@ -1000,36 +1114,24 @@ impl SheetApp {
                                 .on_hover_text("勾选后保留已选项目并将当前搜索匹配项合并到筛选结果");
                         }
 
-                        ui.add_space(6.0);
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui_kit::secondary_button(ui, "取消").clicked() {
-                                    close = true;
-                                }
-                                let valid = st.fields.iter().all(GridFilterField::valid);
-                                let ok = ui.add_enabled(
-                                    valid,
-                                    egui::Button::new(egui::RichText::new("确定").color(
-                                        if valid {
-                                            pal.on_accent()
-                                        } else {
-                                            pal.text_muted
-                                        },
-                                    ))
-                                    .fill(if valid { pal.accent } else { pal.page_bg })
-                                    .min_size(Vec2::new(56.0, 24.0)),
+                        let valid = st.fields.iter().all(GridFilterField::valid);
+                        ui_kit::footer(ui, |ui| {
+                            if ui_kit::secondary_button(ui, "取消").clicked() {
+                                close = true;
+                            }
+                            let ok = ui.add_enabled_ui(valid, |ui| {
+                                ui_kit::primary_button(ui, "确定")
+                            });
+                            confirm = ok.inner.clicked();
+                            if !valid {
+                                ok.response.on_disabled_hover_text(
+                                    "至少勾选一项并填写完整条件。区间从小到大输入，项目数量须为正整数。",
                                 );
-                                confirm = ok.clicked();
-                                if !valid {
-                                    ok.on_disabled_hover_text(
-                                        "至少勾选一项并填写完整条件。区间从小到大输入，项目数量须为正整数。",
-                                    );
-                                }
-                            })
+                            }
                         });
                     });
             });
+        ctx.data_mut(|d| d.insert_temp(popup_id.with("h"), area.response.rect.height()));
         if !child_popup_open {
             close |= ctx.input(|i| i.key_pressed(egui::Key::Escape));
             if ctx.input(|i| {

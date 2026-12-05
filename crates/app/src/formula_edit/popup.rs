@@ -200,8 +200,114 @@ fn draw_fx_badge(
         stroke,
         egui::StrokeKind::Inside,
     );
-    let font = ui_kit::ui_italic_in(ctx, 10.5).unwrap_or_else(|| FontId::proportional(10.5));
+    let font = ui_kit::ui_italic_in(ctx, tokens::text::SMALL)
+        .unwrap_or_else(|| FontId::proportional(tokens::text::SMALL));
     painter.text(rect.center() + Vec2::new(0.0, -0.5), Align2::CENTER_CENTER, "fx", font, fg);
+}
+
+/// Estimates the rendered height of `draw_signature_section` at `popup_w` (including wrapped
+/// argument pills and optional standalone description) so above-anchor placement never jumps
+/// or clips on the first frame.
+fn estimate_signature_height(
+    ctx: &egui::Context,
+    sig: &str,
+    active_arg: Option<usize>,
+    standalone: bool,
+    popup_w: f32,
+) -> f32 {
+    let pad_y = if standalone { 8.0 } else { 6.0 };
+    let inner_w = (popup_w - 20.0).max(80.0);
+    let name_font = ui_kit::medium_in(ctx, tokens::text::BODY);
+    let arg_font = FontId::proportional(tokens::text::SMALL);
+    let active_font = ui_kit::ui_bold_in(ctx, tokens::text::BODY);
+
+    let (sig_h, desc_h) = ctx.fonts(|f| {
+        let mut x = 18.0 + 6.0; // fx badge (18x16) + 6px space
+        let mut line_h = 16.0_f32;
+        let mut total_h = 0.0_f32;
+        let mut place = |w: f32, h: f32| {
+            if x > 0.0 && x + w > inner_w {
+                total_h += line_h + 2.0; // item_spacing.y = 2.0
+                x = w;
+                line_h = h;
+            } else {
+                x += w;
+                line_h = line_h.max(h);
+            }
+        };
+
+        if let (Some(open), Some(close)) = (sig.find('('), sig.rfind(')'))
+            && close > open
+        {
+            let head_sz = f
+                .layout_no_wrap(sig[..=open].to_string(), name_font.clone(), Color32::WHITE)
+                .size();
+            place(head_sz.x, head_sz.y);
+
+            let inner = &sig[open + 1..close];
+            if !inner.is_empty() {
+                let target_idx =
+                    active_arg.and_then(|arg_idx| active_signature_part_index(sig, arg_idx));
+                let comma_sz = f
+                    .layout_no_wrap(", ".to_string(), arg_font.clone(), Color32::WHITE)
+                    .size();
+                for (idx, part) in inner.split(',').enumerate() {
+                    if idx > 0 {
+                        place(comma_sz.x, comma_sz.y);
+                    }
+                    let is_active = target_idx == Some(idx);
+                    let font = if is_active {
+                        active_font.clone()
+                    } else {
+                        arg_font.clone()
+                    };
+                    let g_sz = f
+                        .layout_no_wrap(part.trim().to_string(), font, Color32::WHITE)
+                        .size();
+                    let pad_x = if is_active { 6.0 } else { 1.0 };
+                    place(g_sz.x + pad_x, g_sz.y + 2.0);
+                }
+            }
+
+            let close_sz = f
+                .layout_no_wrap(sig[close..].to_string(), name_font.clone(), Color32::WHITE)
+                .size();
+            place(close_sz.x, close_sz.y);
+        } else {
+            let sz = f
+                .layout_no_wrap(sig.to_string(), name_font.clone(), Color32::WHITE)
+                .size();
+            place(sz.x, sz.y);
+        }
+        total_h += line_h;
+
+        let mut extra_desc = 0.0_f32;
+        if standalone {
+            let fn_name = sig.find('(').map(|open| sig[..open].trim()).unwrap_or("");
+            if !fn_name.is_empty() {
+                let desc = function_desc(fn_name);
+                if !desc.is_empty() && desc != "函数" {
+                    let desc_w = (inner_w - 24.0).max(40.0);
+                    let mut job = egui::text::LayoutJob::default();
+                    job.append(
+                        desc,
+                        0.0,
+                        egui::TextFormat {
+                            font_id: FontId::proportional(tokens::text::SMALL),
+                            color: Color32::WHITE,
+                            ..Default::default()
+                        },
+                    );
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(desc_w);
+                    let g = f.layout_job(job);
+                    extra_desc = 6.0 + g.size().y.max(14.0);
+                }
+            }
+        }
+        (total_h, extra_desc)
+    });
+
+    (pad_y * 2.0 + sig_h + desc_h).ceil()
 }
 
 fn draw_signature_section(
@@ -230,7 +336,7 @@ fn draw_signature_section(
                 ui.add_space(6.0);
 
                 let name_font = ui_kit::medium_in(&ctx, tokens::text::BODY);
-                let arg_font = FontId::proportional(11.5);
+                let arg_font = FontId::proportional(tokens::text::SMALL);
                 let active_font = ui_kit::ui_bold_in(&ctx, tokens::text::BODY);
 
                 if let (Some(open), Some(close)) = (sig.find('('), sig.rfind(')'))
@@ -386,36 +492,51 @@ pub(crate) fn draw_formula_help(
     };
 
     let visible_rows = help.suggestions.len().min(MAX_VISIBLE_ROWS);
-    let shape_key = (has_sugg, visible_rows, has_sig);
+    let sig_hash = help.signature.as_deref().map(|sig| {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        sig.hash(&mut h);
+        help.active_arg.hash(&mut h);
+        (popup_w.round() as i32).hash(&mut h);
+        h.finish()
+    });
+    let shape_key = (has_sugg, visible_rows, sig_hash);
     let list_h = if has_sugg {
         visible_rows as f32 * ROW_H + (visible_rows.saturating_sub(1)) as f32
     } else {
         0.0
     };
+    let sig_h = help
+        .signature
+        .as_deref()
+        .map(|sig| estimate_signature_height(ctx, sig, help.active_arg, !has_sugg, popup_w))
+        .unwrap_or(0.0);
+    let sep_h = if has_sig && has_sugg { 1.0 } else { 0.0 };
     let analytic_h = (if has_sugg {
         list_h + 8.0 + 1.0 + FOOTER_H
     } else {
         0.0
-    }) + (if has_sig {
-        if has_sugg { 30.0 } else { 53.0 }
-    } else {
-        0.0
-    }) + 2.0; // 1px top + 1px bottom card_frame stroke
+    }) + sig_h
+        + sep_h
+        + 2.0; // 1px top + 1px bottom card_frame stroke
     let est_h = ctx
         .data(|d| {
-            d.get_temp::<((bool, usize, bool), f32)>(height_cache_id())
-                .filter(|(k, h)| *k == shape_key && *h >= analytic_h - 6.0)
+            d.get_temp::<((bool, usize, Option<u64>), f32)>(height_cache_id())
+                .filter(|(k, h)| *k == shape_key && *h >= (analytic_h - 12.0).max(20.0))
                 .map(|(_, h)| h)
         })
         .unwrap_or(analytic_h);
 
-    let space_below = screen.bottom() - anchor_rect.bottom() - POPUP_GAP - SCREEN_PAD;
+    // 纯参数签名提示条（无函数候选项）向下弹出时多留出 12px 间距，
+    // 避免直接压住紧邻公式格正下方的单元格（如 B2 输入 =SUM( 时仍可直接点选 B3）。
+    let below_gap = if has_sugg { POPUP_GAP } else { 12.0 };
+    let space_below = screen.bottom() - anchor_rect.bottom() - below_gap - SCREEN_PAD;
     let space_above = anchor_rect.top() - screen.top() - POPUP_GAP - SCREEN_PAD;
     let place_above = space_below < est_h && space_above > space_below;
     let y = if place_above {
         (anchor_rect.top() - est_h - POPUP_GAP).max(screen.top() + SCREEN_PAD)
     } else {
-        (anchor_rect.bottom() + POPUP_GAP)
+        (anchor_rect.bottom() + below_gap)
             .min((screen.bottom() - est_h - SCREEN_PAD).max(screen.top() + SCREEN_PAD))
     };
     let outer_w = popup_w + 2.0; // 1px left + 1px right card_frame stroke
@@ -582,8 +703,15 @@ pub(crate) fn draw_formula_help(
                                         draw_fx_badge(ctx, ui.painter(), badge, is_sel, pal);
 
                                         let name_x = row_rect.left() + 35.0;
-                                        let name_job =
+                                        let max_name_w = if !desc.is_empty() {
+                                            ((row_rect.width() - 45.0) * 0.48).clamp(96.0, 168.0)
+                                        } else {
+                                            (row_rect.right() - 10.0 - name_x).max(48.0)
+                                        };
+                                        let mut name_job =
                                             suggestion_name_job(ctx, name, &help.token, pal);
+                                        name_job.wrap =
+                                            egui::text::TextWrapping::truncate_at_width(max_name_w);
                                         let name_galley = ui.fonts(|f| f.layout_job(name_job));
                                         let name_pos = Align2::LEFT_CENTER
                                             .anchor_size(
@@ -591,11 +719,12 @@ pub(crate) fn draw_formula_help(
                                                 name_galley.size(),
                                             )
                                             .min;
-                                        let name_w = name_galley.size().x;
+                                        let name_w = name_galley.size().x.min(max_name_w);
                                         ui.painter().galley(name_pos, name_galley, pal.text);
 
-                                        let desc_x =
-                                            (name_x + name_w + 10.0).max(row_rect.left() + 136.0);
+                                        let min_desc_x = row_rect.left()
+                                            + (row_rect.width() * 0.37).clamp(110.0, 136.0);
+                                        let desc_x = (name_x + name_w + 10.0).max(min_desc_x);
                                         let desc_w = (row_rect.right() - 10.0 - desc_x).max(0.0);
                                         if desc_w > 24.0 && !desc.is_empty() {
                                             let mut djob = egui::text::LayoutJob::default();
@@ -603,7 +732,9 @@ pub(crate) fn draw_formula_help(
                                                 desc,
                                                 0.0,
                                                 egui::TextFormat {
-                                                    font_id: FontId::proportional(11.5),
+                                                    font_id: FontId::proportional(
+                                                        tokens::text::SMALL,
+                                                    ),
                                                     color: pal.text_weak,
                                                     ..Default::default()
                                                 },
@@ -653,16 +784,17 @@ pub(crate) fn draw_formula_help(
                         },
                         pal.surface_subtle(),
                     );
-                    let hint_font = FontId::proportional(10.5);
-                    ui.painter().text(
+                    let hint_font = FontId::proportional(tokens::text::SMALL);
+                    let foot_painter = ui.painter().with_clip_rect(foot_rect);
+                    foot_painter.text(
                         Pos2::new(foot_rect.left() + 10.0, foot_rect.center().y),
                         Align2::LEFT_CENTER,
-                        "↑↓ 选择 · 单击/Tab 补全 · Esc 关闭",
+                        "Tab / Enter / 单击补全 · Esc 关闭",
                         hint_font.clone(),
                         pal.text_muted,
                     );
                     let counter = format!("{}/{}", sel_clamped + 1, help.suggestions.len());
-                    ui.painter().text(
+                    foot_painter.text(
                         Pos2::new(foot_rect.right() - 10.0, foot_rect.center().y),
                         Align2::RIGHT_CENTER,
                         counter,
@@ -827,6 +959,45 @@ mod tests {
             out.rect.height() <= 62.0,
             "standalone signature tooltip should be compact (~50-56px), got {:.1}px",
             out.rect.height()
+        );
+        clear_formula_help_rect(&ctx);
+        clear_formula_help_pick_guard(&ctx);
+    }
+
+    #[test]
+    fn wrapped_long_signature_above_anchor_stays_above_editor_and_inside_viewport() {
+        let ctx = egui::Context::default();
+        let help = FormulaHelp {
+            start: 0,
+            end: 0,
+            token: String::new(),
+            suggestions: Vec::new(),
+            signature: Some(
+                "XLOOKUP(lookup_value, lookup_array, return_array, [if_not_found], [match_mode], [search_mode])"
+                    .to_string(),
+            ),
+            active_arg: Some(2),
+        };
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 260.0));
+        let anchor = Rect::from_min_size(Pos2::new(20.0, 224.0), Vec2::new(90.0, 22.0));
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let mut first = FormulaHelpAction::default();
+        let _ = ctx.run(raw.clone(), |ctx| {
+            first = draw_formula_help(ctx, anchor, &help, 0, true);
+        });
+        assert!(
+            first.rect.top() >= screen.top(),
+            "wrapped signature must stay inside top viewport edge, got {:?}",
+            first.rect
+        );
+        assert!(
+            first.rect.bottom() <= anchor.top() + 2.0,
+            "first-frame wrapped signature above anchor must not cover editor: {:?} vs {:?}",
+            first.rect,
+            anchor
         );
         clear_formula_help_rect(&ctx);
         clear_formula_help_pick_guard(&ctx);

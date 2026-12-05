@@ -315,6 +315,10 @@ impl PivotUiState {
         self.desktop.open
     }
 
+    pub(crate) fn close_desktop_sidebar(&mut self) {
+        self.desktop.open = false;
+    }
+
     /// 切换工作簿标签页或打开新文档时清理所有跨文档临时透视表弹窗、草稿与缓存。
     pub(crate) fn clear_transient_on_doc_switch(&mut self) {
         self.sidebar_open = false;
@@ -3193,20 +3197,29 @@ impl SheetApp {
                                     .get(wiz.source_sheet_idx)
                                     .cloned()
                                     .unwrap_or_else(|| wiz.source_sheet_name.clone());
-                                egui::ComboBox::from_id_salt("pivot_wiz_src_sheet")
-                                    .selected_text(&cur_src_name)
-                                    .width(136.0)
-                                    .show_ui(ui, |ui| {
+                                ui_kit::combo_box_custom(
+                                    ui,
+                                    "pivot_wiz_src_sheet",
+                                    &cur_src_name,
+                                    136.0,
+                                    |ui, close| {
                                         for (si, name) in sheet_names.iter().enumerate() {
-                                            if ui
-                                                .selectable_label(wiz.source_sheet_idx == si, name)
-                                                .clicked()
-                                                && wiz.source_sheet_idx != si
+                                            if ui_kit::combo_option_row(
+                                                ui,
+                                                name,
+                                                wiz.source_sheet_idx == si,
+                                                124.0,
+                                            )
+                                            .clicked()
                                             {
-                                                source_sheet_switched = Some(si);
+                                                if wiz.source_sheet_idx != si {
+                                                    source_sheet_switched = Some(si);
+                                                }
+                                                *close = true;
                                             }
                                         }
-                                    });
+                                    },
+                                );
                                 if wiz.has_source {
                                     ui.label(
                                         egui::RichText::new(format!(
@@ -3219,7 +3232,7 @@ impl SheetApp {
                                 } else {
                                     ui.label(
                                         egui::RichText::new("（未检测到数据表，请输入或拾取区域）")
-                                            .size(11.5)
+                                            .size(11.0)
                                             .color(pal.warn_fg),
                                     );
                                 }
@@ -3306,20 +3319,50 @@ impl SheetApp {
                 if creating {
                     ui.horizontal(|ui| {
                         ui.label("初始布局");
-                        let selected = wiz.selected_preset.and_then(|i| wiz.presets.get(i))
+                        let selected = wiz
+                            .selected_preset
+                            .and_then(|i| wiz.presets.get(i))
                             .map_or("空白数据透视表", |preset| preset.title.as_str());
-                        egui::ComboBox::from_id_salt("pivot_wiz_layout")
-                            .selected_text(selected)
-                            .show_ui(ui, |ui| {
-                                preset_changed |= ui.selectable_value(
-                                    &mut wiz.selected_preset, None, "空白数据透视表",
-                                ).changed();
-                                for (i, preset) in wiz.presets.iter().enumerate() {
-                                    preset_changed |= ui.selectable_value(
-                                        &mut wiz.selected_preset, Some(i), &preset.title,
-                                    ).on_hover_text(&preset.subtitle).changed();
+                        let mut picked_preset: Option<Option<usize>> = None;
+                        ui_kit::combo_box_custom(
+                            ui,
+                            "pivot_wiz_layout",
+                            selected,
+                            240.0,
+                            |ui, close| {
+                                if ui_kit::combo_option_row(
+                                    ui,
+                                    "空白数据透视表",
+                                    wiz.selected_preset.is_none(),
+                                    228.0,
+                                )
+                                .clicked()
+                                {
+                                    picked_preset = Some(None);
+                                    *close = true;
                                 }
-                            });
+                                for (i, preset) in wiz.presets.iter().enumerate() {
+                                    if ui_kit::combo_option_row(
+                                        ui,
+                                        &preset.title,
+                                        wiz.selected_preset == Some(i),
+                                        228.0,
+                                    )
+                                    .on_hover_text(&preset.subtitle)
+                                    .clicked()
+                                    {
+                                        picked_preset = Some(Some(i));
+                                        *close = true;
+                                    }
+                                }
+                            },
+                        );
+                        if let Some(p) = picked_preset
+                            && wiz.selected_preset != p
+                        {
+                            wiz.selected_preset = p;
+                            preset_changed = true;
+                        }
                     });
                 }
                 let card_w = ui.available_width();
@@ -3350,19 +3393,14 @@ impl SheetApp {
                         });
                 }
 
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui_kit::secondary_button(ui, "取消").clicked() {
-                            cancel = true;
-                        }
-                        if ui_kit::primary_button(ui, "确定").clicked() {
-                            confirm = true;
-                        }
-                    });
-                });
+                let (ok_clicked, cancel_clicked) =
+                    ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                if ok_clicked {
+                    confirm = true;
+                }
+                if cancel_clicked {
+                    cancel = true;
+                }
             });
 
         if let Some(new_si) = source_sheet_switched {
@@ -3528,107 +3566,264 @@ impl SheetApp {
         let mut chip_mid_ys: [Vec<f32>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
 
         let default_w = if self.pivot_ui.sidebar_layout == 1 { 420.0 } else { 326.0 };
-        ui_kit::side_panel_card("pivot_field_sidebar", default_w, 240.0..=560.0).show(
-            ctx,
-            |ui, inner_w| {
-                        // 侧边栏支持拖拽字段到四宫格，禁用 Label 文字划选防止拖动时误选整片字段名（搜索框 TextEdit 不受影响）
-                        ui.style_mut().interaction.selectable_labels = false;
-                        let mut changed_label: Option<String> = None;
-                        let mut placement: Option<(PivotDragPayload, PivotZone, Option<usize>)> = None;
+        ui_kit::side_panel_card("pivot_field_sidebar", default_w, 240.0..=560.0)
+            .outer_margin(egui::Margin {
+                left: 6,
+                right: 8,
+                top: 6,
+                bottom: 6,
+            })
+            .inner_margin(egui::Margin::ZERO)
+            .fill(pal.surface_subtle())
+            .with_shadow(true)
+            .lock_height(true)
+            .show(ctx, |ui, _inner_w| {
+                // 侧边栏支持拖拽字段到四宫格，禁用 Label 文字划选防止拖动时误选整片字段名（搜索框 TextEdit 不受影响）
+                ui.style_mut().interaction.selectable_labels = false;
+                let panel_rect = ui.max_rect();
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                let mut changed_label: Option<String> = None;
+                let mut placement: Option<(PivotDragPayload, PivotZone, Option<usize>)> = None;
 
-                        // ---- 顶部标题栏 ----
-                        ui.horizontal(|ui| {
-                            ui.set_width(inner_w);
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui
-                                    .small_button("×")
-                                    .on_hover_text("关闭字段列表")
-                                    .clicked()
-                                {
-                                    close_clicked = true;
+                let layout_menu_id = egui::Id::new("pivot_sidebar_layout_menu");
+                let layout_menu_pass = layout_menu_id.with("pass");
+                let mut gear_anchor: Option<Rect> = None;
+
+                let hdr_rect = ui_kit::side_panel_header(
+                    ui,
+                    crate::ui_icons::Icon::Pivot,
+                    pal.accent_tint,
+                    pal.accent_border(),
+                    pal.brand_ink(),
+                    "透视表字段",
+                    None,
+                    |ui| {
+                        if ui_kit::close_icon_button(ui, "关闭字段列表").clicked() {
+                            close_clicked = true;
+                        }
+                        // 矢量齿轮布局菜单按钮
+                        let menu_open = ui.memory(|m| m.is_popup_open(layout_menu_id));
+                        let (gr, gresp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                        gear_anchor = Some(gr);
+                        if gresp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        let ghov = ui_kit::anim_hover(
+                            ui.ctx(),
+                            gresp.id.with("pgear"),
+                            gresp.hovered() || menu_open,
+                        );
+                        let gbg = if menu_open || gresp.is_pointer_button_down_on() {
+                            pal.pressed
+                        } else {
+                            ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, ghov)
+                        };
+                        if gbg != Color32::TRANSPARENT {
+                            ui.painter().rect_filled(gr, 4.0, gbg);
+                        }
+                        crate::ui_icons::draw_mono(
+                            ui.painter(),
+                            gr.shrink(4.0),
+                            crate::ui_icons::Icon::PivotOptions,
+                            ui_kit::lerp_color(pal.text_weak, pal.text, ghov),
+                        );
+                        if gresp
+                            .on_hover_text("切换字段列表 5 种布局、排序方式与透视表选项")
+                            .clicked()
+                        {
+                            ui.memory_mut(|m| m.toggle_popup(layout_menu_id));
+                            if !menu_open {
+                                ui_kit::clear_popup_dismiss_pass(ui.ctx(), layout_menu_pass);
+                            }
+                        }
+
+                        // 矢量刷新图标按钮
+                        let (rr, rresp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                        if rresp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        let rhov =
+                            ui_kit::anim_hover(ui.ctx(), rresp.id.with("pref"), rresp.hovered());
+                        let rbg = if rresp.is_pointer_button_down_on() {
+                            pal.pressed
+                        } else {
+                            ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, rhov)
+                        };
+                        if rbg != Color32::TRANSPARENT {
+                            ui.painter().rect_filled(rr, 4.0, rbg);
+                        }
+                        crate::ui_icons::draw_mono(
+                            ui.painter(),
+                            rr.shrink(4.0),
+                            crate::ui_icons::Icon::Refresh,
+                            ui_kit::lerp_color(pal.text_weak, pal.text, rhov),
+                        );
+                        if rresp.on_hover_text("立即刷新数据透视表").clicked() {
+                            manual_refresh = true;
+                        }
+
+                        // 固定侧边栏切换胶囊
+                        let pinned = self.pivot_ui.sidebar_pinned;
+                        let pin_lbl = if pinned { "已固定" } else { "固定" };
+                        let pfont = if pinned {
+                            ui_kit::medium_in(ui.ctx(), 11.0)
+                        } else {
+                            FontId::proportional(11.0)
+                        };
+                        let pg = ui
+                            .painter()
+                            .layout_no_wrap(pin_lbl.to_owned(), pfont, Color32::PLACEHOLDER);
+                        let (pr, presp) = ui.allocate_exact_size(
+                            Vec2::new((pg.size().x + 12.0).max(36.0), 22.0),
+                            Sense::click(),
+                        );
+                        if presp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        let phov = ui_kit::anim_hover(
+                            ui.ctx(),
+                            presp.id.with("ppin"),
+                            !pinned && presp.hovered(),
+                        );
+                        let (pfill, pborder, pink) = if pinned {
+                            (pal.accent_tint, pal.accent_border(), pal.accent)
+                        } else {
+                            (
+                                ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, phov),
+                                ui_kit::lerp_color(pal.chrome_separator(), pal.card_border, phov),
+                                ui_kit::lerp_color(pal.text_weak, pal.text, phov),
+                            )
+                        };
+                        ui.painter().rect(
+                            pr,
+                            5.0,
+                            pfill,
+                            Stroke::new(1.0_f32, pborder),
+                            egui::StrokeKind::Inside,
+                        );
+                        let ppos = Align2::CENTER_CENTER
+                            .anchor_size(pr.center(), pg.size())
+                            .min;
+                        ui.painter().galley_with_override_text_color(ppos, pg, pink);
+                        if presp
+                            .on_hover_text("固定侧边栏（点选透视表外时不自动收起）")
+                            .clicked()
+                        {
+                            self.pivot_ui.sidebar_pinned = !self.pivot_ui.sidebar_pinned;
+                        }
+                    },
+                );
+
+                // 布局与排序弹出菜单（自动夹紧在屏幕可视区内）
+                if ui.memory(|m| m.is_popup_open(layout_menu_id))
+                    && let Some(anchor) = gear_anchor
+                {
+                    let screen = ui.ctx().screen_rect();
+                    let pop_w = 204.0_f32.min((screen.width() - 16.0).max(160.0));
+                    let pos_x = anchor.left().clamp(
+                        screen.left() + 4.0,
+                        (screen.right() - pop_w - 4.0).max(screen.left() + 4.0),
+                    );
+                    let pos_y = (anchor.bottom() + 4.0)
+                        .min((screen.bottom() - 260.0).max(screen.top() + 4.0));
+                    let mut close_menu = false;
+                    let area = egui::Area::new(layout_menu_id)
+                        .order(egui::Order::Tooltip)
+                        .fixed_pos(Pos2::new(pos_x, pos_y))
+                        .constrain(true)
+                        .show(ui.ctx(), |ui| {
+                            ui_kit::popup_frame(ui.style()).show(ui, |ui| {
+                                ui.set_min_width((pop_w - 12.0).max(150.0));
+                                ui.label(
+                                    egui::RichText::new("字段列表布局")
+                                        .strong()
+                                        .size(11.0)
+                                        .color(pal.text_weak),
+                                );
+                                for &(idx, lbl) in &[
+                                    (0u8, "字段和区域上下堆叠"),
+                                    (1u8, "字段和区域并排 (2合1)"),
+                                    (2u8, "仅字段部分"),
+                                    (3u8, "仅区域部分 (2×2)"),
+                                    (4u8, "仅区域部分 (1×4)"),
+                                ] {
+                                    if ui
+                                        .radio_value(&mut self.pivot_ui.sidebar_layout, idx, lbl)
+                                        .clicked()
+                                    {
+                                        close_menu = true;
+                                    }
                                 }
+                                ui.separator();
+                                ui.label(
+                                    egui::RichText::new("字段排序")
+                                        .strong()
+                                        .size(11.0)
+                                        .color(pal.text_weak),
+                                );
                                 if ui
-                                    .selectable_label(
-                                        self.pivot_ui.sidebar_pinned,
-                                        egui::RichText::new(if self.pivot_ui.sidebar_pinned { "已固定" } else { "固定" })
-                                            .size(11.0),
+                                    .radio_value(
+                                        &mut edit_model.options.field_list_sort_az,
+                                        false,
+                                        "按数据源顺序排序",
                                     )
-                                    .on_hover_text("固定侧边栏（点选透视表外时不自动收起）")
-                                    .clicked()
+                                    .changed()
                                 {
-                                    self.pivot_ui.sidebar_pinned = !self.pivot_ui.sidebar_pinned;
+                                    changed_label = Some("字段列表按数据源顺序排序".into());
+                                    close_menu = true;
                                 }
-                                ui.menu_button("⚙", |ui| {
-                                    ui.set_min_width(188.0);
-                                    ui.label(egui::RichText::new("字段列表布局").strong().size(11.0).color(pal.text_weak));
-                                    for &(idx, lbl) in &[
-                                        (0u8, "字段和区域上下堆叠"),
-                                        (1u8, "字段和区域并排 (2合1)"),
-                                        (2u8, "仅字段部分"),
-                                        (3u8, "仅区域部分 (2×2)"),
-                                        (4u8, "仅区域部分 (1×4)"),
-                                    ] {
-                                        if ui.radio_value(&mut self.pivot_ui.sidebar_layout, idx, lbl).clicked() {
-                                            ui.close_menu();
-                                        }
-                                    }
-                                    ui.separator();
-                                    ui.label(egui::RichText::new("字段排序").strong().size(11.0).color(pal.text_weak));
-                                    if ui
-                                        .radio_value(
-                                            &mut edit_model.options.field_list_sort_az,
-                                            false,
-                                            "按数据源顺序排序",
-                                        )
-                                        .changed()
-                                    {
-                                        changed_label = Some("字段列表按数据源顺序排序".into());
-                                        ui.close_menu();
-                                    }
-                                    if ui
-                                        .radio_value(
-                                            &mut edit_model.options.field_list_sort_az,
-                                            true,
-                                            "按 A 到 Z 排序",
-                                        )
-                                        .changed()
-                                    {
-                                        changed_label = Some("字段列表按 A 到 Z 排序".into());
-                                        ui.close_menu();
-                                    }
-                                    ui.separator();
-                                    if ui.button("计算字段…").clicked() {
-                                        open_calc_field = true;
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("数据透视表选项…").clicked() {
-                                        open_options = true;
-                                        ui.close_menu();
-                                    }
-                                })
-                                .response
-                                .on_hover_text("切换字段列表 5 种布局、排序方式与透视表选项");
                                 if ui
-                                    .small_button("↻")
-                                    .on_hover_text("立即刷新数据透视表")
-                                    .clicked()
+                                    .radio_value(
+                                        &mut edit_model.options.field_list_sort_az,
+                                        true,
+                                        "按 A 到 Z 排序",
+                                    )
+                                    .changed()
                                 {
-                                    manual_refresh = true;
+                                    changed_label = Some("字段列表按 A 到 Z 排序".into());
+                                    close_menu = true;
                                 }
-                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new("数据透视表字段")
-                                                .strong()
-                                                .size(14.0)
-                                                .color(pal.text),
-                                        )
-                                        .truncate(),
-                                    );
-                                });
+                                ui.separator();
+                                if ui.button("计算字段…").clicked() {
+                                    open_calc_field = true;
+                                    close_menu = true;
+                                }
+                                if ui.button("数据透视表选项…").clicked() {
+                                    open_options = true;
+                                    close_menu = true;
+                                }
                             });
                         });
+                    if close_menu
+                        || ui_kit::should_dismiss_popup(
+                            ui.ctx(),
+                            layout_menu_pass,
+                            &[anchor, area.response.rect],
+                        )
+                    {
+                        ui.memory_mut(|m| m.close_popup());
+                        ui_kit::clear_popup_dismiss_pass(ui.ctx(), layout_menu_pass);
+                    }
+                } else {
+                    ui_kit::clear_popup_dismiss_pass(ui.ctx(), layout_menu_pass);
+                }
+
+                let body_rect = Rect::from_min_max(
+                    Pos2::new(panel_rect.left(), hdr_rect.bottom() + 1.0),
+                    panel_rect.max,
+                );
+                if body_rect.width() > 20.0 && body_rect.height() > 20.0 {
+                let mut body_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(body_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                body_ui.set_clip_rect(body_rect.intersect(ui.clip_rect()));
+                let inner_w = (body_rect.width() - 20.0).max(160.0);
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(&mut body_ui, |ui| {
+                        ui.set_width(inner_w);
                         let subtitle = format!(
                             "{} · 源 {}!{}:{}（{} 条匹配）",
                             edit_model.name,
@@ -3992,12 +4187,13 @@ impl SheetApp {
                                 }
                             });
                         });
+                    });
+                }
 
-                        if let Some(lbl) = changed_label {
-                            dirty_label = Some(lbl);
-                        }
-            },
-        );
+                if let Some(lbl) = changed_label {
+                    dirty_label = Some(lbl);
+                }
+            });
         if close_clicked {
             self.pivot_ui.sidebar_open = false;
             self.pivot_ui.sidebar_pinned = false;
@@ -4779,29 +4975,53 @@ impl SheetApp {
                                 ui.end_row();
 
                                 ui.label("汇总方式");
-                                egui::ComboBox::from_id_salt("pvs_agg")
-                                    .selected_text(vf.agg.label())
-                                    .width(240.0)
-                                    .show_ui(ui, |ui| {
+                                let agg_lbl = vf.agg.label();
+                                ui_kit::combo_box_custom(
+                                    ui,
+                                    "pvs_agg",
+                                    agg_lbl,
+                                    240.0,
+                                    |ui, close| {
                                         for &a in Agg::NATIVE {
-                                            if ui.selectable_label(vf.agg == a, a.label()).clicked() {
+                                            if ui_kit::combo_option_row(
+                                                ui,
+                                                a.label(),
+                                                vf.agg == a,
+                                                228.0,
+                                            )
+                                            .clicked()
+                                            {
                                                 vf.agg = a;
+                                                *close = true;
                                             }
                                         }
-                                    });
+                                    },
+                                );
                                 ui.end_row();
 
                                 ui.label("值显示方式");
-                                egui::ComboBox::from_id_salt("pvs_showas")
-                                    .selected_text(vf.show_as.label())
-                                    .width(240.0)
-                                    .show_ui(ui, |ui| {
+                                let show_as_lbl = vf.show_as.label();
+                                ui_kit::combo_box_custom(
+                                    ui,
+                                    "pvs_showas",
+                                    show_as_lbl,
+                                    240.0,
+                                    |ui, close| {
                                         for &sa in ShowAs::ALL {
-                                            if ui.selectable_label(vf.show_as == sa, sa.label()).clicked() {
+                                            if ui_kit::combo_option_row(
+                                                ui,
+                                                sa.label(),
+                                                vf.show_as == sa,
+                                                228.0,
+                                            )
+                                            .clicked()
+                                            {
                                                 vf.show_as = sa;
+                                                *close = true;
                                             }
                                         }
-                                    });
+                                    },
+                                );
                                 ui.end_row();
 
                                 if matches!(
@@ -4831,26 +5051,32 @@ impl SheetApp {
                                     .map(|f| f.col);
                                     let selected = vf.base.as_ref().map(|(f, _)| *f).or(default);
                                     ui.label("基准字段");
-                                    egui::ComboBox::from_id_salt("pivot_base_field")
-                                        .selected_text(
-                                            selected
-                                                .map(|f| self.field_header_name(model, f))
-                                                .unwrap_or_default(),
-                                        )
-                                        .show_ui(ui, |ui| {
+                                    let sel_field_lbl = selected
+                                        .map(|f| self.field_header_name(model, f))
+                                        .unwrap_or_default();
+                                    ui_kit::combo_box_custom(
+                                        ui,
+                                        "pivot_base_field",
+                                        &sel_field_lbl,
+                                        240.0,
+                                        |ui, close| {
                                             for axis in axes.rows.iter().chain(&axes.cols) {
-                                                if ui
-                                                    .selectable_label(
-                                                        selected == Some(axis.col),
-                                                        self.field_header_name(model, axis.col),
-                                                    )
-                                                    .clicked()
+                                                let lbl = self.field_header_name(model, axis.col);
+                                                if ui_kit::combo_option_row(
+                                                    ui,
+                                                    &lbl,
+                                                    selected == Some(axis.col),
+                                                    228.0,
+                                                )
+                                                .clicked()
                                                 {
                                                     vf.base =
                                                         Some((axis.col, PREVIOUS_ITEM.to_owned()));
+                                                    *close = true;
                                                 }
                                             }
-                                        });
+                                        },
+                                    );
                                     ui.end_row();
                                     if difference && let Some(col) = selected {
                                         ui.label("基准项");
@@ -4876,9 +5102,13 @@ impl SheetApp {
                                                 .map(|it| it.label.clone())
                                                 .unwrap_or_else(|| member_caption(item).into_owned()),
                                         };
-                                        egui::ComboBox::from_id_salt("pivot_base_item")
-                                            .selected_text(display(&item))
-                                            .show_ui(ui, |ui| {
+                                        let cur_item_lbl = display(&item);
+                                        ui_kit::combo_box_custom(
+                                            ui,
+                                            "pivot_base_item",
+                                            &cur_item_lbl,
+                                            240.0,
+                                            |ui, close| {
                                                 for (choice_key, choice_label) in [
                                                     (PREVIOUS_ITEM.to_owned(), "（上一项）".to_owned()),
                                                     (NEXT_ITEM.to_owned(), "（下一项）".to_owned()),
@@ -4889,36 +5119,55 @@ impl SheetApp {
                                                         .iter()
                                                         .map(|it| (it.key.clone(), it.label.clone())),
                                                 ) {
-                                                    if ui
-                                                        .selectable_label(
-                                                            member_matches(&choice_key, &item),
-                                                            &choice_label,
-                                                        )
-                                                        .clicked()
+                                                    if ui_kit::combo_option_row(
+                                                        ui,
+                                                        &choice_label,
+                                                        member_matches(&choice_key, &item),
+                                                        228.0,
+                                                    )
+                                                    .clicked()
                                                     {
                                                         vf.base = Some((col, choice_key));
+                                                        *close = true;
                                                     }
                                                 }
-                                            });
+                                            },
+                                        );
                                         ui.end_row();
                                     }
                                 }
                                 ui.label("数字格式");
                                 ui.horizontal(|ui| {
-                                    egui::ComboBox::from_id_salt("pvs_fmt")
-                                        .selected_text(if fmt_draft.is_empty() {
-                                            "自动（推荐）"
-                                        } else {
-                                            fmt_draft.as_str()
-                                        })
-                                        .width(172.0)
-                                        .show_ui(ui, |ui| {
+                                    let fmt_sel_lbl = if fmt_draft.is_empty() {
+                                        "自动（推荐）"
+                                    } else {
+                                        fmt_draft.as_str()
+                                    };
+                                    let mut picked_fmt: Option<String> = None;
+                                    ui_kit::combo_box_custom(
+                                        ui,
+                                        "pvs_fmt",
+                                        fmt_sel_lbl,
+                                        168.0,
+                                        |ui, close| {
                                             for &(lbl, code) in NUMBER_FORMAT_PRESETS {
-                                                if ui.selectable_label(fmt_draft == code, lbl).clicked() {
-                                                    *fmt_draft = code.to_string();
+                                                if ui_kit::combo_option_row(
+                                                    ui,
+                                                    lbl,
+                                                    fmt_draft == code,
+                                                    156.0,
+                                                )
+                                                .clicked()
+                                                {
+                                                    picked_fmt = Some(code.to_string());
+                                                    *close = true;
                                                 }
                                             }
-                                        });
+                                        },
+                                    );
+                                    if let Some(code) = picked_fmt {
+                                        *fmt_draft = code;
+                                    }
                                     if ui
                                         .selectable_label(self.pivot_ui.val_fmt_picker_open, "数字格式…")
                                         .on_hover_text("展开分类、小数位、千分位与货币符号可视化格式面板")
@@ -4943,7 +5192,7 @@ impl SheetApp {
                                         );
                                         ui.label(
                                             egui::RichText::new(format!("示例预览 (12345.678)：{sample}"))
-                                                .size(11.5)
+                                                .size(11.0)
                                                 .strong()
                                                 .color(theme::palette().accent),
                                         );
@@ -4975,14 +5224,20 @@ impl SheetApp {
                                         let mut cur_mode = insp.currency_mode;
                                         let is_acc = insp.category == 3;
                                         ui.horizontal(|ui| {
-                                            ui.label(egui::RichText::new("全部币种：").size(11.0).color(theme::palette().text_weak));
+                                            ui.label(
+                                                egui::RichText::new("全部币种：")
+                                                    .size(11.0)
+                                                    .color(theme::palette().text_weak),
+                                            );
+                                            let picker_w =
+                                                (ui.available_width() - 4.0).clamp(130.0, 186.0);
                                             if crate::wps_dialogs::draw_currency_picker(
                                                 ui,
                                                 "pivot_val_currency_picker",
                                                 &mut cur_idx,
                                                 cur_mode,
                                                 &mut self.pivot_ui.val_fmt_cur_search,
-                                                186.0,
+                                                picker_w,
                                             ) {
                                                 let dec = sheetcore::currency::get(cur_idx).default_decimals;
                                                 *fmt_draft = if is_acc {
@@ -4991,6 +5246,9 @@ impl SheetApp {
                                                     sheetcore::currency::build_currency_format(cur_idx, cur_mode, dec, 0)
                                                 };
                                             }
+                                        });
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                                             if ui.small_button(if is_acc { "切货币" } else { "切会计" }).clicked() {
                                                 let dec = if insp.category == 2 || insp.category == 3 {
                                                     insp.decimals
@@ -5008,7 +5266,10 @@ impl SheetApp {
                                                 sheetcore::currency::CurrencyDisplayMode::IsoCode => "符号",
                                             };
                                             if cur_idx != sheetcore::currency::CURRENCY_NONE_IDX
-                                                && ui.small_button(next_mode_lbl).on_hover_text("切换符号与 ISO 4217 三字码").clicked()
+                                                && ui
+                                                    .small_button(next_mode_lbl)
+                                                    .on_hover_text("切换符号与 ISO 4217 三字码")
+                                                    .clicked()
                                             {
                                                 cur_mode = match cur_mode {
                                                     sheetcore::currency::CurrencyDisplayMode::Symbol => {
@@ -5047,27 +5308,23 @@ impl SheetApp {
                                 ui.end_row();
                             });
 
-                        ui.add_space(6.0);
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui_kit::secondary_button(ui, "取消").clicked() {
-                                    self.pivot_ui.val_fmt_picker_open = false;
-                                    keep_open = false;
-                                }
-                                if ui_kit::primary_button(ui, "应用").clicked() {
-                                    vf.label = (!name_draft.trim().is_empty())
-                                        .then(|| name_draft.trim().to_string());
-                                    vext.num_format = (!fmt_draft.trim().is_empty())
-                                        .then(|| fmt_draft.trim().to_string());
-                                    edited.spec.values[vi] = vf.clone();
-                                    edited.options.val_ext[vi] = vext.clone();
-                                    applied = Some(format!("修改值字段「{fname}」设置"));
-                                    self.pivot_ui.val_fmt_picker_open = false;
-                                    keep_open = false;
-                                }
-                            });
-                        });
+                        let (ok_clicked, cancel_clicked) =
+                            ui_kit::footer_ok_cancel(ui, "应用", true, "取消");
+                        if cancel_clicked {
+                            self.pivot_ui.val_fmt_picker_open = false;
+                            keep_open = false;
+                        }
+                        if ok_clicked {
+                            vf.label = (!name_draft.trim().is_empty())
+                                .then(|| name_draft.trim().to_string());
+                            vext.num_format = (!fmt_draft.trim().is_empty())
+                                .then(|| fmt_draft.trim().to_string());
+                            edited.spec.values[vi] = vf.clone();
+                            edited.options.val_ext[vi] = vext.clone();
+                            applied = Some(format!("修改值字段「{fname}」设置"));
+                            self.pivot_ui.val_fmt_picker_open = false;
+                            keep_open = false;
+                        }
                     });
             }
             FieldSettingsPopup::Axis {
@@ -5107,10 +5364,14 @@ impl SheetApp {
                             .show(ui, |ui| {
                                 ui.label("分组方式");
                                 ui.horizontal(|ui| {
-                                    egui::ComboBox::from_id_salt("pas_grp")
-                                        .selected_text(field.group.label())
-                                        .width(135.0)
-                                        .show_ui(ui, |ui| {
+                                    let grp_lbl = field.group.label();
+                                    let mut picked_grp: Option<GroupBy> = None;
+                                    ui_kit::combo_box_custom(
+                                        ui,
+                                        "pas_grp",
+                                        &grp_lbl,
+                                        136.0,
+                                        |ui, close| {
                                             for g in [
                                                 GroupBy::None,
                                                 GroupBy::Year,
@@ -5119,18 +5380,46 @@ impl SheetApp {
                                                 GroupBy::Week,
                                                 GroupBy::Day,
                                             ] {
-                                                if ui.selectable_label(field.group == g, g.label()).clicked() && field.group != g {
-                                                    field.group = g;
-                                                    group_changed = true;
+                                                let gl = g.label();
+                                                if ui_kit::combo_option_row(
+                                                    ui,
+                                                    &gl,
+                                                    field.group == g,
+                                                    124.0,
+                                                )
+                                                .clicked()
+                                                {
+                                                    picked_grp = Some(g);
+                                                    *close = true;
                                                 }
                                             }
                                             let is_b = matches!(field.group, GroupBy::Bucket(_));
-                                            if ui.selectable_label(is_b, "按数值区间").clicked() && !is_b {
-                                                let w = bucket_step.trim().parse::<f64>().unwrap_or(100.0).max(0.01);
-                                                field.group = GroupBy::Bucket(w);
-                                                group_changed = true;
+                                            if ui_kit::combo_option_row(
+                                                ui,
+                                                "按数值区间",
+                                                is_b,
+                                                124.0,
+                                            )
+                                            .clicked()
+                                            {
+                                                if !is_b {
+                                                    let w = bucket_step
+                                                        .trim()
+                                                        .parse::<f64>()
+                                                        .unwrap_or(100.0)
+                                                        .max(0.01);
+                                                    picked_grp = Some(GroupBy::Bucket(w));
+                                                }
+                                                *close = true;
                                             }
-                                        });
+                                        },
+                                    );
+                                    if let Some(g) = picked_grp
+                                        && field.group != g
+                                    {
+                                        field.group = g;
+                                        group_changed = true;
+                                    }
                                     if matches!(field.group, GroupBy::Bucket(_)) {
                                         ui.label("步长");
                                         if ui
@@ -5157,67 +5446,157 @@ impl SheetApp {
                                 ui.end_row();
 
                                 ui.label("排序方式");
-                                egui::ComboBox::from_id_salt("pas_sort")
-                                    .selected_text(ext.sort.label())
-                                    .width(230.0)
-                                    .show_ui(ui, |ui| {
-                                        if ui.selectable_label(ext.sort == FieldSortMode::PinyinAsc, "标签升序 (A→Z)").clicked() {
-                                            ext.sort = FieldSortMode::PinyinAsc;
+                                let sort_lbl = ext.sort.label();
+                                let mut picked_sort: Option<FieldSortMode> = None;
+                                ui_kit::combo_box_custom(
+                                    ui,
+                                    "pas_sort",
+                                    sort_lbl,
+                                    236.0,
+                                    |ui, close| {
+                                        if ui_kit::combo_option_row(
+                                            ui,
+                                            "标签升序 (A→Z)",
+                                            ext.sort == FieldSortMode::PinyinAsc,
+                                            224.0,
+                                        )
+                                        .clicked()
+                                        {
+                                            picked_sort = Some(FieldSortMode::PinyinAsc);
+                                            *close = true;
                                         }
-                                        if ui.selectable_label(ext.sort == FieldSortMode::PinyinDesc, "标签降序 (Z→A)").clicked() {
-                                            ext.sort = FieldSortMode::PinyinDesc;
+                                        if ui_kit::combo_option_row(
+                                            ui,
+                                            "标签降序 (Z→A)",
+                                            ext.sort == FieldSortMode::PinyinDesc,
+                                            224.0,
+                                        )
+                                        .clicked()
+                                        {
+                                            picked_sort = Some(FieldSortMode::PinyinDesc);
+                                            *close = true;
                                         }
                                         for (vi, vn) in val_names.iter().enumerate() {
-                                            if ui.selectable_label(ext.sort == FieldSortMode::ValueDesc(vi), format!("按「{vn}」降序")).clicked() {
-                                                ext.sort = FieldSortMode::ValueDesc(vi);
+                                            if ui_kit::combo_option_row(
+                                                ui,
+                                                &format!("按「{vn}」降序"),
+                                                ext.sort == FieldSortMode::ValueDesc(vi),
+                                                224.0,
+                                            )
+                                            .clicked()
+                                            {
+                                                picked_sort = Some(FieldSortMode::ValueDesc(vi));
+                                                *close = true;
                                             }
-                                            if ui.selectable_label(ext.sort == FieldSortMode::ValueAsc(vi), format!("按「{vn}」升序")).clicked() {
-                                                ext.sort = FieldSortMode::ValueAsc(vi);
+                                            if ui_kit::combo_option_row(
+                                                ui,
+                                                &format!("按「{vn}」升序"),
+                                                ext.sort == FieldSortMode::ValueAsc(vi),
+                                                224.0,
+                                            )
+                                            .clicked()
+                                            {
+                                                picked_sort = Some(FieldSortMode::ValueAsc(vi));
+                                                *close = true;
                                             }
                                         }
-                                        if ui.selectable_label(ext.sort == FieldSortMode::Source, "数据源顺序").clicked() {
-                                            ext.sort = FieldSortMode::Source;
+                                        if ui_kit::combo_option_row(
+                                            ui,
+                                            "数据源顺序",
+                                            ext.sort == FieldSortMode::Source,
+                                            224.0,
+                                        )
+                                        .clicked()
+                                        {
+                                            picked_sort = Some(FieldSortMode::Source);
+                                            *close = true;
                                         }
-                                    });
+                                    },
+                                );
+                                if let Some(s) = picked_sort {
+                                    ext.sort = s;
+                                }
                                 ui.end_row();
 
                                 ui.label("前十项筛选");
-                                ui.horizontal(|ui| {
-                                    let mut on = ext.top_n.is_some();
-                                    if ui.add_enabled(!val_names.is_empty() || on, egui::Checkbox::without_text(&mut on)).changed() {
-                                        if on {
-                                            ext.top_n = Some(TopNFilter::items(TopNKind::Top, 10, 0));
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 5.0;
+                                    ui.horizontal(|ui| {
+                                        let mut on = ext.top_n.is_some();
+                                        if ui
+                                            .add_enabled(
+                                                !val_names.is_empty() || on,
+                                                egui::Checkbox::without_text(&mut on),
+                                            )
+                                            .changed()
+                                        {
+                                            if on {
+                                                ext.top_n =
+                                                    Some(TopNFilter::items(TopNKind::Top, 10, 0));
+                                            } else {
+                                                ext.top_n = None;
+                                            }
+                                        }
+                                        if let Some(tn) = ext.top_n.as_mut() {
+                                            ui_kit::combo_box(
+                                                ui,
+                                                "pas_tn_kind",
+                                                &mut tn.kind,
+                                                &[(TopNKind::Top, "前"), (TopNKind::Bottom, "后")],
+                                                64.0,
+                                            );
+                                            ui.add(
+                                                egui::TextEdit::singleline(top_n_count)
+                                                    .desired_width(52.0),
+                                            );
+                                            grid_filter::rank_unit_control(ui, &mut tn.mode);
+                                            if let Some(value) = tn.mode.parse_threshold(top_n_count)
+                                            {
+                                                tn.threshold = value;
+                                            }
                                         } else {
-                                            ext.top_n = None;
+                                            ui.label(
+                                                egui::RichText::new("关闭（显示全部）").weak(),
+                                            );
                                         }
-                                    }
-                                    if let Some(tn) = ext.top_n.as_mut() {
-                                        egui::ComboBox::from_id_salt("pas_tn_kind")
-                                            .selected_text(if tn.kind == TopNKind::Top { "前" } else { "后" })
-                                            .width(46.0)
-                                            .show_ui(ui, |ui| {
-                                                ui.selectable_value(&mut tn.kind, TopNKind::Top, "前");
-                                                ui.selectable_value(&mut tn.kind, TopNKind::Bottom, "后");
-                                            });
-                                        ui.add(egui::TextEdit::singleline(top_n_count).desired_width(48.0));
-                                        grid_filter::rank_unit_control(ui, &mut tn.mode);
-                                        if let Some(value) = tn.mode.parse_threshold(top_n_count) {
-                                            tn.threshold = value;
-                                        }
-                                        if val_names.len() > 1 {
+                                    });
+                                    if let Some(tn) = ext.top_n.as_mut()
+                                        && val_names.len() > 1
+                                    {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new("依据值：")
+                                                    .size(11.0)
+                                                    .color(theme::palette().text_weak),
+                                            );
                                             let cur_vi = tn.value_idx.min(val_names.len() - 1);
                                             tn.value_idx = cur_vi;
-                                            egui::ComboBox::from_id_salt("pas_tn_val")
-                                                .selected_text(&val_names[cur_vi])
-                                                .width(108.0)
-                                                .show_ui(ui, |ui| {
+                                            let mut picked_vi: Option<usize> = None;
+                                            ui_kit::combo_box_custom(
+                                                ui,
+                                                "pas_tn_val",
+                                                &val_names[cur_vi],
+                                                176.0,
+                                                |ui, close| {
                                                     for (vi, vn) in val_names.iter().enumerate() {
-                                                        ui.selectable_value(&mut tn.value_idx, vi, vn);
+                                                        if ui_kit::combo_option_row(
+                                                            ui,
+                                                            vn,
+                                                            tn.value_idx == vi,
+                                                            164.0,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            picked_vi = Some(vi);
+                                                            *close = true;
+                                                        }
                                                     }
-                                                });
-                                        }
-                                    } else {
-                                        ui.label(egui::RichText::new("关闭（显示全部）").weak());
+                                                },
+                                            );
+                                            if let Some(vi) = picked_vi {
+                                                tn.value_idx = vi;
+                                            }
+                                        });
                                     }
                                 });
                                 ui.end_row();
@@ -5321,39 +5700,49 @@ impl SheetApp {
                                 .collect();
                         }
 
-                        ui.add_space(6.0);
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui_kit::secondary_button(ui, "取消").clicked() {
-                                    keep_open = false;
-                                }
-                                let has_selection = !sel_set.is_empty() || distinct_items.is_empty();
-                                let rank_valid = ext.top_n.is_none_or(|r| r.mode.parse_threshold(top_n_count).is_some());
-                                let apply = ui.add_enabled_ui(has_selection && rank_valid, |ui| ui_kit::primary_button(ui, "应用"));
-                                apply.response.on_disabled_hover_text(if rank_valid { "请至少勾选一项" } else { "请输入非负数，百分比范围为 0 至 100" });
-                                if apply.inner.clicked() {
-                                    let siblings = if row_flag { &edited.spec.rows } else { &edited.spec.cols };
-                                    if siblings[fi].group != field.group && siblings.iter().enumerate()
-                                        .any(|(i, other)| i != fi && other.col == field.col && other.group == field.group)
-                                    {
-                                        self.status = "该字段的相同分组已在此区域中".into();
-                                        return;
-                                    }
-                                    if siblings[fi].group != field.group {
-                                        zone.invalidate_collapsed_paths(&mut edited, fi);
-                                    }
-                                    if row_flag {
-                                        edited.spec.rows[fi] = field.clone();
-                                        edited.options.row_ext[fi] = ext.clone();
-                                    } else {
-                                        edited.spec.cols[fi] = field.clone();
-                                        edited.options.col_ext[fi] = ext.clone();
-                                    }
-                                    applied = Some(format!("修改字段「{fname}」设置"));
-                                    keep_open = false;
-                                }
+                        let has_selection = !sel_set.is_empty() || distinct_items.is_empty();
+                        let rank_valid = ext
+                            .top_n
+                            .is_none_or(|r| r.mode.parse_threshold(top_n_count).is_some());
+                        ui_kit::footer(ui, |ui| {
+                            if ui_kit::secondary_button(ui, "取消").clicked() {
+                                keep_open = false;
+                            }
+                            let apply = ui.add_enabled_ui(has_selection && rank_valid, |ui| {
+                                ui_kit::primary_button(ui, "应用")
                             });
+                            apply.response.on_disabled_hover_text(if rank_valid {
+                                "请至少勾选一项"
+                            } else {
+                                "请输入非负数，百分比范围为 0 至 100"
+                            });
+                            if apply.inner.clicked() {
+                                let siblings = if row_flag {
+                                    &edited.spec.rows
+                                } else {
+                                    &edited.spec.cols
+                                };
+                                if siblings[fi].group != field.group
+                                    && siblings.iter().enumerate().any(|(i, other)| {
+                                        i != fi && other.col == field.col && other.group == field.group
+                                    })
+                                {
+                                    self.status = "该字段的相同分组已在此区域中".into();
+                                    return;
+                                }
+                                if siblings[fi].group != field.group {
+                                    zone.invalidate_collapsed_paths(&mut edited, fi);
+                                }
+                                if row_flag {
+                                    edited.spec.rows[fi] = field.clone();
+                                    edited.options.row_ext[fi] = ext.clone();
+                                } else {
+                                    edited.spec.cols[fi] = field.clone();
+                                    edited.options.col_ext[fi] = ext.clone();
+                                }
+                                applied = Some(format!("修改字段「{fname}」设置"));
+                                keep_open = false;
+                            }
                         });
                     });
 
@@ -5381,7 +5770,6 @@ impl SheetApp {
                 }
                 let col = edited.spec.filters[fi].col;
                 let fname = self.field_header_name(&edited, col);
-                let pal = theme::palette();
 
                 ui_kit::window(ctx, &format!("报表筛选 · {fname}"), 340.0)
                     .collapsible(false)
@@ -5406,56 +5794,44 @@ impl SheetApp {
                             pivot_item_matches_query,
                             selected,
                         );
-                        ui.add_space(4.0);
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui_kit::secondary_button(ui, "取消").clicked() {
-                                    keep_open = false;
-                                }
-                                let can_confirm = !selected.is_empty() || distinct_items.is_empty();
-                                let ok_resp = ui.add_enabled(
-                                    can_confirm,
-                                    egui::Button::new(
-                                        egui::RichText::new("确定")
-                                            .size(12.0)
-                                            .color(if can_confirm {
-                                                pal.on_accent()
-                                            } else {
-                                                pal.text_muted
-                                            }),
-                                    )
-                                    .fill(if can_confirm { pal.accent } else { pal.page_bg })
-                                    .corner_radius(4.0)
-                                    .min_size(Vec2::new(56.0, 24.0)),
-                                );
-                                if !can_confirm {
-                                    ok_resp.on_disabled_hover_text("请至少勾选一项");
-                                } else if ok_resp.clicked() {
-                                    keep_open = false;
-                                    if *selected == grid_filter::selected_member_keys(
-                                        distinct_items, &edited.spec.filters[fi].keep, true,
-                                    ) {
-                                        return;
-                                    }
-                                    let all_selected = !distinct_items.is_empty()
-                                        && distinct_items
-                                            .iter()
-                                            .all(|it| selected.contains(&it.key));
-                                    let new_keep = if all_selected {
-                                        Vec::new()
-                                    } else {
-                                        distinct_items
-                                            .iter()
-                                            .filter(|it| selected.contains(&it.key))
-                                            .map(|it| it.key.clone())
-                                            .collect()
-                                    };
-                                    edited.options.page_multiple.insert(edited.spec.filters[fi].col);
-                                    edited.spec.filters[fi].keep = new_keep;
-                                    applied = Some(format!("报表筛选「{fname}」"));
-                                }
+                        let can_confirm = !selected.is_empty() || distinct_items.is_empty();
+                        ui_kit::footer(ui, |ui| {
+                            if ui_kit::secondary_button(ui, "取消").clicked() {
+                                keep_open = false;
+                            }
+                            let ok_resp = ui.add_enabled_ui(can_confirm, |ui| {
+                                ui_kit::primary_button(ui, "确定")
                             });
+                            if !can_confirm {
+                                ok_resp.response.on_disabled_hover_text("请至少勾选一项");
+                            } else if ok_resp.inner.clicked() {
+                                keep_open = false;
+                                if *selected
+                                    == grid_filter::selected_member_keys(
+                                        distinct_items,
+                                        &edited.spec.filters[fi].keep,
+                                        true,
+                                    )
+                                {
+                                    return;
+                                }
+                                let all_selected = !distinct_items.is_empty()
+                                    && distinct_items
+                                        .iter()
+                                        .all(|it| selected.contains(&it.key));
+                                let new_keep = if all_selected {
+                                    Vec::new()
+                                } else {
+                                    distinct_items
+                                        .iter()
+                                        .filter(|it| selected.contains(&it.key))
+                                        .map(|it| it.key.clone())
+                                        .collect()
+                                };
+                                edited.options.page_multiple.insert(edited.spec.filters[fi].col);
+                                edited.spec.filters[fi].keep = new_keep;
+                                applied = Some(format!("报表筛选「{fname}」"));
+                            }
                         });
                     });
             }
@@ -5655,20 +6031,29 @@ impl SheetApp {
                             .get(dlg.source_sheet_idx)
                             .cloned()
                             .unwrap_or_default();
-                        egui::ComboBox::from_id_salt("pivot_chg_src_sheet")
-                            .selected_text(&cur_name)
-                            .width(180.0)
-                            .show_ui(ui, |ui| {
+                        ui_kit::combo_box_custom(
+                            ui,
+                            "pivot_chg_src_sheet",
+                            &cur_name,
+                            180.0,
+                            |ui, close| {
                                 for (si, name) in sheet_names.iter().enumerate() {
-                                    if ui
-                                        .selectable_label(dlg.source_sheet_idx == si, name)
-                                        .clicked()
-                                        && dlg.source_sheet_idx != si
+                                    if ui_kit::combo_option_row(
+                                        ui,
+                                        name,
+                                        dlg.source_sheet_idx == si,
+                                        168.0,
+                                    )
+                                    .clicked()
                                     {
-                                        switched_sheet = Some(si);
+                                        if dlg.source_sheet_idx != si {
+                                            switched_sheet = Some(si);
+                                        }
+                                        *close = true;
                                     }
                                 }
-                            });
+                            },
+                        );
                         ui.end_row();
 
                         ui.label("数据区域");
@@ -5715,7 +6100,7 @@ impl SheetApp {
                                 rect.2.saturating_sub(rect.0),
                                 rect.3.saturating_sub(rect.1) + 1
                             ))
-                            .size(11.5)
+                            .size(11.0)
                             .color(pal.info_fg),
                         );
                         if will_clamp_auto_expand {
@@ -5723,13 +6108,13 @@ impl SheetApp {
                                 egui::RichText::new(
                                     "提示：所选区域下方已有连续数据，保存时将自动关闭「新增行扩展」以锁定当前范围。",
                                 )
-                                .size(11.5)
+                                .size(11.0)
                                 .color(pal.warn_fg),
                             );
                         }
                     }
                     Err(msg) => {
-                        ui.label(egui::RichText::new(msg).size(11.5).color(pal.warn_fg));
+                        ui.label(egui::RichText::new(msg).size(11.0).color(pal.warn_fg));
                     }
                 }
 
@@ -5760,19 +6145,14 @@ impl SheetApp {
                         });
                 }
 
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui_kit::secondary_button(ui, "取消").clicked() {
-                            cancel = true;
-                        }
-                        if ui_kit::primary_button(ui, "确定并刷新").clicked() {
-                            confirm = true;
-                        }
-                    });
-                });
+                let (ok_clicked, cancel_clicked) =
+                    ui_kit::footer_ok_cancel(ui, "确定并刷新", true, "取消");
+                if ok_clicked {
+                    confirm = true;
+                }
+                if cancel_clicked {
+                    cancel = true;
+                }
             });
 
         if let Some(new_si) = switched_sheet {
@@ -6260,18 +6640,18 @@ impl SheetApp {
                 } else if rev_changed || extra_rows > 0 {
                     let bg_busy = self.pivot_ui.bg_rx.is_some();
                     let pill_txt = if bg_busy {
-                        "↻ 正在刷新透视表…".into()
+                        "正在刷新透视表…".into()
                     } else if extra_rows > 0 {
-                        format!("↻ 源表新增 {extra_rows} 行 · 点击刷新")
+                        format!("源表新增 {extra_rows} 行 · 点击刷新")
                     } else {
-                        "↻ 源数据已更新 · 点击刷新".into()
+                        "源数据已更新 · 点击刷新".into()
                     };
-                    let est_w: f32 = pill_txt
-                        .chars()
-                        .map(|ch| if ch.is_ascii() { 6.5 } else { 11.2 })
-                        .sum::<f32>()
-                        + 22.0;
-                    let pill_w = est_w.clamp(168.0, 260.0);
+                    let pill_galley = painter.layout_no_wrap(
+                        pill_txt,
+                        FontId::proportional(11.0),
+                        Color32::PLACEHOLDER,
+                    );
+                    let pill_w = (pill_galley.size().x + 34.0).clamp(160.0, 270.0);
                     let pill_h = 22.0;
                     // 透视表位于首行上方无空位时，放到透视表右侧（或底部），避免遮挡第 1 行 ▾ 筛选按钮
                     let room_above = p_screen.top() - pill_h - 4.0 >= grid_vis.top() + 2.0;
@@ -6331,13 +6711,23 @@ impl SheetApp {
                         Stroke::new(1.0_f32, pal.warn_border()),
                         egui::StrokeKind::Inside,
                     );
-                    painter.text(
-                        pill.center(),
-                        Align2::CENTER_CENTER,
-                        &pill_txt,
-                        FontId::proportional(11.0),
+                    let icon_rect = Rect::from_center_size(
+                        Pos2::new(pill.left() + 13.0, pill.center().y),
+                        Vec2::splat(12.0),
+                    );
+                    crate::ui_icons::draw_mono(
+                        &painter,
+                        icon_rect,
+                        crate::ui_icons::Icon::Refresh,
                         pill_fg,
                     );
+                    let tpos = Align2::LEFT_CENTER
+                        .anchor_size(
+                            Pos2::new(pill.left() + 23.0, pill.center().y),
+                            pill_galley.size(),
+                        )
+                        .min;
+                    painter.galley_with_override_text_color(tpos, pill_galley, pill_fg);
                     if resp.hovered() && !bg_busy {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
@@ -6500,7 +6890,7 @@ impl SheetApp {
                                 .stroke(Stroke::new(1.0, pal.card_border))
                                 .inner_margin(egui::Margin::symmetric(8, 5))
                                 .show(ui, |ui| {
-                                    ui.label(egui::RichText::new(tip).size(11.5).color(pal.text));
+                                    ui.label(egui::RichText::new(tip).size(11.0).color(pal.text));
                                 });
                         });
                     break;
@@ -6645,20 +7035,20 @@ impl SheetApp {
                             } else {
                                 "当前数据源没有可用字段。"
                             };
-                            ui.add(egui::Label::new(egui::RichText::new(empty_msg).weak().size(11.5)).wrap());
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(empty_msg).weak().size(11.0))
+                                    .wrap(),
+                            );
                         }
                     });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui_kit::secondary_button(ui, "取消").clicked() {
-                            cancel = true;
-                        }
-                        if ui_kit::primary_button(ui, "确定").clicked() {
-                            apply = true;
-                        }
-                    });
-                });
+                let (ok_clicked, cancel_clicked) =
+                    ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                if ok_clicked {
+                    apply = true;
+                }
+                if cancel_clicked {
+                    cancel = true;
+                }
             });
 
         if apply {

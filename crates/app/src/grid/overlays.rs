@@ -13,6 +13,7 @@ impl SheetApp {
         let resp = surface.response;
         // 远端同事实时选区光标与单元格编辑锁定名牌（显示同事 ID + 禁用锁定标识；锁格斜纹覆盖层画在顶层以保护 viewport_hit）
         {
+            let grid_pal = theme::palette();
             let my_site = self.net.as_ref().map(|n| n.site).unwrap_or(0);
             let min_vx = origin.x + head_w;
             let min_vy = origin.y + hh;
@@ -120,7 +121,7 @@ impl SheetApp {
                         (crect.bottom() + 1.0).min(max_vy - tag_h - 1.0)
                     };
                     let tag_rect = Rect::from_min_size(egui::pos2(tx, ty), Vec2::new(tag_w, tag_h));
-                    painter.rect_filled(tag_rect.expand(1.0), 5.0, Color32::from_white_alpha(220));
+                    painter.rect_filled(tag_rect.expand(1.0), 5.0, grid_pal.grid_bg);
                     painter.rect_filled(tag_rect, 4.0, col);
                     ui_kit::paint_medium(
                         &painter,
@@ -153,15 +154,16 @@ impl SheetApp {
                         continue;
                     }
                     // 顶层覆盖绘制他人锁格底色、斜纹与外边框
+                    let wf = grid_pal.warn_fg;
                     lock_painter.rect_filled(
                         crect.shrink(0.5),
                         0.0,
-                        Color32::from_rgba_unmultiplied(245, 158, 11, 30),
+                        Color32::from_rgba_unmultiplied(wf.r(), wf.g(), wf.b(), 34),
                     );
                     let inner = crect.shrink(1.5);
                     if inner.width() > 4.0 && inner.height() > 4.0 {
                         let sp = painter.with_clip_rect(inner.intersect(grid_overlay_clip));
-                        let st_s = Stroke::new(1.0, Color32::from_rgba_unmultiplied(217, 119, 6, 30));
+                        let st_s = Stroke::new(1.0, Color32::from_rgba_unmultiplied(wf.r(), wf.g(), wf.b(), 44));
                         let h = inner.height();
                         let mut x0 = inner.left() - h;
                         while x0 < inner.right() {
@@ -175,7 +177,7 @@ impl SheetApp {
                     lock_painter.rect_stroke(
                         crect,
                         0.0,
-                        Stroke::new(1.8, Color32::from_rgb(217, 119, 6)),
+                        Stroke::new(1.8, wf),
                         egui::StrokeKind::Inside,
                     );
                     let label = format!("{lname} 正在编辑");
@@ -196,8 +198,12 @@ impl SheetApp {
                         (crect.bottom() + 1.0).min(max_vy - badge_h - 1.0)
                     };
                     let brect = Rect::from_min_size(egui::pos2(bx, by), Vec2::new(badge_w, badge_h));
-                    let lock_bg = Color32::from_rgb(180, 83, 9);
-                    painter.rect_filled(brect.expand(1.0), 5.5, Color32::from_white_alpha(235));
+                    let lock_bg = if grid_pal.theme.is_dark() {
+                        Color32::from_rgb(161, 78, 12)
+                    } else {
+                        Color32::from_rgb(180, 83, 9)
+                    };
+                    painter.rect_filled(brect.expand(1.0), 5.5, grid_pal.grid_bg);
                     painter.rect_filled(brect, 4.5, lock_bg);
                     ui_kit::draw_padlock(
                         &painter,
@@ -335,8 +341,14 @@ impl SheetApp {
                 )
                 .intersect(painter.clip_rect());
                 let pp = painter.with_clip_rect(clip);
-                let fill = Color32::from_rgba_unmultiplied(245, 158, 11, 42);
-                let border = Color32::from_rgb(217, 119, 6);
+                let wf = grid_pal.warn_fg;
+                let fill = Color32::from_rgba_unmultiplied(wf.r(), wf.g(), wf.b(), 42);
+                let border = wf;
+                let tag_fg = if grid_pal.theme.is_dark() {
+                    Color32::from_rgb(18, 16, 12)
+                } else {
+                    Color32::WHITE
+                };
                 for (idx, &(pr1, pc1, pr2, pc2)) in preview.rects.iter().enumerate() {
                     let x0 = view.x.position(pc1);
                     let y0 = view.y.position(pr1);
@@ -359,7 +371,7 @@ impl SheetApp {
                             Align2::CENTER_CENTER,
                             "AI 预览",
                             FontId::proportional(11.0),
-                            Color32::WHITE,
+                            tag_fg,
                         );
                     }
                 }
@@ -387,14 +399,14 @@ impl SheetApp {
                                 .fixed_pos(hp + Vec2::new(12.0, 16.0))
                                 .interactable(false)
                                 .show(ctx, |ui| {
-                                    egui::Frame::popup(ui.style())
-                                        .fill(Color32::from_rgb(255, 251, 235))
-                                        .stroke(Stroke::new(1.0, border))
+                                    ui_kit::popup_frame(ui.style())
+                                        .fill(grid_pal.warn_bg)
+                                        .stroke(Stroke::new(1.0, grid_pal.warn_border()))
                                         .show(ui, |ui| {
                                             ui.label(
                                                 egui::RichText::new(tip_txt)
                                                     .size(11.0)
-                                                    .color(Color32::from_rgb(120, 53, 15)),
+                                                    .color(grid_pal.warn_fg),
                                             );
                                         });
                                 });
@@ -404,10 +416,15 @@ impl SheetApp {
             }
         }
 
-        // 公式审核箭头：从引用区域边缘画到公式格（Excel 的蓝色追踪线；仅在目标工作表上绘制）
+        // 公式审核箭头：从引用区域边缘画到公式格（按主题使用可读追踪蓝，并裁剪在网格正文区内）
         if self.doc.analysis.trace_sheet_idx == self.sheet_idx && !self.doc.analysis.trace_arrows.is_empty() {
-            let clip = painter.clip_rect();
-            let col = Color32::from_rgb(0, 102, 204);
+            let clip = Rect::from_min_max(
+                egui::pos2(origin.x + head_w, origin.y + hh),
+                resp.rect.max,
+            )
+            .intersect(painter.clip_rect());
+            let tp = painter.with_clip_rect(clip);
+            let col = grid_pal.info_fg;
             for &(from, to) in &self.doc.analysis.trace_arrows {
                 let (sx0, sy0) = (view.x.body(from.1), view.y.body(from.0));
                 let (sx1, sy1) = (view.x.body(from.3 + 1), view.y.body(from.2 + 1));
@@ -433,15 +450,15 @@ impl SheetApp {
                 let off = 14.0;
                 let m1 = a + nrm * off;
                 let m2 = b + nrm * off;
-                painter.add(egui::Shape::line(
+                tp.add(egui::Shape::line(
                     vec![a, m1, m2, b],
                     Stroke::new(1.5, col),
                 ));
-                painter.circle_filled(a, 2.2, col);
+                tp.circle_filled(a, 2.2, col);
                 let dir = (b - m2).normalized();
                 let dir = if dir.length() > 0.0 { dir } else { -nrm };
                 let nn = egui::vec2(-dir.y, dir.x);
-                painter.add(egui::Shape::convex_polygon(
+                tp.add(egui::Shape::convex_polygon(
                     vec![b, b - dir * 10.0 + nn * 4.5, b - dir * 10.0 - nn * 4.5],
                     col,
                     Stroke::NONE,
@@ -450,8 +467,13 @@ impl SheetApp {
         }
         // 跨表公式追踪虚线箭头 + 工作表小图标（点击弹出目标列表并跳转）
         if self.doc.analysis.trace_sheet_idx == self.sheet_idx && !self.doc.analysis.cross_sheet_traces.is_empty() {
-            let clip = painter.clip_rect();
-            let dash_col = Color32::from_rgb(35, 35, 35);
+            let clip = Rect::from_min_max(
+                egui::pos2(origin.x + head_w, origin.y + hh),
+                resp.rect.max,
+            )
+            .intersect(painter.clip_rect());
+            let tp = painter.with_clip_rect(clip);
+            let dash_col = grid_pal.text_weak;
             let mut open_cross: Option<((u32, u32), Vec<(usize, u32, u32, u32, u32)>)> = None;
             for (idx, &(cell_rc, ref targets)) in self.doc.analysis.cross_sheet_traces.iter().enumerate() {
                 let cx = view.x.body(cell_rc.1) + cols.size(cell_rc.1) * 0.5;
@@ -473,21 +495,21 @@ impl SheetApp {
                 for s in (0..steps).step_by(2) {
                     let t0 = (s as f32 / steps as f32).min(1.0);
                     let t1 = ((s + 1) as f32 / steps as f32).min(1.0);
-                    painter.line_segment(
+                    tp.line_segment(
                         [seg_start + delta * t0, seg_start + delta * t1],
                         Stroke::new(1.3, dash_col),
                     );
                 }
                 // 迷你工作表图标
-                painter.rect_filled(icon_rect, 2.0, Color32::WHITE);
-                painter.rect_stroke(icon_rect, 2.0, Stroke::new(1.2, dash_col), egui::StrokeKind::Inside);
-                painter.line_segment(
+                tp.rect_filled(icon_rect, 2.0, grid_pal.card_bg);
+                tp.rect_stroke(icon_rect, 2.0, Stroke::new(1.2, dash_col), egui::StrokeKind::Inside);
+                tp.line_segment(
                     [egui::pos2(icon_rect.left(), icon_rect.top() + 4.5), egui::pos2(icon_rect.right(), icon_rect.top() + 4.5)],
-                    Stroke::new(1.0, Color32::from_rgb(0, 102, 204)),
+                    Stroke::new(1.0, grid_pal.info_fg),
                 );
-                painter.line_segment(
+                tp.line_segment(
                     [egui::pos2(icon_rect.left() + 6.0, icon_rect.top() + 4.5), egui::pos2(icon_rect.left() + 6.0, icon_rect.bottom())],
-                    Stroke::new(0.9, Color32::from_rgb(130, 140, 155)),
+                    Stroke::new(0.9, grid_pal.card_border),
                 );
                 let ir = ui.interact(
                     icon_rect.expand(3.0),

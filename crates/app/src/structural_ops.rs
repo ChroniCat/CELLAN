@@ -3047,7 +3047,7 @@ pub(crate) fn check_sort_outside_pivots(
     rect: (u32, u32, u32, u32),
 ) -> bool {
     if host.rect_overlaps_any_pivot(sheet, rect) {
-        *host.ctx_mut().status = "数据透视表请使用表内 ▾ 筛选箭头或右键「透视排序」进行排序".into();
+        *host.ctx_mut().status = "数据透视表请使用表内下拉筛选箭头或右键「透视排序」进行排序".into();
         return false;
     }
     true
@@ -3543,7 +3543,7 @@ pub(crate) fn start_filter(host: &mut impl StructuralOpsHost) {
                 return;
             }
             if host.cell_in_any_pivot(si, sel.0, sel.1) {
-                *host.ctx_mut().status = "数据透视表自带表内 ▾ 筛选箭头，无需再启用普通自动筛选".into();
+                *host.ctx_mut().status = "数据透视表自带表内下拉筛选箭头，无需再启用普通自动筛选".into();
                 return;
             }
             let inferred = {
@@ -3555,7 +3555,7 @@ pub(crate) fn start_filter(host: &mut impl StructuralOpsHost) {
                 return;
             };
             if host.rect_overlaps_any_pivot(si, (r1, c1, r2, c2)) {
-                *host.ctx_mut().status = "数据透视表自带表内 ▾ 筛选箭头，无需再启用普通自动筛选".into();
+                *host.ctx_mut().status = "数据透视表自带表内下拉筛选箭头，无需再启用普通自动筛选".into();
                 return;
             }
             if r2 <= r1 {

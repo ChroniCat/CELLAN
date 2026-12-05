@@ -459,16 +459,18 @@ fn v181_item11_pdf_chart_stacked100_and_multiseries_scatter_x_axis() {
 
     let layout = print::paginate(&wb.sheets[0], &wb.sheets[0].page);
     let out = print::page_ops(&wb, 0, &layout, 0);
-    // 系列 0 颜色 [68, 114, 196]，系列 1 颜色 [237, 125, 49]（取高度 > 10pt 的柱体，排除图例色块）
+    // 取 chart_engine::series_rgb 对应颜色（取高度 > 10pt 的柱体，排除图例色块）
+    let c0 = sheetcore::chart_engine::series_rgb(&wb.sheets[0].charts[0], 0);
+    let c1 = sheetcore::chart_engine::series_rgb(&wb.sheets[0].charts[0], 1);
     let s1_bar = out
         .rects
         .iter()
-        .find(|(_, _, _, h, col)| *col == [68, 114, 196] && *h > 10.0)
+        .find(|(_, _, _, h, col)| *col == c0 && *h > 10.0)
         .expect("应找到 S1 柱体");
     let s2_bar = out
         .rects
         .iter()
-        .find(|(_, _, _, h, col)| *col == [237, 125, 49] && *h > 10.0)
+        .find(|(_, _, _, h, col)| *col == c1 && *h > 10.0)
         .expect("应找到 S2 柱体");
 
     assert!(
@@ -512,16 +514,18 @@ fn v181_item11_pdf_chart_stacked100_and_multiseries_scatter_x_axis() {
     let layout_sc = print::paginate(&wb_sc.sheets[0], &wb_sc.sheets[0].page);
     let out_sc = print::page_ops(&wb_sc, 0, &layout_sc, 0);
     // 散点标记为 4×4 正方形（w==4, h==4），图例为 7×7，按颜色区分两个系列
+    let sc0 = sheetcore::chart_engine::series_rgb(&wb_sc.sheets[0].charts[0], 0);
+    let sc1 = sheetcore::chart_engine::series_rgb(&wb_sc.sheets[0].charts[0], 1);
     let mut pts_s1: Vec<f32> = out_sc
         .rects
         .iter()
-        .filter(|(_, _, w, h, col)| *col == [68, 114, 196] && (*w - 4.0).abs() < 0.1 && (*h - 4.0).abs() < 0.1)
+        .filter(|(_, _, w, h, col)| *col == sc0 && (*w - 4.0).abs() < 0.1 && (*h - 4.0).abs() < 0.1)
         .map(|(x, _, _, _, _)| *x)
         .collect();
     let mut pts_s2: Vec<f32> = out_sc
         .rects
         .iter()
-        .filter(|(_, _, w, h, col)| *col == [237, 125, 49] && (*w - 4.0).abs() < 0.1 && (*h - 4.0).abs() < 0.1)
+        .filter(|(_, _, w, h, col)| *col == sc1 && (*w - 4.0).abs() < 0.1 && (*h - 4.0).abs() < 0.1)
         .map(|(x, _, _, _, _)| *x)
         .collect();
     pts_s1.sort_by(|a, b| a.total_cmp(b));

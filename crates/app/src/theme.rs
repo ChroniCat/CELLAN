@@ -426,7 +426,28 @@ pub fn apply_app_theme(ctx: &egui::Context, theme: AppTheme) {
         v.widgets.active.fg_stroke = Stroke::new(1.0, p.text);
         v.widgets.active.corner_radius = egui::CornerRadius::same(6);
         v.widgets.open = v.widgets.active;
+        v.window_corner_radius = egui::CornerRadius::same(8);
+        v.menu_corner_radius = egui::CornerRadius::same(8);
         v.window_stroke = Stroke::new(1.0, p.card_border);
+        if theme == AppTheme::HighContrast {
+            v.popup_shadow = egui::epaint::Shadow::NONE;
+            v.window_shadow = egui::epaint::Shadow::NONE;
+        } else {
+            let pop_alpha = if theme.is_dark() { 80 } else { 26 };
+            let win_alpha = if theme.is_dark() { 96 } else { 32 };
+            v.popup_shadow = egui::epaint::Shadow {
+                offset: [0, 6],
+                blur: 18,
+                spread: 0,
+                color: Color32::from_black_alpha(pop_alpha),
+            };
+            v.window_shadow = egui::epaint::Shadow {
+                offset: [0, 10],
+                blur: 28,
+                spread: 0,
+                color: Color32::from_black_alpha(win_alpha),
+            };
+        }
     });
     ctx.set_theme(if theme.is_dark() {
         egui::ThemePreference::Dark

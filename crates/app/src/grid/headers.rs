@@ -199,6 +199,14 @@ fn snap_px(v: f32, ppp: f32) -> f32 {
     (v * ppp).round() / ppp
 }
 
+/// 将 1px 细线中心对齐到物理像素中心 `(floor(v * ppp) + 0.5) / ppp`，
+/// 在 100%/125%/150%/200% DPI 下彻底消除表头分隔线与冻结线模糊发虚。
+#[inline]
+pub(super) fn snap_hairline(v: f32, ppp: f32) -> f32 {
+    let ppp = ppp.max(1.0);
+    (v * ppp).floor() / ppp + 0.5 / ppp
+}
+
 fn paint_outline_toggle_btn(
     painter: &egui::Painter,
     rect: Rect,
@@ -507,7 +515,7 @@ pub(super) fn paint_header_tooltip_pill(ctx: &egui::Context, id_salt: &'static s
             ui_kit::popup_frame(ui.style())
                 .inner_margin(egui::Margin::symmetric(8, 4))
                 .show(ui, |ui| {
-                    ui.label(egui::RichText::new(text).size(11.5).color(pal.text));
+                    ui.label(egui::RichText::new(text).size(11.0).color(pal.text));
                 });
         });
 }
@@ -965,7 +973,8 @@ mod tests {
 impl GridLines<'_> {
     pub(super) fn vertical(&self, m: &mut egui::Mesh, x: f32, y0: f32, y1: f32, col: Color32) {
         if y1 > y0 {
-            let left = self.painter.round_to_pixel(x - self.pixel * 0.5);
+            let ppp = self.painter.pixels_per_point().max(1.0);
+            let left = (x * ppp).floor() / ppp;
             m.add_colored_rect(
                 Rect::from_min_max(egui::pos2(left, y0), egui::pos2(left + self.pixel, y1)),
                 col,
@@ -974,7 +983,8 @@ impl GridLines<'_> {
     }
     pub(super) fn horizontal(&self, m: &mut egui::Mesh, x0: f32, x1: f32, y: f32, col: Color32) {
         if x1 > x0 {
-            let top = self.painter.round_to_pixel(y - self.pixel * 0.5);
+            let ppp = self.painter.pixels_per_point().max(1.0);
+            let top = (y * ppp).floor() / ppp;
             m.add_colored_rect(
                 Rect::from_min_max(egui::pos2(x0, top), egui::pos2(x1, top + self.pixel)),
                 col,
@@ -1043,8 +1053,23 @@ impl SheetApp {
             egui::vec2(arrow_w, arrow_h),
         );
         let button = Self::filter_button(rect);
-        if button.contains(pos) {
+        let (cx0, cx1) = if view.x.frozen_index > 0 && pos.x < view.x.body_start {
+            (view.x.header_end, view.x.body_start)
+        } else {
+            (view.x.body_start, view.rect.max.x)
+        };
+        let (cy0, cy1) = if view.y.frozen_index > 0 && pos.y < view.y.body_start {
+            (view.y.header_end, view.y.body_start)
+        } else {
+            (view.y.body_start, view.rect.max.y)
+        };
+        let pane_clip = Rect::from_min_max(egui::pos2(cx0, cy0), egui::pos2(cx1, cy1))
+            .intersect(surface.painter.clip_rect());
+        if button.intersect(pane_clip).contains(pos) {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            let pane_painter = surface.painter.with_clip_rect(pane_clip);
+            let active = headers.is_active(header, target_col);
+            Self::draw_filter_funnel_styled(&pane_painter, rect, active, true);
             if clicked {
                 self.dialogs.data.filter_popup = FilterPopup::open_for_range(
                     self.wb.sheet(self.sheet_idx), &self.wb.styles, self.wb.date_system,self.doc_gen,
@@ -1538,6 +1563,23 @@ impl SheetApp {
                 continue;
             }
             let is_col_sel = col_selected(c);
+            if header_a11y && w >= 1.0 {
+                let col_sel = is_col_sel;
+                let label = self.caches.cf_inputs.header_a11y_label(true, c, col_sel);
+                let id_tag = if is_split { "fch" } else { "ch" };
+                let clip_rect = Rect::from_min_size(egui::pos2(x, col_hdr_top), Vec2::new(w, col_hdr_h))
+                    .intersect(frozen_colhead_clip);
+                if clip_rect.width() > 0.0 && clip_rect.height() > 0.0 {
+                    Self::publish_header_a11y_str(
+                        ctx,
+                        resp.id.with((id_tag, c)),
+                        clip_rect,
+                        label,
+                        true,
+                        col_sel,
+                    );
+                }
+            }
             if is_col_sel && col_hdr_h > 0.0 {
                 frozen_colhead.rect_filled(
                     Rect::from_min_size(egui::pos2(x, col_hdr_top), Vec2::new(w, col_hdr_h)),
@@ -1694,6 +1736,23 @@ impl SheetApp {
                 continue;
             }
             let is_row_sel = row_selected(r);
+            if header_a11y && h >= 1.0 {
+                let row_sel = is_row_sel;
+                let label = self.caches.cf_inputs.header_a11y_label(false, r, row_sel);
+                let id_tag = if is_split { "frh" } else { "rh" };
+                let clip_rect = Rect::from_min_size(egui::pos2(row_hdr_left, y), Vec2::new(row_hdr_w, h))
+                    .intersect(frozen_rowhead_clip);
+                if clip_rect.width() > 0.0 && clip_rect.height() > 0.0 {
+                    Self::publish_header_a11y_str(
+                        ctx,
+                        resp.id.with((id_tag, r)),
+                        clip_rect,
+                        label,
+                        false,
+                        row_sel,
+                    );
+                }
+            }
             if is_row_sel && row_hdr_w > 0.0 {
                 frozen_rowhead.rect_filled(
                     Rect::from_min_size(egui::pos2(row_hdr_left, y), Vec2::new(row_hdr_w, h)),
@@ -1998,8 +2057,9 @@ impl SheetApp {
                 };
                 if fx > 0 && body_x > origin.x + head_w {
                     draw_col_pane(true, frozen_cols);
+                    let sx = snap_hairline(body_x, ppp);
                     painter.line_segment(
-                        [egui::pos2(body_x, origin.y), egui::pos2(body_x, col_hdr_top)],
+                        [egui::pos2(sx, origin.y), egui::pos2(sx, col_hdr_top)],
                         Stroke::new(lines.pixel, header_line),
                     );
                 }
@@ -2105,8 +2165,9 @@ impl SheetApp {
                 };
                 if fy > 0 && body_y > origin.y + hh {
                     draw_row_pane(true, frozen_rows);
+                    let sy = snap_hairline(body_y, ppp);
                     painter.line_segment(
-                        [egui::pos2(origin.x, body_y), egui::pos2(row_hdr_left, body_y)],
+                        [egui::pos2(origin.x, sy), egui::pos2(row_hdr_left, sy)],
                         Stroke::new(lines.pixel, header_line),
                     );
                 }
@@ -2132,7 +2193,7 @@ impl SheetApp {
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
                     k.to_string(),
-                    egui::FontId::proportional(10.5),
+                    egui::FontId::proportional(11.0),
                     if hovered { grid_pal.accent } else { head_fg },
                 );
                 if clicked {
@@ -2313,9 +2374,9 @@ impl SheetApp {
                 } else {
                     (gap.pos - 1.5, gap.pos + 1.5)
                 };
-                let ppp = p_hdr.pixels_per_point();
-                let x_l = (raw_l * ppp).round() / ppp;
-                let x_r = ((raw_r * ppp).round() / ppp)
+                let ppp = p_hdr.pixels_per_point().max(1.0);
+                let x_l = snap_hairline(raw_l, ppp);
+                let x_r = snap_hairline(raw_r, ppp)
                     .max(x_l + 2.5_f32.max(lines.pixel * 2.0));
                 p_hdr.rect_filled(
                     Rect::from_min_max(egui::pos2(x_l, col_hdr_top), egui::pos2(x_r, origin.y + hh)),
@@ -2383,9 +2444,9 @@ impl SheetApp {
                 } else {
                     (gap.pos - 1.5, gap.pos + 1.5)
                 };
-                let ppp = p_hdr.pixels_per_point();
-                let y_t = (raw_t * ppp).round() / ppp;
-                let y_b = ((raw_b * ppp).round() / ppp)
+                let ppp = p_hdr.pixels_per_point().max(1.0);
+                let y_t = snap_hairline(raw_t, ppp);
+                let y_b = snap_hairline(raw_b, ppp)
                     .max(y_t + 2.5_f32.max(lines.pixel * 2.0));
                 p_hdr.rect_filled(
                     Rect::from_min_max(egui::pos2(row_hdr_left, y_t), egui::pos2(origin.x + head_w, y_b)),

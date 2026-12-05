@@ -24,6 +24,45 @@ pub(crate) fn visible_page_index_range(
     if lo >= hi { 0..0 } else { lo..hi }
 }
 
+/// 按当前主题生成页面布局 / 分页预览的桌面底色、纸面色、投影、描边与水印色。
+#[inline]
+fn page_view_colors(pal: theme::ThemePalette) -> (Color32, Color32, Color32, Color32, Color32, Color32) {
+    match pal.theme {
+        theme::AppTheme::Light => (
+            Color32::from_rgb(191, 191, 191),
+            Color32::WHITE,
+            Color32::from_rgb(150, 150, 150),
+            Color32::from_rgb(196, 196, 196),
+            pal.text_weak,
+            pal.info_fg,
+        ),
+        theme::AppTheme::EyeCare => (
+            Color32::from_rgb(184, 198, 185),
+            pal.grid_bg,
+            Color32::from_rgb(142, 158, 144),
+            pal.card_border,
+            pal.text_weak,
+            pal.info_fg,
+        ),
+        theme::AppTheme::Dark => (
+            Color32::from_rgb(16, 19, 25),
+            pal.grid_bg,
+            Color32::from_black_alpha(120),
+            pal.card_border,
+            pal.text_weak,
+            pal.info_fg,
+        ),
+        theme::AppTheme::HighContrast => (
+            Color32::BLACK,
+            pal.grid_bg,
+            Color32::TRANSPARENT,
+            pal.card_border,
+            pal.text,
+            pal.info_fg,
+        ),
+    }
+}
+
 impl SheetApp {
     pub(super) fn draw_page_paper(&self, surface: &GridSurface) {
         let view = surface.view;
@@ -32,14 +71,16 @@ impl SheetApp {
         let (off_x,off_y) = (view.x.scroll, view.y.scroll);
         let (head_w,hh) = (view.header.x, view.header.y);
         let origin = view.rect.min;
-        // 页面布局：灰底 + 白色页纸 + 页眉页脚
+        // 页面布局：按主题适配桌面底色 + 页纸 + 页眉页脚
         if let Some(g) = view.page {
+            let pal = theme::palette();
+            let (desk_bg, paper_bg, paper_shadow, paper_border, hf_col, pb_col) = page_view_colors(pal);
             let body_clip = Rect::from_min_max(
                 egui::pos2(origin.x + head_w, origin.y + hh),
                 resp.rect.max,
             );
             let pp = painter.with_clip_rect(body_clip);
-            pp.rect_filled(resp.rect, 0.0, Color32::from_rgb(191, 191, 191));
+            pp.rect_filled(resp.rect, 0.0, desk_bg);
             let stride_x = g.paper_w + PAGE_GAP;
             let stride_y = g.paper_h + PAGE_GAP;
             let base_x = body_x + PAGE_PAD - off_x;
@@ -54,7 +95,6 @@ impl SheetApp {
                 return;
             }
             let hctx = (self.doc.view.view_mode == 1).then(|| print_studio::make_header_ctx(&self.wb, self.sheet_idx));
-            let hf_col = Color32::from_rgb(100, 116, 139);
             let hf_font = FontId::proportional(11.0);
             for k in k_range {
                 let left = base_x + k as f32 * stride_x;
@@ -70,23 +110,25 @@ impl SheetApp {
                         egui::pos2(left, top),
                         Vec2::new(g.paper_w, g.paper_h),
                     );
-                    pp.rect_filled(
-                        r.translate(Vec2::new(2.0, 2.0)),
-                        0.0,
-                        Color32::from_rgb(150, 150, 150),
-                    );
-                    pp.rect_filled(r, 0.0, Color32::WHITE);
+                    if paper_shadow != Color32::TRANSPARENT {
+                        pp.rect_filled(
+                            r.translate(Vec2::new(2.0, 2.0)),
+                            0.0,
+                            paper_shadow,
+                        );
+                    }
+                    pp.rect_filled(r, 0.0, paper_bg);
                     pp.rect_stroke(
                         r,
                         0.0,
-                        Stroke::new(1.0, Color32::from_rgb(196, 196, 196)),
+                        Stroke::new(1.0, paper_border),
                         egui::StrokeKind::Inside,
                     );
                     if self.doc.view.view_mode == 2 {
                         pp.rect_stroke(
                             r,
                             0.0,
-                            Stroke::new(1.5, Color32::from_rgb(37, 99, 235)),
+                            Stroke::new(1.5, pb_col),
                             egui::StrokeKind::Inside,
                         );
                     }
@@ -155,12 +197,13 @@ impl SheetApp {
         let origin = view.rect.min;
         // 页间距：把落在页缝里的网格线、冻结线盖掉（页缝本身没有单元格）
         if let Some(g) = view.page {
+            let pal = theme::palette();
+            let (gray, _, _, _, _, pb_col) = page_view_colors(pal);
             let body_clip = Rect::from_min_max(
                 egui::pos2(origin.x + head_w, origin.y + hh),
                 resp.rect.max,
             );
             let pp = painter.with_clip_rect(body_clip);
-            let gray = Color32::from_rgb(191, 191, 191);
             let stride_x = g.paper_w + PAGE_GAP;
             let stride_y = g.paper_h + PAGE_GAP;
             let base_x = body_x + PAGE_PAD - off_x;
@@ -267,7 +310,7 @@ impl SheetApp {
                                 Align2::CENTER_CENTER,
                                 &label,
                                 wm_font.clone(),
-                                Color32::from_rgba_unmultiplied(37, 99, 235, 42),
+                                Color32::from_rgba_unmultiplied(pb_col.r(), pb_col.g(), pb_col.b(), 48),
                             );
                             // 页眉小标签
                             pp.text(
@@ -275,7 +318,7 @@ impl SheetApp {
                                 Align2::CENTER_CENTER,
                                 label,
                                 tag_font.clone(),
-                                Color32::from_rgb(37, 99, 235),
+                                pb_col,
                             );
                         }
                     }

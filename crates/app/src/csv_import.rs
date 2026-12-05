@@ -1089,8 +1089,11 @@ impl SheetApp {
             .resizable(false)
             .collapsible(false)
             .show(ctx, |ui| {
-                ui.label("正在准备外部数据…");
-                cancel = crate::ui_kit::secondary_button(ui, "取消").clicked();
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("正在准备外部数据…");
+                });
+                cancel = crate::ui_kit::footer_close(ui, "取消");
             });
         if !open || cancel {
             self.cancel_csv_job();

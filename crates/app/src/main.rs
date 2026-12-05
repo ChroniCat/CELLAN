@@ -2495,6 +2495,7 @@ impl SheetApp {
                 macro_run_rx: None,
                 csv_job: None,
                 last_collab_exit: None,
+                active_non_ai_sidebar: None,
             },
             editor: EditorSessionState {
                 edit_doc_uid: None,
@@ -2512,6 +2513,8 @@ impl SheetApp {
                 wiz_pick_armed: false,
                 cse_pending: false,
                 fx_expanded: false,
+                fx_bar_height: 82.0,
+                name_box_w: 108.0,
                 name_buf: String::new(),
                 name_edit: false,
                 name_dropdown: false,
@@ -3367,10 +3370,12 @@ impl SheetApp {
 
 
     pub(crate) fn draw_notice_banner(&mut self, ctx: &egui::Context) {
-        if self.workspace.show_start {
+        let Some(banner) = self.doc.load.notice.clone() else { return };
+        // 启动页仅隐藏文档专属通知，保留全局通知（如更新待重启、崩溃恢复提示）
+        if self.workspace.show_start && banner.target_doc_uid.is_some() {
             return;
         }
-        let Some(banner) = self.doc.load.notice.clone() else { return };
+        let queued_count = self.doc.load.notice_queue.len();
         let pal = theme::palette();
         let (bg, border, accent) = match banner.level {
             NoticeLevel::Info => (pal.info_bg, pal.info_border(), pal.info_fg),
@@ -3379,87 +3384,130 @@ impl SheetApp {
         };
         let mut clicked_action: Option<NoticeAction> = None;
         let mut dismissed = false;
-        egui::TopBottomPanel::top("notice_banner")
-            .show_separator_line(false)
-            .frame(
-                egui::Frame::NONE
-                    .fill(pal.page_bg)
-                    .inner_margin(egui::Margin {
-                        left: 8,
-                        right: 8,
-                        top: 4,
-                        bottom: 2,
-                    }),
-            )
-            .show(ctx, |ui| {
-                let card = egui::Frame::NONE
-                    .fill(bg)
-                    .stroke(Stroke::new(1.0, border))
-                    .corner_radius(8.0)
-                    .inner_margin(egui::Margin {
-                        left: 13,
-                        right: 8,
-                        top: 5,
-                        bottom: 5,
-                    })
-                    .show(ui, |ui| {
-                        // 先在右侧分配关闭与操作按钮，再在剩余左侧空间截断正文，避免窄窗/高缩放下操作按钮被长提示文字挤出可视区。
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            if ui_kit::close_icon_button(ui, "关闭提示").clicked() {
-                                dismissed = true;
-                            }
-                            for (label, act) in banner.actions.iter().rev() {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new(label)
-                                                .font(ui_kit::medium_in(ui.ctx(), 11.5))
-                                                .color(accent),
-                                        )
-                                        .fill(pal.card_bg)
-                                        .stroke(Stroke::new(1.0, border))
-                                        .corner_radius(6.0),
-                                    )
-                                    .clicked()
-                                {
-                                    clicked_action = Some(act.clone());
-                                }
-                            }
-                            ui.add_space(4.0);
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                ui.label(
-                                    egui::RichText::new(&banner.title)
+
+        let render_card = |ui: &mut egui::Ui,
+                           clicked_action: &mut Option<NoticeAction>,
+                           dismissed: &mut bool,
+                           max_w: Option<f32>| {
+            let mut frame = egui::Frame::NONE
+                .fill(bg)
+                .stroke(Stroke::new(1.0, border))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin {
+                    left: 13,
+                    right: 8,
+                    top: 6,
+                    bottom: 6,
+                });
+            if max_w.is_some() {
+                frame = frame.shadow(ui_kit::card_shadow(pal, 14, 4));
+            }
+            let card = frame.show(ui, |ui| {
+                if let Some(mw) = max_w {
+                    ui.set_max_width(mw);
+                }
+                // 先在右侧分配关闭与操作按钮，再在剩余左侧空间截断正文，避免窄窗/高缩放下操作按钮被长提示文字挤出可视区。
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if ui_kit::close_icon_button(ui, "关闭提示").clicked() {
+                        *dismissed = true;
+                    }
+                    if queued_count > 0 {
+                        let q_txt = format!("还有 {queued_count} 条");
+                        let q_resp = ui.label(
+                            egui::RichText::new(q_txt)
+                                .size(11.0)
+                                .color(pal.text_weak),
+                        );
+                        let titles: Vec<&str> = self
+                            .doc
+                            .load
+                            .notice_queue
+                            .iter()
+                            .map(|n| n.title.as_str())
+                            .collect();
+                        q_resp.on_hover_text(format!("队列中还有 {} 条提示：\n{}", queued_count, titles.join("\n")));
+                    }
+                    for (label, act) in banner.actions.iter().rev() {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(label)
                                         .font(ui_kit::medium_in(ui.ctx(), 12.0))
                                         .color(accent),
-                                );
-                                if !banner.detail.is_empty() {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(&banner.detail)
-                                                .size(11.5)
-                                                .color(pal.text_weak),
-                                        )
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(&banner.detail);
-                                }
-                            });
-                        });
+                                )
+                                .fill(pal.card_bg)
+                                .stroke(Stroke::new(1.0, border))
+                                .corner_radius(6.0),
+                            )
+                            .clicked()
+                        {
+                            *clicked_action = Some(act.clone());
+                        }
+                    }
+                    ui.add_space(4.0);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(
+                            egui::RichText::new(&banner.title)
+                                .font(ui_kit::medium_in(ui.ctx(), 12.0))
+                                .color(accent),
+                        );
+                        if !banner.detail.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&banner.detail)
+                                        .size(12.0)
+                                        .color(pal.text_weak),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&banner.detail);
+                        }
                     });
-                let r = card.response.rect;
-                ui.painter().rect_filled(
-                    Rect::from_min_max(
-                        egui::pos2(r.left() + 1.0, r.top() + 5.0),
-                        egui::pos2(r.left() + 4.0, r.bottom() - 5.0),
-                    ),
-                    1.5,
-                    accent,
-                );
+                });
             });
+            let r = card.response.rect;
+            ui.painter().rect_filled(
+                Rect::from_min_max(
+                    egui::pos2(r.left() + 1.0, r.top() + 5.0),
+                    egui::pos2(r.left() + 4.0, r.bottom() - 5.0),
+                ),
+                1.5,
+                accent,
+            );
+        };
+
+        // 无交互按钮的普通 Info 通知采用右下/右上浮层卡片展示，避免推挤主表格产生垂直跳动。
+        if banner.level == NoticeLevel::Info && banner.actions.is_empty() {
+            let screen = ctx.screen_rect();
+            let toast_w = (screen.width() - 32.0).clamp(240.0, 460.0);
+            egui::Area::new(egui::Id::new("notice_info_toast"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-14.0, 108.0))
+                .show(ctx, |ui| {
+                    render_card(ui, &mut clicked_action, &mut dismissed, Some(toast_w));
+                });
+        } else {
+            egui::TopBottomPanel::top("notice_banner")
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(pal.page_bg)
+                        .inner_margin(egui::Margin {
+                            left: 8,
+                            right: 8,
+                            top: 4,
+                            bottom: 2,
+                        }),
+                )
+                .show(ctx, |ui| {
+                    render_card(ui, &mut clicked_action, &mut dismissed, None);
+                });
+        }
+
         if dismissed {
-            self.doc.load.notice = None;
+            self.doc.load.dismiss_notice();
         }
         if let Some(act) = clicked_action {
             let switch_to_target = |app: &mut Self| -> bool {
@@ -3479,13 +3527,13 @@ impl SheetApp {
             };
             match act {
                 NoticeAction::RetrySave => {
-                    self.doc.load.notice = None;
+                    self.doc.load.dismiss_notice();
                     if switch_to_target(self) {
                         self.save(false);
                     }
                 }
                 NoticeAction::SaveAs => {
-                    self.doc.load.notice = None;
+                    self.doc.load.dismiss_notice();
                     if switch_to_target(self) {
                         self.save(true);
                     }
@@ -3504,8 +3552,15 @@ impl SheetApp {
                     self.app.recovery_dlg_open = true;
                 }
                 NoticeAction::RestartForUpdate => {
-                    self.doc.load.notice = None;
-                    self.restart_for_update_now(ctx);
+                    if doc_io::tabs::can_manual_restart_after_update(self) {
+                        self.doc.load.dismiss_notice();
+                        self.restart_for_update_now(ctx);
+                    } else {
+                        self.status = "请先保存未保存的工作簿后再重启更新".into();
+                        if let Some(cur) = self.doc.load.notice.as_mut() {
+                            cur.detail = "检测到未保存的修改，请先保存所有工作簿后再点击重启".into();
+                        }
+                    }
                 }
                 NoticeAction::CheckUpdate => {
                     self.check_update();
@@ -3890,20 +3945,18 @@ impl SheetApp {
         }
     }
 
-    /// 推送顶部可关闭分级消息条，并同步写入 `self.status`（保持既有诊断与测试契约兼容）。
+    /// 推送顶部可关闭分级消息条（按 Error > Warn > Info 优先级排队且按 tag 去重），并同步写入 `self.status`。
     fn set_notice(&mut self, banner: NoticeBanner) {
         if banner.detail.is_empty() {
             self.status = banner.title.clone();
         } else {
             self.status = format!("{}：{}", banner.title, banner.detail);
         }
-        self.doc.load.notice = Some(banner);
+        self.doc.load.push_notice(banner);
     }
 
     fn clear_notice_tag(&mut self, tag: &str) {
-        if self.doc.load.notice.as_ref().is_some_and(|n| n.tag == Some(tag)) {
-            self.doc.load.notice = None;
-        }
+        self.doc.load.clear_notice_tag(tag);
     }
 
     /// 自动筛选状态下把选区矩形拆分为仅含可见行的矩形列表，跳过被筛掉的 `hidden_rows`（手动隐藏行 `hidden_rows_user` 不受影响）。
@@ -11249,6 +11302,84 @@ fn elide(s: &str, max_chars: usize) -> String {
     fn can_manual_restart_after_update(&self) -> bool { doc_io::tabs::can_manual_restart_after_update(self) }
     fn restore_restart_session(&mut self) -> bool { doc_io::tabs::restore_restart_session(self) }
     fn save_restart_session(&self) -> bool { doc_io::tabs::save_restart_session(self) }
+    /// 侧边栏双开互斥策略：全应用仅允许「AI 助手」与最多 1 个其他侧边栏同时打开。
+    /// 打开任意新的非 AI 侧边栏（文件树/批注/图表设计/透视表字段/版本历史/自动恢复）时，
+    /// 自动关闭之前打开的非 AI 侧边栏；返回是否处于「AI + 另一个侧边栏」双开状态。
+    pub(crate) fn enforce_sidebar_slots(&mut self) -> bool {
+        use crate::app_state::NonAiSidebar;
+        if self.workspace.show_start || self.app.backstage {
+            return false;
+        }
+        let has_ext_pivot = self.active_pivot().is_none() && self.external_pivot_at(self.sel).is_some();
+        let pivot_open = (self.pivot_ui.sidebar_open && self.active_pivot_index().is_some())
+            || (has_ext_pivot && self.pivot_ui.desktop_sidebar_open());
+        let chart_open = self.chart_studio.sidebar_open
+            && self
+                .interaction
+                .chart_sel
+                .is_some_and(|ci| ci < self.wb.sheet(self.sheet_idx).charts.len());
+        let mut open_non_ai = Vec::with_capacity(6);
+        if self.app.tree_open {
+            open_non_ai.push(NonAiSidebar::Files);
+        }
+        if self.comments_panel.open {
+            open_non_ai.push(NonAiSidebar::Comments);
+        }
+        if chart_open {
+            open_non_ai.push(NonAiSidebar::ChartStudio);
+        }
+        if pivot_open {
+            open_non_ai.push(NonAiSidebar::PivotFields);
+        }
+        if self.app.version_history.open {
+            open_non_ai.push(NonAiSidebar::VersionHistory);
+        }
+        if self.app.recovery_dlg_open {
+            open_non_ai.push(NonAiSidebar::Recovery);
+        }
+        let winner = match open_non_ai.len() {
+            0 => None,
+            1 => Some(open_non_ai[0]),
+            _ => {
+                let prev = self.app.active_non_ai_sidebar;
+                let chosen = open_non_ai
+                    .iter()
+                    .copied()
+                    .rev()
+                    .find(|s| Some(*s) != prev)
+                    .unwrap_or(open_non_ai[0]);
+                if chosen != NonAiSidebar::Files {
+                    self.app.tree_open = false;
+                }
+                if chosen != NonAiSidebar::Comments {
+                    self.comments_panel.open = false;
+                }
+                if chosen != NonAiSidebar::ChartStudio {
+                    self.chart_studio.sidebar_open = false;
+                }
+                if chosen != NonAiSidebar::PivotFields {
+                    if self.pivot_ui.sidebar_open {
+                        self.pivot_ui.sidebar_open = false;
+                        self.pivot_ui.sidebar_pinned = false;
+                        self.pivot_ui.sidebar_dismissed_id = self.pivot_ui.active_pivot_id;
+                    }
+                    if has_ext_pivot {
+                        self.pivot_ui.close_desktop_sidebar();
+                    }
+                }
+                if chosen != NonAiSidebar::VersionHistory {
+                    self.app.version_history.open = false;
+                }
+                if chosen != NonAiSidebar::Recovery {
+                    self.app.recovery_dlg_open = false;
+                }
+                Some(chosen)
+            }
+        };
+        self.app.active_non_ai_sidebar = winner;
+        self.ai.open && winner.is_some()
+    }
+
     fn restart_for_update_now(&mut self, ctx: &egui::Context) { doc_io::tabs::restart_for_update_now(self, ctx); }
     fn trigger_restart_into_updated_exe(&mut self, ctx: &egui::Context) { doc_io::tabs::trigger_restart_into_updated_exe(self, ctx); }
     fn update_probe(&mut self, ctx: &egui::Context) { doc_io::tabs::update_probe(self, ctx); }
@@ -12748,6 +12879,7 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
     fn poll_ai(&mut self, ctx: &egui::Context) { SheetApp::poll_ai(self, ctx); }
     fn open_any(&mut self, path: PathBuf) { SheetApp::open_any(self, path); }
     fn recovery_dialog(&mut self, ctx: &egui::Context) { SheetApp::recovery_dialog(self, ctx); }
+    fn enforce_sidebar_slots(&mut self) -> bool { SheetApp::enforce_sidebar_slots(self) }
     fn draw_ai_panel(&mut self, ctx: &egui::Context) { SheetApp::draw_ai_panel(self, ctx); }
     fn draw_comments_panel(&mut self, ctx: &egui::Context) { SheetApp::draw_comments_panel(self, ctx); }
     fn draw_pivot_sidebar(&mut self, ctx: &egui::Context) { SheetApp::draw_pivot_sidebar(self, ctx); }
@@ -13068,56 +13200,11 @@ impl find_replace::FindReplaceHost for SheetApp {
 }
 
 fn zoom_step_button(ui: &mut egui::Ui, increase: bool, enabled: bool) -> egui::Response {
-    let (symbol, name) = if increase { ("+", "放大") } else { ("−", "缩小") };
-    let pal = theme::palette();
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(20.0, 18.0),
-        if enabled { Sense::click() } else { Sense::hover() },
-    );
-    let hov_t = ui_kit::anim_hover(ui.ctx(), response.id.with("hov"), enabled && response.hovered());
-    let bg = if enabled && response.is_pointer_button_down_on() {
-        pal.pressed
-    } else {
-        ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover_on_page, hov_t)
-    };
-    if bg != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, 3.0, bg);
-    }
-    let fg = if enabled {
-        ui_kit::lerp_color(pal.text_weak, pal.text, hov_t)
-    } else {
-        ui_kit::disabled_color(pal)
-    };
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        symbol,
-        FontId::proportional(14.0),
-        fg,
-    );
-    ui_kit::focus_ring(ui, &response, rect, 3.0);
-    ui_kit::a11y_name(&response, name, enabled, None);
-    response.on_hover_text(name)
+    ui_kit::zoom_step_btn(ui, increase, enabled, if increase { "放大" } else { "缩小" })
 }
 
 fn zoom_bar(ui: &mut egui::Ui, zoom: &mut f32) -> bool {
-    let mut percent = (*zoom * 100.0).round() as i32;
-    let response = ui.scope(|ui| {
-        ui.spacing_mut().slider_width = 88.0;
-        ui.spacing_mut().slider_rail_height = 3.0;
-        ui.visuals_mut().selection.bg_fill = theme::palette().accent;
-        ui.add(egui::Slider::new(&mut percent, 10..=400)
-            .show_value(false)
-            .trailing_fill(true)
-            .step_by(1.0))
-    }).inner;
-    ui.ctx().accesskit_node_builder(response.id, |node| node.set_label("工作表缩放百分比"));
-    let changed = response.changed();
-    response.on_hover_text(format!("工作表缩放 {percent}%"));
-    if changed {
-        *zoom = percent as f32 / 100.0;
-    }
-    changed
+    ui_kit::vector_zoom_slider(ui, "status_zoom_slider", zoom, 96.0, "工作表缩放百分比")
 }
 
 /// 绝对路径，并且去掉 Windows 的 `\?\` 前缀（`canonicalize` 会加，加了就和盘符根对不上）
@@ -13655,6 +13742,7 @@ fn install_ui_system_fonts(fonts: &mut egui::FontDefinitions, ctx: &egui::Contex
         segoe: Option<Arc<egui::FontData>>,
         segoe_sb: Option<Arc<egui::FontData>>,
         segoe_b: Option<Arc<egui::FontData>>,
+        segoe_sym: Option<Arc<egui::FontData>>,
     }
     static LATIN_CACHE: OnceLock<UiLatinFonts> = OnceLock::new();
     let latin = LATIN_CACHE.get_or_init(|| {
@@ -13674,6 +13762,7 @@ fn install_ui_system_fonts(fonts: &mut egui::FontDefinitions, ctx: &egui::Contex
             segoe: load_ttf("segoeui.ttf", 0),
             segoe_sb: load_ttf("seguisb.ttf", 0),
             segoe_b: load_ttf("segoeuib.ttf", 0),
+            segoe_sym: load_ttf("seguisym.ttf", 0),
         }
     });
     let _ = ctx;
@@ -13688,6 +13777,10 @@ fn install_ui_system_fonts(fonts: &mut egui::FontDefinitions, ctx: &egui::Contex
         fonts.font_data.insert("sys-ui-msyh".to_owned(), f.clone());
         prop_head.push("sys-ui-msyh".to_owned());
     }
+    if let Some(f) = &latin.segoe_sym {
+        fonts.font_data.insert("sys-ui-symbol".to_owned(), f.clone());
+    }
+    let has_sym = fonts.font_data.contains_key("sys-ui-symbol");
     if !prop_head.is_empty() {
         let prop = fonts
             .families
@@ -13695,6 +13788,15 @@ fn install_ui_system_fonts(fonts: &mut egui::FontDefinitions, ctx: &egui::Contex
             .or_default();
         for (i, k) in prop_head.into_iter().enumerate() {
             prop.insert(i, k);
+        }
+    }
+    if has_sym {
+        let prop = fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default();
+        if !prop.iter().any(|x| x == "sys-ui-symbol") {
+            prop.push("sys-ui-symbol".to_owned());
         }
     }
 
@@ -13710,6 +13812,9 @@ fn install_ui_system_fonts(fonts: &mut egui::FontDefinitions, ctx: &egui::Contex
     }
     med.push("inter".to_owned());
     med.push("noto-sans".to_owned());
+    if has_sym {
+        med.push("sys-ui-symbol".to_owned());
+    }
     fonts.families.insert(family_named("ui-medium"), med);
 
     let mut uib = Vec::new();
@@ -13724,12 +13829,15 @@ fn install_ui_system_fonts(fonts: &mut egui::FontDefinitions, ctx: &egui::Contex
     uib.push("inter-bold".to_owned());
     uib.push("noto-sans-bold".to_owned());
     uib.push("noto-sans".to_owned());
+    if has_sym {
+        uib.push("sys-ui-symbol".to_owned());
+    }
     fonts.families.insert(family_named("ui-bold"), uib);
 
-    // 为所有单元格西文字族及动态挂载的 sys:* / sysbold:* 注入完整系统微软雅黑中文回退（覆盖生僻汉字与 Calibri/Arial 工作簿）
+    // 为所有单元格西文字族及动态挂载的 sys:* / sysbold:* 注入完整系统微软雅黑中文回退及 Segoe UI Symbol 兜底
     let has_msyh = fonts.font_data.contains_key("sys-ui-msyh");
     let has_msyh_b = fonts.font_data.contains_key("sys-ui-msyh-b");
-    if has_msyh || has_msyh_b {
+    if has_msyh || has_msyh_b || has_sym {
         for (fam, list) in fonts.families.iter_mut() {
             if let egui::FontFamily::Name(nm) = fam {
                 let s = nm.as_ref();
@@ -13754,6 +13862,9 @@ fn install_ui_system_fonts(fonts: &mut egui::FontDefinitions, ctx: &egui::Contex
                             .position(|x| x == "noto-sans")
                             .unwrap_or(list.len());
                         list.insert(pos, "sys-ui-msyh".to_owned());
+                    }
+                    if has_sym && !list.iter().any(|x| x == "sys-ui-symbol") {
+                        list.push("sys-ui-symbol".to_owned());
                     }
                 }
             }
@@ -13802,6 +13913,7 @@ fn apply_serif_system_fonts(
         "sys-ui-msyh",
         "noto-sans",
         "inter",
+        "sys-ui-symbol",
     ]);
     if !serif_chain.is_empty() {
         fonts.families.insert(family_named("cjk-serif"), serif_chain);
@@ -13817,6 +13929,7 @@ fn apply_serif_system_fonts(
         "sys-serif-cjk",
         "sys-ui-msyh",
         "noto-sans",
+        "sys-ui-symbol",
     ]);
     if !serif_bold_chain.is_empty() {
         fonts

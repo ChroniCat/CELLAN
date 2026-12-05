@@ -958,15 +958,14 @@ pub const GROUP_LABEL_H: f32 = 16.0;
 thread_local! {
     static GROUP_FIRST: Cell<bool> = const { Cell::new(true) };
     static GROUP_PAD: Cell<f32> = const { Cell::new(8.0) };
-    /// 当前正在绘制的 `Dlg` 是否为非模态浮动面板（协作面板、查找替换、监视窗口等）。
-    /// 非模态面板内的 `primary_button` 绝不在表格无控件聚焦时抢吃回车键。
-    static CURRENT_DLG_NON_MODAL: Cell<bool> = const { Cell::new(false) };
+    /// 当前正在绘制的 `Dlg` 是否为阻塞背景的模态对话框（仅模态弹窗内 `primary_button` 响应全局回车）。
+    static CURRENT_DLG_MODAL: Cell<bool> = const { Cell::new(false) };
 }
 
-struct NonModalDlgGuard(bool);
-impl Drop for NonModalDlgGuard {
+struct ModalDlgGuard(bool);
+impl Drop for ModalDlgGuard {
     fn drop(&mut self) {
-        CURRENT_DLG_NON_MODAL.with(|c| c.set(self.0));
+        CURRENT_DLG_MODAL.with(|c| c.set(self.0));
     }
 }
 
@@ -1288,6 +1287,21 @@ pub fn apply_theme(ctx: &egui::Context) {
         let mut v = egui::Visuals::dark();
         v.panel_fill = Color32::from_rgb(30, 33, 38);
         v.window_fill = Color32::from_rgb(38, 42, 49);
+        v.window_corner_radius = egui::CornerRadius::same(8);
+        v.menu_corner_radius = egui::CornerRadius::same(8);
+        v.window_stroke = Stroke::new(1.0, Color32::from_rgb(55, 62, 76));
+        v.popup_shadow = egui::epaint::Shadow {
+            offset: [0, 6],
+            blur: 18,
+            spread: 0,
+            color: Color32::from_black_alpha(80),
+        };
+        v.window_shadow = egui::epaint::Shadow {
+            offset: [0, 10],
+            blur: 28,
+            spread: 0,
+            color: Color32::from_black_alpha(96),
+        };
         v.extreme_bg_color = Color32::from_rgb(24, 27, 31);
         v.faint_bg_color = Color32::from_rgb(36, 40, 46);
         v.widgets.noninteractive.bg_fill = Color32::from_rgb(38, 42, 49);
@@ -1297,11 +1311,14 @@ pub fn apply_theme(ctx: &egui::Context) {
         v.widgets.inactive.weak_bg_fill = Color32::from_rgb(44, 49, 57);
         v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(62, 68, 79));
         v.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(224, 227, 233));
+        v.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
         v.widgets.hovered.bg_fill = Color32::from_rgb(55, 62, 72);
         v.widgets.hovered.weak_bg_fill = Color32::from_rgb(55, 62, 72);
         v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(86, 95, 110));
+        v.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
         v.widgets.active.bg_fill = Color32::from_rgb(62, 72, 86);
         v.widgets.active.weak_bg_fill = Color32::from_rgb(62, 72, 86);
+        v.widgets.active.corner_radius = egui::CornerRadius::same(6);
         v.widgets.open = v.widgets.active;
         v.selection.bg_fill = Color32::from_rgb(45, 74, 112);
         v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(147, 197, 253));
@@ -1318,20 +1335,15 @@ pub fn apply_theme(ctx: &egui::Context) {
     ctx.set_theme(egui::ThemePreference::Light);
 }
 
-/// 统一商用下拉菜单 / 气泡浮层外壳（8px 圆角、柔和弥散投影、1px CARD_BORDER）
+/// 统一商用下拉菜单 / 气泡浮层外壳（8px 圆角、柔和弥散投影、1px CARD_BORDER；高对比无阴影）
 pub fn popup_frame(style: &egui::Style) -> egui::Frame {
+    let _ = style;
     let pal = crate::theme::palette();
-    let dark = style.visuals.dark_mode || pal.theme.is_dark();
     egui::Frame::NONE
         .fill(pal.dialog_bg)
         .stroke(Stroke::new(1.0, pal.card_border))
         .corner_radius(egui::CornerRadius::same(8))
-        .shadow(egui::epaint::Shadow {
-            offset: [0, 6],
-            blur: 18,
-            spread: 0,
-            color: Color32::from_black_alpha(if dark { 80 } else { 26 }),
-        })
+        .shadow(card_shadow(pal, 18, 6))
         .inner_margin(egui::Margin::same(6))
 }
 
@@ -1374,11 +1386,15 @@ pub fn group(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) ->
     let first = GROUP_FIRST.with(|c| c.replace(false));
     if !first {
         let pal = crate::theme::palette();
-        let center = ui.cursor().top() + RIBBON_BODY_H * 0.5;
+        let top = ui.cursor().top() + 10.0;
+        let bot = ui.cursor().top() + RIBBON_BODY_H - 18.0;
+        let x = ui.cursor().left() + 1.0;
         ui.painter().vline(
-            ui.cursor().left(), (center - 17.0)..=(center + 17.0),
-            Stroke::new(crate::tokens::stroke::HAIR, pal.chrome_separator()),
+            x,
+            top..=bot,
+            Stroke::new(crate::tokens::stroke::HAIR, pal.card_border),
         );
+        ui.add_space(3.0);
     }
     let out = ui
         .vertical(|ui| {
@@ -1425,7 +1441,12 @@ pub fn group(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) ->
 
 /// 分组的“对话框启动器”：与底部组名水平居中对齐，离右分隔线与底边线均留出充足边距
 pub fn launcher_at(ui: &mut egui::Ui, group_rect: Rect, id: &str) -> bool {
-    let s = 14.0;
+    launcher_at_tip(ui, group_rect, id, "")
+}
+
+/// 带提示与可访问名称的分组“对话框启动器”（18×18 易点热区 + 焦点圈 + 悬停提示）
+pub fn launcher_at_tip(ui: &mut egui::Ui, group_rect: Rect, id: &str, tip: &str) -> bool {
+    let s = 18.0;
     let size = Vec2::new(s, s);
     let rect = Rect::from_center_size(
         egui::pos2(
@@ -1435,6 +1456,11 @@ pub fn launcher_at(ui: &mut egui::Ui, group_rect: Rect, id: &str) -> bool {
         size,
     );
     let resp = ui.interact(rect, egui::Id::new(("grp_launch", id)), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let a11y_lbl = if tip.is_empty() { "打开分组设置" } else { tip };
+    a11y_name(&resp, a11y_lbl, true, None);
     let pal = crate::theme::palette();
     let hov_t = anim_hover(ui.ctx(), resp.id.with("hov"), resp.hovered());
     let bg = if resp.is_pointer_button_down_on() {
@@ -1445,30 +1471,22 @@ pub fn launcher_at(ui: &mut egui::Ui, group_rect: Rect, id: &str) -> bool {
     if bg != Color32::TRANSPARENT {
         ui.painter().rect_filled(rect, 3.0, bg);
     }
+    focus_ring(ui, &resp, rect, 3.0);
     let c = lerp_color(pal.text_weak, pal.accent, hov_t);
     let p = ui.painter();
-    let st = Stroke::new(1.1, c);
-    p.line_segment(
-        [
-            egui::pos2(rect.left() + 3.5, rect.bottom() - 3.5),
-            egui::pos2(rect.right() - 3.5, rect.top() + 3.5),
-        ],
-        st,
-    );
-    p.line_segment(
-        [
-            egui::pos2(rect.right() - 7.0, rect.top() + 3.5),
-            egui::pos2(rect.right() - 3.5, rect.top() + 3.5),
-        ],
-        st,
-    );
-    p.line_segment(
-        [
-            egui::pos2(rect.right() - 3.5, rect.top() + 7.0),
-            egui::pos2(rect.right() - 3.5, rect.top() + 3.5),
-        ],
-        st,
-    );
+    let st = Stroke::new(1.15, c);
+    let inner = rect.shrink(4.0);
+    // 标准 Office 右下角对话框启动器（半框 + 右下斜箭头）
+    p.line_segment([inner.left_top(), egui::pos2(inner.right() - 2.0, inner.top())], st);
+    p.line_segment([inner.left_top(), egui::pos2(inner.left(), inner.bottom() - 2.0)], st);
+    p.line_segment([inner.center() - Vec2::splat(1.5), inner.right_bottom()], st);
+    p.line_segment([egui::pos2(inner.right() - 4.0, inner.bottom()), inner.right_bottom()], st);
+    p.line_segment([egui::pos2(inner.right(), inner.bottom() - 4.0), inner.right_bottom()], st);
+    let resp = if !tip.is_empty() && (resp.hovered() || resp.contains_pointer()) {
+        resp.on_hover_text(tip)
+    } else {
+        resp
+    };
     resp.clicked()
 }
 
@@ -1551,6 +1569,51 @@ pub fn big_sized_split(
     big_sized_split_galley(ui, icon, galley, size)
 }
 
+/// 纯菜单大按钮（整体单击展开下拉菜单，不画虚假拆分横线、仅单一可访问目标）
+pub fn big_sized_menu_galley(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    galley: Option<Arc<egui::Galley>>,
+    size: Vec2,
+) -> Response {
+    let pal = crate::theme::palette();
+    let txt_col = text_color(ui.visuals());
+    let enabled = ui.is_enabled();
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let bg = anim_state_bg(
+        ui.ctx(),
+        resp.id,
+        enabled,
+        false,
+        resp.hovered(),
+        resp.is_pointer_button_down_on(),
+        pal.theme.is_dark(),
+    );
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, 5.0, bg);
+    }
+    focus_ring(ui, &resp, rect, 5.0);
+    let col = if enabled { txt_col } else { disabled_color(pal) };
+    let icon_size = 28.0_f32.min(size.y - 28.0).max(16.0);
+    let icon_rect = Rect::from_center_size(
+        egui::pos2(rect.center().x, rect.top() + 8.0 + icon_size / 2.0),
+        Vec2::splat(icon_size),
+    );
+    ui_icons::draw_control(ui, icon_rect, icon, col, enabled);
+    if let Some(g) = galley {
+        let pos = Align2::CENTER_CENTER
+            .anchor_size(egui::pos2(rect.center().x, rect.bottom() - 23.0), g.size())
+            .min;
+        ui.painter().galley(pos, g, col);
+    }
+    caret(
+        ui,
+        egui::pos2(rect.center().x, rect.bottom() - 8.5),
+        if enabled { pal.text_weak } else { disabled_color(pal) },
+    );
+    resp
+}
+
 pub fn big_sized_split_galley(
     ui: &mut egui::Ui,
     icon: Icon,
@@ -1561,32 +1624,58 @@ pub fn big_sized_split_galley(
     let txt_col = text_color(ui.visuals());
     let enabled = ui.is_enabled();
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let arrow_rect = Rect::from_min_size(
-        egui::pos2(rect.left(), rect.bottom() - 14.0),
-        Vec2::new(rect.width(), 14.0),
-    );
-    let aresp = ui.interact(
-        arrow_rect,
-        egui::Id::new(("bigsplit", rect.left().to_bits(), rect.top().to_bits())),
-        Sense::click(),
-    );
-    let hovered_any = resp.hovered() || aresp.hovered();
-    let over_arrow = arrow_rect.contains(resp.hover_pos().unwrap_or(rect.center()));
-    let hov_t = anim_hover(
-        ui.ctx(),
-        resp.id.with("split_hov"),
-        enabled && ((resp.hovered() && !over_arrow) || aresp.hovered()),
-    );
-    let bg = if !enabled {
-        Color32::TRANSPARENT
-    } else if resp.is_pointer_button_down_on() || aresp.is_pointer_button_down_on() {
-        pal.pressed
-    } else {
-        lerp_color(Color32::TRANSPARENT, pal.hover, hov_t)
-    };
-    if bg != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, 5.0, bg);
+    let split_y = rect.bottom() - 16.0;
+    let top_rect = Rect::from_min_max(rect.min, egui::pos2(rect.right(), split_y));
+    let arrow_rect = Rect::from_min_max(egui::pos2(rect.left(), split_y), rect.max);
+    let aresp = ui.interact(arrow_rect, resp.id.with("arrow"), Sense::click());
+    let over_arrow = aresp.hovered() || arrow_rect.contains(resp.hover_pos().unwrap_or(egui::pos2(-1.0, -1.0)));
+    let top_hov = enabled && resp.hovered() && !over_arrow;
+    let bot_hov = enabled && aresp.hovered();
+    let hovered_any = top_hov || bot_hov;
+    let container_t = anim_hover(ui.ctx(), resp.id.with("split_box"), hovered_any);
+    let top_t = anim_hover(ui.ctx(), resp.id.with("split_top"), top_hov);
+    let bot_t = anim_hover(ui.ctx(), resp.id.with("split_bot"), bot_hov);
+    if enabled {
+        let top_bg = if resp.is_pointer_button_down_on() && !over_arrow {
+            pal.pressed
+        } else {
+            lerp_color(Color32::TRANSPARENT, pal.hover, top_t)
+        };
+        if top_bg != Color32::TRANSPARENT {
+            ui.painter().rect_filled(
+                top_rect,
+                egui::CornerRadius { nw: 5, ne: 5, sw: 0, se: 0 },
+                top_bg,
+            );
+        }
+        let bot_bg = if aresp.is_pointer_button_down_on() {
+            pal.pressed
+        } else {
+            lerp_color(Color32::TRANSPARENT, pal.hover, bot_t)
+        };
+        if bot_bg != Color32::TRANSPARENT {
+            ui.painter().rect_filled(
+                arrow_rect,
+                egui::CornerRadius { nw: 0, ne: 0, sw: 5, se: 5 },
+                bot_bg,
+            );
+        }
+        let outline_col = lerp_color(Color32::TRANSPARENT, pal.card_border, container_t);
+        if outline_col != Color32::TRANSPARENT {
+            ui.painter().rect_stroke(
+                rect,
+                5.0,
+                Stroke::new(1.0, outline_col),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().line_segment(
+                [egui::pos2(rect.left() + 1.0, split_y), egui::pos2(rect.right() - 1.0, split_y)],
+                Stroke::new(1.0, outline_col),
+            );
+        }
     }
+    focus_ring(ui, &resp, top_rect, 4.0);
+    focus_ring(ui, &aresp, arrow_rect, 4.0);
     let col = if enabled { txt_col } else { disabled_color(pal) };
     let icon_size = 28.0_f32.min(size.y - 28.0).max(16.0);
     let icon_rect = Rect::from_center_size(
@@ -1596,24 +1685,13 @@ pub fn big_sized_split_galley(
     ui_icons::draw_control(ui, icon_rect, icon, col, enabled);
     if let Some(g) = galley {
         let pos = Align2::CENTER_CENTER
-            .anchor_size(egui::pos2(rect.center().x, rect.bottom() - 24.0), g.size())
+            .anchor_size(egui::pos2(rect.center().x, split_y - 9.0), g.size())
             .min;
         ui.painter().galley(pos, g, col);
     }
-    let sep_t = anim_hover(ui.ctx(), resp.id.with("split_sep"), hovered_any && enabled);
-    let sep_col = lerp_color(Color32::TRANSPARENT, pal.card_border, sep_t);
-    if sep_col != Color32::TRANSPARENT {
-        ui.painter().line_segment(
-            [
-                egui::pos2(rect.left() + 4.0, rect.bottom() - 15.0),
-                egui::pos2(rect.right() - 4.0, rect.bottom() - 15.0),
-            ],
-            Stroke::new(1.0, sep_col),
-        );
-    }
     caret(
         ui,
-        egui::pos2(rect.center().x, rect.bottom() - 8.5),
+        egui::pos2(rect.center().x, arrow_rect.center().y),
         if enabled { pal.text_weak } else { disabled_color(pal) },
     );
     (resp, aresp)
@@ -1684,11 +1762,7 @@ pub fn check_row(ui: &mut egui::Ui, label: &str, checked: bool, enabled: bool, w
     if checked && enabled {
         ui.painter().rect_filled(box_rect, 2.0, pal.accent);
         let p = ui.painter();
-        let tick_col = if pal.theme == crate::theme::AppTheme::HighContrast {
-            Color32::BLACK
-        } else {
-            Color32::WHITE
-        };
+        let tick_col = pal.on_accent();
         let st = Stroke::new(1.8, tick_col);
         p.line_segment(
             [
@@ -1850,13 +1924,80 @@ pub fn caret(ui: &mut egui::Ui, center: egui::Pos2, color: Color32) {
         .line_segment([center + Vec2::new(0.0, h), center + Vec2::new(w, -h)], st);
 }
 
-/// 右向细折线箭头（子菜单）
+/// 右向细折线箭头（子菜单 / 折叠展开）
 pub fn caret_right(ui: &mut egui::Ui, center: egui::Pos2, color: Color32) {
-    let st = Stroke::new(1.0, color);
+    let st = Stroke::new(1.1, color);
     ui.painter()
         .line_segment([center + Vec2::new(-1.5, -2.5), center + Vec2::new(1.5, 0.0)], st);
     ui.painter()
         .line_segment([center + Vec2::new(1.5, 0.0), center + Vec2::new(-1.5, 2.5)], st);
+}
+
+/// 左向细折线箭头（翻页 / 左翻子菜单）
+pub fn caret_left(ui: &mut egui::Ui, center: egui::Pos2, color: Color32) {
+    let st = Stroke::new(1.1, color);
+    ui.painter()
+        .line_segment([center + Vec2::new(1.5, -2.5), center + Vec2::new(-1.5, 0.0)], st);
+    ui.painter()
+        .line_segment([center + Vec2::new(-1.5, 0.0), center + Vec2::new(1.5, 2.5)], st);
+}
+
+/// 向上细折线箭头（收起面板）
+pub fn caret_up(ui: &mut egui::Ui, center: egui::Pos2, color: Color32) {
+    let st = Stroke::new(1.1, color);
+    let (w, h) = (2.5, 1.5);
+    ui.painter()
+        .line_segment([center + Vec2::new(-w, h), center + Vec2::new(0.0, -h)], st);
+    ui.painter()
+        .line_segment([center + Vec2::new(0.0, -h), center + Vec2::new(w, h)], st);
+}
+
+/// 纯矢量对勾（替代易错位且形态像根号的 `√` 字符）
+pub fn paint_check(painter: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
+    let r = size * 0.5;
+    let st = Stroke::new((size * 0.16).clamp(1.3, 2.0), color);
+    let p0 = center + Vec2::new(-r * 0.72, r * 0.05);
+    let p1 = center + Vec2::new(-r * 0.15, r * 0.62);
+    let p2 = center + Vec2::new(r * 0.76, -r * 0.52);
+    painter.line_segment([p0, p1], st);
+    painter.line_segment([p1, p2], st);
+}
+
+/// 统一浮层外部点击/Esc 失焦关闭检测（支持左/右/中键按下与首帧保护）
+pub fn should_dismiss_popup(ctx: &egui::Context, pass_id: egui::Id, rects: &[Rect]) -> bool {
+    let cur_pass = ctx.cumulative_pass_nr();
+    let opened_pass = ctx.data_mut(|d| {
+        let v = d.get_temp::<u64>(pass_id);
+        if v.is_none() {
+            d.insert_temp::<u64>(pass_id, cur_pass);
+        }
+        v
+    });
+    if opened_pass.is_none() || opened_pass == Some(cur_pass) {
+        return false;
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        return true;
+    }
+    let pressed_any = ctx.input(|i| {
+        i.pointer.primary_pressed()
+            || i.pointer.secondary_pressed()
+            || i.pointer.button_pressed(egui::PointerButton::Middle)
+    });
+    if pressed_any {
+        if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
+            if !rects.iter().any(|r| r.contains(p)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn clear_popup_dismiss_pass(ctx: &egui::Context, pass_id: egui::Id) {
+    ctx.data_mut(|d| {
+        d.remove_temp::<u64>(pass_id);
+    });
 }
 
 
@@ -1949,7 +2090,7 @@ pub fn color_button(
     let lum = |c: Color32| egui::Rgba::from(c).intensity() + 0.05;
     let (a, b) = (lum(swatch), lum(pal.ribbon_bg));
     if a.max(b) / a.min(b) < 3.0 {
-        ui.painter().rect_stroke(bar, 1.0, Stroke::new(1.0, pal.text_muted), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(bar, 1.0, Stroke::new(1.0_f32, pal.text_muted), egui::StrokeKind::Inside);
     }
     if !tip.is_empty() && (resp.hovered() || resp.contains_pointer()) {
         resp.on_hover_text(tip)
@@ -2033,22 +2174,22 @@ pub fn text_toggle(
 }
 
 /// 浮于页面底色（`page_bg` / `title_bg`）之上的当前页签底色和文字色：
-/// 采用干净克制的柔和中性底面 `pressed` + 清晰墨色 `text`（无绿色指示条）；高对比使用反白。
+/// 采用清晰抬升的卡片纯白/亮面 `card_bg` + 墨色 `text`（配底部主题强调线）；高对比使用反白。
 pub fn active_tab_colors(pal: crate::theme::ThemePalette) -> (Color32, Color32) {
     if pal.theme == crate::theme::AppTheme::HighContrast {
         (pal.text, pal.page_bg)
     } else {
-        (pal.pressed, pal.text)
+        (pal.card_bg, pal.text)
     }
 }
 
 /// 位于弹窗/浮层底面（`dialog_bg`）内部的选中项底色和文字色：
-/// 统一采用柔和中性胶囊底 `pressed` + 清晰墨色 `text`；高对比反白。
+/// 采用柔和强调底色 `accent_tint` + 清晰主题墨色；高对比反白。
 pub fn active_dialog_tab_colors(pal: crate::theme::ThemePalette) -> (Color32, Color32) {
     if pal.theme == crate::theme::AppTheme::HighContrast {
         (pal.text, pal.page_bg)
     } else {
-        (pal.pressed, pal.text)
+        (pal.accent_tint, pal.text)
     }
 }
 
@@ -2094,13 +2235,15 @@ pub fn tab_ex(ui: &mut egui::Ui, layout: (Arc<egui::Galley>, f32), active: bool,
         } else {
             pal.accent_tint.lerp_to_gamma(pal.accent, 0.14)
         };
-        let fill = if resp.is_pointer_button_down_on() {
+        let fill = if active {
+            pal.accent
+        } else if resp.is_pointer_button_down_on() {
             pal.pressed
         } else {
             lerp_color(pal.accent_tint, hover_fill, hov_t)
         };
         ui.painter().rect_filled(pill, 5.0, fill);
-        if is_hc {
+        if is_hc || active {
             ui.painter().rect_stroke(
                 pill,
                 5.0,
@@ -2110,6 +2253,20 @@ pub fn tab_ex(ui: &mut egui::Ui, layout: (Arc<egui::Galley>, f32), active: bool,
         }
     } else if active {
         ui.painter().rect_filled(pill, 5.0, selected_fill);
+        if !is_hc {
+            ui.painter().rect_stroke(
+                pill,
+                5.0,
+                Stroke::new(1.0, pal.card_border),
+                egui::StrokeKind::Inside,
+            );
+            let bar_w = (pill.width() - 14.0).max(12.0);
+            let bar = Rect::from_center_size(
+                egui::pos2(pill.center().x, pill.bottom() - 1.5),
+                Vec2::new(bar_w, 2.0),
+            );
+            ui.painter().rect_filled(bar, 1.0, pal.accent);
+        }
     } else {
         let bg = lerp_color(Color32::TRANSPARENT, pal.hover_on_page, hov_t);
         if bg != Color32::TRANSPARENT {
@@ -2117,7 +2274,7 @@ pub fn tab_ex(ui: &mut egui::Ui, layout: (Arc<egui::Galley>, f32), active: bool,
         }
     }
     let col = if green {
-        pal.accent
+        if active { pal.on_accent() } else { pal.accent }
     } else if active {
         selected_ink
     } else {
@@ -2177,6 +2334,554 @@ pub fn footer_split(
             right(ui);
         });
     });
+}
+
+/// 标准 Windows / Fluent 底部确认栏：统一右对齐且固定顺序 **`[主按钮（确定）] [次按钮（取消）]`**。
+/// 返回 `(ok_clicked, cancel_clicked)`。
+pub fn footer_ok_cancel(
+    ui: &mut egui::Ui,
+    ok_label: &str,
+    ok_enabled: bool,
+    cancel_label: &str,
+) -> (bool, bool) {
+    let mut ok_clicked = false;
+    let mut cancel_clicked = false;
+    footer(ui, |ui| {
+        // right_to_left: 先放取消（靠最右），再放确定（靠取消左侧）=> 视觉顺序 [确定] [取消]
+        if secondary_button(ui, cancel_label).clicked() {
+            cancel_clicked = true;
+        }
+        if ui
+            .add_enabled_ui(ok_enabled, |ui| primary_button(ui, ok_label).clicked())
+            .inner
+        {
+            ok_clicked = true;
+        }
+    });
+    (ok_clicked, cancel_clicked)
+}
+
+/// 标准单「关闭」按钮底部栏（右对齐）。
+pub fn footer_close(ui: &mut egui::Ui, label: &str) -> bool {
+    let mut closed = false;
+    footer(ui, |ui| {
+        if secondary_button(ui, label).clicked() {
+            closed = true;
+        }
+    });
+    closed
+}
+
+/// 统一 Fluent 风格折叠区头（替代原生 `egui::CollapsingHeader` 的黑三角与粗糙灰底）。
+pub fn disclosure_header(ui: &mut egui::Ui, open: &mut bool, label: &str) -> Response {
+    let pal = crate::theme::palette();
+    let font = medium_in(ui.ctx(), T_BODY);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, pal.text);
+    let w = (galley.size().x + 28.0).min(ui.available_width().max(80.0));
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let hov_t = anim_hover(ui.ctx(), resp.id.with("disc_hov"), resp.hovered());
+    let bg = lerp_color(Color32::TRANSPARENT, pal.hover, hov_t);
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, 4.0, bg);
+    }
+    let c = egui::pos2(rect.left() + 9.0, rect.center().y);
+    if *open {
+        caret(ui, c, pal.text_weak);
+    } else {
+        caret_right(ui, c, pal.text_weak);
+    }
+    let pos = Align2::LEFT_CENTER
+        .anchor_size(egui::pos2(rect.left() + 18.0, rect.center().y), galley.size())
+        .min;
+    ui.painter().galley(pos, galley, pal.text);
+    focus_ring(ui, &resp, rect, 4.0);
+    a11y_name(&resp, label, true, Some(*open));
+    if resp.clicked() {
+        *open = !*open;
+    }
+    resp
+}
+
+/// 统一 Fluent 下拉选择框（全仓替代原生 `egui::ComboBox`，彻底消除黑三角与未主题化浮层）。
+///
+/// - 视觉：`26px` 舒适高度、主题适配底色与 `1px` 边框、细折线箭头 `caret`、`ui_kit::popup_frame`；
+/// - 交互：支持键盘 `↑`/`↓`/`Enter`/`Esc`、视口边界自动防裁切/上翻、外部点击立即关闭、AccessKit 可访问角色；
+/// - 返回：`true` 表示本帧用户切换了选中值。
+pub fn combo_box<T: PartialEq + Copy>(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    selected: &mut T,
+    options: &[(T, &str)],
+    width: f32,
+) -> bool {
+    let cur_label = options
+        .iter()
+        .find(|(v, _)| v == selected)
+        .map(|(_, s)| *s)
+        .unwrap_or("");
+    let mut picked: Option<T> = None;
+    let _ = combo_box_custom(ui, id_salt, cur_label, width, |ui, close| {
+        for &(val, lbl) in options {
+            let is_cur = val == *selected;
+            if combo_option_row(ui, lbl, is_cur, (width - 12.0).max(110.0)).clicked() {
+                picked = Some(val);
+                *close = true;
+            }
+        }
+    });
+    if let Some(v) = picked {
+        if *selected != v {
+            *selected = v;
+            return true;
+        }
+    }
+    false
+}
+
+/// 统一 Fluent 下拉选择框（自定义列表内容版，供动态枚举/字符串选项复用）。
+pub fn combo_box_custom(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    selected_text: &str,
+    width: f32,
+    add_items: impl FnOnce(&mut egui::Ui, &mut bool),
+) -> Response {
+    let pal = crate::theme::palette();
+    let enabled = ui.is_enabled();
+    let popup_id = ui.make_persistent_id(id_salt);
+    let pass_id = popup_id.with("pass");
+    let is_open = ui.memory(|m| m.is_popup_open(popup_id));
+    let h = ui.spacing().interact_size.y.max(26.0);
+    let w = width.max(64.0).min(ui.available_width().max(64.0));
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), if enabled { Sense::click() } else { Sense::hover() });
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let focused = resp.has_focus();
+    let hov_t = anim_hover(ui.ctx(), resp.id.with("cb_hov"), enabled && resp.hovered() && !is_open);
+    let fill = if !enabled {
+        pal.surface_subtle()
+    } else if is_open {
+        pal.grid_bg
+    } else {
+        lerp_color(pal.card_bg, pal.hover, hov_t * 0.65)
+    };
+    let border = if is_open || focused {
+        Stroke::new(crate::tokens::stroke::FOCUS, pal.accent)
+    } else {
+        Stroke::new(1.0, lerp_color(pal.card_border, pal.text_muted, hov_t))
+    };
+    ui.painter().rect(rect, 4.0, fill, border, egui::StrokeKind::Inside);
+
+    let text_col = if enabled { pal.text } else { disabled_color(pal) };
+    let text_w = (rect.width() - 28.0).max(12.0);
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        selected_text.to_owned(),
+        FontId::proportional(T_BODY),
+        text_col,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(text_w);
+    let galley = ui.painter().layout_job(job);
+    let elided = galley.elided;
+    let tpos = Align2::LEFT_CENTER
+        .anchor_size(egui::pos2(rect.left() + 8.0, rect.center().y), galley.size())
+        .min;
+    ui.painter_at(Rect::from_min_max(rect.min, egui::pos2(rect.right() - 20.0, rect.bottom())))
+        .galley(tpos, galley, text_col);
+    let caret_c = egui::pos2(rect.right() - 10.0, rect.center().y);
+    if is_open {
+        caret_up(ui, caret_c, if enabled { pal.accent } else { disabled_color(pal) });
+    } else {
+        caret(ui, caret_c, if enabled { pal.text_weak } else { disabled_color(pal) });
+    }
+    if is_accesskit_active(ui.ctx()) {
+        let val = selected_text.to_string();
+        let _ = ui.ctx().accesskit_node_builder(resp.id, |node| {
+            node.set_role(egui::accesskit::Role::ComboBox);
+            node.set_value(val);
+            if !enabled {
+                node.set_disabled();
+            }
+        });
+    }
+    let open_key = enabled
+        && focused
+        && ui.input(|i| {
+            i.key_pressed(egui::Key::Enter)
+                || i.key_pressed(egui::Key::Space)
+                || i.key_pressed(egui::Key::ArrowDown)
+        });
+    if enabled && (resp.clicked() || open_key) {
+        ui.memory_mut(|m| m.toggle_popup(popup_id));
+        if !is_open {
+            clear_popup_dismiss_pass(ui.ctx(), pass_id);
+        }
+    }
+    if ui.memory(|m| m.is_popup_open(popup_id)) {
+        let screen = ui.ctx().screen_rect();
+        let pop_w = rect.width().max(132.0).min((screen.width() - 16.0).max(132.0));
+        let below_space = (screen.bottom() - rect.bottom() - 8.0).max(0.0);
+        let above_space = (rect.top() - screen.top() - 8.0).max(0.0);
+        let max_pop_h = below_space.max(above_space).min(280.0).max(96.0);
+        let flip_up = below_space < 140.0 && above_space > below_space;
+        let last_h = ui
+            .ctx()
+            .data(|d| d.get_temp::<f32>(popup_id.with("h")))
+            .unwrap_or(180.0)
+            .min(max_pop_h + 12.0);
+        let pos_x = rect
+            .left()
+            .clamp(screen.left() + 4.0, (screen.right() - pop_w - 4.0).max(screen.left() + 4.0));
+        let pos_y = if flip_up {
+            (rect.top() - last_h - 3.0).max(screen.top() + 4.0)
+        } else {
+            (rect.bottom() + 3.0).min((screen.bottom() - last_h - 4.0).max(screen.top() + 4.0))
+        };
+        let mut close_now = false;
+        let area = egui::Area::new(popup_id)
+            .order(egui::Order::Tooltip)
+            .fixed_pos(egui::pos2(pos_x, pos_y))
+            .default_size(Vec2::new(pop_w, max_pop_h + 12.0))
+            .show(ui.ctx(), |ui| {
+                popup_frame(ui.style()).show(ui, |ui| {
+                    ui.set_width((pop_w - 12.0).max(110.0));
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    style_list_scrollbar(ui);
+                    egui::ScrollArea::vertical()
+                        .id_salt(popup_id.with("scroll"))
+                        .max_height(max_pop_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            add_items(ui, &mut close_now);
+                        });
+                });
+            });
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(popup_id.with("h"), area.response.rect.height()));
+        if close_now || should_dismiss_popup(ui.ctx(), pass_id, &[rect, area.response.rect]) {
+            ui.memory_mut(|m| m.close_popup());
+            clear_popup_dismiss_pass(ui.ctx(), pass_id);
+        }
+    } else {
+        clear_popup_dismiss_pass(ui.ctx(), pass_id);
+    }
+    if elided {
+        resp.on_hover_text(selected_text)
+    } else {
+        resp
+    }
+}
+
+/// `combo_box_custom` 内部标准选项行（带当前选中对勾 + 主题高亮）。
+pub fn combo_option_row(ui: &mut egui::Ui, label: &str, selected: bool, min_w: f32) -> Response {
+    let pal = crate::theme::palette();
+    let w = ui.available_width().max(min_w);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let hov_t = anim_hover(ui.ctx(), resp.id.with("cbo_hov"), !selected && resp.hovered());
+    let bg = if selected {
+        active_dialog_tab_colors(pal).0
+    } else {
+        lerp_color(Color32::TRANSPARENT, pal.hover, hov_t)
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, 4.0, bg);
+    }
+    let text_col = if selected {
+        active_dialog_tab_colors(pal).1
+    } else {
+        pal.text
+    };
+    if selected {
+        paint_check(
+            ui.painter(),
+            egui::pos2(rect.left() + 11.0, rect.center().y),
+            10.0,
+            if pal.theme == crate::theme::AppTheme::HighContrast {
+                text_col
+            } else {
+                pal.accent
+            },
+        );
+    }
+    let font = if selected {
+        medium_in(ui.ctx(), T_BODY)
+    } else {
+        FontId::proportional(T_BODY)
+    };
+    let max_tw = (rect.width() - 28.0).max(16.0);
+    let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), font, text_col);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_tw);
+    let galley = ui.painter().layout_job(job);
+    let elided = galley.elided;
+    let pos = Align2::LEFT_CENTER
+        .anchor_size(egui::pos2(rect.left() + 22.0, rect.center().y), galley.size())
+        .min;
+    ui.painter_at(rect).galley(pos, galley, text_col);
+    a11y_role(&resp, label, egui::accesskit::Role::MenuItem, Some(selected));
+    if elided {
+        resp.on_hover_text(label)
+    } else {
+        resp
+    }
+}
+
+/// 统一 Fluent 密码输入框（与 `text_input` 外观完全一致，内置明文/密文切换眼睛按钮）。
+pub fn password_input(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    buf: &mut String,
+    hint: &str,
+) -> Response {
+    let pal = crate::theme::palette();
+    let vis_id = ui.make_persistent_id(id_salt).with("pw_vis");
+    let mut visible = ui.ctx().data(|d| d.get_temp::<bool>(vis_id).unwrap_or(false));
+    let margin = egui::Margin {
+        left: 10,
+        right: 32,
+        top: 4,
+        bottom: 4,
+    };
+    let shape = ui.painter().add(egui::Shape::Noop);
+    let mut response = ui.add(
+        egui::TextEdit::singleline(buf)
+            .password(!visible)
+            .frame(false)
+            .margin(margin)
+            .min_size(Vec2::new(0.0, 34.0))
+            .desired_width(f32::INFINITY)
+            .vertical_align(egui::Align::Center)
+            .font(FontId::proportional(T_BODY))
+            .text_color(pal.text)
+            .hint_text(RichText::new(hint).size(T_BODY).color(pal.text_weak)),
+    );
+    response.rect += margin;
+    let focused = response.has_focus();
+    let hov_t = anim_hover(ui.ctx(), response.id.with("pw_hov"), response.hovered() && !focused);
+    let border = if focused {
+        Stroke::new(crate::tokens::stroke::FOCUS, pal.accent)
+    } else {
+        Stroke::new(1.0, lerp_color(pal.card_border, pal.text_muted, hov_t))
+    };
+    ui.painter().set(
+        shape,
+        egui::epaint::RectShape::new(
+            response.rect,
+            4.0,
+            if focused { pal.grid_bg } else { pal.card_bg },
+            border,
+            egui::StrokeKind::Inside,
+        ),
+    );
+    let eye_rect = Rect::from_center_size(
+        egui::pos2(response.rect.right() - 16.0, response.rect.center().y),
+        Vec2::splat(22.0),
+    );
+    let eye_resp = ui.interact(eye_rect, vis_id.with("btn"), Sense::click());
+    if eye_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter().rect_filled(eye_rect, 4.0, pal.hover);
+    }
+    ui_icons::draw_mono(
+        ui.painter(),
+        eye_rect.shrink(4.0),
+        if visible { Icon::Eye } else { Icon::EyeOff },
+        if eye_resp.hovered() { pal.text } else { pal.text_weak },
+    );
+    if eye_resp
+        .on_hover_text(if visible { "隐藏密码" } else { "显示密码" })
+        .clicked()
+    {
+        visible = !visible;
+        ui.ctx().data_mut(|d| d.insert_temp(vis_id, visible));
+    }
+    response
+}
+
+/// 统一像素对齐矢量缩放滑杆（10%..100% 占左半、100%..400% 占右半，中点 100% 刻度+磁吸，全主题轨道清晰可见）。
+pub fn vector_zoom_slider(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    zoom: &mut f32,
+    width: f32,
+    a11y_label: &str,
+) -> bool {
+    use egui::accesskit::{Action, ActionData};
+    let pal = crate::theme::palette();
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(width.max(64.0), 18.0), Sense::click_and_drag());
+    let to_t = |z: f32| -> f32 {
+        let p = (z * 100.0).clamp(10.0, 400.0);
+        if p <= 100.0 {
+            ((p - 10.0) / 90.0) * 0.5
+        } else {
+            0.5 + ((p - 100.0) / 300.0) * 0.5
+        }
+    };
+    let from_t = |t: f32| -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        let raw = if t <= 0.5 {
+            10.0 + (t / 0.5) * 90.0
+        } else {
+            100.0 + ((t - 0.5) / 0.5) * 300.0
+        };
+        // 接近 100% 时轻微磁吸，便于一键归位
+        let snapped = if (raw - 100.0).abs() <= 4.0 { 100.0 } else { raw.round() };
+        (snapped / 100.0).clamp(0.1, 4.0)
+    };
+
+    let rail_pad = 6.0;
+    let rail_l = rect.left() + rail_pad;
+    let rail_r = (rect.right() - rail_pad).max(rail_l + 1.0);
+    let rail_w = rail_r - rail_l;
+
+    let mut changed = false;
+    // AccessKit 数值设置 / 增减支持（兼容 UIA 与无障碍测试）
+    let mut ak_val: Option<f64> = None;
+    let mut ak_delta: i32 = 0;
+    ui.input(|i| {
+        for req in i.accesskit_action_requests(resp.id, Action::SetValue) {
+            if let Some(ActionData::NumericValue(v)) = req.data {
+                ak_val = Some(v);
+            }
+        }
+        ak_delta = i.num_accesskit_action_requests(resp.id, Action::Increment) as i32
+            - i.num_accesskit_action_requests(resp.id, Action::Decrement) as i32;
+    });
+    if let Some(v) = ak_val {
+        let next = (v as f32 / 100.0).clamp(0.1, 4.0);
+        if (next - *zoom).abs() > 1e-4 {
+            *zoom = next;
+            changed = true;
+        }
+    } else if ak_delta != 0 {
+        let next = (*zoom + ak_delta as f32 * 0.1).clamp(0.1, 4.0);
+        if (next - *zoom).abs() > 1e-4 {
+            *zoom = next;
+            changed = true;
+        }
+    }
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if (resp.clicked() || resp.dragged()) && resp.interact_pointer_pos().is_some() {
+        let px = resp.interact_pointer_pos().unwrap().x;
+        let next = from_t((px - rail_l) / rail_w);
+        if (next - *zoom).abs() > 1e-4 {
+            *zoom = next;
+            changed = true;
+        }
+    }
+    if resp.has_focus() {
+        let step = ui.input_mut(|i| {
+            i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) as i32
+                + i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) as i32
+                - i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) as i32
+                - i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) as i32
+        });
+        if step != 0 {
+            let next = (*zoom + step as f32 * 0.1).clamp(0.1, 4.0);
+            if (next - *zoom).abs() > 1e-4 {
+                *zoom = next;
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        resp.mark_changed();
+    }
+
+    let pct = (*zoom * 100.0).round();
+    resp.widget_info(|| egui::WidgetInfo::slider(resp.enabled(), pct as f64, a11y_label));
+    let _ = ui.ctx().accesskit_node_builder(resp.id, |node| {
+        node.set_role(egui::accesskit::Role::Slider);
+        node.set_label(a11y_label.to_string());
+        node.set_numeric_value(pct as f64);
+        node.set_min_numeric_value(10.0);
+        node.set_max_numeric_value(400.0);
+        node.set_numeric_value_step(1.0);
+        node.add_action(Action::SetValue);
+    });
+
+    let ppp = ui.ctx().pixels_per_point().max(1.0);
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let cy = snap(rect.center().y);
+    let rail_h = 3.0;
+    let rail_rect = Rect::from_min_max(
+        egui::pos2(rail_l, cy - rail_h * 0.5),
+        egui::pos2(rail_r, cy + rail_h * 0.5),
+    );
+    let track_col = if pal.theme == crate::theme::AppTheme::HighContrast {
+        pal.text_weak
+    } else if pal.theme.is_dark() {
+        Color32::from_rgb(76, 84, 98)
+    } else {
+        Color32::from_rgb(198, 206, 218)
+    };
+    let p = ui.painter();
+    p.rect_filled(rail_rect, 1.5, track_col);
+    // 100% 中心刻度线
+    let mid_x = snap(rail_l + rail_w * 0.5);
+    p.line_segment(
+        [egui::pos2(mid_x, cy - 4.5), egui::pos2(mid_x, cy + 4.5)],
+        Stroke::new(1.0, track_col),
+    );
+    let t = to_t(*zoom);
+    let thumb_x = rail_l + rail_w * t;
+    let active_rect = Rect::from_min_max(rail_rect.min, egui::pos2(thumb_x, rail_rect.max.y));
+    p.rect_filled(active_rect, 1.5, pal.accent);
+    let hov_t = anim_hover(ui.ctx(), ui.make_persistent_id(id_salt).with("zh"), resp.hovered() || resp.dragged());
+    let thumb_r = 5.0 + hov_t * 0.8;
+    p.circle_filled(egui::pos2(thumb_x, cy), thumb_r, pal.card_bg);
+    p.circle_stroke(
+        egui::pos2(thumb_x, cy),
+        thumb_r,
+        Stroke::new(1.5, if resp.dragged() { pal.accent_hover } else { pal.accent }),
+    );
+    focus_ring(ui, &resp, rect, 4.0);
+    let _ = resp.on_hover_text(format!("{a11y_label} {pct:.0}%（中点为 100%）"));
+    changed
+}
+
+/// 统一矢量缩放加减按钮（水平/垂直居中线画 `+`/`−`，绝不因字形基线偏位）。
+pub fn zoom_step_btn(ui: &mut egui::Ui, plus: bool, enabled: bool, label: &str) -> Response {
+    let pal = crate::theme::palette();
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(20.0, 18.0),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let hov_t = anim_hover(ui.ctx(), resp.id.with("zstep"), enabled && resp.hovered());
+    let bg = if enabled && resp.is_pointer_button_down_on() {
+        pal.pressed
+    } else {
+        lerp_color(Color32::TRANSPARENT, pal.hover_on_page, hov_t)
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, 4.0, bg);
+    }
+    let c = rect.center();
+    let col = if enabled {
+        lerp_color(pal.text_weak, pal.text, hov_t)
+    } else {
+        disabled_color(pal)
+    };
+    let st = Stroke::new(1.25, col);
+    ui.painter().line_segment([egui::pos2(c.x - 4.0, c.y), egui::pos2(c.x + 4.0, c.y)], st);
+    if plus {
+        ui.painter().line_segment([egui::pos2(c.x, c.y - 4.0), egui::pos2(c.x, c.y + 4.0)], st);
+    }
+    focus_ring(ui, &resp, rect, 4.0);
+    a11y_name(&resp, label, enabled, None);
+    resp.on_hover_text(label)
 }
 
 /// 检测当前上下文是否启用了 AccessKit（未启用无障碍树时跳过 `a11y_*` 字符串分配与闭包构造）。
@@ -2293,7 +2998,7 @@ pub fn state_view(
     .inner
 }
 
-/// UI-29.3：左对齐的状态条（对话框顶部、面板顶部用）。左边一条 3px 状态色。
+/// UI-29.3：左对齐的状态条（对话框顶部、面板顶部用）。左边 3px 主题色条贯通整条高度 + 圆角描边。
 pub fn state_banner(
     ui: &mut egui::Ui,
     kind: StateKind,
@@ -2302,44 +3007,52 @@ pub fn state_banner(
 ) -> egui::Response {
     let pal = crate::theme::palette();
     let color = state_color(kind);
-    let bg = match kind {
-        StateKind::Empty => pal.card_bg,
-        StateKind::Error => pal.err_bg,
-        StateKind::Warn => pal.warn_bg,
-        StateKind::Info => pal.info_bg,
+    let (bg, border) = match kind {
+        StateKind::Empty => (pal.card_bg, pal.card_border),
+        StateKind::Error => (pal.err_bg, pal.err_border()),
+        StateKind::Warn => (pal.warn_bg, pal.warn_border()),
+        StateKind::Info => (pal.info_bg, pal.info_border()),
     };
     let resp = egui::Frame::NONE
         .fill(bg)
-        .inner_margin(egui::Margin::symmetric(
-            crate::tokens::space::L as i8,
-            crate::tokens::space::M as i8,
-        ))
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin {
+            left: 12,
+            right: 10,
+            top: 8,
+            bottom: 8,
+        })
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (bar, _) = ui.allocate_exact_size(
-                    Vec2::new(crate::tokens::stroke::HAIR * 3.0, 28.0),
-                    Sense::hover(),
-                );
-                ui.painter().rect_filled(bar, 0.0, color);
-                ui.add_space(crate::tokens::space::L);
-                ui.vertical(|ui| {
-                    ui.label(
+            ui.set_width((ui.available_width()).max(80.0));
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.add(
+                    egui::Label::new(
                         RichText::new(title)
-                            .size(crate::tokens::text::BODY)
-                            .color(color)
-                            .strong(),
-                    );
-                    if !detail.is_empty() {
-                        ui.label(
+                            .font(medium_in(ui.ctx(), crate::tokens::text::BODY))
+                            .color(color),
+                    )
+                    .wrap(),
+                );
+                if !detail.is_empty() {
+                    ui.add(
+                        egui::Label::new(
                             RichText::new(detail)
                                 .size(crate::tokens::text::SMALL)
                                 .color(pal.text_weak),
-                        );
-                    }
-                });
+                        )
+                        .wrap(),
+                    );
+                }
             });
         })
         .response;
+    let bar = Rect::from_min_max(
+        egui::pos2(resp.rect.left() + 1.0, resp.rect.top() + 5.0),
+        egui::pos2(resp.rect.left() + 4.0, (resp.rect.bottom() - 5.0).max(resp.rect.top() + 6.0)),
+    );
+    ui.painter().rect_filled(bar, 1.5, color);
     resp
 }
 
@@ -2363,24 +3076,37 @@ pub fn loading_overlay_cancellable(
         egui::pos2(screen.min.x, (screen.min.y + title_h).min(screen.max.y)),
         screen.max,
     );
-    let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("loading_overlay"));
-    let p = ctx.layer_painter(layer);
-    p.rect_filled(body, 0.0, pal.dialog_scrim);
+    let mut cancelled = false;
+    if cancellable && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        cancelled = true;
+    }
+    let card_w = 348.0_f32.min((body.width() - 24.0).max(220.0));
     let card_h = match (progress.is_some(), cancellable) {
-        (true, true) => 166.0,
+        (true, true) => 176.0,
         (true, false) => 136.0,
-        (false, true) => 148.0,
+        (false, true) => 154.0,
         (false, false) => 116.0,
     };
-    let card = egui::Rect::from_center_size(body.center(), Vec2::new(340.0, card_h));
-    p.rect_filled(card, crate::tokens::radius::LG, pal.dialog_bg);
+    let card = egui::Rect::from_center_size(body.center(), Vec2::new(card_w, card_h));
+    // 直接绘入高优先级 Tooltip 层，确保首帧即刻可见不闪空；随后由同层透明 Area 承接遮罩拦截与取消按钮
+    let p = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        egui::Id::new("loading_overlay"),
+    ));
+    p.rect_filled(body, 0.0, pal.dialog_scrim);
+    let card_shape = egui::Frame::NONE
+        .fill(pal.dialog_bg)
+        .stroke(Stroke::new(crate::tokens::stroke::HAIR, pal.card_border))
+        .corner_radius(CARD_R)
+        .shadow(card_shadow(pal, 20, 6));
+    p.add(card_shape.shadow.as_shape(card, CARD_R as f32));
+    p.rect_filled(card, CARD_R as f32, pal.dialog_bg);
     p.rect_stroke(
         card,
-        crate::tokens::radius::LG,
+        CARD_R as f32,
         Stroke::new(crate::tokens::stroke::HAIR, pal.card_border),
         egui::StrokeKind::Inside,
     );
-    // 旋转弧：8 段，按时间推进透明度
     let t = ctx.input(|i| i.time) as f32;
     let c = egui::pos2(card.center().x, card.min.y + 30.0);
     for i in 0..8 {
@@ -2390,35 +3116,39 @@ pub fn loading_overlay_cancellable(
         let dir = egui::vec2(ang.cos(), ang.sin());
         p.circle_filled(c + dir * 11.0, 2.0, col);
     }
-    p.text(
-        egui::pos2(card.center().x, card.min.y + 58.0),
-        Align2::CENTER_CENTER,
-        title,
-        FontId::proportional(crate::tokens::text::TITLE),
+    let max_text_w = (card.width() - 32.0).max(80.0);
+    let mut tjob = egui::text::LayoutJob::simple_singleline(
+        title.to_owned(),
+        medium_in(ctx, crate::tokens::text::TITLE),
         pal.text,
     );
+    tjob.wrap = egui::text::TextWrapping::truncate_at_width(max_text_w);
+    let tg = p.layout_job(tjob);
+    let tpos = Align2::CENTER_CENTER
+        .anchor_size(egui::pos2(card.center().x, card.min.y + 58.0), tg.size())
+        .min;
+    p.galley(tpos, tg, pal.text);
     if !detail.is_empty() {
-        p.text(
-            egui::pos2(card.center().x, card.min.y + 78.0),
-            Align2::CENTER_CENTER,
-            detail,
+        let mut djob = egui::text::LayoutJob::simple_singleline(
+            detail.to_owned(),
             FontId::proportional(crate::tokens::text::SMALL),
             pal.text_weak,
         );
+        djob.wrap = egui::text::TextWrapping::truncate_at_width(max_text_w);
+        let dg = p.layout_job(djob);
+        let dpos = Align2::CENTER_CENTER
+            .anchor_size(egui::pos2(card.center().x, card.min.y + 78.0), dg.size())
+            .min;
+        p.galley(dpos, dg, pal.text_weak);
     }
     if let Some(v) = progress {
         let pct = v.clamp(0.0, 1.0);
-        let bar_y = if cancellable { card.max.y - 62.0 } else { card.max.y - 30.0 };
+        let bar_y = if cancellable { card.max.y - 70.0 } else { card.max.y - 30.0 };
         let bar = egui::Rect::from_min_size(
             egui::pos2(card.min.x + 24.0, bar_y),
             Vec2::new(card.width() - 48.0, 5.0),
         );
-        let track_col = if pal.theme == crate::theme::AppTheme::Light {
-            Color32::from_rgb(237, 235, 233)
-        } else {
-            pal.hover
-        };
-        p.rect_filled(bar, 2.5, track_col);
+        p.rect_filled(bar, 2.5, pal.hover);
         let fill = egui::Rect::from_min_size(bar.min, Vec2::new(bar.width() * pct, bar.height()));
         p.rect_filled(fill, 2.5, pal.accent);
         p.text(
@@ -2429,33 +3159,31 @@ pub fn loading_overlay_cancellable(
             pal.text_weak,
         );
     }
-    let mut cancelled = false;
-    // 遮罩仅覆盖内容区（不遮挡 38px 标题栏上的标签页与窗口按钮），卡片内放取消按钮
     let _ = egui::Area::new(egui::Id::new("loading_overlay_block"))
-        .order(egui::Order::Foreground)
+        .order(egui::Order::Tooltip)
         .fixed_pos(body.min)
+        .default_size(body.size())
+        .fade_in(false)
         .show(ctx, |ui| {
             let _ = ui.allocate_exact_size(body.size(), drag_only_sense());
+            if cancellable {
+                let btn_row = egui::Rect::from_min_max(
+                    egui::pos2(card.left() + 16.0, card.bottom() - 44.0),
+                    egui::pos2(card.right() - 16.0, card.bottom() - 12.0),
+                );
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(btn_row)
+                        .layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)),
+                );
+                child.horizontal_centered(|ui| {
+                    if secondary_button(ui, "取消 (Esc)").clicked() {
+                        cancelled = true;
+                    }
+                });
+            }
         });
-    if cancellable {
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            cancelled = true;
-        }
-        let btn_rect = egui::Rect::from_center_size(
-            egui::pos2(card.center().x, card.max.y - 22.0),
-            Vec2::new(96.0, 26.0),
-        );
-        let _ = egui::Area::new(egui::Id::new("loading_overlay_cancel"))
-            .order(egui::Order::Tooltip)
-            .fixed_pos(btn_rect.min)
-            .show(ctx, |ui| {
-                ui.set_min_size(btn_rect.size());
-                if secondary_button(ui, "取消 (Esc)").clicked() {
-                    cancelled = true;
-                }
-            });
-    }
-    ctx.request_repaint();
+    ctx.request_repaint_after(std::time::Duration::from_millis(33));
     cancelled
 }
 
@@ -2506,11 +3234,9 @@ pub fn primary_button(ui: &mut egui::Ui, label: &str) -> BtnResp {
     let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
     let enabled = ui.is_enabled();
     let fg = if !enabled {
-        pal.text
-    } else if pal.theme.is_dark() {
-        Color32::BLACK
+        disabled_color(pal)
     } else {
-        Color32::WHITE
+        pal.on_accent()
     };
     let bg_idle = pal.accent;
     let bg_hov = pal.accent_hover;
@@ -2523,6 +3249,7 @@ pub fn primary_button(ui: &mut egui::Ui, label: &str) -> BtnResp {
     };
     let resp = ui
         .scope(|ui| {
+            ui.spacing_mut().button_padding = Vec2::new(14.0, 6.0);
             let w = &mut ui.visuals_mut().widgets;
             w.inactive.weak_bg_fill = bg_idle;
             w.inactive.bg_fill = bg_idle;
@@ -2543,14 +3270,15 @@ pub fn primary_button(ui: &mut egui::Ui, label: &str) -> BtnResp {
             let btn = if enabled {
                 btn
             } else {
-                btn.fill(pal.page_bg).stroke(Stroke::new(1.0, pal.card_border))
+                btn.fill(pal.surface_subtle()).stroke(Stroke::new(1.0, pal.card_border))
             };
             ui.add(btn)
         })
         .inner;
     button_focus_ring(ui, &resp);
-    let in_non_modal = CURRENT_DLG_NON_MODAL.with(|c| c.get());
-    let enter = ui.is_enabled() && !in_non_modal
+    let in_modal = CURRENT_DLG_MODAL.with(|c| c.get());
+    let enter = enabled
+        && in_modal
         && ui.input(|i| i.key_pressed(egui::Key::Enter))
         && ui.ctx().memory(|m| m.focused().is_none())
         && !ui.ctx().memory(|m| m.any_popup_open());
@@ -2559,10 +3287,12 @@ pub fn primary_button(ui: &mut egui::Ui, label: &str) -> BtnResp {
     }
 }
 
-/// 次要按钮（取消/关闭）：与主按钮严格同高同宽（84×32）、6px 圆角、随主题适配底色与文字
+/// 次要按钮（取消/关闭）：与主按钮严格同高同宽（84×32）、6px 圆角、随主题适配底色与可见禁用态
 pub fn secondary_button(ui: &mut egui::Ui, label: &str) -> Response {
     let pal = crate::theme::palette();
+    let enabled = ui.is_enabled();
     let resp = ui.scope(|ui| {
+        ui.spacing_mut().button_padding = Vec2::new(14.0, 6.0);
         let w = &mut ui.visuals_mut().widgets;
         w.inactive.weak_bg_fill = pal.card_bg;
         w.inactive.bg_fill = pal.card_bg;
@@ -2575,11 +3305,17 @@ pub fn secondary_button(ui: &mut egui::Ui, label: &str) -> Response {
         w.active.bg_stroke = Stroke::new(1.0, pal.accent);
         let btn = egui::Button::new(
             RichText::new(label)
-                .color(pal.text)
+                .color(if enabled { pal.text } else { pal.text_weak })
                 .size(crate::tokens::text::BODY),
         )
         .corner_radius(6.0)
         .min_size(Vec2::new(84.0, 32.0));
+        let btn = if enabled {
+            btn
+        } else {
+            // 禁用态使用清晰的浅灰底 + 实线边框，防止在白底弹窗上二次透明后消失成幽灵文字
+            btn.fill(pal.page_bg).stroke(Stroke::new(1.0, pal.card_border))
+        };
         ui.add(btn)
     })
     .inner;
@@ -2735,7 +3471,19 @@ pub fn paint_sheet_tab_face(
     let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
     let lift_t = lift_t.clamp(0.0, 1.0);
     let draw_rect = rect.translate(Vec2::new(0.0, -1.5 * lift_t));
-    let chip = draw_rect.shrink2(Vec2::new(1.0, 3.0));
+    let chip = if active && lift_t < 0.01 {
+        Rect::from_min_max(
+            egui::pos2(draw_rect.left() + 1.0, draw_rect.top()),
+            egui::pos2(draw_rect.right() - 1.0, draw_rect.bottom() - 2.0),
+        )
+    } else {
+        draw_rect.shrink2(Vec2::new(1.0, 3.0))
+    };
+    let chip_r = if active && lift_t < 0.01 {
+        egui::CornerRadius { nw: 0, ne: 0, sw: 6, se: 6 }
+    } else {
+        egui::CornerRadius::same(5)
+    };
     let (base_fill, base_text) = if active {
         active_tab_colors(pal)
     } else if grouped {
@@ -2764,7 +3512,7 @@ pub fn paint_sheet_tab_face(
         let shadow_alpha = (if pal.theme.is_dark() { 92.0 } else { 38.0 } * lift_t)
             .round()
             .clamp(0.0, 255.0) as u8;
-        if shadow_alpha > 0 {
+        if shadow_alpha > 0 && !is_hc {
             let shadow = egui::epaint::Shadow {
                 offset: [0, (2.0 * lift_t).round() as i8],
                 blur: (9.0 * lift_t).round().max(2.0) as u8,
@@ -2776,7 +3524,26 @@ pub fn paint_sheet_tab_face(
     }
 
     if fill != Color32::TRANSPARENT {
-        painter.rect_filled(chip, 5.0, fill);
+        painter.rect_filled(chip, chip_r, fill);
+    }
+    if active && lift_t < 0.01 && !is_hc {
+        // 左右与底部细框（顶部与网格无缝衔接）+ 底部主题绿/自定义表色指示条
+        painter.line_segment(
+            [chip.left_top(), egui::pos2(chip.left(), chip.bottom() - 4.0)],
+            Stroke::new(1.0, pal.card_border),
+        );
+        painter.line_segment(
+            [chip.right_top(), egui::pos2(chip.right(), chip.bottom() - 4.0)],
+            Stroke::new(1.0, pal.card_border),
+        );
+        let accent_bar_col = color
+            .map(|[r, g, b]| Color32::from_rgb(r, g, b))
+            .unwrap_or(pal.accent);
+        let bar = Rect::from_min_max(
+            egui::pos2(chip.left() + 6.0, chip.bottom() - 2.5),
+            egui::pos2(chip.right() - 6.0, chip.bottom()),
+        );
+        painter.rect_filled(bar, 1.25, accent_bar_col);
     }
     if lift_t > 0.05 {
         let border_col = lerp_color(pal.card_border, pal.accent, 0.35);
@@ -2813,7 +3580,8 @@ pub fn sheet_tab_animated(
     ghost_source: bool,
     suppress_hover: bool,
 ) -> Response {
-    let size = Vec2::new(galley.size().x + crate::tokens::size::SHEET_TAB_PAD, crate::tokens::size::SHEET_TAB_H);
+    let extra = if color.is_some() { 10.0 } else { 0.0 };
+    let size = Vec2::new(galley.size().x + crate::tokens::size::SHEET_TAB_PAD + extra, crate::tokens::size::SHEET_TAB_H);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
     a11y_role(&resp, name, egui::accesskit::Role::Tab, Some(active || grouped));
     let hov_t = anim_hover(
@@ -2911,7 +3679,9 @@ pub fn pointer_over_floating_window(ctx: &egui::Context, pos: egui::Pos2) -> boo
 
 pub struct Dlg {
     title: String,
+    id_salt: Option<egui::Id>,
     width: f32,
+    min_width: f32,
     height: f32,
     open: Option<*mut bool>,
     resizable: bool,
@@ -2928,7 +3698,9 @@ pub fn dialog_width(width: f32, screen: egui::Rect) -> f32 {
 pub fn window(_ctx: &egui::Context, title: impl Into<String>, width: f32) -> Dlg {
     Dlg {
         title: title.into(),
+        id_salt: None,
         width,
+        min_width: 220.0,
         height: 0.0,
         open: None,
         resizable: false,
@@ -2938,6 +3710,10 @@ pub fn window(_ctx: &egui::Context, title: impl Into<String>, width: f32) -> Dlg
 }
 
 impl Dlg {
+    pub fn id_salt(mut self, salt: impl std::hash::Hash) -> Self {
+        self.id_salt = Some(egui::Id::new(("dlgwin_id", salt)));
+        self
+    }
     pub fn open(mut self, open: &mut bool) -> Self {
         self.open = Some(open as *mut bool);
         self
@@ -2946,7 +3722,8 @@ impl Dlg {
         self.width = w;
         self
     }
-    pub fn min_width(self, _w: f32) -> Self {
+    pub fn min_width(mut self, w: f32) -> Self {
+        self.min_width = w.max(200.0);
         self
     }
     pub fn default_size(mut self, s: [f32; 2]) -> Self {
@@ -2984,7 +3761,9 @@ impl Dlg {
                 return None;
             }
         }
-        let id = egui::Id::new(("dlgwin", &self.title));
+        let id = self
+            .id_salt
+            .unwrap_or_else(|| egui::Id::new(("dlgwin", &self.title)));
         // UI-24.1：记住打开前的焦点，关闭时还回去
         let pass = ctx.cumulative_pass_nr();
         let opening = ctx.data_mut(|d| {
@@ -3030,10 +3809,11 @@ impl Dlg {
                 );
                 p.min + egui::vec2(off[0], off[1])
             });
+        let min_w = self.min_width.min((screen.width() - 16.0).max(200.0));
         let w = ctx
             .data(|d| d.get_temp::<f32>(id.with("w")))
             .unwrap_or(self.width);
-        let mut w = dialog_width(w, screen);
+        let mut w = dialog_width(w.max(min_w), screen);
         pos.x = pos.x.clamp(screen.left() + 4.0, (screen.right() - w - 4.0).max(screen.left() + 4.0));
         pos.y = pos.y.clamp(screen.top() + 4.0, (screen.bottom() - 40.0).max(screen.top() + 4.0));
         let mut h = ctx
@@ -3143,8 +3923,8 @@ impl Dlg {
                             top: 16,
                             bottom: 18,
                         });
-                        let _non_modal_guard = NonModalDlgGuard(
-                            CURRENT_DLG_NON_MODAL.with(|c| c.replace(!self.block_background)),
+                        let _modal_guard = ModalDlgGuard(
+                            CURRENT_DLG_MODAL.with(|c| c.replace(self.block_background)),
                         );
                         let inner = body
                             .show(ui, |ui| {
@@ -3189,25 +3969,26 @@ impl Dlg {
                         if self.resizable {
                             let bottom = ui.min_rect().bottom();
                             let gr = egui::Rect::from_min_size(
-                                egui::pos2(trect.right() - 14.0, bottom - 14.0),
-                                egui::vec2(14.0, 14.0),
+                                egui::pos2(trect.right() - 12.0, bottom - 12.0),
+                                egui::vec2(12.0, 12.0),
                             );
                             let g = ui.interact(gr, id.with("grip"), drag_only_sense())
                                 .on_hover_cursor(egui::CursorIcon::ResizeNwSe);
-                            let gc = pal.text_weak;
-                            for k in 0..3 {
-                                let o = 3.0 + k as f32 * 3.0;
-                                ui.painter().line_segment(
-                                    [
-                                        egui::pos2(gr.right() - o, gr.bottom() - 1.0),
-                                        egui::pos2(gr.right() - 1.0, gr.bottom() - o),
-                                    ],
-                                    Stroke::new(1.0, gc),
+                            let gc = if g.hovered() || g.dragged() {
+                                pal.text_weak
+                            } else {
+                                pal.card_border
+                            };
+                            for (dx, dy) in [(3.5, 3.5), (7.5, 3.5), (3.5, 7.5)] {
+                                ui.painter().circle_filled(
+                                    egui::pos2(gr.right() - dx, gr.bottom() - dy),
+                                    1.0,
+                                    gc,
                                 );
                             }
                             if g.dragged() {
                                 let d = g.drag_delta();
-                                w = (w + d.x).max(220.0);
+                                w = (w + d.x).max(min_w);
                                 let cur_h = if h > 0.0 { h } else { bottom - trect.bottom() };
                                 h = (cur_h + d.y).max(120.0);
                             }
@@ -3221,7 +4002,9 @@ impl Dlg {
                     .memory(|m| m.focused())
                     .and_then(|fid| ui.ctx().read_response(fid))
                     .is_some_and(|r| r.layer_id == layer);
-                let esc_close = ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                let any_popup_open = ctx.memory(|m| m.any_popup_open());
+                let esc_close = !any_popup_open
+                    && ctx.input(|i| i.key_pressed(egui::Key::Escape))
                     && (self.block_background || focus_in_self);
                 let caller_closed = self.open.is_some_and(|p| unsafe { !*p });
                 let closing = closed || caller_closed || esc_close;
@@ -3304,7 +4087,7 @@ pub fn autofocus(ui: &mut egui::Ui, resp: &Response) {
     }
 }
 
-/// 数字与同排字段对齐，过长的值显示省略号，完整值可悬停查看。
+/// 数字与同排字段对齐，过长的值显示省略号，完整值可悬停查看；点击数值区或聚焦键入数字可直接编辑。
 pub fn spin(ui: &mut egui::Ui, v: &mut f64, min: f64, max: f64, step: f64, width: f32) -> bool {
     use egui::accesskit::Action;
     let pal = crate::theme::palette();
@@ -3314,26 +4097,66 @@ pub fn spin(ui: &mut egui::Ui, v: &mut f64, min: f64, max: f64, step: f64, width
     let arrow_left = rect.right() - step_w;
     let a = Rect::from_min_max(egui::pos2(arrow_left, rect.top()), egui::pos2(rect.right(), rect.center().y));
     let b = Rect::from_min_max(a.left_bottom(), rect.right_bottom());
-    let focused = resp.has_focus();
-    ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, egui::EventFilter {
-        vertical_arrows: true,
-        ..Default::default()
-    }));
+    let edit_state_id = resp.id.with("spin_edit");
+    let edit_widget_id = resp.id.with("spin_edit_input");
+    let mut edit_buf = ui.ctx().data(|d| d.get_temp::<String>(edit_state_id));
+    let resp_focused = resp.has_focus();
+    let focused = resp_focused || (edit_buf.is_some() && ui.memory(|m| m.has_focus(edit_widget_id)));
+    if edit_buf.is_none() {
+        ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, egui::EventFilter {
+            vertical_arrows: true,
+            ..Default::default()
+        }));
+    }
     let mut ticks = ui.input_mut(|i| {
         let mut ticks = i.num_accesskit_action_requests(resp.id, Action::Increment) as i32
             - i.num_accesskit_action_requests(resp.id, Action::Decrement) as i32;
-        if focused {
+        if resp_focused && edit_buf.is_none() {
             ticks += i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) as i32
                 - i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) as i32;
         }
         ticks
     });
-    if resp.clicked_by(egui::PointerButton::Primary) {
+    let mut start_edit_with: Option<String> = None;
+    if resp.enabled() && resp.clicked_by(egui::PointerButton::Primary) {
         if let Some(pos) = resp.interact_pointer_pos() {
             if pos.x >= arrow_left {
                 ticks += if pos.y < rect.center().y { 1 } else { -1 };
+                // 点击步进箭头前先提交正在编辑的数值
+                if let Some(buf) = edit_buf.take() {
+                    if let Ok(parsed) = buf.trim().parse::<f64>() {
+                        let clamped = parsed.clamp(min, max);
+                        if clamped != *v {
+                            *v = clamped;
+                            resp.mark_changed();
+                        }
+                    }
+                    ui.ctx().data_mut(|d| d.remove_temp::<String>(edit_state_id));
+                }
+            } else if edit_buf.is_none() {
+                start_edit_with = Some(egui::emath::format_with_decimals_in_range(*v, 0..=6));
             }
         }
+    }
+    if resp.enabled() && resp.has_focus() && edit_buf.is_none() && start_edit_with.is_none() {
+        let mut typed = String::new();
+        ui.input(|i| {
+            for ev in &i.events {
+                if let egui::Event::Text(s) = ev {
+                    if s.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+')) && !s.is_empty() {
+                        typed.push_str(s);
+                    }
+                }
+            }
+        });
+        if !typed.is_empty() {
+            start_edit_with = Some(typed);
+        }
+    }
+    if let Some(init) = start_edit_with {
+        edit_buf = Some(init);
+        ui.ctx().data_mut(|d| d.insert_temp(edit_state_id, edit_buf.clone().unwrap()));
+        ui.memory_mut(|m| m.request_focus(edit_widget_id));
     }
     if resp.enabled() && ticks != 0 {
         let value = (*v + ticks as f64 * step).clamp(min, max);
@@ -3366,12 +4189,46 @@ pub fn spin(ui: &mut egui::Ui, v: &mut f64, min: f64, max: f64, step: f64, width
     let value_rect = Rect::from_min_max(rect.min, egui::pos2(arrow_left, rect.bottom()))
         .shrink2(Vec2::new(4.0, 0.0));
     let txt = egui::emath::format_with_decimals_in_range(*v, 0..=6);
-    let mut job = egui::text::LayoutJob::simple_singleline(txt.clone(), FontId::proportional(T_BODY), pal.text);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(value_rect.width().max(1.0));
-    let galley = ui.painter().layout_job(job);
-    let elided = galley.elided;
-    let pos = Align2::RIGHT_CENTER.anchor_size(value_rect.right_center(), galley.size()).min;
-    ui.painter_at(value_rect).galley(pos, galley, pal.text);
+    let mut elided = false;
+    if let Some(mut buf) = edit_buf {
+        let enter_hit = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        let esc_hit = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let te_resp = ui.put(
+            value_rect,
+            egui::TextEdit::singleline(&mut buf)
+                .id(edit_widget_id)
+                .frame(false)
+                .horizontal_align(egui::Align::Max)
+                .vertical_align(egui::Align::Center)
+                .font(FontId::proportional(T_BODY))
+                .text_color(pal.text),
+        );
+        if esc_hit {
+            ui.ctx().data_mut(|d| d.remove_temp::<String>(edit_state_id));
+            ui.memory_mut(|m| m.request_focus(resp.id));
+        } else if enter_hit || te_resp.lost_focus() {
+            if let Ok(parsed) = buf.trim().parse::<f64>() {
+                let clamped = parsed.clamp(min, max);
+                if (clamped - *v).abs() > 1e-9 {
+                    *v = clamped;
+                    resp.mark_changed();
+                }
+            }
+            ui.ctx().data_mut(|d| d.remove_temp::<String>(edit_state_id));
+            if enter_hit {
+                ui.memory_mut(|m| m.request_focus(resp.id));
+            }
+        } else {
+            ui.ctx().data_mut(|d| d.insert_temp(edit_state_id, buf));
+        }
+    } else {
+        let mut job = egui::text::LayoutJob::simple_singleline(txt.clone(), FontId::proportional(T_BODY), pal.text);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(value_rect.width().max(1.0));
+        let galley = ui.painter().layout_job(job);
+        elided = galley.elided;
+        let pos = Align2::RIGHT_CENTER.anchor_size(value_rect.right_center(), galley.size()).min;
+        ui.painter_at(value_rect).galley(pos, galley, pal.text);
+    }
     ui.painter().line_segment(
         [
             egui::pos2(rect.right() - step_w, rect.top() + 3.0),
@@ -3451,7 +4308,7 @@ pub fn dialog_tabs(ui: &mut egui::Ui, sel: &mut u8, tabs: &[&str]) {
     let slot = (width / tabs.len() as f32 - gap).floor();
     let tab_h = 32.0;
     let mut clicked = None;
-    ui.horizontal_wrapped(|ui| {
+    let strip = ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(gap, 0.0);
         for (i, t) in tabs.iter().enumerate() {
             let on = *sel as usize == i;
@@ -3480,6 +4337,11 @@ pub fn dialog_tabs(ui: &mut egui::Ui, sel: &mut u8, tabs: &[&str]) {
             if on {
                 let (fill, ink) = active_dialog_tab_colors(pal);
                 ui.painter().rect_filled(chip, 6.0, fill);
+                let bar = Rect::from_min_max(
+                    egui::pos2(chip.left() + 8.0, rect.bottom() - 2.0),
+                    egui::pos2(chip.right() - 8.0, rect.bottom()),
+                );
+                ui.painter().rect_filled(bar, 1.0, pal.accent);
                 ui.painter().galley_with_override_text_color(pos, galley, ink);
             } else {
                 let bg = lerp_color(Color32::TRANSPARENT, pal.hover, tab_hov);
@@ -3499,6 +4361,14 @@ pub fn dialog_tabs(ui: &mut egui::Ui, sel: &mut u8, tabs: &[&str]) {
             }
         }
     });
+    let line_y = strip.response.rect.bottom();
+    ui.painter().line_segment(
+        [
+            egui::pos2(strip.response.rect.left(), line_y),
+            egui::pos2(strip.response.rect.left() + width.max(strip.response.rect.width()), line_y),
+        ],
+        Stroke::new(1.0, pal.card_border),
+    );
     if let Some(index) = clicked {
         *sel = index;
         ui.memory_mut(|m| m.request_focus(active_id));
@@ -3620,9 +4490,14 @@ pub fn side_panel_card(
         default_width,
         width_range,
         framed_card: true,
-        card_shadow: false,
+        card_shadow: true,
         flush_border: false,
-        outer_margin: None,
+        outer_margin: Some(egui::Margin {
+            left: 6,
+            right: 8,
+            top: 6,
+            bottom: 6,
+        }),
         inner_margin: egui::Margin::same(10),
         fill_override: None,
         lock_height: false,
@@ -3708,9 +4583,23 @@ pub fn side_panel_header(
         Stroke::new(1.0_f32, pal.chrome_separator()),
     );
     let hdr_inner = hdr_rect.shrink2(Vec2::new(12.0, 6.0));
-    let mut hdr_ui = ui.new_child(
+    let mut right_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(hdr_inner)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    right_ui.spacing_mut().item_spacing.x = 4.0;
+    add_right(&mut right_ui);
+    let right_used = right_ui.min_rect().width();
+    let left_limit = if right_used > 0.5 {
+        (right_ui.min_rect().left() - 6.0).max(hdr_inner.left() + 48.0)
+    } else {
+        hdr_inner.right()
+    };
+    let left_rect = Rect::from_min_max(hdr_inner.min, egui::pos2(left_limit, hdr_inner.bottom()));
+    let mut hdr_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(left_rect)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     hdr_ui.spacing_mut().item_spacing.x = 7.0;
@@ -3725,31 +4614,34 @@ pub fn side_panel_header(
     );
     crate::ui_icons::draw_excel(hdr_ui.painter(), badge_r.shrink(5.5), icon, badge_fg, true);
 
-    let title_font = medium_in(ui.ctx(), 14.0);
-    let title_g = hdr_ui
-        .painter()
-        .layout_no_wrap(title.to_owned(), title_font.clone(), pal.text);
-    let title_w = title_g.size().x.min((hdr_inner.width() - 108.0).max(48.0));
-    let (tr, _) = hdr_ui.allocate_exact_size(Vec2::new(title_w, 24.0), Sense::hover());
-    hdr_ui
-        .painter()
-        .with_clip_rect(tr.intersect(hdr_ui.clip_rect()))
-        .text(
-            egui::pos2(tr.left(), tr.center().y),
-            Align2::LEFT_CENTER,
-            title,
-            title_font,
-            pal.text,
-        );
-
-    if let Some((txt, bg, border, fg)) = pill_badge {
+    let pill_w = pill_badge.map_or(0.0, |(txt, _, _, fg)| {
         let pfont = FontId::proportional(11.0);
-        let pg = hdr_ui
-            .painter()
-            .layout_no_wrap(txt.to_owned(), pfont.clone(), fg);
-        let pw = pg.size().x + 12.0;
-        if hdr_ui.available_width() > pw + 36.0 {
-            let (pr, _) = hdr_ui.allocate_exact_size(Vec2::new(pw, 19.0), Sense::hover());
+        let pg = hdr_ui.painter().layout_no_wrap(txt.to_owned(), pfont, fg);
+        pg.size().x + 12.0
+    });
+    let show_pill = pill_badge.is_some() && hdr_ui.available_width() > pill_w + 56.0;
+    let max_title_w = (hdr_ui.available_width() - if show_pill { pill_w + 7.0 } else { 0.0 }).max(32.0);
+    let title_font = medium_in(ui.ctx(), 14.0);
+    let mut job = egui::text::LayoutJob::simple_singleline(title.to_owned(), title_font, pal.text);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_title_w);
+    let title_g = hdr_ui.painter().layout_job(job);
+    let title_elided = title_g.elided;
+    let title_w = title_g.size().x.min(max_title_w);
+    let (tr, tresp) = hdr_ui.allocate_exact_size(Vec2::new(title_w, 24.0), Sense::hover());
+    let tpos = Align2::LEFT_CENTER
+        .anchor_size(egui::pos2(tr.left(), tr.center().y), title_g.size())
+        .min;
+    hdr_ui
+        .painter_at(tr.intersect(hdr_ui.clip_rect()))
+        .galley(tpos, title_g, pal.text);
+    if title_elided {
+        tresp.on_hover_text(title);
+    }
+
+    if show_pill {
+        if let Some((txt, bg, border, fg)) = pill_badge {
+            let pfont = FontId::proportional(11.0);
+            let (pr, _) = hdr_ui.allocate_exact_size(Vec2::new(pill_w, 19.0), Sense::hover());
             hdr_ui.painter().rect(
                 pr,
                 9.5,
@@ -3762,12 +4654,14 @@ pub fn side_panel_header(
                 .text(pr.center(), Align2::CENTER_CENTER, txt, pfont, fg);
         }
     }
-
-    hdr_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        add_right(ui);
-    });
     hdr_rect
+}
+
+const SIDE_PANEL_DUAL_OPEN: &str = "ui_kit_side_panel_dual_open";
+
+/// 记录本帧是否处于「AI 助手 + 另一侧边栏」双开状态，供 `SidePanelCard` 动态收窄单侧上限、确保主网格留足 320px。
+pub fn set_side_panel_dual_open(ctx: &egui::Context, dual: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(SIDE_PANEL_DUAL_OPEN), dual));
 }
 
 impl SidePanelCard {
@@ -3855,11 +4749,28 @@ impl SidePanelCard {
             f
         };
 
+        let screen_w = ctx.screen_rect().width().max(320.0);
+        let min_w = *self.width_range.start();
+        let dual_open = ctx.data(|d| {
+            d.get_temp::<bool>(egui::Id::new(SIDE_PANEL_DUAL_OPEN))
+                .unwrap_or(false)
+        });
+        let viewport_cap = if dual_open {
+            ((screen_w - 320.0) * 0.5).max(min_w)
+        } else {
+            (screen_w * 0.45).max(min_w)
+        };
+        let max_w = (*self.width_range.end())
+            .min(viewport_cap)
+            .max(min_w);
+        let default_w = self.default_width.clamp(min_w, max_w);
+        let clamped_range = min_w..=max_w;
+
         egui::SidePanel::new(self.side, self.id)
             .resizable(true)
             .show_separator_line(false)
-            .default_width(self.default_width)
-            .width_range(self.width_range)
+            .default_width(default_w)
+            .width_range(clamped_range)
             .frame(outer_frame)
             .show(ctx, |ui| {
                 // 严格限制面板外层内容宽度不超过当前拖拽宽度，防止子控件反推造成拖窄回弹。
@@ -3914,6 +4825,8 @@ impl SidePanelCard {
                         child.set_clip_rect(locked_rect.intersect(ui.clip_rect()));
                         child.set_min_width(inner_w);
                         child.set_max_width(inner_w);
+                        child.spacing_mut().scroll.floating = false;
+                        child.spacing_mut().scroll.bar_width = 7.0;
                         if self.lock_height {
                             child.set_min_height(locked_h);
                             child.set_max_height(locked_h);
@@ -3948,6 +4861,8 @@ impl SidePanelCard {
                     child.set_clip_rect(locked_rect.intersect(ui.clip_rect()));
                     child.set_min_width(inner_w);
                     child.set_max_width(inner_w);
+                    child.spacing_mut().scroll.floating = false;
+                    child.spacing_mut().scroll.bar_width = 7.0;
                     if self.lock_height {
                         child.set_min_height(locked_h);
                         child.set_max_height(locked_h);

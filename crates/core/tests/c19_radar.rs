@@ -68,9 +68,10 @@ fn filled_radar_paints_a_face_and_no_markers() {
     wb.sheets[1].charts.push(ch.clone());
     let layout = sheetcore::print::paginate(&wb.sheets[1], &wb.sheets[1].page);
     let out = sheetcore::print::page_ops_with(&wb, 1, &layout, 0, Some(&fixture()));
-    // 散点/折线本身也会 polys，用「50% 白混色」这一雷达填充特征色判定：
-    // 默认调色板首色 4472C4 → (68+255)/2=161, (114+255)/2=184, (196+255)/2=225
-    let fill = (161u8, 184u8, 225u8);
+    // 散点/折线本身也会 polys，用「50% 白混色」这一雷达填充特征色判定（与 chart_engine::series_rgb 一致）
+    let base = sheetcore::chart_engine::series_rgb(&ch, 0);
+    let mix = |v: u8| ((v as u16 + 255) / 2) as u8;
+    let fill = (mix(base[0]), mix(base[1]), mix(base[2]));
         let has_face = out
         .polys
         .iter()

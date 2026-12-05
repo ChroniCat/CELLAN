@@ -90,32 +90,10 @@ impl SheetApp {
                 });
                 ui.add_space(6.0);
 
-                // 6 页签切换条（严格对齐 WPS 数据透视表选项）
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    for (idx, title) in OPTIONS_TABS.iter().enumerate() {
-                        let active = draft.tab == idx;
-                        let (fill, fg) = if active {
-                            ui_kit::active_dialog_tab_colors(pal)
-                        } else {
-                            (pal.page_bg, pal.text)
-                        };
-                        let btn = egui::Button::new(
-                            egui::RichText::new(*title).size(12.0).color(fg),
-                        )
-                        .fill(fill)
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            if active { pal.accent } else { pal.card_border },
-                        ))
-                        .corner_radius(4.0);
-                        if ui.add(btn).clicked() {
-                            draft.tab = idx;
-                        }
-                    }
-                });
-                ui.separator();
-                ui.add_space(4.0);
+                // 6 页签切换条（统一走 ui_kit::dialog_tabs）
+                let mut tab_u8 = draft.tab as u8;
+                ui_kit::dialog_tabs(ui, &mut tab_u8, &OPTIONS_TABS);
+                draft.tab = tab_u8 as usize;
 
                 egui::Frame::NONE
                     .inner_margin(egui::Margin::symmetric(4, 2))
@@ -138,17 +116,13 @@ impl SheetApp {
                                 });
                                 ui.horizontal(|ui| {
                                     ui.label("“报表筛选”区域中的字段显示方式：");
-                                    egui::ComboBox::from_id_salt("po_page_order")
-                                        .selected_text(if opts.page_over_then_down {
-                                            "先行后列"
-                                        } else {
-                                            "先列后行"
-                                        })
-                                        .width(110.0)
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(&mut opts.page_over_then_down, false, "先列后行");
-                                            ui.selectable_value(&mut opts.page_over_then_down, true, "先行后列");
-                                        });
+                                    ui_kit::combo_box(
+                                        ui,
+                                        "po_page_order",
+                                        &mut opts.page_over_then_down,
+                                        &[(false, "先列后行"), (true, "先行后列")],
+                                        116.0,
+                                    );
                                 });
                                 ui.horizontal(|ui| {
                                     ui.label(if opts.page_over_then_down {
@@ -303,20 +277,32 @@ impl SheetApp {
                                         .get(draft.source_sheet_idx)
                                         .cloned()
                                         .unwrap_or_else(|| draft.model.source_sheet.clone());
-                                    egui::ComboBox::from_id_salt("pivot_opts_src_sheet")
-                                        .selected_text(&cur_src_name)
-                                        .width(108.0)
-                                        .show_ui(ui, |ui| {
+                                    let mut picked_si: Option<usize> = None;
+                                    ui_kit::combo_box_custom(
+                                        ui,
+                                        "pivot_opts_src_sheet",
+                                        &cur_src_name,
+                                        116.0,
+                                        |ui, close| {
                                             for (si, name) in sheet_names.iter().enumerate() {
-                                                if ui
-                                                    .selectable_label(draft.source_sheet_idx == si, name)
-                                                    .clicked()
+                                                if ui_kit::combo_option_row(
+                                                    ui,
+                                                    name,
+                                                    draft.source_sheet_idx == si,
+                                                    104.0,
+                                                )
+                                                .clicked()
                                                 {
-                                                    draft.source_sheet_idx = si;
-                                                    draft.error_msg = None;
+                                                    picked_si = Some(si);
+                                                    *close = true;
                                                 }
                                             }
-                                        });
+                                        },
+                                    );
+                                    if let Some(si) = picked_si {
+                                        draft.source_sheet_idx = si;
+                                        draft.error_msg = None;
+                                    }
                                     let resp = ui.add(
                                         egui::TextEdit::singleline(&mut self.pivot_ui.source_range_edit)
                                             .desired_width(150.0)
@@ -344,23 +330,24 @@ impl SheetApp {
                                 ui.label(egui::RichText::new("保留从数据源删除的项目").strong().size(12.0));
                                 ui.horizontal(|ui| {
                                     ui.label("每个字段保留的项目数：");
-                                    let cur_lbl = match opts.missing_items_limit {
-                                        None => "自动",
-                                        Some(0) => "无",
-                                        Some(_) => "最大",
+                                    let mut lim_kind: u8 = match opts.missing_items_limit {
+                                        None => 0,
+                                        Some(0) => 1,
+                                        Some(_) => 2,
                                     };
-                                    egui::ComboBox::from_id_salt("po_missing_limit")
-                                        .selected_text(cur_lbl)
-                                        .width(100.0)
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(&mut opts.missing_items_limit, None, "自动");
-                                            ui.selectable_value(&mut opts.missing_items_limit, Some(0), "无");
-                                            ui.selectable_value(
-                                                &mut opts.missing_items_limit,
-                                                Some(1_048_576),
-                                                "最大",
-                                            );
-                                        });
+                                    if ui_kit::combo_box(
+                                        ui,
+                                        "po_missing_limit",
+                                        &mut lim_kind,
+                                        &[(0, "自动"), (1, "无"), (2, "最大")],
+                                        104.0,
+                                    ) {
+                                        opts.missing_items_limit = match lim_kind {
+                                            0 => None,
+                                            1 => Some(0),
+                                            _ => Some(1_048_576),
+                                        };
+                                    }
                                 });
                             }
                             // 5. 可选文字
@@ -413,18 +400,14 @@ impl SheetApp {
                         });
                 }
 
-                ui.add_space(6.0);
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui_kit::secondary_button(ui, "取消").clicked() {
-                            close_now = true;
-                        }
-                        if ui_kit::primary_button(ui, "确定").clicked() {
-                            apply = true;
-                        }
-                    });
-                });
+                let (ok_clicked, cancel_clicked) =
+                    ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                if ok_clicked {
+                    apply = true;
+                }
+                if cancel_clicked {
+                    close_now = true;
+                }
             });
 
         if jump_pick_source {

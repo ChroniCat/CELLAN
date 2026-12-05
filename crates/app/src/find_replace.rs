@@ -825,6 +825,7 @@ pub(crate) fn show_find_dialog(
     let mut request_refresh = false;
 
     ui_kit::window(ctx, "查找与替换", 520.0)
+        .min_width(480.0)
         .block_background(false)
         .open(&mut open)
         .resizable(true)
@@ -833,9 +834,13 @@ pub(crate) fn show_find_dialog(
             ui.add_space(4.0);
             let mut text_changed = false;
             ui_kit::field(ui, "查找内容", |ui| {
-                let hist_w = 30.0;
-                let input_w =
-                    (ui.available_width() - hist_w - ui.spacing().item_spacing.x).max(120.0);
+                let pal = theme::palette();
+                let has_find_text = !ui_ctx.find.find.is_empty();
+                let clear_w = if has_find_text { 26.0 } else { 0.0 };
+                let hist_w = 28.0;
+                let gap = ui.spacing().item_spacing.x;
+                let extra_w = hist_w + gap + if has_find_text { clear_w + gap } else { 0.0 };
+                let input_w = (ui.available_width() - extra_w).max(120.0);
                 let r = ui
                     .allocate_ui_with_layout(
                         Vec2::new(input_w, 34.0),
@@ -856,74 +861,206 @@ pub(crate) fn show_find_dialog(
                     ui_ctx.find.dialog_kb_active = true;
                 }
                 text_changed = r.changed();
-                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                    if ui.input(|i| i.modifiers.shift) {
+                let any_popup = ui.ctx().memory(|m| m.any_popup_open());
+                if !any_popup
+                    && (r.lost_focus() || r.has_focus())
+                    && ui.input(|i| i.key_pressed(Key::Enter))
+                {
+                    let shift = ui.input(|i| i.modifiers.shift);
+                    if shift {
                         do_prev = true;
                     } else {
                         do_find = true;
                     }
+                    r.request_focus();
+                    ui.input_mut(|i| {
+                        i.consume_key(egui::Modifiers::NONE, Key::Enter);
+                        i.consume_key(egui::Modifiers::SHIFT, Key::Enter);
+                    });
+                }
+                if has_find_text {
+                    let (crect, cresp) =
+                        ui.allocate_exact_size(Vec2::new(clear_w, 34.0), Sense::click());
+                    if cresp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let chov = ui_kit::anim_hover(ui.ctx(), cresp.id.with("clr_hov"), cresp.hovered());
+                    let cfill = if cresp.is_pointer_button_down_on() {
+                        pal.pressed
+                    } else {
+                        ui_kit::lerp_color(pal.card_bg, pal.hover, chov)
+                    };
+                    let cborder = if cresp.hovered() || cresp.has_focus() {
+                        pal.accent
+                    } else {
+                        pal.card_border
+                    };
+                    ui.painter().rect(
+                        crect,
+                        5.0,
+                        cfill,
+                        Stroke::new(1.0_f32, cborder),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui_icons::draw_mono(
+                        ui.painter(),
+                        Rect::from_center_size(crect.center(), Vec2::splat(16.0)),
+                        ui_icons::Icon::Close,
+                        if cresp.hovered() { pal.text } else { pal.text_weak },
+                    );
+                    ui_kit::focus_ring(ui, &cresp, crect, 5.0);
+                    ui_kit::a11y_name(&cresp, "清空查找内容", true, None);
+                    if cresp.on_hover_text("清空查找内容").clicked() {
+                        ui_ctx.find.find.clear();
+                        text_changed = true;
+                        ui_ctx.find.dialog_kb_active = true;
+                        r.request_focus();
+                    }
                 }
                 let hist_popup_id = ui.make_persistent_id("find_history_popup");
+                let hist_pass_id = hist_popup_id.with("dismiss");
                 let hist_enabled = !ui_ctx.find.history.is_empty();
-                let pal = theme::palette();
-                let hist_btn = ui
-                    .add_enabled_ui(hist_enabled, |ui| {
-                        let btn = egui::Button::new(
-                            egui::RichText::new("▾").size(12.0).color(pal.text_weak),
-                        )
-                        .fill(pal.card_bg)
-                        .stroke(Stroke::new(1.0_f32, pal.card_border))
-                        .corner_radius(5.0)
-                        .min_size(Vec2::new(28.0, 32.0));
-                        ui.add(btn)
-                    })
-                    .inner
-                    .on_hover_text(if hist_enabled {
-                        "最近搜索记录（点击快速复用）"
-                    } else {
-                        "暂无搜索记录"
-                    });
-                if hist_btn.clicked() {
+                let hist_open = ui.memory(|m| m.is_popup_open(hist_popup_id));
+                let (hrect, hresp) = ui.allocate_exact_size(
+                    Vec2::new(hist_w, 34.0),
+                    if hist_enabled { Sense::click() } else { Sense::hover() },
+                );
+                if hist_enabled && hresp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let hhov = ui_kit::anim_hover(
+                    ui.ctx(),
+                    hresp.id.with("hist_hov"),
+                    hist_enabled && hresp.hovered() && !hist_open,
+                );
+                let hfill = if !hist_enabled {
+                    pal.surface_subtle()
+                } else if hist_open {
+                    pal.grid_bg
+                } else if hresp.is_pointer_button_down_on() {
+                    pal.pressed
+                } else {
+                    ui_kit::lerp_color(pal.card_bg, pal.hover, hhov)
+                };
+                let hborder = if hist_open || hresp.has_focus() {
+                    Stroke::new(crate::tokens::stroke::FOCUS, pal.accent)
+                } else {
+                    Stroke::new(1.0_f32, pal.card_border)
+                };
+                ui.painter()
+                    .rect(hrect, 5.0, hfill, hborder, egui::StrokeKind::Inside);
+                let caret_col = if !hist_enabled {
+                    ui_kit::disabled_color(pal)
+                } else if hist_open {
+                    pal.accent
+                } else {
+                    pal.text_weak
+                };
+                if hist_open {
+                    ui_kit::caret_up(ui, hrect.center(), caret_col);
+                } else {
+                    ui_kit::caret(ui, hrect.center(), caret_col);
+                }
+                ui_kit::a11y_name(&hresp, "最近搜索记录", hist_enabled, Some(hist_open));
+                let hist_btn = hresp.on_hover_text(if hist_enabled {
+                    "最近搜索记录（点击快速复用）"
+                } else {
+                    "暂无搜索记录"
+                });
+                if hist_enabled && hist_btn.clicked() {
                     ui_ctx.find.dialog_kb_active = true;
                     ui.memory_mut(|m| m.toggle_popup(hist_popup_id));
+                    if !hist_open {
+                        ui_kit::clear_popup_dismiss_pass(ui.ctx(), hist_pass_id);
+                    }
                 }
                 if ui.memory(|m| m.is_popup_open(hist_popup_id)) {
-                    egui::popup_below_widget(
-                        ui,
-                        hist_popup_id,
-                        &hist_btn,
-                        egui::PopupCloseBehavior::CloseOnClickOutside,
-                        |ui| {
-                            ui.set_min_width(220.0);
-                            ui.set_max_width(340.0);
-                            let mut picked_term: Option<String> = None;
-                            let mut clear_hist = false;
-                            for item in &ui_ctx.find.history {
-                                if ui
-                                    .selectable_label(ui_ctx.find.find == *item, item)
-                                    .clicked()
-                                {
-                                    picked_term = Some(item.clone());
-                                }
-                            }
-                            if !ui_ctx.find.history.is_empty() {
-                                ui.separator();
-                                if ui.button("清空搜索历史").clicked() {
-                                    clear_hist = true;
-                                }
-                            }
-                            if let Some(term) = picked_term {
-                                ui_ctx.find.find = term;
-                                ui_ctx.find.debounce_since = None;
-                                ui_ctx.find.results_dirty = true;
-                                ui_ctx.find.dialog_kb_active = true;
-                                ui.memory_mut(|m| m.close_popup());
-                            } else if clear_hist {
-                                ui_ctx.find.history.clear();
-                                ui.memory_mut(|m| m.close_popup());
-                            }
-                        },
+                    let screen = ui.ctx().screen_rect();
+                    let pop_w = (input_w + extra_w)
+                        .clamp(220.0, 340.0)
+                        .min((screen.width() - 16.0).max(160.0));
+                    let below_space = (screen.bottom() - hist_btn.rect.bottom() - 8.0).max(0.0);
+                    let above_space = (hist_btn.rect.top() - screen.top() - 8.0).max(0.0);
+                    let max_pop_h = below_space.max(above_space).min(240.0).max(96.0);
+                    let last_h = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<f32>(hist_popup_id.with("h")))
+                        .unwrap_or(160.0)
+                        .min(max_pop_h + 12.0);
+                    let flip_up = below_space < last_h && above_space > below_space;
+                    let pos_x = (hist_btn.rect.right() - pop_w).clamp(
+                        screen.left() + 4.0,
+                        (screen.right() - pop_w - 4.0).max(screen.left() + 4.0),
                     );
+                    let pos_y = if flip_up {
+                        (hist_btn.rect.top() - last_h - 3.0).max(screen.top() + 4.0)
+                    } else {
+                        (hist_btn.rect.bottom() + 3.0)
+                            .min((screen.bottom() - last_h - 4.0).max(screen.top() + 4.0))
+                    };
+                    let mut picked_term: Option<String> = None;
+                    let mut clear_hist = false;
+                    let area = egui::Area::new(hist_popup_id)
+                        .order(egui::Order::Tooltip)
+                        .fixed_pos(egui::pos2(pos_x, pos_y))
+                        .show(ui.ctx(), |ui| {
+                            ui_kit::popup_frame(ui.style()).show(ui, |ui| {
+                                let inner_w = (pop_w - 12.0).max(140.0);
+                                ui.set_width(inner_w);
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui_kit::style_list_scrollbar(ui);
+                                egui::ScrollArea::vertical()
+                                    .id_salt(hist_popup_id.with("scroll"))
+                                    .max_height((max_pop_h - 36.0).max(60.0))
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        for item in &ui_ctx.find.history {
+                                            if ui_kit::combo_option_row(
+                                                ui,
+                                                item,
+                                                ui_ctx.find.find == *item,
+                                                inner_w,
+                                            )
+                                            .clicked()
+                                            {
+                                                picked_term = Some(item.clone());
+                                            }
+                                        }
+                                    });
+                                if !ui_ctx.find.history.is_empty() {
+                                    ui.separator();
+                                    if ui_kit::popup_item(ui, "清空搜索历史", true, inner_w).clicked()
+                                    {
+                                        clear_hist = true;
+                                    }
+                                }
+                            });
+                        });
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(hist_popup_id.with("h"), area.response.rect.height());
+                    });
+                    if let Some(term) = picked_term {
+                        ui_ctx.find.find = term;
+                        ui_ctx.find.debounce_since = None;
+                        ui_ctx.find.results_dirty = true;
+                        ui_ctx.find.dialog_kb_active = true;
+                        r.request_focus();
+                        ui.memory_mut(|m| m.close_popup());
+                        ui_kit::clear_popup_dismiss_pass(ui.ctx(), hist_pass_id);
+                    } else if clear_hist {
+                        ui_ctx.find.history.clear();
+                        ui.memory_mut(|m| m.close_popup());
+                        ui_kit::clear_popup_dismiss_pass(ui.ctx(), hist_pass_id);
+                    } else if ui_kit::should_dismiss_popup(
+                        ui.ctx(),
+                        hist_pass_id,
+                        &[hist_btn.rect, area.response.rect],
+                    ) {
+                        ui.memory_mut(|m| m.close_popup());
+                        ui_kit::clear_popup_dismiss_pass(ui.ctx(), hist_pass_id);
+                    }
+                } else {
+                    ui_kit::clear_popup_dismiss_pass(ui.ctx(), hist_pass_id);
                 }
             });
             if text_changed {
@@ -950,6 +1087,18 @@ pub(crate) fn show_find_dialog(
                         ui_kit::text_input(ui, &mut ui_ctx.find.replace, "输入替换后的新内容…");
                     if r.has_focus() || r.clicked() {
                         ui_ctx.find.dialog_kb_active = true;
+                    }
+                    let any_popup = ui.ctx().memory(|m| m.any_popup_open());
+                    if !any_popup
+                        && (r.lost_focus() || r.has_focus())
+                        && ui.input(|i| i.key_pressed(Key::Enter))
+                        && !ui_ctx.find.find.is_empty()
+                    {
+                        do_repl = true;
+                        r.request_focus();
+                        ui.input_mut(|i| {
+                            i.consume_key(egui::Modifiers::NONE, Key::Enter);
+                        });
                     }
                 });
             }
@@ -980,18 +1129,13 @@ pub(crate) fn show_find_dialog(
             };
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new("范围").color(pal.text_weak));
-                egui::ComboBox::from_id_salt("find_scope")
-                    .width(104.0)
-                    .selected_text(match ui_ctx.find.scope {
-                        1 => "整个工作簿",
-                        2 => "当前选区",
-                        _ => "当前工作表",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut ui_ctx.find.scope, 0, "当前工作表");
-                        ui.selectable_value(&mut ui_ctx.find.scope, 1, "整个工作簿");
-                        ui.selectable_value(&mut ui_ctx.find.scope, 2, "当前选区");
-                    });
+                ui_kit::combo_box(
+                    ui,
+                    "find_scope",
+                    &mut ui_ctx.find.scope,
+                    &[(0u8, "当前工作表"), (1, "整个工作簿"), (2, "当前选区")],
+                    104.0,
+                );
                 if ui_ctx.find.scope == 2 {
                     let rects = ui_ctx.find.active_rects(ui_ctx.sel_rect, ui_ctx.extra_sel);
                     let desc = format_find_scope_rects(&rects);
@@ -1001,25 +1145,21 @@ pub(crate) fn show_find_dialog(
                     }
                 }
                 ui.label(egui::RichText::new("对象").color(pal.text_weak));
-                egui::ComboBox::from_id_salt("find_mode")
-                    .width(72.0)
-                    .selected_text(if ui_ctx.find.in_formula { "公式" } else { "值" })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut ui_ctx.find.in_formula, false, "值");
-                        ui.selectable_value(&mut ui_ctx.find.in_formula, true, "公式");
-                    });
+                ui_kit::combo_box(
+                    ui,
+                    "find_mode",
+                    &mut ui_ctx.find.in_formula,
+                    &[(false, "值"), (true, "公式")],
+                    72.0,
+                );
                 ui.label(egui::RichText::new("顺序").color(pal.text_weak));
-                egui::ComboBox::from_id_salt("find_order")
-                    .width(72.0)
-                    .selected_text(if ui_ctx.find.order_column {
-                        "按列"
-                    } else {
-                        "按行"
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut ui_ctx.find.order_column, false, "按行");
-                        ui.selectable_value(&mut ui_ctx.find.order_column, true, "按列");
-                    });
+                ui_kit::combo_box(
+                    ui,
+                    "find_order",
+                    &mut ui_ctx.find.order_column,
+                    &[(false, "按行"), (true, "按列")],
+                    72.0,
+                );
                 if sheet_has_any_hidden && ui_ctx.find.skip_hidden {
                     if find_status_badge(
                         ui,
@@ -1105,10 +1245,14 @@ pub(crate) fn show_find_dialog(
                 (Some(name), 0) => format!("查找选项 · {name}"),
                 (_, others) => format!("查找选项 · 已启用 {} 项", others + 1),
             };
-            egui::CollapsingHeader::new(options_title)
-                .id_salt("find_match_options")
-                .default_open(first.is_some())
-                .show(ui, |ui| {
+            let opts_open_id = egui::Id::new("find_match_options_open");
+            let mut options_open = ctx
+                .data(|d| d.get_temp::<bool>(opts_open_id))
+                .unwrap_or(first.is_some());
+            ui_kit::disclosure_header(ui, &mut options_open, &options_title);
+            ctx.data_mut(|d| d.insert_temp(opts_open_id, options_open));
+            if options_open {
+                ui.indent("find_match_options", |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(&mut ui_ctx.find.match_case, "区分大小写");
                         ui.checkbox(&mut ui_ctx.find.whole_cell, "单元格完全匹配");
@@ -1186,6 +1330,7 @@ pub(crate) fn show_find_dialog(
                         }
                     });
                 });
+            }
             // 已选底色/字色条件以紧凑徽章常驻展示，收起“查找选项”时也一目了然且可一键清除
             if ui_ctx.find.match_fill.is_some() || ui_ctx.find.match_font_color.is_some() {
                 ui.horizontal_wrapped(|ui| {
@@ -1307,12 +1452,13 @@ pub(crate) fn show_find_dialog(
                 });
                 if has_query {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let toggle_label = if ui_ctx.find.results_collapsed {
-                            "展开列表 ▾"
-                        } else {
-                            "收起 ▴"
-                        };
-                        if ui_kit::pill(ui, toggle_label, "展开或收起下方匹配结果列表").clicked() {
+                        if find_collapse_toggle(
+                            ui,
+                            ui_ctx.find.results_collapsed,
+                            "展开或收起下方匹配结果列表",
+                        )
+                        .clicked()
+                        {
                             ui_ctx.find.results_collapsed = !ui_ctx.find.results_collapsed;
                             if !ui_ctx.find.results_collapsed {
                                 ui_ctx.find.results_dirty = true;
@@ -1337,7 +1483,7 @@ pub(crate) fn show_find_dialog(
                                 format!("命中 {} 处", hits.len())
                             };
                             ui.label(
-                                egui::RichText::new(count_text).size(11.5).color(
+                                egui::RichText::new(count_text).size(ui_kit::T_SMALL).color(
                                     if hits.is_empty() {
                                         pal.text_weak
                                     } else {
@@ -1348,7 +1494,7 @@ pub(crate) fn show_find_dialog(
                         } else if indexing {
                             ui.label(
                                 egui::RichText::new("正在查找…")
-                                    .size(11.5)
+                                    .size(ui_kit::T_SMALL)
                                     .color(pal.text_weak),
                             );
                             ui.spinner();
@@ -1535,6 +1681,7 @@ pub(crate) fn show_find_all_window(
     let mut picked: Option<(Hit, usize, usize)> = None;
     let all = Arc::clone(&ui_ctx.find.find_all);
     ui_kit::window(ctx, "查找全部结果", 480.0)
+        .min_width(420.0)
         .block_background(false)
         .open(&mut open)
         .resizable(true)
@@ -1881,6 +2028,20 @@ fn render_find_results_list(
                 };
                 let hl_span =
                     find_highlight_span(&primary_clean, &needle, match_case, use_wildcards);
+                let (hl_fg, hl_bg) = if active {
+                    (pal.on_accent(), pal.accent)
+                } else {
+                    match pal.theme {
+                        theme::AppTheme::HighContrast => (pal.on_accent(), pal.accent),
+                        theme::AppTheme::Dark => (
+                            Color32::from_rgb(254, 243, 199),
+                            Color32::from_rgb(92, 72, 16),
+                        ),
+                        theme::AppTheme::Light | theme::AppTheme::EyeCare => {
+                            (pal.text, Color32::from_rgb(254, 240, 138))
+                        }
+                    }
+                };
                 paint_highlighted_snippet(
                     ui.painter(),
                     value_rect,
@@ -1891,8 +2052,8 @@ fn render_find_results_list(
                     bold_font.clone(),
                     pal.text,
                     pal.text_weak,
-                    pal.accent,
-                    pal.accent_tint,
+                    hl_fg,
+                    hl_bg,
                 );
                 let full_preview = match suffix_clean.as_deref() {
                     Some(sfx) => format!("{primary_clean}{sfx}"),
@@ -2010,13 +2171,56 @@ fn find_action_button(ui: &mut egui::Ui, label: &str, active: bool, tip: &str) -
     }
 }
 
+/// 展开/收起匹配列表的矢量箭头按钮（替代易变豆腐块的 `▾`/`▴` 字符）。
+fn find_collapse_toggle(ui: &mut egui::Ui, collapsed: bool, tip: &str) -> egui::Response {
+    let pal = theme::palette();
+    let label = if collapsed { "展开列表" } else { "收起" };
+    let font = FontId::proportional(ui_kit::T_BODY);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, pal.text);
+    let size = Vec2::new(
+        galley.size().x + 26.0,
+        crate::tokens::size::BTN_H,
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let bg = ui_kit::anim_state_bg(
+        ui.ctx(),
+        resp.id,
+        true,
+        false,
+        resp.hovered(),
+        resp.is_pointer_button_down_on(),
+        pal.theme.is_dark(),
+    );
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, 3.0, bg);
+    }
+    let text_pos = egui::pos2(rect.left() + 8.0, rect.center().y - galley.size().y * 0.5);
+    ui.painter().galley(text_pos, galley, pal.text);
+    let caret_pos = egui::pos2(rect.right() - 9.0, rect.center().y);
+    if collapsed {
+        ui_kit::caret(ui, caret_pos, pal.text_weak);
+    } else {
+        ui_kit::caret_up(ui, caret_pos, pal.text_weak);
+    }
+    ui_kit::focus_ring(ui, &resp, rect, 3.0);
+    ui_kit::a11y_name(&resp, label, true, Some(!collapsed));
+    if !tip.is_empty() && (resp.hovered() || resp.contains_pointer()) {
+        resp.on_hover_text(tip)
+    } else {
+        resp
+    }
+}
+
 /// 选区范围徽章（如 `B 列 ×`），点击可快速切回当前工作表。
 fn find_scope_chip(ui: &mut egui::Ui, label: &str, tip: &str) -> egui::Response {
     let pal = theme::palette();
     let text = format!("{label} ×");
     let galley = ui
         .painter()
-        .layout_no_wrap(text.clone(), FontId::proportional(11.5), pal.accent);
+        .layout_no_wrap(text.clone(), FontId::proportional(ui_kit::T_SMALL), pal.accent);
     let size = Vec2::new(galley.size().x + 14.0, 22.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let bg = if resp.is_pointer_button_down_on() {
@@ -2117,7 +2321,7 @@ fn find_color_chip(
     let text = format!("{label} ×");
     let galley = ui
         .painter()
-        .layout_no_wrap(text.clone(), FontId::proportional(11.5), pal.text);
+        .layout_no_wrap(text.clone(), FontId::proportional(ui_kit::T_SMALL), pal.text);
     let swatch_space = if swatch.is_some() { 15.0 } else { 0.0 };
     let size = Vec2::new(galley.size().x + swatch_space + 14.0, 22.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());

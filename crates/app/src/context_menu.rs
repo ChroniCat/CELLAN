@@ -8,12 +8,39 @@ use eframe::egui::{self, Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke
 
 const SPLIT_ARROW_W: f32 = 24.0;
 const SPLIT_GAP: f32 = 3.0;
+const SUBMENU_GRACE_SECS: f64 = 0.15;
+const SUBMENU_GRACE_MAX_SECS: f64 = 0.45;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum RowPart {
     Full,
     SplitMain,
     SplitArrow,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SubmenuGrace {
+    opened: u64,
+    row: usize,
+    part: RowPart,
+    started: f64,
+    last_move: f64,
+}
+
+fn moving_toward_submenu(delta: Vec2, pos: Option<Pos2>, sub_rect: Option<Rect>) -> bool {
+    let (Some(pos), Some(sub)) = (pos, sub_rect) else {
+        return false;
+    };
+    if delta.x.abs() < 0.25 {
+        return false;
+    }
+    if sub.left() >= pos.x {
+        delta.x > 0.0
+    } else if sub.right() <= pos.x {
+        delta.x < 0.0
+    } else {
+        false
+    }
 }
 
 #[derive(Default)]
@@ -123,7 +150,7 @@ struct MenuPanel<'a> {
     rect: Rect,
     opened: u64,
     rows: &'a [CtxRow],
-    selected: usize,
+    selected: Option<usize>,
     open_child: Option<usize>,
     reveal: bool,
     child: bool,
@@ -196,7 +223,7 @@ impl MenuPanel<'_> {
             };
             let (id, r) = ui.allocate_space(Vec2::new(ui.available_width(), height));
             result.rows.push(r);
-            if self.reveal && idx == self.selected {
+            if self.reveal && self.selected == Some(idx) {
                 ui.scroll_to_rect_animation(r, None, egui::style::ScrollAnimation::none());
             }
             if row.is_sep() {
@@ -254,7 +281,7 @@ impl MenuPanel<'_> {
                 let arrow_on = row.enabled && (arrow_resp.hovered() || arrow_open);
                 let main_on = row.enabled
                     && (main_resp.hovered()
-                        || (self.selected == idx && !arrow_open && !arrow_resp.hovered()));
+                        || (self.selected == Some(idx) && !arrow_open && !arrow_resp.hovered()));
                 let main_hov = ui_kit::anim_hover(ui.ctx(), id.with("split_main_hov"), main_on);
                 let main_fill = if row.enabled && main_resp.is_pointer_button_down_on() {
                     pal.pressed
@@ -315,14 +342,7 @@ impl MenuPanel<'_> {
                 );
                 let c = arrow_bg.center();
                 if opens_left(self.rect, screen_bounds, child_width(&row.children)) {
-                    ui.painter().add(egui::Shape::line(
-                        vec![
-                            c + Vec2::new(1.5, -2.5),
-                            c - Vec2::new(1.5, 0.0),
-                            c + Vec2::new(1.5, 2.5),
-                        ],
-                        Stroke::new(1.0_f32, secondary),
-                    ));
+                    ui_kit::caret_left(ui, c, secondary);
                 } else {
                     ui_kit::caret_right(ui, c, secondary);
                 }
@@ -356,7 +376,8 @@ impl MenuPanel<'_> {
             if row.enabled && resp.clicked() {
                 result.clicked = Some((idx, RowPart::Full));
             }
-            let selected = self.selected == idx;
+            let selected =
+                self.selected == Some(idx) || (row.enabled && resp.hovered() && pointer_moved);
             let row_hov = ui_kit::anim_hover(ui.ctx(), id.with("ctx_sel"), selected);
             let row_bg = if row.enabled && resp.is_pointer_button_down_on() {
                 pal.pressed
@@ -402,28 +423,14 @@ impl MenuPanel<'_> {
             if !row.children.is_empty() {
                 let c = r.right_center() - Vec2::new(16.0, 0.0);
                 if opens_left(self.rect, screen_bounds, child_width(&row.children)) {
-                    ui.painter().add(egui::Shape::line(
-                        vec![
-                            c + Vec2::new(1.5, -2.5),
-                            c - Vec2::new(1.5, 0.0),
-                            c + Vec2::new(1.5, 2.5),
-                        ],
-                        Stroke::new(1.0_f32, secondary),
-                    ));
+                    ui_kit::caret_left(ui, c, secondary);
                 } else {
                     ui_kit::caret_right(ui, c, secondary);
                 }
                 label.max.x -= 16.0;
             } else if checked {
                 let c = r.right_center() - Vec2::new(15.0, 0.0);
-                ui.painter().add(egui::Shape::line(
-                    vec![
-                        c + Vec2::new(-4.0, 0.0),
-                        c + Vec2::new(-1.0, 3.0),
-                        c + Vec2::new(4.0, -3.0),
-                    ],
-                    Stroke::new(1.5, pal.accent),
-                ));
+                ui_kit::paint_check(ui.painter(), c, 10.0, pal.accent);
                 label.max.x -= 15.0;
             }
             if !row.shortcut.is_empty() {
@@ -468,11 +475,37 @@ impl MenuPanel<'_> {
 impl SheetApp {
     pub(super) fn ctx_menu_window(&mut self, ctx: &egui::Context) {
         self.interaction.ctx_rects.clear();
+        let id = egui::Id::new("worksheet_context_menu");
+        let dismiss_pass_id = id.with("dismiss_pass");
+        let session_id = id.with("menu_opened");
+        let engaged_id = id.with("engaged");
+        let grace_id = id.with("sub_grace");
+        let last_sub_id = id.with("last_sub_rect");
+        let clear_temp = |ctx: &egui::Context| {
+            ui_kit::clear_popup_dismiss_pass(ctx, dismiss_pass_id);
+            ctx.data_mut(|d| {
+                d.remove_temp::<u64>(session_id);
+                d.remove_temp::<(u64, bool)>(engaged_id);
+                d.insert_temp::<Option<SubmenuGrace>>(grace_id, None);
+                d.insert_temp::<Option<(u64, usize, Rect)>>(last_sub_id, None);
+            });
+        };
         let Some(menu) = self.interaction.ctx_menu.as_ref() else {
+            clear_temp(ctx);
             return;
         };
         let (kind, idx, opened, anchor) = (menu.kind, menu.idx, menu.frame, menu.pos);
         let (mut key, mut child, mut sub_key) = (menu.key, menu.sub, menu.sub_key);
+        let prev_opened = ctx.data(|d| d.get_temp::<u64>(session_id));
+        if prev_opened != Some(opened) {
+            ui_kit::clear_popup_dismiss_pass(ctx, dismiss_pass_id);
+            ctx.data_mut(|d| {
+                d.insert_temp(session_id, opened);
+                d.remove_temp::<(u64, bool)>(engaged_id);
+                d.insert_temp::<Option<SubmenuGrace>>(grace_id, None);
+                d.insert_temp::<Option<(u64, usize, Rect)>>(last_sub_id, None);
+            });
+        }
         let rows = match kind {
             CtxKind::Cell => self.cell_ctx_menu_rows(),
             CtxKind::Rows => self.head_ctx_menu_rows(false),
@@ -486,6 +519,12 @@ impl SheetApp {
         if !ctx_row_focusable(&rows, key) {
             key = next_ctx_row(&rows, rows.len().saturating_sub(1), 1).unwrap_or(0);
         }
+        let bounds = ctx.screen_rect().shrink(4.0);
+        let parent = bounded_panel(anchor, Vec2::new(CTX_W, ctx_menu_height(&rows)), bounds);
+        let child_opens_left = |row_idx: usize| -> bool {
+            rows.get(row_idx)
+                .is_some_and(|r| !r.children.is_empty() && opens_left(parent, bounds, child_width(&r.children)))
+        };
         let pressed = ctx.input_mut(|i| {
             [
                 Key::Escape,
@@ -506,10 +545,33 @@ impl SheetApp {
         match pressed {
             Some(Key::Escape) if child.is_none() => {
                 self.interaction.ctx_menu = None;
+                clear_temp(ctx);
                 ctx.request_repaint();
                 return;
             }
-            Some(Key::Escape | Key::ArrowLeft) => child = None,
+            Some(Key::Escape) => child = None,
+            Some(Key::ArrowLeft) => {
+                if let Some(i) = child {
+                    if !child_opens_left(i) {
+                        child = None;
+                    }
+                } else if let Some(row) = rows.get(key).filter(|r| r.enabled && !r.children.is_empty())
+                    && child_opens_left(key)
+                {
+                    child = Some(key);
+                    sub_key = first_focusable(&row.children);
+                }
+            }
+            Some(Key::ArrowRight) => {
+                if let Some(i) = child {
+                    if child_opens_left(i) {
+                        child = None;
+                    }
+                } else if let Some(row) = rows.get(key).filter(|r| r.enabled && !r.children.is_empty()) {
+                    child = Some(key);
+                    sub_key = first_focusable(&row.children);
+                }
+            }
             Some(k @ (Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End)) => {
                 let (items, selected) = if let Some(i) = child {
                     (&rows[i].children[..], &mut sub_key)
@@ -526,17 +588,15 @@ impl SheetApp {
                     *selected = next;
                 }
             }
-            Some(Key::ArrowRight | Key::Enter) => {
+            Some(Key::Enter) => {
                 if let Some(i) = child {
-                    if pressed == Some(Key::Enter) {
-                        action = rows[i]
-                            .children
-                            .get(sub_key)
-                            .filter(|r| r.enabled)
-                            .and_then(|r| r.act);
-                    }
+                    action = rows[i]
+                        .children
+                        .get(sub_key)
+                        .filter(|r| r.enabled)
+                        .and_then(|r| r.act);
                 } else if let Some(row) = rows.get(key).filter(|r| r.enabled) {
-                    if pressed == Some(Key::Enter) && row.act.is_some() {
+                    if row.act.is_some() {
                         action = row.act;
                     } else if !row.children.is_empty() {
                         child = Some(key);
@@ -546,9 +606,13 @@ impl SheetApp {
             }
             _ => {}
         }
-        let bounds = ctx.screen_rect().shrink(4.0);
-        let parent = bounded_panel(anchor, Vec2::new(CTX_W, ctx_menu_height(&rows)), bounds);
-        let id = egui::Id::new("worksheet_context_menu");
+        let was_engaged = ctx
+            .data(|d| d.get_temp::<(u64, bool)>(engaged_id))
+            .is_some_and(|(f, e)| f == opened && e);
+        let mut engaged = was_engaged;
+        if pressed.is_some() || child.is_some() {
+            engaged = true;
+        }
         let tab_color = if kind == CtxKind::Tab {
             self.wb.sheets.get(idx).and_then(|s| s.tab_color)
         } else {
@@ -559,7 +623,11 @@ impl SheetApp {
             rect: parent,
             opened,
             rows: &rows,
-            selected: child.unwrap_or(key),
+            selected: if engaged || child.is_some() {
+                Some(child.unwrap_or(key))
+            } else {
+                None
+            },
             open_child: child,
             reveal: reveal_parent,
             child: false,
@@ -567,7 +635,47 @@ impl SheetApp {
         }
         .show(ctx);
         self.interaction.ctx_rects.push(parent);
+
+        let (now, pointer_pos, pointer_delta) =
+            ctx.input(|i| (i.time, i.pointer.hover_pos(), i.pointer.delta()));
+        let last_sub_rect = ctx
+            .data(|d| d.get_temp::<Option<(u64, usize, Rect)>>(last_sub_id).flatten())
+            .filter(|(f, si, _)| *f == opened && Some(*si) == child)
+            .map(|(_, _, r)| r);
+        let mut grace = ctx
+            .data(|d| d.get_temp::<Option<SubmenuGrace>>(grace_id).flatten())
+            .filter(|g| g.opened == opened);
+
+        let apply_parent_hover = |i: usize,
+                                  part: RowPart,
+                                  key: &mut usize,
+                                  child: &mut Option<usize>,
+                                  sub_key: &mut usize| {
+            *key = i;
+            match part {
+                RowPart::SplitMain => {
+                    let keep_left_child = *child == Some(i)
+                        && opens_left(parent, bounds, child_width(&rows[i].children));
+                    if !keep_left_child {
+                        *child = None;
+                    }
+                }
+                RowPart::SplitArrow | RowPart::Full => {
+                    let next = (rows[i].enabled && !rows[i].children.is_empty()).then_some(i);
+                    if next != *child {
+                        *child = next;
+                        *sub_key = next.map_or(0, |n| first_focusable(&rows[n].children));
+                    }
+                }
+            }
+        };
+
+        if pressed.is_some() {
+            grace = None;
+        }
         if let Some((i, part)) = root.clicked {
+            engaged = true;
+            grace = None;
             key = i;
             match part {
                 RowPart::SplitMain => {
@@ -591,27 +699,63 @@ impl SheetApp {
                 }
             }
         } else if let Some((i, part)) = root.pointed.filter(|_| pressed.is_none()) {
-            key = i;
-            match part {
+            engaged = true;
+            let next_child = match part {
                 RowPart::SplitMain => {
-                    let keep_left_child = child == Some(i)
-                        && opens_left(parent, bounds, child_width(&rows[i].children));
-                    if !keep_left_child {
-                        child = None;
+                    if child == Some(i) && opens_left(parent, bounds, child_width(&rows[i].children)) {
+                        child
+                    } else {
+                        None
                     }
                 }
                 RowPart::SplitArrow | RowPart::Full => {
-                    let next = (rows[i].enabled && !rows[i].children.is_empty()).then_some(i);
-                    if next != child {
-                        child = next;
-                        sub_key = next.map_or(0, |n| first_focusable(&rows[n].children));
-                    }
+                    (rows[i].enabled && !rows[i].children.is_empty()).then_some(i)
                 }
+            };
+            if child.is_some() && next_child != child && now > 0.0 {
+                let toward = moving_toward_submenu(pointer_delta, pointer_pos, last_sub_rect);
+                let mut g = grace.unwrap_or(SubmenuGrace {
+                    opened,
+                    row: i,
+                    part,
+                    started: now,
+                    last_move: now,
+                });
+                g.row = i;
+                g.part = part;
+                if toward {
+                    g.last_move = now;
+                }
+                if now - g.last_move >= SUBMENU_GRACE_SECS || now - g.started >= SUBMENU_GRACE_MAX_SECS {
+                    apply_parent_hover(g.row, g.part, &mut key, &mut child, &mut sub_key);
+                    grace = None;
+                } else {
+                    grace = Some(g);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(25));
+                }
+            } else {
+                grace = None;
+                apply_parent_hover(i, part, &mut key, &mut child, &mut sub_key);
+            }
+        } else if let Some(g) = grace.filter(|_| pressed.is_none() && child.is_some()) {
+            let in_sub = last_sub_rect.is_some_and(|r| pointer_pos.is_some_and(|p| r.contains(p)));
+            if in_sub {
+                grace = None;
+            } else if pointer_pos.is_some_and(|p| parent.contains(p)) {
+                if now - g.last_move >= SUBMENU_GRACE_SECS || now - g.started >= SUBMENU_GRACE_MAX_SECS {
+                    apply_parent_hover(g.row, g.part, &mut key, &mut child, &mut sub_key);
+                    grace = None;
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(25));
+                }
+            } else {
+                grace = None;
             }
         }
         if root.paste.is_some() {
             action = root.paste;
         }
+        let mut rendered_sub: Option<(usize, Rect)> = None;
         if let Some(i) = child {
             let row_rect = root.rows[i];
             if row_rect.intersects(parent.shrink2(Vec2::new(0.0, 4.0))) {
@@ -635,7 +779,7 @@ impl SheetApp {
                     rect: panel,
                     opened,
                     rows: kids,
-                    selected: sub_key,
+                    selected: Some(sub_key),
                     open_child: None,
                     reveal: reveal_child,
                     child: true,
@@ -643,6 +787,13 @@ impl SheetApp {
                 }
                 .show(ctx);
                 self.interaction.ctx_rects.push(panel);
+                rendered_sub = Some((i, panel));
+                if pointer_pos.is_some_and(|p| panel.contains(p))
+                    || result.pointed.is_some()
+                    || result.clicked.is_some()
+                {
+                    grace = None;
+                }
                 if let Some((k, _)) = result.pointed.filter(|_| pressed.is_none()) {
                     sub_key = k;
                 }
@@ -651,26 +802,41 @@ impl SheetApp {
                 }
             } else if !reveal_parent {
                 child = None;
+                grace = None;
             }
         }
         if kind == CtxKind::Cell {
             self.draw_mini_toolbar(ctx, parent);
         }
-        let outside = ctx.input(|i| {
-            i.pointer.any_click()
-                && i.pointer
-                    .interact_pos()
-                    .is_some_and(|p| !self.interaction.ctx_rects.iter().any(|r| r.contains(p)))
+        ctx.data_mut(|d| {
+            d.insert_temp(engaged_id, (opened, engaged));
+            d.insert_temp::<Option<SubmenuGrace>>(grace_id, grace);
+            d.insert_temp::<Option<(u64, usize, Rect)>>(
+                last_sub_id,
+                rendered_sub.map(|(si, r)| (opened, si, r)),
+            );
         });
+        let outside_click = ctx.cumulative_pass_nr() != opened
+            && ctx.input(|i| {
+                i.pointer.any_click()
+                    && i.pointer
+                        .interact_pos()
+                        .is_some_and(|p| !self.interaction.ctx_rects.iter().any(|r| r.contains(p)))
+            });
+        let dismiss_outside = pressed != Some(Key::Escape)
+            && (ui_kit::should_dismiss_popup(ctx, dismiss_pass_id, &self.interaction.ctx_rects)
+                || outside_click);
         if let Some(a) = action {
             self.interaction.ctx_menu = None;
+            clear_temp(ctx);
             self.ctx_menu_run(a, idx, ctx);
             ctx.request_repaint();
-        } else if outside && ctx.cumulative_pass_nr() != opened {
+        } else if dismiss_outside {
             self.interaction.ctx_menu = None;
+            clear_temp(ctx);
             ctx.request_repaint();
         } else if let Some(menu) = &mut self.interaction.ctx_menu {
-            if (menu.key, menu.sub, menu.sub_key) != (key, child, sub_key) {
+            if (menu.key, menu.sub, menu.sub_key) != (key, child, sub_key) || engaged != was_engaged {
                 (menu.key, menu.sub, menu.sub_key) = (key, child, sub_key);
                 ctx.request_repaint();
             }

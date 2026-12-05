@@ -41,7 +41,7 @@ pub(crate) fn draw_undo_history_popup(
         .order(egui::Order::Foreground)
         .fixed_pos(pos)
         .show(ctx, |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
+            ui_kit::popup_frame(ui.style()).show(ui, |ui| {
                 ui.set_width(210.0);
                 let pal = theme::palette();
                 let cur_hover: Option<usize> =
@@ -219,7 +219,7 @@ pub(crate) fn account_window(
                 ac,
                 egui::Align2::CENTER_CENTER,
                 &initial,
-                ui_kit::ui_bold_in(ctx, 14.5),
+                ui_kit::ui_bold_in(ctx, 14.0),
                 Color32::WHITE,
             );
             let name_clip = Rect::from_min_max(
@@ -246,6 +246,7 @@ pub(crate) fn account_window(
                 pal.text,
             );
             let resp = ui_kit::text_input(ui, profile_draft, "输入显示名称");
+            ui_kit::autofocus(ui, &resp);
             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 save = true;
             }
@@ -258,7 +259,7 @@ pub(crate) fn account_window(
             ui_kit::footer_split(
                 ui,
                 |ui| {
-                    let ab_txt = format!("关于 {} v{}", update::APP_NAME, update::VERSION);
+                    let ab_txt = format!("关于 {} {}", update::APP_NAME, about_version_pill_text());
                     let ab_font = ui_kit::medium_in(ui.ctx(), 12.0);
                     let tw = ui
                         .painter()
@@ -290,11 +291,12 @@ pub(crate) fn account_window(
                     }
                 },
                 |ui| {
-                    if ui_kit::primary_button(ui, "保存").clicked() {
-                        save = true;
-                    }
+                    // right_to_left: 先放「取消」（最右），再放「保存」（位于其左侧）=> [保存] [取消]
                     if ui_kit::secondary_button(ui, "取消").clicked() {
                         open = false;
+                    }
+                    if ui_kit::primary_button(ui, "保存").clicked() {
+                        save = true;
                     }
                 },
             );
@@ -342,7 +344,7 @@ pub(crate) fn about_window(ctx: &egui::Context, about_open: &mut bool) {
                     Vec2::splat(36.0),
                 ),
             );
-            let title_font = ui_kit::ui_bold_in(ctx, 19.0);
+            let title_font = ui_kit::ui_bold_in(ctx, 20.0);
             let name_w = p
                 .layout_no_wrap(
                     update::APP_NAME.to_string(),
@@ -352,7 +354,7 @@ pub(crate) fn about_window(ctx: &egui::Context, about_open: &mut bool) {
                 .size()
                 .x;
             p.text(
-                egui::pos2(hero.left() + 66.0, hero.center().y - 9.0),
+                egui::pos2(hero.left() + 66.0, hero.center().y - 10.0),
                 egui::Align2::LEFT_CENTER,
                 update::APP_NAME,
                 title_font,
@@ -367,7 +369,7 @@ pub(crate) fn about_window(ctx: &egui::Context, about_open: &mut bool) {
                 + 18.0)
                 .max(50.0);
             let vpill = Rect::from_min_size(
-                egui::pos2(hero.left() + 66.0 + name_w + 10.0, hero.center().y - 19.0),
+                egui::pos2(hero.left() + 66.0 + name_w + 10.0, hero.center().y - 20.0),
                 Vec2::new(pill_w, 20.0),
             );
             p.rect(
@@ -384,10 +386,18 @@ pub(crate) fn about_window(ctx: &egui::Context, about_open: &mut bool) {
                 pill_font.clone(),
                 pal.info_fg,
             );
-            if let Some(revision) = option_env!("CELLAN_RELEASE_COMMIT") {
+            let detail_base = about_version_detail_text();
+            let release_rev = option_env!("CELLAN_RELEASE_COMMIT");
+            let popup_detail = match release_rev {
+                Some(revision) => {
+                    let short = &revision[..revision.len().min(12)];
+                    format!("{detail_base} · 构建提交 {short}")
+                }
+                None => detail_base,
+            };
+            {
                 let popup = ui.id().with("about_build_revision");
                 let badge = ui.interact(vpill, popup.with("badge"), Sense::click());
-                let detail = format!("构建提交 {}", &revision[..12]);
                 ui_kit::a11y_name(&badge, "显示构建信息", true, None);
                 ui_kit::focus_ring(ui, &badge, vpill, 10.0);
                 if badge.clicked() {
@@ -400,32 +410,40 @@ pub(crate) fn about_window(ctx: &egui::Context, about_open: &mut bool) {
                         &badge,
                         egui::PopupCloseBehavior::CloseOnClickOutside,
                         |ui| {
-                            ui.label(&detail);
+                            ui.label(&popup_detail);
                         },
                     );
                 } else {
-                    badge.on_hover_text(detail);
+                    badge.on_hover_text(&popup_detail);
                 }
             }
 
-            p.text(
+            let subtitle = match release_rev {
+                Some(revision) => {
+                    let short = &revision[..revision.len().min(8)];
+                    format!("构建提交 {short} · 原生高性能电子表格与局域网实时协作")
+                }
+                None => "原生高性能电子表格 · 局域网实时协作".to_string(),
+            };
+            ui.painter().text(
                 egui::pos2(hero.left() + 66.0, hero.center().y + 13.0),
                 egui::Align2::LEFT_CENTER,
-                about_version_detail_text(),
-                pill_font,
+                subtitle,
+                FontId::proportional(11.0),
                 pal.text_weak,
             );
 
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             let (sec_r, _) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::hover());
             ui_kit::paint_medium(
                 ui.painter(),
                 egui::pos2(sec_r.left(), sec_r.center().y),
                 egui::Align2::LEFT_CENTER,
                 "常用快捷键",
-                13.0,
+                12.0,
                 pal.text,
             );
+            ui.add_space(4.0);
             let pairs = [
                 ("保存 / 另存为", "Ctrl+S / F12"),
                 ("复制 / 粘贴", "Ctrl+C / Ctrl+V"),
@@ -437,17 +455,51 @@ pub(crate) fn about_window(ctx: &egui::Context, about_open: &mut bool) {
                 ("视图缩放", "Ctrl+滚轮"),
             ];
             let cols = if w >= 440.0 { 2 } else { 1 };
-            let col_w = (w - 16.0 * (cols - 1) as f32) / cols as f32;
-            for row_pair in pairs.chunks(cols) {
-                let (rr, _) = ui.allocate_exact_size(Vec2::new(w, 29.0), Sense::hover());
-                let rp = ui.painter();
+            let row_count = pairs.len().div_ceil(cols);
+            let row_h = 30.0;
+            let pad_x = 12.0;
+            let pad_y = 6.0;
+            let grid_h = row_count as f32 * row_h + pad_y * 2.0;
+            let (box_r, _) = ui.allocate_exact_size(Vec2::new(w, grid_h), Sense::hover());
+            let rp = ui.painter();
+            rp.rect(
+                box_r,
+                8.0,
+                pal.surface_subtle(),
+                Stroke::new(1.0_f32, pal.card_border),
+                egui::StrokeKind::Inside,
+            );
+            let inner_w = (box_r.width() - pad_x * 2.0).max(120.0);
+            let col_gap = if cols == 2 { 28.0 } else { 0.0 };
+            let col_w = (inner_w - col_gap * (cols - 1) as f32) / cols as f32;
+            if cols == 2 {
+                let mid_x = box_r.left() + pad_x + col_w + col_gap * 0.5;
+                rp.line_segment(
+                    [
+                        egui::pos2(mid_x, box_r.top() + pad_y + 4.0),
+                        egui::pos2(mid_x, box_r.bottom() - pad_y - 4.0),
+                    ],
+                    Stroke::new(1.0, pal.chrome_separator()),
+                );
+            }
+            for (ri, row_pair) in pairs.chunks(cols).enumerate() {
+                let row_top = box_r.top() + pad_y + ri as f32 * row_h;
+                if ri > 0 {
+                    rp.line_segment(
+                        [
+                            egui::pos2(box_r.left() + pad_x, row_top),
+                            egui::pos2(box_r.right() - pad_x, row_top),
+                        ],
+                        Stroke::new(1.0, pal.chrome_separator()),
+                    );
+                }
                 for (ci, (desc, key)) in row_pair.iter().enumerate() {
                     let cell = Rect::from_min_size(
-                        egui::pos2(rr.left() + ci as f32 * (col_w + 16.0), rr.top()),
-                        Vec2::new(col_w, 29.0),
+                        egui::pos2(box_r.left() + pad_x + ci as f32 * (col_w + col_gap), row_top),
+                        Vec2::new(col_w, row_h),
                     );
                     rp.text(
-                        egui::pos2(cell.left() + 2.0, cell.center().y),
+                        egui::pos2(cell.left(), cell.center().y),
                         egui::Align2::LEFT_CENTER,
                         *desc,
                         FontId::proportional(12.0),
@@ -458,11 +510,11 @@ pub(crate) fn about_window(ctx: &egui::Context, about_open: &mut bool) {
                         .layout_no_wrap((*key).to_string(), kf.clone(), Color32::PLACEHOLDER)
                         .size()
                         .x
-                        + 18.0)
-                        .max(52.0);
+                        + 16.0)
+                        .max(48.0);
                     let kb = Rect::from_min_size(
-                        egui::pos2(cell.right() - kw, cell.center().y - 10.5),
-                        Vec2::new(kw, 21.0),
+                        egui::pos2(cell.right() - kw, cell.center().y - 10.0),
+                        Vec2::new(kw, 20.0),
                     );
                     rp.rect_filled(
                         kb.translate(Vec2::new(0.0, 1.0)),
@@ -485,7 +537,7 @@ pub(crate) fn about_window(ctx: &egui::Context, about_open: &mut bool) {
                     );
                 }
             }
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             ui.label(
                 egui::RichText::new(
                     "内嵌字体遵循 SIL OFL 1.1；第三方开源组件许可详见随包 THIRD_PARTY_NOTICES.txt。",
@@ -496,11 +548,9 @@ pub(crate) fn about_window(ctx: &egui::Context, about_open: &mut bool) {
             if ui.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter)) {
                 close = true;
             }
-            ui_kit::footer(ui, |ui| {
-                if ui_kit::primary_button(ui, "确定").clicked() {
-                    close = true;
-                }
-            });
+            if ui_kit::footer_close(ui, "关闭") {
+                close = true;
+            }
         });
     if !open || close {
         *about_open = false;
@@ -564,7 +614,7 @@ pub(crate) fn help_window(ctx: &egui::Context, help_open: &mut bool, about_open:
                         }
                         ui.label(
                             egui::RichText::new(*title)
-                                .font(ui_kit::medium_in(ctx, 13.0))
+                                .font(ui_kit::medium_in(ctx, 12.0))
                                 .color(pal.accent),
                         );
                         ui.add_space(4.0);
@@ -616,7 +666,7 @@ pub(crate) fn help_window(ctx: &egui::Context, help_open: &mut bool, about_open:
                     }
                 },
                 |ui| {
-                    if ui_kit::primary_button(ui, "关闭").clicked() {
+                    if ui_kit::secondary_button(ui, "关闭").clicked() {
                         close = true;
                     }
                 },
@@ -774,15 +824,15 @@ pub(crate) fn show_compare_window<H: CompareWindowHost>(host: &mut H, ctx: &egui
                         .as_ref()
                         .map(|cmp| cmp.0.sheets.iter().map(|s| s.name.clone()).collect())
                         .unwrap_or_default();
-                    egui::ComboBox::from_id_salt("cmp_sheet")
-                        .selected_text(names.get(pick).cloned().unwrap_or_default())
-                        .show_ui(ui, |ui| {
-                            for (i, n) in names.iter().enumerate() {
-                                if ui.selectable_label(pick == i, n).clicked() {
-                                    pick = i;
-                                }
+                    let cur_name = names.get(pick).map(String::as_str).unwrap_or("");
+                    ui_kit::combo_box_custom(ui, "cmp_sheet", cur_name, 160.0, |ui, close| {
+                        for (i, n) in names.iter().enumerate() {
+                            if ui_kit::combo_option_row(ui, n, pick == i, 140.0).clicked() {
+                                pick = i;
+                                *close = true;
                             }
-                        });
+                        }
+                    });
                     if let Some(cmp) = c.compare.compare.as_mut() {
                         cmp.1 = pick;
                     }

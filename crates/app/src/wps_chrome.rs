@@ -80,20 +80,21 @@ pub(crate) fn palette_reset(ui: &mut egui::Ui, lbl: &str, selected: bool) -> egu
         ui.painter().rect_filled(r, 4.0, pal.hover);
     }
     let sw = Rect::from_min_size(egui::pos2(r.left() + 6.0, r.center().y - 7.0), Vec2::splat(14.0));
+    let is_none = lbl.contains("无");
     ui.painter().rect(
         sw,
         2.0,
-        Color32::WHITE,
+        if is_none { pal.card_bg } else { pal.grid_bg },
         Stroke::new(1.0, pal.card_border),
         egui::StrokeKind::Inside,
     );
-    if lbl.contains("无") {
+    if is_none {
         ui.painter().line_segment(
             [sw.left_bottom(), sw.right_top()],
-            Stroke::new(1.2, Color32::from_rgb(200, 50, 50)),
+            Stroke::new(1.2, pal.err_fg),
         );
     } else {
-        ui.painter().rect_filled(sw.shrink(2.0), 1.0, Color32::BLACK);
+        ui.painter().rect_filled(sw.shrink(2.0), 1.0, pal.text);
     }
     ui.painter().text(
         egui::pos2(sw.right() + 8.0, r.center().y),
@@ -178,34 +179,11 @@ pub(crate) fn paint_wps_color_palette(
 }
 
 fn check_outside_dismiss(ctx: &egui::Context, pass_id: egui::Id, rects: &[Rect]) -> bool {
-    let cur_pass = ctx.cumulative_pass_nr();
-    let opened_pass = ctx.data_mut(|d| {
-        let v = d.get_temp::<u64>(pass_id);
-        if v.is_none() {
-            d.insert_temp::<u64>(pass_id, cur_pass);
-        }
-        v
-    });
-    if opened_pass.is_none() || opened_pass == Some(cur_pass) {
-        return false;
-    }
-    if ctx.input(|i| i.key_pressed(Key::Escape)) {
-        return true;
-    }
-    if ctx.input(|i| i.pointer.primary_pressed()) {
-        if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
-            if !rects.iter().any(|r| r.contains(p)) {
-                return true;
-            }
-        }
-    }
-    false
+    ui_kit::should_dismiss_popup(ctx, pass_id, rects)
 }
 
 fn clear_popup_pass(ctx: &egui::Context, pass_id: egui::Id) {
-    ctx.data_mut(|d| {
-        d.remove_temp::<u64>(pass_id);
-    });
+    ui_kit::clear_popup_dismiss_pass(ctx, pass_id);
 }
 
 enum FileMenuAction {
@@ -230,6 +208,7 @@ enum FileMenuAction {
     Options,
     CheckUpdate,
     DefaultApp,
+    Exit,
 }
 
 fn menu_sep_line(ui: &mut egui::Ui) {
@@ -517,11 +496,21 @@ mod sheet_tab_tests {
                     if t.galley.job.text == "一月" && t.override_text_color == Some(active_ink))));
                 let t1 = tab("一月");
                 let t2 = tab("二月");
-                assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
-                    if (r.fill == pal.accent || active_custom.map(|[cr, cg, cb]| Color32::from_rgb(cr, cg, cb)) == Some(r.fill))
+                let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
+                let expected_bar_col = active_custom
+                    .map(|[cr, cg, cb]| Color32::from_rgb(cr, cg, cb))
+                    .unwrap_or(pal.accent);
+                let has_active_bar = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                    if r.fill == expected_bar_col
                         && r.rect.width() >= 14.0
-                        && r.rect.height() <= 2.5
-                        && (r.rect.x_range().contains(t1.center().x) || r.rect.x_range().contains(t2.center().x)))));
+                        && r.rect.height() <= 3.0
+                        && r.rect.x_range().contains(t1.center().x)));
+                assert_eq!(has_active_bar, !is_hc, "活动工作表应带底部主题/自定义色指示条（非高对比）");
+                assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                    if r.fill == pal.accent
+                        && r.rect.width() >= 14.0
+                        && r.rect.height() <= 3.0
+                        && r.rect.x_range().contains(t2.center().x))), "成组非活动工作表不应画活动底条");
                 for color in active_custom
                     .into_iter()
                     .map(|[r, g, b]| Color32::from_rgb(r, g, b))
@@ -789,9 +778,15 @@ impl SheetApp {
     pub(crate) fn draw_file_menu(&mut self, ctx: &egui::Context) {
         let pass_id = egui::Id::new("wps_file_menu_pass");
         let sub_id = egui::Id::new("wps_file_menu_sub");
+        let sub_leave_id = egui::Id::new("wps_file_menu_sub_leave");
+        let sel_id = egui::Id::new("wps_file_menu_sel");
         if !self.chrome.file_menu_open {
             clear_popup_pass(ctx, pass_id);
-            ctx.data_mut(|d| d.remove_temp::<u8>(sub_id));
+            ctx.data_mut(|d| {
+                d.remove_temp::<u8>(sub_id);
+                d.remove_temp::<f64>(sub_leave_id);
+                d.remove_temp::<Option<usize>>(sel_id);
+            });
             return;
         }
 
@@ -799,39 +794,77 @@ impl SheetApp {
         let anchor = self
             .chrome.file_menu_anchor
             .unwrap_or_else(|| egui::pos2(screen.left() + 12.0, ui_kit::TITLE_H + ui_kit::TAB_H));
-        let menu_w = 248.0;
+        let menu_w = 256.0;
         let pos = egui::pos2(
             anchor.x.clamp(screen.left() + 4.0, (screen.right() - menu_w - 8.0).max(4.0)),
             anchor.y.clamp(screen.top() + 4.0, (screen.bottom() - 56.0).max(screen.top() + 4.0)),
         );
+        let avail_h = (screen.bottom() - pos.y - 6.0).max(160.0);
 
         let mut act: Option<FileMenuAction> = None;
         let mut active_sub = ctx.data_mut(|d| d.get_temp::<u8>(sub_id).unwrap_or(0));
+        let mut kb_sel = ctx.data_mut(|d| d.get_temp::<Option<usize>>(sel_id).unwrap_or(None));
         let mut rects = Vec::new();
         let mut sub_anchor_y = pos.y + 42.0;
+
+        let has_resign = self.wb.document_signature_source.is_some();
+        let item_count = if has_resign { 19usize } else { 18usize };
+        let (k_down, k_up, k_right, k_left, k_enter) = ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowRight),
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowLeft),
+                i.consume_key(egui::Modifiers::NONE, Key::Enter),
+            )
+        });
+        if k_down {
+            kb_sel = Some(kb_sel.map_or(0, |k| (k + 1) % item_count));
+        } else if k_up {
+            kb_sel = Some(kb_sel.map_or(item_count - 1, |k| (k + item_count - 1) % item_count));
+        }
+        if k_left && active_sub == 2 {
+            active_sub = 0;
+        }
+        if k_right && kb_sel == Some(2) {
+            active_sub = 2;
+        }
 
         let pal = crate::theme::palette();
         let menu_id = egui::Id::new("wps_file_menu");
         let menu_enter = ui_kit::anim_enter(ctx, menu_id);
+        let now_t = ctx.input(|i| i.time);
+        let mut rec_row_hovered = false;
+        let mut other_row_hovered = false;
+        let mut row_idx = 0usize;
+        let kb_cell = std::cell::Cell::new(kb_sel);
         let main_resp = egui::Area::new(menu_id)
             .order(egui::Order::Foreground)
             .fixed_pos(egui::pos2(pos.x, pos.y + (1.0 - menu_enter) * 3.0))
+            .default_size(Vec2::new(menu_w, avail_h))
             .show(ctx, |ui| {
-                scrollable_file_menu(ui, menu_w, screen.bottom() - pos.y - 6.0, |ui| {
+                scrollable_file_menu(ui, menu_w, avail_h, |ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+                        ui_kit::style_list_scrollbar(ui);
 
-                        let row = |ui: &mut egui::Ui,
-                                   icon: Icon,
-                                   label: &str,
-                                   shortcut: &str,
-                                   has_sub: bool,
-                                   sub_on: bool|
+                        let mut row = |ui: &mut egui::Ui,
+                                       icon: Icon,
+                                       label: &str,
+                                       shortcut: &str,
+                                       has_sub: bool,
+                                       sub_on: bool|
                          -> egui::Response {
+                            let my_idx = row_idx;
+                            row_idx += 1;
+                            let is_kb = kb_cell.get() == Some(my_idx);
                             let (r, resp) = ui.allocate_exact_size(
                                 Vec2::new(ui.available_width(), 28.0),
                                 Sense::click(),
                             );
-                            let hov_t = ui_kit::anim_hover(ui.ctx(), resp.id.with("fm_hov"), resp.hovered() || sub_on);
+                            if resp.hovered() {
+                                kb_cell.set(None);
+                            }
+                            let hov_t = ui_kit::anim_hover(ui.ctx(), resp.id.with("fm_hov"), resp.hovered() || sub_on || is_kb);
                             let bg = if resp.is_pointer_button_down_on() {
                                 pal.pressed
                             } else {
@@ -847,117 +880,144 @@ impl SheetApp {
                                 pal.text,
                                 true,
                             );
-                            ui.painter().text(
-                                egui::pos2(r.left() + 30.0, r.center().y),
-                                Align2::LEFT_CENTER,
-                                label,
-                                FontId::proportional(ui_kit::T_BODY),
-                                pal.text,
-                            );
-                            if !shortcut.is_empty() {
-                                ui.painter().text(
-                                    egui::pos2(r.right() - 10.0, r.center().y),
-                                    Align2::RIGHT_CENTER,
-                                    shortcut,
+                            let sc_w = if !shortcut.is_empty() {
+                                let sc_g = ui.painter().layout_no_wrap(
+                                    shortcut.to_owned(),
                                     FontId::proportional(11.0),
                                     pal.text_weak,
                                 );
-                            }
-                            if has_sub {
+                                let w = sc_g.size().x + 14.0;
+                                let spos = Align2::RIGHT_CENTER
+                                    .anchor_size(egui::pos2(r.right() - 10.0, r.center().y), sc_g.size())
+                                    .min;
+                                ui.painter().galley(spos, sc_g, pal.text_weak);
+                                w
+                            } else if has_sub {
                                 ui_kit::caret_right(
                                     ui,
                                     egui::pos2(r.right() - 10.0, r.center().y),
                                     pal.text_weak,
                                 );
-                            }
+                                20.0
+                            } else {
+                                10.0
+                            };
+                            let label_max_w = (r.width() - 32.0 - sc_w).max(20.0);
+                            let mut job = egui::text::LayoutJob::simple_singleline(
+                                label.to_owned(),
+                                FontId::proportional(ui_kit::T_BODY),
+                                pal.text,
+                            );
+                            job.wrap = egui::text::TextWrapping::truncate_at_width(label_max_w);
+                            let lg = ui.painter().layout_job(job);
+                            let clipped = lg.elided;
+                            let lpos = Align2::LEFT_CENTER
+                                .anchor_size(egui::pos2(r.left() + 30.0, r.center().y), lg.size())
+                                .min;
+                            ui.painter_at(r).galley(lpos, lg, pal.text);
                             ui_kit::focus_ring(ui, &resp, r, 5.0);
                             ui_kit::a11y_role(&resp, label, egui::accesskit::Role::MenuItem, None);
-                            resp
+                            if clipped {
+                                resp.on_hover_text(label)
+                            } else {
+                                resp
+                            }
                         };
 
-                        if row(ui, Icon::NewFile, "新建空白工作簿", "Ctrl+N", false, false).clicked() {
-                            act = Some(FileMenuAction::NewBlank);
-                        }
-                        if row(ui, Icon::Open, "打开…", "Ctrl+O", false, false).clicked() {
-                            act = Some(FileMenuAction::Open);
-                        }
+                        let mut emit = |resp: &egui::Response, idx_check: usize, action: FileMenuAction| {
+                            if resp.hovered() {
+                                other_row_hovered = true;
+                            }
+                            if resp.clicked() || (k_enter && kb_cell.get() == Some(idx_check)) {
+                                act = Some(action);
+                            }
+                        };
+
+                        let r0 = row(ui, Icon::NewFile, "新建空白工作簿", "Ctrl+N", false, false);
+                        emit(&r0, 0, FileMenuAction::NewBlank);
+                        let r1 = row(ui, Icon::Open, "打开…", "Ctrl+O", false, false);
+                        emit(&r1, 1, FileMenuAction::Open);
                         let rec_r = row(ui, Icon::FolderPlus, "最近打开", "", true, active_sub == 2);
                         sub_anchor_y = rec_r.rect.top().max(ui.clip_rect().top());
-                        if rec_r.hovered() || rec_r.clicked() {
+                        if rec_r.hovered() || rec_r.clicked() || (k_enter && kb_cell.get() == Some(2)) {
                             active_sub = 2;
-                        } else if !ui.is_rect_visible(rec_r.rect)
-                            || ui.rect_contains_pointer(ui.clip_rect()) && ui.ctx().pointer_hover_pos().is_some_and(|p| !rec_r.rect.y_range().contains(p.y)) {
-                            active_sub = 0;
+                            rec_row_hovered = true;
                         }
 
                         menu_sep_line(ui);
 
-                        if row(ui, Icon::Save, "保存", "Ctrl+S", false, false).clicked() {
-                            act = Some(FileMenuAction::Save);
+                        let mut cur_i = 3usize;
+                        let r_save = row(ui, Icon::Save, "保存", "Ctrl+S", false, false);
+                        emit(&r_save, cur_i, FileMenuAction::Save);
+                        cur_i += 1;
+                        if has_resign {
+                            let r_rs = row(ui, Icon::Save, "保存并重新签名…", "", false, false);
+                            emit(&r_rs, cur_i, FileMenuAction::Save);
+                            cur_i += 1;
                         }
-                        if self.wb.document_signature_source.is_some()
-                            && row(ui, Icon::Save, "保存并重新签名…", "", false, false).clicked() {
-                            act = Some(FileMenuAction::Save);
-                        }
-                        if row(ui, Icon::SaveAs, "另存为…", "F12", false, false).clicked() {
-                            act = Some(FileMenuAction::SaveAs);
-                        }
+                        let r_sa = row(ui, Icon::SaveAs, "另存为…", "F12", false, false);
+                        emit(&r_sa, cur_i, FileMenuAction::SaveAs);
+                        cur_i += 1;
 
                         menu_sep_line(ui);
 
-                        if row(ui, Icon::Print, "打印 / 打印预览", "Ctrl+P", false, false).clicked() {
-                            act = Some(FileMenuAction::PrintPreview);
-                        }
-                        if row(ui, Icon::PdfExport, "导出为 PDF…", "", false, false).clicked() {
-                            act = Some(FileMenuAction::ExportPdf);
-                        }
-                        if row(ui, Icon::SaveAs, "导出对外干净副本 (.xlsx)…", "", false, false).clicked() {
-                            act = Some(FileMenuAction::ExportCleanCopy);
-                        }
+                        let r_pr = row(ui, Icon::Print, "打印 / 打印预览", "Ctrl+P", false, false);
+                        emit(&r_pr, cur_i, FileMenuAction::PrintPreview);
+                        cur_i += 1;
+                        let r_pdf = row(ui, Icon::PdfExport, "导出为 PDF…", "", false, false);
+                        emit(&r_pdf, cur_i, FileMenuAction::ExportPdf);
+                        cur_i += 1;
+                        let r_cl = row(ui, Icon::SaveAs, "导出对外干净副本 (.xlsx)…", "", false, false);
+                        emit(&r_cl, cur_i, FileMenuAction::ExportCleanCopy);
+                        cur_i += 1;
 
                         menu_sep_line(ui);
 
-                        if row(ui, Icon::Lock, "防篡改审计记录…", "", false, false).clicked() {
-                            act = Some(FileMenuAction::AuditLog);
-                        }
-                        if row(ui, Icon::Lock, "加密文档", "", false, false).clicked() {
-                            act = Some(FileMenuAction::Encrypt);
-                        }
-                        if row(ui, Icon::Pin, "保护工作表", "", false, false).clicked() {
-                            act = Some(FileMenuAction::Protect);
-                        }
-                        if row(ui, Icon::Share, "共享 / 局域网协作", "", false, false).clicked() {
-                            act = Some(FileMenuAction::Share);
-                        }
+                        let r_au = row(ui, Icon::Revision, "防篡改审计记录…", "", false, false);
+                        emit(&r_au, cur_i, FileMenuAction::AuditLog);
+                        cur_i += 1;
+                        let r_en = row(ui, Icon::Lock, "加密文档", "", false, false);
+                        emit(&r_en, cur_i, FileMenuAction::Encrypt);
+                        cur_i += 1;
+                        let r_pt = row(ui, Icon::Lock, "保护工作表", "", false, false);
+                        emit(&r_pt, cur_i, FileMenuAction::Protect);
+                        cur_i += 1;
+                        let r_sh = row(ui, Icon::Share, "共享 / 局域网协作", "", false, false);
+                        emit(&r_sh, cur_i, FileMenuAction::Share);
+                        cur_i += 1;
 
                         menu_sep_line(ui);
 
-                        if row(ui, Icon::About, "文档信息与属性…", "", false, false).clicked() {
-                            act = Some(FileMenuAction::BackstageInfo);
-                        }
-                        if row(ui, Icon::Home, "返回开始主页", "", false, false).clicked() {
-                            act = Some(FileMenuAction::GoHome);
-                        }
-                        if row(ui, Icon::Close, "关闭当前文档", "Ctrl+W", false, false).clicked() {
-                            act = Some(FileMenuAction::CloseDoc);
-                        }
+                        let r_in = row(ui, Icon::About, "文档信息与属性…", "", false, false);
+                        emit(&r_in, cur_i, FileMenuAction::BackstageInfo);
+                        cur_i += 1;
+                        let r_hm = row(ui, Icon::Home, "返回开始主页", "", false, false);
+                        emit(&r_hm, cur_i, FileMenuAction::GoHome);
+                        cur_i += 1;
+                        let r_cd = row(ui, Icon::Close, "关闭当前文档", "Ctrl+W", false, false);
+                        emit(&r_cd, cur_i, FileMenuAction::CloseDoc);
+                        cur_i += 1;
 
                         menu_sep_line(ui);
 
-                        if row(ui, Icon::UpdateCheck, "检查更新", "", false, false).clicked() {
-                            act = Some(FileMenuAction::CheckUpdate);
-                        }
-                        if row(ui, Icon::PivotOptions, "选项…", "", false, false).clicked() {
-                            act = Some(FileMenuAction::Options);
-                        }
-                        if row(ui, Icon::AppDefault, "设为默认电子表格应用", "", false, false).clicked() {
-                            act = Some(FileMenuAction::DefaultApp);
-                        }
+                        let r_up = row(ui, Icon::UpdateCheck, "检查更新", "", false, false);
+                        emit(&r_up, cur_i, FileMenuAction::CheckUpdate);
+                        cur_i += 1;
+                        let r_op = row(ui, Icon::PivotOptions, "选项…", "", false, false);
+                        emit(&r_op, cur_i, FileMenuAction::Options);
+                        cur_i += 1;
+                        let r_df = row(ui, Icon::AppDefault, "设为默认电子表格应用", "", false, false);
+                        emit(&r_df, cur_i, FileMenuAction::DefaultApp);
+                        cur_i += 1;
+                        let r_ex = row(ui, Icon::Close, "退出", "Alt+F4", false, false);
+                        emit(&r_ex, cur_i, FileMenuAction::Exit);
                     });
             });
         rects.push(main_resp.response.rect);
+        kb_sel = kb_cell.get();
 
-        // 级联子菜单（最近打开：支持固定/取消固定、移除单条与手动清理失效记录）
+        // 级联子菜单（最近打开：支持固定/取消固定、移除单条与手动清理失效记录 + 220ms 对角线移入宽限）
+        let mut sub_hovered = false;
         if active_sub == 2 {
             let sub_w = 340.0;
             let sub_x = if pos.x + menu_w + sub_w + 8.0 <= screen.right() {
@@ -966,6 +1026,7 @@ impl SheetApp {
                 (pos.x - sub_w + 2.0).max(4.0)
             };
             let sub_y = sub_anchor_y.clamp(screen.top() + 4.0, (screen.bottom() - 280.0).max(4.0));
+            let sub_avail_h = (screen.bottom() - sub_y - 6.0).max(120.0);
             let rec_entries = self.ensure_recent_cache().to_vec();
             let pal = crate::theme::palette();
             let cascade_id = egui::Id::new("wps_file_menu_cascade");
@@ -973,8 +1034,9 @@ impl SheetApp {
             let sub_resp = egui::Area::new(cascade_id)
                 .order(egui::Order::Foreground)
                 .fixed_pos(egui::pos2(sub_x, sub_y + (1.0 - cascade_enter) * 3.0))
+                .default_size(Vec2::new(sub_w, sub_avail_h))
                 .show(ctx, |ui| {
-                    scrollable_file_menu(ui, sub_w, screen.bottom() - sub_y - 6.0, |ui| {
+                    scrollable_file_menu(ui, sub_w, sub_avail_h, |ui| {
                             if rec_entries.is_empty() {
                                 ui.label(egui::RichText::new("暂无最近打开的文件").size(12.0).color(pal.text_weak));
                             } else {
@@ -1074,10 +1136,29 @@ impl SheetApp {
                             }
                         });
                 });
+            sub_hovered = ctx
+                .pointer_hover_pos()
+                .is_some_and(|p| sub_resp.response.rect.expand(4.0).contains(p));
             rects.push(sub_resp.response.rect);
         }
 
-        ctx.data_mut(|d| d.insert_temp::<u8>(sub_id, active_sub));
+        if active_sub == 2 {
+            if rec_row_hovered || sub_hovered {
+                ctx.data_mut(|d| d.remove_temp::<f64>(sub_leave_id));
+            } else if other_row_hovered {
+                let leave_t = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(sub_leave_id, || now_t));
+                if now_t - leave_t >= 0.22 {
+                    active_sub = 0;
+                    ctx.data_mut(|d| d.remove_temp::<f64>(sub_leave_id));
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(40));
+                }
+            }
+        }
+        ctx.data_mut(|d| {
+            d.insert_temp::<u8>(sub_id, active_sub);
+            d.insert_temp::<Option<usize>>(sel_id, kb_sel);
+        });
 
         if let Some(a) = act {
             match a {
@@ -1153,6 +1234,7 @@ impl SheetApp {
                 }
                 FileMenuAction::CheckUpdate => self.check_update(),
                 FileMenuAction::DefaultApp => self.register_file_association(true),
+                FileMenuAction::Exit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 FileMenuAction::TogglePinRecent(_)
                 | FileMenuAction::RemoveRecent(_)
                 | FileMenuAction::PruneRecent => {}
@@ -1206,12 +1288,7 @@ impl SheetApp {
                     .fill(pal.dialog_bg)
                     .stroke(Stroke::new(1.0, pal.card_border))
                     .corner_radius(8.0)
-                    .shadow(egui::epaint::Shadow {
-                        offset: [0, 6],
-                        blur: 16,
-                        spread: 0,
-                        color: Color32::from_black_alpha(30),
-                    })
+                    .shadow(ui_kit::card_shadow(pal, 16, 6))
                     .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
                         ui.set_width(w - 20.0);
@@ -1219,7 +1296,7 @@ impl SheetApp {
                             ui,
                             cur_rgb,
                             &recent,
-                            Some(if for_font { "自动颜色（黑色）" } else { "无填充颜色" }),
+                            Some(if for_font { "自动颜色" } else { "无填充颜色" }),
                             &mut clear_clicked,
                             &mut picked,
                         );
@@ -1360,47 +1437,45 @@ impl SheetApp {
                 let mut left_end = rect.left() + 48.0;
                 if self.workspace.has_open_workbook {
                     let home_active = self.workspace.show_start;
-                    let hb = Rect::from_min_size(
-                        egui::pos2(rect.left() + 38.0, rect.center().y - 13.0),
-                        Vec2::new(60.0, 26.0),
-                    );
+                    let hb = if home_active {
+                        Rect::from_min_size(
+                            egui::pos2(rect.left() + 38.0, rect.top() + 5.0),
+                            Vec2::new(62.0, rect.height() - 5.0),
+                        )
+                    } else {
+                        Rect::from_min_size(
+                            egui::pos2(rect.left() + 38.0, rect.center().y - 13.0),
+                            Vec2::new(62.0, 26.0),
+                        )
+                    };
                     let hresp = ui.interact(hb, egui::Id::new("title_home_btn"), Sense::click());
                     ui_kit::a11y_role(&hresp, "主页", egui::accesskit::Role::Tab, Some(home_active));
                     let home_hov = ui_kit::anim_hover(ctx, hresp.id.with("hov"), !home_active && hresp.hovered());
                     if home_active {
-                        if is_hc {
-                            painter.rect(
-                                hb,
-                                7.0,
-                                pal.text,
-                                Stroke::new(1.0, pal.card_border),
-                                egui::StrokeKind::Inside,
-                            );
-                        } else {
-                            painter.rect_filled(hb, 7.0, pal.page_bg);
-                        }
+                        ui_kit::paint_chrome_tab_lifted(&painter, hb, 8.0, 8.0, 0.0, pal.page_bg, chrome_tab_stroke);
                     } else {
                         let hbg = if hresp.is_pointer_button_down_on() {
                             pal.pressed
                         } else {
-                            ui_kit::lerp_color(Color32::TRANSPARENT, hover, home_hov)
+                            ui_kit::lerp_color(Color32::TRANSPARENT, tab_hover_fill, home_hov)
                         };
                         if hbg != Color32::TRANSPARENT {
                             painter.rect_filled(hb, 7.0, hbg);
                         }
                     }
                     let hic = if home_active {
-                        if is_hc { pal.page_bg } else { fg }
+                        fg
                     } else {
                         ui_kit::lerp_color(pal.text_weak, fg, home_hov)
                     };
-                    ui_kit::draw_clean_icon(
+                    let hcy = if home_active { hb.center().y + 0.5 } else { hb.center().y };
+                    ui_icons::draw_mono(
                         &painter,
-                        Rect::from_min_size(egui::pos2(hb.left() + 8.0, hb.center().y - 7.0), Vec2::splat(14.0)),
-                        0,
+                        Rect::from_center_size(egui::pos2(hb.left() + 16.0, hcy), Vec2::splat(14.0)),
+                        Icon::Home,
                         hic,
                     );
-                    ui_kit::paint_medium(&painter, egui::pos2(hb.left() + 25.0, hb.center().y), Align2::LEFT_CENTER, "主页", ui_kit::T_BODY, hic);
+                    ui_kit::paint_medium(&painter, egui::pos2(hb.left() + 27.0, hcy), Align2::LEFT_CENTER, "主页", ui_kit::T_BODY, hic);
                     ui_kit::focus_ring(ui, &hresp, hb, 7.0);
                     let tip = if home_active {
                         "返回当前已打开的工作簿"
@@ -1417,7 +1492,7 @@ impl SheetApp {
                     left_end = hb.right() + 10.0;
                 }
 
-                // 2. 右侧控件尺寸预计算：窗口三键 + 账户 + 搜索框
+                // 2. 右侧控件尺寸预计算：窗口三键 + 账户 + 搜索框（窄屏折叠为 28×26 图标按钮，不消失）
                 let user = &self.app.my_name;
                 let acc_limit = if rect.width() >= 1200.0 { 184.0 } else { 140.0 };
                 let mut name_job = egui::text::LayoutJob::simple_singleline(user.clone(), FontId::proportional(ui_kit::T_BODY), fg);
@@ -1428,8 +1503,13 @@ impl SheetApp {
                     egui::pos2(rect.right() - 46.0 * 3.0 - acc_w - 12.0, rect.center().y - 12.0),
                     Vec2::new(acc_w, 24.0),
                 );
-                let show_search = rect.width() >= 960.0 && !self.workspace.show_start;
-                let search_w = (rect.width() * 0.19).clamp(188.0, 260.0);
+                let show_search = !self.workspace.show_start;
+                let compact_search = rect.width() < 960.0;
+                let search_w = if compact_search {
+                    28.0
+                } else {
+                    (rect.width() * 0.19).clamp(188.0, 260.0)
+                };
                 let sx = acc.left() - search_w - 10.0;
                 let right_limit = if show_search { sx - 10.0 } else { acc.left() - 10.0 };
 
@@ -1765,17 +1845,20 @@ impl SheetApp {
                     ctx.data_mut(|d| d.insert_temp(doc_anim_id, anim));
 
                     let switcher_id = egui::Id::new("title_document_switcher");
+                    let switcher_pass = switcher_id.with("pass");
                     if overflow {
                         let button = Rect::from_center_size(egui::pos2(cur_x + 12.0, rect.center().y), Vec2::splat(24.0));
                         let resp = ui.interact(button, switcher_id.with("button"), Sense::click()).on_hover_text("切换工作簿");
                         ui_kit::a11y_name(&resp, "切换工作簿", true, None);
                         if resp.clicked() {
                             ui.memory_mut(|m| m.toggle_popup(switcher_id));
+                            clear_popup_pass(ctx, switcher_pass);
                         }
+                        let sw_open = ui.memory(|m| m.is_popup_open(switcher_id));
                         let sw_hov = ui_kit::anim_hover(
                             ctx,
                             resp.id.with("hov"),
-                            ui.memory(|m| m.is_popup_open(switcher_id)) || resp.hovered(),
+                            sw_open || resp.hovered(),
                         );
                         let sw_bg = ui_kit::lerp_color(Color32::TRANSPARENT, hover, sw_hov);
                         if sw_bg != Color32::TRANSPARENT {
@@ -1783,26 +1866,48 @@ impl SheetApp {
                         }
                         ui_kit::caret(ui, button.center(), fg);
                         ui_kit::focus_ring(ui, &resp, button, 5.0);
-                        egui::popup_below_widget(ui, switcher_id, &resp, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
-                            ui.set_width(260.0);
-                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                            egui::ScrollArea::vertical()
-                                .max_height(300.0)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                for (i, (_uid, title, dirty, active)) in tab_metas.iter().enumerate() {
-                                    let text = if *dirty { format!("{title}（未保存）") } else { title.clone() };
-                                    let row = egui::SelectableLabel::new(*active, &text);
-                                    if ui.add(row).on_hover_text(text).clicked() {
-                                        do_switch = Some(i);
-                                        ui.memory_mut(|m| m.close_popup());
-                                    }
-                                }
-                            });
-                        });
+                        if sw_open {
+                            let screen = ctx.screen_rect();
+                            let pop_w = 272.0;
+                            let px = button.left().clamp(screen.left() + 4.0, (screen.right() - pop_w - 4.0).max(4.0));
+                            let py = button.bottom() + 4.0;
+                            let max_h = (screen.bottom() - py - 8.0).clamp(120.0, 320.0);
+                            let mut picked_tab = false;
+                            let area = egui::Area::new(switcher_id.with("area"))
+                                .order(egui::Order::Foreground)
+                                .fixed_pos(egui::pos2(px, py))
+                                .default_size(Vec2::new(pop_w, max_h))
+                                .show(ctx, |ui| {
+                                    ui_kit::popup_frame(ui.style()).show(ui, |ui| {
+                                        ui.set_width(pop_w - 12.0);
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        ui_kit::style_list_scrollbar(ui);
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("title_doc_switcher_scroll")
+                                            .max_height(max_h - 12.0)
+                                            .auto_shrink([false, true])
+                                            .show(ui, |ui| {
+                                                for (i, (_uid, title, dirty, active)) in tab_metas.iter().enumerate() {
+                                                    let text = if *dirty { format!("{title}（未保存）") } else { title.clone() };
+                                                    if ui_kit::combo_option_row(ui, &text, *active, pop_w - 20.0).clicked() {
+                                                        do_switch = Some(i);
+                                                        picked_tab = true;
+                                                    }
+                                                }
+                                            });
+                                    });
+                                });
+                            if picked_tab || check_outside_dismiss(ctx, switcher_pass, &[button, area.response.rect]) {
+                                ui.memory_mut(|m| m.close_popup());
+                                clear_popup_pass(ctx, switcher_pass);
+                            }
+                        } else {
+                            clear_popup_pass(ctx, switcher_pass);
+                        }
                         cur_x += DOC_ACTION_SLOT;
                     } else if ui.memory(|m| m.is_popup_open(switcher_id)) {
                         ui.memory_mut(|m| m.close_popup());
+                        clear_popup_pass(ctx, switcher_pass);
                     }
                     let plus = Rect::from_min_size(egui::pos2(cur_x + 4.0, rect.center().y - 12.0), Vec2::splat(24.0));
                     if plus.right() <= right_limit {
@@ -1839,30 +1944,49 @@ impl SheetApp {
                     cur_x = rect.left() + 216.0;
                 }
 
-                // 4. 搜索框
+                // 4. 搜索框（窄屏退化为 28×26 放大镜按钮，Ctrl+Q 始终可点击）
                 if show_search {
                     let sr = Rect::from_min_size(egui::pos2(sx, rect.center().y - 13.0), Vec2::new(search_w, 26.0));
                     let search = ui.interact(sr, egui::Id::new("title_command_search"), Sense::click());
                     let search_hov = ui_kit::anim_hover(ctx, search.id.with("hov"), search.hovered());
                     let fill = if search.is_pointer_button_down_on() {
                         pal.pressed
+                    } else if compact_search {
+                        ui_kit::lerp_color(Color32::TRANSPARENT, hover, search_hov)
                     } else {
                         ui_kit::lerp_color(pal.card_bg, pal.hover, search_hov)
                     };
-                    let s_border = ui_kit::lerp_color(pal.card_border, pal.text_muted, search_hov);
-                    painter.rect(sr, 6.0, fill, Stroke::new(1.0, s_border), egui::StrokeKind::Inside);
-                    ui_icons::draw_mono(
-                        &painter,
-                        Rect::from_center_size(egui::pos2(sr.left() + 15.0, sr.center().y), Vec2::splat(13.0)),
-                        Icon::Find,
-                        pal.text_weak,
-                    );
-                    painter.text(sr.left_center() + Vec2::new(28.0, 0.0), Align2::LEFT_CENTER,
-                        "搜索命令", FontId::proportional(ui_kit::T_BODY), fg);
-                    painter.text(sr.right_center() - Vec2::new(9.0, 0.0), Align2::RIGHT_CENTER,
-                        "Ctrl+Q", FontId::proportional(ui_kit::T_SMALL), pal.text_weak);
+                    if !compact_search {
+                        let s_border = ui_kit::lerp_color(pal.card_border, pal.text_muted, search_hov);
+                        painter.rect(sr, 6.0, fill, Stroke::new(1.0, s_border), egui::StrokeKind::Inside);
+                        ui_icons::draw_mono(
+                            &painter,
+                            Rect::from_center_size(egui::pos2(sr.left() + 15.0, sr.center().y), Vec2::splat(13.0)),
+                            Icon::Find,
+                            pal.text_weak,
+                        );
+                        painter.text(sr.left_center() + Vec2::new(28.0, 0.0), Align2::LEFT_CENTER,
+                            "搜索命令", FontId::proportional(ui_kit::T_BODY), fg);
+                        painter.text(sr.right_center() - Vec2::new(9.0, 0.0), Align2::RIGHT_CENTER,
+                            "Ctrl+Q", FontId::proportional(ui_kit::T_SMALL), pal.text_weak);
+                    } else {
+                        if fill != Color32::TRANSPARENT {
+                            painter.rect_filled(sr, 6.0, fill);
+                        }
+                        ui_icons::draw_mono(
+                            &painter,
+                            Rect::from_center_size(sr.center(), Vec2::splat(14.0)),
+                            Icon::Find,
+                            ui_kit::lerp_color(pal.text_weak, fg, search_hov),
+                        );
+                    }
                     ui_kit::a11y_name(&search, "搜索命令", true, None);
                     ui_kit::focus_ring(ui, &search, sr, 6.0);
+                    let search = if compact_search {
+                        search.on_hover_text("搜索命令 (Ctrl+Q)")
+                    } else {
+                        search
+                    };
                     if search.clicked() {
                         self.chrome.palette_q.clear();
                         self.chrome.palette_open = true;

@@ -103,7 +103,7 @@ pub(crate) fn show_cf_manager(
             if state.unknown_ext {
                 ui.label(
                     egui::RichText::new(
-                        "注意：此表含本应用未建模的扩展条件格式（x14），保存会丢掉该扩展，无法无损编辑。",
+                        "注意：此表含高级扩展条件格式，保存时可能无法完整保留，请谨慎编辑。",
                     )
                     .color(theme::palette().warn_fg),
                 );
@@ -112,7 +112,9 @@ pub(crate) fn show_cf_manager(
             if state.blocks.is_empty() {
                 ui.label("当前工作表没有条件格式规则。");
             }
+            ui_kit::style_list_scrollbar(ui);
             egui::ScrollArea::vertical()
+                .id_salt("cf_mgr_scroll")
                 .max_height(420.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
@@ -177,9 +179,14 @@ pub(crate) fn show_cf_manager(
                                 }
                             });
                         }
-                        ui.separator();
+                        if bi + 1 < state.blocks.len() {
+                            ui.separator();
+                        }
                     }
                 });
+            if ui_kit::footer_close(ui, "关闭") {
+                open = false;
+            }
         });
 
     if want_new {
@@ -269,15 +276,13 @@ pub(crate) fn show_sort_warn_dialog(
                 format!("以当前选定区域排序（仅 {cur_range}）"),
             );
             ui.add_space(4.0);
-            ui.separator();
-            ui_kit::footer(ui, |ui| {
-                if ui_kit::secondary_button(ui, "取消").clicked() {
-                    open = false;
-                }
-                if ui_kit::primary_button(ui, primary_lbl).clicked() {
-                    run = true;
-                }
-            });
+            let (ok, cancel) = ui_kit::footer_ok_cancel(ui, primary_lbl, true, "取消");
+            if ok {
+                run = true;
+            }
+            if cancel {
+                open = false;
+            }
         });
     if run {
         SortWarnDialogAction::Apply
@@ -410,13 +415,13 @@ pub(crate) fn show_data_dialog(
                             );
                             ui.horizontal(|ui| {
                                 ui.checkbox(&mut is_on, col_text);
-                                egui::ComboBox::from_id_salt(format!("ord{cid}"))
-                                    .selected_text(if is_asc { "升序" } else { "降序" })
-                                    .width(70.0)
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut is_asc, true, "升序");
-                                        ui.selectable_value(&mut is_asc, false, "降序");
-                                    });
+                                ui_kit::combo_box(
+                                    ui,
+                                    ("ord", cid),
+                                    &mut is_asc,
+                                    &[(true, "升序"), (false, "降序")],
+                                    76.0,
+                                );
                                 if ui
                                     .add_enabled(is_on && i > 0, egui::Button::new("↑").small())
                                     .clicked()
@@ -444,39 +449,46 @@ pub(crate) fn show_data_dialog(
                 }
                 ui.horizontal(|ui| {
                     ui.label("排序依据");
-                    egui::ComboBox::from_id_salt("sortmode")
-                        .selected_text(match dlg.sort_mode {
-                            1 => "中文拼音",
-                            2 => "自定义序列",
-                            3 => "中文笔画",
-                            4 => "按填充色",
-                            5 => "按字体色",
-                            6 => "按单元格图标",
-                            _ => "字典序",
-                        })
-                        .width(104.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut dlg.sort_mode, 0, "字典序");
-                            ui.selectable_value(&mut dlg.sort_mode, 1, "中文拼音");
-                            ui.selectable_value(&mut dlg.sort_mode, 2, "自定义序列");
-                            ui.selectable_value(&mut dlg.sort_mode, 3, "中文笔画")
-                                .on_hover_text(
-                                    "按 Excel 笔画排序（xlStroke）的实测顺序；表外字符退回拼音序",
-                                );
-                            ui.selectable_value(&mut dlg.sort_mode, 4, "按填充色");
-                            ui.selectable_value(&mut dlg.sort_mode, 5, "按字体色");
-                            ui.selectable_value(&mut dlg.sort_mode, 6, "按单元格图标");
-                        });
+                    let sort_mode_label = match dlg.sort_mode {
+                        1 => "中文拼音",
+                        2 => "自定义序列",
+                        3 => "中文笔画",
+                        4 => "按填充色",
+                        5 => "按字体色",
+                        6 => "按单元格图标",
+                        _ => "字典序",
+                    };
+                    let _ = ui_kit::combo_box_custom(ui, "sortmode", sort_mode_label, 112.0, |ui, close| {
+                        for (val, lbl, tip) in [
+                            (0u8, "字典序", None),
+                            (1, "中文拼音", None),
+                            (2, "自定义序列", None),
+                            (3, "中文笔画", Some("按汉字笔画数顺序排列；未收录字符自动按拼音排序")),
+                            (4, "按填充色", None),
+                            (5, "按字体色", None),
+                            (6, "按单元格图标", None),
+                        ] {
+                            let mut row = ui_kit::combo_option_row(ui, lbl, dlg.sort_mode == val, 100.0);
+                            if let Some(t) = tip {
+                                row = row.on_hover_text(t);
+                            }
+                            if row.clicked() {
+                                dlg.sort_mode = val;
+                                *close = true;
+                            }
+                        }
+                    });
                     ui.checkbox(&mut dlg.case_sensitive, "区分大小写");
                 });
                 if dlg.sort_mode == 2 {
                     ui.horizontal(|ui| {
                         ui.label("序列");
-                        ui.add(
+                        let r = ui.add(
                             egui::TextEdit::singleline(&mut dlg.custom)
                                 .desired_width(220.0)
                                 .hint_text("高,中,低"),
                         );
+                        ui_kit::autofocus(ui, &r);
                     });
                     ui.label(
                         egui::RichText::new("序列里的项按书写顺序排，不在序列里的排在后面").weak(),
@@ -519,7 +531,11 @@ pub(crate) fn show_data_dialog(
                                 let active = dlg.sort_icon.as_ref() == Some(&(set.clone(), level));
                                 let button = ui
                                     .add_sized([27., 25.], egui::Button::new("").selected(active))
-                                    .on_hover_text(format!("{set} · 第 {} 档", level + 1));
+                                    .on_hover_text(format!(
+                                        "{} · 第 {} 档",
+                                        crate::wps_menus::cf_icon_set_label(&set),
+                                        level + 1
+                                    ));
                                 icons::draw_icon(ui.painter(), button.rect, &mark);
                                 if button.clicked() {
                                     dlg.sort_icon = Some((set, level));
@@ -585,7 +601,7 @@ pub(crate) fn show_data_dialog(
                                         if active {
                                             theme::palette().accent
                                         } else {
-                                            Color32::GRAY
+                                            theme::palette().card_border
                                         },
                                     ),
                                     egui::StrokeKind::Inside,
@@ -617,7 +633,7 @@ pub(crate) fn show_data_dialog(
                                         if active {
                                             theme::palette().accent
                                         } else {
-                                            Color32::GRAY
+                                            theme::palette().card_border
                                         },
                                     ),
                                     egui::StrokeKind::Inside,
@@ -637,11 +653,12 @@ pub(crate) fn show_data_dialog(
                 if dlg.split_fixed {
                     ui.horizontal(|ui| {
                         ui.label("每列字符数");
-                        ui.add(
+                        let r = ui.add(
                             egui::TextEdit::singleline(&mut dlg.widths)
                                 .desired_width(140.0)
                                 .hint_text("10,20,15"),
                         );
+                        ui_kit::autofocus(ui, &r);
                     });
                     ui.label(
                         egui::RichText::new("从选中列左边开始按字符数切，剩余部分留在最后一列")
@@ -650,7 +667,8 @@ pub(crate) fn show_data_dialog(
                 } else {
                     ui.horizontal(|ui| {
                         ui.label("主分隔符");
-                        ui.add(egui::TextEdit::singleline(&mut dlg.delim).desired_width(48.0));
+                        let r = ui.add(egui::TextEdit::singleline(&mut dlg.delim).desired_width(48.0));
+                        ui_kit::autofocus(ui, &r);
                         ui.label("附加分隔符");
                         ui.add(
                             egui::TextEdit::singleline(&mut dlg.extra_delims)
@@ -667,10 +685,21 @@ pub(crate) fn show_data_dialog(
                             if ui.checkbox(&mut on, lbl).changed() {
                                 if on {
                                     if !dlg.delim.contains(ch) && !dlg.extra_delims.contains(ch) {
-                                        dlg.extra_delims.push(ch);
+                                        if dlg.delim.is_empty() {
+                                            dlg.delim.push(ch);
+                                        } else {
+                                            dlg.extra_delims.push(ch);
+                                        }
                                     }
                                 } else {
+                                    dlg.delim.retain(|c| c != ch);
                                     dlg.extra_delims.retain(|c| c != ch);
+                                    if dlg.delim.is_empty() {
+                                        if let Some(first) = dlg.extra_delims.chars().next() {
+                                            dlg.delim.push(first);
+                                            dlg.extra_delims.remove(0);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -707,7 +736,13 @@ pub(crate) fn show_data_dialog(
                 ui.checkbox(&mut dlg.detect_types, "识别数字/日期（前导零保留为文本）");
                 let (r1, c1, _, _) = state.sel_rect;
                 let sample = state.wb.display_cell(state.sheet_idx, r1, c1);
-                if !sample.is_empty() {
+                let has_delim = !dlg.delim.is_empty() || !dlg.extra_delims.is_empty();
+                if !dlg.split_fixed && !has_delim {
+                    ui.label(
+                        egui::RichText::new("请至少勾选或输入一个分隔符。")
+                            .color(theme::palette().warn_fg),
+                    );
+                } else if !sample.is_empty() {
                     let fixed = if dlg.split_fixed {
                         sheetcore::data_tools::parse_fixed_widths(&dlg.widths)
                     } else {
@@ -731,10 +766,16 @@ pub(crate) fn show_data_dialog(
                     );
                 }
             }
-            ui.separator();
-            // 排序/分列对话框只有一个主动作：Enter 等同「执行」（Excel 里也是这样）
-            if ui_kit::primary_button(ui, "执行").clicked() {
+            let can_run = dlg.tab == 0
+                || dlg.split_fixed
+                || !dlg.delim.is_empty()
+                || !dlg.extra_delims.is_empty();
+            let (ok, cancel) = ui_kit::footer_ok_cancel(ui, "执行", can_run, "取消");
+            if ok {
                 run = true;
+            }
+            if cancel {
+                open = false;
             }
         });
 

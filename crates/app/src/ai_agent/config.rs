@@ -49,26 +49,28 @@ impl AiExecutionMode {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Confirm => "手动",
-            Self::Auto => "Auto",
-            Self::Turbo => "Turbo",
+            Self::Auto => "自动",
+            Self::Turbo => "极速",
         }
     }
 
     #[must_use]
+    #[allow(dead_code)]
     pub const fn short_tip(self) -> &'static str {
         match self {
             Self::Confirm => "手动确认：覆盖单元格、格式/结构修改与 Python 脚本执行前逐项确认",
-            Self::Auto => "Auto 自动：表内写入、排版与不写外盘的 Python 自动执行（均支持一键撤销）；仅清空/去重/删除或向 /output 外盘导出前确认",
-            Self::Turbo => "Turbo 极速：所有表内操作与 Python 沙箱全程免确认自动执行（仍受只读挂载、/output 仅新建、保护与一键撤销约束）",
+            Self::Auto => "自动模式：表内写入、排版与不写外盘的 Python 自动执行（均支持一键撤销）；仅清空/去重/删除或向 /output 外盘导出前确认",
+            Self::Turbo => "极速模式：所有表内操作与 Python 沙箱全程免确认自动执行（仍受只读挂载、/output 仅新建、保护与一键撤销约束）",
         }
     }
 
     #[must_use]
+    #[allow(dead_code)]
     pub const fn switch_status_text(self) -> &'static str {
         match self {
-            Self::Confirm => "已切换至手动确认模式",
-            Self::Auto => "已切换至 Auto 自动模式",
-            Self::Turbo => "已切换至 Turbo 极速模式",
+            Self::Confirm => "已切换至手动模式",
+            Self::Auto => "已切换至自动模式",
+            Self::Turbo => "已切换至极速模式",
         }
     }
 }

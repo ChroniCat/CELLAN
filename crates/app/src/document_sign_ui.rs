@@ -93,42 +93,198 @@ impl SheetApp {
         let mut cancel = false;
         let mut confirm = false;
         ui_kit::window(ctx, "保存并重新签名", 520.0).open(&mut open).show(ctx, |ui| {
-            ui.label(dialog.path.display().to_string());
-            ui.label("保存本次修改后，原有整簿签名将由所选证书的签名替换。");
+            let pal = crate::theme::palette();
+            let path_text = dialog.path.display().to_string();
+            egui::Frame::NONE
+                .fill(pal.surface_subtle())
+                .stroke(egui::Stroke::new(1.0, pal.card_border))
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&path_text)
+                                .size(12.0)
+                                .color(pal.text_weak),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&path_text);
+                });
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new("保存本次修改后，原有整簿签名将由所选证书的签名替换。")
+                        .size(12.0)
+                        .color(pal.text),
+                )
+                .wrap(),
+            );
             if dialog.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("et") || e.eq_ignore_ascii_case("ett")) {
+                ui.add_space(6.0);
                 ui.checkbox(&mut dialog.use_wps_results, "仅按 WPS 当前结果签署");
-                if dialog.use_wps_results {
-                    ui.label("将保留当前公式结果和计算设置。Excel 若在打开时自动重算，可能提示签名无效。");
+                let note = if dialog.use_wps_results {
+                    "将保留当前公式结果和计算设置。Excel 若在打开时自动重算，可能提示签名无效。"
                 } else {
-                    ui.label("已安装 Excel 时会核对两者的重算结果。其他版本的 Excel 若再次重算，签名状态可能变化。");
-                }
+                    "已安装 Excel 时会核对两者的重算结果。其他版本的 Excel 若再次重算，签名状态可能变化。"
+                };
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(note)
+                            .size(11.0)
+                            .color(pal.text_weak),
+                    )
+                    .wrap(),
+                );
             }
+            ui.add_space(8.0);
             ui.separator();
+            ui.add_space(8.0);
             if dialog.loading.is_some() {
-                ui.label("正在读取当前用户的签名证书…");
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        egui::RichText::new("正在读取当前用户的签名证书…")
+                            .size(12.0)
+                            .color(pal.text_weak),
+                    );
+                });
             } else if let Some(error) = &dialog.error {
-                ui.label(error);
+                ui_kit::state_banner(ui, ui_kit::StateKind::Error, "证书读取失败", error);
             } else if dialog.certificates.is_empty() {
-                ui.label("未找到可用的 RSA 文档签名证书。请确认 Windows 当前用户的“个人”证书库中有有效证书及其私钥，然后刷新。");
+                ui_kit::state_banner(
+                    ui,
+                    ui_kit::StateKind::Warn,
+                    "未找到可用签名证书",
+                    "请确认 Windows 当前用户的「个人」证书库中有有效 RSA 文档签名证书及其私钥，然后点击刷新。",
+                );
             } else {
                 egui::ScrollArea::vertical()
+                    .id_salt("resign_cert_list")
                     .max_height(240.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                    for (index, cert) in dialog.certificates.iter().enumerate() {
-                        ui.radio_value(&mut dialog.selected, Some(index), &cert.subject);
-                        ui.small(format!("有效期至 {}　指纹 {}", cert.expires, cert.thumbprint));
-                    }
-                });
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        for (index, cert) in dialog.certificates.iter().enumerate() {
+                            let selected = dialog.selected == Some(index);
+                            let card_id = ui.make_persistent_id(("resign_cert_card", index));
+                            let prev_hov =
+                                ctx.data(|d| d.get_temp::<bool>(card_id).unwrap_or(false));
+                            let fill = if selected {
+                                pal.accent_tint
+                            } else if prev_hov {
+                                pal.hover
+                            } else {
+                                pal.card_bg
+                            };
+                            let stroke = if selected {
+                                egui::Stroke::new(1.5, pal.accent)
+                            } else {
+                                egui::Stroke::new(1.0, pal.card_border)
+                            };
+                            let meta = format!(
+                                "有效期至 {}  ·  指纹 {}",
+                                cert.expires, cert.thumbprint
+                            );
+                            let card_resp = egui::Frame::NONE
+                                .fill(fill)
+                                .stroke(stroke)
+                                .corner_radius(6.0)
+                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        let (r_rect, _) = ui.allocate_exact_size(
+                                            egui::Vec2::splat(16.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        let rc = r_rect.center();
+                                        ui.painter().circle_stroke(
+                                            rc,
+                                            6.5,
+                                            egui::Stroke::new(
+                                                if selected { 1.5 } else { 1.0 },
+                                                if selected { pal.accent } else { pal.text_muted },
+                                            ),
+                                        );
+                                        if selected {
+                                            ui.painter().circle_filled(rc, 3.5, pal.accent);
+                                        }
+                                        ui.add_space(4.0);
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 2.0;
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&cert.subject)
+                                                        .font(ui_kit::medium_in(ctx, 13.0))
+                                                        .color(pal.text),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&meta)
+                                                        .size(11.0)
+                                                        .color(pal.text_weak),
+                                                )
+                                                .truncate(),
+                                            );
+                                        });
+                                    });
+                                })
+                                .response;
+                            let hit =
+                                ui.interact(card_resp.rect, card_id, egui::Sense::click());
+                            let is_hov = hit.hovered();
+                            if is_hov != prev_hov {
+                                ctx.data_mut(|d| d.insert_temp(card_id, is_hov));
+                                ctx.request_repaint();
+                            }
+                            if is_hov {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            ui_kit::focus_ring(ui, &hit, card_resp.rect, 6.0);
+                            let tip = format!(
+                                "{}\n有效期至 {}\n指纹 {}",
+                                cert.subject, cert.expires, cert.thumbprint
+                            );
+                            if hit.on_hover_text(tip).clicked() {
+                                dialog.selected = Some(index);
+                            }
+                        }
+                    });
             }
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.add_enabled(dialog.loading.is_none(), egui::Button::new("刷新证书")).clicked() {
-                    dialog.refresh();
-                }
-                cancel = ui.button("取消").clicked();
-                confirm = ui.add_enabled(dialog.selected.is_some(), egui::Button::new("确认签名并保存")).clicked();
-            });
+            let can_refresh = dialog.loading.is_none();
+            let can_confirm = dialog.selected.is_some();
+            let mut do_refresh = false;
+            ui_kit::footer_split(
+                ui,
+                |ui| {
+                    ui.add_enabled_ui(can_refresh, |ui| {
+                        if ui_kit::secondary_button(ui, "刷新证书").clicked() {
+                            do_refresh = true;
+                        }
+                    });
+                },
+                |ui| {
+                    if ui_kit::secondary_button(ui, "取消").clicked() {
+                        cancel = true;
+                    }
+                    let ok_resp = ui.add_enabled_ui(can_confirm, |ui| {
+                        ui_kit::primary_button(ui, "确认签名并保存")
+                    });
+                    ok_resp
+                        .response
+                        .on_disabled_hover_text("请先选择用于重新签名的证书");
+                    if ok_resp.inner.clicked() {
+                        confirm = true;
+                    }
+                },
+            );
+            if do_refresh {
+                dialog.refresh();
+            }
         });
         if cancel || !open {
             self.cancel_resign(dialog.uid);

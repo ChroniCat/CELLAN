@@ -357,6 +357,7 @@ pub(crate) trait FramePipelineHost {
     fn poll_ai(&mut self, ctx: &egui::Context);
     fn open_any(&mut self, path: PathBuf);
     fn recovery_dialog(&mut self, ctx: &egui::Context);
+    fn enforce_sidebar_slots(&mut self) -> bool;
     fn draw_ai_panel(&mut self, ctx: &egui::Context);
     fn draw_comments_panel(&mut self, ctx: &egui::Context);
     fn draw_pivot_sidebar(&mut self, ctx: &egui::Context);
@@ -1558,7 +1559,11 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                     Color32::from_rgb(180, 192, 208)
                 };
                 let off_col = ui_kit::lerp_color(off_idle, off_hov, hov_t);
-                let on_col = ui_kit::lerp_color(ribbon_pal.accent, ribbon_pal.accent_hover, hov_t);
+                let on_col = if delegated {
+                    ribbon_pal.text_muted
+                } else {
+                    ui_kit::lerp_color(ribbon_pal.accent, ribbon_pal.accent_hover, hov_t)
+                };
                 let track_col = ui_kit::lerp_color(off_col, on_col, on_t);
                 tab_ui.painter().rect_filled(as_pill, 8.0, track_col);
                 if ribbon_pal.theme == theme::AppTheme::HighContrast && !pill_on {
@@ -1578,13 +1583,20 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                 tab_ui
                     .painter()
                     .circle_filled(egui::pos2(kx, as_pill.center().y), 5.5, knob_col);
+                if delegated {
+                    ui_kit::draw_padlock(
+                        tab_ui.painter(),
+                        Rect::from_center_size(egui::pos2(as_pill.left() + 8.0, as_pill.center().y), Vec2::splat(9.0)),
+                        Color32::WHITE,
+                    );
+                }
                 if full.width() >= 1120.0 {
                     tab_ui.painter().text(
                         egui::pos2(as_pill.right() + 5.0, as_r.center().y),
                         Align2::LEFT_CENTER,
-                        "自动保存",
+                        if delegated { "宿主管理" } else { "自动保存" },
                         FontId::proportional(11.0),
-                        ribbon_pal.text,
+                        if delegated { ribbon_pal.text_weak } else { ribbon_pal.text },
                     );
                 }
                 let hover_tip = if delegated {
@@ -1834,18 +1846,18 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                 egui::Shape::rect_filled(
                                     cmt_resp.rect,
                                     4.0,
-                                    Color32::from_rgba_unmultiplied(30, 64, 175, 22),
+                                    if ribbon_dark {
+                                        ribbon_pal.info_bg
+                                    } else {
+                                        ribbon_pal.accent_tint
+                                    },
                                 ),
                             );
                         }
                         if cmt_resp.clicked() {
                             host.toggle_comments_panel();
                         }
-                        let ai_tint = if ribbon_dark {
-                            ribbon_pal.info_fg
-                        } else {
-                            ui_kit::BRAND_NAVY
-                        };
+                        let ai_tint = ribbon_pal.brand_ink();
                         let ai_bg = ui.painter().add(egui::Shape::Noop);
                         let ai_resp = ui_kit::labeled_tint(
                             ui,
@@ -1861,11 +1873,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                 egui::Shape::rect_filled(
                                     ai_resp.rect,
                                     4.0,
-                                    if ribbon_dark {
-                                        ribbon_pal.info_bg
-                                    } else {
-                                        Color32::from_rgba_unmultiplied(30, 64, 175, 22)
-                                    },
+                                    ribbon_pal.info_bg,
                                 ),
                             );
                         }
@@ -1959,37 +1967,70 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
             let fw_pal = theme::palette();
             egui::TopBottomPanel::top("fw_assist_bar")
                 .show_separator_line(false)
-                .exact_height(30.0)
+                .exact_height(36.0)
                 .frame(egui::Frame::NONE.fill(fw_pal.warn_bg))
                 .show(ctx, |ui| {
                     let r = ui.max_rect();
                     ui.painter().line_segment(
                         [r.left_bottom(), r.right_bottom()],
-                        Stroke::new(1.0_f32, fw_pal.warn_fg.gamma_multiply(0.55)),
+                        Stroke::new(1.0_f32, fw_pal.warn_border()),
                     );
-                    ui.horizontal_centered(|ui| {
-                        ui.add_space(12.0);
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "检测到「{peer_who}」正尝试实时协同此文件，但被本机 Windows 防火墙拦截："
-                            ))
-                            .size(12.0)
-                            .color(fw_pal.warn_fg),
-                        );
-                        ui.add_space(8.0);
-                        if ui_kit::primary_button(ui, "一键放行协作端口").clicked() {
-                            host.open_firewall_port();
-                        }
-                        ui.add_space(6.0);
-                        if ui_kit::secondary_button(ui, "暂不提示").clicked() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(10.0);
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if ui
+                            .add_sized(
+                                [76.0, 24.0],
+                                egui::Button::new(
+                                    egui::RichText::new("暂不提示")
+                                        .size(12.0)
+                                        .color(fw_pal.text),
+                                )
+                                .fill(fw_pal.card_bg)
+                                .stroke(Stroke::new(1.0_f32, fw_pal.card_border))
+                                .corner_radius(5.0),
+                            )
+                            .clicked()
+                        {
                             host.ctx_mut().doc.collab.fw_blocked_peer = None;
                         }
+                        if ui
+                            .add_sized(
+                                [124.0, 24.0],
+                                egui::Button::new(
+                                    egui::RichText::new("一键放行协作端口")
+                                        .font(ui_kit::medium_in(ui.ctx(), 12.0))
+                                        .color(fw_pal.on_accent()),
+                                )
+                                .fill(fw_pal.accent)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(5.0),
+                            )
+                            .clicked()
+                        {
+                            host.open_firewall_port();
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add_space(12.0);
+                            let msg = format!(
+                                "检测到「{peer_who}」正尝试实时协同此文件，但被本机 Windows 防火墙拦截"
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&msg)
+                                        .size(12.0)
+                                        .color(fw_pal.warn_fg),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&msg);
+                        });
                     });
                 });
         }
     }
 
-    // ---- 编辑栏：名称框 + ×/✓/fx + 输入行（34px 全宽通栏，与下方工作表画布无缝对齐） ----
+    // ---- 编辑栏：可调宽名称框 + ×/✓/fx + 可调高多行滚动输入行（34..220px 通栏） ----
     let mut fx_grid_preview: Option<FxGridPreview> = None;
     let show_fx = {
         let r = host.ctx();
@@ -1998,10 +2039,11 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
     if show_fx {
         let fx_pal = theme::palette();
         let fx_card_h = if host.ctx().editor.fx_expanded {
-            82.0
+            host.ctx().editor.fx_bar_height.clamp(60.0, 220.0)
         } else {
             ui_kit::FX_H
         };
+        let nb_w = host.ctx().editor.name_box_w.clamp(72.0, 260.0);
         egui::TopBottomPanel::top("formula")
             .show_separator_line(false)
             .exact_height(fx_card_h)
@@ -2034,10 +2076,9 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                     };
                     host.ctx_mut().editor.name_buf = next_name;
                 }
-                // Keep the name field quiet until it is being edited; the chevron remains visible at rest.
                 let nb = Rect::from_min_size(
                     egui::pos2(rect.left() + 8.0, rect.top() + 5.0),
-                    Vec2::new(96.0, 24.0),
+                    Vec2::new(nb_w, 24.0),
                 );
                 let name_hot = ui.rect_contains_pointer(nb);
                 let name_edit_now = host.ctx().editor.name_edit;
@@ -2048,15 +2089,18 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                     ui_kit::anim_hover(ctx, egui::Id::new("name_box_hov"), name_hot && !name_active);
                 if name_active {
                     let stroke = if name_edit_now {
-                        fx_pal.accent
+                        Stroke::new(1.5_f32, fx_pal.accent)
                     } else {
-                        fx_pal.card_border
+                        Stroke::new(1.0_f32, fx_pal.card_border)
                     };
-                    painter.rect(nb, 4.0, fx_pal.grid_bg, Stroke::new(1.0_f32, stroke), egui::StrokeKind::Inside);
-                } else if name_hov_t > 0.0 {
+                    painter.rect(nb, 4.0, fx_pal.grid_bg, stroke, egui::StrokeKind::Inside);
+                } else {
                     let fill = ui_kit::lerp_color(Color32::TRANSPARENT, fx_pal.hover, name_hov_t);
-                    let stroke =
-                        ui_kit::lerp_color(Color32::TRANSPARENT, fx_pal.card_border, name_hov_t);
+                    let stroke = ui_kit::lerp_color(
+                        fx_pal.chrome_separator(),
+                        fx_pal.card_border,
+                        name_hov_t,
+                    );
                     painter.rect(nb, 4.0, fill, Stroke::new(1.0_f32, stroke), egui::StrokeKind::Inside);
                 }
                 let inner = Rect::from_min_max(
@@ -2085,6 +2129,8 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                 }
                 if nb_resp.gained_focus() {
                     host.ctx_mut().editor.name_edit = true;
+                    let len = host.ctx().editor.name_buf.chars().count();
+                    sync_text_edit_cursor(ui.ctx(), nb_resp.id, (0, len));
                 }
                 if nb_resp.lost_focus() {
                     let enter = ui.input(|i| i.key_pressed(Key::Enter));
@@ -2170,20 +2216,38 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                     }
                 }
 
-                // 名称框与 × ✓ fx 之间、按钮与输入行之间的 1px 细分隔线
+                // 名称框与 × ✓ fx 之间（可拖动调宽）、按钮与输入行之间的通高 1px 细分隔线
+                let nb_split_x = nb.right() + 7.0;
+                let nb_split_rect = Rect::from_min_max(
+                    egui::pos2(nb_split_x - 3.5, rect.top() + 4.0),
+                    egui::pos2(nb_split_x + 3.5, rect.bottom() - 4.0),
+                );
+                let nb_split_resp = ui
+                    .interact(nb_split_rect, egui::Id::new("name_box_splitter"), Sense::drag())
+                    .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+                if nb_split_resp.dragged() {
+                    let st = host.ctx_mut();
+                    st.editor.name_box_w = (st.editor.name_box_w + nb_split_resp.drag_delta().x)
+                        .clamp(72.0, (rect.width() * 0.35).clamp(140.0, 260.0));
+                }
                 let div_stroke = Stroke::new(1.0_f32, fx_pal.chrome_separator());
-                let fx_left = rect.left() + 118.0;
+                let nb_div_stroke = if nb_split_resp.hovered() || nb_split_resp.dragged() {
+                    Stroke::new(1.5_f32, fx_pal.accent)
+                } else {
+                    div_stroke
+                };
+                let fx_left = nb_split_x + 7.0;
                 painter.vline(
-                    nb.right() + 7.0,
-                    (rect.top() + 8.0)..=(rect.top() + 26.0),
-                    div_stroke,
+                    nb_split_x,
+                    (rect.top() + 6.0)..=(rect.bottom() - 6.0),
+                    nb_div_stroke,
                 );
                 painter.vline(
                     fx_left + 81.0,
-                    (rect.top() + 8.0)..=(rect.top() + 26.0),
+                    (rect.top() + 6.0)..=(rect.bottom() - 6.0),
                     div_stroke,
                 );
-                // × ✓ fx（常驻三键，居中对齐 34px 通栏）
+                // × ✓ fx（常驻三键，编辑态下 ×/✓ 呈现柔和语义着色以明确可点击）
                 let mut commit = false;
                 let mut commit_adv: Option<(i32, i32)> = Some((1, 0));
                 let mut commit_fill_sel = false;
@@ -2216,10 +2280,17 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                     );
                     let hov_t =
                         ui_kit::anim_hover(ctx, resp.id.with("hov"), active && resp.hovered());
+                    let idle_tint = if editing && *kind == "cancel" {
+                        fx_pal.err_bg.gamma_multiply(0.55)
+                    } else if editing && *kind == "ok" {
+                        fx_pal.accent_tint.gamma_multiply(0.75)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
                     let bg = if active && resp.is_pointer_button_down_on() {
                         fx_pal.pressed
                     } else {
-                        ui_kit::lerp_color(Color32::TRANSPARENT, fx_pal.hover, hov_t)
+                        ui_kit::lerp_color(idle_tint, fx_pal.hover, hov_t)
                     };
                     if bg != Color32::TRANSPARENT {
                         painter.rect_filled(b, 4.0, bg);
@@ -2231,11 +2302,13 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                     };
                     let col = if !active {
                         fx_pal.text_muted
+                    } else if editing && (*kind == "cancel" || *kind == "ok") {
+                        hot_col
                     } else {
                         ui_kit::lerp_color(fx_pal.text_weak, hot_col, hov_t)
                     };
                     let cc = b.center();
-                    let st = Stroke::new(1.2_f32, col);
+                    let st = Stroke::new(1.25_f32, col);
                     match *kind {
                         "cancel" => {
                             let d = 3.5;
@@ -2263,8 +2336,8 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         ),
                     }
                     let label = match *kind {
-                        "cancel" => "取消输入",
-                        "ok" => "确认输入",
+                        "cancel" => "取消输入 (Esc)",
+                        "ok" => "确认输入（原地提交）",
                         _ => "插入函数",
                     };
                     ui_kit::a11y_name(&resp, label, active, None);
@@ -2273,7 +2346,10 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                     if resp.clicked() {
                         match *kind {
                             "cancel" => cancel = true,
-                            "ok" => commit = true,
+                            "ok" => {
+                                commit = true;
+                                commit_adv = None;
+                            }
                             _ => fx_click = true,
                         }
                     }
@@ -2338,12 +2414,15 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         .as_ref()
                         .is_some_and(|ed| ed.spot == EditSpot::FormulaBar)
                 {
-                    let border = if fx_pal.theme == theme::AppTheme::HighContrast {
-                        Stroke::new(1.5_f32, fx_pal.text)
-                    } else {
-                        Stroke::NONE
-                    };
-                    painter.rect(ed_rect, 3.0, fx_pal.hover, border, egui::StrokeKind::Inside);
+                    let border = Stroke::new(
+                        1.5_f32,
+                        if fx_pal.theme == theme::AppTheme::HighContrast {
+                            fx_pal.text
+                        } else {
+                            fx_pal.accent
+                        },
+                    );
+                    painter.rect(ed_rect, 4.0, fx_pal.card_bg, border, egui::StrokeKind::Inside);
                 }
                 if let Some(holder) = &locked_by_other {
                     painter.rect(
@@ -2693,10 +2772,16 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                 }
                             }
                             if let Some(ed) = st.editing.as_mut() {
+                                let use_multiline =
+                                    st.editor.fx_expanded || ed.buf.contains('\n');
                                 let mut child = ui.new_child(
                                     egui::UiBuilder::new()
-                                        .max_rect(ed_rect)
-                                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                                        .max_rect(ed_rect.shrink2(Vec2::new(4.0, 1.0)))
+                                        .layout(if use_multiline {
+                                            egui::Layout::top_down(egui::Align::Min)
+                                        } else {
+                                            egui::Layout::left_to_right(egui::Align::Center)
+                                        }),
                                 );
                                 let layout_caret = egui::TextEdit::load_state(ui.ctx(), fx_id)
                                     .and_then(|s| s.cursor.char_range())
@@ -2744,26 +2829,34 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                         ));
                                         g
                                     };
-                                let use_multiline =
-                                    st.editor.fx_expanded || ed.buf.contains('\n');
                                 let mut buffer =
                                     rich_edit::RunBuffer::new(&mut ed.buf, &ed.rich);
                                 let te = if use_multiline {
-                                    child.add_sized(
-                                        Vec2::new(ed_rect.width(), ed_rect.height()),
-                                        egui::TextEdit::multiline(&mut buffer)
-                                            .id(fx_id)
-                                            .frame(false)
-                                            .desired_rows(3)
-                                            .return_key(Some(egui::KeyboardShortcut::new(
-                                                egui::Modifiers::ALT,
-                                                Key::Enter,
-                                            )))
-                                            .layouter(&mut layouter),
-                                    )
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("fx_multiline_scroll")
+                                        .max_height((ed_rect.height() - 2.0).max(20.0))
+                                        .auto_shrink([false, false])
+                                        .show(&mut child, |ui| {
+                                            ui.add_sized(
+                                                Vec2::new(
+                                                    ui.available_width().max(40.0),
+                                                    (ed_rect.height() - 4.0).max(20.0),
+                                                ),
+                                                egui::TextEdit::multiline(&mut buffer)
+                                                    .id(fx_id)
+                                                    .frame(false)
+                                                    .desired_rows(3)
+                                                    .return_key(Some(egui::KeyboardShortcut::new(
+                                                        egui::Modifiers::ALT,
+                                                        Key::Enter,
+                                                    )))
+                                                    .layouter(&mut layouter),
+                                            )
+                                        })
+                                        .inner
                                 } else {
                                     child.add_sized(
-                                        Vec2::new(ed_rect.width(), 24.0),
+                                        Vec2::new((ed_rect.width() - 8.0).max(40.0), 24.0),
                                         egui::TextEdit::singleline(&mut buffer)
                                             .id(fx_id)
                                             .frame(false)
@@ -3122,6 +3215,36 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                     // Excel 的 fx 打开插入函数向导；不在这里直接抢编辑栏焦点。
                     host.open_fn_wizard();
                 }
+                // 编辑栏底部可拖动调高热区（34..=220px）
+                let fx_resize_rect = Rect::from_min_max(
+                    egui::pos2(rect.left(), rect.bottom() - 3.5),
+                    egui::pos2(rect.right(), rect.bottom() + 1.5),
+                );
+                let fx_rs = ui
+                    .interact(fx_resize_rect, egui::Id::new("fx_bar_vsplit"), Sense::drag())
+                    .on_hover_cursor(egui::CursorIcon::ResizeVertical);
+                if fx_rs.hovered() || fx_rs.dragged() {
+                    painter.hline(
+                        rect.x_range(),
+                        rect.bottom() - 0.5,
+                        Stroke::new(1.5_f32, fx_pal.accent),
+                    );
+                }
+                if fx_rs.dragged() {
+                    let st = host.ctx_mut();
+                    let base = if st.editor.fx_expanded {
+                        st.editor.fx_bar_height
+                    } else {
+                        ui_kit::FX_H
+                    };
+                    let next = (base + fx_rs.drag_delta().y).clamp(ui_kit::FX_H, 220.0);
+                    if next <= ui_kit::FX_H + 8.0 {
+                        st.editor.fx_expanded = false;
+                    } else {
+                        st.editor.fx_expanded = true;
+                        st.editor.fx_bar_height = next;
+                    }
+                }
                 ui.allocate_rect(rect, Sense::hover());
             });
     }
@@ -3240,14 +3363,16 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                     if zresp.on_hover_text("点击回到 100%").clicked() {
                         host.set_zoom(1.0);
                     }
-                    // 从右往左布局，让百分比紧邻缩放控件。
+                    // 从右往左布局，让百分比紧邻缩放控件；超窄屏下折叠滑杆仅保留 - / % / +。
                     let z_now = host.ctx().doc.view.zoom;
                     if zoom_step_button(ui, true, z_now < 4.0).clicked() {
                         host.set_zoom(z_now + 0.1);
                     }
-                    let mut zoom = host.ctx().doc.view.zoom;
-                    if zoom_bar(ui, &mut zoom) {
-                        host.set_zoom_interactive(zoom, ui.ctx());
+                    if bar.width() >= 680.0 {
+                        let mut zoom = host.ctx().doc.view.zoom;
+                        if zoom_bar(ui, &mut zoom) {
+                            host.set_zoom_interactive(zoom, ui.ctx());
+                        }
                     }
                     let z_now = host.ctx().doc.view.zoom;
                     if zoom_step_button(ui, false, z_now > 0.1).clicked() {
@@ -3296,13 +3421,23 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                         st.app.prefs.theme = (st.app.prefs.theme + 1) % 4;
                         st.app.prefs.save();
                     }
-                    ui.add_space(6.0);
-                    // 三个视图按钮（紧凑 28×20，选中态采用柔和主题绿胶囊）
-                    let (vr, _) = ui.allocate_exact_size(Vec2::new(78.0, 20.0), Sense::hover());
-                    for (i, tip) in ["普通", "页面布局", "分页预览"].iter().enumerate() {
+                    ui.add_space(4.0);
+                    let (sep_t, _) = ui.allocate_exact_size(Vec2::new(1.0, 12.0), Sense::hover());
+                    ui.painter().rect_filled(sep_t, 0.0, status_pal.chrome_separator());
+                    ui.add_space(4.0);
+                    // 三个视图按钮（统一 18px 高度 + ui_icons 矢量图标）
+                    let (vr, _) = ui.allocate_exact_size(Vec2::new(72.0, 18.0), Sense::hover());
+                    for (i, (tip, ic)) in [
+                        ("普通", Icon::NormalView),
+                        ("页面布局", Icon::PageLayout),
+                        ("分页预览", Icon::PageBreak),
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
                         let b = Rect::from_min_size(
-                            egui::pos2(vr.left() + i as f32 * 26.0, vr.top()),
-                            Vec2::new(26.0, 20.0),
+                            egui::pos2(vr.left() + i as f32 * 24.0, vr.top()),
+                            Vec2::new(24.0, 18.0),
                         );
                         let resp = ui.interact(b, egui::Id::new(("viewbtn", i)), Sense::click());
                         let on = host.ctx().doc.view.view_mode == i as u8;
@@ -3319,55 +3454,19 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                         );
                         let fill = ui_kit::lerp_color(hov_bg, status_pal.accent_tint, v_on);
                         if fill != Color32::TRANSPARENT {
-                            ui.painter()
-                                .rect_filled(b.shrink2(Vec2::new(1.0, 2.0)), 3.0, fill);
+                            ui.painter().rect_filled(b.shrink(1.0), 3.0, fill);
                         }
                         let col = ui_kit::lerp_color(
                             ui_kit::lerp_color(status_pal.text_weak, status_pal.text, v_hov),
                             status_pal.accent,
                             v_on,
                         );
-                        let st = Stroke::new(1.2_f32, col);
-                        // Excel 的三个视图图标：普通（行头竖条）、页面布局（页边距）、
-                        // 分页预览（右三分之一填色）
-                        let inner = Rect::from_center_size(b.center(), Vec2::new(13.0, 11.0));
-                        ui.painter()
-                            .rect_stroke(inner, 0.5, st, egui::StrokeKind::Inside);
-                        match i {
-                            0 => {
-                                ui.painter().rect_filled(
-                                    Rect::from_min_size(
-                                        inner.min + Vec2::new(0.6, 0.6),
-                                        Vec2::new(2.6, inner.height() - 1.2),
-                                    ),
-                                    0.0,
-                                    col.gamma_multiply(0.45),
-                                );
-                            }
-                            1 => {
-                                ui.painter().rect_stroke(
-                                    inner.shrink(2.2),
-                                    0.0,
-                                    Stroke::new(1.0_f32, col.gamma_multiply(0.55)),
-                                    egui::StrokeKind::Inside,
-                                );
-                            }
-                            _ => {
-                                let x = inner.left() + inner.width() * 0.62;
-                                ui.painter().rect_filled(
-                                    Rect::from_min_max(
-                                        egui::pos2(x, inner.top() + 0.6),
-                                        egui::pos2(inner.right() - 0.6, inner.bottom() - 0.6),
-                                    ),
-                                    0.0,
-                                    col.gamma_multiply(0.3),
-                                );
-                                ui.painter().line_segment(
-                                    [egui::pos2(x, inner.top()), egui::pos2(x, inner.bottom())],
-                                    st,
-                                );
-                            }
-                        }
+                        ui_icons::draw_mono(
+                            ui.painter(),
+                            Rect::from_center_size(b.center(), Vec2::splat(13.0)),
+                            *ic,
+                            col,
+                        );
                         ui_kit::a11y_name(&resp, tip, true, Some(on));
                         ui_kit::focus_ring(ui, &resp, b, 3.0);
                         let resp = resp.on_hover_text(*tip);
@@ -3392,12 +3491,12 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                             }
                         }
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
                     let (sep_v, _) = ui.allocate_exact_size(Vec2::new(1.0, 12.0), Sense::hover());
-                    ui.painter().rect_filled(sep_v, 0.0, status_pal.card_border);
-                    ui.add_space(6.0);
+                    ui.painter().rect_filled(sep_v, 0.0, status_pal.chrome_separator());
+                    ui.add_space(4.0);
                     let spot_on = host.ctx().app.prefs.spotlight;
-                    let compact = bar.width() < 760.0;
+                    let compact = bar.width() < 860.0;
                     let (sb_r, sb_resp) = ui.allocate_exact_size(
                         Vec2::new(if compact { 22.0 } else { 58.0 }, 18.0),
                         Sense::click(),
@@ -3452,7 +3551,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                         );
                     }
                     if sb_resp
-                        .on_hover_text("WPS 阅读聚光灯：高亮当前行与当前列")
+                        .on_hover_text("阅读聚光灯：高亮当前行与当前列")
                         .clicked()
                     {
                         host.toggle_spotlight();
@@ -3695,10 +3794,11 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                                 host.ensure_visible();
                             }
                         }
-                        // 消息区：Excel 只在刚操作完显示提示，几秒后淡出；
-                        // 常驻一行「已打开并重算完成…」会像调试日志。
+                        // 后台粘贴进度提示始终独立可见（不依赖 8s 瞬态状态文本计时器）
+                        host.show_queued_paste(ui);
+                        // 消息区：非致命提示 8 秒后自动淡出，并安排定点唤醒；致命错误常驻并以 err_fg 高亮。
                         let now_t = ui.input(|i| i.time);
-                        let (show_msg, status_text) = {
+                        let (show_msg, sticky_err, status_text, dismiss_after) = {
                             let st = host.ctx_mut();
                             if *st.status != st.app.status_seen {
                                 st.app.status_seen = st.status.clone();
@@ -3708,22 +3808,30 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                                 || st.status.contains("错误")
                                 || st.status.contains("无法")
                                 || st.status.contains("冲突");
+                            let elapsed = (now_t - st.app.status_at).max(0.0);
                             let show = !st.status.is_empty()
                                 && *st.status != "就绪"
-                                && (sticky || now_t - st.app.status_at < 8.0);
-                            (show, show.then(|| st.status.clone()))
+                                && (sticky || elapsed < 8.0);
+                            let rem = (!sticky && show).then(|| (8.05 - elapsed).max(0.1));
+                            (show, sticky, show.then(|| st.status.clone()), rem)
                         };
+                        if let Some(sec) = dismiss_after {
+                            ctx.request_repaint_after(Duration::from_secs_f64(sec));
+                        }
                         if show_msg && ui.cursor().left() + 18.0 < left_rect.right() {
                             ui.add_space(6.0);
                             let max_width = (left_rect.right() - ui.cursor().left()).max(1.0);
-                            host.show_queued_paste(ui);
                             if let Some(txt) = status_text {
                                 ui.add_sized(
                                     [max_width, 18.0],
                                     egui::Label::new(
                                         egui::RichText::new(&txt)
                                             .size(11.0)
-                                            .color(status_pal.text_weak),
+                                            .color(if sticky_err {
+                                                status_pal.err_fg
+                                            } else {
+                                                status_pal.text_weak
+                                            }),
                                     )
                                     .truncate()
                                     .halign(egui::Align::Min),
@@ -3770,6 +3878,9 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
             }
         }
     }
+    // 侧边栏双开互斥仲裁：全应用仅允许「AI 助手」+ 最多 1 个其他侧边栏同时展开
+    let dual_sidebars_open = host.enforce_sidebar_slots();
+    ui_kit::set_side_panel_dual_open(ctx, dual_sidebars_open);
     let mut to_open: Option<PathBuf> = None;
     let mut close_tree = false;
     let show_tree = {
@@ -3792,7 +3903,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
     if let Some(p) = to_open {
         host.open_any(p);
     }
-    if !host.ctx().app.backstage {
+    if !host.ctx().workspace.show_start && !host.ctx().app.backstage {
         host.recovery_dialog(ctx);
         host.ctx_mut().app.version_history.show(ctx);
     }
@@ -4190,7 +4301,7 @@ pub(crate) fn update_phase6_overlays_probes_and_repaint_schedule(
                     );
                     let icon_rect =
                         Rect::from_min_size(egui::pos2(cx + 8.0, cy + 8.0), Vec2::splat(sz));
-                    ui_icons::draw_excel(&p, icon_rect, *icon, Color32::from_gray(70), true);
+                    ui_icons::draw_excel(&p, icon_rect, *icon, theme::palette().text, true);
                     p.text(
                         egui::pos2(cx + 8.0 + sz + 6.0, cy + 8.0),
                         Align2::LEFT_TOP,
@@ -4260,7 +4371,7 @@ pub(crate) fn update_phase6_overlays_probes_and_repaint_schedule(
     // UI-29.3：加载/重算遮罩（保留顶部标题栏可切标签/关窗，显示真实字节百分比、转换阶段，并支持点击取消或按 Esc 取消）。
     {
         let st = host.ctx_mut();
-        if st.tasks.busy && st.tasks.open_rx.is_some() {
+        if st.tasks.busy && (st.tasks.open_rx.is_some() || st.tasks.recalc_total.is_some()) {
             if let Some(label) = st.tasks.open_label.clone() {
                 let secs = st
                     .tasks

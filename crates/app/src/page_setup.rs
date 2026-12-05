@@ -102,21 +102,23 @@ impl SheetApp {
             .open(&mut open)
             .resizable(false)
             .show(ctx, |ui| {
+                ui_kit::style_list_scrollbar(ui);
                 egui::ScrollArea::vertical()
+                    .id_salt("page_setup_scroll")
                     .max_height(560.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                     dlg_section(ui, "纸张与方向");
                     ui.horizontal(|ui| {
                         let paper = draft.paper_label().to_string();
-                        egui::ComboBox::from_id_salt("page_paper")
-                            .selected_text(paper)
-                            .width(196.0)
-                            .show_ui(ui, |ui| {
-                                for &(code, name) in sheetcore::page::PAPER_SIZES {
-                                    ui.selectable_value(&mut draft.paper, code, name);
+                        let _ = ui_kit::combo_box_custom(ui, "page_paper", &paper, 196.0, |ui, close| {
+                            for &(code, name) in sheetcore::page::PAPER_SIZES {
+                                if ui_kit::combo_option_row(ui, name, draft.paper == code, 184.0).clicked() {
+                                    draft.paper = code;
+                                    *close = true;
                                 }
-                            });
+                            }
+                        });
                         ui.selectable_value(&mut draft.landscape, false, "纵向");
                         ui.selectable_value(&mut draft.landscape, true, "横向");
                     });
@@ -307,19 +309,18 @@ impl SheetApp {
                     ui.horizontal(|ui| {
                         ui.label("打印机");
                         let text = if printer.is_empty() { "系统默认".to_string() } else { printer.clone() };
-                        egui::ComboBox::from_id_salt("page_printer")
-                            .selected_text(text)
-                            .width(300.0)
-                            .show_ui(ui, |ui| {
-                                if ui.selectable_label(printer.is_empty(), "系统默认").clicked() {
-                                    printer.clear();
+                        let _ = ui_kit::combo_box_custom(ui, "page_printer", &text, 300.0, |ui, close| {
+                            if ui_kit::combo_option_row(ui, "系统默认", printer.is_empty(), 288.0).clicked() {
+                                printer.clear();
+                                *close = true;
+                            }
+                            for p in &printers {
+                                if ui_kit::combo_option_row(ui, p, &printer == p, 288.0).clicked() {
+                                    printer = p.clone();
+                                    *close = true;
                                 }
-                                for p in &printers {
-                                    if ui.selectable_label(&printer == p, p).clicked() {
-                                        printer = p.clone();
-                                    }
-                                }
-                            });
+                            }
+                        });
                         if ui.button("刷新").clicked() {
                             self.dialogs.page_setup.page_setup_printers.clear();
                             self.refresh_printers();
@@ -338,25 +339,30 @@ impl SheetApp {
                         }
                     });
                     ui.label(format!("当前分页：共 {total_pages} 页"));
-                    ui.horizontal(|ui| {
-                        if ui.button("导出 PDF…").clicked() {
+                });
+                let mut ok_left = false;
+                ui_kit::footer_split(
+                    ui,
+                    |ui| {
+                        if ui_kit::secondary_button(ui, "打印…").clicked() {
+                            do_print = true;
+                            ok_left = true;
+                        }
+                        if ui_kit::secondary_button(ui, "导出 PDF…").clicked() {
                             do_export = true;
+                            ok_left = true;
+                        }
+                    },
+                    |ui| {
+                        if ui_kit::secondary_button(ui, "取消").clicked() {
+                            cancel = true;
+                        }
+                        if ui_kit::primary_button(ui, "确定").clicked() {
                             ok = true;
                         }
-                    });
-                });
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
-                        cancel = true;
-                    }
-                    if ui_kit::secondary_button(ui, "打印…").clicked() {
-                        do_print = true;
-                        ok = true;
-                    }
-                    if ui_kit::primary_button(ui, "确定").clicked() {
-                        ok = true;
-                    }
-                });
+                    },
+                );
+                ok |= ok_left;
             });
 
         self.dialogs.page_setup.page_setup_draft = draft;

@@ -127,6 +127,64 @@ fn draw_zone_chip_menu(
     }
 }
 
+fn draw_clamped_chip_popup(
+    ui: &mut egui::Ui,
+    menu_id: egui::Id,
+    anchor: egui::Rect,
+    add_contents: impl FnOnce(&mut egui::Ui, &mut bool),
+) {
+    let pass_id = menu_id.with("pass");
+    if !ui.memory(|m| m.is_popup_open(menu_id)) {
+        crate::ui_kit::clear_popup_dismiss_pass(ui.ctx(), pass_id);
+        return;
+    }
+    let screen = ui.ctx().screen_rect();
+    let pop_w = 152.0_f32.min((screen.width() - 16.0).max(120.0));
+    let last_h = ui
+        .ctx()
+        .data(|d| d.get_temp::<f32>(menu_id.with("h")))
+        .unwrap_or(180.0);
+    let pos_x = anchor
+        .left()
+        .clamp(screen.left() + 4.0, (screen.right() - pop_w - 4.0).max(screen.left() + 4.0));
+    let below_space = screen.bottom() - anchor.bottom() - 8.0;
+    let pos_y = if below_space < last_h && anchor.top() - screen.top() > below_space {
+        (anchor.top() - last_h - 3.0).max(screen.top() + 4.0)
+    } else {
+        (anchor.bottom() + 3.0).min((screen.bottom() - last_h - 4.0).max(screen.top() + 4.0))
+    };
+    let mut close_now = false;
+    let area = egui::Area::new(menu_id)
+        .order(egui::Order::Tooltip)
+        .fixed_pos(egui::pos2(pos_x, pos_y))
+        .constrain(true)
+        .show(ui.ctx(), |ui| {
+            crate::ui_kit::popup_frame(ui.style()).show(ui, |ui| {
+                ui.set_min_width((pop_w - 12.0).max(120.0));
+                add_contents(ui, &mut close_now);
+            });
+        });
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(menu_id.with("h"), area.response.rect.height()));
+    if close_now
+        || crate::ui_kit::should_dismiss_popup(ui.ctx(), pass_id, &[anchor, area.response.rect])
+    {
+        ui.memory_mut(|m| m.close_popup());
+        crate::ui_kit::clear_popup_dismiss_pass(ui.ctx(), pass_id);
+    }
+}
+
+fn chip_caret_button(ui: &mut egui::Ui, color: egui::Color32, tip: &str) -> egui::Response {
+    let pal = theme::palette();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(16.0, 18.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter().rect_filled(rect, 3.0, pal.hover);
+    }
+    crate::ui_kit::caret(ui, rect.center(), color);
+    resp.on_hover_text(tip)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_zone_chip(
     ui: &mut egui::Ui,
@@ -176,29 +234,32 @@ pub(super) fn draw_zone_chip(
                     action = ChipAct::Remove;
                 }
                 let menu_id = ui.make_persistent_id(("pivot_chip_menu", zone as u8, index, col));
-                let drop_btn = ui
-                    .add(
-                        egui::Button::new(egui::RichText::new("▾").size(10.5).color(pal.text_weak))
-                            .frame(false),
-                    )
-                    .on_hover_text(if zone == PivotZone::Value {
-                        "值字段菜单（设置 / 移动 / 移除）"
-                    } else {
-                        "字段菜单（设置 / 移动 / 移除）"
-                    });
+                let tip = if zone == PivotZone::Value {
+                    "值字段菜单（设置 / 移动 / 移除）"
+                } else {
+                    "字段菜单（设置 / 移动 / 移除）"
+                };
+                let drop_btn = chip_caret_button(ui, pal.text_weak, tip);
                 if drop_btn.clicked() {
+                    let was_open = ui.memory(|m| m.is_popup_open(menu_id));
                     ui.memory_mut(|m| m.toggle_popup(menu_id));
+                    if !was_open {
+                        crate::ui_kit::clear_popup_dismiss_pass(ui.ctx(), menu_id.with("pass"));
+                    }
                 }
-                egui::popup_below_widget(
-                    ui,
-                    menu_id,
-                    &drop_btn,
-                    egui::PopupCloseBehavior::CloseOnClickOutside,
-                    |ui| {
-                        ui.set_min_width(136.0);
-                        draw_zone_chip_menu(ui, &mut action, placement, payload, (zone, index, count));
-                    },
-                );
+                draw_clamped_chip_popup(ui, menu_id, drop_btn.rect, |ui, close_now| {
+                    let had_place = placement.is_some();
+                    draw_zone_chip_menu(
+                        ui,
+                        &mut action,
+                        &mut *placement,
+                        payload,
+                        (zone, index, count),
+                    );
+                    if !matches!(action, ChipAct::None) || (!had_place && placement.is_some()) {
+                        *close_now = true;
+                    }
+                });
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let label = ui.add_sized(
                         [ui.available_width(), ui.spacing().interact_size.y],
@@ -282,25 +343,21 @@ pub(super) fn draw_values_virtual_chip(
             let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
             ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let menu_id = ui.make_persistent_id(("pivot_val_virtual_menu", zone as u8, visual_index));
-                let drop_btn = ui
-                    .add(
-                        egui::Button::new(egui::RichText::new("▾").size(10.5).color(pal.accent))
-                            .frame(false),
-                    )
-                    .on_hover_text("移动 Σ 值位置（行 / 列 / 排序）");
+                let drop_btn = chip_caret_button(ui, pal.accent, "移动 Σ 值位置（行 / 列 / 排序）");
                 if drop_btn.clicked() {
+                    let was_open = ui.memory(|m| m.is_popup_open(menu_id));
                     ui.memory_mut(|m| m.toggle_popup(menu_id));
+                    if !was_open {
+                        crate::ui_kit::clear_popup_dismiss_pass(ui.ctx(), menu_id.with("pass"));
+                    }
                 }
-                egui::popup_below_widget(
-                    ui,
-                    menu_id,
-                    &drop_btn,
-                    egui::PopupCloseBehavior::CloseOnClickOutside,
-                    |ui| {
-                        ui.set_min_width(136.0);
-                        draw_menu(ui, placement);
-                    },
-                );
+                draw_clamped_chip_popup(ui, menu_id, drop_btn.rect, |ui, close_now| {
+                    let had_place = placement.is_some();
+                    draw_menu(ui, &mut *placement);
+                    if !had_place && placement.is_some() {
+                        *close_now = true;
+                    }
+                });
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let label = ui.add_sized(
                         [ui.available_width(), ui.spacing().interact_size.y],

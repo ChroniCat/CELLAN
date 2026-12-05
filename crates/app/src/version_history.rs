@@ -28,12 +28,91 @@ struct SheetPreview {
 #[derive(Default)]
 pub(super) struct HistoryPanel {
     source: PathBuf,
-    open: bool,
+    pub(crate) open: bool,
     versions: Vec<timeline::Version>,
     password: Option<(timeline::Version, String)>,
     preview: Vec<SheetPreview>,
+    previewing_stamp: Option<String>,
+    preview_gen: u64,
+    needs_reload: bool,
     message: String,
+    message_is_error: bool,
     task: Option<Receiver<Result<Response, String>>>,
+}
+
+fn format_snapshot_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn compact_history_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    subtle: bool,
+    active: bool,
+) -> egui::Response {
+    let pal = crate::theme::palette();
+    let font = if active {
+        crate::ui_kit::medium_in(ui.ctx(), crate::ui_kit::T_BODY)
+    } else {
+        egui::FontId::proportional(crate::ui_kit::T_BODY)
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, egui::Color32::PLACEHOLDER);
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::Vec2::new((galley.size().x + 20.0).max(58.0), 26.0),
+        egui::Sense::click(),
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let hov_t = crate::ui_kit::anim_hover(ui.ctx(), resp.id.with("vh_btn"), resp.hovered());
+    let (fill, border, ink) = if active {
+        (
+            crate::ui_kit::lerp_color(pal.accent_tint, pal.hover, hov_t * 0.4),
+            pal.accent,
+            pal.accent,
+        )
+    } else if subtle {
+        (
+            if resp.is_pointer_button_down_on() {
+                pal.pressed
+            } else {
+                crate::ui_kit::lerp_color(pal.surface_subtle(), pal.hover, hov_t)
+            },
+            crate::ui_kit::lerp_color(pal.chrome_separator(), pal.card_border, hov_t),
+            crate::ui_kit::lerp_color(pal.text_weak, pal.text, hov_t),
+        )
+    } else {
+        (
+            if resp.is_pointer_button_down_on() {
+                pal.pressed
+            } else {
+                crate::ui_kit::lerp_color(pal.card_bg, pal.hover, hov_t)
+            },
+            crate::ui_kit::lerp_color(pal.card_border, pal.accent, hov_t * 0.7),
+            pal.text,
+        )
+    };
+    ui.painter().rect(
+        rect,
+        5.0,
+        fill,
+        egui::Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    let pos = egui::Align2::CENTER_CENTER
+        .anchor_size(rect.center(), galley.size())
+        .min;
+    ui.painter().galley_with_override_text_color(pos, galley, ink);
+    crate::ui_kit::focus_ring(ui, &resp, rect, 5.0);
+    resp
 }
 
 impl HistoryPanel {
@@ -46,6 +125,7 @@ impl HistoryPanel {
         let wake = ctx.clone();
         self.task = Some(rx);
         self.message.clear();
+        self.message_is_error = false;
         std::thread::spawn(move || {
             let result = run().map_err(|e| format!("{e:#}"));
             let _ = tx.send(result);
@@ -66,6 +146,37 @@ impl HistoryPanel {
         });
     }
 
+    pub(crate) fn sync_source_path(&mut self, active_path: Option<&Path>) {
+        if !self.open {
+            return;
+        }
+        let changed = match active_path {
+            Some(p) => self.source.as_path() != p,
+            None => !self.source.as_os_str().is_empty(),
+        };
+        if !changed {
+            return;
+        }
+        self.versions.clear();
+        self.password = None;
+        self.preview.clear();
+        self.previewing_stamp = None;
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        self.message.clear();
+        self.message_is_error = false;
+        self.task = None;
+        match active_path {
+            Some(p) => {
+                self.source = p.to_path_buf();
+                self.needs_reload = true;
+            }
+            None => {
+                self.source.clear();
+                self.needs_reload = false;
+            }
+        }
+    }
+
     fn preview(
         &mut self,
         ctx: &egui::Context,
@@ -74,6 +185,7 @@ impl HistoryPanel {
     ) {
         let original = self.source.clone();
         self.preview.clear();
+        self.previewing_stamp = Some(version.stamp.clone());
         self.background(ctx, move || {
             version.preview(&original, |path| {
                 let book = if sheetcore::crypto::needs_password(path) {
@@ -133,15 +245,34 @@ impl HistoryPanel {
             Ok(Response::Preview(sheets)) => {
                 self.password = None;
                 self.preview = sheets;
+                self.preview_gen = self.preview_gen.wrapping_add(1);
             }
-            Ok(Response::Saved(path)) => self.message = format!("副本已保存到 {}", path.display()),
-            Err(e) => self.message = e,
+            Ok(Response::Saved(path)) => {
+                self.message = format!("副本已保存到 {}", path.display());
+                self.message_is_error = false;
+            }
+            Err(e) => {
+                self.message = e;
+                self.message_is_error = true;
+                if self.preview.is_empty() {
+                    self.previewing_stamp = None;
+                }
+            }
         }
     }
 
     pub fn show(&mut self, ctx: &egui::Context) {
         if !self.open {
             return;
+        }
+        if self.needs_reload && !self.source.as_os_str().is_empty() {
+            self.needs_reload = false;
+            if let Some(root) = storage_root() {
+                let path = self.source.clone();
+                self.background(ctx, move || {
+                    Ok(Response::List(timeline::list(&root, &path)?))
+                });
+            }
         }
         self.poll();
         let pal = crate::theme::palette();
@@ -180,13 +311,16 @@ impl HistoryPanel {
                         if crate::ui_kit::close_icon_button(ui, "关闭版本历史").clicked() {
                             close_panel = true;
                         }
-                        ui.add_enabled_ui(self.task.is_none(), |ui| {
-                            if crate::ui_kit::pill(ui, "刷新", "重新扫描当前工作簿的本地留存版本")
-                                .clicked()
-                            {
-                                refresh = true;
-                            }
-                        });
+                        ui.add_enabled_ui(
+                            self.task.is_none() && !self.source.as_os_str().is_empty(),
+                            |ui| {
+                                if crate::ui_kit::pill(ui, "刷新", "重新扫描当前工作簿的本地留存版本")
+                                    .clicked()
+                                {
+                                    refresh = true;
+                                }
+                            },
+                        );
                     },
                 );
 
@@ -227,12 +361,20 @@ impl HistoryPanel {
                                         let cw = (avail_w - 26.0).max(60.0);
                                         ui.set_width(cw);
                                         ui.spacing_mut().item_spacing.y = 5.0;
-                                        let file_name = self
-                                            .source
-                                            .file_name()
-                                            .unwrap_or_default()
-                                            .to_string_lossy()
-                                            .into_owned();
+                                        let file_name = if self.source.as_os_str().is_empty() {
+                                            "当前工作簿尚未保存".to_string()
+                                        } else {
+                                            self.source
+                                                .file_name()
+                                                .unwrap_or_default()
+                                                .to_string_lossy()
+                                                .into_owned()
+                                        };
+                                        let hover_path = if self.source.as_os_str().is_empty() {
+                                            "请先保存工作簿，之后保存时将自动留存本地版本快照".to_string()
+                                        } else {
+                                            self.source.display().to_string()
+                                        };
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 8.0;
                                             let (ir, _) = ui.allocate_exact_size(
@@ -264,7 +406,7 @@ impl HistoryPanel {
                                                 )
                                                 .truncate(),
                                             )
-                                            .on_hover_text(self.source.display().to_string());
+                                            .on_hover_text(hover_path);
                                         });
                                         ui.add(
                                             egui::Label::new(
@@ -282,31 +424,88 @@ impl HistoryPanel {
                                                 ui.spinner();
                                                 ui.label(
                                                     egui::RichText::new("正在读取历史版本…")
-                                                        .size(11.5)
+                                                        .size(11.0)
                                                         .color(pal.text_weak),
                                                 );
                                             });
                                         }
                                         if !self.message.is_empty() {
+                                            let (msg_bg, msg_border, msg_fg) =
+                                                if self.message_is_error {
+                                                    (pal.err_bg, pal.err_border(), pal.err_fg)
+                                                } else {
+                                                    (pal.info_bg, pal.info_border(), pal.brand_ink())
+                                                };
+                                            let mut dismiss_msg = false;
                                             egui::Frame::NONE
-                                                .fill(pal.info_bg)
-                                                .stroke(egui::Stroke::new(
-                                                    1.0_f32,
-                                                    pal.info_border(),
-                                                ))
+                                                .fill(msg_bg)
+                                                .stroke(egui::Stroke::new(1.0_f32, msg_border))
                                                 .corner_radius(6.0)
                                                 .inner_margin(egui::Margin::symmetric(8, 5))
                                                 .show(ui, |ui| {
                                                     ui.set_width((cw - 18.0).max(48.0));
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            egui::RichText::new(&self.message)
-                                                                .size(11.5)
-                                                                .color(pal.brand_ink()),
-                                                        )
-                                                        .wrap(),
-                                                    );
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                                        let text_w =
+                                                            (ui.available_width() - 24.0).max(40.0);
+                                                        ui.allocate_ui_with_layout(
+                                                            egui::Vec2::new(text_w, 0.0),
+                                                            egui::Layout::top_down(
+                                                                egui::Align::Min,
+                                                            ),
+                                                            |ui| {
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(
+                                                                            &self.message,
+                                                                        )
+                                                                        .size(11.0)
+                                                                        .color(msg_fg),
+                                                                    )
+                                                                    .wrap(),
+                                                                );
+                                                            },
+                                                        );
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                let (xr, xresp) =
+                                                                    ui.allocate_exact_size(
+                                                                        egui::Vec2::splat(18.0),
+                                                                        egui::Sense::click(),
+                                                                    );
+                                                                if xresp.hovered() {
+                                                                    ui.ctx().set_cursor_icon(
+                                                                        egui::CursorIcon::PointingHand,
+                                                                    );
+                                                                    ui.painter().rect_filled(
+                                                                        xr,
+                                                                        4.0,
+                                                                        msg_fg.gamma_multiply(0.14),
+                                                                    );
+                                                                }
+                                                                crate::ui_icons::draw_mono(
+                                                                    ui.painter(),
+                                                                    xr.shrink(2.0),
+                                                                    crate::ui_icons::Icon::Close,
+                                                                    msg_fg,
+                                                                );
+                                                                if xresp
+                                                                    .on_hover_text("关闭提示")
+                                                                    .clicked()
+                                                                {
+                                                                    dismiss_msg = true;
+                                                                }
+                                                            },
+                                                        );
+                                                    });
                                                 });
+                                            if dismiss_msg {
+                                                self.message.clear();
+                                                self.message_is_error = false;
+                                            }
                                         }
                                     });
 
@@ -327,15 +526,26 @@ impl HistoryPanel {
                                                     .font(crate::ui_kit::medium_in(ui.ctx(), 12.0))
                                                     .color(pal.warn_fg),
                                             );
-                                            let r = ui.add(
-                                                egui::TextEdit::singleline(pw)
-                                                    .password(true)
-                                                    .hint_text("输入打开密码")
-                                                    .desired_width(cw),
+                                            let r = crate::ui_kit::password_input(
+                                                ui,
+                                                "version_history_pw",
+                                                pw,
+                                                "输入工作簿密码",
                                             );
-                                            if crate::ui_kit::primary_button(ui, "解密预览")
+                                            let ime_composing = ctx.input(|i| {
+                                                i.events.iter().any(|e| {
+                                                    matches!(
+                                                        e,
+                                                        egui::Event::Ime(
+                                                            egui::ImeEvent::Preedit(s)
+                                                        ) if !s.is_empty()
+                                                    )
+                                                })
+                                            });
+                                            if compact_history_button(ui, "解密预览", false, true)
                                                 .clicked()
-                                                || (r.lost_focus()
+                                                || (!ime_composing
+                                                    && r.lost_focus()
                                                     && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                                             {
                                                 preview = Some((
@@ -354,33 +564,71 @@ impl HistoryPanel {
                                             .stroke(egui::Stroke::new(1.0_f32, pal.card_border))
                                             .corner_radius(10.0)
                                             .shadow(crate::ui_kit::card_shadow(pal, 5, 1))
-                                            .inner_margin(egui::Margin::symmetric(14, 18))
+                                            .inner_margin(egui::Margin::symmetric(14, 20))
                                             .show(ui, |ui| {
                                                 ui.set_width((avail_w - 30.0).max(60.0));
                                                 ui.vertical_centered(|ui| {
-                                                    ui.spacing_mut().item_spacing.y = 6.0;
+                                                    ui.spacing_mut().item_spacing.y = 8.0;
+                                                    let (br, _) = ui.allocate_exact_size(
+                                                        egui::Vec2::splat(38.0),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    ui.painter().rect(
+                                                        br,
+                                                        10.0,
+                                                        pal.info_bg,
+                                                        egui::Stroke::new(
+                                                            1.0_f32,
+                                                            pal.info_border(),
+                                                        ),
+                                                        egui::StrokeKind::Inside,
+                                                    );
+                                                    crate::ui_icons::draw_excel(
+                                                        ui.painter(),
+                                                        br.shrink(9.0),
+                                                        crate::ui_icons::Icon::Revision,
+                                                        pal.brand_ink(),
+                                                        true,
+                                                    );
                                                     ui.label(
                                                         egui::RichText::new("当前没有已留存的版本")
                                                             .font(crate::ui_kit::medium_in(
                                                                 ui.ctx(),
-                                                                13.0,
+                                                                14.0,
                                                             ))
                                                             .color(pal.text),
                                                     );
-                                                    ui.label(
-                                                        egui::RichText::new(
-                                                            "下次保存或自动保存后将在此显示历史快照。",
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(
+                                                                if self.source.as_os_str().is_empty()
+                                                                {
+                                                                    "当前工作簿尚未保存到本地，保存后即可在此查看历史快照。"
+                                                                } else {
+                                                                    "下次保存或自动保存后将在此显示历史快照。"
+                                                                },
+                                                            )
+                                                            .size(11.0)
+                                                            .color(pal.text_weak),
                                                         )
-                                                        .size(11.5)
-                                                        .color(pal.text_weak),
+                                                        .wrap(),
                                                     );
                                                 });
                                             });
                                     } else {
                                         for (vi, version) in self.versions.iter().enumerate() {
+                                            let is_previewing = self.previewing_stamp.as_deref()
+                                                == Some(version.stamp.as_str());
                                             egui::Frame::NONE
                                                 .fill(pal.card_bg)
-                                                .stroke(egui::Stroke::new(1.0_f32, pal.card_border))
+                                                .stroke(egui::Stroke::new(
+                                                    if is_previewing { 1.5_f32 } else { 1.0_f32 },
+                                                    if is_previewing {
+                                                        pal.accent
+                                                    } else {
+                                                        pal.card_border
+                                                    },
+                                                ))
                                                 .corner_radius(9.0)
                                                 .shadow(crate::ui_kit::card_shadow(pal, 4, 1))
                                                 .inner_margin(egui::Margin::symmetric(11, 9))
@@ -394,20 +642,20 @@ impl HistoryPanel {
                                                             egui::RichText::new(&version.stamp)
                                                                 .font(crate::ui_kit::medium_in(
                                                                     ui.ctx(),
-                                                                    12.5,
+                                                                    12.0,
                                                                 ))
                                                                 .color(pal.text),
                                                         );
                                                         if vi == 0 {
                                                             let g = ui.painter().layout_no_wrap(
                                                                 "最新".into(),
-                                                                egui::FontId::proportional(10.0),
+                                                                egui::FontId::proportional(11.0),
                                                                 pal.accent,
                                                             );
                                                             let (pr, _) = ui.allocate_exact_size(
                                                                 egui::Vec2::new(
                                                                     g.size().x + 10.0,
-                                                                    17.0,
+                                                                    18.0,
                                                                 ),
                                                                 egui::Sense::hover(),
                                                             );
@@ -425,8 +673,34 @@ impl HistoryPanel {
                                                                 pr.center(),
                                                                 egui::Align2::CENTER_CENTER,
                                                                 "最新",
-                                                                egui::FontId::proportional(10.0),
+                                                                egui::FontId::proportional(11.0),
                                                                 pal.accent,
+                                                            );
+                                                        }
+                                                        if is_previewing {
+                                                            let g = ui.painter().layout_no_wrap(
+                                                                "预览中".into(),
+                                                                egui::FontId::proportional(11.0),
+                                                                pal.on_accent(),
+                                                            );
+                                                            let (pr, _) = ui.allocate_exact_size(
+                                                                egui::Vec2::new(
+                                                                    g.size().x + 10.0,
+                                                                    18.0,
+                                                                ),
+                                                                egui::Sense::hover(),
+                                                            );
+                                                            ui.painter().rect_filled(
+                                                                pr,
+                                                                4.0,
+                                                                pal.accent,
+                                                            );
+                                                            ui.painter().text(
+                                                                pr.center(),
+                                                                egui::Align2::CENTER_CENTER,
+                                                                "预览中",
+                                                                egui::FontId::proportional(11.0),
+                                                                pal.on_accent(),
                                                             );
                                                         }
                                                         ui.with_layout(
@@ -434,9 +708,8 @@ impl HistoryPanel {
                                                                 egui::Align::Center,
                                                             ),
                                                             |ui| {
-                                                                let sz_lbl = format!(
-                                                                    "{:.1} KB",
-                                                                    version.bytes as f64 / 1024.0
+                                                                let sz_lbl = format_snapshot_size(
+                                                                    version.bytes as u64,
                                                                 );
                                                                 ui.label(
                                                                     egui::RichText::new(sz_lbl)
@@ -448,9 +721,11 @@ impl HistoryPanel {
                                                     });
                                                     ui.horizontal(|ui| {
                                                         ui.spacing_mut().item_spacing.x = 6.0;
-                                                        if crate::ui_kit::primary_button(
+                                                        if compact_history_button(
                                                             ui,
                                                             "预览",
+                                                            false,
+                                                            is_previewing,
                                                         )
                                                         .clicked()
                                                         {
@@ -458,9 +733,14 @@ impl HistoryPanel {
                                                                 Some((version.clone(), None));
                                                             self.password = None;
                                                         }
-                                                        if crate::ui_kit::secondary_button(
+                                                        if compact_history_button(
                                                             ui,
-                                                            "另存副本",
+                                                            "另存为",
+                                                            true,
+                                                            false,
+                                                        )
+                                                        .on_hover_text(
+                                                            "将该历史快照另存为独立工作簿副本",
                                                         )
                                                         .clicked()
                                                         {
@@ -499,18 +779,38 @@ impl HistoryPanel {
                                                     for (i, sheet) in
                                                         self.preview.iter().enumerate()
                                                     {
-                                                        ui.collapsing(&sheet.name, |ui| {
-                                                            egui::Grid::new(("version_sheet", i))
-                                                                .striped(true)
-                                                                .show(ui, |ui| {
-                                                                    for row in &sheet.sample {
-                                                                        for cell in row {
-                                                                            ui.label(cell);
+                                                        egui::CollapsingHeader::new(&sheet.name)
+                                                            .id_salt((
+                                                                "version_sheet_hdr",
+                                                                self.preview_gen,
+                                                                i,
+                                                            ))
+                                                            .default_open(i == 0)
+                                                            .show(ui, |ui| {
+                                                                if sheet.sample.is_empty() {
+                                                                    ui.label(
+                                                                        egui::RichText::new(
+                                                                            "（空工作表）",
+                                                                        )
+                                                                        .size(11.0)
+                                                                        .color(pal.text_weak),
+                                                                    );
+                                                                } else {
+                                                                    egui::Grid::new((
+                                                                        "version_sheet",
+                                                                        i,
+                                                                    ))
+                                                                    .striped(true)
+                                                                    .show(ui, |ui| {
+                                                                        for row in &sheet.sample {
+                                                                            for cell in row {
+                                                                                ui.label(cell);
+                                                                            }
+                                                                            ui.end_row();
                                                                         }
-                                                                        ui.end_row();
-                                                                    }
-                                                                });
-                                                        });
+                                                                    });
+                                                                }
+                                                            });
                                                     }
                                                 });
                                         });
@@ -574,6 +874,9 @@ fn warning(uid: u64, tasks: &mut crate::DocumentTasks) -> Option<NoticeBanner> {
 
 impl SheetApp {
     pub(super) fn poll_history_warnings(&mut self) {
+        self.app
+            .version_history
+            .sync_source_path(self.wb.path.as_deref());
         if let Some(notice) = warning(self.doc_uid, &mut self.tasks) {
             self.set_notice(notice);
         }

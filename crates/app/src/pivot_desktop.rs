@@ -677,11 +677,7 @@ impl DesktopState {
         ui.horizontal(|ui| {
             ui.heading("数据透视表字段");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(egui::Button::new("×").frame(false))
-                    .on_hover_text("关闭字段列表")
-                    .clicked()
-                {
+                if crate::ui_kit::close_icon_button(ui, "关闭字段列表").clicked() {
                     self.open = false;
                 }
             });
@@ -713,39 +709,69 @@ impl DesktopState {
                 }
             });
         ui.separator();
-        egui::ComboBox::from_label("操作")
-            .selected_text(self.op.caption())
-            .show_ui(ui, |ui| {
-                for op in [
-                    Operation::Refresh,
-                    Operation::Layout,
-                    Operation::Drill,
-                    Operation::Slicer,
-                    Operation::Timeline,
-                    Operation::Chart,
-                ] {
-                    ui.selectable_value(&mut self.op, op, op.caption());
-                }
-                if !pivot.controls.is_empty() {
-                    ui.selectable_value(
-                        &mut self.op,
-                        Operation::Filter,
-                        Operation::Filter.caption(),
-                    );
-                }
-            });
+        ui.horizontal(|ui| {
+            ui.label("操作");
+            let mut picked_op: Option<Operation> = None;
+            crate::ui_kit::combo_box_custom(
+                ui,
+                "pivot_desktop_op",
+                self.op.caption(),
+                200.0,
+                |ui, close| {
+                    for op in [
+                        Operation::Refresh,
+                        Operation::Layout,
+                        Operation::Drill,
+                        Operation::Slicer,
+                        Operation::Timeline,
+                        Operation::Chart,
+                    ] {
+                        if crate::ui_kit::combo_option_row(ui, op.caption(), self.op == op, 188.0)
+                            .clicked()
+                        {
+                            picked_op = Some(op);
+                            *close = true;
+                        }
+                    }
+                    if !pivot.controls.is_empty()
+                        && crate::ui_kit::combo_option_row(
+                            ui,
+                            Operation::Filter.caption(),
+                            self.op == Operation::Filter,
+                            188.0,
+                        )
+                        .clicked()
+                    {
+                        picked_op = Some(Operation::Filter);
+                        *close = true;
+                    }
+                },
+            );
+            if let Some(op) = picked_op {
+                self.op = op;
+            }
+        });
         if self.op == Operation::Filter {
             self.show_filter(ui, pivot);
         }
         if self.op == Operation::Layout {
-            let labels = ["移出报表", "行", "列", "筛选器", "值"];
-            egui::ComboBox::from_label("字段位置")
-                .selected_text(labels[self.orientation as usize])
-                .show_ui(ui, |ui| {
-                    for (i, label) in labels.into_iter().enumerate() {
-                        ui.selectable_value(&mut self.orientation, i as i32, label);
-                    }
-                });
+            let labels: [(i32, &str); 5] = [
+                (0, "移出报表"),
+                (1, "行"),
+                (2, "列"),
+                (3, "筛选器"),
+                (4, "值"),
+            ];
+            ui.horizontal(|ui| {
+                ui.label("字段位置");
+                crate::ui_kit::combo_box(
+                    ui,
+                    "pivot_desktop_orientation",
+                    &mut self.orientation,
+                    &labels,
+                    148.0,
+                );
+            });
         }
         if self.op.needs_field() && !self.field.is_empty() {
             ui.label(&self.field);

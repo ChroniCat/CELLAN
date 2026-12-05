@@ -289,18 +289,14 @@ impl SheetApp {
                         None => "正在计算重复行数…".to_string(),
                     }
                 });
-                ui.separator();
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
-                        open = false;
-                    }
-                    if ui
-                        .add_enabled(!chosen.is_empty(), egui::Button::new("执行"))
-                        .clicked()
-                    {
-                        run = true;
-                    }
-                });
+                let (ok_clicked, cancel_clicked) =
+                    ui_kit::footer_ok_cancel(ui, "执行", !chosen.is_empty(), "取消");
+                if ok_clicked {
+                    run = true;
+                }
+                if cancel_clicked {
+                    open = false;
+                }
             });
         if run {
             let chosen_now: Vec<u32> = (c1..=c2)
@@ -322,11 +318,12 @@ impl SheetApp {
             .resizable(false)
             .show(ctx, |ui| {
                 ui_kit::field(ui, "数据区域", |ui| {
-                    ui.add(
+                    let r = ui.add(
                         egui::TextEdit::singleline(&mut d.range)
-                            .desired_width(290.0)
+                            .desired_width(ui.available_width())
                             .hint_text("A1:B13（时间列+数值列）或 A1:A13"),
                     );
+                    ui_kit::autofocus(ui, &r);
                 });
                 ui_kit::field(ui, "预测期数", |ui| {
                     let mut v = d.periods as f64;
@@ -357,17 +354,17 @@ impl SheetApp {
                     ui.label(
                         egui::RichText::new(&d.msg)
                             .size(11.0)
-                            .color(egui::Color32::from_rgb(192, 0, 0)),
+                            .color(theme::palette().err_fg),
                     );
                 }
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
-                        open = false;
-                    }
-                    if ui_kit::primary_button(ui, "创建").clicked() {
-                        ok = true;
-                    }
-                });
+                let (ok_clicked, cancel_clicked) =
+                    ui_kit::footer_ok_cancel(ui, "创建", true, "取消");
+                if ok_clicked {
+                    ok = true;
+                }
+                if cancel_clicked {
+                    open = false;
+                }
             });
         if ok {
             match self.forecast_run_opts(&d.range, d.periods.max(1), d.season_len, d.confidence) {
@@ -392,11 +389,12 @@ impl SheetApp {
             .resizable(false)
             .show(ctx, |ui| {
                 ui_kit::field(ui, "区域", |ui| {
-                    ui.add(
+                    let r = ui.add(
                         egui::TextEdit::singleline(&mut d.range)
-                            .desired_width(300.0)
+                            .desired_width(ui.available_width())
                             .hint_text("A1:C20（含表头）"),
                     );
+                    ui_kit::autofocus(ui, &r);
                 });
                 ui_kit::field(ui, "分组列", |ui| {
                     ui.add(
@@ -406,22 +404,20 @@ impl SheetApp {
                     );
                 });
                 ui_kit::field(ui, "汇总方式", |ui| {
-                    egui::ComboBox::from_id_salt("sub_fn")
-                        .selected_text(d.funcs.label())
-                        .width(120.0)
-                        .show_ui(ui, |ui| {
-                            for f in [
-                                sheetcore::subtotal::SubFn::Sum,
-                                sheetcore::subtotal::SubFn::Average,
-                                sheetcore::subtotal::SubFn::Count,
-                                sheetcore::subtotal::SubFn::Max,
-                                sheetcore::subtotal::SubFn::Min,
-                            ] {
-                                if ui.selectable_label(d.funcs == f, f.label()).clicked() {
-                                    d.funcs = f;
-                                }
+                    ui_kit::combo_box_custom(ui, "sub_fn", d.funcs.label(), 132.0, |ui, close| {
+                        for f in [
+                            sheetcore::subtotal::SubFn::Sum,
+                            sheetcore::subtotal::SubFn::Average,
+                            sheetcore::subtotal::SubFn::Count,
+                            sheetcore::subtotal::SubFn::Max,
+                            sheetcore::subtotal::SubFn::Min,
+                        ] {
+                            if ui_kit::combo_option_row(ui, f.label(), d.funcs == f, 120.0).clicked() {
+                                d.funcs = f;
+                                *close = true;
                             }
-                        });
+                        }
+                    });
                 });
                 ui_kit::field(ui, "汇总列", |ui| {
                     ui.add(
@@ -441,17 +437,17 @@ impl SheetApp {
                     ui.label(
                         egui::RichText::new(&d.msg)
                             .size(11.0)
-                            .color(egui::Color32::from_rgb(192, 0, 0)),
+                            .color(theme::palette().err_fg),
                     );
                 }
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
-                        open = false;
-                    }
-                    if ui_kit::primary_button(ui, "确定").clicked() {
-                        ok = true;
-                    }
-                });
+                let (ok_clicked, cancel_clicked) =
+                    ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                if ok_clicked {
+                    ok = true;
+                }
+                if cancel_clicked {
+                    open = false;
+                }
             });
         if ok {
             let opts = sheetcore::subtotal::SubtotalOpts {
@@ -487,27 +483,42 @@ impl SheetApp {
             .open(&mut open)
             .resizable(false)
             .show(ctx, |ui| {
+                let pal = theme::palette();
                 ui_kit::field(ui, "区域", |ui| {
-                    ui.add(
+                    let r = ui.add(
                         egui::TextEdit::singleline(&mut d.range)
-                            .desired_width(240.0)
+                            .desired_width(ui.available_width())
                             .hint_text("A1:C20"),
                     );
+                    ui_kit::autofocus(ui, &r);
                 });
+                let avail_w = ui.available_width();
+                let gap = ui.spacing().item_spacing.x;
+                let col_input_w = ((avail_w - 64.0 - 44.0 - 44.0 - gap * 5.0 - 16.0) / 3.0)
+                    .clamp(40.0, 62.0);
                 ui.horizontal(|ui| {
-                    ui_kit::field(ui, "源列", |ui| {
-                        ui.add(egui::TextEdit::singleline(&mut d.src_col).desired_width(50.0));
-                    });
-                    ui_kit::field(ui, "目标列", |ui| {
-                        ui.add(egui::TextEdit::singleline(&mut d.dst_col).desired_width(50.0));
-                    });
-                    ui_kit::field(ui, "辅助列", |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut d.aux_col)
-                                .desired_width(50.0)
-                                .hint_text("可空"),
-                        );
-                    });
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(64.0, 22.0),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.label(egui::RichText::new("源列").size(12.0).color(pal.text_weak));
+                        },
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut d.src_col).desired_width(col_input_w),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("目标列").size(12.0).color(pal.text_weak));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut d.dst_col).desired_width(col_input_w),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("辅助列").size(12.0).color(pal.text_weak));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut d.aux_col)
+                            .desired_width(col_input_w)
+                            .hint_text("可空"),
+                    );
                 });
                 ui.label(
                     egui::RichText::new("支持提取、拆分、脱敏、日期重组与多列拼接；相邻列可直接按 Ctrl+E 一键填充")
@@ -518,17 +529,17 @@ impl SheetApp {
                     ui.label(
                         egui::RichText::new(&d.msg)
                             .size(11.0)
-                            .color(egui::Color32::from_rgb(192, 0, 0)),
+                            .color(pal.err_fg),
                     );
                 }
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
-                        open = false;
-                    }
-                    if ui_kit::primary_button(ui, "填充").clicked() {
-                        ok = true;
-                    }
-                });
+                let (ok_clicked, cancel_clicked) =
+                    ui_kit::footer_ok_cancel(ui, "填充", true, "取消");
+                if ok_clicked {
+                    ok = true;
+                }
+                if cancel_clicked {
+                    open = false;
+                }
             });
         if ok {
             match self.flashfill_run(&d.range, &d.src_col, &d.dst_col, &d.aux_col) {
@@ -553,30 +564,29 @@ impl SheetApp {
             .resizable(false)
             .show(ctx, |ui| {
                 ui_kit::field(ui, "函数", |ui| {
-                    egui::ComboBox::from_id_salt("cons_fn")
-                        .selected_text(d.funcs.label())
-                        .width(120.0)
-                        .show_ui(ui, |ui| {
-                            for f in [
-                                sheetcore::consolidate::ConsFn::Sum,
-                                sheetcore::consolidate::ConsFn::Count,
-                                sheetcore::consolidate::ConsFn::Average,
-                                sheetcore::consolidate::ConsFn::Max,
-                                sheetcore::consolidate::ConsFn::Min,
-                            ] {
-                                if ui.selectable_label(d.funcs == f, f.label()).clicked() {
-                                    d.funcs = f;
-                                }
+                    ui_kit::combo_box_custom(ui, "cons_fn", d.funcs.label(), 132.0, |ui, close| {
+                        for f in [
+                            sheetcore::consolidate::ConsFn::Sum,
+                            sheetcore::consolidate::ConsFn::Count,
+                            sheetcore::consolidate::ConsFn::Average,
+                            sheetcore::consolidate::ConsFn::Max,
+                            sheetcore::consolidate::ConsFn::Min,
+                        ] {
+                            if ui_kit::combo_option_row(ui, f.label(), d.funcs == f, 120.0).clicked() {
+                                d.funcs = f;
+                                *close = true;
                             }
-                        });
+                        }
+                    });
                 });
                 ui.label(egui::RichText::new("引用位置（每行一个）").size(12.0).weak());
-                ui.add(
+                let src_resp = ui.add(
                     egui::TextEdit::multiline(&mut d.sources)
                         .desired_rows(4)
                         .desired_width(f32::INFINITY)
                         .hint_text("一月!A1:B10\n二月!A1:B10"),
                 );
+                ui_kit::autofocus(ui, &src_resp);
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut d.row_labels, "首行（列标签）");
                     ui.checkbox(&mut d.col_labels, "最左列（行标签）");
@@ -590,17 +600,17 @@ impl SheetApp {
                     ui.label(
                         egui::RichText::new(&d.msg)
                             .size(11.0)
-                            .color(egui::Color32::from_rgb(192, 0, 0)),
+                            .color(theme::palette().err_fg),
                     );
                 }
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
-                        open = false;
-                    }
-                    if ui_kit::primary_button(ui, "确定").clicked() {
-                        ok = true;
-                    }
-                });
+                let (ok_clicked, cancel_clicked) =
+                    ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                if ok_clicked {
+                    ok = true;
+                }
+                if cancel_clicked {
+                    open = false;
+                }
             });
         if ok {
             let src = d.sources.clone();
@@ -654,16 +664,17 @@ impl SheetApp {
                 });
                 ui.add_space(4.0);
                 ui_kit::field(ui, "列表区域", |ui| {
-                    ui.add(
+                    let r = ui.add(
                         egui::TextEdit::singleline(&mut d.list_range)
-                            .desired_width(290.0)
+                            .desired_width(ui.available_width())
                             .hint_text("如 A1:D20（含表头）"),
                     );
+                    ui_kit::autofocus(ui, &r);
                 });
                 ui_kit::field(ui, "条件区域", |ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut d.criteria_range)
-                            .desired_width(290.0)
+                            .desired_width(ui.available_width())
                             .hint_text("可留空（仅去重）或填如 F1:G3（同行AND，多行OR）"),
                     );
                 });
@@ -686,17 +697,17 @@ impl SheetApp {
                     ui.label(
                         egui::RichText::new(&d.msg)
                             .size(11.0)
-                            .color(egui::Color32::from_rgb(192, 0, 0)),
+                            .color(theme::palette().err_fg),
                     );
                 }
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
-                        open = false;
-                    }
-                    if ui_kit::primary_button(ui, "确定").clicked() {
-                        ok = true;
-                    }
-                });
+                let (ok_clicked, cancel_clicked) =
+                    ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                if ok_clicked {
+                    ok = true;
+                }
+                if cancel_clicked {
+                    open = false;
+                }
             });
         if ok {
             let res = self.apply_adv_filter_dlg(&d);
@@ -1077,7 +1088,7 @@ impl SheetApp {
                                         if fill.is_none() {
                                             ui.painter().line_segment(
                                                 [sw.left_bottom(), sw.right_top()],
-                                                Stroke::new(1.0_f32, Color32::from_rgb(190, 60, 60)),
+                                                Stroke::new(1.0_f32, pal.err_fg),
                                             );
                                         }
                                         if active {
@@ -2026,33 +2037,33 @@ impl SheetApp {
                 .open(&mut top_open)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        egui::ComboBox::from_id_salt("top_dir")
-                            .width(80.0)
-                            .selected_text(if is_top { "最大" } else { "最小" })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut is_top, true, "最大");
-                                ui.selectable_value(&mut is_top, false, "最小");
-                            });
+                        ui_kit::combo_box(
+                            ui,
+                            "top_dir",
+                            &mut is_top,
+                            &[(true, "最大"), (false, "最小")],
+                            88.0,
+                        );
                         let mut n = count_v as f64;
-                        if ui_kit::spin(ui, &mut n, 1.0, 500.0, 1.0, 64.0) {
+                        if ui_kit::spin(ui, &mut n, 1.0, 500.0, 1.0, 68.0) {
                             count_v = n as u32;
                         }
-                        egui::ComboBox::from_id_salt("top_unit")
-                            .width(80.0)
-                            .selected_text(if is_pct { "百分比" } else { "项" })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut is_pct, false, "项");
-                                ui.selectable_value(&mut is_pct, true, "百分比");
-                            });
+                        ui_kit::combo_box(
+                            ui,
+                            "top_unit",
+                            &mut is_pct,
+                            &[(false, "项"), (true, "百分比")],
+                            92.0,
+                        );
                     });
-                    ui_kit::footer(ui, |ui| {
-                        if ui_kit::primary_button(ui, "确定").clicked() {
-                            top_ok = true;
-                        }
-                        if ui_kit::secondary_button(ui, "取消").clicked() {
-                            top_cancel = true;
-                        }
-                    });
+                    let (ok_clicked, cancel_clicked) =
+                        ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                    if ok_clicked {
+                        top_ok = true;
+                    }
+                    if cancel_clicked {
+                        top_cancel = true;
+                    }
                 });
             if top_ok {
                 top_req = Some(sheetcore::sort_filter::TopFilter {
@@ -2107,19 +2118,30 @@ impl SheetApp {
                     egui::RichText::new(format!("显示行：{}", op.label()))
                         .size(12.0),
                 );
+                let avail_w = ui.available_width();
                 ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut a)
-                            .desired_width(160.0)
-                            .font(egui::FontId::proportional(12.0)),
-                    );
+                    let gap = ui.spacing().item_spacing.x;
                     if op == sheetcore::sort_filter::CmpOp::Between {
+                        let half_w = ((avail_w - 24.0 - gap * 2.0) * 0.5).max(100.0);
+                        let a_resp = ui.add(
+                            egui::TextEdit::singleline(&mut a)
+                                .desired_width(half_w)
+                                .font(egui::FontId::proportional(12.0)),
+                        );
+                        ui_kit::autofocus(ui, &a_resp);
                         ui.label("与");
                         ui.add(
                             egui::TextEdit::singleline(&mut b)
-                                .desired_width(160.0)
+                                .desired_width(half_w)
                                 .font(egui::FontId::proportional(12.0)),
                         );
+                    } else {
+                        let a_resp = ui.add(
+                            egui::TextEdit::singleline(&mut a)
+                                .desired_width(avail_w)
+                                .font(egui::FontId::proportional(12.0)),
+                        );
+                        ui_kit::autofocus(ui, &a_resp);
                     }
                 });
                 if op != sheetcore::sort_filter::CmpOp::Between {
@@ -2129,30 +2151,50 @@ impl SheetApp {
                         ui.radio_value(&mut st.crit_and, false, "或 (OR)");
                     });
                     ui.horizontal(|ui| {
-                        egui::ComboBox::from_id_salt("crit_op2")
-                            .width(120.0)
-                            .selected_text(st.crit_op2.map(|o| o.label()).unwrap_or("（无第二条件）"))
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut st.crit_op2, None, "（无第二条件）");
-                                for cand in [
-                                    sheetcore::sort_filter::CmpOp::Eq,
-                                    sheetcore::sort_filter::CmpOp::Ne,
-                                    sheetcore::sort_filter::CmpOp::Gt,
-                                    sheetcore::sort_filter::CmpOp::Ge,
-                                    sheetcore::sort_filter::CmpOp::Lt,
-                                    sheetcore::sort_filter::CmpOp::Le,
-                                    sheetcore::sort_filter::CmpOp::Contains,
-                                    sheetcore::sort_filter::CmpOp::NotContains,
-                                    sheetcore::sort_filter::CmpOp::Begins,
-                                    sheetcore::sort_filter::CmpOp::Ends,
-                                ] {
-                                    ui.selectable_value(&mut st.crit_op2, Some(cand), cand.label());
+                        let combo_w = 132.0;
+                        let cur_op2 = st.crit_op2.map(|o| o.label()).unwrap_or("（无第二条件）");
+                        ui_kit::combo_box_custom(ui, "crit_op2", cur_op2, combo_w, |ui, close| {
+                            if ui_kit::combo_option_row(
+                                ui,
+                                "（无第二条件）",
+                                st.crit_op2.is_none(),
+                                120.0,
+                            )
+                            .clicked()
+                            {
+                                st.crit_op2 = None;
+                                *close = true;
+                            }
+                            for cand in [
+                                sheetcore::sort_filter::CmpOp::Eq,
+                                sheetcore::sort_filter::CmpOp::Ne,
+                                sheetcore::sort_filter::CmpOp::Gt,
+                                sheetcore::sort_filter::CmpOp::Ge,
+                                sheetcore::sort_filter::CmpOp::Lt,
+                                sheetcore::sort_filter::CmpOp::Le,
+                                sheetcore::sort_filter::CmpOp::Contains,
+                                sheetcore::sort_filter::CmpOp::NotContains,
+                                sheetcore::sort_filter::CmpOp::Begins,
+                                sheetcore::sort_filter::CmpOp::Ends,
+                            ] {
+                                if ui_kit::combo_option_row(
+                                    ui,
+                                    cand.label(),
+                                    st.crit_op2 == Some(cand),
+                                    120.0,
+                                )
+                                .clicked()
+                                {
+                                    st.crit_op2 = Some(cand);
+                                    *close = true;
                                 }
-                            });
+                            }
+                        });
                         if st.crit_op2.is_some() {
+                            let val2_w = (avail_w - combo_w - ui.spacing().item_spacing.x).max(100.0);
                             ui.add(
                                 egui::TextEdit::singleline(&mut st.crit_val2)
-                                    .desired_width(160.0)
+                                    .desired_width(val2_w)
                                     .font(egui::FontId::proportional(12.0)),
                             );
                         }
@@ -2163,14 +2205,14 @@ impl SheetApp {
                         .size(11.0)
                         .weak(),
                 );
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::primary_button(ui, "确定").clicked() {
-                        ok = true;
-                    }
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
-                        crit_close = true;
-                    }
-                });
+                let (ok_clicked, cancel_clicked) =
+                    ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                if ok_clicked {
+                    ok = true;
+                }
+                if cancel_clicked {
+                    crit_close = true;
+                }
             });
             if ok {
                 let mut crit = if op == sheetcore::sort_filter::CmpOp::Between {

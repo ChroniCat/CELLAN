@@ -1246,3 +1246,41 @@ fn glow_cleartype_dual_source_pipeline_and_render_smoke() {
         DestroyWindow(hwnd);
     }
 }
+
+#[test]
+fn sidebar_slots_allow_only_ai_plus_one_other_sidebar() {
+    let _env = crate::test_env::TestEnv::new("wave5-sidebar-slots");
+    let (mut app, _ctx) = new_test_app();
+    // 打开 AI + 批注：允许双开
+    app.ai.open = true;
+    app.comments_panel.open = true;
+    assert!(app.enforce_sidebar_slots(), "AI + 批注应视为双开");
+    assert!(app.ai.open);
+    assert!(app.comments_panel.open);
+
+    // 再打开文件树：批注应自动关闭，仅保留 AI + 文件树
+    app.app.tree_open = true;
+    assert!(app.enforce_sidebar_slots());
+    assert!(app.ai.open);
+    assert!(app.app.tree_open);
+    assert!(!app.comments_panel.open, "打开第二个非 AI 侧边栏时旧侧边栏应关闭");
+
+    // 再打开本地版本历史：文件树应自动关闭，仅保留 AI + 版本历史
+    app.app.version_history.open = true;
+    assert!(app.enforce_sidebar_slots());
+    assert!(app.ai.open);
+    assert!(app.app.version_history.open);
+    assert!(!app.app.tree_open);
+
+    // 再打开恢复面板：版本历史应关闭
+    app.app.recovery_dlg_open = true;
+    assert!(app.enforce_sidebar_slots());
+    assert!(app.ai.open);
+    assert!(app.app.recovery_dlg_open);
+    assert!(!app.app.version_history.open);
+
+    // 关闭 AI 时只剩单个非 AI 侧边栏，返回 false（非双开）
+    app.ai.open = false;
+    assert!(!app.enforce_sidebar_slots());
+    assert!(app.app.recovery_dlg_open);
+}

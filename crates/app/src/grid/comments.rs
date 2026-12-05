@@ -253,6 +253,12 @@ impl SheetApp {
 
             let multi_mode = cards.len() > 1;
             let screen = ctx.screen_rect();
+            let pal = theme::palette();
+            let body_color = if pal.theme.is_dark() {
+                pal.text
+            } else {
+                Color32::from_rgb(31, 41, 55)
+            };
             let mut occupied: Vec<Rect> = Vec::with_capacity(cards.len());
             let mut actions: Vec<CalloutAction> = Vec::new();
             let mut hovered_card_key: Option<sheetcore::model::CellRef> = None;
@@ -297,16 +303,59 @@ impl SheetApp {
                     egui::Order::Foreground,
                     egui::Id::new("note_callout_leader_layer"),
                 ));
+                let (bg_col, hdr_bg, border_col, hdr_color) = if card.resolved {
+                    match pal.theme {
+                        theme::AppTheme::HighContrast => (
+                            pal.card_bg,
+                            pal.surface_subtle(),
+                            pal.accent,
+                            pal.accent,
+                        ),
+                        theme::AppTheme::Dark => (
+                            Color32::from_rgb(24, 42, 33),
+                            Color32::from_rgb(30, 54, 42),
+                            Color32::from_rgb(64, 132, 96),
+                            Color32::from_rgb(120, 224, 164),
+                        ),
+                        _ => (
+                            Color32::from_rgb(240, 250, 244),
+                            Color32::from_rgb(224, 244, 232),
+                            Color32::from_rgb(134, 198, 158),
+                            Color32::from_rgb(22, 128, 72),
+                        ),
+                    }
+                } else {
+                    match pal.theme {
+                        theme::AppTheme::HighContrast => (
+                            pal.card_bg,
+                            pal.surface_subtle(),
+                            pal.warn_border(),
+                            pal.warn_fg,
+                        ),
+                        theme::AppTheme::Dark => (
+                            Color32::from_rgb(44, 39, 26),
+                            Color32::from_rgb(58, 50, 31),
+                            Color32::from_rgb(138, 112, 56),
+                            Color32::from_rgb(247, 215, 134),
+                        ),
+                        _ => (
+                            Color32::from_rgb(255, 252, 235),
+                            Color32::from_rgb(252, 243, 207),
+                            Color32::from_rgb(217, 191, 132),
+                            Color32::from_rgb(92, 64, 18),
+                        ),
+                    }
+                };
                 let body_g_initial = measure_p.layout(
                     card.text.clone(),
                     FontId::proportional(12.0),
-                    Color32::from_rgb(31, 41, 55),
+                    body_color,
                     (max_card_w - 22.0).max(120.0),
                 );
                 let hdr_g = measure_p.layout_no_wrap(
                     hdr.clone(),
                     ui_kit::bold_in(ctx, 12.0),
-                    Color32::from_rgb(92, 64, 18),
+                    hdr_color,
                 );
                 let toolbar_extra = if edit_blocked_now { 46.0 } else { 116.0 };
                 let box_w = (hdr_g.size().x + toolbar_extra)
@@ -315,7 +364,7 @@ impl SheetApp {
                 let body_g_fit = measure_p.layout(
                     card.text.clone(),
                     FontId::proportional(12.0),
-                    Color32::from_rgb(31, 41, 55),
+                    body_color,
                     (box_w - 20.0).max(100.0),
                 );
                 let needs_scroll = body_g_fit.size().y > max_body_h + 1.0;
@@ -323,7 +372,7 @@ impl SheetApp {
                     measure_p.layout(
                         card.text.clone(),
                         FontId::proportional(12.0),
-                        Color32::from_rgb(31, 41, 55),
+                        body_color,
                         (box_w - 30.0).max(96.0),
                     )
                 } else {
@@ -369,22 +418,6 @@ impl SheetApp {
                     by = (by + user_offset.y).clamp(screen.top() + 8.0, (screen.bottom() - est_box_h - 8.0).max(screen.top() + 8.0));
                 }
 
-                let (bg_col, hdr_bg, border_col, hdr_color) = if card.resolved {
-                    (
-                        Color32::from_rgb(240, 250, 244),
-                        Color32::from_rgb(224, 244, 232),
-                        Color32::from_rgb(134, 198, 158),
-                        Color32::from_rgb(22, 128, 72),
-                    )
-                } else {
-                    (
-                        Color32::from_rgb(255, 252, 235),
-                        Color32::from_rgb(252, 243, 207),
-                        Color32::from_rgb(217, 191, 132),
-                        Color32::from_rgb(92, 64, 18),
-                    )
-                };
-
                 let area_id = egui::Id::new(("note_callout_card", cur_sheet_id, card.mr1, card.mc1));
                 let area_first_frame = egui::AreaState::load(ctx, area_id).is_none();
                 let area_resp = egui::Area::new(area_id)
@@ -403,7 +436,7 @@ impl SheetApp {
                                 offset: [0, 2],
                                 blur: 6,
                                 spread: 0,
-                                color: Color32::from_black_alpha(26),
+                                color: pal.shadow_color(),
                             })
                             .inner_margin(egui::Margin::same(0))
                             .show(ui, |ui| {
@@ -455,12 +488,12 @@ impl SheetApp {
                                                     .on_hover_text(tip)
                                                 };
                                                 if !edit_blocked_now {
-                                                    if mini_btn(ui, "删", Color32::from_rgb(185, 28, 28), "删除批注").clicked() {
+                                                    if mini_btn(ui, "删", pal.err_fg, "删除批注").clicked() {
                                                         actions.push(CalloutAction::Delete(card.mr1, card.mc1));
                                                     }
                                                     let pin_lbl = if card.pinned { "取消" } else { "固定" };
                                                     let pin_col = if card.pinned {
-                                                        Color32::from_rgb(29, 78, 216)
+                                                        pal.info_fg
                                                     } else {
                                                         hdr_color
                                                     };
@@ -507,7 +540,7 @@ impl SheetApp {
                                                 egui::Label::new(
                                                     egui::RichText::new(&card.text)
                                                         .size(12.0)
-                                                        .color(Color32::from_rgb(31, 41, 55)),
+                                                        .color(body_color),
                                                 )
                                                 .selectable(true)
                                                 .wrap(),
@@ -529,18 +562,32 @@ impl SheetApp {
                                                 ui.spacing_mut().scroll.bar_width = 7.0;
                                                 ui.spacing_mut().scroll.bar_inner_margin = 3.0;
                                                 ui.spacing_mut().scroll.handle_min_length = 24.0;
-                                                let (thumb_idle, thumb_hover, thumb_active) = if card.resolved {
-                                                    (
+                                                let (thumb_idle, thumb_hover, thumb_active) = match (pal.theme, card.resolved) {
+                                                    (theme::AppTheme::HighContrast, _) => (
+                                                        pal.card_border,
+                                                        pal.accent,
+                                                        pal.accent,
+                                                    ),
+                                                    (theme::AppTheme::Dark, true) => (
+                                                        Color32::from_rgb(64, 118, 86),
+                                                        Color32::from_rgb(88, 154, 114),
+                                                        Color32::from_rgb(110, 184, 140),
+                                                    ),
+                                                    (theme::AppTheme::Dark, false) => (
+                                                        Color32::from_rgb(122, 102, 54),
+                                                        Color32::from_rgb(156, 130, 70),
+                                                        Color32::from_rgb(188, 158, 86),
+                                                    ),
+                                                    (_, true) => (
                                                         Color32::from_rgb(138, 194, 158),
                                                         Color32::from_rgb(94, 162, 120),
                                                         Color32::from_rgb(64, 134, 92),
-                                                    )
-                                                } else {
-                                                    (
+                                                    ),
+                                                    (_, false) => (
                                                         Color32::from_rgb(204, 180, 126),
                                                         Color32::from_rgb(172, 142, 82),
                                                         Color32::from_rgb(140, 110, 52),
-                                                    )
+                                                    ),
                                                 };
                                                 ui.visuals_mut().widgets.inactive.bg_fill = thumb_idle;
                                                 ui.visuals_mut().widgets.hovered.bg_fill = thumb_hover;
@@ -606,7 +653,7 @@ impl SheetApp {
                                                         "共 {} 行 · 滚轮翻阅",
                                                         line_count
                                                     ))
-                                                    .size(10.5)
+                                                    .size(11.0)
                                                     .color(hdr_color),
                                                 );
                                                 ui.with_layout(
@@ -618,7 +665,7 @@ impl SheetApp {
                                                                 .add(
                                                                     egui::Button::new(
                                                                         egui::RichText::new("大窗")
-                                                                            .size(10.5)
+                                                                            .size(11.0)
                                                                             .color(hdr_color),
                                                                     )
                                                                     .frame(false)
@@ -637,7 +684,7 @@ impl SheetApp {
                                                             .add(
                                                                 egui::Button::new(
                                                                     egui::RichText::new("底部")
-                                                                        .size(10.5)
+                                                                        .size(11.0)
                                                                         .color(hdr_color),
                                                                 )
                                                                 .frame(false)
@@ -656,7 +703,7 @@ impl SheetApp {
                                                             .add(
                                                                 egui::Button::new(
                                                                     egui::RichText::new("顶部")
-                                                                        .size(10.5)
+                                                                        .size(11.0)
                                                                         .color(hdr_color),
                                                                 )
                                                                 .frame(false)
@@ -709,7 +756,7 @@ impl SheetApp {
                         measure_p.with_clip_rect(body_clip).galley(
                             egui::pos2(actual_rect.left() + 10.0, hdr_rect.bottom() + 6.0),
                             body_g,
-                            Color32::from_rgb(31, 41, 55),
+                            body_color,
                         );
                     }
                 }

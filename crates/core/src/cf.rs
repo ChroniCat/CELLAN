@@ -636,10 +636,12 @@ pub fn subtract_rect(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IconStyle {
     Arrows,
+    ArrowsGray,
     TrafficLights,
     Rating,
     Flags,
     Symbols,
+    Signs,
     Quarters,
     RedToBlack,
     Boxes,
@@ -663,7 +665,9 @@ impl IconMark {
         let n = name.trim();
         let levels = n.chars().next()?.to_digit(10)? as u8;
         let rest = &n[1..];
-        let style = if rest.starts_with("Arrows") {
+        let style = if rest.starts_with("ArrowsGray") {
+            IconStyle::ArrowsGray
+        } else if rest.starts_with("Arrows") {
             IconStyle::Arrows
         } else if rest.starts_with("TrafficLights") {
             IconStyle::TrafficLights
@@ -671,7 +675,9 @@ impl IconMark {
             IconStyle::Rating
         } else if rest.starts_with("Flags") {
             IconStyle::Flags
-        } else if rest.starts_with("Symbols") || rest.starts_with("Signs") {
+        } else if rest.starts_with("Signs") {
+            IconStyle::Signs
+        } else if rest.starts_with("Symbols") {
             IconStyle::Symbols
         } else if rest.starts_with("Quarters") {
             IconStyle::Quarters
@@ -3978,5 +3984,20 @@ mod wave5_cf_incremental_tests {
             let f = format!("A1+$B$1+{}", i);
             assert_eq!(shift_formula(&f, 3, 2), format!("C4+$B$1+{}", i));
         }
+    }
+
+    #[test]
+    fn icon_mark_from_set_distinguishes_arrows_gray_and_signs() {
+        assert_eq!(IconMark::from_set("3Arrows"), Some((IconStyle::Arrows, 3)));
+        assert_eq!(IconMark::from_set("4Arrows"), Some((IconStyle::Arrows, 4)));
+        assert_eq!(IconMark::from_set("5Arrows"), Some((IconStyle::Arrows, 5)));
+        assert_eq!(IconMark::from_set("3ArrowsGray"), Some((IconStyle::ArrowsGray, 3)));
+        assert_eq!(IconMark::from_set("4ArrowsGray"), Some((IconStyle::ArrowsGray, 4)));
+        assert_eq!(IconMark::from_set("5ArrowsGray"), Some((IconStyle::ArrowsGray, 5)));
+        assert_eq!(IconMark::from_set("3Signs"), Some((IconStyle::Signs, 3)));
+        assert_eq!(IconMark::from_set("3Symbols"), Some((IconStyle::Symbols, 3)));
+        assert_eq!(IconMark::from_set("3Symbols2"), Some((IconStyle::Symbols, 3)));
+        assert_eq!(IconMark::from_set("4TrafficLights"), Some((IconStyle::TrafficLights, 4)));
+        assert_eq!(IconMark::from_set("5Boxes"), Some((IconStyle::Boxes, 5)));
     }
 }

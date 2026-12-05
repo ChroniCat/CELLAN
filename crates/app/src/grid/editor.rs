@@ -33,6 +33,77 @@ fn record_grid_editor_rect(
     ctx.data_mut(|d| d.insert_temp(grid_editor_rect_cache_id(), Some(entry)));
 }
 
+#[derive(Clone)]
+struct DvHiliteTrack {
+    cell: (u32, u32),
+    hilite: usize,
+    query: String,
+}
+
+#[derive(Clone, Copy)]
+struct DvPopupHeightCache {
+    key: (usize, bool),
+    height: f32,
+}
+
+/// 将数据验证 / 表格汇总行下拉触发按钮定位在活动格右侧外部（`cell.right() + 1.0`），
+/// 避免遮挡单元格右对齐数字或右下角填充柄；靠视口右缘时自动向内回退以保证完整可点。
+pub(super) fn outside_dropdown_button_rect(cell: Rect, clip: Rect) -> Option<Rect> {
+    if !cell.intersects(clip) || cell.height() < 8.0 {
+        return None;
+    }
+    let btn_w = 16.0;
+    let btn_h = cell.height().clamp(16.0, 20.0);
+    let x = if cell.right() + 1.0 + btn_w <= clip.right() {
+        cell.right() + 1.0
+    } else {
+        (cell.right() - btn_w).max(clip.left())
+    };
+    let y = (cell.center().y - btn_h * 0.5).clamp(clip.top(), (clip.bottom() - btn_h).max(clip.top()));
+    let r = Rect::from_min_size(egui::pos2(x, y), Vec2::new(btn_w, btn_h));
+    r.intersects(clip).then_some(r)
+}
+
+/// 以 Fluent 主题色与矢量 V 型箭头绘制外部下拉触发按钮（无字形缺字风险）。
+pub(super) fn paint_outside_dropdown_button(
+    painter: &egui::Painter,
+    btn: Rect,
+    hovered: bool,
+    open: bool,
+) {
+    let pal = theme::palette();
+    let fill = if open {
+        pal.accent_tint
+    } else if hovered {
+        pal.hover
+    } else {
+        pal.card_bg
+    };
+    let border = if open || hovered {
+        pal.accent
+    } else {
+        pal.card_border
+    };
+    let caret_col = if open {
+        if pal.theme == theme::AppTheme::HighContrast { pal.text } else { pal.accent }
+    } else if hovered {
+        pal.text
+    } else {
+        pal.text_weak
+    };
+    painter.rect_filled(btn, 2.5, fill);
+    painter.rect_stroke(btn, 2.5, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    let c = btn.center();
+    painter.add(egui::Shape::line(
+        vec![
+            c + Vec2::new(-3.2, -1.2),
+            c + Vec2::new(0.0, 2.0),
+            c + Vec2::new(3.2, -1.2),
+        ],
+        Stroke::new(1.3, caret_col),
+    ));
+}
+
 pub(super) fn clear_grid_editor_rect(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(grid_editor_rect_cache_id(), None::<GridEditorRectCache>));
 }
@@ -303,20 +374,28 @@ impl SheetApp {
                 .unwrap_or(self.sel);
             let editor_doc_uid = self.doc_uid;
             let editor_scroll = self.doc.view.scroll;
+            let (cell_halign, cell_valign, cell_is_num, cell_is_bool) = {
+                let sh_ref = self.wb.sheet(ac_sheet_idx);
+                let cst = self.wb.styles.get(sh_ref.style_of(editor_cell.0, editor_cell.1));
+                let val = sh_ref.get(editor_cell.0, editor_cell.1);
+                let is_num = val.as_deref().is_some_and(|c| matches!(c.value, Value::Number(_)));
+                let is_bool = val.as_deref().is_some_and(|c| matches!(c.value, Value::Bool(_)));
+                (cst.halign, cst.valign, is_num, is_bool)
+            };
             let mut rendered_editor_rect = rect;
             if let Some(ed) = self.editing.as_mut() {
-                // 精致的 Excel/WPS 浮层细胞格：柔和阴影 + 纯白填充 + 0px 锐角 2px 主题绿内描边
+                // 精致的 Excel/WPS 浮层细胞格：柔和阴影 + 主题网格底 + 0px 锐角 2px 主题内描边
                 let pal = theme::palette();
                 let shadow = egui::epaint::Shadow {
                     offset: [0, 2],
                     blur: 6,
                     spread: 0,
-                    color: Color32::from_black_alpha(18),
+                    color: pal.shadow_color(),
                 };
                 ui.painter().add(shadow.as_shape(rect, egui::CornerRadius::ZERO));
                 ui.painter().rect_filled(rect, 0.0, pal.grid_bg);
                 let border_color = if ed.dv_error.is_some() {
-                    Color32::from_rgb(209, 52, 56)
+                    pal.err_fg
                 } else {
                     pal.accent
                 };
@@ -329,14 +408,31 @@ impl SheetApp {
                 // 浮层编辑框内框（不含 2px 外描边）注册在网格底板之上、TextEdit 之下：
                 // 点击编辑框内任意白底留白区都由编辑框自身吸收，绝不穿透到底层单元格，同时不阻断外边框拖动提交普通编辑。
                 let bg_resp = ui.interact(rect.shrink(2.0), gid.with("bg"), Sense::click_and_drag());
+                let v_pad = if rect.height() <= edit_font.size + 4.0 { 1.0 } else { 1.5 };
                 let text_rect = Rect::from_min_max(
-                    egui::pos2(rect.left() + 5.5, rect.top() + 2.0),
-                    egui::pos2(rect.right() - 4.0, rect.bottom() - 2.0),
+                    egui::pos2(rect.left() + 5.5, rect.top() + v_pad),
+                    egui::pos2(rect.right() - 4.0, rect.bottom() - v_pad),
                 );
+                let edit_halign = if ed.buf.starts_with('=') {
+                    egui::Align::Min
+                } else {
+                    match cell_halign {
+                        2 => egui::Align::Center,
+                        3 => egui::Align::Max,
+                        0 if cell_is_num => egui::Align::Max,
+                        0 if cell_is_bool => egui::Align::Center,
+                        _ => egui::Align::Min,
+                    }
+                };
+                let edit_valign = match cell_valign {
+                    1 => egui::Align::Min,
+                    3 => egui::Align::Max,
+                    _ => egui::Align::Center,
+                };
                 let mut child = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(text_rect)
-                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        .layout(egui::Layout::left_to_right(edit_valign)),
                 );
                 if debug_flags::formula_log() {
                     if let Some(st) = egui::TextEdit::load_state(ctx, gid) {
@@ -376,6 +472,9 @@ impl SheetApp {
                         normal_color,
                     );
                     job.wrap.max_width = wrap_width;
+                    if multiline && wrap_width.is_finite() {
+                        job.halign = edit_halign;
+                    }
                     let g = ui.fonts(|f| f.layout_job(job));
                     *ed_cache_galley.borrow_mut() =
                         Some((text.to_owned(), caret_key, color_key, f_bits, w_bits, g.clone()));
@@ -387,6 +486,8 @@ impl SheetApp {
                         .id(gid)
                         .frame(false)
                         .margin(egui::Margin::ZERO)
+                        .horizontal_align(edit_halign)
+                        .vertical_align(edit_valign)
                         .desired_rows(1)
                         .desired_width(text_rect.width())
                         .return_key(Some(egui::KeyboardShortcut::new(egui::Modifiers::ALT, Key::Enter)))
@@ -397,6 +498,8 @@ impl SheetApp {
                         .id(gid)
                         .frame(false)
                         .margin(egui::Margin::ZERO)
+                        .horizontal_align(edit_halign)
+                        .vertical_align(edit_valign)
                         .desired_width(text_rect.width())
                         .layouter(&mut layouter)
                         .show(&mut child)
@@ -558,7 +661,7 @@ impl SheetApp {
                 if let Some(sfx) = ed.autocomplete_suffix.as_deref() {
                     if !sfx.is_empty() && !multiline {
                         let base_w = out.galley.size().x;
-                        let gx = text_rect.left() + base_w + 1.0;
+                        let gx = out.galley_pos.x + base_w + 1.0;
                         if gx < text_rect.right() - 4.0 {
                             let sfx_g = ui.painter().layout_no_wrap(
                                 sfx.to_string(),
@@ -570,7 +673,7 @@ impl SheetApp {
                                 egui::pos2(text_rect.right(), text_rect.bottom()),
                             );
                             ui.painter().with_clip_rect(gclip).galley(
-                                egui::pos2(gx, text_rect.center().y - sfx_g.size().y * 0.5),
+                                egui::pos2(gx, out.galley_pos.y),
                                 sfx_g,
                                 pal.text_muted,
                             );
@@ -763,14 +866,11 @@ impl SheetApp {
         false
     }
 
-    pub(super) fn dv_arrow_rect(&self, active: (f32, f32, f32, f32)) -> Option<Rect> {
+    pub(super) fn dv_arrow_rect(&self, sel_box: Rect, clip: Rect) -> Option<Rect> {
         let sheet = self.wb.sheet(self.sheet_idx);
         let dv = sheetcore::dv::find(&sheet.dv, self.sel.0, self.sel.1)?;
         if dv.kind == sheetcore::dv::DvKind::List && dv.show_dropdown {
-            let (sx, sy, sw, sh) = active;
-            let bx = sx + sw - 16.0;
-            let by = sy + sh / 2.0;
-            Some(Rect::from_center_size(egui::pos2(bx, by), Vec2::new(14.0, 16.0)))
+            outside_dropdown_button_rect(sel_box, clip)
         } else {
             None
         }
@@ -786,12 +886,17 @@ impl SheetApp {
         dump: &mut Vec<String>,
     ) {
         let view = surface.view;
-        let rows = surface.view.y.axis;
         let resp = surface.response;
         let painter = surface.painter;
         let readonly = surface.readonly;
         let (sx, sy, sw, sh) = active;
-        // 序列下拉：选中格有 list 验证时画箭头
+        let sel_box = Rect::from_min_size(egui::pos2(sx, sy), Vec2::new(sw, sh));
+        let grid_clip = Rect::from_min_max(
+            egui::pos2(view.rect.min.x + view.header.x, view.rect.min.y + view.header.y),
+            resp.rect.max,
+        )
+        .intersect(painter.clip_rect());
+        // 序列下拉：选中格有 list 验证时在单元格右侧外缘绘制 Fluent 下拉触发按钮
         let sel_dv = {
             let sheet = self.wb.sheet(self.sheet_idx);
             sheetcore::dv::find(&sheet.dv, self.sel.0, self.sel.1).cloned()
@@ -804,22 +909,17 @@ impl SheetApp {
             && !painter_was_active
             && self.clipboard.format_painter.is_none();
         if let Some(dv) = &sel_dv {
-            if dv.kind == sheetcore::dv::DvKind::List && dv.show_dropdown {
-                let bx = sx + sw - 16.0;
-                let by = sy + sh / 2.0;
-                let btn = Rect::from_center_size(egui::pos2(bx, by), Vec2::new(14.0, 16.0));
-                painter.rect_filled(btn, 2.0, Color32::from_rgb(236, 239, 244));
-                painter.text(
-                    btn.center(),
-                    Align2::CENTER_CENTER,
-                    "▼",
-                    FontId::proportional(11.0),
-                    Color32::from_rgb(70, 70, 70),
-                );
+            if dv.kind == sheetcore::dv::DvKind::List && dv.show_dropdown
+                && let Some(btn) = outside_dropdown_button_rect(sel_box, grid_clip)
+            {
+                let hovered = arrow_allowed && resp.hover_pos().is_some_and(|p| btn.contains(p));
+                let open = self.interaction.dv_open == Some(self.sel);
+                let btn_painter = painter.with_clip_rect(grid_clip);
+                paint_outside_dropdown_button(&btn_painter, btn, hovered, open);
                 if dumping {
                     dump.push(format!("dv-arrow ({},{}) at=({:.0},{:.0}) 选项数={}", self.sel.0, self.sel.1, btn.center().x, btn.center().y, sheetcore::dv::list_items_wb(&self.wb, self.sheet_idx, dv, self.sel.0, self.sel.1).map(|v| v.len()).unwrap_or(0)));
                 }
-                if arrow_allowed && resp.hover_pos().is_some_and(|p| btn.contains(p)) {
+                if hovered {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 if arrow_allowed && (resp.clicked() || resp.double_clicked()) {
@@ -841,6 +941,8 @@ impl SheetApp {
             }
         }
 
+        let dv_track_id = egui::Id::new("dv_list_prev_hilite");
+        let dv_height_id = egui::Id::new("dv_list_popup_height");
         // 序列下拉列表（同时支持序列验证和 Alt+↓ 同列快捷下拉）
         if let Some((dr, dc)) = self.interaction.dv_open {
             let active_dv = {
@@ -853,12 +955,16 @@ impl SheetApp {
             self.refresh_dv_source(dr, dc);
             let all_count = self.caches.dv_cache.len();
             if !self.caches.dv_cache.is_empty() {
-                let pos = egui::pos2(view.x.position(dc), view.y.end_position(dr));
+                self.refresh_dv_filter();
+                let pre_count = self.dv_item_count();
                 let mut picked: Option<(usize, String)> = None;
                 let mut close = false;
                 let selection = if multi_select {
-                    self.wb.sheet(self.sheet_idx).get(dr, dc).map(|c| sheetcore::dv::selected_items(&c.value.display())).unwrap_or_default()
-                } else { Vec::new() };
+                    let disp = self.wb.display_cell(self.sheet_idx, dr, dc);
+                    sheetcore::dv::selected_items(&disp)
+                } else {
+                    Vec::new()
+                };
                 let stale = if let Some(dv) = active_dv.as_ref().filter(|_| multi_select) {
                     !selection.is_empty()
                         && sheetcore::dv::cached_list_set_wb(&self.wb, self.sheet_idx, dv, dr, dc)
@@ -866,13 +972,52 @@ impl SheetApp {
                 } else {
                     false
                 };
+                let popup_w = view.x.axis.size(dc).clamp(200.0, 320.0);
+                let row_h_est = 24.0_f32;
+                let est_list_h = if pre_count == 0 {
+                    22.0
+                } else {
+                    (pre_count as f32 * (row_h_est + 2.0)).min(260.0)
+                };
+                let est_hdr_h = if stale && pre_count > 0 { 92.0 } else { 66.0 };
+                let height_key = (pre_count.min(12), stale && pre_count > 0);
+                let popup_h = ctx
+                    .data(|d| d.get_temp::<Option<DvPopupHeightCache>>(dv_height_id).flatten())
+                    .filter(|c| c.key == height_key)
+                    .map(|c| c.height)
+                    .unwrap_or(est_hdr_h + est_list_h);
+                let screen = ctx.screen_rect().shrink(4.0);
+                let cell_left = view.x.position(dc);
+                let cell_top = view.y.position(dr);
+                let cell_bottom = view.y.end_position(dr);
+                let x = cell_left.clamp(screen.left(), (screen.right() - popup_w).max(screen.left()));
+                let space_below = screen.bottom() - (cell_bottom + 2.0);
+                let space_above = (cell_top - 2.0) - screen.top();
+                let y = if space_below >= popup_h {
+                    cell_bottom + 2.0
+                } else if space_above >= popup_h || space_above > space_below {
+                    (cell_top - 2.0 - popup_h).max(screen.top())
+                } else {
+                    (cell_bottom + 2.0).min((screen.bottom() - popup_h).max(screen.top()))
+                };
+                let pos = egui::pos2(x, y);
+
+                let prev_track = ctx.data(|d| d.get_temp::<Option<DvHiliteTrack>>(dv_track_id).flatten());
+                let mut hilite_changed = prev_track.as_ref().is_none_or(|t| {
+                    t.cell != (dr, dc)
+                        || t.hilite != self.interaction.dv_hilite
+                        || t.query != self.interaction.dv_query
+                });
+
                 let mut replace_stale = false;
                 let popup = egui::Area::new(egui::Id::new("dv_list"))
                     .fixed_pos(pos)
                     .order(egui::Order::Foreground)
                     .show(ctx, |ui| {
-                        egui::Frame::popup(ui.style()).show(ui, |ui| {
-                            ui.set_min_width(180.0);
+                        ui_kit::popup_frame(ui.style()).show(ui, |ui| {
+                            let pal = theme::palette();
+                            ui.set_min_width(popup_w - 12.0);
+                            ui.set_max_width(popup_w);
                             let te = ui.add(
                                 egui::TextEdit::singleline(&mut self.interaction.dv_query)
                                     .hint_text("搜索序列项")
@@ -880,44 +1025,164 @@ impl SheetApp {
                             );
                             if te.changed() {
                                 self.interaction.dv_hilite = 0;
+                                hilite_changed = true;
                             }
                             self.refresh_dv_filter();
                             let count = self.dv_item_count();
-                            ui.label(format!("{count}/{all_count} 项"));
+                            ui.label(
+                                egui::RichText::new(format!("{count}/{all_count} 项"))
+                                    .size(11.0)
+                                    .color(pal.text_weak),
+                            );
                             if stale && count > 0 {
-                                let index=self.interaction.dv_hilite.min(count-1);
-                                let choice=self.dv_item_at(index).clone();
+                                let index = self.interaction.dv_hilite.min(count - 1);
+                                let choice = self.dv_item_at(index).clone();
                                 if ui.button(format!("用「{choice}」替换失效项")).clicked() {
-                                    picked=Some((index,choice)); replace_stale=true;
+                                    picked = Some((index, choice));
+                                    replace_stale = true;
                                 }
                             }
                             if count == 0 {
-                                ui.weak("无匹配项（退格清除搜索）");
+                                ui.label(
+                                    egui::RichText::new("无匹配项（退格清除搜索）")
+                                        .size(12.0)
+                                        .color(pal.text_muted),
+                                );
                                 return;
                             }
-                            // 长序列只画可视行，10 万项也不会卡住。
-                            let row_h = ui.text_style_height(&egui::TextStyle::Body);
-                            ui_kit::style_list_scrollbar(ui);
-                            egui::ScrollArea::vertical()
-                                .max_height(260.0)
-                                .auto_shrink([false, true])
-                                .show_rows(ui, row_h, count, |ui, range| {
-                                    for i in range {
-                                        let it = self.dv_item_at(i);
-                                        let resp = ui.selectable_label(
-                                            i == self.interaction.dv_hilite,
-                                            if multi_select { format!("{} {it}", if selection.contains(it) { "☑" } else { "☐" }) } else { it.to_string() },
-                                        );
-                                        if i == self.interaction.dv_hilite {
-                                            resp.scroll_to_me(Some(egui::Align::Center));
+                            let cur_hilite = self.interaction.dv_hilite.min(count - 1);
+                            // 长序列只画可视行，10 万项也不会卡住；滚动条样式隔离在 scope 内，且仅键盘移动高亮时才自动定位。
+                            let row_h = (ui.text_style_height(&egui::TextStyle::Body) + 6.0).max(22.0);
+                            ui.scope(|ui| {
+                                ui_kit::style_list_scrollbar(ui);
+                                let spacing_y = ui.spacing().item_spacing.y;
+                                let row_step = row_h + spacing_y;
+                                egui::ScrollArea::vertical()
+                                    .id_salt("dv_list_scroll")
+                                    .max_height(260.0)
+                                    .auto_shrink([false, true])
+                                    .show_rows(ui, row_h, count, |ui, range| {
+                                        if hilite_changed && !range.contains(&cur_hilite) {
+                                            let row0_top = ui.max_rect().top() - range.start as f32 * row_step;
+                                            let target_y = row0_top + cur_hilite as f32 * row_step;
+                                            ui.scroll_to_rect(
+                                                Rect::from_min_size(
+                                                    egui::pos2(ui.max_rect().left(), target_y),
+                                                    Vec2::new(4.0, row_h),
+                                                ),
+                                                Some(egui::Align::Center),
+                                            );
                                         }
-                                        if resp.clicked() {
-                                            picked = Some((i, it.clone()));
+                                        for i in range {
+                                            let it = self.dv_item_at(i).clone();
+                                            let is_hilite = i == cur_hilite;
+                                            let is_checked = multi_select && selection.contains(&it);
+                                            let (row_rect, resp) = ui.allocate_exact_size(
+                                                Vec2::new(ui.available_width().max(160.0), row_h),
+                                                Sense::click(),
+                                            );
+                                            let bg = if is_hilite {
+                                                pal.accent_tint
+                                            } else if resp.hovered() {
+                                                pal.hover
+                                            } else {
+                                                Color32::TRANSPARENT
+                                            };
+                                            if bg != Color32::TRANSPARENT {
+                                                ui.painter().rect_filled(row_rect, 4.0, bg);
+                                            }
+                                            if is_hilite && pal.theme == theme::AppTheme::HighContrast {
+                                                ui.painter().rect_stroke(
+                                                    row_rect,
+                                                    4.0,
+                                                    Stroke::new(1.0, pal.accent),
+                                                    egui::StrokeKind::Inside,
+                                                );
+                                            }
+                                            let text_left = if multi_select {
+                                                let cb = Rect::from_center_size(
+                                                    egui::pos2(row_rect.left() + 12.0, row_rect.center().y),
+                                                    Vec2::splat(13.0),
+                                                );
+                                                if is_checked {
+                                                    ui.painter().rect_filled(cb, 3.0, pal.accent);
+                                                    ui.painter().rect_stroke(
+                                                        cb,
+                                                        3.0,
+                                                        Stroke::new(1.0, pal.accent),
+                                                        egui::StrokeKind::Inside,
+                                                    );
+                                                    ui_kit::paint_check(
+                                                        ui.painter(),
+                                                        cb.center(),
+                                                        8.0,
+                                                        pal.on_accent(),
+                                                    );
+                                                } else {
+                                                    ui.painter().rect_filled(cb, 3.0, pal.card_bg);
+                                                    ui.painter().rect_stroke(
+                                                        cb,
+                                                        3.0,
+                                                        Stroke::new(
+                                                            1.0,
+                                                            if resp.hovered() { pal.accent } else { pal.card_border },
+                                                        ),
+                                                        egui::StrokeKind::Inside,
+                                                    );
+                                                }
+                                                cb.right() + 7.0
+                                            } else {
+                                                row_rect.left() + 8.0
+                                            };
+                                            let tclip = Rect::from_min_max(
+                                                egui::pos2(text_left, row_rect.top()),
+                                                egui::pos2((row_rect.right() - 6.0).max(text_left), row_rect.bottom()),
+                                            )
+                                            .intersect(ui.clip_rect());
+                                            let fg = if is_hilite {
+                                                if pal.theme == theme::AppTheme::HighContrast {
+                                                    pal.text
+                                                } else {
+                                                    pal.accent
+                                                }
+                                            } else {
+                                                pal.text
+                                            };
+                                            ui.painter().with_clip_rect(tclip).text(
+                                                egui::pos2(text_left, row_rect.center().y),
+                                                Align2::LEFT_CENTER,
+                                                &it,
+                                                FontId::proportional(12.0),
+                                                fg,
+                                            );
+                                            if hilite_changed && is_hilite {
+                                                resp.scroll_to_me(Some(egui::Align::Center));
+                                            }
+                                            if resp.clicked() {
+                                                picked = Some((i, it));
+                                            }
                                         }
-                                    }
-                                });
+                                    });
+                            });
                         });
                     });
+                ctx.data_mut(|d| {
+                    d.insert_temp(
+                        dv_height_id,
+                        Some(DvPopupHeightCache {
+                            key: height_key,
+                            height: popup.response.rect.height(),
+                        }),
+                    );
+                    d.insert_temp(
+                        dv_track_id,
+                        Some(DvHiliteTrack {
+                            cell: (dr, dc),
+                            hilite: self.interaction.dv_hilite,
+                            query: self.interaction.dv_query.clone(),
+                        }),
+                    );
+                });
                 if let Some((i, v)) = picked {
                     self.interaction.dv_hilite = i;
                     if self.dv_apply_choice(dr, dc, &v, replace_stale) {
@@ -929,28 +1194,48 @@ impl SheetApp {
                 }
                 if close {
                     self.interaction.dv_open = None;
+                    ctx.data_mut(|d| {
+                        d.insert_temp(dv_track_id, None::<DvHiliteTrack>);
+                    });
                 }
             } else {
                 self.interaction.dv_open = None;
+                ctx.data_mut(|d| {
+                    d.insert_temp(dv_track_id, None::<DvHiliteTrack>);
+                });
             }
+        } else {
+            ctx.data_mut(|d| {
+                d.insert_temp(dv_track_id, None::<DvHiliteTrack>);
+            });
         }
     }
 
     pub(crate) fn grid_editor_font(&self) -> FontId {
+        let (er, ec) = self
+            .editor.edit_sel
+            .filter(|_| self.is_on_edit_origin())
+            .unwrap_or(self.sel);
         let cell_st = self
             .wb
             .styles
-            .get(self.wb.sheet(self.sheet_idx).style_of(self.sel.0, self.sel.1));
+            .get(self.wb.sheet(self.sheet_idx).style_of(er, ec));
         let edit_fs = (if cell_st.size > 0.0 {
             cell_st.size * 4.0 / 3.0 * self.interaction.paint_scale
         } else {
             12.0
         } * self.doc.view.zoom)
             .clamp(10.0, 32.0);
-        FontId::proportional(edit_fs)
+        let (family, fsz, _) = if cell_st.bold {
+            bold_font(cell_st.font.as_str(), edit_fs)
+        } else {
+            (cell_family(cell_st.font.as_str()), edit_fs, false)
+        };
+        FontId::new(fsz, family)
     }
 
-    /// 计算格内浮层编辑器的几何边界与字体：短文本严丝合缝贴合单元格，长文本向右平滑自动延展
+    /// 计算格内浮层编辑器的几何边界与字体：短文本严丝合缝贴合单元格（不撑破 18px 标准行高），
+    /// 长文本向右平滑自动延展，多行或自动换行时按实际行高扩展。
     pub(crate) fn grid_editor_rect(
         &self,
         ctx: &egui::Context,
@@ -995,21 +1280,18 @@ impl SheetApp {
         let w = (text_w + 16.0).max(sw).min(max_avail_w);
         let lines = buf.split('\n').count().max(1) as f32;
         let h = if multiline {
-            let base_h = (sh.max(edit_fs * 1.35 + 4.0) * lines).max(38.0);
-            if text_w + 16.0 > w {
-                let wrap_w = (w - 9.5).max(16.0);
-                let wrapped_h = ctx.fonts(|f| {
-                    f.layout(buf.to_string(), font.clone(), theme::palette().text, wrap_w)
-                        .size()
-                        .y
-                        + 8.0
-                });
-                base_h.max(wrapped_h)
-            } else {
-                base_h
-            }
+            let line_h = (edit_fs * 1.28).max(16.0);
+            let min_multi_h = sh.max(line_h * lines + 6.0).max(34.0);
+            let wrap_w = (w - 9.5).max(16.0);
+            let wrapped_h = ctx.fonts(|f| {
+                f.layout(buf.to_string(), font.clone(), theme::palette().text, wrap_w)
+                    .size()
+                    .y
+                    + 6.0
+            });
+            min_multi_h.max(wrapped_h)
         } else {
-            sh.max(edit_fs * 1.4 + 4.0)
+            sh.max((edit_fs + 3.0).ceil())
         };
         (
             Rect::from_min_size(egui::pos2(sx, sy), Vec2::new(w, h)),

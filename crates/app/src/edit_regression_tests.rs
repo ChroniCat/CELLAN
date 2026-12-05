@@ -11636,15 +11636,21 @@ fn modal_dialog_traps_tab_focus_and_restores_it_on_escape() {
 #[test]
 fn default_button_answers_enter_only_when_no_field_has_focus() {
     let ctx = egui::Context::default();
-    fn frame(ctx: &egui::Context, events: Vec<egui::Event>, clicked: &mut bool, focused_field: bool) {
+    fn frame(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        clicked: &mut bool,
+        focused_field: bool,
+        in_modal: bool,
+    ) {
         let mut raw = egui::RawInput::default();
         raw.screen_rect = Some(egui::Rect::from_min_size(
             egui::pos2(0.0, 0.0),
             egui::vec2(600.0, 400.0),
         ));
         raw.events = events;
-        ctx.run(raw, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let _ = ctx.run(raw, |ctx| {
+            let mut body = |ui: &mut egui::Ui| {
                 if focused_field {
                     let r = ui.text_edit_singleline(&mut String::new());
                     if ctx.memory(|m| m.focused()).is_none() {
@@ -11655,7 +11661,15 @@ fn default_button_answers_enter_only_when_no_field_has_focus() {
                 if b.clicked {
                     *clicked = true;
                 }
-            });
+            };
+            if in_modal {
+                let mut open = true;
+                ui_kit::window(ctx, "确认", 320.0)
+                    .open(&mut open)
+                    .show(ctx, |ui| body(ui));
+            } else {
+                egui::CentralPanel::default().show(ctx, |ui| body(ui));
+            }
         });
     }
     let enter = egui::Event::Key {
@@ -11665,18 +11679,25 @@ fn default_button_answers_enter_only_when_no_field_has_focus() {
         repeat: false,
         modifiers: egui::Modifiers::NONE,
     };
-    // 没有输入框拿焦点：Enter 就是「确定」
+    // 模态对话框内且没有输入框拿焦点：Enter 就是「确定」
     let mut clicked = false;
-    frame(&ctx, vec![], &mut clicked, false);
-    frame(&ctx, vec![enter.clone()], &mut clicked, false);
-    assert!(clicked, "没有焦点时 Enter 没有触发默认按钮");
+    frame(&ctx, vec![], &mut clicked, false, true);
+    frame(&ctx, vec![enter.clone()], &mut clicked, false, true);
+    assert!(clicked, "模态框内没有焦点时 Enter 应触发默认按钮");
 
-    // 输入框拿焦点时：Enter 归输入框，不触发默认按钮
+    // 模态对话框内输入框拿焦点时：Enter 归输入框，不触发默认按钮
     let ctx2 = egui::Context::default();
     let mut clicked2 = false;
-    frame(&ctx2, vec![], &mut clicked2, true);
-    frame(&ctx2, vec![enter], &mut clicked2, true);
+    frame(&ctx2, vec![], &mut clicked2, true, true);
+    frame(&ctx2, vec![enter.clone()], &mut clicked2, true, true);
     assert!(!clicked2, "输入框有焦点时 Enter 仍然触发了默认按钮");
+
+    // 非模态（侧边栏 / 顶部横幅 / 主画布）：Enter 绝不能抢占表格回车去误触主按钮
+    let ctx3 = egui::Context::default();
+    let mut clicked3 = false;
+    frame(&ctx3, vec![], &mut clicked3, false, false);
+    frame(&ctx3, vec![enter], &mut clicked3, false, false);
+    assert!(!clicked3, "非模态上下文中 Enter 不得误触发主按钮");
 }
 
 // ---------------------------------------------------------------------------
@@ -12538,14 +12559,15 @@ fn loading_overlay_draws_scrim_card_and_half_progress() {
         .iter()
         .find(|(r, c)| *c == egui::Color32::WHITE && r.width() > 300.0 && r.height() > 100.0);
     assert!(card.is_some(), "没有白卡片");
-    // 进度条填充：绿色、宽度约为轨道一半
+    // 进度条填充：主题强调色、宽度约为轨道一半
+    let pal = crate::theme::palette();
     let track = fills
         .iter()
-        .find(|(r, c)| *c == egui::Color32::from_rgb(237, 235, 233) && r.height() <= 6.0);
+        .find(|(r, c)| *c == pal.hover && r.height() <= 6.0);
     let track = track.expect("没有进度条轨道");
     let fill = fills
         .iter()
-        .find(|(r, c)| *c == crate::ui_kit::ACCENT && r.height() <= 6.0)
+        .find(|(r, c)| *c == pal.accent && r.height() <= 6.0)
         .expect("没有进度填充");
     let ratio = fill.0.width() / track.0.width();
     assert!((ratio - 0.5).abs() < 0.05, "进度条比例 {ratio} 不是 0.5");

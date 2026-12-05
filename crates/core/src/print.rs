@@ -1959,15 +1959,6 @@ fn grid_rect_in_page(
     (xa, sy - tb, w, h)
 }
 
-const CHART_COLORS: [[u8; 3]; 6] = [
-    [68, 114, 196],
-    [237, 125, 49],
-    [165, 165, 165],
-    [255, 192, 0],
-    [91, 155, 213],
-    [112, 173, 71],
-];
-
 /// 将超大折线/面积顶点序列按分桶最小/最大包络抽稀，视觉轮廓无损同时避免 PDF 写入十万级路径指令。
 fn decimate_pdf_polyline(pts: Vec<(f32, f32)>, max_buckets: usize) -> Vec<(f32, f32)> {
     const THRESHOLD: usize = 2000;
@@ -2075,18 +2066,124 @@ pub fn draw_chart_in_bounds(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f
     }
 }
 
-fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32,f32,f32,f32), bw: bool, out: &mut Out) {
+fn nice_axis_range(
+    data_min: f64,
+    data_max: f64,
+    include_zero: bool,
+    want_steps: f64,
+    cfg_min: Option<f64>,
+    cfg_max: Option<f64>,
+    min_step: f64,
+) -> (f64, f64, f64) {
+    let mut dmin = if data_min.is_finite() { data_min } else { 0.0 };
+    let mut dmax = if data_max.is_finite() { data_max } else { 1.0 };
+    if include_zero {
+        dmin = dmin.min(0.0);
+        dmax = dmax.max(0.0);
+    }
+    if (dmax - dmin).abs() < 1e-12 {
+        if dmax >= 0.0 {
+            dmax = (dmax + 1.0).max(1.0);
+            if include_zero {
+                dmin = 0.0;
+            }
+        } else {
+            dmin -= 1.0;
+        }
+    }
+    let want = want_steps.max(1.0);
+    // 非负且包含 0 的常见场景保持与 Excel 完全一致的 nice_max + nice_step 刻度口径
+    if include_zero && dmin >= 0.0 && cfg_min.is_none() && cfg_max.is_none() {
+        let hi = nice_max(dmax.max(1e-9));
+        let step = nice_step(hi / want).max(min_step);
+        return (0.0, hi, step);
+    }
+    let lo_in = cfg_min.unwrap_or(dmin);
+    let mut hi_in = cfg_max.unwrap_or(dmax);
+    if hi_in <= lo_in {
+        hi_in = lo_in + 1.0;
+    }
+    let step = nice_step((hi_in - lo_in).max(1e-9) / want).max(min_step);
+    let lo = cfg_min.unwrap_or_else(|| (lo_in / step).floor() * step);
+    let mut hi = cfg_max.unwrap_or_else(|| (hi_in / step).ceil() * step);
+    if hi <= lo {
+        hi = lo + step;
+    }
+    (lo, hi, step)
+}
+
+fn axis_tick_values(lo: f64, hi: f64, step: f64) -> Vec<f64> {
+    let step = step.max(1e-9);
+    let n_steps = (((hi - lo) / step).round() as usize).clamp(1, 14);
+    let mut ticks = Vec::with_capacity(n_steps + 1);
+    for k in 0..=n_steps {
+        let mut v = lo + step * k as f64;
+        if v > hi + step * 1e-4 {
+            break;
+        }
+        if v > hi {
+            v = hi;
+        }
+        if v.abs() < step * 1e-9 {
+            v = 0.0;
+        }
+        ticks.push(v);
+    }
+    if ticks.is_empty() {
+        ticks.push(lo);
+        ticks.push(hi);
+    }
+    ticks
+}
+
+fn circle_polygon(cx: f32, cy: f32, r: f32, segs: usize) -> Vec<(f32, f32)> {
+    let segs = segs.max(8);
+    let mut pts = Vec::with_capacity(segs);
+    for k in 0..segs {
+        let a = k as f32 * std::f32::consts::TAU / segs as f32;
+        pts.push((cx + r * a.cos(), cy + r * a.sin()));
+    }
+    pts
+}
+
+fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), bw: bool, out: &mut Out) {
     use crate::charts::ChartKind;
     let (x, y, w, h) = bounds;
     if w < 20.0 || h < 20.0 {
         return;
     }
-    out.rects.push((x, y, w, h, [255, 255, 255]));
-    let frame_c = if bw { [120, 120, 120] } else { [180, 180, 180] };
+    let th = crate::chart_engine::theme_spec(ch.style.theme);
+    let bg_col = if bw { [255, 255, 255] } else { th.bg };
+    if !ch.style.transparent_bg {
+        out.rects.push((x, y, w, h, bg_col));
+    }
+    let frame_c = if bw { [120, 120, 120] } else { th.border };
     out.lines.push((x, y, x + w, y, 0.6, frame_c));
     out.lines.push((x, y + h, x + w, y + h, 0.6, frame_c));
     out.lines.push((x, y, x, y + h, 0.6, frame_c));
     out.lines.push((x + w, y, x + w, y + h, 0.6, frame_c));
+
+    let title_fg = if bw { [0, 0, 0] } else { th.title_fg };
+    let subtitle_fg = if bw { [60, 60, 60] } else { th.subtitle_fg };
+    let text_fg = if bw { [0, 0, 0] } else { th.text_fg };
+    let muted_fg = if bw { [70, 70, 70] } else { th.muted_fg };
+    let axis_col = if bw { [80, 80, 80] } else { th.axis_line };
+    let grid_col = if bw { [210, 210, 210] } else { th.grid };
+    let gray_shade = |i: usize, rgb: [u8; 3]| -> [u8; 3] {
+        if !bw {
+            return rgb;
+        }
+        let g = (40 + (i * 38) % 165) as u8;
+        [g, g, g]
+    };
+    let contrast_on = |rgb: [u8; 3]| -> [u8; 3] {
+        let lum = rgb[0] as u32 * 299 + rgb[1] as u32 * 587 + rgb[2] as u32 * 114;
+        if lum < 145_000 {
+            [255, 255, 255]
+        } else {
+            [24, 24, 24]
+        }
+    };
 
     if matches!(ch.kind, ChartKind::Unknown) {
         let label = if ch.title.is_empty() {
@@ -2095,42 +2192,20 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32,f32,f32,f32), bw: 
             format!("{}（保留原图，不能在此编辑）", ch.title)
         };
         let tw = out.tw(&label, 9.0);
-        chart_text(out, x + (w - tw) / 2.0, y + h / 2.0, 9.0, &label, [120, 90, 40]);
+        chart_text(out, x + (w - tw) / 2.0, y + h / 2.0, 9.0, &label, if bw { [0, 0, 0] } else { [120, 90, 40] });
         return;
     }
-    let th = crate::chart_engine::theme_spec(ch.style.theme);
-    let mut top = y + h - 6.0;
+
+    let mut top = y + h - 12.0;
     if !ch.title.is_empty() {
         let tw = out.tw(&ch.title, 10.0);
-        chart_text(out, x + (w - tw) / 2.0, top, 10.0, &ch.title, bw_color(th.title_fg, bw));
-        top -= 14.0;
+        chart_text(out, x + (w - tw) / 2.0, top, 10.0, &ch.title, title_fg);
+        top -= 13.0;
     }
     if !ch.subtitle.is_empty() {
         let tw = out.tw(&ch.subtitle, 7.5);
-        chart_text(out, x + (w - tw) / 2.0, top, 7.5, &ch.subtitle, bw_color(th.subtitle_fg, bw));
-        top -= 11.0;
-    }
-    let legend_w = if (ch.legend || !ch.legend_pos.is_empty())
-        && !matches!(ch.kind, ChartKind::Waterfall | ChartKind::Funnel | ChartKind::Treemap)
-    {
-        62.0f32
-    } else {
-        0.0
-    };
-    let plot = (
-        x + 34.0,
-        y + 18.0,
-        (w - 44.0 - legend_w).max(20.0),
-        (top - y - 24.0).max(20.0),
-    );
-    let (px0, py0, pw, ph) = plot;
-    let axis_col = bw_color(th.axis_line, bw);
-    if !matches!(
-        ch.kind,
-        ChartKind::Pie | ChartKind::Doughnut | ChartKind::Radar | ChartKind::Funnel | ChartKind::Treemap
-    ) {
-        out.lines.push((px0, py0, px0 + pw, py0, 0.5, axis_col));
-        out.lines.push((px0, py0, px0, py0 + ph, 0.5, axis_col));
+        chart_text(out, x + (w - tw) / 2.0, top, 7.5, &ch.subtitle, subtitle_fg);
+        top -= 10.5;
     }
 
     let vis_series: Vec<(usize, &crate::charts::Series)> = ch
@@ -2143,14 +2218,136 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32,f32,f32,f32), bw: 
     let is_horizontal = ch.kind.is_horizontal();
     let is_percent_stacked = ch.kind.is_percent_stacked();
     let is_stacked = ch.kind.is_stacked();
-    let max_of = |secondary: bool| {
-        if !secondary && is_percent_stacked {
-            return 1.0;
+    let is_pie_like = matches!(ch.kind, ChartKind::Pie | ChartKind::Doughnut);
+    let is_non_cartesian = matches!(
+        ch.kind,
+        ChartKind::Pie | ChartKind::Doughnut | ChartKind::Radar | ChartKind::Funnel | ChartKind::Treemap
+    );
+    let has_sub = !is_horizontal && !is_non_cartesian && vis_series.iter().any(|(_, s)| s.secondary);
+
+    // 组装图例项（饼图/圆环图展示分类名称与扇区色；其余图种展示系列名称与主题系列色）
+    let show_legend = ch.legend
+        && !matches!(ch.kind, ChartKind::Waterfall | ChartKind::Funnel | ChartKind::Treemap)
+        && !vis_series.is_empty();
+    let legend_items: Vec<([u8; 3], String)> = if !show_legend {
+        Vec::new()
+    } else if is_pie_like {
+        if let Some((_, s)) = vis_series.first() {
+            s.vals
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| v.is_finite() && **v > 0.0)
+                .take(8)
+                .map(|(i, _)| {
+                    let lbl = s
+                        .cats
+                        .get(i)
+                        .filter(|c| !c.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| format!("项 {}", i + 1));
+                    (gray_shade(i, th.palette[i % th.palette.len()]), lbl)
+                })
+                .collect()
+        } else {
+            Vec::new()
         }
+    } else {
+        vis_series
+            .iter()
+            .take(8)
+            .map(|&(si, se)| {
+                let col = gray_shade(si, crate::chart_engine::series_rgb(ch, si));
+                let lbl = if se.name.is_empty() {
+                    format!("系列 {}", si + 1)
+                } else {
+                    se.name.clone()
+                };
+                (col, lbl)
+            })
+            .collect()
+    };
+    let leg_pos = if legend_items.is_empty() {
+        ""
+    } else {
+        match ch.legend_pos.as_str() {
+            "t" | "b" | "l" | "r" => ch.legend_pos.as_str(),
+            _ => "r",
+        }
+    };
+
+    // 按图例方位与双轴预留绘图区边距
+    let side_leg_w = 62.0f32.min(w * 0.30);
+    let mut left_pad = if is_non_cartesian { 10.0f32 } else { 34.0f32 };
+    let mut right_pad = if has_sub { 30.0f32 } else { 10.0f32 };
+    let mut bot_pad = if is_non_cartesian { 10.0f32 } else { 18.0f32 };
+    let mut plot_top = top - 2.0;
+    if !is_non_cartesian && !ch.axis_x.is_empty() {
+        bot_pad = bot_pad.max(24.0);
+    }
+    match leg_pos {
+        "r" => right_pad += side_leg_w,
+        "l" => left_pad += side_leg_w,
+        "t" => plot_top -= 14.0,
+        "b" => bot_pad += 14.0,
+        _ => {}
+    }
+
+    let px0 = x + left_pad;
+    let py0 = y + bot_pad;
+    let pw = (w - left_pad - right_pad).max(20.0);
+    let ph = (plot_top - py0).max(20.0);
+
+    // 预计算瀑布图 / 直方图 / 箱线图统计几何，确保 Y 轴刻度与实际绘制完全对齐
+    let wf_bars = if ch.kind == ChartKind::Waterfall {
+        vis_series
+            .first()
+            .map(|(_, s)| crate::chart_engine::compute_waterfall(s, &ch.analytics.waterfall_totals))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let hist_bins = if ch.kind == ChartKind::Histogram {
+        vis_series
+            .first()
+            .map(|(_, s)| {
+                crate::chart_engine::compute_histogram(
+                    s,
+                    ch.analytics.hist_bins,
+                    ch.analytics.show_pareto_line,
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let bw_boxes = if ch.kind == ChartKind::BoxWhisker {
+        crate::chart_engine::compute_box_whisker(ch)
+    } else {
+        Vec::new()
+    };
+
+    let y_ax = ch.effective_y_axis();
+    let y_fmt = if y_ax.num_fmt.is_empty() && is_percent_stacked {
+        "0%".to_string()
+    } else {
+        y_ax.num_fmt.clone()
+    };
+    let y2_fmt = if ch.y2_axis.num_fmt.is_empty() {
+        y_fmt.clone()
+    } else {
+        ch.y2_axis.num_fmt.clone()
+    };
+    let want_main = if y_fmt.contains('%') { 10.0 } else { 5.0 };
+    let want_sub = if y2_fmt.contains('%') { 10.0 } else { 5.0 };
+
+    // 计算主轴数值范围 (min_main, max_main, step_main)
+    let data_bounds_of = |secondary: bool| -> (f64, f64) {
         if is_stacked {
-            let mut max_sum = 0.0f64;
+            let mut lo = 0.0f64;
+            let mut hi = 0.0f64;
             for i in 0..n {
                 let mut pos_sum = 0.0f64;
+                let mut neg_sum = 0.0f64;
                 for &(_, s) in &vis_series {
                     if s.secondary != secondary {
                         continue;
@@ -2159,37 +2356,101 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32,f32,f32,f32), bw: 
                     if sk.is_stacked()
                         && let Some(&v) = s.vals.get(i)
                         && v.is_finite()
-                        && v > 0.0
                     {
-                        pos_sum += v;
+                        if v >= 0.0 {
+                            pos_sum += v;
+                        } else {
+                            neg_sum += v;
+                        }
                     }
                 }
-                max_sum = max_sum.max(pos_sum);
+                hi = hi.max(pos_sum);
+                lo = lo.min(neg_sum);
             }
-            if max_sum > 0.0 {
-                return max_sum;
+            if hi > 0.0 || lo < 0.0 {
+                return (lo, hi);
             }
         }
-        vis_series
-            .iter()
-            .filter(|(_, s)| s.secondary == secondary)
-            .flat_map(|(_, s)| s.vals.iter().copied())
-            .filter(|v| v.is_finite())
-            .fold(0.0f64, f64::max)
-            .max(1e-9)
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for &(_, s) in &vis_series {
+            if s.secondary != secondary {
+                continue;
+            }
+            for &v in &s.vals {
+                if v.is_finite() {
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+            }
+        }
+        if !lo.is_finite() || !hi.is_finite() {
+            (0.0, 1.0)
+        } else {
+            (lo, hi)
+        }
     };
-    let max_main = if is_percent_stacked {
-        1.0
+
+    let (min_main, max_main, step_main) = if is_percent_stacked {
+        (0.0, 1.0, 0.2)
+    } else if ch.kind == ChartKind::Waterfall {
+        let mut dmin = 0.0f64;
+        let mut dmax = 0.0f64;
+        for b in &wf_bars {
+            dmin = dmin.min(b.y_start).min(b.y_end);
+            dmax = dmax.max(b.y_start).max(b.y_end);
+        }
+        nice_axis_range(dmin, dmax, true, want_main, y_ax.min, y_ax.max, 0.0)
+    } else if ch.kind == ChartKind::Histogram {
+        let max_c = hist_bins.iter().map(|b| b.count).max().unwrap_or(1) as f64;
+        nice_axis_range(0.0, max_c, true, 5.0, y_ax.min, y_ax.max, 1.0)
+    } else if ch.kind == ChartKind::BoxWhisker {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for b in &bw_boxes {
+            lo = lo.min(b.whisker_lo);
+            hi = hi.max(b.whisker_hi);
+            for &o in &b.outliers {
+                lo = lo.min(o);
+                hi = hi.max(o);
+            }
+        }
+        nice_axis_range(lo, hi, false, want_main, y_ax.min, y_ax.max, 0.0)
     } else {
-        nice_max(max_of(false))
+        let (dmin, dmax) = data_bounds_of(false);
+        nice_axis_range(dmin, dmax, true, want_main, y_ax.min, y_ax.max, 0.0)
     };
-    let max_sub = nice_max(max_of(true));
-    let has_sub = !is_horizontal && vis_series.iter().any(|(_, s)| s.secondary);
-    let y_fmt = if ch.effective_y_axis().num_fmt.is_empty() && is_percent_stacked {
-        "0%".to_string()
+
+    let (min_sub, max_sub, step_sub) = if has_sub {
+        let (dmin, dmax) = data_bounds_of(true);
+        nice_axis_range(dmin, dmax, true, want_sub, ch.y2_axis.min, ch.y2_axis.max, 0.0)
     } else {
-        ch.effective_y_axis().num_fmt
+        (0.0, 1.0, 0.2)
     };
+
+    let span_main = (max_main - min_main).max(1e-9);
+    let span_sub = (max_sub - min_sub).max(1e-9);
+    let norm_main = |v: f64| -> f32 { ((v - min_main) / span_main).clamp(0.0, 1.0) as f32 };
+    let norm_sub = |v: f64| -> f32 { ((v - min_sub) / span_sub).clamp(0.0, 1.0) as f32 };
+    let zero_y_main = py0 + ph * norm_main(0.0);
+    let zero_x_main = px0 + pw * norm_main(0.0);
+
+    let fmt_axis_tick = |v: f64, fmt: &str| -> String {
+        if fmt.is_empty() {
+            crate::model::format_number(v)
+        } else {
+            crate::style::format_value(&crate::model::Value::Number(v), fmt)
+        }
+    };
+    let lbl_fmt = if !ch.label_opts.num_fmt.is_empty() {
+        ch.label_opts.num_fmt.as_str()
+    } else {
+        y_fmt.as_str()
+    };
+    let fmt_data_label = |v: f64| -> String {
+        crate::chart_engine::format_chart_number(v, lbl_fmt, crate::model::DateSystem::D1900)
+    };
+
     // 散点图 / 气泡图全局共享横轴范围，避免多系列各自归一化导致 X 坐标错位
     let scatter_x_bounds: Option<(f64, f64)> = {
         let mut lo = f64::INFINITY;
@@ -2216,60 +2477,58 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32,f32,f32,f32), bw: 
             None
         }
     };
-    if !matches!(
-        ch.kind,
-        ChartKind::Pie | ChartKind::Doughnut | ChartKind::Radar | ChartKind::Funnel | ChartKind::Treemap
-    ) {
-        let tick = |v: f64| -> String {
-            if y_fmt.is_empty() {
-                crate::model::format_number(v)
-            } else {
-                crate::style::format_value(&crate::model::Value::Number(v), &y_fmt)
-            }
-        };
-        let want = if y_fmt.contains('%') { 10.0 } else { 5.0 };
-        let step = if is_percent_stacked {
-            0.2
-        } else {
-            nice_step(max_main / want)
-        };
-        let n_steps = ((max_main / step).round() as usize).clamp(1, 12);
+
+    // 绘制笛卡尔主网格线、坐标轴、零基准线与刻度标签
+    if !is_non_cartesian {
+        let main_ticks = axis_tick_values(min_main, max_main, step_main);
         if is_horizontal {
-            // 条形图：数值刻度沿 X 轴，分类标签沿 Y 轴
-            for k in 0..=n_steps {
-                let v = (step * k as f64).min(max_main);
-                let txt = tick(v);
+            // 条形图：垂直主网格线 + X 数值刻度 + Y 分类标签
+            for &v in &main_ticks {
+                let frac = norm_main(v);
+                if y_ax.show_major_grid && frac > 0.001 {
+                    out.lines.push((px0 + pw * frac, py0, px0 + pw * frac, py0 + ph, 0.4, grid_col));
+                }
+                let txt = fmt_axis_tick(v, &y_fmt);
                 let tw = out.tw(&txt, 7.0);
-                let frac = (v / max_main) as f32;
-                chart_text(out, px0 + pw * frac - tw / 2.0, py0 - 9.0, 7.0, &txt, [90, 90, 90]);
+                chart_text(out, px0 + pw * frac - tw / 2.0, py0 - 9.0, 7.0, &txt, muted_fg);
             }
-            if n > 0 && n <= 12 {
+            out.lines.push((px0, py0, px0 + pw, py0, 0.5, axis_col));
+            out.lines.push((px0, py0, px0, py0 + ph, 0.5, axis_col));
+            if min_main < 0.0 && max_main > 0.0 {
+                out.lines.push((zero_x_main, py0, zero_x_main, py0 + ph, 0.65, axis_col));
+            }
+            if n > 0 && n <= 14 {
                 let gh = ph / n as f32;
                 if let Some(cats) = vis_series.iter().map(|(_, se)| &se.cats).find(|c| !c.is_empty()) {
                     for (i, c) in cats.iter().take(n).enumerate() {
                         let tw = out.tw(c, 7.0);
                         let cy = py0 + ph - gh * (i as f32 + 0.5) - 2.5;
-                        chart_text(out, (px0 - tw - 3.0).max(x + 2.0), cy, 7.0, c, [90, 90, 90]);
+                        chart_text(out, (px0 - tw - 3.0).max(x + 2.0), cy, 7.0, c, muted_fg);
                     }
                 }
             }
         } else {
-            for k in 0..=n_steps {
-                let v = (step * k as f64).min(max_main);
-                let txt = tick(v);
+            // 纵向图：水平主网格线 + 左 Y 轴刻度 + 可选次 Y 轴刻度 + X 轴标签
+            for &v in &main_ticks {
+                let frac = norm_main(v);
+                if y_ax.show_major_grid && frac > 0.001 {
+                    out.lines.push((px0, py0 + ph * frac, px0 + pw, py0 + ph * frac, 0.4, grid_col));
+                }
+                let txt = fmt_axis_tick(v, &y_fmt);
                 let tw = out.tw(&txt, 7.0);
-                let frac = (v / max_main) as f32;
-                chart_text(out, px0 - tw - 3.0, py0 + ph * frac - 2.5, 7.0, &txt, [90, 90, 90]);
+                chart_text(out, px0 - tw - 3.0, py0 + ph * frac - 2.5, 7.0, &txt, muted_fg);
+            }
+            out.lines.push((px0, py0, px0 + pw, py0, 0.5, axis_col));
+            out.lines.push((px0, py0, px0, py0 + ph, 0.5, axis_col));
+            if min_main < 0.0 && max_main > 0.0 {
+                out.lines.push((px0, zero_y_main, px0 + pw, zero_y_main, 0.65, axis_col));
             }
             if has_sub {
-                let want2 = if y_fmt.contains('%') { 10.0 } else { 5.0 };
-                let step2 = nice_step(max_sub / want2);
-                let n2 = ((max_sub / step2).ceil() as usize).clamp(1, 12);
-                for k in 0..=n2 {
-                    let v = step2 * k as f64;
-                    let txt = tick(v);
-                    let frac = (v / max_sub) as f32;
-                    chart_text(out, px0 + pw + 3.0, py0 + ph * frac - 2.5, 7.0, &txt, [90, 90, 90]);
+                let sub_ticks = axis_tick_values(min_sub, max_sub, step_sub);
+                for &v in &sub_ticks {
+                    let frac = norm_sub(v);
+                    let txt = fmt_axis_tick(v, &y2_fmt);
+                    chart_text(out, px0 + pw + 3.0, py0 + ph * frac - 2.5, 7.0, &txt, muted_fg);
                 }
             }
             let scatter = !vis_series.is_empty()
@@ -2284,59 +2543,147 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32,f32,f32,f32), bw: 
                         let xv = xmin + xspan * frac;
                         let txt = crate::model::format_number(xv);
                         let tw = out.tw(&txt, 7.0);
-                        chart_text(out, px0 + pw * frac as f32 - tw / 2.0, py0 - 9.0, 7.0, &txt, [90, 90, 90]);
+                        chart_text(out, px0 + pw * frac as f32 - tw / 2.0, py0 - 9.0, 7.0, &txt, muted_fg);
                     }
                 }
             } else if !matches!(ch.kind, ChartKind::Histogram | ChartKind::BoxWhisker | ChartKind::Waterfall)
                 && n > 0
-                && n <= 12
+                && n <= 14
             {
                 let gw = pw / n as f32;
                 if let Some(cats) = vis_series.iter().map(|(_, se)| &se.cats).find(|c| !c.is_empty()) {
                     for (i, c) in cats.iter().take(n).enumerate() {
                         let tw = out.tw(c, 7.0);
-                        chart_text(out, px0 + gw * (i as f32 + 0.5) - tw / 2.0, py0 - 9.0, 7.0, c, [90, 90, 90]);
+                        chart_text(out, px0 + gw * (i as f32 + 0.5) - tw / 2.0, py0 - 9.0, 7.0, c, muted_fg);
                     }
                 }
             }
         }
     }
-    let gray_shade = |i: usize, rgb: [u8; 3]| -> [u8; 3] {
-        if !bw {
-            return rgb;
-        }
-        let g = (40 + (i * 38) % 165) as u8;
-        [g, g, g]
-    };
 
-    if matches!(ch.kind, ChartKind::Pie | ChartKind::Doughnut) {
+    if is_pie_like {
         let vals = vis_series.first().map(|(_, s)| s.vals.clone()).unwrap_or_default();
+        let cats = vis_series.first().map(|(_, s)| s.cats.clone()).unwrap_or_default();
         let total: f64 = vals.iter().copied().filter(|v| v.is_finite() && *v > 0.0).sum::<f64>().max(1e-9);
         let cx = px0 + pw / 2.0;
         let cy = py0 + ph / 2.0;
         let rad = (pw.min(ph) / 2.0 - 4.0).max(4.0);
-        let mut start_a = std::f32::consts::FRAC_PI_2;
+        let mut start_a = std::f32::consts::FRAC_PI_2 - (ch.style.first_slice_ang as f32).to_radians();
+        let mut slice_labels: Vec<(usize, f32, f64, [u8; 3])> = Vec::new();
         for (i, v) in vals.iter().enumerate() {
             if !v.is_finite() || *v <= 0.0 {
                 continue;
             }
             let sweep = (*v / total) as f32 * std::f32::consts::TAU;
+            let mid_a = start_a - sweep * 0.5;
             let steps = ((sweep / 0.15).ceil() as usize).max(2);
             let mut pts = vec![(cx, cy)];
             for k in 0..=steps {
                 let t = start_a - sweep * (k as f32 / steps as f32);
                 pts.push((cx + rad * t.cos(), cy + rad * t.sin()));
             }
-            out.polys.push((pts, gray_shade(i, CHART_COLORS[i % CHART_COLORS.len()])));
+            let scol = gray_shade(i, th.palette[i % th.palette.len()]);
+            out.polys.push((pts, scol));
+            slice_labels.push((i, mid_a, *v, scol));
             start_a -= sweep;
+        }
+        let inner_r = if ch.kind == ChartKind::Doughnut {
+            let hole_frac = if ch.style.hole_size > 0 {
+                (ch.style.hole_size.clamp(15, 85) as f32) / 100.0
+            } else {
+                0.52
+            };
+            let ir = (rad * hole_frac).max(2.0);
+            let hole_col = if bw || ch.style.transparent_bg {
+                [255, 255, 255]
+            } else {
+                th.bg
+            };
+            out.polys.push((circle_polygon(cx, cy, ir, 36), hole_col));
+            if ch.analytics.show_center_kpi && ir >= 16.0 {
+                let kpi_val = fmt_data_label(total);
+                let vw = out.tw(&kpi_val, 8.0);
+                chart_text(out, cx - vw * 0.5, cy + 1.0, 8.0, &kpi_val, title_fg);
+                let kpi_lbl = if ch.analytics.center_kpi_title.is_empty() {
+                    "总计"
+                } else {
+                    ch.analytics.center_kpi_title.as_str()
+                };
+                let lw = out.tw(kpi_lbl, 6.5);
+                chart_text(out, cx - lw * 0.5, cy - 8.0, 6.5, kpi_lbl, muted_fg);
+            }
+            ir
+        } else {
+            0.0
+        };
+        if (ch.show_labels || ch.label_opts.show_pct || ch.label_opts.show_cat) && rad >= 14.0 {
+            let lr = if ch.kind == ChartKind::Doughnut {
+                (rad + inner_r) * 0.5
+            } else {
+                rad * 0.65
+            };
+            for (i, mid_a, v, scol) in slice_labels {
+                if v / total < 0.04 {
+                    continue;
+                }
+                let mut parts = Vec::new();
+                if ch.label_opts.show_cat
+                    && let Some(c) = cats.get(i).filter(|s| !s.is_empty())
+                {
+                    parts.push(c.clone());
+                }
+                if ch.show_labels {
+                    parts.push(fmt_data_label(v));
+                }
+                if ch.label_opts.show_pct {
+                    parts.push(crate::chart_engine::format_percent(v / total));
+                }
+                let txt = parts.join(" ");
+                if txt.is_empty() {
+                    continue;
+                }
+                let tw = out.tw(&txt, 6.5);
+                let lx = cx + lr * mid_a.cos() - tw * 0.5;
+                let ly = cy + lr * mid_a.sin() - 2.2;
+                chart_text(out, lx, ly, 6.5, &txt, contrast_on(scol));
+            }
         }
     } else if matches!(ch.kind, ChartKind::Radar) {
         let groups = n.max(2);
         let cx = px0 + pw / 2.0;
         let cy = py0 + ph / 2.0;
-        let rad = (pw.min(ph) / 2.0 - 6.0).max(6.0);
+        let rad = (pw.min(ph) / 2.0 - 12.0).max(6.0);
+        // 蜘蛛网格（4 圈同心多边形 + 径向辐条 + 分类标签）
+        if groups >= 3 {
+            for ring in 1..=4 {
+                let rr = rad * (ring as f32 / 4.0);
+                for k in 0..groups {
+                    let a0 = std::f32::consts::FRAC_PI_2 - k as f32 * std::f32::consts::TAU / groups as f32;
+                    let a1 = std::f32::consts::FRAC_PI_2 - ((k + 1) % groups) as f32 * std::f32::consts::TAU / groups as f32;
+                    out.lines.push((
+                        cx + rr * a0.cos(),
+                        cy + rr * a0.sin(),
+                        cx + rr * a1.cos(),
+                        cy + rr * a1.sin(),
+                        0.4,
+                        grid_col,
+                    ));
+                }
+            }
+            let cats = vis_series.first().map(|(_, s)| s.cats.as_slice()).unwrap_or(&[]);
+            for k in 0..groups {
+                let a = std::f32::consts::FRAC_PI_2 - k as f32 * std::f32::consts::TAU / groups as f32;
+                out.lines.push((cx, cy, cx + rad * a.cos(), cy + rad * a.sin(), 0.4, grid_col));
+                if let Some(c) = cats.get(k).filter(|s| !s.is_empty()) {
+                    let tw = out.tw(c, 6.5);
+                    let lx = cx + (rad + 7.0) * a.cos() - tw * 0.5;
+                    let ly = cy + (rad + 7.0) * a.sin() - 2.0;
+                    chart_text(out, lx, ly, 6.5, c, muted_fg);
+                }
+            }
+        }
         for &(si, se) in &vis_series {
-            let color = gray_shade(si, se.color.unwrap_or(CHART_COLORS[si % CHART_COLORS.len()]));
+            let color = gray_shade(si, crate::chart_engine::series_rgb(ch, si));
             let pts: Vec<(f32, f32)> = se
                 .vals
                 .iter()
@@ -2344,13 +2691,17 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32,f32,f32,f32), bw: 
                 .map(|(i, v)| {
                     let ang = std::f32::consts::FRAC_PI_2
                         - i as f32 * std::f32::consts::TAU / groups as f32;
-                    let r = rad * (*v / max_main) as f32;
+                    let r = rad * norm_main(*v);
                     (cx + r * ang.cos(), cy + r * ang.sin())
                 })
                 .collect();
             if ch.radar_style == "filled" && pts.len() >= 3 {
-                let mix = |c: u8| ((c as u16 + 255) / 2) as u8;
-                let fill = [mix(color[0]), mix(color[1]), mix(color[2])];
+                let mix = |c: u8, bg_c: u8| ((c as u16 + bg_c as u16) / 2) as u8;
+                let fill = [
+                    mix(color[0], bg_col[0]),
+                    mix(color[1], bg_col[1]),
+                    mix(color[2], bg_col[2]),
+                ];
                 out.polys.push((pts.clone(), fill));
             }
             for k in 0..pts.len() {
@@ -2363,33 +2714,38 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32,f32,f32,f32), bw: 
             }
         }
     } else if matches!(ch.kind, ChartKind::Waterfall) {
-        if let Some((_, s)) = vis_series.first() {
-            let bars = crate::chart_engine::compute_waterfall(s, &ch.analytics.waterfall_totals);
-            let (mut dmin, mut dmax) = (0.0f64, 0.0f64);
-            for b in &bars {
-                dmin = dmin.min(b.y_start).min(b.y_end);
-                dmax = dmax.max(b.y_start).max(b.y_end);
+        let slot = pw / wf_bars.len().max(1) as f32;
+        let b_w = (slot * 0.62).max(2.0);
+        for (i, b) in wf_bars.iter().enumerate() {
+            let bx = px0 + i as f32 * slot + (slot - b_w) * 0.5;
+            let ya = py0 + ph * norm_main(b.y_start);
+            let yb = py0 + ph * norm_main(b.y_end);
+            let col = gray_shade(
+                i,
+                match b.kind {
+                    crate::chart_engine::WaterfallBarKind::Increase => th.pos_color,
+                    crate::chart_engine::WaterfallBarKind::Decrease => th.neg_color,
+                    crate::chart_engine::WaterfallBarKind::Total => th.total_color,
+                },
+            );
+            out.rects.push((bx, ya.min(yb), b_w, (ya - yb).abs().max(1.5), col));
+            if i + 1 < wf_bars.len() {
+                let nx = px0 + (i + 1) as f32 * slot + (slot - b_w) * 0.5;
+                out.lines.push((bx + b_w, yb, nx, yb, 0.5, axis_col));
             }
-            let span_v = (dmax - dmin).max(1e-9);
-            let slot = pw / bars.len().max(1) as f32;
-            let b_w = (slot * 0.62).max(2.0);
-            for (i, b) in bars.iter().enumerate() {
-                let bx = px0 + i as f32 * slot + (slot - b_w) * 0.5;
-                let ya = py0 + ph * ((b.y_start - dmin) / span_v) as f32;
-                let yb = py0 + ph * ((b.y_end - dmin) / span_v) as f32;
-                let col = gray_shade(
-                    i,
-                    match b.kind {
-                        crate::chart_engine::WaterfallBarKind::Increase => th.pos_color,
-                        crate::chart_engine::WaterfallBarKind::Decrease => th.neg_color,
-                        crate::chart_engine::WaterfallBarKind::Total => th.total_color,
-                    },
-                );
-                out.rects.push((bx, ya.min(yb), b_w, (ya - yb).abs().max(1.5), col));
-                if i + 1 < bars.len() {
-                    let nx = px0 + (i + 1) as f32 * slot + (slot - b_w) * 0.5;
-                    out.lines.push((bx + b_w, yb, nx, yb, 0.5, axis_col));
-                }
+            if wf_bars.len() <= 14 && !b.label.is_empty() {
+                let tw = out.tw(&b.label, 6.5);
+                chart_text(out, bx + b_w * 0.5 - tw * 0.5, py0 - 9.0, 6.5, &b.label, muted_fg);
+            }
+            if ch.show_labels && wf_bars.len() <= 20 {
+                let txt = fmt_data_label(b.delta);
+                let tw = out.tw(&txt, 6.5);
+                let ly = if b.y_end >= b.y_start {
+                    ya.max(yb) + 2.0
+                } else {
+                    ya.min(yb) - 7.5
+                };
+                chart_text(out, bx + b_w * 0.5 - tw * 0.5, ly, 6.5, &txt, text_fg);
             }
         }
     } else if matches!(ch.kind, ChartKind::Funnel) {
@@ -2406,6 +2762,7 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32,f32,f32,f32), bw: 
                     .unwrap_or(wt * 0.8);
                 let y_top = py0 + ph - i as f32 * rh - 2.0;
                 let y_bot = y_top - rh + 4.0;
+                let col = gray_shade(i, th.palette[i % th.palette.len()]);
                 out.polys.push((
                     vec![
                         (cx - wt * 0.5, y_top),
@@ -2413,8 +2770,19 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32,f32,f32,f32), bw: 
                         (cx + wb_s * 0.5, y_bot),
                         (cx - wb_s * 0.5, y_bot),
                     ],
-                    gray_shade(i, th.palette[i % th.palette.len()]),
+                    col,
                 ));
+                if rh >= 10.0 {
+                    let lbl = if ch.show_labels {
+                        format!("{} · {}", st.label, fmt_data_label(st.value))
+                    } else {
+                        st.label.clone()
+                    };
+                    let tw = out.tw(&lbl, 6.5);
+                    if tw <= wt.max(wb_s) + 12.0 {
+                        chart_text(out, cx - tw * 0.5, (y_top + y_bot) * 0.5 - 2.0, 6.5, &lbl, contrast_on(col));
+                    }
+                }
             }
         }
     } else if matches!(ch.kind, ChartKind::Treemap) {
@@ -2424,62 +2792,82 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32,f32,f32,f32), bw: 
                 .enumerate()
             {
                 let ry = py0 + ph - (t.y - py0) - t.h;
-                out.rects.push((
-                    t.x,
-                    ry,
-                    t.w.max(1.0),
-                    t.h.max(1.0),
-                    gray_shade(i, th.palette[i % th.palette.len()]),
-                ));
+                let col = gray_shade(i, th.palette[i % th.palette.len()]);
+                out.rects.push((t.x, ry, t.w.max(1.0), t.h.max(1.0), col));
+                if t.w > 26.0 && t.h > 12.0 {
+                    let tw = out.tw(&t.label, 6.5);
+                    if tw <= t.w - 4.0 {
+                        let lc = contrast_on(col);
+                        let cy = ry + t.h * 0.5;
+                        if ch.show_labels && t.h > 22.0 {
+                            chart_text(out, t.x + (t.w - tw) * 0.5, cy + 1.5, 6.5, &t.label, lc);
+                            let vs = fmt_data_label(t.value);
+                            let vw = out.tw(&vs, 6.0);
+                            if vw <= t.w - 4.0 {
+                                chart_text(out, t.x + (t.w - vw) * 0.5, cy - 7.0, 6.0, &vs, lc);
+                            }
+                        } else {
+                            chart_text(out, t.x + (t.w - tw) * 0.5, cy - 2.2, 6.5, &t.label, lc);
+                        }
+                    }
+                }
             }
         }
     } else if matches!(ch.kind, ChartKind::Histogram) {
-        if let Some((_, s)) = vis_series.first() {
-            let bins = crate::chart_engine::compute_histogram(
-                s,
-                ch.analytics.hist_bins,
-                ch.analytics.show_pareto_line,
-            );
-            let mc = bins.iter().map(|b| b.count).max().unwrap_or(1) as f64;
-            let slot = pw / bins.len().max(1) as f32;
-            let col = gray_shade(0, th.palette[0]);
-            let mut ppts = Vec::new();
-            for (i, b) in bins.iter().enumerate() {
-                let bx = px0 + i as f32 * slot + 1.0;
-                let b_w = (slot - 2.0).max(1.5);
-                let bh = ph * (b.count as f64 / mc) as f32;
-                out.rects.push((bx, py0, b_w, bh, col));
-                ppts.push((bx + b_w * 0.5, py0 + ph * b.cum_pct as f32));
+        let slot = pw / hist_bins.len().max(1) as f32;
+        let col = gray_shade(0, crate::chart_engine::series_rgb(ch, 0));
+        let mut ppts = Vec::new();
+        let stride = (hist_bins.len() / 6).max(1);
+        for (i, b) in hist_bins.iter().enumerate() {
+            let bx = px0 + i as f32 * slot + 1.0;
+            let b_w = (slot - 2.0).max(1.5);
+            let vy = py0 + ph * norm_main(b.count as f64);
+            let bh = (vy - zero_y_main).abs();
+            out.rects.push((bx, zero_y_main.min(vy), b_w, bh, col));
+            ppts.push((bx + b_w * 0.5, py0 + ph * b.cum_pct as f32));
+            if i % stride == 0 && !b.label.is_empty() {
+                let tw = out.tw(&b.label, 6.0);
+                chart_text(out, bx + b_w * 0.5 - tw * 0.5, py0 - 9.0, 6.0, &b.label, muted_fg);
             }
-            if ch.analytics.show_pareto_line && ppts.len() >= 2 {
-                out.stroke_polys.push(StrokePoly {
-                    pts: ppts,
-                    width: 1.3,
-                    color: gray_shade(1, th.palette[1]),
-                    dash: Vec::new(),
-                });
+            if ch.show_labels && b.count > 0 && hist_bins.len() <= 20 {
+                let txt = b.count.to_string();
+                let tw = out.tw(&txt, 6.5);
+                chart_text(out, bx + b_w * 0.5 - tw * 0.5, vy + 2.0, 6.5, &txt, text_fg);
             }
+        }
+        if ch.analytics.show_pareto_line && ppts.len() >= 2 {
+            out.stroke_polys.push(StrokePoly {
+                pts: ppts,
+                width: 1.3,
+                color: gray_shade(1, th.palette[1 % th.palette.len()]),
+                dash: Vec::new(),
+            });
         }
     } else if matches!(ch.kind, ChartKind::BoxWhisker) {
-        let boxes = crate::chart_engine::compute_box_whisker(ch);
-        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-        for b in &boxes {
-            lo = lo.min(b.whisker_lo);
-            hi = hi.max(b.whisker_hi);
-        }
-        let span_v = (hi - lo).max(1e-9);
-        let slot = pw / boxes.len().max(1) as f32;
+        let slot = pw / bw_boxes.len().max(1) as f32;
         let b_w = (slot * 0.42).max(4.0);
-        for (i, b) in boxes.iter().enumerate() {
+        for (i, b) in bw_boxes.iter().enumerate() {
             let cx = px0 + (i as f32 + 0.5) * slot;
-            let y_of = |v: f64| py0 + ph * ((v - lo) / span_v) as f32;
-            let col = gray_shade(i, th.palette[i % th.palette.len()]);
-            out.lines.push((cx, y_of(b.whisker_lo), cx, y_of(b.whisker_hi), 1.0, col));
+            let y_of = |v: f64| py0 + ph * norm_main(v);
+            let col = gray_shade(i, crate::chart_engine::series_rgb(ch, i));
+            let y_lo = y_of(b.whisker_lo);
+            let y_hi = y_of(b.whisker_hi);
+            out.lines.push((cx, y_lo, cx, y_hi, 1.0, col));
+            out.lines.push((cx - b_w * 0.3, y_lo, cx + b_w * 0.3, y_lo, 1.0, col));
+            out.lines.push((cx - b_w * 0.3, y_hi, cx + b_w * 0.3, y_hi, 1.0, col));
             let y1 = y_of(b.q1);
             let y3 = y_of(b.q3);
             out.rects.push((cx - b_w * 0.5, y1.min(y3), b_w, (y3 - y1).abs().max(2.0), col));
             let ym = y_of(b.median);
-            out.lines.push((cx - b_w * 0.5, ym, cx + b_w * 0.5, ym, 1.6, [255, 255, 255]));
+            out.lines.push((cx - b_w * 0.5, ym, cx + b_w * 0.5, ym, 1.6, contrast_on(col)));
+            for &ov in &b.outliers {
+                let yo = y_of(ov);
+                out.rects.push((cx - 1.5, yo - 1.5, 3.0, 3.0, col));
+            }
+            if bw_boxes.len() <= 14 && !b.label.is_empty() {
+                let tw = out.tw(&b.label, 6.5);
+                chart_text(out, cx - tw * 0.5, py0 - 9.0, 6.5, &b.label, muted_fg);
+            }
         }
     } else {
         let clustered_col_slots: Vec<usize> = vis_series
@@ -2492,6 +2880,13 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32,f32,f32,f32), bw: 
             .filter(|(_, s)| s.effective_kind(ch.kind) == ChartKind::Bar)
             .map(|(i, _)| *i)
             .collect();
+        let max_bubble_sz: f64 = vis_series
+            .iter()
+            .filter(|(_, s)| s.effective_kind(ch.kind) == ChartKind::Bubble)
+            .flat_map(|(_, s)| s.sizes.iter().copied())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .fold(0.0f64, f64::max)
+            .max(1.0);
         let groups = n.max(1);
         let gw = pw / groups as f32;
         let gh = ph / groups as f32;
@@ -2519,18 +2914,29 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32,f32,f32,f32), bw: 
         let bar100_tot = cat_abs_totals(|k| k == ChartKind::BarStacked100);
         let area100_tot = cat_abs_totals(|k| k == ChartKind::AreaStacked100);
 
-        let mut col_stack_acc = vec![0.0f32; n];
-        let mut bar_stack_acc = vec![0.0f32; n];
-        let mut area_stack_acc = vec![0.0f32; n];
+        let mut col_pos_acc = vec![0.0f64; n];
+        let mut col_neg_acc = vec![0.0f64; n];
+        let mut bar_pos_acc = vec![0.0f64; n];
+        let mut bar_neg_acc = vec![0.0f64; n];
+        let mut area_stack_acc = vec![0.0f64; n];
         let mut line_stack_acc = vec![0.0f64; n];
 
         for &(si, se) in &vis_series {
-            let color = gray_shade(si, se.color.unwrap_or(CHART_COLORS[si % CHART_COLORS.len()]));
-            let scale = if se.secondary { max_sub } else { max_main };
+            let color = gray_shade(si, crate::chart_engine::series_rgb(ch, si));
+            let norm_v = |v: f64| -> f32 {
+                if se.secondary {
+                    norm_sub(v)
+                } else {
+                    norm_main(v)
+                }
+            };
+            let zero_y = py0 + ph * norm_v(0.0);
+            let zero_x = px0 + pw * norm_v(0.0);
             let sk = se.effective_kind(ch.kind);
             match sk {
                 ChartKind::Line | ChartKind::LineStacked | ChartKind::Scatter | ChartKind::Bubble => {
                     let is_scatter = matches!(sk, ChartKind::Scatter | ChartKind::Bubble);
+                    let is_bubble = sk == ChartKind::Bubble;
                     let use_x = is_scatter && se.xv.len() == se.vals.len() && !se.xv.is_empty();
                     let (xmin, xspan) = if use_x {
                         scatter_x_bounds.unwrap_or_else(|| {
@@ -2541,37 +2947,37 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32,f32,f32,f32), bw: 
                     } else {
                         (0.0, (se.vals.len().saturating_sub(1)).max(1) as f64)
                     };
-                    let pts: Vec<(f32, f32)> = se
-                        .vals
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, &v)| {
-                            if !v.is_finite() {
-                                return None;
-                            }
-                            let yv = if sk == ChartKind::LineStacked {
-                                if let Some(acc) = line_stack_acc.get_mut(i) {
-                                    *acc += v;
-                                    *acc
-                                } else {
-                                    v
-                                }
+                    let mut pts_meta: Vec<(usize, f32, f32, f64)> = Vec::new();
+                    for (i, &v) in se.vals.iter().enumerate() {
+                        if !v.is_finite() {
+                            continue;
+                        }
+                        let yv = if sk == ChartKind::LineStacked {
+                            if let Some(acc) = line_stack_acc.get_mut(i) {
+                                *acc += v;
+                                *acc
                             } else {
                                 v
-                            };
-                            let fx = if use_x {
-                                let xv = se.xv[i];
-                                if !xv.is_finite() {
-                                    return None;
-                                }
-                                (xv - xmin) / xspan
-                            } else {
-                                i as f64 / xspan
-                            };
-                            let pt = (px0 + pw * fx as f32, py0 + ph * (yv / scale) as f32);
-                            (pt.0.is_finite() && pt.1.is_finite()).then_some(pt)
-                        })
-                        .collect();
+                            }
+                        } else {
+                            v
+                        };
+                        let fx = if use_x {
+                            let xv = se.xv[i];
+                            if !xv.is_finite() {
+                                continue;
+                            }
+                            (xv - xmin) / xspan
+                        } else {
+                            i as f64 / xspan
+                        };
+                        let px = px0 + pw * fx as f32;
+                        let py = py0 + ph * norm_v(yv);
+                        if px.is_finite() && py.is_finite() {
+                            pts_meta.push((i, px, py, v));
+                        }
+                    }
+                    let pts: Vec<(f32, f32)> = pts_meta.iter().map(|&(_, px, py, _)| (px, py)).collect();
                     if !is_scatter && pts.len() >= 2 {
                         let draw_pts = decimate_pdf_polyline(pts.clone(), 1000);
                         out.stroke_polys.push(StrokePoly {
@@ -2581,11 +2987,43 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32,f32,f32,f32), bw: 
                             dash: Vec::new(),
                         });
                     }
-                    if is_scatter || pts.len() <= 60 {
+                    if is_bubble {
+                        let max_r = (pw.min(ph) * 0.14).clamp(6.0, 18.0);
+                        let step = if pts_meta.len() > 500 { pts_meta.len() / 500 } else { 1 };
+                        for &(idx, px, py, _) in pts_meta.iter().step_by(step.max(1)) {
+                            let sz = se
+                                .sizes
+                                .get(idx)
+                                .copied()
+                                .filter(|s| s.is_finite() && *s > 0.0)
+                                .unwrap_or(max_bubble_sz * 0.25);
+                            let r = (2.5 + (max_r - 2.5) * (sz / max_bubble_sz).sqrt() as f32)
+                                .clamp(2.5, max_r);
+                            let poly = circle_polygon(px, py, r, 20);
+                            let mut ring = poly.clone();
+                            if let Some(&first) = poly.first() {
+                                ring.push(first);
+                            }
+                            out.polys.push((poly, color));
+                            out.stroke_polys.push(StrokePoly {
+                                pts: ring,
+                                width: 0.7,
+                                color: bg_col,
+                                dash: Vec::new(),
+                            });
+                        }
+                    } else if is_scatter || pts.len() <= 60 {
                         let r = if is_scatter { 2.0 } else { 1.5 };
                         let step = if pts.len() > 2000 { pts.len() / 2000 } else { 1 };
                         for p in pts.iter().step_by(step.max(1)) {
                             out.rects.push((p.0 - r, p.1 - r, r * 2.0, r * 2.0, color));
+                        }
+                    }
+                    if ch.show_labels && pts_meta.len() <= 24 {
+                        for &(_, px, py, raw_v) in &pts_meta {
+                            let txt = fmt_data_label(raw_v);
+                            let tw = out.tw(&txt, 6.5);
+                            chart_text(out, px - tw * 0.5, py + 3.5, 6.5, &txt, text_fg);
                         }
                     }
                 }
@@ -2598,14 +3036,14 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32,f32,f32,f32), bw: 
                     let mut inner = Vec::with_capacity(se.vals.len().min(2048));
                     for (i, v) in se.vals.iter().enumerate() {
                         if v.is_finite() {
-                            inner.push((px0 + step * i as f32, py0 + ph * (*v / scale) as f32));
+                            inner.push((px0 + step * i as f32, py0 + ph * norm_v(*v)));
                         }
                     }
                     let inner = decimate_pdf_polyline(inner, 1000);
                     let mut pts = Vec::with_capacity(inner.len() + 2);
-                    pts.push((px0, py0));
+                    pts.push((px0, zero_y));
                     pts.extend(inner);
-                    pts.push((px0 + step * (se.vals.len().saturating_sub(1)) as f32, py0));
+                    pts.push((px0 + step * (se.vals.len().saturating_sub(1)) as f32, zero_y));
                     out.polys.push((pts, color));
                 }
                 ChartKind::AreaStacked | ChartKind::AreaStacked100 => {
@@ -2619,19 +3057,19 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32,f32,f32,f32), bw: 
                     let mut bot_pts = Vec::with_capacity(count);
                     for i in 0..count {
                         let v = se.vals[i];
-                        let dh = if v.is_finite() && v > 0.0 {
+                        let dv = if v.is_finite() && v > 0.0 {
                             if sk == ChartKind::AreaStacked100 {
                                 let den = area100_tot[i];
-                                if den > 0.0 { ph * (v / den) as f32 } else { 0.0 }
+                                if den > 0.0 { v / den } else { 0.0 }
                             } else {
-                                ph * (v / scale) as f32
+                                v
                             }
                         } else {
                             0.0
                         };
-                        let y_bot = py0 + area_stack_acc[i];
-                        let y_top = y_bot + dh;
-                        area_stack_acc[i] += dh;
+                        let y_bot = py0 + ph * norm_v(area_stack_acc[i]);
+                        area_stack_acc[i] += dv;
+                        let y_top = py0 + ph * norm_v(area_stack_acc[i]);
                         let px_i = px0 + step * i as f32;
                         top_pts.push((px_i, y_top));
                         bot_pts.push((px_i, y_bot));
@@ -2646,36 +3084,102 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32,f32,f32,f32), bw: 
                 }
                 ChartKind::ColumnStacked | ChartKind::ColumnStacked100 => {
                     for (i, &v) in se.vals.iter().enumerate().take(n) {
-                        if !v.is_finite() || v <= 0.0 {
+                        if !v.is_finite() {
                             continue;
                         }
-                        let bh = if sk == ChartKind::ColumnStacked100 {
+                        if sk == ChartKind::ColumnStacked100 && v <= 0.0 {
+                            continue;
+                        }
+                        let (v0, v1) = if sk == ChartKind::ColumnStacked100 {
                             let den = col100_tot[i];
-                            if den > 0.0 { ph * (v / den) as f32 } else { 0.0 }
+                            let frac = if den > 0.0 { v / den } else { 0.0 };
+                            let a = col_pos_acc[i];
+                            col_pos_acc[i] += frac;
+                            (a, col_pos_acc[i])
+                        } else if v >= 0.0 {
+                            let a = col_pos_acc[i];
+                            col_pos_acc[i] += v;
+                            (a, col_pos_acc[i])
                         } else {
-                            ph * (v / scale) as f32
+                            let a = col_neg_acc[i];
+                            col_neg_acc[i] += v;
+                            (col_neg_acc[i], a)
                         };
                         let bx = px0 + gw * (i as f32 + 0.19);
-                        let by = py0 + col_stack_acc[i];
-                        col_stack_acc[i] += bh;
+                        let y0 = py0 + ph * norm_v(v0);
+                        let y1 = py0 + ph * norm_v(v1);
+                        let by = y0.min(y1);
+                        let bh = (y1 - y0).abs();
                         out.rects.push((bx, by, bw_col_stacked, bh, color));
+                        if ch.show_labels && n <= 20 && bh >= 9.0 {
+                            let txt = if sk == ChartKind::ColumnStacked100 {
+                                let den = col100_tot[i].max(1e-9);
+                                crate::chart_engine::format_percent(v / den)
+                            } else {
+                                fmt_data_label(v)
+                            };
+                            let tw = out.tw(&txt, 6.0);
+                            if tw <= bw_col_stacked + 6.0 {
+                                chart_text(
+                                    out,
+                                    bx + (bw_col_stacked - tw) * 0.5,
+                                    by + bh * 0.5 - 2.0,
+                                    6.0,
+                                    &txt,
+                                    contrast_on(color),
+                                );
+                            }
+                        }
                     }
                 }
                 ChartKind::BarStacked | ChartKind::BarStacked100 => {
                     for (i, &v) in se.vals.iter().enumerate().take(n) {
-                        if !v.is_finite() || v <= 0.0 {
+                        if !v.is_finite() {
                             continue;
                         }
-                        let bw = if sk == ChartKind::BarStacked100 {
+                        if sk == ChartKind::BarStacked100 && v <= 0.0 {
+                            continue;
+                        }
+                        let (v0, v1) = if sk == ChartKind::BarStacked100 {
                             let den = bar100_tot[i];
-                            if den > 0.0 { pw * (v / den) as f32 } else { 0.0 }
+                            let frac = if den > 0.0 { v / den } else { 0.0 };
+                            let a = bar_pos_acc[i];
+                            bar_pos_acc[i] += frac;
+                            (a, bar_pos_acc[i])
+                        } else if v >= 0.0 {
+                            let a = bar_pos_acc[i];
+                            bar_pos_acc[i] += v;
+                            (a, bar_pos_acc[i])
                         } else {
-                            pw * (v / scale) as f32
+                            let a = bar_neg_acc[i];
+                            bar_neg_acc[i] += v;
+                            (bar_neg_acc[i], a)
                         };
-                        let bx = px0 + bar_stack_acc[i];
+                        let x0 = px0 + pw * norm_v(v0);
+                        let x1 = px0 + pw * norm_v(v1);
+                        let bx = x0.min(x1);
+                        let bw_bar = (x1 - x0).abs();
                         let by = py0 + ph - gh * (i as f32 + 0.81);
-                        bar_stack_acc[i] += bw;
-                        out.rects.push((bx, by, bw, bh_bar_stacked, color));
+                        out.rects.push((bx, by, bw_bar, bh_bar_stacked, color));
+                        if ch.show_labels && n <= 20 && bw_bar >= 16.0 {
+                            let txt = if sk == ChartKind::BarStacked100 {
+                                let den = bar100_tot[i].max(1e-9);
+                                crate::chart_engine::format_percent(v / den)
+                            } else {
+                                fmt_data_label(v)
+                            };
+                            let tw = out.tw(&txt, 6.0);
+                            if tw <= bw_bar - 2.0 {
+                                chart_text(
+                                    out,
+                                    bx + (bw_bar - tw) * 0.5,
+                                    by + bh_bar_stacked * 0.5 - 2.0,
+                                    6.0,
+                                    &txt,
+                                    contrast_on(color),
+                                );
+                            }
+                        }
                     }
                 }
                 ChartKind::Bar => {
@@ -2695,9 +3199,11 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32,f32,f32,f32), bw: 
                                 }
                             }
                             if let Some((i, v)) = best {
-                                let bw = pw * (v / scale) as f32;
+                                let vx = px0 + pw * norm_v(v);
+                                let bx = zero_x.min(vx);
+                                let bw_bar = (vx - zero_x).abs();
                                 let by = py0 + ph - gh * (i as f32 + 0.15) - bh_bar_clustered * (slot as f32 + 1.0);
-                                out.rects.push((px0, by, bw, bh_bar_clustered.max(0.4), color));
+                                out.rects.push((bx, by, bw_bar, bh_bar_clustered.max(0.4), color));
                             }
                         }
                     } else {
@@ -2705,9 +3211,21 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32,f32,f32,f32), bw: 
                             if !v.is_finite() {
                                 continue;
                             }
-                            let bw = pw * (v / scale) as f32;
+                            let vx = px0 + pw * norm_v(v);
+                            let bx = zero_x.min(vx);
+                            let bw_bar = (vx - zero_x).abs();
                             let by = py0 + ph - gh * (i as f32 + 0.15) - bh_bar_clustered * (slot as f32 + 1.0);
-                            out.rects.push((px0, by, bw, bh_bar_clustered, color));
+                            out.rects.push((bx, by, bw_bar, bh_bar_clustered, color));
+                            if ch.show_labels && cnt <= 24 {
+                                let txt = fmt_data_label(v);
+                                let tw = out.tw(&txt, 6.5);
+                                let lx = if v >= 0.0 {
+                                    bx + bw_bar + 2.5
+                                } else {
+                                    bx - tw - 2.5
+                                };
+                                chart_text(out, lx, by + bh_bar_clustered * 0.5 - 2.2, 6.5, &txt, text_fg);
+                            }
                         }
                     }
                 }
@@ -2728,19 +3246,33 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32,f32,f32,f32), bw: 
                                 }
                             }
                             if let Some((i, v)) = best {
-                                let bh = ph * (v / scale) as f32;
+                                let vy = py0 + ph * norm_v(v);
+                                let by = zero_y.min(vy);
+                                let bh = (vy - zero_y).abs();
                                 let bx = px0 + gw * (i as f32 + 0.15) + bw_col_clustered * slot as f32;
-                                out.rects.push((bx, py0, bw_col_clustered.max(0.4), bh, color));
+                                out.rects.push((bx, by, bw_col_clustered.max(0.4), bh, color));
                             }
                         }
                     } else {
-                        for (i, v) in se.vals.iter().enumerate() {
+                        for (i, &v) in se.vals.iter().enumerate() {
                             if !v.is_finite() {
                                 continue;
                             }
-                            let bh = ph * (*v / scale) as f32;
+                            let vy = py0 + ph * norm_v(v);
+                            let by = zero_y.min(vy);
+                            let bh = (vy - zero_y).abs();
                             let bx = px0 + gw * (i as f32 + 0.15) + bw_col_clustered * slot as f32;
-                            out.rects.push((bx, py0, bw_col_clustered, bh, color));
+                            out.rects.push((bx, by, bw_col_clustered, bh, color));
+                            if ch.show_labels && cnt <= 24 {
+                                let txt = fmt_data_label(v);
+                                let tw = out.tw(&txt, 6.5);
+                                let ly = if v >= 0.0 {
+                                    by + bh + 2.0
+                                } else {
+                                    by - 7.5
+                                };
+                                chart_text(out, bx + (bw_col_clustered - tw) * 0.5, ly, 6.5, &txt, text_fg);
+                            }
                         }
                     }
                 }
@@ -2757,7 +3289,7 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32,f32,f32,f32), bw: 
                         .map(|&(tx, ty)| {
                             (
                                 px0 + pw * ((tx + 0.5) / denom) as f32,
-                                py0 + ph * (ty / scale) as f32,
+                                py0 + ph * norm_v(ty),
                             )
                         })
                         .collect();
@@ -2776,20 +3308,57 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32,f32,f32,f32), bw: 
     if has_sub {
         out.lines.push((px0 + pw, py0, px0 + pw, py0 + ph, 0.5, axis_col));
     }
-    if legend_w > 0.0 {
-        let mut ly = y + h - 18.0;
-        for &(i, se) in vis_series.iter().take(6) {
-            let color = gray_shade(i, se.color.unwrap_or(CHART_COLORS[i % CHART_COLORS.len()]));
-            out.rects.push((x + w - legend_w + 4.0, ly, 8.0, 8.0, color));
-            chart_text(out, x + w - legend_w + 16.0, ly + 7.0, 7.5, &se.name, [60, 60, 60]);
-            ly -= 12.0;
+
+    // 绘制图例（支持右/左/顶/底四个方位，且与主题配色完全一致）
+    match leg_pos {
+        "r" => {
+            let lx = x + w - side_leg_w + 4.0;
+            let mut ly = plot_top - 10.0;
+            for (col, lbl) in &legend_items {
+                if ly < y + 4.0 {
+                    break;
+                }
+                out.rects.push((lx, ly, 7.0, 7.0, *col));
+                chart_text(out, lx + 10.5, ly + 1.2, 7.0, lbl, text_fg);
+                ly -= 11.5;
+            }
         }
+        "l" => {
+            let lx = x + 4.0;
+            let mut ly = plot_top - 10.0;
+            for (col, lbl) in &legend_items {
+                if ly < y + 4.0 {
+                    break;
+                }
+                out.rects.push((lx, ly, 7.0, 7.0, *col));
+                chart_text(out, lx + 10.5, ly + 1.2, 7.0, lbl, text_fg);
+                ly -= 11.5;
+            }
+        }
+        "t" | "b" => {
+            let ly = if leg_pos == "t" { plot_top + 3.0 } else { y + 3.5 };
+            let mut lx = x + 8.0;
+            for (col, lbl) in &legend_items {
+                let tw = out.tw(lbl, 7.0).min(64.0);
+                if lx + 14.0 + tw > x + w - 4.0 {
+                    break;
+                }
+                out.rects.push((lx, ly, 7.0, 7.0, *col));
+                chart_text(out, lx + 10.0, ly + 1.2, 7.0, lbl, text_fg);
+                lx += 16.0 + tw;
+            }
+        }
+        _ => {}
     }
+
     if !ch.axis_y.is_empty() {
-        chart_text(out, x + 2.0, y + h - 16.0, 7.5, &ch.axis_y, [80, 80, 80]);
+        let ay_x = if leg_pos == "l" { px0 - 28.0 } else { x + 3.0 };
+        chart_text(out, ay_x, plot_top + 1.0, 7.5, &ch.axis_y, muted_fg);
     }
     if !ch.axis_x.is_empty() {
-        chart_text(out, x + w / 2.0 - 10.0, y + 10.0, 7.5, &ch.axis_x, [80, 80, 80]);
+        let tw = out.tw(&ch.axis_x, 7.5);
+        let ax_y = if leg_pos == "b" { y + 15.0 } else { y + 3.0 };
+        chart_text(out, px0 + (pw - tw) * 0.5, ax_y, 7.5, &ch.axis_x, muted_fg);
     }
 }
 

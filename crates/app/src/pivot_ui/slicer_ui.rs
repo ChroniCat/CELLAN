@@ -43,40 +43,37 @@ const SLICER_STYLE_NAMES: [&str; 6] = [
     "玫红",
 ];
 
-fn slicer_preset_colors(preset: u8) -> (Color32, Color32, Color32) {
-    // (accent, header_bg, active_fill)
-    match preset {
-        1 => (
-            Color32::from_rgb(33, 115, 70),
-            Color32::from_rgb(232, 245, 238),
-            Color32::from_rgb(214, 239, 225),
-        ),
-        2 => (
-            Color32::from_rgb(217, 119, 6),
-            Color32::from_rgb(254, 243, 226),
-            Color32::from_rgb(253, 230, 196),
-        ),
-        3 => (
-            Color32::from_rgb(71, 85, 105),
-            Color32::from_rgb(236, 240, 245),
-            Color32::from_rgb(220, 227, 236),
-        ),
-        4 => (
-            Color32::from_rgb(31, 69, 138),
-            Color32::from_rgb(224, 233, 248),
-            Color32::from_rgb(203, 219, 244),
-        ),
-        5 => (
-            Color32::from_rgb(190, 24, 93),
-            Color32::from_rgb(252, 231, 243),
-            Color32::from_rgb(251, 207, 232),
-        ),
-        _ => (
-            Color32::from_rgb(47, 110, 196),
-            Color32::from_rgb(232, 240, 252),
-            Color32::from_rgb(212, 229, 250),
-        ),
+fn slicer_preset_colors(
+    preset: u8,
+    pal: theme::ThemePalette,
+) -> (Color32, Color32, Color32, Color32) {
+    // (accent, header_bg, active_fill, active_fg)
+    if pal.theme == theme::AppTheme::HighContrast {
+        return (pal.accent, pal.surface_subtle(), pal.accent_tint, pal.accent);
     }
+    let dark = pal.theme.is_dark();
+    let accent = match (preset, dark) {
+        (1, false) => Color32::from_rgb(33, 115, 70),
+        (1, true) => Color32::from_rgb(52, 199, 134),
+        (2, false) => Color32::from_rgb(217, 119, 6),
+        (2, true) => Color32::from_rgb(245, 176, 65),
+        (3, false) => Color32::from_rgb(71, 85, 105),
+        (3, true) => Color32::from_rgb(148, 163, 184),
+        (4, false) => Color32::from_rgb(31, 69, 138),
+        (4, true) => Color32::from_rgb(112, 164, 248),
+        (5, false) => Color32::from_rgb(190, 24, 93),
+        (5, true) => Color32::from_rgb(244, 114, 182),
+        (_, false) => Color32::from_rgb(47, 110, 196),
+        (_, true) => Color32::from_rgb(96, 165, 250),
+    };
+    let header_bg = pal
+        .surface_subtle()
+        .lerp_to_gamma(accent, if dark { 0.16 } else { 0.12 });
+    let active_fill = pal
+        .card_bg
+        .lerp_to_gamma(accent, if dark { 0.24 } else { 0.16 });
+    let active_fg = if dark { pal.text } else { accent };
+    (accent, header_bg, active_fill, active_fg)
 }
 
 struct TimelineBucket {
@@ -373,14 +370,22 @@ impl SheetApp {
                         }
 
                         ui.label("样式配色：");
+                        let pal = theme::palette();
                         ui.horizontal_wrapped(|ui| {
                             for (i, name) in SLICER_STYLE_NAMES.iter().enumerate() {
-                                let (acc, _, _) = slicer_preset_colors(i as u8);
+                                let (acc, _, _, _) = slicer_preset_colors(i as u8, pal);
                                 let selected = dlg.style_preset == i as u8;
+                                let sel_fg = if pal.theme == theme::AppTheme::HighContrast {
+                                    pal.on_accent()
+                                } else if pal.theme.is_dark() {
+                                    Color32::from_rgb(14, 18, 24)
+                                } else {
+                                    Color32::WHITE
+                                };
                                 let btn = egui::Button::new(
                                     egui::RichText::new(*name)
                                         .size(11.0)
-                                        .color(if selected { Color32::WHITE } else { acc }),
+                                        .color(if selected { sel_fg } else { acc }),
                                 )
                                 .fill(if selected { acc } else { Color32::TRANSPARENT })
                                 .stroke(Stroke::new(1.0_f32, acc))
@@ -399,16 +404,14 @@ impl SheetApp {
                     open_connections = true;
                 }
 
-                ui.add_space(8.0);
-                ui.separator();
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
-                        close_now = true;
-                    }
-                    if ui_kit::primary_button(ui, "确定").clicked() {
-                        apply = true;
-                    }
-                });
+                let (ok_clicked, cancel_clicked) =
+                    ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                if ok_clicked {
+                    apply = true;
+                }
+                if cancel_clicked {
+                    close_now = true;
+                }
             });
 
         if open_connections {
@@ -497,16 +500,14 @@ impl SheetApp {
                         });
                     }
                 });
-                ui.add_space(8.0);
-                ui.separator();
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
-                        close_now = true;
-                    }
-                    if ui_kit::primary_button(ui, "确定").clicked() {
-                        apply = true;
-                    }
-                });
+                let (ok_clicked, cancel_clicked) =
+                    ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                if ok_clicked {
+                    apply = true;
+                }
+                if cancel_clicked {
+                    close_now = true;
+                }
             });
 
         if apply {
@@ -526,7 +527,9 @@ impl SheetApp {
     pub(crate) fn draw_modern_pivot_slicers(&mut self, ctx: &egui::Context) {
         let sheet_idx = self.sheet_idx;
         let pal = theme::palette();
-        let blocked = self.is_edit_blocked();
+        let blocked = self.is_edit_blocked()
+            || self.chrome.dialog_modal
+            || ui_kit::is_dialog_blocking(ctx);
         let mut to_refresh: Vec<(u64, u32, Vec<String>, Option<Option<(String, String)>>)> =
             Vec::new();
         let mut drawn = HashSet::new();
@@ -577,7 +580,8 @@ impl SheetApp {
                 let existing_keep = slicer_active_keep(&self.wb.pivots[pidx], sl.col);
                 let is_filtered = !existing_keep.is_empty();
                 let saved: HashSet<&str> = existing_keep.iter().map(String::as_str).collect();
-                let (accent, hdr_bg, active_fill) = slicer_preset_colors(sl.style_preset);
+                let (accent, hdr_bg, active_fill, active_fg) =
+                    slicer_preset_colors(sl.style_preset, pal);
 
                 let area_id = egui::Id::new(("modern_slicer", pid, sl.id));
                 let mut new_keep: Option<(Vec<String>, Option<Option<(String, String)>>)> = None;
@@ -622,40 +626,50 @@ impl SheetApp {
                                     },
                                     hdr_bg,
                                 );
-                                // 右上角操作区：× | ⚙ | 清除(若有) | 多选(切片器)
+                                // 右上角操作区：关闭 | 设置 | 清除(若有) | 多选(切片器)
                                 let mut right_cursor = trect.right() - 4.0;
-                                // 关闭 ×
+                                // 关闭按钮（矢量图标）
                                 let x_rect = Rect::from_min_max(
                                     Pos2::new(right_cursor - 20.0, trect.top() + 4.0),
                                     Pos2::new(right_cursor, trect.bottom() - 4.0),
                                 );
                                 right_cursor = x_rect.left() - 2.0;
-                                if !blocked
-                                    && ui
-                                        .interact(x_rect, area_id.with("x"), Sense::click())
-                                        .on_hover_text("删除此控件")
-                                        .clicked()
-                                {
-                                    remove_slicer =
-                                        Some((pid, sl.id, sl.cache_name.clone()));
+                                let x_resp = ui.interact(
+                                    x_rect,
+                                    area_id.with("x"),
+                                    if blocked { Sense::hover() } else { Sense::click() },
+                                );
+                                if !blocked && x_resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    ui.painter().rect_filled(x_rect, 4.0, pal.hover);
                                 }
-                                ui.painter().text(
-                                    x_rect.center(),
-                                    Align2::CENTER_CENTER,
-                                    "×",
-                                    FontId::proportional(13.0),
+                                if !blocked && x_resp.on_hover_text("删除此控件").clicked() {
+                                    remove_slicer = Some((pid, sl.id, sl.cache_name.clone()));
+                                }
+                                crate::ui_icons::draw_mono(
+                                    ui.painter(),
+                                    x_rect.shrink(3.0),
+                                    crate::ui_icons::Icon::Close,
                                     pal.text_weak,
                                 );
 
-                                // 设置 ⚙
+                                // 设置按钮（矢量齿轮图标）
                                 let cfg_rect = Rect::from_min_max(
                                     Pos2::new(right_cursor - 20.0, trect.top() + 4.0),
                                     Pos2::new(right_cursor, trect.bottom() - 4.0),
                                 );
                                 right_cursor = cfg_rect.left() - 2.0;
+                                let cfg_resp = ui.interact(
+                                    cfg_rect,
+                                    area_id.with("cfg"),
+                                    if blocked { Sense::hover() } else { Sense::click() },
+                                );
+                                if !blocked && cfg_resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    ui.painter().rect_filled(cfg_rect, 4.0, pal.hover);
+                                }
                                 if !blocked
-                                    && ui
-                                        .interact(cfg_rect, area_id.with("cfg"), Sense::click())
+                                    && cfg_resp
                                         .on_hover_text("设置标题、列数、配色与报表连接…")
                                         .clicked()
                                 {
@@ -668,11 +682,10 @@ impl SheetApp {
                                         timeline: sl.timeline,
                                     });
                                 }
-                                ui.painter().text(
-                                    cfg_rect.center(),
-                                    Align2::CENTER_CENTER,
-                                    "⚙",
-                                    FontId::proportional(11.5),
+                                crate::ui_icons::draw_mono(
+                                    ui.painter(),
+                                    cfg_rect.shrink(3.5),
+                                    crate::ui_icons::Icon::PivotOptions,
                                     pal.text_weak,
                                 );
 
@@ -683,16 +696,16 @@ impl SheetApp {
                                         Pos2::new(right_cursor, trect.bottom() - 4.0),
                                     );
                                     right_cursor = clr_rect.left() - 2.0;
-                                    if !blocked
-                                        && ui
-                                            .interact(
-                                                clr_rect,
-                                                area_id.with("clr"),
-                                                Sense::click(),
-                                            )
-                                            .on_hover_text("清除此筛选")
-                                            .clicked()
-                                    {
+                                    let clr_resp = ui.interact(
+                                        clr_rect,
+                                        area_id.with("clr"),
+                                        if blocked { Sense::hover() } else { Sense::click() },
+                                    );
+                                    if !blocked && clr_resp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        ui.painter().rect_filled(clr_rect, 4.0, pal.hover);
+                                    }
+                                    if !blocked && clr_resp.on_hover_text("清除此筛选").clicked() {
                                         new_keep = Some((Vec::new(), Some(None)));
                                     }
                                     ui.painter().text(
@@ -707,10 +720,15 @@ impl SheetApp {
                                 // 切片器标题栏「多选」切换按钮
                                 if !sl.timeline {
                                     let ms_rect = Rect::from_min_max(
-                                        Pos2::new(right_cursor - 30.0, trect.top() + 4.0),
+                                        Pos2::new(right_cursor - 32.0, trect.top() + 4.0),
                                         Pos2::new(right_cursor, trect.bottom() - 4.0),
                                     );
                                     right_cursor = ms_rect.left() - 4.0;
+                                    let ms_resp = ui.interact(
+                                        ms_rect,
+                                        area_id.with("multi"),
+                                        if blocked { Sense::hover() } else { Sense::click() },
+                                    );
                                     if sl.multi_select {
                                         ui.painter().rect_filled(ms_rect, 3.0, active_fill);
                                         ui.painter().rect_stroke(
@@ -719,16 +737,14 @@ impl SheetApp {
                                             Stroke::new(1.0_f32, accent),
                                             egui::StrokeKind::Inside,
                                         );
+                                    } else if !blocked && ms_resp.hovered() {
+                                        ui.painter().rect_filled(ms_rect, 3.0, pal.hover);
+                                    }
+                                    if !blocked && ms_resp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                     }
                                     if !blocked
-                                        && ui
-                                            .interact(
-                                                ms_rect,
-                                                area_id.with("multi"),
-                                                Sense::click(),
-                                            )
-                                            .on_hover_text("切换多选模式（Alt+S）")
-                                            .clicked()
+                                        && ms_resp.on_hover_text("切换多选模式（Alt+S）").clicked()
                                     {
                                         sl.multi_select = !sl.multi_select;
                                     }
@@ -736,9 +752,9 @@ impl SheetApp {
                                         ms_rect.center(),
                                         Align2::CENTER_CENTER,
                                         "多选",
-                                        FontId::proportional(10.5),
+                                        FontId::proportional(11.0),
                                         if sl.multi_select {
-                                            accent
+                                            active_fg
                                         } else {
                                             pal.text_weak
                                         },
@@ -757,7 +773,7 @@ impl SheetApp {
                                     Align2::LEFT_CENTER,
                                     &sl.title,
                                     FontId::proportional(12.0),
-                                    Color32::from_rgb(30, 41, 59),
+                                    pal.text,
                                 );
                                 if tresp.drag_started() && !blocked {
                                     drag_started = true;
@@ -812,7 +828,6 @@ impl SheetApp {
                                                     },
                                                 );
                                             dates.sort_by_key(|(d, _)| *d);
-                                            let lvl_names = ["年", "季度", "月", "日"];
                                             let cur_lvl = sl.timeline_level.min(3);
                                             ui.horizontal(|ui| {
                                                 let buckets = build_timeline_buckets(&dates, cur_lvl);
@@ -850,31 +865,28 @@ impl SheetApp {
                                                 };
                                                 ui.label(
                                                     egui::RichText::new(range_text)
-                                                        .size(11.5)
+                                                        .size(11.0)
                                                         .strong()
                                                         .color(accent),
                                                 );
                                                 ui.with_layout(
                                                     egui::Layout::right_to_left(egui::Align::Center),
                                                     |ui| {
-                                                        egui::ComboBox::from_id_salt(
-                                                            area_id.with("tl_lvl"),
-                                                        )
-                                                        .selected_text(lvl_names[cur_lvl as usize])
-                                                        .width(56.0)
-                                                        .show_ui(ui, |ui| {
-                                                            for (li, ln) in
-                                                                lvl_names.iter().enumerate()
-                                                            {
-                                                                if ui
-                                                                    .selectable_label(
-                                                                        cur_lvl == li as u8,
-                                                                        *ln,
-                                                                    )
-                                                                    .clicked()
-                                                                {
-                                                                    sl.timeline_level = li as u8;
-                                                                }
+                                                        let mut lvl = cur_lvl;
+                                                        ui.add_enabled_ui(!blocked, |ui| {
+                                                            if ui_kit::combo_box(
+                                                                ui,
+                                                                area_id.with("tl_lvl"),
+                                                                &mut lvl,
+                                                                &[
+                                                                    (0u8, "年"),
+                                                                    (1, "季度"),
+                                                                    (2, "月"),
+                                                                    (3, "日"),
+                                                                ],
+                                                                68.0,
+                                                            ) {
+                                                                sl.timeline_level = lvl;
                                                             }
                                                         });
                                                     },
@@ -952,16 +964,24 @@ impl SheetApp {
                                                                 let tile_fill = if active {
                                                                     accent
                                                                 } else {
-                                                                    pal.page_bg
+                                                                    pal.surface_subtle()
                                                                 };
                                                                 let tile_fg = if active {
-                                                                    Color32::WHITE
+                                                                    if pal.theme
+                                                                        == theme::AppTheme::HighContrast
+                                                                    {
+                                                                        pal.on_accent()
+                                                                    } else if pal.theme.is_dark() {
+                                                                        Color32::from_rgb(12, 18, 24)
+                                                                    } else {
+                                                                        Color32::WHITE
+                                                                    }
                                                                 } else {
                                                                     pal.text
                                                                 };
                                                                 let btn = egui::Button::new(
                                                                     egui::RichText::new(&b.label)
-                                                                        .size(11.5)
+                                                                        .size(11.0)
                                                                         .color(tile_fg),
                                                                 )
                                                                 .fill(tile_fill)
@@ -1011,31 +1031,79 @@ impl SheetApp {
                                                 });
                                             // 首尾范围微调栏（模拟起止手柄）
                                             if buckets.len() > 1 {
-                                                ui.horizontal(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                                                     if ui
-                                                        .add_enabled(!blocked && cur_lo > 0, egui::Button::new("◀ 扩起").small())
+                                                        .add_enabled(
+                                                            !blocked && cur_lo > 0,
+                                                            egui::Button::new(
+                                                                egui::RichText::new("← 向左扩展")
+                                                                    .size(11.0),
+                                                            )
+                                                            .small(),
+                                                        )
+                                                        .on_hover_text("起始期间向左扩展 1 格")
                                                         .clicked()
                                                     {
-                                                        new_keep = Some(apply_bucket_range(cur_lo - 1, cur_hi, &buckets));
+                                                        new_keep = Some(apply_bucket_range(
+                                                            cur_lo - 1,
+                                                            cur_hi,
+                                                            &buckets,
+                                                        ));
                                                     }
                                                     if ui
-                                                        .add_enabled(!blocked && cur_lo < cur_hi, egui::Button::new("缩起 ▶").small())
+                                                        .add_enabled(
+                                                            !blocked && cur_lo < cur_hi,
+                                                            egui::Button::new(
+                                                                egui::RichText::new("收窄起点 →")
+                                                                    .size(11.0),
+                                                            )
+                                                            .small(),
+                                                        )
+                                                        .on_hover_text("起始期间向右收窄 1 格")
                                                         .clicked()
                                                     {
-                                                        new_keep = Some(apply_bucket_range(cur_lo + 1, cur_hi, &buckets));
+                                                        new_keep = Some(apply_bucket_range(
+                                                            cur_lo + 1,
+                                                            cur_hi,
+                                                            &buckets,
+                                                        ));
                                                     }
                                                     if ui
-                                                        .add_enabled(!blocked && cur_hi > cur_lo, egui::Button::new("◀ 缩止").small())
+                                                        .add_enabled(
+                                                            !blocked && cur_hi > cur_lo,
+                                                            egui::Button::new(
+                                                                egui::RichText::new("← 收窄终点")
+                                                                    .size(11.0),
+                                                            )
+                                                            .small(),
+                                                        )
+                                                        .on_hover_text("结束期间向左收窄 1 格")
                                                         .clicked()
                                                     {
-                                                        new_keep = Some(apply_bucket_range(cur_lo, cur_hi - 1, &buckets));
+                                                        new_keep = Some(apply_bucket_range(
+                                                            cur_lo,
+                                                            cur_hi - 1,
+                                                            &buckets,
+                                                        ));
                                                     }
                                                     if ui
-                                                        .add_enabled(!blocked && cur_hi + 1 < buckets.len(), egui::Button::new("扩止 ▶").small())
+                                                        .add_enabled(
+                                                            !blocked && cur_hi + 1 < buckets.len(),
+                                                            egui::Button::new(
+                                                                egui::RichText::new("向右扩展 →")
+                                                                    .size(11.0),
+                                                            )
+                                                            .small(),
+                                                        )
+                                                        .on_hover_text("结束期间向右扩展 1 格")
                                                         .clicked()
                                                     {
-                                                        new_keep = Some(apply_bucket_range(cur_lo, cur_hi + 1, &buckets));
+                                                        new_keep = Some(apply_bucket_range(
+                                                            cur_lo,
+                                                            cur_hi + 1,
+                                                            &buckets,
+                                                        ));
                                                     }
                                                 });
                                             }
@@ -1043,7 +1111,11 @@ impl SheetApp {
                                         }
 
                                         // ===== 多列按钮切片器网格 =====
-                                        let cols_n = (sl.columns as usize).clamp(1, 6);
+                                        let max_fit_cols =
+                                            ((card_w - 16.0 + 5.0) / 53.0).floor().max(1.0) as usize;
+                                        let cols_n = (sl.columns as usize)
+                                            .clamp(1, 6)
+                                            .min(max_fit_cols);
                                         let btn_w = ((card_w - 16.0 - (cols_n as f32 - 1.0) * 5.0)
                                             / cols_n as f32)
                                             .max(48.0);
@@ -1065,7 +1137,7 @@ impl SheetApp {
                                                             let fill = if active {
                                                                 active_fill
                                                             } else {
-                                                                pal.page_bg
+                                                                pal.surface_subtle()
                                                             };
                                                             let stroke = if active {
                                                                 Stroke::new(1.0_f32, accent)
@@ -1076,7 +1148,7 @@ impl SheetApp {
                                                                 )
                                                             };
                                                             let fg = if active {
-                                                                accent
+                                                                active_fg
                                                             } else {
                                                                 pal.text_weak
                                                             };

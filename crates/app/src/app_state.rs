@@ -88,7 +88,18 @@ pub(crate) struct AppWorkspaceState {
     pub(crate) split_grids: HashMap<(u64, u64), workbook_views::SplitGrid>,
 }
 
-/// 2. 应用级运行态：偏好、单实例、更新、审计密钥/写队列、开始页/后台页、自动恢复、外链监控与后台任务通道（61 字段）。
+/// 非 AI 侧边栏标识（全应用仅允许「AI 助手」与最多 1 个此类侧边栏同时打开）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum NonAiSidebar {
+    Files,
+    Comments,
+    ChartStudio,
+    PivotFields,
+    VersionHistory,
+    Recovery,
+}
+
+/// 2. 应用级运行态：偏好、单实例、更新、审计密钥/写队列、开始页/后台页、自动恢复、外链监控与后台任务通道（62 字段）。
 pub(crate) struct AppRuntimeState {
     /// 界面偏好（简繁变体、校对分组等，持久化）
     pub(crate) prefs: ui_prefs::UiPrefs,
@@ -184,6 +195,8 @@ pub(crate) struct AppRuntimeState {
     pub(crate) csv_job: Option<csv_import::PendingImport>,
     /// 最近一次活动文档主动退出协作会话的结构化交付诊断报告。
     pub(crate) last_collab_exit: Option<crate::collab_outbox::SessionExitReport>,
+    /// 当前占据单槽位的非 AI 侧边栏（用于双开互斥仲裁：仅允许 AI 助手 + 1 个其他侧边栏）。
+    pub(crate) active_non_ai_sidebar: Option<NonAiSidebar>,
 }
 
 /// 3. 编辑会话辅助态：跨工作簿公式点选、名称框、重复动作与提交确认护栏（26 字段）。
@@ -209,8 +222,11 @@ pub(crate) struct EditorSessionState {
     pub(crate) wiz_pick_armed: bool,
     /// Ctrl+Shift+Enter 的下一次提交按数组公式处理
     pub(crate) cse_pending: bool,
-    /// 编辑栏展开
+    /// 编辑栏展开与自定义高度（底边拖拽调节 34..=220）
     pub(crate) fx_expanded: bool,
+    pub(crate) fx_bar_height: f32,
+    /// 名称框宽度（分隔条拖拽调节 72..=260，默认 108px）
+    pub(crate) name_box_w: f32,
     /// 名称框
     pub(crate) name_buf: String,
     pub(crate) name_edit: bool,

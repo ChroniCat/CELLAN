@@ -8,7 +8,7 @@
 use crate::app_state::{FormulaDialogsState, WhatIfDialogsState};
 use crate::doc_session::{DocAnalysisState, DocCalcState, DocViewState};
 use crate::{parse_a1_ref, theme, ui_kit, EvalFormulaDlg};
-use eframe::egui::{self, Color32};
+use eframe::egui;
 use sheetcore::model::{cell_name, Cell, Value, Workbook};
 use std::path::Path;
 use std::sync::Arc;
@@ -231,10 +231,11 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
             .show(egui_ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.add_sized([84.0, 20.0], egui::Label::new("目标单元格:"));
-                    ui.add(
+                    let r = ui.add(
                         egui::TextEdit::singleline(&mut ctx.what_if.goal_target)
                             .desired_width(150.0),
                     );
+                    ui_kit::autofocus(ui, &r);
                 });
                 ui.horizontal(|ui| {
                     ui.add_sized([84.0, 20.0], egui::Label::new("目标值:"));
@@ -253,23 +254,24 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
                     ui.add_space(4.0);
                     ui.label(egui::RichText::new(&ctx.what_if.goal_msg).size(11.0));
                 }
-                ui_kit::footer(ui, |ui| {
-                    if has_preview {
-                        if ui_kit::primary_button(ui, "接受结果").clicked() {
-                            accept_preview = true;
-                        }
-                        if ui_kit::secondary_button(ui, "还原原值").clicked() {
-                            revert_preview = true;
-                        }
-                    } else {
-                        if ui_kit::primary_button(ui, "求解").clicked() {
-                            solve = true;
-                        }
-                        if ui_kit::secondary_button(ui, "取消").clicked() {
-                            ctx.what_if.goal_dlg = false;
-                        }
+                if has_preview {
+                    let (ok_c, cancel_c) =
+                        ui_kit::footer_ok_cancel(ui, "接受结果", true, "还原原值");
+                    if ok_c {
+                        accept_preview = true;
                     }
-                });
+                    if cancel_c {
+                        revert_preview = true;
+                    }
+                } else {
+                    let (ok_c, cancel_c) = ui_kit::footer_ok_cancel(ui, "求解", true, "取消");
+                    if ok_c {
+                        solve = true;
+                    }
+                    if cancel_c {
+                        ctx.what_if.goal_dlg = false;
+                    }
+                }
             });
         (open, solve, accept_preview, revert_preview)
     };
@@ -528,9 +530,10 @@ pub(crate) fn scenario_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egu
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.add_sized([76.0, 20.0], egui::Label::new("名称:"));
-                    ui.add(
+                    let r = ui.add(
                         egui::TextEdit::singleline(&mut ctx.what_if.scen_name).desired_width(240.0),
                     );
+                    ui_kit::autofocus(ui, &r);
                 });
                 ui.horizontal(|ui| {
                     ui.add_sized([76.0, 20.0], egui::Label::new("备注:"));
@@ -567,29 +570,42 @@ pub(crate) fn scenario_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egu
                     ui.add_space(3.0);
                     ui.label(egui::RichText::new(&ctx.what_if.scen_msg).size(11.0));
                 }
-                ui_kit::footer(ui, |ui| {
-                    if ui.button("添加/修改").clicked() {
-                        do_add = true;
-                    }
-                    if ui
-                        .add_enabled(sel.is_some(), egui::Button::new("显示"))
-                        .clicked()
-                    {
-                        do_show = true;
-                    }
-                    if ui
-                        .add_enabled(sel.is_some(), egui::Button::new("删除"))
-                        .clicked()
-                    {
-                        do_del = true;
-                    }
-                    if ui.button("摘要").clicked() {
-                        do_summary = true;
-                    }
-                    if ui_kit::primary_button(ui, "关闭").clicked() {
-                        ctx.what_if.scen_dlg = false;
-                    }
-                });
+                ui_kit::footer_split(
+                    ui,
+                    |ui| {
+                        let pal = theme::palette();
+                        let act_btn = |ui: &mut egui::Ui, label: &str, enabled: bool| -> bool {
+                            ui.add_enabled(
+                                enabled,
+                                egui::Button::new(
+                                    egui::RichText::new(label)
+                                        .size(12.0)
+                                        .color(if enabled { pal.text } else { pal.text_weak }),
+                                )
+                                .corner_radius(6.0)
+                                .min_size(egui::vec2(56.0, 32.0)),
+                            )
+                            .clicked()
+                        };
+                        if act_btn(ui, "添加/修改", true) {
+                            do_add = true;
+                        }
+                        if act_btn(ui, "显示", sel.is_some()) {
+                            do_show = true;
+                        }
+                        if act_btn(ui, "删除", sel.is_some()) {
+                            do_del = true;
+                        }
+                        if act_btn(ui, "摘要", true) {
+                            do_summary = true;
+                        }
+                    },
+                    |ui| {
+                        if ui_kit::secondary_button(ui, "关闭").clicked() {
+                            ctx.what_if.scen_dlg = false;
+                        }
+                    },
+                );
             });
         ctx.what_if.scen_sel = sel;
         (open, do_add, do_show, do_del, do_summary)
@@ -1005,21 +1021,22 @@ pub(crate) fn dtable_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui:
             .open(&mut open)
             .show(egui_ctx, |ui| {
                 ui.label(
-                    egui::RichText::new(
-                        "双变量：公式在选区左上角，首行是行输入值、首列是列输入值。
-                         单变量（列）：公式在结果列上方，第一列是输入值。
-                         单变量（行）：公式在结果行左侧，第一行是输入值。",
-                    )
+                    egui::RichText::new(concat!(
+                        "双变量：公式在选区左上角，首行是行输入值、首列是列输入值。\n",
+                        "单变量（列）：公式在结果列上方，第一列是输入值。\n",
+                        "单变量（行）：公式在结果行左侧，第一行是输入值。"
+                    ))
                     .size(11.0)
                     .color(theme::palette().text_weak),
                 );
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.add_sized([110.0, 20.0], egui::Label::new("行输入单元格:"));
-                    ui.add(
+                    let r = ui.add(
                         egui::TextEdit::singleline(&mut ctx.what_if.dtable_row)
                             .desired_width(120.0),
                     );
+                    ui_kit::autofocus(ui, &r);
                 });
                 ui.horizontal(|ui| {
                     ui.add_sized([110.0, 20.0], egui::Label::new("列输入单元格:"));
@@ -1032,14 +1049,13 @@ pub(crate) fn dtable_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui:
                     ui.add_space(4.0);
                     ui.label(egui::RichText::new(&ctx.what_if.dtable_msg).size(11.0));
                 }
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::primary_button(ui, "确定").clicked() {
-                        run = true;
-                    }
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
-                        ctx.what_if.dtable_dlg = false;
-                    }
-                });
+                let (ok_c, cancel_c) = ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                if ok_c {
+                    run = true;
+                }
+                if cancel_c {
+                    ctx.what_if.dtable_dlg = false;
+                }
             });
         (open, run)
     };
@@ -1150,16 +1166,15 @@ pub(crate) fn draw_cross_trace_popup<H: WhatIfFormulaHost>(
                             } else {
                                 format!("{sname}!{}:{}", cell_name(r1, c1), cell_name(r2, c2))
                             };
-                            if ui_kit::popup_item(ui, &addr, true, 330.0).clicked() {
+                            let item_w = ui.available_width().max(120.0);
+                            if ui_kit::popup_item(ui, &addr, true, item_w).clicked() {
                                 jump = Some((si, r1, c1, r2, c2));
                             }
                         }
                     });
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::secondary_button(ui, "关闭").clicked() {
-                        open = false;
-                    }
-                });
+                if ui_kit::footer_close(ui, "关闭") {
+                    open = false;
+                }
             });
         (open, jump)
     };
@@ -1217,6 +1232,14 @@ pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: 
             .open(&mut open)
             .resizable(true)
             .show(egui_ctx, |ui| {
+                let pal = theme::palette();
+                let hdr = |ui: &mut egui::Ui, text: &str| {
+                    ui.label(
+                        egui::RichText::new(text)
+                            .font(ui_kit::medium_in(egui_ctx, 12.0))
+                            .color(pal.text),
+                    );
+                };
                 egui::ScrollArea::vertical()
                     .max_height(220.0)
                     .auto_shrink([false, true])
@@ -1225,9 +1248,9 @@ pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: 
                             .striped(true)
                             .num_columns(3)
                             .show(ui, |ui| {
-                                ui.strong("名称");
-                                ui.strong("引用位置");
-                                ui.strong("");
+                                hdr(ui, "名称");
+                                hdr(ui, "引用位置");
+                                hdr(ui, "");
                                 ui.end_row();
                                 for (i, (name, refers)) in rows.iter().enumerate() {
                                     ui.label(name);
@@ -1245,41 +1268,52 @@ pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: 
                             });
                     });
                 ui.separator();
+                let avail_w = ui.available_width();
+                let gap = ui.spacing().item_spacing.x;
+                let name_w = (avail_w * 0.30).clamp(96.0, 150.0);
+                let ref_w = (avail_w - name_w - 68.0 - gap * 3.0).max(110.0);
                 ui.horizontal(|ui| {
                     ui.label("名称");
-                    ui.add(
+                    let name_resp = ui.add(
                         egui::TextEdit::singleline(&mut ctx.formula_dlg.name_new)
-                            .desired_width(120.0),
+                            .desired_width(name_w),
                     );
+                    ui_kit::autofocus(ui, &name_resp);
                     ui.label("引用");
                     ui.add(
                         egui::TextEdit::singleline(&mut ctx.formula_dlg.name_refers)
-                            .desired_width(200.0),
+                            .desired_width(ref_w),
                     );
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
                     ui.checkbox(&mut ctx.formula_dlg.name_scope_local, "仅当前工作表");
-                    if ui
-                        .button(if ctx.formula_dlg.name_edit_idx.is_some() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ctx.formula_dlg.name_edit_idx.is_some()
+                            && ui_kit::secondary_button(ui, "取消编辑").clicked()
+                        {
+                            ctx.formula_dlg.name_edit_idx = None;
+                            ctx.formula_dlg.name_new.clear();
+                            ctx.formula_dlg.name_refers.clear();
+                            ctx.formula_dlg.name_err.clear();
+                        }
+                        let save_lbl = if ctx.formula_dlg.name_edit_idx.is_some() {
                             "保存"
                         } else {
                             "新建"
-                        })
-                        .clicked()
-                    {
-                        submit = true;
-                    }
+                        };
+                        if ui_kit::primary_button(ui, save_lbl).clicked() {
+                            submit = true;
+                        }
+                    });
                 });
                 if !ctx.formula_dlg.name_err.is_empty() {
-                    ui.colored_label(
-                        Color32::from_rgb(190, 40, 40),
-                        &ctx.formula_dlg.name_err,
-                    );
+                    ui.colored_label(pal.err_fg, &ctx.formula_dlg.name_err);
                 }
                 ui.weak("引用写法：Sheet1!$A$1:$B$3，或常量 ={\"甲\";\"乙\"}");
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::secondary_button(ui, "关闭").clicked() {
-                        close = true;
-                    }
-                });
+                if ui_kit::footer_close(ui, "关闭") {
+                    close = true;
+                }
             });
         ctx.formula_dlg.name_mgr = open && !close;
         if let Some(i) = start_edit {
@@ -1489,16 +1523,13 @@ pub(crate) fn draw_link_dialog(ctx: &egui::Context, text: &mut String) -> LinkDi
                     .hint_text("销售!A1:C100"),
             );
             ui_kit::autofocus(ui, &r);
-            ui.add_space(4.0);
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    cancel = ui_kit::secondary_button(ui, "取消").clicked();
-                    if ui_kit::primary_button(ui, "确定").clicked() {
-                        apply = true;
-                    }
-                });
-            });
+            let (ok_c, cancel_c) = ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+            if ok_c {
+                apply = true;
+            }
+            if cancel_c {
+                cancel = true;
+            }
         });
     if apply {
         LinkDialogOutcome::Apply
@@ -1523,12 +1554,13 @@ pub(crate) fn macro_run_dialog(
         .default_width(360.0)
         .open(&mut open)
         .show(ctx, |ui| {
+            let pal = theme::palette();
             ui.label(
                 egui::RichText::new(
                     "安全提示：VBA 宏可访问本机文件与系统接口，请仅运行来自可信来源的工作簿宏。",
                 )
                 .size(11.0)
-                .color(Color32::from_rgb(180, 83, 9)),
+                .color(pal.warn_fg),
             );
             ui.label(
                 egui::RichText::new(
@@ -1538,19 +1570,20 @@ pub(crate) fn macro_run_dialog(
                 .weak(),
             );
             ui.label("填宏名，例如 Module1.MyMacro");
-            ui.add(
+            let edit_resp = ui.add(
                 egui::TextEdit::singleline(&mut text)
                     .desired_width(f32::INFINITY)
                     .hint_text("Module1.MyMacro"),
             );
-            ui.horizontal(|ui| {
-                if ui.button("运行").clicked() {
-                    apply = true;
-                }
-                if ui_kit::secondary_button(ui, "取消").clicked() {
-                    ui.close_menu();
-                }
-            });
+            ui_kit::autofocus(ui, &edit_resp);
+            let (ok_clicked, cancel_clicked) =
+                ui_kit::footer_ok_cancel(ui, "运行", !text.trim().is_empty(), "取消");
+            if ok_clicked {
+                apply = true;
+            }
+            if cancel_clicked {
+                open = false;
+            }
         });
     if apply {
         return Some(text);
@@ -1598,7 +1631,7 @@ pub(crate) fn macro_window(
         .open(&mut open)
         .default_size([720.0, 480.0])
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 for (i, m) in mods.iter().enumerate() {
                     if ui
                         .selectable_label(sel == i, format!("{}（{} 行）", m.name, m.lines))
@@ -1609,11 +1642,11 @@ pub(crate) fn macro_window(
                 }
             });
             ui.separator();
+            let mut copy_mod: Option<(String, String)> = None;
             if let Some(m) = mods.get(sel) {
                 ui.label(
                     egui::RichText::new(format!("{} · {}", m.name, m.kind))
-                        .strong()
-                        .size(12.0),
+                        .font(ui_kit::medium_in(ctx, 12.0)),
                 );
                 egui::ScrollArea::both()
                     .auto_shrink([false, false])
@@ -1626,13 +1659,26 @@ pub(crate) fn macro_window(
                                 .desired_width(f32::INFINITY),
                         );
                     });
-                if ui.button("复制当前模块").clicked() {
-                    ctx.copy_text(m.source.clone());
-                    *status = format!("已复制 {}", m.name);
-                }
+                copy_mod = Some((m.name.clone(), m.source.clone()));
             } else {
                 ui.label("没有可显示的模块");
             }
+            ui_kit::footer_split(
+                ui,
+                |ui| {
+                    if let Some((name, source)) = copy_mod {
+                        if ui_kit::secondary_button(ui, "复制当前模块").clicked() {
+                            ctx.copy_text(source);
+                            *status = format!("已复制 {name}");
+                        }
+                    }
+                },
+                |ui| {
+                    if ui_kit::secondary_button(ui, "关闭").clicked() {
+                        open = false;
+                    }
+                },
+            );
         });
     if open {
         *macro_win = Some((mods, sel));

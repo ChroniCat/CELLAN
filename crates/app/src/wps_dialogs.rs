@@ -1,6 +1,6 @@
 //! WPS 风格增强弹窗与浮动交互件：
 //! 1. 右键搭配的 246×60 Mini 格式工具栏（含字体/字号/颜色/对齐/合并/千分位/百分比）
-//! 2. 填充后浮动「自动填充选项 ▾」与粘贴后浮动「粘贴选项 ▾」即时切换器
+//! 2. 填充后浮动「自动填充选项」与粘贴后浮动「粘贴选项」即时切换器
 //! 3. WPS 升级版 560px `Ctrl+1` 设置单元格格式对话框（两栏数字格式、DBNum1/2/RMB 大写、跨列/分散对齐、缩小字体填充、线型边框预览）
 //! 4. WPS 升级版 ~920×660 左右实时分栏 `Ctrl+P` 打印预览与设置面板
 
@@ -112,6 +112,78 @@ fn category_code_sample(
     }
 }
 
+fn fmt_checked_pill(ui: &mut egui::Ui, checked: bool, label: &str, tip: &str) -> egui::Response {
+    let pal = crate::theme::palette();
+    let enabled = ui.is_enabled();
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        FontId::proportional(ui_kit::T_BODY),
+        if checked { pal.accent } else { pal.text },
+    );
+    let check_w = if checked { 16.0 } else { 0.0 };
+    let w = (galley.size().x + check_w + 18.0).max(76.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), if enabled { Sense::click() } else { Sense::hover() });
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let bg = if !enabled {
+        pal.surface_subtle()
+    } else if checked {
+        pal.accent_tint
+    } else if resp.hovered() {
+        pal.hover
+    } else {
+        pal.page_bg
+    };
+    let border = if !enabled {
+        pal.card_border
+    } else if checked || resp.has_focus() {
+        pal.accent
+    } else if resp.hovered() {
+        pal.text_muted
+    } else {
+        pal.card_border
+    };
+    ui.painter().rect(rect, 5.0, bg, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    let ink = if !enabled {
+        ui_kit::disabled_color(pal)
+    } else if checked {
+        pal.accent
+    } else {
+        pal.text
+    };
+    let mut tx = rect.left() + 9.0;
+    if checked {
+        ui_kit::paint_check(ui.painter(), egui::pos2(tx + 5.0, rect.center().y), 10.0, ink);
+        tx += 16.0;
+    }
+    ui.painter().text(
+        egui::pos2(tx, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(ui_kit::T_BODY),
+        ink,
+    );
+    resp.on_hover_text(tip)
+}
+
+fn format_category_desc(cat: u8) -> &'static str {
+    match cat {
+        0 => "常规单元格格式不包含任何特定的数字格式，按输入内容原样显示。",
+        1 => "用于一般数字显示，可自定义小数位数、千分位分隔符及负数样式。",
+        2 => "用于表示一般货币数值，支持 160+ 种全球 ISO 4217 币种与负数格式。",
+        3 => "对一列数值的货币符号和小数点自动垂直对齐，适合财务凭证与报表。",
+        4 => "将日期序列值显示为指定的年、月、日日期文本。",
+        5 => "将小数时间序列值显示为时、分、秒时间文本。",
+        6 => "将单元格数值乘以 100 并附加百分号 (%) 显示。",
+        7 => "将小数按指定分母位数近似显示为分数形式。",
+        8 => "以科学计数指数形式（如 1.23E+05）显示极大或极小数值。",
+        9 => "在文本单元格格式中，数字也将严格作为纯文本原样保存与显示（@）。",
+        10 => "内置中文财务特色格式，支持人民币大写及中文大小写数字。",
+        _ => "按自定义数字格式代码规则分别定制正数、负数、零值与文本的显示方式。",
+    }
+}
+
 /// 可搜索的全球币种下拉选择器（`Ctrl+1` 设置单元格格式与透视表数值格式共用）。
 ///
 /// 顶部固定「无」与常用金融/外贸币种，下方完整列出 ISO 4217 全球现行币种（160+ 种），
@@ -127,20 +199,24 @@ pub(crate) fn draw_currency_picker(
     let pal = crate::theme::palette();
     let cur_spec = sheetcore::currency::get(*sym_idx);
     let popup_id = ui.make_persistent_id(id_salt);
-    let is_open = ui.memory(|m| m.is_popup_open(popup_id));
+    let pass_id = popup_id.with("pass");
+    let was_open = ui.memory(|m| m.is_popup_open(popup_id));
 
-    let (btn_rect, btn_resp) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
-    let bg = if is_open || btn_resp.hovered() {
+    let (btn_rect, btn_resp) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
+    if btn_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let bg = if was_open || btn_resp.hovered() {
         pal.hover
     } else {
         pal.page_bg
     };
-    let border = if is_open { pal.accent } else { pal.card_border };
+    let border = if was_open || btn_resp.has_focus() { pal.accent } else { pal.card_border };
     ui.painter().rect(
         btn_rect,
         4.0,
         bg,
-        Stroke::new(1.0_f32, border),
+        Stroke::new(if was_open || btn_resp.has_focus() { 1.5 } else { 1.0 }, border),
         egui::StrokeKind::Inside,
     );
     let label_text = cur_spec.short_label(mode);
@@ -156,176 +232,218 @@ pub(crate) fn draw_currency_picker(
             FontId::proportional(ui_kit::T_BODY),
             pal.text,
         );
-    ui_kit::caret(ui, egui::pos2(btn_rect.right() - 10.0, btn_rect.center().y), pal.text_weak);
+    if was_open {
+        ui_kit::caret_up(ui, egui::pos2(btn_rect.right() - 10.0, btn_rect.center().y), pal.accent);
+    } else {
+        ui_kit::caret(ui, egui::pos2(btn_rect.right() - 10.0, btn_rect.center().y), pal.text_weak);
+    }
 
+    let mut just_opened = false;
     if btn_resp.clicked() {
         ui.memory_mut(|m| m.toggle_popup(popup_id));
+        if !was_open {
+            just_opened = true;
+            ui_kit::clear_popup_dismiss_pass(ui.ctx(), pass_id);
+        }
     }
 
     let mut changed = false;
     if ui.memory(|m| m.is_popup_open(popup_id)) {
-        egui::popup_below_widget(
-            ui,
-            popup_id,
-            &btn_resp,
-            egui::PopupCloseBehavior::CloseOnClickOutside,
-            |ui| {
-                let pop_w = width.max(316.0);
-                ui.set_min_width(pop_w);
-                ui.set_max_width(pop_w + 24.0);
-                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        let screen = ui.ctx().screen_rect();
+        let pop_w = width.max(316.0).min((screen.width() - 16.0).max(200.0));
+        let below_space = (screen.bottom() - btn_rect.bottom() - 8.0).max(0.0);
+        let above_space = (btn_rect.top() - screen.top() - 8.0).max(0.0);
+        let max_scroll_h = (below_space.max(above_space) - 92.0).clamp(112.0, 248.0);
+        let flip_up = below_space < 220.0 && above_space > below_space;
+        let last_h = ui
+            .ctx()
+            .data(|d| d.get_temp::<f32>(popup_id.with("h")))
+            .unwrap_or(max_scroll_h + 88.0)
+            .min((screen.height() - 16.0).max(160.0));
+        let pos_x = btn_rect
+            .left()
+            .clamp(screen.left() + 4.0, (screen.right() - pop_w - 4.0).max(screen.left() + 4.0));
+        let pos_y = if flip_up {
+            (btn_rect.top() - last_h - 3.0).max(screen.top() + 4.0)
+        } else {
+            (btn_rect.bottom() + 3.0).min((screen.bottom() - last_h - 4.0).max(screen.top() + 4.0))
+        };
 
-                ui.horizontal(|ui| {
-                    let clear_w = if search.is_empty() { 0.0 } else { 24.0 };
-                    ui.add(
-                        egui::TextEdit::singleline(search)
-                            .desired_width((pop_w - 16.0 - clear_w).max(160.0))
-                            .hint_text("搜索：符号 / ISO代码 / 中文 / 英文（如 港币、HKD、£）"),
-                    );
-                    if !search.is_empty() && ui.small_button("×").on_hover_text("清空搜索").clicked() {
-                        search.clear();
-                    }
-                });
-
-                let hits = sheetcore::currency::search_indices(search);
-                let total_iso = sheetcore::currency::CURRENCIES.len().saturating_sub(1);
-                let sub_hint = if search.trim().is_empty() {
-                    format!("内置 {total_iso} 种全球货币（ISO 4217）· 支持符号与三字码")
-                } else {
-                    format!("匹配 {} 项", hits.len())
-                };
-                ui.label(egui::RichText::new(sub_hint).size(ui_kit::T_SMALL).color(pal.text_weak));
-                ui.separator();
-
-                let row_w = pop_w - 14.0;
-                let mut draw_row = |ui: &mut egui::Ui, idx: usize| -> bool {
-                    let spec = &sheetcore::currency::CURRENCIES[idx];
-                    let selected = *sym_idx == idx;
-                    let (r, resp) = ui.allocate_exact_size(Vec2::new(row_w, 24.0), Sense::click());
-                    let fill = if selected {
-                        pal.accent_tint
-                    } else if resp.hovered() {
-                        pal.hover
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    if fill != Color32::TRANSPARENT {
-                        ui.painter().rect_filled(r, 4.0, fill);
-                    }
-                    let ink = if selected { pal.accent } else { pal.text };
-                    if spec.is_none() {
-                        ui.painter().text(
-                            egui::pos2(r.left() + 8.0, r.center().y),
-                            Align2::LEFT_CENTER,
-                            "无（不显示货币符号）",
-                            FontId::proportional(ui_kit::T_BODY),
-                            ink,
-                        );
-                    } else {
-                        let badge = match mode {
-                            sheetcore::currency::CurrencyDisplayMode::Symbol => spec.symbol,
-                            sheetcore::currency::CurrencyDisplayMode::IsoCode => spec.code,
-                        };
-                        ui.painter()
-                            .with_clip_rect(Rect::from_min_max(
-                                egui::pos2(r.left() + 6.0, r.top()),
-                                egui::pos2(r.left() + 56.0, r.bottom()),
-                            ))
-                            .text(
-                                egui::pos2(r.left() + 8.0, r.center().y),
-                                Align2::LEFT_CENTER,
-                                badge,
-                                FontId::monospace(12.0),
-                                ink,
-                            );
-                        let main_lbl = format!("{} ({})", spec.zh_name, spec.code);
-                        ui.painter()
-                            .with_clip_rect(Rect::from_min_max(
-                                egui::pos2(r.left() + 58.0, r.top()),
-                                egui::pos2(r.right() - 88.0, r.bottom()),
-                            ))
-                            .text(
-                                egui::pos2(r.left() + 58.0, r.center().y),
-                                Align2::LEFT_CENTER,
-                                &main_lbl,
-                                FontId::proportional(ui_kit::T_BODY),
-                                ink,
-                            );
-                        ui.painter()
-                            .with_clip_rect(Rect::from_min_max(
-                                egui::pos2(r.right() - 86.0, r.top()),
-                                egui::pos2(r.right() - 6.0, r.bottom()),
-                            ))
-                            .text(
-                                egui::pos2(r.right() - 6.0, r.center().y),
-                                Align2::RIGHT_CENTER,
-                                spec.region_zh,
-                                FontId::proportional(ui_kit::T_SMALL),
-                                pal.text_weak,
-                            );
-                    }
-                    if resp.clicked() {
-                        *sym_idx = idx;
-                        return true;
-                    }
-                    false
-                };
-
-                egui::ScrollArea::vertical()
-                    .id_salt((id_salt, "scroll"))
-                    .max_height(248.0)
-                    .auto_shrink([false, false])
+        let (sel_bg, sel_fg) = ui_kit::active_dialog_tab_colors(pal);
+        let area = egui::Area::new(popup_id)
+            .order(egui::Order::Tooltip)
+            .fixed_pos(egui::pos2(pos_x, pos_y))
+            .show(ui.ctx(), |ui| {
+                ui_kit::popup_frame(ui.style())
+                    .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
-                        if search.trim().is_empty() {
-                            if draw_row(ui, sheetcore::currency::CURRENCY_NONE_IDX) {
-                                changed = true;
-                            }
-                            ui.add_space(2.0);
-                            ui.label(
-                                egui::RichText::new("常用币种")
-                                    .size(ui_kit::T_SMALL)
-                                    .strong()
-                                    .color(pal.text_weak),
-                            );
-                            for (idx, spec) in sheetcore::currency::CURRENCIES.iter().enumerate().skip(1) {
-                                if spec.common && draw_row(ui, idx) {
-                                    changed = true;
-                                }
-                            }
-                            ui.add_space(4.0);
-                            ui.separator();
-                            ui.label(
-                                egui::RichText::new("全部全球币种 (ISO 4217)")
-                                    .size(ui_kit::T_SMALL)
-                                    .strong()
-                                    .color(pal.text_weak),
-                            );
-                            for (idx, spec) in sheetcore::currency::CURRENCIES.iter().enumerate().skip(1) {
-                                if !spec.common && draw_row(ui, idx) {
-                                    changed = true;
-                                }
-                            }
-                        } else if hits.is_empty() {
-                            ui.add_space(12.0);
-                            ui.label(
-                                egui::RichText::new("未找到匹配币种，可切换到「自定义」输入任意格式代码")
-                                    .size(ui_kit::T_BODY)
-                                    .color(pal.text_weak),
-                            );
-                        } else {
-                            for idx in hits {
-                                if draw_row(ui, idx) {
-                                    changed = true;
-                                }
-                            }
-                        }
-                    });
+                        let inner_w = (pop_w - 16.0).max(180.0);
+                        ui.set_width(inner_w);
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
 
-                if changed {
-                    ui.memory_mut(|m| m.close_popup());
-                }
-            },
-        );
+                        ui.horizontal(|ui| {
+                            let clear_w = if search.is_empty() { 0.0 } else { 24.0 };
+                            let search_resp = ui.add(
+                                egui::TextEdit::singleline(search)
+                                    .desired_width((inner_w - clear_w - 4.0).max(140.0))
+                                    .hint_text("搜索：符号 / ISO代码 / 中文 / 英文（如 港币、HKD、£）"),
+                            );
+                            if just_opened {
+                                search_resp.request_focus();
+                            }
+                            if !search.is_empty() && ui.small_button("×").on_hover_text("清空搜索").clicked() {
+                                search.clear();
+                                search_resp.request_focus();
+                            }
+                        });
+
+                        let hits = sheetcore::currency::search_indices(search);
+                        let total_iso = sheetcore::currency::CURRENCIES.len().saturating_sub(1);
+                        let sub_hint = if search.trim().is_empty() {
+                            format!("内置 {total_iso} 种全球货币（ISO 4217）· 支持符号与三字码")
+                        } else {
+                            format!("匹配 {} 项", hits.len())
+                        };
+                        ui.label(egui::RichText::new(sub_hint).size(ui_kit::T_SMALL).color(pal.text_weak));
+                        ui.separator();
+
+                        let row_w = (inner_w - 10.0).max(160.0);
+                        let mut draw_row = |ui: &mut egui::Ui, idx: usize| -> bool {
+                            let spec = &sheetcore::currency::CURRENCIES[idx];
+                            let selected = *sym_idx == idx;
+                            let (r, resp) = ui.allocate_exact_size(Vec2::new(row_w, 24.0), Sense::click());
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            let fill = if selected {
+                                sel_bg
+                            } else if resp.hovered() {
+                                pal.hover
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            if fill != Color32::TRANSPARENT {
+                                ui.painter().rect_filled(r, 4.0, fill);
+                            }
+                            let ink = if selected { sel_fg } else { pal.text };
+                            let weak_ink = if selected { sel_fg } else { pal.text_weak };
+                            if spec.is_none() {
+                                ui.painter().text(
+                                    egui::pos2(r.left() + 8.0, r.center().y),
+                                    Align2::LEFT_CENTER,
+                                    "无（不显示货币符号）",
+                                    FontId::proportional(ui_kit::T_BODY),
+                                    ink,
+                                );
+                            } else {
+                                let badge = match mode {
+                                    sheetcore::currency::CurrencyDisplayMode::Symbol => spec.symbol,
+                                    sheetcore::currency::CurrencyDisplayMode::IsoCode => spec.code,
+                                };
+                                ui.painter()
+                                    .with_clip_rect(Rect::from_min_max(
+                                        egui::pos2(r.left() + 6.0, r.top()),
+                                        egui::pos2(r.left() + 56.0, r.bottom()),
+                                    ))
+                                    .text(
+                                        egui::pos2(r.left() + 8.0, r.center().y),
+                                        Align2::LEFT_CENTER,
+                                        badge,
+                                        FontId::monospace(12.0),
+                                        ink,
+                                    );
+                                let main_lbl = format!("{} ({})", spec.zh_name, spec.code);
+                                ui.painter()
+                                    .with_clip_rect(Rect::from_min_max(
+                                        egui::pos2(r.left() + 58.0, r.top()),
+                                        egui::pos2(r.right() - 88.0, r.bottom()),
+                                    ))
+                                    .text(
+                                        egui::pos2(r.left() + 58.0, r.center().y),
+                                        Align2::LEFT_CENTER,
+                                        &main_lbl,
+                                        FontId::proportional(ui_kit::T_BODY),
+                                        ink,
+                                    );
+                                ui.painter()
+                                    .with_clip_rect(Rect::from_min_max(
+                                        egui::pos2(r.right() - 86.0, r.top()),
+                                        egui::pos2(r.right() - 6.0, r.bottom()),
+                                    ))
+                                    .text(
+                                        egui::pos2(r.right() - 6.0, r.center().y),
+                                        Align2::RIGHT_CENTER,
+                                        spec.region_zh,
+                                        FontId::proportional(ui_kit::T_SMALL),
+                                        weak_ink,
+                                    );
+                            }
+                            if resp.clicked() {
+                                *sym_idx = idx;
+                                return true;
+                            }
+                            false
+                        };
+
+                        ui_kit::style_list_scrollbar(ui);
+                        egui::ScrollArea::vertical()
+                            .id_salt((id_salt, "scroll"))
+                            .max_height(max_scroll_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                if search.trim().is_empty() {
+                                    if draw_row(ui, sheetcore::currency::CURRENCY_NONE_IDX) {
+                                        changed = true;
+                                    }
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        egui::RichText::new("常用币种")
+                                            .size(ui_kit::T_SMALL)
+                                            .strong()
+                                            .color(pal.text_weak),
+                                    );
+                                    for (idx, spec) in sheetcore::currency::CURRENCIES.iter().enumerate().skip(1) {
+                                        if spec.common && draw_row(ui, idx) {
+                                            changed = true;
+                                        }
+                                    }
+                                    ui.add_space(4.0);
+                                    ui.separator();
+                                    ui.label(
+                                        egui::RichText::new("全部全球币种 (ISO 4217)")
+                                            .size(ui_kit::T_SMALL)
+                                            .strong()
+                                            .color(pal.text_weak),
+                                    );
+                                    for (idx, spec) in sheetcore::currency::CURRENCIES.iter().enumerate().skip(1) {
+                                        if !spec.common && draw_row(ui, idx) {
+                                            changed = true;
+                                        }
+                                    }
+                                } else if hits.is_empty() {
+                                    ui.add_space(12.0);
+                                    ui.label(
+                                        egui::RichText::new("未找到匹配币种，可切换到「自定义」输入任意格式代码")
+                                            .size(ui_kit::T_BODY)
+                                            .color(pal.text_weak),
+                                    );
+                                } else {
+                                    for idx in hits {
+                                        if draw_row(ui, idx) {
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                            });
+                    });
+            });
+        ui.ctx().data_mut(|d| d.insert_temp(popup_id.with("h"), area.response.rect.height()));
+        if changed || ui_kit::should_dismiss_popup(ui.ctx(), pass_id, &[btn_rect, area.response.rect]) {
+            ui.memory_mut(|m| m.close_popup());
+            ui_kit::clear_popup_dismiss_pass(ui.ctx(), pass_id);
+        }
+    } else {
+        ui_kit::clear_popup_dismiss_pass(ui.ctx(), pass_id);
     }
     changed
 }
@@ -573,7 +691,7 @@ impl SheetApp {
         }
     }
 
-    /// 浮动「自动填充选项 ▾」切换器
+    /// 浮动「自动填充选项」切换器
     pub(crate) fn draw_fill_options_badge(&mut self, ctx: &egui::Context, anchor: egui::Pos2) {
         let Some((cur_mode, is_open)) = self
             .editor.last_fill
@@ -590,13 +708,17 @@ impl SheetApp {
         );
         let mut toggle_pop = false;
         let mut pick_mode: Option<FillMode> = None;
+        let mut dismiss = false;
         let pal = crate::theme::palette();
 
-        egui::Area::new(egui::Id::new("wps_fill_badge"))
+        let badge_area = egui::Area::new(egui::Id::new("wps_fill_badge"))
             .order(egui::Order::Foreground)
             .fixed_pos(btn_pos)
             .show(ctx, |ui| {
                 let (r, resp) = ui.allocate_exact_size(Vec2::new(72.0, 22.0), Sense::click());
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
                 let hov = ui_kit::anim_hover(ui.ctx(), resp.id.with("fill_badge_hov"), resp.hovered() || is_open);
                 ui.painter().rect(
                     r,
@@ -612,36 +734,44 @@ impl SheetApp {
                     FontId::proportional(11.0),
                     pal.text,
                 );
-                ui_kit::caret(ui, egui::pos2(r.right() - 9.0, r.center().y), pal.text_weak);
+                if is_open {
+                    ui_kit::caret_up(ui, egui::pos2(r.right() - 9.0, r.center().y), pal.accent);
+                } else {
+                    ui_kit::caret(ui, egui::pos2(r.right() - 9.0, r.center().y), pal.text_weak);
+                }
                 if resp.on_hover_text("切换填充方式（复制 / 填充序列 / 仅格式 / 不带格式）").clicked() {
                     toggle_pop = true;
                 }
             });
+        let badge_rect = badge_area.response.rect;
+        let fpop_id = egui::Id::new("wps_fill_badge_pop");
+        let pass_id = fpop_id.with("pass");
 
         if is_open {
-            let pop_pos = egui::pos2(
-                btn_pos.x.min((screen.right() - 156.0).max(6.0)),
-                (btn_pos.y + 24.0).min((screen.bottom() - 150.0).max(40.0)),
-            );
-            let fpop_id = egui::Id::new("wps_fill_badge_pop");
+            let pop_w = 166.0f32;
+            let est_h = ctx
+                .data(|d| d.get_temp::<f32>(fpop_id.with("h")))
+                .unwrap_or(292.0)
+                .max(280.0);
+            let below_space = (screen.bottom() - (btn_pos.y + 24.0) - 6.0).max(0.0);
+            let above_space = (btn_pos.y - screen.top() - 6.0).max(0.0);
+            let flip_up = below_space < est_h && above_space > below_space;
+            let pop_x = btn_pos.x.clamp(screen.left() + 6.0, (screen.right() - pop_w - 6.0).max(screen.left() + 6.0));
+            let pop_y = if flip_up {
+                (btn_pos.y - est_h - 4.0).max(screen.top() + 6.0)
+            } else {
+                (btn_pos.y + 24.0).min((screen.bottom() - est_h - 6.0).max(screen.top() + 6.0))
+            };
             let fpop_enter = ui_kit::anim_enter(ctx, fpop_id);
-            egui::Area::new(fpop_id)
+            let pop_area = egui::Area::new(fpop_id)
                 .order(egui::Order::Foreground)
-                .fixed_pos(egui::pos2(pop_pos.x, pop_pos.y + (1.0 - fpop_enter) * 3.0))
+                .fixed_pos(egui::pos2(pop_x, pop_y + (1.0 - fpop_enter) * 3.0))
                 .show(ctx, |ui| {
-                    egui::Frame::NONE
-                        .fill(pal.card_bg)
-                        .stroke(Stroke::new(1.0, pal.card_border))
-                        .corner_radius(6.0)
-                        .shadow(egui::epaint::Shadow {
-                            offset: [0, 4],
-                            blur: 12,
-                            spread: 0,
-                            color: pal.shadow_color(),
-                        })
+                    ui_kit::popup_frame(ui.style())
                         .inner_margin(egui::Margin::same(6))
                         .show(ui, |ui| {
-                            ui.set_width(148.0);
+                            ui.set_width(154.0);
+                            ui.spacing_mut().item_spacing.y = 2.0;
                             for (lbl, mode) in [
                                 ("智能填充（默认）", FillMode::Smart),
                                 ("复制单元格", FillMode::CopyCells),
@@ -654,25 +784,37 @@ impl SheetApp {
                                 ("线性趋势", FillMode::LinearTrend),
                                 ("增长趋势", FillMode::GrowthTrend),
                             ] {
-                                let mark = if cur_mode == mode { format!("√ {lbl}") } else { format!("   {lbl}") };
-                                if ui_kit::popup_item(ui, &mark, true, 146.0).clicked() {
+                                if ui_kit::combo_option_row(ui, lbl, cur_mode == mode, 152.0).clicked() {
                                     pick_mode = Some(mode);
                                 }
                             }
                         });
                 });
+            ctx.data_mut(|d| d.insert_temp(fpop_id.with("h"), pop_area.response.rect.height().max(280.0)));
+            if ui_kit::should_dismiss_popup(ctx, pass_id, &[badge_rect, pop_area.response.rect]) {
+                dismiss = true;
+            }
+        } else {
+            ui_kit::clear_popup_dismiss_pass(ctx, pass_id);
         }
 
         if let Some(m) = pick_mode {
             self.reapply_last_fill(m);
+            ui_kit::clear_popup_dismiss_pass(ctx, pass_id);
         } else if toggle_pop {
             if let Some(lf) = self.editor.last_fill.as_mut() {
                 lf.popup_open = !lf.popup_open;
             }
+            ui_kit::clear_popup_dismiss_pass(ctx, pass_id);
+        } else if dismiss {
+            if let Some(lf) = self.editor.last_fill.as_mut() {
+                lf.popup_open = false;
+            }
+            ui_kit::clear_popup_dismiss_pass(ctx, pass_id);
         }
     }
 
-    /// 浮动「粘贴选项 ▾」即时切换器
+    /// 浮动「粘贴选项」即时切换器
     pub(crate) fn draw_paste_options_badge(&mut self, ctx: &egui::Context, anchor: egui::Pos2) {
         let sh = self.wb.sheet(self.sheet_idx);
         let Some((cur_mode, is_open, has_dv)) = self
@@ -690,13 +832,17 @@ impl SheetApp {
         );
         let mut toggle_pop = false;
         let mut pick_mode: Option<u8> = None;
+        let mut dismiss = false;
         let pal = crate::theme::palette();
 
-        egui::Area::new(egui::Id::new("wps_paste_badge"))
+        let badge_area = egui::Area::new(egui::Id::new("wps_paste_badge"))
             .order(egui::Order::Foreground)
             .fixed_pos(btn_pos)
             .show(ctx, |ui| {
                 let (r, resp) = ui.allocate_exact_size(Vec2::new(72.0, 22.0), Sense::click());
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
                 let hov = ui_kit::anim_hover(ui.ctx(), resp.id.with("paste_badge_hov"), resp.hovered() || is_open);
                 ui.painter().rect(
                     r,
@@ -712,36 +858,44 @@ impl SheetApp {
                     FontId::proportional(11.0),
                     pal.text,
                 );
-                ui_kit::caret(ui, egui::pos2(r.right() - 9.0, r.center().y), pal.text_weak);
+                if is_open {
+                    ui_kit::caret_up(ui, egui::pos2(r.right() - 9.0, r.center().y), pal.accent);
+                } else {
+                    ui_kit::caret(ui, egui::pos2(r.right() - 9.0, r.center().y), pal.text_weak);
+                }
                 if resp.on_hover_text("切换粘贴方式（保留格式 / 值 / 数字格式 / 公式 / 格式 / 无边框 / 转置 / 仅数据验证）").clicked() {
                     toggle_pop = true;
                 }
             });
+        let badge_rect = badge_area.response.rect;
+        let ppop_id = egui::Id::new("wps_paste_badge_pop");
+        let pass_id = ppop_id.with("pass");
 
         if is_open {
-            let pop_pos = egui::pos2(
-                btn_pos.x.min((screen.right() - 170.0).max(6.0)),
-                (btn_pos.y + 24.0).min((screen.bottom() - 290.0).max(40.0)),
-            );
-            let ppop_id = egui::Id::new("wps_paste_badge_pop");
+            let pop_w = 172.0f32;
+            let est_h = ctx
+                .data(|d| d.get_temp::<f32>(ppop_id.with("h")))
+                .unwrap_or(280.0)
+                .max(240.0);
+            let below_space = (screen.bottom() - (btn_pos.y + 24.0) - 6.0).max(0.0);
+            let above_space = (btn_pos.y - screen.top() - 6.0).max(0.0);
+            let flip_up = below_space < est_h && above_space > below_space;
+            let pop_x = btn_pos.x.clamp(screen.left() + 6.0, (screen.right() - pop_w - 6.0).max(screen.left() + 6.0));
+            let pop_y = if flip_up {
+                (btn_pos.y - est_h - 4.0).max(screen.top() + 6.0)
+            } else {
+                (btn_pos.y + 24.0).min((screen.bottom() - est_h - 6.0).max(screen.top() + 6.0))
+            };
             let ppop_enter = ui_kit::anim_enter(ctx, ppop_id);
-            egui::Area::new(ppop_id)
+            let pop_area = egui::Area::new(ppop_id)
                 .order(egui::Order::Foreground)
-                .fixed_pos(egui::pos2(pop_pos.x, pop_pos.y + (1.0 - ppop_enter) * 3.0))
+                .fixed_pos(egui::pos2(pop_x, pop_y + (1.0 - ppop_enter) * 3.0))
                 .show(ctx, |ui| {
-                    egui::Frame::NONE
-                        .fill(pal.card_bg)
-                        .stroke(Stroke::new(1.0, pal.card_border))
-                        .corner_radius(6.0)
-                        .shadow(egui::epaint::Shadow {
-                            offset: [0, 4],
-                            blur: 12,
-                            spread: 0,
-                            color: pal.shadow_color(),
-                        })
+                    ui_kit::popup_frame(ui.style())
                         .inner_margin(egui::Margin::same(6))
                         .show(ui, |ui| {
-                            ui.set_width(152.0);
+                            ui.set_width(160.0);
+                            ui.spacing_mut().item_spacing.y = 2.0;
                             let mut items: Vec<(&str, u8)> = vec![
                                 ("保留源格式", 0u8),
                                 ("仅粘贴数值 (123)", 1),
@@ -759,21 +913,33 @@ impl SheetApp {
                                 items.push(("仅数据验证", 9));
                             }
                             for (lbl, mode) in items {
-                                let mark = if cur_mode == mode { format!("√ {lbl}") } else { format!("   {lbl}") };
-                                if ui_kit::popup_item(ui, &mark, true, 148.0).clicked() {
+                                if ui_kit::combo_option_row(ui, lbl, cur_mode == mode, 158.0).clicked() {
                                     pick_mode = Some(mode);
                                 }
                             }
                         });
                 });
+            ctx.data_mut(|d| d.insert_temp(ppop_id.with("h"), pop_area.response.rect.height().max(240.0)));
+            if ui_kit::should_dismiss_popup(ctx, pass_id, &[badge_rect, pop_area.response.rect]) {
+                dismiss = true;
+            }
+        } else {
+            ui_kit::clear_popup_dismiss_pass(ctx, pass_id);
         }
 
         if let Some(m) = pick_mode {
             self.reapply_last_paste(m);
+            ui_kit::clear_popup_dismiss_pass(ctx, pass_id);
         } else if toggle_pop {
             if let Some(lp) = self.editor.last_paste.as_mut() {
                 lp.popup_open = !lp.popup_open;
             }
+            ui_kit::clear_popup_dismiss_pass(ctx, pass_id);
+        } else if dismiss {
+            if let Some(lp) = self.editor.last_paste.as_mut() {
+                lp.popup_open = false;
+            }
+            ui_kit::clear_popup_dismiss_pass(ctx, pass_id);
         }
     }
 
@@ -810,7 +976,9 @@ impl SheetApp {
                 ui_kit::dialog_tabs(ui, &mut self.dialogs.format.fmt_tab, &["数字", "对齐", "字体", "边框", "填充", "保护"]);
                 ui.add_space(4.0);
 
-                match self.dialogs.format.fmt_tab {
+                ui.vertical(|ui| {
+                    ui.set_min_height(320.0);
+                    match self.dialogs.format.fmt_tab {
                     0 => {
                         // WPS 两栏数字设置
                         ui.horizontal_top(|ui| {
@@ -996,7 +1164,7 @@ impl SheetApp {
                                                 let is_red = idx == 1 || idx == 3;
                                                 let mut rt = egui::RichText::new(sample_txt);
                                                 if is_red {
-                                                    rt = rt.color(Color32::from_rgb(208, 36, 36));
+                                                    rt = rt.color(pal.err_fg);
                                                 }
                                                 if ui.selectable_value(&mut self.dialogs.format.fmt_num_neg, idx, rt).clicked() {
                                                     regen = true;
@@ -1075,6 +1243,21 @@ impl SheetApp {
                                     );
                                     self.dialogs.format.fmt_touched.format = true;
                                 }
+                                ui.add_space(6.0);
+                                egui::Frame::NONE
+                                    .fill(pal.surface_subtle())
+                                    .stroke(Stroke::new(1.0, pal.card_border))
+                                    .corner_radius(6.0)
+                                    .inner_margin(egui::Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(egui::RichText::new("格式说明").size(ui_kit::T_SMALL).strong().color(pal.text_weak));
+                                        ui.label(
+                                            egui::RichText::new(format_category_desc(self.dialogs.format.fmt_num_cat))
+                                                .size(ui_kit::T_SMALL)
+                                                .color(pal.text_weak),
+                                        );
+                                    });
                             });
                         });
                     }
@@ -1129,26 +1312,25 @@ impl SheetApp {
                                     rotations.iter().find(|(_, v)| *v == angle)
                                         .map_or_else(|| format!("{angle}°"), |(text, _)| (*text).to_owned())
                                 };
-                                egui::ComboBox::from_id_salt("wps_fmt_rot")
-                                    .selected_text(rotation_label)
-                                    .width(120.0)
-                                    .show_ui(ui, |ui| {
-                                        for (lbl, v) in rotations {
-                                            if ui.selectable_label(!rotation_mixed && angle == v, lbl).clicked() {
-                                                self.dialogs.format.fmt_state.rotation = v;
-                                                self.dialogs.format.fmt_touched.rotation = true;
-                                            }
+                                let _ = ui_kit::combo_box_custom(ui, "wps_fmt_rot", &rotation_label, 128.0, |ui, close| {
+                                    for (lbl, v) in rotations {
+                                        if ui_kit::combo_option_row(ui, lbl, !rotation_mixed && angle == v, 116.0).clicked() {
+                                            self.dialogs.format.fmt_state.rotation = v;
+                                            self.dialogs.format.fmt_touched.rotation = true;
+                                            *close = true;
                                         }
-                                    });
+                                    }
+                                });
                                 ui.add_space(10.0);
                                 let merge_on = self.dialogs.format.fmt_merge_pending == Some(true);
                                 let unmerge_on = self.dialogs.format.fmt_merge_pending == Some(false);
                                 let can_merge = self.can_merge_selection() || unmerge_on;
                                 let can_unmerge = self.selection_has_merge() || merge_on;
                                 ui.add_enabled_ui(can_merge, |ui| {
-                                    if ui_kit::pill(
+                                    if fmt_checked_pill(
                                         ui,
-                                        if merge_on { "√ 将合并单元格" } else { "合并单元格" },
+                                        merge_on,
+                                        if merge_on { "将合并单元格" } else { "合并单元格" },
                                         "点确定后合并所选区域",
                                     )
                                     .clicked()
@@ -1157,9 +1339,10 @@ impl SheetApp {
                                     }
                                 });
                                 ui.add_enabled_ui(can_unmerge, |ui| {
-                                    if ui_kit::pill(
+                                    if fmt_checked_pill(
                                         ui,
-                                        if unmerge_on { "√ 将取消合并" } else { "取消合并" },
+                                        unmerge_on,
+                                        if unmerge_on { "将取消合并" } else { "取消合并" },
                                         "点确定后拆分合并区域",
                                     )
                                     .clicked()
@@ -1176,24 +1359,23 @@ impl SheetApp {
                         egui::Grid::new("wps_fmt_font").num_columns(2).spacing([12.0, 9.0]).show(ui, |ui| {
                             crate::dlg_cell_label(ui, if font_mixed { "字体（混合）" } else { "字体" });
                             ui.horizontal(|ui| {
-                                egui::ComboBox::from_id_salt("wps_fmt_dlg_font")
-                                    .selected_text(if font_mixed {
-                                        "混合".to_string()
-                                    } else if self.dialogs.format.fmt_state.font.is_empty() {
-                                        "默认".to_string()
-                                    } else {
-                                        self.dialogs.format.fmt_state.font.clone()
-                                    })
-                                    .width(160.0)
-                                    .show_ui(ui, |ui| {
-                                        for name in sheetcore::style::FONT_CHOICES {
-                                            let label = if name.is_empty() { "默认" } else { *name };
-                                            if ui.selectable_label(!font_mixed && self.dialogs.format.fmt_state.font == *name, label).clicked() {
-                                                self.dialogs.format.fmt_state.font = name.to_string();
-                                                self.dialogs.format.fmt_touched.font = true;
-                                            }
+                                let font_label = if font_mixed {
+                                    "混合".to_string()
+                                } else if self.dialogs.format.fmt_state.font.is_empty() {
+                                    "默认".to_string()
+                                } else {
+                                    self.dialogs.format.fmt_state.font.clone()
+                                };
+                                let _ = ui_kit::combo_box_custom(ui, "wps_fmt_dlg_font", &font_label, 164.0, |ui, close| {
+                                    for name in sheetcore::style::FONT_CHOICES {
+                                        let label = if name.is_empty() { "默认" } else { *name };
+                                        if ui_kit::combo_option_row(ui, label, !font_mixed && self.dialogs.format.fmt_state.font == *name, 152.0).clicked() {
+                                            self.dialogs.format.fmt_state.font = name.to_string();
+                                            self.dialogs.format.fmt_touched.font = true;
+                                            *close = true;
                                         }
-                                    });
+                                    }
+                                });
                                 ui.add_space(8.0);
                                 ui.label(egui::RichText::new(if size_mixed { "字号（混合）" } else { "字号" }).size(ui_kit::T_BODY).color(pal.text_weak));
                                 let mut szv = self.dialogs.format.fmt_state.size as f64;
@@ -1263,6 +1445,57 @@ impl SheetApp {
                             });
                             ui.end_row();
                         });
+                        ui.add_space(6.0);
+                        let st = &self.dialogs.format.fmt_state;
+                        let sample_fg = if color_mixed {
+                            pal.text
+                        } else if st.color == [0, 0, 0] && pal.theme.is_dark() {
+                            pal.text
+                        } else {
+                            Color32::from_rgb(st.color[0], st.color[1], st.color[2])
+                        };
+                        let sample_size = st.size.clamp(11.0, 22.0);
+                        let mut sample_rt = egui::RichText::new("AaBbCc 1234 财务示例")
+                            .size(sample_size)
+                            .color(sample_fg);
+                        if st.bold {
+                            sample_rt = sample_rt.strong();
+                        }
+                        if st.italic {
+                            sample_rt = sample_rt.italics();
+                        }
+                        if st.underline {
+                            sample_rt = sample_rt.underline();
+                        }
+                        if st.strikethrough {
+                            sample_rt = sample_rt.strikethrough();
+                        }
+                        let font_name_disp = if font_mixed {
+                            "混合字体"
+                        } else if st.font.is_empty() {
+                            "默认字体"
+                        } else {
+                            st.font.as_str()
+                        };
+                        let size_disp = if size_mixed {
+                            "混合字号".to_string()
+                        } else {
+                            format!("{} pt", st.size as i32)
+                        };
+                        egui::Frame::NONE
+                            .fill(pal.header_bg)
+                            .stroke(Stroke::new(1.0, pal.card_border))
+                            .corner_radius(6.0)
+                            .inner_margin(egui::Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("字体预览").size(ui_kit::T_SMALL).strong().color(pal.text_weak));
+                                    ui.label(egui::RichText::new(format!("· {font_name_disp} · {size_disp}")).size(ui_kit::T_SMALL).color(pal.text_weak));
+                                });
+                                ui.add_space(4.0);
+                                ui.label(sample_rt);
+                            });
                     }
                     3 => self.format_borders_tab(ui),
                     4 => {
@@ -1297,16 +1530,12 @@ impl SheetApp {
                         format_checkbox(ui, "隐藏公式", &mut self.dialogs.format.fmt_state.hidden, hidden_mixed, &mut self.dialogs.format.fmt_touched.hidden);
                         ui.label(egui::RichText::new("需在「审阅 → 保护工作表」启用后生效。").size(ui_kit::T_BODY).color(pal.text_weak));
                     }
-                }
-
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
-                        cancel = true;
-                    }
-                    if ui_kit::primary_button(ui, "确定").clicked() {
-                        apply = true;
                     }
                 });
+
+                let (ok, canc) = ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                apply = ok;
+                cancel = canc;
             });
 
         if apply {

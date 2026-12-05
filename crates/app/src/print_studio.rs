@@ -209,6 +209,11 @@ pub(crate) fn paint_out_on_egui(
     textures: &mut HashMap<String, egui::TextureHandle>,
     is_thumbnail: bool,
 ) {
+    let page_clip = page_rect.intersect(painter.clip_rect());
+    if page_clip.width() <= 0.2 || page_clip.height() <= 0.2 {
+        return;
+    }
+    let p = painter.with_clip_rect(page_clip);
     let s_pt = page_rect.height() / ph_pt.max(1.0);
     let to_xy = |x: f32, y: f32| -> Pos2 {
         egui::pos2(
@@ -221,7 +226,7 @@ pub(crate) fn paint_out_on_egui(
     for &(x, y, w, h, rgb) in &ops.rects {
         let a = to_xy(x, y + h);
         let b = to_xy(x + w, y);
-        painter.rect_filled(
+        p.rect_filled(
             Rect::from_min_max(a, b),
             0.0,
             Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
@@ -233,7 +238,7 @@ pub(crate) fn paint_out_on_egui(
         let a = to_xy(x, y + h);
         let b = to_xy(x + w, y);
         let a8 = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
-        painter.rect_filled(
+        p.rect_filled(
             Rect::from_min_max(a, b),
             0.0,
             Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], a8),
@@ -259,7 +264,7 @@ pub(crate) fn paint_out_on_egui(
             mesh.indices.push(i as u32);
             mesh.indices.push((i + 1) as u32);
         }
-        painter.add(egui::Shape::mesh(mesh));
+        p.add(egui::Shape::mesh(mesh));
     }
 
     // 4. 真实图片（按内容指纹缓存 TextureHandle，完整还原裁剪比例与顺时针旋转角度）
@@ -306,12 +311,12 @@ pub(crate) fn paint_out_on_egui(
                 mesh.vertices.push(egui::epaint::Vertex { pos: rot_pt(dest.left_bottom()), uv: uv.left_bottom(), color: Color32::WHITE });
                 mesh.add_triangle(0, 1, 2);
                 mesh.add_triangle(0, 2, 3);
-                painter.add(egui::Shape::mesh(mesh));
+                p.add(egui::Shape::mesh(mesh));
             } else {
-                painter.image(tex.id(), dest, uv, Color32::WHITE);
+                p.image(tex.id(), dest, uv, Color32::WHITE);
             }
         } else {
-            painter.rect_stroke(
+            p.rect_stroke(
                 dest,
                 0.0,
                 Stroke::new(0.8f32, Color32::from_gray(170)),
@@ -322,7 +327,7 @@ pub(crate) fn paint_out_on_egui(
 
     // 5. 实线（网格线、实线/双线边框、图表坐标轴）
     for &(x1, y1, x2, y2, lw, rgb) in &ops.lines {
-        painter.line_segment(
+        p.line_segment(
             [to_xy(x1, y1), to_xy(x2, y2)],
             Stroke::new(
                 (lw * s_pt).max(0.35),
@@ -340,11 +345,11 @@ pub(crate) fn paint_out_on_egui(
             Color32::from_rgb(sl.color[0], sl.color[1], sl.color[2]),
         );
         if sl.dash.is_empty() || is_thumbnail {
-            painter.line_segment([p0, p1], stroke);
+            p.line_segment([p0, p1], stroke);
         } else {
             let d0 = (sl.dash[0] * s_pt).max(1.2);
             let d1 = (sl.dash.get(1).copied().unwrap_or(sl.dash[0]) * s_pt).max(1.0);
-            painter.add(egui::Shape::dashed_line(&[p0, p1], stroke, d0, d1));
+            p.add(egui::Shape::dashed_line(&[p0, p1], stroke, d0, d1));
         }
     }
 
@@ -359,11 +364,11 @@ pub(crate) fn paint_out_on_egui(
             Color32::from_rgb(sp.color[0], sp.color[1], sp.color[2]),
         );
         if sp.dash.is_empty() || is_thumbnail {
-            painter.add(egui::Shape::line(pts, stroke));
+            p.add(egui::Shape::line(pts, stroke));
         } else {
             let d0 = (sp.dash[0] * s_pt).max(1.5);
             let d1 = (sp.dash.get(1).copied().unwrap_or(sp.dash[0]) * s_pt).max(1.2);
-            painter.add(egui::Shape::dashed_line(&pts, stroke, d0, d1));
+            p.add(egui::Shape::dashed_line(&pts, stroke, d0, d1));
         }
     }
 
@@ -380,13 +385,13 @@ pub(crate) fn paint_out_on_egui(
         let target_painter = match t.clip {
             Some([cx, cy, cw, ch]) => {
                 let cr = Rect::from_min_max(to_xy(cx, cy + ch), to_xy(cx + cw, cy))
-                    .intersect(page_rect);
+                    .intersect(page_clip);
                 if cr.width() <= 0.2 || cr.height() <= 0.2 {
                     continue;
                 }
-                painter.with_clip_rect(cr)
+                p.with_clip_rect(cr)
             }
-            None => painter.with_clip_rect(page_rect),
+            None => p.with_clip_rect(page_clip),
         };
         let fam = if t.bold {
             crate::family_named("default-bold")
@@ -422,12 +427,11 @@ pub(crate) fn paint_out_on_egui(
 
     // 9. 半透明斜角 / 平铺矢量水印（`(wm.x, wm.y)` 已是旋转后左基线原点，只需沿法线抬升字高基线）
     if !ops.watermarks.is_empty() {
-        let wp = painter.with_clip_rect(page_rect);
         for wm in &ops.watermarks {
             let px_size = (wm.size * s_pt).max(5.0);
             let a8 = (wm.opacity.clamp(0.02, 0.9) * 255.0).round() as u8;
             let col = Color32::from_rgba_unmultiplied(wm.color[0], wm.color[1], wm.color[2], a8);
-            let galley = wp.layout_no_wrap(
+            let galley = p.layout_no_wrap(
                 wm.text.clone(),
                 FontId::new(px_size, crate::family_named("default-bold")),
                 col,
@@ -437,11 +441,110 @@ pub(crate) fn paint_out_on_egui(
             let ascent = galley.size().y * 0.84;
             let base = to_xy(wm.x, wm.y);
             let pos = egui::pos2(base.x + ascent * sa, base.y - ascent * ca);
-            wp.add(egui::Shape::Text(
+            p.add(egui::Shape::Text(
                 egui::epaint::TextShape::new(pos, galley, col).with_angle(angle),
             ));
         }
     }
+}
+
+/// 紧凑 26×26 翻页图标按钮（统一矢量折线箭头、主题适配禁用态、焦点环与提示）
+fn studio_nav_icon_btn(
+    ui: &mut egui::Ui,
+    left: bool,
+    enabled: bool,
+    tip: &str,
+) -> egui::Response {
+    let pal = crate::theme::palette();
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(26.0, 26.0),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let hov_t = ui_kit::anim_hover(ui.ctx(), resp.id.with("nav_hov"), enabled && resp.hovered());
+    let fill = if !enabled {
+        pal.surface_subtle()
+    } else if resp.is_pointer_button_down_on() {
+        pal.pressed
+    } else {
+        ui_kit::lerp_color(pal.card_bg, pal.hover, hov_t)
+    };
+    let border = if enabled && resp.hovered() {
+        pal.accent
+    } else {
+        pal.card_border
+    };
+    ui.painter().rect(
+        rect,
+        4.0,
+        fill,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    ui_kit::focus_ring(ui, &resp, rect, 4.0);
+    let icon_col = if enabled {
+        ui_kit::lerp_color(pal.text_weak, pal.text, hov_t)
+    } else {
+        ui_kit::disabled_color(pal)
+    };
+    if left {
+        ui_kit::caret_left(ui, rect.center(), icon_col);
+    } else {
+        ui_kit::caret_right(ui, rect.center(), icon_col);
+    }
+    ui_kit::a11y_name(&resp, tip, enabled, None);
+    if resp.hovered() || resp.contains_pointer() {
+        resp.on_hover_text(tip)
+    } else {
+        resp
+    }
+}
+
+/// 在纸张矩形内绘制 4 条虚线页边距参考线（左 / 右 / 上 / 下，严格裁剪在纸面以内）
+fn paint_margin_guide_lines(
+    painter: &egui::Painter,
+    pr: Rect,
+    ph_pt: f32,
+    margins: [f32; 6],
+) {
+    let clip = pr.intersect(painter.clip_rect());
+    if clip.width() <= 0.5 || clip.height() <= 0.5 {
+        return;
+    }
+    let gp = painter.with_clip_rect(clip);
+    let s_pt = pr.height() / ph_pt.max(1.0);
+    let lx = pr.min.x + margins[0] * 72.0 * s_pt;
+    let rx = pr.max.x - margins[1] * 72.0 * s_pt;
+    let ty = pr.min.y + margins[2] * 72.0 * s_pt;
+    let by = pr.max.y - margins[3] * 72.0 * s_pt;
+    let guide_col = Color32::from_rgba_unmultiplied(37, 99, 235, 165);
+    let guide_stroke = Stroke::new(1.0f32, guide_col);
+    gp.add(egui::Shape::dashed_line(
+        &[Pos2::new(lx, pr.min.y), Pos2::new(lx, pr.max.y)],
+        guide_stroke,
+        4.0,
+        3.0,
+    ));
+    gp.add(egui::Shape::dashed_line(
+        &[Pos2::new(rx, pr.min.y), Pos2::new(rx, pr.max.y)],
+        guide_stroke,
+        4.0,
+        3.0,
+    ));
+    gp.add(egui::Shape::dashed_line(
+        &[Pos2::new(pr.min.x, ty), Pos2::new(pr.max.x, ty)],
+        guide_stroke,
+        4.0,
+        3.0,
+    ));
+    gp.add(egui::Shape::dashed_line(
+        &[Pos2::new(pr.min.x, by), Pos2::new(pr.max.x, by)],
+        guide_stroke,
+        4.0,
+        3.0,
+    ));
 }
 
 /// 组装某一作用域（当前表 / 整本工作簿 / 仅选区）的有效 `PageSetup` 列表
@@ -925,22 +1028,6 @@ impl SheetApp {
             } else {
                 None
             };
-        // 预取缩略图绘制指令（最多 24 页，全部命中 PrintPreviewCache 缓存）
-        let thumb_ops: Vec<std::sync::Arc<Out>> =
-            if self.print_studio.show_thumbnails && total > 1 {
-                let max_show = total.min(24);
-                (0..max_show)
-                    .map(|ti| {
-                        if ti == page_no {
-                            ops_cur.clone()
-                        } else {
-                            self.cached_preview_page_ops(&layout, ti)
-                        }
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
 
         let visible_sheets_count = self.wb.sheets.iter().filter(|s| !s.hidden).count().max(1);
         let mut margin_edit: Option<(usize, f32)> = None;
@@ -951,6 +1038,8 @@ impl SheetApp {
             .resizable(true)
             .collapsible(false)
             .show(ctx, |ui| {
+                let body_h = (ui.available_height() - 56.0).max(320.0);
+                let panel_top = ui.cursor().top();
                 ui.horizontal_top(|ui| {
                     // ==================== 左侧控制面板（296px，可独立滚动） ====================
                     ui.vertical(|ui| {
@@ -986,9 +1075,18 @@ impl SheetApp {
                                 .inner_margin(egui::Margin::symmetric(8, 5))
                                 .show(ui, |ui| {
                                     ui.horizontal_wrapped(|ui| {
+                                        let (icon_rect, _) = ui.allocate_exact_size(
+                                            Vec2::splat(14.0),
+                                            Sense::hover(),
+                                        );
+                                        crate::ui_icons::draw_warn_vector(
+                                            ui.painter(),
+                                            icon_rect,
+                                            pal.warn_fg,
+                                        );
                                         ui.label(
                                             egui::RichText::new(format!(
-                                                "⚠ 当前缩放 {:.0}%，字号偏小",
+                                                "当前缩放 {:.0}%，字号偏小",
                                                 layout.scale * 100.0
                                             ))
                                             .size(12.0)
@@ -1005,48 +1103,65 @@ impl SheetApp {
 
                         ui.separator();
 
+                        ui_kit::style_list_scrollbar(ui);
+                        let controls_h = (panel_top + body_h - ui.cursor().top() - 4.0).max(200.0);
                         egui::ScrollArea::vertical()
                             .id_salt("print_studio_controls")
-                            .max_height((ui.available_height() - 6.0).max(320.0))
+                            .max_height(controls_h)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 // 1. 打印机与硬件属性
                                 crate::dlg_section(ui, "打印机与作业");
-                                ui.horizontal(|ui| {
-                                    let cur_prn = if self.dialogs.page_setup.page_setup_printer.is_empty() {
-                                        "系统默认打印机"
-                                    } else {
-                                        self.dialogs.page_setup.page_setup_printer.as_str()
-                                    };
-                                    egui::ComboBox::from_id_salt("studio_printer")
-                                        .width(172.0)
-                                        .selected_text(cur_prn)
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(
-                                                &mut self.dialogs.page_setup.page_setup_printer,
-                                                String::new(),
-                                                "系统默认打印机",
-                                            );
-                                            for p in &self.dialogs.page_setup.page_setup_printers {
-                                                ui.selectable_value(
-                                                    &mut self.dialogs.page_setup.page_setup_printer,
-                                                    p.clone(),
-                                                    p,
-                                                );
-                                            }
-                                        });
-                                    if ui
-                                        .small_button("刷新")
-                                        .on_hover_text("重新枚举系统打印机")
+                                let cur_prn = if self.dialogs.page_setup.page_setup_printer.is_empty() {
+                                    "系统默认打印机".to_string()
+                                } else {
+                                    self.dialogs.page_setup.page_setup_printer.clone()
+                                };
+                                let prn_list = self.dialogs.page_setup.page_setup_printers.clone();
+                                let mut picked_prn: Option<String> = None;
+                                ui_kit::combo_box_custom(
+                                    ui,
+                                    "studio_printer",
+                                    &cur_prn,
+                                    274.0,
+                                    |ui, close| {
+                                        if ui_kit::combo_option_row(
+                                            ui,
+                                            "系统默认打印机",
+                                            self.dialogs.page_setup.page_setup_printer.is_empty(),
+                                            248.0,
+                                        )
                                         .clicked()
-                                    {
+                                        {
+                                            picked_prn = Some(String::new());
+                                            *close = true;
+                                        }
+                                        for p in &prn_list {
+                                            let sel = self.dialogs.page_setup.page_setup_printer == *p;
+                                            if ui_kit::combo_option_row(ui, p, sel, 248.0).clicked() {
+                                                picked_prn = Some(p.clone());
+                                                *close = true;
+                                            }
+                                        }
+                                    },
+                                );
+                                if let Some(p) = picked_prn {
+                                    self.dialogs.page_setup.page_setup_printer = p;
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui_kit::pill(ui, "刷新", "重新枚举系统打印机").clicked() {
                                         do_refresh_printers = true;
                                     }
-                                    if ui
-                                        .add_enabled(!printing_now, egui::Button::new("系统打印…").small())
-                                        .on_hover_text("在 Windows 中选择打印机、纸盒、双面和颜色。打印范围、各页纸型及方向使用工作室设置。")
-                                        .clicked()
-                                    {
+                                    let sys_resp = ui
+                                        .add_enabled_ui(!printing_now, |ui| {
+                                            ui_kit::pill(
+                                                ui,
+                                                "系统打印…",
+                                                "在 Windows 中选择打印机、纸盒、双面和颜色。打印范围、各页纸型及方向使用工作室设置。",
+                                            )
+                                        })
+                                        .inner;
+                                    if !printing_now && sys_resp.clicked() {
                                         do_system_print = true;
                                     }
                                 });
@@ -1060,37 +1175,18 @@ impl SheetApp {
                                 });
                                 ui.horizontal(|ui| {
                                     ui.label("双面：");
-                                    let dup_lbl = match self.print_studio.duplex {
-                                        1 => "单面打印",
-                                        2 => "双面（长边翻转）",
-                                        3 => "双面（短边翻转）",
-                                        _ => "跟随打印机默认",
-                                    };
-                                    egui::ComboBox::from_id_salt("studio_duplex")
-                                        .width(160.0)
-                                        .selected_text(dup_lbl)
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(
-                                                &mut self.print_studio.duplex,
-                                                0,
-                                                "跟随打印机默认",
-                                            );
-                                            ui.selectable_value(
-                                                &mut self.print_studio.duplex,
-                                                1,
-                                                "单面打印",
-                                            );
-                                            ui.selectable_value(
-                                                &mut self.print_studio.duplex,
-                                                2,
-                                                "双面（长边翻转）",
-                                            );
-                                            ui.selectable_value(
-                                                &mut self.print_studio.duplex,
-                                                3,
-                                                "双面（短边翻转）",
-                                            );
-                                        });
+                                    ui_kit::combo_box(
+                                        ui,
+                                        "studio_duplex",
+                                        &mut self.print_studio.duplex,
+                                        &[
+                                            (0u8, "跟随打印机默认"),
+                                            (1, "单面打印"),
+                                            (2, "双面（长边翻转）"),
+                                            (3, "双面（短边翻转）"),
+                                        ],
+                                        186.0,
+                                    );
                                 });
 
                                 // 2. 打印作用域与自定义页码范围
@@ -1159,19 +1255,16 @@ impl SheetApp {
                                 });
                                 ui.horizontal(|ui| {
                                     ui.label("纸张：");
-                                    egui::ComboBox::from_id_salt("studio_paper")
-                                        .width(196.0)
-                                        .selected_text(base_setup.paper_label())
-                                        .show_ui(ui, |ui| {
-                                            for &(code, label) in PAPER_SIZES {
-                                                if ui
-                                                    .selectable_label(base_setup.paper == code, label)
-                                                    .clicked()
-                                                {
-                                                    self.set_page(|p| p.paper = code);
-                                                }
-                                            }
-                                        });
+                                    let mut paper = base_setup.paper;
+                                    if ui_kit::combo_box(
+                                        ui,
+                                        "studio_paper",
+                                        &mut paper,
+                                        PAPER_SIZES,
+                                        206.0,
+                                    ) {
+                                        self.set_page(move |p| p.paper = paper);
+                                    }
                                 });
                                 ui.horizontal(|ui| {
                                     ui.label("边距：");
@@ -1301,55 +1394,38 @@ impl SheetApp {
                                 });
                                 ui.horizontal(|ui| {
                                     ui.label("批注：");
-                                    let c_lbl = match base_setup.print_comments {
-                                        1 => "工作表末尾汇总",
-                                        2 => "如工作表所示",
-                                        _ => "不打印",
-                                    };
-                                    egui::ComboBox::from_id_salt("studio_comments")
-                                        .width(126.0)
-                                        .selected_text(c_lbl)
-                                        .show_ui(ui, |ui| {
-                                            for (v, t) in [
-                                                (0u8, "不打印"),
-                                                (1, "工作表末尾汇总"),
-                                                (2, "如工作表所示"),
-                                            ] {
-                                                if ui
-                                                    .selectable_label(base_setup.print_comments == v, t)
-                                                    .clicked()
-                                                {
-                                                    self.set_page(|p| p.print_comments = v);
-                                                }
-                                            }
-                                        });
+                                    let mut comments = base_setup.print_comments;
+                                    if ui_kit::combo_box(
+                                        ui,
+                                        "studio_comments",
+                                        &mut comments,
+                                        &[
+                                            (0u8, "不打印"),
+                                            (1, "工作表末尾汇总"),
+                                            (2, "如工作表所示"),
+                                        ],
+                                        164.0,
+                                    ) {
+                                        self.set_page(move |p| p.print_comments = comments);
+                                    }
                                 });
                                 ui.horizontal(|ui| {
                                     ui.label("错误值：");
-                                    let e_lbl = match base_setup.print_errors {
-                                        1 => "空白",
-                                        2 => "--",
-                                        3 => "#N/A",
-                                        _ => "原样显示",
-                                    };
-                                    egui::ComboBox::from_id_salt("studio_errors")
-                                        .width(104.0)
-                                        .selected_text(e_lbl)
-                                        .show_ui(ui, |ui| {
-                                            for (v, t) in [
-                                                (0u8, "原样显示"),
-                                                (1, "空白"),
-                                                (2, "--"),
-                                                (3, "#N/A"),
-                                            ] {
-                                                if ui
-                                                    .selectable_label(base_setup.print_errors == v, t)
-                                                    .clicked()
-                                                {
-                                                    self.set_page(|p| p.print_errors = v);
-                                                }
-                                            }
-                                        });
+                                    let mut errors = base_setup.print_errors;
+                                    if ui_kit::combo_box(
+                                        ui,
+                                        "studio_errors",
+                                        &mut errors,
+                                        &[
+                                            (0u8, "原样显示"),
+                                            (1, "空白"),
+                                            (2, "--"),
+                                            (3, "#N/A"),
+                                        ],
+                                        148.0,
+                                    ) {
+                                        self.set_page(move |p| p.print_errors = errors);
+                                    }
                                 });
 
                                 // 6. 超越 Excel：原生矢量水印工作室
@@ -1457,50 +1533,95 @@ impl SheetApp {
 
                     // ==================== 右侧出版级实时纸张画布 ====================
                     ui.vertical(|ui| {
-                        let avail_w = ui.available_width().max(420.0);
+                        let avail_w = ui.available_width().max(360.0);
                         ui.set_width(avail_w);
 
-                        // 顶部画布工具条
-                        ui.horizontal(|ui| {
-                            ui.toggle_value(&mut self.print_studio.show_thumbnails, "缩略图");
-                            ui.toggle_value(&mut self.print_studio.facing_pages, "双页对开");
-                            ui.toggle_value(&mut self.print_studio.show_margin_guides, "拖拽边距");
-                            ui.separator();
-                            if ui_kit::secondary_button(ui, "<").clicked() && page_no > 0 {
-                                let step = if self.print_studio.facing_pages { 2 } else { 1 };
-                                goto_page = Some(page_no.saturating_sub(step));
-                            }
-                            ui.label(format!("第 {} / {} 页", page_no + 1, total));
-                            if ui_kit::secondary_button(ui, ">").clicked() && page_no + 1 < total {
-                                let step = if self.print_studio.facing_pages { 2 } else { 1 };
-                                goto_page = Some((page_no + step).min(total - 1));
-                            }
-                            ui.separator();
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{} · 缩放 {:.0}%",
-                                    eff_setup.paper_label(),
+                        // 顶部画布工具条（左右分区防撞布局，窄至 920px 弹窗亦零重叠）
+                        let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 28.0), Sense::hover());
+                        let mut right_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(bar_rect)
+                                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                        );
+                        right_ui.spacing_mut().item_spacing.x = 5.0;
+                        let zoom_pct_text = format!("{:.0}%", self.dialogs.page_setup.preview_zoom.clamp(0.45, 2.2) * 100.0);
+                        if ui_kit::pill(&mut right_ui, &zoom_pct_text, "重置预览缩放为 100%").clicked() {
+                            self.dialogs.page_setup.preview_zoom = 1.0;
+                        }
+                        let mut z = self.dialogs.page_setup.preview_zoom.clamp(0.45, 2.2);
+                        if ui_kit::vector_zoom_slider(
+                            &mut right_ui,
+                            "print_preview_zoom",
+                            &mut z,
+                            96.0,
+                            "打印预览缩放",
+                        ) {
+                            self.dialogs.page_setup.preview_zoom = z.clamp(0.45, 2.2);
+                        }
+                        let left_limit = (right_ui.min_rect().left() - 8.0).max(bar_rect.left() + 120.0);
+                        let left_rect = Rect::from_min_max(bar_rect.min, Pos2::new(left_limit, bar_rect.bottom()));
+                        let mut left_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(left_rect)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        );
+                        left_ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
+                        left_ui.spacing_mut().item_spacing.x = 5.0;
+                        let thumb_resp = left_ui
+                            .add_enabled_ui(total > 1, |ui| {
+                                ui.toggle_value(&mut self.print_studio.show_thumbnails, "缩略图")
+                            })
+                            .inner;
+                        if total <= 1 {
+                            thumb_resp.on_disabled_hover_text("仅 1 页");
+                        } else {
+                            thumb_resp.on_hover_text("显示/隐藏左侧页面缩略图");
+                        }
+                        left_ui.toggle_value(&mut self.print_studio.facing_pages, "双页对开");
+                        left_ui.toggle_value(&mut self.print_studio.show_margin_guides, "拖拽边距");
+                        left_ui.separator();
+                        if studio_nav_icon_btn(&mut left_ui, true, page_no > 0, "上一页").clicked()
+                            && page_no > 0
+                        {
+                            let step = if self.print_studio.facing_pages { 2 } else { 1 };
+                            goto_page = Some(page_no.saturating_sub(step));
+                        }
+                        left_ui.label(format!("第 {} / {} 页", page_no + 1, total));
+                        if studio_nav_icon_btn(&mut left_ui, false, page_no + 1 < total, "下一页").clicked()
+                            && page_no + 1 < total
+                        {
+                            let step = if self.print_studio.facing_pages { 2 } else { 1 };
+                            goto_page = Some((page_no + step).min(total - 1));
+                        }
+                        if left_ui.available_width() > 36.0 {
+                            left_ui.separator();
+                            let full_paper = eff_setup.paper_label();
+                            let short_paper = full_paper.split(" (").next().unwrap_or(full_paper);
+                            let badge = if left_ui.available_width() >= 180.0 {
+                                format!("{full_paper} · 缩放 {:.0}%", layout.scale * 100.0)
+                            } else {
+                                format!("{short_paper} · 缩放 {:.0}%", layout.scale * 100.0)
+                            };
+                            left_ui
+                                .add(
+                                    egui::Label::new(
+                                        egui::RichText::new(badge).size(12.0).weak(),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(format!(
+                                    "{full_paper} · 打印缩放 {:.0}%",
                                     layout.scale * 100.0
-                                ))
-                                .size(12.0)
-                                .weak(),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.add(
-                                    egui::Slider::new(&mut self.dialogs.page_setup.preview_zoom, 0.45..=2.2)
-                                        .show_value(false),
-                                );
-                                if ui.small_button("100%").clicked() {
-                                    self.dialogs.page_setup.preview_zoom = 1.0;
-                                }
-                            });
-                        });
+                                ));
+                        }
                         ui.add_space(4.0);
 
                         let pal = crate::theme::palette();
-                        let canvas_h = (ui.available_height() - 4.0).max(460.0);
+                        let canvas_h = (panel_top + body_h - ui.cursor().top() - 4.0).max(240.0);
+                        let thumb_inner_h = (canvas_h - 14.0).max(200.0);
+                        let desk_inner_h = (canvas_h - 28.0).max(200.0);
                         ui.horizontal_top(|ui| {
-                            // 可选左侧缩略图导航栏（最多展示前 24 页，点击直达）
+                            // 可选左侧缩略图导航栏（严格纵向虚拟化堆叠，点击直达任意页）
                             if self.print_studio.show_thumbnails && total > 1 {
                                 egui::Frame::NONE
                                     .fill(pal.surface_subtle())
@@ -1508,229 +1629,267 @@ impl SheetApp {
                                     .corner_radius(6.0)
                                     .inner_margin(egui::Margin::same(6))
                                     .show(ui, |ui| {
-                                        ui.set_width(96.0);
-                                        ui.set_min_height(canvas_h);
-                                        egui::ScrollArea::vertical()
-                                            .id_salt("studio_thumbs")
-                                            .max_height(canvas_h)
-                                            .auto_shrink([false, false])
-                                            .show(ui, |ui| {
-                                                let max_show = total.min(24);
-                                                let th_w = 78.0;
-                                                let th_h = (th_w * ph / pw.max(1.0)).clamp(44.0, 120.0);
-                                                for ti in 0..max_show {
-                                                    let active = ti == page_no
-                                                        || (self.print_studio.facing_pages
-                                                            && ti == page_no + 1);
-                                                    let (r, p) = ui.allocate_painter(
-                                                        Vec2::new(th_w, th_h),
-                                                        Sense::click(),
-                                                    );
-                                                    p.rect_filled(r.rect, 2.0, Color32::WHITE);
-                                                    let ops_ref: &Out = thumb_ops
-                                                        .get(ti)
-                                                        .map(|o| o.as_ref())
-                                                        .unwrap_or_else(|| ops_cur.as_ref());
-                                                    paint_out_on_egui(
-                                                        ctx,
-                                                        &p,
-                                                        r.rect,
-                                                        ph,
-                                                        ops_ref,
-                                                        &mut self.print_studio.preview_textures,
-                                                        true,
-                                                    );
-                                                    let stroke = if active {
-                                                        Stroke::new(2.0f32, pal.accent)
-                                                    } else {
-                                                        Stroke::new(1.0f32, pal.card_border)
-                                                    };
-                                                    p.rect_stroke(
-                                                        r.rect,
-                                                        2.0,
-                                                        stroke,
-                                                        egui::StrokeKind::Inside,
-                                                    );
-                                                    if r.clicked() {
-                                                        goto_page = Some(ti);
+                                        ui.vertical(|ui| {
+                                            ui.set_width(96.0);
+                                            ui.set_min_height(thumb_inner_h);
+                                            ui.set_max_height(thumb_inner_h);
+                                            ui_kit::style_list_scrollbar(ui);
+                                            let th_w = 74.0;
+                                            let th_h = (th_w * ph / pw.max(1.0)).clamp(44.0, 116.0);
+                                            let row_h = th_h + 20.0;
+                                            ui.spacing_mut().item_spacing.y = 6.0;
+                                            egui::ScrollArea::vertical()
+                                                .id_salt("studio_thumbs")
+                                                .max_height(thumb_inner_h)
+                                                .auto_shrink([false, false])
+                                                .show_rows(ui, row_h, total, |ui, range| {
+                                                    let strip_w = ui.available_width().max(th_w);
+                                                    for ti in range {
+                                                        let active = ti == page_no
+                                                            || (self.print_studio.facing_pages
+                                                                && ti == page_no + 1);
+                                                        ui.allocate_ui_with_layout(
+                                                            Vec2::new(strip_w, row_h),
+                                                            egui::Layout::top_down(egui::Align::Center),
+                                                            |ui| {
+                                                                ui.spacing_mut().item_spacing.y = 2.0;
+                                                                let (r, p) = ui.allocate_painter(
+                                                                    Vec2::new(th_w, th_h),
+                                                                    Sense::click(),
+                                                                );
+                                                                if r.hovered() {
+                                                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                                                }
+                                                                p.rect_filled(r.rect, 2.0, Color32::WHITE);
+                                                                let ops_arc = if ti == page_no {
+                                                                    ops_cur.clone()
+                                                                } else {
+                                                                    self.cached_preview_page_ops(&layout, ti)
+                                                                };
+                                                                paint_out_on_egui(
+                                                                    ctx,
+                                                                    &p,
+                                                                    r.rect,
+                                                                    ph,
+                                                                    ops_arc.as_ref(),
+                                                                    &mut self.print_studio.preview_textures,
+                                                                    true,
+                                                                );
+                                                                let stroke = if active {
+                                                                    Stroke::new(2.0f32, pal.accent)
+                                                                } else if r.hovered() {
+                                                                    Stroke::new(1.2f32, pal.accent_border())
+                                                                } else {
+                                                                    Stroke::new(1.0f32, pal.card_border)
+                                                                };
+                                                                p.rect_stroke(
+                                                                    r.rect,
+                                                                    2.0,
+                                                                    stroke,
+                                                                    egui::StrokeKind::Inside,
+                                                                );
+                                                                if r.clicked() {
+                                                                    goto_page = Some(ti);
+                                                                }
+                                                                ui.label(
+                                                                    egui::RichText::new(format!("第 {} 页", ti + 1))
+                                                                        .size(11.0)
+                                                                        .color(if active {
+                                                                            pal.accent
+                                                                        } else {
+                                                                            pal.text_weak
+                                                                        }),
+                                                                );
+                                                            },
+                                                        );
                                                     }
-                                                    ui.label(
-                                                        egui::RichText::new(format!("第 {} 页", ti + 1))
-                                                            .size(11.0)
-                                                            .color(if active {
-                                                                pal.accent
-                                                            } else {
-                                                                pal.text_weak
-                                                            }),
-                                                    );
-                                                    ui.add_space(4.0);
-                                                }
-                                            });
+                                                });
+                                        });
                                     });
                                 ui.add_space(4.0);
                             }
 
-                            // 主纸张预览台（单页或双页对开）
+                            // 主纸张预览台（单页或双页对开，纸张自动水平居中）
                             egui::Frame::NONE
                                 .fill(pal.hover_on_page)
                                 .corner_radius(6.0)
                                 .inner_margin(egui::Margin::same(14))
                                 .show(ui, |ui| {
-                                    let desk_w = ui.available_width().max(260.0);
-                                    ui.set_min_size(Vec2::new(desk_w, canvas_h));
-                                    egui::ScrollArea::both()
-                                        .id_salt("studio_paper_desk")
-                                        .max_height(canvas_h)
-                                        .auto_shrink([false, false])
-                                        .show(ui, |ui| {
-                                            let base_h = if self.print_studio.facing_pages && ops_next.is_some() {
-                                                410.0
-                                            } else {
-                                                510.0
-                                            };
-                                            let page_h = base_h * self.dialogs.page_setup.preview_zoom.clamp(0.45, 2.2);
-                                            let page_w = page_h * pw / ph.max(1.0);
-                                            let show_guides = self.print_studio.show_margin_guides;
-
-                                            ui.horizontal_centered(|ui| {
-                                                // 第 1 张纸（带可拖拽页边距标尺线）
-                                                let (resp, painter) = ui.allocate_painter(
-                                                    Vec2::new(page_w, page_h),
-                                                    Sense::hover(),
-                                                );
-                                                let pr = resp.rect;
-                                                painter.rect_filled(
-                                                    pr.translate(Vec2::new(4.0, 5.0)),
-                                                    2.0,
-                                                    Color32::from_black_alpha(30),
-                                                );
-                                                painter.rect_filled(pr, 2.0, Color32::WHITE);
-                                                paint_out_on_egui(
-                                                    ctx,
-                                                    &painter,
-                                                    pr,
-                                                    ph,
-                                                    &ops_cur,
-                                                    &mut self.print_studio.preview_textures,
-                                                    false,
-                                                );
-                                                painter.rect_stroke(
-                                                    pr,
-                                                    2.0,
-                                                    Stroke::new(1.0f32, pal.card_border),
-                                                    egui::StrokeKind::Inside,
-                                                );
-
-                                                // 纸面直接拖拽 4 条页边距参考线（左/右/上/下）
-                                                if show_guides {
-                                                    let s_pt = page_h / ph.max(1.0);
-                                                    let lx = pr.min.x + margins[0] * 72.0 * s_pt;
-                                                    let rx = pr.max.x - margins[1] * 72.0 * s_pt;
-                                                    let ty = pr.min.y + margins[2] * 72.0 * s_pt;
-                                                    let by = pr.max.y - margins[3] * 72.0 * s_pt;
-                                                    let guide_col = Color32::from_rgba_unmultiplied(37, 99, 235, 165);
-                                                    let guide_stroke = Stroke::new(1.0f32, guide_col);
-                                                    painter.add(egui::Shape::dashed_line(
-                                                        &[Pos2::new(lx, pr.min.y), Pos2::new(lx, pr.max.y)],
-                                                        guide_stroke,
-                                                        4.0,
-                                                        3.0,
-                                                    ));
-                                                    painter.add(egui::Shape::dashed_line(
-                                                        &[Pos2::new(rx, pr.min.y), Pos2::new(rx, pr.max.y)],
-                                                        guide_stroke,
-                                                        4.0,
-                                                        3.0,
-                                                    ));
-                                                    painter.add(egui::Shape::dashed_line(
-                                                        &[Pos2::new(pr.min.x, ty), Pos2::new(pr.max.x, ty)],
-                                                        guide_stroke,
-                                                        4.0,
-                                                        3.0,
-                                                    ));
-                                                    painter.add(egui::Shape::dashed_line(
-                                                        &[Pos2::new(pr.min.x, by), Pos2::new(pr.max.x, by)],
-                                                        guide_stroke,
-                                                        4.0,
-                                                        3.0,
-                                                    ));
-
-                                                    let handles = [
-                                                        (0usize, Rect::from_min_max(Pos2::new(lx - 4.0, pr.min.y), Pos2::new(lx + 4.0, pr.max.y)), true, "左边距"),
-                                                        (1usize, Rect::from_min_max(Pos2::new(rx - 4.0, pr.min.y), Pos2::new(rx + 4.0, pr.max.y)), true, "右边距"),
-                                                        (2usize, Rect::from_min_max(Pos2::new(pr.min.x, ty - 4.0), Pos2::new(pr.max.x, ty + 4.0)), false, "上边距"),
-                                                        (3usize, Rect::from_min_max(Pos2::new(pr.min.x, by - 4.0), Pos2::new(pr.max.x, by + 4.0)), false, "下边距"),
-                                                    ];
-                                                    for (idx, hrect, horiz, label) in handles {
-                                                        let hr = ui.interact(
-                                                            hrect,
-                                                            egui::Id::new(("studio_margin_drag", idx)),
-                                                            Sense::drag(),
-                                                        );
-                                                        if hr.hovered() || hr.dragged() {
-                                                            ctx.set_cursor_icon(if horiz {
-                                                                egui::CursorIcon::ResizeHorizontal
-                                                            } else {
-                                                                egui::CursorIcon::ResizeVertical
-                                                            });
-                                                        }
-                                                        if hr.dragged()
-                                                            && let Some(pos) = hr.interact_pointer_pos()
-                                                        {
-                                                            let inches = match idx {
-                                                                0 => ((pos.x - pr.min.x) / (72.0 * s_pt)).clamp(0.0, 2.5),
-                                                                1 => ((pr.max.x - pos.x) / (72.0 * s_pt)).clamp(0.0, 2.5),
-                                                                2 => ((pos.y - pr.min.y) / (72.0 * s_pt)).clamp(0.0, 2.5),
-                                                                _ => ((pr.max.y - pos.y) / (72.0 * s_pt)).clamp(0.0, 2.5),
-                                                            };
-                                                            margin_edit = Some((idx, inches));
-                                                            painter.text(
-                                                                pos + Vec2::new(10.0, -10.0),
-                                                                Align2::LEFT_BOTTOM,
-                                                                format!("{label}: {:.1} mm", inches * 25.4),
-                                                                FontId::proportional(12.0),
-                                                                Color32::from_rgb(30, 64, 175),
-                                                            );
-                                                        }
-                                                    }
+                                    ui.vertical(|ui| {
+                                        let desk_inner_w = ui.available_width().max(240.0);
+                                        ui.set_min_size(Vec2::new(desk_inner_w, desk_inner_h));
+                                        ui.set_max_height(desk_inner_h);
+                                        ui_kit::style_list_scrollbar(ui);
+                                        egui::ScrollArea::both()
+                                            .id_salt("studio_paper_desk")
+                                            .max_width(desk_inner_w)
+                                            .max_height(desk_inner_h)
+                                            .auto_shrink([false, false])
+                                            .show(ui, |ui| {
+                                                let base_h = if self.print_studio.facing_pages && ops_next.is_some() {
+                                                    410.0
+                                                } else {
+                                                    510.0
+                                                };
+                                                let page_h = base_h * self.dialogs.page_setup.preview_zoom.clamp(0.45, 2.2);
+                                                let page_w = page_h * pw / ph.max(1.0);
+                                                let show_guides = self.print_studio.show_margin_guides;
+                                                let content_w = if ops_next.is_some() {
+                                                    page_w * 2.0 + 16.0
+                                                } else {
+                                                    page_w
+                                                };
+                                                let left_pad = ((desk_inner_w - content_w - 10.0) * 0.5).max(0.0);
+                                                let top_pad = ((desk_inner_h - page_h - 10.0) * 0.5).max(0.0);
+                                                if top_pad > 0.5 {
+                                                    ui.add_space(top_pad);
                                                 }
 
-                                                // 双页对开：第 2 张纸
-                                                if let Some((_nidx, ref next_ops)) = ops_next {
-                                                    ui.add_space(16.0);
-                                                    let (r2, p2) = ui.allocate_painter(
+                                                ui.horizontal_top(|ui| {
+                                                    if left_pad > 0.5 {
+                                                        ui.add_space(left_pad);
+                                                    }
+                                                    // 第 1 张纸（带可拖拽页边距标尺线）
+                                                    let (resp, painter) = ui.allocate_painter(
                                                         Vec2::new(page_w, page_h),
                                                         Sense::hover(),
                                                     );
-                                                    let pr2 = r2.rect;
-                                                    p2.rect_filled(
-                                                        pr2.translate(Vec2::new(4.0, 5.0)),
+                                                    let pr = resp.rect;
+                                                    painter.rect_filled(
+                                                        pr.translate(Vec2::new(4.0, 5.0)),
                                                         2.0,
                                                         Color32::from_black_alpha(30),
                                                     );
-                                                    p2.rect_filled(pr2, 2.0, Color32::WHITE);
+                                                    painter.rect_filled(pr, 2.0, Color32::WHITE);
                                                     paint_out_on_egui(
                                                         ctx,
-                                                        &p2,
-                                                        pr2,
+                                                        &painter,
+                                                        pr,
                                                         ph,
-                                                        next_ops,
+                                                        &ops_cur,
                                                         &mut self.print_studio.preview_textures,
                                                         false,
                                                     );
-                                                    p2.rect_stroke(
-                                                        pr2,
+                                                    painter.rect_stroke(
+                                                        pr,
                                                         2.0,
                                                         Stroke::new(1.0f32, pal.card_border),
                                                         egui::StrokeKind::Inside,
                                                     );
-                                                }
+
+                                                    // 纸面直接拖拽 4 条页边距参考线（左/右/上/下）
+                                                    if show_guides {
+                                                        paint_margin_guide_lines(&painter, pr, ph, margins);
+                                                        let s_pt = page_h / ph.max(1.0);
+                                                        let lx = pr.min.x + margins[0] * 72.0 * s_pt;
+                                                        let rx = pr.max.x - margins[1] * 72.0 * s_pt;
+                                                        let ty = pr.min.y + margins[2] * 72.0 * s_pt;
+                                                        let by = pr.max.y - margins[3] * 72.0 * s_pt;
+                                                        let handles = [
+                                                            (0usize, Rect::from_min_max(Pos2::new(lx - 4.0, pr.min.y), Pos2::new(lx + 4.0, pr.max.y)), true, "左边距"),
+                                                            (1usize, Rect::from_min_max(Pos2::new(rx - 4.0, pr.min.y), Pos2::new(rx + 4.0, pr.max.y)), true, "右边距"),
+                                                            (2usize, Rect::from_min_max(Pos2::new(pr.min.x, ty - 4.0), Pos2::new(pr.max.x, ty + 4.0)), false, "上边距"),
+                                                            (3usize, Rect::from_min_max(Pos2::new(pr.min.x, by - 4.0), Pos2::new(pr.max.x, by + 4.0)), false, "下边距"),
+                                                        ];
+                                                        for (idx, hrect, horiz, label) in handles {
+                                                            let hr = ui.interact(
+                                                                hrect,
+                                                                egui::Id::new(("studio_margin_drag", idx)),
+                                                                Sense::drag(),
+                                                            );
+                                                            if hr.hovered() || hr.dragged() {
+                                                                ctx.set_cursor_icon(if horiz {
+                                                                    egui::CursorIcon::ResizeHorizontal
+                                                                } else {
+                                                                    egui::CursorIcon::ResizeVertical
+                                                                });
+                                                            }
+                                                            if hr.dragged()
+                                                                && let Some(pos) = hr.interact_pointer_pos()
+                                                            {
+                                                                let inches = match idx {
+                                                                    0 => ((pos.x - pr.min.x) / (72.0 * s_pt)).clamp(0.0, 2.5),
+                                                                    1 => ((pr.max.x - pos.x) / (72.0 * s_pt)).clamp(0.0, 2.5),
+                                                                    2 => ((pos.y - pr.min.y) / (72.0 * s_pt)).clamp(0.0, 2.5),
+                                                                    _ => ((pr.max.y - pos.y) / (72.0 * s_pt)).clamp(0.0, 2.5),
+                                                                };
+                                                                margin_edit = Some((idx, inches));
+                                                                let readout = format!("{label}: {:.1} mm", inches * 25.4);
+                                                                let galley = painter.layout_no_wrap(
+                                                                    readout,
+                                                                    ui_kit::medium_in(ctx, 12.0),
+                                                                    pal.text,
+                                                                );
+                                                                let pill_sz = galley.size() + Vec2::new(12.0, 6.0);
+                                                                let pill_min = Pos2::new(
+                                                                    (pos.x + 10.0).clamp(
+                                                                        pr.min.x + 4.0,
+                                                                        (pr.max.x - pill_sz.x - 4.0).max(pr.min.x + 4.0),
+                                                                    ),
+                                                                    (pos.y - pill_sz.y - 8.0).clamp(
+                                                                        pr.min.y + 4.0,
+                                                                        (pr.max.y - pill_sz.y - 4.0).max(pr.min.y + 4.0),
+                                                                    ),
+                                                                );
+                                                                let pill_rect = Rect::from_min_size(pill_min, pill_sz);
+                                                                painter.rect(
+                                                                    pill_rect,
+                                                                    4.0,
+                                                                    pal.dialog_bg,
+                                                                    Stroke::new(1.25f32, pal.accent),
+                                                                    egui::StrokeKind::Inside,
+                                                                );
+                                                                let tpos = Align2::CENTER_CENTER
+                                                                    .anchor_size(pill_rect.center(), galley.size())
+                                                                    .min;
+                                                                painter.galley(tpos, galley, pal.text);
+                                                            }
+                                                        }
+                                                    }
+
+                                                    // 双页对开：第 2 张纸（同步绘制页边距参考线）
+                                                    if let Some((_nidx, ref next_ops)) = ops_next {
+                                                        ui.add_space(16.0);
+                                                        let (r2, p2) = ui.allocate_painter(
+                                                            Vec2::new(page_w, page_h),
+                                                            Sense::hover(),
+                                                        );
+                                                        let pr2 = r2.rect;
+                                                        p2.rect_filled(
+                                                            pr2.translate(Vec2::new(4.0, 5.0)),
+                                                            2.0,
+                                                            Color32::from_black_alpha(30),
+                                                        );
+                                                        p2.rect_filled(pr2, 2.0, Color32::WHITE);
+                                                        paint_out_on_egui(
+                                                            ctx,
+                                                            &p2,
+                                                            pr2,
+                                                            ph,
+                                                            next_ops,
+                                                            &mut self.print_studio.preview_textures,
+                                                            false,
+                                                        );
+                                                        p2.rect_stroke(
+                                                            pr2,
+                                                            2.0,
+                                                            Stroke::new(1.0f32, pal.card_border),
+                                                            egui::StrokeKind::Inside,
+                                                        );
+                                                        if show_guides {
+                                                            paint_margin_guide_lines(&p2, pr2, ph, margins);
+                                                        }
+                                                    }
+                                                });
                                             });
-                                        });
+                                    });
                                 });
                         });
                     });
                 });
+                if ui_kit::footer_close(ui, "关闭") {
+                    open = false;
+                }
             });
 
         if let Some((idx, inches)) = margin_edit {
@@ -1819,23 +1978,32 @@ impl SheetApp {
                 });
                 ui.separator();
 
-                // 一键财务预设
+                // 一键财务预设（作用于当前选中页签：常规页 / 首页 / 偶数页）
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new("快捷预设：").size(12.0).weak());
+                    let (h, f) = match draft.tab {
+                        1 => (&mut draft.first_header, &mut draft.first_footer),
+                        2 => (&mut draft.even_header, &mut draft.even_footer),
+                        _ => (&mut draft.header, &mut draft.footer),
+                    };
                     if ui.small_button("标准页码（第 1 页 / 共 N 页）").clicked() {
-                        draft.footer = [String::new(), "第 &P 页 / 共 &N 页".into(), String::new()];
+                        *f = [String::new(), "第 &P 页 / 共 &N 页".into(), String::new()];
                     }
                     if ui.small_button("财务审计归档").clicked() {
-                        draft.header = ["&F".into(), "&A".into(), "制表日期：&D".into()];
-                        draft.footer = [
+                        *h = ["&F".into(), "&A".into(), "制表日期：&D".into()];
+                        *f = [
                             "内部财务报表".into(),
                             "第 &P 页，共 &N 页".into(),
                             "&T".into(),
                         ];
                     }
-                    if ui.small_button("全部清空").clicked() {
-                        draft.header = Default::default();
-                        draft.footer = Default::default();
+                    if ui
+                        .small_button("全部清空")
+                        .on_hover_text("清空当前页签的页眉与页脚")
+                        .clicked()
+                    {
+                        *h = Default::default();
+                        *f = Default::default();
                     }
                 });
 
@@ -1906,17 +2074,22 @@ impl SheetApp {
                 // 实时效果预览条
                 ui.add_space(6.0);
                 let pal = crate::theme::palette();
+                let sim_page = if draft.tab == 2 { 2 } else { 1 };
                 let raw_h = compose_hf_zones(hdr);
                 let raw_f = compose_hf_zones(ftr);
-                let (hl, hc, hr) = header_parts_with_ctx(&raw_h, 1, 5, Some(&hctx));
-                let (fl, fc, fr) = header_parts_with_ctx(&raw_f, 1, 5, Some(&hctx));
+                let (hl, hc, hr) = header_parts_with_ctx(&raw_h, sim_page, 5, Some(&hctx));
+                let (fl, fc, fr) = header_parts_with_ctx(&raw_f, sim_page, 5, Some(&hctx));
                 egui::Frame::NONE
                     .fill(pal.surface_subtle())
                     .stroke(Stroke::new(1.0f32, pal.card_border))
                     .corner_radius(4.0)
                     .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new("实时效果预览（模拟第 1 / 5 页）").size(11.0).weak());
+                        ui.label(
+                            egui::RichText::new(format!("实时效果预览（模拟第 {sim_page} / 5 页）"))
+                                .size(11.0)
+                                .weak(),
+                        );
                         ui.columns(3, |c| {
                             c[0].label(egui::RichText::new(&hl).size(12.0));
                             c[1].vertical_centered(|u| {
@@ -1938,14 +2111,13 @@ impl SheetApp {
                         });
                     });
 
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
-                        open = false;
-                    }
-                    if ui_kit::primary_button(ui, "确定").clicked() {
-                        ok = true;
-                    }
-                });
+                let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                if ok_clicked {
+                    ok = true;
+                }
+                if cancel_clicked {
+                    open = false;
+                }
             });
 
         self.print_studio.hf_draft = Some(draft.clone());

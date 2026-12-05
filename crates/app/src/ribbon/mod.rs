@@ -376,7 +376,7 @@ fn mid_short_label(raw: &str) -> Option<&'static str> {
         "合并后居中" => "合并",
         "自动求和" => "求和",
         "条件格式" => "条件",
-        "套用表格格式" => "表样",
+        "套用表格格式" => "表格样式",
         "排序和筛选" => "筛选",
         "查找和选择" => "查找",
         "冻结窗格" => "冻结",
@@ -1136,6 +1136,55 @@ pub(crate) mod tests {
                     g.label,
                     t.label
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn every_vertical_box_in_custom_ui_fits_ribbon_body_height() {
+        fn node_height(n: &Node) -> f32 {
+            match n {
+                Node::Button(c) | Node::Toggle(c) | Node::Split { ctl: c, .. } | Node::DropDown { ctl: c, .. } | Node::Gallery { ctl: c, .. } => {
+                    if c.size == Size::Large { 76.0 } else { 24.0 }
+                }
+                Node::Menu(m) => if m.ctl.size == Size::Large { 76.0 } else { 24.0 },
+                Node::ComboBox { .. } | Node::EditBox { .. } | Node::Label(_) | Node::Slider { .. } => 24.0,
+                Node::Spacer(s) => *s,
+                Node::Separator => 1.0,
+                Node::Box { vertical, top, gap, children } => {
+                    if *vertical {
+                        let sum: f32 = children.iter().map(node_height).sum();
+                        let gaps = if children.len() > 1 { (*gap) * (children.len() - 1) as f32 } else { 0.0 };
+                        *top + sum + gaps
+                    } else {
+                        children.iter().map(node_height).fold(0.0_f32, f32::max)
+                    }
+                }
+            }
+        }
+        fn check_nodes(tab: &str, group: &str, nodes: &[Node]) {
+            for n in nodes {
+                if let Node::Box { vertical: true, children, .. } = n {
+                    let h = node_height(n);
+                    assert!(
+                        h <= 76.5,
+                        "页签「{tab}」组「{group}」纵向 box 高度 {h}px 超出 Ribbon 内容区 76px"
+                    );
+                    check_nodes(tab, group, children);
+                } else if let Node::Box { vertical: false, children, .. } = n {
+                    check_nodes(tab, group, children);
+                }
+            }
+        }
+        let r = load();
+        for t in &r.tabs {
+            for g in &t.groups {
+                check_nodes(&t.label, &g.label, &g.children);
+            }
+        }
+        for c in &r.context {
+            for g in &c.tab.groups {
+                check_nodes(&c.tab.label, &g.label, &g.children);
             }
         }
     }

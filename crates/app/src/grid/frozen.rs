@@ -30,6 +30,7 @@ impl SheetApp {
         let si = self.sheet_idx;
         let grid_pal = theme::palette();
         let net_site = self.net.as_ref().map(|n| n.site);
+        let ppp = ctx.pixels_per_point().max(1.0);
         // 冻结区单元格（覆盖在主体之上）
         if fx > 0 || fy > 0 {
             if viewport_hit {
@@ -54,14 +55,14 @@ impl SheetApp {
                     let p2 = painter.with_clip_rect(clip_left);
                     p2.rect_filled(clip_left, 0.0, grid_pal.grid_bg);
                     for cc in frozen_cols.iter().copied().chain(std::iter::once(if is_split { frozen_cols.last().map_or(0, |&c| c + 1) } else { fx })) {
-                        let vx = view.x.frozen(cc);
+                        let vx = super::headers::snap_hairline(view.x.frozen(cc), ppp);
                         p2.line_segment([egui::pos2(vx, body_y), egui::pos2(vx, origin.y + avail.y)], grid_stroke);
                     }
                     for &gr in body_rows {
                         let y = view.y.body(gr);
                         let h = rows.size(gr);
                         if h >= 1.0 && y + h > body_y {
-                            let ly = y.max(body_y);
+                            let ly = super::headers::snap_hairline(y.max(body_y), ppp);
                             p2.line_segment([egui::pos2(origin.x + head_w, ly), egui::pos2(body_x, ly)], grid_stroke);
                         }
                     }
@@ -110,14 +111,14 @@ impl SheetApp {
                     let p2 = painter.with_clip_rect(clip_top);
                     p2.rect_filled(clip_top, 0.0, grid_pal.grid_bg);
                     for rr in frozen_rows.iter().copied().chain(std::iter::once(if is_split { frozen_rows.last().map_or(0, |&r| r + 1) } else { fy })) {
-                        let hy = view.y.frozen(rr);
+                        let hy = super::headers::snap_hairline(view.y.frozen(rr), ppp);
                         p2.line_segment([egui::pos2(body_x, hy), egui::pos2(origin.x + avail.x, hy)], grid_stroke);
                     }
                     for &gc in body_cols {
                         let x = view.x.body(gc);
                         let w = cols.size(gc);
                         if w >= 1.0 && x + w > body_x {
-                            let lx = x.max(body_x);
+                            let lx = super::headers::snap_hairline(x.max(body_x), ppp);
                             p2.line_segment([egui::pos2(lx, origin.y + hh), egui::pos2(lx, body_y)], grid_stroke);
                         }
                     }
@@ -167,11 +168,11 @@ impl SheetApp {
                     let p3_spill = painter.with_clip_rect(clip_corner_spill);
                     p3.rect_filled(clip_corner, 0.0, grid_pal.grid_bg);
                     for rr in frozen_rows.iter().copied().chain(std::iter::once(if is_split { frozen_rows.last().map_or(0, |&r| r + 1) } else { fy })) {
-                        let hy = view.y.frozen(rr);
+                        let hy = super::headers::snap_hairline(view.y.frozen(rr), ppp);
                         p3.line_segment([egui::pos2(origin.x + head_w, hy), egui::pos2(body_x, hy)], grid_stroke);
                     }
                     for cc in frozen_cols.iter().copied().chain(std::iter::once(if is_split { frozen_cols.last().map_or(0, |&c| c + 1) } else { fx })) {
-                        let vx = view.x.frozen(cc);
+                        let vx = super::headers::snap_hairline(view.x.frozen(cc), ppp);
                         p3.line_segment([egui::pos2(vx, origin.y + hh), egui::pos2(vx, body_y)], grid_stroke);
                     }
                     for &(mr1, mc1, mr2, mc2) in vis_merges.iter() {
@@ -227,7 +228,7 @@ impl SheetApp {
                                 rect.set_width(cols.pos(c2 + 1) - cols.pos(c1));
                                 if r == r1 { rect.set_height(rows.pos(r2 + 1) - rows.pos(r1)); }
                             }
-                            Self::draw_filter_funnel(&pane, rect);
+                            Self::draw_filter_funnel(&pane, rect, filter_headers.is_active(r, c));
                             dump.push(format!("filter-arrow ({},{})", r, c));
                         }
                     }
@@ -322,7 +323,7 @@ impl SheetApp {
                                         } else {
                                             rect
                                         };
-                                        Self::record_filter_funnel(&mut texts, clip_left, arrow_rect);
+                                        Self::record_filter_funnel(&mut texts, clip_left, arrow_rect, filter_headers.is_active(fr1, mc1));
                                     }
                                 }
                             }
@@ -339,6 +340,7 @@ impl SheetApp {
                                     if let Some((mr1, mc1, mr2, mc2)) = self.caches.cf_inputs.merges.at(rr, cc) {
                                         split_horiz = Self::filter_splits_horiz_merge(mc1, mc2, filter_range);
                                         if (rr, cc) != (mr1, mc1) {
+                                            Self::record_merged_slave_borders(&rc, cell_rect, rr, cc, (mr1, mc1, mr2, mc2), &mut bds);
                                             if (cc == mc1 || split_horiz)
                                                 && let Some((fr1, fc1, _, fc2)) = filter_range
                                                 && rr == fr1
@@ -350,7 +352,7 @@ impl SheetApp {
                                                     let mw = (cols.pos(mc2 + 1) - cols.pos(mc1)).max(rect.width());
                                                     Rect::from_min_size(egui::pos2(view.x.frozen(cc), y), Vec2::new(mw, h))
                                                 };
-                                                Self::record_filter_funnel(&mut texts, clip_left, arrow_rect);
+                                                Self::record_filter_funnel(&mut texts, clip_left, arrow_rect, filter_headers.is_active(rr, cc));
                                             }
                                             continue;
                                         }
@@ -360,7 +362,7 @@ impl SheetApp {
                                     Self::record_quadrant_cell(&rc, &mut self.caches.cf_inputs, clip_left, clip_left, rect, rr, cc, &mut fills, &mut texts, &mut bds, &mut f_sparks, &mut f_icons);
                                     if let Some((fr1, fc1, _, fc2)) = filter_range {
                                         if rr == fr1 && cc >= fc1 && cc <= fc2 {
-                                            Self::record_filter_funnel(&mut texts, clip_left, if split_horiz { cell_rect } else { rect });
+                                            Self::record_filter_funnel(&mut texts, clip_left, if split_horiz { cell_rect } else { rect }, filter_headers.is_active(rr, cc));
                                         }
                                     }
                                 }
@@ -423,7 +425,7 @@ impl SheetApp {
                                         } else {
                                             rect
                                         };
-                                        Self::record_filter_funnel(&mut texts, clip_top, arrow_rect);
+                                        Self::record_filter_funnel(&mut texts, clip_top, arrow_rect, filter_headers.is_active(fr1, mc1));
                                     }
                                 }
                             }
@@ -440,6 +442,7 @@ impl SheetApp {
                                     if let Some((mr1, mc1, mr2, mc2)) = self.caches.cf_inputs.merges.at(rr, cc) {
                                         split_horiz = Self::filter_splits_horiz_merge(mc1, mc2, filter_range);
                                         if (rr, cc) != (mr1, mc1) {
+                                            Self::record_merged_slave_borders(&rc, cell_rect, rr, cc, (mr1, mc1, mr2, mc2), &mut bds);
                                             if (cc == mc1 || split_horiz)
                                                 && let Some((fr1, fc1, _, fc2)) = filter_range
                                                 && rr == fr1
@@ -451,7 +454,7 @@ impl SheetApp {
                                                     let mw = (cols.pos(mc2 + 1) - cols.pos(mc1)).max(w);
                                                     Rect::from_min_size(egui::pos2(x, view.y.frozen(rr)), Vec2::new(mw, rows.size(rr)))
                                                 };
-                                                Self::record_filter_funnel(&mut texts, clip_top, arrow_rect);
+                                                Self::record_filter_funnel(&mut texts, clip_top, arrow_rect, filter_headers.is_active(rr, cc));
                                             }
                                             continue;
                                         }
@@ -461,7 +464,7 @@ impl SheetApp {
                                     Self::record_quadrant_cell(&rc, &mut self.caches.cf_inputs, clip_top, clip_top, rect, rr, cc, &mut fills, &mut texts, &mut bds, &mut f_sparks, &mut f_icons);
                                     if let Some((fr1, fc1, _, fc2)) = filter_range {
                                         if rr == fr1 && cc >= fc1 && cc <= fc2 {
-                                            Self::record_filter_funnel(&mut texts, clip_top, if split_horiz { cell_rect } else { rect });
+                                            Self::record_filter_funnel(&mut texts, clip_top, if split_horiz { cell_rect } else { rect }, filter_headers.is_active(rr, cc));
                                         }
                                     }
                                 }
@@ -512,7 +515,7 @@ impl SheetApp {
                                             } else {
                                                 rect
                                             };
-                                            Self::record_filter_funnel(&mut texts, clip_corner, arrow_rect);
+                                            Self::record_filter_funnel(&mut texts, clip_corner, arrow_rect, filter_headers.is_active(fr1, mc1));
                                         }
                                     }
                                 }
@@ -528,6 +531,7 @@ impl SheetApp {
                                 if let Some((mr1, mc1, mr2, mc2)) = self.caches.cf_inputs.merges.at(rr, cc) {
                                     split_horiz = Self::filter_splits_horiz_merge(mc1, mc2, filter_range);
                                     if (rr, cc) != (mr1, mc1) {
+                                        Self::record_merged_slave_borders(&rc, cell_rect, rr, cc, (mr1, mc1, mr2, mc2), &mut bds);
                                         if (cc == mc1 || split_horiz)
                                             && let Some((fr1, fc1, _, fc2)) = filter_range
                                             && rr == fr1
@@ -539,7 +543,7 @@ impl SheetApp {
                                                 let mw = (cols.pos(mc2 + 1) - cols.pos(mc1)).max(rect.width());
                                                 Rect::from_min_size(egui::pos2(view.x.frozen(cc), view.y.frozen(rr)), Vec2::new(mw, rows.size(rr)))
                                             };
-                                            Self::record_filter_funnel(&mut texts, clip_corner, arrow_rect);
+                                            Self::record_filter_funnel(&mut texts, clip_corner, arrow_rect, filter_headers.is_active(rr, cc));
                                         }
                                         continue;
                                     }
@@ -551,7 +555,7 @@ impl SheetApp {
                                 Self::record_quadrant_cell(&rc, &mut self.caches.cf_inputs, qclip, qclip, rect, rr, cc, &mut fills, &mut texts, &mut bds, &mut f_sparks, &mut f_icons);
                                 if let Some((fr1, fc1, _, fc2)) = filter_range {
                                     if rr == fr1 && cc >= fc1 && cc <= fc2 {
-                                        Self::record_filter_funnel(&mut texts, clip_corner, if split_horiz { cell_rect } else { rect });
+                                        Self::record_filter_funnel(&mut texts, clip_corner, if split_horiz { cell_rect } else { rect }, filter_headers.is_active(rr, cc));
                                     }
                                 }
                             }
@@ -571,11 +575,13 @@ impl SheetApp {
                 let bar_fill = grid_pal.header_bg;
                 let bar_edge = grid_pal.text_muted;
                 if fx > 0 {
-                    let bx = body_x - 2.5;
+                    let bx = (body_x - 2.5).round();
                     let vbar = Rect::from_min_max(egui::pos2(bx, origin.y + hh), egui::pos2(bx + 5.0, origin.y + avail.y));
                     painter.rect_filled(vbar, 0.0, bar_fill);
-                    painter.line_segment([vbar.left_top(), vbar.left_bottom()], Stroke::new(1.0, bar_edge));
-                    painter.line_segment([vbar.right_top(), vbar.right_bottom()], Stroke::new(1.0, bar_edge));
+                    let lx = super::headers::snap_hairline(vbar.left(), ppp);
+                    let rx = super::headers::snap_hairline(vbar.right(), ppp);
+                    painter.line_segment([egui::pos2(lx, vbar.top()), egui::pos2(lx, vbar.bottom())], Stroke::new(lines.pixel, bar_edge));
+                    painter.line_segment([egui::pos2(rx, vbar.top()), egui::pos2(rx, vbar.bottom())], Stroke::new(lines.pixel, bar_edge));
                     if !readonly {
                         let sr = ui.interact(vbar.expand2(Vec2::new(3.0, 0.0)), egui::Id::new("split_bar_v"), Sense::click_and_drag());
                         if sr.hovered() || sr.dragged() {
@@ -597,11 +603,13 @@ impl SheetApp {
                     }
                 }
                 if fy > 0 {
-                    let by = body_y - 2.5;
+                    let by = (body_y - 2.5).round();
                     let hbar = Rect::from_min_max(egui::pos2(origin.x + head_w, by), egui::pos2(origin.x + avail.x, by + 5.0));
                     painter.rect_filled(hbar, 0.0, bar_fill);
-                    painter.line_segment([hbar.left_top(), hbar.right_top()], Stroke::new(1.0, bar_edge));
-                    painter.line_segment([hbar.left_bottom(), hbar.right_bottom()], Stroke::new(1.0, bar_edge));
+                    let ty = super::headers::snap_hairline(hbar.top(), ppp);
+                    let by_e = super::headers::snap_hairline(hbar.bottom(), ppp);
+                    painter.line_segment([egui::pos2(hbar.left(), ty), egui::pos2(hbar.right(), ty)], Stroke::new(lines.pixel, bar_edge));
+                    painter.line_segment([egui::pos2(hbar.left(), by_e), egui::pos2(hbar.right(), by_e)], Stroke::new(lines.pixel, bar_edge));
                     if !readonly {
                         let sr = ui.interact(hbar.expand2(Vec2::new(0.0, 3.0)), egui::Id::new("split_bar_h"), Sense::click_and_drag());
                         if sr.hovered() || sr.dragged() {
@@ -623,23 +631,81 @@ impl SheetApp {
                     }
                 }
             } else {
-                let edge = grid_pal.text_muted;
+                let edge = if grid_pal.theme == theme::AppTheme::HighContrast {
+                    grid_pal.card_border
+                } else {
+                    grid_pal.text_muted
+                };
+                let div_w = if grid_pal.theme == theme::AppTheme::HighContrast {
+                    (2.0 / ppp).max(1.5)
+                } else {
+                    lines.pixel.max(1.0)
+                };
+                let shadow_max_a = match grid_pal.theme {
+                    theme::AppTheme::HighContrast => 0.0_f32,
+                    theme::AppTheme::Dark => 72.0_f32,
+                    _ => 28.0_f32,
+                };
                 if fx > 0 {
+                    if shadow_max_a > 0.0 && view.x.scroll > 0.5 {
+                        let t = ((view.x.scroll - 0.5) / 12.0).clamp(0.0, 1.0);
+                        let alpha = (shadow_max_a * t).round() as u8;
+                        let x0 = body_x;
+                        let x1 = (body_x + 4.0).min(origin.x + avail.x);
+                        let y0 = origin.y + hh;
+                        let y1 = origin.y + avail.y;
+                        if alpha > 0 && x1 > x0 && y1 > y0 {
+                            let mut sh_mesh = egui::Mesh::default();
+                            let uv = egui::epaint::WHITE_UV;
+                            let near = Color32::from_black_alpha(alpha);
+                            sh_mesh.vertices.extend_from_slice(&[
+                                egui::epaint::Vertex { pos: egui::pos2(x0, y0), uv, color: near },
+                                egui::epaint::Vertex { pos: egui::pos2(x1, y0), uv, color: Color32::TRANSPARENT },
+                                egui::epaint::Vertex { pos: egui::pos2(x1, y1), uv, color: Color32::TRANSPARENT },
+                                egui::epaint::Vertex { pos: egui::pos2(x0, y1), uv, color: near },
+                            ]);
+                            sh_mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+                            painter.add(egui::Shape::mesh(sh_mesh));
+                        }
+                    }
+                    let sx = super::headers::snap_hairline(body_x - lines.pixel * 0.5, ppp);
                     painter.line_segment(
                         [
-                            egui::pos2(body_x - 0.5, origin.y + hh),
-                            egui::pos2(body_x - 0.5, origin.y + avail.y),
+                            egui::pos2(sx, origin.y + hh),
+                            egui::pos2(sx, origin.y + avail.y),
                         ],
-                        Stroke::new(1.6, edge),
+                        Stroke::new(div_w, edge),
                     );
                 }
                 if fy > 0 {
+                    if shadow_max_a > 0.0 && view.y.scroll > 0.5 {
+                        let t = ((view.y.scroll - 0.5) / 12.0).clamp(0.0, 1.0);
+                        let alpha = (shadow_max_a * t).round() as u8;
+                        let x0 = origin.x + head_w;
+                        let x1 = origin.x + avail.x;
+                        let y0 = body_y;
+                        let y1 = (body_y + 4.0).min(origin.y + avail.y);
+                        if alpha > 0 && x1 > x0 && y1 > y0 {
+                            let mut sh_mesh = egui::Mesh::default();
+                            let uv = egui::epaint::WHITE_UV;
+                            let near = Color32::from_black_alpha(alpha);
+                            sh_mesh.vertices.extend_from_slice(&[
+                                egui::epaint::Vertex { pos: egui::pos2(x0, y0), uv, color: near },
+                                egui::epaint::Vertex { pos: egui::pos2(x1, y0), uv, color: near },
+                                egui::epaint::Vertex { pos: egui::pos2(x1, y1), uv, color: Color32::TRANSPARENT },
+                                egui::epaint::Vertex { pos: egui::pos2(x0, y1), uv, color: Color32::TRANSPARENT },
+                            ]);
+                            sh_mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+                            painter.add(egui::Shape::mesh(sh_mesh));
+                        }
+                    }
+                    let sy = super::headers::snap_hairline(body_y - lines.pixel * 0.5, ppp);
                     painter.line_segment(
                         [
-                            egui::pos2(origin.x + head_w, body_y - 0.5),
-                            egui::pos2(origin.x + avail.x, body_y - 0.5),
+                            egui::pos2(origin.x + head_w, sy),
+                            egui::pos2(origin.x + avail.x, sy),
                         ],
-                        Stroke::new(1.6, edge),
+                        Stroke::new(div_w, edge),
                     );
                 }
             }

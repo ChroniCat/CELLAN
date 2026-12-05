@@ -53,13 +53,13 @@ pub(crate) fn compute_note_window_layout(
     let max_w = (screen.width() - 24.0).max(320.0);
     let max_h = (screen.height() - 48.0).max(260.0);
     let init_w = if expanded {
-        540.0f32.min(max_w - 28.0)
+        520.0f32.min(max_w - 28.0)
     } else if is_long_note {
-        432.0f32.min(max_w - 28.0)
+        440.0f32.min(max_w - 28.0)
     } else {
-        368.0f32.min(max_w - 28.0)
+        380.0f32.min(max_w - 28.0)
     }
-    .max(300.0);
+    .max(360.0f32.min(max_w));
     let show_meta_bar = line_count > 1 || find_open || is_long_note;
     let chrome_overhead = 64.0
         + 26.0
@@ -114,9 +114,9 @@ pub(crate) fn compute_note_window_layout(
         )
     };
     let min_w = if expanded {
-        init_w.min(520.0).max(300.0)
+        init_w.min(500.0).max(360.0f32.min(max_w))
     } else {
-        300.0
+        360.0f32.min(max_w)
     };
     NoteWindowLayout {
         line_count,
@@ -251,29 +251,54 @@ pub(crate) fn show_note_dialog(
         ui_ctx.note_edit_anchor,
     );
 
-    let (bg_col, border_col) = if is_resolved {
-        (Color32::from_rgb(242, 251, 245), Color32::from_rgb(134, 198, 158))
-    } else {
-        (Color32::from_rgb(255, 253, 240), Color32::from_rgb(217, 191, 132))
+    let pal = crate::theme::palette();
+    let (bg_col, border_col) = match pal.theme {
+        crate::theme::AppTheme::HighContrast => (pal.dialog_bg, pal.accent),
+        crate::theme::AppTheme::Dark => {
+            if is_resolved {
+                (Color32::from_rgb(28, 42, 34), Color32::from_rgb(76, 152, 108))
+            } else {
+                (Color32::from_rgb(44, 41, 31), Color32::from_rgb(164, 138, 82))
+            }
+        }
+        crate::theme::AppTheme::Light | crate::theme::AppTheme::EyeCare => {
+            if is_resolved {
+                (Color32::from_rgb(242, 251, 245), Color32::from_rgb(134, 198, 158))
+            } else {
+                (Color32::from_rgb(255, 253, 240), Color32::from_rgb(217, 191, 132))
+            }
+        }
     };
-    let sticky_frame = egui::Frame::window(&ctx.style())
-        .fill(bg_col)
-        .stroke(Stroke::new(1.2_f32, border_col))
-        .corner_radius(egui::CornerRadius::same(8))
-        .inner_margin(egui::Margin::symmetric(12, 10));
-
-    let win_resp = egui::Window::new(title)
+    let win_resp = egui::Window::new(&title)
         .id(win_id)
-        .frame(sticky_frame)
         .collapsible(false)
         .resizable(true)
-        .constrain_to(screen.shrink(8.0))
+        .default_pos(layout.default_pos)
         .default_width(layout.init_w)
         .min_width(layout.min_w)
         .max_width(layout.max_w)
         .max_height(layout.max_h)
-        .default_pos(layout.default_pos)
         .open(&mut open)
+        .frame(
+            egui::Frame::window(&ctx.style())
+                .fill(bg_col)
+                .stroke(Stroke::new(
+                    if matches!(pal.theme, crate::theme::AppTheme::HighContrast) {
+                        2.0_f32
+                    } else {
+                        1.0_f32
+                    },
+                    border_col,
+                ))
+                .corner_radius(8.0)
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 4],
+                    blur: 14,
+                    spread: 0,
+                    color: pal.shadow_color(),
+                })
+                .inner_margin(egui::Margin::symmetric(12, 10)),
+        )
         .show(ctx, |ui| {
             if ui.input_mut(|i| {
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)
@@ -317,41 +342,45 @@ pub(crate) fn show_note_dialog(
                 }
             }
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("Ctrl+Enter 保存 · Ctrl+; 时间戳 · Ctrl+F 查找")
-                        .size(11.0)
-                        .weak(),
-                );
+                ui.spacing_mut().item_spacing.x = 4.0;
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add(egui::Button::new(egui::RichText::new("面板").size(11.0)).frame(false))
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("面板")
+                                    .size(ui_kit::T_SMALL)
+                                    .color(pal.text),
+                            )
+                            .frame(false),
+                        )
                         .on_hover_text("打开右侧批注管理面板")
                         .clicked()
                     {
                         open_sidebar = true;
                     }
                     if ui_ctx.has_nav {
-                        if ui
-                            .add(
-                                egui::Button::new(egui::RichText::new("下一条 ▶").size(11.0))
-                                    .frame(false),
-                            )
-                            .on_hover_text("保存并跳到下一条批注 (Alt+↓)")
+                        if note_nav_btn(ui, "下一条", false, "保存并跳到下一条批注 (Alt+↓)")
                             .clicked()
                         {
                             step_dir = Some(true);
                         }
-                        if ui
-                            .add(
-                                egui::Button::new(egui::RichText::new("◀ 上一条").size(11.0))
-                                    .frame(false),
-                            )
-                            .on_hover_text("保存并跳到上一条批注 (Alt+↑)")
+                        if note_nav_btn(ui, "上一条", true, "保存并跳到上一条批注 (Alt+↑)")
                             .clicked()
                         {
                             step_dir = Some(false);
                         }
                     }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new("Ctrl+Enter 保存 · Ctrl+; 时间戳 · Ctrl+F 查找")
+                                    .size(ui_kit::T_SMALL)
+                                    .color(pal.text_weak),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text("Ctrl+Enter 保存 · Ctrl+; 插入时间戳 · Ctrl+F 批注内查找");
+                    });
                 });
             });
 
@@ -365,8 +394,8 @@ pub(crate) fn show_note_dialog(
                             "共 {} 行 · {} 字",
                             layout.line_count, layout.char_count
                         ))
-                        .size(11.0)
-                        .color(Color32::from_rgb(120, 92, 36)),
+                        .size(ui_kit::T_SMALL)
+                        .color(pal.warn_fg),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
@@ -380,8 +409,12 @@ pub(crate) fn show_note_dialog(
                             || ui_ctx.note_editor_ui.expanded)
                             && ui
                                 .add(
-                                    egui::Button::new(egui::RichText::new(exp_lbl).size(11.0))
-                                        .frame(false),
+                                    egui::Button::new(
+                                        egui::RichText::new(exp_lbl)
+                                            .size(ui_kit::T_SMALL)
+                                            .color(pal.text),
+                                    )
+                                    .frame(false),
                                 )
                                 .on_hover_text("切换大窗口查看更多批注行")
                                 .clicked()
@@ -396,7 +429,8 @@ pub(crate) fn show_note_dialog(
                                     } else {
                                         "查找"
                                     })
-                                    .size(11.0),
+                                    .size(ui_kit::T_SMALL)
+                                    .color(pal.text),
                                 )
                                 .frame(false),
                             )
@@ -414,8 +448,12 @@ pub(crate) fn show_note_dialog(
                         if layout.editor_needs_scroll || layout.line_count > 10 {
                             if ui
                                 .add(
-                                    egui::Button::new(egui::RichText::new("底部").size(11.0))
-                                        .frame(false),
+                                    egui::Button::new(
+                                        egui::RichText::new("底部")
+                                            .size(ui_kit::T_SMALL)
+                                            .color(pal.text),
+                                    )
+                                    .frame(false),
                                 )
                                 .on_hover_text("滚动到批注末尾查看最新记录")
                                 .clicked()
@@ -424,8 +462,12 @@ pub(crate) fn show_note_dialog(
                             }
                             if ui
                                 .add(
-                                    egui::Button::new(egui::RichText::new("顶部").size(11.0))
-                                        .frame(false),
+                                    egui::Button::new(
+                                        egui::RichText::new("顶部")
+                                            .size(ui_kit::T_SMALL)
+                                            .color(pal.text),
+                                    )
+                                    .frame(false),
                                 )
                                 .on_hover_text("滚动回批注开头")
                                 .clicked()
@@ -540,13 +582,9 @@ pub(crate) fn show_note_dialog(
 
             // 带独立纵向滚动条与清晰边框的多行批注编辑区：内容再长也不会撑破窗口
             let te_focused = ui.ctx().memory(|m| m.has_focus(te_id));
-            let box_fill = if ui.visuals().dark_mode {
-                ui.visuals().extreme_bg_color
-            } else {
-                Color32::WHITE
-            };
+            let box_fill = bg_col;
             let box_stroke = if te_focused {
-                ui.visuals().selection.stroke
+                Stroke::new(1.5_f32, pal.accent)
             } else {
                 Stroke::new(1.0_f32, border_col)
             };
@@ -581,7 +619,10 @@ pub(crate) fn show_note_dialog(
                                 .margin(egui::Margin::ZERO)
                                 .desired_rows(5)
                                 .desired_width(f32::INFINITY)
-                                .hint_text("输入批注内容…")
+                                .text_color(pal.text)
+                                .hint_text(
+                                    egui::RichText::new("输入批注内容…").color(pal.text_weak),
+                                )
                                 .show(ui);
 
                             // 批注内查找高亮叠加绘制（保留焦点在查找框内，同时直观标出全部命中）
@@ -590,10 +631,16 @@ pub(crate) fn show_note_dialog(
                                 let active_idx =
                                     ui_ctx.note_editor_ui.find_idx.min(find_matches.len() - 1);
                                 for (mi, &(cs, ce)) in find_matches.iter().enumerate() {
-                                    let col = if mi == active_idx {
-                                        Color32::from_rgba_unmultiplied(245, 158, 11, 128)
+                                    let col = if pal.theme == crate::theme::AppTheme::HighContrast {
+                                        if mi == active_idx {
+                                            pal.accent.gamma_multiply(0.55)
+                                        } else {
+                                            pal.accent.gamma_multiply(0.30)
+                                        }
+                                    } else if mi == active_idx {
+                                        Color32::from_rgba_unmultiplied(245, 158, 11, 138)
                                     } else {
-                                        Color32::from_rgba_unmultiplied(250, 204, 21, 78)
+                                        Color32::from_rgba_unmultiplied(250, 204, 21, 82)
                                     };
                                     let p_start = out
                                         .galley
@@ -834,37 +881,52 @@ pub(crate) fn show_note_dialog(
                 },
             );
             ui.add_space(2.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.checkbox(ui_ctx.show_all_comments, "显示全部批注");
                 ui.checkbox(ui_ctx.auto_show_selected_comment, "选中自动展开")
                     .on_hover_text("关闭后仅鼠标悬停或固定时显示批注卡片，方向键扫表不遮挡");
             });
-            ui.add_space(4.0);
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui_ctx.has_existing {
-                    if ui
-                        .button(
-                            egui::RichText::new("删除批注").color(Color32::from_rgb(185, 28, 28)),
+            ui_kit::footer_split(
+                ui,
+                |ui| {
+                    if ui_ctx.has_existing {
+                        let del_btn = egui::Button::new(
+                            egui::RichText::new("删除")
+                                .size(ui_kit::T_BODY)
+                                .color(pal.err_fg),
                         )
-                        .clicked()
-                    {
-                        delete_now = true;
+                        .fill(pal.err_bg)
+                        .stroke(Stroke::new(1.0_f32, pal.err_border()))
+                        .corner_radius(6.0)
+                        .min_size(Vec2::new(52.0, 32.0));
+                        if ui.add(del_btn).on_hover_text("删除当前批注").clicked() {
+                            delete_now = true;
+                        }
                     }
-                }
-                if !ui_ctx.text.trim().is_empty() && ui_kit::secondary_button(ui, "复制").clicked()
-                {
-                    copy_now = true;
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !ui_ctx.text.trim().is_empty() {
+                        let copy_btn = egui::Button::new(
+                            egui::RichText::new("复制")
+                                .size(ui_kit::T_BODY)
+                                .color(pal.text),
+                        )
+                        .fill(pal.card_bg)
+                        .stroke(Stroke::new(1.0_f32, pal.card_border))
+                        .corner_radius(6.0)
+                        .min_size(Vec2::new(52.0, 32.0));
+                        if ui.add(copy_btn).on_hover_text("复制批注内容").clicked() {
+                            copy_now = true;
+                        }
+                    }
+                },
+                |ui| {
                     if ui_kit::secondary_button(ui, "取消").clicked() {
                         cancel = true;
                     }
                     if ui_kit::primary_button(ui, "确定").clicked() {
                         apply = true;
                     }
-                });
-            });
+                },
+            );
         });
 
     if apply || cancel || delete_now {
@@ -938,6 +1000,50 @@ pub(crate) fn show_note_dialog(
         actions.push(NoteDialogAction::Cancel);
     }
     actions
+}
+
+/// 带矢量左右箭头的紧凑批注翻页按钮（替代易变豆腐块的 Unicode 三角字符）。
+fn note_nav_btn(ui: &mut egui::Ui, label: &str, left_caret: bool, tip: &str) -> egui::Response {
+    let pal = crate::theme::palette();
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        egui::FontId::proportional(ui_kit::T_SMALL),
+        pal.text,
+    );
+    let w = galley.size().x + 18.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let hov_t = ui_kit::anim_hover(ui.ctx(), resp.id.with("nav_hov"), resp.hovered());
+    let bg = if resp.is_pointer_button_down_on() {
+        pal.pressed
+    } else {
+        ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, hov_t)
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, 4.0, bg);
+    }
+    let text_x = if left_caret {
+        ui_kit::caret_left(
+            ui,
+            egui::pos2(rect.left() + 6.0, rect.center().y),
+            pal.text_weak,
+        );
+        rect.left() + 13.0
+    } else {
+        ui_kit::caret_right(
+            ui,
+            egui::pos2(rect.right() - 6.0, rect.center().y),
+            pal.text_weak,
+        );
+        rect.left() + 5.0
+    };
+    let tpos = egui::pos2(text_x, rect.center().y - galley.size().y * 0.5);
+    ui.painter().galley(tpos, galley, pal.text);
+    ui_kit::focus_ring(ui, &resp, rect, 4.0);
+    ui_kit::a11y_name(&resp, label, true, None);
+    resp.on_hover_text(tip)
 }
 
 // ============================================================================

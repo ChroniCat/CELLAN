@@ -100,6 +100,104 @@ pub(crate) struct MountHintStats {
     pub table_count: usize,
 }
 
+/// 挂载条目元数据缓存（仅在挂载变更时探测一次磁盘，杜绝 UI 60fps 每帧 `std::fs::metadata`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CachedMountMeta {
+    pub is_file: bool,
+    pub exists: bool,
+    pub byte_len: Option<u64>,
+}
+
+fn probe_mount_meta(path: &std::path::Path) -> CachedMountMeta {
+    match std::fs::metadata(path) {
+        Ok(meta) => CachedMountMeta {
+            is_file: meta.is_file(),
+            exists: true,
+            byte_len: meta.is_file().then_some(meta.len()),
+        },
+        Err(_) => CachedMountMeta {
+            is_file: false,
+            exists: false,
+            byte_len: None,
+        },
+    }
+}
+
+fn cached_mount_meta_for(
+    ctx: &egui::Context,
+    cache: &std::collections::HashMap<std::path::PathBuf, CachedMountMeta>,
+    path: &std::path::Path,
+    mounts_len: usize,
+) -> CachedMountMeta {
+    if let Some(&meta) = cache.get(path) {
+        return meta;
+    }
+    let key = egui::Id::new(("ai_mount_meta_cache", path, mounts_len));
+    if let Some(meta) = ctx.data(|d| d.get_temp::<CachedMountMeta>(key)) {
+        return meta;
+    }
+    let meta = probe_mount_meta(path);
+    ctx.data_mut(|d| d.insert_temp(key, meta));
+    meta
+}
+
+fn url_origin(raw: &str) -> Option<(bool, String, u16)> {
+    let ep = parse_endpoint(raw.trim()).ok()?;
+    Some((ep.https, ep.host.to_ascii_lowercase(), ep.port))
+}
+
+fn sanitize_diff_preview_cell(raw: &str, max_chars: usize) -> String {
+    if raw.is_empty() {
+        return "（空）".to_string();
+    }
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let mut count = 0usize;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let mapped = match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                '↵'
+            }
+            '\n' => '↵',
+            '\t' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        };
+        if count == max_chars {
+            out.push('…');
+            return out;
+        }
+        out.push(mapped);
+        count += 1;
+    }
+    out
+}
+
+const fn ai_mode_ui_label(mode: AiExecutionMode) -> &'static str {
+    match mode {
+        AiExecutionMode::Confirm => "手动",
+        AiExecutionMode::Auto => "自动",
+        AiExecutionMode::Turbo => "极速",
+    }
+}
+
+const fn ai_mode_ui_tip(mode: AiExecutionMode) -> &'static str {
+    match mode {
+        AiExecutionMode::Confirm => {
+            "手动模式：覆盖已有内容、修改格式/结构或执行 Python 脚本前逐项确认"
+        }
+        AiExecutionMode::Auto => {
+            "自动模式：表内常规写入、排版与不写外盘的 Python 脚本自动执行（均支持一键撤销）；仅清空/删除/去重或导出至外盘前确认"
+        }
+        AiExecutionMode::Turbo => {
+            "极速模式：所有表内操作与 Python 沙箱全程免确认自动执行（仍受只读挂载、导出仅新建、工作表保护与一键撤销约束）"
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SandboxQuickAction {
     pub icon: Icon,
@@ -157,6 +255,7 @@ pub struct AiState {
     pub open: bool,
     pub settings_open: bool,
     pub show_key: bool,
+    pub(crate) settings_error: Option<String>,
     pub(crate) attach_menu_open: bool,
     pub cfg: AiConfig,
     pub draft_cfg: AiConfig,
@@ -177,6 +276,8 @@ pub struct AiState {
     pub(crate) pending_preview: Option<Arc<AiPendingPreview>>,
     /// 当前会话用户显式授权的只读挂载目录列表（映射为 /input、/input_2…）
     pub sandbox_mounts: Vec<std::path::PathBuf>,
+    /// 挂载条目元数据缓存（避免 UI 每帧查询文件系统）
+    pub(crate) sandbox_mount_meta: std::collections::HashMap<std::path::PathBuf, CachedMountMeta>,
     /// 当前会话可选授权的「仅新建」输出目录（映射为 /output，严禁覆盖或删除已有文件）
     pub sandbox_output_dir: Option<std::path::PathBuf>,
     sandbox_mounts_doc_uid: Option<u64>,
@@ -190,6 +291,7 @@ pub struct AiState {
     rx: Option<mpsc::Receiver<StreamMsg>>,
     cancel: Option<Arc<RequestCancel>>,
     scroll_bottom: bool,
+    pub(crate) stick_bottom_active: bool,
     pub(crate) ui_ctx: Option<egui::Context>,
     pub(crate) bound_doc_uid: Option<u64>,
     pub(crate) ime_composing: bool,
@@ -266,6 +368,7 @@ impl Default for AiState {
             open: demo,
             settings_open: false,
             show_key: false,
+            settings_error: None,
             attach_menu_open: false,
             draft_cfg: cfg.clone(),
             cfg,
@@ -284,6 +387,7 @@ impl Default for AiState {
             structure_receipt: None,
             pending_preview: None,
             sandbox_mounts: Vec::new(),
+            sandbox_mount_meta: std::collections::HashMap::new(),
             sandbox_output_dir: None,
             sandbox_mounts_doc_uid: None,
             mount_hint_stats: MountHintStats::default(),
@@ -294,6 +398,7 @@ impl Default for AiState {
             rx: None,
             cancel: None,
             scroll_bottom: false,
+            stick_bottom_active: false,
             ui_ctx: None,
             bound_doc_uid: None,
             ime_composing: false,
@@ -322,6 +427,7 @@ impl AiState {
 
     pub(crate) fn clear_sandbox_mounts(&mut self) {
         self.sandbox_mounts.clear();
+        self.sandbox_mount_meta.clear();
         self.sandbox_output_dir = None;
         self.sandbox_mounts_doc_uid = None;
         self.mount_hint_stats = MountHintStats::default();
@@ -349,6 +455,8 @@ impl AiState {
 
     pub(crate) fn add_sandbox_mount(&mut self, doc_uid: u64, path: std::path::PathBuf) {
         self.sync_sandbox_mounts_for_doc(doc_uid);
+        let meta = probe_mount_meta(&path);
+        self.sandbox_mount_meta.insert(path.clone(), meta);
         if self.find_sandbox_mount_idx(&path).is_none() {
             self.sandbox_mounts.push(path);
         }
@@ -376,7 +484,8 @@ impl AiState {
 
     pub(crate) fn remove_sandbox_mount(&mut self, idx: usize) {
         if idx < self.sandbox_mounts.len() {
-            self.sandbox_mounts.remove(idx);
+            let removed = self.sandbox_mounts.remove(idx);
+            self.sandbox_mount_meta.remove(&removed);
         }
         if self.sandbox_mounts.is_empty() && self.sandbox_output_dir.is_none() {
             self.sandbox_mounts_doc_uid = None;
@@ -444,6 +553,8 @@ impl AiState {
         self.pending_object = None;
         self.structure_receipt = None;
         self.status_hint.clear();
+        self.settings_error = None;
+        self.stick_bottom_active = false;
         self.attach_menu_open = false;
         self.card_heights.clear();
         self.clear_sandbox_mounts();
@@ -1756,15 +1867,14 @@ impl SheetApp {
         }
         let pal = crate::theme::palette();
 
-        // 仅在流式生成进行中（且非静态截图模式）驱动呼吸指示点重绘，空闲零 CPU 占用
+        // 仅在流式生成进行中（且非静态截图模式）驱动动画重绘，空闲零 CPU 占用
         if self.ai.busy && !crate::debug_flags::shot() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
-        let pulse_alpha = if self.ai.busy && !crate::debug_flags::shot() {
-            let t = ctx.input(|i| i.time);
-            (0.45 + 0.55 * (0.5 + 0.5 * (t * 4.2).sin())) as f32
+        let anim_t = if self.ai.busy && !crate::debug_flags::shot() {
+            ctx.input(|i| i.time)
         } else {
-            1.0_f32
+            0.0_f64
         };
 
         ui_kit::side_panel_card("wps_ai_panel", 376.0, 316.0..=520.0)
@@ -1792,133 +1902,65 @@ impl SheetApp {
                     self.dialogs.data.filter_popup = None;
                     if !self.finish_pending_edit() {
                         self.ai.status_hint = self.status.clone();
-                        return;
                     }
                 }
 
-                // 1. 悬浮卡片顶部标题栏（纯白卡片帽 + 圆角品牌徽章 + 胶囊操作按钮）
-                let hdr_h = 42.0;
-                let (hdr_rect, _) = ui.allocate_exact_size(
-                    Vec2::new(panel_rect.width(), hdr_h),
-                    Sense::hover(),
-                );
-                let top_r = ui_kit::CARD_R.saturating_sub(1);
-                ui.painter().rect_filled(
-                    hdr_rect,
-                    egui::CornerRadius {
-                        nw: top_r,
-                        ne: top_r,
-                        sw: 0,
-                        se: 0,
-                    },
-                    pal.card_bg,
-                );
-                ui.painter().line_segment(
-                    [
-                        egui::pos2(hdr_rect.left(), hdr_rect.bottom()),
-                        egui::pos2(hdr_rect.right(), hdr_rect.bottom()),
-                    ],
-                    Stroke::new(1.0_f32, pal.chrome_separator()),
-                );
-
-                let hdr_inner = hdr_rect.shrink2(Vec2::new(12.0, 6.0));
-                let mut hdr_ui = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(hdr_inner)
-                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                );
-                hdr_ui.spacing_mut().item_spacing.x = 7.0;
-
-                let (badge_r, _) = hdr_ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-                hdr_ui.painter().rect(
-                    badge_r,
-                    7.0,
-                    pal.info_bg,
-                    Stroke::new(1.0_f32, pal.info_border()),
-                    egui::StrokeKind::Inside,
-                );
-                ui_icons::draw_excel(
-                    hdr_ui.painter(),
-                    badge_r.shrink(5.5),
+                // 1. 悬浮卡片顶部标题栏（复用 ui_kit::side_panel_header，与其它右侧边栏完全同构）
+                let round_pill = self
+                    .ai
+                    .busy
+                    .then(|| format!("第 {} 轮", self.ai.round.max(1)));
+                let pill_badge = round_pill
+                    .as_deref()
+                    .map(|txt| (txt, pal.accent_tint, pal.accent_border(), pal.accent));
+                let hdr_rect = ui_kit::side_panel_header(
+                    ui,
                     Icon::AiSparkle,
+                    pal.accent_tint,
+                    pal.accent_border(),
                     pal.brand_ink(),
-                    true,
-                );
-                let title_w = 54.0;
-                let (tr, _) =
-                    hdr_ui.allocate_exact_size(Vec2::new(title_w, 24.0), Sense::hover());
-                ui_kit::paint_medium(
-                    hdr_ui.painter(),
-                    egui::pos2(tr.left(), tr.center().y),
-                    Align2::LEFT_CENTER,
                     "AI 助手",
-                    14.0,
-                    pal.text,
-                );
-                if self.ai.busy {
-                    let round_txt = format!("第 {} 轮", self.ai.round.max(1));
-                    let rg = hdr_ui.painter().layout_no_wrap(
-                        round_txt.clone(),
-                        FontId::proportional(11.0),
-                        pal.accent,
-                    );
-                    let (pill_r, _) = hdr_ui.allocate_exact_size(
-                        Vec2::new(rg.size().x + 22.0, 20.0),
-                        Sense::hover(),
-                    );
-                    hdr_ui.painter().rect(
-                        pill_r,
-                        10.0,
-                        pal.accent_tint,
-                        Stroke::new(1.0_f32, pal.accent_border()),
-                        egui::StrokeKind::Inside,
-                    );
-                    hdr_ui.painter().circle_filled(
-                        egui::pos2(pill_r.left() + 9.0, pill_r.center().y),
-                        3.0,
-                        pal.accent.gamma_multiply(pulse_alpha),
-                    );
-                    hdr_ui.painter().text(
-                        egui::pos2(pill_r.left() + 16.0, pill_r.center().y),
-                        Align2::LEFT_CENTER,
-                        round_txt,
-                        FontId::proportional(11.0),
-                        pal.accent,
-                    );
-                }
-
-                hdr_ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
+                    pill_badge,
                     |ui| {
-                        ui.spacing_mut().item_spacing.x = 3.0;
-                        if ai_close_btn(ui, "关闭 AI 助手 (Ctrl+Shift+A)").clicked() {
+                        if ui_kit::close_icon_button(ui, "关闭 AI 助手").clicked() {
                             close_panel = true;
                         }
-                        if !self.ai.busy {
-                            if ai_header_ghost_btn(
-                                ui,
-                                "设置",
-                                self.ai.settings_open,
-                                "配置模型接口与密钥",
-                            )
-                            .clicked()
-                            {
-                                self.ai.settings_open = !self.ai.settings_open;
-                                if self.ai.settings_open {
-                                    self.ai.draft_cfg = self.ai.cfg.clone();
-                                    self.ai.show_key = false;
-                                }
+                        let settings_enabled = !self.ai.busy;
+                        let settings_tip = if settings_enabled {
+                            "配置模型接口与密钥"
+                        } else {
+                            "AI 正在运行中，请等待完成或点击「停止」后再修改设置"
+                        };
+                        if ai_header_ghost_btn(
+                            ui,
+                            "设置",
+                            self.ai.settings_open,
+                            settings_enabled,
+                            settings_tip,
+                        )
+                        .clicked()
+                            && settings_enabled
+                        {
+                            self.ai.settings_open = !self.ai.settings_open;
+                            if self.ai.settings_open {
+                                self.ai.draft_cfg = self.ai.cfg.clone();
+                                self.ai.show_key = false;
+                                self.ai.settings_error = None;
                             }
-                            if (!self.ai.messages.is_empty()
-                                || !self.ai.sandbox_mounts.is_empty()
-                                || self.ai.sandbox_output_dir.is_some())
-                                && ai_header_ghost_btn(
-                                    ui,
-                                    "新对话",
-                                    false,
-                                    "清空当前对话并重置上下文与临时挂载目录",
-                                )
+                        }
+                        let has_session = !self.ai.messages.is_empty()
+                            || !self.ai.sandbox_mounts.is_empty()
+                            || self.ai.sandbox_output_dir.is_some();
+                        if has_session {
+                            let new_enabled = !self.ai.busy;
+                            let new_tip = if new_enabled {
+                                "清空当前对话并重置上下文与临时挂载目录"
+                            } else {
+                                "AI 正在运行中，请等待完成或点击「停止」后再开启新对话"
+                            };
+                            if ai_header_ghost_btn(ui, "新对话", false, new_enabled, new_tip)
                                 .clicked()
+                                && new_enabled
                             {
                                 clear_chat = true;
                             }
@@ -2006,11 +2048,13 @@ impl SheetApp {
                                                             ui,
                                                             "收起",
                                                             false,
+                                                            true,
                                                             "关闭设置卡片",
                                                         )
                                                         .clicked()
                                                         {
                                                             self.ai.settings_open = false;
+                                                            self.ai.settings_error = None;
                                                         }
                                                     },
                                                 );
@@ -2024,200 +2068,311 @@ impl SheetApp {
                                                 0.0,
                                                 pal.chrome_separator(),
                                             );
-                                    ui.label(
-                                        egui::RichText::new("显示名称")
-                                            .size(11.0)
-                                            .color(pal.text_weak),
-                                    );
-                                    ui_kit::text_input(
-                                        ui,
-                                        &mut self.ai.draft_cfg.display_name,
-                                        "DeepSeek Local H200",
-                                    );
-                                    ui.label(
-                                        egui::RichText::new("接口地址 (OpenAI 兼容)")
-                                            .size(11.0)
-                                            .color(pal.text_weak),
-                                    );
-                                    ui.horizontal(|ui| {
-                                        for (name, endpoint) in [
-                                            ("本机 Ollama", "http://127.0.0.1:11434/v1"),
-                                            ("本机 vLLM", "http://127.0.0.1:8000/v1"),
-                                        ] {
-                                            if ui_kit::secondary_button(ui, name).clicked() {
-                                                self.ai.draft_cfg.display_name = name.into();
-                                                self.ai.draft_cfg.provider_id = name.into();
-                                                self.ai.draft_cfg.base_url = endpoint.into();
-                                                self.ai.draft_cfg.api_key.clear();
-                                                self.ai.draft_cfg.trusted_lan_endpoint.clear();
-                                                self.ai.draft_cfg.model.clear();
+                                            if let Some(err) = self.ai.settings_error.as_deref() {
+                                                ui_kit::state_banner(
+                                                    ui,
+                                                    ui_kit::StateKind::Error,
+                                                    "配置校验未通过",
+                                                    err,
+                                                );
                                             }
-                                        }
-                                    });
-                                    if ui_kit::text_input(
-                                        ui,
-                                        &mut self.ai.draft_cfg.base_url,
-                                        "https://deepseek.hollantex.net/v1",
-                                    ).changed() {
-                                        self.ai.draft_cfg.trusted_lan_endpoint.clear();
-                                        self.ai.draft_cfg.api_key.clear();
-                                    }
-                                    let draft_url = self.ai.draft_cfg.base_url.trim().to_owned();
-                                    let endpoint = parse_endpoint(&draft_url).ok();
-                                    if endpoint.as_ref().is_some_and(ParsedUrl::allows_lan_consent) {
-                                        let mut trusted = self.ai.draft_cfg.trusted_lan_endpoint == draft_url;
-                                        if ui.checkbox(&mut trusted, "允许向此内网地址发送表格数据并免填 Key")
-                                            .on_hover_text("HTTP 会在内网明文传送表格内容。授权仅适用于当前地址。DNS 名的所有解析地址都必须是私有 IP。")
-                                            .changed()
-                                        {
-                                            self.ai.draft_cfg.trusted_lan_endpoint =
-                                                if trusted { draft_url.clone() } else { String::new() };
-                                            if trusted && endpoint.as_ref().is_some_and(|ep| !ep.https) {
-                                                self.ai.draft_cfg.api_key.clear();
-                                            }
-                                        }
-                                    }
-                                    ui.label(
-                                        egui::RichText::new("模型 ID")
-                                            .size(11.0)
-                                            .color(pal.text_weak),
-                                    );
-                                    ui_kit::text_input(
-                                        ui,
-                                        &mut self.ai.draft_cfg.model,
-                                        "填写模型服务中已安装的模型 ID",
-                                    );
-                                    ui.checkbox(&mut self.ai.draft_cfg.native_tools, "原生工具调用")
-                                        .on_hover_text(
-                                            "仅支持文本对话的接口可关闭此项，使用文本工具协议。",
-                                        );
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
-                                        ui.label(
-                                            egui::RichText::new("执行模式")
-                                                .size(11.5)
-                                                .color(pal.text_weak),
-                                        );
-                                        if let Some(picked) = ai_execution_mode_pill(
-                                            ui,
-                                            egui::Id::new("ai_settings_exec_mode"),
-                                            self.ai.draft_cfg.execution_mode,
-                                        ) {
-                                            self.ai.draft_cfg.execution_mode = picked;
-                                        }
-                                    });
-                                    ui.add_enabled_ui(
-                                        self.ai.draft_cfg.execution_mode == AiExecutionMode::Confirm,
-                                        |ui| {
-                                            ui.checkbox(
-                                                &mut self.ai.draft_cfg.confirm_blank_writes,
-                                                "手动模式下填入空白单元格前也确认",
-                                            )
-                                            .on_hover_text(
-                                                "仅在「手动」模式生效；Auto/Turbo 模式会自动执行表内常规写入。",
-                                            );
-                                        },
-                                    );
-                                    ui.checkbox(
-                                        &mut self.ai.draft_cfg.allow_unframed_text,
-                                        "兼容缺少 SSE 结束空行的旧网关",
-                                    )
-                                    .on_hover_text(
-                                        "仅当网关省略事件末尾的空行并保持连接时启用。纯文本结束帧在短暂无数据后即可完成。",
-                                    );
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new("API Key")
-                                                .size(11.0)
-                                                .color(pal.text_weak),
-                                        );
-                                        if !self.ai.draft_cfg.has_api_key() {
                                             ui.label(
-                                                    egui::RichText::new(if endpoint.as_ref().is_some_and(|ep|
-                                                        is_loopback_host(&ep.host) || (ep.allows_lan_consent()
-                                                            && self.ai.draft_cfg.trusted_lan_endpoint == draft_url))
-                                                    { "（可留空）" } else { "（请填写个人密钥）" })
+                                                egui::RichText::new("显示名称")
                                                     .size(11.0)
                                                     .color(pal.text_weak),
                                             );
-                                        }
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ai_header_ghost_btn(
-                                                    ui,
-                                                    if self.ai.show_key { "隐藏" } else { "显示" },
-                                                    self.ai.show_key,
-                                                    "切换密钥明文显示",
-                                                )
-                                                .clicked()
+                                            ui_kit::text_input(
+                                                ui,
+                                                &mut self.ai.draft_cfg.display_name,
+                                                "DeepSeek Local H200",
+                                            );
+                                            ui.label(
+                                                egui::RichText::new("接口地址 (OpenAI 兼容)")
+                                                    .size(11.0)
+                                                    .color(pal.text_weak),
+                                            );
+                                            ui.horizontal(|ui| {
+                                                for (name, endpoint) in [
+                                                    ("本机 Ollama", "http://127.0.0.1:11434/v1"),
+                                                    ("本机 vLLM", "http://127.0.0.1:8000/v1"),
+                                                ] {
+                                                    if ui_kit::secondary_button(ui, name).clicked()
+                                                    {
+                                                        self.ai.draft_cfg.display_name =
+                                                            name.into();
+                                                        self.ai.draft_cfg.provider_id = name.into();
+                                                        self.ai.draft_cfg.base_url =
+                                                            endpoint.into();
+                                                        self.ai.draft_cfg.api_key.clear();
+                                                        self.ai
+                                                            .draft_cfg
+                                                            .trusted_lan_endpoint
+                                                            .clear();
+                                                        self.ai.draft_cfg.model.clear();
+                                                        self.ai.settings_error = None;
+                                                    }
+                                                }
+                                            });
+                                            if ui_kit::text_input(
+                                                ui,
+                                                &mut self.ai.draft_cfg.base_url,
+                                                "https://deepseek.hollantex.net/v1",
+                                            )
+                                            .changed()
+                                            {
+                                                self.ai.draft_cfg.trusted_lan_endpoint.clear();
+                                                self.ai.settings_error = None;
+                                                let saved_origin =
+                                                    url_origin(&self.ai.cfg.base_url);
+                                                let new_origin =
+                                                    url_origin(&self.ai.draft_cfg.base_url);
+                                                if new_origin.is_some()
+                                                    && new_origin != saved_origin
+                                                    && !self.ai.cfg.api_key.is_empty()
+                                                    && self.ai.draft_cfg.api_key
+                                                        == self.ai.cfg.api_key
                                                 {
-                                                    self.ai.show_key = !self.ai.show_key;
+                                                    self.ai.draft_cfg.api_key.clear();
                                                 }
-                                            },
-                                        );
-                                    });
-                                    if self.ai.show_key {
-                                        ui_kit::text_input(
-                                            ui,
-                                            &mut self.ai.draft_cfg.api_key,
-                                            "Bearer 密钥",
-                                        );
-                                    } else {
-                                        ai_secret_input(
-                                            ui,
-                                            &mut self.ai.draft_cfg.api_key,
-                                            "Bearer 密钥",
-                                        );
-                                    }
-                                    ui.add_space(2.0);
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 8.0;
-                                        if ui_kit::primary_button(ui, "保存").clicked() {
-                                            let next = self.ai.draft_cfg.clone();
-                                            if let Err(error) = next.endpoint() {
-                                                self.ai.status_hint = error;
-                                                return;
                                             }
-                                            if self.ai.cfg.base_url.trim() != next.base_url.trim() {
-                                                self.ai.wire_history.clear();
-                                                self.ai.active_round = None;
+                                            let draft_url =
+                                                self.ai.draft_cfg.base_url.trim().to_owned();
+                                            let endpoint = parse_endpoint(&draft_url).ok();
+                                            if endpoint
+                                                .as_ref()
+                                                .is_some_and(ParsedUrl::allows_lan_consent)
+                                            {
+                                                let mut trusted = self
+                                                    .ai
+                                                    .draft_cfg
+                                                    .trusted_lan_endpoint
+                                                    == draft_url;
+                                                if ui
+                                                    .checkbox(
+                                                        &mut trusted,
+                                                        "允许向此内网地址发送表格数据并免填 Key",
+                                                    )
+                                                    .on_hover_text(
+                                                        "HTTP 会在内网明文传送表格内容。授权仅适用于当前地址。DNS 名的所有解析地址都必须是私有 IP。",
+                                                    )
+                                                    .changed()
+                                                {
+                                                    self.ai.settings_error = None;
+                                                    self.ai.draft_cfg.trusted_lan_endpoint =
+                                                        if trusted {
+                                                            draft_url.clone()
+                                                        } else {
+                                                            String::new()
+                                                        };
+                                                    if trusted
+                                                        && endpoint
+                                                            .as_ref()
+                                                            .is_some_and(|ep| !ep.https)
+                                                    {
+                                                        self.ai.draft_cfg.api_key.clear();
+                                                    }
+                                                }
                                             }
-                                            self.ai.update_retry_tool_protocol(&next);
-                                            self.ai.cfg = next;
-                                            match self.ai.cfg.try_save() {
-                                                Ok(()) => {
-                                                    self.ai.settings_open = false;
+                                            ui.label(
+                                                egui::RichText::new("模型 ID")
+                                                    .size(11.0)
+                                                    .color(pal.text_weak),
+                                            );
+                                            if ui_kit::text_input(
+                                                ui,
+                                                &mut self.ai.draft_cfg.model,
+                                                "填写模型服务中已安装的模型 ID",
+                                            )
+                                            .changed()
+                                            {
+                                                self.ai.settings_error = None;
+                                            }
+                                            ui.checkbox(
+                                                &mut self.ai.draft_cfg.native_tools,
+                                                "原生工具调用",
+                                            )
+                                            .on_hover_text(
+                                                "仅支持文本对话的接口可关闭此项，使用文本工具协议。",
+                                            );
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                                                ui.label(
+                                                    egui::RichText::new("执行模式")
+                                                        .size(11.0)
+                                                        .color(pal.text_weak),
+                                                );
+                                                if let Some(picked) = ai_execution_mode_pill(
+                                                    ui,
+                                                    egui::Id::new("ai_settings_exec_mode"),
+                                                    self.ai.draft_cfg.execution_mode,
+                                                ) {
+                                                    self.ai.draft_cfg.execution_mode = picked;
+                                                }
+                                            });
+                                            ui.add_enabled_ui(
+                                                self.ai.draft_cfg.execution_mode
+                                                    == AiExecutionMode::Confirm,
+                                                |ui| {
+                                                    ui.checkbox(
+                                                        &mut self.ai.draft_cfg.confirm_blank_writes,
+                                                        "手动模式下填入空白单元格前也确认",
+                                                    )
+                                                    .on_hover_text(
+                                                        "仅在「手动」模式生效；「自动 / 极速」模式会自动执行表内常规写入。",
+                                                    );
+                                                },
+                                            );
+                                            ui.checkbox(
+                                                &mut self.ai.draft_cfg.allow_unframed_text,
+                                                "兼容缺少 SSE 结束空行的旧网关",
+                                            )
+                                            .on_hover_text(
+                                                "仅当网关省略事件末尾的空行并保持连接时启用。纯文本结束帧在短暂无数据后即可完成。",
+                                            );
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new("API Key")
+                                                        .size(11.0)
+                                                        .color(pal.text_weak),
+                                                );
+                                                if !self.ai.draft_cfg.has_api_key() {
+                                                    ui.label(
+                                                        egui::RichText::new(
+                                                            if endpoint.as_ref().is_some_and(|ep| {
+                                                                is_loopback_host(&ep.host)
+                                                                    || (ep.allows_lan_consent()
+                                                                        && self
+                                                                            .ai
+                                                                            .draft_cfg
+                                                                            .trusted_lan_endpoint
+                                                                            == draft_url)
+                                                            }) {
+                                                                "（可留空）"
+                                                            } else {
+                                                                "（请填写个人密钥）"
+                                                            },
+                                                        )
+                                                        .size(11.0)
+                                                        .color(pal.text_weak),
+                                                    );
+                                                }
+                                                if !self.ai.draft_cfg.api_key.is_empty() {
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            if ai_header_ghost_btn(
+                                                                ui,
+                                                                "清空",
+                                                                false,
+                                                                true,
+                                                                "清空已输入的 API Key",
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                self.ai.draft_cfg.api_key.clear();
+                                                                self.ai.settings_error = None;
+                                                            }
+                                                        },
+                                                    );
+                                                }
+                                            });
+                                            if ui_kit::password_input(
+                                                ui,
+                                                "ai_api_key_pw",
+                                                &mut self.ai.draft_cfg.api_key,
+                                                "输入 API Key",
+                                            )
+                                            .changed()
+                                            {
+                                                self.ai.settings_error = None;
+                                            }
+                                            ui.add_space(2.0);
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                if ui_kit::primary_button(ui, "保存设置").clicked()
+                                                {
+                                                    let next = self.ai.draft_cfg.clone();
+                                                    match next.endpoint() {
+                                                        Err(error) => {
+                                                            self.ai.settings_error =
+                                                                Some(error.clone());
+                                                            self.ai.status_hint = error;
+                                                        }
+                                                        Ok(_) => {
+                                                            self.ai.settings_error = None;
+                                                            if self.ai.cfg.base_url.trim()
+                                                                != next.base_url.trim()
+                                                            {
+                                                                self.ai.wire_history.clear();
+                                                                self.ai.active_round = None;
+                                                            }
+                                                            self.ai
+                                                                .update_retry_tool_protocol(&next);
+                                                            self.ai.cfg = next;
+                                                            match self.ai.cfg.try_save() {
+                                                                Ok(()) => {
+                                                                    self.ai.settings_open = false;
+                                                                    self.ai.show_key = false;
+                                                                    self.ai.status_hint =
+                                                                        "模型配置已保存".into();
+                                                                }
+                                                                Err(e) => {
+                                                                    let msg = format!(
+                                                                        "模型配置已生效，但写入磁盘失败：{e}"
+                                                                    );
+                                                                    self.ai.settings_error =
+                                                                        Some(msg.clone());
+                                                                    self.ai.status_hint = msg;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if ui_kit::secondary_button(ui, "恢复默认")
+                                                    .on_hover_text(
+                                                        "将当前表单重置为默认配置草稿，点击「保存设置」后生效",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.ai.draft_cfg = AiConfig::default();
                                                     self.ai.show_key = false;
-                                                    self.ai.status_hint = "模型配置已保存".into();
-                                                }
-                                                Err(e) => {
+                                                    self.ai.settings_error = None;
                                                     self.ai.status_hint =
-                                                        format!("模型配置已生效，但写入磁盘失败：{e}");
+                                                        "已恢复默认草稿，点击「保存设置」后生效"
+                                                            .into();
                                                 }
-                                            }
-                                        }
-                                        if ui_kit::secondary_button(ui, "恢复默认").clicked() {
-                                            self.ai.draft_cfg = AiConfig::default();
-                                            self.ai.active_round = None;
-                                            self.ai.wire_history.clear();
-                                            self.ai.cfg = self.ai.draft_cfg.clone();
-                                            let save_res = self.ai.cfg.try_save();
-                                            self.ai.show_key = false;
-                                            self.ai.status_hint = match save_res {
-                                                Ok(()) => "已恢复默认配置，请填写自己的 API Key".into(),
-                                                Err(e) => format!("已恢复默认配置，但写入磁盘失败：{e}"),
-                                            };
-                                        }
-                                    });
+                                            });
                                         });
                                 });
                         });
                 }
 
-                // 2b. 破坏性/覆盖写入及 Python 沙箱脚本确认卡片（3px 琥珀左竖条）
+                // 2b. 操作确认卡片（区分红色高风险与琥珀常规确认；固定顶栏 + 限高滚动预览 + 固定底部按钮）
                 if let Some(label) = self.ai.confirmation_label.clone() {
                     let is_python_confirm = self.ai.pending_python.is_some();
+                    let is_high_risk = self.pending_confirmation_is_high_risk();
+                    let (card_bg, card_border, accent_fg, badge_bg, badge_fg, risk_badge) =
+                        if is_high_risk {
+                            (
+                                pal.err_bg,
+                                pal.err_border(),
+                                pal.err_fg,
+                                pal.err_fg,
+                                pal.on_err(),
+                                "高风险",
+                            )
+                        } else {
+                            (
+                                pal.warn_bg,
+                                pal.warn_border(),
+                                pal.warn_fg,
+                                pal.card_bg,
+                                pal.warn_fg,
+                                "需确认",
+                            )
+                        };
                     egui::Frame::NONE
                         .inner_margin(egui::Margin {
                             left: 10,
@@ -2227,8 +2382,8 @@ impl SheetApp {
                         })
                         .show(&mut body_ui, |ui| {
                             let banner = egui::Frame::NONE
-                                .fill(pal.warn_bg)
-                                .stroke(Stroke::new(1.0_f32, pal.warn_border()))
+                                .fill(card_bg)
+                                .stroke(Stroke::new(1.0_f32, card_border))
                                 .shadow(ai_card_shadow(pal, 6, 2))
                                 .inner_margin(egui::Margin {
                                     left: 13,
@@ -2240,37 +2395,66 @@ impl SheetApp {
                                 .show(ui, |ui| {
                                     ui.set_width((ui.available_width() - 2.0).max(80.0));
                                     ui.spacing_mut().item_spacing.y = 6.0;
+
+                                    // 固定顶栏：语义图标 + 标题 + 风险级别胶囊
                                     let (tr, _) = ui.allocate_exact_size(
-                                        Vec2::new(ui.available_width(), 18.0),
+                                        Vec2::new(ui.available_width(), 20.0),
                                         Sense::hover(),
                                     );
-                                    if is_python_confirm {
-                                        let ir = Rect::from_center_size(
-                                            egui::pos2(tr.left() + 7.0, tr.center().y),
-                                            Vec2::splat(13.0),
-                                        );
-                                        ui_icons::draw(ui.painter(), ir, Icon::Code, pal.warn_fg);
-                                        ui_kit::paint_medium(
-                                            ui.painter(),
-                                            egui::pos2(tr.left() + 18.0, tr.center().y),
-                                            Align2::LEFT_CENTER,
-                                            "确认执行 Python 脚本",
-                                            13.0,
-                                            pal.warn_fg,
-                                        );
+                                    let hdr_icon = if is_python_confirm {
+                                        Icon::Code
+                                    } else if is_high_risk {
+                                        Icon::InvalidCircle
                                     } else {
-                                        ui_kit::paint_medium(
-                                            ui.painter(),
-                                            egui::pos2(tr.left(), tr.center().y),
-                                            Align2::LEFT_CENTER,
-                                            "确认修改工作表",
-                                            13.0,
-                                            pal.warn_fg,
-                                        );
-                                    }
+                                        Icon::ErrorCheck
+                                    };
+                                    let ir = Rect::from_center_size(
+                                        egui::pos2(tr.left() + 7.0, tr.center().y),
+                                        Vec2::splat(13.0),
+                                    );
+                                    ui_icons::draw(ui.painter(), ir, hdr_icon, accent_fg);
+                                    let title_txt = if is_python_confirm {
+                                        "确认执行 Python 脚本"
+                                    } else {
+                                        "确认修改工作表"
+                                    };
+                                    ui_kit::paint_medium(
+                                        ui.painter(),
+                                        egui::pos2(tr.left() + 18.0, tr.center().y),
+                                        Align2::LEFT_CENTER,
+                                        title_txt,
+                                        13.0,
+                                        accent_fg,
+                                    );
+                                    let badge_font = ui_kit::medium_in(ui.ctx(), 11.0);
+                                    let bg_galley = ui.painter().layout_no_wrap(
+                                        risk_badge.to_owned(),
+                                        badge_font.clone(),
+                                        badge_fg,
+                                    );
+                                    let badge_w = bg_galley.size().x + 12.0;
+                                    let badge_r = Rect::from_min_size(
+                                        egui::pos2(tr.right() - badge_w, tr.center().y - 9.0),
+                                        Vec2::new(badge_w, 18.0),
+                                    );
+                                    ui.painter().rect(
+                                        badge_r,
+                                        9.0,
+                                        badge_bg,
+                                        Stroke::new(1.0_f32, card_border),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    ui.painter().text(
+                                        badge_r.center(),
+                                        Align2::CENTER_CENTER,
+                                        risk_badge,
+                                        badge_font,
+                                        badge_fg,
+                                    );
+
                                     egui::ScrollArea::vertical()
                                         .id_salt("ai_tool_approval")
-                                        .max_height(80.0)
+                                        .max_height(56.0)
                                         .auto_shrink([false, true])
                                         .show(ui, |ui| {
                                             ui.add(
@@ -2282,8 +2466,11 @@ impl SheetApp {
                                                 .wrap(),
                                             );
                                         });
+
                                     let eff_out = self.effective_ai_output_dir();
                                     let wb_has_path = self.wb.path.is_some();
+                                    let preview_cap_h =
+                                        (body_rect.height() * 0.34).clamp(88.0, 220.0);
                                     if let Some(py) = self.ai.pending_python.as_mut() {
                                         // 授权目录范围提示（仅展示友好名称，绝不展示宿主机绝对路径）
                                         let ro_scope = if self.ai.sandbox_mounts.is_empty() {
@@ -2343,8 +2530,8 @@ impl SheetApp {
                                                     egui::Label::new(
                                                         egui::RichText::new(out_scope)
                                                             .size(11.0)
-                                                            .color(if out_highlight {
-                                                                pal.warn_fg
+                                                            .color(if out_highlight || is_high_risk {
+                                                                accent_fg
                                                             } else {
                                                                 pal.text_weak
                                                             }),
@@ -2356,7 +2543,7 @@ impl SheetApp {
                                                         egui::RichText::new(
                                                             "隔离边界：独立子进程无网络/环境变量权限；成功后原子写入工作簿并支持一键撤销。",
                                                         )
-                                                        .size(10.5)
+                                                        .size(11.0)
                                                         .color(pal.text_weak),
                                                     )
                                                     .wrap(),
@@ -2393,7 +2580,7 @@ impl SheetApp {
                                                 "Python 脚本源码（{line_count} 行）· {}",
                                                 if py.code_open { "收起" } else { "展开审阅" }
                                             ),
-                                            FontId::proportional(11.5),
+                                            FontId::proportional(12.0),
                                             pal.text,
                                         );
                                         if cresp.clicked() {
@@ -2409,13 +2596,13 @@ impl SheetApp {
                                                     ui.set_width((ui.available_width() - 2.0).max(60.0));
                                                     egui::ScrollArea::both()
                                                         .id_salt("ai_python_code_preview")
-                                                        .max_height(136.0)
+                                                        .max_height(preview_cap_h.min(180.0))
                                                         .auto_shrink([false, true])
                                                         .show(ui, |ui| {
                                                             ui.add(
                                                                 egui::Label::new(
                                                                     egui::RichText::new(&py.code)
-                                                                        .font(FontId::monospace(11.5))
+                                                                        .font(FontId::monospace(12.0))
                                                                         .color(pal.text),
                                                                 )
                                                                 .selectable(true),
@@ -2424,61 +2611,121 @@ impl SheetApp {
                                                 });
                                         }
                                     } else if let Some(diff) = self.ai.pending_preview.as_ref() {
-                                        ui.small(format!(
-                                            "预览明细 · {} 条示例{}",
-                                            diff.cells.len(),
-                                            if diff.cells.len() >= 512 {
-                                                "（已达示例上限）"
-                                            } else {
-                                                ""
-                                            }
-                                        ));
-                                        egui::ScrollArea::both()
-                                            .id_salt("ai_diff_table")
-                                            .max_height(156.0)
-                                            .auto_shrink([false, true])
-                                            .show_rows(ui, 20.0, diff.cells.len() + 1, |ui, rows| {
-                                                egui::Grid::new("ai_diff_rows")
-                                                    .striped(true)
-                                                    .show(ui, |ui| {
-                                                        for i in rows {
-                                                            if i == 0 {
-                                                                for h in ["位置", "原值 / 公式", "新值 / 公式"] {
-                                                                    ui.strong(h);
-                                                                }
-                                                            } else {
-                                                                let (r, c, old, new) = &diff.cells[i - 1];
-                                                                ui.label(if diff.rects.is_empty() {
-                                                                    "工作表".into()
-                                                                } else {
-                                                                    cell_name(*r, *c)
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "预览明细 · {} 条示例{}",
+                                                diff.cells.len(),
+                                                if diff.cells.len() >= 512 {
+                                                    "（已达示例上限）"
+                                                } else {
+                                                    ""
+                                                }
+                                            ))
+                                            .size(11.0)
+                                            .color(pal.text_weak),
+                                        );
+                                        egui::Frame::NONE
+                                            .fill(pal.card_bg)
+                                            .stroke(Stroke::new(1.0_f32, pal.card_border))
+                                            .corner_radius(6.0)
+                                            .inner_margin(egui::Margin::symmetric(6, 4))
+                                            .show(ui, |ui| {
+                                                ui.set_width((ui.available_width() - 2.0).max(60.0));
+                                                egui::ScrollArea::both()
+                                                    .id_salt("ai_diff_table")
+                                                    .max_height(preview_cap_h)
+                                                    .auto_shrink([false, true])
+                                                    .show_rows(
+                                                        ui,
+                                                        20.0,
+                                                        diff.cells.len() + 1,
+                                                        |ui, rows| {
+                                                            egui::Grid::new("ai_diff_rows")
+                                                                .striped(true)
+                                                                .spacing(Vec2::new(10.0, 2.0))
+                                                                .show(ui, |ui| {
+                                                                    for i in rows {
+                                                                        if i == 0 {
+                                                                            for h in [
+                                                                                "位置",
+                                                                                "原值 / 公式",
+                                                                                "新值 / 公式",
+                                                                            ] {
+                                                                                ui.label(
+                                                                                    egui::RichText::new(h)
+                                                                                        .size(11.0)
+                                                                                        .strong()
+                                                                                        .color(pal.text_weak),
+                                                                                );
+                                                                            }
+                                                                        } else {
+                                                                            let (r, c, old, new) =
+                                                                                &diff.cells[i - 1];
+                                                                            ui.label(
+                                                                                egui::RichText::new(
+                                                                                    if diff
+                                                                                        .rects
+                                                                                        .is_empty()
+                                                                                    {
+                                                                                        "工作表"
+                                                                                            .into()
+                                                                                    } else {
+                                                                                        cell_name(
+                                                                                            *r, *c,
+                                                                                        )
+                                                                                    },
+                                                                                )
+                                                                                .size(12.0)
+                                                                                .color(
+                                                                                    pal.text_weak,
+                                                                                ),
+                                                                            );
+                                                                            for value in [old, new]
+                                                                            {
+                                                                                let single = sanitize_diff_preview_cell(value, 48);
+                                                                                let resp = ui.add(
+                                                                                    egui::Label::new(
+                                                                                        egui::RichText::new(&single)
+                                                                                            .size(12.0)
+                                                                                            .color(if value.is_empty() {
+                                                                                                pal.text_muted
+                                                                                            } else {
+                                                                                                pal.text
+                                                                                            }),
+                                                                                    )
+                                                                                    .extend(),
+                                                                                );
+                                                                                if !value.is_empty()
+                                                                                {
+                                                                                    resp.on_hover_text(value);
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                        ui.end_row();
+                                                                    }
                                                                 });
-                                                                for value in [old, new] {
-                                                                    let abbreviated: String = value.chars().take(54).collect();
-                                                                    ui.label(if value.is_empty() {
-                                                                        "（空）"
-                                                                    } else {
-                                                                        &abbreviated
-                                                                    })
-                                                                    .on_hover_text(value);
-                                                                }
-                                                            }
-                                                            ui.end_row();
-                                                        }
-                                                    });
+                                                        },
+                                                    );
                                             });
                                     }
+
+                                    // 固定底部操作栏（1px 分隔线 + 操作按钮，大 diff 绝不顶出视口）
+                                    let (cdiv, _) = ui.allocate_exact_size(
+                                        Vec2::new(ui.available_width(), 1.0),
+                                        Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(cdiv, 0.0, card_border);
                                     let quick_switch = if self.pending_confirmation_allows_auto() {
                                         (
                                             AiExecutionMode::Auto,
-                                            "切至 Auto 继续",
-                                            "切换为 Auto 模式并立即执行当前及后续表内常规操作（支持一键撤销）",
+                                            "切至自动继续",
+                                            "切换为自动模式并立即执行当前及后续表内常规操作（支持一键撤销）",
                                         )
                                     } else {
                                         (
                                             AiExecutionMode::Turbo,
-                                            "切至 Turbo 继续",
-                                            "切换为 Turbo 极速模式并立即执行，后续操作全程免确认",
+                                            "切至极速继续",
+                                            "切换为极速模式并立即执行，后续操作全程免确认",
                                         )
                                     };
                                     ui.horizontal_wrapped(|ui| {
@@ -2493,7 +2740,11 @@ impl SheetApp {
                                             next_exec_mode = Some(quick_switch.0);
                                         }
                                         if !is_python_confirm
-                                            && self.ai.pending_preview.as_ref().is_some_and(|p| !p.rects.is_empty())
+                                            && self
+                                                .ai
+                                                .pending_preview
+                                                .as_ref()
+                                                .is_some_and(|p| !p.rects.is_empty())
                                             && ui_kit::secondary_button(ui, "定位预览")
                                                 .on_hover_text("在表格中高亮并定位到即将修改的单元格区域")
                                                 .clicked()
@@ -2512,7 +2763,7 @@ impl SheetApp {
                                     egui::pos2(r.left() + 4.0, r.bottom() - 5.0),
                                 ),
                                 1.5,
-                                pal.warn_fg,
+                                accent_fg,
                             );
                         });
                 }
@@ -2537,20 +2788,36 @@ impl SheetApp {
                         if !self.ai.sandbox_mounts.is_empty() || self.ai.sandbox_output_dir.is_some()
                         {
                             has_composer_header = true;
+                            let mounts_len = self.ai.sandbox_mounts.len();
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
                                 for (mi, path) in self.ai.sandbox_mounts.iter().enumerate() {
-                                    let icon = attachment_icon_for_path(path);
+                                    let meta = cached_mount_meta_for(
+                                        ctx,
+                                        &self.ai.sandbox_mount_meta,
+                                        path,
+                                        mounts_len,
+                                    );
+                                    let icon = attachment_icon_for_entry(path, meta.is_file);
                                     let name = folder_display_name(path);
-                                    let kind_lbl = if std::fs::metadata(path)
-                                        .is_ok_and(|m| m.is_file())
-                                    {
+                                    let kind_lbl = if meta.is_file {
                                         "只读文件"
                                     } else {
                                         "只读文件夹"
                                     };
+                                    let size_note = meta
+                                        .byte_len
+                                        .map(|b| {
+                                            format!("（{}）", format_byte_size_short(b as usize))
+                                        })
+                                        .unwrap_or_default();
+                                    let missing_note = if meta.exists {
+                                        ""
+                                    } else {
+                                        "\n提示：当前路径暂不可访问"
+                                    };
                                     let tip = format!(
-                                        "{kind_lbl}：{}\n不会修改原文件，点击 × 移除",
+                                        "{kind_lbl}{size_note}：{}\n不会修改原文件，点击 × 移除{missing_note}",
                                         path.display()
                                     );
                                     if ai_attachment_chip(
@@ -2708,22 +2975,29 @@ impl SheetApp {
                                 ui.set_max_width(avail_w);
                                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
 
-                                let te_resp = ui.add(
-                                    egui::TextEdit::multiline(&mut self.ai.draft)
-                                        .id(te_id)
-                                        .frame(false)
-                                        .margin(egui::Margin::ZERO)
-                                        .font(FontId::proportional(13.0))
-                                        .desired_rows(2)
-                                        .desired_width(avail_w)
-                                        .hint_text(
-                                            egui::RichText::new(
-                                                "输入需求，可拖入文件或粘贴路径…（Enter 发送）",
-                                            )
-                                            .size(12.0)
-                                            .color(pal.text_muted),
-                                        ),
-                                );
+                                let te_resp = egui::ScrollArea::vertical()
+                                    .id_salt("ai_composer_scroll")
+                                    .max_height(120.0)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::TextEdit::multiline(&mut self.ai.draft)
+                                                .id(te_id)
+                                                .frame(false)
+                                                .margin(egui::Margin::ZERO)
+                                                .font(FontId::proportional(13.0))
+                                                .desired_rows(2)
+                                                .desired_width(ui.available_width())
+                                                .hint_text(
+                                                    egui::RichText::new(
+                                                        "输入需求，可拖入文件或粘贴路径…（Enter 发送）",
+                                                    )
+                                                    .size(12.0)
+                                                    .color(pal.text_muted),
+                                                ),
+                                        )
+                                    })
+                                    .inner;
 
                                 // 盒内第 1 行：紧凑选区上下文芯片 + 状态提示
                                 ui.horizontal(|ui| {
@@ -2799,7 +3073,7 @@ impl SheetApp {
                                     }
                                 });
 
-                                // 盒内第 2 行：左为 [+] 附件入口 + 执行模式切换（手动 / Auto / Turbo），右为发送 / 停止按钮
+                                // 盒内第 2 行：左为 [+] 附件入口 + 执行模式切换（手动 / 自动 / 极速），右为发送 / 停止按钮
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     let plus_resp = ai_attach_plus_btn(
@@ -2897,6 +3171,7 @@ impl SheetApp {
                         .id_salt("wps_ai_msgs")
                         .max_height(chat_rect.height())
                         .auto_shrink([false, false])
+                        .stick_to_bottom(self.ai.stick_bottom_active)
                         .show(&mut chat_ui, |ui| {
                             egui::Frame::NONE
                                 .inner_margin(egui::Margin {
@@ -3005,7 +3280,7 @@ impl SheetApp {
                                         egui::pos2(kicker_r.left() + 2.0, kicker_r.center().y),
                                         Align2::LEFT_CENTER,
                                         "快捷开始",
-                                        11.5,
+                                        12.0,
                                         pal.text_weak,
                                     );
 
@@ -3203,6 +3478,11 @@ impl SheetApp {
                                             let sig = {
                                                 use std::hash::{Hash, Hasher};
                                                 let msg = &self.ai.messages[idx];
+                                                let err_count = msg
+                                                    .tool_logs
+                                                    .iter()
+                                                    .filter(|l| classify_tool_log(l).1)
+                                                    .count();
                                                 let mut h = std::hash::DefaultHasher::new();
                                                 (
                                                     1u8,
@@ -3212,12 +3492,12 @@ impl SheetApp {
                                                     msg.reasoning_open,
                                                     tools_open,
                                                     msg.tool_logs.len(),
+                                                    err_count,
                                                     msg.exported_files.len(),
                                                     msg.error.as_ref().map(String::len),
-                                                    can_retry,
-                                                    can_undo,
-                                                    avail_msg_w.to_bits(),
                                                 )
+                                                    .hash(&mut h);
+                                                (can_retry, can_undo, avail_msg_w.to_bits())
                                                     .hash(&mut h);
                                                 h.finish()
                                             };
@@ -3300,7 +3580,7 @@ impl SheetApp {
                                                             egui::RichText::new("AI 助手")
                                                                 .font(ui_kit::medium_in(
                                                                     ui.ctx(),
-                                                                    11.5,
+                                                                    12.0,
                                                                 ))
                                                                 .color(pal.text_weak),
                                                         );
@@ -3459,22 +3739,33 @@ impl SheetApp {
                                                         );
                                                     }
 
-                                                    // b) 嵌入式工具执行子卡片（默认折叠为单行状态条，展开显示时间轴）
+                                                    // b) 嵌入式工具执行子卡片（准确反映运行中/失败/完成三态，默认折叠为单行状态条）
                                                     if !msg.tool_logs.is_empty() {
-                                                        let any_err = msg
+                                                        let err_count = msg
                                                             .tool_logs
                                                             .iter()
-                                                            .any(|l| classify_tool_log(l).1);
+                                                            .filter(|l| classify_tool_log(l).1)
+                                                            .count();
+                                                        let any_err = err_count > 0;
+                                                        let tools_running = is_last
+                                                            && ai_busy
+                                                            && !has_confirm
+                                                            && (msg.content.is_empty()
+                                                                || sandbox_running);
+                                                        let (box_fill, box_stroke) =
+                                                            if tools_running {
+                                                                (pal.info_bg, pal.accent_border())
+                                                            } else if any_err {
+                                                                (pal.err_bg, pal.err_border())
+                                                            } else {
+                                                                (
+                                                                    pal.surface_subtle(),
+                                                                    pal.chrome_separator(),
+                                                                )
+                                                            };
                                                         egui::Frame::NONE
-                                                            .fill(pal.surface_subtle())
-                                                            .stroke(Stroke::new(
-                                                                1.0_f32,
-                                                                if any_err {
-                                                                    pal.err_border()
-                                                                } else {
-                                                                    pal.chrome_separator()
-                                                                },
-                                                            ))
+                                                            .fill(box_fill)
+                                                            .stroke(Stroke::new(1.0_f32, box_stroke))
                                                             .corner_radius(7.0)
                                                             .inner_margin(egui::Margin::symmetric(
                                                                 8, 4,
@@ -3514,10 +3805,21 @@ impl SheetApp {
                                                                     th.left() + 8.0,
                                                                     th.center().y,
                                                                 );
-                                                                if any_err {
-                                                                    ui.painter().circle_filled(
+                                                                if tools_running {
+                                                                    paint_tiny_spinner(
+                                                                        ui.painter(),
                                                                         dot_c,
-                                                                        3.5,
+                                                                        pal.accent,
+                                                                        anim_t,
+                                                                    );
+                                                                } else if any_err {
+                                                                    ui_icons::draw(
+                                                                        ui.painter(),
+                                                                        Rect::from_center_size(
+                                                                            dot_c,
+                                                                            Vec2::splat(13.0),
+                                                                        ),
+                                                                        Icon::InvalidCircle,
                                                                         pal.err_fg,
                                                                     );
                                                                 } else {
@@ -3527,26 +3829,61 @@ impl SheetApp {
                                                                         pal.accent,
                                                                     );
                                                                 }
-                                                                let hdr_lbl = format!(
-                                                                    "已完成 {} 项表格操作",
-                                                                    msg.tool_logs.len()
+                                                                let hdr_lbl = if tools_running {
+                                                                    if any_err {
+                                                                        format!(
+                                                                            "正在执行表格操作（已完成 {} 项，{} 项失败）",
+                                                                            msg.tool_logs.len(),
+                                                                            err_count
+                                                                        )
+                                                                    } else {
+                                                                        format!(
+                                                                            "正在执行表格操作（已完成 {} 项）",
+                                                                            msg.tool_logs.len()
+                                                                        )
+                                                                    }
+                                                                } else if any_err {
+                                                                    format!(
+                                                                        "已执行 {} 项表格操作（{} 项失败）",
+                                                                        msg.tool_logs.len(),
+                                                                        err_count
+                                                                    )
+                                                                } else {
+                                                                    format!(
+                                                                        "已完成 {} 项表格操作",
+                                                                        msg.tool_logs.len()
+                                                                    )
+                                                                };
+                                                                let hdr_fg = if tools_running {
+                                                                    pal.accent
+                                                                } else if any_err {
+                                                                    pal.err_fg
+                                                                } else {
+                                                                    ai_lerp_color(
+                                                                        pal.text_weak,
+                                                                        pal.text,
+                                                                        hover_t,
+                                                                    )
+                                                                };
+                                                                let hdr_font = ui_kit::medium_in(
+                                                                    ui.ctx(),
+                                                                    12.0,
                                                                 );
-                                                                let hdr_fg = ai_lerp_color(
-                                                                    pal.text_weak,
-                                                                    pal.text,
-                                                                    hover_t,
-                                                                );
+                                                                let (hdr_fit, hdr_clipped) =
+                                                                    elide_to_width(
+                                                                        ui.painter(),
+                                                                        &hdr_lbl,
+                                                                        hdr_font.clone(),
+                                                                        (sub_w - 34.0).max(40.0),
+                                                                    );
                                                                 ui.painter().text(
                                                                     egui::pos2(
                                                                         th.left() + 19.0,
                                                                         th.center().y,
                                                                     ),
                                                                     Align2::LEFT_CENTER,
-                                                                    &hdr_lbl,
-                                                                    ui_kit::medium_in(
-                                                                        ui.ctx(),
-                                                                        11.5,
-                                                                    ),
+                                                                    &hdr_fit,
+                                                                    hdr_font,
                                                                     hdr_fg,
                                                                 );
                                                                 if tools_open {
@@ -3580,6 +3917,9 @@ impl SheetApp {
                                                                             !tools_open,
                                                                         );
                                                                     });
+                                                                }
+                                                                if hdr_clipped {
+                                                                    tresp.on_hover_text(&hdr_lbl);
                                                                 }
 
                                                                 if tools_open {
@@ -3677,70 +4017,118 @@ impl SheetApp {
                                                             pal,
                                                         );
                                                     }
-                                                    if is_last
-                                                        && ai_busy
-                                                        && !has_confirm
-                                                        && (msg.content.is_empty()
-                                                            || sandbox_running)
-                                                    {
-                                                        let busy_text = if sandbox_running
-                                                            && !live_status.is_empty()
+                                                    if is_last && ai_busy && !has_confirm {
+                                                        if msg.content.is_empty() || sandbox_running
                                                         {
-                                                            live_status
-                                                        } else {
-                                                            "正在推理与生成答复…"
-                                                        };
-                                                        egui::Frame::NONE
-                                                            .fill(pal.surface_subtle())
-                                                            .stroke(Stroke::new(
-                                                                1.0_f32,
-                                                                pal.chrome_separator(),
-                                                            ))
-                                                            .corner_radius(6.0)
-                                                            .inner_margin(egui::Margin::symmetric(
-                                                                8, 5,
-                                                            ))
-                                                            .show(ui, |ui| {
-                                                                ui.set_width(
-                                                                    (inner_card_w - 18.0).max(60.0),
-                                                                );
-                                                                ui.horizontal(|ui| {
-                                                                    ui.spacing_mut()
-                                                                        .item_spacing
-                                                                        .x = 6.0;
-                                                                    let (dr, _) = ui
-                                                                        .allocate_exact_size(
-                                                                            Vec2::new(8.0, 18.0),
-                                                                            Sense::hover(),
+                                                            let busy_text = if sandbox_running
+                                                                && !live_status.is_empty()
+                                                            {
+                                                                live_status
+                                                            } else {
+                                                                "正在推理与生成答复…"
+                                                            };
+                                                            egui::Frame::NONE
+                                                                .fill(pal.surface_subtle())
+                                                                .stroke(Stroke::new(
+                                                                    1.0_f32,
+                                                                    pal.chrome_separator(),
+                                                                ))
+                                                                .corner_radius(6.0)
+                                                                .inner_margin(
+                                                                    egui::Margin::symmetric(8, 5),
+                                                                )
+                                                                .show(ui, |ui| {
+                                                                    ui.set_width(
+                                                                        (inner_card_w - 18.0)
+                                                                            .max(60.0),
+                                                                    );
+                                                                    ui.horizontal(|ui| {
+                                                                        ui.spacing_mut()
+                                                                            .item_spacing
+                                                                            .x = 6.0;
+                                                                        let (dr, _) = ui
+                                                                            .allocate_exact_size(
+                                                                                Vec2::new(
+                                                                                    22.0, 18.0,
+                                                                                ),
+                                                                                Sense::hover(),
+                                                                            );
+                                                                        paint_streaming_dots(
+                                                                            ui.painter(),
+                                                                            dr,
+                                                                            pal.accent,
+                                                                            anim_t,
                                                                         );
-                                                                    ui.painter().circle_filled(
-                                                                        dr.center(),
-                                                                        3.0,
-                                                                        pal.accent.gamma_multiply(
-                                                                            pulse_alpha,
-                                                                        ),
-                                                                    );
-                                                                    ui.add(
-                                                                        egui::Label::new(
-                                                                            egui::RichText::new(
-                                                                                busy_text,
+                                                                        ui.add(
+                                                                            egui::Label::new(
+                                                                                egui::RichText::new(
+                                                                                    busy_text,
+                                                                                )
+                                                                                .size(12.0)
+                                                                                .color(
+                                                                                    if sandbox_running
+                                                                                    {
+                                                                                        pal.text
+                                                                                    } else {
+                                                                                        pal.text_weak
+                                                                                    },
+                                                                                ),
                                                                             )
-                                                                            .size(12.0)
-                                                                            .color(
-                                                                                if sandbox_running {
-                                                                                    pal.text
-                                                                                } else {
-                                                                                    pal.text_weak
-                                                                                },
-                                                                            ),
-                                                                        )
-                                                                        .wrap(),
-                                                                    );
+                                                                            .wrap(),
+                                                                        );
+                                                                    });
                                                                 });
+                                                        } else {
+                                                            // 首个 token 到达后保持轻量流式指示，直至生成完成
+                                                            ui.horizontal(|ui| {
+                                                                ui.spacing_mut().item_spacing.x =
+                                                                    5.0;
+                                                                let (dr, _) = ui
+                                                                    .allocate_exact_size(
+                                                                        Vec2::new(22.0, 16.0),
+                                                                        Sense::hover(),
+                                                                    );
+                                                                paint_streaming_dots(
+                                                                    ui.painter(),
+                                                                    dr,
+                                                                    pal.accent,
+                                                                    anim_t,
+                                                                );
+                                                                ui.label(
+                                                                    egui::RichText::new(
+                                                                        "AI 正在生成…",
+                                                                    )
+                                                                    .size(11.0)
+                                                                    .color(pal.text_weak),
+                                                                );
                                                             });
+                                                        }
                                                     }
 
-                                                    // d) 错误提示内嵌卡片
+                                                    // d) 错误提示内嵌卡片（含内联「重试」按钮）
+                                                    let inline_retry_fallback = if msg
+                                                        .error
+                                                        .is_some()
+                                                        && is_last
+                                                        && !ai_busy
+                                                        && !can_retry
+                                                    {
+                                                        messages[..idx]
+                                                            .iter()
+                                                            .rev()
+                                                            .find(|m| {
+                                                                m.role == AiRole::User
+                                                                    && !m.content.trim().is_empty()
+                                                            })
+                                                            .map(|m| m.content.clone())
+                                                    } else {
+                                                        None
+                                                    };
+                                                    let error_has_inline_retry = msg
+                                                        .error
+                                                        .is_some()
+                                                        && (can_retry
+                                                            || inline_retry_fallback.is_some());
                                                     if let Some(err) = msg.error.as_deref() {
                                                         let eb = egui::Frame::NONE
                                                             .fill(pal.err_bg)
@@ -3759,6 +4147,8 @@ impl SheetApp {
                                                                 ui.set_width(
                                                                     (inner_card_w - 22.0).max(60.0),
                                                                 );
+                                                                ui.spacing_mut().item_spacing.y =
+                                                                    6.0;
                                                                 ui.add(
                                                                     egui::Label::new(
                                                                         egui::RichText::new(err)
@@ -3767,6 +4157,41 @@ impl SheetApp {
                                                                     )
                                                                     .wrap(),
                                                                 );
+                                                                if error_has_inline_retry {
+                                                                    ui.horizontal(|ui| {
+                                                                        let tip = if can_retry {
+                                                                            "从失败的模型回合继续，保留已执行的编辑"
+                                                                        } else {
+                                                                            "重新发送上一条请求"
+                                                                        };
+                                                                        if ai_micro_action(
+                                                                            ui,
+                                                                            egui::Id::new((
+                                                                                "ai_err_retry_act",
+                                                                                idx,
+                                                                            )),
+                                                                            Icon::Refresh,
+                                                                            "重试",
+                                                                            true,
+                                                                            tip,
+                                                                        )
+                                                                        .clicked()
+                                                                        {
+                                                                            if can_retry {
+                                                                                retry_requested =
+                                                                                    true;
+                                                                            } else if let Some(
+                                                                                prev,
+                                                                            ) =
+                                                                                inline_retry_fallback
+                                                                                    .clone()
+                                                                            {
+                                                                                send_prompt =
+                                                                                    Some(prev);
+                                                                            }
+                                                                        }
+                                                                    });
+                                                                }
                                                             });
                                                         let r = eb.response.rect;
                                                         ui.painter().rect_filled(
@@ -3824,7 +4249,7 @@ impl SheetApp {
                                                                         "已导出 {} 个文件",
                                                                         msg.exported_files.len()
                                                                     ))
-                                                                    .size(11.5)
+                                                                    .size(12.0)
                                                                     .strong()
                                                                     .color(pal.text),
                                                                 );
@@ -3864,8 +4289,9 @@ impl SheetApp {
                                                                     ui_icons::draw(
                                                                         ui.painter(),
                                                                         ir,
-                                                                        attachment_icon_for_path(
+                                                                        attachment_icon_for_entry(
                                                                             &exp.host_path,
+                                                                            true,
                                                                         ),
                                                                         pal.text_weak,
                                                                     );
@@ -3874,7 +4300,7 @@ impl SheetApp {
                                                                             ui.painter(),
                                                                             &exp.display_name,
                                                                             FontId::proportional(
-                                                                                11.5,
+                                                                                12.0,
                                                                             ),
                                                                             name_w,
                                                                         );
@@ -3882,7 +4308,7 @@ impl SheetApp {
                                                                         egui::RichText::new(
                                                                             short_name,
                                                                         )
-                                                                        .size(11.5)
+                                                                        .size(12.0)
                                                                         .color(pal.text),
                                                                     )
                                                                     .on_hover_text(format!(
@@ -3951,7 +4377,9 @@ impl SheetApp {
                                                 // e) 卡片底部微操作条（细分隔线 + 复制 / 重试 / 撤销本轮表格编辑）
                                                 let can_copy = !msg.content.is_empty()
                                                     && !(is_last && ai_busy);
-                                                if can_copy || can_retry || can_undo {
+                                                let show_footer_retry =
+                                                    can_retry && !error_has_inline_retry;
+                                                if can_copy || show_footer_retry || can_undo {
                                                     let (fdiv, _) = ui.allocate_exact_size(
                                                         Vec2::new(inner_card_w, 1.0),
                                                         Sense::hover(),
@@ -4011,7 +4439,7 @@ impl SheetApp {
                                                                 });
                                                             }
                                                         }
-                                                        if can_retry
+                                                        if show_footer_retry
                                                             && ai_micro_action(
                                                                 ui,
                                                                 egui::Id::new((
@@ -4120,7 +4548,7 @@ impl SheetApp {
                             egui::pos2(banner_rect.left() + 38.0, banner_rect.center().y - 8.0),
                             Align2::LEFT_CENTER,
                             "松手将文件或文件夹附带给 AI",
-                            12.5,
+                            12.0,
                             pal.text,
                         );
                         ui.painter().text(
@@ -4241,7 +4669,7 @@ impl SheetApp {
                             ui.add_space(2.0);
                             ui.label(
                                 egui::RichText::new("也可直接拖入文件，或在输入框粘贴路径")
-                                    .size(10.0)
+                                    .size(11.0)
                                     .color(pal.text_muted),
                             );
                         });
@@ -4464,6 +4892,32 @@ fn paint_tiny_check(painter: &egui::Painter, c: egui::Pos2, col: Color32) {
     );
 }
 
+fn paint_tiny_spinner(painter: &egui::Painter, c: egui::Pos2, col: Color32, anim_t: f64) {
+    const DOTS: usize = 6;
+    let r = 4.2_f32;
+    let phase = (anim_t * 6.0) as f32;
+    for i in 0..DOTS {
+        let angle = (i as f32 / DOTS as f32) * std::f32::consts::TAU + phase;
+        let alpha = 0.28 + 0.72 * ((i as f32 + 1.0) / DOTS as f32);
+        let pos = egui::pos2(c.x + r * angle.cos(), c.y + r * angle.sin());
+        painter.circle_filled(pos, 1.25, col.gamma_multiply(alpha));
+    }
+}
+
+fn paint_streaming_dots(painter: &egui::Painter, rect: Rect, col: Color32, anim_t: f64) {
+    let shot = crate::debug_flags::shot();
+    for k in 0..3 {
+        let wave = if shot {
+            0.55 + 0.2 * k as f32
+        } else {
+            (0.32 + 0.68 * (0.5 + 0.5 * (anim_t * 5.0 - k as f64 * 0.95).sin())) as f32
+        };
+        let x = rect.left() + 4.0 + k as f32 * 7.0;
+        let y = rect.center().y - if shot { 0.0 } else { (wave - 0.5) * 2.0 };
+        painter.circle_filled(egui::pos2(x, y), 2.1, col.gamma_multiply(wave));
+    }
+}
+
 fn ai_card_shadow(
     pal: crate::theme::ThemePalette,
     blur: u8,
@@ -4482,7 +4936,7 @@ fn ai_card_shadow(
 }
 
 fn ai_feature_chip(ui: &mut egui::Ui, label: &str, pal: crate::theme::ThemePalette) {
-    let font = FontId::proportional(10.5);
+    let font = FontId::proportional(11.0);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font.clone(), Color32::PLACEHOLDER);
@@ -4584,7 +5038,7 @@ fn ai_welcome_prompt_card(
     // 中部两行文字：主标题 + 简明说明
     let text_left = card_r.left() + 50.0;
     let text_max_w = (card_r.width() - 82.0).max(40.0);
-    let title_font = ui_kit::medium_in(ui.ctx(), 12.5);
+    let title_font = ui_kit::medium_in(ui.ctx(), 12.0);
     let (title_fit, _) = elide_to_width(ui.painter(), title, title_font.clone(), text_max_w);
     ui.painter().text(
         egui::pos2(text_left, card_r.center().y - 8.5),
@@ -4623,17 +5077,18 @@ fn ai_welcome_prompt_card(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     ui_kit::a11y_name(&resp, title, true, None);
-    resp
+    resp.on_hover_text(format!("{title}\n{desc}"))
 }
 
 fn ai_header_ghost_btn(
     ui: &mut egui::Ui,
     label: &str,
     active: bool,
+    enabled: bool,
     tip: &str,
 ) -> egui::Response {
     let pal = crate::theme::palette();
-    let font = if active {
+    let font = if active && enabled {
         ui_kit::medium_in(ui.ctx(), 12.0)
     } else {
         FontId::proportional(12.0)
@@ -4642,21 +5097,26 @@ fn ai_header_ghost_btn(
         .painter()
         .layout_no_wrap(label.to_owned(), font.clone(), Color32::PLACEHOLDER);
     let size = Vec2::new(galley.size().x + 14.0, 24.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
     let hover_t = ai_anim_bool(
         ui.ctx(),
         ui.id().with(("ai_hdr_ghost", label)),
-        resp.hovered(),
+        enabled && resp.hovered(),
         0.11,
     );
-    let bg = if active {
+    let bg = if !enabled {
+        Color32::TRANSPARENT
+    } else if active {
         pal.info_bg
     } else if resp.is_pointer_button_down_on() {
         pal.pressed
     } else {
         ai_lerp_color(Color32::TRANSPARENT, pal.hover, hover_t)
     };
-    let border = if active {
+    let border = if !enabled {
+        Stroke::NONE
+    } else if active {
         Stroke::new(1.0_f32, pal.info_border())
     } else if hover_t > 0.01 {
         Stroke::new(
@@ -4666,7 +5126,9 @@ fn ai_header_ghost_btn(
     } else {
         Stroke::NONE
     };
-    let fg = if active {
+    let fg = if !enabled {
+        ui_kit::disabled_color(pal)
+    } else if active {
         pal.brand_ink()
     } else {
         ai_lerp_color(pal.text_weak, pal.text, hover_t)
@@ -4677,52 +5139,10 @@ fn ai_header_ghost_btn(
     }
     ui.painter()
         .text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
-    if resp.hovered() {
+    if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    ui_kit::a11y_name(&resp, label, true, Some(active));
-    resp.on_hover_text(tip)
-}
-
-fn ai_close_btn(ui: &mut egui::Ui, tip: &str) -> egui::Response {
-    let pal = crate::theme::palette();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
-    let hover_t = ai_anim_bool(
-        ui.ctx(),
-        ui.id().with("ai_close_hover"),
-        resp.hovered(),
-        0.11,
-    );
-    if resp.is_pointer_button_down_on() {
-        ui.painter().rect_filled(rect, 6.0, pal.pressed);
-    } else if hover_t > 0.01 {
-        ui.painter().rect_filled(
-            rect,
-            6.0,
-            ai_lerp_color(Color32::TRANSPARENT, pal.hover, hover_t),
-        );
-    }
-    let col = ai_lerp_color(pal.text_weak, pal.text, hover_t);
-    let k = 4.0;
-    let st = Stroke::new(1.25_f32, col);
-    ui.painter().line_segment(
-        [
-            rect.center() + egui::vec2(-k, -k),
-            rect.center() + egui::vec2(k, k),
-        ],
-        st,
-    );
-    ui.painter().line_segment(
-        [
-            rect.center() + egui::vec2(k, -k),
-            rect.center() + egui::vec2(-k, k),
-        ],
-        st,
-    );
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    ui_kit::a11y_name(&resp, "关闭", true, None);
+    ui_kit::a11y_name(&resp, label, enabled, Some(active));
     resp.on_hover_text(tip)
 }
 
@@ -4845,8 +5265,8 @@ fn ai_micro_action(
     resp.on_hover_text(tip)
 }
 
-fn attachment_icon_for_path(path: &std::path::Path) -> Icon {
-    if std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+fn attachment_icon_for_entry(path: &std::path::Path, is_file: bool) -> Icon {
+    if is_file {
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
@@ -4907,7 +5327,7 @@ fn reveal_file_in_explorer(path: &std::path::Path) {
     }
 }
 
-/// 输入盒左下角紧凑 `+` 附件入口按钮（22×22 图标按钮，展开文件/文件夹/自定义导出目录菜单）。
+/// 输入盒左下角紧凑 `+` 附件入口按钮（26×26 图标按钮，与动作行统一 26px 高度）。
 fn ai_attach_plus_btn(
     ui: &mut egui::Ui,
     id: egui::Id,
@@ -4917,7 +5337,7 @@ fn ai_attach_plus_btn(
 ) -> egui::Response {
     let pal = crate::theme::palette();
     let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), sense);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), sense);
     let hover_t = ai_anim_bool(ui.ctx(), id.with("h"), enabled && resp.hovered(), 0.11);
     let bg = if !enabled {
         pal.surface_subtle()
@@ -4949,7 +5369,7 @@ fn ai_attach_plus_btn(
         Stroke::new(1.0_f32, border),
         egui::StrokeKind::Inside,
     );
-    let ir = Rect::from_center_size(rect.center(), Vec2::splat(12.0));
+    let ir = Rect::from_center_size(rect.center(), Vec2::splat(13.0));
     ui_icons::draw(ui.painter(), ir, Icon::Plus, icon_fg);
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -4999,7 +5419,7 @@ fn ai_attach_menu_row(
     resp.on_hover_text(tip)
 }
 
-/// 紧凑三段式执行模式切换条（手动 / Auto / Turbo），宽度严格受限不撑宽侧边栏。
+/// 紧凑三段式执行模式切换条（手动 / 自动 / 极速），统一 26px 高度，宽度严格受限不撑宽侧边栏。
 fn ai_execution_mode_pill(
     ui: &mut egui::Ui,
     id: egui::Id,
@@ -5008,13 +5428,13 @@ fn ai_execution_mode_pill(
     let pal = crate::theme::palette();
     let normal_font = FontId::proportional(11.0);
     let active_font = ui_kit::medium_in(ui.ctx(), 11.0);
-    let pad_x = 7.0_f32;
+    let pad_x = 8.0_f32;
     let outer_pad = 2.0_f32;
 
     let mut seg_widths = [0.0_f32; 3];
-    for (i, mode) in AiExecutionMode::ALL.iter().enumerate() {
+    for (i, &mode) in AiExecutionMode::ALL.iter().enumerate() {
         let g = ui.painter().layout_no_wrap(
-            mode.label().to_owned(),
+            ai_mode_ui_label(mode).to_owned(),
             active_font.clone(),
             Color32::PLACEHOLDER,
         );
@@ -5029,7 +5449,7 @@ fn ai_execution_mode_pill(
         1.0
     };
 
-    let (outer, _) = ui.allocate_exact_size(Vec2::new(pill_w, 22.0), Sense::hover());
+    let (outer, _) = ui.allocate_exact_size(Vec2::new(pill_w, 26.0), Sense::hover());
     ui.painter().rect(
         outer,
         6.0,
@@ -5074,10 +5494,11 @@ fn ai_execution_mode_pill(
                 egui::StrokeKind::Inside,
             );
         }
+        let lbl = ai_mode_ui_label(mode);
         ui.painter().text(
             seg_rect.center(),
             Align2::CENTER_CENTER,
-            mode.label(),
+            lbl,
             if is_active {
                 active_font.clone()
             } else {
@@ -5088,15 +5509,15 @@ fn ai_execution_mode_pill(
         if seg_resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        ui_kit::a11y_name(&seg_resp, mode.label(), true, Some(is_active));
-        if seg_resp.on_hover_text(mode.short_tip()).clicked() && !is_active {
+        ui_kit::a11y_name(&seg_resp, lbl, true, Some(is_active));
+        if seg_resp.on_hover_text(ai_mode_ui_tip(mode)).clicked() && !is_active {
             clicked_mode = Some(mode);
         }
     }
     clicked_mode
 }
 
-/// 简洁附件标签（仅展示图标 + 文件/文件夹名 + 移除按钮，隐藏内部虚拟路径细节）。
+/// 简洁附件标签（24px 舒适高度 + 图标 + 文件/文件夹名 + 可悬停 × 移除按钮）。
 fn ai_attachment_chip(
     ui: &mut egui::Ui,
     id: egui::Id,
@@ -5112,9 +5533,9 @@ fn ai_attachment_chip(
     let name_g = ui
         .painter()
         .layout_no_wrap(name_short.clone(), font.clone(), Color32::PLACEHOLDER);
-    let close_w = if can_remove { 18.0 } else { 6.0 };
-    let chip_w = (22.0 + name_g.size().x + close_w).min(ui.available_width().max(72.0));
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(chip_w, 21.0), Sense::hover());
+    let close_w = if can_remove { 22.0 } else { 8.0 };
+    let chip_w = (24.0 + name_g.size().x + close_w).min(ui.available_width().max(76.0));
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(chip_w, 24.0), Sense::hover());
 
     let (bg, border, icon_fg) = if is_output {
         (pal.warn_bg, pal.warn_border(), pal.warn_fg)
@@ -5129,11 +5550,11 @@ fn ai_attachment_chip(
         egui::StrokeKind::Inside,
     );
     let ir = Rect::from_center_size(
-        egui::pos2(rect.left() + 11.0, rect.center().y),
-        Vec2::splat(11.5),
+        egui::pos2(rect.left() + 12.0, rect.center().y),
+        Vec2::splat(12.0),
     );
     ui_icons::draw(ui.painter(), ir, icon, icon_fg);
-    let x = rect.left() + 20.0;
+    let x = rect.left() + 22.0;
     let max_name_w = (rect.right() - close_w - x).max(16.0);
     let (fit_name, _) = elide_to_width(ui.painter(), name, font.clone(), max_name_w);
     ui.painter().text(
@@ -5146,12 +5567,16 @@ fn ai_attachment_chip(
 
     let mut removed = false;
     if can_remove {
-        let close_rect = Rect::from_min_max(
-            egui::pos2(rect.right() - 18.0, rect.top()),
-            rect.max,
+        let close_rect = Rect::from_center_size(
+            egui::pos2(rect.right() - 11.0, rect.center().y),
+            Vec2::splat(18.0),
         );
         let close_resp = ui.interact(close_rect, id.with("rm"), Sense::click());
-        let x_fg = if close_resp.hovered() {
+        let close_hov = close_resp.hovered();
+        if close_hov || close_resp.is_pointer_button_down_on() {
+            ui.painter().rect_filled(close_rect, 4.0, pal.err_bg);
+        }
+        let x_fg = if close_hov {
             pal.err_fg
         } else {
             pal.text_weak
@@ -5160,16 +5585,17 @@ fn ai_attachment_chip(
             close_rect.center(),
             Align2::CENTER_CENTER,
             "×",
-            FontId::proportional(12.0),
+            FontId::proportional(13.0),
             x_fg,
         );
-        if close_resp.hovered() {
+        if close_hov {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
+        ui_kit::a11y_name(&close_resp, &format!("移除 {name}"), true, None);
         if close_resp.clicked() {
             removed = true;
         }
-        close_resp.on_hover_text(hover_text);
+        close_resp.on_hover_text(format!("移除 {name}"));
     }
     resp.on_hover_text(hover_text);
     removed
@@ -5190,7 +5616,7 @@ fn ai_quick_action_chip(
     let galley = ui
         .painter()
         .layout_no_wrap(fit_label.clone(), font.clone(), Color32::PLACEHOLDER);
-    let size = Vec2::new((galley.size().x + 26.0).min(max_w), 22.0);
+    let size = Vec2::new((galley.size().x + 26.0).min(max_w), 24.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let hover_t = ai_anim_bool(ui.ctx(), id.with("h"), resp.hovered(), 0.11);
     let bg = if resp.is_pointer_button_down_on() {
@@ -5209,7 +5635,7 @@ fn ai_quick_action_chip(
     );
     let ir = Rect::from_center_size(
         egui::pos2(rect.left() + 10.0, rect.center().y),
-        Vec2::splat(11.5),
+        Vec2::splat(12.0),
     );
     ui_icons::draw(ui.painter(), ir, icon, icon_fg);
     ui.painter().text(
@@ -5224,63 +5650,6 @@ fn ai_quick_action_chip(
     }
     ui_kit::a11y_name(&resp, label, true, None);
     resp.on_hover_text(tip)
-}
-
-fn ai_secret_input(ui: &mut egui::Ui, buf: &mut String, hint: &str) -> egui::Response {
-    let pal = crate::theme::palette();
-    let desired_w = ui.available_width().max(120.0);
-    let (outer, _) = ui.allocate_exact_size(Vec2::new(desired_w, 34.0), Sense::hover());
-    let bg_slot = ui.painter().add(egui::Shape::Noop);
-    let focused_id = ui.memory(|m| m.focused());
-    let inner = outer.shrink2(Vec2::new(10.0, 6.0));
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(inner)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-    );
-    let te_resp = child.add(
-        egui::TextEdit::singleline(buf)
-            .password(true)
-            .frame(false)
-            .desired_width(inner.width())
-            .font(FontId::proportional(12.0))
-            .hint_text(
-                egui::RichText::new(hint)
-                    .size(12.0)
-                    .color(pal.text_muted),
-            ),
-    );
-    let has_focus = te_resp.has_focus() || focused_id == Some(te_resp.id);
-    let hovered = ui.rect_contains_pointer(outer);
-    let bg = if has_focus {
-        pal.grid_bg
-    } else if hovered {
-        pal.card_bg
-    } else {
-        pal.surface_subtle()
-    };
-    let border = if has_focus {
-        Stroke::new(1.5_f32, pal.brand_ink())
-    } else if hovered {
-        Stroke::new(1.0_f32, pal.card_border.lerp_to_gamma(pal.text, 0.2))
-    } else {
-        Stroke::new(1.0_f32, pal.card_border)
-    };
-    ui.painter().set(
-        bg_slot,
-        egui::Shape::rect_filled(outer, egui::CornerRadius::same(6), bg),
-    );
-    if has_focus {
-        ui.painter().rect_stroke(
-            outer.expand(1.5),
-            7.0,
-            Stroke::new(2.5_f32, pal.brand_ink().gamma_multiply(0.22)),
-            egui::StrokeKind::Outside,
-        );
-    }
-    ui.painter()
-        .rect_stroke(outer, 6.0, border, egui::StrokeKind::Inside);
-    te_resp
 }
 
 fn draw_ai_tool_step(
@@ -5938,7 +6307,7 @@ mod grouped_undo_tests {
         );
         assert!(joined.contains("商品照片"), "{joined}");
         assert!(joined.contains("导出目录"), "{joined}");
-        assert!(joined.contains("Auto") && joined.contains("Turbo"), "{joined}");
+        assert!(joined.contains("手动") && joined.contains("自动") && joined.contains("极速"), "{joined}");
         assert!(
             !joined.contains(&photos.to_string_lossy().to_string()),
             "chip/card visible text should show display name, not full host path: {joined}"
@@ -6513,5 +6882,48 @@ mod grouped_undo_tests {
             app.ai.messages
         );
         app.stop_ai_generation();
+    }
+
+    #[test]
+    fn ai_ui_polish_origin_diff_sanitizer_and_high_risk_detection() {
+        // 1) URL origin comparison ignores path & trailing slash changes, detects host/port/scheme changes
+        let o1 = url_origin("https://deepseek.hollantex.net/v1");
+        let o2 = url_origin("https://deepseek.hollantex.net/v1/");
+        let o3 = url_origin("https://DEEPSEEK.HOLLANTEX.NET/v2/chat");
+        let o4 = url_origin("https://api.openai.com/v1");
+        let o5 = url_origin("http://deepseek.hollantex.net/v1");
+        assert!(o1.is_some());
+        assert_eq!(o1, o2);
+        assert_eq!(o1, o3);
+        assert_ne!(o1, o4);
+        assert_ne!(o1, o5);
+
+        // 2) Diff preview cell sanitizer folds newlines into single line and truncates cleanly
+        assert_eq!(sanitize_diff_preview_cell("", 20), "（空）");
+        assert_eq!(
+            sanitize_diff_preview_cell("第一行\r\n第二行\n第三行", 20),
+            "第一行↵第二行↵第三行"
+        );
+        assert_eq!(sanitize_diff_preview_cell("abcdefghij", 5), "abcde…");
+
+        // 3) High-risk confirmation detection distinguishes Python disk exports & destructive ops from standard edits
+        let env = crate::test_env::TestEnv::new("ai_ui_polish_helpers");
+        let export_dir = env.path("exports");
+        std::fs::create_dir_all(&export_dir).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.ai.set_sandbox_output_dir(app.doc_uid, Some(export_dir));
+        app.ai.pending_python = Some(PendingPythonConfirm {
+            summary: "读取并统计".into(),
+            code: "wb_set_cell(1, 1, 'ok')".into(),
+            code_open: false,
+        });
+        assert!(!app.pending_confirmation_is_high_risk());
+        app.ai.pending_python.as_mut().unwrap().code =
+            "export_new_xlsx('/output/report.xlsx', wb)".into();
+        assert!(app.pending_confirmation_is_high_risk());
+        app.ai.pending_python = None;
+        app.ai.confirmation_label = Some("清空内容 Sheet1!A1:D100".into());
+        assert!(app.pending_confirmation_is_high_risk());
     }
 }

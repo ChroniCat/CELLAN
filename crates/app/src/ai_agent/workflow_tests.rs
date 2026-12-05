@@ -560,7 +560,7 @@ fn ai_preview_pins_the_blank_target_and_shows_typed_value_and_final_style() {
     let preview = chat.app.build_ai_pending_preview(&blank).unwrap();
     assert_eq!(preview.sheet_idx, 0);
     assert!(preview.cells[0].3.starts_with("'1"));
-    assert!(preview.cells[0].3.contains("[171, 205, 239]"));
+    assert!(preview.cells[0].3.contains("#ABCDEF"));
     let _ = chat.app.execute_ai_tool(&blank, &chat.ctx);
     let first = chat.app.wb.sheet(0);
     assert_eq!(first.value(1, 1), Value::Text("1".into()));

@@ -11,9 +11,13 @@ use eframe::egui::{self, Color32, Rect, Stroke, Vec2};
 use sheetcore::sparkline::{EmptyAs, SparkKind, Sparkline};
 use sheetcore::Workbook;
 
-/// 迷你图主色（colorSeries）
-fn series_color(sp: &Sparkline) -> Color32 {
-    Color32::from_rgb(sp.color[0], sp.color[1], sp.color[2])
+/// 迷你图主色（colorSeries）；深色/高对比模式下若为纯黑则切到默认单元格文字色保持可见
+fn series_color(sp: &Sparkline, pal: &crate::theme::ThemePalette) -> Color32 {
+    if pal.theme.is_dark() && sp.color == [0, 0, 0] {
+        pal.default_cell_text
+    } else {
+        Color32::from_rgb(sp.color[0], sp.color[1], sp.color[2])
+    }
 }
 
 const NEGATIVE: Color32 = Color32::from_rgb(0xD0, 0x00, 0x00);
@@ -21,7 +25,6 @@ const HIGH_COL: Color32 = Color32::from_rgb(0x15, 0x80, 0x3D);
 const LOW_COL: Color32 = Color32::from_rgb(0xDC, 0x26, 0x26);
 const FIRST_COL: Color32 = Color32::from_rgb(0xD9, 0x77, 0x06);
 const LAST_COL: Color32 = Color32::from_rgb(0x7C, 0x3A, 0xED);
-const AXIS: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
 const MARKER: Color32 = Color32::from_rgb(0xD0, 0x00, 0x00);
 
 /// 取迷你图的数据点（行优先；空/非数字按 empty 规则处理）
@@ -103,7 +106,9 @@ pub fn draw(painter: &egui::Painter, rect: Rect, sp: &Sparkline, raw: &[Option<f
         return;
     }
     let n = vals.len().max(1);
-    let color = series_color(sp);
+    let pal = crate::theme::palette();
+    let axis_color = pal.text_muted;
+    let color = series_color(sp, &pal);
     // 横向位置：Excel 把 n 个点均分到宽度上，首末点贴边
     let x_at = |i: usize| -> f32 {
         if n <= 1 {
@@ -142,15 +147,18 @@ pub fn draw(painter: &egui::Painter, rect: Rect, sp: &Sparkline, raw: &[Option<f
 
     match sp.kind {
         SparkKind::WinLoss => {
-            // 每点一根等高分柱：中线以上为正、以下为负（支持高/低/首/末/负点高亮色）
+            // 每点一根等高分柱：中线以上为正、以下为负，0.0 不绘制分柱（支持高/低/首/末/负点高亮色）
             let mid = area.center().y;
             let half = area.height() / 2.0;
             let slot = area.width() / n as f32;
             let bw = (slot - 1.0).max(1.0);
             for (i, v) in vals.iter().enumerate() {
                 let Some(val) = v else { continue };
+                if *val == 0.0 {
+                    continue;
+                }
                 let x = area.left() + slot * i as f32 + (slot - bw) / 2.0;
-                let bar = if *val >= 0.0 {
+                let bar = if *val > 0.0 {
                     Rect::from_min_max(egui::pos2(x, mid - half), egui::pos2(x + bw, mid))
                 } else {
                     Rect::from_min_max(egui::pos2(x, mid), egui::pos2(x + bw, mid + half))
@@ -163,7 +171,7 @@ pub fn draw(painter: &egui::Painter, rect: Rect, sp: &Sparkline, raw: &[Option<f
                         egui::pos2(area.left(), mid),
                         egui::pos2(area.right(), mid),
                     ],
-                    Stroke::new(1.0_f32, AXIS),
+                    Stroke::new(1.0_f32, axis_color),
                 );
             }
             return;
@@ -200,7 +208,7 @@ pub fn draw(painter: &egui::Painter, rect: Rect, sp: &Sparkline, raw: &[Option<f
                         egui::pos2(area.left(), y0),
                         egui::pos2(area.right(), y0),
                     ],
-                    Stroke::new(1.0_f32, AXIS),
+                    Stroke::new(1.0_f32, axis_color),
                 );
             }
             return;
@@ -214,6 +222,7 @@ pub fn draw(painter: &egui::Painter, rect: Rect, sp: &Sparkline, raw: &[Option<f
         lo = lo.min(*v);
         hi = hi.max(*v);
     }
+    let crosses_zero = lo <= 0.0 && hi >= 0.0;
     if (hi - lo).abs() < f64::EPSILON {
         // 全等值：画在中间一条水平线（Excel 也是这样）
         lo -= 0.5;
@@ -223,6 +232,13 @@ pub fn draw(painter: &egui::Painter, rect: Rect, sp: &Sparkline, raw: &[Option<f
     let y_at = |v: f64| -> f32 {
         area.bottom() - (((v - lo) / span) as f32) * area.height()
     };
+    if sp.axis && crosses_zero {
+        let y0 = y_at(0.0);
+        painter.line_segment(
+            [egui::pos2(area.left(), y0), egui::pos2(area.right(), y0)],
+            Stroke::new(1.0_f32, axis_color),
+        );
+    }
     // 分段连线：gap 遇到空值就断，span 则跨过去
     let mut prev: Option<egui::Pos2> = None;
     for (i, v) in vals.iter().enumerate() {
@@ -235,9 +251,10 @@ pub fn draw(painter: &egui::Painter, rect: Rect, sp: &Sparkline, raw: &[Option<f
                 } else if i > 0 && sp.empty == EmptyAs::Connect {
                     // 上一个可视点（跨过空值连线）
                     if let Some((j, pv)) = pts.iter().rev().find(|(j, _)| *j < i) {
+                        let col = if sp.negative && (*v < 0.0) { NEGATIVE } else { color };
                         painter.line_segment(
                             [egui::pos2(x_at(*j), y_at(*pv)), p],
-                            Stroke::new(1.0_f32, color),
+                            Stroke::new(1.0_f32, col),
                         );
                     }
                 }
@@ -251,42 +268,34 @@ pub fn draw(painter: &egui::Painter, rect: Rect, sp: &Sparkline, raw: &[Option<f
         }
     }
 
-    // 标记与特殊点
+    // 标记与特殊点（分别按高/低/首/末/负/普通标记着对应高亮色）
     let mark = |p: egui::Pos2, c: Color32| {
         let r = Rect::from_center_size(p, Vec2::splat(3.0));
         painter.rect_filled(r, 0.0, c);
     };
-    if sp.markers {
-        for (i, v) in &pts {
-            mark(egui::pos2(x_at(*i), y_at(*v)), MARKER);
+    let line_marker_color = |i: usize, v: f64| -> Option<Color32> {
+        if sp.high && high_idx == Some(i) {
+            Some(HIGH_COL)
+        } else if sp.low && low_idx == Some(i) {
+            Some(LOW_COL)
+        } else if sp.first && first_idx == Some(i) {
+            Some(FIRST_COL)
+        } else if sp.last && last_idx == Some(i) {
+            Some(LAST_COL)
+        } else if sp.negative && v < 0.0 {
+            Some(NEGATIVE)
+        } else if sp.markers {
+            Some(MARKER)
+        } else {
+            None
         }
-    }
-    if sp.first {
-        if let Some((i, v)) = pts.first() {
-            mark(egui::pos2(x_at(*i), y_at(*v)), MARKER);
+    };
+    if sp.markers || sp.high || sp.low || sp.first || sp.last || sp.negative {
+        for &(i, v) in &pts {
+            if let Some(c) = line_marker_color(i, v) {
+                mark(egui::pos2(x_at(i), y_at(v)), c);
+            }
         }
-    }
-    if sp.last {
-        if let Some((i, v)) = pts.last() {
-            mark(egui::pos2(x_at(*i), y_at(*v)), MARKER);
-        }
-    }
-    if sp.high {
-        if let Some((i, v)) = pts.iter().max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)) {
-            mark(egui::pos2(x_at(*i), y_at(*v)), MARKER);
-        }
-    }
-    if sp.low {
-        if let Some((i, v)) = pts.iter().min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)) {
-            mark(egui::pos2(x_at(*i), y_at(*v)), MARKER);
-        }
-    }
-    if sp.axis {
-        let y0 = y_at(0.0).clamp(area.top(), area.bottom());
-        painter.line_segment(
-            [egui::pos2(area.left(), y0), egui::pos2(area.right(), y0)],
-            Stroke::new(1.0_f32, AXIS),
-        );
     }
 }
 
@@ -410,5 +419,129 @@ mod tests {
                 );
             });
         });
+    }
+
+    fn render_spark(sp: &Sparkline, vals: &[Option<f64>]) -> Vec<egui::Shape> {
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(100.0, 40.0)));
+        let out = ctx.run(raw, |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("spark_audit"),
+            ));
+            let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(72.0, 20.0));
+            draw(&p, rect, sp, vals);
+        });
+        out.shapes.into_iter().map(|c| c.shape).collect()
+    }
+
+    #[test]
+    fn theme_aware_axis_and_black_series_visibility() {
+        use crate::theme::{AppTheme, palette_for, set_current_theme};
+
+        for theme in [AppTheme::Dark, AppTheme::HighContrast] {
+            set_current_theme(theme);
+            let pal = palette_for(theme);
+            let sp = Sparkline {
+                kind: SparkKind::Line,
+                color: [0, 0, 0],
+                axis: true,
+                ..Default::default()
+            };
+            let shapes = render_spark(&sp, &[Some(-1.0), Some(2.0)]);
+            assert!(
+                shapes.iter().any(|s| matches!(
+                    s,
+                    egui::Shape::LineSegment { stroke, .. } if stroke.color == pal.text_muted
+                )),
+                "{theme:?} axis should use theme text_muted"
+            );
+            assert!(
+                shapes.iter().any(|s| matches!(
+                    s,
+                    egui::Shape::LineSegment { stroke, .. } if stroke.color == pal.default_cell_text
+                )),
+                "{theme:?} pure black series should adapt to default_cell_text"
+            );
+        }
+        set_current_theme(AppTheme::Light);
+    }
+
+    #[test]
+    fn line_markers_use_distinct_highlight_colors() {
+        let sp = Sparkline {
+            kind: SparkKind::Line,
+            first: true,
+            last: true,
+            high: true,
+            low: true,
+            negative: true,
+            markers: true,
+            ..Default::default()
+        };
+        // idx 0: first (3.0), idx 1: negative (-1.0), idx 2: high (5.0),
+        // idx 3: low (-2.0), idx 4: normal marker (1.0), idx 5: last (2.0)
+        let vals = [
+            Some(3.0),
+            Some(-1.0),
+            Some(5.0),
+            Some(-2.0),
+            Some(1.0),
+            Some(2.0),
+        ];
+        let shapes = render_spark(&sp, &vals);
+        let fills: Vec<Color32> = shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Rect(r) => Some(r.fill),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            fills,
+            vec![FIRST_COL, NEGATIVE, HIGH_COL, LOW_COL, MARKER, LAST_COL]
+        );
+    }
+
+    #[test]
+    fn line_zero_axis_only_draws_when_range_spans_zero() {
+        use crate::theme::{AppTheme, palette_for, set_current_theme};
+        set_current_theme(AppTheme::Light);
+        let axis_col = palette_for(AppTheme::Light).text_muted;
+        let sp = Sparkline {
+            kind: SparkKind::Line,
+            axis: true,
+            ..Default::default()
+        };
+        let has_axis = |vals: &[Option<f64>]| {
+            render_spark(&sp, vals).iter().any(|s| {
+                matches!(
+                    s,
+                    egui::Shape::LineSegment { stroke, .. } if stroke.color == axis_col
+                )
+            })
+        };
+        assert!(!has_axis(&[Some(1.0), Some(3.0), Some(2.0)]));
+        assert!(!has_axis(&[Some(-3.0), Some(-1.0), Some(-2.0)]));
+        assert!(!has_axis(&[Some(0.2), Some(0.2)]));
+        assert!(has_axis(&[Some(-1.0), Some(2.0)]));
+        assert!(has_axis(&[Some(0.0), Some(2.0)]));
+        assert!(has_axis(&[Some(0.0), Some(0.0)]));
+    }
+
+    #[test]
+    fn winloss_skips_zero_bars() {
+        let sp = Sparkline {
+            kind: SparkKind::WinLoss,
+            axis: true,
+            ..Default::default()
+        };
+        let shapes = render_spark(&sp, &[Some(3.0), Some(0.0), Some(-2.0), Some(-0.0)]);
+        let bar_count = shapes
+            .iter()
+            .filter(|s| matches!(s, egui::Shape::Rect(_)))
+            .count();
+        assert_eq!(bar_count, 2);
     }
 }

@@ -438,6 +438,87 @@ impl<'a> Canvas<'a> {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_border_stroke(
+        &mut self,
+        horizontal: bool,
+        start: f32,
+        end: f32,
+        center: f32,
+        thickness: f32,
+        style: u8,
+        scale: f32,
+        clip: [f32; 4],
+        rgb: [u8; 3],
+    ) {
+        let half = thickness * 0.5;
+        let pattern: &[f32] = match style {
+            5 | 10 => &[4.5, 2.5],
+            6 => &[1.5, 2.0],
+            7 => &[1.0, 1.5],
+            8 | 11 | 13 => &[5.0, 2.0, 1.5, 2.0],
+            9 | 12 => &[5.0, 2.0, 1.5, 2.0, 1.5, 2.0],
+            _ => &[],
+        };
+        if pattern.is_empty() {
+            if horizontal {
+                self.fill_rect_clip(start, center - half, end + half, center + half, clip, rgb);
+            } else {
+                self.fill_rect_clip(center - half, start, center + half, end + half, clip, rgb);
+            }
+            return;
+        }
+        let mut pos = start;
+        let mut idx = 0usize;
+        while pos < end {
+            let seg = (pattern[idx % pattern.len()] * scale).max(1.0);
+            let next = (pos + seg).min(end);
+            if idx % 2 == 0 {
+                if horizontal {
+                    self.fill_rect_clip(pos, center - half, next, center + half, clip, rgb);
+                } else {
+                    self.fill_rect_clip(center - half, pos, center + half, next, clip, rgb);
+                }
+            }
+            pos = next;
+            idx += 1;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_border_side(
+        &mut self,
+        border: sheetcore::style::Border,
+        horizontal: bool,
+        start: f32,
+        end: f32,
+        edge: f32,
+        inward_sign: f32,
+        scale: f32,
+        clip: [f32; 4],
+    ) {
+        if border.is_none() {
+            return;
+        }
+        let t = (border.px() * scale).max(1.0);
+        if border.style == 4 {
+            self.draw_border_stroke(horizontal, start, end, edge, t, 1, scale, clip, border.color);
+            self.draw_border_stroke(
+                horizontal,
+                start,
+                end,
+                edge + inward_sign * t * 2.0,
+                t,
+                1,
+                scale,
+                clip,
+                border.color,
+            );
+        } else {
+            self.draw_border_stroke(horizontal, start, end, edge, t, border.style, scale, clip, border.color);
+        }
+    }
+
     fn draw_glyph(
         &mut self,
         face: &ttf_parser::Face<'_>,
@@ -778,33 +859,41 @@ fn render_sheet_rect_to_rgba(wb: &Workbook, si: usize, rect: (u32, u32, u32, u32
             let x1 = xs[ci + 1];
             let y0 = ys[ri];
             let y1 = ys[ri + 1];
-            let b_left = st.border[BorderSide::Left.idx()];
-            if !b_left.is_none() {
-                let t = (b_left.px() * scale).max(1.0);
-                canvas.fill_rect_clip(x0 - t * 0.5, y0, x0 + t * 0.5, y1 + t * 0.5, clip_all, b_left.color);
-            }
-            let b_right = st.border[BorderSide::Right.idx()];
-            if !b_right.is_none() {
-                let t = (b_right.px() * scale).max(1.0);
-                canvas.fill_rect_clip(x1 - t * 0.5, y0, x1 + t * 0.5, y1 + t * 0.5, clip_all, b_right.color);
-            }
-            let b_top = st.border[BorderSide::Top.idx()];
-            if !b_top.is_none() {
-                let t = (b_top.px() * scale).max(1.0);
-                canvas.fill_rect_clip(x0, y0 - t * 0.5, x1 + t * 0.5, y0 + t * 0.5, clip_all, b_top.color);
-            }
-            let b_bot = st.border[BorderSide::Bottom.idx()];
-            if !b_bot.is_none() {
-                let t = (b_bot.px() * scale).max(1.0);
-                canvas.fill_rect_clip(x0, y1 - t * 0.5, x1 + t * 0.5, y1 + t * 0.5, clip_all, b_bot.color);
-                if b_bot.style == 4 {
-                    canvas.fill_rect_clip(x0, y1 - t * 2.5, x1, y1 - t * 1.5, clip_all, b_bot.color);
-                }
-            }
+            canvas.draw_border_side(st.border[BorderSide::Left.idx()], false, y0, y1, x0, 1.0, scale, clip_all);
+            canvas.draw_border_side(st.border[BorderSide::Right.idx()], false, y0, y1, x1, -1.0, scale, clip_all);
+            canvas.draw_border_side(st.border[BorderSide::Top.idx()], true, x0, x1, y0, 1.0, scale, clip_all);
+            canvas.draw_border_side(st.border[BorderSide::Bottom.idx()], true, x0, x1, y1, -1.0, scale, clip_all);
         }
     }
 
     (px_w, px_h, buf)
+}
+
+/// 将 OOXML 条件格式图标集内部标识映射为用户可读中文名称。
+pub(crate) fn cf_icon_set_label(id: &str) -> &str {
+    match id {
+        "3TrafficLights1" => "三色交通灯（无边框）",
+        "3TrafficLights2" => "三色交通灯（带边框）",
+        "3Arrows" => "三向彩色箭头",
+        "3ArrowsGray" => "三向灰色箭头",
+        "4Arrows" => "四向彩色箭头",
+        "4ArrowsGray" => "四向灰色箭头",
+        "5Arrows" => "五向彩色箭头",
+        "5ArrowsGray" => "五向灰色箭头",
+        "3Flags" => "三色旗帜",
+        "3Symbols" => "三色圆圈符号",
+        "3Symbols2" => "三色简洁符号",
+        "3Signs" => "三色交通标志",
+        "3Triangles" => "三色三角",
+        "3Stars" => "三星评级",
+        "4Rating" => "四格信号强度",
+        "5Rating" => "五格信号强度",
+        "4RedToBlack" => "四色红到黑圆点",
+        "4TrafficLights" => "四色交通灯",
+        "5Quarters" => "五级饼图进度",
+        "5Boxes" => "五格方块进度",
+        other => other,
+    }
 }
 
 impl SheetApp {
@@ -1636,7 +1725,7 @@ impl SheetApp {
         let mut link = false;
         let mut close = false;
         ui_kit::window(ctx, "选择性粘贴", 420.0).open(&mut open).show(ctx, |ui| {
-            ui.set_width(390.0);
+            ui.set_width(ui.available_width());
             ui.label(RichText::new("粘贴").font(ui_kit::bold(ui_kit::T_BODY)));
             ui.add_space(2.0);
             ui.columns(2, |cols| {
@@ -1675,20 +1764,22 @@ impl SheetApp {
                 ui.checkbox(&mut self.dialogs.cell_sheet.ps_transpose, "转置（行列互换）");
             });
 
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if ui_kit::secondary_button(ui, "粘贴链接").clicked() {
-                    link = true;
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui_kit::footer_split(
+                ui,
+                |ui| {
+                    if ui_kit::secondary_button(ui, "粘贴链接").clicked() {
+                        link = true;
+                    }
+                },
+                |ui| {
                     if ui_kit::secondary_button(ui, "取消").clicked() {
                         close = true;
                     }
                     if ui_kit::primary_button(ui, "确定").clicked() {
                         apply = true;
                     }
-                });
-            });
+                },
+            );
         });
 
         if link {
@@ -2683,7 +2774,7 @@ impl SheetApp {
         let mut apply = false;
         let mut close = false;
         ui_kit::window(ctx, "序列", 370.0).open(&mut open).show(ctx, |ui| {
-            ui.set_width(340.0);
+            ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(RichText::new("序列产生在").font(ui_kit::bold(ui_kit::T_BODY)));
@@ -2711,19 +2802,19 @@ impl SheetApp {
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label("步长值:");
-                ui.add(egui::TextEdit::singleline(&mut st.step).desired_width(80.0));
+                let step_resp = ui.add(egui::TextEdit::singleline(&mut st.step).desired_width(80.0));
+                ui_kit::autofocus(ui, &step_resp);
                 ui.add_space(12.0);
                 ui.label("终止值:");
                 ui.add(egui::TextEdit::singleline(&mut st.stop).desired_width(90.0).hint_text("可选"));
             });
-            ui_kit::footer(ui, |ui| {
-                if ui_kit::primary_button(ui, "确定").clicked() {
-                    apply = true;
-                }
-                if ui_kit::secondary_button(ui, "取消").clicked() {
-                    close = true;
-                }
-            });
+            let (ok, canc) = ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+            if ok {
+                apply = true;
+            }
+            if canc {
+                close = true;
+            }
         });
         if apply {
             self.apply_fill_series(&st);
@@ -3366,15 +3457,15 @@ impl SheetApp {
 
         let pal = crate::theme::palette();
         ui_kit::window(ctx, "定位", 460.0).open(&mut open).show(ctx, |ui| {
-            ui.set_width(430.0);
+            ui.set_width(ui.available_width());
 
             // 1) 引用位置输入区（首帧自动聚焦并全选，打字即覆盖，回车直接跳转）
             ui.horizontal(|ui| {
-                ui.label(RichText::new("引用位置:").size(12.5).strong());
+                ui.label(RichText::new("引用位置:").size(ui_kit::T_BODY).strong());
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut st.target_ref)
                         .id(ref_id)
-                        .desired_width(340.0)
+                        .desired_width(ui.available_width().max(140.0))
                         .hint_text("如 B12、A1:D20,F1:F20、Sheet2!A1、R5C3 或名称/表名"),
                 );
                 if st.focus_ref {
@@ -3401,7 +3492,7 @@ impl SheetApp {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new("定位历史 / 名称 / 表格（单击填入，双击直接跳转）:")
-                        .size(11.5)
+                        .size(ui_kit::T_SMALL)
                         .color(pal.text_weak),
                 );
                 egui::ScrollArea::vertical()
@@ -3432,7 +3523,7 @@ impl SheetApp {
 
             // 2) WPS 风格同屏「定位条件」：无需切页签，单击选中、双击直接定位
             ui.horizontal(|ui| {
-                ui.label(RichText::new("定位条件").size(12.5).strong());
+                ui.label(RichText::new("定位条件").size(ui_kit::T_BODY).strong());
                 let hint = if st.tab == 1 {
                     format!("当前回车将定位「{}」（双击条件可直接定位）", st.special.label())
                 } else {
@@ -3522,23 +3613,22 @@ impl SheetApp {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(&st.err)
-                        .size(11.5)
-                        .color(Color32::from_rgb(192, 0, 0)),
+                        .size(ui_kit::T_SMALL)
+                        .color(pal.err_fg),
                 );
             }
 
-            ui_kit::footer(ui, |ui| {
-                if ui_kit::primary_button(ui, "定位").clicked() {
-                    if st.tab == 0 {
-                        exec_ref = true;
-                    } else {
-                        exec_special = Some(st.special);
-                    }
+            let (ok, canc) = ui_kit::footer_ok_cancel(ui, "定位", true, "取消");
+            if ok {
+                if st.tab == 0 {
+                    exec_ref = true;
+                } else {
+                    exec_special = Some(st.special);
                 }
-                if ui_kit::secondary_button(ui, "取消").clicked() {
-                    close = true;
-                }
-            });
+            }
+            if canc {
+                close = true;
+            }
         });
 
         if enter_pressed && !exec_ref && exec_special.is_none() {
@@ -3605,7 +3695,7 @@ impl SheetApp {
         let cur_txt = if is_text_op {
             self.wb.display_cell(self.sheet_idx, r, c)
         } else {
-            self.wb.sheet(self.sheet_idx).value(r, c).display()
+            sheetcore::style::format_value(&self.wb.sheet(self.sheet_idx).value(r, c), "")
         };
         let v1 = if cur_txt.is_empty() {
             match op {
@@ -3785,17 +3875,17 @@ impl SheetApp {
         };
 
         ui_kit::window(ctx, &title, 440.0).open(&mut open).show(ctx, |ui| {
-            ui.set_width(410.0);
+            ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label("规则类型:");
-                egui::ComboBox::from_id_salt("cf_rule_op_combo")
-                    .selected_text(st.op.title())
-                    .width(240.0)
-                    .show_ui(ui, |ui| {
-                        for op in CfRuleOp::ALL {
-                            ui.selectable_value(&mut st.op, op, op.title());
+                let _ = ui_kit::combo_box_custom(ui, "cf_rule_op_combo", st.op.title(), 240.0, |ui, close| {
+                    for op in CfRuleOp::ALL {
+                        if ui_kit::combo_option_row(ui, op.title(), st.op == op, 228.0).clicked() {
+                            st.op = op;
+                            *close = true;
                         }
-                    });
+                    }
+                });
             });
             ui.horizontal(|ui| {
                 ui.label("应用区域:");
@@ -3812,14 +3902,16 @@ impl SheetApp {
                 | CfRuleOp::NotEqual => {
                     ui.horizontal(|ui| {
                         ui.label("条件值/引用:");
-                        ui.add(egui::TextEdit::singleline(&mut st.v1).desired_width(180.0));
+                        let r = ui.add(egui::TextEdit::singleline(&mut st.v1).desired_width(180.0));
+                        ui_kit::autofocus(ui, &r);
                     });
                     ui.label(RichText::new("支持数字、带引号文本或单元格引用（如 =$B$1）").weak().small());
                 }
                 CfRuleOp::Between | CfRuleOp::NotBetween => {
                     ui.horizontal(|ui| {
                         ui.label("下限:");
-                        ui.add(egui::TextEdit::singleline(&mut st.v1).desired_width(110.0));
+                        let r = ui.add(egui::TextEdit::singleline(&mut st.v1).desired_width(110.0));
+                        ui_kit::autofocus(ui, &r);
                         ui.label("上限:");
                         ui.add(egui::TextEdit::singleline(&mut st.v2).desired_width(110.0));
                     });
@@ -3830,20 +3922,21 @@ impl SheetApp {
                 | CfRuleOp::TextEndsWith => {
                     ui.horizontal(|ui| {
                         ui.label("匹配文本:");
-                        ui.add(egui::TextEdit::singleline(&mut st.v1).desired_width(220.0));
+                        let r = ui.add(egui::TextEdit::singleline(&mut st.v1).desired_width(220.0));
+                        ui_kit::autofocus(ui, &r);
                     });
                 }
                 CfRuleOp::TimePeriod => {
                     ui.horizontal(|ui| {
                         ui.label("发生日期:");
-                        egui::ComboBox::from_id_salt("cf_time_period_combo")
-                            .selected_text(st.period.label())
-                            .width(160.0)
-                            .show_ui(ui, |ui| {
-                                for p in sheetcore::cf::TimePeriod::ALL {
-                                    ui.selectable_value(&mut st.period, p, p.label());
+                        let _ = ui_kit::combo_box_custom(ui, "cf_time_period_combo", st.period.label(), 168.0, |ui, close| {
+                            for p in sheetcore::cf::TimePeriod::ALL {
+                                if ui_kit::combo_option_row(ui, p.label(), st.period == p, 156.0).clicked() {
+                                    st.period = p;
+                                    *close = true;
                                 }
-                            });
+                            }
+                        });
                     });
                 }
                 CfRuleOp::TopN | CfRuleOp::BottomN => {
@@ -3856,7 +3949,8 @@ impl SheetApp {
                 CfRuleOp::Formula => {
                     ui.horizontal(|ui| {
                         ui.label("公式:");
-                        ui.add(egui::TextEdit::singleline(&mut st.v1).desired_width(280.0));
+                        let r = ui.add(egui::TextEdit::singleline(&mut st.v1).desired_width(280.0));
+                        ui_kit::autofocus(ui, &r);
                     });
                     ui.label(
                         RichText::new("相对区域左上角书写，返回 TRUE 时命中（例如 =$B2>1000 或 =MOD(ROW(),2)=0）")
@@ -3910,23 +4004,24 @@ impl SheetApp {
                 CfRuleOp::IconSet => {
                     ui.horizontal(|ui| {
                         ui.label("图标样式:");
-                        egui::ComboBox::from_id_salt("cf_icon_set_combo")
-                            .selected_text(&st.icon_set)
-                            .width(180.0)
-                            .show_ui(ui, |ui| {
-                                for s in [
-                                    "3TrafficLights1",
-                                    "3Arrows",
-                                    "5Arrows",
-                                    "3Flags",
-                                    "3Symbols",
-                                    "4Rating",
-                                    "5Rating",
-                                    "5Quarters",
-                                ] {
-                                    ui.selectable_value(&mut st.icon_set, s.to_string(), s);
+                        let cur_icon_label = cf_icon_set_label(&st.icon_set).to_string();
+                        let _ = ui_kit::combo_box_custom(ui, "cf_icon_set_combo", &cur_icon_label, 196.0, |ui, close| {
+                            for s in [
+                                "3TrafficLights1",
+                                "3Arrows",
+                                "5Arrows",
+                                "3Flags",
+                                "3Symbols",
+                                "4Rating",
+                                "5Rating",
+                                "5Quarters",
+                            ] {
+                                if ui_kit::combo_option_row(ui, cf_icon_set_label(s), st.icon_set == s, 184.0).clicked() {
+                                    st.icon_set = s.to_string();
+                                    *close = true;
                                 }
-                            });
+                            }
+                        });
                     });
                     ui.checkbox(&mut st.icon_reverse, "反转图标次序");
                     let mut hide_val = !st.icon_show_value;
@@ -3955,16 +4050,15 @@ impl SheetApp {
                     ui.checkbox(&mut st.italic, "斜体");
                 });
             }
-            ui.checkbox(&mut st.stop, "如果为真则停止 (stopIfTrue)");
+            ui.checkbox(&mut st.stop, "命中此规则后停止后续规则");
 
-            ui_kit::footer(ui, |ui| {
-                if ui_kit::primary_button(ui, "确定").clicked() {
-                    apply = true;
-                }
-                if ui_kit::secondary_button(ui, "取消").clicked() {
-                    close = true;
-                }
-            });
+            let (ok, canc) = ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+            if ok {
+                apply = true;
+            }
+            if canc {
+                close = true;
+            }
         });
 
         if apply {
@@ -4185,13 +4279,13 @@ impl SheetApp {
             return;
         };
         let (r1, c1, r2, c2) = t.range;
-        let style_name = match theme {
-            "TableThemeGreen" => "TableStyleMedium7",
-            "TableThemeOrange" => "TableStyleMedium3",
-            "TableThemeGray" => "TableStyleMedium1",
-            "TableThemeNavy" => "TableStyleMedium9",
-            "TableThemeForest" => "TableStyleDark4",
-            _ => "TableStyleMedium2",
+        let (style_name, style_label) = match theme {
+            "TableThemeGreen" => ("TableStyleMedium7", "中度清新绿"),
+            "TableThemeOrange" => ("TableStyleMedium3", "中度活力橙"),
+            "TableThemeGray" => ("TableStyleMedium1", "中度经典灰"),
+            "TableThemeNavy" => ("TableStyleMedium9", "中度深海蓝"),
+            "TableThemeForest" => ("TableStyleDark4", "深色森林绿"),
+            _ => ("TableStyleMedium2", "中度商务蓝"),
         };
         let (hdr_fill, hdr_fg, stripe_even, stripe_odd, border_col) =
             sheetcore::table::table_style_palette(style_name);
@@ -4245,7 +4339,7 @@ impl SheetApp {
         });
         self.sel = prev_sel.0;
         self.sel_end = prev_sel.1;
-        self.status = format!("已套用表格样式（{style_name}）");
+        self.status = format!("已套用表格样式（{style_label}）");
     }
 
     pub(crate) fn apply_wps_cell_style(&mut self, id: &str) {

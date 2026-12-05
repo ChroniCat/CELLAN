@@ -855,9 +855,9 @@ pub(crate) fn ref_spans(buf: &str) -> Vec<(usize, usize, usize)> {
     out
 }
 
-/// 引用配色（Excel 习惯的多引用颜色循环）。
-pub(crate) fn ref_color(idx: usize) -> egui::Color32 {
-    const PALETTE: [egui::Color32; 6] = [
+/// 主题感知的引用配色（亮色沿用 Excel 经典多引用循环；暗色与高对比度使用高亮度高对比色）。
+pub(crate) fn ref_color_for_theme(idx: usize, theme: crate::theme::AppTheme) -> egui::Color32 {
+    const LIGHT_PALETTE: [egui::Color32; 6] = [
         egui::Color32::from_rgb(31, 111, 208),
         egui::Color32::from_rgb(26, 138, 59),
         egui::Color32::from_rgb(138, 63, 176),
@@ -865,7 +865,33 @@ pub(crate) fn ref_color(idx: usize) -> egui::Color32 {
         egui::Color32::from_rgb(201, 55, 86),
         egui::Color32::from_rgb(14, 138, 148),
     ];
-    PALETTE[idx % PALETTE.len()]
+    const DARK_PALETTE: [egui::Color32; 6] = [
+        egui::Color32::from_rgb(96, 165, 250),
+        egui::Color32::from_rgb(74, 222, 128),
+        egui::Color32::from_rgb(192, 132, 252),
+        egui::Color32::from_rgb(251, 191, 36),
+        egui::Color32::from_rgb(251, 113, 133),
+        egui::Color32::from_rgb(34, 211, 238),
+    ];
+    const HIGH_CONTRAST_PALETTE: [egui::Color32; 6] = [
+        egui::Color32::from_rgb(110, 210, 255),
+        egui::Color32::from_rgb(95, 255, 145),
+        egui::Color32::from_rgb(230, 150, 255),
+        egui::Color32::from_rgb(255, 225, 70),
+        egui::Color32::from_rgb(255, 120, 145),
+        egui::Color32::from_rgb(90, 255, 255),
+    ];
+    let pal = match theme {
+        crate::theme::AppTheme::Dark => &DARK_PALETTE,
+        crate::theme::AppTheme::HighContrast => &HIGH_CONTRAST_PALETTE,
+        crate::theme::AppTheme::Light | crate::theme::AppTheme::EyeCare => &LIGHT_PALETTE,
+    };
+    pal[idx % pal.len()]
+}
+
+/// 引用配色（按当前主题自动适配 Excel 习惯的多引用颜色循环）。
+pub(crate) fn ref_color(idx: usize) -> egui::Color32 {
+    ref_color_for_theme(idx, crate::theme::current_theme())
 }
 
 /// 解析引用尾部（`A1`、`$A$1:$C$10`、`A:C`、`$2:$5`）为 `(r1, c1, r2, c2)`。
@@ -1746,4 +1772,26 @@ fn cross_workbook_ref_formatting_replacement_f4_and_highlights() {
     assert_eq!(hi[1].0, (1, 2, 49, 2));
     assert_eq!(&expr[hi[1].1..hi[1].2], "'[货柜跟踪表.xlsx]Sheet1'!$C$2:$C$50");
     assert!(foreign_ref_highlights(expr, "Sheet2", |b| b.eq_ignore_ascii_case("货柜跟踪表.xlsx")).is_empty());
+}
+
+#[test]
+fn ref_color_for_theme_uses_bright_high_contrast_hues_on_dark_themes() {
+    use crate::theme::AppTheme;
+    let luma = |c: egui::Color32| {
+        0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32
+    };
+    for idx in 0..6 {
+        let light = ref_color_for_theme(idx, AppTheme::Light);
+        let dark = ref_color_for_theme(idx, AppTheme::Dark);
+        let hc = ref_color_for_theme(idx, AppTheme::HighContrast);
+        assert_ne!(light, dark, "dark theme ref color {idx} must be brighter than light palette");
+        assert!(
+            luma(dark) >= 135.0,
+            "dark theme ref color {idx} ({dark:?}) must stay luminous on dark grid"
+        );
+        assert!(
+            luma(hc) >= 150.0,
+            "high-contrast ref color {idx} ({hc:?}) must stay vivid on black grid"
+        );
+    }
 }

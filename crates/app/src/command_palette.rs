@@ -92,15 +92,10 @@ pub(crate) fn show_with_usage(
                 .fill(pal.dialog_bg)
                 .stroke(Stroke::new(1.0_f32, pal.card_border))
                 .corner_radius(10)
-                .shadow(egui::epaint::Shadow {
-                    offset: [0, 8],
-                    blur: 20,
-                    spread: 0,
-                    color: Color32::from_black_alpha(36),
-                })
+                .shadow(ui_kit::card_shadow(pal, 20, 8))
                 .inner_margin(egui::Margin::same(12))
                 .show(ui, |ui| {
-                    ui.set_width((pw - 26.0).max(1.0));
+                    ui.set_width((pw - 24.0).max(1.0));
                     let (field, _) = ui.allocate_exact_size(
                         Vec2::new(ui.available_width(), 36.0),
                         Sense::hover(),
@@ -159,7 +154,7 @@ pub(crate) fn show_with_usage(
 
                     // Read the query after TextEdit consumes this frame's text, including IME commits.
                     let mut hits = palette::filter(state.entries, state.query);
-                    cmdusage::rank(&mut hits, usage);
+                    palette::rank_entries(&mut hits, state.query, usage);
                     let down = ctx.input(|i| i.key_pressed(Key::ArrowDown));
                     let up = ctx.input(|i| i.key_pressed(Key::ArrowUp));
                     if down || up {
@@ -206,10 +201,15 @@ pub(crate) fn show_with_usage(
                         });
                         ui.add_space(14.0);
                     } else {
-                        let height =
-                            (screen.bottom() - ui.cursor().top() - 28.0).clamp(1.0, 320.0);
                         let row_height = 30.0;
-                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let row_gap = 2.0;
+                        let stride = row_height + row_gap;
+                        let avail_h = (screen.bottom() - ui.cursor().top() - 28.0).clamp(stride, 320.0);
+                        let visible_rows = (avail_h / stride).floor().max(1.0);
+                        let height = (visible_rows * stride - row_gap).max(row_height);
+                        ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing.y = row_gap;
+                        ui_kit::style_list_scrollbar(ui);
                         let mut list = egui::ScrollArea::vertical()
                             .id_salt("command_results")
                             .max_height(height)
@@ -236,12 +236,13 @@ pub(crate) fn show_with_usage(
                             let is_hc = pal.theme == theme::AppTheme::HighContrast;
                             let (selected_fill, selected_ink) =
                                 ui_kit::active_dialog_tab_colors(pal);
+                            let sb_pad = if hits.len() as f32 > visible_rows { 12.0 } else { 4.0 };
                             for index in rows {
                                 let entry = &hits[index];
                                 let selected = index == *state.selected_idx;
                                 let path = entry.path();
                                 let (rect, resp) = ui.allocate_exact_size(
-                                    Vec2::new(ui.available_width(), row_height),
+                                    Vec2::new((ui.available_width() - sb_pad).max(120.0), row_height),
                                     Sense::click(),
                                 );
                                 let row_hov = ui_kit::anim_hover(
@@ -257,6 +258,50 @@ pub(crate) fn show_with_usage(
                                 if row_bg != Color32::TRANSPARENT {
                                     ui.painter().rect_filled(rect, 5.0, row_bg);
                                 }
+                                // 左侧命令图标（与功能区保持一致）
+                                let icon_cx = rect.left() + 16.0;
+                                if let Some(ic) = entry.icon {
+                                    ui_icons::draw_excel(
+                                        ui.painter(),
+                                        Rect::from_center_size(egui::pos2(icon_cx, rect.center().y), Vec2::splat(15.0)),
+                                        ic,
+                                        if selected { selected_ink } else { pal.text },
+                                        true,
+                                    );
+                                } else {
+                                    ui.painter().circle_filled(
+                                        egui::pos2(icon_cx, rect.center().y),
+                                        2.5,
+                                        pal.text_muted,
+                                    );
+                                }
+                                let mut right_edge = rect.right() - 8.0;
+                                // 右侧快捷键胶囊
+                                if !entry.shortcut.is_empty() {
+                                    let sc_font = FontId::proportional(10.0);
+                                    let sc_g = ui.painter().layout_no_wrap(
+                                        entry.shortcut.to_owned(),
+                                        sc_font,
+                                        pal.text_weak,
+                                    );
+                                    let sc_w = sc_g.size().x + 10.0;
+                                    let sc_r = Rect::from_min_size(
+                                        egui::pos2(right_edge - sc_w, rect.center().y - 9.0),
+                                        Vec2::new(sc_w, 18.0),
+                                    );
+                                    ui.painter().rect(
+                                        sc_r,
+                                        4.0,
+                                        pal.page_bg,
+                                        Stroke::new(1.0_f32, pal.card_border),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    let sc_pos = egui::Align2::CENTER_CENTER
+                                        .anchor_size(sc_r.center(), sc_g.size())
+                                        .min;
+                                    ui.painter().galley(sc_pos, sc_g, pal.text_weak);
+                                    right_edge = sc_r.left() - 8.0;
+                                }
                                 let path_font = FontId::proportional(11.0);
                                 let path_width = ui
                                     .painter()
@@ -267,11 +312,15 @@ pub(crate) fn show_with_usage(
                                     )
                                     .size()
                                     .x
-                                    .min(rect.width() * 0.43);
-                                let mut path_rect = rect.shrink2(Vec2::new(9.0, 0.0));
-                                path_rect.min.x = path_rect.right() - path_width;
-                                let mut label_rect = rect.shrink2(Vec2::new(12.0, 0.0));
-                                label_rect.max.x = path_rect.left() - 10.0;
+                                    .min(rect.width() * 0.36);
+                                let path_rect = Rect::from_min_max(
+                                    egui::pos2((right_edge - path_width).max(rect.left() + 80.0), rect.top()),
+                                    egui::pos2(right_edge, rect.bottom()),
+                                );
+                                let label_rect = Rect::from_min_max(
+                                    egui::pos2(rect.left() + 30.0, rect.top()),
+                                    egui::pos2((path_rect.left() - 10.0).max(rect.left() + 60.0), rect.bottom()),
+                                );
                                 paint_fitted_label(
                                     ui.painter(),
                                     label_rect,
@@ -306,6 +355,7 @@ pub(crate) fn show_with_usage(
                                     run = Some(entry.action.clone());
                                 }
                             }
+                        });
                         });
                     }
                     if run.is_none() && submit {
@@ -345,12 +395,18 @@ mod tests {
                 label: "升序排序".into(),
                 group: "排序和筛选".into(),
                 tab: "数据".into(),
+                icon: None,
+                shortcut: String::new(),
+                order: 0,
             },
             palette::Entry {
                 action: "InsertPivot".into(),
                 label: "数据透视表".into(),
                 group: "表格".into(),
                 tab: "插入".into(),
+                icon: None,
+                shortcut: String::new(),
+                order: 1,
             },
         ]
     }

@@ -41,6 +41,7 @@ pub(crate) struct GridHitSnapshot {
 /// 表头按行、起始列排序，绘制可见单元格时无需逐个遍历工作表中的所有表格。
 struct FilterHeaders {
     ranges: Vec<CellRect>,
+    active_cols: Vec<(u32, u32)>,
     fingerprint: Option<(CellRect, u64)>,
 }
 
@@ -48,14 +49,37 @@ impl FilterHeaders {
     fn new(sheet: &sheetcore::Sheet) -> Self {
         use std::hash::{Hash, Hasher};
         let mut ranges = Vec::new();
+        let mut active_cols = Vec::new();
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         for filter in sheet.filters() {
             ranges.push(filter.range);
+            let hr = filter.range.0;
+            for &col in filter
+                .allows
+                .keys()
+                .chain(filter.criteria.keys())
+                .chain(filter.date_groups.keys())
+                .chain(filter.color_filters.keys())
+                .chain(filter.multi_color_filters.keys())
+                .chain(filter.top_filters.keys())
+                .chain(filter.dynamic_filters.keys())
+            {
+                if col >= filter.range.1 && col <= filter.range.3 && filter.has_col(col) {
+                    active_cols.push((hr, col));
+                }
+            }
             grid_render_cache::filter_fingerprint(Some(filter)).hash(&mut hash);
         }
         ranges.sort_unstable();
+        active_cols.sort_unstable();
+        active_cols.dedup();
         let fingerprint = ranges.first().map(|&range| (range, hash.finish()));
-        Self { ranges, fingerprint }
+        Self { ranges, active_cols, fingerprint }
+    }
+
+    #[inline]
+    fn is_active(&self, row: u32, col: u32) -> bool {
+        !self.active_cols.is_empty() && self.active_cols.binary_search(&(row, col)).is_ok()
     }
 
     fn at(&self, row: u32, col: u32) -> Option<CellRect> {
@@ -436,8 +460,6 @@ impl SheetApp {
         let (resp, painter) = ui.allocate_painter(avail, pane_sense);
         let origin = resp.rect.min;
         self.interaction.last_pane = origin;
-        // UI-24：把活动单元格发布到可访问树（Narrator/UIA 读「A1、金额、已选中」）
-        self.publish_grid_a11y(ctx, &resp);
         // 视图 → 标题：关掉列标/行号后表头占 0 像素，网格从左上角开始
         // 列/行分级大纲轨道：有分级组合且开启分级符号时，在列标上方/行号左侧开辟独立大纲区
         let outline = self.outline_groups();
@@ -694,6 +716,8 @@ impl SheetApp {
             outline_metrics.row_gutter_w,
             outline_metrics.col_gutter_h,
         ));
+        // UI-24：把活动单元格（含精确屏幕矩形与格式化文本）发布到可访问树（Narrator/UIA）
+        self.publish_grid_a11y(ctx, &resp, &view);
         let surface = GridSurface { view: &view, response: &resp, painter: &painter, readonly };
         if self.workspace.detached_canvas && (resp.clicked() || resp.double_clicked())
             && let Some(p) = resp.interact_pointer_pos() && p.x >= origin.x+head_w && p.y >= origin.y+hh {
@@ -1062,33 +1086,6 @@ impl SheetApp {
                 theme::palette().grid_bg,
             );
         }
-        // 聚光灯（阅读模式）十字交叉高亮条（在单元格内容与选区底色之下绘制）
-        if self.app.prefs.spotlight {
-            let grid_area = Rect::from_min_max(
-                egui::pos2(origin.x + head_w, origin.y + hh),
-                resp.rect.max,
-            );
-            let pt = painter.with_clip_rect(grid_area.intersect(painter.clip_rect()));
-            let spot_col = Color32::from_rgba_unmultiplied(16, 124, 65, 22);
-            let ry0 = view.y.position(self.sel.0);
-            let rh = rows.size(self.sel.0);
-            if rh > 0.5 && ry0 + rh > origin.y + hh && ry0 < origin.y + avail.y {
-                pt.rect_filled(
-                    Rect::from_min_max(egui::pos2(origin.x + head_w, ry0), egui::pos2(origin.x + avail.x, ry0 + rh)),
-                    0.0,
-                    spot_col,
-                );
-            }
-            let cx0 = view.x.position(self.sel.1);
-            let cw = cols.size(self.sel.1);
-            if cw > 0.5 && cx0 + cw > origin.x + head_w && cx0 < origin.x + avail.x {
-                pt.rect_filled(
-                    Rect::from_min_max(egui::pos2(cx0, origin.y + hh), egui::pos2(cx0 + cw, origin.y + avail.y)),
-                    0.0,
-                    spot_col,
-                );
-            }
-        }
         let has_notes = !self.wb.sheet(self.sheet_idx).notes.is_empty();
         // 选区用主题色轻染，活动格所在合并块保持原有底色。
         // 画在格子之前，文字才不会被压暗；冻结带用固定坐标，正文用滚动坐标。
@@ -1214,6 +1211,8 @@ impl SheetApp {
                 tables_fp: grid_render_cache::tables_fingerprint(&sh.tables),
                 pivots_fp,
                 sparklines_len: sh.sparklines.len(),
+                theme: theme::current_theme() as u8,
+                filter_fp: filter_headers.fingerprint,
             }
         };
         let vp_key = {
@@ -1290,7 +1289,7 @@ impl SheetApp {
                             } else {
                                 rect
                             };
-                            Self::draw_filter_funnel(&painter, arrow_rect);
+                            Self::draw_filter_funnel(&body_painter, arrow_rect, filter_headers.is_active(fr1, mc1));
                             dump.push(format!("filter-arrow ({},{})", fr1, mc1));
                         }
                     }
@@ -1326,7 +1325,7 @@ impl SheetApp {
                                     let mw = (cols.pos(mc2 + 1) - cols.pos(mc1)).max(cw);
                                     Rect::from_min_size(egui::pos2(x, y), Vec2::new(mw, rh))
                                 };
-                                Self::draw_filter_funnel(&painter, arrow_rect);
+                                Self::draw_filter_funnel(&body_painter, arrow_rect, filter_headers.is_active(r, c));
                                 dump.push(format!("filter-arrow ({},{})", r, c));
                             }
                             continue;
@@ -1340,20 +1339,22 @@ impl SheetApp {
                     self.paint_cell(&body_painter, rect, r, c, cell_note, cf_map.get(&(r, c)), true, &mut dump);
                     if let Some((fr1, fc1, _, fc2)) = filter_range {
                         if r == fr1 && c >= fc1 && c <= fc2 {
-                            Self::draw_filter_funnel(&painter, if split_horiz { cell_rect } else { rect });
+                            Self::draw_filter_funnel(&body_painter, if split_horiz { cell_rect } else { rect }, filter_headers.is_active(r, c));
                             dump.push(format!("filter-arrow ({},{})", r, c));
                         }
                     }
                 }
             }
+            let tbl_border = grid_pal.accent;
+            let tbl_hdr_sep = if grid_pal.theme.is_dark() { grid_pal.card_border } else { grid_pal.grid_bg };
             for t in &self.wb.sheet(si).tables {
                 let (r1, c1, r2, c2) = t.range;
                 let tr = Rect::from_min_max(egui::pos2(view.x.body(c1), view.y.body(r1)), egui::pos2(view.x.body(c2 + 1), view.y.body(r2 + 1)));
-                if tr.intersects(resp.rect) && tr.width() > 0.0 && tr.height() > 0.0 {
-                    painter.rect_stroke(tr, 0.0, Stroke::new(1.0, Color32::from_rgb(33, 122, 76)), egui::StrokeKind::Inside);
+                if tr.intersects(body_clip) && tr.width() > 0.0 && tr.height() > 0.0 {
+                    body_painter.rect_stroke(tr, 0.0, Stroke::new(1.0, tbl_border), egui::StrokeKind::Inside);
                     if t.header_row {
                         let y = view.y.body(r1 + 1);
-                        painter.line_segment([egui::pos2(tr.left(), y), egui::pos2(tr.right(), y)], Stroke::new(1.0, Color32::WHITE));
+                        body_painter.line_segment([egui::pos2(tr.left(), y), egui::pos2(tr.right(), y)], Stroke::new(1.0, tbl_hdr_sep));
                     }
                 }
             }
@@ -1429,7 +1430,7 @@ impl SheetApp {
                                 } else {
                                     rect
                                 };
-                                Self::record_filter_funnel(&mut text_rec, painter.clip_rect(), arrow_rect);
+                                Self::record_filter_funnel(&mut text_rec, body_clip, arrow_rect, filter_headers.is_active(fr1, mc1));
                             }
                         }
                     }
@@ -1453,6 +1454,7 @@ impl SheetApp {
                         if let Some((mr1, mc1, mr2, mc2)) = self.caches.cf_inputs.merges.at(r, c) {
                             split_horiz = Self::filter_splits_horiz_merge(mc1, mc2, filter_range);
                             if (r, c) != (mr1, mc1) {
+                                Self::record_merged_slave_borders(&rc, cell_rect, r, c, (mr1, mc1, mr2, mc2), &mut border_builder);
                                 if (c == mc1 || split_horiz)
                                     && let Some((fr1, fc1, _, fc2)) = filter_range
                                     && r == fr1
@@ -1466,8 +1468,9 @@ impl SheetApp {
                                     };
                                     Self::record_filter_funnel(
                                         &mut text_rec,
-                                        painter.clip_rect(),
+                                        body_clip,
                                         arrow_rect,
+                                        filter_headers.is_active(r, c),
                                     );
                                 }
                                 continue;
@@ -1493,8 +1496,9 @@ impl SheetApp {
                             if r == fr1 && c >= fc1 && c <= fc2 {
                                 Self::record_filter_funnel(
                                     &mut text_rec,
-                                    painter.clip_rect(),
+                                    body_clip,
                                     if split_horiz { cell_rect } else { rect },
+                                    filter_headers.is_active(r, c),
                                 );
                             }
                         }
@@ -1507,27 +1511,28 @@ impl SheetApp {
                 if let Some(bmesh) = border_builder.finish() {
                     body_rec.push(body_clip, egui::Shape::Mesh(bmesh));
                 }
-                let root_clip = painter.clip_rect();
+                let tbl_border = grid_pal.accent;
+                let tbl_hdr_sep = if grid_pal.theme.is_dark() { grid_pal.card_border } else { grid_pal.grid_bg };
                 for t in &self.wb.sheet(si).tables {
                     let (r1, c1, r2, c2) = t.range;
                     let tr = Rect::from_min_max(egui::pos2(view.x.body(c1), view.y.body(r1)), egui::pos2(view.x.body(c2 + 1), view.y.body(r2 + 1)));
-                    if tr.intersects(resp.rect) && tr.width() > 0.0 && tr.height() > 0.0 {
+                    if tr.intersects(body_clip) && tr.width() > 0.0 && tr.height() > 0.0 {
                         body_rec.push(
-                            root_clip,
+                            body_clip,
                             egui::Shape::rect_stroke(
                                 tr,
                                 0.0,
-                                Stroke::new(1.0, Color32::from_rgb(33, 122, 76)),
+                                Stroke::new(1.0, tbl_border),
                                 egui::StrokeKind::Inside,
                             ),
                         );
                         if t.header_row {
                             let y = view.y.body(r1 + 1);
                             body_rec.push(
-                                root_clip,
+                                body_clip,
                                 egui::Shape::line_segment(
                                     [egui::pos2(tr.left(), y), egui::pos2(tr.right(), y)],
-                                    Stroke::new(1.0, Color32::WHITE),
+                                    Stroke::new(1.0, tbl_hdr_sep),
                                 ),
                             );
                         }
@@ -1572,6 +1577,86 @@ impl SheetApp {
             }
         }
 
+        // 聚光灯（阅读模式）十字交叉高亮条：在正文与冻结单元格底色之上统一叠加，
+        // 跨越合并单元格并拆为左/右/上/下 4 臂避免活动格自身双重 alpha 叠暗。
+        if self.app.prefs.spotlight {
+            let grid_area = Rect::from_min_max(
+                egui::pos2(origin.x + head_w, origin.y + hh),
+                resp.rect.max,
+            )
+            .intersect(painter.clip_rect());
+            if grid_area.width() > 0.0 && grid_area.height() > 0.0 {
+                let pt = painter.with_clip_rect(grid_area);
+                let alpha = match grid_pal.theme {
+                    theme::AppTheme::HighContrast => 0.20,
+                    theme::AppTheme::Dark => 0.16,
+                    _ => 0.11,
+                };
+                let spot_col = grid_pal.accent.gamma_multiply(alpha);
+                let (ar1, ac1, ar2, ac2) = self
+                    .caches.cf_inputs
+                    .merges
+                    .at(self.sel.0, self.sel.1)
+                    .unwrap_or((self.sel.0, self.sel.1, self.sel.0, self.sel.1));
+                let ry_min_clip = if !is_split && fy > 0 && ar1 >= fy { body_y } else { grid_area.top() };
+                let cx_min_clip = if !is_split && fx > 0 && ac1 >= fx { body_x } else { grid_area.left() };
+                let ry0_c = view.y.position(ar1).max(ry_min_clip);
+                let ry1_c = view.y.end_position(ar2).min(grid_area.bottom());
+                let cx0_c = view.x.position(ac1).max(cx_min_clip);
+                let cx1_c = view.x.end_position(ac2).min(grid_area.right());
+                let row_vis = ry1_c > ry0_c + 0.5;
+                let col_vis = cx1_c > cx0_c + 0.5;
+                if row_vis {
+                    if col_vis {
+                        if cx0_c > grid_area.left() {
+                            pt.rect_filled(
+                                Rect::from_min_max(egui::pos2(grid_area.left(), ry0_c), egui::pos2(cx0_c, ry1_c)),
+                                0.0,
+                                spot_col,
+                            );
+                        }
+                        if cx1_c < grid_area.right() {
+                            pt.rect_filled(
+                                Rect::from_min_max(egui::pos2(cx1_c, ry0_c), egui::pos2(grid_area.right(), ry1_c)),
+                                0.0,
+                                spot_col,
+                            );
+                        }
+                    } else {
+                        pt.rect_filled(
+                            Rect::from_min_max(egui::pos2(grid_area.left(), ry0_c), egui::pos2(grid_area.right(), ry1_c)),
+                            0.0,
+                            spot_col,
+                        );
+                    }
+                }
+                if col_vis {
+                    if row_vis {
+                        if ry0_c > grid_area.top() {
+                            pt.rect_filled(
+                                Rect::from_min_max(egui::pos2(cx0_c, grid_area.top()), egui::pos2(cx1_c, ry0_c)),
+                                0.0,
+                                spot_col,
+                            );
+                        }
+                        if ry1_c < grid_area.bottom() {
+                            pt.rect_filled(
+                                Rect::from_min_max(egui::pos2(cx0_c, ry1_c), egui::pos2(cx1_c, grid_area.bottom())),
+                                0.0,
+                                spot_col,
+                            );
+                        }
+                    } else {
+                        pt.rect_filled(
+                            Rect::from_min_max(egui::pos2(cx0_c, grid_area.top()), egui::pos2(cx1_c, grid_area.bottom())),
+                            0.0,
+                            spot_col,
+                        );
+                    }
+                }
+            }
+        }
+
         let chart_ui_consumed = self.draw_canvas_objects(ctx, &surface, visible, &tb_rects, viewport_hit, dumping, &mut dump);
 
         let dragging_page_break = if (self.doc.view.show_pages && !page_mode) || self.doc.view.view_mode == 2 {
@@ -1579,7 +1664,14 @@ impl SheetApp {
             let (r1, c1, _, _) = sh.page.print_area.or_else(|| sh.used_bounds()).unwrap_or_default();
             let sh_id_for_break = sh.identity;
             let breaks = self.caches.normal_page_breaks.get(sh);
-            let clip = Rect::from_min_max(egui::pos2(body_x, body_y), resp.rect.max);
+            let clip = Rect::from_min_max(egui::pos2(body_x, body_y), resp.rect.max)
+                .intersect(painter.clip_rect());
+            let pb_painter = painter.with_clip_rect(clip);
+            let pb_dash_col = if grid_pal.theme.is_dark() {
+                grid_pal.info_fg.gamma_multiply(0.75)
+            } else {
+                grid_pal.info_fg.lerp_to_gamma(grid_pal.text_muted, 0.45)
+            };
             let mut dragging_page_break = false;
             for horizontal in [false, true] {
                 let positions = if horizontal { &breaks.1 } else { &breaks.0 };
@@ -1597,15 +1689,21 @@ impl SheetApp {
                         });
                         (index, edge)
                     };
+                    let in_clip = if horizontal {
+                        edge >= clip.top() && edge <= clip.bottom()
+                    } else {
+                        edge >= clip.left() && edge <= clip.right()
+                    };
                     let pos = if horizontal { egui::pos2(clip.left(), edge) } else { egui::pos2(edge, clip.top()) };
                     let end = if horizontal { egui::pos2(clip.right(), edge) } else { egui::pos2(edge, clip.bottom()) };
-                    if !page_mode {
-                        painter.extend(egui::Shape::dashed_line(&[pos, end], Stroke::new(1., Color32::from_rgb(120,140,180)), 4., 3.));
+                    if !page_mode && in_clip {
+                        pb_painter.extend(egui::Shape::dashed_line(&[pos, end], Stroke::new(1., pb_dash_col), 4., 3.));
                     }
                     if readonly || self.chrome.dialog_modal { continue; }
                     let gap = if page_mode { PAGE_GAP } else { 0. };
                     let far = if horizontal { end + Vec2::new(0., gap) } else { end + Vec2::new(gap, 0.) };
                     let hit = Rect::from_two_pos(pos, far).expand(4.).intersect(clip);
+                    if hit.width() <= 0.0 || hit.height() <= 0.0 { continue; }
                     let id = ui.make_persistent_id(("page_break", sh_id_for_break, horizontal, index));
                     let drag = ui.interact(hit, id, Sense::drag());
                     if drag.hovered() || drag.dragged() {
@@ -1619,7 +1717,7 @@ impl SheetApp {
                     if let Some(p) = drag.interact_pointer_pos() {
                         if drag.dragged() {
                             let delta = if horizontal { Vec2::new(0., p.y - edge) } else { Vec2::new(p.x - edge, 0.) };
-                            painter.line_segment([pos + delta, end + delta], Stroke::new(2., Color32::from_rgb(37,99,235)));
+                            pb_painter.line_segment([pos + delta, end + delta], Stroke::new(2., grid_pal.info_fg));
                         }
                         if drag.drag_stopped() {
                             let target = if horizontal { view.y.index_at(p.y).max(r1.saturating_add(1)) } else { view.x.index_at(p.x).max(c1.saturating_add(1)) };
@@ -1666,6 +1764,7 @@ impl SheetApp {
                         };
                         let mut ants_mesh = egui::Mesh::default();
                         let accent = grid_pal.accent;
+                        let ants_bg = grid_pal.grid_bg;
                         let vis_pad = grid_vis.expand(12.0);
                         let hx0 = cx0.max(vis_pad.left());
                         let hx1 = cx1.min(vis_pad.right());
@@ -1677,7 +1776,7 @@ impl SheetApp {
                             }
                             mesh.add_colored_rect(
                                 Rect::from_min_max(egui::pos2(hx0, y - 1.0), egui::pos2(hx1, y + 1.0)),
-                                Color32::WHITE,
+                                ants_bg,
                             );
                             let shift = if rev { 8.0 - phase } else { phase };
                             let start_k = ((hx0 - cx0 - shift) / 8.0).floor() as i64;
@@ -1702,7 +1801,7 @@ impl SheetApp {
                             }
                             mesh.add_colored_rect(
                                 Rect::from_min_max(egui::pos2(x - 1.0, vy0), egui::pos2(x + 1.0, vy1)),
-                                Color32::WHITE,
+                                ants_bg,
                             );
                             let shift = if rev { 8.0 - phase } else { phase };
                             let start_k = ((vy0 - cy0 - shift) / 8.0).floor() as i64;
@@ -1799,7 +1898,7 @@ impl SheetApp {
                             egui::pos2(rx, ry),
                             egui::pos2(rx, ry + 8.0),
                         ],
-                        Color32::from_rgb(208, 24, 24),
+                        retained::note_triangle_color(grid_pal),
                         Stroke::NONE,
                     ));
                 }
@@ -1835,7 +1934,7 @@ impl SheetApp {
                 }
                 painter.add(egui::Shape::line(
                     pts,
-                    Stroke::new(1.5, Color32::from_rgb(214, 48, 49)),
+                    Stroke::new(1.5, grid_pal.err_fg),
                 ));
             }
         }
@@ -1891,6 +1990,8 @@ impl SheetApp {
                         ui.make_persistent_id(("fill_handle", self.sheet_idx)),
                         handle_sense,
                     );
+                    let dv_btn_rect = self.dv_arrow_rect(sel_box, sel_clip);
+                    let totals_btn_rect = self.table_totals_arrow_rect(sel_box, sel_clip);
                     let handle_blocked = self.chrome.dialog_modal
                         || self.chrome.palette_open
                         || self.chrome.file_menu_open
@@ -1900,6 +2001,8 @@ impl SheetApp {
                         || resp_h.hover_pos().is_some_and(|p| {
                             self.interaction.ctx_rects.iter().any(|r| r.contains(p))
                                 || self.pivot_ui.overlay_hit_rects.iter().any(|r| r.contains(p))
+                                || dv_btn_rect.is_some_and(|r| r.contains(p))
+                                || totals_btn_rect.is_some_and(|r| r.contains(p))
                                 || ui_kit::pointer_over_floating_window(ctx, p)
                                 || (self.editing.is_some() && pointer_over_formula_help(ctx, p))
                         });
@@ -1966,7 +2069,8 @@ impl SheetApp {
                         };
                         if let Some((pv, is_clear)) = preview {
                             if is_clear {
-                                painter.rect_filled(pv, 0.0, Color32::from_rgba_unmultiplied(148, 163, 184, 72));
+                                let tm = grid_pal.text_muted;
+                                painter.rect_filled(pv, 0.0, Color32::from_rgba_unmultiplied(tm.r(), tm.g(), tm.b(), 64));
                                 self.status = "松开鼠标清除选中尾部（按 Esc 取消）".into();
                             } else {
                                 self.status = "松开鼠标自动填充（按 Esc 取消）".into();
@@ -1974,7 +2078,7 @@ impl SheetApp {
                             painter.rect_stroke(
                                 pv,
                                 0.0,
-                                Stroke::new(1.5, if is_clear { Color32::from_rgb(100, 116, 139) } else { theme::palette().accent }),
+                                Stroke::new(1.5, if is_clear { grid_pal.text_muted } else { grid_pal.accent }),
                                 egui::StrokeKind::Inside,
                             );
                         }
@@ -2119,7 +2223,7 @@ impl SheetApp {
                         view.y.end_position(start.row.max(end.row)),
                     ),
                 );
-                let preview = Stroke::new(1.5, Color32::from_rgb(32, 120, 83));
+                let preview = Stroke::new(1.5, grid_pal.accent);
                 match start.side.filter(|&s| {
                     mode != BorderBrush::Grid
                         && ((s < 2 && start.col == end.col) || (s >= 2 && start.row == end.row))
@@ -2226,50 +2330,141 @@ impl SheetApp {
                     resp.rect.max,
                 )
                 .intersect(painter.clip_rect());
-                let ref_painter = painter.with_clip_rect(ref_clip);
-                let vis_pad = ref_clip.expand(8.0);
                 let pointer = ctx.input(|i| i.pointer.interact_pos());
                 let pointer_on_editor = pointer.is_some_and(|p| {
                     editor_hit_rect.is_some_and(|r| r.contains(p))
                 });
+                let fill_alpha = match grid_pal.theme {
+                    theme::AppTheme::HighContrast => 32,
+                    theme::AppTheme::Dark => 28,
+                    _ => 18,
+                };
+                let halo_col = grid_pal.grid_bg;
+                // 按冻结窗格将引用高亮框切分到最多 4 个象限（左上冻结角/上冻结/左冻结/正文），
+                // 防止跨冻结线错位或滚动正文引用穿透冻结表头；四角调整手柄自带主题描边光环，在深浅底色上都清晰可辨。
+                let split_ref_quads = |rr1: u32, rc1: u32, rr2: u32, rc2: u32| -> Vec<(Rect, Rect, [bool; 4])> {
+                    let mut out = Vec::with_capacity(4);
+                    let mut y_bands: [(u32, u32, bool, f32, f32); 2] = [(0, 0, false, 0.0, 0.0); 2];
+                    let mut ny = 0usize;
+                    if fy > 0 && !is_split && rr1 < fy {
+                        y_bands[ny] = (rr1, rr2.min(fy - 1), true, origin.y + hh, body_y);
+                        ny += 1;
+                    }
+                    let body_r1 = if fy > 0 && !is_split { rr1.max(fy) } else { rr1 };
+                    if body_r1 <= rr2 {
+                        let y_lo = if fy > 0 && !is_split { body_y } else { origin.y + hh };
+                        y_bands[ny] = (body_r1, rr2, false, y_lo, resp.rect.max.y);
+                        ny += 1;
+                    }
+                    let mut x_bands: [(u32, u32, bool, f32, f32); 2] = [(0, 0, false, 0.0, 0.0); 2];
+                    let mut nx = 0usize;
+                    if fx > 0 && !is_split && rc1 < fx {
+                        x_bands[nx] = (rc1, rc2.min(fx - 1), true, origin.x + head_w, body_x);
+                        nx += 1;
+                    }
+                    let body_c1 = if fx > 0 && !is_split { rc1.max(fx) } else { rc1 };
+                    if body_c1 <= rc2 {
+                        let x_lo = if fx > 0 && !is_split { body_x } else { origin.x + head_w };
+                        x_bands[nx] = (body_c1, rc2, false, x_lo, resp.rect.max.x);
+                        nx += 1;
+                    }
+                    for &(qr1, qr2, y_froz, cy0, cy1) in &y_bands[..ny] {
+                        let y0 = if y_froz { view.y.frozen(qr1) } else { view.y.body(qr1) };
+                        let y1 = if y_froz {
+                            view.y.frozen(qr2) + rows.size(qr2)
+                        } else {
+                            view.y.body(qr2) + rows.size(qr2)
+                        };
+                        for &(qc1, qc2, x_froz, cx0, cx1) in &x_bands[..nx] {
+                            let x0 = if x_froz { view.x.frozen(qc1) } else { view.x.body(qc1) };
+                            let x1 = if x_froz {
+                                view.x.frozen(qc2) + cols.size(qc2)
+                            } else {
+                                view.x.body(qc2) + cols.size(qc2)
+                            };
+                            let qclip = Rect::from_min_max(egui::pos2(cx0, cy0), egui::pos2(cx1, cy1))
+                                .intersect(ref_clip);
+                            if qclip.width() <= 0.0 || qclip.height() <= 0.0 {
+                                continue;
+                            }
+                            let qraw = Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1));
+                            if !qraw.intersects(qclip) {
+                                continue;
+                            }
+                            // outer edges: [left, right, top, bottom]
+                            let edges = [qc1 == rc1, qc2 == rc2, qr1 == rr1, qr2 == rr2];
+                            out.push((qraw, qclip, edges));
+                        }
+                    }
+                    out
+                };
                 let mut hit = None;
                 let mut seen = std::collections::HashSet::new();
                 for &((rr1, rc1, rr2, rc2), ci, bs, be) in local_refs.iter() {
-                    let x0 = view.x.position(rc1);
-                    let y0 = view.y.position(rr1);
-                    let x1 = view.x.end_position(rc2);
-                    let y1 = view.y.end_position(rr2);
-                    let raw = Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1));
-                    if !raw.intersects(ref_clip) {
+                    let quads = split_ref_quads(rr1, rc1, rr2, rc2);
+                    if quads.is_empty() {
                         continue;
                     }
-                    let clamped = raw.intersect(vis_pad);
                     let col = ref_color(ci);
-                    let handles = if (rr1==0 && rr2==1_048_575) || (rc1==0 && rc2==16_383) {
-                        raw.intersect(ref_clip)
-                    } else { raw };
-                    for (corner,fixed) in [(handles.left_top(),(rr2,rc2)),(handles.left_bottom(),(rr1,rc2)),
-                        (handles.right_top(),(rr2,rc1)),(handles.right_bottom(),(rr1,rc1))] {
-                        if !ref_clip.contains(corner) { continue; }
-                        ref_painter.rect_filled(Rect::from_center_size(corner,egui::vec2(5.0,5.0)),0.0,col);
-                        if !pointer_on_editor
-                            && pointer.is_some_and(|p| p.distance(corner) <= 6.0)
-                            && (hit.is_none() || (ed.buf[..bs].chars().count()..=ed.buf[..be].chars().count()).contains(&ed.caret)) {
-                            hit = Some((bs..be,fixed));
+                    let is_whole_axis = (rr1 == 0 && rr2 == 1_048_575) || (rc1 == 0 && rc2 == 16_383);
+                    let draw_body = seen.insert(((rr1, rc1, rr2, rc2), ci));
+                    for &(qraw, qclip, edges) in &quads {
+                        let qpainter = painter.with_clip_rect(qclip);
+                        let qvis = qraw.intersect(qclip.expand(8.0));
+                        if draw_body {
+                            qpainter.rect_filled(
+                                qvis,
+                                0.0,
+                                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), fill_alpha),
+                            );
+                            let st = egui::Stroke::new(1.5, col);
+                            let inset = qvis.shrink(0.75);
+                            if edges == [true, true, true, true] {
+                                qpainter.rect_stroke(qvis.shrink(0.5), 0.0, st, egui::StrokeKind::Inside);
+                            } else {
+                                if edges[0] {
+                                    qpainter.line_segment([inset.left_top(), inset.left_bottom()], st);
+                                }
+                                if edges[1] {
+                                    qpainter.line_segment([inset.right_top(), inset.right_bottom()], st);
+                                }
+                                if edges[2] {
+                                    qpainter.line_segment([inset.left_top(), inset.right_top()], st);
+                                }
+                                if edges[3] {
+                                    qpainter.line_segment([inset.left_bottom(), inset.right_bottom()], st);
+                                }
+                            }
+                        }
+                        let handles = if is_whole_axis { qraw.intersect(qclip) } else { qraw };
+                        let corners = [
+                            (edges[0] && edges[2], handles.left_top(), (rr2, rc2)),
+                            (edges[0] && edges[3], handles.left_bottom(), (rr1, rc2)),
+                            (edges[1] && edges[2], handles.right_top(), (rr2, rc1)),
+                            (edges[1] && edges[3], handles.right_bottom(), (rr1, rc1)),
+                        ];
+                        for (enabled, corner, fixed) in corners {
+                            if !enabled || !qclip.contains(corner) {
+                                continue;
+                            }
+                            qpainter.rect_filled(
+                                Rect::from_center_size(corner, egui::vec2(7.0, 7.0)),
+                                0.5,
+                                halo_col,
+                            );
+                            qpainter.rect_filled(
+                                Rect::from_center_size(corner, egui::vec2(5.0, 5.0)),
+                                0.0,
+                                col,
+                            );
+                            if !pointer_on_editor
+                                && pointer.is_some_and(|p| p.distance(corner) <= 6.0)
+                                && (hit.is_none() || (ed.buf[..bs].chars().count()..=ed.buf[..be].chars().count()).contains(&ed.caret))
+                            {
+                                hit = Some((bs..be, fixed));
+                            }
                         }
                     }
-                    if !seen.insert(((rr1,rc1,rr2,rc2),ci)) { continue; }
-                    ref_painter.rect_filled(
-                        clamped,
-                        0.0,
-                        Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 18),
-                    );
-                    ref_painter.rect_stroke(
-                        clamped.shrink(0.5),
-                        0.0,
-                        egui::Stroke::new(1.5, col),
-                        egui::StrokeKind::Inside,
-                    );
                 }
                 if let Some(p) = pointer {
                     if let Some((span,fixed)) = hit && !pointer_on_editor && !self.chrome.dialog_modal && !self.chrome.palette_open && !self.chrome.file_menu_open
@@ -2303,17 +2498,28 @@ impl SheetApp {
                 }
                 if local_refs.is_empty() {
                     if let Some((pr1, pc1, pr2, pc2)) = self.editor.pick_rect {
-                        let r = Rect::from_min_max(
-                            egui::pos2(view.x.position(pc1), view.y.position(pr1)),
-                            egui::pos2(view.x.end_position(pc2), view.y.end_position(pr2)),
-                        );
-                        if r.intersects(ref_clip) {
-                            ref_painter.rect_stroke(
-                                r.intersect(vis_pad).shrink(0.5),
-                                0.0,
-                                egui::Stroke::new(1.5, ref_color(0)),
-                                egui::StrokeKind::Inside,
-                            );
+                        let col = ref_color(0);
+                        let st = egui::Stroke::new(1.5, col);
+                        for (qraw, qclip, edges) in split_ref_quads(pr1, pc1, pr2, pc2) {
+                            let qpainter = painter.with_clip_rect(qclip);
+                            let qvis = qraw.intersect(qclip.expand(8.0));
+                            if edges == [true, true, true, true] {
+                                qpainter.rect_stroke(qvis.shrink(0.5), 0.0, st, egui::StrokeKind::Inside);
+                            } else {
+                                let inset = qvis.shrink(0.75);
+                                if edges[0] {
+                                    qpainter.line_segment([inset.left_top(), inset.left_bottom()], st);
+                                }
+                                if edges[1] {
+                                    qpainter.line_segment([inset.right_top(), inset.right_bottom()], st);
+                                }
+                                if edges[2] {
+                                    qpainter.line_segment([inset.left_top(), inset.right_top()], st);
+                                }
+                                if edges[3] {
+                                    qpainter.line_segment([inset.left_bottom(), inset.right_bottom()], st);
+                                }
+                            }
                         }
                     }
                 }
@@ -2424,7 +2630,7 @@ impl SheetApp {
             let clip = painter.clip_rect();
             let w = 280.0_f32.min((clip.width() - 8.0).max(120.0));
             let text = format!("{err}\n修改后按 Enter 重试，或按 Esc 取消");
-            let fg = Color32::from_rgb(148, 27, 32);
+            let fg = grid_pal.err_fg;
             let galley = painter.layout(text.clone(), FontId::proportional(12.0), fg, w - 16.0);
             let h = galley.size().y + 12.0;
             let x = (view.x.position(c) + 2.0)
@@ -2437,11 +2643,11 @@ impl SheetApp {
             };
             let rect = Rect::from_min_size(egui::pos2(x, y), Vec2::new(w, h));
             if clip.intersects(rect) {
-                painter.rect_filled(rect, 3.0, Color32::from_rgb(255, 242, 242));
+                painter.rect_filled(rect, 3.0, grid_pal.err_bg);
                 painter.rect_stroke(
                     rect,
                     3.0,
-                    Stroke::new(1.0, Color32::from_rgb(209, 52, 56)),
+                    Stroke::new(1.0, grid_pal.err_border()),
                     egui::StrokeKind::Inside,
                 );
                 painter.galley(rect.min + egui::vec2(8.0, 6.0), galley, fg);
@@ -2465,7 +2671,7 @@ impl SheetApp {
                 let cell_rect = Rect::from_min_size(egui::pos2(sx, sy), Vec2::new(sw.max(1.0), sh.max(1.0)));
                 if clip.intersects(cell_rect) {
                     let w = 230.0f32.min((clip.width() - 8.0).max(80.0));
-                    let color = Color32::from_rgb(60, 60, 40);
+                    let color = grid_pal.warn_fg;
                     let galley =
                         painter.layout(tip.clone(), FontId::proportional(12.0), color, w - 12.0);
                     let h = galley.size().y + 10.0;
@@ -2482,11 +2688,11 @@ impl SheetApp {
                     y = y.clamp(clip.top() + 4.0, max_y);
                     let rect = Rect::from_min_size(egui::pos2(x, y), Vec2::new(w, h));
                     if clip.intersects(rect) {
-                        painter.rect_filled(rect, 2.0, Color32::from_rgb(255, 255, 225));
+                        painter.rect_filled(rect, 3.0, grid_pal.warn_bg);
                         painter.rect_stroke(
                             rect,
-                            2.0,
-                            Stroke::new(1.0, Color32::from_rgb(150, 150, 110)),
+                            3.0,
+                            Stroke::new(1.0, grid_pal.warn_border()),
                             egui::StrokeKind::Inside,
                         );
                         painter.galley(rect.min + egui::vec2(6.0, 5.0), galley, color);

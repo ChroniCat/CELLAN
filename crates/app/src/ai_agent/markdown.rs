@@ -621,26 +621,93 @@ fn line_height_for(size: f32) -> f32 {
     }
 }
 
-fn build_inline_job(
+fn is_safe_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    !rest.is_empty() && !rest.starts_with('/')
+}
+
+fn strip_inline_markdown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for span in parse_inlines(text) {
+        match span {
+            InlineSpan::Text(t)
+            | InlineSpan::Bold(t)
+            | InlineSpan::Italic(t)
+            | InlineSpan::Strike(t)
+            | InlineSpan::Code(t)
+            | InlineSpan::Link { label: t, .. } => out.push_str(&t),
+        }
+    }
+    out
+}
+
+pub(crate) fn table_to_tsv(headers: &[String], rows: &[Vec<String>]) -> String {
+    let clean_cell = |s: &str| -> String {
+        strip_inline_markdown(s)
+            .replace(['\t', '\r', '\n'], " ")
+            .trim()
+            .to_owned()
+    };
+    let mut lines = Vec::with_capacity(rows.len() + 1);
+    lines.push(
+        headers
+            .iter()
+            .map(|h| clean_cell(h))
+            .collect::<Vec<_>>()
+            .join("\t"),
+    );
+    for row in rows {
+        lines.push(
+            row.iter()
+                .map(|c| clean_cell(c))
+                .collect::<Vec<_>>()
+                .join("\t"),
+        );
+    }
+    lines.join("\n")
+}
+
+fn build_inline_job_with_links(
     ctx: &egui::Context,
     text: &str,
     size: f32,
     base_color: Color32,
     pal: ThemePalette,
     max_width: f32,
-) -> LayoutJob {
+    base_bold: bool,
+) -> (LayoutJob, Vec<(usize, usize, String)>) {
     let mut job = LayoutJob::default();
     job.wrap.max_width = max_width.max(40.0);
 
     let lh = Some(line_height_for(size));
+    let normal_font = if base_bold {
+        ui_kit::medium_in(ctx, size)
+    } else {
+        FontId::proportional(size)
+    };
     let normal_fmt = TextFormat {
-        font_id: FontId::proportional(size),
+        font_id: normal_font,
         color: base_color,
         line_height: lh,
         ..Default::default()
     };
     let bold_fmt = TextFormat {
-        font_id: ui_kit::medium_in(ctx, size),
+        font_id: if base_bold {
+            ui_kit::ui_bold_in(ctx, size)
+        } else {
+            ui_kit::medium_in(ctx, size)
+        },
         color: pal.text,
         line_height: lh,
         ..Default::default()
@@ -667,7 +734,15 @@ fn build_inline_job(
         line_height: lh,
         ..Default::default()
     };
-    let code_size = if size <= 12.0 { 11.0 } else { 12.0 };
+    let code_size = if size <= 12.0 {
+        11.0
+    } else if size >= 16.0 {
+        14.0
+    } else if size >= 14.0 {
+        13.0
+    } else {
+        12.0
+    };
     let code_bg = if pal.theme == crate::theme::AppTheme::HighContrast {
         pal.surface_subtle()
     } else {
@@ -686,28 +761,159 @@ fn build_inline_job(
         ..Default::default()
     };
     let link_fmt = TextFormat {
-        font_id: FontId::proportional(size),
+        font_id: if base_bold {
+            ui_kit::medium_in(ctx, size)
+        } else {
+            FontId::proportional(size)
+        },
         color: pal.info_fg,
         underline: Stroke::new(1.0_f32, pal.info_fg.gamma_multiply(0.65)),
         line_height: lh,
         ..Default::default()
     };
 
+    let mut links = Vec::new();
+    let mut char_cursor = 0usize;
+    let mut prev_was_code = false;
+    let mut prev_ended_ws = true;
+
     for span in parse_inlines(text) {
         match span {
-            InlineSpan::Text(t) => job.append(&t, 0.0, normal_fmt.clone()),
-            InlineSpan::Bold(t) => job.append(&t, 0.0, bold_fmt.clone()),
-            InlineSpan::Italic(t) => job.append(&t, 0.0, italic_fmt.clone()),
-            InlineSpan::Strike(t) => job.append(&t, 0.0, strike_fmt.clone()),
-            InlineSpan::Code(code) => {
-                // 用窄空格做微内边距，让行内公式/代码徽章不紧贴文字边缘
-                job.append(&format!("\u{2009}{code}\u{2009}"), 0.0, code_fmt.clone());
+            InlineSpan::Text(t) => {
+                let lead = if prev_was_code && !t.starts_with(char::is_whitespace) {
+                    2.0
+                } else {
+                    0.0
+                };
+                job.append(&t, lead, normal_fmt.clone());
+                char_cursor += t.chars().count();
+                prev_was_code = false;
+                prev_ended_ws = t.chars().next_back().is_none_or(char::is_whitespace);
             }
-            InlineSpan::Link { label, .. } => job.append(&label, 0.0, link_fmt.clone()),
+            InlineSpan::Bold(t) => {
+                let lead = if prev_was_code { 2.0 } else { 0.0 };
+                job.append(&t, lead, bold_fmt.clone());
+                char_cursor += t.chars().count();
+                prev_was_code = false;
+                prev_ended_ws = t.chars().next_back().is_none_or(char::is_whitespace);
+            }
+            InlineSpan::Italic(t) => {
+                let lead = if prev_was_code { 2.0 } else { 0.0 };
+                job.append(&t, lead, italic_fmt.clone());
+                char_cursor += t.chars().count();
+                prev_was_code = false;
+                prev_ended_ws = t.chars().next_back().is_none_or(char::is_whitespace);
+            }
+            InlineSpan::Strike(t) => {
+                let lead = if prev_was_code { 2.0 } else { 0.0 };
+                job.append(&t, lead, strike_fmt.clone());
+                char_cursor += t.chars().count();
+                prev_was_code = false;
+                prev_ended_ws = t.chars().next_back().is_none_or(char::is_whitespace);
+            }
+            InlineSpan::Code(code) => {
+                // 使用 leading_space 留出视觉微间距，绝不往实际文本插入 \u{2009}，确保复制公式零污染
+                let lead = if char_cursor > 0 && !prev_ended_ws {
+                    2.0
+                } else {
+                    0.0
+                };
+                job.append(&code, lead, code_fmt.clone());
+                char_cursor += code.chars().count();
+                prev_was_code = true;
+                prev_ended_ws = false;
+            }
+            InlineSpan::Link { label, url } => {
+                let lead = if prev_was_code { 2.0 } else { 0.0 };
+                let char_len = label.chars().count();
+                if is_safe_http_url(&url) {
+                    let start = char_cursor;
+                    job.append(&label, lead, link_fmt.clone());
+                    links.push((start, start + char_len, url));
+                } else {
+                    // 非 http(s) 链接不画误导性蓝色下划线，避免伪装可点击
+                    job.append(&label, lead, normal_fmt.clone());
+                }
+                char_cursor += char_len;
+                prev_was_code = false;
+                prev_ended_ws = label.chars().next_back().is_none_or(char::is_whitespace);
+            }
         }
     }
 
-    job
+    (job, links)
+}
+
+fn hit_test_link<'a>(
+    galley: &egui::Galley,
+    local: Vec2,
+    links: &'a [(usize, usize, String)],
+) -> Option<&'a str> {
+    if links.is_empty() {
+        return None;
+    }
+    let pt = egui::pos2(local.x, local.y);
+    if !galley.rows.iter().any(|row| row.rect.contains(pt)) {
+        return None;
+    }
+    let idx = galley.cursor_from_pos(local).ccursor.index;
+    for (start, end, url) in links {
+        if idx >= *start && idx < *end {
+            return Some(url.as_str());
+        }
+        if idx == *end && *end > *start {
+            let last_r = galley.pos_from_ccursor(egui::text::CCursor::new(end - 1));
+            let end_r = galley.pos_from_ccursor(egui::text::CCursor::new(*end));
+            if pt.y >= last_r.top() && pt.y <= last_r.bottom() && pt.x <= end_r.right() + 0.5 {
+                return Some(url.as_str());
+            }
+        }
+    }
+    None
+}
+
+fn render_inline_text_aligned(
+    ui: &mut egui::Ui,
+    text: &str,
+    size: f32,
+    color: Color32,
+    pal: ThemePalette,
+    max_w: f32,
+    base_bold: bool,
+    halign: egui::Align,
+) {
+    let (mut job, links) =
+        build_inline_job_with_links(ui.ctx(), text, size, color, pal, max_w, base_bold);
+    job.halign = halign;
+    if links.is_empty() {
+        ui.add(egui::Label::new(job).selectable(true).wrap());
+        return;
+    }
+    let galley = ui.fonts(|f| f.layout_job(job));
+    let resp = ui.add(egui::Label::new(galley.clone()).selectable(true));
+    let galley_pos = match galley.job.halign {
+        egui::Align::LEFT => resp.rect.left_top(),
+        egui::Align::Center => resp.rect.center_top(),
+        egui::Align::RIGHT => resp.rect.right_top(),
+    };
+    if let Some(hover_pos) = resp.hover_pos() {
+        if let Some(url) = hit_test_link(&galley, hover_pos - galley_pos, &links) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            egui::show_tooltip_text(
+                ui.ctx(),
+                ui.layer_id(),
+                resp.id.with("md_link_tip"),
+                url,
+            );
+        }
+    }
+    if resp.clicked() {
+        if let Some(click_pos) = resp.interact_pointer_pos() {
+            if let Some(url) = hit_test_link(&galley, click_pos - galley_pos, &links) {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            }
+        }
+    }
 }
 
 fn render_inline_paragraph(
@@ -718,8 +924,7 @@ fn render_inline_paragraph(
     pal: ThemePalette,
 ) {
     let max_w = ui.available_width().max(40.0);
-    let job = build_inline_job(ui.ctx(), text, size, color, pal, max_w);
-    ui.add(egui::Label::new(job).selectable(true).wrap());
+    render_inline_text_aligned(ui, text, size, color, pal, max_w, false, egui::Align::LEFT);
 }
 
 /// 在开放式 AI 对话画布上渲染完整 Markdown 内容（支持流式增量更新，零宽度漂移）。
@@ -748,20 +953,31 @@ pub(crate) fn render_markdown(
                     if bi > 0 {
                         ui.add_space(if *level == 1 { 6.0 } else { 4.0 });
                     }
-                    let (h_size, font) = match level {
-                        1 => (16.0, ui_kit::ui_bold_in(ui.ctx(), 16.0)),
-                        2 => (14.0, ui_kit::medium_in(ui.ctx(), 14.0)),
-                        _ => (13.0, ui_kit::medium_in(ui.ctx(), 13.0)),
+                    let (h_size, font, code_size) = match level {
+                        1 => (16.0, ui_kit::ui_bold_in(ui.ctx(), 16.0), 14.0),
+                        2 => (14.0, ui_kit::medium_in(ui.ctx(), 14.0), 13.0),
+                        _ => (13.0, ui_kit::medium_in(ui.ctx(), 13.0), 12.0),
                     };
                     let mut job = LayoutJob::default();
                     job.wrap.max_width = ui.available_width().max(40.0);
                     let fmt = TextFormat {
-                        font_id: font,
+                        font_id: font.clone(),
                         color: pal.text,
                         line_height: Some(line_height_for(h_size)),
                         ..Default::default()
                     };
-                    // 标题内同样兼容 ** / ` 剥离与代码徽章
+                    let link_fmt = TextFormat {
+                        font_id: font,
+                        color: pal.info_fg,
+                        underline: Stroke::new(1.0_f32, pal.info_fg.gamma_multiply(0.65)),
+                        line_height: Some(line_height_for(h_size)),
+                        ..Default::default()
+                    };
+                    let mut links = Vec::new();
+                    let mut char_cursor = 0usize;
+                    let mut prev_was_code = false;
+                    let mut prev_ended_ws = true;
+                    // 标题内同样兼容 ** / ` 剥离与代码徽章（零 \u{2009} 字符污染）
                     for span in parse_inlines(text) {
                         match span {
                             InlineSpan::Code(code) => {
@@ -772,27 +988,82 @@ pub(crate) fn render_markdown(
                                         (pal.hover, pal.brand_ink())
                                     };
                                 let code_fmt = TextFormat {
-                                    font_id: FontId::new(
-                                        (h_size - 1.0).max(12.0),
-                                        FontFamily::Monospace,
-                                    ),
+                                    font_id: FontId::new(code_size, FontFamily::Monospace),
                                     color: code_fg,
                                     background: code_bg,
                                     line_height: Some(line_height_for(h_size)),
                                     ..Default::default()
                                 };
-                                job.append(&format!("\u{2009}{code}\u{2009}"), 0.0, code_fmt);
+                                let lead = if char_cursor > 0 && !prev_ended_ws {
+                                    2.0
+                                } else {
+                                    0.0
+                                };
+                                job.append(&code, lead, code_fmt);
+                                char_cursor += code.chars().count();
+                                prev_was_code = true;
+                                prev_ended_ws = false;
+                            }
+                            InlineSpan::Link { label, url } => {
+                                let lead = if prev_was_code { 2.0 } else { 0.0 };
+                                let char_len = label.chars().count();
+                                if is_safe_http_url(&url) {
+                                    let start = char_cursor;
+                                    job.append(&label, lead, link_fmt.clone());
+                                    links.push((start, start + char_len, url));
+                                } else {
+                                    job.append(&label, lead, fmt.clone());
+                                }
+                                char_cursor += char_len;
+                                prev_was_code = false;
+                                prev_ended_ws =
+                                    label.chars().next_back().is_none_or(char::is_whitespace);
                             }
                             InlineSpan::Text(t)
                             | InlineSpan::Bold(t)
                             | InlineSpan::Italic(t)
-                            | InlineSpan::Strike(t)
-                            | InlineSpan::Link { label: t, .. } => {
-                                job.append(&t, 0.0, fmt.clone());
+                            | InlineSpan::Strike(t) => {
+                                let lead = if prev_was_code && !t.starts_with(char::is_whitespace) {
+                                    2.0
+                                } else {
+                                    0.0
+                                };
+                                job.append(&t, lead, fmt.clone());
+                                char_cursor += t.chars().count();
+                                prev_was_code = false;
+                                prev_ended_ws =
+                                    t.chars().next_back().is_none_or(char::is_whitespace);
                             }
                         }
                     }
-                    ui.add(egui::Label::new(job).selectable(true).wrap());
+                    if links.is_empty() {
+                        ui.add(egui::Label::new(job).selectable(true).wrap());
+                    } else {
+                        let galley = ui.fonts(|f| f.layout_job(job));
+                        let resp = ui.add(egui::Label::new(galley.clone()).selectable(true));
+                        let galley_pos = resp.rect.left_top();
+                        if let Some(hover_pos) = resp.hover_pos() {
+                            if let Some(url) = hit_test_link(&galley, hover_pos - galley_pos, &links)
+                            {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                egui::show_tooltip_text(
+                                    ui.ctx(),
+                                    ui.layer_id(),
+                                    resp.id.with("md_hlink_tip"),
+                                    url,
+                                );
+                            }
+                        }
+                        if resp.clicked() {
+                            if let Some(click_pos) = resp.interact_pointer_pos() {
+                                if let Some(url) =
+                                    hit_test_link(&galley, click_pos - galley_pos, &links)
+                                {
+                                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                                }
+                            }
+                        }
+                    }
                 }
 
                 MdBlock::Paragraph(p) => {
@@ -827,9 +1098,23 @@ pub(crate) fn render_markdown(
                 MdBlock::OrderedList(items) => {
                     ui.scope(|ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
+                        let marker_font = ui_kit::medium_in(ui.ctx(), 12.0);
+                        let max_mw = items
+                            .iter()
+                            .map(|(m, _)| {
+                                ui.painter()
+                                    .layout_no_wrap(
+                                        m.clone(),
+                                        marker_font.clone(),
+                                        Color32::PLACEHOLDER,
+                                    )
+                                    .size()
+                                    .x
+                            })
+                            .fold(14.0_f32, f32::max);
+                        let marker_w = (max_mw + 6.0).ceil().max(22.0);
                         for (marker, item) in items {
                             let row_w = ui.available_width().max(60.0);
-                            let marker_w = 20.0;
                             ui.horizontal_top(|ui| {
                                 ui.spacing_mut().item_spacing.x = 0.0;
                                 let (mr, _) = ui.allocate_exact_size(
@@ -837,10 +1122,10 @@ pub(crate) fn render_markdown(
                                     Sense::hover(),
                                 );
                                 ui.painter().text(
-                                    egui::pos2(mr.left() + 1.0, mr.center().y),
-                                    Align2::LEFT_CENTER,
+                                    egui::pos2(mr.right() - 5.0, mr.center().y),
+                                    Align2::RIGHT_CENTER,
                                     marker,
-                                    ui_kit::medium_in(ui.ctx(), 12.0),
+                                    marker_font.clone(),
                                     pal.text_weak,
                                 );
                                 ui.vertical(|ui| {
@@ -861,7 +1146,15 @@ pub(crate) fn render_markdown(
                     alignments,
                     rows,
                 } => {
-                    render_table(ui, headers, alignments, rows, pal, avail_w);
+                    render_table(
+                        ui,
+                        root_id.with(("table", bi)),
+                        headers,
+                        alignments,
+                        rows,
+                        pal,
+                        avail_w,
+                    );
                 }
 
                 MdBlock::Blockquote(lines) => {
@@ -924,19 +1217,37 @@ fn render_code_block(
             ui.set_width((avail_w - 2.0).max(60.0));
             ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-            // 顶部细栏：语言标签 + 一键复制按钮
+            // 顶部细栏：语言标签（超长省略防碰撞） + 一键复制按钮
             let hdr_w = ui.available_width();
-            let (hdr_r, _) = ui.allocate_exact_size(Vec2::new(hdr_w, 24.0), Sense::hover());
+            let (hdr_r, hdr_resp) =
+                ui.allocate_exact_size(Vec2::new(hdr_w, 24.0), Sense::hover());
             let lang_lbl = if lang.is_empty() { "代码 / 公式" } else { lang };
-            ui.painter().text(
-                egui::pos2(hdr_r.left() + 10.0, hdr_r.center().y),
-                Align2::LEFT_CENTER,
-                lang_lbl,
+            let copy_lbl = if show_copied { "✓ 已复制" } else { "复制" };
+            let copy_w = if show_copied { 52.0 } else { 36.0 };
+            let max_lang_w = (hdr_w - copy_w - 22.0).max(24.0);
+            let mut lang_job = LayoutJob::simple_singleline(
+                lang_lbl.to_owned(),
                 FontId::proportional(11.0),
                 pal.text_muted,
             );
-            let copy_lbl = if show_copied { "✓ 已复制" } else { "复制" };
-            let copy_w = if show_copied { 52.0 } else { 36.0 };
+            lang_job.wrap = egui::text::TextWrapping::truncate_at_width(max_lang_w);
+            let lang_galley = ui.painter().layout_job(lang_job);
+            let lang_elided = lang_galley.elided;
+            let lang_pos = Align2::LEFT_CENTER
+                .anchor_size(
+                    egui::pos2(hdr_r.left() + 10.0, hdr_r.center().y),
+                    lang_galley.size(),
+                )
+                .min;
+            let lang_clip = Rect::from_min_max(
+                hdr_r.min,
+                egui::pos2((hdr_r.right() - copy_w - 10.0).max(hdr_r.left()), hdr_r.bottom()),
+            );
+            ui.painter_at(lang_clip.intersect(ui.clip_rect()))
+                .galley(lang_pos, lang_galley, pal.text_muted);
+            if lang_elided {
+                hdr_resp.on_hover_text(lang_lbl);
+            }
             let copy_rect = Rect::from_min_size(
                 egui::pos2(hdr_r.right() - copy_w - 6.0, hdr_r.top() + 3.0),
                 Vec2::new(copy_w, 18.0),
@@ -989,12 +1300,13 @@ fn render_code_block(
                 Stroke::new(1.0_f32, pal.chrome_separator()),
             );
 
-            // 等宽代码区（支持横向滚动防撑宽）
+            // 等宽代码区（双向滚动，限高 260px 防长代码撑爆对话流）
             egui::Frame::NONE
                 .inner_margin(egui::Margin::symmetric(10, 8))
                 .show(ui, |ui| {
-                    egui::ScrollArea::horizontal()
-                        .id_salt(block_id.with("hscroll"))
+                    egui::ScrollArea::both()
+                        .id_salt(block_id.with("scroll"))
+                        .max_height(260.0)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             let mut job = LayoutJob::default();
@@ -1017,6 +1329,7 @@ fn render_code_block(
 
 fn render_table(
     ui: &mut egui::Ui,
+    table_id: egui::Id,
     headers: &[String],
     alignments: &[TableAlign],
     rows: &[Vec<String>],
@@ -1026,10 +1339,20 @@ fn render_table(
     let ncols = headers.len().max(1);
     let inner_w = (avail_w - 2.0).max(80.0);
 
-    // 按内容显示宽度比例分配列宽，保底最小列宽且严格不超过 inner_w
+    let copied_id = table_id.with("tsv_copied_until");
+    let now = ui.ctx().input(|i| i.time);
+    let copied_until = ui.ctx().data(|d| d.get_temp::<f64>(copied_id).unwrap_or(0.0));
+    let show_copied = copied_until > now;
+    if show_copied && !crate::debug_flags::shot() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(180));
+    }
+
+    // 按去标记后的内容显示宽度分配列宽，保底最小列宽 68px；宽表自动进入横向滚动而非挤扁至 2 字
     let mut weights = vec![4usize; ncols];
     let display_len = |s: &str| -> usize {
-        s.chars()
+        strip_inline_markdown(s)
+            .chars()
             .map(|c| if c.is_ascii() { 1 } else { 2 })
             .sum::<usize>()
             .clamp(4, 24)
@@ -1043,18 +1366,43 @@ fn render_table(
         }
     }
     let total_weight: f32 = weights.iter().map(|&w| w as f32).sum::<f32>().max(1.0);
-    let min_col = (inner_w / ncols as f32).min(46.0);
+    const MIN_COL_W: f32 = 68.0;
+    let min_total = MIN_COL_W * ncols as f32;
+    let target_w = inner_w.max(min_total);
     let mut col_ws: Vec<f32> = weights
         .iter()
-        .map(|&w| (inner_w * (w as f32 / total_weight)).max(min_col))
+        .map(|&w| (target_w * (w as f32 / total_weight)).max(MIN_COL_W))
         .collect();
     let sum_w: f32 = col_ws.iter().sum();
-    if sum_w > inner_w {
-        let scale = inner_w / sum_w;
-        for w in &mut col_ws {
-            *w *= scale;
+    if sum_w > target_w && min_total <= inner_w {
+        let surplus: f32 = col_ws.iter().map(|&w| (w - MIN_COL_W).max(0.0)).sum();
+        let excess = sum_w - target_w;
+        if surplus > 0.0 {
+            let keep = ((surplus - excess) / surplus).clamp(0.0, 1.0);
+            for w in &mut col_ws {
+                *w = MIN_COL_W + (*w - MIN_COL_W).max(0.0) * keep;
+            }
         }
     }
+    if min_total <= inner_w {
+        // 避免浮点舍入误差让刚好放得下的表格多出 0.1px 横向滚动条
+        let sum_after: f32 = col_ws.iter().sum();
+        if sum_after > inner_w - 0.5
+            && let Some(max_col) = col_ws.iter_mut().max_by(|a, b| a.total_cmp(b))
+        {
+            *max_col = (*max_col - (sum_after - (inner_w - 0.5))).max(MIN_COL_W);
+        }
+    }
+    let table_w: f32 = col_ws.iter().sum::<f32>().min(if min_total <= inner_w {
+        inner_w
+    } else {
+        f32::INFINITY
+    });
+    let zebra_bg = if pal.theme == crate::theme::AppTheme::HighContrast {
+        pal.surface_subtle()
+    } else {
+        pal.dialog_bg.lerp_to_gamma(pal.surface_subtle(), 0.72)
+    };
 
     egui::Frame::NONE
         .fill(pal.dialog_bg)
@@ -1063,34 +1411,118 @@ fn render_table(
         .inner_margin(egui::Margin::ZERO)
         .show(ui, |ui| {
             ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
             ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-            // 表头行
-            egui::Frame::NONE
-                .fill(pal.surface_subtle())
-                .corner_radius(egui::CornerRadius {
+            // 顶部紧凑工具条（行数摘要 + 一键「复制 TSV」直贴表格）
+            let (bar_r, _) = ui.allocate_exact_size(Vec2::new(inner_w, 20.0), Sense::hover());
+            ui.painter().rect_filled(
+                bar_r,
+                egui::CornerRadius {
                     nw: 6,
                     ne: 6,
                     sw: 0,
                     se: 0,
-                })
-                .inner_margin(egui::Margin::symmetric(0, 5))
-                .show(ui, |ui| {
-                    ui.set_width(inner_w);
-                    paint_table_row(ui, headers, alignments, &col_ws, true, pal);
-                });
-
-            // 数据行
-            for row in rows {
-                let (sep_r, _) = ui.allocate_exact_size(Vec2::new(inner_w, 1.0), Sense::hover());
-                ui.painter().rect_filled(sep_r, 0.0, pal.chrome_separator());
-                egui::Frame::NONE
-                    .inner_margin(egui::Margin::symmetric(0, 5))
-                    .show(ui, |ui| {
-                        ui.set_width(inner_w);
-                        paint_table_row(ui, row, alignments, &col_ws, false, pal);
-                    });
+                },
+                pal.surface_subtle(),
+            );
+            ui.painter().text(
+                egui::pos2(bar_r.left() + 8.0, bar_r.center().y),
+                Align2::LEFT_CENTER,
+                format!("表格 · {} 行 × {} 列", rows.len(), ncols),
+                FontId::proportional(11.0),
+                pal.text_muted,
+            );
+            let copy_lbl = if show_copied { "✓ 已复制" } else { "复制 TSV" };
+            let copy_w = 54.0_f32;
+            let copy_rect = Rect::from_min_size(
+                egui::pos2(bar_r.right() - copy_w - 4.0, bar_r.top() + 2.0),
+                Vec2::new(copy_w, 16.0),
+            );
+            let copy_resp = ui.interact(copy_rect, table_id.with("copy_tsv"), Sense::click());
+            let hover_t = if crate::debug_flags::shot() {
+                if copy_resp.hovered() { 1.0 } else { 0.0 }
+            } else {
+                ui.ctx().animate_bool_with_time_and_easing(
+                    table_id.with("tsv_hover"),
+                    copy_resp.hovered(),
+                    0.11,
+                    egui::emath::easing::cubic_out,
+                )
+            };
+            if hover_t > 0.01 {
+                let bg = Color32::from_rgba_unmultiplied(
+                    pal.hover.r(),
+                    pal.hover.g(),
+                    pal.hover.b(),
+                    (pal.hover.a() as f32 * hover_t).round() as u8,
+                );
+                ui.painter().rect_filled(copy_rect, 4.0, bg);
             }
+            ui.painter().text(
+                copy_rect.center(),
+                Align2::CENTER_CENTER,
+                copy_lbl,
+                FontId::proportional(11.0),
+                if show_copied {
+                    pal.accent
+                } else if copy_resp.hovered() {
+                    pal.text
+                } else {
+                    pal.text_weak
+                },
+            );
+            if copy_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if copy_resp
+                .on_hover_text("以制表符分隔格式复制整张表，可直接粘贴进 CELLAN 单元格")
+                .clicked()
+            {
+                ui.ctx().copy_text(table_to_tsv(headers, rows));
+                ui.ctx().data_mut(|d| d.insert_temp(copied_id, now + 1.5));
+            }
+            ui.painter().line_segment(
+                [
+                    egui::pos2(bar_r.left(), bar_r.bottom()),
+                    egui::pos2(bar_r.right(), bar_r.bottom()),
+                ],
+                Stroke::new(1.0_f32, pal.chrome_separator()),
+            );
+
+            egui::ScrollArea::horizontal()
+                .id_salt(table_id.with("hscroll"))
+                .max_width(inner_w)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.set_width(table_w);
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+                    // 表头行（支持 **粗体** / `代码` / 链接 等行内格式）
+                    egui::Frame::NONE
+                        .fill(pal.surface_subtle())
+                        .inner_margin(egui::Margin::symmetric(0, 3))
+                        .show(ui, |ui| {
+                            ui.set_width(table_w);
+                            paint_table_row(ui, headers, alignments, &col_ws, true, pal);
+                        });
+
+                    // 数据行（隔行斑马底色提升长表可读性）
+                    for (ri, row) in rows.iter().enumerate() {
+                        let (sep_r, _) =
+                            ui.allocate_exact_size(Vec2::new(table_w, 1.0), Sense::hover());
+                        ui.painter().rect_filled(sep_r, 0.0, pal.chrome_separator());
+                        let mut row_frame =
+                            egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 3));
+                        if ri % 2 == 1 {
+                            row_frame = row_frame.fill(zebra_bg);
+                        }
+                        row_frame.show(ui, |ui| {
+                            ui.set_width(table_w);
+                            paint_table_row(ui, row, alignments, &col_ws, false, pal);
+                        });
+                    }
+                });
         });
 }
 
@@ -1120,33 +1552,16 @@ fn paint_table_row(
                         .inner_margin(egui::Margin::symmetric(8, 0))
                         .show(ui, |ui| {
                             let content_w = (cw - 16.0).max(20.0);
-                            if is_header {
-                                let mut job = LayoutJob::default();
-                                job.wrap.max_width = content_w;
-                                job.halign = layout_align;
-                                job.append(
-                                    cell_txt,
-                                    0.0,
-                                    TextFormat {
-                                        font_id: ui_kit::medium_in(ui.ctx(), 12.0),
-                                        color: pal.text,
-                                        line_height: Some(18.0),
-                                        ..Default::default()
-                                    },
-                                );
-                                ui.add(egui::Label::new(job).selectable(true).wrap());
-                            } else {
-                                let mut job = build_inline_job(
-                                    ui.ctx(),
-                                    cell_txt,
-                                    12.0,
-                                    pal.text,
-                                    pal,
-                                    content_w,
-                                );
-                                job.halign = layout_align;
-                                ui.add(egui::Label::new(job).selectable(true).wrap());
-                            }
+                            render_inline_text_aligned(
+                                ui,
+                                cell_txt,
+                                12.0,
+                                pal.text,
+                                pal,
+                                content_w,
+                                is_header,
+                                layout_align,
+                            );
                         });
                 },
             );
@@ -1329,5 +1744,65 @@ mod tests {
             });
             assert!(!out.shapes.is_empty(), "{theme:?} should emit shapes");
         }
+    }
+
+    #[test]
+    fn inline_code_has_no_thin_spaces_and_safe_links_and_tsv_work() {
+        let ctx = egui::Context::default();
+        let pal = palette_for(AppTheme::Light);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let (job, links) = build_inline_job_with_links(
+                ctx,
+                "使用 `=SUM(B2:B20)` 查看 [官网](https://example.com) 或 [伪链接](javascript:alert(1))",
+                13.0,
+                pal.text,
+                pal,
+                320.0,
+                false,
+            );
+            assert!(
+                !job.text.contains('\u{2009}'),
+                "inline code must not inject U+2009 thin spaces: {:?}",
+                job.text
+            );
+            assert!(job.text.contains("=SUM(B2:B20)"), "{:?}", job.text);
+            assert_eq!(links.len(), 1, "only safe http(s) links should be clickable");
+            assert_eq!(links[0].2, "https://example.com");
+        });
+        assert!(!is_safe_http_url("javascript:alert(1)"));
+        assert!(!is_safe_http_url("file:///C:/Windows"));
+        assert!(is_safe_http_url("https://example.com/docs"));
+
+        let tsv = table_to_tsv(
+            &["**部门**".into(), "`公式`".into()],
+            &[vec!["华东区".into(), "`=SUM(B2:B5)`".into()]],
+        );
+        assert_eq!(tsv, "部门\t公式\n华东区\t=SUM(B2:B5)");
+    }
+
+    #[test]
+    fn wide_markdown_table_scrolls_horizontally_without_overflowing_container() {
+        let md = "\
+| 列1 | 列2 | 列3 | 列4 | 列5 | 列6 | 列7 | 列8 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 华东区 | 100 | 200 | 300 | 400 | 500 | 600 | 700 |
+";
+        let ctx = egui::Context::default();
+        let pal = palette_for(AppTheme::Light);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(360.0, 600.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(340.0);
+                render_markdown(ui, md, 13.0, pal.text, "wide_tbl_test", pal);
+                assert!(
+                    ui.min_rect().width() <= 346.0,
+                    "wide table overflowed container width: {}",
+                    ui.min_rect().width()
+                );
+            });
+        });
     }
 }

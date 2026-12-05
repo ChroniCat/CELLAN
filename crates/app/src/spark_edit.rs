@@ -393,16 +393,18 @@ impl SheetApp {
         let mut ok = false;
         let editing = !d.edit.is_empty();
         let title = if editing { "编辑迷你图" } else { "创建迷你图" };
+        let pal = crate::theme::palette();
         ui_kit::window(ctx, title, 460.0)
             .open(&mut open)
             .resizable(false)
             .show(ctx, |ui| {
                 ui_kit::field(ui, "数据范围", |ui| {
-                    ui.add(
+                    let resp = ui.add(
                         egui::TextEdit::singleline(&mut d.source)
                             .desired_width(300.0)
                             .hint_text("A1:E1（可带表名：Sheet2!A1:E1）"),
                     );
+                    ui_kit::autofocus(ui, &resp);
                 });
                 ui_kit::field(ui, "位置范围", |ui| {
                     ui.add(
@@ -431,8 +433,8 @@ impl SheetApp {
                     ui.painter().rect(
                         rect,
                         2.0,
-                        egui::Color32::WHITE,
-                        egui::Stroke::new(1.0, ui_kit::BORDER),
+                        pal.grid_bg,
+                        egui::Stroke::new(1.0, pal.card_border),
                         egui::StrokeKind::Inside,
                     );
                     let mut prev = sheetcore::sparkline::Sparkline {
@@ -476,7 +478,7 @@ impl SheetApp {
                             ui.painter().rect_stroke(
                                 rect,
                                 2.0,
-                                egui::Stroke::new(2.0, ui_kit::ACCENT),
+                                egui::Stroke::new(2.0, pal.accent),
                                 egui::StrokeKind::Inside,
                             );
                         }
@@ -497,37 +499,42 @@ impl SheetApp {
                     ui.checkbox(&mut d.axis, "坐标轴");
                 });
                 ui_kit::field(ui, "空单元格", |ui| {
-                    egui::ComboBox::from_id_salt("spark_empty")
-                        .selected_text(d.empty.label())
-                        .width(220.0)
-                        .show_ui(ui, |ui| {
-                            for e in [
+                    let _ = ui_kit::combo_box(
+                        ui,
+                        "spark_empty",
+                        &mut d.empty,
+                        &[
+                            (
                                 sheetcore::sparkline::EmptyAs::Gap,
+                                sheetcore::sparkline::EmptyAs::Gap.label(),
+                            ),
+                            (
                                 sheetcore::sparkline::EmptyAs::Zero,
+                                sheetcore::sparkline::EmptyAs::Zero.label(),
+                            ),
+                            (
                                 sheetcore::sparkline::EmptyAs::Connect,
-                            ] {
-                                if ui.selectable_label(d.empty == e, e.label()).clicked() {
-                                    d.empty = e;
-                                }
-                            }
-                        });
+                                sheetcore::sparkline::EmptyAs::Connect.label(),
+                            ),
+                        ],
+                        220.0,
+                    );
                 });
                 if !d.msg.is_empty() {
                     ui.add_space(2.0);
                     ui.label(
                         egui::RichText::new(&d.msg)
-                            .size(11.0)
-                            .color(egui::Color32::from_rgb(192, 0, 0)),
+                            .size(ui_kit::T_SMALL)
+                            .color(pal.err_fg),
                     );
                 }
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
-                        open = false;
-                    }
-                    if ui_kit::primary_button(ui, "确定").clicked() {
-                        ok = true;
-                    }
-                });
+                let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                if ok_clicked {
+                    ok = true;
+                }
+                if cancel_clicked {
+                    open = false;
+                }
             });
         if ok {
             match self.spark_commit(&d) {

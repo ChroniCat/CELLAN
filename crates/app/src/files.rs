@@ -416,14 +416,15 @@ impl FileTree {
                     .show(ui, |ui| {
                         ui.set_width((ui.available_width() - 2.0).max(80.0));
                         ui.spacing_mut().item_spacing.y = 6.0;
-                        ui_kit::text_input(ui, &mut self.filter, "过滤文件名…");
+                        fluent_input_28(ui, &mut self.filter, "过滤文件名…", f32::INFINITY);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
                             let input_w = (ui.available_width() - 50.0).max(60.0);
-                            let resp = ui.add_sized(
-                                Vec2::new(input_w, 24.0),
-                                egui::TextEdit::singleline(&mut self.manual)
-                                    .hint_text(r"\\192.0.2.41\公共盘"),
+                            let resp = fluent_input_28(
+                                ui,
+                                &mut self.manual,
+                                "输入本地路径或局域网共享路径…",
+                                input_w,
                             );
                             let submit =
                                 resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -486,10 +487,27 @@ impl FileTree {
                                     section(ui, "快速访问");
                                     for (label, path) in &quick_all {
                                         let mut act = None;
-                                        let r = self.row(ui, 0, RowKind::Dir(false), label, false, &mut act);
-                                        if matches!(act, Some(Act::Open)) || r.clicked() {
+                                        let r = self.row(
+                                            ui,
+                                            0,
+                                            RowKind::QuickFolder,
+                                            label,
+                                            false,
+                                            false,
+                                            &mut act,
+                                        );
+                                        match act {
+                                            Some(Act::Open) | Some(Act::AddRoot) => {
+                                                self.add_root(path.clone())
+                                            }
+                                            Some(Act::Reveal) => reveal(path),
+                                            Some(Act::CopyPath) => copy(ui, path),
+                                            _ => {}
+                                        }
+                                        if r.clicked() {
                                             self.add_root(path.clone());
                                         }
+                                        r.on_hover_text(path.display().to_string());
                                     }
                                 }
 
@@ -503,13 +521,25 @@ impl FileTree {
                                             .map(|s| s.to_string_lossy().to_string())
                                             .unwrap_or_else(|| p.display().to_string());
                                         let is_cur = self.current.as_ref() == Some(p);
+                                        let is_sel = self.selected.as_ref() == Some(p);
                                         let mut act = None;
-                                        let r = self.row(ui, 0, RowKind::File(ext_of(p)), &name, is_cur, &mut act);
+                                        let r = self.row(
+                                            ui,
+                                            0,
+                                            RowKind::File(ext_of(p)),
+                                            &name,
+                                            is_cur,
+                                            is_sel,
+                                            &mut act,
+                                        );
                                         match act {
                                             Some(Act::Open) => open = Some(p.clone()),
                                             Some(Act::Reveal) => reveal(p),
                                             Some(Act::CopyPath) => copy(ui, p),
                                             _ => {}
+                                        }
+                                        if r.clicked() {
+                                            self.selected = Some(p.clone());
                                         }
                                         if r.double_clicked() {
                                             open = Some(p.clone());
@@ -654,14 +684,14 @@ impl FileTree {
                 RowKind::Dir(expanded)
             };
             let cur = self.current.as_ref().and_then(|p| p.parent()) == Some(path);
+            let is_sel = self.selected.as_deref() == Some(path);
             flat.push((path.to_path_buf(), true));
-            let resp = self.row(ui, depth, kind, &label, cur, act);
+            let resp = self.row(ui, depth, kind, &label, cur, is_sel, act);
             if resp.clicked() || resp.double_clicked() {
+                self.selected = Some(path.to_path_buf());
                 self.toggle(path);
             }
-            if depth <= 1 {
-                resp.on_hover_text(format!("{}", path.display()));
-            }
+            resp.on_hover_text(path.display().to_string());
             if expanded && crate::debug_flags::tree_log() {
                 eprintln!(
                     "[tree] 展开 {} 子项={}",
@@ -683,7 +713,7 @@ impl FileTree {
                                     "   ".repeat(depth + 1),
                                     children.len()
                                 ))
-                                .size(10.5)
+                                .size(11.0)
                                 .color(ui.visuals().weak_text_color()),
                             );
                             break;
@@ -711,8 +741,9 @@ impl FileTree {
                 return; // 文件树只列能打开的表
             }
             let is_cur = self.current.as_deref() == Some(path);
+            let is_sel = self.selected.as_deref() == Some(path);
             flat.push((path.to_path_buf(), false));
-            let resp = self.row(ui, depth, RowKind::File(ext), &label, is_cur, act);
+            let resp = self.row(ui, depth, RowKind::File(ext), &label, is_cur, is_sel, act);
             if resp.clicked() {
                 self.selected = Some(path.to_path_buf());
             }
@@ -731,30 +762,49 @@ impl FileTree {
         kind: RowKind,
         label: &str,
         active: bool,
+        selected: bool,
         act: &mut Option<Act>,
     ) -> Response {
+        let pal = crate::theme::palette();
         let w = ui.available_width().max(60.0);
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, ROW_H), Sense::click());
-        let v = ui.visuals().clone();
-        if active {
-            ui.painter().rect_filled(rect, 4.0, v.selection.bg_fill);
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if active && selected {
+            ui.painter().rect(
+                rect,
+                4.0,
+                pal.accent_tint,
+                Stroke::new(1.0_f32, pal.accent),
+                egui::StrokeKind::Inside,
+            );
+        } else if active {
+            ui.painter().rect_filled(rect, 4.0, pal.accent_tint);
+        } else if selected {
+            ui.painter().rect(
+                rect,
+                4.0,
+                pal.hover,
+                Stroke::new(1.0_f32, pal.accent),
+                egui::StrokeKind::Inside,
+            );
         } else if resp.hovered() {
-            ui.painter()
-                .rect_filled(rect, 4.0, v.widgets.hovered.weak_bg_fill);
+            ui.painter().rect_filled(rect, 4.0, pal.hover);
         }
         let clip = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
         let cy = rect.center().y;
         let mut x = rect.left() + 4.0 + depth as f32 * INDENT;
 
         match &kind {
-            RowKind::Dir(open) => chevron(&clip, Pos2::new(x + 5.0, cy), *open, v.weak_text_color()),
+            RowKind::Dir(open) => chevron(&clip, Pos2::new(x + 5.0, cy), *open, pal.text_weak),
             RowKind::Loading => {
                 clip.text(
                     Pos2::new(x, cy),
                     Align2::LEFT_CENTER,
                     "…",
                     FontId::proportional(12.0),
-                    v.weak_text_color(),
+                    pal.text_weak,
                 );
             }
             _ => {}
@@ -762,19 +812,30 @@ impl FileTree {
         x += 15.0;
 
         match &kind {
-            RowKind::Dir(_) | RowKind::QuickFolder => folder_icon(&clip, Pos2::new(x, cy)),
+            RowKind::Dir(_) => folder_icon(&clip, Pos2::new(x, cy)),
+            RowKind::QuickFolder => {
+                let ir = Rect::from_center_size(Pos2::new(x + 1.0, cy), Vec2::splat(14.0));
+                crate::ui_icons::draw_excel(&clip, ir, crate::ui_icons::Icon::Open, pal.brand_ink(), true);
+            }
             RowKind::File(ext) => file_icon(&clip, Pos2::new(x, cy), ext),
             RowKind::Loading => {}
         }
         x += 20.0;
 
-        clip.text(
-            Pos2::new(x, cy),
-            Align2::LEFT_CENTER,
-            label,
-            FontId::proportional(12.5),
-            v.widgets.noninteractive.fg_stroke.color,
-        );
+        let text_w = (rect.right() - x - 6.0).max(16.0);
+        let text_col = if active { pal.accent } else { pal.text };
+        let font = if active {
+            ui_kit::medium_in(ui.ctx(), 12.0)
+        } else {
+            FontId::proportional(12.0)
+        };
+        let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), font, text_col);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(text_w);
+        let galley = ui.painter().layout_job(job);
+        let tpos = Align2::LEFT_CENTER
+            .anchor_size(Pos2::new(x, cy), galley.size())
+            .min;
+        clip.galley(tpos, galley, text_col);
         if crate::debug_flags::tree_log() {
             let kind_tag = match &kind {
                 RowKind::Dir(o) => {
@@ -799,9 +860,17 @@ impl FileTree {
             );
         }
 
+        let is_dir = matches!(kind, RowKind::Dir(_) | RowKind::QuickFolder | RowKind::Loading);
+        let is_quick = matches!(kind, RowKind::QuickFolder);
+        let open_lbl = match kind {
+            RowKind::Dir(true) => "折叠",
+            RowKind::Dir(false) | RowKind::Loading => "展开",
+            RowKind::QuickFolder => "加入目录树",
+            RowKind::File(_) => "打开",
+        };
         let mut pending: Option<Act> = None;
         resp.clone().context_menu(|ui| {
-            if ui.button("打开").clicked() {
+            if ui.button(open_lbl).clicked() {
                 pending = Some(Act::Open);
                 ui.close_menu();
             }
@@ -813,14 +882,16 @@ impl FileTree {
                 pending = Some(Act::CopyPath);
                 ui.close_menu();
             }
-            ui.separator();
-            if ui.button("刷新").clicked() {
-                pending = Some(Act::Refresh);
-                ui.close_menu();
-            }
-            if ui.button("加入根目录").clicked() {
-                pending = Some(Act::AddRoot);
-                ui.close_menu();
+            if is_dir {
+                ui.separator();
+                if !is_quick && ui.button("刷新").clicked() {
+                    pending = Some(Act::Refresh);
+                    ui.close_menu();
+                }
+                if ui.button("加入根目录").clicked() {
+                    pending = Some(Act::AddRoot);
+                    ui.close_menu();
+                }
             }
         });
         if pending.is_some() {
@@ -844,22 +915,59 @@ fn ext_of(p: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn chevron(p: &egui::Painter, c: Pos2, open: bool, color: Color32) {
-    let s = 3.2;
-    let pts = if open {
-        vec![
-            Pos2::new(c.x - s, c.y - s * 0.7),
-            Pos2::new(c.x + s, c.y - s * 0.7),
-            Pos2::new(c.x, c.y + s * 1.1),
-        ]
+fn fluent_input_28(ui: &mut egui::Ui, buf: &mut String, hint: &str, width: f32) -> Response {
+    let pal = crate::theme::palette();
+    let margin = egui::Margin::symmetric(8, 3);
+    let shape = ui.painter().add(egui::Shape::Noop);
+    let mut response = ui.add(
+        egui::TextEdit::singleline(buf)
+            .frame(false)
+            .margin(margin)
+            .min_size(Vec2::new(0.0, 28.0))
+            .desired_width(width)
+            .vertical_align(egui::Align::Center)
+            .font(FontId::proportional(ui_kit::T_BODY))
+            .text_color(pal.text)
+            .hint_text(
+                egui::RichText::new(hint)
+                    .size(ui_kit::T_BODY)
+                    .color(pal.text_weak),
+            ),
+    );
+    response.rect += margin;
+    let focused = response.has_focus();
+    let hov_t = ui_kit::anim_hover(
+        ui.ctx(),
+        response.id.with("fi28_hov"),
+        response.hovered() && !focused,
+    );
+    let border = if focused {
+        Stroke::new(crate::tokens::stroke::FOCUS, pal.accent)
     } else {
-        vec![
-            Pos2::new(c.x - s * 0.7, c.y - s),
-            Pos2::new(c.x - s * 0.7, c.y + s),
-            Pos2::new(c.x + s * 1.1, c.y),
-        ]
+        Stroke::new(1.0, ui_kit::lerp_color(pal.card_border, pal.text_muted, hov_t))
     };
-    p.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+    ui.painter().set(
+        shape,
+        egui::epaint::RectShape::new(
+            response.rect,
+            4.0,
+            if focused { pal.grid_bg } else { pal.surface_subtle() },
+            border,
+            egui::StrokeKind::Inside,
+        ),
+    );
+    response
+}
+
+fn chevron(p: &egui::Painter, c: Pos2, open: bool, color: Color32) {
+    let st = Stroke::new(1.15, color);
+    if open {
+        p.line_segment([c + Vec2::new(-2.8, -1.5), c + Vec2::new(0.0, 1.5)], st);
+        p.line_segment([c + Vec2::new(0.0, 1.5), c + Vec2::new(2.8, -1.5)], st);
+    } else {
+        p.line_segment([c + Vec2::new(-1.5, -2.8), c + Vec2::new(1.5, 0.0)], st);
+        p.line_segment([c + Vec2::new(1.5, 0.0), c + Vec2::new(-1.5, 2.8)], st);
+    }
 }
 
 fn folder_icon(p: &egui::Painter, c: Pos2) {
@@ -877,10 +985,12 @@ fn folder_icon(p: &egui::Painter, c: Pos2) {
 
 fn file_icon(p: &egui::Painter, c: Pos2, ext: &str) {
     let (fill, ink, letter) = match ext {
-        "xlsx" | "xlsm" => (Color32::from_rgb(33, 115, 70), Color32::WHITE, "X"),
-        "xls" => (Color32::from_rgb(46, 125, 82), Color32::WHITE, "X"),
+        "xlsx" | "xlsm" | "xltx" | "xltm" => (Color32::from_rgb(33, 115, 70), Color32::WHITE, "X"),
+        "xls" | "xlsb" => (Color32::from_rgb(46, 125, 82), Color32::WHITE, "X"),
+        "et" | "ett" => (Color32::from_rgb(24, 134, 98), Color32::WHITE, "E"),
+        "ods" => (Color32::from_rgb(30, 116, 168), Color32::WHITE, "O"),
         "csv" | "tsv" => (Color32::from_rgb(70, 110, 90), Color32::WHITE, "C"),
-        _ => (Color32::from_rgb(120, 128, 140), Color32::WHITE, "?"),
+        _ => (Color32::from_rgb(120, 128, 140), Color32::WHITE, "F"),
     };
     let r = Rect::from_center_size(c, Vec2::new(13.0, 15.0));
     p.rect_filled(r, 2.0, fill);
@@ -897,9 +1007,9 @@ fn section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(3.0);
     ui.label(
         egui::RichText::new(title)
-            .size(10.0)
+            .size(11.0)
             .strong()
-            .color(ui.visuals().weak_text_color()),
+            .color(crate::theme::palette().text_weak),
     );
 }
 

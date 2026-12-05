@@ -11,6 +11,7 @@ use eframe::egui::{self, Align2, FontId, Key, Rect, Sense, Stroke, Vec2};
 
 use crate::error_opts::ErrorCheckOptions;
 use crate::home_page::paint_template_card;
+use crate::ui_icons::{self, Icon};
 use crate::{
     HomeRecentEntry, dlg_section, paint_fitted_label, session_lock, templates, theme, ui_kit,
     ui_prefs, update,
@@ -119,20 +120,20 @@ pub(crate) fn show_backstage(
             if bresp.on_hover_text("返回（Esc）").clicked() {
                 close = true;
             }
-            let items: [(&str, u8); 9] = [
-                ("开始主页", 7),
-                ("信息", 0),
-                ("新建", 1),
-                ("打开", 2),
-                ("打印", 3),
-                ("导出", 4),
-                ("共享", 5),
-                ("选项", 8),
-                ("关闭", 6),
+            let items: [(&str, u8, Icon); 9] = [
+                ("开始主页", 7, Icon::Home),
+                ("信息", 0, Icon::About),
+                ("新建", 1, Icon::NewFile),
+                ("打开", 2, Icon::Open),
+                ("打印", 3, Icon::Print),
+                ("导出", 4, Icon::PdfExport),
+                ("共享", 5, Icon::Share),
+                ("选项", 8, Icon::PivotOptions),
+                ("关闭", 6, Icon::Close),
             ];
             let mut y = nav.top() + 56.0;
             let (selected_fill, selected_ink) = ui_kit::active_tab_colors(bs_pal);
-            for (label, page) in items {
+            for (label, page, icon) in items {
                 let r = Rect::from_min_size(
                     egui::pos2(nav.left() + 10.0, y),
                     Vec2::new(nav.width() - 20.0, 34.0),
@@ -142,40 +143,51 @@ pub(crate) fn show_backstage(
                 ui_kit::a11y_name(&resp, label, true, Some(active));
                 if active {
                     ui.painter().rect_filled(r, 6.0, selected_fill);
+                    ui.painter().rect_filled(
+                        Rect::from_min_max(
+                            egui::pos2(r.left() + 1.0, r.top() + 7.0),
+                            egui::pos2(r.left() + 4.0, r.bottom() - 7.0),
+                        ),
+                        1.5,
+                        bs_pal.accent,
+                    );
                 } else if resp.hovered() {
                     ui.painter().rect_filled(r, 6.0, bs_pal.hover_on_page);
                 }
-                if page == 7 {
-                    ui_kit::draw_clean_icon(
-                        ui.painter(),
-                        Rect::from_center_size(
-                            egui::pos2(r.left() + 20.0, r.center().y),
-                            Vec2::splat(15.0),
-                        ),
-                        0,
-                        if active { selected_ink } else { bs_home_col },
-                    );
-                    ui_kit::paint_medium(
-                        ui.painter(),
-                        egui::pos2(r.left() + 36.0, r.center().y),
-                        Align2::LEFT_CENTER,
-                        label,
-                        12.0,
-                        if active { selected_ink } else { bs_home_col },
-                    );
+                let ic_col = if active {
+                    selected_ink
+                } else if page == 7 {
+                    bs_home_col
                 } else {
-                    ui.painter().text(
-                        egui::pos2(r.left() + 16.0, r.center().y),
-                        Align2::LEFT_CENTER,
-                        label,
-                        if active {
-                            ui_kit::medium_in(ctx, 12.0)
-                        } else {
-                            FontId::proportional(12.0)
-                        },
-                        if active { selected_ink } else { bs_pal.text },
-                    );
-                }
+                    bs_pal.text_weak
+                };
+                let txt_col = if active {
+                    selected_ink
+                } else if page == 7 {
+                    bs_home_col
+                } else {
+                    bs_pal.text
+                };
+                ui_icons::draw_mono(
+                    ui.painter(),
+                    Rect::from_center_size(
+                        egui::pos2(r.left() + 20.0, r.center().y),
+                        Vec2::splat(15.0),
+                    ),
+                    icon,
+                    ic_col,
+                );
+                ui.painter().text(
+                    egui::pos2(r.left() + 36.0, r.center().y),
+                    Align2::LEFT_CENTER,
+                    label,
+                    if active || page == 7 {
+                        ui_kit::medium_in(ctx, 12.0)
+                    } else {
+                        FontId::proportional(12.0)
+                    },
+                    txt_col,
+                );
                 ui_kit::tab_focus_ring(ui, &resp, r, 6.0, active);
                 if resp.clicked() {
                     if page == 7 {
@@ -189,10 +201,10 @@ pub(crate) fn show_backstage(
                 y += if page == 7 { 42.0 } else { 37.0 };
             }
 
-            // 内容区
+            // 内容区（全页面裹入纵向 ScrollArea，窄/矮窗口下绝不裁切底部内容）
             let content = Rect::from_min_max(
-                egui::pos2(nav.right() + 44.0, nav.top() + 40.0),
-                egui::pos2(full.right() - 44.0, full.bottom() - 24.0),
+                egui::pos2(nav.right() + 44.0, nav.top() + 32.0),
+                egui::pos2(full.right() - 36.0, full.bottom() - 20.0),
             );
             ui.scope_builder(
                 egui::UiBuilder::new()
@@ -200,6 +212,10 @@ pub(crate) fn show_backstage(
                     .layout(egui::Layout::top_down(egui::Align::Min)),
                 |ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 8.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt(("backstage_content", bs.page))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
                     let name = bs
                         .wb_path
                         .as_ref()
@@ -208,18 +224,26 @@ pub(crate) fn show_backstage(
                         .unwrap_or_else(|| "未命名.xlsx".into());
                     match bs.page {
                         0 => {
-                            ui.label(egui::RichText::new("信息").size(26.0).color(bs_pal.text));
-                            ui.add_space(6.0);
-                            ui.label(egui::RichText::new(&name).size(16.0).color(bs_pal.text));
+                            ui.label(
+                                egui::RichText::new("文档信息")
+                                    .font(ui_kit::ui_bold_in(ctx, 20.0))
+                                    .color(bs_pal.text),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(&name)
+                                    .font(ui_kit::medium_in(ctx, 15.0))
+                                    .color(bs_pal.text),
+                            );
                             let path = bs
                                 .wb_path
                                 .as_ref()
                                 .map(|p| p.display().to_string())
                                 .unwrap_or_else(|| "未保存".into());
                             ui.label(egui::RichText::new(path).size(12.0).color(bs_pal.text_weak));
-                            ui.add_space(10.0);
+                            ui.add_space(8.0);
                             ui.separator();
-                            ui.add_space(6.0);
+                            ui.add_space(4.0);
                             ui.label(
                                 egui::RichText::new(format!(
                                     "工作表：{} 张    单元格：{} 个    外部链接：{}",
@@ -234,7 +258,7 @@ pub(crate) fn show_backstage(
                             }
                             ui.add_space(8.0);
                             ui.separator();
-                            ui.add_space(6.0);
+                            dlg_section(ui, "版本与文档管理");
                             ui.horizontal_wrapped(|ui| {
                                 if ui
                                     .add_enabled_ui(bs.wb_path.is_some(), |ui| {
@@ -259,10 +283,28 @@ pub(crate) fn show_backstage(
                                     actions.push(BackstageAction::ExportPdf);
                                     close = true;
                                 }
+                            });
+                            dlg_section(ui, "权限与密码保护");
+                            ui.horizontal_wrapped(|ui| {
                                 if ui_kit::secondary_button(ui, "保护工作表…").clicked() {
                                     actions.push(BackstageAction::ProtectSheet);
                                     close = true;
                                 }
+                                if bs.has_encryption {
+                                    if ui_kit::secondary_button(ui, "取消打开密码").clicked() {
+                                        actions.push(BackstageAction::ClearOpenPassword);
+                                    }
+                                    ui.label(
+                                        egui::RichText::new("已设置打开密码（保存后为加密文件）")
+                                            .size(12.0)
+                                            .color(bs_pal.accent),
+                                    );
+                                } else if ui_kit::secondary_button(ui, "用密码加密…").clicked() {
+                                    actions.push(BackstageAction::OpenEncryptDialog);
+                                }
+                            });
+                            dlg_section(ui, "应用与系统集成");
+                            ui.horizontal_wrapped(|ui| {
                                 if ui_kit::secondary_button(ui, "检查更新").clicked() {
                                     actions.push(BackstageAction::CheckUpdate);
                                 }
@@ -270,27 +312,15 @@ pub(crate) fn show_backstage(
                                     actions.push(BackstageAction::RegisterFileAssoc);
                                 }
                             });
-                            ui.add_space(6.0);
-                            if bs.has_encryption {
-                                ui.label(
-                                    egui::RichText::new("已设置打开密码（保存后为加密文件）")
-                                        .size(12.0)
-                                        .color(bs_pal.accent),
-                                );
-                                if ui.button("取消打开密码").clicked() {
-                                    actions.push(BackstageAction::ClearOpenPassword);
-                                }
-                            } else if ui.button("用密码加密…").clicked() {
-                                actions.push(BackstageAction::OpenEncryptDialog);
-                            }
                             if let Some(cb) = render_audit.take() {
+                                ui.add_space(6.0);
                                 cb(ui, &mut close);
                             }
                         }
                         1 => {
                             ui.label(
                                 egui::RichText::new("新建工作簿")
-                                    .font(ui_kit::ui_bold_in(ctx, 22.0))
+                                    .font(ui_kit::ui_bold_in(ctx, 20.0))
                                     .color(bs_pal.text),
                             );
                             ui.add_space(12.0);
@@ -323,7 +353,7 @@ pub(crate) fn show_backstage(
                         2 => {
                             ui.label(
                                 egui::RichText::new("打开")
-                                    .font(ui_kit::ui_bold_in(ctx, 22.0))
+                                    .font(ui_kit::ui_bold_in(ctx, 20.0))
                                     .color(bs_pal.text),
                             );
                             ui.add_space(6.0);
@@ -337,37 +367,49 @@ pub(crate) fn show_backstage(
                                     .font(ui_kit::medium_in(ctx, 13.0))
                                     .color(bs_pal.text),
                             );
-                            for ent in bs.recent_entries.iter().take(8) {
+                            for ent in bs.recent_entries.iter().take(12) {
+                                let row_w = ui.available_width().min(620.0).max(240.0);
                                 let r = ui.allocate_exact_size(
-                                    Vec2::new(content.width().min(580.0), 30.0),
+                                    Vec2::new(row_w, 30.0),
                                     Sense::click(),
                                 );
                                 if r.1.hovered() {
                                     ui.painter().rect_filled(r.0, 5.0, bs_pal.hover);
                                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                 }
-                                ui.painter().text(
-                                    egui::pos2(r.0.left() + 10.0, r.0.center().y),
-                                    Align2::LEFT_CENTER,
+                                let split_x = r.0.left() + (row_w * 0.48).clamp(160.0, 268.0);
+                                paint_fitted_label(
+                                    ui.painter(),
+                                    Rect::from_min_max(
+                                        egui::pos2(r.0.left() + 10.0, r.0.top()),
+                                        egui::pos2(split_x - 10.0, r.0.bottom()),
+                                    ),
                                     &ent.name,
                                     ui_kit::medium_in(ctx, 12.0),
                                     bs_pal.text,
                                 );
-                                ui.painter().text(
-                                    egui::pos2(r.0.left() + 268.0, r.0.center().y),
-                                    Align2::LEFT_CENTER,
+                                paint_fitted_label(
+                                    ui.painter(),
+                                    Rect::from_min_max(
+                                        egui::pos2(split_x, r.0.top()),
+                                        egui::pos2(r.0.right() - 10.0, r.0.bottom()),
+                                    ),
                                     &ent.short_dir,
                                     FontId::proportional(11.0),
                                     bs_pal.text_weak,
                                 );
-                                if r.1.clicked() {
+                                if r.1.on_hover_text(ent.path.display().to_string()).clicked() {
                                     actions.push(BackstageAction::OpenRecent(ent.path.clone()));
                                     close = true;
                                 }
                             }
                         }
                         3 => {
-                            ui.label(egui::RichText::new("打印").size(26.0).color(bs_pal.text));
+                            ui.label(
+                                egui::RichText::new("打印")
+                                    .font(ui_kit::ui_bold_in(ctx, 20.0))
+                                    .color(bs_pal.text),
+                            );
                             ui.add_space(10.0);
                             if ui_kit::primary_button(ui, "打印预览").clicked() {
                                 actions.push(BackstageAction::PrintPreview);
@@ -375,7 +417,11 @@ pub(crate) fn show_backstage(
                             }
                         }
                         4 => {
-                            ui.label(egui::RichText::new("导出").size(26.0).color(bs_pal.text));
+                            ui.label(
+                                egui::RichText::new("导出")
+                                    .font(ui_kit::ui_bold_in(ctx, 20.0))
+                                    .color(bs_pal.text),
+                            );
                             ui.add_space(10.0);
                             ui.horizontal_wrapped(|ui| {
                                 if ui_kit::primary_button(ui, "创建 PDF").clicked() {
@@ -392,14 +438,14 @@ pub(crate) fn show_backstage(
                             ui.add_space(6.0);
                             ui.label(
                                 egui::RichText::new("对外干净副本会剥离所有内嵌防篡改审计记录与历史痕迹，适合发给外部客户、甲方或供应商。")
-                                    .size(11.0)
-                                    .weak(),
+                                    .size(12.0)
+                                    .color(bs_pal.text_weak),
                             );
                         }
                         5 => {
                             ui.label(
                                 egui::RichText::new("共享当前表格（局域网）")
-                                    .size(26.0)
+                                    .font(ui_kit::ui_bold_in(ctx, 20.0))
                                     .color(bs_pal.text),
                             );
                             ui.add_space(6.0);
@@ -483,7 +529,11 @@ pub(crate) fn show_backstage(
                             }
                         }
                         _ => {
-                            ui.label(egui::RichText::new("关闭").size(26.0).color(bs_pal.text));
+                            ui.label(
+                                egui::RichText::new("关闭")
+                                    .font(ui_kit::ui_bold_in(ctx, 20.0))
+                                    .color(bs_pal.text),
+                            );
                             ui.add_space(10.0);
                             if ui_kit::primary_button(ui, "关闭当前工作簿").clicked() {
                                 actions.push(BackstageAction::CloseCurrentTab);
@@ -497,6 +547,7 @@ pub(crate) fn show_backstage(
                             );
                         }
                     }
+                    });
                 },
             );
         });

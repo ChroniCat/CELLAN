@@ -282,7 +282,7 @@ impl SheetApp {
                         egui::pos2(x + 1.0, origin.y + avail.y),
                     )
                 };
-                painter.rect_filled(line, 0.0, Color32::from_rgb(26, 115, 232));
+                painter.rect_filled(line, 0.0, theme::palette().info_fg);
                 if resp.drag_stopped() {
                     self.interaction.header_move = None;
                     self.move_axis_headers(is_rows, from, n, drop);
@@ -372,11 +372,12 @@ impl SheetApp {
                         egui::pos2(view.x.end_position(nc2), view.y.end_position(nr2)),
                     );
                     let ghost_painter = painter.with_clip_rect(grid_content_rect.intersect(painter.clip_rect()));
-                    let accent = theme::palette().accent;
+                    let pal = theme::palette();
+                    let accent = pal.accent;
                     ghost_painter.rect_filled(g, 0.0, accent.gamma_multiply(0.09));
                     ghost_painter.add(egui::Shape::dashed_line(
                         &[g.left_top(), g.right_top(), g.right_bottom(), g.left_bottom(), g.left_top()],
-                        Stroke::new(2.0_f32, Color32::from_rgb(71, 85, 105)),
+                        Stroke::new(2.0_f32, pal.text_weak),
                         5.0,
                         3.0,
                     ));
@@ -1074,6 +1075,18 @@ impl SheetApp {
         false
     }
 
+    pub(super) fn table_totals_arrow_rect(&self, sel_box: Rect, clip: Rect) -> Option<Rect> {
+        if self.editing.is_some() {
+            return None;
+        }
+        let table = self.table_at_sel()?;
+        if table.totals_row && table.range.2 == self.sel.0 {
+            editor::outside_dropdown_button_rect(sel_box, clip)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn handle_cell_pointer(
         &mut self, ui: &mut egui::Ui, ctx: &egui::Context, surface: &GridSurface,
         grid_input_enabled: bool, chart_ui_consumed: bool, tb_rects: &[(usize, Rect)], active: (f32,f32,f32,f32),
@@ -1088,9 +1101,21 @@ impl SheetApp {
         let hh = surface.view.header.y;
         let readonly = surface.readonly;
         let (sx,sy,sw,sh) = active;
+        let sel_box = Rect::from_min_size(egui::pos2(sx, sy), Vec2::new(sw, sh));
+        let grid_clip = Rect::from_min_max(
+            egui::pos2(origin.x + head_w, origin.y + hh),
+            resp.rect.max,
+        )
+        .intersect(painter.clip_rect());
+        let dv_btn_rect = (self.editing.is_none() && self.clipboard.format_painter.is_none())
+            .then(|| self.dv_arrow_rect(sel_box, grid_clip))
+            .flatten();
+        let totals_btn_rect = (!readonly && self.editing.is_none() && self.clipboard.format_painter.is_none())
+            .then(|| self.table_totals_arrow_rect(sel_box, grid_clip))
+            .flatten();
         // 按下即落锚点（Excel 的行为）。egui 的 clicked() 要等松开、drag_started() 要等超过阈值，
         // 只靠它们的话「快速点按后马上拖」会从上一个选区开始长，手感上也像延迟了一拍。
-        // 必须过滤掉所有浮层菜单/弹窗区域（ctx_rects 及更高 Order 的 Area），防止点击菜单项时穿透篡改底层选区。
+        // 必须过滤掉所有浮层菜单/弹窗区域（ctx_rects 及更高 Order 的 Area）以及活动格右侧外部下拉按钮，防止穿透篡改底层选区。
         if grid_input_enabled {
             let pressed = !self.chrome.dialog_modal
                 && !self.chrome.palette_open
@@ -1111,9 +1136,11 @@ impl SheetApp {
                         && p.x > origin.x + head_w
                         && p.y > origin.y + hh
                         && resp.rect.contains(p);
-                    // 选区边框（移动单元格）、填充柄、文本框、图表、图片：都不抢按下事件
-                    let on_border = self.editing.is_none() && hit_zones.hit_selection_border(p);
-                    let on_handle = self.editing.is_none() && hit_zones.hit_fill_handle(p);
+                    // 选区边框（移动单元格）、填充柄、外部下拉触发按钮、文本框、图表、图片：都不抢按下事件
+                    let on_dropdown_btn = dv_btn_rect.is_some_and(|r| r.contains(p))
+                        || totals_btn_rect.is_some_and(|r| r.contains(p));
+                    let on_border = self.editing.is_none() && !on_dropdown_btn && hit_zones.hit_selection_border(p);
+                    let on_handle = self.editing.is_none() && !on_dropdown_btn && hit_zones.hit_fill_handle(p);
                     let on_canvas_object = self.pointer_over_canvas_object(view, tb_rects, p);
                     // 正在编辑的格子（内联编辑器浮在格子上，可能向右延展）：点进去是放光标，不能改选区或继续拖选引用；
                     // 跨表点选引用时（edit_sheet != sheet_idx）`editor_hit_rect` 为 None，目标表当前格正常拾取引用。
@@ -1195,6 +1222,7 @@ impl SheetApp {
                     // 正在编辑时不在按下这一拍改选区：草稿被数据验证拒绝时要留在原格；
                     // 仅函数向导区域拾取（wiz_pick）允许在表格上框选区域。
                     if inside
+                        && !on_dropdown_btn
                         && !on_border
                         && !on_handle
                         && !on_canvas_object
@@ -1334,13 +1362,14 @@ impl SheetApp {
                     };
                     // Ctrl+点击：打开超链接（含静态超链接与 `=HYPERLINK(...)` 公式链接，不移动选区）
                     let ctrl_click = ui.input(|i| i.modifiers.command || i.modifiers.ctrl) || armed_ctrl_copy;
-                    let prev_sel = self.sel;
                     let painter_was_active = self.clipboard.format_painter.is_some();
-                    let hit_dv_arrow = !painter_was_active
-                        && hit == prev_sel
-                        && self.dv_arrow_rect(active).is_some_and(|btn| btn.contains(pos));
+                    let hit_dropdown_btn = !painter_was_active
+                        && (dv_btn_rect.is_some_and(|btn| btn.contains(pos))
+                            || totals_btn_rect.is_some_and(|btn| btn.contains(pos)));
                     let shift = ui.input(|i| i.modifiers.shift);
-                    if matches!(press_mode_at_release, GridPressMode::Hyperlink) {
+                    if hit_dropdown_btn {
+                        // 点击外部数据验证或表格汇总下拉按钮时保留当前选区，由对应下拉组件响应
+                    } else if matches!(press_mode_at_release, GridPressMode::Hyperlink) {
                         if let Some(link) = self.hyperlink_at_cell(hit) {
                             self.open_hyperlink(&link);
                         }
@@ -1377,7 +1406,7 @@ impl SheetApp {
                                 | GridPressMode::Hyperlink
                         );
                     let body_double = resp.double_clicked()
-                        && !hit_dv_arrow
+                        && !hit_dropdown_btn
                         && !modifier_click
                         && pos.x > origin.x + head_w
                         && pos.y > origin.y + hh;
@@ -1410,16 +1439,17 @@ impl SheetApp {
 
         if grid_input_enabled && !readonly && self.editing.is_none()
             && let Some(table) = self.table_at_sel().filter(|t| t.totals_row && t.range.2 == self.sel.0)
+            && let Some(button) = totals_btn_rect
         {
-            let button = Rect::from_center_size(egui::pos2(sx + sw - 9., sy + sh * 0.5), Vec2::new(16., sh.min(18.)));
-            if ui.clip_rect().contains(button.center()) {
+            if grid_clip.contains(button.center()) {
                 let id = ui.id().with(("table_total", table.name.as_str(), self.sel));
                 let response = ui.interact(button, id.with("button"), Sense::click());
                 if response.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-                painter.rect_filled(button, 2., Color32::from_rgb(236,239,244));
-                painter.text(button.center(), Align2::CENTER_CENTER, "▼", FontId::proportional(11.), Color32::DARK_GRAY);
+                let open = ui.memory(|m| m.is_popup_open(id));
+                let btn_painter = painter.with_clip_rect(grid_clip);
+                editor::paint_outside_dropdown_button(&btn_painter, button, response.hovered(), open);
                 if response.clicked() { ui.memory_mut(|m| m.toggle_popup(id)); }
                 if ui.memory(|m| m.is_popup_open(id)) {
                     egui::popup_below_widget(ui, id, &response, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
