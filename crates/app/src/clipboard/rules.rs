@@ -321,21 +321,19 @@ impl SheetApp {
             self.status = "此协作房间尚未协商条件格式粘贴，请升级后重试或仅粘贴值".into();
             return false;
         }
-        !self.prot_denied(sheetcore::protection::ProtOp::FormatCells, "粘贴条件格式")
+        let req = crate::tx_exec::AccessRequirements::for_sheet(self.sheet_idx).with_format_cells();
+        self.preflight_access(&req, "粘贴条件格式").is_ok()
     }
 
     pub(super) fn can_cut_rules(&mut self, source: Option<usize>) -> bool {
         if !self.clipboard.clip_cf.is_empty()
-            && source.is_some_and(|si| {
-                self.wb
-                    .sheet(si)
-                    .protection
-                    .as_ref()
-                    .is_some_and(|p| !p.can(sheetcore::protection::ProtOp::FormatCells))
-            })
+            && let Some(si) = source
         {
-            self.status = "剪切来源工作表受保护，不能移除条件格式".into();
-            return false;
+            let req = crate::tx_exec::AccessRequirements::for_sheet(self.sheet_idx)
+                .with_source_clear(si, Vec::new(), Vec::new(), true);
+            if self.preflight_access(&req, "移除剪切来源条件格式").is_err() {
+                return false;
+            }
         }
         true
     }

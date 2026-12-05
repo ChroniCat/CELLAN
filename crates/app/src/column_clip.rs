@@ -149,12 +149,6 @@ pub(crate) fn rect_all_locked(
     locked_count_in_rect(wb, sheet, rect) == area
 }
 
-/// Count locked rows rather than assuming unoccupied cells in a protected
-/// selection are writable. Explicit cells override row and then column defaults.
-fn has_locked_cells(wb: &Workbook, sheet: &Sheet, first: u32, last: u32) -> bool {
-    rect_has_any_locked(wb, sheet, (0, first, ROWS - 1, last))
-}
-
 fn matching_style(from: &StyleTable, to: &StyleTable, id: u16) -> bool {
     usize::from(id) < from.len()
         && usize::from(id) < to.len()
@@ -377,31 +371,10 @@ impl SheetApp {
             return;
         };
         let policy = transfer_plan.policy;
-        if !self.write_preflight_on(si, &[], "整列粘贴") {
-            return;
-        }
         let dest_last = dest + (last - first);
         let rect = (0, dest, ROWS - 1, dest_last);
-        let conflict = self
-            .net
-            .as_ref()
-            .and_then(|net| net.host_lock_conflict_rect(si, rect))
-            .map(|(_, name, row, col)| (name, row, col))
-            .or_else(|| {
-                let site = self.net.as_ref().map_or(0, |net| net.site);
-                self.doc.collab.locks
-                    .conflicts_rect(si, 0, dest, ROWS - 1, dest_last, site, self.lock_now())
-                    .map(|((row, col), holder)| (holder.name.clone(), row, col))
-            });
-        if let Some((name, row, col)) = conflict {
-            self.status = format!(
-                "{name} 正在编辑 {}，不能整列粘贴",
-                sheetcore::cell_name(row, col)
-            );
-            return;
-        }
-        if has_locked_cells(&self.wb, self.wb.sheet(si), dest, dest_last) {
-            self.status = "工作表受保护：目标列含锁定单元格，不能粘贴".into();
+        let content_req = crate::tx_exec::AccessRequirements::for_sheet(si).with_content_rect(rect);
+        if self.preflight_access(&content_req, "整列粘贴").is_err() {
             return;
         }
         let carry_cf = policy.writes_conditional_format()
@@ -478,14 +451,19 @@ impl SheetApp {
                 self.submit_room_paste(original, false, false);
                 return;
             }
-            self.wb.dirty = true;
-            self.doc_gen = self.doc_gen.wrapping_add(1);
-            self.tasks.last_edit = Some(std::time::Instant::now());
-            self.fast_recalc_cells(&value_keys);
-            self.broadcast_sheet_deltas(si, &changes);
             if let Some(before) = before {
-                self.undo.push_cow_batch("整列粘贴",si,&before,self.wb.sheet(si),(si,r,dest));
-            } else { before_runs.record(self,"整列粘贴",changes); }
+                let recalc = if value_keys.is_empty() {
+                    sheetcore::tx::RecalcScope::None
+                } else {
+                    sheetcore::tx::RecalcScope::Cells(value_keys)
+                };
+                self.commit_cow_batch_tx("整列粘贴", si, &before, (si, r, dest), recalc, true);
+                self.broadcast_sheet_deltas(si, &changes);
+            } else {
+                self.fast_recalc_cells(&value_keys);
+                self.broadcast_sheet_deltas(si, &changes);
+                before_runs.record(self, "整列粘贴", changes);
+            }
         }
         self.status = format!("已粘贴 {} 整列，更新 {count} 个单元格", last - first + 1);
     }

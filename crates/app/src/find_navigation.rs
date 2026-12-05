@@ -7,6 +7,9 @@ use std::sync::{
 
 type Rect = (u32, u32, u32, u32);
 
+/// 全部替换切换为后台异步 CoW 分片准备的命中数阈值（供 M5.5 `T-1/T/T+1` 阈值回归直接引用）。
+pub(crate) const ASYNC_REPLACE_THRESHOLD: usize = 1_024;
+
 #[derive(Clone, PartialEq)]
 struct Query {
     needle: String,
@@ -139,6 +142,7 @@ pub(super) struct Navigation {
 pub(super) struct Replacement {
     query: Arc<Query>,
     gate: crate::bg_gate::CoordGate,
+    commit_guard: crate::tx_exec::ReplacementGuard,
     snapshot: Arc<Workbook>,
     text: String,
     replace_formula_results: bool,
@@ -148,6 +152,13 @@ pub(super) struct Replacement {
 
 impl Drop for Replacement {
     fn drop(&mut self) { self.cancelled.store(true, Ordering::Relaxed); }
+}
+
+#[cfg(test)]
+impl Replacement {
+    pub(crate) fn is_worker_started(&self) -> bool {
+        self.worker.is_some()
+    }
 }
 
 /// 单格替换前将「查询命中判定」与「写入资格检查」清晰分离的结果。
@@ -233,7 +244,7 @@ impl ReplacementPlan {
             if tail && after.is_blank() { continue; }
             result.formula_edit |= cell.formula != after.formula;
             let (prepared, keys) = result.sheets.entry(si).or_insert_with(||
-                (if hits.len() > 1024 { live.search_snapshot() } else { sheetcore::Sheet::default() }, Vec::new()));
+                (if hits.len() >= ASYNC_REPLACE_THRESHOLD { live.search_snapshot() } else { sheetcore::Sheet::default() }, Vec::new()));
             prepared.set(row,col,after.clone());
             keys.push((row,col));
             let style = live.style_of(row,col);
@@ -389,12 +400,14 @@ impl SheetApp {
         // edits (e.g. a formula replaced by the same literal value). Guard the
         // transaction with the actual input when the user requested Replace All.
         let snapshot = nav.replacement_snapshot(self, &self.navigation_query());
+        let commit_guard = self.capture_replacement_guard(nav.query.sheet);
         let nav = self.find_jobs.find_navigation.as_mut().unwrap();
         nav.pending = None;
         nav.summary = None;
         self.find_jobs.find_scan = Some(Replacement {
             snapshot,
             gate: nav.gate,
+            commit_guard,
             query: Arc::clone(&nav.query),
             text: self.find.replace.clone(),
             replace_formula_results: self.find.replace_formula_results,
@@ -407,69 +420,13 @@ impl SheetApp {
         }
     }
 
-    pub(super) fn enqueue_or_send_replace_broadcast(
-        &mut self,
-        sheets: &std::collections::BTreeMap<usize, (sheetcore::Sheet, Vec<(u32, u32)>)>,
-    ) {
-        while self.drain_replace_broadcast() {}
-        if self.doc.collab.peer.is_none() || self.net.is_none() {
-            return;
-        }
-        for (&si, (_, keys)) in sheets {
-            if !keys.is_empty() {
-                self.find_jobs.replace_broadcast
-                    .push_back((si, keys.clone(), 0));
-            }
-        }
-        let _ = self.drain_replace_broadcast();
-    }
-
-    /// 按每帧 8,192 格预算流式生成并发送超大批量「全部替换」的协同 CRDT Op；仍有剩余分片时返回 `true`。
-    pub(super) fn drain_replace_broadcast(&mut self) -> bool {
-        if self.find_jobs.replace_broadcast.is_empty() {
-            return false;
-        }
-        let (Some(peer), Some(net)) = (self.doc.collab.peer.as_mut(), self.net.as_ref()) else {
-            self.find_jobs.replace_broadcast.clear();
-            return false;
-        };
-        const FRAME_BUDGET: usize = 16 * sheetcore::sync::LIVE_OP_BATCH; // 8,192 格/帧（< 1.5ms）
-        let blank = sheetcore::Cell::default();
-        let mut sent = 0usize;
-        while sent < FRAME_BUDGET {
-            let Some((si, keys, cursor)) = self.find_jobs.replace_broadcast.front_mut() else {
-                break;
-            };
-            let si = *si;
-            let Some(sh) = self.wb.sheets.get(si) else {
-                self.find_jobs.replace_broadcast.pop_front();
-                continue;
-            };
-            let end = (*cursor + sheetcore::sync::LIVE_OP_BATCH).min(keys.len());
-            if *cursor < end {
-                let ops: Vec<_> = keys[*cursor..end]
-                    .iter()
-                    .map(|&(r, c)| {
-                        let cell = sh.authored_input(r, c);
-                        peer.local_set(si, r, c, cell.as_deref().unwrap_or(&blank))
-                    })
-                    .collect();
-                sent += ops.len();
-                *cursor = end;
-                net.broadcast_ops(ops);
-            }
-            if *cursor >= keys.len() {
-                self.find_jobs.replace_broadcast.pop_front();
-            }
-        }
-        !self.find_jobs.replace_broadcast.is_empty()
-    }
-
     pub(super) fn poll_find_scan(&mut self) {
-        let _ = self.drain_replace_broadcast();
+        let _ = self.drain_collab_outbox_frame();
         let Some(scan) = &self.find_jobs.find_scan else { return };
         let current = self.navigation_query();
-        if !scan.query.same_scope(&current) {
+        if self.verify_replacement_guard(&scan.commit_guard).is_err()
+            || !scan.query.same_scope(&current)
+        {
             self.cancel_find_scan();
             self.status = "文档已切换，已取消扫描".into();
             return;
@@ -492,7 +449,7 @@ impl SheetApp {
         if nav.receiver.is_some() { return; }
         let hits = nav.hits.clone();
         let scan = self.find_jobs.find_scan.as_ref().unwrap();
-        let large = hits.len() > 1024;
+        let large = hits.len() >= ASYNC_REPLACE_THRESHOLD;
         let plan = if let Some(rx) = &scan.worker {
             match rx.try_recv() {
                 Ok(plan) => plan,
@@ -556,17 +513,6 @@ impl SheetApp {
                     conflicts.extend(skip.into_iter().map(|(r,c)| (si,r,c)));
                 }
             }
-            if self.keys_overlap_any_pivot(si, keys) {
-                self.status = "全部替换命中的数据透视表单元格不可修改，请缩小替换范围".into();
-                self.find_jobs.find_scan = None;
-                std::thread::spawn(move || drop(plan));
-                return;
-            }
-            if !self.write_preflight_on(si, keys, "全部替换") {
-                self.find_jobs.find_scan = None;
-                std::thread::spawn(move || drop(plan));
-                return;
-            }
         }
         if !conflicts.is_empty() {
             let deltas = plan.history.as_mut().unwrap().skip_sorted_cells(&conflicts);
@@ -576,37 +522,28 @@ impl SheetApp {
             if plan.changes == 0 { plan.history = None; }
             plan.sheets.retain(|_,(_,keys)| !keys.is_empty());
         }
-        self.find_jobs.find_scan = None;
-        for (&si, (prepared, keys)) in &mut plan.sheets {
-            if large { self.wb.sheet_mut(si).take_row_changes(prepared); }
-            else {
-                let sh = self.wb.sheet_mut(si);
-                for &(r,c) in keys.iter() { sh.set(r, c, prepared.get(r,c).map(|c| c.into_owned()).unwrap_or_default()); }
-            }
-        }
+        let commit_guard = self.find_jobs.find_scan.as_ref().unwrap().commit_guard.clone();
         let status = plan.status();
-        if let Some(history) = plan.history.take() {
-            self.record_revision_sample("全部替换", &plan.sample, plan.changes);
-            self.undo.push_prepared_replacement(history, &plan.before);
-            if large {
-                if self.net.is_some() {
-                    self.enqueue_or_send_replace_broadcast(&plan.sheets);
-                }
-                if plan.formula_edit || !self.doc.calc.deps_built || !self.doc.calc.deps.is_empty()
-                    || self.wb.sheets.iter().any(|s| s.has_formulas() || !s.arrays.is_empty() || !s.spilled.is_empty()) {
-                    self.wb.calc_manual |= self.doc.calc.manual_calc;
-                    self.recalc_all_and_deps_adaptive();
-                }
-            } else {
-                let keys = plan.sheets.iter().flat_map(|(&si, (_, keys))| keys.iter().map(move |&(r,c)| (si,r,c))).collect::<Vec<_>>();
-                self.recalc_and_broadcast(&keys);
+        let prepared = match self.prepare_replacement_tx(
+            &commit_guard,
+            large,
+            plan.before,
+            plan.sheets,
+            plan.history,
+            plan.sample,
+            plan.changes,
+            plan.formula_edit,
+            None,
+            status,
+        ) {
+            Ok(prepared) => prepared,
+            Err(_) => {
+                self.find_jobs.find_scan = None;
+                return;
             }
-            self.wb.dirty = true;
-            self.doc_gen = self.doc_gen.wrapping_add(1);
-            self.tasks.last_edit = Some(std::time::Instant::now());
-        }
-        self.status = status;
-        if large { std::thread::spawn(move || drop(plan)); }
+        };
+        self.find_jobs.find_scan = None;
+        let _ = self.commit_prepared_replacement_tx(prepared);
     }
 
     fn find_cursor(&self) -> Hit {
@@ -3043,5 +2980,243 @@ mod tests {
         let fill_only_q = app.navigation_query();
         assert!(fill_only_q.options.includes_styled_blanks(&fill_only_q.needle));
         assert!(fill_only_q.nearby(&app.wb, Hit { sheet: 0, row: 10, col: 0 }, false).is_none());
+    }
+
+    #[test]
+    fn m53c_protected_sheet_format_replace_refused_atomically_zero_residue() {
+        let _env = crate::test_env::TestEnv::new("m53c-protected-format-replace");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+
+        let yellow = [255u8, 250, 150];
+        let yellow_locked_sid = {
+            let mut st = app.wb.styles.get(0).clone();
+            st.fill = Some(yellow);
+            st.locked = true;
+            app.wb.styles.intern(st)
+        };
+        let yellow_unlocked_sid = {
+            let mut st = app.wb.styles.get(0).clone();
+            st.fill = Some(yellow);
+            st.locked = false;
+            app.wb.styles.intern(st)
+        };
+        let plain_unlocked_sid = {
+            let mut st = app.wb.styles.get(0).clone();
+            st.locked = false;
+            app.wb.styles.intern(st)
+        };
+        let blue_unlocked_sid = {
+            let mut st = app.wb.styles.get(0).clone();
+            st.fill = Some([180, 210, 255]);
+            st.locked = false;
+            app.wb.styles.intern(st)
+        };
+
+        // A1: locked + yellow ("OLD"), A2: unlocked + yellow ("OLD"), A3: unlocked + plain ("OLD")
+        app.wb.sheets[0].set(0, 0, text("OLD"));
+        app.wb.sheets[0].set_style(0, 0, yellow_locked_sid);
+        app.wb.sheets[0].set(1, 0, text("OLD"));
+        app.wb.sheets[0].set_style(1, 0, yellow_unlocked_sid);
+        app.wb.sheets[0].set(2, 0, text("OLD"));
+        app.wb.sheets[0].set_style(2, 0, plain_unlocked_sid);
+        app.wb.sheets[0].protection = Some(sheetcore::protection::SheetProtection {
+            sheet: true,
+            ..Default::default()
+        });
+        app.wb.sheets[0].protection.as_mut().unwrap().perms.format_cells = false;
+        app.undo.clear();
+        app.wb.dirty = false;
+        let gen0 = app.doc_gen;
+
+        // 1. Format-filtered Replace All hitting locked A1 + unlocked A2 must refuse ENTIRE batch atomically.
+        app.find.find = "OLD".into();
+        app.find.replace = "NEW".into();
+        app.find.match_fill = Some(Some(yellow));
+        app.replace_all();
+        assert!(app.status.contains("受保护"), "status={}", app.status);
+        assert_eq!(app.wb.sheets[0].value(0, 0), Value::Text("OLD".into()));
+        assert_eq!(app.wb.sheets[0].value(1, 0), Value::Text("OLD".into()));
+        assert_eq!(app.wb.sheets[0].value(2, 0), Value::Text("OLD".into()));
+        assert_eq!(app.undo.depth(), (0, 0));
+        assert!(!app.wb.dirty);
+        assert_eq!(app.doc_gen, gen0);
+
+        // 2. AccessRequirements distinguishes content write vs `ProtOp::FormatCells` on unlocked A2:
+        //    - format_cells=false + replace_style=Some(...) -> refused with zero residue!
+        let fmt_err = app
+            .execute_single_replace_tx(0, 1, 0, text("NEW_FMT"), Some(blue_unlocked_sid))
+            .expect_err("format-changing single replace must be blocked when format_cells=false");
+        assert_eq!(fmt_err, sheetcore::tx::TxError::WriteBlocked);
+        assert_eq!(app.wb.sheets[0].value(1, 0), Value::Text("OLD".into()));
+        assert_eq!(app.wb.sheets[0].style_of(1, 0), yellow_unlocked_sid);
+        assert_eq!(app.undo.depth(), (0, 0));
+        assert!(!app.wb.dirty);
+
+        //    - Batch Replace All with `replace_style: Some(...)` also enforces `ProtOp::FormatCells` atomically.
+        let guard = app.capture_replacement_guard(Some(0));
+        let mut staged = sheetcore::Sheet::default();
+        staged.set(1, 0, text("NEW_BATCH_FMT"));
+        let mut sheets = std::collections::BTreeMap::new();
+        sheets.insert(0, (staged, vec![(1, 0)]));
+        let batch_fmt_err = app
+            .prepare_replacement_tx(
+                &guard,
+                false,
+                Arc::new(app.wb.clone()),
+                sheets,
+                None,
+                Vec::new(),
+                1,
+                false,
+                Some(blue_unlocked_sid),
+                "ok".into(),
+            )
+            .err()
+            .expect("format-changing Replace All must be blocked when format_cells=false");
+        assert_eq!(batch_fmt_err, sheetcore::tx::TxError::WriteBlocked);
+        assert_eq!(app.wb.sheets[0].value(1, 0), Value::Text("OLD".into()));
+        assert_eq!(app.wb.sheets[0].style_of(1, 0), yellow_unlocked_sid);
+        assert_eq!(app.undo.depth(), (0, 0));
+        assert!(!app.wb.dirty);
+
+        //    - Content-only single replace on unlocked A2 succeeds even when format_cells=false.
+        app.sel = (1, 0);
+        app.sel_end = (1, 0);
+        app.replace_current();
+        assert_eq!(app.wb.sheets[0].value(1, 0), Value::Text("NEW".into()));
+        assert_eq!(app.wb.sheets[0].style_of(1, 0), yellow_unlocked_sid);
+        assert_eq!(app.undo.depth(), (1, 0));
+        assert!(app.wb.dirty);
+
+        //    - Enabling format_cells=true allows format-changing single replace cleanly.
+        app.wb.sheets[0].protection.as_mut().unwrap().perms.format_cells = true;
+        let changed = app
+            .execute_single_replace_tx(0, 1, 0, text("NEW_FMT_OK"), Some(blue_unlocked_sid))
+            .expect("format-changing replace must succeed when format_cells=true");
+        assert!(changed);
+        assert_eq!(app.wb.sheets[0].value(1, 0), Value::Text("NEW_FMT_OK".into()));
+        assert_eq!(app.wb.sheets[0].style_of(1, 0), blue_unlocked_sid);
+        assert_eq!(app.undo.depth(), (2, 0));
+    }
+
+    #[test]
+    fn m53c_async_replace_commit_guard_intercepts_doc_switch_and_sheet_drift_zero_residue() {
+        let _env = crate::test_env::TestEnv::new("m53c-async-replace-commit-guard");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        app.wb.sheets.push(sheetcore::Sheet::new("Sheet2"));
+        for r in 0..ASYNC_REPLACE_THRESHOLD as u32 {
+            app.wb.sheets[0].set(r, 0, text("OLD"));
+        }
+        app.wb.sheets[1].set(0, 0, text("OLD"));
+        app.undo.clear();
+        app.wb.dirty = false;
+        let gen0 = app.doc_gen;
+
+        // 1. Sheet switch while async Replace All (`>= ASYNC_REPLACE_THRESHOLD`) is in flight
+        //    must be intercepted by ReplacementGuard with zero residue.
+        app.find.find = "OLD".into();
+        app.find.replace = "NEW".into();
+        app.find.scope = 0; // current sheet
+        app.replace_all();
+        let wait_worker = std::time::Instant::now();
+        while app
+            .find_jobs
+            .find_scan
+            .as_ref()
+            .is_some_and(|s| s.worker.is_none())
+        {
+            app.poll_find_scan();
+            assert!(wait_worker.elapsed().as_secs() < 5);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(
+            app.find_jobs.find_scan.as_ref().is_some_and(|s| s.worker.is_some()),
+            "ASYNC_REPLACE_THRESHOLD ({ASYNC_REPLACE_THRESHOLD}) hits must enter async worker path"
+        );
+        // Switch active sheet before async worker result is consumed.
+        app.sheet_idx = 1;
+        app.poll_find_scan();
+        assert!(app.find_jobs.find_scan.is_none());
+        assert_eq!(app.wb.sheets[0].value(0, 0), Value::Text("OLD".into()));
+        assert_eq!(
+            app.wb.sheets[0].value(ASYNC_REPLACE_THRESHOLD as u32 - 1, 0),
+            Value::Text("OLD".into())
+        );
+        assert_eq!(app.wb.sheets[1].value(0, 0), Value::Text("OLD".into()));
+        assert_eq!(app.undo.depth(), (0, 0));
+        assert!(!app.wb.dirty);
+        assert_eq!(app.doc_gen, gen0);
+        assert!(app.doc.collab.outbox.is_empty());
+
+        // 2. Direct CommitGuard drift checks on `commit_prepared_replacement_tx`:
+        //    (a) Document switch (`doc_uid` drift) after prepare -> Err(InvalidSheet), zero residue.
+        app.sheet_idx = 0;
+        let guard_a = app.capture_replacement_guard(Some(0));
+        let mut staged_a = sheetcore::Sheet::default();
+        staged_a.set(0, 0, text("DRIFTED_DOC"));
+        let mut sheets_a = std::collections::BTreeMap::new();
+        sheets_a.insert(0, (staged_a, vec![(0, 0)]));
+        let prepared_a = app
+            .prepare_replacement_tx(
+                &guard_a,
+                false,
+                Arc::new(app.wb.clone()),
+                sheets_a,
+                None,
+                Vec::new(),
+                1,
+                false,
+                None,
+                "ok".into(),
+            )
+            .expect("prepare on Doc A must succeed");
+
+        app.open_in_new_tab(std::path::PathBuf::new());
+        let doc_b_gen = app.doc_gen;
+        let err_doc = app
+            .commit_prepared_replacement_tx(prepared_a)
+            .expect_err("stale PreparedReplacement from Doc A must be rejected on Doc B");
+        assert_eq!(err_doc, sheetcore::tx::TxError::InvalidSheet);
+        assert_eq!(app.wb.sheets[0].value(0, 0), Value::Empty);
+        assert_eq!(app.undo.depth(), (0, 0));
+        assert!(!app.wb.dirty);
+        assert_eq!(app.doc_gen, doc_b_gen);
+        assert!(app.doc.collab.outbox.is_empty());
+
+        //    (b) Sheet identity drift (sheet replaced at same index) after prepare -> Err(InvalidSheet), zero residue.
+        app.switch_tab(0);
+        let guard_id = app.capture_replacement_guard(Some(0));
+        let mut staged_id = sheetcore::Sheet::default();
+        staged_id.set(0, 0, text("DRIFTED_SHEET"));
+        let mut sheets_id = std::collections::BTreeMap::new();
+        sheets_id.insert(0, (staged_id, vec![(0, 0)]));
+        let prepared_id = app
+            .prepare_replacement_tx(
+                &guard_id,
+                false,
+                Arc::new(app.wb.clone()),
+                sheets_id,
+                None,
+                Vec::new(),
+                1,
+                false,
+                None,
+                "ok".into(),
+            )
+            .expect("prepare before sheet drift must succeed");
+        app.wb.sheets[0].identity = app.wb.sheets[0].identity.wrapping_add(999);
+        let gen_before_drift = app.doc_gen;
+        let err_sheet = app
+            .commit_prepared_replacement_tx(prepared_id)
+            .expect_err("PreparedReplacement must reject sheet identity drift");
+        assert_eq!(err_sheet, sheetcore::tx::TxError::InvalidSheet);
+        assert_eq!(app.wb.sheets[0].value(0, 0), Value::Text("OLD".into()));
+        assert_eq!(app.undo.depth(), (0, 0));
+        assert!(!app.wb.dirty);
+        assert_eq!(app.doc_gen, gen_before_drift);
+        assert!(app.doc.collab.outbox.is_empty());
     }
 }

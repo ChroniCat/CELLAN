@@ -10,6 +10,7 @@ mod bg_gate;
 mod sheet_edit_target;
 use csv_import::CsvDlg;
 mod document_tasks;
+mod collab_outbox;
 mod doc_session;
 mod app_state;
 use app_state::{
@@ -1774,17 +1775,13 @@ impl fill_ops::FillOpHost for SheetApp {
     fn ctx_mut(&mut self) -> fill_ops::FillOpCtx<'_> {
         fill_ops::FillOpCtx {
             wb: &mut self.wb,
-            undo: &mut self.undo,
             sheet_idx: self.sheet_idx,
             sel: &mut self.sel,
             sel_end: &mut self.sel_end,
-            doc_gen: &mut self.doc_gen,
             status: &mut self.status,
             extra_sel: &self.doc.view.extra_sel,
             selected_sheets: &self.interaction.selected_sheets,
             last_fill: &mut self.editor.last_fill,
-            invalid_gen: &mut self.caches.invalid_gen,
-            last_edit: &mut self.tasks.last_edit,
             manual_calc: self.doc.calc.manual_calc,
             has_deps: !self.doc.calc.deps.is_empty(),
         }
@@ -1838,22 +1835,18 @@ impl fill_ops::FillOpHost for SheetApp {
         SheetApp::thread_rects_allowed(self, sheet, rects)
     }
 
-    fn write_preflight(&mut self, keys: &[(u32, u32)], what: &str) -> bool {
-        SheetApp::write_preflight(self, keys, what)
-    }
-
-    fn write_preflight_on(&mut self, sheet: usize, keys: &[(u32, u32)], what: &str) -> bool {
-        SheetApp::write_preflight_on(self, sheet, keys, what)
-    }
-
-    fn check_sparse_rect_preflight(
-        &mut self,
-        si: usize,
-        rect: (u32, u32, u32, u32),
-        sparse_keys: &[(u32, u32)],
-        op: &str,
-    ) -> bool {
-        SheetApp::check_sparse_rect_preflight(self, si, rect, sparse_keys, op)
+    fn preflight_access(&mut self, req: &crate::tx_exec::AccessRequirements, label: &str) -> bool {
+        match SheetApp::preflight_access(self, req, label) {
+            Ok(()) => true,
+            Err(
+                err @ (sheetcore::tx::TxError::InvalidSheet
+                | sheetcore::tx::TxError::InvalidCellCoord),
+            ) => {
+                self.status = err.message().into();
+                false
+            }
+            Err(_) => false,
+        }
     }
 
     fn can_paste_validations(&mut self, carry: bool) -> bool {
@@ -1897,20 +1890,6 @@ impl fill_ops::FillOpHost for SheetApp {
         None
     }
 
-    fn push_leased_cells_for_shift(
-        &self,
-        sheet: usize,
-        vertical: bool,
-        boundary: u32,
-        out: &mut Vec<(u32, u32)>,
-    ) {
-        for ((si, r, c), _) in self.doc.collab.locks.iter() {
-            if si == sheet && ((vertical && r >= boundary) || (!vertical && c >= boundary)) {
-                out.push((r, c));
-            }
-        }
-    }
-
     fn room_paste_original(&self, carry: bool) -> Option<Workbook> {
         SheetApp::room_paste_original(self, carry)
     }
@@ -1929,15 +1908,11 @@ impl fill_ops::FillOpHost for SheetApp {
     }
 
     fn broadcast_style_if_connected(
-        &self,
+        &mut self,
         sheet: usize,
         items: Vec<(u32, u32, sheetcore::style::CellStyle)>,
     ) {
-        if let Some(net) = self.net.as_ref() {
-            if !items.is_empty() {
-                net.broadcast_style(sheet, items);
-            }
-        }
+        let _ = self.enqueue_collab_styles(sheet, items);
     }
 
     fn queue_or_broadcast_style(
@@ -1946,22 +1921,6 @@ impl fill_ops::FillOpHost for SheetApp {
         items: Vec<(u32, u32, sheetcore::style::CellStyle)>,
     ) {
         SheetApp::queue_or_broadcast_style(self, sheet, items);
-    }
-
-    fn broadcast_note_undo_edit(&self, edit: &sheetcore::undo::NoteUndoEdit) {
-        SheetApp::broadcast_note_undo_edit(self, edit);
-    }
-
-    fn txn_end(&mut self, label: &str, before: Vec<sheetcore::undo::CellDelta>) {
-        SheetApp::txn_end(self, label, before);
-    }
-
-    fn record_deltas(&mut self, label: &str, deltas: Vec<sheetcore::undo::CellDelta>) {
-        SheetApp::record_deltas(self, label, deltas);
-    }
-
-    fn record_revision(&mut self, label: &str, deltas: &[sheetcore::undo::CellDelta]) {
-        SheetApp::record_revision(self, label, deltas);
     }
 
     fn record_revision_sample(
@@ -1973,7 +1932,53 @@ impl fill_ops::FillOpHost for SheetApp {
         SheetApp::record_revision_sample(self, label, deltas, total);
     }
 
-    fn commit_cow_batch_tx(
+    fn commit_fill_move_references_tx(
+        &mut self,
+        action: sheetcore::undo::Action,
+        notes: Option<sheetcore::undo::NoteUndoEdit>,
+        refs: sheetcore::undo::MoveReferences,
+        record_revision: bool,
+        recalc: sheetcore::tx::RecalcScope,
+        invalidate_render_caches: bool,
+        broadcast_cells: &[(usize, u32, u32)],
+        broadcast_notes: bool,
+    ) -> Option<u64> {
+        SheetApp::commit_fill_move_references_tx(
+            self,
+            action,
+            notes,
+            refs,
+            record_revision,
+            recalc,
+            invalidate_render_caches,
+            broadcast_cells,
+            broadcast_notes,
+        )
+    }
+
+    fn commit_fill_notes_tx(
+        &mut self,
+        action: sheetcore::undo::Action,
+        notes: Option<sheetcore::undo::NoteUndoEdit>,
+        record_revision: bool,
+        recalc: sheetcore::tx::RecalcScope,
+        invalidate_render_caches: bool,
+        broadcast_cells: &[(usize, u32, u32)],
+        broadcast_notes: bool,
+    ) -> Option<u64> {
+        SheetApp::commit_fill_notes_tx(
+            self,
+            action,
+            notes,
+            record_revision,
+            recalc,
+            invalidate_render_caches,
+            broadcast_cells,
+            broadcast_notes,
+        )
+    }
+
+    fn commit_fill_cow_batch_tx(
         &mut self,
         label: &str,
         sheet_idx: usize,
@@ -1981,7 +1986,7 @@ impl fill_ops::FillOpHost for SheetApp {
         focus: (usize, u32, u32),
         recalc: sheetcore::tx::RecalcScope,
         invalidate_render_caches: bool,
-    ) {
+    ) -> Option<u64> {
         SheetApp::commit_cow_batch_tx(
             self,
             label,
@@ -1990,6 +1995,21 @@ impl fill_ops::FillOpHost for SheetApp {
             focus,
             recalc,
             invalidate_render_caches,
+        )
+    }
+
+    fn finish_fill_post_mutation(
+        &mut self,
+        recalc: sheetcore::tx::RecalcScope,
+        invalidate_render_caches: bool,
+    ) {
+        SheetApp::finish_post_mutation_effects(
+            self,
+            &recalc,
+            matches!(recalc, sheetcore::tx::RecalcScope::Full),
+            invalidate_render_caches,
+            false,
+            None,
         );
     }
 
@@ -2002,18 +2022,6 @@ impl fill_ops::FillOpHost for SheetApp {
         effects: sheetcore::tx::TxEffects,
     ) {
         SheetApp::commit_structure_tx(self, label, focus, before, after, effects);
-    }
-
-    fn recalc_and_broadcast(&mut self, keys: &[(usize, u32, u32)]) {
-        SheetApp::recalc_and_broadcast(self, keys);
-    }
-
-    fn fast_recalc_cells(&mut self, keys: &[(usize, u32, u32)]) {
-        SheetApp::fast_recalc_cells(self, keys);
-    }
-
-    fn recalc_all_and_deps_adaptive(&mut self) {
-        SheetApp::recalc_all_and_deps_adaptive(self);
     }
 
     fn audit_note_style_rects(
@@ -2496,6 +2504,7 @@ impl SheetApp {
                 bg_printers_rx: None,
                 macro_run_rx: None,
                 csv_job: None,
+                last_collab_exit: None,
             },
             editor: EditorSessionState {
                 edit_doc_uid: None,
@@ -2560,7 +2569,6 @@ impl SheetApp {
             find_jobs: FindJobsState {
                 find_scan: None,
                 find_navigation: None,
-                replace_broadcast: std::collections::VecDeque::new(),
             },
             interaction: GridInteractionState {
                 nav_rect: None,
@@ -4299,16 +4307,7 @@ impl SheetApp {
     }
 
     fn broadcast_cells(&mut self, keys: &[(usize, u32, u32)]) {
-        if let (Some(peer), Some(net)) = (self.doc.collab.peer.as_mut(), self.net.as_ref()) {
-            let blank = sheetcore::Cell::default();
-            for chunk in keys.chunks(sheetcore::sync::LIVE_OP_BATCH) {
-                let ops = chunk.iter().filter_map(|&(si, r, c)| {
-                    let cell = self.wb.sheets.get(si)?.authored_input(r, c);
-                    Some(peer.local_set_shared(si, r, c, cell.as_deref().unwrap_or(&blank)))
-                }).collect();
-                net.broadcast_shared_ops(ops);
-            }
-        }
+        let _ = self.enqueue_collab_cell_ops(keys);
     }
 
     fn should_queue_rejoin_outbox(&self) -> bool {
@@ -4351,16 +4350,24 @@ impl SheetApp {
         if items.is_empty() {
             return;
         }
-        if let Some(net) = self.net.as_ref().filter(|n| n.is_live() && !self.doc.collab.room_lost) {
-            net.broadcast_style(sheet, items);
+        if self
+            .net
+            .as_ref()
+            .is_some_and(|n| n.is_live() && !self.doc.collab.room_lost)
+        {
+            let _ = self.enqueue_collab_styles(sheet, items);
         } else if self.should_queue_rejoin_outbox() {
             self.push_rejoin_style(sheet, items);
         }
     }
 
     fn queue_or_broadcast_merge(&mut self, sheet: usize, rect: (u32, u32, u32, u32), on: bool) {
-        if let Some(net) = self.net.as_ref().filter(|n| n.is_live() && !self.doc.collab.room_lost) {
-            net.broadcast_merge(sheet, rect, on);
+        if self
+            .net
+            .as_ref()
+            .is_some_and(|n| n.is_live() && !self.doc.collab.room_lost)
+        {
+            let _ = self.enqueue_collab_merge(sheet, rect, on);
         } else if self.should_queue_rejoin_outbox() {
             self.push_rejoin_merge(sheet, rect, on);
         }
@@ -4690,11 +4697,10 @@ impl SheetApp {
         self.doc_gen = self.doc_gen.wrapping_add(1);
         self.txn_end("选择验证下拉值", txn);
         self.fast_recalc_cells(&[key]);
-        if let (Some(peer), Some(net)) = (self.doc.collab.peer.as_mut(), self.net.as_ref()) {
-            let op = peer.local_set(self.sheet_idx, dr, dc, &cell);
-            net.broadcast_op(op);
+        if self.doc.collab.peer.is_some() && self.net.is_some() {
+            let _ = self.enqueue_collab_cell_ops(&[key]);
             if let Some((_, st)) = style_update {
-                net.broadcast_style(self.sheet_idx, vec![(dr, dc, st)]);
+                let _ = self.enqueue_collab_styles(self.sheet_idx, vec![(dr, dc, st)]);
             }
         }
         self.status = format!("已选择 {v}");
@@ -8262,19 +8268,15 @@ impl cell_edit_ops::CellStyleHost for SheetApp {
     }
 
     fn broadcast_net_style(
-        &self,
+        &mut self,
         sheet_idx: usize,
         items: Vec<(u32, u32, sheetcore::style::CellStyle)>,
     ) {
-        if let Some(net) = self.net.as_ref() {
-            net.broadcast_style(sheet_idx, items);
-        }
+        let _ = self.enqueue_collab_styles(sheet_idx, items);
     }
 
-    fn broadcast_net_merge(&self, sheet_idx: usize, rect: (u32, u32, u32, u32), on: bool) {
-        if let Some(net) = self.net.as_ref() {
-            net.broadcast_merge(sheet_idx, rect, on);
-        }
+    fn broadcast_net_merge(&mut self, sheet_idx: usize, rect: (u32, u32, u32, u32), on: bool) {
+        let _ = self.enqueue_collab_merge(sheet_idx, rect, on);
     }
 
     fn queue_or_broadcast_style(
@@ -8290,33 +8292,26 @@ impl cell_edit_ops::CellStyleHost for SheetApp {
     }
 
     fn sync_local_cell_ops_live(&mut self, sheet_idx: usize, cells: &[(u32, u32)]) {
-        if let Some(peer) = self.doc.collab.peer.as_mut() {
-            let live_net = self
-                .net
-                .as_ref()
-                .filter(|n| n.is_live() && !self.doc.collab.room_lost);
+        if self
+            .net
+            .as_ref()
+            .is_some_and(|n| n.is_live() && !self.doc.collab.room_lost)
+        {
+            let keys: Vec<(usize, u32, u32)> = cells.iter().map(|&(r, c)| (sheet_idx, r, c)).collect();
+            let _ = self.enqueue_collab_cell_ops(&keys);
+        } else if let Some(peer) = self.doc.collab.peer.as_mut() {
             let sh = self.wb.sheet(sheet_idx);
             let blank = sheetcore::Cell::default();
             for &(r, c) in cells {
                 let cell = sh.authored_input(r, c);
-                let op = peer.local_set(sheet_idx, r, c, cell.as_deref().unwrap_or(&blank));
-                if let Some(net) = live_net {
-                    net.broadcast_op(op);
-                }
+                let _ = peer.local_set(sheet_idx, r, c, cell.as_deref().unwrap_or(&blank));
             }
         }
     }
 
     fn broadcast_peer_cell_ops(&mut self, sheet_idx: usize, cells: &[(u32, u32)]) {
-        if let (Some(peer), Some(net)) = (self.doc.collab.peer.as_mut(), self.net.as_ref()) {
-            let sh = self.wb.sheet(sheet_idx);
-            let blank = sheetcore::Cell::default();
-            for &(r, c) in cells {
-                let cell = sh.authored_input(r, c);
-                let op = peer.local_set(sheet_idx, r, c, cell.as_deref().unwrap_or(&blank));
-                net.broadcast_op(op);
-            }
-        }
+        let keys: Vec<(usize, u32, u32)> = cells.iter().map(|&(r, c)| (sheet_idx, r, c)).collect();
+        let _ = self.enqueue_collab_cell_ops(&keys);
     }
 
     fn record_deltas(&mut self, label: &str, deltas: Vec<sheetcore::undo::CellDelta>) {
@@ -8837,10 +8832,12 @@ impl SheetApp {
         )
     }
 
-    pub(crate) fn broadcast_note_undo_edit(&self, edit: &sheetcore::undo::NoteUndoEdit) {
-        let Some(net) = self.net.as_ref() else { return };
+    pub(crate) fn broadcast_note_undo_edit(&mut self, edit: &sheetcore::undo::NoteUndoEdit) {
+        if self.net.is_none() {
+            return;
+        }
         for (sheet, kind) in edit.to_meta_sync(true) {
-            net.broadcast_sheet_meta(sheet, kind);
+            let _ = self.enqueue_collab_sheet_meta(sheet, kind);
         }
     }
 
@@ -11287,7 +11284,7 @@ fn elide(s: &str, max_chars: usize) -> String {
         self.editor.on_doc_switch_reset(preserve_edit);
         self.clipboard.on_doc_switch_reset();
         // Flush before parking moves the workbook, peer and network handle to another slot.
-        while self.drain_replace_broadcast() {}
+        let _ = self.drain_collab_outbox_all();
         self.find_jobs.on_doc_switch_reset();
         self.find.clear_session_transient();
         self.chrome.on_doc_switch_reset();
@@ -12082,22 +12079,19 @@ impl Drop for SheetApp {
         if let Some(mon) = self.app.session_monitor.take() {
             mon.stop();
         }
-        if let Some(mut hb) = self.doc.collab.host_heartbeat.take() {
-            hb.stop();
-        }
-        // 退出时仅撤掉归属自身的占用卡与选主卡，并礼貌关闭网络连接，绝不误删其他宿主的活跃卡片
-        let host_session = self.disconnect_active_session();
-        if let Some(sess) = host_session {
-            if let Some(p) = self.wb.path.clone() {
-                session_lock::remove_for_session(&p, &sess);
-                session_lock::release_election_for(&p, &sess);
-                eprintln!("[net] 已撤下占用卡");
-            }
-        }
-        // 同时停掉并清理所有后台挂起标签页的宿主心跳与占用卡，防止关窗残留死卡或线程泄漏
+        // 统一走五类主动退出状态机（CloseWindow）：先排空 CollabOutbox -> Net -> 访客 ACK，
+        // 仅撤掉归属自身的占用卡与选主卡，绝不误删其他宿主的活跃卡片。
+        let _ = self.exit_collab_session(collab_outbox::SessionExitReason::CloseWindow);
+        // 同时停掉并清理所有后台挂起标签页的协作会话、宿主心跳与占用卡，防止关窗残留死卡或线程泄漏
         for tab in &mut self.workspace.tabs {
             if let TabSlot::Parked(doc) = tab {
-                Self::stop_parked_doc_session(doc);
+                let source = doc.core.wb.path.clone();
+                let _ = Self::exit_parked_collab_session(
+                    doc,
+                    collab_outbox::SessionExitReason::CloseWindow,
+                    source.as_deref(),
+                    collab_outbox::DEFAULT_EXIT_FLUSH_TIMEOUT,
+                );
             }
         }
     }
@@ -12603,6 +12597,7 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         self.draw_modern_chart_manager(ctx);
         self.macro_window(ctx);
         self.poll_find_scan();
+        let _ = self.drain_collab_outbox_frame();
     }
     fn run_phase2_find_and_data_dialogs(&mut self, ctx: &egui::Context) {
         self.poll_navigation(ctx);
@@ -12961,7 +12956,6 @@ impl find_replace::FindReplaceHost for SheetApp {
             wb: &mut self.wb,
             sheet_idx: self.sheet_idx,
             sel: self.sel,
-            doc_gen: &mut self.doc_gen,
             find: &mut self.find,
             status: &mut self.status,
             has_net: self.net.is_some(),
@@ -12981,24 +12975,24 @@ impl find_replace::FindReplaceHost for SheetApp {
         SheetApp::find_next(self, backwards);
     }
 
-    fn write_preflight(&mut self, keys: &[(u32, u32)], action: &str) -> bool {
-        SheetApp::write_preflight(self, keys, action)
-    }
-
     fn write_preflight_on(&mut self, sheet: usize, keys: &[(u32, u32)], action: &str) -> bool {
-        SheetApp::write_preflight_on(self, sheet, keys, action)
+        if keys.is_empty() {
+            return SheetApp::write_preflight_on(self, sheet, keys, action);
+        }
+        let mut req = tx_exec::AccessRequirements::for_sheet(sheet);
+        req.content_cells.extend_from_slice(keys);
+        self.preflight_access(&req, action).is_ok()
     }
 
-    fn txn_begin(&self, keys: &[(u32, u32)]) -> Vec<sheetcore::undo::CellDelta> {
-        SheetApp::txn_begin(self, keys)
-    }
-
-    fn txn_end(&mut self, label: &str, before: Vec<sheetcore::undo::CellDelta>) {
-        SheetApp::txn_end(self, label, before);
-    }
-
-    fn recalc_and_broadcast(&mut self, keys: &[(usize, u32, u32)]) {
-        SheetApp::recalc_and_broadcast(self, keys);
+    fn execute_single_replace(
+        &mut self,
+        sheet: usize,
+        r: u32,
+        c: u32,
+        new_cell: sheetcore::Cell,
+        new_style: Option<u16>,
+    ) -> Result<bool, sheetcore::tx::TxError> {
+        SheetApp::execute_single_replace_tx(self, sheet, r, c, new_cell, new_style)
     }
 
     fn start_replace_scan(&mut self) {
@@ -13475,9 +13469,7 @@ impl small_dialogs::review_security::ReviewSecurityHost for SheetApp {
         );
     }
     fn broadcast_style(&mut self, sheet: usize, items: Vec<(u32, u32, sheetcore::style::CellStyle)>) {
-        if let Some(net) = self.net.as_ref() {
-            net.broadcast_style(sheet, items);
-        }
+        let _ = self.enqueue_collab_styles(sheet, items);
     }
     fn recalc_and_broadcast(&mut self, keys: &[(usize, u32, u32)]) {
         SheetApp::recalc_and_broadcast(self, keys);
@@ -15652,3 +15644,6 @@ mod perf_typing_input_tests;
 
 #[cfg(test)]
 mod m41_integrity_tests;
+
+#[cfg(test)]
+mod m5_equivalence_tests;

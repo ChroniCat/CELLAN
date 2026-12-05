@@ -1773,6 +1773,7 @@ impl SheetApp {
             "SheetDirectory" | "ManageWorksheets" => self.open_data_tool(action),
             "IdBirthday" | "IdSex" | "IdCheck" => self.open_data_tool(action),
             "RmbText" | "MaskPhone" | "MaskCard" => self.open_data_tool(action),
+            "TrimSpaces" => self.trim_selected_cells(),
             "WorkbookNewWindow" => self.open_workbook_window(self.doc_uid),
             "SplitPanes" => self.toggle_split_panes(),
             "TextRotateUp" => self.apply_style(|s| s.rotation = 45),

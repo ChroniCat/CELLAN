@@ -2096,7 +2096,8 @@ pub(crate) fn assert_no_bypassed_phase5_undo_or_defined_names() {
 /// 生产代码双参数 `Sheet::get_mut(r, c)` 存量基线（M1-2 已彻底清零，全局 0 容忍）。
 const SHEET_GET_MUT_2ARG_BASELINE: &[(&str, usize)] = &[];
 
-/// `crates/app/src` 中 `tx_exec.rs` 外裸 `.undo.push*(` 存量基线（共 35 处，含 5 处跨行 `.undo\n .push_cow_batch(`；后续 M3b 逐步清零）。
+/// `crates/app/src` 中 `tx_exec.rs` 外裸 `.undo.push*(` 存量基线（M5 收官压降至 12 处；
+/// 粘贴/剪切/填充/查找替换/`wps_menus`/`wps_tools` 已全部清零并受防回流守卫锁死）。
 ///
 /// 注：`push_structure`、`push_chart_edit`、`push_pivot_edit`、`push_meta` 在所有非 `tx_exec.rs` 文件中
 /// 始终保持全局 0 容忍，不受本表放行。
@@ -2104,44 +2105,28 @@ const RAW_UNDO_PUSH_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/app_dialogs/formulas.rs", 1),
     ("crates/app/src/cell_edit.rs", 1),
     ("crates/app/src/cell_shift.rs", 2),
-    ("crates/app/src/clipboard/office.rs", 1),
-    ("crates/app/src/clipboard/paste.rs", 2),
-    ("crates/app/src/clipboard/run_history.rs", 1),
-    ("crates/app/src/clipboard/sparse.rs", 4),
-    ("crates/app/src/column_clip.rs", 1),
     ("crates/app/src/csv_import.rs", 2),
     ("crates/app/src/data_reorder.rs", 2),
-    ("crates/app/src/fill_ops.rs", 9),
-    ("crates/app/src/find_navigation.rs", 1),
     ("crates/app/src/headless_probes.rs", 2),
     ("crates/app/src/small_dialogs/what_if_formula.rs", 1),
     ("crates/app/src/table_growth.rs", 1),
-    ("crates/app/src/wps_menus.rs", 2),
-    ("crates/app/src/wps_tools.rs", 1),
 ];
 
-/// `crates/app/src` 中 `tx_exec.rs` 外裸 `wb.dirty = true` 存量基线（共 143 处；后续 M3b 逐步清零）。
+/// `crates/app/src` 中 `tx_exec.rs` 外裸 `wb.dirty = true` 存量基线（M5 收官压降至 122 处；
+/// 粘贴/剪切/填充/查找替换家族已全部清零并受防回流守卫锁死）。
 const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/app_dialogs/data.rs", 8),
     ("crates/app/src/app_dialogs/formulas.rs", 3),
     ("crates/app/src/cell_edit.rs", 2),
     ("crates/app/src/cell_edit_ops.rs", 5),
     ("crates/app/src/chart_ui.rs", 1),
-    ("crates/app/src/clipboard/office.rs", 1),
-    ("crates/app/src/clipboard/paste.rs", 3),
-    ("crates/app/src/clipboard/sparse.rs", 4),
-    ("crates/app/src/clipboard/special.rs", 1),
     ("crates/app/src/collaboration/events.rs", 6),
     ("crates/app/src/collaboration/pivot_sync.rs", 1),
     ("crates/app/src/collaboration/rejoin.rs", 2),
-    ("crates/app/src/column_clip.rs", 1),
     ("crates/app/src/csv_import.rs", 1),
     ("crates/app/src/ctx_menu_ops.rs", 1),
     ("crates/app/src/data_reorder.rs", 4),
     ("crates/app/src/document_tasks.rs", 1),
-    ("crates/app/src/fill_ops.rs", 7),
-    ("crates/app/src/find_navigation.rs", 1),
-    ("crates/app/src/find_replace.rs", 1),
     ("crates/app/src/frame_pipeline.rs", 1),
     ("crates/app/src/grid/mod.rs", 2),
     ("crates/app/src/headless_probes.rs", 3),
@@ -2157,13 +2142,13 @@ const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/small_dialogs/what_if_formula.rs", 8),
     ("crates/app/src/structural_ops.rs", 18),
     ("crates/app/src/table_growth.rs", 1),
-    ("crates/app/src/wps_menus.rs", 6),
-    ("crates/app/src/wps_tools.rs", 6),
+    ("crates/app/src/wps_menus.rs", 4),
+    ("crates/app/src/wps_tools.rs", 5),
 ];
 
-/// `crates/app/src` 中生产 `wb.sheet_mut(` 存量基线（共 387 处，含 5 处跨行 `self.wb\n .sheet_mut(`；
+/// `crates/app/src` 中生产 `wb.sheet_mut(` 存量基线（M5 收官压降至 405 处，含 5 处跨行 `self.wb\n .sheet_mut(`；
 /// 已自动豁免独立命名的临时/快照工作簿如 `working_wb`/`preview_wb`/`draft`/`snapshot`/`copy` 与纯导出模块
-/// `ai_sandbox/io_helpers.rs`；后续 M3 逐步收口）。
+/// `ai_sandbox/io_helpers.rs`）。
 const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/ai_agent.rs", 2),
     ("crates/app/src/ai_agent/workbook_commands/rules.rs", 1),
@@ -2190,9 +2175,8 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/csv_import.rs", 1),
     ("crates/app/src/data_reorder.rs", 3), // 仅计在线 self.wb；draft 协作草稿已豁免
     ("crates/app/src/doc_io/open.rs", 1),
-    ("crates/app/src/fill_ops.rs", 26),
-    ("crates/app/src/find_navigation.rs", 2),
-    ("crates/app/src/find_replace.rs", 3),
+    ("crates/app/src/fill_ops.rs", 12),
+    ("crates/app/src/find_replace.rs", 2),
     ("crates/app/src/frame_pipeline.rs", 3),
     ("crates/app/src/grid/headers.rs", 1),
     ("crates/app/src/grid/mod.rs", 3),
@@ -2837,6 +2821,7 @@ const ALLOWED_SHEET_APP_TOP_LEVEL_FIELDS: &[&str] = &[
 
 /// M2 窄接口状态域与业务模块：生产代码对 `SheetApp` 标识符保持严格 0 容忍。
 const M2_ZERO_SHEET_APP_MODULES: &[&str] = &[
+    "crates/app/src/collab_outbox.rs",
     "crates/app/src/doc_session.rs",
     "crates/app/src/app_state.rs",
     "crates/app/src/find_replace.rs",
@@ -3328,15 +3313,305 @@ fn collab_broadcast_must_use_authored_input_ratchet() {
         }
     }
 
+    // M5.4/M5.5 将手工编辑、验证下拉与 cell_edit_ops 广播进一步收口至 `tx_exec::enqueue_collab_cell_ops`，
+    // 全仓生产 `local_set`/`local_set_shared` 入口收敛至 >= 6 处。
     assert!(
-        total_local_set_sites >= 8,
-        "G4 守卫预期扫描到全仓 >= 8 处生产 local_set/local_set_shared 协作广播入口，实际仅 {total_local_set_sites}"
+        total_local_set_sites >= 6,
+        "G4 守卫预期扫描到全仓 >= 6 处生产 local_set/local_set_shared 协作广播入口，实际仅 {total_local_set_sites}"
     );
     enforce_ratchet(
         "collab_broadcast_raw_get_prod",
         COLLAB_BROADCAST_RAW_GET_BASELINE,
         &observed,
     );
+}
+
+// ============================================================================
+// 8d. M5.4 G6 Voluntary Exit Guardrail (Unified Session Exit State Machine)
+// ============================================================================
+
+/// 词法级扫描生产代码中的 `shutdown_after_flush*` 标识符（含方法调用、UFCS、多行链式调用及定义）。
+fn find_shutdown_after_flush_hits(parsed: &ParsedSource<'_>) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    for tok in &parsed.tokens {
+        if let TokenKind::Ident(ident) = tok.kind
+            && (ident == "shutdown_after_flush" || ident.starts_with("shutdown_after_flush_"))
+        {
+            hits.push(Hit {
+                line: tok.line,
+                end_line: tok.line,
+                detail: ident.to_owned(),
+            });
+        }
+    }
+    hits
+}
+
+/// G6 守卫白名单：生产代码中 `shutdown_after_flush*` 仅允许出现在 `net.rs`（传输层实现）
+/// 与 `collaboration/session.rs`（五类主动退出统一状态机的唯一排空出口），严禁任何外部模块裸调。
+const ALLOWED_SHUTDOWN_AFTER_FLUSH_FILES: &[&str] = &[
+    "crates/app/src/collaboration/session.rs",
+    "crates/app/src/net.rs",
+];
+
+#[test]
+fn collab_voluntary_exit_must_use_unified_session_exit_ratchet() {
+    let root = repo_root();
+    let mut files = Vec::new();
+    collect_rs_files(&root.join("crates/core/src"), &mut files);
+    collect_rs_files(&root.join("crates/app/src"), &mut files);
+
+    let mut session_sites = 0usize;
+    let mut net_sites = 0usize;
+    let mut violations = Vec::new();
+
+    for path in files {
+        let rel = rel_posix(&root, &path);
+        if is_test_only_file(&rel) {
+            continue;
+        }
+        let content = fs::read_to_string(&path).expect("read rs file");
+        if !content.contains("shutdown_after_flush") {
+            continue;
+        }
+        let parsed = parse_production_source(&content);
+        let hits = find_shutdown_after_flush_hits(&parsed);
+        if hits.is_empty() {
+            continue;
+        }
+        if ALLOWED_SHUTDOWN_AFTER_FLUSH_FILES.contains(&rel.as_str()) {
+            if rel == "crates/app/src/collaboration/session.rs" {
+                session_sites += hits.len();
+            } else if rel == "crates/app/src/net.rs" {
+                net_sites += hits.len();
+            }
+        } else {
+            for h in hits {
+                violations.push(format!(
+                    "{rel}:{} [forbidden bare `{}` outside unified session exit]: {}",
+                    h.line,
+                    h.detail,
+                    parsed.snippet(h.line)
+                ));
+            }
+        }
+    }
+
+    assert_eq!(
+        session_sites, 1,
+        "G6 守卫要求 `crates/app/src/collaboration/session.rs` 恰好保留 1 处统一状态机排空出口，实际为 {session_sites}"
+    );
+    assert!(
+        net_sites >= 1,
+        "G6 守卫预期在 `crates/app/src/net.rs` 找到传输层 `shutdown_after_flush*` 实现，实际为 {net_sites}"
+    );
+    assert!(
+        violations.is_empty(),
+        "G6 主动退出守卫失败：检测到统一退出状态机外部直接调用 `shutdown_after_flush*`：\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn g6_guard_engine_detects_shutdown_after_flush_and_ignores_comments_strings_tests() {
+    let src = r##"
+fn prod_bad(net: Net) {
+    // net.shutdown_after_flush();
+    let _s = "shutdown_after_flush_with_timeout";
+    let _raw = r#"net.shutdown_after_flush()"#;
+    net
+        .shutdown_after_flush();
+    Net::
+        shutdown_after_flush_with_timeout(&net, timeout, 0, 1);
+}
+
+#[cfg(test)]
+mod tests {
+    fn allowed_in_test(net: Net) {
+        net.shutdown_after_flush();
+        net.shutdown_after_flush_with_timeout(timeout, 0, 1);
+    }
+}
+"##;
+    let parsed = parse_production_source(src);
+    let hits = find_shutdown_after_flush_hits(&parsed);
+    assert_eq!(
+        hits.len(),
+        2,
+        "G6 词法扫描应精确检出 2 处生产调用并忽略注释/字符串/测试块，实际：{hits:?}"
+    );
+    assert_eq!(hits[0].detail, "shutdown_after_flush");
+    assert_eq!(hits[1].detail, "shutdown_after_flush_with_timeout");
+}
+
+// ============================================================================
+// 8e. M5.5 Migrated Family Zero-Backflow & Compile-Time Visibility Lock Ratchet
+// ============================================================================
+
+/// M5.3 / M5.4 已完成闭环迁移的业务家族模块前缀与文件清单：
+/// 在 `RAW_UNDO_PUSH_BASELINE` 与 `RAW_WB_DIRTY_BASELINE` 中必须永久保持 0 豁免。
+const M5_ZERO_RAW_BYPASS_FILES: &[&str] = &[
+    "crates/app/src/clipboard.rs",
+    "crates/app/src/clipboard/copy.rs",
+    "crates/app/src/clipboard/notes.rs",
+    "crates/app/src/clipboard/office.rs",
+    "crates/app/src/clipboard/paste.rs",
+    "crates/app/src/clipboard/rules.rs",
+    "crates/app/src/clipboard/run_history.rs",
+    "crates/app/src/clipboard/sparse.rs",
+    "crates/app/src/clipboard/special.rs",
+    "crates/app/src/column_clip.rs",
+    "crates/app/src/fill_ops.rs",
+    "crates/app/src/find_navigation.rs",
+    "crates/app/src/find_replace.rs",
+    "crates/app/src/collab_outbox.rs",
+];
+
+/// 检查生产源码中指定 `struct Name { ... }` 是否全部字段均严格私有（无任何 `pub` / `pub(...)` 字段）。
+fn assert_struct_fields_strictly_private(
+    parsed: &ParsedSource<'_>,
+    rel: &str,
+    struct_name: &str,
+    must_be_private_struct: bool,
+) {
+    let tokens = &parsed.tokens;
+    let mut found = false;
+    for i in 0..tokens.len().saturating_sub(2) {
+        if tokens[i].kind != TokenKind::Ident("struct")
+            || tokens[i + 1].kind != TokenKind::Ident(struct_name)
+        {
+            continue;
+        }
+        found = true;
+        if must_be_private_struct {
+            let mut k = i;
+            let mut has_pub = false;
+            while k > 0 {
+                k -= 1;
+                if tokens[k].kind == TokenKind::Ident("pub") {
+                    has_pub = true;
+                    break;
+                }
+                if matches!(
+                    tokens[k].kind,
+                    TokenKind::Semi | TokenKind::Close(Delim::Brace) | TokenKind::Close(Delim::Bracket)
+                ) {
+                    break;
+                }
+            }
+            assert!(
+                !has_pub,
+                "{rel}:{}: `struct {struct_name}` 必须保持模块内严格私有，禁止加 `pub` / `pub(crate)`",
+                tokens[i].line
+            );
+        }
+        let mut j = i + 2;
+        while j < tokens.len() && tokens[j].kind != TokenKind::Open(Delim::Brace) {
+            j += 1;
+        }
+        assert!(
+            j < tokens.len(),
+            "{rel}: 未找到 `struct {struct_name}` 的字段体"
+        );
+        let close = find_matching_close(tokens, j).expect("struct closing brace");
+        let mut depth = 0usize;
+        let mut p = j + 1;
+        while p < close {
+            match tokens[p].kind {
+                TokenKind::Open(_) => depth += 1,
+                TokenKind::Close(_) => depth = depth.saturating_sub(1),
+                TokenKind::Ident("pub") if depth == 0 => {
+                    panic!(
+                        "{rel}:{}: `struct {struct_name}` 检测到公开字段（禁止暴露内部类型态/队列字段）: {}",
+                        tokens[p].line,
+                        parsed.snippet(tokens[p].line)
+                    );
+                }
+                _ => {}
+            }
+            p += 1;
+        }
+        break;
+    }
+    assert!(found, "{rel}: 未找到预期 `struct {struct_name}`");
+}
+
+/// 检查生产源码中指定 `fn name(` 定义必须保持模块内严格私有（非 `pub` / `pub(crate)`）。
+fn assert_fn_strictly_private(parsed: &ParsedSource<'_>, rel: &str, fn_name: &str) {
+    let tokens = &parsed.tokens;
+    let mut found = false;
+    for i in 0..tokens.len().saturating_sub(2) {
+        if tokens[i].kind != TokenKind::Ident("fn")
+            || tokens[i + 1].kind != TokenKind::Ident(fn_name)
+        {
+            continue;
+        }
+        found = true;
+        let mut k = i;
+        while k > 0 {
+            k -= 1;
+            if tokens[k].kind == TokenKind::Ident("pub") {
+                panic!(
+                    "{rel}:{}: `fn {fn_name}` 必须保持模块内严格私有，禁止对外暴露绕行入口: {}",
+                    tokens[i].line,
+                    parsed.snippet(tokens[i].line)
+                );
+            }
+            if matches!(
+                tokens[k].kind,
+                TokenKind::Semi
+                    | TokenKind::Open(Delim::Brace)
+                    | TokenKind::Close(Delim::Brace)
+                    | TokenKind::Close(Delim::Bracket)
+            ) {
+                break;
+            }
+        }
+        break;
+    }
+    assert!(found, "{rel}: 未找到预期私有函数 `fn {fn_name}`");
+}
+
+#[test]
+fn m5_migrated_families_and_visibility_boundary_ratchet() {
+    // 1. 显式防回流：M5.3 / M5.4 已闭环迁移的所有业务家族模块不得再出现在裸 undo / 裸 dirty 白名单中
+    for &file in M5_ZERO_RAW_BYPASS_FILES {
+        assert!(
+            !RAW_UNDO_PUSH_BASELINE.iter().any(|&(f, _)| f == file),
+            "防回流失败：已迁移模块 `{file}` 不允许重新加入 RAW_UNDO_PUSH_BASELINE"
+        );
+        assert!(
+            !RAW_WB_DIRTY_BASELINE.iter().any(|&(f, _)| f == file),
+            "防回流失败：已迁移模块 `{file}` 不允许重新加入 RAW_WB_DIRTY_BASELINE"
+        );
+    }
+    for file in ["crates/app/src/wps_menus.rs", "crates/app/src/wps_tools.rs"] {
+        assert!(
+            !RAW_UNDO_PUSH_BASELINE.iter().any(|&(f, _)| f == file),
+            "防回流失败：已完成填充收口的 `{file}` 不允许重新加入 RAW_UNDO_PUSH_BASELINE"
+        );
+    }
+
+    // 2. 编译期边界锁死：`tx_exec.rs` 与 `collab_outbox.rs` 核心类型态字段与私有提交入口严禁泄漏可见性
+    let root = repo_root();
+    let tx_rel = "crates/app/src/tx_exec.rs";
+    let tx_src = fs::read_to_string(root.join(tx_rel)).expect("read tx_exec.rs");
+    let tx_parsed = parse_production_source(&tx_src);
+    assert_struct_fields_strictly_private(&tx_parsed, tx_rel, "CommitGuard", true);
+    assert_struct_fields_strictly_private(&tx_parsed, tx_rel, "PreparedEdit", false);
+    assert_struct_fields_strictly_private(&tx_parsed, tx_rel, "ReplacementGuard", false);
+    assert_struct_fields_strictly_private(&tx_parsed, tx_rel, "PreparedReplacement", false);
+    assert_fn_strictly_private(&tx_parsed, tx_rel, "finalize_local_commit");
+    assert_fn_strictly_private(&tx_parsed, tx_rel, "broadcast_tx_collab_sync");
+    assert_fn_strictly_private(&tx_parsed, tx_rel, "prepare_cell_batch_edit");
+    assert_fn_strictly_private(&tx_parsed, tx_rel, "commit_prepared_edit");
+    assert_fn_strictly_private(&tx_parsed, tx_rel, "commit_action_with_refs_and_sync");
+
+    let outbox_rel = "crates/app/src/collab_outbox.rs";
+    let outbox_src = fs::read_to_string(root.join(outbox_rel)).expect("read collab_outbox.rs");
+    let outbox_parsed = parse_production_source(&outbox_src);
+    assert_struct_fields_strictly_private(&outbox_parsed, outbox_rel, "CollabOutbox", false);
+    assert_struct_fields_strictly_private(&outbox_parsed, outbox_rel, "OutboxChunk", false);
 }
 
 // ============================================================================

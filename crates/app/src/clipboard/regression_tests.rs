@@ -3411,3 +3411,545 @@ fn m3a_table_auto_expand_fill_missing_only_preserves_independent_dv_and_styles()
         "unrelated row 5 DV must stay intact"
     );
 }
+
+#[test]
+fn m53a_unified_access_requirements_atomic_zero_residue_across_content_format_width_and_cut_source() {
+    use crate::data_reorder::{sort_apps_with_baseline, until};
+    use crate::office_clipboard::{OfficeBlock, OfficeCell};
+    use sheetcore::protection::SheetProtection;
+    use sheetcore::richtext::RichRun;
+    use sheetcore::style::CellStyle;
+
+    let env = TestEnv::new("m53a-access-zero-residue");
+    let ctx = egui::Context::default();
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+
+    let unlocked_plain = host
+        .wb
+        .styles
+        .intern(CellStyle { locked: false, ..Default::default() });
+    let unlocked_bold = host
+        .wb
+        .styles
+        .intern(CellStyle { locked: false, bold: true, ..Default::default() });
+    let locked_hidden = host
+        .wb
+        .styles
+        .intern(CellStyle { locked: true, hidden: true, ..Default::default() });
+    let rich_runs = vec![
+        RichRun { bold: true, ..RichRun::plain("Hi") },
+        RichRun::plain("!"),
+    ];
+
+    {
+        let sh = host.wb.sheet_mut(0);
+        // Use clean columns E (4), F (5), G (6) untouched by `sort_apps_with_baseline`'s A1 seed.
+        // Source E1:E2 (unlocked, row 1 bold + rich text on E1, wider col E).
+        sh.set_col_style(4, unlocked_plain);
+        sh.set_col_style(5, unlocked_plain);
+        sh.set_col_style(6, unlocked_plain);
+        sh.set(0, 4, Cell { value: Value::text("Hi!"), formula: None });
+        sh.rich.insert((0, 4), rich_runs.clone());
+        sh.set(1, 4, number(22.0));
+        sh.set_style(1, 4, unlocked_bold);
+        sh.cols.set(4, 148.0);
+        // Target F1:F2: F1 unlocked, F2 locked+hidden formula -> mixed content lock!
+        sh.set(0, 5, Cell { value: Value::text("keep-f1"), formula: None });
+        sh.set(1, 5, formula("=100+5"));
+        sh.set_style(1, 5, locked_hidden);
+        // Target G1:G2: fully unlocked plain (explicit style on G2 so whole-column undo is representable).
+        sh.set(0, 6, Cell { value: Value::text("keep-g1"), formula: None });
+        sh.set(1, 6, number(88.0));
+        sh.set_style(1, 6, unlocked_plain);
+    }
+    host.recalc_and_broadcast(&[(0, 0, 4), (0, 1, 4), (0, 0, 5), (0, 1, 5), (0, 0, 6), (0, 1, 6)]);
+    until(&mut host, &mut guest, |_, g| {
+        let sh = g.wb.sheet(0);
+        sh.value(0, 5) == Value::text("keep-f1")
+            && sh.value(1, 5) == Value::Number(105.0)
+            && sh.value(0, 6) == Value::text("keep-g1")
+            && sh.value(1, 6) == Value::Number(88.0)
+    });
+
+    // Copy E1:E2 before protecting sheet 0.
+    host.sel = (0, 4);
+    host.sel_end = (1, 4);
+    host.clip_copy(false, &ctx);
+    let stamp = host.clipboard.clip_stamp.clone();
+
+    host.wb.sheet_mut(0).protection = Some(SheetProtection::default());
+    host.wb.dirty = false;
+    let undo0 = host.undo.depth();
+    let gen0 = host.doc_gen;
+    let styles0 = host.wb.styles.len();
+    let clock0 = host.doc.collab.peer.as_ref().unwrap().clock;
+
+    let assert_zero_residue = |host: &mut SheetApp, guest: &mut SheetApp, tag: &str| {
+        let sh = host.wb.sheet(0);
+        assert!(host.status.contains("受保护"), "{tag}: {}", host.status);
+        assert_eq!(sh.value(0, 5), Value::text("keep-f1"), "{tag}: F1 mutated");
+        assert_eq!(sh.formula_of(1, 5), Some("=100+5"), "{tag}: F2 formula mutated");
+        assert_eq!(sh.style_of(1, 5), locked_hidden, "{tag}: F2 style mutated");
+        assert_eq!(sh.value(0, 6), Value::text("keep-g1"), "{tag}: G1 mutated");
+        assert_eq!(sh.value(1, 6), Value::Number(88.0), "{tag}: G2 mutated");
+        assert_eq!(sh.style_of(1, 6), unlocked_plain, "{tag}: G2 style mutated");
+        assert!(!sh.rich.contains_key(&(0, 5)), "{tag}: F1 rich mutated");
+        assert!(!sh.rich.contains_key(&(0, 6)), "{tag}: G1 rich mutated");
+        assert!(sh.merges.is_empty(), "{tag}: merges mutated");
+        assert_eq!(host.wb.styles.len(), styles0, "{tag}: style pool leaked");
+        assert_eq!(host.undo.depth(), undo0, "{tag}: undo pushed");
+        assert!(!host.wb.dirty, "{tag}: wb.dirty set");
+        assert_eq!(host.doc_gen, gen0, "{tag}: doc_gen bumped");
+        assert_eq!(
+            host.doc.collab.peer.as_ref().unwrap().clock,
+            clock0,
+            "{tag}: outbound collab op leaked"
+        );
+        host.poll_net();
+        guest.poll_net();
+        assert_eq!(guest.wb.sheet(0).value(0, 5), Value::text("keep-f1"), "{tag}: guest F1 drifted");
+        assert_eq!(guest.wb.sheet(0).value(0, 6), Value::text("keep-g1"), "{tag}: guest G1 drifted");
+    };
+
+    // 1) Content denial (mixed unlocked F1 + locked F2) across ordinary, special, Office HTML, XMLSS, whole-column.
+    host.sel = (0, 5);
+    host.sel_end = (0, 5);
+    host.clip_paste(true, stamp.clone());
+    assert_zero_residue(&mut host, &mut guest, "content-ordinary-values");
+
+    host.dialogs.cell_sheet.ps_kind = 1; // Values
+    host.paste_special_apply_text(&ctx, stamp.clone());
+    assert_zero_residue(&mut host, &mut guest, "content-special-values");
+
+    let html_block = OfficeBlock {
+        rows: vec![
+            vec![OfficeCell { text: "X1".into(), ..Default::default() }],
+            vec![OfficeCell { text: "X2".into(), bold: true, ..Default::default() }],
+        ],
+    };
+    assert!(host.paste_office_block(&html_block));
+    assert_zero_residue(&mut host, &mut guest, "content-office-html");
+
+    let xml = r#"<Workbook xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+        <Styles><Style ss:ID="s1"><Font ss:Bold="1"/></Style></Styles>
+        <Worksheet><Table><Row><Cell ss:StyleID="s1" ss:MergeDown="1"><Data ss:Type="Number">99</Data></Cell></Row>
+        <Row/></Table></Worksheet></Workbook>"#;
+    let sparse_xml = sheetcore::clipboard_xmlss::parse_sparse_ext(xml, false).unwrap();
+    assert!(host.paste_sparse_xmlss_ext(&sparse_xml, false));
+    assert_zero_residue(&mut host, &mut guest, "content-sparse-xmlss");
+
+    let copied_wb = host.wb.clone();
+    host.paste_full_columns(&copied_wb, 4, 4, true);
+    assert_zero_residue(&mut host, &mut guest, "content-whole-column");
+
+    // 2) Format denial on unlocked G1:G2 (FormatCells = false).
+    host.sel = (0, 6);
+    host.sel_end = (0, 6);
+    host.clip_paste(false, stamp.clone());
+    assert_zero_residue(&mut host, &mut guest, "format-ordinary");
+
+    host.dialogs.cell_sheet.ps_kind = 3; // Formats
+    host.paste_special_apply_text(&ctx, stamp.clone());
+    assert_zero_residue(&mut host, &mut guest, "format-special-formats");
+
+    assert!(host.paste_office_block(&html_block));
+    assert_zero_residue(&mut host, &mut guest, "format-office-html");
+
+    assert!(host.paste_sparse_xmlss_ext(&sparse_xml, false));
+    assert_zero_residue(&mut host, &mut guest, "format-sparse-xmlss");
+
+    host.paste_full_columns(&copied_wb, 4, 4, false);
+    assert_zero_residue(&mut host, &mut guest, "format-whole-column");
+
+    // 3) Column-width denial: FormatColumns = false MUST reject even when FormatCells = true!
+    host.wb.sheet_mut(0).protection.as_mut().unwrap().perms.format_cells = true;
+    let orig_g_width = host.wb.sheet(0).cols.size(6);
+    host.dialogs.cell_sheet.ps_kind = 5; // Paste Widths
+    host.paste_special_apply_text(&ctx, stamp.clone());
+    assert_zero_residue(&mut host, &mut guest, "width-denied-despite-format-cells");
+    assert!((host.wb.sheet(0).cols.size(6) - orig_g_width).abs() < 0.01);
+
+    // 4) Cut source denial (source_clear):
+    //    (a) Cut from protected source with FormatCells = false (non-default style on unlocked source) -> atomic reject;
+    //    (b) Cut from protected source with locked cell -> atomic reject.
+    let mut local = SheetApp::new_with_context(&ctx, None);
+    local.wb.sheets.push(Sheet::new("Dest"));
+    let loc_unlocked = local
+        .wb
+        .styles
+        .intern(CellStyle { locked: false, ..Default::default() });
+    let loc_bold = local
+        .wb
+        .styles
+        .intern(CellStyle { locked: false, bold: true, ..Default::default() });
+    {
+        let sh0 = local.wb.sheet_mut(0);
+        sh0.set(0, 0, number(10.0));
+        sh0.set_style(0, 0, loc_unlocked);
+        sh0.set(1, 0, number(20.0));
+        sh0.set_style(1, 0, loc_bold);
+        sh0.rich.insert((0, 0), rich_runs.clone());
+        sh0.set(0, 1, number(30.0)); // stays default locked (style 0)
+    }
+    local.sel = (0, 0);
+    local.sel_end = (1, 0);
+    local.clip_copy(true, &ctx);
+    let cut_stamp = local.clipboard.clip_stamp.clone();
+    local.wb.sheet_mut(0).protection = Some(SheetProtection::default());
+    local.switch_sheet_view(1);
+    local.sel = (0, 0);
+    local.sel_end = (0, 0);
+    local.wb.dirty = false;
+    let loc_gen0 = local.doc_gen;
+    let loc_undo0 = local.undo.depth();
+
+    local.clip_paste(false, cut_stamp);
+    assert!(local.status.contains("受保护"), "{}", local.status);
+    assert_eq!(local.wb.sheet(0).value(0, 0), Value::Number(10.0));
+    assert_eq!(local.wb.sheet(0).value(1, 0), Value::Number(20.0));
+    assert_eq!(local.wb.sheet(0).style_of(1, 0), loc_bold);
+    assert_eq!(local.wb.sheet(0).rich.get(&(0, 0)), Some(&rich_runs));
+    assert_eq!(local.wb.sheet(1).value(0, 0), Value::Empty);
+    assert!(local.clipboard.clip.as_ref().is_some_and(|c| c.cut));
+    assert_eq!(local.undo.depth(), loc_undo0);
+    assert!(!local.wb.dirty);
+    assert_eq!(local.doc_gen, loc_gen0);
+
+    // Cut locked cell B1 -> also atomic zero residue.
+    local.switch_sheet_view(0);
+    local.sel = (0, 1);
+    local.sel_end = (0, 1);
+    local.clip_copy(true, &ctx);
+    let locked_cut_stamp = local.clipboard.clip_stamp.clone();
+    local.switch_sheet_view(1);
+    local.sel = (0, 1);
+    local.sel_end = (0, 1);
+    local.wb.dirty = false;
+    let loc_gen1 = local.doc_gen;
+    local.clip_paste(false, locked_cut_stamp);
+    assert!(local.status.contains("受保护"), "{}", local.status);
+    assert_eq!(local.wb.sheet(0).value(0, 1), Value::Number(30.0));
+    assert_eq!(local.wb.sheet(1).value(0, 1), Value::Empty);
+    assert!(local.clipboard.clip.as_ref().is_some_and(|c| c.cut));
+    assert_eq!(local.undo.depth(), loc_undo0);
+    assert!(!local.wb.dirty);
+    assert_eq!(local.doc_gen, loc_gen1);
+
+    // 5) Positive contracts:
+    //    (a) FormatColumns = true with FormatCells = false ALLOWS PasteWidths + Undo/Redo!
+    {
+        let p = host.wb.sheet_mut(0).protection.as_mut().unwrap();
+        p.perms.format_cells = false;
+        p.perms.format_columns = true;
+    }
+    host.sel = (0, 6);
+    host.sel_end = (0, 6);
+    host.dialogs.cell_sheet.ps_kind = 5;
+    host.paste_special_apply_text(&ctx, stamp.clone());
+    assert!((host.wb.sheet(0).cols.size(6) - 148.0).abs() < 0.5, "{}", host.status);
+    assert!(host.wb.dirty);
+    assert!(host.apply_undo(false), "{}", host.status);
+    assert!((host.wb.sheet(0).cols.size(6) - orig_g_width).abs() < 0.5);
+
+    //    (b) PasteValues on unlocked G1:G2 strips source rich text & preserves target plain style.
+    host.clip_paste(true, stamp.clone());
+    assert_eq!(host.wb.sheet(0).value(0, 6), Value::text("Hi!"), "{}", host.status);
+    assert_eq!(host.wb.sheet(0).value(1, 6), Value::Number(22.0));
+    assert!(!host.wb.sheet(0).rich.contains_key(&(0, 6)));
+    assert_eq!(host.wb.sheet(0).style_of(1, 6), unlocked_plain);
+
+    //    (c) PasteFormats when FormatCells = true preserves locked & hidden flags on F2.
+    host.wb.sheet_mut(0).protection.as_mut().unwrap().perms.format_cells = true;
+    host.sel = (0, 5);
+    host.sel_end = (0, 5);
+    host.dialogs.cell_sheet.ps_kind = 3;
+    host.paste_special_apply_text(&ctx, stamp.clone());
+    let f2_st = host.wb.styles.get(host.wb.sheet(0).style_of(1, 5));
+    assert!(f2_st.bold && f2_st.locked && f2_st.hidden, "{}", host.status);
+
+    //    (d) Strict no-op paste on unprotected sheet does not dirty wb, push undo, or bump doc_gen.
+    host.wb.sheet_mut(0).protection = None;
+    host.wb.dirty = false;
+    let noop_undo = host.undo.depth();
+    let noop_gen = host.doc_gen;
+    host.sel = (0, 6);
+    host.sel_end = (1, 6);
+    host.clip_copy(false, &ctx);
+    let noop_stamp = host.clipboard.clip_stamp.clone();
+    host.sel = (0, 6);
+    host.sel_end = (0, 6);
+    host.clip_paste(false, noop_stamp);
+    assert_eq!(host.undo.depth(), noop_undo);
+    assert!(!host.wb.dirty);
+    assert_eq!(host.doc_gen, noop_gen);
+}
+
+#[test]
+fn m53a_sparse_large_and_whole_column_non_materialized_preflight_commit_undo_and_collab() {
+    use crate::data_reorder::{sort_apps_with_baseline, until};
+    use sheetcore::protection::SheetProtection;
+    use sheetcore::richtext::RichRun;
+    use sheetcore::style::CellStyle;
+    use sheetcore::sync::MAX_ROWS;
+
+    let env = TestEnv::new("m53a-sparse-col-fastpath");
+    let ctx = egui::Context::default();
+
+    // Part A: OversizedTiled (>500k rows) + Streaming CoW deferred paste (>16k rows)
+    // detect a single deep locked cell via AccessRequirements::with_content_rect (zero materialization)
+    // and leave zero residue; once unlocked, commit via commit_cow_batch_tx with full Undo/Redo.
+    {
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let unlocked = app
+            .wb
+            .styles
+            .intern(CellStyle { locked: false, ..Default::default() });
+        let locked = app
+            .wb
+            .styles
+            .intern(CellStyle { locked: true, ..Default::default() });
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set_col_style(0, unlocked);
+            sh.set_col_style(1, unlocked);
+            sh.set_col_style(2, unlocked);
+            sh.set(0, 0, number(7.0));
+            sh.set_style(500_000, 1, locked); // Single locked cell deep in column B!
+        }
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        app.clip_copy(false, &ctx);
+        let stamp = app.clipboard.clip_stamp.clone();
+        app.wb.sheet_mut(0).protection = Some(SheetProtection::default());
+        app.wb.dirty = false;
+        let gen0 = app.doc_gen;
+        let undo0 = app.undo.depth();
+
+        // 1) Million-row OversizedTiled paste onto B1:B600000 hits deep locked B500001 -> zero residue.
+        app.sel = (0, 1);
+        app.sel_end = (599_999, 1);
+        app.clip_paste(true, stamp.clone());
+        assert!(app.status.contains("受保护"), "{}", app.status);
+        assert_eq!(app.wb.sheet(0).value(0, 1), Value::Empty);
+        assert_eq!(app.undo.depth(), undo0);
+        assert!(!app.wb.dirty);
+        assert_eq!(app.doc_gen, gen0);
+
+        // Unlock B500001 -> OversizedTiled commits via commit_cow_batch_tx + roundtrips Undo/Redo.
+        app.wb.sheet_mut(0).set_style(500_000, 1, unlocked);
+        app.clip_paste(true, stamp);
+        assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(7.0), "{}", app.status);
+        assert_eq!(app.wb.sheet(0).value(500_000, 1), Value::Number(7.0));
+        assert!(app.wb.dirty);
+        assert_ne!(app.doc_gen, gen0);
+        assert_eq!(app.undo.depth().0, undo0.0 + 1);
+        assert!(app.apply_undo(false), "{}", app.status);
+        assert_eq!(app.wb.sheet(0).value(0, 1), Value::Empty);
+        assert_eq!(app.wb.sheet(0).value(500_000, 1), Value::Empty);
+        assert!(app.apply_undo(true), "{}", app.status);
+        assert_eq!(app.wb.sheet(0).value(500_000, 1), Value::Number(7.0));
+
+        // 2) Deferred sparse cut (> 4096 rows) commits via commit_move_references_tx with external ref + rich runs!
+        let mut cut_app = SheetApp::new_with_context(&ctx, None);
+        let runs = vec![RichRun { bold: true, ..RichRun::plain("MoveMe") }];
+        {
+            let sh = cut_app.wb.sheet_mut(0);
+            sh.set(0, 2, Cell { value: Value::text("MoveMe"), formula: None });
+            sh.rich.insert((0, 2), runs.clone());
+            sh.set(4_100, 2, number(42.0));
+            sh.set(0, 5, formula("=C4101*2"));
+        }
+        cut_app.recalc_all_and_deps_adaptive();
+        assert_eq!(cut_app.wb.sheet(0).value(0, 5), Value::Number(84.0));
+        cut_app.sel = (0, 2);
+        cut_app.sel_end = (4_100, 2);
+        cut_app.clip_copy(true, &ctx);
+        assert!(cut_app.clipboard.clip.as_ref().is_some_and(|c| c.deferred.is_some() && c.cut));
+        cut_app.sel = (0, 3);
+        cut_app.sel_end = (0, 3);
+        cut_app.wb.dirty = false;
+        let cut_gen0 = cut_app.doc_gen;
+        cut_app.clip_paste(false, None);
+        assert!(cut_app.clipboard.clip.is_none(), "cut clip cleared after sparse cut");
+        assert!(cut_app.wb.dirty);
+        assert_ne!(cut_app.doc_gen, cut_gen0);
+        assert_eq!(cut_app.wb.sheet(0).value(0, 2), Value::Empty);
+        assert_eq!(cut_app.wb.sheet(0).value(4_100, 2), Value::Empty);
+        assert_eq!(cut_app.wb.sheet(0).value(0, 3), Value::text("MoveMe"));
+        assert_eq!(cut_app.wb.sheet(0).rich.get(&(0, 3)), Some(&runs));
+        assert_eq!(cut_app.wb.sheet(0).value(4_100, 3), Value::Number(42.0));
+        assert_eq!(cut_app.wb.sheet(0).formula_of(0, 5), Some("=D4101*2"));
+        assert_eq!(cut_app.wb.sheet(0).value(0, 5), Value::Number(84.0));
+        // Undo & Redo restore source, destination, rich text, and external formula atomically.
+        assert!(cut_app.apply_undo(false), "{}", cut_app.status);
+        assert_eq!(cut_app.wb.sheet(0).value(4_100, 2), Value::Number(42.0));
+        assert_eq!(cut_app.wb.sheet(0).rich.get(&(0, 2)), Some(&runs));
+        assert_eq!(cut_app.wb.sheet(0).value(4_100, 3), Value::Empty);
+        assert_eq!(cut_app.wb.sheet(0).formula_of(0, 5), Some("=C4101*2"));
+        assert!(cut_app.apply_undo(true), "{}", cut_app.status);
+        assert_eq!(cut_app.wb.sheet(0).value(4_100, 3), Value::Number(42.0));
+        assert_eq!(cut_app.wb.sheet(0).rich.get(&(0, 3)), Some(&runs));
+        assert_eq!(cut_app.wb.sheet(0).formula_of(0, 5), Some("=D4101*2"));
+    }
+
+    // Part B: Whole-column paste in live collaboration room:
+    // deep peer edit lock at row 900_000 rejects atomically via AccessRequirements::with_content_rect;
+    // after release, commits cleanly, broadcasts live to guest, and roundtrips Undo/Redo on both peers.
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+    let mut accent = host.wb.styles.get(0).clone();
+    accent.bold = true;
+    accent.fill = Some([220, 240, 255]);
+    let accent_sid = host.wb.styles.intern(accent.clone());
+    {
+        let sh = host.wb.sheet_mut(0);
+        sh.set(0, 0, number(15.0));
+        sh.set(1, 0, formula("=A1*3"));
+        sh.set_style(0, 0, accent_sid);
+        sh.set(900_000, 2, number(777.0)); // Tail value to be cleared in target col C.
+    }
+    host.recalc_and_broadcast(&[(0, 0, 0), (0, 1, 0), (0, 900_000, 2)]);
+    host.broadcast_cell_styles(&[(0, 0, 0)]);
+    until(&mut host, &mut guest, |_, g| {
+        g.wb.sheet(0).value(1, 0) == Value::Number(45.0)
+            && g.wb.sheet(0).value(900_000, 2) == Value::Number(777.0)
+    });
+
+    // Guest locks C900001 (row 900_000, col 2).
+    guest.editor.edit_sel = Some((900_000, 2));
+    guest.doc.collab.pending_edit = Some("777".into());
+    guest.net.as_ref().unwrap().request_lock(0, 900_000, 2, "G");
+    until(&mut host, &mut guest, |h, g| {
+        h.lock_holder_on(0, 900_000, 2).is_some()
+            && h.net
+                .as_ref()
+                .unwrap()
+                .host_lock_conflict_rect(0, (0, 2, MAX_ROWS - 1, 2))
+                .is_some()
+            && g.doc.collab.my_lock == Some((0, 900_000, 2))
+    });
+
+    let source_wb = host.wb.clone();
+    host.sel = (0, 2);
+    host.sel_end = (0, 2);
+    host.wb.dirty = false;
+    let undo0 = host.undo.depth();
+    let gen0 = host.doc_gen;
+    host.paste_full_columns(&source_wb, 0, 0, false);
+    assert!(host.status.contains("G"), "{}", host.status);
+    assert_eq!(host.wb.sheet(0).value(0, 2), Value::Empty);
+    assert_eq!(host.wb.sheet(0).value(900_000, 2), Value::Number(777.0));
+    assert_eq!(host.undo.depth(), undo0);
+    assert!(!host.wb.dirty);
+    assert_eq!(host.doc_gen, gen0);
+
+    // Release peer lock -> whole-column paste commits & converges on guest, including Undo/Redo!
+    guest.net.as_ref().unwrap().release_lock(0, 900_000, 2);
+    guest.doc.collab.my_lock = None;
+    until(&mut host, &mut guest, |h, _| {
+        h.lock_holder_on(0, 900_000, 2).is_none()
+            && h.net
+                .as_ref()
+                .unwrap()
+                .host_lock_conflict_rect(0, (0, 2, MAX_ROWS - 1, 2))
+                .is_none()
+    });
+
+    host.paste_full_columns(&source_wb, 0, 0, false);
+    assert!(host.wb.dirty);
+    assert_eq!(host.undo.depth().0, undo0.0 + 1);
+    until(&mut host, &mut guest, |h, g| {
+        for sh in [h.wb.sheet(0), g.wb.sheet(0)] {
+            if sh.value(0, 2) != Value::Number(15.0)
+                || sh.formula_of(1, 2) != Some("=C1*3")
+                || sh.value(1, 2) != Value::Number(45.0)
+                || sh.value(900_000, 2) != Value::Empty
+            {
+                return false;
+            }
+        }
+        g.wb.styles.get(g.wb.sheet(0).style_of(0, 2)) == &accent
+    });
+
+    assert!(host.apply_undo(false), "{}", host.status);
+    until(&mut host, &mut guest, |h, g| {
+        h.wb.sheet(0).value(0, 2) == Value::Empty
+            && h.wb.sheet(0).value(900_000, 2) == Value::Number(777.0)
+            && g.wb.sheet(0).value(0, 2) == Value::Empty
+            && g.wb.sheet(0).value(900_000, 2) == Value::Number(777.0)
+    });
+
+    assert!(host.apply_undo(true), "{}", host.status);
+    until(&mut host, &mut guest, |h, g| {
+        h.wb.sheet(0).value(1, 2) == Value::Number(45.0)
+            && h.wb.sheet(0).value(900_000, 2) == Value::Empty
+            && g.wb.sheet(0).value(1, 2) == Value::Number(45.0)
+            && g.wb.sheet(0).value(900_000, 2) == Value::Empty
+    });
+}
+
+#[test]
+fn m53a_paste_cut_family_zero_raw_undo_and_dirty_ratchet_locked() {
+    use crate::arch_guard_tests::{Delim, TokenKind, parse_production_source};
+
+    let _env = TestEnv::new("m53a-zero-raw-ratchet");
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .to_path_buf();
+
+    let paste_cut_files = [
+        "crates/app/src/clipboard.rs",
+        "crates/app/src/clipboard/copy.rs",
+        "crates/app/src/clipboard/cut.rs",
+        "crates/app/src/clipboard/format_access.rs",
+        "crates/app/src/clipboard/notes.rs",
+        "crates/app/src/clipboard/office.rs",
+        "crates/app/src/clipboard/paste.rs",
+        "crates/app/src/clipboard/room_paste.rs",
+        "crates/app/src/clipboard/rules.rs",
+        "crates/app/src/clipboard/rules/validation.rs",
+        "crates/app/src/clipboard/run_history.rs",
+        "crates/app/src/clipboard/sparse.rs",
+        "crates/app/src/clipboard/special.rs",
+        "crates/app/src/clipboard/validation_options.rs",
+        "crates/app/src/column_clip.rs",
+    ];
+
+    let mut violations = Vec::new();
+    for rel in paste_cut_files {
+        let src = std::fs::read_to_string(root.join(rel))
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        let parsed = parse_production_source(&src);
+        let tokens = &parsed.tokens;
+        for i in 0..tokens.len().saturating_sub(4) {
+            // Pattern 1: `.undo.push*(`
+            if tokens[i].kind == TokenKind::Dot
+                && tokens[i + 1].kind == TokenKind::Ident("undo")
+                && tokens[i + 2].kind == TokenKind::Dot
+                && let TokenKind::Ident(method) = tokens[i + 3].kind
+                && method.starts_with("push")
+                && tokens[i + 4].kind == TokenKind::Open(Delim::Paren)
+            {
+                let line = tokens[i + 3].line;
+                violations.push(format!("{rel}:{line} [raw undo.{method}]: {}", parsed.snippet(line)));
+            }
+            // Pattern 2: `wb.dirty = true`
+            if tokens[i].kind == TokenKind::Ident("wb")
+                && tokens[i + 1].kind == TokenKind::Dot
+                && tokens[i + 2].kind == TokenKind::Ident("dirty")
+                && tokens[i + 3].kind == TokenKind::Eq
+                && tokens[i + 4].kind == TokenKind::Ident("true")
+            {
+                let line = tokens[i + 2].line;
+                violations.push(format!("{rel}:{line} [raw wb.dirty = true]: {}", parsed.snippet(line)));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "M5.3a paste/cut family must have 0 raw undo.push* and 0 raw wb.dirty = true:\n{}",
+        violations.join("\n")
+    );
+}

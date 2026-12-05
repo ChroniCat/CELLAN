@@ -884,6 +884,7 @@ impl SheetApp {
         let before_dv_snap = record_last.then(|| std::sync::Arc::new(self.wb.sheet(si).dv.clone()));
 
         let mut formulas = sheetcore::refs::FillFormulas::default();
+        let before_rich = crate::fill_ops::capture_rich_before_coords(self.wb.sheet(si), &keys);
         let txn = self.txn_begin(&keys);
         let before_snap = if record_last {
             txn.iter().map(|d| (d.row, d.col, (!d.before.is_blank()).then(|| d.before.clone()), d.before_style)).collect()
@@ -1176,39 +1177,41 @@ impl SheetApp {
         self.sel = (r1.min(fr1), c1.min(fc1));
         self.sel_end = (r2.max(fr2), c2.max(fc2));
 
-        if let Some(old_dv) = before_dv_undo.filter(|old| *old != self.wb.sheet(si).dv) {
-            let deltas = sheetcore::undo::finish(txn, self.wb.sheet(si));
-            if !deltas.is_empty() {
-                self.record_revision("智能填充", &deltas);
-            }
-            let mut refs = sheetcore::undo::MoveReferences::default();
-            refs.record_pasted_dv(self.wb.sheet(si), old_dv);
-            self.undo.push_with_move_references(
-                sheetcore::undo::Action {
-                    label: "智能填充".into(),
-                    deltas,
-                    focus: (si, self.sel.0, self.sel.1),
-                    merges: None,
-                    snap_before: None,
-                    snap_after: None,
-                    by_site: 0,
-                    pictures: None,
-                    shapes: None,
-                    refresh_sizes: None,
-                },
-                None,
-                refs,
-            );
-            self.caches.invalid_gen = u64::MAX;
-        } else {
-            self.txn_end("智能填充", txn);
-        }
-        self.recalc_and_broadcast(&touched_cells);
-        if mode != FillMode::ValuesOnly {
+        let deltas = sheetcore::undo::finish(txn, self.wb.sheet(si));
+        let rich_notes = crate::fill_ops::finish_rich_note_edit(si, self.wb.sheet(si), before_rich);
+        let mut refs = sheetcore::undo::MoveReferences::default();
+        let dv_changed =
+            if let Some(old_dv) = before_dv_undo.filter(|old| *old != self.wb.sheet(si).dv) {
+                refs.record_pasted_dv(self.wb.sheet(si), old_dv);
+                true
+            } else {
+                false
+            };
+        let action = sheetcore::undo::Action {
+            label: "智能填充".into(),
+            deltas,
+            focus: (si, self.sel.0, self.sel.1),
+            merges: None,
+            snap_before: None,
+            snap_after: None,
+            by_site: 0,
+            pictures: None,
+            shapes: None,
+            refresh_sizes: None,
+        };
+        let committed = self.commit_fill_move_references_tx(
+            action,
+            rich_notes,
+            refs,
+            true,
+            sheetcore::tx::RecalcScope::Cells(touched_cells.clone()),
+            dv_changed,
+            &touched_cells,
+            false,
+        );
+        if committed.is_some() && mode != FillMode::ValuesOnly {
             self.broadcast_cell_styles(&touched_cells);
         }
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
         if record_last {
             let after_dv = std::sync::Arc::new(self.wb.sheet(si).dv.clone());
             self.editor.last_fill = Some(LastFillState {

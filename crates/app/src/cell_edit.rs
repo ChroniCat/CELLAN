@@ -738,12 +738,10 @@ impl SheetApp {
             } else {
                 self.record_deltas("编辑单元格", all_deltas);
             }
-            if let Some(net) = self.net.as_ref() {
-                if let Some((_, st)) = &style_update {
-                    net.broadcast_style(self.sheet_idx, vec![(r, c, st.clone())]);
-                    for &si in &extra_sheets {
-                        net.broadcast_style(si, vec![(r, c, st.clone())]);
-                    }
+            if let Some((_, st)) = &style_update {
+                let _ = self.enqueue_collab_styles(self.sheet_idx, vec![(r, c, st.clone())]);
+                for &si in &extra_sheets {
+                    let _ = self.enqueue_collab_styles(si, vec![(r, c, st.clone())]);
                 }
             }
             // 自动换行单元格输入多行/长文本时按内容撑高行高（不缩窄已有更高行高）。
@@ -896,7 +894,7 @@ impl SheetApp {
                     deps_updated,
                 );
             }
-            if let (Some(peer), Some(net)) = (self.doc.collab.peer.as_mut(), self.net.as_ref()) {
+            if self.doc.collab.peer.is_some() && self.net.is_some() {
                 let mut broadcast_keys = touched_keys.clone();
                 if is_cse {
                     for rr in cse_r1..=cse_r2 {
@@ -908,16 +906,7 @@ impl SheetApp {
                         }
                     }
                 }
-                for &(bsi, br, bc) in &broadcast_keys {
-                    let live_cell = self
-                        .wb
-                        .sheet(bsi)
-                        .authored_input(br, bc)
-                        .map(|c| c.into_owned())
-                        .unwrap_or_default();
-                    let op = peer.local_set(bsi, br, bc, &live_cell);
-                    net.broadcast_op(op);
-                }
+                let _ = self.enqueue_collab_cell_ops(&broadcast_keys);
                 if shared_cells_only && extra_sheets.is_empty() && self.wb.links.len() == link_count {
                     self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
                 }
@@ -1377,10 +1366,8 @@ impl SheetApp {
         self.doc_gen = self.doc_gen.wrapping_add(1);
         self.set_repeat_action(RepeatAction::CommitText(ed.buf.clone()));
         self.tasks.last_edit = Some(std::time::Instant::now());
-        if let Some(net) = self.net.as_ref() {
-            if !style_wire.is_empty() {
-                net.broadcast_style(si, style_wire);
-            }
+        if !style_wire.is_empty() {
+            let _ = self.enqueue_collab_styles(si, style_wire);
         }
         if has_ext_formula {
             self.sync_external_links_after_formula_write();

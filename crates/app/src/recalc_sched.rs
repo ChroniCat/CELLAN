@@ -1200,6 +1200,9 @@ pub(crate) fn recalc_after_structural(
     }
 }
 
+/// 同步全表重算与后台静默重算切换阈值（按全工作簿非空单元格总数，供 M5.5 `T-1/T/T+1` 阈值回归直接引用）。
+pub(crate) const SYNC_RECALC_CELL_THRESHOLD: usize = 2_000;
+
 /// Choosing synchronous or background recalculation only reads per-sheet counts.
 pub(crate) fn recalc_all_and_deps_adaptive(host: &mut impl RecalcSchedHost) {
     {
@@ -1229,7 +1232,7 @@ pub(crate) fn recalc_all_and_deps_adaptive(host: &mut impl RecalcSchedHost) {
             ctx.calc.deps_built = true;
             return;
         }
-        if ctx.wb.sheets.iter().map(|sh| sh.len()).sum::<usize>() <= 2_000 {
+        if ctx.wb.sheets.iter().map(|sh| sh.len()).sum::<usize>() <= SYNC_RECALC_CELL_THRESHOLD {
             sheetcore::formula::recalc_all(ctx.wb);
             let rebuilt: Arc<Deps> = Deps::build_after_recalc(ctx.wb).into();
             replace_deps(&mut ctx.calc.deps, rebuilt);

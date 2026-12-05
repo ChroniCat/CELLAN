@@ -19,6 +19,7 @@ use sheetcore::sync::Peer;
 
 use crate::audit_ui::DocAuditState;
 use crate::cell_shift;
+use crate::collab_outbox::{CollabOutbox, SessionExitReason, SessionExitReport};
 use crate::data_reorder;
 use crate::debug_flags;
 use crate::document_tasks::{CalculatedSnapshot, DocumentTasks};
@@ -189,9 +190,15 @@ impl DocCalcState {
     }
 }
 
-/// 单文档局域网协同会话、租约、离线补发队列与同步基线状态（47 字段）。
+/// 单文档局域网协同会话、租约、文档/会话级发件箱、离线补发队列与同步基线状态（49 字段）。
 pub(crate) struct DocCollabState {
     pub(crate) peer: Option<Peer>,
+    /// 文档/会话级协作发件箱：提交点立即定序并按 `(doc_uid, session_id)` 严格 FIFO 排空
+    pub(crate) outbox: CollabOutbox,
+    /// 主动退出协作路径传递给统一退出状态机的原因上下文（单次消费）
+    pub(crate) pending_exit_reason: Option<SessionExitReason>,
+    /// 后台停放文档退出协作会话后回传给工作区的结构化退出报告（单次消费）
+    pub(crate) last_exit_report: Option<SessionExitReport>,
     /// 远端在线协作者选区：site -> (sheet, name, color, anchor_r, anchor_c, end_r, end_c)
     pub(crate) remote: HashMap<u32, (usize, String, u8, u32, u32, u32, u32)>,
     pub(crate) peers_list: Vec<(u32, String, u8)>,
@@ -274,6 +281,9 @@ impl DocCollabState {
         let now = Instant::now();
         Self {
             peer: None,
+            outbox: CollabOutbox::new(),
+            pending_exit_reason: None,
+            last_exit_report: None,
             remote: HashMap::new(),
             peers_list: Vec::new(),
             room_password: String::new(),

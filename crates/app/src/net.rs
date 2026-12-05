@@ -218,9 +218,53 @@ pub enum NetEvent {
     Error(String),
 }
 
+static NEXT_NET_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+struct FlushResultState {
+    disconnected: AtomicBool,
+    rejected: AtomicBool,
+}
+
 // A channel with no possible messages acts as a countdown. The waiting thread
-// wakes when every writer has flushed its earlier frames or its queue has closed.
-type FlushGuard = Sender<std::convert::Infallible>;
+// wakes when every writer has flushed its earlier frames or its queue has closed,
+// while `state` records whether any writer saw a disconnect or write rejection.
+#[derive(Clone)]
+struct FlushGuard {
+    _tx: Sender<std::convert::Infallible>,
+    state: Arc<FlushResultState>,
+    baseline_deny_count: u64,
+}
+
+impl FlushGuard {
+    fn new(
+        baseline_deny_count: u64,
+    ) -> (
+        Self,
+        Receiver<std::convert::Infallible>,
+        Arc<FlushResultState>,
+    ) {
+        let (tx, rx) = channel();
+        let state = Arc::new(FlushResultState::default());
+        (
+            Self {
+                _tx: tx,
+                state: state.clone(),
+                baseline_deny_count,
+            },
+            rx,
+            state,
+        )
+    }
+
+    fn mark_disconnected(&self) {
+        self.state.disconnected.store(true, Ordering::Release);
+    }
+
+    fn mark_rejected(&self) {
+        self.state.rejected.store(true, Ordering::Release);
+    }
+}
 
 enum Cmd {
     Broadcast(String),
@@ -2372,6 +2416,10 @@ pub struct Net {
     room_tx_pending: RoomTxPending,
     force_full: Arc<AtomicBool>,
     connection_generation: Arc<AtomicU64>,
+    handle_id: u64,
+    write_deny_count: Arc<AtomicU64>,
+    #[cfg(test)]
+    block_exit_flush_for_test: Arc<AtomicBool>,
     pending_structure: Arc<AtomicBool>,
     #[cfg(test)]
     unconfirmed_styles: Arc<AtomicU64>,
@@ -4405,6 +4453,34 @@ impl Net {
         self.hosting || self.connected.load(Ordering::SeqCst)
     }
 
+    /// 供 `CollabOutbox` 绑定分片的会话级唯一标识：宿主绑定 `(handle_id, session_id)`，
+    /// 访客绑定 `(handle_id, site, connection_generation, connected_room_id)`，
+    /// 跨房间、重连换代或新会话均不可复用旧分片。
+    pub(crate) fn outbox_session_id(&self) -> String {
+        if self.hosting {
+            if !self.session_id.is_empty() {
+                format!("host:{}:{}", self.handle_id, self.session_id)
+            } else {
+                format!("host:{}:{}", self.handle_id, self.site)
+            }
+        } else {
+            let conn_gen = self.connection_generation.load(Ordering::Acquire);
+            let room = self.connected_room_id();
+            format!("guest:{}:{}:{}:{}", self.handle_id, self.site, conn_gen, room)
+        }
+    }
+
+    /// 本连接迄今观测到的写拒绝次数（宿主本地仲裁拒写 + 访客收到 `Msg::WriteDeny`/`Msg::Denied`）。
+    pub(crate) fn write_deny_count(&self) -> u64 {
+        self.write_deny_count.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_block_exit_flush_for_test(&self, block: bool) {
+        self.block_exit_flush_for_test
+            .store(block, Ordering::Release);
+    }
+
     /// 供宿主后台心跳线程监听 `Net::shutdown()`，确保即便测试或异常路径直接关闭 `Net`，心跳线程也会立即停写退出。
     pub fn alive_flag(&self) -> Arc<AtomicBool> {
         self.alive.clone()
@@ -4753,6 +4829,7 @@ impl Net {
         }
         let _order = self.room_order.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         if self.host_shift_pending_ack() {
+            self.write_deny_count.fetch_add(1, Ordering::AcqRel);
             for op in &ops {
                 let prev=self.state.as_ref().and_then(|st| latest_cell_op(self.host_baseline.as_ref(),st,op.sheet,op.row,op.col));
                 let _=self.evt_tx.send(NetEvent::WriteRejected {holder:0,holder_name:"工作表位置正在更新".into(),
@@ -4786,6 +4863,7 @@ impl Net {
                     let prev = self.state.as_ref().and_then(|st| {
                         latest_cell_op(self.host_baseline.as_ref(), st, op.sheet, op.row, op.col)
                     });
+                    self.write_deny_count.fetch_add(1, Ordering::AcqRel);
                     let _ = self.evt_tx.send(NetEvent::WriteRejected {
                         holder: holder.site,
                         holder_name: holder.name.clone(),
@@ -4820,6 +4898,7 @@ impl Net {
         }
         let _order = self.room_order.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         if self.host_shift_pending_ack() {
+            self.write_deny_count.fetch_add(1, Ordering::AcqRel);
             for op in &ops {
                 let prev=self.state.as_ref().and_then(|st| latest_cell_op(self.host_baseline.as_ref(),st,op.sheet,op.row,op.col));
                 let _=self.evt_tx.send(NetEvent::WriteRejected {holder:0,holder_name:"工作表位置正在更新".into(),
@@ -4860,6 +4939,7 @@ impl Net {
                             op_arc.col,
                         )
                     });
+                    self.write_deny_count.fetch_add(1, Ordering::AcqRel);
                     let _ = self.evt_tx.send(NetEvent::WriteRejected {
                         holder: holder.site,
                         holder_name: holder.name.clone(),
@@ -5576,6 +5656,7 @@ impl Net {
             } else {
                 Vec::new()
             };
+            self.write_deny_count.fetch_add(1, Ordering::AcqRel);
             let _ = self.evt_tx.send(NetEvent::WriteRejected {
                 holder,
                 holder_name,
@@ -5775,6 +5856,7 @@ impl Net {
     pub fn broadcast_merge(&self, sheet: usize, rect: (u32, u32, u32, u32), on: bool) {
         let _order = self.room_order.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         if let Some((holder, holder_name, row, col)) = self.host_lock_conflict_rect(sheet, rect) {
+            self.write_deny_count.fetch_add(1, Ordering::AcqRel);
             let _ = self.evt_tx.send(NetEvent::WriteRejected {
                 holder,
                 holder_name,
@@ -6266,22 +6348,60 @@ impl Net {
         }
     }
 
-    /// Voluntary exit only. A drained UI queue can still have work in the
-    /// dispatcher and per-peer socket writers. One timeout covers the entire
-    /// room, without holding any locks or waiting for a peer's UI to run.
-    pub(crate) fn shutdown_after_flush(&self) {
-        if self.alive.load(Ordering::Acquire) && self.is_live() {
-            let (guard, finished) = channel();
-            if self.cmd.send(Cmd::Flush(guard)).is_ok()
-                && matches!(
-                    finished.recv_timeout(Duration::from_secs(2)),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                )
-            {
-                eprintln!("[net] timed out flushing pending edits on session exit");
-            }
+    /// Voluntary exit only (must be called solely via `collaboration/session.rs` unified exit state machine).
+    ///
+    /// Drains the dispatcher + per-peer socket writers (and waits for host watermark ACK on guests)
+    /// under a single bounded `timeout`, returning an explicit [`crate::collab_outbox::DeliveryFlushOutcome`]
+    /// without ever masking timeouts, disconnects, or write rejections as success.
+    pub(crate) fn shutdown_after_flush_with_timeout(
+        &self,
+        timeout: Duration,
+        baseline_deny_count: u64,
+        in_flight_ops_hint: usize,
+    ) -> crate::collab_outbox::DeliveryFlushOutcome {
+        use crate::collab_outbox::DeliveryFlushOutcome;
+
+        if !self.alive.load(Ordering::Acquire) || !self.is_live() {
+            let rejected = self.write_deny_count() > baseline_deny_count;
+            self.shutdown();
+            return if rejected {
+                DeliveryFlushOutcome::Rejected
+            } else {
+                DeliveryFlushOutcome::Disconnected
+            };
         }
+
+        let (guard, finished, state) = FlushGuard::new(baseline_deny_count);
+        if self.cmd.send(Cmd::Flush(guard)).is_err() {
+            self.shutdown();
+            return DeliveryFlushOutcome::Disconnected;
+        }
+
+        let outcome = match finished.recv_timeout(timeout) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                eprintln!(
+                    "[net] timed out flushing pending edits on session exit ({:?})",
+                    timeout
+                );
+                DeliveryFlushOutcome::TimedOut {
+                    remaining_ops: in_flight_ops_hint.max(1),
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if state.rejected.load(Ordering::Acquire)
+                    || self.write_deny_count() > baseline_deny_count
+                {
+                    DeliveryFlushOutcome::Rejected
+                } else if state.disconnected.load(Ordering::Acquire) {
+                    DeliveryFlushOutcome::Disconnected
+                } else {
+                    DeliveryFlushOutcome::Delivered
+                }
+            }
+            Ok(never) => match never {},
+        };
         self.shutdown();
+        outcome
     }
 
     pub fn shutdown(&self) {
@@ -6465,12 +6585,17 @@ fn host_initialized(
     let state: SharedGrid<Op> = Default::default();
     let delta_ops: SharedGrid<Op> = Default::default();
     let host_base_hash: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let write_deny_count = Arc::new(AtomicU64::new(0));
+    #[cfg(test)]
+    let block_exit_flush_for_test = Arc::new(AtomicBool::new(false));
 
     // 广播与定向单播分发
     {
         let roster = roster.clone();
         let dispatch_events = evt_tx.clone();
         let alive = alive.clone();
+        #[cfg(test)]
+        let block_exit_flush_for_dispatcher = block_exit_flush_for_test.clone();
         std::thread::spawn(move || {
             while let Ok(cmd) = cmd_rx.recv() {
                 if !alive.load(Ordering::SeqCst) {
@@ -6586,6 +6711,17 @@ fn host_initialized(
                         }
                     }
                     Cmd::Flush(guard) => {
+                        #[cfg(test)]
+                        if block_exit_flush_for_dispatcher.load(Ordering::Acquire) {
+                            let alive_wait = alive.clone();
+                            std::thread::spawn(move || {
+                                while alive_wait.load(Ordering::Acquire) {
+                                    std::thread::sleep(Duration::from_millis(5));
+                                }
+                                drop(guard);
+                            });
+                            continue;
+                        }
                         // Deliver commands ahead of this marker have already handed
                         // their frames to these FIFO queues. Never wait on the dispatcher.
                         let peers = lock_unpoison(&roster).all_senders();
@@ -6916,6 +7052,9 @@ fn host_initialized(
                                         LiveFrame::Sort(batch) => send_sort(&batch, write_sort.load(Ordering::Acquire), false, true, &ack_rx, send_line),
                                         LiveFrame::Flush(guard) => {
                                             let ok = lock_unpoison(&write_out).writer.flush().is_ok();
+                                            if !ok {
+                                                guard.mark_disconnected();
+                                            }
                                             drop(guard);
                                             ok
                                         }
@@ -9041,6 +9180,10 @@ fn host_initialized(
         protocol_upgrade_notice: host_protocol_upgrade_notice_for_self,
         shift_host: Some(shift_host_for_self), shift_pending: Default::default(), room_tx_pending: Default::default(), force_full: Default::default(),
         connection_generation: Default::default(),
+        handle_id: NEXT_NET_HANDLE_ID.fetch_add(1, Ordering::Relaxed),
+        write_deny_count,
+        #[cfg(test)]
+        block_exit_flush_for_test,
         sheet_names,
         structure_seen: Default::default(),
         shift_seq: AtomicU64::new(0),
@@ -9527,6 +9670,13 @@ fn join_session(
     let acked_op_ts_for_writer = acked_op_ts.clone();
     let pending_exit: Arc<Mutex<Option<(u64, FlushGuard)>>> = Default::default();
     let pending_exit_for_writer = pending_exit.clone();
+    let write_deny_count = Arc::new(AtomicU64::new(0));
+    let write_deny_for_writer = write_deny_count.clone();
+    let write_deny_for_reader = write_deny_count.clone();
+    #[cfg(test)]
+    let block_exit_flush_for_test = Arc::new(AtomicBool::new(false));
+    #[cfg(test)]
+    let block_exit_flush_for_writer = block_exit_flush_for_test.clone();
     let connected_room_id = Arc::new(Mutex::new(String::new()));
     let connected_room_id_for_reader = connected_room_id.clone();
     let connected_doc_title = Arc::new(Mutex::new(String::new()));
@@ -9668,6 +9818,17 @@ fn join_session(
                             }
                         }
                         Cmd::Flush(guard) => {
+                            #[cfg(test)]
+                            if block_exit_flush_for_writer.load(Ordering::Acquire) {
+                                let alive_wait = alive.clone();
+                                std::thread::spawn(move || {
+                                    while alive_wait.load(Ordering::Acquire) {
+                                        std::thread::sleep(Duration::from_millis(5));
+                                    }
+                                    drop(guard);
+                                });
+                                continue;
+                            }
                             // A local flush alone can lose the final TCP frames when
                             // closing with unread replies. Keep the same bounded guard
                             // until the host acknowledges the last batch. Register and
@@ -9675,11 +9836,23 @@ fn join_session(
                             let session = lock_unpoison(&send_sess);
                             if let (Some(gs), Some(w)) = (session.as_ref(), lock_unpoison(&writer).as_mut()) {
                                 if w.flush().is_ok() {
-                                    let mut pending = lock_unpoison(&pending_exit_for_writer);
-                                    if gs.last_cell_ts > acked_op_ts_for_writer.load(Ordering::Acquire) {
-                                        *pending = Some((gs.last_cell_ts, guard));
+                                    if write_deny_for_writer.load(Ordering::Acquire)
+                                        > guard.baseline_deny_count
+                                    {
+                                        guard.mark_rejected();
+                                    } else {
+                                        let mut pending = lock_unpoison(&pending_exit_for_writer);
+                                        if gs.last_cell_ts
+                                            > acked_op_ts_for_writer.load(Ordering::Acquire)
+                                        {
+                                            *pending = Some((gs.last_cell_ts, guard));
+                                        }
                                     }
+                                } else {
+                                    guard.mark_disconnected();
                                 }
+                            } else {
+                                guard.mark_disconnected();
                             }
                         }
                         Cmd::PumpUpdate => {}
@@ -10195,6 +10368,10 @@ fn join_session(
                                 // 已认证会话断线重连期间收到未认证明文 Denied（可能是中间人伪造）：按断线退避重试，不永久终止重连
                                 break;
                             }
+                            write_deny_for_reader.fetch_add(1, Ordering::AcqRel);
+                            if let Some((_, guard)) = lock_unpoison(&pending_exit).take() {
+                                guard.mark_rejected();
+                            }
                             let _ = evt_tx.send(NetEvent::Denied(reason));
                             denied = true;
                             break;
@@ -10612,6 +10789,10 @@ fn join_session(
                             revert_axis_styles,
                             revert_merge,
                         } => {
+                            write_deny_for_reader.fetch_add(1, Ordering::AcqRel);
+                            if let Some((_, guard)) = lock_unpoison(&pending_exit).take() {
+                                guard.mark_rejected();
+                            }
                             let _ = evt_tx.send(NetEvent::WriteRejected {
                                 holder,
                                 holder_name,
@@ -10775,7 +10956,13 @@ fn join_session(
                 connected_flag.store(false, Ordering::SeqCst);
                 *writer.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 *send_sess.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                lock_unpoison(&pending_exit).take();
+                if let Some((_, guard)) = lock_unpoison(&pending_exit).take() {
+                    if denied {
+                        guard.mark_rejected();
+                    } else {
+                        guard.mark_disconnected();
+                    }
+                }
                 {
                     let (lock, cvar) = &*guest_low_prio_for_reader;
                     let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -10855,6 +11042,10 @@ fn join_session(
         thread_changes_cap,
         cell_shift_cap, room_tx_cap, full_tx_overlay_cap, conditional_paste_cap, table_image_sync_cap, pivot_sync_cap, validation_sync_cap, table_filter_cap, protocol_negotiation, protocol_upgrade_notice, shift_host: None, shift_pending, room_tx_pending, force_full,
         connection_generation,
+        handle_id: NEXT_NET_HANDLE_ID.fetch_add(1, Ordering::Relaxed),
+        write_deny_count,
+        #[cfg(test)]
+        block_exit_flush_for_test,
         pending_sorts: pending_for_net,
         local_sort_ranges: Default::default(),
         host_structs: None,

@@ -1,6 +1,127 @@
 //! Collaboration session ownership, discovery, locks and heartbeat.
 
 use crate::*;
+pub(crate) use crate::collab_outbox::{
+    COLLAB_OUTBOX_FRAME_BUDGET, DEFAULT_EXIT_FLUSH_TIMEOUT, DeliveryFlushOutcome,
+    DrainStepReport, OutboxPayload, SessionExitReason, SessionExitReport,
+};
+use std::time::Duration;
+
+fn dispatch_outbox_payload_to_net(
+    net: &net::Net,
+    payload: OutboxPayload,
+) -> Result<(), OutboxPayload> {
+    if !net.alive_flag().load(std::sync::atomic::Ordering::Acquire) || !net.is_live() {
+        return Err(payload);
+    }
+    match payload {
+        OutboxPayload::Cells(ops) => net.broadcast_shared_ops(ops),
+        OutboxPayload::Styles { sheet, items } => net.broadcast_style(sheet, items),
+        OutboxPayload::SheetMeta { sheet, kind } => {
+            let _ = net.broadcast_sheet_meta(sheet, kind);
+        }
+        OutboxPayload::Merge { sheet, rect, on } => net.broadcast_merge(sheet, rect, on),
+    }
+    Ok(())
+}
+
+fn drain_doc_collab_outbox(
+    doc_uid: u64,
+    outbox: &mut collab_outbox::CollabOutbox,
+    net: Option<&net::Net>,
+    room_lost: bool,
+    budget: Option<usize>,
+) -> DrainStepReport {
+    if outbox.is_empty() {
+        return DrainStepReport::default();
+    }
+    let Some(net) = net else {
+        let dropped = outbox.clear();
+        return DrainStepReport {
+            dropped_mismatched_ops: dropped,
+            ..DrainStepReport::default()
+        };
+    };
+    if room_lost || !net.is_live() || !net.alive_flag().load(std::sync::atomic::Ordering::Acquire) {
+        return DrainStepReport {
+            remaining_ops: outbox.pending_ops(),
+            stopped_by_transport: true,
+            ..DrainStepReport::default()
+        };
+    }
+    let session_id = net.outbox_session_id();
+    outbox.drain_matching(doc_uid, &session_id, budget, |payload| {
+        dispatch_outbox_payload_to_net(net, payload)
+    })
+}
+
+/// 五类主动退出协作路径唯一共享的有界超时排空状态机（G6 词法守卫唯一允许外部调用
+/// `Net::shutdown_after_flush_with_timeout` 的生产出口）：
+/// - 阶段 ①：排空当前 `(doc_uid, session_id)` 全部 `CollabOutbox` 未发送分片到 `Net`；
+/// - 阶段 ②：排空 `Net` 发送队列（dispatcher + per-peer socket writers）；
+/// - 阶段 ③：访客等待宿主确认（watermark ACK），与阶段 ② 共享每会话有界超时 `timeout`。
+///
+/// 超时、断线或宿主拒写均如实返回结构化 [`DeliveryFlushOutcome`]，绝不静默伪装成功。
+fn flush_and_shutdown_session_net(
+    doc_uid: u64,
+    outbox: &mut collab_outbox::CollabOutbox,
+    net: Option<net::Net>,
+    room_lost: bool,
+    reason: SessionExitReason,
+    timeout: Duration,
+) -> (Option<String>, SessionExitReport) {
+    let started = std::time::Instant::now();
+    let Some(net) = net else {
+        let _ = outbox.clear();
+        return (
+            None,
+            SessionExitReport {
+                doc_uid,
+                reason,
+                outcome: DeliveryFlushOutcome::NoSession,
+                drained_outbox_ops: 0,
+                remaining_outbox_ops: 0,
+                elapsed: started.elapsed(),
+            },
+        );
+    };
+
+    let host_session = net.hosting.then(|| net.session_id.clone());
+    let baseline_deny = outbox
+        .take_deny_baseline()
+        .unwrap_or_else(|| net.write_deny_count());
+
+    let drain_report = drain_doc_collab_outbox(doc_uid, outbox, Some(&net), room_lost, None);
+    let unsent_ops = outbox.clear();
+
+    let outcome = if room_lost || (drain_report.stopped_by_transport && unsent_ops > 0) {
+        let rejected = net.write_deny_count() > baseline_deny;
+        net.shutdown();
+        if rejected {
+            DeliveryFlushOutcome::Rejected
+        } else {
+            DeliveryFlushOutcome::Disconnected
+        }
+    } else {
+        net.shutdown_after_flush_with_timeout(
+            timeout,
+            baseline_deny,
+            drain_report.dispatched_ops.max(unsent_ops),
+        )
+    };
+
+    (
+        host_session,
+        SessionExitReport {
+            doc_uid,
+            reason,
+            outcome,
+            drained_outbox_ops: drain_report.dispatched_ops,
+            remaining_outbox_ops: unsent_ops,
+            elapsed: started.elapsed(),
+        },
+    )
+}
 
 impl SheetApp {
     pub(crate) fn active_net_port(&self) -> u16 {
@@ -54,6 +175,29 @@ impl SheetApp {
         }
     }
 
+    /// 按每帧预算（`COLLAB_OUTBOX_FRAME_BUDGET = 8_192` 条 op）排空当前文档的 `CollabOutbox`。
+    /// 仅发送提交点已签发单调 Lamport `ts` 的不可变分片，绝不重新读取工作簿或补签时间戳。
+    pub(crate) fn drain_collab_outbox_frame(&mut self) -> DrainStepReport {
+        drain_doc_collab_outbox(
+            self.doc_uid,
+            &mut self.doc.collab.outbox,
+            self.net.as_ref(),
+            self.doc.collab.room_lost,
+            Some(COLLAB_OUTBOX_FRAME_BUDGET),
+        )
+    }
+
+    /// 全量排空当前文档 `CollabOutbox` 中匹配当前 `(doc_uid, session_id)` 的分片（用于停放/切标签前排空）。
+    pub(crate) fn drain_collab_outbox_all(&mut self) -> DrainStepReport {
+        drain_doc_collab_outbox(
+            self.doc_uid,
+            &mut self.doc.collab.outbox,
+            self.net.as_ref(),
+            self.doc.collab.room_lost,
+            None,
+        )
+    }
+
     pub(crate) fn stop_parked_doc_session(doc: &mut DocSession) {
         let source = doc.core.wb.path.clone();
         Self::stop_parked_doc_session_at(doc, source.as_deref());
@@ -63,17 +207,35 @@ impl SheetApp {
         doc: &mut DocSession,
         source: Option<&std::path::Path>,
     ) {
+        let reason = doc
+            .state
+            .collab
+            .pending_exit_reason
+            .take()
+            .unwrap_or(SessionExitReason::CloseBackgroundTab);
+        let _ = Self::exit_parked_collab_session(doc, reason, source, DEFAULT_EXIT_FLUSH_TIMEOUT);
+    }
+
+    /// 统一关闭后台停放标签的协作会话（`CloseBackgroundTab` / `CloseWindow`），
+    /// 走相同的三阶段有界超时排空状态机，并将结果写入 `doc.state.collab.last_exit_report`。
+    pub(crate) fn exit_parked_collab_session(
+        doc: &mut DocSession,
+        reason: SessionExitReason,
+        source: Option<&std::path::Path>,
+        timeout: Duration,
+    ) -> SessionExitReport {
+        doc.state.collab.pending_exit_reason = None;
         if let Some(mut hb) = doc.state.collab.host_heartbeat.take() {
             hb.stop();
         }
-        let host_session = doc
-            .core.net
-            .as_ref()
-            .filter(|n| n.hosting)
-            .map(|n| n.session_id.clone());
-        if let Some(n) = doc.core.net.take() {
-            n.shutdown_after_flush();
-        }
+        let (host_session, report) = flush_and_shutdown_session_net(
+            doc.core.doc_uid,
+            &mut doc.state.collab.outbox,
+            doc.core.net.take(),
+            doc.state.collab.room_lost,
+            reason,
+            timeout,
+        );
         if let (Some(sess), Some(p)) = (host_session, source) {
             session_lock::remove_for_session(p, &sess);
             session_lock::release_election_for(p, &sess);
@@ -87,6 +249,8 @@ impl SheetApp {
         doc.state.collab.in_snapshot = false;
         doc.state.collab.snapshot_is_delta = false;
         doc.state.collab.auto_share = false;
+        doc.state.collab.last_exit_report = Some(report.clone());
+        report
     }
 
     pub(crate) fn demote_parked_conflicting_host(
@@ -110,6 +274,7 @@ impl SheetApp {
                 session_lock::release_election_for(p, &my_session);
             }
         }
+        doc.state.collab.outbox.clear();
         doc.state.collab.peer = None;
         doc.state.collab.remote.clear();
         doc.state.collab.peers_list.clear();
@@ -156,42 +321,126 @@ impl SheetApp {
         }
     }
 
-    /// Finish committed edits while the original workbook and peer still match.
-    /// Parking a tab keeps its network session alive and does not come through here.
-    pub(crate) fn disconnect_active_session(&mut self) -> Option<String> {
-        while self.drain_replace_broadcast() {}
-        self.release_lock();
-        let net = self.net.take()?;
-        let host_session = net.hosting.then(|| net.session_id.clone());
-        net.shutdown_after_flush();
-        host_session
+    /// 五类主动退出协作路径的统一状态机入口（默认 2 秒有界超时）。
+    pub(crate) fn exit_collab_session(&mut self, reason: SessionExitReason) -> SessionExitReport {
+        self.exit_collab_session_with_timeout(reason, DEFAULT_EXIT_FLUSH_TIMEOUT)
     }
 
-    /// 切换标签、关闭标签或打开新工作簿时静默释放当前活动会话，但不关闭后续自动协作开关
-    pub(crate) fn detach_session_for_navigation(&mut self) {
+    /// 五类主动退出协作路径的统一状态机入口（支持测试传入确定性短超时以验证 `TimedOut` 分支）。
+    pub(crate) fn exit_collab_session_with_timeout(
+        &mut self,
+        reason: SessionExitReason,
+        timeout: Duration,
+    ) -> SessionExitReport {
+        let source = self.wb.path.clone();
+        self.exit_collab_session_at(reason, source.as_deref(), timeout)
+    }
+
+    /// Finish committed edits while the original workbook and peer still match.
+    /// Parking a tab keeps its network session alive and does not come through here.
+    fn disconnect_active_session_with_report(
+        &mut self,
+        reason: SessionExitReason,
+        timeout: Duration,
+    ) -> (Option<String>, SessionExitReport) {
+        self.release_lock();
+        let net = self.net.take();
+        flush_and_shutdown_session_net(
+            self.doc_uid,
+            &mut self.doc.collab.outbox,
+            net,
+            self.doc.collab.room_lost,
+            reason,
+            timeout,
+        )
+    }
+
+    fn exit_collab_session_at(
+        &mut self,
+        reason: SessionExitReason,
+        source: Option<&std::path::Path>,
+        timeout: Duration,
+    ) -> SessionExitReport {
+        self.doc.collab.pending_exit_reason = None;
         if self.net.is_none() && self.doc.collab.host_heartbeat.is_none() {
-            return;
+            let _ = self.doc.collab.outbox.clear();
+            let report = SessionExitReport {
+                doc_uid: self.doc_uid,
+                reason,
+                outcome: DeliveryFlushOutcome::NoSession,
+                drained_outbox_ops: 0,
+                remaining_outbox_ops: 0,
+                elapsed: Duration::ZERO,
+            };
+            if reason == SessionExitReason::LeaveRoom {
+                self.tasks.shared_autosave = None;
+                self.doc.collab.auto_share = false;
+                self.doc.collab.collab_ui_cache = None;
+                self.clear_doc_rejoin_outboxes();
+                self.reset_room_tracking();
+                self.reset_struct_history();
+                self.discard_room_peer();
+                self.doc.collab.remote.clear();
+                self.doc.collab.peers_list.clear();
+                self.doc.collab.locks = sheetcore::sync::LockTable::default();
+                self.doc.collab.pending_edit = None;
+                self.doc.collab.my_lock = None;
+                self.doc.collab.requested_lock = None;
+                self.doc.collab.last_cursor = None;
+                self.doc.collab.room_lost = false;
+                self.doc.collab.joined_doc = false;
+                self.doc.collab.in_snapshot = false;
+                self.doc.collab.snapshot_is_delta = false;
+                self.doc.collab.fw_blocked_peer = None;
+                self.doc.collab.lock_beat = None;
+                self.doc.calc.deps_pending = false;
+                self.status = "已退出局域网协作会话".into();
+            }
+            self.doc.collab.last_exit_report = Some(report.clone());
+            self.app.last_collab_exit = Some(report.clone());
+            return report;
         }
+
         // 先停并回收后台宿主心跳线程，杜绝 remove_for_session 后心跳线程“复活”旧 `.lock`/`.elect`
         self.stop_host_heartbeat();
-        if let Some(net) = &self.net {
-            self.tasks.autosave_after_detach = if net.hosting {
-                (self.doc.collab.peers_list.len() > 1 && self.wb.dirty && self.tasks.shared_autosave.unwrap_or(self.app.autosave)).then_some(true)
-            } else if self.guest_can_save_local_copy() {
-                None
-            } else {
-                Some(false)
-            };
+
+        match reason {
+            SessionExitReason::CloseActiveTab | SessionExitReason::NavigateOrSwitchDoc => {
+                if let Some(net) = &self.net {
+                    self.tasks.autosave_after_detach = if net.hosting {
+                        (self.doc.collab.peers_list.len() > 1
+                            && self.wb.dirty
+                            && self.tasks.shared_autosave.unwrap_or(self.app.autosave))
+                        .then_some(true)
+                    } else if self.guest_can_save_local_copy() {
+                        None
+                    } else {
+                        Some(false)
+                    };
+                }
+            }
+            SessionExitReason::LeaveRoom => {
+                self.doc.collab.auto_share = false;
+                // 主动离开就不会再重连补发；本地表格里的修改仍在，按普通未保存修改处理
+                self.clear_doc_rejoin_outboxes();
+                self.reset_room_tracking();
+                self.reset_struct_history();
+            }
+            SessionExitReason::CloseWindow | SessionExitReason::CloseBackgroundTab => {}
         }
+
         self.tasks.shared_autosave = None;
         self.doc.collab.collab_ui_cache = None;
-        let host_session = self.disconnect_active_session();
-        if let Some(sess) = host_session {
-            if let Some(p) = self.wb.path.clone() {
-                session_lock::remove_for_session(&p, &sess);
-                session_lock::release_election_for(&p, &sess);
+
+        let (host_session, report) = self.disconnect_active_session_with_report(reason, timeout);
+        if let (Some(sess), Some(path)) = (host_session, source) {
+            session_lock::remove_for_session(path, &sess);
+            session_lock::release_election_for(path, &sess);
+            if reason == SessionExitReason::CloseWindow {
+                eprintln!("[net] 已撤下占用卡");
             }
         }
+
         self.discard_room_peer();
         self.doc.collab.remote.clear();
         self.doc.collab.peers_list.clear();
@@ -203,13 +452,52 @@ impl SheetApp {
         self.doc.collab.room_lost = false;
         self.doc.collab.joined_doc = false;
         self.doc.collab.in_snapshot = false;
-        self.reset_room_tracking();
+        if reason != SessionExitReason::LeaveRoom {
+            self.reset_room_tracking();
+        }
         self.doc.collab.snapshot_is_delta = false;
         self.doc.collab.fw_blocked_peer = None;
         self.doc.collab.lock_beat = None;
-        self.doc.collab.bg_editor_rx = None;
+        if matches!(
+            reason,
+            SessionExitReason::CloseActiveTab | SessionExitReason::NavigateOrSwitchDoc
+        ) {
+            self.doc.collab.bg_editor_rx = None;
+            self.doc.collab.auto_join_tried = None;
+        }
         self.doc.calc.deps_pending = false;
-        self.doc.collab.auto_join_tried = None;
+
+        if reason == SessionExitReason::LeaveRoom {
+            self.status = match report.outcome {
+                DeliveryFlushOutcome::Delivered | DeliveryFlushOutcome::NoSession => {
+                    "已退出局域网协作会话".into()
+                }
+                DeliveryFlushOutcome::TimedOut { remaining_ops } => format!(
+                    "已退出局域网协作会话（仍有 {remaining_ops} 项改动同步超时未确认）"
+                ),
+                DeliveryFlushOutcome::Disconnected => {
+                    "已退出局域网协作会话（退出前连接已断开，部分改动未确认同步）".into()
+                }
+                DeliveryFlushOutcome::Rejected => {
+                    "已退出局域网协作会话（部分冲突改动已被宿主拒绝）".into()
+                }
+            };
+        }
+
+        self.doc.collab.last_exit_report = Some(report.clone());
+        self.app.last_collab_exit = Some(report.clone());
+        report
+    }
+
+    /// 切换标签、关闭标签或打开新工作簿时静默释放当前活动会话，但不关闭后续自动协作开关
+    pub(crate) fn detach_session_for_navigation(&mut self) {
+        let reason = self
+            .doc
+            .collab
+            .pending_exit_reason
+            .take()
+            .unwrap_or(SessionExitReason::NavigateOrSwitchDoc);
+        let _ = self.exit_collab_session(reason);
     }
 
     pub(crate) fn demote_conflicting_host(&mut self, winner: &session_lock::LockInfo) {
@@ -230,6 +518,7 @@ impl SheetApp {
         if let Some(p) = self.wb.path.clone() {
             session_lock::release_election_for(&p, &my_session);
         }
+        self.doc.collab.outbox.clear();
         self.discard_room_peer();
         self.doc.collab.remote.clear();
         self.doc.collab.peers_list.clear();
@@ -308,6 +597,7 @@ impl SheetApp {
         if let Some(n) = self.net.take() {
             n.shutdown();
         }
+        self.doc.collab.outbox.clear();
         self.discard_room_peer();
         self.doc.collab.remote.clear();
         self.doc.collab.peers_list.clear();
@@ -350,35 +640,11 @@ impl SheetApp {
     }
 
     pub(crate) fn leave_session_at(&mut self, source: Option<&std::path::Path>) {
-        self.stop_host_heartbeat();
-        self.tasks.shared_autosave = None;
-        self.doc.collab.auto_share = false;
-        self.doc.collab.collab_ui_cache = None;
-        // 主动离开就不会再重连补发；本地表格里的修改仍在，按普通未保存修改处理
-        self.clear_doc_rejoin_outboxes();
-        self.reset_room_tracking();
-        self.reset_struct_history();
-        let host_session = self.disconnect_active_session();
-        if let (Some(sess), Some(path)) = (host_session, source) {
-            session_lock::remove_for_session(path, &sess);
-            session_lock::release_election_for(path, &sess);
-        }
-        self.discard_room_peer();
-        self.doc.collab.remote.clear();
-        self.doc.collab.peers_list.clear();
-        self.doc.collab.locks = sheetcore::sync::LockTable::default();
-        self.doc.collab.pending_edit = None;
-        self.doc.collab.my_lock = None;
-        self.doc.collab.requested_lock = None;
-        self.doc.collab.last_cursor = None;
-        self.doc.collab.room_lost = false;
-        self.doc.collab.joined_doc = false;
-        self.doc.collab.in_snapshot = false;
-        self.doc.collab.snapshot_is_delta = false;
-        self.doc.collab.fw_blocked_peer = None;
-        self.doc.collab.lock_beat = None;
-        self.doc.calc.deps_pending = false;
-        self.status = "已退出局域网协作会话".into();
+        let _ = self.exit_collab_session_at(
+            SessionExitReason::LeaveRoom,
+            source,
+            DEFAULT_EXIT_FLUSH_TIMEOUT,
+        );
     }
 
     /// 宿主没了：通过原子选主以当前手里的数据接任，多人同时接任时只有一个升任宿主、其余自动转连赢家
@@ -430,6 +696,7 @@ impl SheetApp {
         if let Some(n) = self.net.take() {
             n.shutdown();
         }
+        self.doc.collab.outbox.clear();
         self.discard_room_peer();
         self.doc.collab.remote.clear();
         self.doc.collab.peers_list.clear();
@@ -720,6 +987,7 @@ impl SheetApp {
                 if let Some(log) = self.wb.audit.log.as_ref() {
                     n.broadcast_audit_sync(log);
                 }
+                self.doc.collab.outbox.clear();
                 self.net = Some(n);
                 self.undo.begin_host_history(site);
                 let ips = session_lock::local_lan_ips();
@@ -941,6 +1209,7 @@ impl SheetApp {
                 self.doc.collab.peer = Some(Peer::new(site));
                 self.doc.collab.peers_list = vec![(site, self.app.my_name.clone(), (site % 7) as u8)];
                 n.enable_fast_snapshot_handoff_with_styles(&self.wb.styles);
+                self.doc.collab.outbox.clear();
                 self.net = Some(n);
                 self.dialogs.collab_chart_app.join_addr = info.host.clone();
                 self.status = format!("正在与 {} 实时协同…", who);
@@ -1547,6 +1816,7 @@ impl SheetApp {
                 self.doc.collab.peer = Some(Peer::new(site));
                 self.doc.collab.peers_list = vec![(site, self.app.my_name.clone(), (site % 7) as u8)];
                 n.enable_fast_snapshot_handoff_with_styles(&self.wb.styles);
+                self.doc.collab.outbox.clear();
                 self.net = Some(n);
                 self.status = format!("正在后台连接 {addr} …");
             }
@@ -1557,5 +1827,485 @@ impl SheetApp {
                 self.revert_pending_home_join(Some(msg));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod collab_outbox_session_tests {
+    use super::*;
+    use crate::data_reorder::{sort_apps_with_baseline, until};
+    use crate::test_env::TestEnv;
+    use sheetcore::tx::{CellBatchIntent, CellWrite};
+    use sheetcore::{Cell, Value};
+
+    fn text(s: &str) -> Cell {
+        Cell {
+            value: Value::Text(s.into()),
+            formula: None,
+        }
+    }
+
+    fn run_large_replace_leaving_outbox_pending(sender: &mut SheetApp, receiver: &mut SheetApp, rows: u32, replacement: &str) {
+        sender.workspace.has_open_workbook = true;
+        for r in 0..rows {
+            sender.wb.sheets[0].set(r, 2, text("before"));
+            receiver.wb.sheets[0].set(r, 2, text("before"));
+        }
+        sender.find.find = "before".into();
+        sender.find.replace = replacement.into();
+        sender.replace_all();
+        let started = std::time::Instant::now();
+        while sender.find_jobs.find_scan.is_some() {
+            sender.poll_find_scan();
+            assert!(started.elapsed().as_secs() < 15, "async replace timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            sender.wb.sheet(0).value(rows - 1, 2),
+            Value::Text(replacement.into())
+        );
+        assert!(
+            !sender.doc.collab.outbox.is_empty(),
+            "replace over COLLAB_OUTBOX_FRAME_BUDGET must leave unsent chunks in CollabOutbox"
+        );
+    }
+
+    fn wait_peer_all_replaced(name: &str, receiver: &mut SheetApp, rows: u32, expected: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let want = Value::Text(expected.into());
+        while receiver.wb.sheet(0).value(rows - 1, 2) != want && std::time::Instant::now() < deadline {
+            receiver.poll_net();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        for row in 0..rows {
+            assert_eq!(
+                receiver.wb.sheet(0).value(row, 2),
+                want,
+                "{name}: missing replacement at C{}",
+                row + 1
+            );
+        }
+    }
+
+    #[test]
+    fn collab_outbox_commit_order_prevents_causality_inversion_in_live_room() {
+        let env = TestEnv::new("m54-outbox-causality-order");
+        let rows = (COLLAB_OUTBOX_FRAME_BUDGET + 1_808) as u32; // 10,000 rows > 8,192 frame budget
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |wb| {
+            for r in 0..rows {
+                wb.sheets[0].set(r, 2, text("before"));
+            }
+        });
+        host.workspace.has_open_workbook = true;
+        host.doc.collab.outbox.clear_dispatched_log();
+
+        // Commit #1: Replace All > 8,192 cells -> Frame 1 drains exactly 8,192 ops, leaving 1,808 queued.
+        host.find.find = "before".into();
+        host.find.replace = "after_v1".into();
+        host.replace_all();
+        let started = std::time::Instant::now();
+        while host.find_jobs.find_scan.is_some() {
+            host.poll_find_scan();
+            assert!(started.elapsed().as_secs() < 15);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let remaining_after_frame1 = host.doc.collab.outbox.pending_ops();
+        assert_eq!(
+            remaining_after_frame1,
+            rows as usize - COLLAB_OUTBOX_FRAME_BUDGET,
+            "Frame 1 must dispatch exactly COLLAB_OUTBOX_FRAME_BUDGET ops"
+        );
+        assert!(
+            !host.doc.collab.outbox.chunks().is_empty(),
+            "Commit #1 tail chunks must still reside in CollabOutbox before Commit #2"
+        );
+        let commit1_seq = host.doc.collab.outbox.chunks().front().unwrap().commit_seq();
+
+        // Immediately BEFORE draining Frame 2, edit overlapping tail cells:
+        // - Commit #2 via `execute_cell_batch_edit` (queues strictly FIFO behind Commit #1 in CollabOutbox)
+        // - Commit #3 via `execute_single_replace_tx` (queues strictly FIFO behind Commit #2 in CollabOutbox)
+        // - Commit #4 via interactive `cell_edit` (`begin_edit` + `commit_edit`, ALSO queues strictly FIFO
+        //   behind Commit #3 in CollabOutbox with monotonic Lamport ts!)
+        let overlap_batch_row = rows - 500;
+        let overlap_single_row = rows - 1;
+        let overlap_cell_edit_row = rows - 2;
+        host.execute_cell_batch_edit(
+            CellBatchIntent::new(0, vec![CellWrite::cell(overlap_batch_row, 2, text("FINAL_V2"))]),
+            "覆盖编辑",
+            (0, overlap_batch_row, 2),
+        )
+        .expect("Commit #2 execute_cell_batch_edit must succeed");
+
+        assert!(
+            host.execute_single_replace_tx(0, overlap_single_row, 2, text("FINAL_V3"), None)
+                .expect("Commit #3 execute_single_replace_tx must succeed")
+        );
+
+        host.sel = (overlap_cell_edit_row, 2);
+        host.sel_end = (overlap_cell_edit_row, 2);
+        host.begin_edit(Some("FINAL_CELL_EDIT".into()));
+        assert!(host.editing.is_some(), "host must enter interactive edit mode");
+        host.commit_edit(None);
+        let cell_edit_ts = host
+            .doc
+            .collab
+            .peer
+            .as_ref()
+            .unwrap()
+            .cells
+            .get(&(0, overlap_cell_edit_row, 2))
+            .expect("interactive cell_edit must mint peer op")
+            .ts;
+
+        // Before Frame 2 drains, Commit #2, #3, and #4 (including interactive cell_edit)
+        // must ALL be queued strictly BEHIND Commit #1 in CollabOutbox!
+        assert_eq!(
+            host.doc.collab.outbox.pending_ops(),
+            remaining_after_frame1 + 3,
+            "Commit #2, #3, and #4 must queue behind Commit #1 without preempting Frame 1 budget"
+        );
+        let queued_seqs: Vec<u64> = host
+            .doc
+            .collab
+            .outbox
+            .chunks()
+            .iter()
+            .map(|c| c.commit_seq())
+            .collect();
+        assert!(
+            queued_seqs.windows(2).all(|w| w[0] <= w[1]),
+            "queued chunk commit_seq must be monotonically non-decreasing: {queued_seqs:?}"
+        );
+        let commit2_seq = queued_seqs[queued_seqs.len() - 3];
+        let commit3_seq = queued_seqs[queued_seqs.len() - 2];
+        let commit4_seq = *queued_seqs.last().unwrap();
+        assert!(commit1_seq < commit2_seq && commit2_seq < commit3_seq && commit3_seq < commit4_seq);
+
+        // Drain remaining frames and synchronize to Guest over real TCP.
+        while !host.doc.collab.outbox.is_empty() {
+            let step = host.drain_collab_outbox_frame();
+            assert!(step.dispatched_ops <= COLLAB_OUTBOX_FRAME_BUDGET);
+            assert!(step.dispatched_ops > 0);
+        }
+        until(&mut host, &mut guest, |_, g| {
+            g.wb.sheet(0).value(overlap_single_row, 2) == Value::Text("FINAL_V3".into())
+                && g.wb.sheet(0).value(overlap_batch_row, 2) == Value::Text("FINAL_V2".into())
+                && g.wb.sheet(0).value(overlap_cell_edit_row, 2) == Value::Text("FINAL_CELL_EDIT".into())
+        });
+
+        // Hard Assertion ① & ②: Commit #1 Lamport ts < Commit #2 < Commit #3 < Commit #4, AND strict wire FIFO!
+        let log = host.doc.collab.outbox.dispatched_cell_log();
+        assert_eq!(log.len(), rows as usize + 3);
+        let c1_entries = &log[..rows as usize];
+        let c2_entry = log[rows as usize];
+        let c3_entry = log[rows as usize + 1];
+        let c4_entry = log[rows as usize + 2];
+
+        assert!(
+            c1_entries.iter().all(|&(seq, _, _, _, _)| seq == commit1_seq),
+            "all Commit #1 ops must dispatch before Commit #2 on the wire"
+        );
+        assert_eq!(c2_entry.0, commit2_seq);
+        assert_eq!((c2_entry.1, c2_entry.2, c2_entry.3), (0, overlap_batch_row, 2));
+        assert_eq!(c3_entry.0, commit3_seq);
+        assert_eq!((c3_entry.1, c3_entry.2, c3_entry.3), (0, overlap_single_row, 2));
+        assert_eq!(c4_entry.0, commit4_seq);
+        assert_eq!((c4_entry.1, c4_entry.2, c4_entry.3), (0, overlap_cell_edit_row, 2));
+        assert_eq!(c4_entry.4, cell_edit_ts);
+
+        let c1_max_ts = c1_entries.iter().map(|e| e.4).max().unwrap();
+        assert!(
+            c1_entries.windows(2).all(|w| w[0].4 < w[1].4),
+            "Commit #1 Lamport timestamps must be strictly monotonic"
+        );
+        assert!(
+            c1_max_ts < c2_entry.4 && c2_entry.4 < c3_entry.4 && c3_entry.4 < c4_entry.4,
+            "causality invariant violated: max(ts_c1)={c1_max_ts}, ts_c2={}, ts_c3={}, ts_c4={}",
+            c2_entry.4,
+            c3_entry.4,
+            c4_entry.4
+        );
+
+        // Hard Assertion ③: Both Host and Guest converge to Commit #2/#3/#4, never overwritten by Commit #1!
+        for row in 0..rows {
+            let expected = if row == overlap_batch_row {
+                Value::Text("FINAL_V2".into())
+            } else if row == overlap_single_row {
+                Value::Text("FINAL_V3".into())
+            } else if row == overlap_cell_edit_row {
+                Value::Text("FINAL_CELL_EDIT".into())
+            } else {
+                Value::Text("after_v1".into())
+            };
+            assert_eq!(host.wb.sheet(0).value(row, 2), expected, "host row {row}");
+            assert_eq!(guest.wb.sheet(0).value(row, 2), expected, "guest row {row}");
+        }
+    }
+
+    #[test]
+    fn collab_outbox_five_voluntary_exit_paths_deliver_and_report_reasons() {
+        let rows = 10_000u32;
+
+        // 1. CloseActiveTab (Host closes active tab while outbox still has unsent tail chunks)
+        {
+            let env = TestEnv::new("m54-exit-close-active-tab");
+            let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+            run_large_replace_leaving_outbox_pending(&mut host, &mut guest, rows, "exit_active");
+            let active = host.workspace.active_tab;
+            host.force_close_tab(active);
+            let report = host
+                .app
+                .last_collab_exit
+                .clone()
+                .expect("CloseActiveTab must record SessionExitReport");
+            assert_eq!(report.reason, SessionExitReason::CloseActiveTab);
+            assert_eq!(report.outcome, DeliveryFlushOutcome::Delivered);
+            assert_eq!(
+                report.drained_outbox_ops,
+                rows as usize - COLLAB_OUTBOX_FRAME_BUDGET
+            );
+            assert!(host.doc.collab.outbox.is_empty());
+            wait_peer_all_replaced("CloseActiveTab", &mut guest, rows, "exit_active");
+        }
+
+        // 2. CloseBackgroundTab (Guest parks active tab with live session + parked outbox op, then closes parked tab)
+        {
+            let env = TestEnv::new("m54-exit-close-bg-tab");
+            let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+            run_large_replace_leaving_outbox_pending(&mut guest, &mut host, rows, "exit_bg");
+            let uid_a = guest.doc_uid;
+            guest.open_in_new_tab(std::path::PathBuf::new());
+            assert_ne!(guest.doc_uid, uid_a);
+            // Also inject one parked outbox op on the parked tab to verify Stage 1 drains parked outbox on close!
+            if let TabSlot::Parked(doc) = &mut guest.workspace.tabs[0] {
+                let sid = doc.core.net.as_ref().unwrap().outbox_session_id();
+                let op = doc
+                    .state
+                    .collab
+                    .peer
+                    .as_mut()
+                    .unwrap()
+                    .local_set_shared(0, 0, 5, &text("parked_op"));
+                doc.state
+                    .collab
+                    .outbox
+                    .enqueue_cells(doc.core.doc_uid, &sid, vec![op]);
+                assert_eq!(doc.state.collab.outbox.pending_ops(), 1);
+            } else {
+                panic!("expected TabSlot::Parked at index 0");
+            }
+            guest.force_close_tab(0);
+            let report = guest
+                .doc
+                .collab
+                .last_exit_report
+                .clone()
+                .expect("CloseBackgroundTab must propagate SessionExitReport");
+            assert_eq!(report.doc_uid, uid_a);
+            assert_eq!(report.reason, SessionExitReason::CloseBackgroundTab);
+            assert_eq!(report.outcome, DeliveryFlushOutcome::Delivered);
+            assert_eq!(report.drained_outbox_ops, 1);
+            wait_peer_all_replaced("CloseBackgroundTab", &mut host, rows, "exit_bg");
+            assert_eq!(host.wb.sheet(0).value(0, 5), Value::Text("parked_op".into()));
+        }
+
+        // 3. LeaveRoom (Guest clicks leave_session while outbox has unsent chunks)
+        {
+            let env = TestEnv::new("m54-exit-leave-room");
+            let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+            run_large_replace_leaving_outbox_pending(&mut guest, &mut host, rows, "exit_leave");
+            guest.leave_session();
+            let report = guest
+                .app
+                .last_collab_exit
+                .clone()
+                .expect("LeaveRoom must record SessionExitReport");
+            assert_eq!(report.reason, SessionExitReason::LeaveRoom);
+            assert_eq!(report.outcome, DeliveryFlushOutcome::Delivered);
+            assert_eq!(
+                report.drained_outbox_ops,
+                rows as usize - COLLAB_OUTBOX_FRAME_BUDGET
+            );
+            assert_eq!(guest.status, "已退出局域网协作会话");
+            wait_peer_all_replaced("LeaveRoom", &mut host, rows, "exit_leave");
+        }
+
+        // 4. CloseWindow (Explicit CloseWindow exit report + direct Drop of SheetApp)
+        {
+            let env = TestEnv::new("m54-exit-close-window");
+            let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+            run_large_replace_leaving_outbox_pending(&mut host, &mut guest, rows, "exit_win");
+            let report = host.exit_collab_session(SessionExitReason::CloseWindow);
+            assert_eq!(report.reason, SessionExitReason::CloseWindow);
+            assert_eq!(report.outcome, DeliveryFlushOutcome::Delivered);
+            assert_eq!(
+                report.drained_outbox_ops,
+                rows as usize - COLLAB_OUTBOX_FRAME_BUDGET
+            );
+            wait_peer_all_replaced("CloseWindow", &mut guest, rows, "exit_win");
+        }
+
+        // 5. NavigateOrSwitchDoc (Guest navigates/opens another doc via detach_session_for_navigation)
+        {
+            let env = TestEnv::new("m54-exit-navigate-switch");
+            let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+            run_large_replace_leaving_outbox_pending(&mut guest, &mut host, rows, "exit_nav");
+            guest.detach_session_for_navigation();
+            let report = guest
+                .app
+                .last_collab_exit
+                .clone()
+                .expect("NavigateOrSwitchDoc must record SessionExitReport");
+            assert_eq!(report.reason, SessionExitReason::NavigateOrSwitchDoc);
+            assert_eq!(report.outcome, DeliveryFlushOutcome::Delivered);
+            assert_eq!(
+                report.drained_outbox_ops,
+                rows as usize - COLLAB_OUTBOX_FRAME_BUDGET
+            );
+            wait_peer_all_replaced("NavigateOrSwitchDoc", &mut host, rows, "exit_nav");
+        }
+    }
+
+    #[test]
+    fn collab_outbox_exit_bounded_timeout_disconnected_and_rejected_outcomes() {
+        // 1. NoSession on local workbook
+        {
+            let _env = TestEnv::new("m54-exit-no-session");
+            let mut local = SheetApp::new_with_context(&egui::Context::default(), None);
+            let report = local.exit_collab_session(SessionExitReason::LeaveRoom);
+            assert_eq!(report.outcome, DeliveryFlushOutcome::NoSession);
+            assert_eq!(report.reason, SessionExitReason::LeaveRoom);
+        }
+
+        // 2. Deterministic TimedOut under short bounded timeout (never silently claims Delivered)
+        {
+            let env = TestEnv::new("m54-exit-timed-out");
+            let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+            run_large_replace_leaving_outbox_pending(&mut guest, &mut host, 10_000, "timeout_val");
+            guest
+                .net
+                .as_ref()
+                .unwrap()
+                .set_block_exit_flush_for_test(true);
+            let report = guest.exit_collab_session_with_timeout(
+                SessionExitReason::LeaveRoom,
+                Duration::from_millis(50),
+            );
+            assert_eq!(report.reason, SessionExitReason::LeaveRoom);
+            assert!(
+                matches!(report.outcome, DeliveryFlushOutcome::TimedOut { remaining_ops } if remaining_ops >= 1),
+                "expected TimedOut with remaining_ops >= 1, got {report:?}"
+            );
+            assert!(
+                report.elapsed < Duration::from_secs(1),
+                "bounded timeout must not hang: {:?}",
+                report.elapsed
+            );
+            assert!(guest.status.contains("超时"), "status={}", guest.status);
+            assert!(guest.net.is_none());
+            assert!(guest.doc.collab.outbox.is_empty());
+        }
+
+        // 3. Deterministic Disconnected when room link dropped before exit
+        {
+            let env = TestEnv::new("m54-exit-disconnected");
+            let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+            host.leave_session();
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while !guest.doc.collab.room_lost && std::time::Instant::now() < deadline {
+                guest.poll_net();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(guest.doc.collab.room_lost, "guest must observe host disconnect");
+            guest.wb.sheets[0].set(0, 0, text("offline_unsent"));
+            let _ = guest.enqueue_collab_cell_ops(&[(0, 0, 0)]);
+            assert_eq!(guest.doc.collab.outbox.pending_ops(), 1);
+            let report = guest.exit_collab_session(SessionExitReason::LeaveRoom);
+            assert_eq!(report.outcome, DeliveryFlushOutcome::Disconnected);
+            assert_eq!(report.remaining_outbox_ops, 1);
+            assert!(guest.doc.collab.outbox.is_empty());
+            assert!(guest.status.contains("断开"), "status={}", guest.status);
+        }
+
+        // 4. Deterministic Rejected when host rejects a lock-conflicting write during exit flush
+        {
+            let env = TestEnv::new("m54-exit-rejected");
+            let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+            host.sel = (1, 1);
+            host.sel_end = (1, 1);
+            host.begin_edit(Some("host_editing".into()));
+            until(&mut host, &mut guest, |h, g| {
+                h.editing.is_some() && g.lock_holder_on(0, 1, 1).is_some()
+            });
+            // Simulate an in-flight guest op colliding with host's held lock right before exit.
+            guest.wb.sheets[0].set(1, 1, text("conflict_write"));
+            let _ = guest.enqueue_collab_cell_ops(&[(0, 1, 1)]);
+            let report = guest.exit_collab_session_with_timeout(
+                SessionExitReason::LeaveRoom,
+                Duration::from_secs(2),
+            );
+            assert_eq!(
+                report.outcome,
+                DeliveryFlushOutcome::Rejected,
+                "lock rejection during exit flush must report Rejected, got {report:?}"
+            );
+            assert!(guest.status.contains("拒绝"), "status={}", guest.status);
+        }
+    }
+
+    #[test]
+    fn collab_outbox_cross_doc_and_session_isolation() {
+        let env = TestEnv::new("m54-outbox-cross-doc-isolation");
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+        host.workspace.has_open_workbook = true;
+        let doc_a = host.doc_uid;
+        let sid_a = host.net.as_ref().unwrap().outbox_session_id();
+
+        let (op_stale_session, op_wrong_doc, op_valid) = {
+            let peer = host.doc.collab.peer.as_mut().unwrap();
+            let op1 = peer.local_set_shared(0, 0, 5, &text("LEAK_STALE_SESSION"));
+            let op2 = peer.local_set_shared(0, 1, 5, &text("LEAK_WRONG_DOC"));
+            let op3 = peer.local_set_shared(0, 2, 5, &text("VALID_DOC_A"));
+            (op1, op2, op3)
+        };
+        host.doc
+            .collab
+            .outbox
+            .enqueue_cells(doc_a, "host:999999:stale-room", vec![op_stale_session]);
+        host.doc
+            .collab
+            .outbox
+            .enqueue_cells(doc_a + 777, &sid_a, vec![op_wrong_doc]);
+        host.doc
+            .collab
+            .outbox
+            .enqueue_cells(doc_a, &sid_a, vec![op_valid]);
+
+        let drained = host.drain_collab_outbox_frame();
+        assert_eq!(drained.dropped_mismatched_chunks, 2);
+        assert_eq!(drained.dropped_mismatched_ops, 2);
+        assert_eq!(drained.dispatched_ops, 1);
+        assert!(host.doc.collab.outbox.is_empty());
+
+        until(&mut host, &mut guest, |_, g| {
+            g.wb.sheet(0).value(2, 5) == Value::Text("VALID_DOC_A".into())
+        });
+        assert_eq!(
+            guest.wb.sheet(0).value(0, 5),
+            Value::Empty,
+            "stale-session chunk must never leak to guest"
+        );
+        assert_eq!(
+            guest.wb.sheet(0).value(1, 5),
+            Value::Empty,
+            "wrong-doc chunk must never leak to guest"
+        );
+
+        // Switching to a brand new tab Doc B must never inherit Doc A's outbox or session.
+        host.open_in_new_tab(std::path::PathBuf::new());
+        assert_ne!(host.doc_uid, doc_a);
+        assert!(host.net.is_none());
+        assert!(host.doc.collab.outbox.is_empty());
     }
 }
