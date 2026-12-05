@@ -3693,6 +3693,7 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
         meta_sync,
         meta_recalc,
         permutation,
+        style_only,
         pivot_undo_snapshot,
     ) = {
         let ctx = host.ctx_mut();
@@ -3829,6 +3830,9 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
         let site = ctx.net.map(|n| n.site);
         let owner = ctx.collab.peer.as_ref();
         let permutation = site.and_then(|_| ctx.undo.next_sort_permutation(redo));
+        // CellDelta still checks expected style and sheet identity. A style-only
+        // replay must respect leases but neither claim nor rebroadcast the value.
+        let style_only = site.map(|_| ctx.undo.next_style_only_cells(redo)).unwrap_or_default();
         let my_site = site.unwrap_or(0);
         let locks = &ctx.collab.locks;
         let net_ref = ctx.net;
@@ -3843,7 +3847,7 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
             }
             site.is_none()
                 || owner.is_some_and(|p| {
-                    p.cells
+                    style_only.contains(&(sheet, row, col)) || p.cells
                         .get(&(sheet, row, col))
                         .is_none_or(|op| op.site == my_site)
                 })
@@ -3914,6 +3918,7 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
             meta_sync,
             meta_recalc,
             permutation,
+            style_only,
             pivot_undo_snapshot,
         )
     };
@@ -4045,7 +4050,13 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
                 host.ctx_mut().undo.track_sort(ts, Some(redo));
             }
         } else {
-            host.broadcast_cells(&applied.touched);
+            if style_only.is_empty() {
+                host.broadcast_cells(&applied.touched);
+            } else {
+                let inputs: Vec<_> = applied.touched.iter().copied()
+                    .filter(|key| !style_only.contains(key)).collect();
+                host.broadcast_cells(&inputs);
+            }
             let changed_styles = if applied.structural {
                 &applied.touched
             } else {

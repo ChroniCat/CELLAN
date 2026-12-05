@@ -1286,7 +1286,11 @@ impl SheetApp {
         let mut last_dv = self.last_paste_validations(use_internal, tile);
         let declarations = crate::clipboard::PasteDeclarations::new(self, coords.is_some(), tile);
         let before_declarations = self.wb.sheet(si).dynamic_formula_declarations().clone();
-        let room_original = self.room_paste_original(carry_cf || carry_dv);
+        let carry_runs = mode != PasteMode::Formats && declarations.touches_runs(
+            self.wb.sheet(si), &keys,
+            matches!(mode, PasteMode::ValuesSourceFmt | PasteMode::NoBorders | PasteMode::ColWidths),
+        );
+        let room_original = self.room_paste_original(carry_cf || carry_dv || carry_runs);
         let before_rules = (carry_cf || carry_dv).then(|| self.wb.sheet(si).clone());
         let txn = self.txn_begin(&keys);
         let mut before_runs = crate::clipboard::PasteRunHistory::capture(&self.wb,txn.iter());
@@ -1402,7 +1406,7 @@ impl SheetApp {
         }
         let badge_mode = match mode {
             PasteMode::Values => 1,
-            PasteMode::Formulas => 2,
+            PasteMode::Formulas | PasteMode::FormulasNumFmt => 2,
             PasteMode::Formats => 3,
             PasteMode::ValuesNumFmt => 5,
             PasteMode::ValuesSourceFmt => 6,
@@ -1412,6 +1416,9 @@ impl SheetApp {
         };
         if carry_cf && let Some(rules) = &mut last_rules {
             rules.expected = std::sync::Arc::new(self.wb.sheet(si).cf.clone());
+        }
+        if carry_runs {
+            declarations.apply_option_runs(&mut self.wb, si, &dst_rows, c0, cols, badge_mode);
         }
         before_runs.complete_deltas(&self.wb,txn.iter());
         let badge = Some(LastPasteState {

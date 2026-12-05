@@ -83,7 +83,6 @@ pub(crate) struct DocIoAppRefs<'a> {
     pub(crate) xlink_bg_rx: &'a mut Option<Receiver<XlinkWatchResult>>,
     pub(crate) xlinks_trusted_docs: &'a mut HashSet<u64>,
     pub(crate) macro_run_rx: &'a mut Option<Receiver<String>>,
-    pub(crate) import_wb_rx: &'a mut Option<Receiver<Result<Workbook, String>>>,
     pub(crate) has_csv_job: bool,
 }
 
@@ -325,7 +324,6 @@ mod tests {
         xlink_bg_rx: Option<Receiver<XlinkWatchResult>>,
         xlinks_trusted_docs: HashSet<u64>,
         macro_run_rx: Option<Receiver<String>>,
-        import_wb_rx: Option<Receiver<Result<Workbook, String>>>,
         modify_password_prompt: Option<(u64, String, bool)>,
         pw_prompt: Option<(PathBuf, String, String)>,
         enc_dlg: Option<(String, String, String)>,
@@ -404,7 +402,6 @@ mod tests {
                 xlink_bg_rx: None,
                 xlinks_trusted_docs: HashSet::new(),
                 macro_run_rx: None,
-                import_wb_rx: None,
                 modify_password_prompt: None,
                 pw_prompt: None,
                 enc_dlg: None,
@@ -465,7 +462,6 @@ mod tests {
                     xlink_bg_rx: &mut self.xlink_bg_rx,
                     xlinks_trusted_docs: &mut self.xlinks_trusted_docs,
                     macro_run_rx: &mut self.macro_run_rx,
-                    import_wb_rx: &mut self.import_wb_rx,
                     has_csv_job: false,
                 },
             )

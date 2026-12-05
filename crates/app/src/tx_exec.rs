@@ -11,6 +11,13 @@ use sheetcore::{
     undo::{CellDelta, ChartUndoEdit, MetaEdit, PivotUndoEdit, StructureSnapshot},
 };
 
+/// A single-use batch checked against the live workbook before the first edit in
+/// a multi-sheet script. The private intent cannot be replaced after preflight.
+pub(crate) struct PreparedCellBatch {
+    doc_uid: u64,
+    intent: CellBatchIntent,
+}
+
 /// Structured outcome returned by [`SheetApp::execute_cell_batch_tx_detailed`].
 #[derive(Clone, Debug)]
 pub(crate) struct TxBatchOutcome {
@@ -222,34 +229,7 @@ impl SheetApp {
                 }
             }
         }
-        if !sync.cells.is_empty()
-            && let (Some(peer), Some(net)) = (self.doc.collab.peer.as_mut(), self.net.as_ref())
-        {
-            let blank = sheetcore::Cell::default();
-            for chunk in sync.cells.chunks(sheetcore::sync::LIVE_OP_BATCH) {
-                let ops = chunk
-                    .iter()
-                    .filter_map(|&(si, r, c)| {
-                        let sh = self.wb.sheets.get(si)?;
-                        // Derived dynamic-array spill outputs are never authored cell inputs:
-                        // if clearing a blocker cell caused a spill to immediately refill it
-                        // during recalc, broadcast empty so peers clear the blocker and spill identically.
-                        let authored = if sh.spilled.contains(&sheetcore::CellRef::new(r, c)) {
-                            None
-                        } else {
-                            sh.get(r, c)
-                        };
-                        Some(peer.local_set_shared(
-                            si,
-                            r,
-                            c,
-                            authored.as_deref().unwrap_or(&blank),
-                        ))
-                    })
-                    .collect();
-                net.broadcast_shared_ops(ops);
-            }
-        }
+        self.broadcast_cells(&sync.cells);
         if !sync.meta.is_empty()
             && let Some(net) = self.net.as_ref()
         {
@@ -542,41 +522,114 @@ impl SheetApp {
         defer_recalc: bool,
         broadcast_touched: bool,
     ) -> Result<TxBatchOutcome, TxError> {
-        let sheet_idx = intent.sheet;
-        let style_only =
-            !intent.writes.is_empty() && intent.writes.iter().all(|w| w.cell.is_none());
-        let mut preflight_keys = Vec::new();
-        if !intent.writes.is_empty() {
-            let mut seen = std::collections::HashSet::with_capacity(intent.writes.len());
-            for w in &intent.writes {
-                if seen.insert((w.row, w.col)) {
-                    preflight_keys.push((w.row, w.col));
-                }
+        let prepared = self.prepare_cell_batch_tx(intent, label.as_deref().unwrap_or("批量写入"), None)?;
+        self.commit_prepared_cell_batch_tx(prepared, label, focus, defer_recalc, broadcast_touched)
+    }
+
+    /// Check the two permissions independently. A style-only target can be locked for
+    /// content, and a target that receives both kinds of edits must pass both checks.
+    pub(crate) fn preflight_cell_write_access(
+        &mut self,
+        sheet: usize,
+        label: &str,
+        writes: impl IntoIterator<Item = ((u32, u32), bool, bool)>,
+    ) -> Result<(), TxError> {
+        let mut values = Vec::new();
+        let mut styles = Vec::new();
+        for (pos, writes_value, writes_style) in writes {
+            if writes_value {
+                values.push(pos);
+            }
+            if writes_style {
+                styles.push(pos);
             }
         }
-        let tx_intent = TxIntent::CellBatch(intent);
-        WorkbookTx::preflight(&self.wb, &tx_intent)?;
-        if !preflight_keys.is_empty() {
-            let preflight_label = label.as_deref().unwrap_or("批量写入");
-            let op = style_only.then_some(sheetcore::protection::ProtOp::FormatCells);
-            if !self.write_preflight_on_op(sheet_idx, &preflight_keys, preflight_label, op) {
-                let collab_blocked = self.doc.collab.in_snapshot
-                    || self.net.as_ref().is_some_and(|n| {
-                        (!n.hosting && !self.doc.collab.joined_doc)
-                            || n.pending_structure()
-                            || n.host_lock_conflict_cells(sheet_idx, &preflight_keys)
-                                .is_some()
-                    })
-                    || preflight_keys
-                        .iter()
-                        .any(|&(r, c)| self.lock_holder_on(sheet_idx, r, c).is_some());
-                return Err(if collab_blocked {
-                    TxError::CollabRejected
-                } else {
-                    TxError::WriteBlocked
-                });
+        for (keys, op) in [
+            (values, None),
+            (styles, Some(sheetcore::protection::ProtOp::FormatCells)),
+        ] {
+            if keys.is_empty() || self.write_preflight_on_op(sheet, &keys, label, op) {
+                continue;
+            }
+            let collab_blocked = self.doc.collab.in_snapshot
+                || self.net.as_ref().is_some_and(|n| {
+                    (!n.hosting && !self.doc.collab.joined_doc)
+                        || n.pending_structure()
+                        || n.host_lock_conflict_cells(sheet, &keys).is_some()
+                })
+                || keys.iter().any(|&(r, c)| self.lock_holder_on(sheet, r, c).is_some());
+            return Err(if collab_blocked {
+                TxError::CollabRejected
+            } else {
+                TxError::WriteBlocked
+            });
+        }
+        Ok(())
+    }
+
+    /// Existing targets always use live permissions. Only a sheet appended by a
+    /// preflighted script can be absent here, and appending is forbidden in a room.
+    pub(crate) fn prepare_cell_batch_tx(
+        &mut self,
+        intent: CellBatchIntent,
+        label: &str,
+        planned_tabs: Option<&sheetcore::Workbook>,
+    ) -> Result<PreparedCellBatch, TxError> {
+        let sheet = intent.sheet;
+        let tx = TxIntent::CellBatch(intent);
+        let existing_sheet = sheet < self.wb.sheets.len();
+        if existing_sheet {
+            WorkbookTx::preflight(&self.wb, &tx)?;
+        } else {
+            let tabs = planned_tabs.ok_or(TxError::InvalidSheet)?;
+            WorkbookTx::preflight(tabs, &tx)?;
+            if self.net.is_some() || tabs.sheet(sheet).protection.is_some() {
+                return Err(TxError::InvalidSheet);
+            }
+            // No live cell or collaboration locks can exist on the new tab. Check
+            // document-wide gates before a prior tab operation can start a recalc.
+            if !self.write_preflight_on(self.sheet_idx, &[], label) {
+                return Err(TxError::WriteBlocked);
             }
         }
+        let TxIntent::CellBatch(intent) = tx else { unreachable!() };
+        if existing_sheet {
+            self.preflight_cell_write_access(
+                sheet,
+                label,
+                intent.writes.iter().map(|w| ((w.row, w.col), w.cell.is_some(), w.style.is_some())),
+            )?;
+        }
+        Ok(PreparedCellBatch { doc_uid: self.doc_uid, intent })
+    }
+
+    pub(crate) fn commit_sandbox_cell_batch(
+        &mut self,
+        batch: PreparedCellBatch,
+        label: &str,
+    ) -> Result<Option<u64>, String> {
+        let intent = &batch.intent;
+        let Some(first) = intent.writes.first() else { return Ok(None) };
+        let focus = (intent.sheet, first.row, first.col);
+        let result = self.commit_prepared_cell_batch_tx(batch, Some(label.into()), focus, false, true)
+            .map_err(|err| err.message().to_owned())?;
+        Ok((result.entry_id > 0).then_some(result.entry_id))
+    }
+
+    /// Consume exactly the writes admitted on this UI turn. Earlier batches may
+    /// already have started a background recalc, so do not repeat dynamic gates.
+    fn commit_prepared_cell_batch_tx(
+        &mut self,
+        batch: PreparedCellBatch,
+        label: Option<String>,
+        focus: (usize, u32, u32),
+        defer_recalc: bool,
+        broadcast_touched: bool,
+    ) -> Result<TxBatchOutcome, TxError> {
+        if batch.doc_uid != self.doc_uid {
+            return Err(TxError::InvalidSheet);
+        }
+        let tx_intent = TxIntent::CellBatch(batch.intent);
         let delivery = self.local_tx_delivery_state();
         let commit = WorkbookTx::execute_with_label(&mut self.wb, tx_intent, label, focus)?
             .with_delivery(delivery);
@@ -1064,6 +1117,17 @@ mod tests {
         assert_eq!(host.wb.sheet(0).value(1, 0), Value::Number(2.0));
         assert_eq!(host.wb.sheet(0).value(2, 0), Value::Number(3.0));
         assert!(host.wb.sheet(0).spilled.contains(&CellRef::new(1, 0)));
+        until(&mut host, &mut guest, |_, g| {
+            g.wb.sheet(0).value(0, 0) == Value::Number(1.0)
+                && g.wb.sheet(0).spilled.contains(&CellRef::new(1, 0))
+                && g.wb.sheet(0).value(2, 0) == Value::Number(3.0)
+        });
+        assert!(host.apply_undo(true), "{}", host.status);
+        until(&mut host, &mut guest, |_, g| {
+            sheetcore::formula::is_cached_spill_error(&g.wb.sheet(0).value(0, 0))
+                && !g.wb.sheet(0).spilled.contains(&CellRef::new(1, 0))
+                && g.wb.sheet(0).value(1, 0) == Value::Number(2.0)
+        });
     }
 
     #[test]

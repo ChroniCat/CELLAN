@@ -1,8 +1,8 @@
 use crate::SheetApp;
 use sheetcore::{Cell, Workbook};
 
-/// Keep actual font runs and their conflict guards for imported BIFF literals.
-/// Ordinary cells use the existing cell deltas without secondary snapshots.
+/// Guard both BIFF character resources and standalone OOXML runs. A paste
+/// can change only these runs, even when the cell text and style ID match.
 #[derive(Clone, Default)]
 pub(crate) struct PasteRunHistory {
     cells: Vec<sheetcore::tx::CellRichDelta>,
@@ -13,6 +13,10 @@ pub(crate) struct PasteRunHistory {
 }
 
 impl PasteRunHistory {
+    pub(crate) fn has_runs(&self) -> bool {
+        !self.cells.is_empty()
+    }
+
     pub(crate) fn capture<'a>(
         wb: &Workbook,
         cells: impl Iterator<Item = &'a sheetcore::undo::CellDelta>,
@@ -30,7 +34,7 @@ impl PasteRunHistory {
                     .entry(si)
                     .or_insert_with(|| sheet.rich.clone());
             }
-            if sheet.has_source_character_data(row, col) {
+            if sheet.rich.contains_key(&(row, col)) || sheet.has_source_character_data(row, col) {
                 history.cells.push(Self::snapshot(wb, si, row, col));
             }
         }
@@ -63,7 +67,7 @@ impl PasteRunHistory {
     ) {
         let mut known = None;
         for (si, row, col, before) in cells {
-            if !wb.sheet(si).has_source_character_data(row, col) {
+            if !wb.sheet(si).rich.contains_key(&(row, col)) && !wb.sheet(si).has_source_character_data(row, col) {
                 continue;
             }
             let known = known.get_or_insert_with(|| {

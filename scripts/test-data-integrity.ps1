@@ -29,6 +29,7 @@ try {
     }
 
     Invoke-RequiredTests @("-p", "sheetcore", "--lib") @(
+        "retiring_anchor_with_literal_and_style_tail_writes_replays_in_either_order",
         "manual_cut_keeps_cached_formula_results_on_wire_and_through_undo",
         "native_xlsb_import_reads_brt_calc_prop_full_precision")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "release_192_fixes") @(
@@ -52,9 +53,28 @@ try {
         "cat3_biff8_grid_text_note_formula_and_protection_limits_preserve_original_bytes",
         "cat3_biff8_lossy_overwrite_incomplete_stream_and_inplace_guard_preserve_original_bytes",
         "cat2_xlsx_imported_pivot_structural_location_sync_and_page_fields_s0_s1_s2_s3")
+    Invoke-RequiredTests @("-p", "sheetcore", "--test", "m41_integrity") @(
+        "m41_spill_save_after_clear",
+        "m41_spill_undo_batch")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "m4_cross_invariants") @(
         "m4_core_spill_blank_noop_clear_all_blocker_undo_and_foreign_dynamic_roundtrip")
     Invoke-RequiredTests @("-p", "app", "--no-default-features", "--features", "glow", "--bin", "app") @(
+        "m41_ai_cross_sheet_denial_leaves_live_room_and_style_pool_untouched",
+        "m41_ai_checks_value_and_format_permissions_per_target",
+        "m41_ai_tab_preflight_preserves_pending_user_edit",
+        "m41_import_receiver_expires_with_target_document",
+        "m41_formula_replace_rechecks_font_filter_after_index_scan",
+        "m41_import_switch",
+        "m41_ai_partial",
+        "m41_mixed_permission",
+        "m41_style_undo_other_value",
+        "m41_replace_switch",
+        "m41_rich_copy",
+        "m41_whole_column_rich_only_change_has_history",
+        "m41_rich_paste_options_keep_snapshot_and_undo_identical_literals",
+        "m41_rich_special_transposes_tiles_skips_blanks_and_hidden_rows",
+        "m41_stale_match",
+        "m3b_same_value_spill_tail_overwrite_syncs_to_peer_and_reverts_cleanly",
         "background_pdf_exports_preserve_a_file_created_after_selection",
         "save_and_exit_refuses_to_overwrite_another_open_document",
         "imported_ods_stays_intact_through_autosave_and_manual_save_as",

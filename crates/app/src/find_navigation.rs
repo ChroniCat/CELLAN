@@ -202,6 +202,11 @@ impl ReplacementPlan {
         if needle.is_empty() {
             return Some(result);
         }
+        // Hits belong to the command-time snapshot. A concurrent style-only edit
+        // can remove eligibility without changing the value or its number format.
+        let format_query = opts.has_format_filter().then(|| {
+            CompiledSearch::without_style_cache(None, &[], &search::normalize_needle(needle, opts), opts)
+        });
         let mut deltas = Vec::new();
         for (n, &Hit { sheet: si, row, col }) in hits.iter().enumerate() {
             if n % 128 == 0 && cancelled.load(Ordering::Relaxed) { return None; }
@@ -212,7 +217,12 @@ impl ReplacementPlan {
             let conflict = if opts.in_formula { old.as_deref().and_then(|c| c.formula.as_ref()) != cell.formula.as_ref() }
                 else { old.as_deref() != Some(cell.as_ref()) || baseline.styles.get(prior.style_of(row,col)).format
                     != result.before.styles.get(live.style_of(row,col)).format };
-            if conflict { result.conflicts += 1; continue; }
+            if conflict || (prior.display_style_revision() != live.display_style_revision()
+                && format_query.as_ref().is_some_and(|q| !q.matches_cell(&result.before, si, row, col)))
+            {
+                result.conflicts += 1;
+                continue;
+            }
             if !opts.in_formula && !replace_results && cell.formula.is_some() { result.formulas += 1; continue; }
             let Some(after) = replacement(&result.before,si,row,col,cell.as_ref(),needle,opts,replace,replace_results) else { continue };
             result.formula_edit |= cell.formula != after.formula;
@@ -424,7 +434,7 @@ impl SheetApp {
                 let ops: Vec<_> = keys[*cursor..end]
                     .iter()
                     .map(|&(r, c)| {
-                        let cell = sh.get(r, c);
+                        let cell = sh.authored_input(r, c);
                         peer.local_set(si, r, c, cell.as_deref().unwrap_or(&blank))
                     })
                     .collect();
@@ -497,12 +507,23 @@ impl SheetApp {
             prepare().unwrap()
         };
         let mut plan = plan;
+        let filter_by_format = scan.query.options.has_format_filter();
         // Validate all sheets before publishing any. Preserve edits to other cells,
         // including those in the same COW slab, and honour late protection/leases.
         let mut conflicts = Vec::new();
         for (&si, (prepared, keys)) in &mut plan.sheets {
             if large {
                 let live = self.wb.sheet(si);
+                // A late style change needs the full filter predicate, which the
+                // number-format rebase below does not check. Restage off-thread
+                // before publishing any sheet, retaining the original hit set.
+                if filter_by_format
+                    && live.display_style_revision() != plan.before.sheet(si).display_style_revision()
+                {
+                    self.find_jobs.find_scan.as_mut().unwrap().worker = None;
+                    std::thread::spawn(move || drop(plan));
+                    return;
+                }
                 let Some(skip) = live.rebase_replacement(plan.before.sheet(si), prepared, keys,
                     !self.find.in_formula, &self.wb.styles, &plan.before.styles) else {
                     self.find_jobs.find_scan.as_mut().unwrap().worker = None;
@@ -1214,6 +1235,81 @@ mod tests {
         assert_eq!(app.wb.sheets[0].get(0, 1).as_deref(), Some(&text("old outside selection")));
         assert_eq!(app.wb.sheets[1].get(0, 0).as_deref(), Some(&text("old on another sheet")));
         assert!(app.status.contains("已更改的 1 处"), "{}", app.status);
+    }
+
+    #[test]
+    fn m41_stale_match() {
+        let _env = crate::test_env::TestEnv::new("m41-format-race");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        let mut st = app.wb.styles.get(0).clone();
+        st.fill = Some([255, 255, 0]);
+        let id = app.wb.styles.intern(st);
+        for r in 0..2500 {
+            app.wb.sheets[0].set(r, 0, text("old"));
+            app.wb.sheets[0].set_style(r, 0, id);
+        }
+        app.find.find = "old".into();
+        app.find.replace = "new".into();
+        app.find.match_fill = Some(Some([255, 255, 0]));
+        app.replace_all();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while app.find_jobs.find_scan.as_ref().unwrap().worker.is_none() {
+            app.poll_find_scan();
+            std::thread::yield_now();
+            assert!(std::time::Instant::now() < deadline);
+        }
+        // The worker now owns a snapshot with the original fill.
+        app.wb.sheets[0].set_style(10, 0, 0);
+        while app.find_jobs.find_scan.is_some() {
+            app.poll_find_scan();
+            std::thread::yield_now();
+            assert!(std::time::Instant::now() < deadline);
+        }
+        assert_eq!(app.wb.sheets[0].value(10, 0), Value::Text("old".into()));
+        assert_eq!(app.wb.sheets[0].value(2499, 0), Value::Text("new".into()));
+        assert_eq!(app.undo.depth(), (1, 0));
+        app.do_undo(false);
+        assert_eq!(app.wb.sheets[0].style_of(10, 0), 0);
+        assert_eq!(app.wb.sheets[0].value(2499, 0), Value::Text("old".into()));
+        app.do_undo(true);
+        assert_eq!(app.wb.sheets[0].value(10, 0), Value::Text("old".into()));
+        assert_eq!(app.wb.sheets[0].value(2499, 0), Value::Text("new".into()));
+    }
+
+    #[test]
+    fn m41_formula_replace_rechecks_font_filter_after_index_scan() {
+        let _env = crate::test_env::TestEnv::new("m41-font-index-race");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        let mut st = app.wb.styles.get(0).clone();
+        st.bold = true;
+        st.color = [123, 23, 45];
+        let both = app.wb.styles.intern(st.clone());
+        st.bold = false;
+        let color_only = app.wb.styles.intern(st);
+        for r in 0..3 {
+            app.wb.sheets[0].set(r, 0, Cell { value: Value::Number(1.), formula: Some("=1".into()) });
+            app.wb.sheets[0].set_style(r, 0, both);
+        }
+        app.find.find = "1".into();
+        app.find.replace = "2".into();
+        app.find.in_formula = true;
+        app.find.match_font_color = Some([123, 23, 45]);
+        app.find.match_bold = true;
+        app.ensure_navigation(true);
+        let nav = app.find_jobs.find_navigation.as_mut().unwrap();
+        let (tx, rx) = mpsc::channel();
+        nav.receiver = Some(rx);
+        let hits = nav.query.all(&nav.snapshot, &AtomicBool::new(false));
+        assert_eq!(hits.len(), 3);
+        app.start_replace_scan();
+        app.wb.sheets[0].set_style(0, 0, 0);
+        app.wb.sheets[0].set_style(1, 0, color_only);
+        tx.send(hits).unwrap();
+        app.poll_find_scan();
+        assert!(app.find_jobs.find_scan.is_none());
+        for (row, expected) in [(0, "=1"), (1, "=1"), (2, "=2")] {
+            assert_eq!(app.wb.sheets[0].get(row, 0).unwrap().formula.as_deref(), Some(expected));
+        }
     }
 
     #[test]

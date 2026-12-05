@@ -1007,11 +1007,18 @@ impl TxCommit {
             overwritten_spills: overwritten_spills.clone(),
         };
 
+        let mut history_deltas = deltas.clone();
+        if !overwritten_spills.is_empty() && deltas.iter().any(|d| d.dynamic == Some((true, false))) {
+            // Replay real tail writes before retiring their anchor. Retiring it first
+            // would erase the cache against which redo checks spill ownership.
+            // Undo visits this order in reverse. Keep audit and wire order unchanged.
+            history_deltas.sort_by_key(|d| d.dynamic == Some((true, false)));
+        }
         Self {
             label: label.into(),
             focus,
             delta: TxDelta::CellBatch {
-                deltas: deltas.clone(),
+                deltas: history_deltas,
                 sheet_ids,
                 rich,
                 overwritten_spills,
@@ -2217,7 +2224,19 @@ impl WorkbookTx {
             was_spilled.sort_unstable();
             was_spilled.dedup();
         }
-        let before = crate::undo::capture(&wb.sheets[sheet_idx], sheet_idx, &keys);
+        let mut before = crate::undo::capture(sh, sheet_idx, &keys);
+        // An anchor clear can remove generated cells that the batch also touches
+        // with blank or style-only writes. Their cached values aren't user inputs.
+        let mut derived_tails = Vec::new();
+        if !sh.spilled.is_empty() && before.iter().any(|d| d.dynamic.is_some()) {
+            for (i, d) in before.iter().enumerate() {
+                if sh.spilled.contains(&CellRef::new(d.row, d.col))
+                    && was_spilled.binary_search(&(d.row, d.col)).is_err()
+                {
+                    derived_tails.push(i);
+                }
+            }
+        }
         let mut before_rich: Vec<((u32, u32), Cell, Option<Vec<crate::richtext::RichRun>>)> =
             Vec::new();
         if !wb.sheets[sheet_idx].rich.is_empty() {
@@ -2259,6 +2278,15 @@ impl WorkbookTx {
                 {
                     sh.set_style(w.row, w.col, style);
                 }
+            }
+        }
+        let sh = &wb.sheets[sheet_idx];
+        for i in derived_tails {
+            let d = &mut before[i];
+            if !sh.spilled.contains(&CellRef::new(d.row, d.col)) {
+                // The anchor owns regeneration. Retain any independent style
+                // delta, but never replay the old derived value as a literal.
+                d.before = Cell::default();
             }
         }
         let overwritten_spills: Vec<(usize, u32, u32)> = was_spilled
@@ -2724,6 +2752,14 @@ fn cell_input_changed(before: &Cell, after: &Cell) -> bool {
     }
 }
 
+/// Keep forward and history delivery in agreement about authored input changes.
+#[inline]
+pub(crate) fn delta_changes_input(d: &CellDelta, overwrote_spill: bool) -> bool {
+    overwrote_spill
+        || d.dynamic.is_some_and(|(before, after)| before != after)
+        || cell_input_changed(&d.before, &d.after)
+}
+
 fn classify_cell_deltas(
     deltas: &[CellDelta],
     overwritten_spills: &[(usize, u32, u32)],
@@ -2741,12 +2777,8 @@ fn classify_cell_deltas(
         let overwrote_spill = overwritten_spills
             .binary_search(&(d.sheet, d.row, d.col))
             .is_ok();
-        let dynamic_changed = d.dynamic.is_some_and(|(b, a)| b != a);
-        let data_changed = overwrote_spill
-            || dynamic_changed
-            || cell_input_changed(&d.before, &d.after);
         let style_changed = d.before_style != d.after_style;
-        if data_changed {
+        if delta_changes_input(d, overwrote_spill) {
             data_changes.push(TxDataChange {
                 sheet: d.sheet,
                 row: d.row,
@@ -2799,4 +2831,58 @@ fn structure_touched_sheets(
     sheets.sort_unstable();
     sheets.dedup();
     sheets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Value, formula::recalc_all_force, undo::UndoStack};
+
+    #[test]
+    fn retiring_anchor_with_literal_and_style_tail_writes_replays_in_either_order() {
+        for reverse in [false, true] {
+            let mut wb = Workbook::new_blank();
+            wb.sheets[0].set_with_dynamic_declaration(
+                0, 0, Cell { formula: Some("=SEQUENCE(3)".into()), ..Cell::default() }, true,
+            );
+            recalc_all_force(&mut wb);
+            let mut style = wb.styles.get(0).clone();
+            style.bold = !style.bold;
+            let bold = wb.styles.intern(style);
+            let mut writes = vec![
+                CellWrite::cell(0, 0, Cell::default()),
+                // Same displayed value, but this one becomes an authored literal.
+                CellWrite::cell(1, 0, Cell { value: Value::Number(2.0), formula: None }),
+                CellWrite::cell_and_style(2, 0, Cell::default(), bold),
+            ];
+            if reverse {
+                writes.reverse();
+            }
+            let commit = WorkbookTx::execute(
+                &mut wb, TxIntent::from_cell_batch(0, writes), (0, 0, 0),
+            ).unwrap();
+            assert_eq!(commit.collab_sync.overwritten_spills, vec![(0, 1, 0)]);
+            assert!(!commit.collab_sync.cells.contains(&(0, 2, 0)));
+            let mut history = UndoStack::new();
+            history.push_tx(commit);
+            for _ in 0..2 {
+                assert_eq!(history.undo_workbook(&mut wb, |_, _, _, _| true).unwrap().skipped, 0);
+                recalc_all_force(&mut wb);
+                let sh = &wb.sheets[0];
+                assert_eq!(sh.value(0, 0), Value::Number(1.0));
+                assert!(sh.spilled.contains(&CellRef::new(1, 0)));
+                assert!(sh.spilled.contains(&CellRef::new(2, 0)));
+                assert_eq!(sh.style_of(2, 0), 0);
+
+                assert_eq!(history.redo_workbook(&mut wb, |_, _, _, _| true).unwrap().skipped, 0);
+                recalc_all_force(&mut wb);
+                let sh = &wb.sheets[0];
+                assert_eq!(sh.value(0, 0), Value::Empty);
+                assert_eq!(sh.value(1, 0), Value::Number(2.0));
+                assert_eq!(sh.value(2, 0), Value::Empty);
+                assert_eq!(sh.style_of(2, 0), bold);
+                assert!(sh.spilled.is_empty());
+            }
+        }
+    }
 }

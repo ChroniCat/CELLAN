@@ -30,6 +30,7 @@ use sheetcore::tx::{CellBatchIntent, CellWrite, RecalcScope, SheetTabIntent, TxI
 use sheetcore::undo::{Action, MetaEdit, PictureEdit};
 
 use crate::SheetApp;
+use crate::tx_exec::PreparedCellBatch;
 
 use super::fs_guard::{
     CreateOnlyOutputDir, CreatedOutputFile, GuardError, OutputDirSpec, ReadOnlyMounts,
@@ -223,7 +224,7 @@ impl StagedWorkbookPatch {
         lines
     }
 
-    fn preflight_on_app(&self, app: &mut SheetApp) -> Result<(), String> {
+    fn preflight_on_app(&self, app: &mut SheetApp) -> Result<Option<Workbook>, String> {
         // 1. Verify live workbook sheet layout hasn't drifted since snapshot.
         let live_ids: Vec<u64> = app.wb.sheets.iter().map(|s| s.identity).collect();
         if live_ids != self.orig_sheet_ids {
@@ -231,10 +232,23 @@ impl StagedWorkbookPatch {
         }
         let orig_count = self.orig_sheet_ids.len();
 
+        // Both interactive tab changes and switch_sheet_view() can commit live input.
+        // A pure switch has no sheet_ops. Check it before admitting any other writes.
+        let switches_sheet = self.final_active_sheet.is_some_and(|si| si != app.sheet_idx);
+        if (!self.sheet_ops.is_empty() || switches_sheet)
+            && (app.editing.is_some() || app.editor.dv_alert.is_some())
+        {
+            return Err("正在编辑单元格，已保留当前输入并取消脚本的工作表修改".into());
+        }
+
         // 2. Preflight sheet tab creations/renames against a lightweight name simulation.
-        if !self.sheet_ops.is_empty() {
-            if !app.can_change_sheets() {
-                return Err(app.status.clone());
+        let planned_tabs = if !self.sheet_ops.is_empty() {
+            if let Some(reason) = crate::structural_ops::sheet_structure_unavailable_reason(
+                &app.wb,
+                app.net.is_some(),
+                app.tasks.open_rx.is_some(),
+            ) {
+                return Err(reason.into());
             }
             let mut sim_wb = Workbook::new_blank();
             sim_wb.sheets = app
@@ -268,22 +282,13 @@ impl StagedWorkbookPatch {
                     }
                 }
             }
-        }
+            Some(sim_wb)
+        } else {
+            None
+        };
 
-        // 3. Preflight cell writes (sheet protection, locked cells, collab locks).
-        for (&si, map) in &self.cell_edits {
-            if map.is_empty() {
-                continue;
-            }
-            if si < orig_count {
-                let keys: Vec<(u32, u32)> = map.keys().copied().collect();
-                if !app.write_preflight_on(si, &keys, "AI Python 写入单元格") {
-                    return Err(app.status.clone());
-                }
-            }
-        }
-
-        // 4. Preflight row height & col width edits.
+        // Cell batches are checked below with their actual per-cell permissions,
+        // before any live tab, style, content or undo changes.
         for (&si, rows) in &self.row_heights {
             if rows.is_empty() {
                 continue;
@@ -318,7 +323,7 @@ impl StagedWorkbookPatch {
             }
         }
 
-        // 5. Preflight floating picture and embedded cell image insertions.
+        // Preflight floating picture and embedded cell image insertions.
         let mut object_sheets: BTreeSet<usize> = self
             .pictures
             .iter()
@@ -346,34 +351,32 @@ impl StagedWorkbookPatch {
             }
         }
 
-        Ok(())
+        Ok(planned_tabs)
     }
 
-    fn commit_cell_edits_batch(
+    fn prepare_cell_edits_batch(
         app: &mut SheetApp,
+        planned_tabs: Option<&Workbook>,
+        styles: &mut sheetcore::style::StyleTable,
         si: usize,
         edits: Vec<((u32, u32), StagedCellEdit)>,
         label: &str,
-    ) -> Result<Option<u64>, String> {
-        if edits.is_empty() || si >= app.wb.sheets.len() {
-            return Ok(None);
-        }
+    ) -> Result<Option<PreparedCellBatch>, String> {
+        let sheet = app.wb.sheets.get(si)
+            .or_else(|| planned_tabs.and_then(|wb| wb.sheets.get(si)))
+            .ok_or_else(|| "写入目标工作表不存在".to_owned())?;
         let mut writes = Vec::with_capacity(edits.len());
-        let mut first_key: Option<(u32, u32)> = None;
 
         for ((r, c), edit) in edits {
             let style = if edit.has_style() {
-                let sid = app.wb.sheet(si).style_of(r, c);
-                let mut st = app.wb.styles.get(sid).clone();
+                let sid = sheet.style_of(r, c);
+                let mut st = styles.get(sid).clone();
                 edit.apply_style(&mut st);
-                Some(app.wb.styles.intern(st))
+                Some(styles.intern(st))
             } else {
                 None
             };
             if edit.cell.is_some() || style.is_some() {
-                if first_key.is_none() {
-                    first_key = Some((r, c));
-                }
                 writes.push(CellWrite {
                     row: r,
                     col: c,
@@ -382,13 +385,11 @@ impl StagedWorkbookPatch {
                 });
             }
         }
-        let Some((fr, fc)) = first_key else {
+        if writes.is_empty() {
             return Ok(None);
-        };
-        let focus = (si, fr, fc);
-        let intent = CellBatchIntent { sheet: si, writes };
-        let (entry_id, _) = app
-            .execute_cell_batch_tx_opts(intent, Some(label.to_owned()), focus, false, true)
+        }
+        app.prepare_cell_batch_tx(CellBatchIntent { sheet: si, writes }, label, planned_tabs)
+            .map(Some)
             .map_err(|e| match e {
                 sheetcore::tx::TxError::CollabRejected | sheetcore::tx::TxError::WriteBlocked
                     if !app.status.is_empty() =>
@@ -396,8 +397,7 @@ impl StagedWorkbookPatch {
                     app.status.clone()
                 }
                 other => other.message().to_owned(),
-            })?;
-        Ok((entry_id > 0).then_some(entry_id))
+            })
     }
 
     /// Atomically validate and commit all staged mutations onto `app` on the UI thread.
@@ -425,7 +425,60 @@ impl StagedWorkbookPatch {
         }
 
         // All protection, lock, and sheet-name checks happen before ANY live mutation.
-        self.preflight_on_app(app)?;
+        let planned_tabs = self.preflight_on_app(app)?;
+        // Partition newly introduced embedded image IDs into per-ID commits so each
+        // newly added `CellImage` attaches to its own `UndoStack` entry (`attach_added_image`)
+        // and one-click AI Undo cleanly reverts BOTH formulas AND `wb.cell_images`.
+        let mut regular_edits: BTreeMap<usize, Vec<((u32, u32), StagedCellEdit)>> =
+            BTreeMap::new();
+        let mut new_embed_groups: BTreeMap<
+            String,
+            BTreeMap<usize, Vec<((u32, u32), StagedCellEdit)>>,
+        > = BTreeMap::new();
+
+        for (si, edits) in self.cell_edits {
+            if edits.is_empty() {
+                continue;
+            }
+            for ((r, c), edit) in edits {
+                if let Some(ref id) = edit.embed_image_id
+                    && self.cell_images.contains_key(id)
+                    && !app.wb.cell_image_catalog.contains(id)
+                {
+                    new_embed_groups
+                        .entry(id.clone())
+                        .or_default()
+                        .entry(si)
+                        .or_default()
+                        .push(((r, c), edit));
+                } else {
+                    regular_edits.entry(si).or_default().push(((r, c), edit));
+                }
+            }
+        }
+
+        // Resolve styles in a private copy-on-write table. A failure in a later
+        // sheet (including an embedded-image batch) must not leak any live style IDs.
+        let mut styles = app.wb.styles.clone();
+        let mut prepare = |si, edits, label| {
+            Self::prepare_cell_edits_batch(app, planned_tabs.as_ref(), &mut styles, si, edits, label)
+        };
+        let mut regular_batches = Vec::new();
+        for (si, edits) in regular_edits {
+            if let Some(batch) = prepare(si, edits, "AI Python 脚本写入")? {
+                regular_batches.push(batch);
+            }
+        }
+        let mut embed_batches = Vec::new();
+        for (id, per_sheet) in new_embed_groups {
+            let mut batches = Vec::new();
+            for (si, edits) in per_sheet {
+                if let Some(batch) = prepare(si, edits, "AI Python 插入单元格图片")? {
+                    batches.push(batch);
+                }
+            }
+            embed_batches.push((id, batches));
+        }
 
         let checkpoint = app.undo.checkpoint();
         let mut created_sheets = Vec::new();
@@ -475,45 +528,16 @@ impl StagedWorkbookPatch {
             }
         }
 
-        // B. Cell value / formula / style batches + embedded DISPIMG cell images.
-        // Partition newly introduced embedded image IDs into per-ID commits so each
-        // newly added `CellImage` attaches to its own `UndoStack` entry (`attach_added_image`)
-        // and one-click AI Undo cleanly reverts BOTH formulas AND `wb.cell_images`.
-        let mut regular_edits: BTreeMap<usize, Vec<((u32, u32), StagedCellEdit)>> =
-            BTreeMap::new();
-        let mut new_embed_groups: BTreeMap<
-            String,
-            BTreeMap<usize, Vec<((u32, u32), StagedCellEdit)>>,
-        > = BTreeMap::new();
-
-        for (si, edits) in self.cell_edits {
-            if edits.is_empty() || si >= app.wb.sheets.len() {
-                continue;
-            }
-            for ((r, c), edit) in edits {
-                if let Some(ref id) = edit.embed_image_id
-                    && self.cell_images.contains_key(id)
-                    && !app.wb.cell_image_catalog.contains(id)
-                {
-                    new_embed_groups
-                        .entry(id.clone())
-                        .or_default()
-                        .entry(si)
-                        .or_default()
-                        .push(((r, c), edit));
-                } else {
-                    regular_edits.entry(si).or_default().push(((r, c), edit));
-                }
-            }
-        }
-
-        for (si, edits) in regular_edits {
-            if Self::commit_cell_edits_batch(app, si, edits, "AI Python 脚本写入")?.is_some() {
+        // B. All batches have passed the same permission, lock and coordinate
+        // checks as ordinary writes. Consume them synchronously on this UI turn.
+        app.wb.styles = styles;
+        for batch in regular_batches {
+            if app.commit_sandbox_cell_batch(batch, "AI Python 脚本写入")?.is_some() {
                 mutated = true;
             }
         }
 
-        for (id, per_sheet) in new_embed_groups {
+        for (id, batches) in embed_batches {
             let Some(asset) = self.cell_images.get(&id).cloned() else {
                 continue;
             };
@@ -521,8 +545,8 @@ impl StagedWorkbookPatch {
             let was_retired = app.wb.retired_cell_images.remove(&id);
             app.wb.cell_images.insert(id.clone(), asset.clone());
             let mut attached = false;
-            for (si, edits) in per_sheet {
-                match Self::commit_cell_edits_batch(app, si, edits, "AI Python 插入单元格图片") {
+            for batch in batches {
+                match app.commit_sandbox_cell_batch(batch, "AI Python 插入单元格图片") {
                     Ok(Some(entry_id)) => {
                         if !attached {
                             if app.wb.cell_image_catalog.insert(id.clone()) {
@@ -2393,6 +2417,177 @@ mod unit_tests {
         assert_eq!(app.wb.sheets.len(), 1);
         assert_eq!(app.wb.sheets[0].name, "Sheet1");
         assert!(app.wb.sheets[0].pictures.is_empty());
+    }
+
+    #[test]
+    fn m41_ai_cross_sheet_denial_leaves_live_room_and_style_pool_untouched() {
+        let env = crate::test_env::TestEnv::new("m41-ai-atomic-room");
+        let (mut host, mut guest) = crate::data_reorder::sort_apps_with_baseline(&env, |wb| {
+            wb.sheets[0].name = "First".into();
+            let mut second = Sheet::new("Second");
+            let mut unlocked = wb.styles.get(0).clone();
+            unlocked.locked = false;
+            second.set_style(0, 0, wb.styles.intern(unlocked));
+            second.protection = Some(Default::default());
+            wb.sheets.push(second);
+        });
+        let before = (host.undo.depth(), host.doc_gen, host.wb.dirty, host.wb.styles.len());
+        let clock = host.doc.collab.peer.as_ref().unwrap().clock;
+        let mut bridge = WorkbookBridge::from_app(&host, &[], None).unwrap();
+        unwrap_ok(bridge.handle_call(req(
+            "wb_set_cells",
+            vec![json!([
+                {"sheet":"First", "cell":"C3", "value":777, "format":"0.00000"},
+                {"sheet":"Second", "cell":"A1", "bold":true}
+            ])],
+            vec![],
+        )));
+        let err = bridge.into_patch().commit_to_app(&mut host).unwrap_err();
+        assert!(err.contains("受保护"), "{err}");
+        assert_eq!(before, (host.undo.depth(), host.doc_gen, host.wb.dirty, host.wb.styles.len()));
+        assert_eq!(host.doc.collab.peer.as_ref().unwrap().clock, clock);
+        assert_eq!(host.wb.sheet(0).value(2, 2), Value::Empty);
+        assert_eq!(host.wb.sheet(0).style_of(2, 2), 0);
+
+        // Wait for a later value on the same connection so the guest assertion
+        // cannot pass just because an earlier broadcast is still in flight.
+        host.execute_cell_batch_tx_opts(
+            CellBatchIntent {
+                sheet: 0,
+                writes: vec![CellWrite::cell(3, 2, Cell {
+                    value: Value::Number(33.0),
+                    formula: None,
+                })],
+            },
+            None, (0, 3, 2), false, true,
+        ).unwrap();
+        crate::data_reorder::until(&mut host, &mut guest, |_, g| {
+            g.wb.sheet(0).value(3, 2) == Value::Number(33.0)
+        });
+        assert_eq!(guest.wb.sheet(0).value(2, 2), Value::Empty);
+        assert_eq!(guest.wb.sheet(0).style_of(2, 2), 0);
+    }
+
+    #[test]
+    fn m41_ai_checks_value_and_format_permissions_per_target() {
+        use crate::ai_agent::ToolCallSpec;
+        let _env = crate::test_env::TestEnv::new("m41-ai-per-target");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        let mut unlocked = app.wb.styles.get(0).clone();
+        unlocked.locked = false;
+        let sid = app.wb.styles.intern(unlocked);
+        app.wb.sheets[0].set_style(0, 0, sid);
+        app.wb.sheets[0].protection = Some(Default::default());
+        let before = (app.undo.depth(), app.doc_gen, app.wb.dirty, app.wb.styles.len());
+        for (name, arguments) in [
+            ("set_cells", json!({"edits":[{"cell":"A1","value":7,"bold":true}]})),
+            ("set_cells", json!({"edits":[{"cell":"A1","value":7},{"cell":"A1","bold":true}]})),
+            ("fill_formula_range", json!({"range":"A1:A1","top_left_formula":"=2+2","format":"0.00"})),
+        ] {
+            let call = ToolCallSpec { name: name.into(), arguments };
+            let (_, result) = app.apply_ai_write_tool_for_test(&call, true).unwrap_err();
+            assert!(result["error"].as_str().unwrap().contains("受保护"), "{result}");
+            assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+            assert_eq!(app.wb.sheet(0).style_of(0, 0), sid);
+            assert_eq!(before, (app.undo.depth(), app.doc_gen, app.wb.dirty, app.wb.styles.len()));
+        }
+
+        // Formatting is independently allowed on locked B1. Only A1 needs
+        // permission to write content, even when both edits share one batch.
+        app.wb.sheets[0].protection.as_mut().unwrap().perms.format_cells = true;
+        let mut bridge = WorkbookBridge::from_app(&app, &[], None).unwrap();
+        unwrap_ok(bridge.handle_call(req(
+            "wb_set_cells",
+            vec![json!([{"cell":"A1","value":7}, {"cell":"B1","bold":true}])],
+            vec![],
+        )));
+        let receipt = bridge.into_patch().commit_to_app(&mut app).unwrap();
+        assert_eq!(receipt.undo_ids.len(), 1);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(7.0));
+        let b1 = app.wb.styles.get(app.wb.sheet(0).style_of(0, 1));
+        assert!(b1.bold && b1.locked);
+        let call = ToolCallSpec {
+            name: "set_cells".into(),
+            arguments: json!({"edits":[{"cell":"B1","value":8,"bold":false}]}),
+        };
+        assert!(app.apply_ai_write_tool_for_test(&call, true).is_err());
+        assert_eq!(app.wb.sheet(0).value(0, 1), Value::Empty);
+        assert!(app.wb.styles.get(app.wb.sheet(0).style_of(0, 1)).bold);
+    }
+
+    #[test]
+    fn m41_ai_tab_preflight_preserves_pending_user_edit() {
+        let _env = crate::test_env::TestEnv::new("m41-ai-preserve-draft");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        app.wb.sheets.push(Sheet::new("Two"));
+        let before = (app.undo.depth(), app.doc_gen, app.wb.dirty);
+        for (op, target, add_write, pending_alert) in [
+            ("create", "NewTab", false, false),
+            ("switch", "Two", false, false),
+            ("switch", "Two", true, false),
+            ("switch", "Two", true, true),
+        ] {
+            let mut bridge = WorkbookBridge::from_app(&app, &[], None).unwrap();
+            if add_write {
+                unwrap_ok(bridge.handle_call(req(
+                    "wb_set_cells",
+                    vec![json!([{"cell":"B1","value":7}])],
+                    vec![],
+                )));
+            }
+            unwrap_ok(bridge.handle_call(req(
+                "wb_manage_sheet",
+                vec![json!(op), json!(target)],
+                vec![],
+            )));
+            let draft = crate::EditState::new("draft".into());
+            if pending_alert {
+                app.editor.dv_alert = Some(crate::DvAlert {
+                    draft: Some(draft),
+                    r: 0,
+                    c: 0,
+                    buf: "draft".into(),
+                    info_only: false,
+                    fill_selection: false,
+                    title: String::new(),
+                    msg: String::new(),
+                });
+            } else {
+                app.editing = Some(draft);
+            }
+            let err = bridge.into_patch().commit_to_app(&mut app).unwrap_err();
+            assert!(err.contains("正在编辑"), "{err}");
+            let preserved = if pending_alert {
+                app.editor.dv_alert.take().unwrap().draft
+            } else {
+                app.editing.take()
+            };
+            assert_eq!(preserved.unwrap().buf, "draft");
+            assert_eq!(before, (app.undo.depth(), app.doc_gen, app.wb.dirty));
+            assert_eq!(app.wb.sheets.len(), 2);
+            assert_eq!(app.sheet_idx, 0);
+            assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+            assert_eq!(app.wb.sheet(0).value(0, 1), Value::Empty);
+        }
+
+        // A no-op switch and an unrelated edit have no reason to finish the draft.
+        let mut bridge = WorkbookBridge::from_app(&app, &[], None).unwrap();
+        unwrap_ok(bridge.handle_call(req(
+            "wb_manage_sheet",
+            vec![json!("switch"), json!("Sheet1")],
+            vec![],
+        )));
+        unwrap_ok(bridge.handle_call(req(
+            "wb_set_cells",
+            vec![json!([{"cell":"B1","value":7}])],
+            vec![],
+        )));
+        app.editing = Some(crate::EditState::new("draft".into()));
+        bridge.into_patch().commit_to_app(&mut app).unwrap();
+        assert_eq!(app.editing.as_ref().unwrap().buf, "draft");
+        assert_eq!(app.sheet_idx, 0);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+        assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(7.0));
     }
 
     #[test]

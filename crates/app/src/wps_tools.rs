@@ -1358,10 +1358,12 @@ impl SheetApp {
             self.status = "目标数据验证已更改，请重新粘贴".into();
             return;
         }
-        let room_original = self.room_paste_original(change_cf || change_dv);
-        let before_sheet = (change_cf || change_dv).then(|| self.wb.sheet(si).clone());
+        let change_runs = lp.before_runs.has_runs()
+            || lp.declarations.touches_runs(self.wb.sheet(si), &affected, matches!(mode, 0 | 4 | 6 | 7 | 8));
+        let room_original = self.room_paste_original(change_cf || change_dv || change_runs);
+        let before_sheet = (change_cf || change_dv || room_original.is_some()).then(|| self.wb.sheet(si).clone());
         let txn = self.txn_begin(&affected);
-        let undo_runs = crate::clipboard::PasteRunHistory::capture(&self.wb,txn.iter());
+        let mut undo_runs = crate::clipboard::PasteRunHistory::capture(&self.wb,txn.iter());
         // 先恢复粘前原貌
         for (rr, cc, cell, sid) in &lp.before {
             match cell {
@@ -1453,7 +1455,12 @@ impl SheetApp {
                 }
             }
         }
+        if change_runs {
+            lp.declarations.apply_option_runs(&mut self.wb, si, dst_rows, c0, w as u32, mode);
+        }
         before_runs.complete(&self.wb,new_before.iter().map(|(r,c,v,_)|(si,*r,*c,v.as_ref())));
+        // finish drops unchanged literals, including newly formatted text.
+        undo_runs.complete_deltas(&self.wb, txn.iter());
         let deltas = sheetcore::undo::finish(txn, self.wb.sheet(si));
         let touched: Vec<_> = deltas.iter()
             .map(|d| (si, d.row, d.col)).collect();

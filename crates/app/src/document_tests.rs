@@ -5536,7 +5536,34 @@ fn tab_switch_isolates_deps_pending_and_rejoin_outboxes() {
 }
 
 #[test]
-fn tab_switch_cancels_replace_broadcast_and_clears_render_caches() {
+fn m41_import_receiver_expires_with_target_document() {
+    let _env = crate::test_env::TestEnv::new("m41-import-expiry");
+    let ctx = egui::Context::default();
+    let mut app = app();
+    app.workspace.has_open_workbook = true;
+    let old_uid = app.doc_uid;
+    let (tx, rx) = mpsc::channel();
+    app.tasks.import_wb_rx = Some((old_uid, rx));
+    app.poll_bg_import_and_macro(&ctx);
+    assert!(app.tasks.import_wb_rx.is_some());
+    app.open_in_new_tab(PathBuf::new());
+    app.force_close_tab(0);
+    assert_ne!(app.doc_uid, old_uid);
+    assert!(tx.send(Ok(Workbook::new_blank())).is_err());
+    assert!(app.tasks.import_wb_rx.is_none());
+
+    // Even a stale result delivered into the active slot cannot import into a new UID.
+    let (tx, rx) = mpsc::channel();
+    app.tasks.import_wb_rx = Some((old_uid, rx));
+    tx.send(Ok(Workbook::new_blank())).unwrap();
+    app.poll_bg_import_and_macro(&ctx);
+    assert!(app.tasks.import_wb_rx.is_none());
+    assert_eq!(app.wb.sheets.len(), 1);
+    assert!(!app.wb.dirty);
+}
+
+#[test]
+fn tab_switch_finishes_replace_broadcast_and_clears_render_caches() {
     let _env = crate::test_env::TestEnv::new("m2-tab-broadcast-caches");
     let mut app = app();
     app.workspace.has_open_workbook = true;
@@ -5553,7 +5580,7 @@ fn tab_switch_cancels_replace_broadcast_and_clears_render_caches() {
 
     // 切到新标签 B：替换广播队列必须已清空，渲染/诊断缓存已失效，A 的追踪箭头/跳转栈/固定批注均不串入 B
     app.open_in_new_tab(PathBuf::new());
-    assert!(app.find_jobs.replace_broadcast.is_empty(), "切标签必须取消未发完的 replace_broadcast");
+    assert!(app.find_jobs.replace_broadcast.is_empty(), "新标签不得接管旧标签的广播队列");
     assert!(!app.drain_replace_broadcast());
     assert!(app.caches.cf_cache.is_none());
     assert_eq!(app.caches.cf_stats_gen, u64::MAX);

@@ -226,8 +226,8 @@ pub(crate) fn prepare_cloned_sheet_objects(
 /// 选一个工作簿，把它的每张表复制到当前工作簿末尾（后台读取不冻结界面，值 + 公式 + 样式重映射 + 图表/表格保真）
 pub(crate) fn import_workbook(host: &mut impl DocIoHost) {
     {
-        let (c, a) = host.io_mut();
-        if a.import_wb_rx.is_some() {
+        let (c, _) = host.io_mut();
+        if c.tasks.import_wb_rx.is_some() {
             *c.status = "正在导入外部工作簿，请稍候…".into();
             return;
         }
@@ -240,8 +240,8 @@ pub(crate) fn import_workbook(host: &mut impl DocIoHost) {
     };
     let (tx, rx) = std::sync::mpsc::channel();
     {
-        let (c, a) = host.io_mut();
-        *a.import_wb_rx = Some(rx);
+        let (c, _) = host.io_mut();
+        c.tasks.import_wb_rx = Some((*c.doc_uid, rx));
         *c.status = format!("正在后台读取要导入的工作簿 {}…", path.display());
     }
     std::thread::spawn(move || {
@@ -353,22 +353,22 @@ pub(crate) fn poll_bg_import_and_macro(host: &mut impl DocIoHost, ctx: &egui::Co
     let imported = {
         let (c, a) = host.io_mut();
         let mut imported = None;
-        if let Some(rx) = &*a.import_wb_rx {
+        // A parked tab keeps its receiver until reactivation. A replaced document
+        // must never consume its predecessor's result, including error messages.
+        if let Some((uid, rx)) = c.tasks.import_wb_rx.take()
+            && uid == *c.doc_uid
+        {
             match rx.try_recv() {
-                Ok(Ok(other)) => {
-                    *a.import_wb_rx = None;
-                    imported = Some(other);
-                }
+                Ok(Ok(other)) => imported = Some(other),
                 Ok(Err(e)) => {
-                    *a.import_wb_rx = None;
                     *c.status = e;
                     ctx.request_repaint();
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    *a.import_wb_rx = None;
                     *c.status = "导入工作簿任务意外中断".into();
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    c.tasks.import_wb_rx = Some((uid, rx));
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 }
             }

@@ -1129,9 +1129,11 @@ impl SheetApp {
         if keys.is_empty() {
             return Err(("写入失败".into(), json!({"ok": false, "error": "没有有效的单元格坐标"})));
         }
-        let style_only = parsed.iter().all(|e| e.cell.is_none());
-        let preflight_op = style_only.then_some(sheetcore::protection::ProtOp::FormatCells);
-        if !self.write_preflight_on_op(si, &keys, "AI 写入单元格", preflight_op) {
+        if self.preflight_cell_write_access(
+            si,
+            "AI 写入单元格",
+            parsed.iter().map(|e| ((e.row, e.col), e.cell.is_some(), e.has_style())),
+        ).is_err() {
             return Err(("写入被保护/锁定拒绝".into(), json!({"ok": false, "error": self.status})));
         }
 
@@ -1219,7 +1221,11 @@ impl SheetApp {
         }
         let fmt = args.get("format").and_then(|v| v.as_str()).map(str::to_string);
         let keys = sheetcore::undo::rect_keys(r1, c1, r2, c2);
-        if !self.write_preflight_on(si, &keys, "AI 填充公式") {
+        if self.preflight_cell_write_access(
+            si,
+            "AI 填充公式",
+            keys.iter().map(|&pos| (pos, true, fmt.is_some())),
+        ).is_err() {
             return Err(("填充被保护/锁定拒绝".into(), json!({"ok": false, "error": self.status})));
         }
 

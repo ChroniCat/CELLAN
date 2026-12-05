@@ -1029,6 +1029,98 @@ fn conditional_rule_paste_respects_room_reconnect_and_cut_source_permissions() {
 }
 
 #[test]
+fn m41_rich_paste_options_keep_snapshot_and_undo_identical_literals() {
+    use crate::wps_menus::PasteMode;
+    use sheetcore::richtext::RichRun;
+
+    let _env = TestEnv::new("m41-rich-paste-options");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    crate::clear_test_clipboard();
+    let source = vec![RichRun { bold: true, ..RichRun::plain("ab") }];
+    let old = vec![RichRun { italic: true, ..RichRun::plain("ab") }];
+    let sh = app.wb.sheet_mut(0);
+    for (r, c) in [(0, 0), (0, 1), (2, 2), (2, 3), (3, 2)] {
+        sh.set(r, c, Cell { value: Value::text("ab"), formula: None });
+    }
+    sh.rich.insert((0, 1), source.clone());
+    sh.rich.insert((2, 2), old.clone());
+    app.sel = (0, 0);
+    app.sel_end = (0, 1);
+    app.clip_copy(false, &ctx);
+    app.wb.sheet_mut(0).rich.remove(&(0, 1));
+    app.sel = (2, 2);
+    app.sel_end = app.sel;
+    app.apply_wps_paste_variant_rich(PasteMode::ValuesSourceFmt, app.clipboard.clip_stamp.clone(), None);
+    assert!(!app.wb.sheet(0).rich.contains_key(&(2, 2)));
+    assert_eq!(app.wb.sheet(0).rich.get(&(2, 3)), Some(&source));
+
+    // The badge owns a copy-time snapshot independent of the live clipboard.
+    app.clipboard.clip_runs.clear();
+    app.reapply_last_paste(1);
+    assert!(!app.wb.sheet(0).rich.contains_key(&(2, 3)));
+    app.reapply_last_paste(3);
+    assert_eq!(app.wb.sheet(0).rich.get(&(2, 2)), Some(&old));
+    app.reapply_last_paste(4);
+    assert!(!app.wb.sheet(0).rich.contains_key(&(2, 2)));
+    assert!(!app.wb.sheet(0).rich.contains_key(&(2, 3)));
+    assert_eq!(app.wb.sheet(0).rich.get(&(3, 2)), Some(&source));
+    assert!(app.apply_undo(false), "{}", app.status);
+    assert_eq!(app.wb.sheet(0).rich.get(&(2, 2)), Some(&old));
+    assert!(!app.wb.sheet(0).rich.contains_key(&(3, 2)));
+    assert!(app.apply_undo(true), "{}", app.status);
+    assert_eq!(app.wb.sheet(0).rich.get(&(3, 2)), Some(&source));
+    assert!(!app.wb.sheet(0).rich.contains_key(&(2, 2)));
+}
+
+#[test]
+fn m41_rich_special_transposes_tiles_skips_blanks_and_hidden_rows() {
+    use sheetcore::richtext::RichRun;
+
+    let _env = TestEnv::new("m41-rich-special");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    crate::clear_test_clipboard();
+    let source = vec![RichRun { bold: true, ..RichRun::plain("ab") }];
+    let old = vec![RichRun { italic: true, ..RichRun::plain("ab") }];
+    let sh = app.wb.sheet_mut(0);
+    let cell = Cell { value: Value::text("ab"), formula: None };
+    sh.set(0, 1, cell.clone());
+    sh.rich.insert((0, 1), source.clone());
+    for r in 4..=8 {
+        sh.set(r, 2, cell.clone());
+        if r != 6 {
+            sh.rich.insert((r, 2), old.clone());
+        }
+    }
+    sh.hidden_rows.insert(5);
+    app.sel = (0, 0);
+    app.sel_end = (0, 1);
+    app.clip_copy(false, &ctx);
+    app.wb.sheet_mut(0).rich.remove(&(0, 1));
+    app.sel = (4, 2);
+    app.sel_end = (8, 2);
+    app.dialogs.cell_sheet.ps_kind = 0;
+    app.dialogs.cell_sheet.ps_op = 0;
+    app.dialogs.cell_sheet.ps_transpose = true;
+    app.dialogs.cell_sheet.ps_skip_blanks = true;
+    app.paste_special_apply_text(&ctx, app.clipboard.clip_stamp.clone());
+    for r in [4, 5, 7] {
+        assert_eq!(app.wb.sheet(0).rich.get(&(r, 2)), Some(&old), "row {r}");
+    }
+    for r in [6, 8] {
+        assert_eq!(app.wb.sheet(0).rich.get(&(r, 2)), Some(&source), "row {r}");
+    }
+    assert!(app.apply_undo(false), "{}", app.status);
+    assert!(!app.wb.sheet(0).rich.contains_key(&(6, 2)));
+    assert_eq!(app.wb.sheet(0).rich.get(&(8, 2)), Some(&old));
+    assert!(app.apply_undo(true), "{}", app.status);
+    for r in [6, 8] {
+        assert_eq!(app.wb.sheet(0).rich.get(&(r, 2)), Some(&source));
+    }
+}
+
+#[test]
 fn clipboard_value_modes_strip_source_characters_and_full_paste_restores_them() {
     use crate::wps_menus::PasteMode;
     use sheetcore::richtext::RichRun;

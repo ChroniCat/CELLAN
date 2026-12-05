@@ -1244,6 +1244,13 @@ impl Sheet {
         self.cells.get(r, c)
     }
 
+    /// Collaboration sends authored inputs, never the cached result of a spill.
+    /// A blocker cleared just before a recalc must still be sent as an empty cell.
+    #[inline]
+    pub fn authored_input(&self, r: u32, c: u32) -> Option<Cow<'_, Cell>> {
+        if self.spilled.contains(&CellRef::new(r, c)) { None } else { self.get(r, c) }
+    }
+
     #[inline]
     pub fn get_view(&self, r: u32, c: u32) -> Option<CellView<'_>> {
         self.cells.get_view(r, c)
@@ -1584,9 +1591,9 @@ impl Sheet {
             if !self.rich.is_empty() && self.rich.remove(&(r, c)).is_some() {
                 self.rich_dirty = true;
             }
-            if !self.spilled.is_empty() {
-                self.spilled.remove_if_present(&key);
-            }
+            // A clear followed by a write can happen before the next recalculation.
+            // Keep checking the cached rectangle even though the tail marker is gone.
+            self.spill_tail_overwritten |= self.spilled.remove_if_present(&key);
         }
         let out = self.cells.remove(r, c);
         if out.as_ref().is_some_and(|c| c.formula.is_some()) {
@@ -2411,6 +2418,7 @@ impl Sheet {
             {
                 self.spilled
                     .retain(|k| !((r1..=r2).contains(&k.row) && (c1..=c2).contains(&k.col)));
+                self.spill_tail_overwritten = true;
             }
             if removed > 0 {
                 self.edited = true;

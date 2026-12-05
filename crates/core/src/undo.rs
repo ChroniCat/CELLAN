@@ -348,6 +348,25 @@ pub struct Applied {
     total_touched: usize,
 }
 
+/// Format-only coordinates for the next history replay. Reuse CoW masks for
+/// large single-sheet actions, and build compact per-sheet masks for deltas.
+#[derive(Default)]
+pub struct ReplayStyles {
+    styles: std::collections::HashMap<usize, crate::model::CellJournal>,
+    inputs: crate::model::CellJournal,
+}
+
+impl ReplayStyles {
+    pub fn is_empty(&self) -> bool {
+        self.styles.values().all(crate::model::CellJournal::is_empty)
+    }
+
+    pub fn contains(&self, &(si, row, col): &(usize, u32, u32)) -> bool {
+        let key = CellRef::new(row, col);
+        self.styles.get(&si).is_some_and(|mask| mask.contains(&key)) && !self.inputs.contains(&key)
+    }
+}
+
 impl Applied {
     /// Total number of cells changed by this undo/redo step (exact even when `touched` is capped in offline CoW fast-swap).
     #[inline]
@@ -4838,6 +4857,48 @@ impl UndoStack {
             .take(limit)
             .map(|e| e.label().to_string())
             .collect()
+    }
+
+    /// A peer's last value write says nothing about ownership of a later format edit.
+    /// Only exclude genuinely style-only coordinates: a same-value spill overwrite,
+    /// declaration change or rich-text edit still needs the normal input guard.
+    pub fn next_style_only_cells(&self, redo: bool) -> ReplayStyles {
+        let entry = if redo { self.undone.last() } else { self.done.last() };
+        let mut result = ReplayStyles::default();
+        let Some(entry) = entry else { return result };
+        if entry.stamp().move_refs.is_some() {
+            return result;
+        }
+        let (deltas, rich, spills): (&[CellDelta], &[crate::tx::CellRichDelta], &[_]) = match entry {
+            Entry::Tx(_, TxAction {
+                delta: crate::tx::TxDelta::CellBatch { deltas, rich, overwritten_spills, .. }, ..
+            }) => (deltas, rich, overwritten_spills),
+            Entry::Cells(_, a, None, None, None)
+                if a.merges.is_none() && a.snap_before.is_none() && a.snap_after.is_none()
+                    && a.pictures.is_none() && a.shapes.is_none() && a.refresh_sizes.is_none() =>
+                (&a.deltas, &[], &[]),
+            Entry::CowBatch(_, a) if a.permutation.is_none() && a.merges.is_none()
+                && a.notes.is_none() && a.dv.is_none() && a.cf.is_none() => {
+                // Keep page bitmaps shared even for a million-cell format action.
+                result.styles.insert(a.sheet, a.style_mask.clone());
+                result.inputs = a.cell_mask.clone();
+                return result;
+            }
+            _ => return result,
+        };
+        for d in deltas {
+            if d.before_style != d.after_style && !crate::tx::delta_changes_input(
+                d, spills.binary_search(&(d.sheet, d.row, d.col)).is_ok(),
+            ) {
+                result.styles.entry(d.sheet).or_default().insert(CellRef::new(d.row, d.col));
+            }
+        }
+        for rd in rich {
+            if let Some(keys) = result.styles.get_mut(&rd.sheet) {
+                keys.remove(&CellRef::new(rd.row, rd.col));
+            }
+        }
+        result
     }
 
     pub fn next_is_cell_shift(&self, redo: bool) -> bool {

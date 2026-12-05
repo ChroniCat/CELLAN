@@ -461,7 +461,9 @@ impl SheetApp {
             && self.clipboard.clip_metadata_captured
             && policy.writes_data_validation()
             && (!self.clipboard.clip_dv.is_empty() || !sh.dv.is_empty());
-        let mask = (self.dialogs.cell_sheet.ps_skip_blanks && (source_cf || source_dv)).then(|| {
+        let carry_runs = self.dialogs.cell_sheet.ps_op == 0 && policy.writes_cells()
+            && declarations.touches_runs(sh, &keys, !policy.strips_rich_text());
+        let mask = (self.dialogs.cell_sheet.ps_skip_blanks && (source_cf || source_dv || carry_runs)).then(|| {
             let mut ranges = Vec::new();
             for (i, row) in matrix.iter().enumerate() {
                 let r = mapped_rows.at(i as u32);
@@ -510,8 +512,8 @@ impl SheetApp {
             self.status = "所选来源和目标均不包含数据验证".into();
             return;
         }
-        let room_original = self.room_paste_original(carry_cf || carry_dv);
-        let before_rules = (carry_cf || carry_dv).then(|| self.wb.sheet(si_cur).clone());
+        let room_original = self.room_paste_original(carry_cf || carry_dv || carry_runs);
+        let before_rules = (carry_cf || carry_dv || room_original.is_some()).then(|| self.wb.sheet(si_cur).clone());
         let comments_only = policy.op == TransferOpKind::PasteComments;
         let carry_all_comments = use_internal
             && policy.writes_comments()
@@ -606,7 +608,7 @@ impl SheetApp {
         let mut note_undo: Vec<((u32, u32), Option<sheetcore::notes::Note>, Option<sheetcore::notes::Note>)> = Vec::new();
         let mut thread_undo: Vec<((u32, u32), Option<sheetcore::notes::ThreadedComment>, Option<sheetcore::notes::ThreadedComment>)> = Vec::new();
         let txn = if policy.is_metadata_only() { Vec::new() } else { self.txn_begin(&keys) };
-        let before_runs = super::PasteRunHistory::capture(&self.wb,txn.iter());
+        let mut before_runs = super::PasteRunHistory::capture(&self.wb,txn.iter());
         let mut wire_styles = Vec::new();
         let mut touched = Vec::new();
         let mut no_border_cache: std::collections::HashMap<u16, u16> = std::collections::HashMap::new();
@@ -793,6 +795,9 @@ impl SheetApp {
                 }
             }
         }
+        if carry_runs && let Some(runs) = &declarations.runs {
+            plan.apply_copied_runs(&mut self.wb, runs);
+        }
         let pasted_all_note_edit = if carry_all_comments {
             self.apply_pasted_notes(
                 si_cur,
@@ -840,6 +845,7 @@ impl SheetApp {
             }
             self.commit_cow_batch_tx("选择性粘贴", si_cur, &before, (si_cur, r0, c0), sheetcore::tx::RecalcScope::None, true);
         } else if !policy.is_metadata_only() {
+            before_runs.complete_deltas(&self.wb, txn.iter());
             let changes = sheetcore::undo::finish(txn, self.wb.sheet(si_cur));
             let undo_before = self.undo.depth().0;
             before_runs.record(self, "选择性粘贴", changes);

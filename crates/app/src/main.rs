@@ -2495,7 +2495,6 @@ impl SheetApp {
                 bg_print_rx: None,
                 bg_printers_rx: None,
                 macro_run_rx: None,
-                import_wb_rx: None,
                 csv_job: None,
             },
             editor: EditorSessionState {
@@ -2534,6 +2533,7 @@ impl SheetApp {
                 clip_cf: Default::default(),
                 clip_dv: Default::default(),
                 clip_dynamic: Default::default(),
+                clip_runs: Default::default(),
                 clip_pic: None,
                 pic_clip_obj: None,
                 eager_cut_source: None,
@@ -4302,9 +4302,9 @@ impl SheetApp {
         if let (Some(peer), Some(net)) = (self.doc.collab.peer.as_mut(), self.net.as_ref()) {
             let blank = sheetcore::Cell::default();
             for chunk in keys.chunks(sheetcore::sync::LIVE_OP_BATCH) {
-                let ops = chunk.iter().map(|&(si, r, c)| {
-                    let cell = self.wb.sheet(si).get(r, c);
-                    peer.local_set_shared(si, r, c, cell.as_deref().unwrap_or(&blank))
+                let ops = chunk.iter().filter_map(|&(si, r, c)| {
+                    let cell = self.wb.sheets.get(si)?.authored_input(r, c);
+                    Some(peer.local_set_shared(si, r, c, cell.as_deref().unwrap_or(&blank)))
                 }).collect();
                 net.broadcast_shared_ops(ops);
             }
@@ -11292,6 +11292,8 @@ fn elide(s: &str, max_chars: usize) -> String {
         self.interaction.on_doc_switch_reset();
         self.editor.on_doc_switch_reset(preserve_edit);
         self.clipboard.on_doc_switch_reset();
+        // Flush before parking moves the workbook, peer and network handle to another slot.
+        while self.drain_replace_broadcast() {}
         self.find_jobs.on_doc_switch_reset();
         self.find.clear_session_transient();
         self.chrome.on_doc_switch_reset();
@@ -14667,7 +14669,6 @@ impl doc_io::DocIoHost for SheetApp {
                 xlink_bg_rx: &mut self.app.xlink_bg_rx,
                 xlinks_trusted_docs: &mut self.app.xlinks_trusted_docs,
                 macro_run_rx: &mut self.app.macro_run_rx,
-                import_wb_rx: &mut self.app.import_wb_rx,
                 has_csv_job: self.app.csv_job.is_some(),
             },
         )
@@ -15662,3 +15663,6 @@ mod wave5_ui_tests;
 
 #[cfg(test)]
 mod perf_typing_input_tests;
+
+#[cfg(test)]
+mod m41_integrity_tests;
