@@ -24,7 +24,15 @@ function Set-GateStatus([string]$State, [string]$Description) {
     if ((Git-Line @('remote','get-url','origin')) -notmatch '^(https://github\.com/|git@github\.com:)ChroniCat/CELLAN(\.git)?$') {
         throw 'Publishing is restricted to ChroniCat/CELLAN'
     }
-    $credential = @('protocol=https','host=github.com','path=ChroniCat/CELLAN.git','') | git credential fill
+    # Windows PowerShell can prepend a BOM to native stdin. Git then misses "protocol".
+    $previousEncoding = [Console]::InputEncoding
+    try {
+        $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+        [Console]::InputEncoding = $OutputEncoding
+        $credential = @('protocol=https','host=github.com','path=ChroniCat/CELLAN.git','') | git credential fill
+    } finally {
+        [Console]::InputEncoding = $previousEncoding
+    }
     $token = ($credential | Where-Object { $_ -like 'password=*' }) -replace '^password=', ''
     if ($LASTEXITCODE -or !$token) { throw 'GitHub credential unavailable' }
     $body = @{ state=$State; context='CELLAN / Windows Gate'; description=$Description } | ConvertTo-Json -Compress
