@@ -432,9 +432,9 @@ impl SheetApp {
                 let width = w.unwrap_or(sheetcore::layout::DEFAULT_COL_W);
                 widths_by_sheet.entry(sh).or_default().push((col, width));
             }
-            if let Some(net) = &self.net {
+            if self.net.is_some() {
                 for (sh, items) in widths_by_sheet {
-                    net.broadcast_sheet_meta(
+                    self.send_ordered_sheet_meta(
                         sh,
                         sheetcore::sync::SheetMetaKind::ColWidths(items),
                     );

@@ -88,6 +88,7 @@ pub(crate) trait CellSheetHost {
     fn is_delegated_collab_client(&self) -> bool;
     fn sheet_layout_is_synced(&self, si: usize) -> bool;
     fn mark_sheet_layout_synced(&mut self, si: usize, layout_was_clean_or_synced: bool);
+    fn send_ordered_sheet_meta(&mut self, si: usize, kind: sheetcore::sync::SheetMetaKind) -> bool;
     fn cf_dxf(&mut self, bold: bool, fg: Option<[u8; 3]>, bg: Option<[u8; 3]>) -> usize;
     fn add_cf(&mut self, kind: sheetcore::cf::CfKind);
     fn open_cf_new_rule_dlg(&mut self);
@@ -2219,87 +2220,51 @@ pub(crate) fn size_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
         let layout_ok_before = !host.ctx_mut().wb.sheet(si).layout_dirty
             || host.sheet_layout_is_synced(si);
 
-        if is_col {
-            let (sel, meta_opt, sync_opt) = {
-                let ctx = host.ctx_mut();
-                let mut diffs = Vec::new();
-                let mut unhide_cols = Vec::new();
-                if total_len <= 16_384 {
-                    let sh = ctx.wb.sheet(si);
-                    for &(c1, c2) in targets.intervals() {
-                        for c in c1..=c2 {
-                            let old = sh.cols.size(c);
-                            if (old - value).abs() > 0.01 {
-                                diffs.push((c, Some(old), Some(value)));
-                            }
-                            if sh.hidden_cols.contains(&c) {
-                                unhide_cols.push((c, true, false));
-                            }
+        let (sel, meta_opt) = if is_col {
+            let ctx = host.ctx_mut();
+            let mut diffs = Vec::new();
+            let mut unhide_cols = Vec::new();
+            if total_len <= 16_384 {
+                let sh = ctx.wb.sheet(si);
+                for &(c1, c2) in targets.intervals() {
+                    for c in c1..=c2 {
+                        let old = sh.cols.size(c);
+                        if (old - value).abs() > 0.01 {
+                            diffs.push((c, Some(old), Some(value)));
+                        }
+                        if sh.hidden_cols.contains(&c) {
+                            unhide_cols.push((c, true, false));
                         }
                     }
                 }
-                let sh = ctx.wb.sheet_mut(si);
-                sh.cols.set_many(
-                    targets
-                        .intervals()
-                        .iter()
-                        .flat_map(|&(c1, c2)| (c1..=c2).map(|c| (c, value))),
-                );
-                if !unhide_cols.is_empty() {
-                    for &(c1, c2) in targets.intervals() {
-                        sh.hidden_cols.remove_range(c1, c2);
-                    }
+            }
+            let sh = ctx.wb.sheet_mut(si);
+            sh.cols.set_many(
+                targets
+                    .intervals()
+                    .iter()
+                    .flat_map(|&(c1, c2)| (c1..=c2).map(|c| (c, value))),
+            );
+            if !unhide_cols.is_empty() {
+                for &(c1, c2) in targets.intervals() {
+                    sh.hidden_cols.remove_range(c1, c2);
                 }
-                sh.layout_dirty = true;
-                let mut sync_opt = None;
-                let meta_opt = if !diffs.is_empty() || !unhide_cols.is_empty() {
-                    if let Some(net) = ctx.net {
-                        let mut synced = layout_ok_before;
-                        if !unhide_cols.is_empty() {
-                            synced &= net.broadcast_sheet_meta(
-                                si,
-                                sheetcore::sync::SheetMetaKind::HiddenCols(
-                                    unhide_cols.iter().map(|&(c, _, _)| (c, false)).collect(),
-                                ),
-                            );
-                        }
-                        if !diffs.is_empty() {
-                            synced &= net.broadcast_sheet_meta(
-                                si,
-                                sheetcore::sync::SheetMetaKind::ColWidths(
-                                    diffs.iter().map(|&(c, _, _)| (c, value)).collect(),
-                                ),
-                            );
-                        }
-                        sync_opt = Some(synced);
-                    }
-                    Some(sheetcore::undo::MetaEdit {
-                        sheet: si,
-                        col_widths: diffs,
-                        hidden_cols: unhide_cols,
-                        ..Default::default()
-                    })
-                } else {
-                    ctx.wb.dirty = true;
-                    *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-                    None
-                };
-                *ctx.status = format!("列宽 {:.0} 像素", value);
-                (*ctx.sel, meta_opt, sync_opt)
+            }
+            sh.layout_dirty = true;
+            let meta_opt = if !diffs.is_empty() || !unhide_cols.is_empty() {
+                Some(sheetcore::undo::MetaEdit {
+                    sheet: si,
+                    col_widths: diffs,
+                    hidden_cols: unhide_cols,
+                    ..Default::default()
+                })
+            } else {
+                ctx.wb.dirty = true;
+                *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+                None
             };
-            if let Some(synced) = sync_opt {
-                host.mark_sheet_layout_synced(si, synced);
-            }
-            if let Some(edit) = meta_opt {
-                host.commit_meta_tx(
-                    "调整列宽",
-                    (si, sel.0, sel.1),
-                    edit,
-                    sheetcore::tx::RecalcScope::None,
-                    false,
-                    Vec::new(),
-                );
-            }
+            *ctx.status = format!("列宽 {:.0} 像素", value);
+            (*ctx.sel, meta_opt)
         } else {
             const MAX_COLLAB_ROW_META: usize = 100_000;
             let outcome = {
@@ -2362,28 +2327,7 @@ pub(crate) fn size_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
                         }
                     }
                     sh.layout_dirty = true;
-                    let mut sync_opt = None;
                     let meta_opt = if !diffs.is_empty() || !unhide_rows.is_empty() {
-                        if let Some(net) = ctx.net {
-                            let mut synced = layout_ok_before;
-                            if !unhide_rows.is_empty() {
-                                synced &= net.broadcast_sheet_meta(
-                                    si,
-                                    sheetcore::sync::SheetMetaKind::HiddenRows(
-                                        unhide_rows.iter().map(|&(r, _, _)| (r, false)).collect(),
-                                    ),
-                                );
-                            }
-                            if !diffs.is_empty() {
-                                synced &= net.broadcast_sheet_meta(
-                                    si,
-                                    sheetcore::sync::SheetMetaKind::RowHeights(
-                                        diffs.iter().map(|&(r, _, _)| (r, value)).collect(),
-                                    ),
-                                );
-                            }
-                            sync_opt = Some(synced);
-                        }
                         Some(sheetcore::undo::MetaEdit {
                             sheet: si,
                             row_heights: diffs,
@@ -2396,24 +2340,44 @@ pub(crate) fn size_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
                         None
                     };
                     *ctx.status = format!("行高 {:.0} 像素", value);
-                    Some((*ctx.sel, meta_opt, sync_opt))
+                    Some((*ctx.sel, meta_opt))
                 }
             };
-            let Some((sel, meta_opt, sync_opt)) = outcome else {
-                return;
-            };
-            if let Some(synced) = sync_opt {
-                host.mark_sheet_layout_synced(si, synced);
+            let Some(result) = outcome else { return; };
+            result
+        };
+        if let Some(edit) = meta_opt {
+            let mut updates = Vec::new();
+            if host.ctx_mut().net.is_some() {
+                use sheetcore::sync::SheetMetaKind;
+                let (unhide, sizes) = if is_col {
+                    (&edit.hidden_cols, &edit.col_widths)
+                } else {
+                    (&edit.hidden_rows_user, &edit.row_heights)
+                };
+                if !unhide.is_empty() {
+                    let items = unhide.iter().map(|&(i, _, after)| (i, after)).collect();
+                    updates.push(if is_col { SheetMetaKind::HiddenCols(items) } else { SheetMetaKind::HiddenRows(items) });
+                }
+                if !sizes.is_empty() {
+                    let items = sizes.iter().map(|&(i, _, _)| (i, value)).collect();
+                    updates.push(if is_col { SheetMetaKind::ColWidths(items) } else { SheetMetaKind::RowHeights(items) });
+                }
             }
-            if let Some(edit) = meta_opt {
-                host.commit_meta_tx(
-                    "调整行高",
-                    (si, sel.0, sel.1),
-                    edit,
-                    sheetcore::tx::RecalcScope::None,
-                    false,
-                    Vec::new(),
-                );
+            host.commit_meta_tx(
+                prot_label,
+                (si, sel.0, sel.1),
+                edit,
+                sheetcore::tx::RecalcScope::None,
+                false,
+                Vec::new(),
+            );
+            if !updates.is_empty() {
+                let mut synced = layout_ok_before;
+                for kind in updates {
+                    synced &= host.send_ordered_sheet_meta(si, kind);
+                }
+                host.mark_sheet_layout_synced(si, synced);
             }
         }
         if was_shared_only && host.is_delegated_collab_client() {

@@ -981,7 +981,7 @@ pub(crate) trait NoteDialogHost {
     ) -> Result<bool, String>;
 
     fn broadcast_thread_reply_meta(
-        &self,
+        &mut self,
         sheet: usize,
         r: u32,
         c: u32,
@@ -989,7 +989,7 @@ pub(crate) trait NoteDialogHost {
         entry: sheetcore::notes::ThreadEntry,
     ) -> bool;
     fn broadcast_comment_diffs(
-        &self,
+        &mut self,
         sheet: usize,
         notes: &[((u32, u32), Option<sheetcore::notes::Note>, Option<sheetcore::notes::Note>)],
         threads: &[(
@@ -1000,7 +1000,7 @@ pub(crate) trait NoteDialogHost {
     );
     #[allow(clippy::too_many_arguments)]
     fn broadcast_thread_change(
-        &self,
+        &mut self,
         sheet: usize,
         row: u32,
         col: u32,
@@ -1010,7 +1010,7 @@ pub(crate) trait NoteDialogHost {
         legacy_note: Option<&sheetcore::notes::Note>,
     );
     fn broadcast_note_meta(
-        &self,
+        &mut self,
         sheet: usize,
         r: u32,
         c: u32,
@@ -1571,7 +1571,7 @@ mod tests {
         }
 
         fn broadcast_thread_reply_meta(
-            &self,
+            &mut self,
             _sheet: usize,
             _r: u32,
             _c: u32,
@@ -1582,7 +1582,7 @@ mod tests {
         }
 
         fn broadcast_comment_diffs(
-            &self,
+            &mut self,
             _sheet: usize,
             _notes: &[((u32, u32), Option<sheetcore::notes::Note>, Option<sheetcore::notes::Note>)],
             _threads: &[(
@@ -1594,7 +1594,7 @@ mod tests {
         }
 
         fn broadcast_thread_change(
-            &self,
+            &mut self,
             _sheet: usize,
             _row: u32,
             _col: u32,
@@ -1606,7 +1606,7 @@ mod tests {
         }
 
         fn broadcast_note_meta(
-            &self,
+            &mut self,
             _sheet: usize,
             _r: u32,
             _c: u32,

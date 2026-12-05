@@ -1143,7 +1143,12 @@ impl SheetApp {
             req.content_cells = sparse_keys.clone();
         }
         dest_rows.append_content_rects(&mut req, c0, target_rect.3);
-        if needs_fmt {
+        // XMLSS clears the visible target before writing sparse source entries,
+        // so even a blank in the source removes old per-character formatting.
+        let change_runs = self.wb.sheet(si).rich.keys().any(|&(r, c)| {
+            (c0..=target_rect.3).contains(&c) && dest_rows.contains(r)
+        });
+        if needs_fmt || change_runs {
             req = req.with_format_cells();
         }
         if !self.preflight_paste_access(&req, label) {
@@ -1171,13 +1176,14 @@ impl SheetApp {
             };
             edit
         };
+        let room_original = self.room_paste_original(change_runs);
         let before_cow = use_cow.then(|| self.wb.sheet(si).clone());
         if let Some(edit) = &merge_edit {
             let Some(changes) = edit.apply(&mut self.wb.sheets, true) else {
                 self.status = "粘贴区域中的合并单元格相互冲突".into();
                 return true;
             };
-            if self.net.is_some() || self.doc.collab.room_lost {
+            if room_original.is_none() && in_room {
                 for (sheet, rect, on) in changes {
                     self.queue_or_broadcast_merge(sheet, rect, on);
                 }
@@ -1320,6 +1326,10 @@ impl SheetApp {
             }
         }
 
+        if let Some(original) = room_original {
+            self.submit_room_paste(original, false, false);
+            return true;
+        }
         self.editor.last_paste = None;
         if let Some(before_sheet) = before_cow {
             self.commit_cow_batch_tx(

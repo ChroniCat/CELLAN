@@ -17,12 +17,33 @@ fn dispatch_outbox_payload_to_net(
     match payload {
         OutboxPayload::Cells(ops) => net.broadcast_shared_ops(ops),
         OutboxPayload::Styles { sheet, items } => net.broadcast_style(sheet, items),
-        OutboxPayload::SheetMeta { sheet, kind } => {
-            let _ = net.broadcast_sheet_meta(sheet, kind);
-        }
+        OutboxPayload::SheetMeta { sheet, kind } => net.dispatch_outbox_meta(sheet, kind),
         OutboxPayload::Merge { sheet, rect, on } => net.broadcast_merge(sheet, rect, on),
     }
     Ok(())
+}
+
+impl crate::doc_session::DocCollabState {
+    /// A synchronous metadata write can be rejected immediately (for example,
+    /// a stale thread or a table filter). Preserve that decision, but never
+    /// let it overtake a previously committed, frame-budgeted edit.
+    pub(crate) fn send_ordered_sheet_meta(
+        &mut self,
+        doc_uid: u64,
+        net: &net::Net,
+        sheet: usize,
+        kind: sheetcore::sync::SheetMetaKind,
+    ) -> bool {
+        if self.room_lost || !net.is_live()
+            || (!net.hosting && self.outbox.waiting_for_welcome(&net.outbox_session_id()))
+        {
+            return false;
+        }
+        let report = drain_doc_collab_outbox(
+            doc_uid, &mut self.outbox, Some(net), self.room_lost, None, None,
+        );
+        !report.stopped_by_transport && report.remaining_ops == 0 && net.broadcast_sheet_meta(sheet, kind)
+    }
 }
 
 fn drain_doc_collab_outbox(
@@ -31,6 +52,7 @@ fn drain_doc_collab_outbox(
     net: Option<&net::Net>,
     room_lost: bool,
     budget: Option<usize>,
+    deadline: Option<std::time::Instant>,
 ) -> DrainStepReport {
     if outbox.is_empty() {
         return DrainStepReport::default();
@@ -50,7 +72,17 @@ fn drain_doc_collab_outbox(
         };
     }
     let session_id = net.outbox_session_id();
+    if !net.hosting && outbox.waiting_for_welcome(&session_id) {
+        return DrainStepReport {
+            remaining_ops: outbox.pending_ops(),
+            stopped_by_transport: true,
+            ..DrainStepReport::default()
+        };
+    }
     outbox.drain_matching(doc_uid, &session_id, budget, |payload| {
+        if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+            return Err(payload);
+        }
         dispatch_outbox_payload_to_net(net, payload)
     })
 }
@@ -59,7 +91,7 @@ fn drain_doc_collab_outbox(
 /// `Net::shutdown_after_flush_with_timeout` 的生产出口）：
 /// - 阶段 ①：排空当前 `(doc_uid, session_id)` 全部 `CollabOutbox` 未发送分片到 `Net`；
 /// - 阶段 ②：排空 `Net` 发送队列（dispatcher + per-peer socket writers）；
-/// - 阶段 ③：访客等待宿主确认（watermark ACK），与阶段 ② 共享每会话有界超时 `timeout`。
+/// - 阶段 ③：访客等待单元格水位和样式回执，三个阶段共享每会话有界超时 `timeout`。
 ///
 /// 超时、断线或宿主拒写均如实返回结构化 [`DeliveryFlushOutcome`]，绝不静默伪装成功。
 fn flush_and_shutdown_session_net(
@@ -91,20 +123,26 @@ fn flush_and_shutdown_session_net(
         .take_deny_baseline()
         .unwrap_or_else(|| net.write_deny_count());
 
-    let drain_report = drain_doc_collab_outbox(doc_uid, outbox, Some(&net), room_lost, None);
+    let drain_report = drain_doc_collab_outbox(
+        doc_uid, outbox, Some(&net), room_lost, None, started.checked_add(timeout),
+    );
     let unsent_ops = outbox.clear();
+    let remaining = timeout.saturating_sub(started.elapsed());
 
     let outcome = if room_lost || (drain_report.stopped_by_transport && unsent_ops > 0) {
         let rejected = net.write_deny_count() > baseline_deny;
+        let expired = !room_lost && net.is_live() && remaining.is_zero();
         net.shutdown();
         if rejected {
             DeliveryFlushOutcome::Rejected
+        } else if expired {
+            DeliveryFlushOutcome::TimedOut { remaining_ops: unsent_ops }
         } else {
             DeliveryFlushOutcome::Disconnected
         }
     } else {
         net.shutdown_after_flush_with_timeout(
-            timeout,
+            remaining,
             baseline_deny,
             drain_report.dispatched_ops.max(unsent_ops),
         )
@@ -184,6 +222,7 @@ impl SheetApp {
             self.net.as_ref(),
             self.doc.collab.room_lost,
             Some(COLLAB_OUTBOX_FRAME_BUDGET),
+            None,
         )
     }
 
@@ -194,6 +233,7 @@ impl SheetApp {
             &mut self.doc.collab.outbox,
             self.net.as_ref(),
             self.doc.collab.room_lost,
+            None,
             None,
         )
     }
@@ -1885,6 +1925,231 @@ mod collab_outbox_session_tests {
                 row + 1
             );
         }
+    }
+
+    #[test]
+    fn m5_audit_exit_budget_includes_unsent_outbox_chunks() {
+        let env = TestEnv::new("m5-audit-exit-deadline");
+        let (mut host, _guest) = sort_apps_with_baseline(&env, |_| {});
+        let session = host.net.as_ref().unwrap().outbox_session_id();
+        let op = host.doc.collab.peer.as_mut().unwrap().local_set_shared(0, 2, 3, &text("pending"));
+        host.doc.collab.outbox.enqueue_cells(host.doc_uid, &session, vec![op]);
+        let report = host.exit_collab_session_with_timeout(SessionExitReason::LeaveRoom, Duration::ZERO);
+        assert_eq!(report.outcome, DeliveryFlushOutcome::TimedOut { remaining_ops: 1 });
+        assert_eq!((report.drained_outbox_ops, report.remaining_outbox_ops), (0, 1));
+    }
+
+    #[test]
+    fn m5_audit_rejoin_deduplicates_then_restores_lamport_order() {
+        let env = TestEnv::new("m5-audit-rejoin-cell-order");
+        let (_host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+        let peer = guest.doc.collab.peer.as_mut().unwrap();
+        for r in (0..=sheetcore::sync::LIVE_OP_BATCH as u32).rev() {
+            peer.local_set_shared(0, r, 3, &text("first"));
+        }
+        peer.local_set_shared(0, 1, 3, &text("latest"));
+        guest.stash_own_ops_for_rejoin();
+        guest.stash_own_ops_for_rejoin();
+        let (_, ops) = guest.doc.collab.rejoin_outbox.as_ref().unwrap();
+        assert_eq!(ops.len(), sheetcore::sync::LIVE_OP_BATCH + 1);
+        assert!(ops.windows(2).all(|w| w[0].ts < w[1].ts));
+        assert_eq!(ops.last().unwrap().row, 1);
+    }
+
+    #[test]
+    fn m5_audit_reconnect_recovers_unsent_style_merge_and_meta_once() {
+        let env = TestEnv::new("m5-audit-rejoin-mixed");
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+        let old = guest.net.as_ref().unwrap().outbox_session_id();
+        let uid = guest.doc_uid;
+        let rect = (3, 5, 3, 6);
+        let mut style = sheetcore::style::CellStyle::default();
+        style.bold = true;
+        // Leave three non-cell chunks behind the frame budget at disconnect.
+        guest.doc.collab.outbox.enqueue_styles(uid, &old, 0, vec![(2, 5, style)]);
+        guest.enqueue_collab_merge(0, rect, true);
+        guest.enqueue_collab_sheet_meta(0, sheetcore::sync::SheetMetaKind::HiddenCols(vec![(8, true)]));
+        assert_eq!(guest.doc.collab.outbox.pending_ops(), 3);
+        guest.net.as_ref().unwrap().disconnect_socket_for_test();
+        until(&mut host, &mut guest, |_, g| g.doc.collab.room_lost);
+        until(&mut host, &mut guest, |_, g| {
+            g.doc.collab.joined_doc && !g.doc.collab.room_lost && !g.doc.collab.in_snapshot
+                && g.net.as_ref().unwrap().outbox_session_id() != old
+        });
+        let restored = |app: &SheetApp| {
+            let sh = app.wb.sheet(0);
+            app.wb.styles.get(sh.style_of(2, 5)).bold
+                && sh.merges.contains(&rect) && sh.hidden_cols.contains(&8)
+        };
+        assert!(restored(&guest), "local replay missing after reconnect: {}", guest.status);
+        until(&mut host, &mut guest, |h, _| restored(h));
+        assert!(guest.doc.collab.outbox.is_empty());
+        assert!(guest.doc.collab.rejoin_style_outbox.is_empty());
+        assert!(guest.doc.collab.rejoin_merge_outbox.is_empty());
+        assert!(guest.doc.collab.outbox.take_rejoin_meta().is_empty());
+    }
+
+    fn stage_guest_tail(guest: &mut SheetApp, cells: &[(u32, u32, &str)]) {
+        let session = guest.net.as_ref().unwrap().outbox_session_id();
+        let mut ops = Vec::new();
+        for &(r, c, value) in cells {
+            guest.wb.sheets[0].set(r, c, text(value));
+            ops.push(guest.doc.collab.peer.as_mut().unwrap().local_set_shared(0, r, c, &text(value)));
+        }
+        guest.doc.collab.outbox.enqueue_cells(guest.doc_uid, &session, ops);
+    }
+
+    #[test]
+    fn m5_audit_remote_axis_move_preserves_pending_guest_input() {
+        let env = TestEnv::new("m5-audit-remote-axis");
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+        stage_guest_tail(&mut guest, &[(0, 4, "follow")]);
+        assert!(host.move_axis_headers(true, 0, 1, 3), "{}", host.status);
+        until(&mut host, &mut guest, |_, g| g.doc.collab.shift_intro.applied_seq > 0);
+        assert_eq!(guest.wb.sheet(0).value(2, 4), Value::Text("follow".into()));
+        assert_eq!(guest.drain_collab_outbox_all().dispatched_ops, 1);
+        until(&mut host, &mut guest, |h, _| h.wb.sheet(0).value(2, 4) == Value::Text("follow".into()));
+        assert_eq!(host.wb.sheet(0).value(0, 4), Value::Empty);
+    }
+
+    #[test]
+    fn m5_audit_remote_partial_shift_archives_only_intersecting_guest_inputs() {
+        let env = TestEnv::new("m5-audit-remote-partial");
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+        stage_guest_tail(&mut guest, &[(41, 0, "conflict"), (41, 3, "safe")]);
+        host.sel = (1, 0);
+        host.sel_end = host.sel;
+        host.shift_cells(true, false);
+        until(&mut host, &mut guest, |_, g| !g.doc.collab.cancelled_offline_drafts.is_empty());
+        until(&mut host, &mut guest, |h, g| {
+            g.doc.collab.joined_doc && !g.doc.collab.room_lost && !g.doc.collab.in_snapshot
+                && h.wb.sheet(0).value(41, 3) == Value::Text("safe".into())
+        });
+        assert_eq!(guest.doc.collab.cancelled_offline_drafts.len(), 1);
+        let draft = &guest.doc.collab.cancelled_offline_drafts[0];
+        assert_eq!((draft.row, draft.col), (41, 0));
+        assert!(guest.export_cancelled_offline_drafts_tsv().contains("conflict"));
+        for app in [&host, &guest] {
+            assert_eq!(app.wb.sheet(0).value(41, 0), Value::Empty);
+            assert_eq!(app.wb.sheet(0).value(41, 3), Value::Text("safe".into()));
+        }
+    }
+
+    #[test]
+    fn m5_audit_remote_insert_rebases_unsubmitted_guest_tail_once() {
+        let env = TestEnv::new("m5-audit-remote-insert");
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+        let rows = COLLAB_OUTBOX_FRAME_BUDGET as u32 + 1;
+        run_large_replace_leaving_outbox_pending(&mut guest, &mut host, rows, "moved");
+        // Isolate the unsent UI tail. The preceding batch is already authoritative.
+        until(&mut host, &mut guest, |h, _| h.wb.sheet(0).value(rows - 2, 2) == Value::Text("moved".into()));
+        let mut style = sheetcore::style::CellStyle::default();
+        style.bold = true;
+        guest.enqueue_collab_styles(0, vec![(rows - 1, 2, style)]);
+        guest.enqueue_collab_merge(0, (3, 6, 3, 7), true);
+        guest.enqueue_collab_sheet_meta(0, sheetcore::sync::SheetMetaKind::HiddenRows(vec![(5, true)]));
+        host.structural(sheetcore::structural::Structural::InsertRows { at: 0, n: 1 });
+        until(&mut host, &mut guest, |_, g| g.wb.sheet(0).value(1, 0) == Value::Number(2.));
+        assert_eq!(guest.wb.sheet(0).value(rows, 2), Value::Text("moved".into()));
+        assert_eq!(guest.drain_collab_outbox_all().dispatched_ops, 4);
+        until(&mut host, &mut guest, |h, _| !h.wb.sheet(0).hidden_rows_user.is_empty());
+        let sh = host.wb.sheet(0);
+        assert_eq!(sh.value(rows, 2), Value::Text("moved".into()));
+        assert!(host.wb.styles.get(sh.style_of(rows, 2)).bold);
+        assert!(!host.wb.styles.get(sh.style_of(rows - 1, 2)).bold);
+        assert!(sh.merges.contains(&(4, 6, 4, 7)));
+        assert!(sh.hidden_rows_user.contains(&6));
+    }
+
+    #[test]
+    fn m5_audit_replace_then_insert_preserves_queued_tail() {
+        let env = TestEnv::new("m5-audit-replace-insert");
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+        let rows = COLLAB_OUTBOX_FRAME_BUDGET as u32 + 1;
+        run_large_replace_leaving_outbox_pending(&mut host, &mut guest, rows, "moved");
+        host.structural(sheetcore::structural::Structural::InsertRows { at: 0, n: 1 });
+        assert_eq!(host.wb.sheet(0).value(rows, 2), Value::Text("moved".into()), "{}", host.status);
+        host.drain_collab_outbox_all();
+        until(&mut host, &mut guest, |_, g| g.wb.sheet(0).value(1, 0) == Value::Number(2.));
+        assert_eq!(guest.wb.sheet(0).value(rows, 2), Value::Text("moved".into()));
+        assert_eq!(guest.wb.sheet(0).value(0, 2), Value::Empty);
+    }
+
+    #[test]
+    fn m5_audit_new_comment_cannot_overtake_pending_note_metadata() {
+        use sheetcore::model::CellRef;
+        use sheetcore::sync::SheetMetaKind;
+
+        let env = TestEnv::new("m5-audit-comment-fifo");
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+        let session = host.net.as_ref().unwrap().outbox_session_id();
+        for (row, as_thread) in [(2, false), (3, true)] {
+            // An earlier paste has changed the local legacy note, but its chunk
+            // still sits behind the frame budget when the next edit arrives.
+            let key = CellRef::new(row, 4);
+            let old = sheetcore::notes::Note {
+                r: row, c: 4, author: "Alice".into(), text: "pending".into(),
+            };
+            host.wb.sheet_mut(0).notes.insert(key, old.clone());
+            host.doc.collab.outbox.enqueue_sheet_meta(host.doc_uid, &session, 0, SheetMetaKind::Note {
+                row, col: 4, author: old.author, text: Some(old.text),
+            });
+            assert_eq!(host.doc.collab.outbox.pending_ops(), 1);
+            assert_eq!(host.set_comment_cell(0, row, 4, "latest", Some("Alice"), as_thread), Ok(true));
+            assert!(host.doc.collab.outbox.is_empty());
+        }
+        // Wait for a later marker so a stale note cannot arrive after the assertion.
+        host.enqueue_collab_sheet_meta(0, SheetMetaKind::HiddenCols(vec![(9, true)]));
+        until(&mut host, &mut guest, |_, g| g.wb.sheet(0).hidden_cols.contains(&9));
+        let remote = guest.wb.sheet(0);
+        assert_eq!(remote.notes[&CellRef::new(2, 4)].text, "latest");
+        let key = CellRef::new(3, 4);
+        assert_eq!(remote.threads[&key].entries[0].text, "latest");
+        assert_eq!(remote.threads.get(&key), host.wb.sheet(0).threads.get(&key));
+    }
+
+    #[test]
+    fn m5_audit_rejected_sheet_meta_never_reports_delivered() {
+        let env = TestEnv::new("m5-audit-outbox-meta");
+        let (mut host, _guest) = sort_apps_with_baseline(&env, |_| {});
+        let invalid = sheetcore::sync::SheetMetaKind::ColWidths(vec![(0, 4097.)]);
+        assert!(!invalid.valid(0));
+        host.enqueue_collab_sheet_meta(0, invalid);
+        let report = host.exit_collab_session(SessionExitReason::LeaveRoom);
+        assert_eq!(report.outcome, DeliveryFlushOutcome::Rejected, "{report:?}");
+    }
+
+    #[test]
+    fn m5_audit_guest_style_only_exit_waits_for_host_rejection() {
+        let env = TestEnv::new("m5-audit-guest-style-deny");
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+        host.sel = (1, 1);
+        host.sel_end = host.sel;
+        host.begin_edit(None);
+        until(&mut host, &mut guest, |_, g| g.lock_holder_on(0, 1, 1).is_some());
+        guest.enqueue_collab_styles(0, vec![(1, 1, Default::default())]);
+        let report = guest.exit_collab_session(SessionExitReason::LeaveRoom);
+        assert_eq!(report.outcome, DeliveryFlushOutcome::Rejected, "{report:?}");
+    }
+
+    #[test]
+    fn m5_audit_guest_rejection_does_not_cancel_later_valid_batches() {
+        let env = TestEnv::new("m5-audit-guest-deny-prefix");
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+        host.sel = (1, 1);
+        host.sel_end = host.sel;
+        host.begin_edit(None);
+        until(&mut host, &mut guest, |_, g| g.lock_holder_on(0, 1, 1).is_some());
+        guest.enqueue_collab_cell_ops(&[(0, 1, 1)]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while guest.net.as_ref().unwrap().write_deny_count() == 0 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        run_large_replace_leaving_outbox_pending(&mut guest, &mut host, 10_000, "valid");
+        let report = guest.exit_collab_session(SessionExitReason::LeaveRoom);
+        assert_eq!(report.outcome, DeliveryFlushOutcome::Rejected, "{report:?}");
+        wait_peer_all_replaced("after rejection", &mut host, 10_000, "valid");
     }
 
     #[test]

@@ -6805,7 +6805,7 @@ fn source_formula_digest(sheet: &Sheet, rect: Region) -> u64 {
     hasher.finish()
 }
 
-fn rect_overlaps(a: Region, b: Region) -> bool {
+pub(crate) fn rect_overlaps(a: Region, b: Region) -> bool {
     a.0 <= b.2 && b.0 <= a.2 && a.1 <= b.3 && b.1 <= a.3
 }
 

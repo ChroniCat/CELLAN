@@ -1290,6 +1290,10 @@ struct SheetApp {
 }
 
 impl structural_ops::StructuralOpsHost for SheetApp {
+    fn flush_before_ordered_change(&mut self) -> bool {
+        self.flush_before_ordered_change().is_ok()
+    }
+
     fn ctx_mut(&mut self) -> structural_ops::StructuralOpsCtx<'_> {
         structural_ops::StructuralOpsCtx {
             wb: &mut self.wb,
@@ -1996,21 +2000,6 @@ impl fill_ops::FillOpHost for SheetApp {
             recalc,
             invalidate_render_caches,
         )
-    }
-
-    fn finish_fill_post_mutation(
-        &mut self,
-        recalc: sheetcore::tx::RecalcScope,
-        invalidate_render_caches: bool,
-    ) {
-        SheetApp::finish_post_mutation_effects(
-            self,
-            &recalc,
-            matches!(recalc, sheetcore::tx::RecalcScope::Full),
-            invalidate_render_caches,
-            false,
-            None,
-        );
     }
 
     fn commit_structure_tx(
@@ -3640,13 +3629,9 @@ impl SheetApp {
     fn lock_holder_on(&self, sheet: usize, row: u32, col: u32) -> Option<String> {
         // 离线时也认本地租约表：表里已有他人持有时，不能因为暂时没连网就放行
         let site = self.net.as_ref().map(|n| n.site).unwrap_or(0);
-        if self.doc.collab.locks.is_locked_by_other(sheet, row, col, site) {
-            self.doc.collab.locks
-                .holder(sheet, row, col)
-                .map(|h| h.name.clone())
-        } else {
-            None
-        }
+        self.doc.collab.locks
+            .holder_other(sheet, row, col, site, self.lock_now())
+            .map(|h| h.name.clone())
     }
 
     /// 开始编辑：没联网直接开；联网先申请租约，批准后才开
@@ -8749,13 +8734,13 @@ impl SheetApp {
     }
 
     fn broadcast_note_meta(
-        &self,
+        &mut self,
         sheet: usize,
         r: u32,
         c: u32,
         note: Option<&sheetcore::notes::Note>,
     ) -> bool {
-        let Some(net) = self.net.as_ref() else { return true };
+        if self.net.is_none() { return true; }
         let kind = match note {
             Some(n) => sheetcore::sync::SheetMetaKind::Note {
                 row: r,
@@ -8770,19 +8755,19 @@ impl SheetApp {
                 text: None,
             },
         };
-        net.broadcast_sheet_meta(sheet, kind)
+        self.send_ordered_sheet_meta(sheet, kind)
     }
 
     #[cfg(test)]
     fn broadcast_thread_meta(
-        &self,
+        &mut self,
         sheet: usize,
         r: u32,
         c: u32,
         thread: Option<&sheetcore::notes::ThreadedComment>,
     ) -> bool {
-        let Some(net) = self.net.as_ref() else { return true };
-        net.broadcast_sheet_meta(
+        if self.net.is_none() { return true; }
+        self.send_ordered_sheet_meta(
             sheet,
             sheetcore::sync::SheetMetaKind::Thread {
                 row: r,
@@ -8793,15 +8778,14 @@ impl SheetApp {
     }
 
     fn broadcast_thread_reply_meta(
-        &self,
+        &mut self,
         sheet: usize,
         r: u32,
         c: u32,
         seed_root: Option<sheetcore::notes::ThreadEntry>,
         entry: sheetcore::notes::ThreadEntry,
     ) -> bool {
-        let Some(net) = self.net.as_ref() else { return true };
-        net.broadcast_sheet_meta(
+        self.send_ordered_sheet_meta(
             sheet,
             sheetcore::sync::SheetMetaKind::ThreadReply {
                 row: r,
@@ -8813,15 +8797,14 @@ impl SheetApp {
     }
 
     fn broadcast_thread_resolve_meta(
-        &self,
+        &mut self,
         sheet: usize,
         r: u32,
         c: u32,
         seed_root: Option<sheetcore::notes::ThreadEntry>,
         resolved: bool,
     ) -> bool {
-        let Some(net) = self.net.as_ref() else { return true };
-        net.broadcast_sheet_meta(
+        self.send_ordered_sheet_meta(
             sheet,
             sheetcore::sync::SheetMetaKind::ThreadResolve {
                 row: r,
@@ -10255,7 +10238,7 @@ impl note_editor_dialog::NoteDialogHost for SheetApp {
     }
 
     fn broadcast_thread_reply_meta(
-        &self,
+        &mut self,
         sheet: usize,
         r: u32,
         c: u32,
@@ -10266,7 +10249,7 @@ impl note_editor_dialog::NoteDialogHost for SheetApp {
     }
 
     fn broadcast_comment_diffs(
-        &self,
+        &mut self,
         sheet: usize,
         notes: &[((u32, u32), Option<sheetcore::notes::Note>, Option<sheetcore::notes::Note>)],
         threads: &[(
@@ -10279,7 +10262,7 @@ impl note_editor_dialog::NoteDialogHost for SheetApp {
     }
 
     fn broadcast_thread_change(
-        &self,
+        &mut self,
         sheet: usize,
         row: u32,
         col: u32,
@@ -10301,7 +10284,7 @@ impl note_editor_dialog::NoteDialogHost for SheetApp {
     }
 
     fn broadcast_note_meta(
-        &self,
+        &mut self,
         sheet: usize,
         r: u32,
         c: u32,
@@ -12451,6 +12434,14 @@ impl eframe::App for SheetApp {
 }
 
 impl frame_pipeline::FramePipelineHost for SheetApp {
+    fn commit_probe_cell(&mut self, r: u32, c: u32, cell: Cell) -> bool {
+        use sheetcore::tx::{CellBatchIntent, CellWrite};
+        let si = self.sheet_idx;
+        let intent = CellBatchIntent::new(si, vec![CellWrite::cell(r, c, cell)]);
+        self.execute_cell_batch_edit(intent, "写入单元格", (si, r, c))
+            .is_ok_and(|outcome| outcome.entry_id != 0 && self.net.is_some() && self.doc.collab.peer.is_some())
+    }
+
     fn ctx(&self) -> frame_pipeline::FramePipelineRef<'_> {
         frame_pipeline::FramePipelineRef {
             wb: &self.wb,
@@ -13030,7 +13021,7 @@ impl find_replace::FindReplaceHost for SheetApp {
     }
 
     fn broadcast_thread_change(
-        &self,
+        &mut self,
         sheet: usize,
         row: u32,
         col: u32,
@@ -13052,7 +13043,7 @@ impl find_replace::FindReplaceHost for SheetApp {
     }
 
     fn broadcast_note_meta(
-        &self,
+        &mut self,
         sheet: usize,
         r: u32,
         c: u32,
@@ -13153,6 +13144,10 @@ fn plain_path(p: &std::path::Path) -> std::path::PathBuf {
 }
 
 impl small_dialogs::cell_sheet::CellSheetHost for SheetApp {
+    fn send_ordered_sheet_meta(&mut self, si: usize, kind: sheetcore::sync::SheetMetaKind) -> bool {
+        SheetApp::send_ordered_sheet_meta(self, si, kind)
+    }
+
     fn ctx_mut(&mut self) -> small_dialogs::cell_sheet::CellSheetCtx<'_> {
         small_dialogs::cell_sheet::CellSheetCtx {
             wb: &mut self.wb,

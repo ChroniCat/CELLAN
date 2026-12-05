@@ -20,15 +20,17 @@ struct CommitGuard {
     doc_uid: u64,
     sheet: usize,
     sheet_identity: Option<u64>,
+    coordinate_revision: Option<u64>,
     planned_sheet_name: Option<String>,
 }
 
 impl CommitGuard {
-    fn for_live_sheet(doc_uid: u64, sheet: usize, sheet_identity: u64) -> Self {
+    fn for_live_sheet(doc_uid: u64, sheet: usize, live: &sheetcore::Sheet) -> Self {
         Self {
             doc_uid,
             sheet,
-            sheet_identity: Some(sheet_identity),
+            sheet_identity: Some(live.identity),
+            coordinate_revision: Some(live.coordinate_revision()),
             planned_sheet_name: None,
         }
     }
@@ -38,6 +40,7 @@ impl CommitGuard {
             doc_uid,
             sheet,
             sheet_identity: None,
+            coordinate_revision: None,
             planned_sheet_name: Some(planned_sheet_name),
         }
     }
@@ -48,7 +51,7 @@ impl CommitGuard {
         }
         let live = app.wb.sheets.get(self.sheet).ok_or(TxError::InvalidSheet)?;
         if let Some(expected_id) = self.sheet_identity {
-            if live.identity != expected_id {
+            if live.identity != expected_id || self.coordinate_revision != Some(live.coordinate_revision()) {
                 return Err(TxError::InvalidSheet);
             }
         } else if let Some(expected_name) = &self.planned_sheet_name
@@ -244,6 +247,20 @@ pub(crate) struct TxBatchOutcome {
 }
 
 impl SheetApp {
+    /// Structural and room operations bypass the frame-budgeted queue. Put all
+    /// older coordinates on the same network FIFO before changing their meaning.
+    pub(crate) fn flush_before_ordered_change(&mut self) -> Result<(), String> {
+        if self.doc.collab.outbox.is_empty() {
+            return Ok(());
+        }
+        let report = self.drain_collab_outbox_all();
+        if report.stopped_by_transport || report.remaining_ops != 0 {
+            self.status = "前一批协作编辑尚未发出，请恢复连接后重试".into();
+            return Err(self.status.clone());
+        }
+        Ok(())
+    }
+
     /// Invalidate all coordinate-, layout-, conditional-format-, validation-,
     /// formula-bar-, and print-preview render caches after a workbook mutation.
     pub(crate) fn invalidate_render_and_layout_caches(&mut self) {
@@ -357,6 +374,11 @@ impl SheetApp {
         focus: (usize, u32, u32),
         structural_recalc: Option<StructuralRecalc>,
     ) -> Result<(u64, TxEffects), TxError> {
+        // The generic intent API must not turn a cell batch into a structural
+        // transaction without write access checks or outbound synchronization.
+        if let TxIntent::CellBatch(batch) = intent {
+            return self.execute_cell_batch_tx_opts(batch, label, focus, false, true);
+        }
         let is_sheet_tab = matches!(intent, TxIntent::SheetTab(_));
         let is_cell_shift = matches!(
             intent,
@@ -529,24 +551,26 @@ impl SheetApp {
         //    - Added/modified rich runs (`after_runs.is_some()`) have no standalone cell-op wire
         //      channel (live rooms sync them via RoomTx/ConditionalPastePatch); surface explicit
         //      status when connected instead of silently dropping `rich`.
-        let mut extra_cells: Vec<(usize, u32, u32)> = Vec::new();
-        for &coord in overwritten_spills {
-            if !cells.contains(&coord) && !extra_cells.contains(&coord) {
-                extra_cells.push(coord);
-            }
-        }
+        let mut extra_cells = overwritten_spills.clone();
         let mut has_rich_run_additions = false;
         for rd in rich {
             let coord = (rd.sheet, rd.row, rd.col);
             let needs_cell_op = rd.after_runs.is_none()
                 || rd.before_cell.value != rd.after_cell.value
                 || rd.before_cell.formula != rd.after_cell.formula;
-            if needs_cell_op && !cells.contains(&coord) && !extra_cells.contains(&coord) {
+            if needs_cell_op {
                 extra_cells.push(coord);
             }
             if rd.after_runs.is_some() {
                 has_rich_run_additions = true;
             }
+        }
+        if !extra_cells.is_empty() {
+            // Keep the first occurrence in commit order without searching a
+            // million-cell paste once per stripped rich run or overwritten tail.
+            let mut missing: std::collections::HashSet<_> = extra_cells.iter().copied().collect();
+            for coord in cells { missing.remove(coord); }
+            extra_cells.retain(|coord| missing.remove(coord));
         }
         if !cells.is_empty() {
             self.enqueue_collab_cell_ops(cells);
@@ -870,6 +894,9 @@ impl SheetApp {
         label: &str,
         op: Option<ProtOp>,
     ) -> Result<(), TxError> {
+        if keys.iter().any(|&(r, c)| r >= sheetcore::sync::MAX_ROWS || c >= sheetcore::sync::MAX_COLS) {
+            return Err(TxError::InvalidCellCoord);
+        }
         if self.write_preflight_on_op(sheet, keys, label, op) {
             Ok(())
         } else {
@@ -921,17 +948,58 @@ impl SheetApp {
         }
         if !self.doc.collab.locks.is_empty() {
             let site = self.net.as_ref().map(|n| n.site).unwrap_or(0);
-            if let Some(((_, r, c), holder)) = self.doc.collab.locks.iter().find(|&((sh, r, c), h)| {
-                sh == sheet
-                    && r >= norm.0
-                    && r <= norm.2
-                    && c >= norm.1
-                    && c <= norm.3
-                    && h.site != site
-            }) {
+            if let Some(((r, c), holder)) = self.doc.collab.locks.conflicts_rect(
+                sheet, norm.0, norm.1, norm.2, norm.3, site, self.lock_now(),
+            ) {
                 let name = holder.name.clone();
                 self.status = format!("{name} 正在编辑 {}，不能{label}", sheetcore::cell_name(r, c));
                 return Err(TxError::CollabRejected);
+            }
+        }
+        Ok(())
+    }
+
+    /// Pivot output is read-only. CSE arrays are indivisible. Count only the distinct requested points
+    /// outside the rectangle union; never expand a whole column to coordinates.
+    fn check_content_coverage(
+        &mut self, sheet: usize, points: &[(u32, u32)], rects: &[crate::grid::CellRect], label: &str,
+    ) -> Result<(), TxError> {
+        use crate::grid::{normalize_cell_rect, rect_contains_cell, subtract_rect_from_all};
+        if points.is_empty() && rects.is_empty() {
+            return Ok(());
+        }
+        let pivots = self.excluded_pivot_rects_on_sheet(sheet);
+        if !pivots.is_empty()
+            && (points.iter().any(|&key| pivots.iter().any(|&p| rect_contains_cell(p, key)))
+                || rects.iter().any(|&(r, c, bottom, right)| {
+                    let rect = normalize_cell_rect((r, c), (bottom, right));
+                    pivots.iter().any(|&p| crate::pivot_ui::rect_overlaps(p, rect))
+                }))
+        {
+            self.status = format!("不能修改数据透视表结果，不能{label}");
+            return Err(TxError::WriteBlocked);
+        }
+        for &(_, array) in &self.wb.sheet(sheet).arrays {
+            let mut gaps = vec![array];
+            for &(r, c, bottom, right) in rects {
+                let rect = normalize_cell_rect((r, c), (bottom, right));
+                if rect.2 < array.0 || rect.0 > array.2 || rect.3 < array.1 || rect.1 > array.3 {
+                    continue;
+                }
+                gaps = subtract_rect_from_all(&gaps, rect);
+                if gaps.is_empty() { break; }
+            }
+            if gaps.is_empty() { continue; }
+            let remaining: u64 = gaps.iter().map(|&(r, c, b, d)| {
+                u64::from(b - r + 1) * u64::from(d - c + 1)
+            }).sum();
+            let covered = points.iter().copied()
+                .filter(|&pos| rect_contains_cell(array, pos)
+                    && gaps.iter().any(|&rect| rect_contains_cell(rect, pos)))
+                .collect::<std::collections::HashSet<_>>().len() as u64;
+            if covered != remaining && (covered != 0 || gaps.as_slice() != [array]) {
+                self.status = format!("不能只修改数组公式的一部分，不能{label}");
+                return Err(TxError::WriteBlocked);
             }
         }
         Ok(())
@@ -956,6 +1024,11 @@ impl SheetApp {
         if req.is_empty() {
             return Ok(());
         }
+        self.check_content_coverage(req.sheet, &req.content_cells, &req.content_rects, label)?;
+        self.check_content_coverage(
+            req.source_clear_sheet.unwrap_or(req.sheet), &req.source_clear_cells,
+            &req.source_clear_rects, label,
+        )?;
 
         // 1. Target content writes (sparse coords + unexpanded rects).
         if !req.content_cells.is_empty() {
@@ -1061,7 +1134,7 @@ impl SheetApp {
         let existing_sheet = sheet < self.wb.sheets.len();
         let guard = if existing_sheet {
             WorkbookTx::preflight(&self.wb, &tx)?;
-            CommitGuard::for_live_sheet(self.doc_uid, sheet, self.wb.sheets[sheet].identity)
+            CommitGuard::for_live_sheet(self.doc_uid, sheet, &self.wb.sheets[sheet])
         } else {
             let tabs = planned_tabs.ok_or(TxError::InvalidSheet)?;
             WorkbookTx::preflight(tabs, &tx)?;
@@ -1572,6 +1645,14 @@ impl SheetApp {
         commit_seq
     }
 
+    /// For callers that must decide whether to roll back from a synchronous
+    /// host response. Fire-and-forget edits use `enqueue_collab_sheet_meta`.
+    pub(crate) fn send_ordered_sheet_meta(&mut self, sheet: usize, kind: SheetMetaKind) -> bool {
+        let uid = self.doc_uid;
+        let Some(net) = self.net.as_ref() else { return true };
+        self.doc.collab.send_ordered_sheet_meta(uid, net, sheet, kind)
+    }
+
     /// Commit-time FIFO enqueue for sheet metadata updates bound to `(doc_uid, session_id)`.
     pub(crate) fn enqueue_collab_sheet_meta(
         &mut self,
@@ -1740,14 +1821,9 @@ impl SheetApp {
                 drop_on_err(large, before, sheets, history);
                 return Err(TxError::InvalidSheet);
             };
-            guards.push(CommitGuard::for_live_sheet(self.doc_uid, si, live_sh.identity));
+            guards.push(CommitGuard::for_live_sheet(self.doc_uid, si, live_sh));
             if keys.is_empty() {
                 continue;
-            }
-            if self.keys_overlap_any_pivot(si, keys) {
-                self.status = "全部替换命中的数据透视表单元格不可修改，请缩小替换范围".into();
-                drop_on_err(large, before, sheets, history);
-                return Err(TxError::WriteBlocked);
             }
             let mut req = AccessRequirements::for_sheet(si);
             req.content_cells.extend_from_slice(keys);
@@ -1801,6 +1877,15 @@ impl SheetApp {
             return Err(TxError::InvalidSheet);
         }
 
+        // There is no safe "history-less" write mode for local replacements.
+        // Reject incomplete or inconsistent plans before touching any sheet.
+        let target_count: usize = prepared.sheets.values().map(|(_, keys)| keys.len()).sum();
+        if target_count != prepared.changes
+            || prepared.history.is_some() != (target_count != 0)
+        {
+            self.status = "替换计划与历史记录不一致，已取消操作".into();
+            return Err(TxError::WriteBlocked);
+        }
         let mut all_keys = Vec::with_capacity(prepared.changes);
         let mut rich_notes = sheetcore::undo::NoteUndoEdit::default();
         for (&si, (staged, keys)) in &mut prepared.sheets {
@@ -1808,6 +1893,18 @@ impl SheetApp {
             let before_rich = crate::fill_ops::capture_rich_before_coords(sh, keys);
             if prepared.large {
                 sh.take_row_changes(staged);
+                // Installing staged column pages bypasses Sheet::set. Retire
+                // only successfully replaced anchors, after rebase has restored
+                // any concurrent edits and marked literal blockers as authored.
+                if !sh.dynamic_formula_declarations().is_empty() {
+                    for &(r, c) in keys.iter() {
+                        if sh.is_declared_dynamic_formula(r, c)
+                            && prepared.before.sheet(si).formula_of(r, c) != sh.formula_of(r, c)
+                        {
+                            sh.set_dynamic_formula_declaration(r, c, false);
+                        }
+                    }
+                }
                 if !sh.rich.is_empty() {
                     for &pos in keys.iter() {
                         let keep_rich = sh.rich.get(&pos).is_some_and(|runs| {

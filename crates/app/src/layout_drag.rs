@@ -268,14 +268,14 @@ impl SheetApp {
                 }
                 sh.layout_dirty = true;
             }
-            if let Some(net) = &self.net {
+            if self.net.is_some() {
                 let changes = to_hide.iter().map(|&i| (i, true)).collect();
                 let kind = if columns {
                     SheetMetaKind::HiddenCols(changes)
                 } else {
                     SheetMetaKind::HiddenRows(changes)
                 };
-                let synced = net.broadcast_sheet_meta(si, kind);
+                let synced = self.send_ordered_sheet_meta(si, kind);
                 self.mark_sheet_layout_synced(si, synced && layout_ok_before);
             }
             let mut edit = MetaEdit {
@@ -359,7 +359,7 @@ impl SheetApp {
             sh.layout_dirty = true;
             (diffs, unhide_diffs)
         };
-        if let Some(net) = &self.net {
+        if self.net.is_some() {
             let mut synced = layout_ok_before;
             if !unhide_diffs.is_empty() {
                 let changes = unhide_diffs.iter().map(|&(i, _, _)| (i, false)).collect();
@@ -368,7 +368,7 @@ impl SheetApp {
                 } else {
                     SheetMetaKind::HiddenRows(changes)
                 };
-                synced &= net.broadcast_sheet_meta(si, kind);
+                synced &= self.send_ordered_sheet_meta(si, kind);
             }
             if !diffs.is_empty() {
                 let sizes = diffs.iter().map(|&(i, _, _)| (i, size)).collect();
@@ -377,7 +377,7 @@ impl SheetApp {
                 } else {
                     SheetMetaKind::RowHeights(sizes)
                 };
-                synced &= net.broadcast_sheet_meta(si, kind);
+                synced &= self.send_ordered_sheet_meta(si, kind);
             }
             self.mark_sheet_layout_synced(si, synced);
         }

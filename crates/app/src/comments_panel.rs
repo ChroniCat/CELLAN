@@ -500,16 +500,19 @@ impl SheetApp {
     }
 
     pub(super) fn broadcast_thread_change(
-        &self, sheet: usize, row: u32, col: u32, before: Option<&ThreadedComment>,
+        &mut self, sheet: usize, row: u32, col: u32, before: Option<&ThreadedComment>,
         after: Option<&ThreadedComment>, before_note: Option<&Note>, legacy_note: Option<&Note>,
     ) -> bool {
-        self.net.as_ref().is_none_or(|net| net.broadcast_sheet_meta(sheet, sheetcore::sync::SheetMetaKind::ThreadChange {
-            row, col, before: before.cloned(), after: after.cloned(), before_note: before.is_none().then(|| before_note.cloned()).flatten(), legacy_note: legacy_note.cloned(),
-        }))
+        if self.net.is_none() { return true; }
+        self.send_ordered_sheet_meta(sheet, sheetcore::sync::SheetMetaKind::ThreadChange {
+            row, col, before: before.cloned(), after: after.cloned(),
+            before_note: before.is_none().then(|| before_note.cloned()).flatten(),
+            legacy_note: legacy_note.cloned(),
+        })
     }
 
     pub(super) fn broadcast_comment_diffs(
-        &self, sheet: usize, notes: &[((u32, u32), Option<Note>, Option<Note>)],
+        &mut self, sheet: usize, notes: &[((u32, u32), Option<Note>, Option<Note>)],
         threads: &[((u32, u32), Option<ThreadedComment>, Option<ThreadedComment>)],
     ) {
         if self.net.is_none() { return; }

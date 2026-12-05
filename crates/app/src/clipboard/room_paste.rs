@@ -171,6 +171,10 @@ impl SheetApp {
             self.status = "编辑已排队，连接恢复后将由宿主核对并提交".into();
             State::Waiting
         } else {
+            if self.flush_before_ordered_change().is_err() {
+                return false;
+            }
+            let Some(net) = &self.net else { return false; };
             if let Err(reason) = net.request_room_tx(id, phase, patch.clone()) {
                 self.status = reason;
                 return false;
@@ -249,6 +253,11 @@ impl SheetApp {
         {
             return;
         }
+        if self.flush_before_ordered_change().is_err() {
+            return;
+        }
+        let Some(net) = &self.net else { return; };
+        let Some(q) = self.doc.collab.shift_intro.conditional_queue.front() else { return; };
         let current = self.current_outbox_coord();
         let history_ok = q.phase == CellShiftPhase::Forward
             || self

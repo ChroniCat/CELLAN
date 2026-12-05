@@ -1010,10 +1010,13 @@ impl TxCommit {
     pub fn from_delta(
         label: impl Into<String>,
         focus: (usize, u32, u32),
-        delta: TxDelta,
+        mut delta: TxDelta,
         effects: TxEffects,
         by_site: u32,
     ) -> Self {
+        if let TxDelta::CellBatch { overwritten_spills, .. } = &mut delta {
+            canonicalize_spill_keys(overwritten_spills);
+        }
         let (changes, collab_sync) = match &delta {
             TxDelta::SparseShift { deltas, .. } => {
                 let (data, styles, sync_cells, sync_styles) = classify_cell_deltas(deltas, &[]);
@@ -1094,9 +1097,10 @@ impl TxCommit {
         deltas: Vec<CellDelta>,
         sheet_ids: Vec<(usize, u64)>,
         rich: Vec<CellRichDelta>,
-        overwritten_spills: Vec<(usize, u32, u32)>,
+        mut overwritten_spills: Vec<(usize, u32, u32)>,
         precision_as_displayed: bool,
     ) -> Self {
+        canonicalize_spill_keys(&mut overwritten_spills);
         let (data, styles, mut sync_cells, sync_styles) =
             classify_cell_deltas(&deltas, &overwritten_spills);
         let recalc_cells: Vec<(usize, u32, u32)> =
@@ -2900,6 +2904,15 @@ pub(crate) fn delta_changes_input(d: &CellDelta, overwrote_spill: bool) -> bool 
         || cell_input_changed(&d.before, &d.after)
 }
 
+// Both history replay and delta classification use binary search. Public
+// constructors also accept batches assembled in selection or traversal order.
+fn canonicalize_spill_keys(keys: &mut Vec<(usize, u32, u32)>) {
+    if !keys.is_sorted() {
+        keys.sort_unstable();
+    }
+    keys.dedup();
+}
+
 fn classify_cell_deltas(
     deltas: &[CellDelta],
     overwritten_spills: &[(usize, u32, u32)],
@@ -2951,12 +2964,18 @@ fn append_stripped_rich_sync_coords(
     rich: &[CellRichDelta],
     sync_cells: &mut Vec<(usize, u32, u32)>,
 ) {
+    if rich.is_empty() { return; }
+    let mut missing: std::collections::HashSet<_> = rich.iter()
+        .filter(|rd| rd.after_runs.is_none())
+        .map(|rd| (rd.sheet, rd.row, rd.col)).collect();
+    if missing.is_empty() { return; }
+    for coord in sync_cells.iter() {
+        missing.remove(coord);
+    }
     for rd in rich {
-        if rd.after_runs.is_none() {
-            let coord = (rd.sheet, rd.row, rd.col);
-            if !sync_cells.contains(&coord) {
-                sync_cells.push(coord);
-            }
+        let coord = (rd.sheet, rd.row, rd.col);
+        if rd.after_runs.is_none() && missing.remove(&coord) {
+            sync_cells.push(coord);
         }
     }
 }

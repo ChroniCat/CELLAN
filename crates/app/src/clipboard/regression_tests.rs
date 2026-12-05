@@ -166,6 +166,403 @@ fn assert_protected_paste_unchanged(app: &SheetApp, height: u32, plain: u16) {
 }
 
 #[test]
+fn m5_audit_group_clear_checks_every_sheet_and_restores_sparse_rich_cells() {
+    use sheetcore::richtext::RichRun;
+    let _env = TestEnv::new("m5-audit-group-clear");
+    let ctx = egui::Context::default();
+    for last in [7, 20_000, 1_048_575] {
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheets.push(Sheet::new("Sheet2"));
+        app.interaction.selected_sheets.extend([0, 1]);
+        app.sel = (0, 0);
+        app.sel_end = (last, 0);
+        app.wb.sheet_mut(0).set(0, 0, number(1.0));
+        let runs = vec![RichRun { bold: true, ..RichRun::plain("ab") }];
+        let sh = app.wb.sheet_mut(1);
+        sh.set(last, 0, Cell { value: Value::text("ab"), formula: None });
+        sh.rich.insert((last, 0), runs.clone());
+        sh.set(1, 0, number(9.0));
+        sh.hidden_rows.insert(1);
+        sh.protection = Some(Default::default());
+        app.wb.dirty = false;
+        let gen_before = app.doc_gen;
+        app.clear_values();
+        assert!(app.status.contains("受保护"), "{last} {}", app.status);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(1.0));
+        assert_eq!(app.wb.sheet(1).rich.get(&(last, 0)), Some(&runs));
+        assert_eq!(app.undo.depth(), (0, 0));
+        assert_eq!(app.doc_gen, gen_before);
+        assert!(!app.wb.dirty);
+        app.wb.sheet_mut(1).protection = None;
+        app.clear_values();
+        assert_eq!(app.undo.depth(), (1, 0), "{last} {}", app.status);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+        assert_eq!(app.wb.sheet(1).value(last, 0), Value::Empty);
+        assert_eq!(app.wb.sheet(1).value(1, 0), Value::Number(9.0));
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(1.0));
+        assert_eq!(app.wb.sheet(1).value(last, 0), Value::text("ab"));
+        assert_eq!(app.wb.sheet(1).rich.get(&(last, 0)), Some(&runs));
+        app.do_undo(true);
+        assert!(!app.wb.sheet(1).rich.contains_key(&(last, 0)));
+    }
+}
+
+#[test]
+fn m5_audit_external_paste_checks_old_rich_runs_and_undo() {
+    use crate::office_clipboard::{OfficeBlock, OfficeCell};
+    use sheetcore::richtext::RichRun;
+    let _env = TestEnv::new("m5-audit-external-rich");
+    let ctx = egui::Context::default();
+    let xml = r#"<Workbook xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+        <Worksheet><Table><Row><Cell><Data ss:Type="String">xy</Data></Cell></Row>
+        </Table></Worksheet></Workbook>"#;
+    let sparse = sheetcore::clipboard_xmlss::parse_sparse_ext(xml, false).unwrap();
+    let block = OfficeBlock {
+        rows: vec![vec![OfficeCell { text: "xy".into(), ..Default::default() }]],
+    };
+    for path in ["html", "xml"] {
+        let (mut app, _) = protected_paste_fixture(&ctx, 2);
+        let runs = vec![RichRun { bold: true, ..RichRun::plain("ab") }];
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 2, Cell { value: Value::text("ab"), formula: None });
+        sh.rich.insert((0, 2), runs.clone());
+        let perform = |app: &mut SheetApp| {
+            if path == "html" {
+                assert!(app.paste_office_block(&block));
+            } else {
+                assert!(app.paste_sparse_xmlss_ext(&sparse, false));
+            }
+        };
+        perform(&mut app);
+        assert!(app.status.contains("受保护"), "{path} {}", app.status);
+        assert_eq!(app.undo.depth(), (0, 0));
+        assert_eq!(app.wb.sheet(0).rich.get(&(0, 2)), Some(&runs));
+        assert!(!app.wb.dirty);
+        app.wb.sheet_mut(0).protection = None;
+        perform(&mut app);
+        assert_eq!(app.wb.sheet(0).value(0, 2), Value::text("xy"), "{path} {}", app.status);
+        assert!(!app.wb.sheet(0).rich.contains_key(&(0, 2)));
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(0).value(0, 2), Value::text("ab"));
+        assert_eq!(app.wb.sheet(0).rich.get(&(0, 2)), Some(&runs));
+    }
+}
+
+#[test]
+fn m5_audit_wps_format_only_accepts_locked_anchor_without_unlocking_it() {
+    use crate::wps_menus::PasteMode;
+    use sheetcore::style::CellStyle;
+    let _env = TestEnv::new("m5-audit-wps-format-locked-anchor");
+    let ctx = egui::Context::default();
+    let (mut app, _) = protected_paste_fixture(&ctx, 2);
+    let locked = app.wb.styles.intern(CellStyle { locked: true, hidden: true, ..Default::default() });
+    let sh = app.wb.sheet_mut(0);
+    sh.set_style(0, 2, locked);
+    sh.set(0, 2, formula("=42"));
+    sh.protection.as_mut().unwrap().perms.format_cells = true;
+    app.apply_wps_paste_variant_rich(PasteMode::Formats, app.clipboard.clip_stamp.clone(), None);
+    let sh = app.wb.sheet(0);
+    assert!(app.wb.styles.get(sh.style_of(1, 2)).bold, "{}", app.status);
+    let anchor = app.wb.styles.get(sh.style_of(0, 2));
+    assert!(anchor.locked && anchor.hidden);
+    assert_eq!(sh.formula_of(0, 2), Some("=42"));
+    assert_eq!(app.undo.depth(), (1, 0));
+    app.apply_wps_paste_variant_rich(PasteMode::Values, app.clipboard.clip_stamp.clone(), None);
+    assert_eq!(app.wb.sheet(0).formula_of(0, 2), Some("=42"));
+    assert_eq!(app.undo.depth(), (1, 0));
+}
+
+#[test]
+fn m5_audit_wps_badge_restores_authored_input_instead_of_spill_cache() {
+    use crate::wps_menus::PasteMode;
+    use sheetcore::model::CellRef;
+    let _env = TestEnv::new("m5-audit-wps-badge-spill");
+    let ctx = egui::Context::default();
+    for wps in [true, false] {
+        crate::clear_test_clipboard();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.wb.sheet_mut(0).set(0, 0, formula("=SEQUENCE(3,1)"));
+        app.wb.sheet_mut(0).set(0, 3, number(77.0));
+        app.recalc_all_and_deps_adaptive();
+        assert!(app.wb.sheet(0).spilled.contains(&CellRef::new(1, 0)));
+        app.sel = (0, 3);
+        app.sel_end = app.sel;
+        app.clip_copy(false, &ctx);
+        app.sel = (1, 0);
+        app.sel_end = app.sel;
+        let stamp = app.clipboard.clip_stamp.clone();
+        if wps {
+            app.apply_wps_paste_variant_rich(PasteMode::Values, stamp, None);
+        } else {
+            app.clip_paste(true, stamp);
+        }
+        assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(77.0));
+        app.reapply_last_paste(3);
+        assert!(app.wb.sheet(0).authored_input(1, 0).is_none(), "wps={wps} {}", app.status);
+        app.recalc_all_and_deps_adaptive();
+        assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(2.0));
+        assert!(app.wb.sheet(0).spilled.contains(&CellRef::new(1, 0)));
+    }
+}
+
+#[test]
+fn m5_audit_smart_fill_and_options_ignore_spill_cache_as_input() {
+    use crate::fill_seq::FillMode;
+    use sheetcore::model::CellRef;
+    let _env = TestEnv::new("m5-audit-smart-spill");
+    let ctx = egui::Context::default();
+    for vertical in [true, false] {
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let tail = if vertical { (2, 0) } else { (0, 2) };
+        let blank = if vertical { (3, 0) } else { (0, 3) };
+        let f = if vertical { "=SEQUENCE(3,1)" } else { "=SEQUENCE(1,3)" };
+        app.wb.sheet_mut(0).set(0, 0, formula(f));
+        app.recalc_all_and_deps_adaptive();
+        app.doc.calc.manual_calc = true;
+        app.wb.calc_manual = true;
+        app.sel = blank;
+        app.sel_end = blank;
+        app.smart_fill_to_mode(2, vertical, FillMode::CopyCells, true);
+        assert!(app.editor.last_fill.is_some());
+        app.reapply_last_fill(FillMode::FormatsOnly);
+        assert_eq!(app.wb.sheet(0).value(tail.0, tail.1), Value::Number(3.0));
+        assert!(app.wb.sheet(0).spilled.contains(&CellRef::new(tail.0, tail.1)));
+        app.sel = tail;
+        app.sel_end = tail;
+        app.smart_fill_to_mode(3, vertical, FillMode::CopyCells, false);
+        assert!(app.wb.sheet(0).authored_input(blank.0, blank.1).is_none());
+        assert_eq!(app.undo.depth(), (0, 0));
+    }
+}
+
+#[test]
+fn m5_audit_wps_blank_value_paste_preserves_spill_without_history() {
+    use crate::wps_menus::PasteMode;
+    use sheetcore::model::CellRef;
+    let _env = TestEnv::new("m5-audit-paste-empty-spill");
+    crate::clear_test_clipboard();
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let sh = app.wb.sheet_mut(0);
+    sh.set(0, 0, formula("=SEQUENCE(3,1)"));
+    sh.set(1, 1, number(5.0));
+    sh.set(0, 4, number(5.0));
+    app.recalc_all_and_deps_adaptive();
+    app.doc.calc.manual_calc = true;
+    app.wb.calc_manual = true;
+    app.sel = (0, 3);
+    app.sel_end = (0, 4);
+    app.clip_copy(false, &ctx);
+    app.sel = (1, 0);
+    app.sel_end = app.sel;
+    app.wb.dirty = false;
+    let generation = app.doc_gen;
+    app.apply_wps_paste_variant_rich(PasteMode::Values, app.clipboard.clip_stamp.clone(), None);
+    assert!(app.editor.last_paste.is_some(), "{}", app.status);
+    app.reapply_last_paste(3);
+    app.reapply_last_paste(1);
+    let sh = app.wb.sheet(0);
+    assert!(sh.spilled.contains(&CellRef::new(1, 0)));
+    assert_eq!(sh.value(1, 0), Value::Number(2.0));
+    assert!(sh.authored_input(1, 0).is_none());
+    assert_eq!(app.undo.depth(), (0, 0));
+    assert_eq!(app.doc_gen, generation);
+    assert!(!app.wb.dirty);
+}
+
+#[test]
+fn m5_audit_wps_directional_fill_preserves_spill_tails() {
+    use sheetcore::model::CellRef;
+    let _env = TestEnv::new("m5-audit-directional-spills");
+    let ctx = egui::Context::default();
+    for up in [true, false] {
+        // 2 × 8,193 selects the large CoW branch in either direction.
+        for span in [0, 8192] {
+            for tail_is_source in [false, true] {
+                let mut app = SheetApp::new_with_context(&ctx, None);
+                let (target, source) = ((2, 2), if up { (3, 2) } else { (2, 3) });
+                let (r, c) = if tail_is_source { source } else { target };
+                let sh = app.wb.sheet_mut(0);
+                if up == tail_is_source {
+                    sh.set(r, 0, formula("=SEQUENCE(1,3)"));
+                } else {
+                    sh.set(0, c, formula("=SEQUENCE(3,1)"));
+                }
+                if tail_is_source {
+                    sh.set(target.0, target.1, number(99.0));
+                }
+                app.recalc_all_and_deps_adaptive();
+                let tail = CellRef::new(r, c);
+                assert!(app.wb.sheet(0).spilled.contains(&tail));
+                app.doc.calc.manual_calc = true;
+                app.wb.calc_manual = true;
+                app.wb.dirty = false;
+                let generation = app.doc_gen;
+                app.sel = target;
+                app.sel_end = if up { (3, 2 + span) } else { (2 + span, 3) };
+                if up { app.fill_up(); } else { app.fill_left(); }
+                let sh = app.wb.sheet(0);
+                assert!(sh.spilled.contains(&tail), "up={up} span={span} source={tail_is_source}");
+                assert_eq!(sh.value(r, c), Value::Number(3.0));
+                assert!(sh.authored_input(r, c).is_none());
+                if tail_is_source {
+                    assert_eq!(sh.value(target.0, target.1), Value::Empty);
+                    assert_eq!(app.undo.depth(), (1, 0));
+                    app.do_undo(false);
+                    assert_eq!(app.wb.sheet(0).value(target.0, target.1), Value::Number(99.0));
+                    assert!(app.wb.sheet(0).spilled.contains(&tail));
+                } else {
+                    assert_eq!(app.undo.depth(), (0, 0));
+                    assert_eq!(app.doc_gen, generation);
+                    assert!(!app.wb.dirty);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn m5_audit_fill_checks_format_permission_before_any_writes() {
+    use crate::fill_seq::FillMode;
+    let _env = TestEnv::new("m5-audit-fill-permission");
+    let ctx = egui::Context::default();
+    for (path, height) in [("up", 2), ("up", 16_385), ("left", 2), ("left", 16_385), ("smart", 2)] {
+        let (mut app, plain) = protected_paste_fixture(&ctx, height);
+        let last = height - 1;
+        let bold = app.wb.sheet(0).style_of(last, 0);
+        app.sel = (0, 0);
+        app.sel_end = (last, 0);
+        match path {
+            "up" => app.fill_up(),
+            "left" => {
+                app.wb.sheet_mut(0).set_col_style(1, plain);
+                app.wb.sheet_mut(0).set_style(0, 2, bold);
+                app.sel_end = (last, 2);
+                app.fill_left();
+            }
+            _ => {
+                app.sel = (last, 0);
+                app.smart_fill_to_mode(0, true, FillMode::CopyCells, true);
+            }
+        }
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(11.0), "{path} {height}");
+        assert_eq!(app.wb.sheet(0).style_of(0, 0), plain);
+        assert!(app.status.contains("受保护"), "{path} {height} {}", app.status);
+        assert_eq!(app.undo.depth(), (0, 0));
+        assert!(!app.wb.dirty);
+    }
+}
+
+#[test]
+fn m5_audit_fill_options_cannot_restore_newly_hidden_rows() {
+    use crate::fill_seq::FillMode;
+    let _env = TestEnv::new("m5-audit-fill-hidden");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.wb.sheet_mut(0).set(0, 0, number(7.0));
+    app.wb.sheet_mut(0).set(1, 0, number(99.0));
+    app.smart_fill_to_mode(2, true, FillMode::CopyCells, true);
+    assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(7.0));
+    app.wb.sheet_mut(0).hidden_rows.insert(1);
+    let depth = app.undo.depth();
+    app.reapply_last_fill(FillMode::FillSeries);
+    assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(7.0));
+    assert_eq!(app.wb.sheet(0).value(2, 0), Value::Number(7.0));
+    assert_eq!(app.undo.depth(), depth);
+}
+
+#[test]
+fn m5_audit_wps_width_and_cells_share_one_history_entry() {
+    use crate::wps_menus::PasteMode;
+    let _env = TestEnv::new("m5-audit-wps-width-undo");
+    let ctx = egui::Context::default();
+    for width_only in [false, true] {
+        let (mut app, _) = protected_paste_fixture(&ctx, 2);
+        let sh = app.wb.sheet_mut(0);
+        sh.protection = None;
+        let old = sh.cols.size(2);
+        sh.cols.set(0, old + 30.0);
+        if width_only {
+            sh.set(0, 2, number(11.0));
+            sh.set(1, 2, number(22.0));
+            sh.set_style(1, 2, sh.style_of(1, 0));
+        }
+        app.apply_wps_paste_variant_rich(PasteMode::ColWidths, app.clipboard.clip_stamp.clone(), None);
+        assert_eq!(app.undo.depth(), (1, 0), "{}", app.status);
+        assert_eq!(app.wb.sheet(0).cols.size(2), old + 30.0);
+        app.do_undo(false);
+        assert_eq!(app.wb.sheet(0).cols.size(2), old);
+        assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(if width_only { 11.0 } else { 77.0 }));
+        app.do_undo(true);
+        assert_eq!(app.wb.sheet(0).cols.size(2), old + 30.0);
+        assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(11.0));
+    }
+}
+
+#[test]
+fn m5_audit_smart_fill_and_drag_copy_keep_rich_history_and_permissions() {
+    use crate::fill_seq::FillMode;
+    use sheetcore::richtext::RichRun;
+    let _env = TestEnv::new("m5-audit-fill-runs");
+    let ctx = egui::Context::default();
+    let runs = vec![RichRun { bold: true, ..RichRun::plain("a") }, RichRun::plain("b")];
+    for action in ["smart", "drag", "up", "down"] {
+        let (mut app, plain) = protected_paste_fixture(&ctx, 2);
+        let sh = app.wb.sheet_mut(0);
+        sh.set_style(1, 0, plain);
+        for r in 0..=1 {
+            sh.set(r, 0, Cell { value: Value::text("ab"), formula: None });
+        }
+        let src = if action == "up" { 1 } else { 0 };
+        let dst = (1 - src, 0);
+        sh.rich.insert((src, 0), runs.clone());
+        let perform = |app: &mut SheetApp| {
+            app.sel = (0, 0);
+            app.sel_end = if matches!(action, "up" | "down") { (1, 0) } else { (0, 0) };
+            match action {
+                "drag" => app.copy_selection_by(1, 0),
+                "up" => app.fill_up(),
+                "down" => app.fill_down(),
+                _ => app.smart_fill_to_mode(1, true, FillMode::CopyCells, true),
+            }
+        };
+        perform(&mut app);
+        assert!(app.status.contains("受保护"), "{action} {}", app.status);
+        assert_eq!(app.undo.depth(), (0, 0));
+        assert!(!app.wb.sheet(0).rich.contains_key(&dst));
+        app.wb.sheet_mut(0).protection = None;
+        perform(&mut app);
+        assert_eq!(app.wb.sheet(0).rich.get(&dst), Some(&runs), "{action}");
+        assert_eq!(app.undo.depth(), (1, 0), "{action}");
+        app.do_undo(false);
+        assert!(!app.wb.sheet(0).rich.contains_key(&dst), "{action}");
+        app.do_undo(true);
+        assert_eq!(app.wb.sheet(0).rich.get(&dst), Some(&runs), "{action}");
+    }
+}
+
+#[test]
+fn m5_audit_wps_pasting_identical_values_keeps_clean_revision() {
+    use crate::wps_menus::PasteMode;
+    let _env = TestEnv::new("m5-audit-wps-noop");
+    let ctx = egui::Context::default();
+    let (mut app, _) = protected_paste_fixture(&ctx, 2);
+    app.wb.sheet_mut(0).set(0, 2, number(11.0));
+    app.wb.sheet_mut(0).set(1, 2, number(22.0));
+    let generation = app.doc_gen;
+    app.apply_wps_paste_variant_rich(PasteMode::Values, app.clipboard.clip_stamp.clone(), None);
+    assert!(app.editor.last_paste.is_some(), "{}", app.status);
+    assert_eq!(app.undo.depth(), (0, 0));
+    assert_eq!(app.doc_gen, generation);
+    assert!(!app.wb.dirty);
+    app.reapply_last_paste(1);
+    assert_eq!(app.undo.depth(), (0, 0));
+    assert_eq!(app.doc_gen, generation);
+    assert!(!app.wb.dirty);
+}
+
+#[test]
 fn m41_paste_permission_rich_only_change_requires_format_cells() {
     use crate::wps_menus::PasteMode;
     use sheetcore::{richtext::RichRun, style::CellStyle};

@@ -225,9 +225,10 @@ impl ReplacementPlan {
             let prior = baseline.sheet(si);
             let Some(cell) = live.get(row, col) else { result.conflicts += 1; continue };
             let old = prior.get(row,col);
-            let key = sheetcore::model::CellRef::new(row, col);
-            let tail = live.spilled.contains(&key);
-            let conflict = tail != prior.spilled.contains(&key)
+            let input = live.input_state(row, col);
+            let old_input = prior.input_state(row, col);
+            let conflict = input.origin != old_input.origin
+                || input.declared_dynamic != old_input.declared_dynamic
                 || if opts.in_formula { old.as_deref().and_then(|c| c.formula.as_ref()) != cell.formula.as_ref() }
                 else { old.as_deref() != Some(cell.as_ref()) || baseline.styles.get(prior.style_of(row,col)).format
                     != result.before.styles.get(live.style_of(row,col)).format };
@@ -241,15 +242,18 @@ impl ReplacementPlan {
             let Some(after) = replacement(&result.before,si,row,col,cell.as_ref(),needle,opts,replace,replace_results) else { continue };
             // Match the displayed value, but undo the input. A generated tail has
             // no literal to restore, and clearing an absent input is a no-op.
-            if tail && after.is_blank() { continue; }
+            let before = input.input.map(|v| v.into_owned()).unwrap_or_default();
+            // Different rendered strings can parse to the same literal. A live
+            // spill tail, in contrast, has no authored input even at equal value.
+            if before.same_input(&after) { continue; }
+            let dynamic = input.declared_dynamic.then_some((true, false));
             result.formula_edit |= cell.formula != after.formula;
             let (prepared, keys) = result.sheets.entry(si).or_insert_with(||
                 (if hits.len() >= ASYNC_REPLACE_THRESHOLD { live.search_snapshot() } else { sheetcore::Sheet::default() }, Vec::new()));
             prepared.set(row,col,after.clone());
             keys.push((row,col));
             let style = live.style_of(row,col);
-            let before = if tail { Cell::default() } else { cell.into_owned() };
-            deltas.push(sheetcore::undo::CellDelta { dynamic: None, sheet: si, row, col, before, after,
+            deltas.push(sheetcore::undo::CellDelta { dynamic, sheet: si, row, col, before, after,
                 before_style: style, after_style: style });
         }
         for (_, keys) in result.sheets.values_mut() {
@@ -285,7 +289,10 @@ impl Navigation {
     fn replacement_snapshot(&self, app: &SheetApp, now: &Query) -> Arc<Workbook> {
         if self.query.revisions == now.revisions && now.revisions.iter().enumerate().all(|(n, _)| {
             let i = now.sheet.unwrap_or(n);
-            self.snapshot.sheet(i).spilled.ptr_eq(&app.wb.sheet(i).spilled)
+            let prior = self.snapshot.sheet(i);
+            let live = app.wb.sheet(i);
+            prior.spilled.ptr_eq(&live.spilled)
+                && prior.dynamic_formula_declarations().ptr_eq(live.dynamic_formula_declarations())
         }) {
             self.snapshot.clone()
         } else {
@@ -490,12 +497,20 @@ impl SheetApp {
                 // number-format rebase below does not check. Restage off-thread
                 // before publishing any sheet, retaining the original hit set.
                 let prior = plan.before.sheet(si);
-                let ownership_changed = !live.spilled.ptr_eq(&prior.spilled) && keys.iter().any(|&(r, c)| {
-                    let k = sheetcore::model::CellRef::new(r, c);
-                    live.spilled.contains(&k) != prior.spilled.contains(&k)
-                });
-                if ownership_changed || (filter_by_format
-                    && live.display_style_revision() != prior.display_style_revision())
+                let ownership_changed = (!live.spilled.ptr_eq(&prior.spilled)
+                    || !live.dynamic_formula_declarations().ptr_eq(prior.dynamic_formula_declarations()))
+                    && keys.iter().any(|&(r, c)| {
+                        let a = live.input_state(r, c);
+                        let b = prior.input_state(r, c);
+                        a.is_spill_tail() != b.is_spill_tail() || a.declared_dynamic != b.declared_dynamic
+                    });
+                // Replay checks the style of a regenerated tail even for a
+                // value-only edit. Its history must use the commit-time style.
+                let style_changed = live.display_style_revision() != prior.display_style_revision()
+                    && (filter_by_format || (!live.spilled.is_empty() && keys.iter().any(|&(r, c)| {
+                        live.style_of(r, c) != prior.style_of(r, c) && live.input_state(r, c).is_spill_tail()
+                    })));
+                if ownership_changed || style_changed
                 {
                     self.find_jobs.find_scan.as_mut().unwrap().worker = None;
                     std::thread::spawn(move || drop(plan));
@@ -1269,6 +1284,43 @@ mod tests {
         assert_eq!(app.wb.sheet(0).value(1023, 1), Value::Number(77.));
         assert!(app.apply_undo(false));
         assert_eq!(app.wb.sheet(0).authored_input(1, 0).as_deref(), Some(&two));
+    }
+
+    #[test]
+    fn m5_audit_style_change_during_replace_keeps_spill_redo_replayable() {
+        let _env = crate::test_env::TestEnv::new("m5-replace-tail-style");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        let mut style = app.wb.styles.get(0).clone();
+        style.bold = true;
+        let bold = app.wb.styles.intern(style);
+        app.wb.sheets[0].set(0, 0, Cell { formula: Some("=SEQUENCE(3)".into()), ..Cell::default() });
+        for r in 0..1024 {
+            app.wb.sheets[0].set(r, 1, Cell { value: Value::Number(2.), formula: None });
+        }
+        sheetcore::formula::recalc_all_force(&mut app.wb);
+        app.find.find = "2".into();
+        app.find.replace = "77".into();
+        app.replace_all();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while app.find_jobs.find_scan.as_ref().unwrap().worker.is_none() {
+            app.poll_find_scan();
+            std::thread::yield_now();
+            assert!(std::time::Instant::now() < deadline);
+        }
+        app.wb.sheets[0].set_style(1, 0, bold);
+        while app.find_jobs.find_scan.is_some() {
+            app.poll_find_scan();
+            std::thread::yield_now();
+            assert!(std::time::Instant::now() < deadline);
+        }
+        assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(77.));
+        assert!(app.apply_undo(false));
+        sheetcore::formula::recalc_all_force(&mut app.wb);
+        assert!(app.wb.sheet(0).input_state(1, 0).is_spill_tail());
+        assert!(app.apply_undo(true));
+        sheetcore::formula::recalc_all_force(&mut app.wb);
+        assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(77.));
+        assert_eq!(app.wb.sheet(0).style_of(1, 0), bold);
     }
 
     #[test]
@@ -2741,6 +2793,29 @@ mod tests {
 
             app.replace_all();
             assert!(app.status.contains("数据透视表"), "{}", app.status);
+            assert_eq!(app.wb.sheets[0].value(total_pos.0, total_pos.1), Value::Number(15.0));
+            let writes = vec![sheetcore::tx::CellWrite::cell(total_pos.0, total_pos.1, text("覆盖"))];
+            use crate::tx_exec::AccessRequirements;
+            let access = || AccessRequirements::for_sheet(0);
+            for req in [
+                access().with_content_rect((prect.2, prect.3, prect.0, prect.1)),
+                access().with_source_clear(0, vec![total_pos], vec![], false),
+                access().with_source_clear(0, vec![], vec![prect], true),
+            ] {
+                assert_eq!(app.preflight_access(&req, "测试"), Err(sheetcore::tx::TxError::WriteBlocked));
+                assert!(app.status.contains("数据透视表"), "{}", app.status);
+            }
+            assert!(app.preflight_access(&access().with_format_rect(prect), "格式").is_ok());
+            app.wb.pivots.clear();
+            app.wb.external_pivots.push(sheetcore::pivot_parse::external::ExternalPivot::stub_for_test(
+                app.wb.sheet(0).identity, "External".into(), "xl/pivotTables/pivotTable9.xml".into(), prect,
+            ));
+            assert_eq!(app.preflight_access(&access().with_content_rect(prect), "改外部透视表"),
+                Err(sheetcore::tx::TxError::WriteBlocked));
+            assert!(matches!(
+                app.execute_cell_batch_edit(sheetcore::tx::CellBatchIntent::new(0, writes), "编辑", (0, 0, 0)),
+                Err(sheetcore::tx::TxError::WriteBlocked)
+            ));
             assert_eq!(app.wb.sheets[0].value(total_pos.0, total_pos.1), Value::Number(15.0));
             assert_eq!(app.undo.depth(), (0, 0));
             assert!(!app.wb.dirty);

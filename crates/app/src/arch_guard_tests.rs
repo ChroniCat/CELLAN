@@ -2127,7 +2127,6 @@ const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/ctx_menu_ops.rs", 1),
     ("crates/app/src/data_reorder.rs", 4),
     ("crates/app/src/document_tasks.rs", 1),
-    ("crates/app/src/frame_pipeline.rs", 1),
     ("crates/app/src/grid/mod.rs", 2),
     ("crates/app/src/headless_probes.rs", 3),
     ("crates/app/src/main.rs", 9),
@@ -2142,8 +2141,8 @@ const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/small_dialogs/what_if_formula.rs", 8),
     ("crates/app/src/structural_ops.rs", 18),
     ("crates/app/src/table_growth.rs", 1),
-    ("crates/app/src/wps_menus.rs", 4),
-    ("crates/app/src/wps_tools.rs", 5),
+    ("crates/app/src/wps_menus.rs", 2),
+    ("crates/app/src/wps_tools.rs", 4),
 ];
 
 /// `crates/app/src` 中生产 `wb.sheet_mut(` 存量基线（M5 收官压降至 405 处，含 5 处跨行 `self.wb\n .sheet_mut(`；
@@ -2177,7 +2176,7 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/doc_io/open.rs", 1),
     ("crates/app/src/fill_ops.rs", 12),
     ("crates/app/src/find_replace.rs", 2),
-    ("crates/app/src/frame_pipeline.rs", 3),
+    ("crates/app/src/frame_pipeline.rs", 2),
     ("crates/app/src/grid/headers.rs", 1),
     ("crates/app/src/grid/mod.rs", 3),
     ("crates/app/src/headless_probes.rs", 16),
@@ -2198,8 +2197,8 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/structural_ops.rs", 26),
     ("crates/app/src/validation.rs", 2),
     ("crates/app/src/workbook_views.rs", 1),
-    ("crates/app/src/wps_menus.rs", 30),
-    ("crates/app/src/wps_tools.rs", 34),
+    ("crates/app/src/wps_menus.rs", 26),
+    ("crates/app/src/wps_tools.rs", 19),
 ];
 
 // ============================================================================
@@ -3285,7 +3284,8 @@ fn collab_broadcast_must_use_authored_input_ratchet() {
     );
 
     let mut observed = Vec::new();
-    let mut total_local_set_sites = 0usize;
+    let mut sites_by_file = std::collections::BTreeMap::new();
+    let mut meta_sites = std::collections::BTreeMap::new();
 
     for path in files {
         let rel = rel_posix(&root, &path);
@@ -3293,12 +3293,22 @@ fn collab_broadcast_must_use_authored_input_ratchet() {
             continue;
         }
         let content = fs::read_to_string(&path).expect("read app rs file");
-        if !content.contains("local_set") {
+        if !content.contains("local_set") && !content.contains("broadcast_sheet_meta") {
             continue;
         }
         let parsed = parse_production_source(&content);
+        // Include UFCS and references to the raw method. Only the transport
+        // and the synchronous FIFO barrier may hold a raw metadata sender.
+        let raw = parsed.tokens.iter()
+            .filter(|t| matches!(t.kind, TokenKind::Ident("broadcast_sheet_meta")))
+            .count();
+        if raw > 0 {
+            meta_sites.insert(rel.clone(), raw);
+        }
         let (sites, hits) = find_collab_broadcast_raw_get_hits(&parsed);
-        total_local_set_sites += sites;
+        if sites > 0 {
+            sites_by_file.insert(rel.clone(), sites);
+        }
         if !hits.is_empty() {
             observed.push(FileHits {
                 rel,
@@ -3313,12 +3323,14 @@ fn collab_broadcast_must_use_authored_input_ratchet() {
         }
     }
 
-    // M5.4/M5.5 将手工编辑、验证下拉与 cell_edit_ops 广播进一步收口至 `tx_exec::enqueue_collab_cell_ops`，
-    // 全仓生产 `local_set`/`local_set_shared` 入口收敛至 >= 6 处。
-    assert!(
-        total_local_set_sites >= 6,
-        "G4 守卫预期扫描到全仓 >= 6 处生产 local_set/local_set_shared 协作广播入口，实际仅 {total_local_set_sites}"
-    );
+    // Detect both a broken scanner and a new hand-written clock allocation
+    // outside the outbox, even if the new caller reads authored_input.
+    let expected = ["collaboration/events", "collaboration/pivot_sync", "data_reorder", "main", "tx_exec"]
+        .into_iter().map(|module| (format!("crates/app/src/{module}.rs"), 1usize)).collect();
+    assert_eq!(sites_by_file, expected, "新增协作写入应走统一发件箱");
+    let expected = [("crates/app/src/net.rs".to_owned(), 2usize),
+        ("crates/app/src/collaboration/session.rs".to_owned(), 1usize)].into_iter().collect();
+    assert_eq!(meta_sites, expected, "元数据必须通过有序发送或发件箱派发");
     enforce_ratchet(
         "collab_broadcast_raw_get_prod",
         COLLAB_BROADCAST_RAW_GET_BASELINE,
@@ -3371,10 +3383,17 @@ fn collab_voluntary_exit_must_use_unified_session_exit_ratchet() {
             continue;
         }
         let content = fs::read_to_string(&path).expect("read rs file");
-        if !content.contains("shutdown_after_flush") {
+        if !content.contains("shutdown") {
             continue;
         }
         let parsed = parse_production_source(&content);
+        // A direct Net::shutdown used to be invisible to this guard. Only
+        // transport teardown and involuntary role/disconnect paths may use it.
+        if rel.starts_with("crates/app/src/") && rel != "crates/app/src/net.rs" {
+            for line in unguarded_shutdown_lines(&parsed, &rel) {
+                violations.push(format!("{rel}:{line} [direct shutdown] {}", parsed.snippet(line)));
+            }
+        }
         let hits = find_shutdown_after_flush_hits(&parsed);
         if hits.is_empty() {
             continue;
@@ -3412,6 +3431,39 @@ fn collab_voluntary_exit_must_use_unified_session_exit_ratchet() {
     );
 }
 
+fn unguarded_shutdown_lines(parsed: &ParsedSource<'_>, rel: &str) -> Vec<usize> {
+    let allowed: &[&str] = match rel {
+        "crates/app/src/collaboration/session.rs" => &[
+            "flush_and_shutdown_session_net", "demote_parked_conflicting_host",
+            "demote_conflicting_host", "handle_protocol_mismatch_rejection", "finish_guest_promotion",
+        ],
+        "crates/app/src/collaboration/events.rs" => &["poll_net"],
+        _ => &[],
+    };
+    let t = &parsed.tokens;
+    let mut end = None;
+    let mut bad = Vec::new();
+    for (i, tok) in t.iter().enumerate() {
+        if tok.kind == TokenKind::Ident("fn")
+            && let Some(Token { kind: TokenKind::Ident(name), .. }) = t.get(i + 1)
+            && allowed.contains(name)
+        {
+            end = t[i+2..].iter().position(|x| x.kind == TokenKind::Open(Delim::Brace))
+                .and_then(|offset| find_matching_close(t, i+2+offset));
+        }
+        if tok.kind == TokenKind::Ident("shutdown") && i > 0
+            && (t[i-1].kind == TokenKind::ColonColon
+                || (t[i-1].kind == TokenKind::Dot
+                    && t.get(i+1).is_some_and(|x| x.kind == TokenKind::Open(Delim::Paren))
+                    && t.get(i+2).is_some_and(|x| x.kind == TokenKind::Close(Delim::Paren))))
+            && end.is_none_or(|last| i > last)
+        {
+            bad.push(tok.line);
+        }
+    }
+    bad
+}
+
 #[test]
 fn g6_guard_engine_detects_shutdown_after_flush_and_ignores_comments_strings_tests() {
     let src = r##"
@@ -3442,6 +3494,11 @@ mod tests {
     );
     assert_eq!(hits[0].detail, "shutdown_after_flush");
     assert_eq!(hits[1].detail, "shutdown_after_flush_with_timeout");
+    let direct = parse_production_source(
+        "fn demote_conflicting_host() { n.shutdown(); }\nfn leave_session() { Net::shutdown(n); }",
+    );
+    assert_eq!(unguarded_shutdown_lines(&direct, "crates/app/src/collaboration/session.rs"), [2]);
+    assert_eq!(unguarded_shutdown_lines(&direct, "crates/app/src/doc_io/tabs.rs"), [1, 2]);
 }
 
 // ============================================================================

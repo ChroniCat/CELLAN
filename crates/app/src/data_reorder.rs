@@ -1125,6 +1125,9 @@ impl SheetApp {
     }
 
     fn preflight_reorder(&mut self, sheet: usize, rect: Rect, operation: &Operation) -> bool {
+        if self.flush_before_ordered_change().is_err() {
+            return false;
+        }
         if !self.check_sort_outside_pivots(sheet, rect) {
             return false;
         }

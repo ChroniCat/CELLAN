@@ -95,8 +95,8 @@ impl SheetApp {
             sh.cols.set_many((c0..).zip(widths));
             if prior_revision != sh.cols.revision() {
                 sh.layout_dirty = true;
-                if let Some(net) = self.net.as_ref() {
-                    let synced = net.broadcast_sheet_meta(si, sheetcore::sync::SheetMetaKind::ColWidths(sync_widths));
+                if self.net.is_some() {
+                    let synced = self.send_ordered_sheet_meta(si, sheetcore::sync::SheetMetaKind::ColWidths(sync_widths));
                     self.mark_sheet_layout_synced(si, synced && layout_ok_before);
                 }
                 self.commit_meta_tx(

@@ -280,7 +280,7 @@ M5.5 跨入口与算法阈值等价矩阵 + 编译期边界收紧（终验收题
 - [x] 文档/会话级 `CollabOutbox` 落地并强制满足 **提交序 ≡ CRDT 序 ≡ 发送序**（含实时 TCP 跨帧并发防倒挂与 `T-1/T/T+1` 分帧预算验证）。
 - [x] 五类退出路径统一至有界超时排空状态机并通过多端并发/断开/拒写/超时回归，G6 词法守卫零绕过锁死。
 
-#### M5.5 — 跨入口与算法阈值等价矩阵 + 编译期边界收紧（已完成，M5 全面闭环收官）
+#### M5.5 — 跨入口与算法阈值等价矩阵 + 编译期边界收紧（已合入，后续复核见下文）
 - **跨入口语义等价矩阵**：`crates/app/src/m5_equivalence_tests.rs` 实测验证「手工编辑 / 粘贴 / 选择性粘贴 / 填充 / AI `set_cells` / AI 沙箱 `wb_set_cells` / 查找单格替换 / 查找全部替换 / `trim_selected_cells`」共 9 路入口在统一初始态 `S0 → S1 → S2(≡S0) → S3(≡S1)`、动态数组溢出尾格覆写、有效/显式样式与富文本 runs、XLSX 保存重开往返、真实 TCP 双端收敛，以及三类拒绝原子性（受保护表内容拒写、受保护表格式拒写、协作锁冲突）零残留上的严格等价（测试同时暴露并一并修复 `fill_ops`/`wps_tools`/`wps_menus` 与 `Replace All` 两处富文本撤销等价缺陷）。
 - **算法阈值 `T-1 / T / T+1` 边界等价验证**：全部直接引用生产源码命名常量（零硬编码魔数），覆盖 `ASYNC_REPLACE_THRESHOLD (1,024)`、`COLLAB_OUTBOX_FRAME_BUDGET (8,192)`、`COW_BATCH_THRESHOLD (16,384)`（含大范围粘贴溢出尾格恢复与异步替换并发同值常量覆写保留）、`SYNC_RECALC_CELL_THRESHOLD (2,000)` 与 `STYLE_PALETTE_CHUNK_ITEMS (4,096)` 五大阈值三点等价回归。
 - **编译期边界收紧与棘轮锁定**：收紧 `tx_exec.rs`（`CommitGuard`、`PreparedEdit`/`ReplacementGuard`/`PreparedReplacement` 全字段及 `finalize_local_commit`/`broadcast_tx_collab_sync`/`prepare_cell_batch_edit`/`commit_prepared_edit`/`commit_action_with_refs_and_sync` 严格私有）与 `collab_outbox.rs`（`CollabOutbox`/`OutboxChunk` 全字段严格私有）；新增 `m5_migrated_families_and_visibility_boundary_ratchet` 守卫锁死可见性与已迁移家族零回流，`CELLAN_ARCH_STRICT_RATCHET=1 arch_guard_tests` 升级至 **23/23 全绿**。
@@ -296,7 +296,7 @@ M5.5 跨入口与算法阈值等价矩阵 + 编译期边界收紧（终验收题
 4. **不牺牲 CoW / 稀疏 / 分帧性能**：保留列式分页稀疏存储、CoW 批处理历史、区间扫描与分帧调度，严禁将大范围操作展开为百万格重型对象；继续执行 Release 性能预警线（耗时退化 >10%、内存增长 >15%）。
 5. **不放宽棘轮**：严格棘轮（`CELLAN_ARCH_STRICT_RATCHET=1`）、数据完整性门禁、零新增编译器警告与零新增 `#[ignore]` 只能收紧，绝不临时豁免或回退上限。
 
-#### M5 核心治理指标表
+#### M5 合入时的治理指标（历史快照，覆盖范围以后续复核为准）
 
 | 治理维度 | M4.1 基线（`d1966ede`） | M5.1+M5.2 基线（`019b0857`） | M5 终态实测（`codex/m5-arch-closure`） | 验证方式 |
 |---|---|---|---|---|
@@ -310,6 +310,20 @@ M5.5 跨入口与算法阈值等价矩阵 + 编译期边界收紧（终验收题
 | 协作发送顺序与会话退出 | 散落多处发件箱，异步提交与时钟解耦 | 待 M5.4 落地 | **已闭环**：零 `SheetApp` `CollabOutbox`（全入口提交序≡CRDT序≡发送序）+ 五类统一退出 2s 有界状态机 + G6 守卫 | M5.4 + M5.5 并发/断开回归 |
 | `app` 裸写棘轮（`raw_undo_push` / `raw_wb_dirty` / `wb.sheet_mut`） | `29` / `144` / `422` | `29` / `144` / `422` | **`12 (-17)` / `122 (-22)` / `405 (-17)`**（已迁移 M5.3/M5.4 家族永久 0 豁免） | `arch-baseline.ps1 -Mode Metrics -FailOnRegression` |
 | 编译器警告与 Release 性能基线 | `sheetcore <= 55`、`app <= 439`；v2.00 基线全绿 | `sheetcore 55`、`app 439` | **`sheetcore 55`、`app 439`（0 新增警告、0 新增 `#[ignore]`）**；Core 19 + 5 组 Release 回归（30/30）+ App 5 项基准零代码退化（热态复测 `cold_init=3.11ms`、`recalc_narrow=8.98ms`、`delta_save=121.22ms`、`styles_3000=19.05ms`） | `cargo test` + `arch-baseline.ps1 -Mode Release` |
+
+---
+
+#### M5 合入后复核（基于 `d8a70fb4`）
+
+上表记录合入时的测试范围。新增入口需验证下列行为，单靠统计写入点或检查函数名无法证明入口等价。
+
+* **输入和回放**　查找可以匹配显示结果。生成历史、恢复粘贴或填充选项、发送协作编辑时，使用 `input_state` / `authored_input` 区分常量、声明和派生尾格。向尾格写入同值常量会改变所有权，空白写入则保留尚未被覆盖的派生值。异步替换提交前需复核坐标、所有权及影响重做的样式。
+* **写入范围**　通过 `preflight_access` 分别申报目标内容、格式和剪切清源。稀疏坐标与矩形共同决定是否完整覆盖数组公式，内容检查同时覆盖原生和外部透视表。仅格式操作独立检查格式权限和协作锁。多表操作先检查全部目标，再写入第一张表。
+* **提交与历史**　普通批量写入走 `PreparedEdit`。大范围替换、稀疏粘贴和带元数据的操作保留各自的执行方式，必须满足同样的拒写、无变化、撤销和提交顺序约束。单次粘贴携带的列宽和单元格一同撤销，出现冲突时保留历史。
+* **协作顺序**　可延迟的元数据由 `enqueue_collab_sheet_meta` 入队。批注、布局、筛选等需要当场判断发送结果的入口调用 `send_ordered_sheet_meta`，先派发旧队列，保留同步拒绝和回滚语义。结构操作也先派发已排队编辑。收到远端结构变化时，仅映射尚未派发的内容。局部位移导致冲突时隔离相交编辑并重新同步。
+* **网络边界**　退出的两秒预算包含排队时间。访客单元格和样式分别检查确认水位和未确认样式数。普通合并及部分元数据没有逐条确认，写出成功不能证明对端已持久化。
+
+新增复现用例以 `m5_audit_` 开头，随 `scripts/test-data-integrity.ps1` 执行。运行 `scripts/arch-baseline.ps1 -Mode Gate` 时同时检查数据完整性和严格架构守卫。
 
 ---
 

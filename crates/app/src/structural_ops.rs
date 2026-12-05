@@ -283,6 +283,7 @@ pub(crate) trait StructuralOpsHost {
     fn write_preflight_on(&mut self, sheet: usize, keys: &[(u32, u32)], what: &str) -> bool;
     fn block_unsynced_guest_edit(&mut self, what: &str) -> bool;
     fn finish_pending_edit(&mut self) -> bool;
+    fn flush_before_ordered_change(&mut self) -> bool;
     fn commit_edit(&mut self);
     fn switch_sheet_for_ref(&mut self, idx: usize) -> bool;
     fn drop_merge_confirmation(&mut self);
@@ -522,7 +523,7 @@ pub(crate) fn apply_col_widths_undoable(
         }
         let sel = *ctx.sel;
         let net_synced = ctx.net.map(|net| {
-            net.broadcast_sheet_meta(idx, SheetMetaKind::ColWidths(changed_updates))
+            ctx.collab.send_ordered_sheet_meta(ctx.doc_uid, net, idx, SheetMetaKind::ColWidths(changed_updates))
         });
         (sel, net_synced)
     };
@@ -609,7 +610,7 @@ pub(crate) fn apply_row_heights_undoable(
         }
         let sel = *ctx.sel;
         let net_synced = ctx.net.map(|net| {
-            net.broadcast_sheet_meta(idx, SheetMetaKind::RowHeights(filtered_updates))
+            ctx.collab.send_ordered_sheet_meta(ctx.doc_uid, net, idx, SheetMetaKind::RowHeights(filtered_updates))
         });
         (sel, net_synced)
     };
@@ -709,7 +710,7 @@ pub(crate) fn set_rows_hidden_undoable(
             }
             let net_synced = ctx.net.and_then(|net| {
                 (!diffs.is_empty()).then(|| {
-                    net.broadcast_sheet_meta(
+                    ctx.collab.send_ordered_sheet_meta(ctx.doc_uid, net,
                         si,
                         SheetMetaKind::HiddenRows(
                             diffs.iter().map(|&(r, _, _)| (r, true)).collect(),
@@ -896,13 +897,13 @@ pub(crate) fn set_rows_hidden_undoable(
             let net_synced = ctx.net.map(|net| {
                 let mut synced = layout_ok_before;
                 if !removed_rows.is_empty() {
-                    synced &= net.broadcast_sheet_meta(
+                    synced &= ctx.collab.send_ordered_sheet_meta(ctx.doc_uid, net,
                         si,
                         SheetMetaKind::HiddenRows(removed_rows.iter().map(|&r| (r, false)).collect()),
                     );
                 }
                 if !restored_heights.is_empty() {
-                    synced &= net.broadcast_sheet_meta(
+                    synced &= ctx.collab.send_ordered_sheet_meta(ctx.doc_uid, net,
                         si,
                         SheetMetaKind::RowHeights(
                             restored_heights
@@ -1005,7 +1006,7 @@ pub(crate) fn set_cols_hidden_undoable(
             }
             let net_synced = ctx.net.and_then(|net| {
                 (!diffs.is_empty()).then(|| {
-                    net.broadcast_sheet_meta(
+                    ctx.collab.send_ordered_sheet_meta(ctx.doc_uid, net,
                         si,
                         SheetMetaKind::HiddenCols(
                             diffs.iter().map(|&(c, _, _)| (c, true)).collect(),
@@ -1144,13 +1145,13 @@ pub(crate) fn set_cols_hidden_undoable(
             let net_synced = ctx.net.map(|net| {
                 let mut synced = layout_ok_before;
                 if !removed_cols.is_empty() {
-                    synced &= net.broadcast_sheet_meta(
+                    synced &= ctx.collab.send_ordered_sheet_meta(ctx.doc_uid, net,
                         si,
                         SheetMetaKind::HiddenCols(removed_cols.iter().map(|&c| (c, false)).collect()),
                     );
                 }
                 if !restored_widths.is_empty() {
-                    synced &= net.broadcast_sheet_meta(
+                    synced &= ctx.collab.send_ordered_sheet_meta(ctx.doc_uid, net,
                         si,
                         SheetMetaKind::ColWidths(
                             restored_widths
@@ -1278,6 +1279,9 @@ pub(crate) fn structural(host: &mut impl StructuralOpsHost, op: Structural) {
         return;
     }
     if host.confirm_native_edit(native_edit_ui::AxisEdit::Structural(op.clone())) {
+        return;
+    }
+    if !host.flush_before_ordered_change() {
         return;
     }
     let proceed_local = {
@@ -2490,7 +2494,7 @@ pub(crate) fn hide_current_sheet(host: &mut impl StructuralOpsHost) {
         ctx.wb.dirty = true;
         *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
         if let Some(net) = ctx.net {
-            net.broadcast_sheet_meta(
+            ctx.collab.send_ordered_sheet_meta(ctx.doc_uid, net,
                 i,
                 SheetMetaKind::SheetTab(sheetcore::sync::SheetTabSync::Visibility {
                     name: name.clone(),
@@ -3315,7 +3319,7 @@ pub(crate) fn record_filter_undo_for_range(
         let ctx = host.ctx_mut();
         if let Some(net) = ctx.net {
             let change = SheetMetaKind::table_filter(&name, range, before.as_ref(), after.as_ref());
-            if !net.broadcast_sheet_meta(si, change) {
+            if !ctx.collab.send_ordered_sheet_meta(ctx.doc_uid, net, si, change) {
                 let sh = ctx.wb.sheet_mut(si);
                 sh.set_table_filter(&name, range, before.clone());
                 sh.hidden_rows = before_hidden.clone();
@@ -3628,6 +3632,9 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
     if host.ctx_mut().is_editing || host.waiting_for_shared_snapshot() {
         return false;
     }
+    if !host.flush_before_ordered_change() {
+        return false;
+    }
     let next_changes_table_filter = host.ctx_mut().undo.next_changes_table_filter(redo);
     if next_changes_table_filter && table_filter_sync_unavailable(host) {
         return false;
@@ -3875,6 +3882,8 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
                     "无法{}结构操作：工作表或相关引用已变更，已保留当前内容和历史记录",
                     if redo { "重做" } else { "撤销" }
                 )
+            } else if undo_entry_id.is_some() {
+                "操作涉及的内容已变更或被锁定，已保留历史记录".into()
             } else if redo {
                 "没有可重做的操作".into()
             } else {
@@ -4078,10 +4087,10 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
                 SheetMetaKind::TableFilter { name, range, .. } => Some((name.clone(), *range)),
                 _ => None,
             };
-            let sent = host
-                .ctx_mut()
-                .net
-                .is_some_and(|n| n.broadcast_sheet_meta(sheet, kind));
+            let ctx = host.ctx_mut();
+            let sent = ctx.net.is_some_and(|net| {
+                ctx.collab.send_ordered_sheet_meta(ctx.doc_uid, net, sheet, kind)
+            });
             if sent && let Some((name, range)) = table {
                 host.mark_table_filter_synced(sheet, &name, range);
                 if was_shared_only && delegated {
@@ -5160,6 +5169,8 @@ mod tests {
     }
 
     impl StructuralOpsHost for MockStructuralHost {
+        fn flush_before_ordered_change(&mut self) -> bool { true }
+
         fn ctx_mut(&mut self) -> StructuralOpsCtx<'_> {
             StructuralOpsCtx {
                 wb: &mut self.wb,

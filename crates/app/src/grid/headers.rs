@@ -1137,7 +1137,7 @@ impl SheetApp {
             }
         }
         sh.layout_dirty = true;
-        if let Some(net) = &self.net {
+        if self.net.is_some() {
             let changes = diffs
                 .iter()
                 .map(|&(index, _, after)| (index, after))
@@ -1147,7 +1147,7 @@ impl SheetApp {
             } else {
                 SheetMetaKind::HiddenCols(changes)
             };
-            let sent = net.broadcast_sheet_meta(si, kind);
+            let sent = self.send_ordered_sheet_meta(si, kind);
             self.mark_sheet_layout_synced(si, sent && synced_before);
         }
         let mut edit = MetaEdit {

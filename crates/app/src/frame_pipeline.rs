@@ -250,6 +250,7 @@ pub(crate) struct FramePipelineCtx<'a> {
 
 /// 帧流水线窄接口宿主门面（薄适配层位于 `main.rs`，本模块零 `SheetApp` 引用）。
 pub(crate) trait FramePipelineHost {
+    fn commit_probe_cell(&mut self, r: u32, c: u32, cell: Cell) -> bool;
     fn ctx(&self) -> FramePipelineRef<'_>;
     fn ctx_mut(&mut self) -> FramePipelineCtx<'_>;
 
@@ -1052,22 +1053,13 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
                             value: Value::parse_input(parts[2]),
                             formula: None,
                         };
-                        let si = *st.sheet_idx;
-                        st.wb.sheet_mut(si).set(r, c, cell.clone());
-                        let mut sent = false;
-                        if let (Some(peer), Some(net)) = (st.doc.collab.peer.as_mut(), st.net.as_ref())
-                        {
-                            let op = peer.local_set(si, r, c, &cell);
-                            net.broadcast_op(op);
-                            sent = true;
-                        }
-                        *st.doc_gen = st.doc_gen.wrapping_add(1);
-                        st.wb.dirty = true;
+                        let peers = st.doc.collab.peers_list.len();
+                        let sent = host.commit_probe_cell(r, c, cell);
                         eprintln!(
                             "[put] ({r},{c})={:?} 广播={} 在线={}",
                             parts[2],
                             sent,
-                            st.doc.collab.peers_list.len()
+                            peers
                         );
                     }
                 }

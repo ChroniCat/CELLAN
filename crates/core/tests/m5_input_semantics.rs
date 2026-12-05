@@ -95,6 +95,218 @@ fn make_action(label: &str, deltas: Vec<undo::CellDelta>, focus: (usize, u32, u3
     }
 }
 
+#[test]
+fn m5_audit_unordered_spill_overwrites_are_classified_once_by_both_constructors() {
+    use sheetcore::tx::{TxCommit, TxDelta};
+    let wb = make_spill_workbook(true, false);
+    let deltas: Vec<_> = [2, 1].into_iter().map(|row| undo::CellDelta {
+        sheet: 0, row, col: 0, before: num((row + 1) as f64), after: num((row + 1) as f64),
+        before_style: 0, after_style: 0, dynamic: None,
+    }).collect();
+    let keys = vec![(0, 2, 0), (0, 1, 0), (0, 1, 0)];
+    let mut commit = TxCommit::from_cell_batch(
+        "覆盖", (0, 2, 0), deltas, vec![(0, wb.sheet(0).identity)], Vec::new(), keys.clone(), false,
+    );
+    let check = |c: &TxCommit| {
+        assert_eq!(c.collab_sync.overwritten_spills, [(0, 1, 0), (0, 2, 0)]);
+        assert_eq!(c.collab_sync.cells, [(0, 2, 0), (0, 1, 0)]);
+        assert!(c.collab_sync.wire_invariants_hold());
+        assert!(c.changes.data.iter().all(|d| d.overwrote_spill));
+    };
+    check(&commit);
+    let TxDelta::CellBatch { overwritten_spills, .. } = &mut commit.delta else { panic!() };
+    *overwritten_spills = keys;
+    check(&TxCommit::from_delta("覆盖", commit.focus, commit.delta, commit.effects, 0));
+}
+
+#[test]
+fn m5_audit_paste_widths_replay_atomically_with_cells_and_meta() {
+    use sheetcore::sync::SheetMetaKind;
+
+    let mut wb = Workbook::new_blank();
+    let default = wb.sheets[0].cols.default_size();
+    wb.sheets[0].cols.set(1, 172.0);
+    let before = wb.sheets[0].clone();
+    wb.sheets[0].set(0, 0, num(2.0));
+    wb.sheets[0].set(0, 1, num(3.0));
+    wb.sheets[0].cols.set(0, 140.0);
+    wb.sheets[0].cols.set(1, default);
+    let mut history = UndoStack::new();
+    history.push_cow_batch("paste", 0, &before, &wb.sheets[0], (0, 0, 0));
+    let id = history.top_undo_id().unwrap();
+    let widths = vec![(0, None, Some(140.0)), (1, Some(172.0), None)];
+    assert!(!history.attach_column_widths(id + 1, 0, widths.clone()));
+    assert!(!history.attach_column_widths(id, 1, widths.clone()));
+    assert!(history.attach_column_widths(id, 0, widths.clone()));
+    assert!(!history.attach_column_widths(id, 0, widths));
+
+    // The pristine-store fast path must not bypass a protected cell.
+    assert!(history.undo_workbook(&mut wb, |_, _, c, _| c != 1).is_none());
+    assert_eq!(history.top_undo_id(), Some(id));
+    assert!(history.take_meta_sync().is_empty());
+    assert_eq!(wb.sheets[0].value(0, 0), Value::Number(2.0));
+    assert_eq!(wb.sheets[0].cols.size(0), 140.0);
+    wb.sheets[0].cols.set(1, 193.0);
+    assert!(history.undo_workbook(&mut wb, |_, _, _, _| true).is_none());
+    assert_eq!(wb.sheets[0].value(0, 1), Value::Number(3.0));
+    assert_eq!(wb.sheets[0].cols.size(1), 193.0);
+    wb.sheets[0].cols.set(1, default);
+
+    let undone = history.undo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+    assert_eq!(undone.skipped, 0);
+    assert_eq!(history.top_redo_id(), Some(id));
+    assert!(wb.sheets[0].input_state(0, 0).is_empty());
+    assert_eq!(wb.sheets[0].cols.size(0), default);
+    assert_eq!(wb.sheets[0].cols.size(1), 172.0);
+    assert!(matches!(history.take_meta_sync().as_slice(),
+        [(0, SheetMetaKind::ColWidths(items))] if items == &vec![(0, default), (1, 172.0)]));
+
+    wb.sheets[0].set(0, 1, num(42.0));
+    assert!(history.redo_workbook(&mut wb, |_, _, _, _| true).is_none());
+    assert!(history.take_meta_sync().is_empty());
+    assert_eq!(wb.sheets[0].cols.size(0), default);
+    assert!(wb.sheets[0].input_state(0, 0).is_empty());
+    wb.sheets[0].remove(0, 1);
+    let redone = history.redo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+    assert_eq!(redone.skipped, 0);
+    assert_eq!(wb.sheets[0].value(0, 0), Value::Number(2.0));
+    assert_eq!(wb.sheets[0].value(0, 1), Value::Number(3.0));
+    assert_eq!(wb.sheets[0].cols.size(0), 140.0);
+    assert_eq!(wb.sheets[0].cols.size(1), default);
+    assert!(matches!(history.take_meta_sync().as_slice(),
+        [(0, SheetMetaKind::ColWidths(items))] if items == &vec![(0, 140.0), (1, default)]));
+}
+
+#[test]
+fn m5_audit_redo_rejects_new_spill_matching_a_prior_literal() {
+    for tx in [false, true] {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(1, 0, num(2.0));
+        let mut history = UndoStack::new();
+        if tx {
+            let batch = TxIntent::from_cell_batch(0, vec![CellWrite::cell(1, 0, num(77.0))]);
+            history.push_tx(WorkbookTx::execute(&mut wb, batch, (0, 1, 0)).unwrap());
+        } else {
+            let before = undo::capture(&wb.sheets[0], 0, &[(1, 0)]);
+            wb.sheets[0].set(1, 0, num(77.0));
+            history.push(make_action(
+                "edit",
+                undo::finish(before, &wb.sheets[0]),
+                (0, 1, 0),
+            ));
+        }
+        assert_eq!(
+            history
+                .undo_workbook(&mut wb, |_, _, _, _| true)
+                .unwrap()
+                .skipped,
+            0
+        );
+        wb.sheets[0].remove(1, 0);
+        wb.sheets[0].set(0, 0, formula("=SEQUENCE(3)"));
+        recalc_all_force(&mut wb);
+        assert!(wb.sheets[0].input_state(1, 0).is_spill_tail());
+        let applied = history.redo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+        assert_eq!(applied.skipped, 1, "tx={tx}");
+        assert!(wb.sheets[0].input_state(1, 0).is_spill_tail());
+    }
+}
+
+#[test]
+fn m5_audit_cow_keeps_recalculated_tails_derived_after_unrelated_edit() {
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(0, 1, num(1.0));
+    wb.sheets[0].set(0, 0, formula("=SEQUENCE(3,1,B1)"));
+    recalc_all_force(&mut wb);
+    let before = wb.sheets[0].clone();
+    wb.sheets[0].set(0, 1, num(5.0));
+    recalc_all_force(&mut wb);
+    assert_eq!(wb.sheets[0].value(1, 0), Value::Number(6.0));
+    let mut history = UndoStack::new();
+    history.push_cow_batch("source", 0, &before, &wb.sheets[0], (0, 0, 1));
+    wb.sheets[0].set(0, 2, num(42.0));
+    for redo in [false, true] {
+        let applied = if redo {
+            history.redo_workbook(&mut wb, |_, _, _, _| true)
+        } else {
+            history.undo_workbook(&mut wb, |_, _, _, _| true)
+        }
+        .unwrap();
+        assert_eq!(applied.skipped, 0);
+        assert!(!applied.touched.contains(&(0, 1, 0)));
+        assert!(wb.sheets[0].input_state(1, 0).is_spill_tail());
+        recalc_all_force(&mut wb);
+        assert_eq!(
+            wb.sheets[0].value(1, 0),
+            Value::Number(if redo { 6.0 } else { 2.0 })
+        );
+        assert_eq!(wb.sheets[0].value(0, 2), Value::Number(42.0));
+    }
+}
+
+#[test]
+fn m5_audit_cow_undo_restores_styled_blocker_after_recalc() {
+    let mut wb = make_spill_workbook(true, false);
+    let bold = bold_style(&mut wb);
+    wb.sheets[0].set_style(1, 0, bold);
+    wb.sheets[0].set(1, 0, num(77.0));
+    recalc_all_force(&mut wb);
+    let before = wb.sheets[0].clone();
+    wb.sheets[0].remove(1, 0);
+    recalc_all_force(&mut wb);
+    assert!(wb.sheets[0].input_state(1, 0).is_spill_tail());
+    assert_eq!(wb.sheets[0].style_of(1, 0), bold);
+    let mut history = UndoStack::new();
+    history.push_cow_batch("unblock", 0, &before, &wb.sheets[0], (0, 1, 0));
+    wb.sheets[0].set(0, 2, num(42.0));
+    let applied = history.undo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+    assert_eq!(applied.skipped, 0);
+    assert_eq!(
+        wb.sheets[0].authored_input(1, 0).as_deref(),
+        Some(&num(77.0))
+    );
+    assert_eq!(wb.sheets[0].style_of(1, 0), bold);
+    assert_eq!(wb.sheets[0].value(0, 2), Value::Number(42.0));
+}
+
+#[test]
+fn m5_audit_cow_blank_style_change_conflicts_with_new_input() {
+    let mut wb = Workbook::new_blank();
+    let bold = bold_style(&mut wb);
+    let before = wb.sheets[0].clone();
+    wb.sheets[0].set_style(1, 0, bold);
+    let mut history = UndoStack::new();
+    history.push_cow_batch("format", 0, &before, &wb.sheets[0], (0, 1, 0));
+    wb.sheets[0].set(1, 0, num(77.0));
+    let applied = history.undo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+    assert_eq!(applied.skipped, 1);
+    assert_eq!(wb.sheets[0].style_of(1, 0), bold);
+    assert_eq!(wb.sheets[0].value(1, 0), Value::Number(77.0));
+}
+
+#[test]
+fn m5_audit_cow_rejects_style_conflict_without_intervening_recalc() {
+    let mut wb = make_spill_workbook(true, true);
+    let bold = bold_style(&mut wb);
+    let before = wb.sheets[0].clone();
+    wb.sheets[0].set(1, 0, num(77.0));
+    let mut history = UndoStack::new();
+    history.push_cow_batch("overwrite", 0, &before, &wb.sheets[0], (0, 1, 0));
+    assert_eq!(
+        history
+            .undo_workbook(&mut wb, |_, _, _, _| true)
+            .unwrap()
+            .skipped,
+        0
+    );
+    assert!(wb.sheets[0].input_state(1, 0).is_spill_tail());
+    wb.sheets[0].set_style(1, 0, bold);
+    let applied = history.redo_workbook(&mut wb, |_, _, _, _| true).unwrap();
+    assert_eq!(applied.skipped, 1);
+    assert!(wb.sheets[0].input_state(1, 0).is_spill_tail());
+    assert_eq!(wb.sheets[0].style_of(1, 0), bold);
+}
+
 /// 1) 覆盖 `InputOrigin` / `CellInputState` 全部变体、同显示值不同归属单次判清，以及 `style_of` 生效样式优先级。
 #[test]
 fn input_state_distinguishes_all_origins_and_same_display_value_ownership() {
@@ -744,11 +956,7 @@ fn undo_conflict_rejects_regenerated_spill_tail_when_expecting_authored_literal(
 /// 6) 压缩 `Entry::CowBatch`（`>16,384` Action 与 Snapshot）与 `Entry::Cells` 在带非零样式的溢出尾格覆盖/重做与样式冲突上的等价性。
 #[test]
 fn compressed_history_preserves_styled_spill_tail_redo_and_style_conflict_parity() {
-    for mode in [
-        HistoryMode::Cells,
-        HistoryMode::CowSnapshot,
-        HistoryMode::CowCompressedAction,
-    ] {
+    for mode in HistoryMode::ALL {
         // 6a. 非零样式（bold）尾格被覆盖 -> Undo -> 重算再生 -> Redo 必须成功
         let mut wb = make_spill_workbook(true, false);
         let bold = bold_style(&mut wb);
@@ -783,7 +991,10 @@ fn compressed_history_preserves_styled_spill_tail_redo_and_style_conflict_parity
                 assert!(deltas.len() > COW_BATCH_THRESHOLD);
                 history.push(make_action("overwrite_styled_big", deltas, (0, 1, 0)));
             }
-            HistoryMode::Tx => unreachable!(),
+            HistoryMode::Tx => {
+                let batch = TxIntent::from_cell_batch(0, vec![CellWrite::cell(1, 0, num(77.0))]);
+                history.push_tx(WorkbookTx::execute(&mut wb, batch, (0, 1, 0)).unwrap());
+            }
         }
 
         let undone = history.undo_workbook(&mut wb, |_, _, _, _| true).unwrap();

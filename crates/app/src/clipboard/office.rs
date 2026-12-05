@@ -258,7 +258,11 @@ impl SheetApp {
         }
         dest_rows.append_content_rects(&mut req, c0, target_rect.3);
         let date_system = self.wb.date_system;
-        if self.needs_format_cells_permission(si, |sh, styles| {
+        let rich = &self.wb.sheet(si).rich;
+        let change_runs = !rich.is_empty() && placements.iter().any(|&(_, _, rr, cc)| {
+            rich.contains_key(&(dest_rows.at(rr), c0 + cc))
+        });
+        if change_runs || self.needs_format_cells_permission(si, |sh, styles| {
             let mut preview = styles.clone();
             placements.iter().any(|&(ri, ci, rr, cc)| {
                 let cell = &block.rows[ri][ci];
@@ -286,6 +290,7 @@ impl SheetApp {
         let Some(merge_edit) = self.paste_merge_edit(logical_target, &incoming, None, Some(&dest_rows)) else {
             return true;
         };
+        let room_original = self.room_paste_original(change_runs);
         let before_cow = use_cow.then(|| self.wb.sheet(si).clone());
         let mut added_merges: Vec<(u32, u32, u32, u32)> = Vec::new();
         if let Some(edit) = &merge_edit {
@@ -297,12 +302,13 @@ impl SheetApp {
                 if sheet == si && on {
                     added_merges.push(rect);
                 }
-                if self.net.is_some() || self.doc.collab.room_lost {
+                if room_original.is_none() && (self.net.is_some() || self.doc.collab.room_lost) {
                     self.queue_or_broadcast_merge(sheet, rect, on);
                 }
             }
         }
         let txn = if use_cow { Vec::new() } else { self.txn_begin(&keys) };
+        let before_runs = super::PasteRunHistory::capture(&self.wb, txn.iter());
         let mut touched = if use_cow {
             Vec::new()
         } else {
@@ -415,12 +421,19 @@ impl SheetApp {
                 } else {
                     Value::Text(text.into())
                 };
-                self.wb.sheet_mut(si).set_with_dynamic_declaration(
+                let sh = self.wb.sheet_mut(si);
+                sh.set_with_dynamic_declaration(
                     r,
                     c,
                     Cell { value, formula: cell.formula.as_deref().map(|f| f.into()) },
                     false,
                 );
+                // OfficeBlock has no per-character runs. Equal plain text must
+                // replace old character formatting just like a different literal.
+                if change_runs && sh.rich.remove(&(r, c)).is_some() {
+                    sh.rich_dirty = true;
+                    sh.bump_display_style_revision();
+                }
 
                 // 格式：按 (基准样式号, Office 样式属性) 缓存去重，避免 10 万格粘贴逐格克隆与重复 intern
                 let base_id = self.wb.sheet(si).style_of(r, c);
@@ -438,6 +451,10 @@ impl SheetApp {
                 }
         }
 
+        if let Some(original) = room_original {
+            self.submit_room_paste(original, false, false);
+            return true;
+        }
         // Constants are precedents too. Replacing a formula also removes its old edges.
         if let Some(before_sheet) = before_cow {
             self.commit_cow_batch_tx(
@@ -452,30 +469,14 @@ impl SheetApp {
         } else {
             self.fast_recalc_cells(&touched);
             let deltas = sheetcore::undo::finish(txn, self.wb.sheet(si));
-            let has_merge = merge_edit.is_some();
             if self.net.is_some() || self.doc.collab.room_lost {
                 let style_keys: Vec<_> = deltas.iter().filter(|d| d.before_style != d.after_style)
                     .map(|d| (d.sheet, d.row, d.col)).collect();
                 self.broadcast_cell_styles(&style_keys);
             }
-            let committed = self.commit_cell_action_tx(
-                sheetcore::undo::Action {
-                    label: "从 Excel 粘贴".into(),
-                    deltas,
-                    merges: merge_edit,
-                    focus: (si, r0, c0),
-                    snap_before: None,
-                    snap_after: None,
-                    by_site: 0,
-                    pictures: None,
-                    shapes: None,
-                    refresh_sizes: None,
-                },
-                true,
-                sheetcore::tx::RecalcScope::None,
-                has_merge,
-            );
-            if committed.is_some() && !touched.is_empty() {
+            let before_id = self.undo.top_undo_id();
+            before_runs.record_with_merges(self, "从 Excel 粘贴", deltas, merge_edit);
+            if self.undo.top_undo_id() != before_id && !touched.is_empty() {
                 self.broadcast_cells(&touched);
             }
         }

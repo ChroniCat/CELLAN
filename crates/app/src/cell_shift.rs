@@ -787,6 +787,45 @@ impl SheetApp {
         discarded
     }
 
+    fn isolate_shift_conflicts(&mut self, op: &sheetcore::structural::CellShift, sheet: usize, old_seq: u64) {
+        use crate::collab_outbox::OutboxPayload;
+        if self.doc.collab.outbox.is_empty() { return; }
+        let Some(net) = self.net.as_ref().filter(|n| !n.hosting) else { return };
+        let shift = sheetcore::transform::CoordTransform::from_cell_shift(sheet, op);
+        let names: Vec<_> = self.wb.sheets.iter().map(|s| s.name.clone()).collect();
+        let doc_uid = self.doc_uid;
+        let conflicts = self.doc.collab.outbox.take_shift_conflicts(
+            doc_uid, &net.outbox_session_id(), &names, &shift,
+        );
+        if conflicts.is_empty() { return; }
+
+        let mut coord = self.current_outbox_coord();
+        coord.epoch.shift_seq = old_seq;
+        for payload in conflicts {
+            match payload {
+                OutboxPayload::Cells(ops) => {
+                    for op in ops {
+                        self.archive_cancelled_offline_op(
+                            coord.room_id.clone(), coord.epoch, &op, "工作表坐标已改变".into(),
+                        );
+                        self.doc.collab.shift_intro.pending_cancelled_edits += 1;
+                    }
+                }
+                OutboxPayload::Styles { sheet, items } => self.doc.collab.rejoin_style_outbox.push(
+                    RejoinStyleEntry { doc_uid, coord: coord.clone(), sheet, items },
+                ),
+                OutboxPayload::Merge { sheet, rect, on } => self.doc.collab.rejoin_merge_outbox.push(
+                    RejoinMergeEntry { doc_uid, coord: coord.clone(), sheet, rect, on },
+                ),
+                OutboxPayload::SheetMeta { .. } => self.doc.collab.shift_intro.pending_cancelled_edits += 1,
+            }
+        }
+        // A sparse host patch omits cells that were blank on the host. A full
+        // snapshot is necessary to remove optimistic values at those old keys.
+        self.doc.collab.room_lost = true;
+        self.resync_room_cell_shift();
+    }
+
     /// Keep live collaboration coordinates, locks, active editing state, remote cursors,
     /// and any queued rejoin outboxes consistent when a `CellShift` commits live.
     pub(super) fn on_live_cell_shift_committed(
@@ -926,6 +965,15 @@ impl SheetApp {
             }
         }
 
+        if !hosting && site != my_site && !self.doc.collab.outbox.is_empty() {
+            let op = sheetcore::structural::CellShift::new(
+                patch.rect,
+                if patch.horizontal { sheetcore::cells::Shift::Horizontal } else { sheetcore::cells::Shift::Vertical },
+                effective_insert,
+            );
+            self.isolate_shift_conflicts(&op, target_sheet, old_seq);
+        }
+
         // Discard any queued rejoin outboxes from older shift epochs.
         let discarded = self.discard_stale_rejoin_outboxes();
         if discarded > 0 {
@@ -1031,6 +1079,9 @@ impl SheetApp {
     }
 
     fn request_room_shift(&mut self, sheet: usize, op: sheetcore::structural::CellShift) {
+        if self.flush_before_ordered_change().is_err() {
+            return;
+        }
         let intent = TxIntent::from_cell_shift(sheet, &op);
         if let Err(err) = WorkbookTx::preflight(&self.wb, &intent) {
             self.status = err.message().into();
@@ -1182,6 +1233,15 @@ impl SheetApp {
             },
             patch.insert == forward,
         );
+        if !self.doc.collab.outbox.is_empty()
+            && let Some(net) = self.net.as_ref().filter(|n| n.hosting && n.site != site)
+        {
+            let shift = sheetcore::transform::CoordTransform::from_cell_shift(sheet, &effective_op);
+            let names: Vec<_> = self.wb.sheets.iter().map(|s| s.name.clone()).collect();
+            if self.doc.collab.outbox.intersects_shift(self.doc_uid, &net.outbox_session_id(), &names, &shift) {
+                return Err("宿主正在同步受影响区域的编辑，请稍后重试".into());
+            }
+        }
         if let Err(err) =
             WorkbookTx::preflight(&self.wb, &TxIntent::from_cell_shift(sheet, &effective_op))
         {
@@ -1427,6 +1487,7 @@ impl SheetApp {
     }
 
     fn request_room_tx(&mut self, patch: RoomTxPatch) -> Result<(), String> {
+        self.flush_before_ordered_change()?;
         let Some(net) = &self.net else {
             return Err("当前未处于协作房间".into());
         };
@@ -1874,6 +1935,16 @@ impl SheetApp {
         if let Some(peer) = self.doc.collab.peer.as_mut() {
             let names: Vec<_> = self.wb.sheets.iter().map(|s| s.name.clone()).collect();
             peer.permute_axis_with_formulas(&names, sheet, axis, eff_from, eff_n, eff_at);
+            if !self.doc.collab.outbox.is_empty()
+                && let Some(net) = &self.net
+                && let Some(shift) = sheetcore::transform::CoordTransform::from_axis_permute(
+                    sheet, axis, eff_from, eff_n, eff_at,
+                )
+            {
+                self.doc.collab.outbox.rebase_coordinates(
+                    self.doc_uid, &net.outbox_session_id(), &names, &shift,
+                );
+            }
         }
         if let Some((ls, lr, lc)) = self.doc.collab.my_lock {
             if ls == sheet {

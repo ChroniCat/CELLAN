@@ -233,13 +233,10 @@ struct FlushResultState {
 struct FlushGuard {
     _tx: Sender<std::convert::Infallible>,
     state: Arc<FlushResultState>,
-    baseline_deny_count: u64,
 }
 
 impl FlushGuard {
-    fn new(
-        baseline_deny_count: u64,
-    ) -> (
+    fn new() -> (
         Self,
         Receiver<std::convert::Infallible>,
         Arc<FlushResultState>,
@@ -250,7 +247,6 @@ impl FlushGuard {
             Self {
                 _tx: tx,
                 state: state.clone(),
-                baseline_deny_count,
             },
             rx,
             state,
@@ -420,14 +416,37 @@ type LowPrioUpdateQueue = Arc<(
     std::sync::Condvar,
 )>;
 
+// A failed write *before* the marker terminates the worker and drops the
+// unread queue. Only the writer that actually flushed may disarm this guard.
+struct PeerFlush(Option<FlushGuard>);
+
+impl Drop for PeerFlush {
+    fn drop(&mut self) {
+        if let Some(guard) = &self.0 {
+            guard.mark_disconnected();
+        }
+    }
+}
+
 enum LiveFrame {
     Line(String),
     Compact(Vec<u8>),
     Prepared(Arc<sheetcore::wire::PreparedPayload>),
     Sort(Arc<SortBatch>),
     Correction(Arc<SortCorrection>),
-    Flush(FlushGuard),
+    Flush(PeerFlush),
     PumpUpdate,
+}
+
+#[cfg(test)]
+#[test]
+fn m5_audit_dropped_peer_flush_marker_reports_disconnect() {
+    let (guard, finished, state) = FlushGuard::new();
+    let (tx, rx) = channel();
+    tx.send(LiveFrame::Flush(PeerFlush(Some(guard)))).unwrap();
+    drop(rx);
+    assert!(matches!(finished.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
+    assert!(state.disconnected.load(Ordering::Acquire));
 }
 
 #[derive(Clone)]
@@ -4475,6 +4494,15 @@ impl Net {
         self.write_deny_count.load(Ordering::Acquire)
     }
 
+    pub(crate) fn dispatch_outbox_meta(&self, sheet: usize, kind: sheetcore::sync::SheetMetaKind) {
+        // Invalid or conflicting metadata is a terminal rejection. Putting it
+        // back on the FIFO would block every subsequent valid edit forever.
+        if !self.broadcast_sheet_meta(sheet, kind) {
+            self.write_deny_count.fetch_add(1, Ordering::AcqRel);
+            let _ = self.evt_tx.send(NetEvent::Error("协作元数据未能提交，当前更改未同步".into()));
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn set_block_exit_flush_for_test(&self, block: bool) {
         self.block_exit_flush_for_test
@@ -6371,13 +6399,15 @@ impl Net {
             };
         }
 
-        let (guard, finished, state) = FlushGuard::new(baseline_deny_count);
+        let (guard, finished, state) = FlushGuard::new();
         if self.cmd.send(Cmd::Flush(guard)).is_err() {
             self.shutdown();
             return DeliveryFlushOutcome::Disconnected;
         }
 
         let outcome = match finished.recv_timeout(timeout) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                if self.write_deny_count() > baseline_deny_count => DeliveryFlushOutcome::Rejected,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 eprintln!(
                     "[net] timed out flushing pending edits on session exit ({:?})",
@@ -6726,7 +6756,7 @@ fn host_initialized(
                         // their frames to these FIFO queues. Never wait on the dispatcher.
                         let peers = lock_unpoison(&roster).all_senders();
                         for peer in peers {
-                            let _ = peer.tx.send(LiveFrame::Flush(guard.clone()));
+                            let _ = peer.tx.send(LiveFrame::Flush(PeerFlush(Some(guard.clone()))));
                         }
                     }
                     Cmd::Stop => break,
@@ -7050,12 +7080,11 @@ fn host_initialized(
                                                 && send_line(serde_json::to_string(&Msg::SortRepairDone { first_ts:correction.batch.plan.first_ts }).unwrap())
                                         }
                                         LiveFrame::Sort(batch) => send_sort(&batch, write_sort.load(Ordering::Acquire), false, true, &ack_rx, send_line),
-                                        LiveFrame::Flush(guard) => {
+                                        LiveFrame::Flush(mut marker) => {
                                             let ok = lock_unpoison(&write_out).writer.flush().is_ok();
-                                            if !ok {
-                                                guard.mark_disconnected();
+                                            if ok {
+                                                marker.0.take();
                                             }
-                                            drop(guard);
                                             ok
                                         }
                                         LiveFrame::PumpUpdate => true,
@@ -9558,6 +9587,22 @@ fn send_guest_shared_ops<W: Write>(gs: &mut GuestSend, w: &mut W, ops: &[Arc<Op>
     }
 }
 
+type PendingGuestFlush = Mutex<Option<(u64, FlushGuard)>>;
+
+fn finish_guest_flush(pending: &PendingGuestFlush, acked: &AtomicU64, styles: &AtomicU64) {
+    let mut pending = lock_unpoison(pending);
+    if pending.as_ref().is_some_and(|(ts, _)| acked.load(Ordering::Acquire) >= *ts)
+        && styles.load(Ordering::Acquire) == 0
+    {
+        pending.take();
+    }
+}
+
+fn confirm_guest_style(pending: &PendingGuestFlush, acked: &AtomicU64, styles: &AtomicU64) {
+    let _ = styles.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| Some(v.saturating_sub(1)));
+    finish_guest_flush(pending, acked, styles);
+}
+
 fn join_session(
     site: u32,
     name: String,
@@ -9668,10 +9713,9 @@ fn join_session(
     let acked_op_ts = Arc::new(AtomicU64::new(0));
     let acked_op_ts_for_reader = acked_op_ts.clone();
     let acked_op_ts_for_writer = acked_op_ts.clone();
-    let pending_exit: Arc<Mutex<Option<(u64, FlushGuard)>>> = Default::default();
+    let pending_exit: Arc<PendingGuestFlush> = Default::default();
     let pending_exit_for_writer = pending_exit.clone();
     let write_deny_count = Arc::new(AtomicU64::new(0));
-    let write_deny_for_writer = write_deny_count.clone();
     let write_deny_for_reader = write_deny_count.clone();
     #[cfg(test)]
     let block_exit_flush_for_test = Arc::new(AtomicBool::new(false));
@@ -9836,17 +9880,11 @@ fn join_session(
                             let session = lock_unpoison(&send_sess);
                             if let (Some(gs), Some(w)) = (session.as_ref(), lock_unpoison(&writer).as_mut()) {
                                 if w.flush().is_ok() {
-                                    if write_deny_for_writer.load(Ordering::Acquire)
-                                        > guard.baseline_deny_count
+                                    let mut pending = lock_unpoison(&pending_exit_for_writer);
+                                    if gs.last_cell_ts > acked_op_ts_for_writer.load(Ordering::Acquire)
+                                        || unconfirmed_styles_for_writer.load(Ordering::Acquire) != 0
                                     {
-                                        guard.mark_rejected();
-                                    } else {
-                                        let mut pending = lock_unpoison(&pending_exit_for_writer);
-                                        if gs.last_cell_ts
-                                            > acked_op_ts_for_writer.load(Ordering::Acquire)
-                                        {
-                                            *pending = Some((gs.last_cell_ts, guard));
-                                        }
+                                        *pending = Some((gs.last_cell_ts, guard));
                                     }
                                 } else {
                                     guard.mark_disconnected();
@@ -10499,10 +10537,7 @@ fn join_session(
                         Msg::Watermark { seq, structure_revision, ack_site, ack_ts } => {
                             if ack_site == site && ack_ts > 0 {
                                 acked_op_ts_for_reader.fetch_max(ack_ts, Ordering::AcqRel);
-                                let mut pending = lock_unpoison(&pending_exit);
-                                if pending.as_ref().is_some_and(|(ts, _)| ack_ts >= *ts) {
-                                    pending.take();
-                                }
+                                finish_guest_flush(&pending_exit, &acked_op_ts_for_reader, &unconfirmed_styles_for_reader);
                             }
                             last_wm_for_reader.fetch_max(seq, Ordering::AcqRel);
                             if synced_once && !conn_room_id.is_empty() {
@@ -10644,11 +10679,7 @@ fn join_session(
                         }
                         Msg::StyleOp { site: author, sheet, items, .. } => {
                             if author == site {
-                                let _ = unconfirmed_styles_for_reader.fetch_update(
-                                    Ordering::AcqRel,
-                                    Ordering::Acquire,
-                                    |v| Some(v.saturating_sub(1)),
-                                );
+                                confirm_guest_style(&pending_exit, &acked_op_ts_for_reader, &unconfirmed_styles_for_reader);
                             }
                             let items = items.into_iter().map(|(r,c,s)| (sheet,r,c,s)).collect();
                             let event = if author == site { NetEvent::ConfirmedStyles(items) } else {
@@ -10658,11 +10689,7 @@ fn join_session(
                         }
                         Msg::StylePaletteOp { site: author, sheet, palette, items, .. } => {
                             if author == site {
-                                let _ = unconfirmed_styles_for_reader.fetch_update(
-                                    Ordering::AcqRel,
-                                    Ordering::Acquire,
-                                    |v| Some(v.saturating_sub(1)),
-                                );
+                                confirm_guest_style(&pending_exit, &acked_op_ts_for_reader, &unconfirmed_styles_for_reader);
                             }
                             if let Some(decoded) = sheetcore::sync::decode_style_palette(&palette, &items) {
                                 let items = decoded.into_iter().map(|(r, c, s)| (sheet, r, c, s)).collect();
@@ -10700,11 +10727,7 @@ fn join_session(
                         }
                         Msg::AxisStyleOp { site: author, sheet, patch, .. } => {
                             if author == site {
-                                let _ = unconfirmed_styles_for_reader.fetch_update(
-                                    Ordering::AcqRel,
-                                    Ordering::Acquire,
-                                    |v| Some(v.saturating_sub(1)),
-                                );
+                                confirm_guest_style(&pending_exit, &acked_op_ts_for_reader, &unconfirmed_styles_for_reader);
                             } else {
                                 let _ = evt_tx.send(NetEvent::AxisStyles {
                                     site: author,
@@ -10790,8 +10813,10 @@ fn join_session(
                             revert_merge,
                         } => {
                             write_deny_for_reader.fetch_add(1, Ordering::AcqRel);
-                            if let Some((_, guard)) = lock_unpoison(&pending_exit).take() {
-                                guard.mark_rejected();
+                            // A rejection may concern the first of many queued batches.
+                            // Keep waiting for the final batch, including style echoes.
+                            if !revert_styles.is_empty() || revert_axis_styles.is_some() {
+                                confirm_guest_style(&pending_exit, &acked_op_ts_for_reader, &unconfirmed_styles_for_reader);
                             }
                             let _ = evt_tx.send(NetEvent::WriteRejected {
                                 holder,

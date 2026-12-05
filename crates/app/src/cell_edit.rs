@@ -1000,17 +1000,6 @@ impl SheetApp {
             self.release_lock();
             return false;
         }
-        if self.keys_overlap_any_pivot(self.sheet_idx, &keys) {
-            self.status = "不能通过批量填充修改数据透视表区域".into();
-            self.editing = Some(ed);
-            self.restore_edit_origin_markers();
-            return false;
-        }
-        if !self.write_preflight(&keys, "批量填充选区") {
-            self.editing = Some(ed);
-            self.restore_edit_origin_markers();
-            return false;
-        }
         let (ar, ac) = self.sel;
         let si = self.sheet_idx;
         let anchor_is_text = self
@@ -1032,12 +1021,64 @@ impl SheetApp {
         } else {
             self.formula_input_at(ar, ac, effective_buf)
         };
-        if ed.rich_format_changed && self.prot_denied(sheetcore::protection::ProtOp::FormatCells, "设置文字格式") {
+        let fill_runs = normalized_formula.is_none().then(|| ed.resolved_runs(&ed.buf)).flatten();
+        let source = self.wb.sheet(si);
+        let possible_rich = fill_runs.is_some()
+            || (!source.rich.is_empty() && keys.iter().any(|key| source.rich.contains_key(key)));
+        let multiline = ed.buf.contains('\n');
+        let parse_literal = |app: &mut Self, r, c| {
+            let (mut val, mut st_upd) = app.parse_input_for_cell(si, r, c, &ed.buf);
+            if fill_runs.is_some() && !matches!(val, Value::Text(_)) {
+                val = Value::Text(ed.buf.as_str().into());
+                st_upd = None;
+            }
+            if multiline {
+                let cur_sid = st_upd
+                    .as_ref()
+                    .map(|(sid, _)| *sid)
+                    .unwrap_or_else(|| app.wb.sheet(si).style_of(r, c));
+                let cur_quote = app.wb.styles.quote_of(cur_sid);
+                let mut st = st_upd
+                    .as_ref()
+                    .map(|(_, s)| s.clone())
+                    .unwrap_or_else(|| app.wb.styles.get(cur_sid).clone());
+                if !st.wrap {
+                    st.wrap = true;
+                    let new_sid = app.wb.styles.intern_with_quote(st.clone(), cur_quote);
+                    st_upd = Some((new_sid, st));
+                }
+            }
+            (val, st_upd)
+        };
+        // 富文本分支不经过 CellBatchIntent。用同一份输入解析预演实际格式变化，
+        // 在数据验证、登记外部链接或写入任一目标前统一检查整组选区。
+        let mut access = crate::tx_exec::AccessRequirements::for_sheet(si);
+        access.content_cells = keys;
+        access.format_cells = ed.rich_format_changed;
+        if possible_rich && !access.format_cells && source.protection.as_ref()
+            .is_some_and(|p| !p.can(sheetcore::protection::ProtOp::FormatCells))
+        {
+            let original_styles = self.wb.styles.clone();
+            access.format_cells = access.content_cells.iter().any(|&(r, c)| {
+                let sid = self.wb.sheet(si).style_of(r, c);
+                if normalized_formula.is_some() && self.wb.styles.get(sid).format.trim() != "@" {
+                    return self.wb.sheet(si).rich.contains_key(&(r, c));
+                }
+                let (value, style) = parse_literal(self, r, c);
+                let runs = match value {
+                    Value::Text(t) if fill_runs.is_some() => ed.resolved_runs(&t),
+                    _ => None,
+                };
+                style.is_some() || self.wb.sheet(si).rich.get(&(r, c)) != runs.as_ref()
+            });
+            self.wb.styles = original_styles;
+        }
+        if self.preflight_access(&access, "批量填充选区").is_err() {
             self.editing = Some(ed);
             self.restore_edit_origin_markers();
             return false;
         }
-        let fill_runs = normalized_formula.is_none().then(|| ed.resolved_runs(&ed.buf)).flatten();
+        let keys = access.content_cells;
         // 批量填充数据验证：
         // 1) 在写时复制预览工作簿上先一次性写入整批目标格并求值（覆盖组内互相引用的链式公式，如 B2=B1+1、B3=B2+1）；
         // 2) 停止型规则拥有最高优先级，即使 `force == true`（确认了其他格警告）也绝不允许绕过任何格的停止型校验。
@@ -1169,9 +1210,7 @@ impl SheetApp {
                 return false;
             }
         }
-        let source = self.wb.sheet(si);
-        let possible_rich = fill_runs.is_some() || (!source.rich.is_empty() && keys.iter().any(|key| source.rich.contains_key(key)));
-        let before_rich = possible_rich.then(|| source.clone());
+        let before_rich = possible_rich.then(|| self.wb.sheet(si).clone());
         let room_original = self.room_paste_original(possible_rich);
         let mut rich_changes = Vec::new();
         let is_formula = normalized_formula.is_some();
@@ -1213,22 +1252,8 @@ impl SheetApp {
                     };
                     writes.push(sheetcore::tx::CellWrite::cell(r, c, cell));
                 } else {
-                    let (val, mut st_upd) = self.parse_input_for_cell(si, r, c, &ed.buf);
-                    if ed.buf.contains('\n') {
-                        let cur_sid = st_upd
-                            .as_ref()
-                            .map(|(sid, _)| *sid)
-                            .unwrap_or_else(|| self.wb.sheet(si).style_of(r, c));
-                        let cur_quote = self.wb.styles.quote_of(cur_sid);
-                        let mut st = st_upd
-                            .as_ref()
-                            .map(|(_, s)| s.clone())
-                            .unwrap_or_else(|| self.wb.styles.get(cur_sid).clone());
-                        if !st.wrap {
-                            st.wrap = true;
-                            let new_sid = self.wb.styles.intern_with_quote(st.clone(), cur_quote);
-                            st_upd = Some((new_sid, st));
-                        }
+                    let (val, st_upd) = parse_literal(self, r, c);
+                    if multiline {
                         wrap_rows.insert(r);
                     }
                     writes.push(sheetcore::tx::CellWrite {
@@ -1293,26 +1318,8 @@ impl SheetApp {
                 };
                 self.wb.sheet_mut(si).set(r, c, cell);
             } else {
-                let (mut val, mut st_upd) = self.parse_input_for_cell(si, r, c, &ed.buf);
-                if fill_runs.is_some() && !matches!(val, Value::Text(_)) {
-                    val = Value::Text(ed.buf.as_str().into());
-                    st_upd = None;
-                }
-                if ed.buf.contains('\n') {
-                    let cur_sid = st_upd
-                        .as_ref()
-                        .map(|(sid, _)| *sid)
-                        .unwrap_or_else(|| self.wb.sheet(si).style_of(r, c));
-                    let cur_quote = self.wb.styles.quote_of(cur_sid);
-                    let mut st = st_upd
-                        .as_ref()
-                        .map(|(_, s)| s.clone())
-                        .unwrap_or_else(|| self.wb.styles.get(cur_sid).clone());
-                    if !st.wrap {
-                        st.wrap = true;
-                        let new_sid = self.wb.styles.intern_with_quote(st.clone(), cur_quote);
-                        st_upd = Some((new_sid, st));
-                    }
+                let (val, st_upd) = parse_literal(self, r, c);
+                if multiline {
                     wrap_rows.insert(r);
                 }
                 self.wb.sheet_mut(si).set(r, c, Cell { value: val, formula: None });
@@ -1455,5 +1462,95 @@ impl SheetApp {
         self.doc.calc.bg_recalc_concurrent_edits.clear();
         self.doc.calc.bg_recalc_first_dirty = None;
         self.doc.calc.deps_pending = false;
+    }
+}
+
+#[cfg(test)]
+mod ctrl_enter_tests {
+    use super::*;
+    use sheetcore::richtext::RichRun;
+
+    fn rich_selection(text: &str) -> SheetApp {
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        app.sel = (0, 0);
+        app.sel_end = (1, 0);
+        let runs = vec![RichRun { bold: true, ..RichRun::plain(text) }];
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, Cell { value: Value::text(text), formula: None });
+        sh.rich.insert((0, 0), runs);
+        app.wb.dirty = false;
+        app
+    }
+
+    #[test]
+    fn m5_audit_ctrl_enter_rich_rejects_partial_array_before_writes() {
+        let _env = crate::test_env::TestEnv::new("ctrl-enter-rich-array");
+        let mut app = rich_selection("old");
+        let sh = app.wb.sheet_mut(0);
+        sh.set(1, 0, Cell { value: Value::Number(1.0), formula: Some("=ROW(A1:A2)".into()) });
+        sh.arrays.push((sheetcore::model::CellRef::new(1, 0), (1, 0, 2, 0)));
+        let before = sh.clone();
+        let generation = app.doc_gen;
+        app.editing = Some(EditState::new("new".into()));
+        assert!(!app.commit_edit_fill_selection());
+        assert!(app.status.contains("数组公式"), "{}", app.status);
+        let sh = app.wb.sheet(0);
+        assert_eq!(sh.value(0, 0), Value::text("old"));
+        assert_eq!(sh.formula_of(1, 0), before.formula_of(1, 0));
+        assert_eq!(sh.arrays, before.arrays);
+        assert_eq!(sh.rich, before.rich);
+        assert_eq!(app.undo.depth(), (0, 0));
+        assert_eq!(app.doc_gen, generation);
+        assert!(!app.wb.dirty);
+        assert_eq!(app.editing.as_ref().unwrap().buf, "new");
+    }
+
+    #[test]
+    fn m5_audit_ctrl_enter_rich_checks_implicit_format_and_auto_wrap_separately() {
+        let _env = crate::test_env::TestEnv::new("ctrl-enter-rich-format");
+        for text in ["old", "a\nb"] {
+            let mut app = rich_selection(text);
+            let mut style = app.wb.styles.get(0).clone();
+            style.locked = false;
+            let sid = app.wb.styles.intern(style);
+            let sh = app.wb.sheet_mut(0);
+            sh.protection = Some(Default::default());
+            sh.set_style(0, 0, sid);
+            sh.set_style(1, 0, sid);
+            let draft = if text == "old" { "new" } else { text };
+            let ed = EditState::new(draft.into());
+            if text == draft {
+                // Both destinations already have exactly these runs. Only auto-wrap changes.
+                let runs = sh.rich.get(&(0, 0)).unwrap().clone();
+                sh.set(1, 0, Cell { value: Value::text(text), formula: None });
+                sh.rich.insert((1, 0), runs.clone());
+                *ed.rich.borrow_mut() = Some(runs);
+            }
+            let before = sh.clone();
+            let styles = app.wb.styles.clone();
+            let generation = app.doc_gen;
+            app.editing = Some(ed);
+            assert!(!app.commit_edit_fill_selection(), "{text}");
+            assert!(app.status.contains("保护"), "{}", app.status);
+            let sh = app.wb.sheet(0);
+            for r in 0..2 {
+                assert_eq!(sh.value(r, 0), before.value(r, 0));
+                assert_eq!(sh.style_of(r, 0), sid);
+            }
+            assert_eq!(sh.rich, before.rich);
+            assert!(app.wb.styles.ptr_eq(&styles));
+            assert_eq!(app.undo.depth(), (0, 0));
+            assert_eq!(app.doc_gen, generation);
+            assert!(!app.wb.dirty);
+            assert_eq!(app.editing.as_ref().unwrap().buf, draft);
+            app.wb.sheet_mut(0).protection.as_mut().unwrap().perms.format_cells = true;
+            assert!(app.commit_edit_fill_selection(), "{}", app.status);
+            assert_eq!(app.wb.sheet(0).value(1, 0), Value::text(draft));
+            if text == draft {
+                assert!(app.wb.styles.get(app.wb.sheet(0).style_of(1, 0)).wrap);
+            } else {
+                assert!(app.wb.sheet(0).rich.is_empty());
+            }
+        }
     }
 }

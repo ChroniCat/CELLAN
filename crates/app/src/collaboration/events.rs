@@ -773,13 +773,6 @@ impl SheetApp {
                     self.status = "已连接".into();
                 }
                 net::NetEvent::Welcome { peers, delta_sync, clock } => {
-                    if let Some(net) = self.net.as_ref() {
-                        let session_id = net.outbox_session_id();
-                        self.doc
-                            .collab
-                            .outbox
-                            .discard_mismatched(self.doc_uid, &session_id);
-                    }
                     // Changing sites clears the old history. Keep it until the host and room are verified.
                     if let Some(peer) = self.doc.collab.peer.as_ref() {
                         self.undo.set_site(peer.site);
@@ -817,6 +810,9 @@ impl SheetApp {
                     // 快照落定后再按统一坐标纪元校验并决定补发或取消。
                     if !was_in_snapshot {
                         self.stash_own_ops_for_rejoin_at(prev_coord.clone());
+                    }
+                    if let Some(net) = self.net.as_ref().filter(|net| !net.hosting) {
+                        self.recover_unsent_guest_edits(&net.outbox_session_id(), &prev_coord);
                     }
                     let same_room = !new_room.is_empty() && prev_coord.room_id == new_room;
                     let wb_matched_epoch = self.workspace.wb_epoch == self.doc.collab.history_last_epoch;

@@ -1899,10 +1899,11 @@ impl Sheet {
         self.cells.stored_cells()
     }
 
-    /// Retain only the data and number formats needed for background text search.
+    /// Keep cell data, formula declarations and number formats for background search and replace.
     pub fn search_snapshot(&self) -> Self {
         let mut snapshot = Self::new(&self.name);
         snapshot.cells = self.cells.clone();
+        snapshot.declared_dynamic_formulas = self.declared_dynamic_formulas.clone();
         snapshot.spill_tail_overwritten = self.spill_tail_overwritten;
         snapshot.identity = self.identity;
         snapshot.coordinate_revision = self.coordinate_revision;
@@ -1917,7 +1918,6 @@ impl Sheet {
     /// Inputs used by delayed clipboard rendering and by internal sparse paste.
     pub fn clipboard_snapshot(&self) -> Self {
         let mut snapshot = self.search_snapshot();
-        snapshot.declared_dynamic_formulas = self.declared_dynamic_formulas.clone();
         snapshot.merges = self.merges.clone();
         snapshot.rich = self.rich.clone();
         snapshot.hyperlinks = self.hyperlinks.clone();

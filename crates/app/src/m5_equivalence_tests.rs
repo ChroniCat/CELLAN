@@ -121,6 +121,147 @@ fn wait_find_scan(app: &mut SheetApp) {
     }
 }
 
+#[test]
+fn m5_audit_prepared_edits_reject_coordinate_drift_and_missing_history() {
+    use sheetcore::tx::TxError;
+    let _env = TestEnv::new("m5-guard-coordinates");
+    let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+    app.wb.sheets[0].set(0, 0, text("old"));
+    let batch = CellBatchIntent::new(0, vec![CellWrite::cell(0, 0, text("new"))]);
+    let pending = app.prepare_cell_batch_tx(batch, "编辑", None).unwrap();
+    let guard = app.capture_replacement_guard(Some(0));
+    let mut staged = sheetcore::Sheet::default();
+    staged.set(0, 0, text("unchecked"));
+    let no_history = app.prepare_replacement_tx(
+        &guard, false, std::sync::Arc::new(app.wb.clone()),
+        [(0, (staged, vec![(0, 0)]))].into(), None, Vec::new(), 1, false, None, "ok".into(),
+    ).unwrap();
+    assert_eq!(app.commit_prepared_replacement_tx(no_history), Err(TxError::WriteBlocked));
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("old".into()));
+    assert_eq!(app.undo.depth(), (0, 0));
+    app.structural(sheetcore::structural::Structural::InsertRows { at: 0, n: 1 });
+    assert_eq!(app.wb.sheet(0).value(1, 0), Value::Text("old".into()));
+    let depth = app.undo.depth();
+    assert!(app.commit_sandbox_cell_batch(pending, "编辑").is_err());
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+    assert_eq!(app.undo.depth(), depth);
+}
+
+#[test]
+fn m5_audit_generic_cell_batch_cannot_skip_permissions() {
+    let _env = TestEnv::new("m5-audit-generic");
+    let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+    app.wb.sheets[0].protection = Some(SheetProtection { sheet: true, ..Default::default() });
+    app.wb.dirty = false;
+    let batch = CellBatchIntent::new(0, vec![CellWrite::cell(0, 0, num(42.))]);
+    let result = app.execute_local_tx(sheetcore::tx::TxIntent::CellBatch(batch), None, (0, 0, 0));
+    assert!(matches!(result, Err(sheetcore::tx::TxError::WriteBlocked)));
+    assert!(!crate::frame_pipeline::FramePipelineHost::commit_probe_cell(&mut app, 0, 0, num(42.)));
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+    assert_eq!(app.undo.depth(), (0, 0));
+    assert!(!app.wb.dirty);
+}
+
+#[test]
+fn m5_audit_replace_numeric_equivalent_is_a_strict_noop() {
+    let _env = TestEnv::new("m5-audit-replace-noop");
+    for count in [1, ASYNC_REPLACE_THRESHOLD] {
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        for r in 0..count as u32 {
+            app.wb.sheets[0].set(r, 0, num(1.));
+        }
+        app.wb.dirty = false;
+        let gen_before = app.doc_gen;
+        app.find.find = "1".into();
+        app.find.replace = "1.0".into();
+        app.replace_all();
+        wait_find_scan(&mut app);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(1.));
+        assert_eq!(app.undo.depth(), (0, 0));
+        assert!(!app.wb.dirty);
+        assert_eq!(app.doc_gen, gen_before);
+    }
+}
+
+#[test]
+fn m5_audit_replace_preserves_dynamic_anchor_history_across_thresholds() {
+    let _env = TestEnv::new("m5-replace-declarations");
+    let ctx = egui::Context::default();
+    for count in [1, ASYNC_REPLACE_THRESHOLD, COW_BATCH_THRESHOLD + 1] {
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let sh = &mut app.wb.sheets[0];
+        sh.set_with_dynamic_declaration(0, 0, formula("=SEQUENCE(3)"), true);
+        for r in 1..count as u32 {
+            sh.set(r, 1, formula("=3"));
+        }
+        sheetcore::formula::recalc_all_force(&mut app.wb);
+        app.wb.calc_manual = true;
+        app.doc.calc.manual_calc = true;
+        app.find.in_formula = true;
+        app.find.find = "3".into();
+        app.find.replace = "4".into();
+        app.replace_all();
+        wait_find_scan(&mut app);
+        let sh = app.wb.sheet(0);
+        assert_eq!(sh.formula_of(0, 0), Some("=SEQUENCE(4)"), "{}", app.status);
+        assert!(!sh.is_declared_dynamic_formula(0, 0), "stale declaration, {count}");
+        assert_eq!(sh.value(2, 0), Value::Empty, "stale tail, {count}");
+        assert!(app.apply_undo(false), "{}", app.status);
+        assert!(app.wb.sheet(0).is_declared_dynamic_formula(0, 0), "undo {count}");
+        assert_eq!(app.wb.sheet(0).formula_of(0, 0), Some("=SEQUENCE(3)"));
+        assert!(app.apply_undo(true), "{}", app.status);
+        assert!(!app.wb.sheet(0).is_declared_dynamic_formula(0, 0), "redo {count}");
+    }
+}
+
+#[test]
+fn m5_audit_partial_array_rejected_across_point_rect_and_source_clear() {
+    use crate::tx_exec::AccessRequirements;
+    let _env = TestEnv::new("m5-audit-array");
+    let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+    let sh = &mut app.wb.sheets[0];
+    sh.set(0, 0, formula("=ROW(A1:A2)"));
+    sh.set(1, 0, text("  tail  "));
+    sh.arrays.push((sheetcore::model::CellRef::new(0, 0), (0, 0, 1, 0)));
+    sh.set(1, 1, text("  ordinary  "));
+    app.sel = (1, 0);
+    app.sel_end = (1, 1);
+    app.wb.dirty = false;
+    let gen_before = app.doc_gen;
+    app.trim_selected_cells();
+    assert_eq!(app.wb.sheet(0).value(1, 1), Value::Text("  ordinary  ".into()));
+    assert_eq!(app.undo.depth(), (0, 0));
+    assert!(!app.wb.dirty);
+    assert_eq!(app.doc_gen, gen_before);
+    let mut req = AccessRequirements::for_sheet(0);
+    req.source_clear_cells = vec![(0, 0), (0, 0)];
+    assert!(app.preflight_access(&req, "剪切").is_err());
+    req.source_clear_rects.push((1, 0, 1, 0));
+    assert!(app.preflight_access(&req, "剪切").is_ok());
+    let mut req = AccessRequirements::for_sheet(0).with_content_rect((1, 0, 1, 0));
+    assert!(app.preflight_access(&req, "粘贴").is_err());
+    req.content_cells.push((0, 0));
+    assert!(app.preflight_access(&req, "粘贴").is_ok());
+    let styles = AccessRequirements::for_sheet(0).with_format_rect((1, 0, 1, 0));
+    assert!(app.preflight_access(&styles, "格式").is_ok());
+}
+
+#[test]
+fn m5_audit_access_checks_expired_leases_and_out_of_range_points() {
+    use crate::tx_exec::AccessRequirements;
+    let _env = TestEnv::new("m5-audit-access");
+    let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+    app.doc.collab.locks = sheetcore::sync::LockTable::new(0);
+    app.doc.collab.locks.request(0, 1, 1, 42, "已过期", 0);
+    let rect = AccessRequirements::for_sheet(0).with_content_rect((0, 0, 2, 2));
+    assert!(app.preflight_access(&rect, "粘贴").is_ok());
+    let mut req = AccessRequirements::for_sheet(0);
+    req.content_cells.push((1, 1));
+    assert!(app.preflight_access(&req, "替换").is_ok());
+    req.format_cell_coords.push((0, sheetcore::sync::MAX_COLS));
+    assert_eq!(app.preflight_access(&req, "格式"), Err(sheetcore::tx::TxError::InvalidCellCoord));
+}
+
 fn drain_outbox_and_sync(
     host: &mut SheetApp,
     guest: &mut SheetApp,

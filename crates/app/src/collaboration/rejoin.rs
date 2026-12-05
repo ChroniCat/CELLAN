@@ -232,6 +232,11 @@ impl SheetApp {
         if let Some(peer) = self.doc.collab.peer.as_mut() {
             let names: Vec<_> = self.wb.sheets.iter().map(|sheet| sheet.name.clone()).collect();
             peer.shift_structural_with_formulas(&names, sheet, op);
+            if !self.doc.collab.outbox.is_empty() && let Some(net) = &self.net {
+                self.doc.collab.outbox.shift_structural(
+                    self.doc_uid, &net.outbox_session_id(), &names, sheet, op,
+                );
+            }
         }
         self.shift_rejoin_outboxes(sheet, op);
         if let Some((ls, lr, lc)) = self.doc.collab.my_lock {
@@ -271,6 +276,34 @@ impl SheetApp {
         }
     }
 
+    /// Move the live FIFO tail into the existing room/coordinate-checked
+    /// replay path. Offline edits made after the disconnect must still win.
+    pub(crate) fn recover_unsent_guest_edits(&mut self, session: &str, coord: &cell_shift::OutboxCoord) {
+        use crate::collab_outbox::OutboxPayload;
+        let doc_uid = self.doc_uid;
+        let unsent = self.doc.collab.outbox.begin_guest_session(doc_uid, session, coord);
+        if unsent.is_empty() {
+            return;
+        }
+        let mut styles = Vec::new();
+        let mut merges = Vec::new();
+        for payload in unsent {
+            match payload {
+                OutboxPayload::Styles { sheet, items } => styles.push(cell_shift::RejoinStyleEntry {
+                    doc_uid, coord: coord.clone(), sheet, items,
+                }),
+                OutboxPayload::Merge { sheet, rect, on } => merges.push(cell_shift::RejoinMergeEntry {
+                    doc_uid, coord: coord.clone(), sheet, rect, on,
+                }),
+                _ => unreachable!("cell and metadata replay have separate ownership"),
+            }
+        }
+        styles.append(&mut self.doc.collab.rejoin_style_outbox);
+        merges.append(&mut self.doc.collab.rejoin_merge_outbox);
+        self.doc.collab.rejoin_style_outbox = styles;
+        self.doc.collab.rejoin_merge_outbox = merges;
+    }
+
     /// 重连前暂存本副本里「尚未被宿主确认的」单元格操作（只在客户端侧；宿主侧的权威状态不需要补发）。
     /// 已被宿主提交确认的操作（`ts <= acked_op_ts`）绝不再入队，避免断线期间结构性插删行列后被错位重放。
     pub(crate) fn stash_own_ops_for_rejoin(&mut self) {
@@ -305,6 +338,9 @@ impl SheetApp {
         // ts = 1 是宿主播种的磁盘基准格；ts <= acked_ts 已由宿主确认提交，均不属于待补发的断线编辑
         let sorts = self.net.as_ref().map(|n| n.sort_clock_ranges()).unwrap_or_default();
         let pre_shift_stale_ts = self.doc.collab.shift_intro.pre_shift_stale_ts;
+        // A live shift has already isolated the conflicting queue entries.
+        // The surviving, never-submitted cells are valid in the new epoch.
+        let unsent = self.doc.collab.outbox.queued_guest_timestamps(uid);
         let mut stale_pre_shift_ops: Vec<sheetcore::sync::Op> = Vec::new();
         let mut mine: Vec<sheetcore::sync::Op> = Vec::new();
         for op in peer.cells.values() {
@@ -318,7 +354,7 @@ impl SheetApp {
             if i > 0 && op.ts < sorts[i - 1].1 {
                 continue;
             }
-            if pre_shift_stale_ts > 0 && op.ts <= pre_shift_stale_ts {
+            if pre_shift_stale_ts > 0 && op.ts <= pre_shift_stale_ts && !unsent.contains(&op.ts) {
                 stale_pre_shift_ops.push(op.as_ref().clone());
                 continue;
             }
@@ -433,6 +469,11 @@ impl SheetApp {
                 }
                 self.doc.collab.rejoin_outbox = Some((uid, by_key.into_values().collect()));
             }
+        }
+        // Deduplication above orders by address. Restore Lamport order before
+        // chunked replay, otherwise the first ACK can cover a not-yet-sent chunk.
+        if let Some((_, ops)) = self.doc.collab.rejoin_outbox.as_mut() {
+            ops.sort_unstable_by_key(|op| op.ts);
         }
         if self
             .doc.collab.rejoin_outbox_meta
@@ -837,6 +878,21 @@ impl SheetApp {
                     net.broadcast_merge(sh, rect, on);
                 }
                 replayed_count += 1;
+            }
+        }
+        let coord = self.current_outbox_coord();
+        for (owner, before, sheet, kind) in self.doc.collab.outbox.take_rejoin_meta() {
+            // Metadata has no general coordinate transform. Never apply it to
+            // a different room or across an intervening insert/delete/shift.
+            if owner != uid || before != coord || sheet >= self.wb.sheets.len() {
+                self.doc.collab.shift_intro.pending_cancelled_edits += 1;
+                continue;
+            }
+            if self.send_ordered_sheet_meta(sheet, kind.clone()) {
+                self.apply_remote_sheet_meta(sheet, kind, false, false, self.only_shared_cell_edits());
+                replayed_count += 1;
+            } else {
+                self.doc.collab.shift_intro.pending_cancelled_edits += 1;
             }
         }
         let pivot_items: Vec<_> = {

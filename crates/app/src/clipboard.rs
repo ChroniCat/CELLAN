@@ -351,8 +351,7 @@ impl SheetApp {
     }
 
     /// Unified paste/cut permission and lock preflight via [`SheetApp::preflight_access`],
-    /// preserving document-wide gates on empty requirements and checking partial-array
-    /// overlap on declared content/source-clear rectangles without materializing large ranges.
+    /// preserving document-wide gates on empty requirements.
     pub(super) fn preflight_paste_access(
         &mut self,
         req: &crate::tx_exec::AccessRequirements,
@@ -361,24 +360,7 @@ impl SheetApp {
         if req.is_empty() {
             return self.write_preflight_on(req.sheet, &[], label);
         }
-        if self.preflight_access(req, label).is_err() {
-            return false;
-        }
-        for &rect in &req.content_rects {
-            if Self::rect_overlaps_partial_array(self.wb.sheet(req.sheet), rect) {
-                self.status = format!("不能只修改数组公式的一部分，不能{label}");
-                return false;
-            }
-        }
-        if let Some(src) = req.source_clear_sheet {
-            for &rect in &req.source_clear_rects {
-                if Self::rect_overlaps_partial_array(self.wb.sheet(src), rect) {
-                    self.status = format!("不能只修改数组公式的一部分，不能{label}");
-                    return false;
-                }
-            }
-        }
-        true
+        self.preflight_access(req, label).is_ok()
     }
 
     pub(crate) fn preflight_paste_widths(&mut self, left: u32, width: u32) -> bool {

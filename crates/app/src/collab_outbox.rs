@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sheetcore::style::CellStyle;
+use sheetcore::transform::CoordTransform;
 use sheetcore::sync::{LIVE_OP_BATCH, Op, STYLE_PALETTE_CHUNK_ITEMS, SheetMetaKind};
 
 /// 单帧协作发件箱最大发送预算（16 × `LIVE_OP_BATCH` = 8,192 条操作，供 M5.5 阈值边界回归直接引用）。
@@ -40,7 +41,8 @@ pub(crate) enum SessionExitReason {
 pub(crate) enum DeliveryFlushOutcome {
     /// 当前文档未连接协作会话。
     NoSession,
-    /// 全部发件箱分片已排空、网络发送队列已刷出，且访客已获得宿主确认（ACK/watermark）。
+    /// 发件箱及网络写队列已刷出。访客另等单元格水位和样式回执。
+    /// 合并和普通元数据没有单独的宿主回执，仅保证本机写出，不表示对端已应用或保存。
     Delivered,
     /// 在有界超时窗口内未能完成网络排空或宿主确认。
     TimedOut { remaining_ops: usize },
@@ -102,6 +104,82 @@ impl OutboxPayload {
     }
 }
 
+fn shifted_cell(cell: &Op, names: &[String], shift: &CoordTransform) -> bool {
+    let sheet = shift.target_sheet();
+    (cell.sheet == sheet && shift.map_cell(cell.row, cell.col) != Some((cell.row, cell.col)))
+        || cell.formula.as_ref().is_some_and(|f| {
+            names.get(sheet).zip(names.get(cell.sheet)).is_some_and(|(target, own)|
+                shift.rewrite_formula(f, target, own) != f.as_ref())
+        })
+}
+
+fn shifted_meta_point(kind: &SheetMetaKind, shift: &CoordTransform) -> bool {
+    use SheetMetaKind::*;
+    match kind {
+        Note { row, col, .. } | Hyperlink { row, col, .. } | Thread { row, col, .. }
+        | ThreadChange { row, col, .. } | ThreadReply { row, col, .. }
+        | ThreadResolve { row, col, .. } => shift.map_cell(*row, *col) != Some((*row, *col)),
+        _ => false,
+    }
+}
+
+/// Rebase queued metadata with the same axis and bounds as the workbook.
+/// Thread compare-and-set snapshots also carry their own cell coordinates.
+fn shift_meta(kind: &mut SheetMetaKind, shift: &CoordTransform) -> bool {
+    use SheetMetaKind::*;
+    let rows = shift.axis() == sheetcore::refs::Axis::Row;
+    let map = |v: &mut u32| {
+        let Some(next) = shift.map_index(*v) else { return false };
+        *v = next;
+        true
+    };
+    match kind {
+        ColWidths(items) | RowHeights(items) => {
+            items.retain_mut(|(index, _)| map(index));
+            !items.is_empty()
+        }
+        HiddenRows(items) | HiddenCols(items) => {
+            items.retain_mut(|(index, _)| map(index));
+            !items.is_empty()
+        }
+        Note { row, col, .. } | Hyperlink { row, col, .. }
+        | ThreadReply { row, col, .. } | ThreadResolve { row, col, .. } => map(if rows { row } else { col }),
+        Thread { row, col, thread } => {
+            if !map(if rows { &mut *row } else { &mut *col }) { return false; }
+            if let Some(t) = thread { (t.r, t.c) = (*row, *col); }
+            true
+        }
+        ThreadChange { row, col, before, after, before_note, legacy_note } => {
+            if !map(if rows { &mut *row } else { &mut *col }) { return false; }
+            for t in [before, after].into_iter().flatten() { (t.r, t.c) = (*row, *col); }
+            for n in [before_note, legacy_note].into_iter().flatten() { (n.r, n.c) = (*row, *col); }
+            true
+        }
+        Freeze(Some((r, c))) => {
+            let boundary = if rows { r } else { c };
+            let remove = |b: u32, at, n| if b > at { b.saturating_sub(n).max(at) } else { b };
+            let insert = |b: u32, at, n| if b > at { b.saturating_add(n).min(shift.axis_limit() - 1) } else { b };
+            *boundary = match *shift {
+                CoordTransform::AxisShift { at, n, delete: true, .. } => remove(*boundary, at, n),
+                CoordTransform::AxisShift { at, n, .. } => insert(*boundary, at, n),
+                CoordTransform::AxisPermute { from, n, at, .. } => insert(remove(*boundary, from, n), at, n),
+                CoordTransform::MultiInsert { .. } => return false,
+            };
+            true
+        }
+        AutoFilter { range: Some((r, c, bottom, right)) } => {
+            if rows && shift.map_index(*r).is_none() { return false; }
+            let (a, b) = if rows { (r, bottom) } else { (c, right) };
+            let Some(range) = shift.map_range(*a, *b) else { return false };
+            (*a, *b) = range;
+            true
+        }
+        // Table filters are conditional requests. Their original range is
+        // part of the host's compare-and-set check, not a movable target.
+        TableFilter { .. } | SheetTab(_) | Freeze(None) | AutoFilter { range: None } => true,
+    }
+}
+
 /// 绑定到具体 `(doc_uid, session_id)` 与提交序号 `commit_seq` 的队列分片。
 ///
 /// 所有字段对 `collab_outbox.rs` 外严格私有，外部模块在编译期无法伪造、篡改或绕开定序入队。
@@ -137,6 +215,8 @@ pub(crate) struct CollabOutbox {
     chunks: VecDeque<OutboxChunk>,
     next_commit_seq: u64,
     deny_baseline: Option<u64>,
+    guest_session: Option<String>,
+    rejoin_meta: Vec<(u64, crate::cell_shift::OutboxCoord, usize, SheetMetaKind)>,
     #[cfg(test)]
     dispatched_cell_log: Vec<(u64, usize, u32, u32, u64)>,
 }
@@ -411,6 +491,179 @@ impl CollabOutbox {
         }
     }
 
+    /// A remote structural commit has moved the wire coordinates. Only the
+    /// unsubmitted tail needs rebasing. Keep each original timestamp and FIFO
+    /// position, including formulas on other sheets referencing this sheet.
+    pub(crate) fn shift_structural(
+        &mut self, doc_uid: u64, session: &str, names: &[String], sheet: usize,
+        op: &sheetcore::structural::Structural,
+    ) {
+        self.rebase_coordinates(doc_uid, session, names, &CoordTransform::from_structural(sheet, op));
+    }
+
+    pub(crate) fn rebase_coordinates(
+        &mut self, doc_uid: u64, session: &str, names: &[String], shift: &CoordTransform,
+    ) {
+        let sheet = shift.target_sheet();
+        let Some(target) = names.get(sheet) else { return };
+        self.chunks.retain_mut(|chunk| {
+            if chunk.doc_uid != doc_uid || chunk.session_id != session { return true; }
+            match &mut chunk.payload {
+                OutboxPayload::Cells(ops) => {
+                    ops.retain_mut(|cell| {
+                        if cell.sheet == sheet {
+                            let Some(pos) = shift.map_cell(cell.row, cell.col) else { return false };
+                            if pos != (cell.row, cell.col) {
+                                let cell = Arc::make_mut(cell);
+                                (cell.row, cell.col) = pos;
+                            }
+                        }
+                        if let Some(f) = &cell.formula && let Some(own) = names.get(cell.sheet) {
+                            let next = shift.rewrite_formula(f, target, own);
+                            if next != f.as_ref() { Arc::make_mut(cell).formula = Some(next.into()); }
+                        }
+                        true
+                    });
+                    !ops.is_empty()
+                }
+                OutboxPayload::Styles { sheet: si, items } if *si == sheet => {
+                    items.retain_mut(|(r, c, _)| {
+                        let Some(pos) = shift.map_cell(*r, *c) else { return false };
+                        (*r, *c) = pos;
+                        true
+                    });
+                    !items.is_empty()
+                }
+                OutboxPayload::Merge { sheet: si, rect, .. } if *si == sheet => {
+                    let next = match *shift {
+                        CoordTransform::AxisPermute { axis, from, n, at, .. } =>
+                            sheetcore::sync::permute_axis_merge_rect(*rect, axis, from, n, at),
+                        _ => shift.map_rect(*rect).filter(|&(r, c, b, d)| r != b || c != d),
+                    };
+                    let Some(next) = next else { return false };
+                    *rect = next;
+                    true
+                }
+                OutboxPayload::SheetMeta { sheet: si, kind } if *si == sheet => {
+                    use SheetMetaKind::*;
+                    match (&*kind, shift.axis()) {
+                        (ColWidths(_) | HiddenCols(_), sheetcore::refs::Axis::Row)
+                        | (RowHeights(_) | HiddenRows(_), sheetcore::refs::Axis::Col) => true,
+                        _ => shift_meta(kind, shift),
+                    }
+                }
+                _ => true,
+            }
+        });
+    }
+
+    pub(crate) fn intersects_shift(
+        &self, doc_uid: u64, session: &str, names: &[String], shift: &CoordTransform,
+    ) -> bool {
+        self.chunks.iter().filter(|c| c.doc_uid == doc_uid && c.session_id == session)
+            .any(|chunk| match &chunk.payload {
+                OutboxPayload::Cells(ops) => ops.iter().any(|cell| shifted_cell(cell, names, shift)),
+                OutboxPayload::Styles { sheet, items } => *sheet == shift.target_sheet()
+                    && items.iter().any(|&(r, c, _)| shift.map_cell(r, c) != Some((r, c))),
+                OutboxPayload::Merge { sheet, rect, .. } => *sheet == shift.target_sheet() && shift.rect_changes(*rect),
+                OutboxPayload::SheetMeta { sheet, kind } => *sheet == shift.target_sheet() && shifted_meta_point(kind, shift),
+            })
+    }
+
+    /// Partial shifts are authoritative sparse patches. Unlike a whole-axis
+    /// move, their target may already contain a different winner. Isolate just
+    /// the intersecting edits for conflict recovery and keep the rest in FIFO.
+    pub(crate) fn take_shift_conflicts(
+        &mut self, doc_uid: u64, session: &str, names: &[String], shift: &CoordTransform,
+    ) -> Vec<OutboxPayload> {
+        let sheet = shift.target_sheet();
+        let touches = |r, c| shift.map_cell(r, c) != Some((r, c));
+        let mut conflicts = Vec::new();
+        self.chunks.retain_mut(|chunk| {
+            if chunk.doc_uid != doc_uid || chunk.session_id != session { return true; }
+            match &mut chunk.payload {
+                OutboxPayload::Cells(ops) => {
+                    let mut moved = Vec::new();
+                    ops.retain(|cell| {
+                        let affected = shifted_cell(cell, names, shift);
+                        if affected { moved.push(cell.clone()); }
+                        !affected
+                    });
+                    if !moved.is_empty() { conflicts.push(OutboxPayload::Cells(moved)); }
+                    !ops.is_empty()
+                }
+                OutboxPayload::Styles { sheet: si, items } if *si == sheet => {
+                    let moved: Vec<_> = items.extract_if(.., |(r, c, _)| touches(*r, *c)).collect();
+                    if !moved.is_empty() { conflicts.push(OutboxPayload::Styles { sheet, items: moved }); }
+                    !items.is_empty()
+                }
+                OutboxPayload::Merge { sheet: si, rect, .. } if *si == sheet && shift.rect_changes(*rect) => {
+                    conflicts.push(chunk.payload.clone());
+                    false
+                }
+                OutboxPayload::SheetMeta { sheet: si, kind } if *si == sheet => {
+                    let affected = shifted_meta_point(kind, shift);
+                    if affected { conflicts.push(chunk.payload.clone()); }
+                    !affected
+                }
+                _ => true,
+            }
+        });
+        conflicts
+    }
+
+    pub(crate) fn queued_guest_timestamps(&self, doc_uid: u64) -> std::collections::HashSet<u64> {
+        let mut stamps = std::collections::HashSet::new();
+        for chunk in &self.chunks {
+            if chunk.doc_uid == doc_uid && self.guest_session.as_ref() == Some(&chunk.session_id)
+                && let OutboxPayload::Cells(ops) = &chunk.payload
+            {
+                stamps.extend(ops.iter().map(|op| op.ts));
+            }
+        }
+        stamps
+    }
+
+    /// A newly authenticated socket may become live before the UI consumes Welcome.
+    /// The old queue still belongs to the previous coordinate epoch until then.
+    pub(crate) fn waiting_for_welcome(&self, session_id: &str) -> bool {
+        self.guest_session.as_deref().is_some_and(|old| old != session_id)
+    }
+
+    /// Preserve only unsent non-cell edits of the previously authenticated guest.
+    /// Cells are recovered once, by the existing peer/ACK reconciliation.
+    pub(crate) fn begin_guest_session(
+        &mut self, doc_uid: u64, session_id: &str, coord: &crate::cell_shift::OutboxCoord,
+    ) -> Vec<OutboxPayload> {
+        let mut unsent = Vec::new();
+        if let Some(old) = self.guest_session.replace(session_id.to_owned())
+            && old != session_id
+        {
+            for chunk in std::mem::take(&mut self.chunks) {
+                if chunk.doc_uid != doc_uid {
+                    continue;
+                }
+                if chunk.session_id == session_id {
+                    self.chunks.push_back(chunk);
+                } else if chunk.session_id == old && !coord.room_id.is_empty() {
+                    match chunk.payload {
+                        OutboxPayload::Cells(_) => {}
+                        OutboxPayload::SheetMeta { sheet, kind } => {
+                            self.rejoin_meta.push((doc_uid, coord.clone(), sheet, kind));
+                        }
+                        payload => unsent.push(payload),
+                    }
+                }
+            }
+        }
+        self.discard_mismatched(doc_uid, session_id);
+        unsent
+    }
+
+    pub(crate) fn take_rejoin_meta(&mut self) -> Vec<(u64, crate::cell_shift::OutboxCoord, usize, SheetMetaKind)> {
+        std::mem::take(&mut self.rejoin_meta)
+    }
+
     /// 丢弃所有不属于 `(doc_uid, session_id)` 的残留分片，返回丢弃的逻辑操作条数。
     pub(crate) fn discard_mismatched(&mut self, doc_uid: u64, session_id: &str) -> usize {
         let mut dropped = 0usize;
@@ -431,6 +684,8 @@ impl CollabOutbox {
     pub(crate) fn clear(&mut self) -> usize {
         let dropped = self.pending_ops();
         self.chunks.clear();
+        self.guest_session = None;
+        self.rejoin_meta.clear();
         self.deny_baseline = None;
         dropped
     }
@@ -469,6 +724,33 @@ mod tests {
             value: Value::Text(s.into()),
             formula: None,
         }
+    }
+
+    #[test]
+    fn m5_audit_remote_delete_drops_removed_cells_and_rewrites_cross_sheet_references() {
+        let mut peer = Peer::new(1);
+        let mut outbox = CollabOutbox::new();
+        let removed = peer.local_set_shared(0, 1, 0, &text_cell("deleted"));
+        let moved = peer.local_set_shared(0, 2, 0, &text_cell("moved"));
+        let formula = peer.local_set_shared(1, 2, 0, &Cell {
+            formula: Some("=Data!A3".into()), value: Value::Empty,
+        });
+        outbox.enqueue_cells(3, "active", vec![removed, moved.clone(), formula.clone()]);
+        outbox.shift_structural(
+            3, "active", &["Data".to_owned(), "Report".to_owned()], 0,
+            &sheetcore::structural::Structural::DeleteRows { at: 1, n: 1 },
+        );
+        let report = outbox.drain_matching(3, "active", None, |payload| {
+            let OutboxPayload::Cells(ops) = payload else { panic!("expected cells") };
+            assert_eq!(ops.len(), 2);
+            assert_eq!((ops[0].row, ops[0].ts), (1, moved.ts));
+            assert_eq!((ops[1].row, ops[1].ts), (2, formula.ts));
+            assert_eq!(ops[1].formula.as_deref(), Some("=Data!A2"));
+            Ok(())
+        });
+        assert_eq!(report.dispatched_ops, 2);
+        assert_eq!(moved.row, 2);
+        assert_eq!(formula.formula.as_deref(), Some("=Data!A3"));
     }
 
     #[test]

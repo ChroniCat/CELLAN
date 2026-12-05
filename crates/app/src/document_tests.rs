@@ -5421,6 +5421,8 @@ fn tab_switch_resets_object_selection_and_repeat_actions() {
         mode: fill_seq::FillMode::CopyCells,
         sheet_idx: 0,
         before: Vec::new(),
+        before_runs: Default::default(),
+        before_declarations: Default::default(),
         before_dv: None,
         expected_dv: None,
         popup_open: true,

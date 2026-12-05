@@ -35,25 +35,27 @@ pub struct CellDelta {
 
 impl CellDelta {
     fn can_replay(&self, sheet: &Sheet, redo: bool, guard: &mut impl FnMut(usize,u32,u32,&Cell) -> bool) -> bool {
+        self.can_replay_with_spill(sheet, redo, false, guard)
+    }
+
+    fn can_replay_with_spill(
+        &self,
+        sheet: &Sheet,
+        redo: bool,
+        overwrote_spill: bool,
+        guard: &mut impl FnMut(usize, u32, u32, &Cell) -> bool,
+    ) -> bool {
         let blank = Cell::default();
         let state = sheet.input_state(self.row, self.col);
         let (expected, style) = if redo { (&self.before,self.before_style) } else { (&self.after,self.after_style) };
-        let spilled_blank_match = state.is_spill_tail()
-            && expected.is_blank()
-            && !sheet.rich.contains_key(&(self.row, self.col))
-            && sheet.style_of(self.row, self.col) == style;
-        let cached_spill;
         let (input_matches, guard_cell) = if state.is_spill_tail() {
-            let matches = if expected.is_blank() {
-                spilled_blank_match
-            } else {
-                // `TxDelta::CellBatch` overwriting a spill tail records its prior cached
-                // spill value in `before` for ownership replay on redo.
-                redo && {
-                    cached_spill = sheet.get(self.row, self.col);
-                    cached_spill.as_deref().unwrap_or(&blank).same_input(expected)
-                }
-            };
+            // Only a recorded Tx spill overwrite stores a cache in `before`.
+            // A prior literal matching a newly generated value is a conflict.
+            let matches = !sheet.rich.contains_key(&(self.row, self.col))
+                && sheet.style_of(self.row, self.col) == style
+                && (expected.is_blank()
+                    || (redo && overwrote_spill
+                        && sheet.get(self.row, self.col).as_deref().is_some_and(|c| c.same_input(expected))));
             (matches, &blank)
         } else {
             let current = state.input.as_deref().unwrap_or(&blank);
@@ -1557,6 +1559,7 @@ impl Entry {
                     && a.col_style_deltas.is_empty()
                     && a.merges.is_none()
                     && a.dv.is_none()
+                    && a.paste_widths.is_none()
                     && a.notes.is_none()
                     && a.refresh_sizes.is_none() =>
             {
@@ -1714,7 +1717,7 @@ impl TxAction {
                 if !id_matches(d.sheet, sheet)
                     || (was_spill && !live_spill)
                     || !rich_matches_expected(d.sheet, sheet, d.row, d.col)
-                    || !d.can_replay(sheet, true, guard)
+                    || !d.can_replay_with_spill(sheet, true, was_spill, guard)
                 {
                     excluded.insert(i);
                     skipped_coords.insert((d.sheet, d.row, d.col));
@@ -2177,15 +2180,19 @@ impl PreparedCowBatch {
 }
 
 struct CowBatchAction {
-    // A compressed replacement normally drops unchanged styles. For overwritten
-    // spill tails retain the style required by CellDelta::can_replay on redo.
-    before_spill_styles: std::collections::HashMap<CellRef, u16>,
+    // Unchanged styles are normally dropped. A tail becoming an authored input
+    // (or the reverse) still needs its effective style for the replay guard.
+    spill_styles: std::collections::HashMap<CellRef, u16>,
     before_spilled: crate::model::CellSet<CellRef>,
     after_spilled: crate::model::CellSet<CellRef>,
     blank_style_mask: crate::model::CellJournal,
+    // Validate style-only snapshots without retaining the sheet's value store.
+    style_only_versions: Option<(crate::store::CellVersion, crate::store::CellVersion)>,
     before_dynamic: crate::model::CellSet<CellRef>,
     after_dynamic: crate::model::CellSet<CellRef>,
     sheet: usize,
+    snapshot_identity: u64,
+    paste_widths: Option<Box<MetaEdit>>,
     from_snapshots: bool,
     /// For formatting-only snapshots we keep inputs at the affected rich cells
     /// instead of pinning the sheet's whole value store.
@@ -2545,8 +2552,11 @@ impl CowBatchAction {
         Some((
             Self {
                 sheet,
+                snapshot_identity: 0,
+                paste_widths: None,
                 from_snapshots: false,
-                before_spill_styles: Default::default(),
+                spill_styles: Default::default(),
+                style_only_versions: None,
                 before_spilled: Default::default(),
                 after_spilled: Default::default(),
                 blank_style_mask,
@@ -2597,19 +2607,38 @@ impl CowBatchAction {
         if before.declared_dynamic_formulas != after.declared_dynamic_formulas {
             cell_mask.extend(before.declared_dynamic_formulas.symmetric_difference(&after.declared_dynamic_formulas).copied());
         }
+        let mut spill_styles = std::collections::HashMap::new();
         if before.spilled != after.spilled {
-            cell_mask.extend(before.spilled.symmetric_difference(&after.spilled).copied());
-        }
-        let mut before_spill_styles = std::collections::HashMap::new();
-        if !before.spilled.is_empty() && before.spilled != after.spilled {
-            for &k in &before.spilled {
-                if !after.spilled.contains(&k) && cell_mask.contains(&k) {
-                    before_spill_styles.insert(k, before.style_of(k.row, k.col));
-                }
+            for &k in before.spilled.symmetric_difference(&after.spilled) {
+                cell_mask.insert(k);
+                let tail = if before.spilled.contains(&k) { before } else { after };
+                spill_styles.insert(k, tail.style_of(k.row, k.col));
             }
+        }
+        // A recalc can change a tail's cached value without changing its input.
+        // Replaying that cache as a cell edit would detach the tail from its anchor.
+        if before.spilled.len().min(after.spilled.len()) < cell_mask.len() {
+            for k in before.spilled.intersection(&after.spilled) {
+                cell_mask.remove(k);
+            }
+        } else if !cell_mask.is_empty() {
+            cell_mask.retain(|k| !before.spilled.contains(k) || !after.spilled.contains(k));
         }
         let mut style_mask = crate::model::CellJournal::default();
         before.styles.diff_into_journal(&after.styles, &mut style_mask);
+
+        // Match compressed CellDelta history for blank formatting edits. Keep
+        // the mask sparse and page-wise even when formatting a whole column.
+        let mut blank_style_mask = crate::model::CellJournal::default();
+        for (&(page, col), &styles) in style_mask.page_masks() {
+            let present = before.cells().page(page).and_then(|p| p.cols.get(col))
+                .map_or([0; 4], |slab| slab.row_mask());
+            let changed = cell_mask.page_masks().get(&(page, col)).copied().unwrap_or_default();
+            let blank = std::array::from_fn(|w| styles[w] & !present[w] & !changed[w]);
+            blank_style_mask.or_page_mask(page, col, blank);
+        }
+        let style_only_versions = (cell_mask.is_empty() && !blank_style_mask.is_empty())
+            .then(|| (before.cells().version.clone(), after.cells().version.clone()));
 
         let mut row_style_deltas = Vec::new();
         if before.row_styles != after.row_styles {
@@ -2762,7 +2791,7 @@ impl CowBatchAction {
             0
         } else {
             (before.spilled.capacity() + after.spilled.capacity()) * std::mem::size_of::<CellRef>()
-        } + before_spill_styles.capacity() * std::mem::size_of::<(CellRef, u16)>();
+        } + spill_styles.capacity() * std::mem::size_of::<(CellRef, u16)>();
         let payload = forked_cell_bytes
             + dynamic_bytes
             + spilled_bytes
@@ -2772,6 +2801,7 @@ impl CowBatchAction {
                 * std::mem::size_of::<(u32, u16, u16)>()
             + cell_mask.payload_bytes()
             + style_mask.payload_bytes()
+            + blank_style_mask.payload_bytes()
             + all_mask.payload_bytes()
             + merges_bytes
             + dv.as_ref().map_or(0, move_refs::PastedValidation::bytes)
@@ -2781,11 +2811,14 @@ impl CowBatchAction {
         Some((
             Self {
                 sheet: sheet_idx,
+                snapshot_identity: after.identity,
+                paste_widths: None,
                 from_snapshots: true,
-                before_spill_styles,
+                spill_styles,
                 before_spilled: before.spilled.clone(),
                 after_spilled: after.spilled.clone(),
-                blank_style_mask: Default::default(),
+                blank_style_mask,
+                style_only_versions,
                 rich_only_cells,
                 before_dynamic: before.declared_dynamic_formulas.clone(),
                 after_dynamic: after.declared_dynamic_formulas.clone(),
@@ -2839,17 +2872,45 @@ impl CowBatchAction {
             merge_conflict: false,
             total_touched: 0,
         };
+        let atomic_paste = self.dv.is_some() || self.paste_widths.is_some();
         let Some(sheet) = sheets.get(self.sheet) else {
-            if self.dv.is_some() { return None; }
+            if atomic_paste { return None; }
             applied.skipped = self.all_mask.len().saturating_sub(self.excluded.len());
             return Some((applied, false, Vec::new(), false));
         };
-        if let Some(dv) = &self.dv
-            && (!dv.matches(sheet, redo) || self.cf.as_ref().is_some_and(|(before, after)| {
+        if self.dv.as_ref().is_some_and(|dv| !dv.matches(sheet, redo))
+            || (atomic_paste && self.cf.as_ref().is_some_and(|(before, after)| {
                 &sheet.cf != if redo { before } else { after }
             }))
         {
             return None;
+        }
+        if let Some(widths) = &self.paste_widths {
+            if sheet.identity != self.snapshot_identity || widths.col_widths.iter().any(|&(col, before, after)| {
+                let expected = if redo { before } else { after };
+                sheet.cols.size(col) != expected.unwrap_or_else(|| sheet.cols.default_size())
+            }) {
+                return None;
+            }
+            // Links and comments normally support partial replay. A paste with
+            // widths must reject a conflict before changing any of its cells.
+            if let Some(notes) = &self.notes {
+                for (si, pos, before, after) in &notes.links {
+                    if sheets.get(*si)?.hyperlinks.get(pos) != (if redo { before } else { after }).as_ref() {
+                        return None;
+                    }
+                }
+                for (si, (r, c), before, after) in &notes.notes {
+                    if sheets.get(*si)?.notes.get(&CellRef::new(*r, *c)) != (if redo { before } else { after }).as_ref() {
+                        return None;
+                    }
+                }
+                for (si, (r, c), before, after) in &notes.threads {
+                    if sheets.get(*si)?.threads.get(&CellRef::new(*r, *c)) != (if redo { before } else { after }).as_ref() {
+                        return None;
+                    }
+                }
+            }
         }
         let (
             exp_cells,
@@ -2919,7 +2980,7 @@ impl CowBatchAction {
                 (!matches).then_some((*si, *pos))
             }).collect();
         if !rich_conflicts.is_empty() {
-            if self.dv.is_some() { return None; }
+            if atomic_paste { return None; }
             if self.merges.is_some() {
                 applied.merge_conflict = true;
                 return Some((applied, true, Vec::new(), false));
@@ -2928,9 +2989,18 @@ impl CowBatchAction {
         let offline_untouched = site == 0
             && self.by_site == 0
             && self.from_snapshots
+            // Width-bearing pastes must honor guard even on an untouched sheet.
+            && self.paste_widths.is_none()
             && rich_conflicts.is_empty()
             && sheet.dynamic_formula_declarations() == expected_dynamic
             && sheet.spilled == *expected_spilled
+            && self.spill_styles.iter().all(|(k, &style)| {
+                !expected_spilled.contains(k)
+                    || (sheet.style_of(k.row, k.col) == style && !sheet.rich.contains_key(&(k.row, k.col)))
+            })
+            && self.style_only_versions.as_ref().is_none_or(|(before, after)| {
+                &sheet.cells().version == if redo { before } else { after }
+            })
             && self.excluded.is_empty()
             && self.row_style_deltas.is_empty()
             && self.col_style_deltas.is_empty()
@@ -3143,7 +3213,7 @@ impl CowBatchAction {
                             true
                         }
                     } else if exp_is_spill {
-                        let exp_style = if let Some(&s) = self.before_spill_styles.get(&k) {
+                        let exp_style = if let Some(&s) = self.spill_styles.get(&k) {
                             s
                         } else {
                             effective_snapshot_style(
@@ -3160,7 +3230,7 @@ impl CowBatchAction {
                             && same_input_views(raw_cur_view, exp_view)
                     } else if live_is_spill {
                         let exp_is_blank = exp_view.is_none_or(|v| v.is_blank());
-                        let exp_style = if let Some(&s) = self.before_spill_styles.get(&k) {
+                        let exp_style = if let Some(&s) = self.spill_styles.get(&k) {
                             s
                         } else if has_style || !self.from_snapshots {
                             effective_snapshot_style(
@@ -3225,7 +3295,7 @@ impl CowBatchAction {
                         }
                     };
                     if !guard_ok {
-                        if self.dv.is_some() {
+                        if atomic_paste {
                             return None;
                         }
                         if self.merges.is_some() {
@@ -3251,7 +3321,7 @@ impl CowBatchAction {
         }
 
         // A range paste with metadata must replay its cell and axis edits together.
-        if self.merges.is_some() || self.dv.is_some() {
+        if self.merges.is_some() || atomic_paste {
             let axis_ok = self.row_style_deltas.iter().all(|&(r, b_id, a_id)| {
                 let exp = if redo { b_id } else { a_id };
                 sheet.row_styles.get(&r).copied().unwrap_or(0) == exp
@@ -3260,7 +3330,7 @@ impl CowBatchAction {
                 sheet.col_styles.get(&c).copied().unwrap_or(0) == exp
             });
             if !axis_ok {
-                if self.dv.is_some() { return None; }
+                if atomic_paste { return None; }
                 applied.merge_conflict = true;
                 return Some((applied, true, Vec::new(), false));
             }
@@ -3673,7 +3743,7 @@ impl CowBatchAction {
         if let Some(dv) = &self.dv {
             dv.apply(sheet, redo);
         }
-        let meta_sync = if let Some(ref mut note_edit) = self.notes {
+        let mut meta_sync = if let Some(ref mut note_edit) = self.notes {
             // Coordinates already rejected by the cell/style CAS cannot have
             // their text runs reapplied independently or again on redo.
             note_edit.rich.retain(|(si, pos, ..)| *si != self.sheet
@@ -3688,6 +3758,9 @@ impl CowBatchAction {
         } else {
             Vec::new()
         };
+        if let Some(widths) = &mut self.paste_widths {
+            meta_sync.extend(widths.apply_with_guard(sheets, redo, &mut guard).0);
+        }
         applied.refresh_sizes = self
             .refresh_sizes
             .clone()
@@ -3701,6 +3774,7 @@ impl CowBatchAction {
             || self.merges.is_some()
             || self.cf.is_some()
             || self.dv.is_some()
+            || self.paste_widths.is_some()
             || self.notes.as_ref().is_some_and(|notes| !notes.is_empty())
             || self.refresh_sizes.is_some();
         Some((applied, keep, meta_sync, touched_spilled))
@@ -4826,6 +4900,34 @@ impl UndoStack {
         }
     }
 
+    /// Attach changed source-column widths to the freshly recorded paste. A stale
+    /// ID, another sheet, or an unrelated history kind must never receive them.
+    pub fn attach_column_widths(
+        &mut self,
+        entry_id: u64,
+        sheet: usize,
+        widths: Vec<(u32, Option<f32>, Option<f32>)>,
+    ) -> bool {
+        let Some(Entry::CowBatch(stamp, action)) = self.done.last_mut() else { return false };
+        if stamp.id != entry_id || action.sheet != sheet || !action.from_snapshots
+            || action.paste_widths.is_some() || !action.excluded.is_empty() || widths.is_empty()
+        {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        if widths.iter().any(|&(col, before, after)| {
+            col >= crate::sync::MAX_COLS || !seen.insert(col)
+                || before.into_iter().chain(after).any(|w| !w.is_finite() || w < 0.0)
+        }) {
+            return false;
+        }
+        stamp.payload_bytes += size_of::<MetaEdit>()
+            + widths.capacity() * size_of::<(u32, Option<f32>, Option<f32>)>();
+        action.paste_widths = Some(Box::new(MetaEdit { sheet, col_widths: widths, ..Default::default() }));
+        self.trim_history(HISTORY_PAYLOAD_BUDGET);
+        true
+    }
+
     pub fn attach_notes_to_last(&mut self, edit: NoteUndoEdit) {
         if edit.is_empty() {
             return;
@@ -4915,10 +5017,10 @@ impl UndoStack {
                 for d in &action.deltas {
                     let k = CellRef::new(d.row, d.col);
                     if d.before.is_blank() && sheet.input_state(d.row, d.col).is_spill_tail() {
-                        cow.before_spill_styles.insert(k, d.before_style);
+                        cow.spill_styles.insert(k, d.before_style);
                     }
                 }
-                cow_bytes += cow.before_spill_styles.capacity() * size_of::<(CellRef, u16)>();
+                cow_bytes += cow.spill_styles.capacity() * size_of::<(CellRef, u16)>();
             }
             self.done.push(Entry::CowBatch(next_entry(cow_bytes), Box::new(cow)));
         } else {

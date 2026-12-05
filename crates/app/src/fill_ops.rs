@@ -3,7 +3,7 @@
 //! 本模块仅依赖窄状态视图 [`FillOpCtx`] 与窄宿主门面 [`FillOpHost`]，严禁耦合应用外壳类型。
 //! 写入前统一通过轻量 [`AccessRequirements`] 与 `host.preflight_access` 完成权限/锁预检，
 //! 写入后统一通过宿主事务提交出口（`commit_fill_move_references_tx` / `commit_fill_notes_tx` /
-//! `commit_fill_cow_batch_tx` / `commit_structure_tx` / `finish_fill_post_mutation`）完成
+//! `commit_fill_cow_batch_tx` / `commit_structure_tx`）完成
 //! 撤销记录、脏标记、重算、缓存失效与协作广播，模块内不直接操作撤销栈或 `wb.dirty`。
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,6 +26,8 @@ pub(crate) struct LastFillState {
     pub(crate) mode: fill_seq::FillMode,
     pub(crate) sheet_idx: usize,
     pub(crate) before: Vec<(u32, u32, Option<Cell>, u16)>,
+    pub(crate) before_runs: clipboard::PasteRunHistory,
+    pub(crate) before_declarations: sheetcore::model::CellSet<sheetcore::model::CellRef>,
     pub(crate) before_dv: Option<std::sync::Arc<Vec<sheetcore::dv::DataValidation>>>,
     pub(crate) expected_dv: Option<std::sync::Arc<Vec<sheetcore::dv::DataValidation>>>,
     pub(crate) popup_open: bool,
@@ -132,11 +134,6 @@ pub(crate) trait FillOpHost {
         recalc: sheetcore::tx::RecalcScope,
         invalidate_render_caches: bool,
     ) -> Option<u64>;
-    fn finish_fill_post_mutation(
-        &mut self,
-        recalc: sheetcore::tx::RecalcScope,
-        invalidate_render_caches: bool,
-    );
     fn commit_structure_tx(
         &mut self,
         label: &str,
@@ -176,38 +173,100 @@ fn capture_sheet_txn(
     sheetcore::undo::capture(wb.sheet(si), si, keys)
 }
 
-/// Fast-path O(1) when `sh.rich.is_empty()`; otherwise captures pre-mutation rich-text runs
-/// for target coordinates so overwriting/clearing cells via fill records `NoteUndoEdit.rich`
-/// and Undo/Redo restores rich runs identically to `WorkbookTx` and `clipboard`.
-pub(crate) fn capture_rich_before_coords(
+/// The COW map also covers destinations that acquire their first rich run.
+/// Borrow the existing target list so a plain million-cell batch allocates nothing.
+pub(crate) struct RichBeforeCoords<'a> {
+    coords: &'a [(u32, u32)],
+    runs: sheetcore::model::CellMetadata<(u32, u32), Vec<sheetcore::richtext::RichRun>>,
+}
+
+pub(crate) fn capture_rich_before_coords<'a>(
     sh: &sheetcore::Sheet,
-    coords: &[(u32, u32)],
-) -> Vec<((u32, u32), Vec<sheetcore::richtext::RichRun>)> {
-    if sh.rich.is_empty() {
-        return Vec::new();
-    }
-    coords
-        .iter()
-        .filter_map(|&pos| sh.rich.get(&pos).map(|runs| (pos, runs.clone())))
-        .collect()
+    coords: &'a [(u32, u32)],
+) -> RichBeforeCoords<'a> {
+    RichBeforeCoords { coords, runs: sh.rich.clone() }
 }
 
 pub(crate) fn finish_rich_note_edit(
     si: usize,
     sh: &sheetcore::Sheet,
-    before: Vec<((u32, u32), Vec<sheetcore::richtext::RichRun>)>,
+    before: RichBeforeCoords<'_>,
 ) -> Option<sheetcore::undo::NoteUndoEdit> {
-    if before.is_empty() {
+    if before.runs.is_empty() && sh.rich.is_empty() {
         return None;
     }
     let mut edit = sheetcore::undo::NoteUndoEdit::default();
-    for (pos, before_runs) in before {
-        let after_runs = sh.rich.get(&pos).cloned();
-        if after_runs.as_ref() != Some(&before_runs) {
-            edit.rich.push((si, pos, Some(before_runs), after_runs));
+    for &pos in before.coords {
+        let (old, new) = (before.runs.get(&pos), sh.rich.get(&pos));
+        if old != new {
+            edit.rich.push((si, pos, old.cloned(), new.cloned()));
         }
     }
     (!edit.is_empty()).then_some(edit)
+}
+
+/// Check a repeated source row or column without expanding blank target cells.
+pub(crate) fn fill_runs_change(
+    sh: &sheetcore::Sheet,
+    rows: &[(u32, u32)],
+    left: u32,
+    right: u32,
+    source: u32,
+    vertical: bool,
+) -> bool {
+    if sh.rich.is_empty() { return false; }
+    let visible = |r| rows.get(rows.partition_point(|&(_, b)| b < r)).is_some_and(|&(a, _)| a <= r);
+    let copies = if vertical { visible_row_count(rows) } else { u64::from(right - left + 1) };
+    let mut expected = 0u64;
+    let mut existing = 0u64;
+    for (&(r, c), runs) in &sh.rich {
+        let in_cols = (left..=right).contains(&c);
+        if (vertical && r == source && in_cols) || (!vertical && c == source && visible(r)) {
+            expected += copies;
+        }
+        if in_cols && visible(r) {
+            let src = if vertical { (source, c) } else { (r, source) };
+            if sh.rich.get(&src) != Some(runs) { return true; }
+            existing += 1;
+        }
+    }
+    expected != existing
+}
+
+fn fill_metadata_same(sh: &sheetcore::Sheet, src: (u32, u32), dst: (u32, u32)) -> bool {
+    (sh.rich.is_empty() || sh.rich.get(&src) == sh.rich.get(&dst))
+        && (sh.dynamic_formula_declarations().is_empty()
+            || sh.is_declared_dynamic_formula(src.0, src.1) == sh.is_declared_dynamic_formula(dst.0, dst.1))
+}
+
+/// Transfer cell-local metadata only when the result still represents the
+/// source literal. Generated series entries must never inherit unrelated text.
+pub(crate) fn copy_fill_metadata(
+    sh: &mut sheetcore::Sheet,
+    source: (u32, u32),
+    target: (u32, u32),
+    copy_runs: bool,
+) {
+    if !sh.dynamic_formula_declarations().is_empty() {
+        let declared = sh.is_declared_dynamic_formula(source.0, source.1);
+        sh.set_dynamic_formula_declaration(target.0, target.1, declared);
+    }
+    if !copy_runs || sh.rich.is_empty() {
+        return;
+    }
+    let runs = sh.rich.get(&source).filter(|_| {
+        sh.formula_of(target.0, target.1).is_none()
+            && sh.value(source.0, source.1) == sh.value(target.0, target.1)
+    });
+    if sh.rich.get(&target) != runs {
+        if let Some(runs) = runs.cloned() {
+            sh.rich.insert(target, runs);
+        } else {
+            sh.rich.remove(&target);
+        }
+        sh.rich_dirty = true;
+        sh.bump_display_style_revision();
+    }
 }
 
 fn make_fill_action(
@@ -313,7 +372,7 @@ fn col_fill_right_styles_change(
 }
 
 /// 稀疏判断多列向下填充是否会改变任意目标格样式，零百万行展开。
-fn fill_down_rect_styles_change(
+pub(crate) fn fill_down_rect_styles_change(
     sh: &sheetcore::Sheet,
     src_row: u32,
     c1: u32,
@@ -349,7 +408,7 @@ fn fill_down_rect_styles_change(
 }
 
 /// 稀疏判断多列向右填充是否会改变任意目标格样式，零百万行展开。
-fn multi_col_fill_right_styles_change(
+pub(crate) fn multi_col_fill_right_styles_change(
     sh: &sheetcore::Sheet,
     src_col: u32,
     dst_c1: u32,
@@ -360,7 +419,7 @@ fn multi_col_fill_right_styles_change(
 }
 
 /// 判断 4 向智能拖拽填充是否会改变任意目标单元格样式（与智能填充采样窗口和可见行映射一致）。
-fn smart_fill_styles_change(
+pub(crate) fn smart_fill_styles_change(
     sh: &sheetcore::Sheet,
     src_rect: (u32, u32, u32, u32),
     fill_rect: (u32, u32, u32, u32),
@@ -433,7 +492,7 @@ fn smart_fill_styles_change(
     }
 }
 
-fn fill_access_requirements(
+pub(crate) fn fill_access_requirements(
     sheet: usize,
     vis_rows: &[(u32, u32)],
     c1: u32,
@@ -692,11 +751,10 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                 *host.ctx_mut().status = "不能在数据透视表区域内填充".into();
                 return;
             }
-            let styles_change = policy.writes_styles() && {
-                let ctx = host.ctx_mut();
-                let sh = ctx.wb.sheet(si);
-                (c1..=c2).any(|col| sh.style_of(r1, col) != sh.style_of(src_row, col))
-            };
+            let sh = host.ctx_mut().wb.sheet(si);
+            let runs_change = fill_runs_change(sh, &[(r1, r1)], c1, c2, src_row, true);
+            let styles_change = runs_change || (policy.writes_styles()
+                && (c1..=c2).any(|col| sh.style_of(r1, col) != sh.style_of(src_row, col)));
             let req = fill_access_requirements(
                 si,
                 &[(r1, r1)],
@@ -738,7 +796,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
             if !host.can_paste_validations(carry_dv) {
                 return;
             }
-            let room_original = host.room_paste_original(carry_dv);
+            let room_original = host.room_paste_original(carry_dv || runs_change);
             let (before_dv, before_rich, txn) = {
                 let ctx = host.ctx_mut();
                 let before_dv = carry_dv.then(|| ctx.wb.sheet(si).dv.clone());
@@ -774,6 +832,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                             }
                         }
                     }
+                    copy_fill_metadata(sh, (src_row, col), (r1, col), true);
                     if policy.writes_styles() && sh.style_of(r1, col) != sid {
                         sh.set_style(r1, col, sid);
                     }
@@ -882,8 +941,8 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                     let vis_rows = mapped.intervals();
                     let whole_col_copy =
                         !has_hidden && r1 == 0 && r2 == sheetcore::sync::MAX_ROWS - 1;
-                    let styles_change = policy.writes_styles()
-                        && col_fill_right_styles_change(sh, src_col, c1, &vis_rows, whole_col_copy);
+                    let styles_change = fill_runs_change(sh, &vis_rows, c1, c1, src_col, false)
+                        || policy.writes_styles() && col_fill_right_styles_change(sh, src_col, c1, &vis_rows, whole_col_copy);
                     (has_hidden, vis_rows, styles_change)
                 };
                 if vis_rows.is_empty() {
@@ -955,7 +1014,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                             let before_style = before_sheet.style_of(row, c1);
                             let cell_same = before_cell.as_ref() == Some(&after)
                                 || (after.is_blank() && before_cell.is_none());
-                            if cell_same && before_style == src_sid {
+                            if cell_same && before_style == src_sid && fill_metadata_same(sh, (row, src_col), (row, c1)) {
                                 if sh.style_of(row, c1) != src_sid {
                                     sh.set_style(row, c1, src_sid);
                                 }
@@ -979,6 +1038,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                                 }
                             } else {
                                 sh.set(row, c1, after);
+                                copy_fill_metadata(sh, (row, src_col), (row, c1), true);
                             }
                             if sh.style_of(row, c1) != src_sid {
                                 sh.set_style(row, c1, src_sid);
@@ -1064,12 +1124,10 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
             }
             let vis_intervals = mapped_rows.intervals();
             let gate = mapped_rows.keys(c1, c1);
-            let styles_change = policy.writes_styles() && {
-                let ctx = host.ctx_mut();
-                let sh = ctx.wb.sheet(si);
-                gate.iter()
-                    .any(|&(row, _)| sh.style_of(row, c1) != sh.style_of(row, src_col))
-            };
+            let sh = host.ctx_mut().wb.sheet(si);
+            let runs_change = fill_runs_change(sh, &vis_intervals, c1, c1, src_col, false);
+            let styles_change = runs_change || (policy.writes_styles() && gate.iter()
+                .any(|&(row, _)| sh.style_of(row, c1) != sh.style_of(row, src_col)));
             let req = fill_access_requirements(
                 si,
                 &vis_intervals,
@@ -1111,7 +1169,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
             if !host.can_paste_validations(carry_dv) {
                 return;
             }
-            let room_original = host.room_paste_original(carry_dv);
+            let room_original = host.room_paste_original(carry_dv || runs_change);
             let (before_dv, before_rich, txn) = {
                 let ctx = host.ctx_mut();
                 let before_dv = carry_dv.then(|| ctx.wb.sheet(si).dv.clone());
@@ -1145,6 +1203,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                             }
                         }
                     }
+                    copy_fill_metadata(sh, (row, src_col), (row, c1), true);
                     if policy.writes_styles() && sh.style_of(row, c1) != sid {
                         sh.set_style(row, c1, sid);
                     }
@@ -1281,7 +1340,9 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                 },
             );
             let vis_rows = mapped.intervals();
-            let styles_change = policy.writes_styles()
+            let styles_change = fill_runs_change(
+                sh, &vis_rows, if down { c1 } else { c1 + 1 }, c2, if down { src_row } else { c1 }, down,
+            ) || policy.writes_styles()
                 && if down {
                     fill_down_rect_styles_change(sh, src_row, c1, c2, &vis_rows)
                 } else {
@@ -1462,6 +1523,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                                     }
                                     if !source.is_blank() {
                                         sh.set(row, col, source.clone());
+                                        copy_fill_metadata(sh, (src_row, col), (row, col), true);
                                     }
                                     if before_style != src_sid {
                                         sh.set_style(row, col, src_sid);
@@ -1483,7 +1545,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                                 let before_style = sh.style_of(row, col);
                                 let cell_same = before_cell.as_ref() == Some(&after)
                                     || (after.is_blank() && before_cell.is_none());
-                                if cell_same && before_style == src_sid {
+                                if cell_same && before_style == src_sid && fill_metadata_same(sh, (src_row, col), (row, col)) {
                                     continue;
                                 }
                                 if sample.len() < sheetcore::revision::MAX_CELLS {
@@ -1504,6 +1566,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                                     }
                                 } else {
                                     sh.set(row, col, after);
+                                    copy_fill_metadata(sh, (src_row, col), (row, col), true);
                                 }
                                 if before_style != src_sid {
                                     sh.set_style(row, col, src_sid);
@@ -1545,6 +1608,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                                 }
                                 if !source.is_blank() {
                                     sh.set(row, col, source.clone());
+                                    copy_fill_metadata(sh, (row, c1), (row, col), true);
                                 }
                                 if before_style != src_sid {
                                     sh.set_style(row, col, src_sid);
@@ -1566,7 +1630,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                             let before_style = sh.style_of(row, col);
                             let cell_same = before_cell.as_ref() == Some(&after)
                                 || (after.is_blank() && before_cell.is_none());
-                            if cell_same && before_style == src_sid {
+                            if cell_same && before_style == src_sid && fill_metadata_same(sh, (row, c1), (row, col)) {
                                 continue;
                             }
                             if sample.len() < sheetcore::revision::MAX_CELLS {
@@ -1587,6 +1651,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                                 }
                             } else {
                                 sh.set(row, col, after);
+                                copy_fill_metadata(sh, (row, c1), (row, col), true);
                             }
                             if before_style != src_sid {
                                 sh.set_style(row, col, src_sid);
@@ -1687,7 +1752,10 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
     let vis_intervals = mapped_rows.intervals();
     let dst_c1 = if down { c1 } else { c1 + 1 };
     let gate = mapped_rows.keys(dst_c1, c2);
-    let styles_change = policy.writes_styles() && {
+    let runs_change = fill_runs_change(
+        host.ctx_mut().wb.sheet(si), &vis_intervals, dst_c1, c2, if down { src_row } else { c1 }, down,
+    );
+    let styles_change = runs_change || policy.writes_styles() && {
         let ctx = host.ctx_mut();
         let sh = ctx.wb.sheet(si);
         gate.iter().any(|&(row, col)| {
@@ -1758,7 +1826,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
     if !host.can_paste_validations(carry_dv) {
         return;
     }
-    let room_original = host.room_paste_original(carry_dv);
+    let room_original = host.room_paste_original(carry_dv || runs_change);
     let (before_dv, before_rich, changes, filled_keys, style_wire) = {
         let ctx = host.ctx_mut();
         let before_dv = carry_dv.then(|| ctx.wb.sheet(si).dv.clone());
@@ -1785,9 +1853,12 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                 let before_is_spill = before_state.is_spill_tail();
                 let before_style = sh.style_of(row, col);
                 let before = before_state.input.map(|c| c.into_owned()).unwrap_or_default();
-                let cell_changed = before != after;
+                let was_dynamic = sh.is_declared_dynamic_formula(row, col);
+                let declared = sh.is_declared_dynamic_formula(sr, sc);
+                let cell_changed = before != after || was_dynamic != declared;
                 let style_changed = policy.writes_styles() && before_style != src_sid;
                 if !cell_changed && !style_changed {
+                    copy_fill_metadata(sh, (sr, sc), (row, col), true);
                     continue;
                 }
                 if cell_changed {
@@ -1800,12 +1871,13 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                     }
                     filled_keys.push((si, row, col));
                 }
+                copy_fill_metadata(sh, (sr, sc), (row, col), true);
                 if style_changed {
                     sh.set_style(row, col, src_sid);
                     style_wire.push((row, col, src_sid));
                 }
                 changes.push(sheetcore::undo::CellDelta {
-                    dynamic: None,
+                    dynamic: (was_dynamic != declared).then_some((was_dynamic, declared)),
                     sheet: si,
                     row,
                     col,
@@ -2090,8 +2162,51 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
         ClearPart::All => "清除全部",
     };
 
+    // A single-sheet snapshot cannot commit a grouped clear atomically. Build the
+    // visible write set for every selected tab before taking a fast path.
+    let mut targets = vec![(si_cur, rects.clone())];
+    {
+        let ctx = host.ctx_mut();
+        if ctx.selected_sheets.contains(&si_cur) {
+            for &si in ctx.selected_sheets {
+                if si == si_cur || si >= ctx.wb.sheets.len() { continue; }
+                let visible = visible_rects_for_filter(ctx.wb.sheet(si), &rects);
+                if !visible.is_empty() {
+                    targets.push((si, visible));
+                }
+            }
+        }
+    }
+    let mut change_runs = false;
+    for (si, ranges) in &targets {
+        if *si != si_cur && ranges.iter().any(|&rect| host.rect_overlaps_any_pivot(*si, rect)) {
+            *host.ctx_mut().status = "不能清除成组工作表中的数据透视表区域".into();
+            return;
+        }
+        if policy.writes_comments() && !host.thread_rects_allowed(*si, ranges) {
+            return;
+        }
+        let mut req = AccessRequirements::for_sheet(*si);
+        if policy.writes_cells() {
+            req.content_rects.clone_from(ranges);
+            let ctx = host.ctx_mut();
+            let sh = ctx.wb.sheet(*si);
+            let has_runs = sh.rich.keys().any(|&(r, c)| {
+                ranges.iter().any(|&(a, l, b, h)| a <= r && r <= b && l <= c && c <= h)
+            });
+            change_runs |= has_runs;
+            req.format_cells = has_runs;
+        }
+        if policy.writes_styles() {
+            req.format_cell_rects.clone_from(ranges);
+        }
+        if !host.preflight_access(&req, what) {
+            return;
+        }
+    }
+
     // Fast O(pages) CoW batch clear for large/full-sheet non-collab selections (no BTreeSet / CellDelta explosion).
-    if !host.in_room()
+    if targets.len() == 1 && !host.in_room()
         && (is_giant_axis || total_area > sheetcore::undo::COW_BATCH_THRESHOLD as u64)
     {
         let si = si_cur;
@@ -2103,18 +2218,6 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
             }
         {
             *host.ctx_mut().status = format!("不能只修改数组公式的一部分，不能{what}");
-            return;
-        }
-        let mut req = AccessRequirements::for_sheet(si);
-        for &rect in &rects {
-            if policy.writes_cells() {
-                req = req.with_content_rect(rect);
-            }
-            if policy.writes_styles() {
-                req = req.with_format_rect(rect);
-            }
-        }
-        if !host.preflight_access(&req, what) {
             return;
         }
         let carry_dv = policy.writes_data_validation() && {
@@ -2206,88 +2309,11 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
         return;
     }
 
-    let (keys, axis_cols, axis_rows, extra_sheets) = {
-        let ctx = host.ctx_mut();
-        let mut keys: Vec<(u32, u32)> = Vec::new();
-        let mut axis_cols: Vec<(u32, u32)> = Vec::new();
-        let mut axis_rows: Vec<(u32, u32)> = Vec::new();
-        if is_giant_axis {
-            let sh = ctx.wb.sheet(ctx.sheet_idx);
-            let mut key_set = BTreeSet::new();
-            for &(r1, c1, r2, c2) in &rects {
-                if r1 == 0 && r2 >= 1_000_000 && c1 == 0 && c2 >= 16_000 {
-                    axis_cols.push((0, 16_383));
-                    axis_rows.push((0, 1_048_575));
-                } else if r1 == 0 && r2 >= 1_000_000 {
-                    axis_cols.push((c1, c2));
-                } else if c1 == 0 && c2 >= 16_000 {
-                    axis_rows.push((r1, r2));
-                }
-                if (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64 <= 200_000 && total_area <= 200_000
-                {
-                    for k in sheetcore::undo::rect_keys(r1, c1, r2, c2) {
-                        key_set.insert(k);
-                    }
-                } else {
-                    if policy.writes_cells() {
-                        for (cr, _) in sh.iter_rect((r1, c1, r2, c2)) {
-                            key_set.insert((cr.row, cr.col));
-                        }
-                    }
-                    if policy.writes_styles() {
-                        for (k, _) in sh.styles.iter_rect((r1, c1, r2, c2)) {
-                            key_set.insert((k.row, k.col));
-                        }
-                    }
-                }
-            }
-            keys.extend(key_set);
-        } else {
-            for (r1, c1, r2, c2) in rects.iter().copied() {
-                keys.extend(sheetcore::undo::rect_keys(r1, c1, r2, c2));
-            }
-            keys.sort_unstable();
-            keys.dedup();
-        }
-        let extra_sheets: Vec<usize> = if ctx.selected_sheets.len() > 1
-            && ctx.selected_sheets.contains(&ctx.sheet_idx)
-        {
-            ctx.selected_sheets
-                .iter()
-                .copied()
-                .filter(|&si| si != ctx.sheet_idx && si < ctx.wb.sheets.len())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        (keys, axis_cols, axis_rows, extra_sheets)
-    };
-    if policy.writes_comments()
-        && std::iter::once(si_cur)
-            .chain(extra_sheets.iter().copied())
-            .any(|sheet| !host.thread_rects_allowed(sheet, &rects))
-    {
-        return;
-    }
-    for target_si in std::iter::once(si_cur).chain(extra_sheets.iter().copied()) {
-        let mut req = AccessRequirements::for_sheet(target_si);
-        for &rect in &rects {
-            if policy.writes_cells() {
-                req = req.with_content_rect(rect);
-            }
-            if policy.writes_styles() {
-                req = req.with_format_rect(rect);
-            }
-        }
-        if !host.preflight_access(&req, what) {
-            return;
-        }
-    }
     let dv_sheets: Vec<usize> = if policy.writes_data_validation() {
         let ctx = host.ctx_mut();
-        std::iter::once(ctx.sheet_idx)
-            .chain(extra_sheets.iter().copied())
-            .filter(|&target_si| dv_intersects_rects(ctx.wb.sheet(target_si), &rects))
+        targets.iter()
+            .filter(|(si, ranges)| dv_intersects_rects(ctx.wb.sheet(*si), ranges))
+            .map(|(si, _)| *si)
             .collect()
     } else {
         Vec::new()
@@ -2314,59 +2340,50 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
             return;
         }
     }
-    let room_original = host.room_paste_original(carry_dv);
-    let (before_dvs, before_main, before_extras, clear_note_edit, axis_styles_changed) = {
+    let room_original = host.room_paste_original(carry_dv || change_runs);
+    let (before_dvs, all_deltas, clear_note_edit) = {
         let ctx = host.ctx_mut();
         let before_dvs: Vec<(usize, Vec<sheetcore::dv::DataValidation>)> = if room_original.is_none()
         {
-            dv_sheets
-                .iter()
-                .map(|&target_si| (target_si, ctx.wb.sheet(target_si).dv.clone()))
-                .collect()
+            dv_sheets.iter().map(|&si| (si, ctx.wb.sheet(si).dv.clone())).collect()
         } else {
             Vec::new()
         };
-        let before_main = sheetcore::undo::capture(ctx.wb.sheet(ctx.sheet_idx), ctx.sheet_idx, &keys);
-        let before_extras: Vec<(usize, Vec<sheetcore::undo::CellDelta>)> = extra_sheets
-            .iter()
-            .map(|&osi| (osi, sheetcore::undo::capture(ctx.wb.sheet(osi), osi, &keys)))
-            .collect();
+        let mut all_deltas = Vec::new();
         let mut clear_note_edit = sheetcore::undo::NoteUndoEdit::default();
-        let mut axis_styles_changed = false;
-        let all_sheets_to_clear: Vec<usize> = std::iter::once(ctx.sheet_idx)
-            .chain(extra_sheets.iter().copied())
-            .collect();
-        for target_si in all_sheets_to_clear {
-            let is_main = target_si == ctx.sheet_idx;
+        for (target_si, rects) in targets {
             let sh = ctx.wb.sheet_mut(target_si);
+            // Keys are local to the target tab. A cell existing only on a
+            // secondary sheet must be included without expanding empty rows.
+            let mut keys = Vec::new();
+            for &rect in &rects {
+                let (r1, c1, r2, c2) = rect;
+                if total_area > sheetcore::undo::COW_BATCH_THRESHOLD as u64 {
+                    if policy.writes_cells() {
+                        keys.extend(sh.iter_rect(rect).map(|(k, _)| (k.row, k.col)));
+                    }
+                    if policy.writes_styles() {
+                        keys.extend(sh.styles.iter_rect(rect).map(|(k, _)| (k.row, k.col)));
+                    }
+                } else {
+                    keys.extend(sheetcore::undo::rect_keys(r1, c1, r2, c2));
+                }
+            }
+            keys.sort_unstable();
+            keys.dedup();
+            let before = sheetcore::undo::capture(sh, target_si, &keys);
             for &(r, c) in &keys {
                 if policy.writes_cells() && sh.authored_input(r, c).is_some() {
+                    if let Some(runs) = sh.rich.get(&(r, c)) {
+                        clear_note_edit.rich.push((target_si, (r, c), Some(runs.clone()), None));
+                    }
                     sh.remove(r, c);
                 }
                 if policy.writes_styles() && sh.style_of(r, c) != 0 {
                     sh.set_style(r, c, 0);
                 }
             }
-            if is_main && policy.writes_styles() && room_original.is_none() {
-                if !axis_cols.is_empty() {
-                    let prev_len = sh.col_styles.len();
-                    sh.col_styles
-                        .retain(|&c, _| !axis_cols.iter().any(|&(c1, c2)| c >= c1 && c <= c2));
-                    if sh.col_styles.len() != prev_len {
-                        sh.col_styles_dirty = true;
-                        axis_styles_changed = true;
-                    }
-                }
-                if !axis_rows.is_empty() {
-                    let prev_len = sh.row_styles.len();
-                    sh.row_styles
-                        .retain(|&r, _| !axis_rows.iter().any(|&(r1, r2)| r >= r1 && r <= r2));
-                    if sh.row_styles.len() != prev_len {
-                        sh.row_styles_dirty = true;
-                        axis_styles_changed = true;
-                    }
-                }
-            }
+            all_deltas.extend(sheetcore::undo::finish(before, sh));
             if policy.writes_comments() {
                 let mut nks: Vec<_> = sh
                     .notes
@@ -2405,13 +2422,7 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
                 }
             }
         }
-        (
-            before_dvs,
-            before_main,
-            before_extras,
-            clear_note_edit,
-            axis_styles_changed,
-        )
+        (before_dvs, all_deltas, clear_note_edit)
     };
     if let Some(original) = room_original {
         if host.submit_room_paste(original, false, false) {
@@ -2420,7 +2431,7 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
         }
         return;
     }
-    let (dv_refs, dv_changed, all_deltas, focus) = {
+    let (dv_refs, dv_changed, focus) = {
         let ctx = host.ctx_mut();
         let mut dv_refs = sheetcore::undo::MoveReferences::default();
         let mut dv_changed = false;
@@ -2430,21 +2441,16 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
                 dv_changed = true;
             }
         }
-        let mut all_deltas = sheetcore::undo::finish(before_main, ctx.wb.sheet(ctx.sheet_idx));
-        for (osi, b) in before_extras {
-            all_deltas.extend(sheetcore::undo::finish(b, ctx.wb.sheet(osi)));
-        }
         if dv_changed {
             *ctx.last_fill = None;
         }
         (
             dv_refs,
             dv_changed,
-            all_deltas,
             (ctx.sheet_idx, ctx.sel.0, ctx.sel.1),
         )
     };
-    if all_deltas.is_empty() && !dv_changed && clear_note_edit.is_empty() && !axis_styles_changed {
+    if all_deltas.is_empty() && !dv_changed && clear_note_edit.is_empty() {
         return;
     }
     let changed_cell_keys = delta_cell_keys(&all_deltas);
@@ -2487,8 +2493,6 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
             &changed_cell_keys,
             true,
         );
-    } else if axis_styles_changed {
-        host.finish_fill_post_mutation(sheetcore::tx::RecalcScope::None, false);
     }
     // 内容与格式是两条独立通道：清除全部/清除格式需同步默认样式
     if !changed_style_sheets.is_empty() {
@@ -2620,7 +2624,8 @@ pub(crate) fn fill_down(host: &mut impl FillOpHost) {
         .to_dense_rows(200_000)
         .unwrap_or_default();
     let keys = mapped_rows.keys(c1, c2);
-    let styles_change = policy.writes_styles() && {
+    let runs_change = fill_runs_change(host.ctx_mut().wb.sheet(si), &vis_intervals, c1, c2, src_row, true);
+    let styles_change = runs_change || policy.writes_styles() && {
         let ctx = host.ctx_mut();
         let sh = ctx.wb.sheet(si);
         fill_down_rect_styles_change(sh, src_row, c1, c2, &vis_intervals)
@@ -2662,7 +2667,7 @@ pub(crate) fn fill_down(host: &mut impl FillOpHost) {
     if !host.can_paste_validations(carry_dv) {
         return;
     }
-    let room_original = host.room_paste_original(carry_dv);
+    let room_original = host.room_paste_original(carry_dv || runs_change);
     let (before_dv, before_rich, txn) = {
         let ctx = host.ctx_mut();
         let before_dv = carry_dv.then(|| ctx.wb.sheet(si).dv.clone());
@@ -2699,6 +2704,7 @@ pub(crate) fn fill_down(host: &mut impl FillOpHost) {
                         }
                     }
                 }
+                copy_fill_metadata(sh, (src_row, cc), (rr, cc), true);
                 if policy.writes_styles() && sh.style_of(rr, cc) != style_id {
                     sh.set_style(rr, cc, style_id);
                 }
@@ -2887,7 +2893,7 @@ pub(crate) fn move_selection_with_history(
         let mut src_fmt = false;
         'src_scan: for r in r1..=r2 {
             for c in c1..=c2 {
-                if !in_dst(r, c) && sh.style_of(r, c) != 0 {
+                if !in_dst(r, c) && (sh.style_of(r, c) != 0 || sh.rich.contains_key(&(r, c))) {
                     src_fmt = true;
                     break 'src_scan;
                 }
@@ -2901,7 +2907,9 @@ pub(crate) fn move_selection_with_history(
                     .get(&CellRef::new(r1 + dr0, c1 + dc0))
                     .copied()
                     .unwrap_or(0);
-                if sh.style_of(nr1 + dr0, nc1 + dc0) != src_explicit {
+                if sh.style_of(nr1 + dr0, nc1 + dc0) != src_explicit
+                    || sh.rich.get(&(r1 + dr0, c1 + dc0)) != sh.rich.get(&(nr1 + dr0, nc1 + dc0))
+                {
                     dst_fmt = true;
                     break 'dst_scan;
                 }
@@ -3036,7 +3044,7 @@ pub(crate) fn move_selection_with_history(
                     if sh.authored_input(r, c).is_some() {
                         sh.remove(r, c);
                     }
-                    if !in_dst(r, c) && sh.style_of(r, c) != 0 {
+                    if !in_dst(r, c) && (sh.style_of(r, c) != 0 || sh.rich.contains_key(&(r, c))) {
                         sh.set_style(r, c, 0);
                     }
                 }
@@ -3411,22 +3419,27 @@ pub(crate) fn copy_selection_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
         return;
     }
     let policy = CellTransferPolicy::for_op(TransferOpKind::DragCopy);
-    let styles_change = policy.writes_styles() && {
+    let (styles_change, runs_change, links_change) = {
         let ctx = host.ctx_mut();
         let sh = ctx.wb.sheet(si);
-        let mut diff = false;
-        'scan: for dr0 in 0..=(r2 - r1) {
+        let mut styles = false;
+        let mut runs = false;
+        let mut links = false;
+        for dr0 in 0..=(r2 - r1) {
             for dc0 in 0..=(c2 - c1) {
-                if sh.style_of(r1 + dr0, c1 + dc0) != sh.style_of(nr1 + dr0, nc1 + dc0) {
-                    diff = true;
-                    break 'scan;
-                }
+                let src = (r1 + dr0, c1 + dc0);
+                let dst = (nr1 + dr0, nc1 + dc0);
+                styles |= policy.writes_styles() && !styles
+                    && sh.style_of(src.0, src.1) != sh.style_of(dst.0, dst.1);
+                runs |= !runs && !sh.rich.is_empty() && sh.rich.get(&src) != sh.rich.get(&dst);
+                links |= !links && !sh.hyperlinks.is_empty()
+                    && sh.hyperlinks.get(&src) != sh.hyperlinks.get(&dst);
             }
         }
-        diff
+        (styles, runs, links)
     };
     let mut req = AccessRequirements::for_sheet(si).with_content_rect((nr1, nc1, nr2, nc2));
-    if styles_change {
+    if styles_change || runs_change {
         req = req.with_format_rect((nr1, nc1, nr2, nc2));
     }
     if !host.preflight_access(&req, "复制单元格") {
@@ -3457,7 +3470,9 @@ pub(crate) fn copy_selection_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
     if !host.can_paste_validations(carry_dv) {
         return;
     }
-    let room_original = host.room_paste_original(carry_dv || carry_cf);
+    let room_original = host.room_paste_original(carry_dv || carry_cf || runs_change || links_change);
+    let before_metadata = (room_original.is_none() && (runs_change || links_change))
+        .then(|| host.ctx_mut().wb.sheet(si).clone());
     let dst_keys = sheetcore::undo::rect_keys(nr1, nc1, nr2, nc2);
     let (before_dv, before_cf, txn, annotations, rich_or_links_changed) = {
         let ctx = host.ctx_mut();
@@ -3581,7 +3596,11 @@ pub(crate) fn copy_selection_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
         let ctx = host.ctx_mut();
         let sh = ctx.wb.sheet(si);
         let deltas = sheetcore::undo::finish(txn, sh);
-        let copy_note_edit = annotations.finish_undo_edit(sh, si, Vec::new());
+        let copy_note_edit = if let Some(before) = &before_metadata {
+            sheetcore::undo::NoteUndoEdit::between_sheet(si, before, sh).unwrap_or_default()
+        } else {
+            annotations.finish_undo_edit(sh, si, Vec::new())
+        };
         let changed_old_dv = before_dv.filter(|old| *old != sh.dv);
         let changed_old_cf = before_cf.filter(|old| *old != sh.cf);
         let style_sids: Vec<(u32, u32, u16)> = deltas
@@ -3596,9 +3615,6 @@ pub(crate) fn copy_selection_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
         && changed_old_dv.is_none()
         && changed_old_cf.is_none()
     {
-        if rich_or_links_changed {
-            host.finish_fill_post_mutation(sheetcore::tx::RecalcScope::None, true);
-        }
         let ctx = host.ctx_mut();
         *ctx.sel = (nr1, nc1);
         *ctx.sel_end = (nr2, nc2);
@@ -3931,18 +3947,6 @@ mod tests {
                 sheetcore::formula::recalc_all(&mut self.wb);
             }
             after_id
-        }
-
-        fn finish_fill_post_mutation(
-            &mut self,
-            recalc: sheetcore::tx::RecalcScope,
-            _invalidate_render_caches: bool,
-        ) {
-            self.wb.dirty = true;
-            self.doc_gen = self.doc_gen.wrapping_add(1);
-            if !matches!(recalc, sheetcore::tx::RecalcScope::None) {
-                sheetcore::formula::recalc_all(&mut self.wb);
-            }
         }
 
         fn commit_structure_tx(
