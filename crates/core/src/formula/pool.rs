@@ -54,11 +54,23 @@ struct PoolShared {
 
 static POOL_SHARED: OnceLock<Arc<PoolShared>> = OnceLock::new();
 
+fn set_worker_below_normal_priority() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
 fn shared_pool() -> &'static Arc<PoolShared> {
     POOL_SHARED.get_or_init(|| {
-        let total = std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .min(32);
+        let cores = std::thread::available_parallelism()
+            .map_or(1, |n| n.get());
+        // Reserve one logical core for the interactive UI thread on multi-core machines
+        // so parallel background recalc / dependency builds do not preempt frame rendering.
+        let total = cores.saturating_sub(1).max(1).min(32);
         let bg_workers = total.saturating_sub(1);
         let shared = Arc::new(PoolShared {
             max_threads: total,
@@ -79,6 +91,7 @@ fn shared_pool() -> &'static Arc<PoolShared> {
 }
 
 fn worker_loop(shared: Arc<PoolShared>) {
+    set_worker_below_normal_priority();
     IN_POOL_WORKER.with(|flag| flag.set(true));
     loop {
         let claimed: (Arc<JobEntry>, *const (), fn(*const (), usize), usize) = {
@@ -233,5 +246,36 @@ where
         // unwinding `f`'s stack frame; on normal return `drop(guard)` joins all active helpers.
         f(0);
         drop(guard);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn max_workers_reserves_ui_core_on_multicore_and_runs_parallel_jobs() {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let workers = max_workers();
+        assert!(workers >= 1);
+        if cores >= 2 {
+            assert!(
+                workers <= cores.saturating_sub(1).min(32),
+                "expected at least one logical core reserved for UI (cores={cores}, workers={workers})"
+            );
+        }
+        let next = AtomicUsize::new(0);
+        let sum = AtomicUsize::new(0);
+        run_parallel(workers.max(2), |_| {
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= 64 {
+                    break;
+                }
+                sum.fetch_add(i + 1, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(sum.load(Ordering::Relaxed), 64 * 65 / 2);
     }
 }

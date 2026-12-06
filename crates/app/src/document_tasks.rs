@@ -280,6 +280,14 @@ pub(crate) struct DocumentTasks {
     /// Retain pending edits until a result for this document generation is applied.
     pub dirty_recalc_seeds: std::collections::BTreeSet<sheetcore::formula::deps::CellKey>,
     pub last_edit: Option<Instant>,
+    /// Timestamp of the last background recalculation dispatch (distinguishes an isolated
+    /// first edit from a rapid consecutive edit burst).
+    pub(crate) bg_recalc_last_dispatch: Option<Instant>,
+    /// Most recent `last_edit` timestamp observed by background recalc scheduling.
+    pub(crate) bg_recalc_prev_edit: Option<Instant>,
+    /// Sticky burst-debounce flag for the current pending recalc wave (250ms quiet window,
+    /// 1500ms anti-starvation ceiling). Cleared when a worker dispatches or recalc settles.
+    pub(crate) bg_recalc_debouncing: bool,
     pub autosave_dirty_since: Option<Instant>,
     pub autosave_retry_at: Option<Instant>,
     /// Cached result of `can_save_document_to(wb, wb.path)` for non-OOXML/non-XLS extensions so
@@ -324,6 +332,20 @@ pub(crate) struct DocumentTasks {
     audit_baseline_rx: Option<Receiver<AuditSaveReceipt>>,
     /// 最近一次审计保存完成后的回执快照（供 `main.rs` 精准推进基线、清理已提交事件并广播 `AuditSync`）
     pub last_audit_saved_receipt: Option<AuditSaveReceipt>,
+    /// Whether the active `saving` worker is running formula recalculation on its snapshot.
+    pub(crate) save_recalculating: bool,
+    /// Per-sheet `cell_revision()` tracked across `fast_recalc_cells` during a recalculating save.
+    pub(crate) save_tracked_revs: Vec<u64>,
+    /// Cells edited via `fast_recalc_cells` while a recalculating save is in flight.
+    pub(crate) save_concurrent_edits: Vec<sheetcore::formula::deps::CellKey>,
+    /// Set if an untracked, structural, or >2048-cell mutation occurred during a recalculating save.
+    pub(crate) save_concurrent_edits_overflow: bool,
+    /// Optional fresh `Deps` supplied by `doc_io/save.rs` for the current `poll_save` call so
+    /// concurrent edits during save can adopt untainted cross-sheet results without changing
+    /// `poll_save`'s public signature.
+    pub(crate) save_poll_deps: Option<std::sync::Arc<sheetcore::formula::deps::Deps>>,
+    /// Outcome of calculated-snapshot adoption from the most recent completed `poll_save`.
+    pub(crate) last_save_adoption: SaveCalcAdoption,
 }
 
 impl DocumentTasks {
@@ -402,6 +424,28 @@ pub(crate) enum ApplyOutcome {
     NeedsFullRecalc,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SaveCalcAdoption {
+    /// Save worker ran no calculation, or no calculated caches could be adopted safely.
+    #[default]
+    None,
+    /// All sheets matched snapshot revisions and calculated caches were fully installed.
+    FullySynced,
+    /// Concurrent edits occurred during save, but untainted sheets/cells were safely adopted
+    /// while preserving remaining dirty seeds or full-recalc scheduling.
+    PartialAdopted,
+}
+
+impl Drop for CalculatedSnapshot {
+    fn drop(&mut self) {
+        let total_cells: usize = self.workbook.sheets.iter().map(|s| s.len()).sum();
+        if total_cells >= crate::recalc_sched::LARGE_WORKBOOK_DISPOSAL_CELLS {
+            let old = std::mem::replace(&mut self.workbook, Box::new(Workbook::new_blank()));
+            crate::recalc_sched::drop_large_boxed_workbook_and_collect(old);
+        }
+    }
+}
+
 impl CalculatedSnapshot {
     fn workbook_invariants_match(&self, live: &Workbook) -> bool {
         let calc = &self.workbook;
@@ -464,6 +508,7 @@ impl CalculatedSnapshot {
         }
         live.calc_pending = calc.calc_pending;
         live.calc_pending_sheets = std::mem::take(&mut calc.calc_pending_sheets);
+        live.mark_recalc_synced();
         true
     }
 
@@ -794,6 +839,20 @@ impl DocumentTasks {
         is_editing: bool,
         last_typing_input: Option<Instant>,
     ) -> bool {
+        self.autosave_due_while_editing_and_recalc(wb, ctx, is_editing, last_typing_input, false)
+    }
+
+    /// Editing- and recalc-aware autosave scheduler: also defers quiet autosaves briefly while a
+    /// background recalculation is already in flight (bounded by a 10s ceiling, never delaying
+    /// explicit Ctrl+S) so autosave does not duplicate or starve an almost-finished recalculation.
+    pub(crate) fn autosave_due_while_editing_and_recalc(
+        &mut self,
+        wb: &Workbook,
+        ctx: Option<&egui::Context>,
+        is_editing: bool,
+        last_typing_input: Option<Instant>,
+        bg_recalc_active: bool,
+    ) -> bool {
         // A second Ctrl+S while the first save is running must reach the same
         // source/diagnostic checks as an immediate manual save of a binary edit.
         let queued_binary_save =
@@ -822,6 +881,7 @@ impl DocumentTasks {
         const TYPING_QUIET_MS: u64 = 1_500;
         const EDITING_TYPING_QUIET_MS: u64 = 2_000;
         const TYPING_MAX_DEFER_MS: u64 = 30_000;
+        const BG_RECALC_DEFER_MAX_MS: u64 = 10_000;
         let typing_window_ms = if is_editing {
             EDITING_TYPING_QUIET_MS
         } else {
@@ -854,6 +914,18 @@ impl DocumentTasks {
         let mut due = quiet.min(first + Duration::from_millis(eff_max_ms));
         if let Some(retry) = self.autosave_retry_at {
             due = due.max(retry);
+        }
+        if bg_recalc_active {
+            let recalc_cap = first + Duration::from_millis(eff_max_ms.max(BG_RECALC_DEFER_MAX_MS));
+            if now < recalc_cap {
+                if let Some(ctx) = ctx {
+                    let wait = recalc_cap
+                        .duration_since(now)
+                        .min(Duration::from_millis(120));
+                    ctx.request_repaint_after(wait);
+                }
+                return false;
+            }
         }
         if due <= now {
             return true;
@@ -913,6 +985,14 @@ impl DocumentTasks {
         self.autosave_dirty_since = None;
         let pending_recalc = self.recalc_pending() || (snapshot.precision_as_displayed && snapshot.needs_full_calc_on_load());
         let recalc = pending_recalc && !snapshot.calc_manual;
+        self.save_recalculating = recalc;
+        self.save_tracked_revs = if recalc {
+            snapshot.sheets.iter().map(|sh| sh.cell_revision()).collect()
+        } else {
+            Vec::new()
+        };
+        self.save_concurrent_edits.clear();
+        self.save_concurrent_edits_overflow = false;
         if pending_recalc && snapshot.calc_manual {
             // 手动计算且存在未重算改动：写出时明确标记 calc_pending，避免 Excel 盲信旧缓存。
             snapshot.calc_pending = true;
@@ -1314,6 +1394,12 @@ impl DocumentTasks {
         };
         let pending = self.saving.take().unwrap();
         let audit_rx = self.audit_baseline_rx.take();
+        self.save_recalculating = false;
+        let tracked_revs = std::mem::take(&mut self.save_tracked_revs);
+        let concurrent_edits = std::mem::take(&mut self.save_concurrent_edits);
+        let concurrent_overflow = std::mem::take(&mut self.save_concurrent_edits_overflow);
+        let poll_deps = self.save_poll_deps.take();
+        self.last_save_adoption = SaveCalcAdoption::None;
         Some(match result {
             Ok((receipt, calculated, workbook_time)) => {
                 self.last_save_ms = Some(workbook_time.as_millis() as u64);
@@ -1324,14 +1410,67 @@ impl DocumentTasks {
                     self.autosave_after_detach = None;
                 }
                 let calculated_on_save = calculated.is_some();
-                let applied = match calculated {
-                    Some(result) if !wb.dirty => result.apply_all(wb),
-                    Some(result) => {
-                        crate::drop_large_workbook_and_collect(*result.workbook);
-                        false
+                let adoption = match calculated {
+                    Some(result) if !wb.dirty => {
+                        if result.apply_all(wb) {
+                            SaveCalcAdoption::FullySynced
+                        } else {
+                            SaveCalcAdoption::None
+                        }
                     }
-                    None => false,
+                    Some(result) => {
+                        // Concurrent edits occurred during save: adopt untainted sheets/cells
+                        // where safe (`CalculatedSnapshot::drop` offloads large workbook disposal).
+                        let tracked_revs_ok = !concurrent_overflow
+                            && !concurrent_edits.is_empty()
+                            && tracked_revs.len() == wb.sheets.len()
+                            && wb
+                                .sheets
+                                .iter()
+                                .zip(&tracked_revs)
+                                .all(|(sh, &rev)| sh.cell_revision() == rev);
+                        let can_partial_cell_adopt = tracked_revs_ok
+                            && !wb.precision_as_displayed
+                            && !wb.calc_manual
+                            && poll_deps.is_some();
+                        let (deps_arg, edits_arg) = if can_partial_cell_adopt {
+                            (poll_deps.as_deref(), concurrent_edits.as_slice())
+                        } else {
+                            (None, &[][..])
+                        };
+                        let pre_revs: Vec<u64> =
+                            wb.sheets.iter().map(|s| s.cell_revision()).collect();
+                        let outcome = result.apply_with_deps_and_edits(wb, deps_arg, edits_arg);
+                        let any_sheet_updated = wb
+                            .sheets
+                            .iter()
+                            .zip(&pre_revs)
+                            .any(|(s, &r)| s.cell_revision() != r);
+                        match outcome {
+                            ApplyOutcome::FullySynced if !concurrent_overflow => {
+                                SaveCalcAdoption::FullySynced
+                            }
+                            ApplyOutcome::PartialUntaintedAdopted if can_partial_cell_adopt => {
+                                self.structural_recalc = None;
+                                self.needs_full = false;
+                                self.dirty_recalc_seeds.clear();
+                                self.dirty_recalc_seeds.extend(concurrent_edits);
+                                wb.calc_pending = !self.dirty_recalc_seeds.is_empty();
+                                SaveCalcAdoption::PartialAdopted
+                            }
+                            _ => {
+                                if any_sheet_updated {
+                                    SaveCalcAdoption::PartialAdopted
+                                } else {
+                                    SaveCalcAdoption::None
+                                }
+                            }
+                        }
+                    }
+                    None => SaveCalcAdoption::None,
                 };
+                self.last_save_adoption = adoption;
+                let applied = adoption == SaveCalcAdoption::FullySynced;
                 if applied {
                     self.structural_recalc = None;
                     self.needs_full = false;
@@ -1443,5 +1582,304 @@ mod partial_calc_tests {
         tasks.autosave_dirty_since = Some(now);
         tasks.manual_save_queued = true;
         assert!(tasks.autosave_due_while_editing(&wb, None, true, Some(now)));
+    }
+
+    #[test]
+    fn autosave_defers_briefly_while_bg_recalc_running_without_delaying_manual_save() {
+        let mut tasks = DocumentTasks::default();
+        let mut wb = Workbook::new_blank();
+        wb.path = Some(PathBuf::from("recalc_defer.xlsx"));
+        wb.dirty = true;
+        let now = Instant::now();
+        tasks.autosave_dirty_since = Some(now - Duration::from_secs(3));
+        tasks.last_edit = Some(now - Duration::from_secs(2));
+
+        // Without active bg_recalc, the dirty workbook is due immediately.
+        assert!(tasks.autosave_due_while_editing_and_recalc(&wb, None, false, None, false));
+
+        // While bg_recalc is in flight, quiet autosave defers cleanly so bg_recalc finishes first.
+        assert!(!tasks.autosave_due_while_editing_and_recalc(&wb, None, false, None, true));
+
+        // Safety ceiling: once dirty >= 10s, autosave proceeds even if bg_recalc is still running.
+        tasks.autosave_dirty_since = Some(now - Duration::from_secs(11));
+        assert!(tasks.autosave_due_while_editing_and_recalc(&wb, None, false, None, true));
+
+        // Explicit manual Ctrl+S NEVER defers for bg_recalc.
+        tasks.autosave_dirty_since = Some(now);
+        tasks.manual_save_queued = true;
+        assert!(tasks.autosave_due_while_editing_and_recalc(&wb, None, false, None, true));
+    }
+
+    #[test]
+    fn calculated_snapshot_apply_offloads_large_old_workbook_on_all_exit_paths() {
+        use std::sync::atomic::Ordering;
+
+        let mut base = Workbook::new_blank();
+        {
+            let sh = &mut base.sheets[0];
+            for r in 0..crate::recalc_sched::LARGE_WORKBOOK_DISPOSAL_CELLS as u32 {
+                sh.set(
+                    r,
+                    0,
+                    Cell {
+                        value: Value::Number(f64::from(r % 100)),
+                        formula: None,
+                    },
+                );
+            }
+            sh.set(
+                0,
+                1,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some("=A1+5".into()),
+                },
+            );
+            sh.set(
+                1,
+                1,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some("=A2+10".into()),
+                },
+            );
+        }
+        let deps = sheetcore::formula::deps::Deps::build(&base);
+        let base_revs: Vec<u64> = base.sheets.iter().map(|s| s.cell_revision()).collect();
+        let mut calculated_base = base.clone();
+        sheetcore::formula::recalc_all(&mut calculated_base);
+
+        // 1) apply_with_deps_and_edits -> FullySynced offloads swapped old live workbook.
+        let mut live1 = base.clone();
+        let snap1 = CalculatedSnapshot {
+            revisions: base_revs.clone(),
+            workbook: Box::new(calculated_base.clone()),
+        };
+        let c0 = crate::recalc_sched::DISPOSED_LARGE_WORKBOOKS.load(Ordering::Relaxed);
+        assert_eq!(
+            snap1.apply_with_deps_and_edits(&mut live1, Some(&deps), &[]),
+            ApplyOutcome::FullySynced
+        );
+        let c1 = crate::recalc_sched::DISPOSED_LARGE_WORKBOOKS.load(Ordering::Relaxed);
+        assert!(c1 > c0, "FullySynced must offload swapped old workbook");
+        assert_eq!(live1.sheets[0].value(0, 1), Value::Number(5.0));
+
+        // 2) apply_with_deps_and_edits -> NeedsFullRecalc (invariant mismatch) offloads snapshot.
+        let mut live2 = base.clone();
+        live2.calc_manual = true;
+        let snap2 = CalculatedSnapshot {
+            revisions: base_revs.clone(),
+            workbook: Box::new(calculated_base.clone()),
+        };
+        let c2_before = crate::recalc_sched::DISPOSED_LARGE_WORKBOOKS.load(Ordering::Relaxed);
+        assert_eq!(
+            snap2.apply_with_deps_and_edits(&mut live2, Some(&deps), &[]),
+            ApplyOutcome::NeedsFullRecalc
+        );
+        let c2_after = crate::recalc_sched::DISPOSED_LARGE_WORKBOOKS.load(Ordering::Relaxed);
+        assert!(c2_after > c2_before, "NeedsFullRecalc must offload snapshot");
+
+        // 3) apply_with_deps_and_edits -> PartialUntaintedAdopted offloads snapshot.
+        let mut live3 = base.clone();
+        live3.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(99.0),
+                formula: None,
+            },
+        );
+        let snap3 = CalculatedSnapshot {
+            revisions: base_revs.clone(),
+            workbook: Box::new(calculated_base.clone()),
+        };
+        let c3_before = crate::recalc_sched::DISPOSED_LARGE_WORKBOOKS.load(Ordering::Relaxed);
+        assert_eq!(
+            snap3.apply_with_deps_and_edits(&mut live3, Some(&deps), &[(0, 0, 0)]),
+            ApplyOutcome::PartialUntaintedAdopted
+        );
+        let c3_after = crate::recalc_sched::DISPOSED_LARGE_WORKBOOKS.load(Ordering::Relaxed);
+        assert!(
+            c3_after > c3_before,
+            "PartialUntaintedAdopted must offload snapshot"
+        );
+        assert_eq!(live3.sheets[0].value(0, 1), Value::Empty);
+        assert_eq!(live3.sheets[0].value(1, 1), Value::Number(11.0));
+
+        // 4) apply_all -> both success and mismatch offload snapshot.
+        let mut live4 = base.clone();
+        let snap4 = CalculatedSnapshot {
+            revisions: base_revs.clone(),
+            workbook: Box::new(calculated_base.clone()),
+        };
+        let c4_before = crate::recalc_sched::DISPOSED_LARGE_WORKBOOKS.load(Ordering::Relaxed);
+        assert!(snap4.apply_all(&mut live4));
+        let c4_after = crate::recalc_sched::DISPOSED_LARGE_WORKBOOKS.load(Ordering::Relaxed);
+        assert!(c4_after > c4_before, "apply_all(true) must offload swapped workbook");
+        assert_eq!(live4.sheets[0].value(0, 1), Value::Number(5.0));
+
+        let mut live5 = base.clone();
+        live5.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(77.0),
+                formula: None,
+            },
+        );
+        let snap5 = CalculatedSnapshot {
+            revisions: base_revs,
+            workbook: Box::new(calculated_base),
+        };
+        let c5_before = crate::recalc_sched::DISPOSED_LARGE_WORKBOOKS.load(Ordering::Relaxed);
+        assert!(!snap5.apply_all(&mut live5));
+        let c5_after = crate::recalc_sched::DISPOSED_LARGE_WORKBOOKS.load(Ordering::Relaxed);
+        assert!(c5_after > c5_before, "apply_all(false) must offload snapshot");
+    }
+
+    #[test]
+    fn save_completion_with_concurrent_edits_adopts_untainted_results_and_preserves_invariants() {
+        let env = crate::test_env::TestEnv::new("save-concurrent-untainted");
+        let wait_save = |tasks: &mut DocumentTasks,
+                         wb: &mut Workbook,
+                         deps: Option<std::sync::Arc<sheetcore::formula::deps::Deps>>| {
+            let start = Instant::now();
+            loop {
+                tasks.save_poll_deps = deps.clone();
+                let res = tasks.poll_save(wb);
+                tasks.save_poll_deps = None;
+                if let Some(res) = res {
+                    let (path, _applied) = res.unwrap();
+                    return (path, tasks.last_save_adoption);
+                }
+                assert!(start.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // A) Untracked concurrent edit on Sheet 1: Sheet 0 (self-contained) is adopted,
+        //    Sheet 2 (cross-sheet ref to Sheet 1) stays empty, needs_full & wb.dirty stay true.
+        {
+            let path = env.path("untracked.xlsx");
+            let mut wb = Workbook::new_blank();
+            wb.sheets[0].name = "SelfContained".into();
+            wb.sheets.push(Sheet::new("Edited"));
+            wb.sheets.push(Sheet::new("CrossRef"));
+            wb.sheets[0].set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+            wb.sheets[0].set(0, 1, Cell { value: Value::Empty, formula: Some("=A1*3".into()) });
+            wb.sheets[1].set(0, 0, Cell { value: Value::Number(5.0), formula: None });
+            wb.sheets[2].set(0, 0, Cell { value: Value::Empty, formula: Some("=Edited!A1+1".into()) });
+            wb.calc_pending = true;
+            wb.calc_pending_sheets.extend([0usize, 1, 2]);
+
+            let mut tasks = DocumentTasks::default();
+            tasks.needs_full = true;
+            tasks.start_save(&mut wb, path.clone());
+            // Concurrent untracked edit during save on Sheet 1
+            wb.sheets[1].set(0, 0, Cell { value: Value::Number(100.0), formula: None });
+            wb.dirty = true;
+
+            let (saved_path, adoption) = wait_save(&mut tasks, &mut wb, None);
+            assert_eq!(saved_path, path);
+            assert_eq!(adoption, SaveCalcAdoption::PartialAdopted);
+            assert_eq!(wb.sheets[0].value(0, 1), Value::Number(30.0));
+            assert_eq!(wb.sheets[2].value(0, 0), Value::Empty);
+            assert!(wb.dirty);
+            assert!(tasks.needs_full, "untracked edit must keep needs_full=true");
+        }
+
+        // B) Tracked concurrent edit + fresh Deps -> PartialUntaintedAdopted adopts BOTH
+        //    self-contained sheets AND untainted cross-sheet formulas, downgrading needs_full
+        //    to targeted dirty_recalc_seeds while preserving wb.calc_pending and wb.dirty.
+        {
+            let path = env.path("tracked.xlsx");
+            let mut wb = Workbook::new_blank();
+            wb.sheets[0].name = "SelfContained".into();
+            wb.sheets.push(Sheet::new("Shared"));
+            wb.sheets.push(Sheet::new("CrossRef"));
+            wb.sheets[0].set(0, 0, Cell { value: Value::Number(7.0), formula: None });
+            wb.sheets[0].set(0, 1, Cell { value: Value::Empty, formula: Some("=A1*2".into()) });
+            wb.sheets[1].set(0, 0, Cell { value: Value::Number(5.0), formula: None });
+            wb.sheets[1].set(0, 1, Cell { value: Value::Number(10.0), formula: None });
+            wb.sheets[2].set(0, 0, Cell { value: Value::Empty, formula: Some("=Shared!A1+1".into()) });
+            wb.sheets[2].set(0, 1, Cell { value: Value::Empty, formula: Some("=Shared!B1*10".into()) });
+            let deps = std::sync::Arc::new(sheetcore::formula::deps::Deps::build(&wb));
+
+            let mut tasks = DocumentTasks::default();
+            tasks.needs_full = true;
+            tasks.start_save(&mut wb, path.clone());
+            assert!(tasks.save_recalculating);
+            // Simulate tracked edit on Shared!A1 during save
+            wb.sheets[1].set(0, 0, Cell { value: Value::Number(50.0), formula: None });
+            wb.dirty = true;
+            tasks.save_concurrent_edits.push((1, 0, 0));
+            tasks.save_tracked_revs[1] = wb.sheets[1].cell_revision();
+
+            let (saved_path, adoption) = wait_save(&mut tasks, &mut wb, Some(deps));
+            assert_eq!(saved_path, path);
+            assert_eq!(adoption, SaveCalcAdoption::PartialAdopted);
+            assert_eq!(wb.sheets[0].value(0, 1), Value::Number(14.0));
+            assert_eq!(
+                wb.sheets[2].value(0, 1),
+                Value::Number(100.0),
+                "untainted cross-sheet formula must be adopted from save calculation"
+            );
+            assert_eq!(
+                wb.sheets[2].value(0, 0),
+                Value::Empty,
+                "tainted cross-sheet formula must NOT adopt stale pre-edit value"
+            );
+            assert!(!tasks.needs_full, "partial adoption must downgrade needs_full to dirty seeds");
+            assert!(tasks.dirty_recalc_seeds.contains(&(1, 0, 0)));
+            assert_eq!(tasks.dirty_recalc_seeds.len(), 1);
+            assert!(wb.calc_pending, "dirty seed must keep wb.calc_pending=true");
+            assert!(wb.dirty, "concurrent edit must keep wb.dirty=true");
+        }
+
+        // C) Pure style edit during save (with !precision_as_displayed) adopts full calculation
+        //    without losing the pending style edit (`wb.dirty` and `styles_dirty` remain true).
+        {
+            let path = env.path("style-during-save.xlsx");
+            let mut wb = Workbook::new_blank();
+            wb.sheets[0].set(0, 0, Cell { value: Value::Number(12.0), formula: None });
+            wb.sheets[0].set(0, 1, Cell { value: Value::Empty, formula: Some("=A1+8".into()) });
+            let bold = wb.styles.intern(sheetcore::style::CellStyle { bold: true, ..Default::default() });
+
+            let mut tasks = DocumentTasks::default();
+            tasks.needs_full = true;
+            tasks.start_save(&mut wb, path.clone());
+            wb.sheets[0].set_style(0, 0, bold);
+            wb.dirty = true;
+
+            let (_, adoption) = wait_save(&mut tasks, &mut wb, None);
+            assert_eq!(adoption, SaveCalcAdoption::FullySynced);
+            assert_eq!(wb.sheets[0].value(0, 1), Value::Number(20.0));
+            assert!(!tasks.needs_full);
+            assert!(wb.dirty, "concurrent style edit must remain dirty for next save");
+            assert!(wb.sheets[0].styles_dirty);
+        }
+
+        // D) precision_as_displayed style change during save must reject adoption and keep needs_full.
+        {
+            let path = env.path("precision-style-during-save.xlsx");
+            let mut wb = Workbook::new_blank();
+            wb.precision_as_displayed = true;
+            wb.sheets[0].set(0, 0, Cell { value: Value::Number(1.234), formula: None });
+            wb.sheets[0].set(0, 1, Cell { value: Value::Empty, formula: Some("=A1*2".into()) });
+            let fmt = wb.styles.intern(sheetcore::style::CellStyle { format: "0.0".into(), ..Default::default() });
+
+            let mut tasks = DocumentTasks::default();
+            tasks.needs_full = true;
+            tasks.start_save(&mut wb, path.clone());
+            wb.sheets[0].set_style(0, 0, fmt);
+            wb.sheets[0].bump_display_style_revision();
+            wb.dirty = true;
+
+            let (_, adoption) = wait_save(&mut tasks, &mut wb, None);
+            assert_eq!(adoption, SaveCalcAdoption::None);
+            assert_eq!(wb.sheets[0].value(0, 1), Value::Empty);
+            assert!(tasks.needs_full);
+            assert!(wb.dirty);
+        }
     }
 }
