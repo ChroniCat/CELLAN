@@ -15,7 +15,7 @@ mod comments;
 mod editor;
 mod overlays;
 mod canvas;
-use geometry::{GridViewport, SelectionHitZones, GRID_DRAG_SELECT_DEADZONE_PX};
+use geometry::{hit_ref_quad_border, GridViewport, SelectionHitZones, GRID_DRAG_SELECT_DEADZONE_PX};
 pub(crate) use geometry::{
     CellMoveDrag, CellRect, normalize_cell_rect, rect_contains_cell, rect_fully_covered_by,
     subtract_rect_from_all,
@@ -2398,7 +2398,14 @@ impl SheetApp {
                     }
                     out
                 };
-                let mut hit = None;
+                let mut corner_hit: Option<(std::ops::Range<usize>, (u32, u32))> = None;
+                let mut border_hit: Option<(
+                    std::ops::Range<usize>,
+                    (u32, u32, u32, u32),
+                    egui::Vec2,
+                    bool,
+                    f32,
+                )> = None;
                 let mut seen = std::collections::HashSet::new();
                 for &((rr1, rc1, rr2, rc2), ci, bs, be) in local_refs.iter() {
                     let quads = split_ref_quads(rr1, rc1, rr2, rc2);
@@ -2407,6 +2414,8 @@ impl SheetApp {
                     }
                     let col = ref_color(ci);
                     let is_whole_axis = (rr1 == 0 && rr2 == 1_048_575) || (rc1 == 0 && rc2 == 16_383);
+                    let caret_in_span =
+                        (ed.buf[..bs].chars().count()..=ed.buf[..be].chars().count()).contains(&ed.caret);
                     let draw_body = seen.insert(((rr1, rc1, rr2, rc2), ci));
                     for &(qraw, qclip, edges) in &quads {
                         let qpainter = painter.with_clip_rect(qclip);
@@ -2459,21 +2468,86 @@ impl SheetApp {
                             );
                             if !pointer_on_editor
                                 && pointer.is_some_and(|p| p.distance(corner) <= 6.0)
-                                && (hit.is_none() || (ed.buf[..bs].chars().count()..=ed.buf[..be].chars().count()).contains(&ed.caret))
+                                && (corner_hit.is_none() || caret_in_span)
                             {
-                                hit = Some((bs..be, fixed));
+                                corner_hit = Some((bs..be, fixed));
+                            }
+                        }
+                        if !pointer_on_editor
+                            && let Some(p) = pointer
+                            && let Some((dist, nudge)) =
+                                hit_ref_quad_border(qraw, qclip, ref_clip, edges, p)
+                        {
+                            let replace = match &border_hit {
+                                None => true,
+                                Some((_, _, _, best_caret, best_dist)) => {
+                                    (caret_in_span && !*best_caret)
+                                        || (caret_in_span == *best_caret && dist <= *best_dist)
+                                }
+                            };
+                            if replace {
+                                border_hit = Some((bs..be, (rr1, rc1, rr2, rc2), nudge, caret_in_span, dist));
                             }
                         }
                     }
                 }
                 if let Some(p) = pointer {
-                    if let Some((span,fixed)) = hit && !pointer_on_editor && !self.chrome.dialog_modal && !self.chrome.palette_open && !self.chrome.file_menu_open
-                        && !self.interaction.ctx_rects.iter().any(|rect| rect.contains(p)) && !ui_kit::pointer_over_floating_window(ctx,p)
+                    enum RefOverlayHit {
+                        Resize {
+                            span: std::ops::Range<usize>,
+                            fixed: (u32, u32),
+                        },
+                        Move {
+                            span: std::ops::Range<usize>,
+                            rect: (u32, u32, u32, u32),
+                            nudge: egui::Vec2,
+                        },
+                    }
+                    let hit = corner_hit
+                        .map(|(span, fixed)| RefOverlayHit::Resize { span, fixed })
+                        .or_else(|| {
+                            border_hit.map(|(span, rect, nudge, _, _)| RefOverlayHit::Move {
+                                span,
+                                rect,
+                                nudge,
+                            })
+                        });
+                    if ed.reference_resize.is_none()
+                        && self.editor.pick_drag == FormulaPickDrag::None
+                        && !readonly
+                        && let Some(hit) = hit
+                        && !pointer_on_editor
+                        && !self.chrome.dialog_modal
+                        && !self.chrome.palette_open
+                        && !self.chrome.file_menu_open
+                        && !self.interaction.ctx_rects.iter().any(|rect| rect.contains(p))
+                        && !ui_kit::pointer_over_floating_window(ctx, p)
                         && !pointer_over_formula_help(ctx, p)
-                        && ctx.layer_id_at(p).is_none_or(|lid| lid.order <= ui.layer_id().order) {
-                        ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                        && ctx
+                            .layer_id_at(p)
+                            .is_none_or(|lid| lid.order <= ui.layer_id().order)
+                    {
+                        let hover_cursor = match &hit {
+                            RefOverlayHit::Resize { .. } => egui::CursorIcon::Crosshair,
+                            RefOverlayHit::Move { .. } => egui::CursorIcon::Move,
+                        };
+                        ctx.set_cursor_icon(hover_cursor);
                         if ctx.input(|i| i.pointer.primary_pressed()) {
-                            ed.reference_resize = Some(formula_edit::references::ReferenceResize::new(&ed.buf,span,fixed,p));
+                            ed.reference_resize = Some(match hit {
+                                RefOverlayHit::Resize { span, fixed } => {
+                                    formula_edit::references::ReferenceResize::new(
+                                        &ed.buf, span, fixed, p,
+                                    )
+                                }
+                                RefOverlayHit::Move { span, rect, nudge } => {
+                                    let eff_p = p + nudge;
+                                    let start_cell =
+                                        (view.y.index_at(eff_p.y), view.x.index_at(eff_p.x));
+                                    formula_edit::references::ReferenceResize::new_move(
+                                        &ed.buf, span, rect, start_cell, p, nudge,
+                                    )
+                                }
+                            });
                             ed.text_selection = None;
                             self.editor.pick_anchor = None;
                             self.editor.pick_header_axis = None;
@@ -2483,18 +2557,27 @@ impl SheetApp {
                     }
                     if let Some(drag) = ed.reference_resize.as_mut() {
                         resizing_reference = true;
-                        if p.distance(drag.press) >= 3.0 {
-                            let caret = drag.update(&mut ed.buf,(view.y.index_at(p.y),view.x.index_at(p.x)));
+                        if drag.should_update(p) {
+                            let eff_p = drag.effective_pos(p);
+                            let caret = drag.update(
+                                &mut ed.buf,
+                                (view.y.index_at(eff_p.y), view.x.index_at(eff_p.x)),
+                            );
                             ed.caret = caret;
                             ed.caret_override = Some(caret);
                             ctx.request_repaint();
                         }
-                        ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                        ctx.set_cursor_icon(if drag.is_move() {
+                            egui::CursorIcon::Move
+                        } else {
+                            egui::CursorIcon::Crosshair
+                        });
                     }
                 }
                 if !ctx.input(|i| i.pointer.primary_down()) && ed.reference_resize.take().is_some() {
                     resizing_reference = true;
                     ed.focus_requested = true;
+                    ctx.request_repaint();
                 }
                 if local_refs.is_empty() {
                     if let Some((pr1, pc1, pr2, pc2)) = self.editor.pick_rect {

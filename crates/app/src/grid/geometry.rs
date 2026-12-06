@@ -132,6 +132,35 @@ mod tests {
     }
 
     #[test]
+    fn ref_quad_border_hit_respects_edges_clip_interior_and_nudge() {
+        let ref_clip = Rect::from_min_max(pos2(35., 20.), pos2(800., 600.));
+        let qraw = Rect::from_min_size(pos2(150., 100.), vec2(72., 44.));
+        let qclip = ref_clip;
+
+        // Interior center is never grabbed as a border
+        assert!(hit_ref_quad_border(qraw, qclip, ref_clip, [true; 4], qraw.center()).is_none());
+
+        // Outer side of top edge (2px above) hits and nudges back inside qraw
+        let outer_top = pos2(186., 98.);
+        let (dist, nudge) =
+            hit_ref_quad_border(qraw, qclip, ref_clip, [true; 4], outer_top).expect("top border hit");
+        assert!((dist - 2.0).abs() < 1e-3);
+        let eff = outer_top + nudge;
+        assert!(qraw.contains(eff), "nudged point {eff:?} must sit inside {qraw:?}");
+        assert!((eff.x - outer_top.x).abs() < 1e-3);
+
+        // Disabled frozen-pane seam (bottom edge = false) must not hit
+        let bottom = pos2(186., 144.);
+        assert!(hit_ref_quad_border(qraw, qclip, ref_clip, [true, true, true, false], bottom).is_none());
+        assert!(hit_ref_quad_border(qraw, qclip, ref_clip, [true; 4], bottom).is_some());
+
+        // Points outside ref_clip (e.g. column/row headers) never hit
+        let top_left_cell = Rect::from_min_size(pos2(35., 20.), vec2(72., 22.));
+        assert!(hit_ref_quad_border(top_left_cell, qclip, ref_clip, [true; 4], pos2(60., 19.)).is_none());
+        assert!(hit_ref_quad_border(top_left_cell, qclip, ref_clip, [true; 4], pos2(34., 30.)).is_none());
+    }
+
+    #[test]
     fn cell_move_drag_blocks_micro_slips_and_clamps_outward_border_start() {
         // Grabbed right border 1.5px outward (x=108.5 maps to col 1, but selection is A1=(0,0))
         let mut drag = CellMoveDrag::begin((0, 0, 0, 0), (0, 1), pos2(108.5, 29.0), false);
@@ -598,6 +627,80 @@ impl SelectionHitZones {
             && self.border_outer.contains(p)
             && !self.border_inner.contains(p)
     }
+}
+
+/// 命中公式引用彩框四条外边框（不含冻结拆分内边），返回 `(到边线垂直距离, 将外侧点击拉回框内的微调偏移)`。
+pub(super) fn hit_ref_quad_border(
+    qraw: Rect,
+    qclip: Rect,
+    ref_clip: Rect,
+    edges: [bool; 4],
+    p: Pos2,
+) -> Option<(f32, egui::Vec2)> {
+    const OUTWARD: f32 = 3.0;
+    const INWARD_MAX: f32 = 3.5;
+
+    if !ref_clip.contains(p) {
+        return None;
+    }
+    let vis = qraw.intersect(qclip);
+    if vis.width() < 1.0 || vis.height() < 1.0 {
+        return None;
+    }
+    if !vis.expand(OUTWARD).intersect(ref_clip).contains(p) {
+        return None;
+    }
+
+    let inward_x = INWARD_MAX.min(qraw.width() * 0.25);
+    let inward_y = INWARD_MAX.min(qraw.height() * 0.25);
+    let mut best_dist: Option<f32> = None;
+    let mut consider = |dist: f32| {
+        if best_dist.is_none_or(|d| dist < d) {
+            best_dist = Some(dist);
+        }
+    };
+
+    if edges[0]
+        && p.y >= vis.top() - OUTWARD
+        && p.y <= vis.bottom() + OUTWARD
+        && p.x >= qraw.left() - OUTWARD
+        && p.x <= qraw.left() + inward_x
+    {
+        consider((p.x - qraw.left()).abs());
+    }
+    if edges[1]
+        && p.y >= vis.top() - OUTWARD
+        && p.y <= vis.bottom() + OUTWARD
+        && p.x >= qraw.right() - inward_x
+        && p.x <= qraw.right() + OUTWARD
+    {
+        consider((p.x - qraw.right()).abs());
+    }
+    if edges[2]
+        && p.x >= vis.left() - OUTWARD
+        && p.x <= vis.right() + OUTWARD
+        && p.y >= qraw.top() - OUTWARD
+        && p.y <= qraw.top() + inward_y
+    {
+        consider((p.y - qraw.top()).abs());
+    }
+    if edges[3]
+        && p.x >= vis.left() - OUTWARD
+        && p.x <= vis.right() + OUTWARD
+        && p.y >= qraw.bottom() - inward_y
+        && p.y <= qraw.bottom() + OUTWARD
+    {
+        consider((p.y - qraw.bottom()).abs());
+    }
+
+    let dist = best_dist?;
+    let inset_x = (vis.width() * 0.5).min(0.5);
+    let inset_y = (vis.height() * 0.5).min(0.5);
+    let clamped = egui::pos2(
+        p.x.clamp(vis.left() + inset_x, vis.right() - inset_x),
+        p.y.clamp(vis.top() + inset_y, vis.bottom() - inset_y),
+    );
+    Some((dist, clamped - p))
 }
 
 /// 拖动选区边框移动/复制/插入单元格的进行态。

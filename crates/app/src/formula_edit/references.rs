@@ -282,18 +282,49 @@ fn axis_pair(tail: &str) -> Option<(bool,u32,u32)> {
     (a<1_048_576 && b<1_048_576).then_some((false,a,b))
 }
 
+const MAX_REF_ROW: u32 = 1_048_575;
+const MAX_REF_COL: u32 = 16_383;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReferenceDragMode {
+    Resize {
+        fixed: (u32, u32),
+    },
+    Move {
+        origin_rect: (u32, u32, u32, u32),
+        start_cell: (u32, u32),
+        nudge_bits: (u32, u32),
+    },
+}
+
 /// One reference occurrence owns the drag until release. Byte offsets are safe even
-/// following a non-ASCII sheet name. The opposite corner and original locks stay fixed.
+/// following a non-ASCII sheet name. Resizing keeps the opposite corner fixed; moving
+/// shifts the whole reference while keeping its size, sheet prefix, order, and `$` locks.
 #[derive(Clone)]
 pub(crate) struct ReferenceResize {
     pub span: std::ops::Range<usize>,
     token: String,
-    fixed: (u32, u32),
+    mode: ReferenceDragMode,
     reversed: (bool, bool),
     pub press: egui::Pos2,
+    committed: bool,
 }
 
 impl ReferenceResize {
+    fn parse_reversed(token: &str) -> (bool, bool) {
+        let tail = token.rsplit('!').next().unwrap();
+        axis_pair(tail)
+            .map(|(cols, a, b)| (!cols && a > b, cols && a > b))
+            .or_else(|| {
+                tail.split_once(':').and_then(|(a, b)| {
+                    let a = parse_a1_ref(&a.replace('$', ""))?;
+                    let b = parse_a1_ref(&b.replace('$', ""))?;
+                    Some((a.0 > b.0, a.1 > b.1))
+                })
+            })
+            .unwrap_or_default()
+    }
+
     pub fn new(
         buf: &str,
         span: std::ops::Range<usize>,
@@ -301,40 +332,123 @@ impl ReferenceResize {
         press: egui::Pos2,
     ) -> Self {
         let token = buf[span.clone()].to_owned();
-        let tail = token.rsplit('!').next().unwrap();
-        let reversed = axis_pair(tail).map(|(cols,a,b)| (!cols && a>b,cols && a>b)).or_else(||tail
-            .split_once(':')
-            .and_then(|(a, b)| {
-                let a = parse_a1_ref(&a.replace('$', ""))?;
-                let b = parse_a1_ref(&b.replace('$', ""))?;
-                Some((a.0 > b.0, a.1 > b.1))
-            })).unwrap_or_default();
+        let reversed = Self::parse_reversed(&token);
         Self {
             span,
             token,
-            fixed,
+            mode: ReferenceDragMode::Resize { fixed },
             reversed,
             press,
+            committed: false,
+        }
+    }
+
+    pub fn new_move(
+        buf: &str,
+        span: std::ops::Range<usize>,
+        origin_rect: (u32, u32, u32, u32),
+        raw_start_cell: (u32, u32),
+        press: egui::Pos2,
+        nudge: egui::Vec2,
+    ) -> Self {
+        let token = buf[span.clone()].to_owned();
+        let reversed = Self::parse_reversed(&token);
+        let (r1, c1, r2, c2) = (
+            origin_rect.0.min(origin_rect.2).min(MAX_REF_ROW),
+            origin_rect.1.min(origin_rect.3).min(MAX_REF_COL),
+            origin_rect.0.max(origin_rect.2).min(MAX_REF_ROW),
+            origin_rect.1.max(origin_rect.3).min(MAX_REF_COL),
+        );
+        let start_cell = (raw_start_cell.0.clamp(r1, r2), raw_start_cell.1.clamp(c1, c2));
+        Self {
+            span,
+            token,
+            mode: ReferenceDragMode::Move {
+                origin_rect: (r1, c1, r2, c2),
+                start_cell,
+                nudge_bits: (nudge.x.to_bits(), nudge.y.to_bits()),
+            },
+            reversed,
+            press,
+            committed: false,
+        }
+    }
+
+    pub fn is_move(&self) -> bool {
+        matches!(self.mode, ReferenceDragMode::Move { .. })
+    }
+
+    pub fn should_update(&mut self, pointer: egui::Pos2) -> bool {
+        if !self.committed && pointer.distance(self.press) >= 3.0 {
+            self.committed = true;
+        }
+        self.committed
+    }
+
+    pub fn effective_pos(&self, pointer: egui::Pos2) -> egui::Pos2 {
+        match self.mode {
+            ReferenceDragMode::Resize { .. } => pointer,
+            ReferenceDragMode::Move { nudge_bits, .. } => {
+                pointer + egui::vec2(f32::from_bits(nudge_bits.0), f32::from_bits(nudge_bits.1))
+            }
         }
     }
 
     pub fn update(&mut self, buf: &mut String, point: (u32, u32)) -> usize {
+        let point = (point.0.min(MAX_REF_ROW), point.1.min(MAX_REF_COL));
         let prefix = self.token.rfind('!').map_or(0, |i| i + 1);
         let tail = &self.token[prefix..];
         let (a, b) = tail.split_once(':').unwrap_or((tail, tail));
-        let (mut top, mut bottom) = (self.fixed.0.min(point.0), self.fixed.0.max(point.0));
-        let (mut left, mut right) = (self.fixed.1.min(point.1), self.fixed.1.max(point.1));
+        let axis = axis_pair(tail);
+        let (mut top, mut bottom, mut left, mut right, is_range) = match self.mode {
+            ReferenceDragMode::Resize { fixed } => (
+                fixed.0.min(point.0),
+                fixed.0.max(point.0),
+                fixed.1.min(point.1),
+                fixed.1.max(point.1),
+                point != fixed || tail.contains(':'),
+            ),
+            ReferenceDragMode::Move {
+                origin_rect: (r1, c1, r2, c2),
+                start_cell,
+                ..
+            } => {
+                let dr = point.0 as i64 - start_cell.0 as i64;
+                let dc = point.1 as i64 - start_cell.1 as i64;
+                let h = r2 - r1;
+                let w = c2 - c1;
+                let (nr1, nr2, nc1, nc2) = match axis {
+                    Some((true, _, _)) => {
+                        let nc1 = (c1 as i64 + dc).clamp(0, (MAX_REF_COL - w) as i64) as u32;
+                        (0, MAX_REF_ROW, nc1, nc1 + w)
+                    }
+                    Some((false, _, _)) => {
+                        let nr1 = (r1 as i64 + dr).clamp(0, (MAX_REF_ROW - h) as i64) as u32;
+                        (nr1, nr1 + h, 0, MAX_REF_COL)
+                    }
+                    None => {
+                        let nr1 = (r1 as i64 + dr).clamp(0, (MAX_REF_ROW - h) as i64) as u32;
+                        let nc1 = (c1 as i64 + dc).clamp(0, (MAX_REF_COL - w) as i64) as u32;
+                        (nr1, nr1 + h, nc1, nc1 + w)
+                    }
+                };
+                (nr1, nr2, nc1, nc2, (nr1, nc1) != (nr2, nc2) || tail.contains(':'))
+            }
+        };
         if self.reversed.0 {
             std::mem::swap(&mut top, &mut bottom);
         }
         if self.reversed.1 {
             std::mem::swap(&mut left, &mut right);
         }
-        let axis = axis_pair(tail);
         let endpoint = |mask: &str, row, col| {
-            if let Some((columns,_,_))=axis {
-                let lock=if mask.starts_with('$') {"$"} else {""};
-                return if columns {format!("{lock}{}",col_label(col))} else {format!("{lock}{}",row+1u32)};
+            if let Some((columns, _, _)) = axis {
+                let lock = if mask.starts_with('$') { "$" } else { "" };
+                return if columns {
+                    format!("{lock}{}", col_label(col))
+                } else {
+                    format!("{lock}{}", row + 1u32)
+                };
             }
             let col_lock = if mask.starts_with('$') { "$" } else { "" };
             let row_lock = if mask.trim_start_matches('$').contains('$') {
@@ -345,7 +459,7 @@ impl ReferenceResize {
             format!("{col_lock}{}{row_lock}{}", col_label(col), row + 1u32)
         };
         let mut label = format!("{}{}", &self.token[..prefix], endpoint(a, top, left));
-        if point != self.fixed || tail.contains(':') {
+        if is_range {
             label.push(':');
             label.push_str(&endpoint(b, bottom, right));
         }
@@ -1800,4 +1914,103 @@ fn ref_color_for_theme_uses_bright_high_contrast_hues_on_dark_themes() {
             "high-contrast ref color {idx} ({hc:?}) must stay vivid on black grid"
         );
     }
+}
+
+#[test]
+fn reference_move_preserves_shape_locks_prefix_axis_and_clamps_bounds() {
+    // 1. Move multi-row range inside multi-ref formula & return to origin after crossing deadzone
+    let mut buf = "=SUM(C10:C13,C15:C19,C22*C11:C16)".to_string();
+    let s = buf.find("C10:C13").unwrap();
+    let e = s + "C10:C13".len();
+    let press = egui::pos2(200.0, 220.0);
+    let mut drag = ReferenceResize::new_move(
+        &buf,
+        s..e,
+        (9, 2, 12, 2),
+        (9, 2),
+        press,
+        egui::vec2(0.0, 2.0),
+    );
+    assert!(drag.is_move());
+    assert!(!drag.should_update(egui::pos2(201.0, 221.0)));
+    assert!(drag.should_update(egui::pos2(272.0, 264.0)));
+    let caret = drag.update(&mut buf, (11, 3)); // dr=+2, dc=+1
+    assert_eq!(buf, "=SUM(D12:D15,C15:C19,C22*C11:C16)");
+    assert_eq!(caret, "=SUM(D12:D15".chars().count());
+    // Drag back onto original press point: once committed, still updates back to C10:C13
+    assert!(drag.should_update(press));
+    let caret_back = drag.update(&mut buf, (9, 2));
+    assert_eq!(buf, "=SUM(C10:C13,C15:C19,C22*C11:C16)");
+    assert_eq!(caret_back, "=SUM(C10:C13".chars().count());
+
+    // 2. Single cell stays single cell and preserves `$` locks
+    let mut single = "=SUM(C10:C13,$C$22*C11:C16)".to_string();
+    let s = single.find("$C$22").unwrap();
+    let e = s + "$C$22".len();
+    let mut drag = ReferenceResize::new_move(
+        &single,
+        s..e,
+        (21, 2, 21, 2),
+        (21, 2),
+        press,
+        egui::Vec2::ZERO,
+    );
+    drag.update(&mut single, (19, 4)); // dr=-2, dc=+2
+    assert_eq!(single, "=SUM(C10:C13,$E$20*C11:C16)");
+
+    // 3. Reversed endpoints, UTF-8 sheet prefix, and mixed locks
+    let mut mixed = "=SUM('销售明细'!$D$5:B$2)+1".to_string();
+    let tok = "'销售明细'!$D$5:B$2";
+    let s = mixed.find(tok).unwrap();
+    let e = s + tok.len();
+    let mut drag = ReferenceResize::new_move(
+        &mixed,
+        s..e,
+        (1, 1, 4, 3),
+        (2, 2),
+        press,
+        egui::Vec2::ZERO,
+    );
+    drag.update(&mut mixed, (4, 3)); // dr=+2, dc=+1
+    assert_eq!(mixed, "=SUM('销售明细'!$E$7:C$4)+1");
+    // Clamp at top-left without shrinking 4x3 shape
+    drag.update(&mut mixed, (0, 0)); // dr=-2, dc=-2 -> clamps to r=0..3, c=0..2
+    assert_eq!(mixed, "=SUM('销售明细'!$C$4:A$1)+1");
+    // Clamp at bottom-right without shrinking 4x3 shape
+    drag.update(&mut mixed, (MAX_REF_ROW, MAX_REF_COL));
+    assert_eq!(mixed, "=SUM('销售明细'!$XFD$1048576:XFB$1048573)+1");
+
+    // 4. Whole-column moves horizontally only & clamps cleanly
+    let mut wcol = "=SUM($C:$D)".to_string();
+    let s = wcol.find("$C:$D").unwrap();
+    let e = s + "$C:$D".len();
+    let mut drag = ReferenceResize::new_move(
+        &wcol,
+        s..e,
+        (0, 2, MAX_REF_ROW, 3),
+        (50, 2),
+        press,
+        egui::Vec2::ZERO,
+    );
+    drag.update(&mut wcol, (99, 4)); // dr=+49 ignored, dc=+2
+    assert_eq!(wcol, "=SUM($E:$F)");
+    drag.update(&mut wcol, (99, MAX_REF_COL));
+    assert_eq!(wcol, "=SUM($XFC:$XFD)");
+
+    // 5. Whole-row moves vertically only & clamps cleanly
+    let mut wrow = "=SUM(2:$5)".to_string();
+    let s = wrow.find("2:$5").unwrap();
+    let e = s + "2:$5".len();
+    let mut drag = ReferenceResize::new_move(
+        &wrow,
+        s..e,
+        (1, 0, 4, MAX_REF_COL),
+        (2, 10),
+        press,
+        egui::Vec2::ZERO,
+    );
+    drag.update(&mut wrow, (4, 99)); // dr=+2, dc=+89 ignored
+    assert_eq!(wrow, "=SUM(4:$7)");
+    drag.update(&mut wrow, (MAX_REF_ROW, 99));
+    assert_eq!(wrow, "=SUM(1048573:$1048576)");
 }

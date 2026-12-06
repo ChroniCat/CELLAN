@@ -11012,6 +11012,204 @@ fn formula_editor_click_never_grabs_adjacent_reference_resize_handle() {
 }
 
 #[test]
+fn formula_reference_border_drag_moves_range_and_single_cell_while_corners_resize() {
+    let _env = crate::test_env::TestEnv::new("formula-ref-border-drag-move");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    // 复现用户场景：编辑栏正在编辑含多个重叠彩框与单格引用的公式
+    app.sel = (6, 5); // F7
+    app.sel_end = (6, 5);
+    app.begin_edit(Some("=SUM(C4:C6,C8:C10,C12*C5:C8)".into()));
+    {
+        let ed = app.editing.as_mut().unwrap();
+        ed.spot = EditSpot::FormulaBar;
+        ed.caret = ed.buf.chars().count();
+        ed.caret_override = Some(ed.caret);
+    }
+    run_grid_frame(&mut app, &ctx, vec![]);
+
+    let cell_rect = |app: &SheetApp, r: u32, c: u32| -> egui::Rect {
+        let sh = &app.wb.sheets[0];
+        egui::Rect::from_min_size(
+            egui::pos2(HEAD_W + sh.cols.pos(c), HEAD_H + sh.rows.pos(r)),
+            egui::vec2(sh.cols.size(c), sh.rows.size(r)),
+        )
+    };
+
+    // 1. 悬停在 C4:C6 顶边中点（远离四角手柄）→ 显示 Move 光标
+    let c4 = cell_rect(&app, 3, 2);
+    let top_mid = egui::pos2(c4.center().x, c4.top());
+    let out = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            events: vec![egui::Event::PointerMoved(top_mid)],
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+        },
+    );
+    assert_eq!(
+        out.platform_output.cursor_icon,
+        egui::CursorIcon::Move,
+        "悬停公式引用彩框边框时应显示四向移动光标"
+    );
+
+    // 2. 拖动 C4:C6 顶边向右 1 列、向下 1 行 → C4:C6 整体平移为 D5:D7，其余引用不动
+    let d5 = cell_rect(&app, 4, 3);
+    drag_grid(&mut app, &ctx, top_mid, egui::pos2(d5.center().x, d5.top()));
+    assert_eq!(
+        app.editing.as_ref().unwrap().buf,
+        "=SUM(D5:D7,C8:C10,C12*C5:C8)",
+        "拖动引用彩框边框应整体平移该引用区域"
+    );
+    assert!(app.editing.as_ref().unwrap().reference_resize.is_none());
+    run_grid_frame(&mut app, &ctx, vec![]);
+
+    // 3. 在单格引用 C12 上边外侧 2px 处按下并水平向右拖到 D12：grab_nudge 必须防止误跳到第 11 行
+    let c12 = cell_rect(&app, 11, 2);
+    let d12 = cell_rect(&app, 11, 3);
+    let c12_outer_top = egui::pos2(c12.center().x, c12.top() - 2.0);
+    let d12_outer_top = egui::pos2(d12.center().x, d12.top() - 2.0);
+    drag_grid(&mut app, &ctx, c12_outer_top, d12_outer_top);
+    assert_eq!(
+        app.editing.as_ref().unwrap().buf,
+        "=SUM(D5:D7,C8:C10,D12*C5:C8)",
+        "从边框外侧 2px 水平拖动单格引用不应发生纵向跳格"
+    );
+    run_grid_frame(&mut app, &ctx, vec![]);
+
+    // 4. 角点优先级高于边框：悬停 D5:D7 右下角显示 Crosshair，拖动缩放为 D5:E8
+    let d7 = cell_rect(&app, 6, 3);
+    let e8 = cell_rect(&app, 7, 4);
+    let corner = d7.right_bottom();
+    let out_corner = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            events: vec![egui::Event::PointerMoved(corner)],
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+        },
+    );
+    assert_eq!(
+        out_corner.platform_output.cursor_icon,
+        egui::CursorIcon::Crosshair,
+        "悬停角点手柄时角点缩放应优先于边框移动"
+    );
+    drag_grid(&mut app, &ctx, corner, e8.center());
+    assert_eq!(
+        app.editing.as_ref().unwrap().buf,
+        "=SUM(D5:E8,C8:C10,D12*C5:C8)",
+        "拖动角点手柄仍应保持缩放语义"
+    );
+}
+
+#[test]
+fn formula_bar_full_ui_reference_border_drag_moves_and_restores_focus() {
+    let _env = crate::test_env::TestEnv::new("formula-bar-full-ui-ref-border-move");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    ui_frame(&mut app, &ctx, vec![]);
+
+    app.sel = (6, 5); // F7
+    app.sel_end = (6, 5);
+    app.begin_edit(Some("=SUM(C4:C6,C8:C10,C12*C5:C8)".into()));
+    {
+        let ed = app.editing.as_mut().unwrap();
+        ed.spot = EditSpot::FormulaBar;
+        ed.focus_requested = true;
+        ed.caret = ed.buf.chars().count();
+        ed.caret_override = Some(ed.caret);
+    }
+    ui_frame(&mut app, &ctx, vec![]);
+    assert!(
+        ctx.memory(|m| m.has_focus(egui::Id::new("fx_edit"))),
+        "编辑栏应已获得焦点"
+    );
+
+    let pane = app.interaction.last_pane;
+    let cell_rect = |app: &SheetApp, r: u32, c: u32| -> egui::Rect {
+        let sh = &app.wb.sheets[0];
+        egui::Rect::from_min_size(
+            pane + egui::vec2(HEAD_W + sh.cols.pos(c), HEAD_H + sh.rows.pos(r)),
+            egui::vec2(sh.cols.size(c), sh.rows.size(r)),
+        )
+    };
+    let c10 = cell_rect(&app, 9, 2);
+    let d11 = cell_rect(&app, 10, 3);
+    let from = egui::pos2(c10.center().x, c10.bottom());
+    let to = egui::pos2(d11.center().x, d11.bottom());
+    let m = egui::Modifiers::default();
+
+    ui_frame(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::PointerMoved(from),
+            egui::Event::PointerButton {
+                pos: from,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: m,
+            },
+        ],
+    );
+    let mid = egui::pos2((from.x + to.x) * 0.5, (from.y + to.y) * 0.5);
+    ui_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(mid)]);
+    ui_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(to)]);
+    ui_frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::PointerButton {
+            pos: to,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: m,
+        }],
+    );
+    ui_frame(&mut app, &ctx, vec![]);
+
+    let ed = app.editing.as_ref().expect("拖完彩框后应继续保持公式编辑态");
+    assert_eq!(ed.spot, EditSpot::FormulaBar);
+    assert_eq!(ed.buf, "=SUM(C4:C6,D9:D11,C12*C5:C8)");
+    assert!(
+        ctx.memory(|m| m.has_focus(egui::Id::new("fx_edit"))),
+        "松开鼠标后编辑栏应恢复键盘焦点"
+    );
+
+    // 按 Enter 提交公式到 F7
+    ui_frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: m,
+        }],
+    );
+    assert!(app.editing.is_none(), "Enter 应提交公式");
+    assert_eq!(
+        app.wb.sheets[0].get(6, 5).and_then(|c| c.formula.clone()).as_deref(),
+        Some("=SUM(C4:C6,D9:D11,C12*C5:C8)"),
+        "F7 应保存平移后的公式"
+    );
+}
+
+#[test]
 fn formula_editor_tall_cell_padding_click_does_not_fall_through_or_commit() {
     let _env = crate::test_env::TestEnv::new("formula-editor-padding-absorb");
     let ctx = egui::Context::default();
