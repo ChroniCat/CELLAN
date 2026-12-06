@@ -1900,7 +1900,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                             "AI 助手",
                             74.0,
                             ai_tint,
-                            "打开内置 AI 表格助手（Ctrl+Shift+A）",
+                            "打开内置 AI 助手（Ctrl+Shift+A）",
                         );
                         if host.ctx().ai.open {
                             ui.painter().set(
