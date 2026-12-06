@@ -53,7 +53,7 @@ fn workbook_supports_incremental_ai_calc(wb: &Workbook) -> bool {
         })
 }
 
-pub(super) struct AiToolCalculation {
+pub(crate) struct AiToolCalculation {
     kind: CalcKind,
 }
 

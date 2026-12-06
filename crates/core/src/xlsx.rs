@@ -223,7 +223,7 @@ fn load_legacy_sheet(
         Err(e) => diag.push(Some(&name), &part, "全部单元格数据", format!("{e:#}"), true),
     }
     if let calamine::Sheets::Xls(x) = reader {
-        if let Some(regions) = x.worksheet_merge_cells(&name) {
+        if let Ok(regions) = x.merge_cells_by_sheet_name(&name) {
             sheet.merges = regions
                 .iter()
                 .map(|d| (d.start.0, d.start.1, d.end.0, d.end.1))
@@ -327,11 +327,8 @@ pub fn load(path: &Path) -> Result<Workbook> {
     load_diag(path).map(|(wb, _)| wb)
 }
 
-/// 读取工作簿并带回**结构化诊断**（C14）：哪些部件没读全、丢了什么、是否致命。
-/// `load()` 是它的忽略诊断包装，老调用点行为不变。
-/// 上一次 load_diag 实际走的读取分支（集成测试用来证明没有误走 OOXML）。
-/// 用线程局部存储：并行测试各自加载不同文件时不会互相覆盖。
 std::thread_local! {
+    // 记录上一次 load_diag 实际走的读取分支，避免并行加载测试互相覆盖。
     static LAST_LOAD_KIND: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
@@ -445,6 +442,8 @@ pub fn is_load_cancelled_err(err: &anyhow::Error) -> bool {
     err.chain().any(|e| e.to_string().contains(LOAD_CANCELLED_ERR))
 }
 
+/// 读取工作簿并带回结构化诊断，包括缺失部件、受影响的内容和严重程度。
+/// 仅需工作簿时可使用 [`load`]。
 pub fn load_diag(path: &Path) -> Result<(Workbook, LoadDiag)> {
     load_diag_with_control(path, None)
 }

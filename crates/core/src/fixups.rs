@@ -758,7 +758,7 @@ pub fn rebuild_content_types(path: &Path, base: &Path) -> Result<bool> {
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">",
     );
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut push_overrides = |src: &str, out: &mut String, seen: &mut std::collections::HashSet<String>| {
+    let push_overrides = |src: &str, out: &mut String, seen: &mut std::collections::HashSet<String>| {
         let mut rest = src;
         while let Some(i) = rest.find("<Override ") {
             rest = &rest[i..];

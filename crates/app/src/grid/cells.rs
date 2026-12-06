@@ -418,7 +418,7 @@ impl SheetApp {
                             r, c, spill.min.x, spill.max.x, rect.min.x, rect.max.x
                         ));
                     }
-                    for (i_run, (g, (_, c))) in galleys.into_iter().zip(fonts.iter()).enumerate() {
+                    for (g, (_, c)) in galleys.into_iter().zip(fonts.iter()) {
                         let w = g.size().x;
                         let gh = g.size().y;
                         let y = if st.valign == 1 {

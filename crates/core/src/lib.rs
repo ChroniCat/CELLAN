@@ -1188,6 +1188,7 @@ pub fn split_quoted(text: &str) -> Vec<(bool, &str)> {
     out
 }
 
+#[cfg(test)]
 /// 整列引用 `A:C`（可带表名前缀）在 OOXML 里不带行号，
 /// 加载时改写成 `$A$1:$C$1048576`，求值时再按实际使用范围裁剪。
 pub(crate) fn expand_whole_cols(text: &str) -> String {
@@ -1287,6 +1288,7 @@ pub(crate) fn match_rows_bytes(bytes: &[u8], i: usize) -> Option<(usize, u32, u3
     Some((j, first, second, a_abs, b_abs))
 }
 
+#[cfg(test)]
 /// 整行/整列引用在解析前临时展开（模型与 OOXML 保留 `1:3`、`A:C` 原文，求值时再按实际使用区裁剪）。
 pub(crate) fn expand_whole_rows(text: &str) -> String {
     expand_whole_rows_cow(text).into_owned()

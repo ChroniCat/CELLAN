@@ -2,7 +2,6 @@
 
 use super::{SheetApp, filter_choices};
 use eframe::egui;
-use sheetcore::Value;
 
 /// 状态栏统计累加器（UI-25）：计数=非空格；数值统计只吃 Number。
 #[derive(Default, Clone, Copy)]

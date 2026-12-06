@@ -294,7 +294,6 @@ fn queue_room_change(cmd: &Sender<Cmd>, roster: &Mutex<RoomRoster>, except: Opti
 }
 
 fn cell_frames(ops: impl IntoIterator<Item = Op>, to_host: bool, batch: bool, mut send: impl FnMut(String)) {
-    use sheetcore::sync::ValueWire;
     let mut pending = Vec::new();
     let mut bytes = 0usize;
     let mut flush = |mut chunk: Vec<Op>| {
@@ -321,7 +320,6 @@ fn cell_frames(ops: impl IntoIterator<Item = Op>, to_host: bool, batch: bool, mu
 }
 
 fn cell_frames_msg(ops: impl IntoIterator<Item = Op>, to_host: bool, batch: bool, mut send: impl FnMut(Msg)) {
-    use sheetcore::sync::ValueWire;
     let mut pending = Vec::new();
     let mut bytes = 0usize;
     let mut flush = |mut chunk: Vec<Op>| {
@@ -351,7 +349,6 @@ fn shared_cell_frames_to_peers(ops: &[Arc<Op>], peers: &[LiveSender]) {
     if peers.is_empty() || ops.is_empty() {
         return;
     }
-    use sheetcore::sync::ValueWire;
     let mut start = 0usize;
     let mut bytes = 0usize;
     let flush_slice = |slice: &[Arc<Op>]| {
@@ -4213,7 +4210,7 @@ fn stream_snapshot_ops(
 }
 
 fn style_frames<T>(items: &[T], max_bytes: usize, encode: impl Fn(&[T]) -> serde_json::Result<String>,
-                   mut send: impl FnMut(String) -> bool) -> bool {
+                   send: impl FnMut(String) -> bool) -> bool {
     indexed_frames(items, max_bytes, |_,part| encode(part), send)
 }
 
@@ -5398,7 +5395,7 @@ impl Net {
             return;
         }
         let cur_wm = self.last_watermark_seq.load(Ordering::Acquire);
-        let _ = self.min_saved_watermark.fetch_update(
+        let _ = self.min_saved_watermark.try_update(
             Ordering::AcqRel,
             Ordering::Acquire,
             |prev| Some(prev.max(cur_wm).saturating_add(1)),
@@ -5420,7 +5417,7 @@ impl Net {
         let Some(wm) = saved_wm else {
             return;
         };
-        let _ = self.min_saved_watermark.fetch_update(
+        let _ = self.min_saved_watermark.try_update(
             Ordering::AcqRel,
             Ordering::Acquire,
             |cur| if cur <= wm { Some(0) } else { Some(cur) },
@@ -6931,7 +6928,7 @@ fn host_initialized(
                     drop(stream);
                     continue;
                 };
-                let Some(mut preauth_slot) = PreauthIpSlot::try_take(&preauth_per_ip, peer_addr.ip())
+                let Some(preauth_slot) = PreauthIpSlot::try_take(&preauth_per_ip, peer_addr.ip())
                 else {
                     drop(stream);
                     continue;
@@ -9557,7 +9554,6 @@ fn send_guest_shared_ops<W: Write>(gs: &mut GuestSend, w: &mut W, ops: &[Arc<Op>
         return;
     }
     if gs.binary_v3 && gs.compact_v3 && gs.batch_ops {
-        use sheetcore::sync::ValueWire;
         let mut start = 0usize;
         let mut bytes = 0usize;
         for (idx, op) in ops.iter().enumerate() {
@@ -9605,7 +9601,7 @@ fn finish_guest_flush(pending: &PendingGuestFlush, acked: &AtomicU64, styles: &A
 }
 
 fn confirm_guest_style(pending: &PendingGuestFlush, acked: &AtomicU64, styles: &AtomicU64) {
-    let _ = styles.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| Some(v.saturating_sub(1)));
+    let _ = styles.try_update(Ordering::AcqRel, Ordering::Acquire, |v| Some(v.saturating_sub(1)));
     finish_guest_flush(pending, acked, styles);
 }
 
@@ -9792,7 +9788,7 @@ fn join_session(
                                         unconfirmed_styles_for_writer.fetch_add(1, Ordering::AcqRel);
                                         gs.sess.seal_compact_binary_into(&raw, true, &mut gs.scratch);
                                         if write_binary_frame_opt(w, &gs.scratch, flush_now).is_err() {
-                                            let _ = unconfirmed_styles_for_writer.fetch_update(
+                                            let _ = unconfirmed_styles_for_writer.try_update(
                                                 Ordering::AcqRel,
                                                 Ordering::Acquire,
                                                 |v| Some(v.saturating_sub(1)),
@@ -9811,7 +9807,7 @@ fn join_session(
                                         if gs.write_plain_opt(w, &line, flush_now).is_ok() {
                                             true
                                         } else {
-                                            let _ = unconfirmed_styles_for_writer.fetch_update(
+                                            let _ = unconfirmed_styles_for_writer.try_update(
                                                 Ordering::AcqRel,
                                                 Ordering::Acquire,
                                                 |v| Some(v.saturating_sub(1)),

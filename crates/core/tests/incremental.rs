@@ -159,7 +159,7 @@ fn remote_formula_change_updates_deps() {
 
 #[test]
 fn multi_sheet_ops_do_not_collide() {
-    use sheetcore::sync::{Op, Peer, ValueWire};
+    use sheetcore::sync::{Op, Peer};
 
     let mut wb = Workbook::new_blank();
     wb.sheets.push(sheetcore::Sheet::new("第二张"));

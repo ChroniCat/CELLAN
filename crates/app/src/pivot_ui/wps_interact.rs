@@ -7,7 +7,7 @@
 use super::{
     AxisField, AxisFieldExt, FieldKind, FieldSettingsPopup, FieldSortMode, GroupBy,
     PivotFilterTarget, PivotRowKind, PivotTableModel, ReportLayout, ShowAs, ValuesAxis,
-    distinct_field_items_with_styles, pivot_has_fields, profile_source_fields, remove_from_zone,
+    pivot_has_fields, profile_source_fields, remove_from_zone,
     PivotZone,
 };
 use crate::{CtxAct, CtxRow, SheetApp, ui_icons::Icon, ui_kit};

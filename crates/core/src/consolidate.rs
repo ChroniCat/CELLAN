@@ -6,7 +6,7 @@
 //! - 都不勾：按位置（各源左上角对齐）直接相加
 //! - 函数支持 求和 / 计数 / 平均值 / 最大值 / 最小值
 
-use crate::model::{Cell, Sheet, Value, Workbook};
+use crate::model::{Cell, Value, Workbook};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ConsFn {
@@ -229,6 +229,7 @@ pub fn consolidate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Sheet;
 
     fn wb_two_sheets() -> Workbook {
         let mut wb = Workbook::new_blank();

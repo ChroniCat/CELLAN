@@ -622,6 +622,7 @@ pub fn parse_html_checked(html: &str) -> Result<OfficeBlock, HtmlLimitKind> {
     Ok(block)
 }
 
+#[cfg(test)]
 pub fn parse_html(html: &str) -> OfficeBlock {
     parse_html_checked(html).unwrap_or_default()
 }
@@ -1221,6 +1222,7 @@ pub fn selection_xmlss_filtered(
 
 pub(crate) use sheetcore::clipboard_xmlss::sparse_column_xmlss;
 
+#[cfg(test)]
 pub fn build_xmlss(
     wb: &sheetcore::Workbook,
     si: usize,

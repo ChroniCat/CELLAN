@@ -640,7 +640,7 @@ fn aes_ecb_decrypt_any(key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
     use aes::cipher::{Array, BlockCipherDecrypt, KeyInit};
     let blocks = data.len() / 16;
     let mut out = vec![0u8; blocks * 16];
-    let mut run = |dec: &dyn Fn(&mut Array<u8, _>), dst: &mut [u8]| {
+    let run = |dec: &dyn Fn(&mut Array<u8, _>), dst: &mut [u8]| {
         for i in 0..blocks {
             let mut b = Array::from(<[u8; 16]>::try_from(&data[i * 16..(i + 1) * 16]).unwrap());
             dec(&mut b);
@@ -670,7 +670,7 @@ fn aes_ecb_encrypt_any(key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
     use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
     let padded = data.len().div_ceil(16) * 16;
     let mut out = vec![0u8; padded];
-    let mut run = |enc: &dyn Fn(&mut Array<u8, _>), dst: &mut [u8]| {
+    let run = |enc: &dyn Fn(&mut Array<u8, _>), dst: &mut [u8]| {
         let blocks = padded / 16;
         for i in 0..blocks {
             let mut blk = [0u8; 16];
@@ -1045,7 +1045,7 @@ pub fn decrypt_bytes(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
     if !cf.is_stream("EncryptionInfo") { return biff::decrypt(bytes,password); }
     let mut info = Vec::new();
     {
-        let mut s = cf
+        let s = cf
             .open_stream("EncryptionInfo")
             .map_err(|e| anyhow!("缺少 EncryptionInfo：{e}"))?;
         let cap = (s.len() as usize).min(bytes.len()).min(1024 * 1024);

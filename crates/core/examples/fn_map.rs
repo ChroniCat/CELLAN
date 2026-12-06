@@ -5,27 +5,6 @@ fn u16(b: &[u8], i: usize) -> u16 {
     u16::from_le_bytes([b[i], b[i + 1]])
 }
 
-/// LABEL / RSTRING 里的 XLUnicodeString（cch 2 字节 + flags 1 字节）
-fn read_string(b: &[u8], at: usize) -> Option<String> {
-    if at + 3 > b.len() {
-        return None;
-    }
-    let cch = u16(b, at) as usize;
-    let flags = b[at + 2];
-    let wide = flags & 1 != 0;
-    let start = at + 3;
-    let n = if wide { cch * 2 } else { cch };
-    if start + n > b.len() {
-        return None;
-    }
-    if wide {
-        let units: Vec<u16> = (0..cch).map(|i| u16(b, start + i * 2)).collect();
-        String::from_utf16(&units).ok()
-    } else {
-        Some(b[start..start + n].iter().map(|&c| c as char).collect())
-    }
-}
-
 fn main() -> anyhow::Result<()> {
     let p = std::env::args().nth(1).unwrap();
     let c = sheetcore::cfb::Compound::open(std::fs::read(&p)?)?;

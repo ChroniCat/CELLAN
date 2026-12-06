@@ -1133,7 +1133,7 @@ mod other_participant_lock {
         }
 
         // 甲：宿主 + 占住 (1,1)，20 秒后自己放锁
-        let mut a = spawn("A", &doc, &[
+        let a = spawn("A", &doc, &[
             ("SC_AUTO_SHARE", "1"),
             ("SC_LOCK", "1"),
             ("SC_LOCK_CELL", "1,1"),
@@ -1145,7 +1145,7 @@ mod other_participant_lock {
         assert!(a_txt.contains("lock (1,1) mine=true"), "甲没能占住 (1,1)：\n{a_txt}");
 
         // 乙：同一份文档，自动发现甲并加入，15 秒时落一帧
-        let mut b1 = spawn("B1", &doc, &[
+        let b1 = spawn("B1", &doc, &[
             ("SC_AUTO_SHARE", "1"),
             ("SC_DUMP", &b1_dump.to_string_lossy()),
             ("SC_DUMP_AT", "12"),
@@ -1159,7 +1159,7 @@ mod other_participant_lock {
         b1.kill_now();
 
         // 甲已在 20 秒放锁；乙再来一帧，必须没有标记（同一连接、同一绘制路径的阴性对照）
-        let mut b2 = spawn("B2", &doc, &[
+        let b2 = spawn("B2", &doc, &[
             ("SC_AUTO_SHARE", "1"),
             ("SC_DUMP", &b2_dump.to_string_lossy()),
             ("SC_DUMP_AT", "25"),

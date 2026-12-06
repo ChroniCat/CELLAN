@@ -1,4 +1,3 @@
-use sheetcore::model::Workbook;
 fn main() {
     let path = std::env::args().nth(1).expect("path");
     let wb = sheetcore::xlsx::load(std::path::Path::new(&path)).expect("load");

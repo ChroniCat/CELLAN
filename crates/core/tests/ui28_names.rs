@@ -10,7 +10,7 @@ fn text(wb: &Workbook, si: usize, r: u32, c: u32) -> String {
 fn local_name_beats_workbook_name_in_same_sheet() {
     let mut wb = Workbook::new_blank();
     wb.sheets[0].name = "S1".into();
-    let mut s2 = Sheet::new("S2");
+    let s2 = Sheet::new("S2");
     wb.sheets.push(s2.clone());
     wb.sheets[1].name = "S2".into();
     wb.sheets[0].set(0, 0, Cell { value: Value::Number(1.0), formula: None });

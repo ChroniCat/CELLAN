@@ -10,7 +10,6 @@ use anyhow::Result;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::Path;
 
 use crate::model::{Cell, Value};

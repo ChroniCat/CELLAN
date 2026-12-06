@@ -714,11 +714,6 @@ impl ActiveTurn {
     }
 
     #[cfg(test)]
-    pub(super) fn has_pending_calculation(&self) -> bool {
-        self.calculation.is_some()
-    }
-
-    #[cfg(test)]
     pub(super) fn prompt_text(&self) -> &str {
         &self.prompt
     }

@@ -31,7 +31,7 @@ fn dxf_four_sides_keep_their_own_style_and_color() {
 
 #[test]
 fn dxf_four_sides_survive_a_save_roundtrip() {
-    let mut wb = sheetcore::xlsx::load(&fixture()).expect("加载边框夹具");
+    let wb = sheetcore::xlsx::load(&fixture()).expect("加载边框夹具");
     let tmp = std::env::temp_dir().join("sc_c17_dxf_sides.xlsx");
     let _ = std::fs::remove_file(&tmp);
     sheetcore::xlsx::save(&tmp, &wb).expect("保存");

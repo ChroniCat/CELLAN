@@ -798,6 +798,7 @@ pub(crate) fn parse_layout_with_filter_range(
     out
 }
 
+#[cfg(test)]
 fn parse_merges(xml: &str) -> Vec<(u32, u32, u32, u32)> {
     let mut out = Vec::new();
     let mut r = Reader::from_str(xml);

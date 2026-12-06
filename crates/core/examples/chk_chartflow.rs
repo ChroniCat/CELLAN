@@ -9,7 +9,7 @@ fn main() {
     let src = std::path::Path::new("F:/Finance/work/table.xlsx");
     let out = std::path::Path::new("F:/Finance/work/flow.xlsx");
     let _ = std::fs::remove_file(out);
-    let mut wb = sheetcore::xlsx::load(src).unwrap();
+    let wb = sheetcore::xlsx::load(src).unwrap();
     let name = wb.sheet(0).name.clone();
     let region = sheetcore::sort_filter::current_region(wb.sheet(0), 1, 1);
     let ch = sheetcore::chart_write::chart_from_selection(wb.sheet(0), &name, region, "测试",

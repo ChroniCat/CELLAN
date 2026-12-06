@@ -641,7 +641,7 @@ impl SheetApp {
             .active_pivot()
             .cloned()
             .and_then(|p| self.pivot_chart_rect_and_source(&p));
-        let (mut rect, pivot_source) = if let Some((pr, ps)) = pivot_binding {
+        let (rect, pivot_source) = if let Some((pr, ps)) = pivot_binding {
             (pr, ps)
         } else {
             let mut r = self.sel_rect();

@@ -4,7 +4,7 @@
 
 use anyhow::{Context, Result};
 use quick_xml::{Reader, Writer, events::{BytesStart, Event}};
-use std::{collections::{HashMap, HashSet}, io::Read, path::Path};
+use std::{collections::{HashMap, HashSet}, path::Path};
 
 #[derive(Default)]
 pub(super) struct StripPlan {

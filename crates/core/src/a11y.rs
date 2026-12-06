@@ -158,7 +158,7 @@ fn is_default_sheet_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Cell, Sheet, Value};
+    use crate::model::{Cell, Value};
 
     #[test]
     fn flags_merges_and_default_names() {

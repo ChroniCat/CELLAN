@@ -959,7 +959,7 @@ impl SheetApp {
     pub(crate) fn tb_drag_update(&mut self, d: &mut TbDrag, pos: egui::Pos2) {
         let dx = pos.x - d.start.x;
         let dy = pos.y - d.start.y;
-        let (mut x0, mut y0, mut x1, mut y1) = if d.idx == usize::MAX || (self.interaction.tb_insert && d.mode == 5) {
+        let (x0, y0, x1, y1) = if d.idx == usize::MAX || (self.interaction.tb_insert && d.mode == 5) {
             (
                 d.start.x.min(pos.x),
                 d.start.y.min(pos.y),
@@ -1151,7 +1151,7 @@ impl SheetApp {
                     }
                 });
                 ui.add_space(2.0);
-                let mut swatch_row = |ui: &mut egui::Ui, title: &str, cur: &mut Option<[u8; 3]>| {
+                let swatch_row = |ui: &mut egui::Ui, title: &str, cur: &mut Option<[u8; 3]>| {
                     ui.horizontal(|ui| {
                         ui.allocate_ui_with_layout(
                             egui::Vec2::new(64.0, 20.0),

@@ -363,7 +363,8 @@ fn structured_reference_escapes_brackets_pound_apostrophe_and_at() {
     ];
     for (formula, expected) in cases {
         let expanded = sheetcore::table::expand_structured(&wb, 0, formula).expect("expanded");
-        assert_eq!(expanded, format!("=SUM(A2)").replace("A2", &format!("{}{}", ["A","B","C","D","E"][(expected as usize / 10 - 1)], "2")), "{formula}");
+        let column = ["A", "B", "C", "D", "E"][expected as usize / 10 - 1];
+        assert_eq!(expanded, format!("=SUM({column}2)"), "{formula}");
         wb.sheets[0].set(3, 9, Cell { value: Value::Empty, formula: Some(formula.into()) });
         sheetcore::formula::recalc_all_force(&mut wb);
         assert_eq!(wb.sheets[0].value(3, 9), Value::Number(expected), "{formula}");

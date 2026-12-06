@@ -21,7 +21,7 @@ use app_state::{
     NoteDialogState, PageSetupDialogState, ProbeState, RenderCacheState,
     ReviewDialogsState, SecurityDialogsState, WhatIfDialogsState,
 };
-use doc_session::{DocCore, DocSession, DocState, SheetViewState, TabSlot, default_auto_share, opening_zoom};
+use doc_session::{DocSession, DocState, TabSlot};
 mod open_formulas;
 mod column_clip;
 mod clipboard;
@@ -69,20 +69,18 @@ use formula_edit::{
     pointer_over_formula_help, sync_text_edit_cursor,
 };
 use formula_edit::references::{
-    abs_cell_name, abs_range_label, abs_whole_col_label, abs_whole_row_label,
     cycle_formula_ref_at, cycle_formula_ref_span, external_sheet_ref_name,
     foreign_ref_highlights, formula_layout_job, insert_reference, insert_reference_ctrl,
-    parse_local_ref_token, pick_header_label, pick_qualified_header_label,
-    pick_qualified_range_label, pick_range_label, range_label, ref_byte_spans, ref_color,
-    ref_spans, replace_char_span, sheet_ref_name, whole_col_label, whole_row_label,
-    wiz_range_label, wiz_range_label_with_abs,
+    parse_local_ref_token, pick_qualified_header_label,
+    pick_qualified_range_label, range_label, ref_byte_spans, ref_color, replace_char_span,
+    sheet_ref_name, wiz_range_label, wiz_range_label_with_abs,
 };
 #[cfg(test)]
 use formula_edit::{
-    formula_help, formula_help_at, formula_help_keys, references::cycle_formula_ref,
+    formula_help, formula_help_at, formula_help_keys,
+    references::{cycle_formula_ref, pick_range_label, ref_spans, whole_col_label, whole_row_label},
 };
 mod grid;
-use grid::CellRenderCtx;
 mod cell_edit;
 mod cell_edit_ops;
 mod canvas_objects;
@@ -96,7 +94,6 @@ mod debug_flags;
 mod diagnostic_cache;
 mod filter_choices;
 mod selection_stats;
-use selection_stats::{StatsJob, StatsKey, StatsWorker, stats_hidden_rows, stats_mask_menu};
 #[cfg(test)]
 use selection_stats::{StatsAcc, collect_stats_values, status_stats_rects, status_stats_text};
 mod fill_seq;
@@ -150,7 +147,9 @@ mod doc_io;
 pub(crate) use home_page::home_rail_width;
 pub(crate) use headless_probes::{is_headless_probe_env, probe_stats};
 
-use document_tasks::{CalculatedSnapshot, DocumentTasks};
+use document_tasks::DocumentTasks;
+#[cfg(test)]
+use document_tasks::CalculatedSnapshot;
 use error_opts::ErrorCheckOptions;
 
 #[cfg(test)]
@@ -317,7 +316,6 @@ use eframe::egui;
 
 mod chart_view;
 mod spark_edit;
-use spark_edit::SparkDlg;
 mod spark_view;
 mod icons;
 mod ui_icons;

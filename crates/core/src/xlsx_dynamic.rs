@@ -77,6 +77,7 @@ pub(super) fn declare(xml: &mut String, part: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn indices(zip: &mut zip::ZipArchive<File>, rels: &[u8]) -> Result<HashSet<u32>> {
     read_indices(zip,rels,false)
 }

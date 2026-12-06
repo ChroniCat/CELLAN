@@ -4,7 +4,7 @@
 //! 单列区域按公式行取同列，单行区域按公式列取同列；没有唯一交点时
 //! 返回 #VALUE!。单格引用 `@A1` 在任何位置都返回 A1。
 
-use sheetcore::formula::{deps, recalc_all_force, FValue};
+use sheetcore::formula::{deps, recalc_all_force};
 use sheetcore::model::{Cell, Sheet, Value, Workbook};
 
 fn formula(text: &str) -> Cell {

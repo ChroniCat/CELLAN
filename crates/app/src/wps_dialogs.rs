@@ -4,7 +4,7 @@
 //! 3. WPS 升级版 560px `Ctrl+1` 设置单元格格式对话框（两栏数字格式、DBNum1/2/RMB 大写、跨列/分散对齐、缩小字体填充、线型边框预览）
 //! 4. WPS 升级版 ~920×660 左右实时分栏 `Ctrl+P` 打印预览与设置面板
 
-use eframe::egui::{self, Align2, Color32, FontId, Key, Rect, Sense, Stroke, Vec2};
+use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Stroke, Vec2};
 
 use crate::fill_seq::FillMode;
 use crate::ui_icons::Icon;
@@ -35,7 +35,7 @@ mod checkbox_tests {
             for frame in 0..3 {
                 let mut input = egui::RawInput::default();
                 if frame == 2 {
-                    input.events.push(egui::Event::Key { key: Key::Space, physical_key: None,
+                    input.events.push(egui::Event::Key { key: egui::Key::Space, physical_key: None,
                         pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
                 }
                 let _ = ctx.run(input, |ctx| {

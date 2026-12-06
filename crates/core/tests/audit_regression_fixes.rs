@@ -216,7 +216,7 @@ fn crypto_and_patch_reject_malformed_inputs_without_panicking() {
 #[test]
 fn xls_biff8_write_splits_long_strings_over_8224_bytes() {
     let dir = std::env::temp_dir().join(format!("sc_audit_xls_{}", std::process::id()));
-    std::fs::create_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create BIFF8 long-string test directory");
     let path = dir.join("long_text.xls");
 
     let mut wb = Workbook::new_blank();

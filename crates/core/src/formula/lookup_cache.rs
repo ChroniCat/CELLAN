@@ -204,6 +204,7 @@ impl LookupMap {
         self.positions.get(&key).map(Positions::first)
     }
 
+    #[cfg(test)]
     /// Legacy reverse exact lookup (`VLOOKUP` / `HLOOKUP` / `MATCH`): coerces `FValue::Empty` key
     /// to `0.0` and never matches blank (`LookupKey::Empty`) table cells (LR-2).
     #[inline]

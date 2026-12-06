@@ -115,7 +115,6 @@ fn main() {
     let mut same = 0usize;
     let mut close = 0usize;
     let mut diff = 0usize;
-    let mut missing = 0usize;
     let mut no_cache = 0usize;
     let mut by_func: HashMap<String, usize> = HashMap::new();
     let mut samples: Vec<String> = Vec::new();
@@ -132,7 +131,6 @@ fn main() {
         for (k, cell) in sheet.iter() {
             let Some(f) = &cell.formula else { continue };
             let Some(expect) = cached.get(&(si, k.row, k.col)) else {
-                missing += 1;
                 continue;
             };
             if cycles.contains(&(si, k.row, k.col)) {

@@ -93,7 +93,6 @@ fn errors_propagate_from_either_side() {
 #[test]
 fn conditional_aggregates_keep_their_blank_semantics() {
     // 修比较语义不能把空值相关函数带坏
-    let wb = book();
     assert_eq!(eval("=COUNTBLANK(A1:A5)"), FValue::Number(1.0));
     assert_eq!(eval("=IF(A1=0,\"空\",\"非空\")"), FValue::Text("空".into()));
     assert_eq!(eval("=IF(A1=\"\",\"空\",\"非空\")"), FValue::Text("空".into()));

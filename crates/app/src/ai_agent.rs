@@ -1264,7 +1264,7 @@ impl SheetApp {
         self.ai.status_hint = "已撤销本轮记录的表格编辑".into();
     }
 
-    pub(super) fn apply_ai_write_tool(
+    fn apply_ai_write_tool(
         &mut self,
         tc: &ToolCallSpec,
         defer_recalc: bool,

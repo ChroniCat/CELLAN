@@ -1249,7 +1249,7 @@ fn split_a11y(
     let enabled = on_enabled(ctl, &st);
     let mut open = false;
     let mut pos = egui::pos2(0.0, 0.0);
-    let mut keytip_rect: Option<Rect> = None;
+    let keytip_rect;
     let main_clicked;
 
     match ctl.size {
@@ -1270,7 +1270,7 @@ fn split_a11y(
                 }
                 ui_kit::a11y_name(&ar, &format!("{a11y_lbl} 选项"), enabled, None);
             }
-            keytip_rect = Some(r.rect);
+            keytip_rect = r.rect;
             main_clicked = enabled && r.clicked();
             if ar.clicked() && enabled {
                 open = true;
@@ -1342,7 +1342,7 @@ fn split_a11y(
                     (main.inner, ar)
                 })
                 .inner;
-            keytip_rect = Some(mr.rect);
+            keytip_rect = mr.rect;
             if rc.a11y || ar.hovered() {
                 let name = a11y_full.filter(|s| !s.is_empty())
                     .or_else(|| (!label.is_empty()).then_some(label))
@@ -1365,9 +1365,9 @@ fn split_a11y(
     }
 
     if app.chrome.keytips && app.chrome.keytip_tab.is_some() && enabled {
-        if let (Some(k), Some(r)) = (&ctl.keytip, keytip_rect) {
+        if let Some(k) = &ctl.keytip {
             if app.chrome.keytip_prefix.is_empty() || k.starts_with(&app.chrome.keytip_prefix) {
-                draw_keytip(ui, k, r);
+                draw_keytip(ui, k, keytip_rect);
             }
         }
     }
@@ -2524,8 +2524,8 @@ fn font_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
         app.chrome.font_buf.clear();
         app.chrome.font_buf.push_str(shown_font);
     }
-    let mut lost = false;
-    let mut arrow_pos = egui::pos2(0.0, 0.0);
+    let lost;
+    let arrow_pos;
     let mut arrow_clicked = false;
     {
         let pal = crate::theme::palette();
@@ -2671,8 +2671,8 @@ fn size_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
             let _ = std::fmt::Write::write_fmt(&mut app.chrome.size_buf, format_args!("{want_i}"));
         }
     }
-    let mut lost = false;
-    let mut arrow_pos = egui::pos2(0.0, 0.0);
+    let lost;
+    let arrow_pos;
     let mut arrow_clicked = false;
     {
         let pal = crate::theme::palette();

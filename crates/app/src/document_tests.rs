@@ -1313,7 +1313,7 @@ fn load_diag_close_button_and_window_open_dismiss_modal() {
             egui::vec2(1000.0, 720.0),
         ));
         raw.events = events;
-        ctx.run(raw, |ctx| {
+        let _ = ctx.run(raw, |ctx| {
             app.load_diag_ui(ctx);
         });
     }
@@ -1344,7 +1344,7 @@ fn load_diag_close_button_and_window_open_dismiss_modal() {
         egui::vec2(1000.0, 720.0),
     ));
     let mut body_ran = false;
-    ctx.run(raw, |ctx| {
+    let _ = ctx.run(raw, |ctx| {
         ui_kit::window(ctx, "工作簿加载诊断", 560.0)
             .open(&mut forced_closed)
             .show(ctx, |_| {

@@ -3427,7 +3427,6 @@ pub fn shift_pivot_caches(
     path: &Path,
     shifts: &[(String, u8, u32, u32, bool)],
 ) -> Result<()> {
-    use std::io::Read;
     let mut targets: Vec<String> = Vec::new();
     {
         let zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
@@ -3542,7 +3541,6 @@ pub fn shift_pivot_caches(
 /// 存回去就变成「drawing 指着一个不存在的 chart」——Excel 打开直接报修复。
 /// 这里把基准文件里有、新文件里没有的部件原样搬回来，并把内容类型补齐。
 pub fn restore_missing_parts(path: &Path, base: &Path) -> Result<Vec<String>> {
-    use std::io::Read;
     if !base.exists() {
         return Ok(Vec::new());
     }

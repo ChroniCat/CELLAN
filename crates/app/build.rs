@@ -112,7 +112,6 @@ END\n"
     match status {
         Ok(s) if s.success() && res_file.exists() => {
             println!("cargo:rustc-link-arg={}", res_file.display());
-            println!("cargo:warning=已把 app.ico 打进 exe（{}）", rc.display());
         }
         Ok(s) => println!("cargo:warning=rc.exe 退出码 {s}，exe 图标不打包"),
         Err(e) => println!("cargo:warning=调用 rc.exe 失败：{e}"),

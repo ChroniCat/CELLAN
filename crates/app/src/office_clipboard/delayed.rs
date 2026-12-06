@@ -296,7 +296,7 @@ impl Range {
     /// 稀疏提取剪切源需要清空的非空或显式样式坐标 `(src_row, src_col)`。
     pub fn sparse_cut_source_keys(&self) -> Result<Vec<(u32, u32)>, &'static str> {
         use std::collections::{BTreeSet, HashSet};
-        let (r1, c1, r2, c2) = self.rect;
+        let (r1, _, r2, _) = self.rect;
         let sh = self.book.sheet(0);
         let vis_set: Option<HashSet<u32>> = self
             .visible_rows

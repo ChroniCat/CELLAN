@@ -4339,7 +4339,7 @@ fn reject_duplicates_blocks_duplicate_entries_on_column_and_range() {
     assert_eq!(rule.f1, "=COUNTIF($I:$I,I1)<=1");
     assert_eq!(rule.error_style, sheetcore::dv::DvStyle::Stop);
 
-    let mut try_enter = |app: &mut SheetApp, r: u32, c: u32, text: &str| -> bool {
+    let try_enter = |app: &mut SheetApp, r: u32, c: u32, text: &str| -> bool {
         app.sel = (r, c);
         app.sel_end = (r, c);
         app.begin_edit(Some(text.to_string()));

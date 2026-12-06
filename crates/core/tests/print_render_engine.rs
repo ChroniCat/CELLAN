@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use sheetcore::cf::{CfBlock, CfKind, CfOp, CfRule, Cfvo, Dxf, DxfBorder};
-use sheetcore::charts::{Chart, ChartKind, LabelOpts, Series};
+use sheetcore::charts::{Chart, ChartKind, Series};
 use sheetcore::formula::ErrKind;
 use sheetcore::image_embed;
 use sheetcore::model::{Cell, CellRef, Sheet, Value, Workbook};

@@ -23,7 +23,7 @@ mod refresh_tests;
 pub(crate) use calc_dialogs::{PivotCalcFieldDialog, PivotCalcItemDialog, PivotSolveOrderDialog};
 pub(crate) use output::validate_output;
 pub(crate) use slicer_ui::{PivotReportConnectionsDialog, PivotSlicerSettingsDialog};
-pub(crate) use wps_interact::{PivotGroupDialog, PivotMoreSortDialog, PivotRenameTarget};
+pub(crate) use wps_interact::{PivotGroupDialog, PivotMoreSortDialog};
 use fields::{
     ChipAct, apply_field_drop, draw_values_virtual_chip, draw_zone_chip, field_placement_menu,
     remove_col_everywhere, remove_from_zone,
@@ -33,10 +33,12 @@ use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec
 use sheetcore::model::{Cell, Sheet, Value};
 use sheetcore::pivot::{Agg, GroupBy};
 use sheetcore::pivot::{member_caption, member_is_selected, member_matches};
+#[cfg(test)]
+use sheetcore::pivot_engine::compute_table;
 use sheetcore::pivot_engine::{
-    compute_table, compute_table_with_styles, detect_expanded_source_excluding,
+    compute_table_with_styles, detect_expanded_source_excluding,
     distinct_field_items_with_styles, drill_down_row_indices, next_pivot_id,
-    pivot_item_matches_query, pivot_style_palette, profile_source_fields, source_field_names,
+    pivot_item_matches_query, profile_source_fields, source_field_names,
     suggest_presets, write_table_styled, AxisFieldExt, ComputedPivot, DistinctFieldItem,
     FieldKind, FieldProfile, FieldSortMode, PivotFilterTarget, PivotGridMeta, PivotPreset,
     PivotRowKind, PivotSlicerSpec, PivotStyleTheme, PivotTableModel, ReportLayout, SubtotalMode,

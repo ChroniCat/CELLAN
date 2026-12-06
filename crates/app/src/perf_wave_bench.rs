@@ -3,7 +3,7 @@
 //! 运行（release + offline）：
 //!   cargo test --release --offline -p app --no-default-features --features glow --bin app perf_wave_bench -- --ignored --nocapture --test-threads=1
 use super::*;
-use sheetcore::charts::{Chart, ChartKind, LabelOpts, Series};
+use sheetcore::charts::{Chart, ChartKind, Series};
 use sheetcore::style::CellStyle;
 use std::hint::black_box;
 use std::time::Instant;

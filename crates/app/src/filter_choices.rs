@@ -1289,7 +1289,7 @@ fn canonical_f64_bits(n: f64) -> u64 {
 }
 
 #[inline]
-fn format_int_stack(mut n: i64, buf: &mut [u8; 24]) -> &str {
+fn format_int_stack(n: i64, buf: &mut [u8; 24]) -> &str {
     if n == 0 {
         return "0";
     }

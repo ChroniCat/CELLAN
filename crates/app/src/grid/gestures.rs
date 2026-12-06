@@ -15,8 +15,6 @@ impl SheetApp {
         let avail = surface.view.rect.size();
         let head_w = surface.view.header.x;
         let hh = surface.view.header.y;
-        let off_x = surface.view.x.scroll;
-        let off_y = surface.view.y.scroll;
         let cols = surface.view.x.axis;
         let rows = surface.view.y.axis;
         // UI-11.5：编辑公式时按行号/列标 = 整行/整列引用（A:A / 1:1），并支持按住拖选 B:D / 2:5 与 Shift+点扩展。

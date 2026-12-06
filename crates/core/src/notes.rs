@@ -756,6 +756,7 @@ fn resolve_comment_part(sheet_dir: &str, target: &str) -> String {
     resolve(sheet_dir, target)
 }
 
+#[cfg(test)]
 fn find_comments_target(rels_xml: &str) -> Option<String> {
     let (legacy, _) = find_comment_targets(rels_xml);
     legacy

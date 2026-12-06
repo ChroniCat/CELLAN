@@ -177,8 +177,7 @@ pub fn read_modules(data: &[u8]) -> Result<Vec<VbaModule>> {
             .or_else(|| cfb.stream_by_path(&stream_name))
             .or_else(|| cfb.stream_by_path(&format!("VBA/{disp}")))
             .or_else(|| cfb.stream_by_path(&disp));
-        let mut usable = true;
-        let source = match raw {
+        let (usable, source) = match raw {
             Some(bytes) => {
                 let off = offsets
                     .iter()
@@ -217,13 +216,9 @@ pub fn read_modules(data: &[u8]) -> Result<Vec<VbaModule>> {
                         clean = clean[pos + 1..].to_string();
                     }
                 }
-                usable = looks_like_source(&clean);
-                clean
+                (looks_like_source(&clean), clean)
             }
-            None => {
-                usable = false;
-                String::new()
-            }
+            None => (false, String::new()),
         };
         let (source, kind) = if usable {
             (source, kind)

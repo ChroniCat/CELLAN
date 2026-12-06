@@ -6,6 +6,7 @@ use eframe::egui;
 use sheetcore::{cell_name, col_label};
 use std::collections::HashMap;
 
+#[cfg(test)]
 /// 拖动扩区域时的引用文本：跨表带 `表名!`，同表就是 `A1:B2`
 pub(crate) fn pick_range_label(sheet: Option<&str>, a: (u32, u32), b: (u32, u32)) -> String {
     let prefix = sheet.map(sheet_ref_name);
@@ -37,6 +38,7 @@ pub(crate) fn pick_qualified_range_label(
     }
 }
 
+#[cfg(test)]
 /// 拖动/Shift 点选列标或行号时的引用文本：同表 `B:D` / `2:5`，跨表 `Sheet2!B:D` / `'Sheet 2'!2:5`。
 pub(crate) fn pick_header_label(sheet: Option<&str>, is_col: bool, a: u32, b: u32) -> String {
     let prefix = sheet.map(sheet_ref_name);
@@ -581,12 +583,14 @@ pub(crate) fn range_label(a: (u32, u32), b: (u32, u32)) -> String {
     format!("{}:{}", cell_name(a.0, a.1), cell_name(b.0, b.1))
 }
 
+#[cfg(test)]
 /// UI-11.5：整列引用 `A:A`。
 pub(crate) fn whole_col_label(c: u32) -> String {
     let l = col_label(c);
     format!("{l}:{l}")
 }
 
+#[cfg(test)]
 /// UI-11.5：整行引用 `1:1`。
 pub(crate) fn whole_row_label(r: u32) -> String {
     format!("{}:{}", r + 1, r + 1)

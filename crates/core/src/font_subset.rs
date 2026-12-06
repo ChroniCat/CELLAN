@@ -197,13 +197,6 @@ pub fn subset(data: &[u8], used: &HashSet<u16>) -> Option<Vec<u8>> {
     out.extend_from_slice(&search_range.to_be_bytes());
     out.extend_from_slice(&log2.to_be_bytes());
     out.extend_from_slice(&range_shift.to_be_bytes());
-    let mut head_off = 12 + out_recs.len() * 16;
-    let mut body_off = head_off;
-    for (_, b) in &out_recs {
-        head_off += 0;
-        body_off += b.len() + (4 - b.len() % 4) % 4;
-    }
-    let _ = head_off;
     let mut cur = 12 + out_recs.len() * 16;
     let mut dir: Vec<u8> = Vec::with_capacity(out_recs.len() * 16);
     let mut bodies: Vec<u8> = Vec::new();

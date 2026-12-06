@@ -3351,8 +3351,7 @@ fn typing_below_a_table_extends_its_range() {
 #[test]
 fn cut_from_a_protected_sheet_cannot_be_pasted() {
     let env = crate::test_env::TestEnv::new("ui03_cut_prot");
-    let ctx = egui::Context::default();
-    let mut app = seeded_app(&env, "cutprot");
+    let mut app = seeded_app(&env);
     let mut second = sheetcore::model::Sheet::new("源表");
     second.set(0, 0, Cell { value: sheetcore::model::Value::Number(7.0), formula: None });
     second.protection = Some(sheetcore::protection::SheetProtection::default());
@@ -4255,14 +4254,6 @@ fn ui_frame(app: &mut SheetApp, ctx: &egui::Context, events: Vec<egui::Event>) {
     input.events = events;
     let mut frame = eframe::Frame::_new_kittest();
     let _ = ctx.run(input, |ctx| eframe::App::update(app, ctx, &mut frame));
-}
-
-fn type_and_key(keys: &[(egui::Key, bool)], text: &str) -> Vec<egui::Event> {
-    let mut v = vec![egui::Event::Text(text.into())];
-    for (k, shift) in keys {
-        v.push(key_event(*k, *shift));
-    }
-    v
 }
 
 #[test]
@@ -5918,8 +5909,7 @@ fn refresh_is_one_undo_step_that_restores_values_rect_and_source_size() {
     assert_eq!((app.wb.sources[0].rows, app.wb.sources[0].cols), (2, 2), "源尺寸要回滚");
     drop(env);
 }
-fn seeded_app(env: &crate::test_env::TestEnv, tag: &str) -> SheetApp {
-    let _ = tag;
+fn seeded_app(_env: &crate::test_env::TestEnv) -> SheetApp {
     crate::clear_test_clipboard();
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);
@@ -5955,7 +5945,7 @@ fn snapshot(app: &SheetApp) -> Vec<String> {
 fn protected_sheet_blocks_delete_replace_dedup_fill_and_dv_pick() {
     let env = crate::test_env::TestEnv::new("ui03_protected");
     let ctx = egui::Context::default();
-    let mut app = seeded_app(&env, "prot");
+    let mut app = seeded_app(&env);
     app.wb.sheet_mut(0).protection = Some(sheetcore::protection::SheetProtection::default());
     app.sel = (0, 0);
     app.sel_end = (1, 1);
@@ -5996,8 +5986,7 @@ fn protected_sheet_blocks_delete_replace_dedup_fill_and_dv_pick() {
 fn spill_clip_follows_excel_neighbour_rules_and_scales_with_zoom() {
     use egui::{pos2, vec2, Align2, Rect};
     let env = crate::test_env::TestEnv::new("c22_spill");
-    let ctx = egui::Context::default();
-    let mut app = seeded_app(&env, "c22");
+    let mut app = seeded_app(&env);
     let (w1, w2) = {
         let sh = app.wb.sheet(0);
         (sh.cols.size(1), sh.cols.size(2))
@@ -6052,8 +6041,7 @@ fn spill_clip_follows_excel_neighbour_rules_and_scales_with_zoom() {
 fn protection_keeps_formula_area_locked_and_lets_permitted_actions_through() {
     use sheetcore::protection::{ProtPerms, SheetProtection};
     let env = crate::test_env::TestEnv::new("c15_perm_gate");
-    let ctx = egui::Context::default();
-    let mut app = seeded_app(&env, "c15");
+    let mut app = seeded_app(&env);
     // A1 保持默认锁定（模拟公式区），B1 解锁（模拟输入区）
     {
         let old = app.wb.sheet(0).style_of(0, 1);
@@ -6124,8 +6112,7 @@ fn protection_keeps_formula_area_locked_and_lets_permitted_actions_through() {
 fn hidden_formula_is_masked_only_while_protected() {
     use sheetcore::protection::{ProtPerms, SheetProtection};
     let env = crate::test_env::TestEnv::new("c15_hidden_fx");
-    let ctx = egui::Context::default();
-    let mut app = seeded_app(&env, "c15h");
+    let mut app = seeded_app(&env);
     app.wb.sheet_mut(0).set(
         0,
         0,
@@ -6161,8 +6148,7 @@ fn hidden_formula_is_masked_only_while_protected() {
 #[test]
 fn protected_sheet_blocks_clear_buttons_multi_select_format_and_quick_sort() {
     let env = crate::test_env::TestEnv::new("ui03_protected_more");
-    let ctx = egui::Context::default();
-    let mut app = seeded_app(&env, "prot2");
+    let mut app = seeded_app(&env);
     app.wb.sheet_mut(0).protection = Some(sheetcore::protection::SheetProtection::default());
     app.sel = (0, 0);
     app.sel_end = (1, 1);
@@ -6191,8 +6177,7 @@ fn protected_sheet_blocks_clear_buttons_multi_select_format_and_quick_sort() {
 #[test]
 fn one_locked_cell_blocks_multi_select_clear_format_and_sort() {
     let env = crate::test_env::TestEnv::new("ui03_lock_more");
-    let ctx = egui::Context::default();
-    let mut app = seeded_app(&env, "lock2");
+    let mut app = seeded_app(&env);
     app.net = Some(crate::net::host(92, "我".into(), "ui03b".into(), 0, "t".into()).unwrap());
     app.doc.collab.locks.request(0, 1, 1, 93, "丙", 0);
     app.sel = (0, 0);
@@ -6215,7 +6200,6 @@ fn one_locked_cell_blocks_multi_select_clear_format_and_sort() {
 #[test]
 fn every_write_entry_is_blocked_by_one_remote_lock() {
     let env = crate::test_env::TestEnv::new("ui03_matrix");
-    let ctx = egui::Context::default();
 
     let cases: Vec<(&str, Box<dyn Fn(&mut SheetApp)>)> = vec![
         ("拖拽移动", Box::new(|a: &mut SheetApp| a.move_selection_by(1, 0))),
@@ -6248,7 +6232,7 @@ fn every_write_entry_is_blocked_by_one_remote_lock() {
     ];
 
     for (name, run) in cases {
-        let mut app = seeded_app(&env, "lockmx");
+        let mut app = seeded_app(&env);
         app.net = Some(crate::net::host_for_test(95, "我", "ui03mx", "t").0);
         // 锁在 B2（(1,1)），选区 A1:B2 覆盖它
         app.doc.collab.locks.request(0, 1, 1, 96, "丁", 0);
@@ -6280,8 +6264,7 @@ fn every_write_entry_is_blocked_by_one_remote_lock() {
 #[test]
 fn paste_cut_replace_and_dv_pick_respect_a_remote_lock() {
     let env = crate::test_env::TestEnv::new("ui03_matrix2");
-    let ctx = egui::Context::default();
-    let mut app = seeded_app(&env, "lockmx2");
+    let mut app = seeded_app(&env);
     app.net = Some(crate::net::host(97, "我".into(), "ui03mx2".into(), 0, "t".into()).unwrap());
     // B1 与 B2 都被远程锁住：粘贴/剪切看整块，替换看被替换的那一格
     app.doc.collab.locks.request(0, 0, 1, 98, "戊", 0);
@@ -6336,7 +6319,7 @@ fn paste_cut_replace_and_dv_pick_respect_a_remote_lock() {
 fn one_locked_cell_blocks_the_whole_clear() {
     let env = crate::test_env::TestEnv::new("ui03_lock");
     let ctx = egui::Context::default();
-    let mut app = seeded_app(&env, "lock");
+    let mut app = seeded_app(&env);
     app.net = Some(crate::net::host(91, "我".into(), "ui03".into(), 0, "t".into()).unwrap());
     app.doc.collab.locks.request(0, 1, 1, 92, "乙", 0);
     app.sel = (0, 0);
@@ -6515,7 +6498,7 @@ fn whole_cell_replace_spares_longer_text_and_formula_replace_keeps_formula() {
     assert_eq!(app.wb.sheet(0).value(0, 1), sheetcore::model::Value::Text("xabc".into()), "xabc 不能被改");
     assert!(app.status.contains("找到 1 处，替换 1 处"), "{}", app.status);
 
-    let mut cell = Cell { value: sheetcore::model::Value::Number(3.0), formula: Some("=SUM(A1:A2)".into()) };
+    let cell = Cell { value: sheetcore::model::Value::Number(3.0), formula: Some("=SUM(A1:A2)".into()) };
     app.wb.sheet_mut(0).set(0, 2, cell.clone());
     app.find = FindState { open: true, tab: 1, find: "A1".into(), replace: "B1".into(), whole_cell: false, in_formula: true, ..Default::default() };
     app.sel = (0, 2);
@@ -11751,7 +11734,7 @@ fn run_frame(
         egui::vec2(900.0, 700.0),
     ));
     raw.events = events;
-    ctx.run(raw, |ctx| {
+    let _ = ctx.run(raw, |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| {
             let r = ui.add(egui::Button::new("背景按钮"));
             if grab && ctx.memory(|m| m.focused()).is_none() {
@@ -11970,7 +11953,7 @@ fn walk_shapes(
 
 #[test]
 fn five_interaction_states_are_visually_distinct() {
-    use egui::{Color32, Event, PointerButton, Pos2, Rect, pos2, vec2};
+    use egui::{Color32, Event, PointerButton, Rect, pos2, vec2};
 
     #[derive(Default)]
     struct Snap {
@@ -12932,7 +12915,7 @@ fn tabbing_into_scrolled_dialog_scrolls_the_focused_button_into_view() {
             egui::vec2(800.0, 600.0),
         ));
         raw.events = events;
-        ctx.run(raw, |ctx| {
+        let _ = ctx.run(raw, |ctx| {
             ui_kit::window(ctx, "长对话框", 360.0)
                 .default_size([360.0, 200.0])
                 .open(open)

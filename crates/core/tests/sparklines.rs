@@ -1,6 +1,5 @@
 //! 迷你图读写：基线文件由本机 Excel 365 生成（三种类型 + 一个双迷你图组）。
 
-use sheetcore::model::Workbook;
 use sheetcore::sparkline::{EmptyAs, SparkKind};
 
 fn base() -> std::path::PathBuf {

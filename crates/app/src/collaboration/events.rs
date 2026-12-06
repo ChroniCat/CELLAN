@@ -1923,7 +1923,7 @@ mod ux_safety_collab_tests {
 
     #[test]
     fn remote_structural_warns_only_when_local_undo_stack_was_cleared() {
-        let mut env = crate::test_env::TestEnv::new("ux-safety-remote-undo-clear");
+        let env = crate::test_env::TestEnv::new("ux-safety-remote-undo-clear");
         env.sc("SC_HOST_ADDR", "127.0.0.1");
         let ctx = egui::Context::default();
         let mut host = SheetApp::new_with_context(&ctx, None);

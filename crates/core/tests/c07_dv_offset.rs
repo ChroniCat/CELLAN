@@ -17,7 +17,7 @@ fn dv(f1: &str) -> DataValidation {
 
 #[test]
 fn offset_lists_keep_excel_semantics_after_a_roundtrip() {
-    let mut wb = sheetcore::xlsx::load(&fixture()).expect("加载 OFFSET 夹具");
+    let wb = sheetcore::xlsx::load(&fixture()).expect("加载 OFFSET 夹具");
     assert_eq!(wb.sheets.len(), 2);
 
     let three = vec!["甲".to_string(), "乙".to_string(), "丙".to_string()];

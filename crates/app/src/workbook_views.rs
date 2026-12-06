@@ -1,5 +1,5 @@
 use crate::{SheetApp, TabSlot};
-use eframe::egui::{self, Color32, Pos2, Rect, Sense, Vec2};
+use eframe::egui::{self, Pos2, Rect, Sense, Vec2};
 use sheetcore::model::{Sheet, Workbook, cell_name};
 
 pub(crate) struct WorkbookWindow {

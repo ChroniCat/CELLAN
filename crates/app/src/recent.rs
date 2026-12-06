@@ -183,7 +183,7 @@ pub fn touch(path: &Path) {
 pub fn toggle_pin(path: &Path) -> bool {
     let _guard = RECENT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut list = load_entries_unlocked();
-    let mut now_pinned = false;
+    let now_pinned;
     if let Some(pos) = list.iter().position(|e| same(&e.path, path)) {
         let mut entry = list.remove(pos);
         entry.pinned = !entry.pinned;

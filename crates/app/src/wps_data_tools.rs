@@ -464,7 +464,7 @@ impl SheetApp {
                         crate::ui_kit::autofocus(ui, &resp);
                     }
                 } else {
-                    let mut select =
+                    let select =
                         |ui: &mut egui::Ui, label: &str, id: &mut u64, col: &mut u32| {
                             let current = visible.iter().find(|(i, _)| i == id).map_or("", |v| v.1);
                             ui.horizontal(|ui| {

@@ -12,7 +12,7 @@ use eframe::egui::{self, Color32, RichText};
 use sheetcore::cell_name;
 use sheetcore::cf::{CfKind, CfOp, Cfvo, CfvoKind};
 use sheetcore::charts::ChartKind;
-use sheetcore::model::{Cell, CellRef, Value, Workbook};
+use sheetcore::model::{Cell, Value, Workbook};
 use sheetcore::style::BorderSide;
 
 use crate::{col_label, ui_kit, Clip, LastPasteState, SheetApp};
@@ -960,6 +960,8 @@ impl SheetApp {
         self.clipboard.clip_seq = None;
         self.clipboard.clip_seq_pending_sync = false;
         self.clipboard.clip_copied_at = None;
+        #[cfg(test)]
+        assert_eq!(rgba.len(), w as usize * h as usize * 4, "剪贴板图片必须是完整的 RGBA 缓冲区");
         #[cfg(not(test))]
         {
             let img = arboard::ImageData {

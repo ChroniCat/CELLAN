@@ -5,7 +5,7 @@
 use crate::model::Workbook;
 use anyhow::{Context, Result, ensure};
 use quick_xml::{Reader, Writer, events::{BytesStart, BytesText, Event}};
-use std::{collections::{HashMap, HashSet}, io::{Read, Write}, path::{Path, PathBuf}};
+use std::{collections::{HashMap, HashSet}, io::Write, path::{Path, PathBuf}};
 
 pub(super) struct PreparedBase {
     pub path: PathBuf,

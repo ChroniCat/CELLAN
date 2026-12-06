@@ -3752,7 +3752,7 @@ impl Dlg {
     }
 
     pub fn show<R>(
-        mut self,
+        self,
         ctx: &egui::Context,
         add: impl FnOnce(&mut egui::Ui) -> R,
     ) -> Option<egui::InnerResponse<R>> {
@@ -3917,7 +3917,7 @@ impl Dlg {
                             pos += tresp.drag_delta();
                         }
                         // 内容（20px 左右呼吸边距，26px 舒适控件高度）
-                        let body = egui::Frame::none().inner_margin(egui::Margin {
+                        let body = egui::Frame::NONE.inner_margin(egui::Margin {
                             left: 20,
                             right: 20,
                             top: 16,
