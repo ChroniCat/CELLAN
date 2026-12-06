@@ -13950,7 +13950,7 @@ fn gap10_palette_cmdusage_toggles_and_mini_toolbar_aliases() {
     app.ribbon_action("FontShrink", &ctx);
     assert!((app.current_style().size - sz0).abs() < 0.01);
 
-    // 5) 7 套内置财务模板就绪
+    // 5) 7 套内置通用模板就绪
     assert_eq!(crate::templates::ALL.len(), 7);
 }
 

@@ -1225,7 +1225,7 @@ pub(crate) mod tests {
                 "获取数据",
                 "排序和筛选",
                 "数据工具",
-                "财务与批处理",
+                "批处理工具",
                 "模拟分析",
                 "预测",
                 "分级显示",
@@ -1255,7 +1255,7 @@ pub(crate) mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(wps_menu_labels, ["多表与批处理", "财务与脱敏"]);
+        assert_eq!(wps_menu_labels, ["多表与批处理", "转换与脱敏"]);
 
         // 中档屏宽下「条件格式」保持完整 4 字，不截断为「条件」
         assert_eq!(mid_short_label("条件格式"), Some("条件格式"));
@@ -1267,6 +1267,9 @@ pub(crate) mod tests {
         assert!(!xml.contains("宿主已离线"));
         assert!(!xml.contains("修订与审计"));
         assert!(!xml.contains("修订记录"));
+        assert!(!xml.contains("财务与批处理"));
+        assert!(!xml.contains("财务与脱敏"));
+        assert!(!xml.contains("财务瀑布图"));
         let review = r.tabs.iter().find(|t| t.id == "TabReview").expect("TabReview");
         assert!(review.groups.iter().any(|g| g.id == "GroupChanges" && g.label == "编辑审计"));
         let view = r.tabs.iter().find(|t| t.id == "TabView").expect("TabView");

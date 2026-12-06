@@ -68,7 +68,7 @@ impl ChartKind {
             ChartKind::Bubble => "气泡图",
             ChartKind::Radar => "雷达图",
             ChartKind::Combo => "组合图",
-            ChartKind::Waterfall => "财务瀑布图",
+            ChartKind::Waterfall => "瀑布图",
             ChartKind::Funnel => "转化漏斗图",
             ChartKind::Treemap => "矩形树图",
             ChartKind::Histogram => "直方图",
@@ -98,7 +98,7 @@ impl ChartKind {
             | ChartKind::Histogram
             | ChartKind::BoxWhisker
             | ChartKind::Radar => "统计与相关",
-            ChartKind::Waterfall | ChartKind::Combo | ChartKind::Unknown => "财务与组合",
+            ChartKind::Waterfall | ChartKind::Combo | ChartKind::Unknown => "组合与瀑布",
         }
     }
 

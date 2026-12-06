@@ -1,4 +1,4 @@
-//! 批注管理侧边栏、财务常用语模板、批量操作与「批注汇总」工作表导出（第二期 P2/P3）。
+//! 批注管理侧边栏、审阅常用语模板、批量操作与「批注汇总」工作表导出（第二期 P2/P3）。
 
 use crate::{SheetApp, cell_name, ui_icons::Icon, ui_kit};
 use eframe::egui::{self, Color32, Rect, Sense, Stroke, Vec2};
@@ -6,14 +6,14 @@ use sheetcore::model::{Cell, CellRef, Sheet, Value};
 use sheetcore::notes::{Note, ThreadEntry, ThreadedComment, new_ooxml_guid};
 use std::path::PathBuf;
 
-/// 内置高频财务审阅常用语（一键插入批注，支持用户扩展自定义常用语）
+/// 内置高频审阅常用语（一键插入批注，支持用户扩展自定义常用语）
 pub(crate) const BUILTIN_COMMENT_PHRASES: &[&str] = &[
     "已核对无误",
-    "待补充发票/凭证",
-    "金额差异待核查",
-    "跨期调整待确认",
-    "请业务确认口径",
-    "已回款核销",
+    "数据待确认",
+    "待补充说明",
+    "数值有差异，请核查",
+    "口径待确认",
+    "已处理完成",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]

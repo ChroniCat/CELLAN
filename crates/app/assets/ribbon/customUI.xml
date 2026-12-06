@@ -581,7 +581,7 @@
               <button id="ChartAreaStackItem" label="堆积面积图" imageMso="Chart" onAction="AreaStackedChart"/>
               <button id="ChartComboItem" label="组合图（双轴柱+线）" imageMso="Chart" onAction="ComboChart"/>
               <menuSeparator id="ChartSepFin"/>
-              <button id="ChartWaterfallItem" label="财务瀑布图（损益桥）" imageMso="Chart" onAction="WaterfallChart"/>
+              <button id="ChartWaterfallItem" label="瀑布图（增减拆解）" imageMso="Chart" onAction="WaterfallChart"/>
               <button id="ChartFunnelItem" label="转化漏斗图" imageMso="Chart" onAction="FunnelChart"/>
               <button id="ChartTreemapItem" label="矩形树图" imageMso="Chart" onAction="TreemapChart"/>
               <button id="ChartPieItem" label="饼图" imageMso="Chart" onAction="PieChart"/>
@@ -900,11 +900,11 @@
             <button id="CFManager" label="条件格式" imageMso="Cf" onAction="CFManager" sizeString="86"/>
           </box>
         </group>
-        <group id="GroupWpsData" label="财务与批处理">
-          <menu id="WpsDataMenu" label="多表与批处理" imageMso="Table" size="large" screentip="合并/拆分多表、对账、工作表批量管理、文本与数值批处理及单元格图片">
+        <group id="GroupWpsData" label="批处理工具">
+          <menu id="WpsDataMenu" label="多表与批处理" imageMso="Table" size="large" screentip="合并/拆分多表、核对、工作表批量管理、文本与数值批处理及单元格图片">
             <button id="MergeTables" label="合并多表…" onAction="MergeTables"/>
             <button id="SplitTable" label="按列拆分…" onAction="SplitTable"/>
-            <button id="ReconcileTables" label="两表对账…" onAction="ReconcileTables"/>
+            <button id="ReconcileTables" label="两表核对…" onAction="ReconcileTables"/>
             <button id="SheetDirectory" label="生成超链接目录" onAction="SheetDirectory"/>
             <button id="ManageWorksheets" label="批量管理工作表…" onAction="ManageWorksheets"/>
             <menuSeparator id="WpsDataSepTrim"/>
@@ -919,7 +919,7 @@
             <button id="InsertCellImage" label="嵌入本地图片到单元格…" onAction="InsertCellImage"/>
             <button id="LoadImageLinks" label="允许本工作簿加载 IMAGE 网络图片" onAction="LoadImageLinks"/>
           </menu>
-          <menu id="WpsFinanceMenu" label="财务与脱敏" imageMso="Currency" size="large" screentip="人民币大写、身份证提取与校验、手机号与银行卡号脱敏">
+          <menu id="WpsFinanceMenu" label="转换与脱敏" imageMso="Currency" size="large" screentip="人民币大写、身份证提取与校验、手机号与银行卡号脱敏">
             <button id="RmbText" label="金额转人民币大写文本" onAction="RmbText"/>
             <menuSeparator id="WpsFinanceSepId"/>
             <button id="IdBirthday" label="身份证提取出生日期" onAction="IdBirthday"/>

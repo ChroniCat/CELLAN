@@ -710,7 +710,7 @@ pub(crate) fn show_note_dialog(
                 })
                 .inner;
 
-            // 快捷时间戳与高频财务常用语芯片条
+            // 快捷时间戳与高频审阅常用语芯片条
             ui.add_space(3.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
@@ -771,7 +771,7 @@ pub(crate) fn show_note_dialog(
                         ui.add(
                             egui::TextEdit::singleline(&mut ui_ctx.comments_panel.new_phrase_buf)
                                 .desired_width(f32::INFINITY)
-                                .hint_text("添加自定义财务常用语…"),
+                                .hint_text("添加自定义常用语…"),
                         );
                     });
                 });
