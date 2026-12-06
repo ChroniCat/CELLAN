@@ -2560,6 +2560,630 @@ impl CellStyles {
         }
     }
 
+    #[inline]
+    fn shared_uniform(
+        cache: &mut std::collections::HashMap<u16, Arc<StyleColumn>>,
+        id: u16,
+    ) -> Arc<StyleColumn> {
+        cache
+            .entry(id)
+            .or_insert_with(|| Arc::new(StyleColumn::Uniform(id)))
+            .clone()
+    }
+
+    #[inline]
+    fn finish_slab_from_buf(
+        rows: [u64; 4],
+        buf: &[u16],
+        uniform_cache: &mut std::collections::HashMap<u16, Arc<StyleColumn>>,
+    ) -> Option<Arc<StyleColumn>> {
+        if buf.is_empty() {
+            return None;
+        }
+        if rows == [u64::MAX; 4] && buf.iter().all(|&x| x == buf[0]) {
+            Some(Self::shared_uniform(uniform_cache, buf[0]))
+        } else {
+            Some(Arc::new(StyleColumn::Sparse {
+                rows,
+                ids: buf.to_vec(),
+            }))
+        }
+    }
+
+    /// Remap every existing explicit style entry inside `rect = (r1, c1, r2, c2)` directly at
+    /// page/slab level without allocating or sorting coordinate tuples.
+    ///
+    /// For each existing explicit style `old_id` at `(row, col)`:
+    /// - Computes `new_id = map_id(old_id)`.
+    /// - Keeps `Some(new_id)` if `new_id != 0 || col_keeps_zero(col) || (has_any_row_keeps_zero && row_keeps_zero(row))`,
+    ///   otherwise removes the explicit entry.
+    /// - Records every actually modified coordinate into `style_edits` via page bitmasks.
+    pub fn remap_existing_in_rect(
+        &mut self,
+        rect: (u32, u32, u32, u32),
+        mut map_id: impl FnMut(u16) -> u16,
+        col_keeps_zero: impl Fn(u32) -> bool,
+        row_keeps_zero: impl Fn(u32) -> bool,
+        has_any_row_keeps_zero: bool,
+        style_edits: &mut CellJournal,
+    ) -> bool {
+        let (r1, c1, r2, c2) = rect;
+        if r1 > r2 || c1 > c2 || self.len == 0 {
+            return false;
+        }
+        let p1 = r1 / PAGE_ROWS;
+        let p2 = r2 / PAGE_ROWS;
+        let hit_pages: Vec<u32> = self
+            .iter_pages_in(p1, p2)
+            .filter(|(_, page)| page.iter_nonempty_cols(c1, c2).next().is_some())
+            .map(|(pi, _)| pi)
+            .collect();
+        if hit_pages.is_empty() {
+            return false;
+        }
+        let mut uniform_cache: std::collections::HashMap<u16, Arc<StyleColumn>> =
+            std::collections::HashMap::new();
+        let mut updates: Vec<(u32, Option<Arc<StyleColumn>>, usize, [u64; 4])> = Vec::new();
+        let mut any_changed = false;
+
+        for pi in hit_pages {
+            let base = pi * PAGE_ROWS;
+            let lo = r1.saturating_sub(base);
+            let hi = (r2 - base).min(PAGE_ROWS - 1);
+            let full_page = lo == 0 && hi == PAGE_ROWS - 1;
+            let range_mask = if full_page {
+                [u64::MAX; 4]
+            } else {
+                row_range_mask(lo, hi)
+            };
+            updates.clear();
+            {
+                let Some(page) = self.page(pi) else {
+                    continue;
+                };
+                for (col, slab) in page.cols.iter_entries_in(c1, c2) {
+                    let col_zero = col_keeps_zero(col);
+                    match slab.as_ref() {
+                        StyleColumn::Uniform(old_id_ref) => {
+                            let old_id = *old_id_ref;
+                            let new_id = map_id(old_id);
+                            if new_id != 0 || col_zero {
+                                if new_id == old_id {
+                                    continue;
+                                }
+                                let next = if full_page {
+                                    Some(Self::shared_uniform(&mut uniform_cache, new_id))
+                                } else {
+                                    let mut ids = vec![old_id; PAGE_ROWS as usize];
+                                    ids[lo as usize..=hi as usize].fill(new_id);
+                                    Some(Arc::new(StyleColumn::Sparse {
+                                        rows: [u64::MAX; 4],
+                                        ids,
+                                    }))
+                                };
+                                updates.push((col, next, PAGE_ROWS as usize, range_mask));
+                            } else if !has_any_row_keeps_zero {
+                                let next = if full_page {
+                                    None
+                                } else {
+                                    let kept_rows = [
+                                        !range_mask[0],
+                                        !range_mask[1],
+                                        !range_mask[2],
+                                        !range_mask[3],
+                                    ];
+                                    let kept = PAGE_ROWS as usize - (hi - lo + 1) as usize;
+                                    Some(Arc::new(StyleColumn::Sparse {
+                                        rows: kept_rows,
+                                        ids: vec![old_id; kept],
+                                    }))
+                                };
+                                updates.push((col, next, PAGE_ROWS as usize, range_mask));
+                            } else {
+                                let mut new_rows = [u64::MAX; 4];
+                                let mut buf = [0u16; PAGE_ROWS as usize];
+                                let mut n = 0usize;
+                                let mut changed = [0u64; 4];
+                                for ro in 0..PAGE_ROWS {
+                                    if ro < lo || ro > hi {
+                                        buf[n] = old_id;
+                                        n += 1;
+                                    } else if row_keeps_zero(base + ro) {
+                                        buf[n] = 0;
+                                        n += 1;
+                                        if old_id != 0 {
+                                            changed[(ro / 64) as usize] |= 1u64 << (ro % 64);
+                                        }
+                                    } else {
+                                        let w = (ro / 64) as usize;
+                                        let bit = 1u64 << (ro % 64);
+                                        new_rows[w] &= !bit;
+                                        changed[w] |= bit;
+                                    }
+                                }
+                                if changed != [0; 4] {
+                                    let next = Self::finish_slab_from_buf(
+                                        new_rows,
+                                        &buf[..n],
+                                        &mut uniform_cache,
+                                    );
+                                    updates.push((col, next, PAGE_ROWS as usize, changed));
+                                }
+                            }
+                        }
+                        StyleColumn::Sparse { rows, ids } => {
+                            if (rows[0] & range_mask[0]) == 0
+                                && (rows[1] & range_mask[1]) == 0
+                                && (rows[2] & range_mask[2]) == 0
+                                && (rows[3] & range_mask[3]) == 0
+                            {
+                                continue;
+                            }
+                            let mut new_rows = *rows;
+                            let mut buf = [0u16; PAGE_ROWS as usize];
+                            let mut n = 0usize;
+                            let mut changed = [0u64; 4];
+                            let mut idx = 0usize;
+                            for w in 0..4usize {
+                                let mut bits = rows[w];
+                                let rmask = range_mask[w];
+                                while bits != 0 {
+                                    let tz = bits.trailing_zeros();
+                                    let bit = 1u64 << tz;
+                                    bits &= bits - 1;
+                                    let old_id = ids[idx];
+                                    idx += 1;
+                                    if (rmask & bit) == 0 {
+                                        buf[n] = old_id;
+                                        n += 1;
+                                    } else {
+                                        let new_id = map_id(old_id);
+                                        let keep = new_id != 0
+                                            || col_zero
+                                            || (has_any_row_keeps_zero
+                                                && row_keeps_zero(base + w as u32 * 64 + tz));
+                                        if keep {
+                                            buf[n] = new_id;
+                                            n += 1;
+                                            if new_id != old_id {
+                                                changed[w] |= bit;
+                                            }
+                                        } else {
+                                            new_rows[w] &= !bit;
+                                            changed[w] |= bit;
+                                        }
+                                    }
+                                }
+                            }
+                            if changed != [0; 4] {
+                                let next = Self::finish_slab_from_buf(
+                                    new_rows,
+                                    &buf[..n],
+                                    &mut uniform_cache,
+                                );
+                                updates.push((col, next, ids.len(), changed));
+                            }
+                        }
+                    }
+                }
+            }
+            if updates.is_empty() {
+                continue;
+            }
+            any_changed = true;
+            let mut delta = 0isize;
+            let page_empty = if let Some(page) = self.page_mut_existing(pi) {
+                for (col, next_opt, old_len, changed) in updates.drain(..) {
+                    style_edits.or_page_mask(pi, col, changed);
+                    match next_opt {
+                        Some(next) => {
+                            let new_len = next.len();
+                            page.set_col(col, next);
+                            delta += new_len as isize - old_len as isize;
+                        }
+                        None => {
+                            page.remove_col(col);
+                            delta -= old_len as isize;
+                        }
+                    }
+                }
+                page.is_empty()
+            } else {
+                false
+            };
+            self.len = (self.len as isize + delta) as usize;
+            if page_empty {
+                self.remove_page(pi);
+            }
+        }
+        if any_changed {
+            self.version.advance();
+        }
+        any_changed
+    }
+
+    /// Remap EVERY cell in `rect = (r1, c1, r2, c2)` directly at page/slab level, combining
+    /// explicit styles in `self`, inherited `row_styles`, inherited `col_styles`, and default `0`.
+    ///
+    /// Semantically equivalent to running, for every `(r, c)` in `rect`:
+    ///   `let old = style_of(r, c); let new = map_id(old); if new != old { set_style(r, c, new); }`
+    /// while avoiding 1M+ tuple allocations, sorting, and redundant overwrites.
+    pub fn remap_rect_with_defaults(
+        &mut self,
+        rect: (u32, u32, u32, u32),
+        row_styles: &crate::model::CellMetadata<u32, u16>,
+        col_styles: &crate::model::CellMetadata<u32, u16>,
+        mut map_id: impl FnMut(u16) -> u16,
+        style_edits: &mut CellJournal,
+    ) -> bool {
+        let (r1, c1, r2, c2) = rect;
+        if r1 > r2 || c1 > c2 {
+            return false;
+        }
+        let default_new = map_id(0);
+        let mut page_row_styles: BTreeMap<u32, Vec<(u32, u16, u16)>> = BTreeMap::new();
+        if !row_styles.is_empty() {
+            for (&r, &rid) in row_styles.iter() {
+                if r >= r1 && r <= r2 {
+                    let new_rid = map_id(rid);
+                    page_row_styles
+                        .entry(r / PAGE_ROWS)
+                        .or_default()
+                        .push((r % PAGE_ROWS, rid, new_rid));
+                }
+            }
+        }
+        let mut changed_col_styles: Vec<u32> = Vec::new();
+        let mut col_style_mapped: std::collections::HashMap<u32, (u16, u16)> =
+            std::collections::HashMap::new();
+        if !col_styles.is_empty() {
+            for (&c, &cid) in col_styles.iter() {
+                if c >= c1 && c <= c2 {
+                    let new_cid = map_id(cid);
+                    col_style_mapped.insert(c, (cid, new_cid));
+                    if new_cid != cid {
+                        changed_col_styles.push(c);
+                    }
+                }
+            }
+            changed_col_styles.sort_unstable();
+        }
+        let any_col_missing_changes = default_new != 0 || !changed_col_styles.is_empty();
+        if !any_col_missing_changes && page_row_styles.is_empty() {
+            let has_rows = !row_styles.is_empty();
+            return self.remap_existing_in_rect(
+                rect,
+                map_id,
+                |c| col_styles.contains_key(&c),
+                |r| row_styles.contains_key(&r),
+                has_rows,
+                style_edits,
+            );
+        }
+
+        let first_p = r1 / PAGE_ROWS;
+        let last_p = r2 / PAGE_ROWS;
+        let pages_to_visit: Vec<u32> = if any_col_missing_changes {
+            (first_p..=last_p).collect()
+        } else {
+            let mut ps: Vec<u32> = self
+                .iter_pages_in(first_p, last_p)
+                .filter(|(_, p)| p.iter_nonempty_cols(c1, c2).next().is_some())
+                .map(|(pi, _)| pi)
+                .chain(page_row_styles.keys().copied())
+                .collect();
+            ps.sort_unstable();
+            ps.dedup();
+            ps
+        };
+
+        let mut uniform_cache: std::collections::HashMap<u16, Arc<StyleColumn>> =
+            std::collections::HashMap::new();
+        let mut updates: Vec<(u32, Option<Arc<StyleColumn>>, usize, [u64; 4])> = Vec::new();
+        let mut page_cols_buf: Vec<u32> = Vec::new();
+        let mut any_changed = false;
+
+        for pi in pages_to_visit {
+            let base = pi * PAGE_ROWS;
+            let lo = r1.saturating_sub(base);
+            let hi = (r2 - base).min(PAGE_ROWS - 1);
+            let full_page = lo == 0 && hi == PAGE_ROWS - 1;
+            let range_mask = if full_page {
+                [u64::MAX; 4]
+            } else {
+                row_range_mask(lo, hi)
+            };
+            let page_rows_opt = page_row_styles.get(&pi);
+            let visit_all_cols = default_new != 0
+                || page_rows_opt.is_some_and(|rs| rs.iter().any(|&(_, old_r, new_r)| old_r != new_r));
+
+            updates.clear();
+            {
+                let page_opt = self.page(pi);
+                if !visit_all_cols {
+                    page_cols_buf.clear();
+                    if let Some(page) = page_opt {
+                        page_cols_buf.extend(page.iter_nonempty_cols(c1, c2));
+                    }
+                    page_cols_buf.extend_from_slice(&changed_col_styles);
+                    page_cols_buf.sort_unstable();
+                    page_cols_buf.dedup();
+                }
+
+                let mut process_col = |col: u32| {
+                    let existing = page_opt.and_then(|p| p.get_col(col));
+                    let (old_col_id, new_col_id, has_col) = match col_style_mapped.get(&col) {
+                        Some(&(old_c, new_c)) => (old_c, new_c, true),
+                        None => (0, default_new, false),
+                    };
+
+                    if let Some(row_entries) = page_rows_opt {
+                        let mut row_inh = [(old_col_id, new_col_id, has_col); PAGE_ROWS as usize];
+                        for &(ro, old_r, new_r) in row_entries {
+                            row_inh[ro as usize] = (old_r, new_r, true);
+                        }
+                        let old_len = existing.map_or(0, |s| s.len());
+                        let mut new_rows = [0u64; 4];
+                        let mut buf = [0u16; PAGE_ROWS as usize];
+                        let mut n = 0usize;
+                        let mut changed = [0u64; 4];
+                        let mut sparse_idx = 0usize;
+                        for ro in 0..PAGE_ROWS {
+                            let w = (ro / 64) as usize;
+                            let bit = 1u64 << (ro % 64);
+                            let old_opt = match existing.map(Arc::as_ref) {
+                                None => None,
+                                Some(StyleColumn::Uniform(id)) => Some(*id),
+                                Some(StyleColumn::Sparse { rows, ids }) => {
+                                    if (rows[w] & bit) != 0 {
+                                        let v = ids[sparse_idx];
+                                        sparse_idx += 1;
+                                        Some(v)
+                                    } else {
+                                        None
+                                    }
+                                }
+                            };
+                            let target_opt = if ro < lo || ro > hi {
+                                old_opt
+                            } else if let Some(old_id) = old_opt {
+                                let new_id = map_id(old_id);
+                                let has_axis = row_inh[ro as usize].2;
+                                (new_id != 0 || has_axis).then_some(new_id)
+                            } else {
+                                let (old_inh, new_inh, _) = row_inh[ro as usize];
+                                (new_inh != old_inh).then_some(new_inh)
+                            };
+                            if target_opt != old_opt {
+                                changed[w] |= bit;
+                            }
+                            if let Some(id) = target_opt {
+                                new_rows[w] |= bit;
+                                buf[n] = id;
+                                n += 1;
+                            }
+                        }
+                        if changed != [0; 4] {
+                            let next = Self::finish_slab_from_buf(
+                                new_rows,
+                                &buf[..n],
+                                &mut uniform_cache,
+                            );
+                            updates.push((col, next, old_len, changed));
+                        }
+                        return;
+                    }
+
+                    // Fast path: no row_styles intersect this page.
+                    match existing.map(Arc::as_ref) {
+                        None => {
+                            if new_col_id == old_col_id {
+                                return;
+                            }
+                            let next = if full_page {
+                                Some(Self::shared_uniform(&mut uniform_cache, new_col_id))
+                            } else {
+                                Some(Arc::new(StyleColumn::Sparse {
+                                    rows: range_mask,
+                                    ids: vec![new_col_id; (hi - lo + 1) as usize],
+                                }))
+                            };
+                            updates.push((col, next, 0, range_mask));
+                        }
+                        Some(StyleColumn::Uniform(old_id_ref)) => {
+                            let old_id = *old_id_ref;
+                            let new_id = map_id(old_id);
+                            if new_id == old_id && (old_id != 0 || has_col) {
+                                return;
+                            }
+                            let next = if new_id == 0 && !has_col {
+                                if full_page {
+                                    None
+                                } else {
+                                    let kept_rows = [
+                                        !range_mask[0],
+                                        !range_mask[1],
+                                        !range_mask[2],
+                                        !range_mask[3],
+                                    ];
+                                    let kept = PAGE_ROWS as usize - (hi - lo + 1) as usize;
+                                    Some(Arc::new(StyleColumn::Sparse {
+                                        rows: kept_rows,
+                                        ids: vec![old_id; kept],
+                                    }))
+                                }
+                            } else if full_page {
+                                Some(Self::shared_uniform(&mut uniform_cache, new_id))
+                            } else {
+                                let mut ids = vec![old_id; PAGE_ROWS as usize];
+                                ids[lo as usize..=hi as usize].fill(new_id);
+                                Some(Arc::new(StyleColumn::Sparse {
+                                    rows: [u64::MAX; 4],
+                                    ids,
+                                }))
+                            };
+                            updates.push((col, next, PAGE_ROWS as usize, range_mask));
+                        }
+                        Some(StyleColumn::Sparse { rows, ids }) => {
+                            if new_col_id == old_col_id {
+                                if (rows[0] & range_mask[0]) == 0
+                                    && (rows[1] & range_mask[1]) == 0
+                                    && (rows[2] & range_mask[2]) == 0
+                                    && (rows[3] & range_mask[3]) == 0
+                                {
+                                    return;
+                                }
+                                let mut new_rows = *rows;
+                                let mut buf = [0u16; PAGE_ROWS as usize];
+                                let mut n = 0usize;
+                                let mut changed = [0u64; 4];
+                                let mut idx = 0usize;
+                                for w in 0..4usize {
+                                    let mut bits = rows[w];
+                                    let rmask = range_mask[w];
+                                    while bits != 0 {
+                                        let tz = bits.trailing_zeros();
+                                        let bit = 1u64 << tz;
+                                        bits &= bits - 1;
+                                        let old_id = ids[idx];
+                                        idx += 1;
+                                        if (rmask & bit) == 0 {
+                                            buf[n] = old_id;
+                                            n += 1;
+                                        } else {
+                                            let new_id = map_id(old_id);
+                                            if new_id != 0 || has_col {
+                                                buf[n] = new_id;
+                                                n += 1;
+                                                if new_id != old_id {
+                                                    changed[w] |= bit;
+                                                }
+                                            } else {
+                                                new_rows[w] &= !bit;
+                                                changed[w] |= bit;
+                                            }
+                                        }
+                                    }
+                                }
+                                if changed != [0; 4] {
+                                    let next = Self::finish_slab_from_buf(
+                                        new_rows,
+                                        &buf[..n],
+                                        &mut uniform_cache,
+                                    );
+                                    updates.push((col, next, ids.len(), changed));
+                                }
+                            } else {
+                                let mut new_rows = [0u64; 4];
+                                let mut buf = [0u16; PAGE_ROWS as usize];
+                                let mut n = 0usize;
+                                let mut changed = [0u64; 4];
+                                let mut idx = 0usize;
+                                for w in 0..4usize {
+                                    let rbits = rows[w];
+                                    let rmask = range_mask[w];
+                                    let mut union = rbits | rmask;
+                                    while union != 0 {
+                                        let tz = union.trailing_zeros();
+                                        let bit = 1u64 << tz;
+                                        union &= union - 1;
+                                        let has_old = (rbits & bit) != 0;
+                                        let in_rect = (rmask & bit) != 0;
+                                        if has_old && !in_rect {
+                                            buf[n] = ids[idx];
+                                            n += 1;
+                                            idx += 1;
+                                            new_rows[w] |= bit;
+                                        } else if has_old {
+                                            let old_id = ids[idx];
+                                            idx += 1;
+                                            let new_id = map_id(old_id);
+                                            if new_id != 0 || has_col {
+                                                buf[n] = new_id;
+                                                n += 1;
+                                                new_rows[w] |= bit;
+                                                if new_id != old_id {
+                                                    changed[w] |= bit;
+                                                }
+                                            } else {
+                                                changed[w] |= bit;
+                                            }
+                                        } else {
+                                            buf[n] = new_col_id;
+                                            n += 1;
+                                            new_rows[w] |= bit;
+                                            changed[w] |= bit;
+                                        }
+                                    }
+                                }
+                                if changed != [0; 4] {
+                                    let next = Self::finish_slab_from_buf(
+                                        new_rows,
+                                        &buf[..n],
+                                        &mut uniform_cache,
+                                    );
+                                    updates.push((col, next, ids.len(), changed));
+                                }
+                            }
+                        }
+                    }
+                };
+
+                if visit_all_cols {
+                    for col in c1..=c2 {
+                        process_col(col);
+                    }
+                } else {
+                    for &col in &page_cols_buf {
+                        process_col(col);
+                    }
+                }
+            }
+
+            if updates.is_empty() {
+                continue;
+            }
+            any_changed = true;
+            let has_insert = updates.iter().any(|(_, next, _, _)| next.is_some());
+            let mut delta = 0isize;
+            let page_empty = if has_insert {
+                let page = self.page_mut_or_insert(pi);
+                for (col, next_opt, old_len, changed) in updates.drain(..) {
+                    style_edits.or_page_mask(pi, col, changed);
+                    match next_opt {
+                        Some(next) => {
+                            let new_len = next.len();
+                            page.set_col(col, next);
+                            delta += new_len as isize - old_len as isize;
+                        }
+                        None => {
+                            page.remove_col(col);
+                            delta -= old_len as isize;
+                        }
+                    }
+                }
+                page.is_empty()
+            } else if let Some(page) = self.page_mut_existing(pi) {
+                for (col, _, old_len, changed) in updates.drain(..) {
+                    style_edits.or_page_mask(pi, col, changed);
+                    page.remove_col(col);
+                    delta -= old_len as isize;
+                }
+                page.is_empty()
+            } else {
+                false
+            };
+            self.len = (self.len as isize + delta) as usize;
+            if page_empty {
+                self.remove_page(pi);
+            }
+        }
+        if any_changed {
+            self.version.advance();
+        }
+        any_changed
+    }
+
     pub fn payload_bytes(&self) -> usize {
         let mut seen_pages = std::collections::HashSet::new();
         let mut seen_cols = std::collections::HashSet::new();
@@ -9871,5 +10495,148 @@ mod wave5_storage_tests {
         assert_eq!(styles.get(&CellRef::new(272 + 5, 0)), Some(&7)); // 272 = 16 * 17
         assert_eq!(styles.get(&CellRef::new(517, 1)), Some(&9));
         assert_eq!(styles.get(&CellRef::new(1028, 1)), Some(&9));
+    }
+
+    #[test]
+    fn slab_remap_rect_and_existing_match_cell_by_cell_across_uniform_sparse_and_axes() {
+        use crate::model::{Sheet, StyleRemapCache};
+        use crate::style::{CellStyle, StyleTable};
+
+        let mut styles_tbl = StyleTable::new();
+        let bold_id = styles_tbl.intern(CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        let italic_id = styles_tbl.intern(CellStyle {
+            italic: true,
+            ..Default::default()
+        });
+        let red_bold_id = styles_tbl.intern(CellStyle {
+            bold: true,
+            fill: Some([255, 0, 0]),
+            ..Default::default()
+        });
+        let col_id = styles_tbl.intern(CellStyle {
+            fill: Some([0, 200, 0]),
+            ..Default::default()
+        });
+        let row_id = styles_tbl.intern(CellStyle {
+            fill: Some([0, 0, 200]),
+            ..Default::default()
+        });
+
+        let build_sheet = || {
+            let mut sh = Sheet::new("Remap");
+            sh.set_col_style(1, col_id);
+            sh.set_col_style(300, col_id); // Sparse PageCols (>= 256)
+            sh.set_row_style(5, row_id);
+            sh.set_row_style(260, row_id);
+            // Uniform full pages on col 0 (pages 0..=1) and col 300 (page 1)
+            sh.set_style_rect(0, 0, 511, 0, bold_id);
+            sh.set_style_rect(256, 300, 511, 300, italic_id);
+            // Sparse entries across pages 0..=2 including explicit 0 overriding col/row defaults
+            sh.set_style(10, 1, 0);
+            sh.set_style(5, 2, 0);
+            sh.set_style(255, 2, red_bold_id);
+            sh.set_style(256, 2, italic_id);
+            sh.set_style(520, 1, bold_id);
+            sh.set_style(520, 300, red_bold_id);
+            sh.style_edits.clear();
+            sh
+        };
+
+        // 1) Test `remap_style_rect` against cell-by-cell reference on partial + full pages.
+        let mut fast = build_sheet();
+        let mut ref_sh = build_sheet();
+        let mut ref_tbl = styles_tbl.clone();
+        let mut fast_tbl = styles_tbl.clone();
+
+        let rect = (3u32, 0u32, 522u32, 302u32);
+        fn apply_pair(
+            rect: (u32, u32, u32, u32),
+            fast: &mut Sheet,
+            fast_tbl: &mut StyleTable,
+            ref_sh: &mut Sheet,
+            ref_tbl: &mut StyleTable,
+            mut f: impl FnMut(&mut CellStyle),
+        ) {
+            let mut cache = StyleRemapCache::new(fast_tbl);
+            fast.remap_style_rect(rect.0, rect.1, rect.2, rect.3, |old| {
+                cache.map(fast_tbl, old, &mut f)
+            });
+            for r in rect.0..=rect.2 {
+                for c in [0u32, 1, 2, 3, 299, 300, 301, 302] {
+                    let old = ref_sh.style_of(r, c);
+                    let mut st = ref_tbl.get(old).clone();
+                    f(&mut st);
+                    let new_id = ref_tbl.intern_derived(old, st);
+                    if new_id != old {
+                        ref_sh.set_style(r, c, new_id);
+                    }
+                }
+            }
+            for r in 0..=525u32 {
+                for c in [0u32, 1, 2, 3, 299, 300, 301, 302] {
+                    assert_eq!(
+                        fast_tbl.get(fast.style_of(r, c)),
+                        ref_tbl.get(ref_sh.style_of(r, c)),
+                        "effective style mismatch at ({r},{c})"
+                    );
+                    assert_eq!(
+                        fast.explicit_style_of(r, c).map(|id| fast_tbl.get(id)),
+                        ref_sh.explicit_style_of(r, c).map(|id| ref_tbl.get(id)),
+                        "explicit style mismatch at ({r},{c})"
+                    );
+                }
+            }
+            assert_eq!(fast.styles.len(), fast.styles.iter().count());
+        }
+
+        // Pass A: set underline = true (default_new != 0)
+        apply_pair(rect, &mut fast, &mut fast_tbl, &mut ref_sh, &mut ref_tbl, |s| {
+            s.underline = true;
+        });
+        // Verify full-page uniform compression stayed canonical
+        assert!(fast.styles.page_col(1, 0).unwrap().is_uniform());
+        // Pass B: idempotent re-apply (no-op) must not advance style version
+        let v_before = fast.styles.version.clone();
+        let mut cache = StyleRemapCache::new(&fast_tbl);
+        assert!(!fast.remap_style_rect(rect.0, rect.1, rect.2, rect.3, |old| {
+            cache.map(&mut fast_tbl, old, &mut |s| s.underline = true)
+        }));
+        assert_eq!(fast.styles.version, v_before);
+        // Pass C: clear underline & bold back toward default 0 (tests removals & axis zero-guards)
+        apply_pair(rect, &mut fast, &mut fast_tbl, &mut ref_sh, &mut ref_tbl, |s| {
+            s.underline = false;
+            s.bold = false;
+        });
+
+        // 2) Test `remap_existing_styles_in_rect` against cell-by-cell explicit remap.
+        let mut ex_fast = build_sheet();
+        let mut ex_ref = build_sheet();
+        let mut ex_fast_tbl = styles_tbl.clone();
+        let mut ex_ref_tbl = styles_tbl;
+        let ex_rect = (10u32, 0u32, 520u32, 300u32);
+        let mut ex_cache = StyleRemapCache::new(&ex_fast_tbl);
+        ex_fast.remap_existing_styles_in_rect(ex_rect.0, ex_rect.1, ex_rect.2, ex_rect.3, |old| {
+            ex_cache.map(&mut ex_fast_tbl, old, &mut |s| s.bold = false)
+        });
+        let keys: Vec<_> = ex_ref.styles.iter_rect(ex_rect).collect();
+        for (k, old) in keys {
+            let mut st = ex_ref_tbl.get(old).clone();
+            st.bold = false;
+            let new_id = ex_ref_tbl.intern_derived(old, st);
+            ex_ref.set_style(k.row, k.col, new_id);
+        }
+        assert_eq!(ex_fast.styles.len(), ex_fast.styles.iter().count());
+        for r in 0..=525u32 {
+            for c in [0u32, 1, 2, 300] {
+                assert_eq!(
+                    ex_fast.explicit_style_of(r, c).map(|id| ex_fast_tbl.get(id)),
+                    ex_ref.explicit_style_of(r, c).map(|id| ex_ref_tbl.get(id)),
+                    "remap_existing explicit mismatch at ({r},{c})"
+                );
+            }
+        }
     }
 }

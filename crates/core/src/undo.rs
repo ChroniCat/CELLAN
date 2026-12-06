@@ -370,6 +370,10 @@ pub struct Applied {
     /// Exact `(sheet, changed_cell_value_or_formula_journal)` populated by offline CoW fast-swap so
     /// undo/redo can run incremental recalculation instead of throwing away the dependency graph.
     pub recalc_journal: Option<(usize, crate::model::CellJournal)>,
+    /// True when this undo/redo step ONLY changed formatting (cell styles and/or row/col axis
+    /// styles), with no cell value, formula, spill, dynamic declaration, merge, annotation, or
+    /// structural changes. Callers can skip recalculation when `!wb.precision_as_displayed`.
+    pub style_only: bool,
 }
 
 /// Format-only coordinates for the next history replay. Reuse CoW masks for
@@ -1462,6 +1466,7 @@ impl PivotUndoEdit {
             merge_conflict: false,
             total_touched,
             recalc_journal: None,
+            style_only: false,
         }
     }
 }
@@ -1513,6 +1518,7 @@ impl ChartUndoEdit {
             merge_conflict: false,
             total_touched: 0,
             recalc_journal: None,
+            style_only: false,
         }
     }
 }
@@ -1653,6 +1659,7 @@ impl TxAction {
             merge_conflict: false,
             total_touched: 0,
             recalc_journal: None,
+            style_only: false,
         };
         if sheet_ids
             .iter()
@@ -1694,6 +1701,7 @@ impl TxAction {
         let mut touched = Vec::new();
         let mut style_changes = Vec::new();
         let mut touched_spilled = false;
+        let mut any_input_changed = false;
         let mut excluded = std::collections::HashSet::new();
         let mut applied_coords = std::collections::HashSet::new();
         let mut skipped_coords = std::collections::HashSet::new();
@@ -1745,6 +1753,9 @@ impl TxAction {
                 if live_spill || was_spill {
                     touched_spilled = true;
                 }
+                if crate::tx::delta_changes_input(d, was_spill) {
+                    any_input_changed = true;
+                }
                 d.replay_with_spill(sheet, true, was_spill.then_some(false), false, &mut style_changes);
                 applied_coords.insert((d.sheet, d.row, d.col));
                 touched.push((d.sheet, d.row, d.col));
@@ -1770,6 +1781,9 @@ impl TxAction {
                 }
                 if live_spill || was_spill {
                     touched_spilled = true;
+                }
+                if crate::tx::delta_changes_input(d, was_spill) {
+                    any_input_changed = true;
                 }
                 d.replay_with_spill(sheet, false, was_spill.then_some(true), was_inherited(d), &mut style_changes);
                 applied_coords.insert((d.sheet, d.row, d.col));
@@ -1853,6 +1867,7 @@ impl TxAction {
             });
         }
         let total_touched = touched.len();
+        let style_only = !any_input_changed && !touched_spilled && rich.is_empty();
         let applied = Applied {
             touched,
             style_changes,
@@ -1866,6 +1881,7 @@ impl TxAction {
             merge_conflict: false,
             total_touched,
             recalc_journal: None,
+            style_only,
         };
         Some((applied, !deltas.is_empty() || !rich.is_empty(), touched_spilled))
     }
@@ -1905,6 +1921,7 @@ impl TxAction {
             merge_conflict: false,
             total_touched,
             recalc_journal: None,
+            style_only: false,
         };
         Some((applied, !edit.is_empty(), syncs, needs_recalc))
     }
@@ -1934,6 +1951,7 @@ impl TxAction {
                         merge_conflict: false,
                         total_touched,
                         recalc_journal: None,
+                        style_only: false,
                     },
                     false,
                 ))
@@ -2087,6 +2105,7 @@ impl TxAction {
                         merge_conflict: false,
                         total_touched: 0,
                         recalc_journal: None,
+                        style_only: false,
                     },
                     false,
                 ))
@@ -2118,6 +2137,7 @@ impl TxAction {
                         merge_conflict: false,
                         total_touched: 0,
                         recalc_journal: None,
+                        style_only: false,
                     },
                     true,
                 ))
@@ -2783,6 +2803,9 @@ impl CowBatchAction {
             }
             rich_cell_bytes += rich_only_cells.capacity() * std::mem::size_of::<(CellRef, Cell)>();
         }
+        let has_any_style_change = !style_mask.is_empty()
+            || !row_style_deltas.is_empty()
+            || !col_style_deltas.is_empty();
         let (
             before_styles,
             after_styles,
@@ -2791,7 +2814,7 @@ impl CowBatchAction {
             before_col_styles,
             after_col_styles,
             forked_style_bytes,
-        ) = if style_mask.is_empty() {
+        ) = if !has_any_style_change {
             (
                 Default::default(),
                 Default::default(),
@@ -2802,15 +2825,32 @@ impl CowBatchAction {
                 0,
             )
         } else {
-            let bytes = before.styles.forked_payload_bytes(&after.styles);
+            let (bs, as_, cell_bytes) = if style_mask.is_empty() {
+                (Default::default(), Default::default(), 0)
+            } else {
+                (
+                    before.styles.clone(),
+                    after.styles.clone(),
+                    before.styles.forked_payload_bytes(&after.styles),
+                )
+            };
+            let axis_bytes = (if before.row_styles.ptr_eq(&after.row_styles) {
+                0
+            } else {
+                before.row_styles.len() * 16
+            }) + (if before.col_styles.ptr_eq(&after.col_styles) {
+                0
+            } else {
+                before.col_styles.len() * 16
+            });
             (
-                before.styles.clone(),
-                after.styles.clone(),
+                bs,
+                as_,
                 before.row_styles.clone(),
                 after.row_styles.clone(),
                 before.col_styles.clone(),
                 after.col_styles.clone(),
-                bytes,
+                cell_bytes + axis_bytes,
             )
         };
         let merges_bytes = merges.as_ref().map_or(0, |edit| {
@@ -2918,6 +2958,7 @@ impl CowBatchAction {
             merge_conflict: false,
             total_touched: 0,
             recalc_journal: None,
+            style_only: false,
         };
         let atomic_paste = self.dv.is_some() || self.paste_widths.is_some();
         let Some(sheet) = sheets.get(self.sheet) else {
@@ -3049,14 +3090,14 @@ impl CowBatchAction {
                 &sheet.cells().version == if redo { before } else { after }
             })
             && self.excluded.is_empty()
-            && self.row_style_deltas.is_empty()
-            && self.col_style_deltas.is_empty()
             && (self.cell_mask.is_empty()
                 || sheet.cells().version == exp_cells.version)
             && (self.style_mask.is_empty()
-                || (sheet.styles.version == exp_styles.version
-                    && sheet.row_styles == *exp_row_styles
-                    && sheet.col_styles == *exp_col_styles));
+                || sheet.styles.version == exp_styles.version)
+            && ((self.style_mask.is_empty() && self.row_style_deltas.is_empty())
+                || sheet.row_styles == *exp_row_styles)
+            && ((self.style_mask.is_empty() && self.col_style_deltas.is_empty())
+                || sheet.col_styles == *exp_col_styles);
         if offline_untouched {
             if let Some(merge_edit) = &self.merges {
                 let Some(changes) = merge_edit.apply(sheets, redo) else {
@@ -3130,6 +3171,24 @@ impl CowBatchAction {
                     sheet.edited = true;
                 }
             }
+            if !self.row_style_deltas.is_empty() {
+                sheet.row_styles = tgt_row_styles.clone();
+                sheet.bump_display_style_revision();
+                if !sheet.loading {
+                    sheet.edited = true;
+                    sheet.styles_dirty = true;
+                    sheet.row_styles_dirty = true;
+                }
+            }
+            if !self.col_style_deltas.is_empty() {
+                sheet.col_styles = tgt_col_styles.clone();
+                sheet.bump_display_style_revision();
+                if !sheet.loading {
+                    sheet.edited = true;
+                    sheet.styles_dirty = true;
+                    sheet.col_styles_dirty = true;
+                }
+            }
             if !self.style_mask.is_empty() {
                 sheet.styles = tgt_styles.clone();
                 sheet.style_edits.union_from(&self.style_mask);
@@ -3167,6 +3226,13 @@ impl CowBatchAction {
             if !touched_spilled {
                 applied.recalc_journal = Some((self.sheet, self.cell_mask.clone()));
             }
+            applied.style_only = self.cell_mask.is_empty()
+                && !touched_spilled
+                && self.merges.is_none()
+                && self.refresh_sizes.is_none()
+                && self.notes.is_none()
+                && self.dv.is_none()
+                && self.paste_widths.is_none();
             applied.refresh_sizes = self
                 .refresh_sizes
                 .clone()
@@ -3472,8 +3538,6 @@ impl CowBatchAction {
             && self.from_snapshots
             && self.excluded.is_empty()
             && applied.skipped == 0
-            && self.row_style_deltas.is_empty()
-            && self.col_style_deltas.is_empty()
             && sheet.styles == *exp_styles;
 
         let mut bulk_cells_applied = can_fast_cells;
@@ -3811,6 +3875,14 @@ impl CowBatchAction {
         if let Some(widths) = &mut self.paste_widths {
             meta_sync.extend(widths.apply_with_guard(sheets, redo, &mut guard).0);
         }
+        applied.style_only = accepted_cell_count == 0
+            && !touched_spilled
+            && self.cell_mask.is_empty()
+            && self.merges.is_none()
+            && self.refresh_sizes.is_none()
+            && self.notes.is_none()
+            && self.dv.is_none()
+            && self.paste_widths.is_none();
         applied.refresh_sizes = self
             .refresh_sizes
             .clone()
@@ -3848,6 +3920,7 @@ impl NumericSortAction {
             skipped: 0, structural: false, coord_changed: false, refresh_sizes: None, merge_changes: Vec::new(), merge_conflict: false,
             total_touched: 0,
             recalc_journal: None,
+            style_only: false,
         };
         if let Some(sheet) = sheets.get_mut(self.sort.sheet()) {
             let mut apply = |d: CellDelta| {
@@ -6031,6 +6104,7 @@ impl UndoStack {
                 merge_conflict: false,
                 total_touched: 0,
                 recalc_journal: None,
+                style_only: false,
             };
             self.undone.push(Entry::Cells(id, action, permutation, arrays, notes));
             return Some(applied);
@@ -6044,7 +6118,7 @@ impl UndoStack {
             let label = action.label.clone();
             let focus = action.focus;
             self.done.push(Entry::Cells(id, action, permutation, arrays, notes));
-            return Some(Applied { touched, label, focus, skipped: 0, structural: false, coord_changed: false, refresh_sizes: None, style_changes, merge_changes, merge_conflict: true, total_touched: 0, recalc_journal: None });
+            return Some(Applied { touched, label, focus, skipped: 0, structural: false, coord_changed: false, refresh_sizes: None, style_changes, merge_changes, merge_conflict: true, total_touched: 0, recalc_journal: None, style_only: false });
         }
         if let Some(snap) = action.snap_before.clone() {
             if let Some(sheet) = sheets.get_mut(snap.sheet) {
@@ -6064,12 +6138,14 @@ impl UndoStack {
                 merge_conflict: false,
                 total_touched,
                 recalc_journal: None,
+                style_only: false,
             };
             self.undone.push(Entry::Cells(id, action, permutation, arrays, notes));
             return Some(applied);
         }
         let mut excluded = std::collections::HashSet::new();
         let mut touched_spilled = false;
+        let mut any_input_changed = false;
         for (i, d) in action.deltas.iter().enumerate().rev() {
             let Some(sheet) = sheets.get_mut(d.sheet) else { excluded.insert(i); continue };
             if action.merges.is_none() && !d.can_replay(sheet, false, &mut guard) {
@@ -6078,6 +6154,9 @@ impl UndoStack {
             }
             if sheet.input_state(d.row, d.col).is_spill_tail() || d.dynamic.is_some() {
                 touched_spilled = true;
+            }
+            if crate::tx::delta_changes_input(d, false) {
+                any_input_changed = true;
             }
             d.replay(sheet, false, &mut style_changes);
             touched.push((d.sheet,d.row,d.col));
@@ -6120,6 +6199,16 @@ impl UndoStack {
             permutation = None;
         }
         let total_touched = touched.len();
+        let style_only = !any_input_changed
+            && !touched_spilled
+            && action.merges.is_none()
+            && arrays.is_none()
+            && notes.is_none()
+            && action.pictures.is_none()
+            && action.shapes.is_none()
+            && action.refresh_sizes.is_none()
+            && id.move_refs.is_none()
+            && id.link_source.is_none();
         let applied = Applied {
             touched,
             label: action.label.clone(),
@@ -6132,6 +6221,7 @@ impl UndoStack {
             merge_conflict: false,
             total_touched,
             recalc_journal: None,
+            style_only,
         };
         if !action.is_empty() || arrays.is_some() || notes.is_some() || id.move_refs.is_some() || id.link_source.is_some() { self.undone.push(Entry::Cells(id, action, permutation, arrays, notes)); }
         Some(applied)
@@ -6275,6 +6365,7 @@ impl UndoStack {
                 merge_conflict: false,
                 total_touched: 0,
                 recalc_journal: None,
+                style_only: false,
             };
             self.done.push(Entry::Cells(id, action, permutation, arrays, notes));
             return Some(applied);
@@ -6288,7 +6379,7 @@ impl UndoStack {
             let label = action.label.clone();
             let focus = action.focus;
             self.undone.push(Entry::Cells(id, action, permutation, arrays, notes));
-            return Some(Applied { touched, label, focus, skipped: 0, structural: false, coord_changed: false, refresh_sizes: None, style_changes, merge_changes, merge_conflict: true, total_touched: 0, recalc_journal: None });
+            return Some(Applied { touched, label, focus, skipped: 0, structural: false, coord_changed: false, refresh_sizes: None, style_changes, merge_changes, merge_conflict: true, total_touched: 0, recalc_journal: None, style_only: false });
         }
         if let Some(snap) = action.snap_after.clone() {
             if let Some(sheet) = sheets.get_mut(snap.sheet) {
@@ -6308,12 +6399,14 @@ impl UndoStack {
                 merge_conflict: false,
                 total_touched,
                 recalc_journal: None,
+                style_only: false,
             };
             self.done.push(Entry::Cells(id, action, permutation, arrays, notes));
             return Some(applied);
         }
         let mut excluded = std::collections::HashSet::new();
         let mut touched_spilled = false;
+        let mut any_input_changed = false;
         for (i, d) in action.deltas.iter().enumerate() {
             let Some(sheet) = sheets.get_mut(d.sheet) else { excluded.insert(i); continue };
             if action.merges.is_none() && !d.can_replay(sheet, true, &mut guard) {
@@ -6322,6 +6415,9 @@ impl UndoStack {
             }
             if sheet.input_state(d.row, d.col).is_spill_tail() || d.dynamic.is_some() {
                 touched_spilled = true;
+            }
+            if crate::tx::delta_changes_input(d, false) {
+                any_input_changed = true;
             }
             d.replay(sheet, true, &mut style_changes);
             touched.push((d.sheet,d.row,d.col));
@@ -6364,6 +6460,16 @@ impl UndoStack {
             permutation = None;
         }
         let total_touched = touched.len();
+        let style_only = !any_input_changed
+            && !touched_spilled
+            && action.merges.is_none()
+            && arrays.is_none()
+            && notes.is_none()
+            && action.pictures.is_none()
+            && action.shapes.is_none()
+            && action.refresh_sizes.is_none()
+            && id.move_refs.is_none()
+            && id.link_source.is_none();
         let applied = Applied {
             touched,
             label: action.label.clone(),
@@ -6376,6 +6482,7 @@ impl UndoStack {
             merge_conflict: false,
             total_touched,
             recalc_journal: None,
+            style_only,
         };
         if !action.is_empty() || arrays.is_some() || notes.is_some() || id.move_refs.is_some() || id.link_source.is_some() { self.done.push(Entry::Cells(id, action, permutation, arrays, notes)); }
         Some(applied)
@@ -7075,5 +7182,132 @@ mod array_edit_tests {
         assert!(undo.redo(&mut wb.sheets, |_, _, _, _| true).is_some());
         assert!(wb.sheets[0].pictures.is_empty(), "重做必须同时删除图片");
         assert!(wb.sheets[0].textboxes.is_empty(), "重做必须同时删除文本框");
+    }
+
+    #[test]
+    fn cow_batch_axis_style_only_undo_redo_reverts_cleanly_and_marks_style_only() {
+        // 1) Pure axis-style edit with ZERO explicit styled cells (select-all 16,384 col_styles).
+        let mut wb = Workbook::new_blank();
+        let bold = wb.styles.intern(crate::style::CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        let before = wb.sheet(0).clone();
+        wb.sheet_mut(0).set_col_styles_batch((0..16_384u32).map(|c| (c, bold)), 16_384);
+
+        let mut undo = UndoStack::new();
+        undo.push_cow_batch("设置格式", 0, &before, wb.sheet(0), (0, 0, 0));
+        assert_eq!(undo.depth(), (1, 0));
+
+        let undone = undo.undo(&mut wb.sheets, |_, _, _, _| true).unwrap();
+        assert!(undone.style_only, "axis-style CowBatch undo must be style_only");
+        assert!(
+            undone.recalc_journal.as_ref().is_some_and(|(_, j)| j.is_empty()),
+            "offline untouched axis-style undo must take O(1) fast-swap with empty recalc_journal"
+        );
+        assert!(wb.sheet(0).col_styles.is_empty());
+        assert!(wb.sheet(0).col_styles_dirty);
+
+        let redone = undo.redo(&mut wb.sheets, |_, _, _, _| true).unwrap();
+        assert!(redone.style_only);
+        assert_eq!(wb.sheet(0).col_styles.len(), 16_384);
+        assert_eq!(wb.sheet(0).style_of(500_000, 123), bold);
+
+        // 2) Combined row_styles + col_styles + explicit styles (including explicit 0 override).
+        let italic = wb.styles.intern(crate::style::CellStyle {
+            italic: true,
+            ..Default::default()
+        });
+        let before2 = wb.sheet(0).clone();
+        wb.sheet_mut(0).set_row_style(5, italic);
+        wb.sheet_mut(0).set_style(5, 2, 0);
+        wb.sheet_mut(0).set_style(10, 2, italic);
+        undo.push_cow_batch("设置格式", 0, &before2, wb.sheet(0), (0, 5, 2));
+
+        let u2 = undo.undo(&mut wb.sheets, |_, _, _, _| true).unwrap();
+        assert!(u2.style_only);
+        assert!(wb.sheet(0).row_styles.is_empty());
+        assert_eq!(wb.sheet(0).explicit_style_of(5, 2), None);
+        assert_eq!(wb.sheet(0).explicit_style_of(10, 2), None);
+        assert_eq!(wb.sheet(0).style_of(5, 2), bold);
+
+        let r2 = undo.redo(&mut wb.sheets, |_, _, _, _| true).unwrap();
+        assert!(r2.style_only);
+        assert_eq!(wb.sheet(0).row_styles.get(&5), Some(&italic));
+        assert_eq!(wb.sheet(0).explicit_style_of(5, 2), Some(0));
+        assert_eq!(wb.sheet(0).explicit_style_of(10, 2), Some(italic));
+    }
+
+    #[test]
+    fn action_and_cell_batch_set_style_only_accurately() {
+        let mut wb = Workbook::new_blank();
+        wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(42.0), formula: None });
+        let bold = wb.styles.intern(crate::style::CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+
+        let mut undo = UndoStack::new();
+        // Pure-style Action
+        let txn = capture(wb.sheet(0), 0, &[(0, 0)]);
+        wb.sheet_mut(0).set_style(0, 0, bold);
+        let deltas = finish(txn, wb.sheet(0));
+        undo.push(Action {
+            label: "设置格式".into(),
+            deltas,
+            focus: (0, 0, 0),
+            snap_before: None,
+            snap_after: None,
+            by_site: 0,
+            shapes: None,
+            pictures: None,
+            merges: None,
+            refresh_sizes: None,
+        });
+        let u = undo.undo(&mut wb.sheets, |_, _, _, _| true).unwrap();
+        assert!(u.style_only);
+        let r = undo.redo(&mut wb.sheets, |_, _, _, _| true).unwrap();
+        assert!(r.style_only);
+
+        // Value + style Action must NOT be style_only
+        let txn2 = capture(wb.sheet(0), 0, &[(0, 0)]);
+        wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(99.0), formula: None });
+        wb.sheet_mut(0).set_style(0, 0, 0);
+        let deltas2 = finish(txn2, wb.sheet(0));
+        undo.push(Action {
+            label: "编辑".into(),
+            deltas: deltas2,
+            focus: (0, 0, 0),
+            snap_before: None,
+            snap_after: None,
+            by_site: 0,
+            shapes: None,
+            pictures: None,
+            merges: None,
+            refresh_sizes: None,
+        });
+        let u2 = undo.undo(&mut wb.sheets, |_, _, _, _| true).unwrap();
+        assert!(!u2.style_only);
+        let r2 = undo.redo(&mut wb.sheets, |_, _, _, _| true).unwrap();
+        assert!(!r2.style_only);
+
+        // Pure-style TxDelta::CellBatch must be style_only
+        let txn3 = capture(wb.sheet(0), 0, &[(0, 0)]);
+        wb.sheet_mut(0).set_style(0, 0, bold);
+        let deltas3 = finish(txn3, wb.sheet(0));
+        let commit = crate::tx::TxCommit::from_cell_batch(
+            "设置格式",
+            (0, 0, 0),
+            deltas3,
+            vec![(0, wb.sheet(0).identity)],
+            Vec::new(),
+            Vec::new(),
+            false,
+        );
+        undo.push_tx(commit);
+        let u3 = undo.undo(&mut wb.sheets, |_, _, _, _| true).unwrap();
+        assert!(u3.style_only);
+        let r3 = undo.redo(&mut wb.sheets, |_, _, _, _| true).unwrap();
+        assert!(r3.style_only);
     }
 }
