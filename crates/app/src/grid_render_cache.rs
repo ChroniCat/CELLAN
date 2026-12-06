@@ -2076,6 +2076,7 @@ pub(crate) fn charts_fingerprint(charts: &[sheetcore::charts::Chart]) -> u64 {
             s.val_ref.hash(&mut h);
             s.size_ref.hash(&mut h);
             s.color.hash(&mut h);
+            s.point_colors.hash(&mut h);
             s.kind.hash(&mut h);
             s.secondary.hash(&mut h);
             s.smooth.hash(&mut h);
@@ -2192,6 +2193,7 @@ mod tests {
                 stop: true,
                 priority: 1,
             }],
+            pivot: false,
         });
         sh.cf.dxfs.push(cf::Dxf {
             fill: Some([1, 2, 3]),
@@ -3178,6 +3180,7 @@ mod tests {
                     sheetcore::cf::Cfvo::max(),
                 ),
             }],
+            pivot: false,
         });
         let worker = CfStatsWorker::new();
         let ctx = egui::Context::default();

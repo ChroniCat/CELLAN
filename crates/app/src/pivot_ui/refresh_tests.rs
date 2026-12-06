@@ -1659,3 +1659,139 @@ fn pivot_default_destination_ignores_full_row_iv_styles_and_still_rejects_real_c
     app2.try_create_pivot_from_plan(&wiz4, None).unwrap();
     assert_eq!(app2.wb.pivots[0].anchor, (2, 10));
 }
+
+#[test]
+fn pivot_chart_slicer_filter_excludes_totals_preserves_series_style_and_supports_empty_sheet_source() {
+    let _env = TestEnv::new("pivot-chart-slicer-fidelity");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../core/tests/fixtures/pivot-review/native-pivot-controls.xlsx");
+    let wb = sheetcore::xlsx::load(&fixture).expect("load native-pivot-controls.xlsx");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.wb = wb;
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    let report_idx = app
+        .wb
+        .sheets
+        .iter()
+        .position(|s| s.name == "Report")
+        .expect("Report sheet");
+    app.sheet_idx = report_idx;
+
+    // 1) Initial sync_live_charts on open must keep cached PivotChart names & non-total categories
+    app.doc_gen = app.doc_gen.wrapping_add(1);
+    app.sync_live_charts();
+    {
+        let ch = &app.wb.sheet(report_idx).charts[0];
+        let names: Vec<&str> = ch.series.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["2024", "2025", "2026"]);
+        assert_eq!(ch.series[0].cats, vec!["East", "West"]);
+    }
+
+    // 2) Customize series "2024" styling, then filter Slicer to ONLY "East"
+    {
+        let mut charts: Vec<_> = app.wb.sheet(report_idx).charts.iter().cloned().collect();
+        charts[0].series[0].color = Some([0x12, 0x34, 0x56]);
+        charts[0].series[0].smooth = true;
+        charts[0].series[0].line_width = 3.5_f32;
+        app.wb.sheets[report_idx].charts = sheetcore::model::SharedList::from(charts);
+    }
+    let pid = app.wb.pivots[0].id;
+    slicer_ui::set_slicer_keep_non_intrusive(&mut app.wb.pivots[0], 0, vec!["East".into()]);
+    assert!(app.recompute_pivot_by_id_checked(pid, "切片器仅选 East", true));
+    app.doc_gen = app.doc_gen.wrapping_add(1);
+    app.sync_live_charts();
+
+    {
+        let ch = &app.wb.sheet(report_idx).charts[0];
+        assert_eq!(
+            ch.series[0].cats,
+            vec!["East"],
+            "slicer selecting East must narrow PivotChart to East only (no West, no Grand Total)"
+        );
+        assert_eq!(ch.series[0].name, "2024");
+        assert_eq!(ch.series[0].vals, vec![20.0]);
+        assert_eq!(
+            ch.series[0].color,
+            Some([0x12, 0x34, 0x56]),
+            "custom series color must survive PivotChart refresh"
+        );
+        assert!(ch.series[0].smooth);
+        assert_eq!(ch.series[0].line_width, 3.5_f32);
+    }
+
+    // 3) Empty-sheet pivot_source ("[]!SalesPivot") must match both find_pivot_for_chart_source and update_pivot_charts,
+    //    and clearing slicer filter restores East + West with sparse 2026 NaN alignment preserved!
+    {
+        let mut charts: Vec<_> = app.wb.sheet(report_idx).charts.iter().cloned().collect();
+        charts[0].pivot_source = "[]!SalesPivot".into();
+        app.wb.sheets[report_idx].charts = sheetcore::model::SharedList::from(charts);
+    }
+    assert_eq!(app.find_pivot_for_chart_source("[]!SalesPivot"), Some(0));
+    slicer_ui::set_slicer_keep_non_intrusive(&mut app.wb.pivots[0], 0, Vec::new());
+    assert!(app.recompute_pivot_by_id_checked(pid, "清除切片器筛选", true));
+    {
+        let ch = &app.wb.sheet(report_idx).charts[0];
+        let names: Vec<&str> = ch.series.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["2024", "2025", "2026"]);
+        assert_eq!(ch.series[0].cats, vec!["East", "West"]);
+        assert_eq!(ch.series[0].vals, vec![20.0, 30.0]);
+        assert!(
+            ch.series[2].vals[0].is_nan(),
+            "sparse 2026 East slot must stay NaN instead of shifting West's 50 left"
+        );
+        assert_eq!(ch.series[2].vals[1], 50.0);
+        assert_eq!(ch.series[0].color, Some([0x12, 0x34, 0x56]));
+    }
+}
+
+#[test]
+fn pivot_chart_excludes_subtotal_and_group_header_rows() {
+    let _env = TestEnv::new("pivot-chart-strip-subtotals");
+    let mut app = report_app(false);
+    {
+        let src = &mut app.wb.sheets[0];
+        src.set(0, 2, text("City"));
+        src.set(1, 2, text("A"));
+        src.set(2, 0, text("North"));
+        src.set(2, 1, number(50.0));
+        src.set(2, 2, text("B"));
+        src.set(3, 0, text("South"));
+        src.set(3, 1, number(80.0));
+        src.set(3, 2, text("C"));
+    }
+    let pid = app.wb.pivots[0].id;
+    {
+        let p = &mut app.wb.pivots[0];
+        p.spec.rows = vec![AxisField::plain(0), AxisField::plain(2)];
+        p.spec.source = (0, 0, 3, 2);
+        p.options.report_layout = ReportLayout::Tabular;
+        p.options.subtotal_pos = SubtotalPos::Bottom;
+        p.ensure_ext_synced();
+    }
+    assert!(app.recompute_pivot_by_id_checked(pid, "build multi-row pivot with subtotals", false));
+    let p = &app.wb.pivots[0];
+    assert!(
+        p.last_meta
+            .row_kinds
+            .iter()
+            .any(|k| matches!(k, PivotRowKind::Subtotal(_))),
+        "fixture pivot must actually contain Subtotal rows"
+    );
+    let ch = pivot_chart(
+        p,
+        app.wb.sheet(p.target_sheet),
+        &app.wb.styles,
+        app.wb.date_system,
+        sheetcore::charts::ChartKind::Column,
+    )
+    .expect("build pivot_chart");
+    assert_eq!(
+        ch.series[0].cats.len(),
+        3,
+        "pivot_chart must include only the 3 Detail rows, excluding Subtotal and GrandTotal: {:?}",
+        ch.series[0].cats
+    );
+    assert_eq!(ch.series[0].vals, vec![100.0, 50.0, 80.0]);
+}

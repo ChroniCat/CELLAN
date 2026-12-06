@@ -13566,6 +13566,7 @@ mod integrity_tests {
             guest_wb.sheets[0].cf.blocks.push(sheetcore::cf::CfBlock {
                 ranges: vec![(0, 0, 20, 0)],
                 rules: Vec::new(),
+                pivot: false,
             });
             guest_wb.sheets[0].dv.push(sheetcore::dv::DataValidation {
                 ranges: vec![(0, 0, 10, 0)],

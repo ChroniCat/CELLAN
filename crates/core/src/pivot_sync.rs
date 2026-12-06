@@ -223,6 +223,12 @@ pub struct PortablePivotModel {
     /// Frozen relative-date reference day captured from `last_meta.date_reference_day`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date_reference_day: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserved_formats_xml: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserved_cf_xml: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserved_chart_formats_xml: Option<String>,
 }
 
 impl PortablePivotModel {
@@ -276,6 +282,9 @@ impl PortablePivotModel {
             label_merges: model.last_meta.label_merges.clone(),
             last_meta_rect,
             date_reference_day: model.last_meta.date_reference_day,
+            preserved_formats_xml: model.preserved_formats_xml.clone(),
+            preserved_cf_xml: model.preserved_cf_xml.clone(),
+            preserved_chart_formats_xml: model.preserved_chart_formats_xml.clone(),
         }
     }
 
@@ -323,6 +332,9 @@ impl PortablePivotModel {
             imported_cache: self.imported_cache.clone(),
             source_name: self.source_name.clone(),
             modified: self.modified,
+            preserved_formats_xml: self.preserved_formats_xml.clone(),
+            preserved_cf_xml: self.preserved_cf_xml.clone(),
+            preserved_chart_formats_xml: self.preserved_chart_formats_xml.clone(),
             last_meta,
         };
         model.ensure_ext_synced();
@@ -429,6 +441,18 @@ impl PortablePivotModel {
                 .is_none_or(|p| p.len() <= MAX_SHORT_TEXT)
             && self.last_meta_rect.as_ref().is_none_or(valid_rect)
             && self.date_reference_day.is_none_or(f64::is_finite)
+            && self
+                .preserved_formats_xml
+                .as_ref()
+                .is_none_or(|s| s.len() <= 1_048_576)
+            && self
+                .preserved_cf_xml
+                .as_ref()
+                .is_none_or(|s| s.len() <= 1_048_576)
+            && self
+                .preserved_chart_formats_xml
+                .as_ref()
+                .is_none_or(|s| s.len() <= 1_048_576)
             && self.spec.rows.len() <= MAX_PIVOT_FIELDS_PER_AXIS
             && self.spec.cols.len() <= MAX_PIVOT_FIELDS_PER_AXIS
             && self.spec.values.len() <= MAX_PIVOT_FIELDS_PER_AXIS
@@ -658,6 +682,16 @@ pub struct PortableChartSeries {
     pub trendlines: Vec<Trendline>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_bars: Option<ErrorBar>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub point_colors: Vec<(usize, [u8; 3])>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raw_dpts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raw_dlbls: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub raw_dlbls_ext: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub raw_ser_ext: String,
 }
 
 impl PortableChartSeries {
@@ -690,6 +724,11 @@ impl PortableChartSeries {
             hidden: s.hidden,
             trendlines: s.trendlines.clone(),
             error_bars: s.error_bars.clone(),
+            point_colors: s.point_colors.clone(),
+            raw_dpts: s.raw_dpts.clone(),
+            raw_dlbls: s.raw_dlbls.clone(),
+            raw_dlbls_ext: s.raw_dlbls_ext.clone(),
+            raw_ser_ext: s.raw_ser_ext.clone(),
         }
     }
 
@@ -718,6 +757,11 @@ impl PortableChartSeries {
             hidden: self.hidden,
             trendlines: self.trendlines.clone(),
             error_bars: self.error_bars.clone(),
+            point_colors: self.point_colors.clone(),
+            raw_dpts: self.raw_dpts.clone(),
+            raw_dlbls: self.raw_dlbls.clone(),
+            raw_dlbls_ext: self.raw_dlbls_ext.clone(),
+            raw_ser_ext: self.raw_ser_ext.clone(),
         }
     }
 
@@ -739,6 +783,13 @@ impl PortableChartSeries {
             && opt_ok(&self.xv)
             && opt_ok(&self.sizes)
             && self.line_width.is_finite()
+            && self.point_colors.len() <= 100_000
+            && self.raw_dpts.len() <= 10_000
+            && self.raw_dpts.iter().all(|s| s.len() <= 16_384)
+            && self.raw_dlbls.len() <= 10_000
+            && self.raw_dlbls.iter().all(|s| s.len() <= 16_384)
+            && self.raw_dlbls_ext.len() <= 262_144
+            && self.raw_ser_ext.len() <= 262_144
             && self.line_width >= 0.0
             && self.trendlines.len() <= 32
             && self.trendlines.iter().all(|t| {

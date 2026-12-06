@@ -110,6 +110,7 @@ fn all_22_chart_kinds_ooxml_write_and_parse_roundtrip() {
             show_major_grid: true,
             show_minor_grid: true,
             hidden: false,
+            ..AxisConfig::default()
         };
         ch.sync_axis_compat();
         ch.ref_lines.push(ReferenceLine {

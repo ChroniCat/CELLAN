@@ -1041,6 +1041,7 @@ fn build_rich_workbook(seed: u64) -> RichFixtures {
                 stop: false,
                 priority: 1,
             }],
+            pivot: false,
         });
         sh.cf.blocks.push(CfBlock {
             ranges: vec![(0, 2, MAX_ROWS - 1, 2)], // full-column rule: must NOT falsely reject inserts!
@@ -1063,6 +1064,7 @@ fn build_rich_workbook(seed: u64) -> RichFixtures {
                 stop: false,
                 priority: 2,
             }],
+            pivot: false,
         });
         sh.dv.push(DataValidation {
             ranges: vec![(0, 1, 7, 1)],
@@ -1228,6 +1230,7 @@ fn build_rich_workbook(seed: u64) -> RichFixtures {
             stop: false,
             priority: 1,
         }],
+        pivot: false,
     });
     report.dv.push(DataValidation {
         ranges: vec![(0, 1, 2, 1)],
@@ -2819,6 +2822,7 @@ fn invariant_4_physical_vs_reference_coordinate_boundary_consistency() {
                 stop: false,
                 priority: 1,
             }],
+            pivot: false,
         });
         wb.sheets[0].dv.push(DataValidation {
             ranges: vec![(0, 1, MAX_ROWS - 1, 1)],
@@ -3293,6 +3297,7 @@ fn invariant_5_coord_participant_lifecycle_matrix_completeness() {
                         stop: false,
                         priority: 1,
                     }],
+                    pivot: false,
                 });
                 baseline.sheets[0].dv.push(DataValidation {
                     ranges: vec![(0, 0, 1, 0)],

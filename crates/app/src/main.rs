@@ -10377,6 +10377,7 @@ impl SheetApp {
             cf.blocks.push(sheetcore::cf::CfBlock {
                 ranges,
                 rules: vec![sheetcore::cf::CfRule { kind, stop, priority: next }],
+                pivot: false,
             });
             true
         }) {

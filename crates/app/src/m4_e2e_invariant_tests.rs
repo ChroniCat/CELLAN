@@ -518,6 +518,7 @@ fn build_e2e_xlsx_fixture() -> Workbook {
                 stop: false,
                 priority: 1,
             }],
+            pivot: false,
         });
 
         // Dynamic array & downstream readers (cols 7..=9)

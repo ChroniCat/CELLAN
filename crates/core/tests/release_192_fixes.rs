@@ -393,6 +393,7 @@ fn xlinks_break_link_renumbers_names_cf_and_dv() {
             stop: false,
             priority: 1,
         }],
+        pivot: false,
     });
     wb.sheet_mut(0).dv.push(dv::DataValidation {
         kind: dv::DvKind::List,

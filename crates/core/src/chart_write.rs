@@ -24,10 +24,26 @@ fn any_labels(ch: &Chart) -> bool {
         || !o.num_fmt.is_empty()
 }
 
-fn dlbls_xml(ch: &Chart) -> String {
+fn any_labels_for_series(ch: &Chart, s: &Series) -> bool {
+    any_labels(ch)
+        || !s.raw_dlbls.is_empty()
+        || !s.raw_dlbls_ext.is_empty()
+        || !ch.label_opts.raw_dlbls.is_empty()
+        || !ch.label_opts.raw_dlbls_ext.is_empty()
+}
+
+fn dlbls_xml_for_series(ch: &Chart, ser: &Series) -> String {
     let o = &ch.label_opts;
     let b = |v: bool| if v { "1" } else { "0" };
     let mut s = String::from("<c:dLbls>");
+    let raw_dlbls = if !ser.raw_dlbls.is_empty() {
+        &ser.raw_dlbls
+    } else {
+        &o.raw_dlbls
+    };
+    for raw in raw_dlbls {
+        s.push_str(raw);
+    }
     if !o.num_fmt.is_empty() {
         s.push_str(&format!(
             "<c:numFmt formatCode=\"{}\" sourceLinked=\"0\"/>",
@@ -49,8 +65,44 @@ fn dlbls_xml(ch: &Chart) -> String {
     if !o.position.is_empty() {
         s.push_str(&format!("<c:dLblPos val=\"{}\"/>", esc(&o.position)));
     }
+    let raw_ext = if !ser.raw_dlbls_ext.is_empty() {
+        ser.raw_dlbls_ext.as_str()
+    } else {
+        o.raw_dlbls_ext.as_str()
+    };
+    if !raw_ext.is_empty() {
+        s.push_str(raw_ext);
+    }
     s.push_str("</c:dLbls>");
     s
+}
+
+fn extra_chart_namespaces(ch: &Chart) -> String {
+    let has = |needle: &str| -> bool {
+        ch.label_opts.raw_dlbls.iter().any(|s| s.contains(needle))
+            || ch.label_opts.raw_dlbls_ext.contains(needle)
+            || ch.series.iter().any(|ser| {
+                ser.raw_dpts.iter().any(|s| s.contains(needle))
+                    || ser.raw_dlbls.iter().any(|s| s.contains(needle))
+                    || ser.raw_dlbls_ext.contains(needle)
+                    || ser.raw_ser_ext.contains(needle)
+            })
+    };
+    let mut ns = String::new();
+    for (prefix, uri) in [
+        ("c14:", "xmlns:c14=\"http://schemas.microsoft.com/office/drawing/2007/8/2/chart\""),
+        ("c15:", "xmlns:c15=\"http://schemas.microsoft.com/office/drawing/2012/chart\""),
+        ("c16:", "xmlns:c16=\"http://schemas.microsoft.com/office/drawing/2014/chart\""),
+        ("c16r2:", "xmlns:c16r2=\"http://schemas.microsoft.com/office/drawing/2015/06/chart\""),
+        ("c16r3:", "xmlns:c16r3=\"http://schemas.microsoft.com/office/drawing/2017/03/chart\""),
+        ("mc:", "xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\""),
+    ] {
+        if has(prefix) {
+            ns.push(' ');
+            ns.push_str(uri);
+        }
+    }
+    ns
 }
 
 fn esc(s: &str) -> String {
@@ -308,8 +360,11 @@ fn series_body_at(ch: &Chart, indices: &[usize]) -> String {
             };
             out.push_str(&format!("<c:marker><c:symbol val=\"{sym}\"/></c:marker>"));
         }
-        if any_labels(ch) {
-            out.push_str(&dlbls_xml(ch));
+        for dpt in &s.raw_dpts {
+            out.push_str(dpt);
+        }
+        if any_labels_for_series(ch, s) {
+            out.push_str(&dlbls_xml_for_series(ch, s));
         }
         if !is_pie {
             out.push_str(&trendlines_xml(s));
@@ -365,6 +420,9 @@ fn series_body_at(ch: &Chart, indices: &[usize]) -> String {
         if is_line && s.smooth {
             out.push_str("<c:smooth val=\"1\"/>");
         }
+        if !s.raw_ser_ext.is_empty() {
+            out.push_str(&s.raw_ser_ext);
+        }
         out.push_str("</c:ser>");
     }
     out
@@ -400,8 +458,11 @@ fn scatter_or_bubble_body(ch: &Chart, is_bubble: bool, indices: &[usize]) -> Str
             };
             out.push_str(&format!("<c:marker><c:symbol val=\"{sym}\"/></c:marker>"));
         }
-        if any_labels(ch) {
-            out.push_str(&dlbls_xml(ch));
+        for dpt in &s.raw_dpts {
+            out.push_str(dpt);
+        }
+        if any_labels_for_series(ch, s) {
+            out.push_str(&dlbls_xml_for_series(ch, s));
         }
         out.push_str(&trendlines_xml(s));
         out.push_str(&error_bars_xml(s));
@@ -472,6 +533,9 @@ fn scatter_or_bubble_body(ch: &Chart, is_bubble: bool, indices: &[usize]) -> Str
         } else if s.smooth {
             out.push_str("<c:smooth val=\"1\"/>");
         }
+        if !s.raw_ser_ext.is_empty() {
+            out.push_str(&s.raw_ser_ext);
+        }
         out.push_str("</c:ser>");
     }
     out
@@ -508,8 +572,9 @@ fn scaling_xml(ax: &AxisConfig) -> String {
 
 fn cat_ax_xml(ax_id: usize, cross_ax: usize, pos: &str, ax: &AxisConfig, hidden: bool) -> String {
     let del = if hidden || ax.hidden { "1" } else { "0" };
+    let tag = if ax.is_date_axis { "dateAx" } else { "catAx" };
     let mut s = format!(
-        "<c:catAx><c:axId val=\"{ax_id}\"/>{}<c:delete val=\"{del}\"/><c:axPos val=\"{pos}\"/>",
+        "<c:{tag}><c:axId val=\"{ax_id}\"/>{}<c:delete val=\"{del}\"/><c:axPos val=\"{pos}\"/>",
         scaling_xml(ax)
     );
     if ax.show_major_grid {
@@ -525,7 +590,24 @@ fn cat_ax_xml(ax_id: usize, cross_ax: usize, pos: &str, ax: &AxisConfig, hidden:
             esc(&ax.num_fmt)
         ));
     }
-    s.push_str(&format!("<c:crossAx val=\"{cross_ax}\"/></c:catAx>"));
+    s.push_str(&format!("<c:crossAx val=\"{cross_ax}\"/>"));
+    if ax.is_date_axis {
+        // ECMA-376 CT_DateAx: crossAx -> baseTimeUnit -> majorUnit -> majorTimeUnit -> minorTimeUnit
+        let valid_unit = |u: &str| matches!(u, "days" | "months" | "years");
+        if valid_unit(&ax.base_time_unit) {
+            s.push_str(&format!("<c:baseTimeUnit val=\"{}\"/>", ax.base_time_unit));
+        }
+        if let Some(u) = ax.major_unit.filter(|u| u.is_finite() && *u > 0.0) {
+            s.push_str(&format!("<c:majorUnit val=\"{u}\"/>"));
+        }
+        if valid_unit(&ax.major_time_unit) {
+            s.push_str(&format!("<c:majorTimeUnit val=\"{}\"/>", ax.major_time_unit));
+        }
+        if valid_unit(&ax.minor_time_unit) {
+            s.push_str(&format!("<c:minorTimeUnit val=\"{}\"/>", ax.minor_time_unit));
+        }
+    }
+    s.push_str(&format!("</c:{tag}>"));
     s
 }
 
@@ -689,11 +771,12 @@ fn chart_xml(ch: &Chart) -> String {
     let y2_ax = &ch.y2_axis;
     let gap = ch.style.gap_width.clamp(0, 500);
 
-    let mut out = String::from(
+    let extra_ns = extra_chart_namespaces(ch);
+    let mut out = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
          <c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" \
          xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" \
-         xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
+         xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"{extra_ns}>\
          <c:chart>",
     );
     if !ch.pivot_source.is_empty() {
@@ -873,11 +956,15 @@ fn chart_xml(ch: &Chart) -> String {
                     "doughnutChart"
                 };
                 out.push_str(&format!("<c:{tag}><c:varyColors val=\"1\"/>"));
-                let one = Chart {
-                    series: ch.series.first().cloned().into_iter().collect(),
-                    ..ch.clone()
-                };
-                out.push_str(&series_body(&one));
+                if matches!(ch.kind, Pie) {
+                    let one = Chart {
+                        series: ch.series.first().cloned().into_iter().collect(),
+                        ..ch.clone()
+                    };
+                    out.push_str(&series_body(&one));
+                } else {
+                    out.push_str(&series_body(ch));
+                }
                 out.push_str(&format!(
                     "<c:firstSliceAng val=\"{}\"/>",
                     ch.style.first_slice_ang % 360
@@ -924,7 +1011,7 @@ fn chart_xml(ch: &Chart) -> String {
     }
 
     out.push_str("</c:plotArea>");
-    if ch.legend && !matches!(ch.kind, Pie) {
+    if ch.legend {
         let pos = match ch.legend_pos.as_str() {
             "t" => "t",
             "b" => "b",

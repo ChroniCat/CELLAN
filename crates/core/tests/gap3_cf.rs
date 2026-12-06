@@ -52,6 +52,7 @@ fn cf_text_match_blanks_errors_and_time_period_rules() {
                     CfRule { kind: CfKind::Errors { error: true, dxf: 0 }, stop: true, priority: 4 },
                     CfRule { kind: CfKind::TextMatch { op: TextOp::NotContains, text: "北京".into(), dxf: 0 }, stop: false, priority: 5 },
                 ],
+                pivot: false,
             },
             CfBlock {
                 ranges: vec![(0, 1, 4, 1)],
@@ -61,6 +62,7 @@ fn cf_text_match_blanks_errors_and_time_period_rules() {
                     CfRule { kind: CfKind::TimePeriod { period: TimePeriod::Tomorrow, dxf: 3 }, stop: true, priority: 3 },
                     CfRule { kind: CfKind::TimePeriod { period: TimePeriod::LastMonth, dxf: 0 }, stop: true, priority: 4 },
                 ],
+                pivot: false,
             },
         ],
         ..Default::default()
@@ -117,6 +119,7 @@ fn cf_cell_is_ref_and_cfvo_formula_evaluation() {
                     priority: 2,
                 },
             ],
+            pivot: false,
         });
     }
     let sh = wb.sheet(0);
@@ -167,6 +170,7 @@ fn cf_bidirectional_negative_data_bars() {
             stop: false,
             priority: 1,
         }],
+        pivot: false,
     });
     let mut st = CfStats::default();
     compute_stats(&sh.cf, &sh, &mut st);
@@ -225,6 +229,7 @@ fn cf_theme_and_indexed_dxf_parsing_and_cross_sheet_save_roundtrip() {
                 stop: true,
                 priority: 1,
             }],
+            pivot: false,
         });
         s0.cf_dirty = true;
     }
@@ -252,6 +257,7 @@ fn cf_theme_and_indexed_dxf_parsing_and_cross_sheet_save_roundtrip() {
                     priority: 2,
                 },
             ],
+            pivot: false,
         });
         s1.cf_dirty = true;
     }
@@ -292,6 +298,7 @@ fn cf_meta_edit_undo_redo_roundtrip() {
     wb.sheet_mut(0).cf.blocks.push(CfBlock {
         ranges: vec![(0, 0, 5, 0)],
         rules: vec![CfRule { kind: CfKind::Blanks { blank: true, dxf: 0 }, stop: false, priority: 1 }],
+        pivot: false,
     });
     let after = wb.sheet(0).cf.clone();
     undo.push_meta("添加空值规则", (0, 0, 0), MetaEdit { sheet: 0, cf: Some((before, after)), ..Default::default() });
@@ -316,6 +323,7 @@ fn cell_is_can_reference_cells_above_and_left_of_a_multi_area_anchor() {
             priority: 1,
             stop: true,
         }],
+        pivot: false,
     });
     let stats = CfStats::default();
     assert!(overlay_at_with_eval(&sh.cf, &stats, &sh, 1, 0, |_, _, _| None).bold);

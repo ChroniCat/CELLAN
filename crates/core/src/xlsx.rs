@@ -7909,6 +7909,7 @@ mod tests {
                     stop: false,
                     priority: 1,
                 }],
+                pivot: false,
             });
             sh.cf_dirty = true;
             save_atomic(&path, &wb).unwrap();
@@ -7987,6 +7988,7 @@ mod tests {
                 stop: false,
                 priority: 1,
             }],
+            pivot: false,
         });
         loaded.sheets[0].cf_dirty = true;
 

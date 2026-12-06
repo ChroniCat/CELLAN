@@ -580,6 +580,14 @@ pub struct AxisConfig {
     pub show_major_grid: bool,
     pub show_minor_grid: bool,
     pub hidden: bool,
+    /// 原图使用 `<c:dateAx>`（时间刻度日期轴）而非 `<c:catAx>`
+    pub is_date_axis: bool,
+    /// `<c:baseTimeUnit val="days|months|years"/>`
+    pub base_time_unit: String,
+    /// `<c:majorTimeUnit val="days|months|years"/>`
+    pub major_time_unit: String,
+    /// `<c:minorTimeUnit val="days|months|years"/>`
+    pub minor_time_unit: String,
 }
 
 impl Default for AxisConfig {
@@ -595,6 +603,10 @@ impl Default for AxisConfig {
             show_major_grid: true,
             show_minor_grid: false,
             hidden: false,
+            is_date_axis: false,
+            base_time_unit: String::new(),
+            major_time_unit: String::new(),
+            minor_time_unit: String::new(),
         }
     }
 }
@@ -680,6 +692,16 @@ pub struct Series {
     pub trendlines: Vec<Trendline>,
     /// 误差线
     pub error_bars: Option<ErrorBar>,
+    /// 按数据点下标覆盖的填充色（解析自 `<c:dPt>`），供画布按点着重配色
+    pub point_colors: Vec<(usize, [u8; 3])>,
+    /// 原样保留的 `<c:dPt>...</c:dPt>` 片段（逐点颜色/样式/爆炸偏移）
+    pub raw_dpts: Vec<String>,
+    /// 系列级 `<c:dLbls>` 内原样保留的逐点 `<c:dLbl>...</c:dLbl>` 片段
+    pub raw_dlbls: Vec<String>,
+    /// 系列级 `<c:dLbls>` 内原样保留的 `<c:extLst>...</c:extLst>`（如 `<c15:showDataLabelsRange>`）
+    pub raw_dlbls_ext: String,
+    /// 系列级 `<c:ser>` 尾部原样保留的 `<c:extLst>...</c:extLst>`（如 `<c15:datalabelsRange>`）
+    pub raw_ser_ext: String,
 }
 
 impl Series {
@@ -710,6 +732,10 @@ pub struct LabelOpts {
     pub position: String,
     /// 数据标签自定义数字格式（空=沿用轴格式/自动）
     pub num_fmt: String,
+    /// 图区级 `<c:dLbls>` 内原样保留的逐点 `<c:dLbl>...</c:dLbl>` 片段
+    pub raw_dlbls: Vec<String>,
+    /// 图区级 `<c:dLbls>` 内原样保留的 `<c:extLst>...</c:extLst>`（如 `<c15:showDataLabelsRange>`）
+    pub raw_dlbls_ext: String,
 }
 
 /// Formula-bearing chart fields addressed by a clipboard move.
@@ -1330,8 +1356,11 @@ fn local(name: &str) -> &str {
     }
 }
 
-/// 补读系列颜色/平滑/标记/线型/趋势线/误差线、双轴完整属性，以及 CELLAN `<c:extLst>` 扩展配置
+/// 补读系列颜色/平滑/标记/线型/趋势线/误差线、`<c:dPt>`/`<c:dLbl>`/`<c:extLst>`、
+/// 双轴完整属性（含 `<c:dateAx>`），以及 CELLAN `<c:extLst>` 扩展配置
 fn post_fill(ch: &mut Chart, xml: &str) {
+    let parsed_doc = roxmltree::Document::parse(xml).ok();
+
     // 1. 逐个 <c:ser> 块补读样式、趋势线、误差线
     let mut rest = xml;
     let mut idx = 0usize;
@@ -1343,7 +1372,9 @@ fn post_fill(ch: &mut Chart, xml: &str) {
             .unwrap_or(chunk_rest.len());
         let chunk = &chunk_rest[..end];
         if let Some(s) = ch.series.get_mut(idx) {
-            if let Some(cpos) = chunk.find("srgbClr val=\"") {
+            if parsed_doc.is_none()
+                && let Some(cpos) = chunk.find("srgbClr val=\"")
+            {
                 let v = &chunk[cpos + 13..];
                 if let Some(q) = v.find('"') {
                     if let Some(rgb) = parse_rgb_hex(&v[..q]) {
@@ -1483,8 +1514,110 @@ fn post_fill(ch: &mut Chart, xml: &str) {
         rest = &chunk_rest[end.max(1).min(chunk_rest.len())..];
     }
 
-    // 2. 解析所有坐标轴（catAx / valAx），区分 X、主 Y、次 Y
-    let parse_axis_block = |seg: &str| -> (String, AxisConfig) {
+    // 1b. 用精确 XML DOM 提取直接子级 <c:spPr>（避免被 <c:dPt>/<c:trendline> 的颜色误覆盖）、
+    //     <c:dPt>（含逐点 RGB）、<c:dLbl>、<c:dLbls><c:extLst> 与 <c:ser><c:extLst>（如 c15:datalabelsRange）
+    if let Some(doc) = parsed_doc.as_ref() {
+        let ser_nodes: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.is_element() && n.tag_name().name() == "ser")
+            .collect();
+        for (si, ser_node) in ser_nodes.into_iter().enumerate() {
+            let Some(s) = ch.series.get_mut(si) else {
+                break;
+            };
+            if let Some(sp_pr) = ser_node
+                .children()
+                .find(|n| n.is_element() && n.tag_name().name() == "spPr")
+                && let Some(rgb) = sp_pr
+                    .descendants()
+                    .find(|n| n.is_element() && n.tag_name().name() == "srgbClr")
+                    .and_then(|n| n.attribute("val"))
+                    .and_then(parse_rgb_hex)
+            {
+                s.color = Some(rgb);
+            }
+            for child in ser_node.children().filter(|n| n.is_element()) {
+                match child.tag_name().name() {
+                    "dPt" => {
+                        if let Some(raw) = xml.get(child.range()) {
+                            s.raw_dpts.push(raw.to_string());
+                        }
+                        let pt_idx = child
+                            .children()
+                            .find(|n| n.is_element() && n.tag_name().name() == "idx")
+                            .and_then(|n| n.attribute("val"))
+                            .and_then(|v| v.parse::<usize>().ok());
+                        let pt_rgb = child
+                            .children()
+                            .find(|n| n.is_element() && n.tag_name().name() == "spPr")
+                            .and_then(|sp| {
+                                sp.descendants()
+                                    .find(|n| n.is_element() && n.tag_name().name() == "srgbClr")
+                                    .and_then(|n| n.attribute("val"))
+                                    .and_then(parse_rgb_hex)
+                            });
+                        if let (Some(k), Some(rgb)) = (pt_idx, pt_rgb) {
+                            s.point_colors.push((k, rgb));
+                        }
+                    }
+                    "dLbls" => {
+                        for dl_child in child.children().filter(|n| n.is_element()) {
+                            match dl_child.tag_name().name() {
+                                "dLbl" => {
+                                    if let Some(raw) = xml.get(dl_child.range()) {
+                                        s.raw_dlbls.push(raw.to_string());
+                                    }
+                                }
+                                "extLst" => {
+                                    if let Some(raw) = xml.get(dl_child.range()) {
+                                        s.raw_dlbls_ext = raw.to_string();
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    "extLst" => {
+                        if let Some(raw) = xml.get(child.range()) {
+                            s.raw_ser_ext = raw.to_string();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // 图区级 <c:dLbls>（直接挂在 *Chart 下，如 <c:barChart><c:dLbls>）
+        if let Some(plot_area) = doc
+            .descendants()
+            .find(|n| n.is_element() && n.tag_name().name() == "plotArea")
+        {
+            for chart_node in plot_area.children().filter(|n| n.is_element()) {
+                for dlbls in chart_node
+                    .children()
+                    .filter(|n| n.is_element() && n.tag_name().name() == "dLbls")
+                {
+                    for dl_child in dlbls.children().filter(|n| n.is_element()) {
+                        match dl_child.tag_name().name() {
+                            "dLbl" => {
+                                if let Some(raw) = xml.get(dl_child.range()) {
+                                    ch.label_opts.raw_dlbls.push(raw.to_string());
+                                }
+                            }
+                            "extLst" if ch.label_opts.raw_dlbls_ext.is_empty() => {
+                                if let Some(raw) = xml.get(dl_child.range()) {
+                                    ch.label_opts.raw_dlbls_ext = raw.to_string();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 解析所有坐标轴（catAx / dateAx / valAx），区分 X、主 Y、次 Y
+    let parse_axis_block = |seg: &str, is_date_axis: bool| -> (String, AxisConfig) {
         let pos = seg
             .find("axPos val=\"")
             .and_then(|p| {
@@ -1493,6 +1626,7 @@ fn post_fill(ch: &mut Chart, xml: &str) {
             })
             .unwrap_or_default();
         let mut ax = AxisConfig::default();
+        ax.is_date_axis = is_date_axis;
         ax.show_major_grid = seg.contains("majorGridlines");
         ax.show_minor_grid = seg.contains("minorGridlines");
         ax.hidden = seg.contains("delete val=\"1\"");
@@ -1509,12 +1643,19 @@ fn post_fill(ch: &mut Chart, xml: &str) {
                 ax.num_fmt = crate::model::xml_unescape(&v[..q]);
             }
         }
-        let num_tag = |tag: &str| -> Option<f64> {
-            let pat = format!("<c:{tag} val=\"");
-            let i = seg.find(&pat)? + pat.len();
+        let str_tag = |tag: &str| -> Option<String> {
+            let p1 = format!("<c:{tag} val=\"");
+            let p2 = format!("<{tag} val=\"");
+            let i = seg
+                .find(&p1)
+                .map(|p| p + p1.len())
+                .or_else(|| seg.find(&p2).map(|p| p + p2.len()))?;
             let v = &seg[i..];
             let q = v.find('"')?;
-            v[..q].parse().ok()
+            Some(crate::model::xml_unescape(&v[..q]))
+        };
+        let num_tag = |tag: &str| -> Option<f64> {
+            str_tag(tag)?.parse().ok()
         };
         ax.max = num_tag("max");
         ax.min = num_tag("min").or_else(|| {
@@ -1527,25 +1668,48 @@ fn post_fill(ch: &mut Chart, xml: &str) {
         });
         ax.major_unit = num_tag("majorUnit");
         ax.log_base = num_tag("logBase").filter(|b| *b > 1.0);
+        if is_date_axis {
+            if let Some(u) = str_tag("baseTimeUnit") {
+                ax.base_time_unit = u;
+            }
+            if let Some(u) = str_tag("majorTimeUnit") {
+                ax.major_time_unit = u;
+            }
+            if let Some(u) = str_tag("minorTimeUnit") {
+                ax.minor_time_unit = u;
+            }
+        }
         (pos, ax)
     };
 
-    let mut val_axes = Vec::new();
-    let mut scan = xml;
-    while let Some(p) = scan.find("<c:valAx") {
-        let s = &scan[p..];
-        let e = s.find("</c:valAx>").unwrap_or(s.len());
-        val_axes.push(parse_axis_block(&s[..e]));
-        scan = &s[e.max(1).min(s.len())..];
-    }
-    let mut cat_axes = Vec::new();
-    let mut cscan = xml;
-    while let Some(p) = cscan.find("<c:catAx") {
-        let s = &cscan[p..];
-        let e = s.find("</c:catAx>").unwrap_or(s.len());
-        cat_axes.push(parse_axis_block(&s[..e]));
-        cscan = &s[e.max(1).min(cscan.len())..];
-    }
+    let scan_axes = |tag: &str, is_date_axis: bool| -> Vec<(String, AxisConfig)> {
+        let mut out = Vec::new();
+        let open_c = format!("<c:{tag}");
+        let open_plain = format!("<{tag}");
+        let close_c = format!("</c:{tag}>");
+        let close_plain = format!("</{tag}>");
+        let mut scan = xml;
+        loop {
+            let p = match (scan.find(&open_c), scan.find(&open_plain)) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => break,
+            };
+            let s = &scan[p..];
+            let e = s
+                .find(&close_c)
+                .or_else(|| s.find(&close_plain))
+                .unwrap_or(s.len());
+            out.push(parse_axis_block(&s[..e], is_date_axis));
+            scan = &s[e.max(1).min(s.len())..];
+        }
+        out
+    };
+
+    let val_axes = scan_axes("valAx", false);
+    let mut cat_axes = scan_axes("catAx", false);
+    cat_axes.extend(scan_axes("dateAx", true));
 
     if let Some((_, xax)) = cat_axes.iter().find(|(pos, ax)| !ax.hidden && pos == "b").or_else(|| cat_axes.first()) {
         ch.x_axis = xax.clone();
@@ -1730,6 +1894,7 @@ pub fn parse_chart(xml: &str) -> Option<Chart> {
     let mut in_bubble_size = false;
     let mut in_valax = false;
     let mut in_dlbls = false;
+    let mut in_dlbl = false;
     let mut in_title = false;
     let mut in_axis = false;
     let mut val_axis_id = None;
@@ -1813,7 +1978,7 @@ pub fn parse_chart(xml: &str) -> Option<Chart> {
                             }
                         }
                     }
-                    "tx" => in_tx = true,
+                    "tx" if !in_dlbl && !in_dlbls => in_tx = true,
                     "cat" => in_cat = true,
                     "val" | "yVal" => in_val = true,
                     "xVal" => in_x = true,
@@ -1825,6 +1990,7 @@ pub fn parse_chart(xml: &str) -> Option<Chart> {
                     }
                     "catAx" | "dateAx" => in_axis = true,
                     "dLbls" => in_dlbls = true,
+                    "dLbl" => in_dlbl = true,
                     "title" if !in_axis => in_title = true,
                     "legend" => legend = true,
                     _ => {}
@@ -1842,37 +2008,37 @@ pub fn parse_chart(xml: &str) -> Option<Chart> {
                     })
                 };
                 match name.as_str() {
-                    "showVal" => {
+                    "showVal" if !in_dlbl => {
                         if val_attr().as_deref() == Some("1") {
                             show_labels = true;
                         }
                     }
-                    "showCatName" => {
+                    "showCatName" if !in_dlbl => {
                         if val_attr().as_deref() == Some("1") {
                             label_opts.show_cat = true;
                         }
                     }
-                    "showSerName" => {
+                    "showSerName" if !in_dlbl => {
                         if val_attr().as_deref() == Some("1") {
                             label_opts.show_ser = true;
                         }
                     }
-                    "showPercent" => {
+                    "showPercent" if !in_dlbl => {
                         if val_attr().as_deref() == Some("1") {
                             label_opts.show_pct = true;
                         }
                     }
-                    "showLegendKey" => {
+                    "showLegendKey" if !in_dlbl => {
                         if val_attr().as_deref() == Some("1") {
                             label_opts.show_legend_key = true;
                         }
                     }
-                    "showLeaderLines" => {
+                    "showLeaderLines" if !in_dlbl => {
                         if val_attr().as_deref() == Some("1") {
                             label_opts.leader_lines = true;
                         }
                     }
-                    "dLblPos" => {
+                    "dLblPos" if !in_dlbl => {
                         if let Some(v) = val_attr() {
                             label_opts.position = v;
                         }
@@ -1881,7 +2047,7 @@ pub fn parse_chart(xml: &str) -> Option<Chart> {
                         for a in e.attributes().flatten() {
                             if a.key.as_ref().ends_with("formatCode") {
                                 let fc = crate::model::xml_unescape(&a.value.to_string());
-                                if in_dlbls && label_opts.num_fmt.is_empty() {
+                                if in_dlbls && !in_dlbl && label_opts.num_fmt.is_empty() {
                                     label_opts.num_fmt = fc;
                                 } else if in_valax && y_fmt.is_empty() {
                                     y_fmt = fc;
@@ -1978,7 +2144,7 @@ pub fn parse_chart(xml: &str) -> Option<Chart> {
                     }
                     "name" if in_pivot_source => pivot_source=text.clone(),
                     "pivotSource" => in_pivot_source=false,
-                    "tx" => in_tx = false,
+                    "tx" if !in_dlbl && !in_dlbls => in_tx = false,
                     "cat" => in_cat = false,
                     "val" | "yVal" => in_val = false,
                     "xVal" => in_x = false,
@@ -1989,6 +2155,7 @@ pub fn parse_chart(xml: &str) -> Option<Chart> {
                     }
                     "catAx" | "dateAx" => in_axis = false,
                     "dLbls" => in_dlbls = false,
+                    "dLbl" => in_dlbl = false,
                     "title" if !in_axis => in_title = false,
                     "f" => {
                         if let Some(s) = cur.as_mut() {
@@ -2338,11 +2505,45 @@ fn parse_chartex(xml: &str) -> Option<Chart> {
     Some(ch)
 }
 
+/// 解析多格系列名称引用（如透视图 `Report!$C$5:$C$6`）：
+/// - 单格引用直接返回该格文本；
+/// - 透视图多格表头取最后一个非空格（匹配 Excel `<c:strCache>`，避开上方“列标签”占位格）；
+/// - 普通图表多格表头拼接所有非空格（与 Excel 多行系列名行为一致）。
+fn resolve_series_name<K>(cells: &[(K, String)], is_pivot_chart: bool) -> Option<String> {
+    if cells.is_empty() {
+        return None;
+    }
+    if cells.len() == 1 {
+        return Some(cells[0].1.clone());
+    }
+    if is_pivot_chart {
+        cells
+            .iter()
+            .rev()
+            .find(|(_, v)| !v.trim().is_empty())
+            .map(|(_, v)| v.clone())
+            .or_else(|| cells.first().map(|(_, v)| v.clone()))
+    } else {
+        let joined: Vec<&str> = cells
+            .iter()
+            .map(|(_, v)| v.trim())
+            .filter(|v| !v.is_empty())
+            .collect();
+        if joined.is_empty() {
+            cells.first().map(|(_, v)| v.clone())
+        } else {
+            Some(joined.join(" "))
+        }
+    }
+}
+
 /// 按当前工作簿最新单元格数据刷新图表系列值/分类/名称/气泡大小。
 ///
 /// - 同时支持纵向列区域（`A2:A10`）与横向行区域（`B1:F1`）。
 /// - 尊重 `chart.style.plot_vis_only`（启用时跳过筛选/手动隐藏的行与列）。
 /// - 保留空值/错误槽位为 `NaN`，避免后续点左移错位。
+/// - 透视图（`!chart.pivot_source.is_empty()`）在已有缓存数据时保留透视表权威数据，
+///   避免原样重读工作表原始矩形把总计行或未选中切片器项注入图表。
 pub fn refresh_chart_from_sheets(
     chart: &mut Chart,
     sheets: &[Sheet],
@@ -2350,6 +2551,15 @@ pub fn refresh_chart_from_sheets(
     styles: Option<&crate::style::StyleTable>,
     sys: crate::model::DateSystem,
 ) {
+    let is_pivot_chart = !chart.pivot_source.is_empty();
+    if is_pivot_chart
+        && chart
+            .series
+            .iter()
+            .any(|s| !s.vals.is_empty() || !s.cats.is_empty())
+    {
+        return;
+    }
     let strings = |r: &str, visible| {
         read_chart_areas(r, sheets, default_sheet_idx, |sh, area| {
             read_ref_in_vis(sh, area, styles, sys, visible)
@@ -2368,9 +2578,9 @@ pub fn refresh_chart_from_sheets(
     for s in chart.series.iter_mut() {
         if !s.name_ref.is_empty()
             && let Some(cells) = strings(&s.name_ref, false)
-            && let Some((_, v)) = cells.first()
+            && let Some(resolved) = resolve_series_name(&cells, is_pivot_chart)
         {
-            s.name.clone_from(v);
+            s.name = resolved;
         }
         if !s.cat_ref.is_empty() {
             let cached_cats = if let Some(hit) = cat_str_cache.get(&s.cat_ref) {
@@ -2464,14 +2674,15 @@ pub fn resolve_series_in(
     styles: Option<&crate::style::StyleTable>,
     sys: crate::model::DateSystem,
 ) {
+    let is_pivot_chart = !chart.pivot_source.is_empty();
     let mut cat_cache: std::collections::HashMap<String, Option<Vec<String>>> =
         std::collections::HashMap::new();
     for s in chart.series.iter_mut() {
         if !s.name_ref.is_empty() && s.name.is_empty() {
-            if let Some(cells) = read_ref_in_vis(sheet, &s.name_ref, styles, sys, false) {
-                if let Some((_, v)) = cells.first() {
-                    s.name = v.clone();
-                }
+            if let Some(cells) = read_ref_in_vis(sheet, &s.name_ref, styles, sys, false)
+                && let Some(resolved) = resolve_series_name(&cells, is_pivot_chart)
+            {
+                s.name = resolved;
             }
         }
         if !s.cat_ref.is_empty() && s.cats.is_empty() {

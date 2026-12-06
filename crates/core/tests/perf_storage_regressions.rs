@@ -340,6 +340,7 @@ fn current_region_filter_sort_cf_dv_search_and_dedup_end_to_end() {
                     stop: false,
                     priority: 1,
                 }],
+                pivot: false,
             }],
             dxfs: vec![Dxf::default()],
             unknown_ext: false,

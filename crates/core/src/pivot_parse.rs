@@ -841,7 +841,8 @@ fn parse_pivot_table_xml(
         None
     };
 
-    let document = roxmltree::Document::parse(std::str::from_utf8(xml).ok()?).ok()?;
+    let xml_text = std::str::from_utf8(xml).ok()?;
+    let document = roxmltree::Document::parse(xml_text).ok()?;
     let hide_values_row = document.descendants().any(|n| {
         n.has_tag_name(("http://schemas.microsoft.com/office/spreadsheetml/2009/9/main", "pivotTableDefinition"))
             && matches!(n.attribute("hideValuesRow"), Some("1" | "true"))
@@ -1325,6 +1326,16 @@ fn parse_pivot_table_xml(
         (crate::pivot_engine::ValuesAxis::Col, col_val_pos)
     };
     let root_el = document.root_element();
+    let raw_direct_child = |tag: &str| -> Option<String> {
+        root_el
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == tag)
+            .and_then(|n| xml_text.get(n.range()))
+            .map(str::to_owned)
+    };
+    model.preserved_formats_xml = raw_direct_child("formats");
+    model.preserved_cf_xml = raw_direct_child("conditionalFormats");
+    model.preserved_chart_formats_xml = raw_direct_child("chartFormats");
     let compact_indent = root_el
         .attribute("indent")
         .and_then(|s| s.parse::<u8>().ok())
@@ -1385,6 +1396,16 @@ fn parse_pivot_table_xml(
             }
         }
     }
+    let mut cell_style_overrides = std::collections::BTreeMap::new();
+    if let Some(node) = document.descendants().find(|n| {
+        n.has_tag_name((crate::pivot_parts2::REFRESH_POLICY_NS, "styleOverrides"))
+    }) && let Some(txt) = node.text()
+        && let Ok(entries) = serde_json::from_str::<Vec<(crate::pivot_engine::PivotStyleKey, crate::style::CellStyle)>>(txt)
+    {
+        for (k, v) in entries {
+            cell_style_overrides.insert(k, v);
+        }
+    }
     model.options = PivotTableOptions {
         page_multiple,
         report_layout,
@@ -1416,6 +1437,7 @@ fn parse_pivot_table_xml(
         alt_desc,
         solve_order,
         slicer_filters,
+        cell_style_overrides,
         merge_labels: matches!(root_el.attribute("mergeItem"), Some("1" | "true")),
         repeat_labels: document.descendants().any(|n| n.has_tag_name(("http://schemas.microsoft.com/office/spreadsheetml/2009/9/main", "pivotTableDefinition"))
             && matches!(n.attribute("fillDownLabelsDefault"), Some("1" | "true")))
@@ -1797,6 +1819,9 @@ fn parse_pivot_table_xml(
                 }
             }
         }
+    }
+    if let Some(target_sh) = wb.sheets.get(target_sheet) {
+        model.last_meta.record_written_styles(target_sh);
     }
     Some(model)
 }

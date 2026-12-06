@@ -396,6 +396,7 @@ impl SheetApp {
                     stop: false,
                     priority: next_prio,
                 }],
+                pivot: false,
             });
             true
         }) {

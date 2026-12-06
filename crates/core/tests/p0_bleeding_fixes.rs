@@ -252,6 +252,7 @@ fn p0_20_icon_mark_propagates_show_value_false() {
             stop: false,
             priority: 1,
         }],
+        pivot: false,
     });
     let mut stats = CfStats::default();
     sheetcore::cf::compute_stats(&sh.cf, &sh, &mut stats);

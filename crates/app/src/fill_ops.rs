@@ -4213,6 +4213,7 @@ mod tests {
                         dxf: 0,
                     },
                 }],
+                pivot: false,
             });
         }
         host.sel = (0, 0);

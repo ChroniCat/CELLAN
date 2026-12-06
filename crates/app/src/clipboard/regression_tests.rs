@@ -1658,6 +1658,7 @@ fn paste_copies_conditional_rules_across_sheets_and_preserves_their_formula_anch
         src.cf.blocks.push(CfBlock {
             ranges:vec![(0,0,height+1,0)],
             rules:vec![CfRule {kind:CfKind::Expr { formula:"B1>$C$1".into(),dxf:0 },stop:true,priority:1}],
+            pivot: false,
         });
         src.set(1,0,number(9.));
         let dest=app.wb.sheet_mut(1);
@@ -1685,7 +1686,7 @@ fn paste_options_restore_conditional_rules_when_switching_to_values_and_back() {
     let sh = app.wb.sheet_mut(0);
     sh.set(0,0,number(4.));
     sh.cf.dxfs.push(Dxf {bold:true,..Default::default()});
-    sh.cf.blocks.push(CfBlock {ranges: vec![(0,0,0,0)],rules:vec![CfRule {kind:CfKind::Expr {formula:"A1>2".into(),dxf:0}, stop:false,priority:1}]});
+    sh.cf.blocks.push(CfBlock {ranges: vec![(0,0,0,0)],rules:vec![CfRule {kind:CfKind::Expr {formula:"A1>2".into(),dxf:0}, stop:false,priority:1}], pivot: false});
     let original=sh.cf.clone();
     paste(&mut app,(0,0,0,0),0,(2,2),false);
     let pasted=app.wb.sheet(0).cf.clone();
@@ -1722,7 +1723,7 @@ fn paste_plain_source_removes_destination_rules_only_for_written_cells() {
         sh.cf.dxfs.push(Dxf{bold:true,..Default::default()});
         sh.cf.blocks.push(CfBlock{ranges:vec![(0,3,4,3)],rules:vec![CfRule{
             kind:CfKind::Expr{formula:"D1>0".into(),dxf:0},priority:1,stop:true
-        }]});
+        }], pivot: false});
         let original = sh.cf.clone();
         if special {
             app.sel=(0,0); app.sel_end=(2,0);
@@ -1755,7 +1756,7 @@ fn conditional_rule_paste_respects_room_reconnect_and_cut_source_permissions() {
     src.cf.dxfs.push(Dxf { bold:true,..Default::default() });
     src.cf.blocks.push(CfBlock { ranges:vec![(0,0,0,0)],rules:vec![CfRule {
         kind:CfKind::Expr {formula:"A1>0".into(),dxf:0}, stop:false,priority:1,
-    }] });
+    }], pivot: false });
     src.protection=Some(sheetcore::protection::SheetProtection::default());
     paste(&mut app,(0,0,0,0),1,(1,1),true);
     assert!(app.status.contains("剪切来源"),"{}",app.status);
@@ -2284,6 +2285,7 @@ fn large_tiled_paste_handles_merges_formula_shift_filtered_cf_rich_and_multirow_
                 stop: false,
                 priority: 1,
             }],
+            pivot: false,
         });
         sh.hidden_rows.insert(15);
         sh.hidden_rows.insert(20);
@@ -2630,6 +2632,7 @@ fn reject_duplicates_carves_existing_fill_reapply_guards_dv_and_badge_modes() {
                 stop: false,
                 priority: 1,
             }],
+            pivot: false,
         });
         sh.set(5, 0, number(99.0));
         sh.set_style(5, 0, dst_sid);
@@ -2977,6 +2980,7 @@ fn m3a_paste_all_equivalence_across_dense_special_sparse_cross_sheet_and_whole_c
                         dxf: 0,
                     },
                 }],
+                pivot: false,
             });
         }
         (app, sid)
@@ -3214,6 +3218,7 @@ fn m3a_paste_values_equivalence_preserves_target_metadata_across_all_entry_point
                         dxf: 0,
                     },
                 }],
+                pivot: false,
             });
             sh.notes.insert(
                 CellRef::new(0, 3),
@@ -3526,6 +3531,7 @@ fn m3a_cut_move_equivalence_between_clipboard_cut_and_border_drag() {
                         dxf: 0,
                     },
                 }],
+                pivot: false,
             });
         }
         (app, sid)

@@ -1756,6 +1756,7 @@ fn phase2_per_sheet_render_lru_retains_caches_across_tab_switches() {
                     dxf: 0,
                 },
             }],
+            pivot: false,
         });
     }
     app.sheet_idx = 0;

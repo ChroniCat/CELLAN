@@ -1790,6 +1790,7 @@ fn real_world_heavy_cf_and_formulas_delta_sync_and_sub_15ms_live_edits() {
                 stop: false,
                 priority: 1,
             }],
+            pivot: false,
         });
         sh.cf.blocks.push(sheetcore::cf::CfBlock {
             ranges: vec![(0, 1, 1_048_575, 3)],
@@ -1803,6 +1804,7 @@ fn real_world_heavy_cf_and_formulas_delta_sync_and_sub_15ms_live_edits() {
                 stop: false,
                 priority: 2,
             }],
+            pivot: false,
         });
         sh.cf_dirty = true;
     }

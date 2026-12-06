@@ -773,6 +773,7 @@ fn conditional_paste_room_negotiates_old_guests_before_and_after_first_commit() 
             priority: 1,
             stop: false,
         }],
+        pivot: false,
     });
     let patch = Arc::new(RoomTxPatch::ConditionalPaste(
         ConditionalPastePatch::between(&before, &after, 0, false, false).unwrap(),

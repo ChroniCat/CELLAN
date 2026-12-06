@@ -1252,6 +1252,7 @@ fn inserting_rows_rewrites_both_conditional_format_thresholds_and_undo_restores_
             },
             stop: false, priority: 1,
         }],
+        pivot: false,
     });
     app.wb.sheets.push(dependent);
     let thresholds = |app: &SheetApp| {
@@ -1305,6 +1306,7 @@ fn filtered_grid_paints_first_screen_across_hidden_runs_with_frozen_panes_and_cf
         rules: vec![CfRule {
             kind: CfKind::Text { contains: "!".into(), dxf: 0 }, priority: 1, stop: false,
         }],
+        pivot: false,
     });
     let input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 280.0))),
@@ -15016,6 +15018,7 @@ fn v180_d6_format_painter_over_cow_threshold_copies_merges_and_cf_with_undo() {
                     dxf: 0,
                 },
             }],
+            pivot: false,
         });
     }
     app.sel = (0, 0);
@@ -15364,6 +15367,7 @@ fn v181_item14_format_painter_translates_relative_cf_references() {
                     dxf: 0,
                 },
             }],
+            pivot: false,
         });
     }
     app.sel = (0, 0);
@@ -15622,6 +15626,7 @@ fn phase2_app_move_axis_headers_updates_charts_cfvo_pivots_sparklines_invalidate
             stop: false,
             priority: 1,
         }],
+        pivot: false,
     });
     dash.charts.push(Chart {
         kind: ChartKind::Column,
@@ -15782,6 +15787,7 @@ fn phase2_app_shift_cells_rewrites_cfvo_with_undo_and_preflight_blocks_overlappi
             stop: false,
             priority: 1,
         }],
+        pivot: false,
     });
     app.wb.sheets.push(rules);
 
@@ -16043,6 +16049,7 @@ fn phase3_tx_structural_and_move_axis_headers_undo_redo_objects_and_caches() {
             stop: false,
             priority: 1,
         }],
+        pivot: false,
     });
     dash.charts.push(Chart {
         kind: ChartKind::Column,

@@ -97,6 +97,7 @@ fn main() {
                 stop: false,
                 priority: 1,
             }],
+            pivot: false,
         });
         sheet.cf.blocks.push(CfBlock {
             ranges: vec![(1, 1, 4, 1)],
@@ -111,6 +112,7 @@ fn main() {
                 stop: false,
                 priority: 2,
             }],
+            pivot: false,
         });
         sheet.cf_dirty = true;
     }

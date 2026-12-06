@@ -2279,6 +2279,7 @@ fn cat2_xlsx_pivot_threads_sparklines_charts_pictures_cell_images_cf_s0_s1_s2_s3
                 stop: false,
                 priority: 1,
             }],
+            pivot: false,
         });
         sh.cf.blocks.push(CfBlock {
             ranges: vec![(1, 2, 4, 2)],
@@ -2293,6 +2294,7 @@ fn cat2_xlsx_pivot_threads_sparklines_charts_pictures_cell_images_cf_s0_s1_s2_s3
                 stop: false,
                 priority: 2,
             }],
+            pivot: false,
         });
         sh.cf.blocks.push(CfBlock {
             ranges: vec![(1, 3, 4, 3)],
@@ -2310,6 +2312,7 @@ fn cat2_xlsx_pivot_threads_sparklines_charts_pictures_cell_images_cf_s0_s1_s2_s3
                 stop: false,
                 priority: 3,
             }],
+            pivot: false,
         });
         sh.cf.blocks.push(CfBlock {
             ranges: vec![(1, 1, 4, 3)],
@@ -2333,6 +2336,7 @@ fn cat2_xlsx_pivot_threads_sparklines_charts_pictures_cell_images_cf_s0_s1_s2_s3
                     priority: 5,
                 },
             ],
+            pivot: false,
         });
         sh.cf_dirty = true;
 
@@ -3205,6 +3209,7 @@ fn cat3_biff8_lossy_overwrite_incomplete_stream_and_inplace_guard_preserve_origi
                             stop: false,
                             priority: 1,
                         }],
+                        pivot: false,
                     });
                 }),
             ),

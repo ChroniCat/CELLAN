@@ -702,6 +702,8 @@ pub struct CfRule {
 pub struct CfBlock {
     pub ranges: Vec<(u32, u32, u32, u32)>,
     pub rules: Vec<CfRule>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pivot: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -2814,6 +2816,7 @@ mod tests {
                     kind: CfKind::CellIs { op: CfOp::Greater, a: "100".into(), b: String::new(), dxf: 0 },
                     stop: false, priority: 1,
                 }],
+                pivot: false,
             }],
             dxfs: vec![Dxf { fill: Some([255, 199, 206]), color: Some([156, 0, 6]), ..Default::default() }],
             unknown_ext: false,
@@ -2843,6 +2846,7 @@ mod tests {
                     },
                     stop: false, priority: 1,
                 }],
+                pivot: false,
             }],
             dxfs: vec![],
             unknown_ext: false,
@@ -2865,6 +2869,7 @@ mod tests {
             blocks: vec![CfBlock {
                 ranges: vec![(0, 0, 1, 0)],
                 rules: vec![CfRule { kind: CfKind::bar_default([99, 142, 198], Cfvo::min(), Cfvo::max()), stop: false, priority: 1 }],
+                pivot: false,
             }],
             dxfs: vec![],
             unknown_ext: false,
@@ -2885,6 +2890,7 @@ mod tests {
                 rules: vec![
                     CfRule { kind: CfKind::Text { contains: "急".into(), dxf: 0 }, stop: false, priority: 1 },
                 ],
+                pivot: false,
             }],
             dxfs: vec![Dxf { fill: Some([255, 235, 156]), ..Default::default() }],
             unknown_ext: false,
@@ -2905,6 +2911,7 @@ mod tests {
         sh.cf.blocks.push(CfBlock {
             ranges: vec![(10, 0, 20, 0)],
             rules: vec![CfRule { kind: CfKind::bar_default([0; 3], Cfvo::min(), Cfvo::max()), stop: false, priority: 1 }],
+            pivot: false,
         });
         let mut st = CfStats::default();
         assert!(refresh_stats(&sh, &mut st));
@@ -2981,6 +2988,7 @@ mod tests {
                             priority: 2,
                         },
                     ],
+                    pivot: false,
                 },
                 CfBlock {
                     ranges: vec![(0, 1, 4, 1)],
@@ -2996,6 +3004,7 @@ mod tests {
                             priority: 2,
                         },
                     ],
+                    pivot: false,
                 },
                 CfBlock {
                     // Empty range must not panic
@@ -3005,6 +3014,7 @@ mod tests {
                         stop: false,
                         priority: 1,
                     }],
+                    pivot: false,
                 },
             ],
             dxfs: vec![
@@ -3213,12 +3223,17 @@ pub fn parse_cf_blocks_with_theme(xml: &str, theme: &crate::style_theme::ThemeBo
                 }
                 if is_sml_tag(name, "conditionalFormatting") {
                     let mut ranges = Vec::new();
+                    let mut pivot = false;
                     for a in e.attributes().flatten() {
-                        if a.key.as_ref().ends_with("sqref") {
+                        let key = a.key.as_ref();
+                        if key.ends_with("sqref") {
                             ranges = parse_sqref(&a.value.to_string());
+                        } else if xml_local_name(key) == "pivot" {
+                            let v = a.value.to_string();
+                            pivot = matches!(v.as_str(), "1" | "true");
                         }
                     }
-                    cur_block = Some(CfBlock { ranges, rules: Vec::new() });
+                    cur_block = Some(CfBlock { ranges, rules: Vec::new(), pivot });
                 } else if cur_block.is_some() && is_sml_tag(name, "cfRule") {
                     let mut attrs = HashMap::new();
                     for a in e.attributes().flatten() {
@@ -3852,6 +3867,7 @@ mod wave5_cf_incremental_tests {
                 stop: false,
                 priority: 1,
             }],
+            pivot: false,
         });
         sh.cf.blocks.push(CfBlock {
             ranges: vec![(0, 1, 999, 1)],
@@ -3860,6 +3876,7 @@ mod wave5_cf_incremental_tests {
                 stop: false,
                 priority: 1,
             }],
+            pivot: false,
         });
 
         let mut st = CfStats::default();
@@ -3901,6 +3918,7 @@ mod wave5_cf_incremental_tests {
                 stop: false,
                 priority: 2,
             }],
+            pivot: false,
         });
         sh.cf.blocks.push(CfBlock {
             ranges: vec![(5, 1, 15, 2)],
@@ -3909,6 +3927,7 @@ mod wave5_cf_incremental_tests {
                 stop: false,
                 priority: 1,
             }],
+            pivot: false,
         });
         sh.cf.blocks.push(CfBlock {
             ranges: vec![(0, 3, 19, 3)],
@@ -3922,6 +3941,7 @@ mod wave5_cf_incremental_tests {
                 stop: false,
                 priority: 3,
             }],
+            pivot: false,
         });
 
         let mut st = CfStats::default();
@@ -3982,6 +4002,7 @@ mod wave5_cf_incremental_tests {
                 stop: false,
                 priority: 1,
             }],
+            pivot: false,
         });
         let mut st_col = CfStats::default();
         assert!(refresh_stats(&sh_col, &mut st_col));
