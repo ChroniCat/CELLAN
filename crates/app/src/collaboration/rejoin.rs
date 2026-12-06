@@ -92,9 +92,9 @@ impl SheetApp {
                         entry.items = entry
                             .items
                             .into_iter()
-                            .filter_map(|(r, c, st)| {
+                            .filter_map(|(r, c, before, st)| {
                                 sheetcore::sync::shift_structural_coord(r, c, op)
-                                    .map(|(nr, nc)| (nr, nc, st))
+                                    .map(|(nr, nc)| (nr, nc, before, st))
                             })
                             .collect();
                         if !entry.items.is_empty() {
@@ -172,9 +172,9 @@ impl SheetApp {
                             entry.items = entry
                                 .items
                                 .into_iter()
-                                .filter_map(|(r, c, st)| {
+                                .filter_map(|(r, c, before, st)| {
                                     sheetcore::sync::shift_structural_coord(r, c, op)
-                                        .map(|(nr, nc)| (nr, nc, st))
+                                        .map(|(nr, nc)| (nr, nc, before, st))
                                 })
                                 .collect();
                         }
@@ -276,6 +276,30 @@ impl SheetApp {
         }
     }
 
+    pub(crate) fn pair_rejoin_style_baselines(
+        &self,
+        sheet: usize,
+        items: Vec<(u32, u32, sheetcore::style::CellStyle)>,
+        before: Vec<Option<sheetcore::style::CellStyle>>,
+    ) -> Vec<(u32, u32, sheetcore::style::CellStyle, sheetcore::style::CellStyle)> {
+        let mut before_iter = before.into_iter();
+        items
+            .into_iter()
+            .map(|(r, c, after)| {
+                let base = before_iter
+                    .next()
+                    .flatten()
+                    .or_else(|| {
+                        let wb = self.doc.collab.rejoin_style_baseline.as_ref()?;
+                        let sh = wb.sheets.get(sheet)?;
+                        Some(wb.styles.get(sh.style_of(r, c)).clone())
+                    })
+                    .unwrap_or_default();
+                (r, c, base, after)
+            })
+            .collect()
+    }
+
     /// Move the live FIFO tail into the existing room/coordinate-checked
     /// replay path. Offline edits made after the disconnect must still win.
     pub(crate) fn recover_unsent_guest_edits(&mut self, session: &str, coord: &cell_shift::OutboxCoord) {
@@ -287,13 +311,16 @@ impl SheetApp {
         }
         let mut styles = Vec::new();
         let mut merges = Vec::new();
-        for payload in unsent {
+        for (payload, before_styles) in unsent {
             match payload {
-                OutboxPayload::Styles { sheet, items } => styles.push(cell_shift::RejoinStyleEntry {
-                    doc_uid, coord: coord.clone(), sheet, items,
-                }),
+                OutboxPayload::Styles { sheet, items } => {
+                    let paired = self.pair_rejoin_style_baselines(sheet, items, before_styles);
+                    styles.push(cell_shift::RejoinStyleEntry {
+                        doc_uid, coord: coord.clone(), sheet, items: paired,
+                    });
+                }
                 OutboxPayload::Merge { sheet, rect, on } => merges.push(cell_shift::RejoinMergeEntry {
-                    doc_uid, coord: coord.clone(), sheet, rect, on,
+                    doc_uid, coord: coord.clone(), sheet, rect, before_present: !on, on,
                 }),
                 _ => unreachable!("cell and metadata replay have separate ownership"),
             }
@@ -484,6 +511,231 @@ impl SheetApp {
                 doc_uid: uid,
                 coord,
             });
+        }
+    }
+
+    /// 主持人端按工作表保护规则拦截来自远端访客的受限 `SheetMetaOp` 并回滚，返回 `true` 表示已拦截。
+    fn reject_protected_remote_sheet_meta(
+        &mut self,
+        site: u32,
+        sheet: usize,
+        kind: &sheetcore::sync::SheetMetaKind,
+        snapshot: bool,
+        hosting: bool,
+    ) -> bool {
+        use sheetcore::protection::ProtOp;
+        use sheetcore::sync::SheetMetaKind;
+        let is_remote_guest = hosting
+            && !snapshot
+            && site != 0
+            && self.net.as_ref().is_some_and(|n| site != n.site);
+        if !is_remote_guest {
+            return false;
+        }
+        let Some(prot) = self
+            .wb
+            .sheets
+            .get(sheet)
+            .and_then(|s| s.protection.as_ref())
+            .filter(|p| p.sheet)
+            .cloned()
+        else {
+            return false;
+        };
+        match kind {
+            SheetMetaKind::ColWidths(items) if !prot.can(ProtOp::FormatColumns) => {
+                let revert: Vec<(u32, f32)> = self
+                    .wb
+                    .sheets
+                    .get(sheet)
+                    .map(|sh| items.iter().map(|&(c, _)| (c, sh.cols.size(c))).collect())
+                    .unwrap_or_default();
+                if !revert.is_empty() {
+                    self.send_ordered_sheet_meta(sheet, SheetMetaKind::ColWidths(revert));
+                }
+                self.set_status_warn("已拦截访客对受保护工作表列宽的修改并通知回滚");
+                true
+            }
+            SheetMetaKind::HiddenCols(items) if !prot.can(ProtOp::FormatColumns) => {
+                let revert: Vec<(u32, bool)> = self
+                    .wb
+                    .sheets
+                    .get(sheet)
+                    .map(|sh| {
+                        items
+                            .iter()
+                            .map(|&(c, _)| (c, sh.hidden_cols.contains(&c)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !revert.is_empty() {
+                    self.send_ordered_sheet_meta(sheet, SheetMetaKind::HiddenCols(revert));
+                }
+                self.set_status_warn("已拦截访客对受保护工作表隐藏列的修改并通知回滚");
+                true
+            }
+            SheetMetaKind::RowHeights(items) if !prot.can(ProtOp::FormatRows) => {
+                let revert: Vec<(u32, f32)> = self
+                    .wb
+                    .sheets
+                    .get(sheet)
+                    .map(|sh| items.iter().map(|&(r, _)| (r, sh.rows.size(r))).collect())
+                    .unwrap_or_default();
+                if !revert.is_empty() {
+                    self.send_ordered_sheet_meta(sheet, SheetMetaKind::RowHeights(revert));
+                }
+                self.set_status_warn("已拦截访客对受保护工作表行高的修改并通知回滚");
+                true
+            }
+            SheetMetaKind::HiddenRows(items) if !prot.can(ProtOp::FormatRows) => {
+                let revert: Vec<(u32, bool)> = self
+                    .wb
+                    .sheets
+                    .get(sheet)
+                    .map(|sh| {
+                        items
+                            .iter()
+                            .map(|&(r, _)| (r, sh.hidden_rows_user.contains(&r)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !revert.is_empty() {
+                    self.send_ordered_sheet_meta(sheet, SheetMetaKind::HiddenRows(revert));
+                }
+                self.set_status_warn("已拦截访客对受保护工作表隐藏行的修改并通知回滚");
+                true
+            }
+            SheetMetaKind::Note { row, col, .. }
+            | SheetMetaKind::Thread { row, col, .. }
+            | SheetMetaKind::ThreadChange { row, col, .. }
+            | SheetMetaKind::ThreadReply { row, col, .. }
+            | SheetMetaKind::ThreadResolve { row, col, .. }
+                if !prot.can(ProtOp::EditObjects) =>
+            {
+                let (r, c) = (*row, *col);
+                let k = sheetcore::CellRef::new(r, c);
+                let (cur_thread, cur_note) = self
+                    .wb
+                    .sheets
+                    .get(sheet)
+                    .map(|sh| (sh.threads.get(&k).cloned(), sh.notes.get(&k).cloned()))
+                    .unwrap_or((None, None));
+                if let Some(tc) = cur_thread {
+                    self.send_ordered_sheet_meta(
+                        sheet,
+                        SheetMetaKind::Thread {
+                            row: r,
+                            col: c,
+                            thread: Some(tc),
+                        },
+                    );
+                } else if let Some(note) = cur_note {
+                    self.send_ordered_sheet_meta(
+                        sheet,
+                        SheetMetaKind::Thread {
+                            row: r,
+                            col: c,
+                            thread: None,
+                        },
+                    );
+                    self.send_ordered_sheet_meta(
+                        sheet,
+                        SheetMetaKind::Note {
+                            row: r,
+                            col: c,
+                            text: Some(note.text),
+                            author: note.author,
+                        },
+                    );
+                } else {
+                    self.send_ordered_sheet_meta(
+                        sheet,
+                        SheetMetaKind::Thread {
+                            row: r,
+                            col: c,
+                            thread: None,
+                        },
+                    );
+                    self.send_ordered_sheet_meta(
+                        sheet,
+                        SheetMetaKind::Note {
+                            row: r,
+                            col: c,
+                            text: None,
+                            author: String::new(),
+                        },
+                    );
+                }
+                self.set_status_warn("已拦截访客对受保护工作表批注的修改并通知回滚");
+                true
+            }
+            SheetMetaKind::Hyperlink { row, col, target, .. }
+                if (target.is_some() && !prot.can(ProtOp::InsertHyperlinks))
+                    || self.cell_locked_on(sheet, *row, *col) =>
+            {
+                let (r, c) = (*row, *col);
+                let (cur_target, cur_tooltip) = self
+                    .wb
+                    .sheets
+                    .get(sheet)
+                    .and_then(|sh| sh.hyperlinks.get(&(r, c)))
+                    .map(|link| {
+                        let t = if !link.location.is_empty() {
+                            if link.location.starts_with('#') {
+                                link.location.clone()
+                            } else {
+                                format!("#{}", link.location)
+                            }
+                        } else {
+                            link.target.clone()
+                        };
+                        (Some(t), link.tooltip.clone())
+                    })
+                    .unwrap_or((None, String::new()));
+                self.send_ordered_sheet_meta(
+                    sheet,
+                    SheetMetaKind::Hyperlink {
+                        row: r,
+                        col: c,
+                        target: cur_target,
+                        tooltip: cur_tooltip,
+                    },
+                );
+                self.set_status_warn("已拦截访客对受保护工作表超链接的修改并通知回滚");
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// 处理收到的远端 `SheetMetaOp`：先执行主持人保护校验，再落库并在当前活动表被隐藏时自动切换至可见表。
+    pub(crate) fn handle_remote_sheet_meta(
+        &mut self,
+        site: u32,
+        sheet: usize,
+        kind: sheetcore::sync::SheetMetaKind,
+        snapshot: bool,
+        hosting: bool,
+        shared_cells_only: bool,
+    ) {
+        if self.reject_protected_remote_sheet_meta(site, sheet, &kind, snapshot, hosting) {
+            return;
+        }
+        let is_vis_change = matches!(
+            kind,
+            sheetcore::sync::SheetMetaKind::SheetTab(sheetcore::sync::SheetTabSync::Visibility { .. })
+        );
+        self.apply_remote_sheet_meta(sheet, kind, snapshot, hosting, shared_cells_only);
+        if is_vis_change && self.wb.sheets.get(self.sheet_idx).is_some_and(|s| s.is_hidden()) {
+            if let Some(next) = self
+                .wb
+                .sheets
+                .iter()
+                .enumerate()
+                .position(|(k, s)| k != self.sheet_idx && !s.is_hidden())
+            {
+                self.load_sheet_view(next);
+            }
         }
     }
 
@@ -782,17 +1034,29 @@ impl SheetApp {
         }
     }
 
-    /// 重连快照落定后补发暂存的操作（单元格 + 样式 + 合并）：按「后写者胜」与宿主快照比较，
-    /// 本地更新的才写回表格并发给宿主；宿主上更新的（别人断线期间改过）则保留宿主版本。
+    /// 重连快照落定后补发暂存的操作（单元格 + 样式 + 合并）：
+    /// - 单元格按「后写者胜」与宿主快照比较，输掉 LWW 的离线编辑归档到冲突草稿并显式告警；
+    /// - 样式与合并按重连前基线做 CAS 校验，若断线期间已被他人改写则跳过并归档，不再盲目覆盖。
     pub(crate) fn replay_rejoin_outbox(&mut self) {
         let uid = self.doc_uid;
         if self.net.as_ref().is_none_or(|n| n.hosting) {
             self.clear_doc_rejoin_outboxes();
             return;
         }
-        self.doc.collab.rejoin_outbox_meta = None;
+        let coord = self.current_outbox_coord();
+        let saved_meta_coord = self
+            .doc
+            .collab
+            .rejoin_outbox_meta
+            .take()
+            .filter(|m| m.doc_uid == uid)
+            .map(|m| m.coord)
+            .unwrap_or_else(|| coord.clone());
         let acked_ts = self.net.as_ref().map(|n| n.acked_op_ts()).unwrap_or(0);
         let mut replayed_count = 0usize;
+        let mut lww_lost_ops: Vec<sheetcore::sync::Op> = Vec::new();
+        let mut style_conflict_count = 0usize;
+        let mut merge_conflict_count = 0usize;
         if let Some((owner, ops)) = self.doc.collab.rejoin_outbox.take() {
             if owner == uid {
                 if let Some(my_site) = self.doc.collab.peer.as_ref().map(|p| p.site) {
@@ -807,6 +1071,20 @@ impl SheetApp {
                             if peer.apply(op.clone()) {
                                 keys.push((op.sheet, op.row, op.col));
                                 to_send.push(op);
+                            } else {
+                                let want_val = sheetcore::model::Value::from(&op.value);
+                                let already_matches = self.wb.sheets[op.sheet]
+                                    .authored_input(op.row, op.col)
+                                    .map(|cur| {
+                                        cur.value == want_val && cur.formula == op.formula
+                                    })
+                                    .unwrap_or_else(|| {
+                                        want_val == sheetcore::model::Value::Empty
+                                            && op.formula.is_none()
+                                    });
+                                if !already_matches {
+                                    lww_lost_ops.push(op);
+                                }
                             }
                         }
                     }
@@ -825,12 +1103,21 @@ impl SheetApp {
                 }
             }
         }
-        let style_items: Vec<_> = {
+        let lww_lost_count = lww_lost_ops.len();
+        for op in &lww_lost_ops {
+            self.archive_cancelled_offline_op(
+                saved_meta_coord.room_id.clone(),
+                saved_meta_coord.epoch,
+                op,
+                "断线期间已被他人更新".into(),
+            );
+        }
+        let style_entries: Vec<_> = {
             let mut keep = Vec::new();
             let mut take = Vec::new();
             for entry in std::mem::take(&mut self.doc.collab.rejoin_style_outbox) {
                 if entry.doc_uid == uid {
-                    take.push((entry.sheet, entry.items));
+                    take.push(entry);
                 } else {
                     keep.push(entry);
                 }
@@ -838,6 +1125,62 @@ impl SheetApp {
             self.doc.collab.rejoin_style_outbox = keep;
             take
         };
+        // 按 (sheet, row, col) 合并同一单元格多次离线样式编辑：保留最早改前基线与最终目标样式。
+        let mut coalesced_styles: std::collections::BTreeMap<
+            (usize, u32, u32),
+            (
+                cell_shift::OutboxCoord,
+                sheetcore::style::CellStyle,
+                sheetcore::style::CellStyle,
+            ),
+        > = std::collections::BTreeMap::new();
+        for entry in style_entries {
+            if entry.sheet >= self.wb.sheets.len() {
+                continue;
+            }
+            for (r, c, before_st, after_st) in entry.items {
+                coalesced_styles
+                    .entry((entry.sheet, r, c))
+                    .and_modify(|(_, _, last_after)| *last_after = after_st.clone())
+                    .or_insert_with(|| (entry.coord.clone(), before_st, after_st));
+            }
+        }
+        let mut style_broadcast_by_sheet: std::collections::BTreeMap<
+            usize,
+            Vec<(u32, u32, sheetcore::style::CellStyle)>,
+        > = std::collections::BTreeMap::new();
+        let mut style_conflicts_to_archive: Vec<(
+            String,
+            net::CoordEpoch,
+            usize,
+            u32,
+            u32,
+        )> = Vec::new();
+        for ((sh, r, c), (entry_coord, before_st, after_st)) in coalesced_styles {
+            if sh >= self.wb.sheets.len() {
+                continue;
+            }
+            let cur_sid = self.wb.sheets[sh].style_of(r, c);
+            let cur_st = self.wb.styles.get(cur_sid);
+            if *cur_st == after_st {
+                continue;
+            }
+            if *cur_st == before_st {
+                style_broadcast_by_sheet
+                    .entry(sh)
+                    .or_default()
+                    .push((r, c, after_st));
+            } else {
+                style_conflict_count += 1;
+                let room = if entry_coord.room_id.is_empty() {
+                    coord.room_id.clone()
+                } else {
+                    entry_coord.room_id
+                };
+                style_conflicts_to_archive.push((room, entry_coord.epoch, sh, r, c));
+            }
+        }
+        let style_items: Vec<_> = style_broadcast_by_sheet.into_iter().collect();
         for (sh, items) in style_items {
             if sh < self.wb.sheets.len() && !items.is_empty() {
                 for (r, c, st) in &items {
@@ -850,12 +1193,28 @@ impl SheetApp {
                 replayed_count += items.len();
             }
         }
-        let merge_items: Vec<_> = {
+        for (room, epoch, sh, row, col) in style_conflicts_to_archive {
+            let sheet_name = self.draft_sheet_name(sh);
+            self.push_cancelled_offline_draft(cell_shift::CancelledOfflineDraft {
+                room_id: room,
+                coord_epoch: epoch,
+                sheet: sh,
+                sheet_name,
+                row,
+                col,
+                value: cell_shift::CancelledDraftValue::Unchanged,
+                style_changed: true,
+                merge_rect: None,
+                merge_on: None,
+                reason: "断线期间已被他人修改样式".into(),
+            });
+        }
+        let merge_entries: Vec<_> = {
             let mut keep = Vec::new();
             let mut take = Vec::new();
             for entry in std::mem::take(&mut self.doc.collab.rejoin_merge_outbox) {
                 if entry.doc_uid == uid {
-                    take.push((entry.sheet, entry.rect, entry.on));
+                    take.push(entry);
                 } else {
                     keep.push(entry);
                 }
@@ -863,6 +1222,55 @@ impl SheetApp {
             self.doc.collab.rejoin_merge_outbox = keep;
             take
         };
+        let mut simulated_merges: std::collections::HashMap<usize, Vec<(u32, u32, u32, u32)>> =
+            std::collections::HashMap::new();
+        let mut merge_items: Vec<(usize, (u32, u32, u32, u32), bool)> = Vec::new();
+        let mut merge_conflicts_to_archive: Vec<(
+            String,
+            net::CoordEpoch,
+            usize,
+            (u32, u32, u32, u32),
+            bool,
+        )> = Vec::new();
+        for entry in merge_entries {
+            let sh = entry.sheet;
+            if sh >= self.wb.sheets.len() {
+                continue;
+            }
+            let merges = simulated_merges
+                .entry(sh)
+                .or_insert_with(|| self.wb.sheets[sh].merges.to_vec());
+            let rect = entry.rect;
+            let on = entry.on;
+            let cur_present = merges.contains(&rect);
+            if cur_present == on {
+                continue;
+            }
+            let overlaps_other = on
+                && merges.iter().any(|&m| {
+                    m != rect
+                        && m.0 <= rect.2
+                        && m.2 >= rect.0
+                        && m.1 <= rect.3
+                        && m.3 >= rect.1
+                });
+            if cur_present == entry.before_present && !overlaps_other {
+                if on {
+                    merges.push(rect);
+                } else {
+                    merges.retain(|m| *m != rect);
+                }
+                merge_items.push((sh, rect, on));
+            } else {
+                merge_conflict_count += 1;
+                let room = if entry.coord.room_id.is_empty() {
+                    coord.room_id.clone()
+                } else {
+                    entry.coord.room_id
+                };
+                merge_conflicts_to_archive.push((room, entry.coord.epoch, sh, rect, on));
+            }
+        }
         for (sh, rect, on) in merge_items {
             if sh < self.wb.sheets.len() {
                 let s = self.wb.sheet_mut(sh);
@@ -880,7 +1288,23 @@ impl SheetApp {
                 replayed_count += 1;
             }
         }
-        let coord = self.current_outbox_coord();
+        for (room, epoch, sh, rect, on) in merge_conflicts_to_archive {
+            let sheet_name = self.draft_sheet_name(sh);
+            self.push_cancelled_offline_draft(cell_shift::CancelledOfflineDraft {
+                room_id: room,
+                coord_epoch: epoch,
+                sheet: sh,
+                sheet_name,
+                row: rect.0,
+                col: rect.1,
+                value: cell_shift::CancelledDraftValue::Unchanged,
+                style_changed: false,
+                merge_rect: Some(rect),
+                merge_on: Some(on),
+                reason: "断线期间合并区域已被他人修改".into(),
+            });
+        }
+        self.doc.collab.rejoin_style_baseline = None;
         for (owner, before, sheet, kind) in self.doc.collab.outbox.take_rejoin_meta() {
             // Metadata has no general coordinate transform. Never apply it to
             // a different room or across an intervening insert/delete/shift.
@@ -913,10 +1337,24 @@ impl SheetApp {
             self.doc.collab.shift_intro.replay_pivot_queue.extend(pivot_items);
             self.pump_next_replay_pivot();
         }
+        let conflict_count = lww_lost_count + style_conflict_count + merge_conflict_count;
         if replayed_count > 0 {
             self.wb.dirty = true;
             self.doc_gen = self.doc_gen.wrapping_add(1);
-            self.status = format!("已重新连上，补发了断线期间的 {} 处修改", replayed_count);
+        }
+        if conflict_count > 0 {
+            let msg = if replayed_count > 0 {
+                format!(
+                    "已重新连上：补发了 {replayed_count} 处断线修改，另有 {conflict_count} 处因他人更新而跳过（已存入本地冲突草稿）"
+                )
+            } else {
+                format!(
+                    "已重新连上：断线期间的 {conflict_count} 处修改因他人更新而跳过（已存入本地冲突草稿）"
+                )
+            };
+            self.set_status_warn(msg);
+        } else if replayed_count > 0 {
+            self.set_status_info(format!("已重新连上，补发了断线期间的 {} 处修改", replayed_count));
         }
     }
 }

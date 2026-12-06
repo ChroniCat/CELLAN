@@ -782,8 +782,21 @@ impl SheetApp {
         let commit = TxCommit::from_chart(label, focus, edit)
             .with_effects(effects)
             .with_delivery(delivery);
-        self.finalize_local_commit(commit, LocalCommitOptions::local_only())
-            .entry_id
+        let entry_id = self
+            .finalize_local_commit(commit, LocalCommitOptions::local_only())
+            .entry_id;
+        if self.net.is_some() {
+            self.set_status_warn("图表修改仅保留在本机，协作期间暂不会同步给其他成员");
+            self.set_notice(crate::NoticeBanner {
+                level: crate::NoticeLevel::Warn,
+                title: "图表修改仅保留在本机".into(),
+                detail: "协作期间图表的新增、编辑、移动与删除暂不会同步给协作成员；如需让成员看到图表，请保存后由对方打开原文件。".into(),
+                actions: Vec::new(),
+                tag: Some("collab_chart_local_only"),
+                target_doc_uid: Some(self.doc_uid),
+            });
+        }
+        entry_id
     }
 
     /// Commit a pre-applied `PivotUndoEdit` as a unified `Entry::Tx(TxDelta::Pivot)`
@@ -1737,6 +1750,37 @@ impl SheetApp {
             .collab
             .outbox
             .enqueue_styles(self.doc_uid, &session_id, sheet, items);
+        if was_empty && live {
+            let _ = self.drain_collab_outbox_frame();
+        }
+        commit_seq
+    }
+
+    /// Commit-time FIFO enqueue for style updates carrying explicit pre-edit baseline styles.
+    pub(crate) fn enqueue_collab_styles_with_before(
+        &mut self,
+        sheet: usize,
+        items: Vec<(u32, u32, sheetcore::style::CellStyle, sheetcore::style::CellStyle)>,
+    ) -> u64 {
+        if items.is_empty() {
+            return 0;
+        }
+        let Some(net) = self.net.as_ref() else {
+            return 0;
+        };
+        let session_id = net.outbox_session_id();
+        let live = net.is_live() && !self.doc.collab.room_lost;
+        let deny_count = net.write_deny_count();
+        let was_empty = self.doc.collab.outbox.is_empty();
+        self.doc
+            .collab
+            .outbox
+            .record_deny_baseline_if_unset(deny_count);
+        let commit_seq = self
+            .doc
+            .collab
+            .outbox
+            .enqueue_styles_with_before(self.doc_uid, &session_id, sheet, items);
         if was_empty && live {
             let _ = self.drain_collab_outbox_frame();
         }

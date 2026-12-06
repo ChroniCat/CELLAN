@@ -43,7 +43,8 @@ pub(super) struct RejoinStyleEntry {
     pub(super) doc_uid: u64,
     pub(super) coord: OutboxCoord,
     pub(super) sheet: usize,
-    pub(super) items: Vec<(u32, u32, sheetcore::style::CellStyle)>,
+    /// `(row, col, before_style, after_style)`
+    pub(super) items: Vec<(u32, u32, sheetcore::style::CellStyle, sheetcore::style::CellStyle)>,
 }
 
 #[derive(Clone, Debug)]
@@ -52,6 +53,7 @@ pub(super) struct RejoinMergeEntry {
     pub(super) coord: OutboxCoord,
     pub(super) sheet: usize,
     pub(super) rect: (u32, u32, u32, u32),
+    pub(super) before_present: bool,
     pub(super) on: bool,
 }
 
@@ -353,7 +355,7 @@ impl SheetApp {
         }
     }
 
-    fn draft_sheet_name(&self, sheet: usize) -> String {
+    pub(crate) fn draft_sheet_name(&self, sheet: usize) -> String {
         self.wb
             .sheets
             .get(sheet)
@@ -697,7 +699,7 @@ impl SheetApp {
             self.doc.collab.rejoin_style_outbox = keep;
             for (room, epoch, sheet, items, reason) in archived {
                 let sheet_name = self.draft_sheet_name(sheet);
-                for (row, col, _) in items {
+                for (row, col, _, _) in items {
                     self.push_cancelled_offline_draft(CancelledOfflineDraft {
                         room_id: room.clone(),
                         coord_epoch: epoch,
@@ -801,7 +803,7 @@ impl SheetApp {
 
         let mut coord = self.current_outbox_coord();
         coord.epoch.shift_seq = old_seq;
-        for payload in conflicts {
+        for (payload, before_styles) in conflicts {
             match payload {
                 OutboxPayload::Cells(ops) => {
                     for op in ops {
@@ -811,11 +813,14 @@ impl SheetApp {
                         self.doc.collab.shift_intro.pending_cancelled_edits += 1;
                     }
                 }
-                OutboxPayload::Styles { sheet, items } => self.doc.collab.rejoin_style_outbox.push(
-                    RejoinStyleEntry { doc_uid, coord: coord.clone(), sheet, items },
-                ),
+                OutboxPayload::Styles { sheet, items } => {
+                    let paired = self.pair_rejoin_style_baselines(sheet, items, before_styles);
+                    self.doc.collab.rejoin_style_outbox.push(
+                        RejoinStyleEntry { doc_uid, coord: coord.clone(), sheet, items: paired },
+                    );
+                }
                 OutboxPayload::Merge { sheet, rect, on } => self.doc.collab.rejoin_merge_outbox.push(
-                    RejoinMergeEntry { doc_uid, coord: coord.clone(), sheet, rect, on },
+                    RejoinMergeEntry { doc_uid, coord: coord.clone(), sheet, rect, before_present: !on, on },
                 ),
                 OutboxPayload::SheetMeta { .. } => self.doc.collab.shift_intro.pending_cancelled_edits += 1,
             }
@@ -1744,7 +1749,7 @@ impl SheetApp {
             RoomTxPatch::ConditionalPaste(p) => {
                 let record_move = patch.needs_record_move_sync();
                 let carries_formula_values = p.carries_formula_values();
-                let previously_shared = (p.uses_table_or_image() || p.uses_validations() || record_move) && self.host_receipt_covers_workbook();
+                let previously_shared = (p.uses_table_or_image() || p.uses_validations() || p.uses_cf() || record_move) && self.host_receipt_covers_workbook();
                 if local && !p.cells.is_empty() {
                     self.doc.collab.shift_intro
                         .committed_shift_ts_ranges
@@ -1827,6 +1832,10 @@ impl SheetApp {
                         if s.validations.is_some() {
                             let sh = self.wb.sheet(s.sheet);
                             self.doc.collab.synced_validations.insert((self.doc_uid, sh.identity), sh.dv.clone());
+                        }
+                        if s.rules.is_some() {
+                            let sh = self.wb.sheet(s.sheet);
+                            self.doc.collab.synced_cf.insert((self.doc_uid, sh.identity), sh.cf.clone());
                         }
                     }
                     self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));

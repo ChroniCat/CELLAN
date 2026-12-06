@@ -413,10 +413,13 @@ pub(crate) struct DocCollabState {
     pub(crate) synced_tables:
         HashMap<(u64, u64), (Vec<sheetcore::table::Table>, Option<sheetcore::sort_filter::Filter>)>,
     pub(crate) synced_validations: HashMap<(u64, u64), Vec<sheetcore::dv::DataValidation>>,
+    pub(crate) synced_cf: HashMap<(u64, u64), sheetcore::cf::CfSheet>,
     /// 断线重连前暂存的「我自己写的」单元格操作（所属文档 uid, 操作）
     pub(crate) rejoin_outbox: Option<(u64, Vec<sheetcore::sync::Op>)>,
     /// 与 `rejoin_outbox` 配对的房间号与统一坐标纪元 `(doc_uid, room_id, CoordEpoch)`
     pub(crate) rejoin_outbox_meta: Option<cell_shift::RejoinOutboxMeta>,
+    /// 断线瞬间工作簿 O(pages) CoW 样式基线，用于重连补发样式时的 CAS 冲突检测
+    pub(crate) rejoin_style_baseline: Option<sheetcore::Workbook>,
     /// 断线期间暂存的本地样式、合并与透视表变更
     pub(crate) rejoin_style_outbox: Vec<cell_shift::RejoinStyleEntry>,
     pub(crate) rejoin_merge_outbox: Vec<cell_shift::RejoinMergeEntry>,
@@ -481,8 +484,10 @@ impl DocCollabState {
             synced_record_metadata: HashMap::new(),
             synced_tables: HashMap::new(),
             synced_validations: HashMap::new(),
+            synced_cf: HashMap::new(),
             rejoin_outbox: None,
             rejoin_outbox_meta: None,
+            rejoin_style_baseline: None,
             rejoin_style_outbox: Vec::new(),
             rejoin_merge_outbox: Vec::new(),
             rejoin_pivot_outbox: Vec::new(),

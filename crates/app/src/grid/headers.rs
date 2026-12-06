@@ -1130,7 +1130,6 @@ impl SheetApp {
         if diffs.is_empty()
             || self.edit_blocked()
             || self.prot_denied(permission, "分级显示")
-            || self.block_unsynced_guest_edit("分级显示")
         {
             return false;
         }

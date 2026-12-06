@@ -3216,6 +3216,14 @@ impl SheetApp {
                 .is_some_and(|dv| *dv == sh.dv)
     }
 
+    fn cf_synced(&self, sh: &sheetcore::Sheet) -> bool {
+        !sh.cf_dirty
+            || self
+                .doc.collab.synced_cf
+                .get(&(self.doc_uid, sh.identity))
+                .is_some_and(|cf| *cf == sh.cf)
+    }
+
     fn host_receipt_covers_workbook(&self) -> bool {
         let wb = &self.wb;
         let pivots_covered = self.doc.collab.shift_intro.synced_pivots_digest
@@ -3230,7 +3238,7 @@ impl SheetApp {
             && wb.encryption.as_ref().map(|e| (&e.password, e.spin))
                 == wb.source_encryption.as_ref().map(|e| (&e.password, e.spin))
             && !wb.sheets.iter().any(|sh| sh.page_dirty || sh.pictures_dirty
-                || sh.col_styles_dirty || sh.row_styles_dirty || sh.cf_dirty || !self.validations_synced(sh)
+                || sh.col_styles_dirty || sh.row_styles_dirty || !self.cf_synced(sh) || !self.validations_synced(sh)
                 || sh.freeze_dirty || (sh.layout_dirty && !self.sheet_layout_is_synced(sh))
                 || sh.scenarios_dirty || sh.ignored_errors_dirty
                 || sh.outline_pr_dirty || !self.tables_and_filter_synced(sh) || sh.charts_dirty || sh.tab_color_dirty
@@ -3925,6 +3933,9 @@ impl SheetApp {
     }
 
     pub(crate) fn open_protect_sheet_dialog(&mut self) {
+        if self.block_unsynced_guest_edit("保护工作表") {
+            return;
+        }
         let lock_wb = self.wb.protection.as_ref().is_some_and(|p| p.lock_structure);
         let sh=self.wb.sheet(self.sheet_idx);
         self.dialogs.security.protect_dlg = Some(ProtectDlg {
@@ -4403,6 +4414,18 @@ impl SheetApp {
         if items.is_empty() {
             return;
         }
+        let paired = self.pair_rejoin_style_baselines(sheet, items, Vec::new());
+        self.push_rejoin_style_with_before(sheet, paired);
+    }
+
+    fn push_rejoin_style_with_before(
+        &mut self,
+        sheet: usize,
+        items: Vec<(u32, u32, sheetcore::style::CellStyle, sheetcore::style::CellStyle)>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
         let coord = self.current_outbox_coord();
         self.doc.collab.rejoin_style_outbox.push(cell_shift::RejoinStyleEntry {
             doc_uid: self.doc_uid,
@@ -4419,6 +4442,7 @@ impl SheetApp {
             coord,
             sheet,
             rect,
+            before_present: !on,
             on,
         });
     }
@@ -4439,6 +4463,37 @@ impl SheetApp {
             let _ = self.enqueue_collab_styles(sheet, items);
         } else if self.should_queue_rejoin_outbox() {
             self.push_rejoin_style(sheet, items);
+        }
+    }
+
+    fn sync_style_edits_with_before(
+        &mut self,
+        sheet: usize,
+        items: Vec<(u32, u32, sheetcore::style::CellStyle, sheetcore::style::CellStyle)>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        if self
+            .net
+            .as_ref()
+            .is_some_and(|n| n.is_live() && !self.doc.collab.room_lost)
+        {
+            let _ = self.enqueue_collab_styles_with_before(sheet, items);
+        } else if self.should_queue_rejoin_outbox() {
+            self.push_rejoin_style_with_before(sheet, items);
+        }
+    }
+
+    fn sync_merge_edit(&mut self, sheet: usize, rect: (u32, u32, u32, u32), on: bool) {
+        if self
+            .net
+            .as_ref()
+            .is_some_and(|n| n.is_live() && !self.doc.collab.room_lost)
+        {
+            let _ = self.enqueue_collab_merge(sheet, rect, on);
+        } else if self.should_queue_rejoin_outbox() {
+            self.push_rejoin_merge(sheet, rect, on);
         }
     }
 
@@ -4466,6 +4521,7 @@ impl SheetApp {
         {
             self.doc.collab.rejoin_outbox_meta = None;
         }
+        self.doc.collab.rejoin_style_baseline = None;
         self.doc.collab.rejoin_style_outbox.retain(|e| e.doc_uid != uid);
         self.doc.collab.rejoin_merge_outbox.retain(|e| e.doc_uid != uid);
         self.doc.collab.rejoin_pivot_outbox.retain(|e| e.doc_uid != uid);
@@ -5486,16 +5542,33 @@ impl SheetApp {
         Self::renumber_cf_sheet(&mut self.wb.sheet_mut(self.sheet_idx).cf);
     }
 
-    /// 统一条件格式写事务：权限校验 + 协作访客门控 + MetaEdit 撤销记录 + 脏标记 + 缓存失效。
+    /// 统一条件格式写事务：权限校验 + 协作事务同步（Gen 3 `ConditionalPastePatch`）+ MetaEdit 撤销记录 + 脏标记 + 缓存失效。
     pub(crate) fn mutate_cf<F>(&mut self, label: &str, f: F) -> bool
     where
         F: FnOnce(&mut sheetcore::cf::CfSheet) -> bool,
     {
-        if self.prot_denied(sheetcore::protection::ProtOp::FormatCells, label)
-            || self.block_unsynced_guest_edit("条件格式")
+        if self.waiting_for_shared_snapshot()
+            || self.prot_denied(sheetcore::protection::ProtOp::FormatCells, label)
         {
             return false;
         }
+        let in_collab = self.net.is_some() || self.doc.collab.room_lost;
+        if self.doc.collab.room_lost {
+            self.set_status_warn("协作连接已断开，请重连后再修改条件格式");
+            return false;
+        }
+        let can_sync_cf = self
+            .net
+            .as_ref()
+            .is_some_and(net::Net::supports_conditional_paste);
+        if in_collab && !can_sync_cf && self.block_unsynced_guest_edit("条件格式") {
+            return false;
+        }
+        let room_original = if in_collab && can_sync_cf {
+            self.room_paste_original(true)
+        } else {
+            None
+        };
         let si = self.sheet_idx;
         let before = self.wb.sheet(si).cf.clone();
         let changed = {
@@ -5510,6 +5583,9 @@ impl SheetApp {
         if !changed {
             return false;
         }
+        if let Some(original) = room_original {
+            return self.submit_room_paste(original, false, false);
+        }
         let after = self.wb.sheet(si).cf.clone();
         self.commit_meta_tx(
             label,
@@ -5523,6 +5599,17 @@ impl SheetApp {
             true,
             Vec::new(),
         );
+        if in_collab && !can_sync_cf {
+            self.set_status_warn("当前协作会话版本较旧，暂不支持同步条件格式，本次修改仅保留在本机");
+            self.set_notice(NoticeBanner {
+                level: NoticeLevel::Warn,
+                title: "条件格式修改仅保留在本机".into(),
+                detail: "当前协作会话版本较旧（未协商条件粘贴协议），条件格式修改暂不会同步给已在线成员；请升级所有协作者版本。".into(),
+                actions: Vec::new(),
+                tag: Some("collab_cf_legacy_local_only"),
+                target_doc_uid: Some(self.doc_uid),
+            });
+        }
         true
     }
 
@@ -5579,7 +5666,8 @@ impl SheetApp {
                         } else {
                             false
                         }
-                    }) {
+                    }) && self.net.is_none()
+                    {
                         self.status = if stop {
                             "已开启「命中即停」".into()
                         } else {
@@ -5598,7 +5686,8 @@ impl SheetApp {
                         } else {
                             false
                         }
-                    }) {
+                    }) && self.net.is_none()
+                    {
                         self.status = format!("已更新规则区域为 {sqref}");
                     }
                 }
@@ -5616,7 +5705,8 @@ impl SheetApp {
                         } else {
                             false
                         }
-                    }) {
+                    }) && self.net.is_none()
+                    {
                         self.status = "已删除一条条件格式规则".into();
                     }
                 }
@@ -5631,6 +5721,7 @@ impl SheetApp {
                                 false
                             }
                         })
+                        && self.net.is_none()
                     {
                         self.status = "规则已上移（优先级更高）".into();
                     }
@@ -5644,7 +5735,8 @@ impl SheetApp {
                         } else {
                             false
                         }
-                    }) {
+                    }) && self.net.is_none()
+                    {
                         self.status = "规则已下移".into();
                     }
                 }
@@ -8395,16 +8487,28 @@ impl cell_edit_ops::CellStyleHost for SheetApp {
         let _ = self.enqueue_collab_merge(sheet_idx, rect, on);
     }
 
-    fn queue_or_broadcast_style(
+    fn sync_style_edits_with_before(
         &mut self,
         sheet_idx: usize,
-        items: Vec<(u32, u32, sheetcore::style::CellStyle)>,
+        items: Vec<(u32, u32, sheetcore::style::CellStyle, sheetcore::style::CellStyle)>,
     ) {
-        SheetApp::queue_or_broadcast_style(self, sheet_idx, items);
+        SheetApp::sync_style_edits_with_before(self, sheet_idx, items);
     }
 
     fn queue_or_broadcast_merge(&mut self, sheet_idx: usize, rect: (u32, u32, u32, u32), on: bool) {
         SheetApp::queue_or_broadcast_merge(self, sheet_idx, rect, on);
+    }
+
+    fn sync_merge_edit(&mut self, sheet_idx: usize, rect: (u32, u32, u32, u32), on: bool) {
+        SheetApp::sync_merge_edit(self, sheet_idx, rect, on);
+    }
+
+    fn commit_cf_edits(
+        &mut self,
+        label: &str,
+        f: Box<dyn FnOnce(&mut sheetcore::cf::CfSheet) -> bool>,
+    ) {
+        let _ = SheetApp::mutate_cf(self, label, f);
     }
 
     fn sync_local_cell_ops_live(&mut self, sheet_idx: usize, cells: &[(u32, u32)]) {
@@ -10330,27 +10434,6 @@ impl SheetApp {
         self.wb.sheet(self.sheet_idx).charts.get(i)
     }
 
-    fn cf_dxf(&mut self, bold: bool, color: Option<[u8; 3]>, fill: Option<[u8; 3]>) -> usize {
-        self.cf_dxf_ext(bold, false, color, fill)
-    }
-
-    pub(crate) fn cf_dxf_ext(
-        &mut self,
-        bold: bool,
-        italic: bool,
-        color: Option<[u8; 3]>,
-        fill: Option<[u8; 3]>,
-    ) -> usize {
-        let want = sheetcore::cf::Dxf { bold, italic, color, fill, font: None, num_fmt: None, border: None };
-        let sh = self.wb.sheet_mut(self.sheet_idx);
-        if let Some(i) = sh.cf.dxfs.iter().position(|d| *d == want) {
-            return i;
-        }
-        let i = sh.cf.dxfs.len();
-        sh.cf.dxfs.push(want);
-        i
-    }
-
     /// 给选区加一条条件格式规则（支持完整 Undo/Redo 与权限保护）
     fn add_cf(&mut self, kind: sheetcore::cf::CfKind) {
         let rect = self.sel_rect();
@@ -10377,9 +10460,11 @@ impl SheetApp {
             cf.blocks.push(sheetcore::cf::CfBlock {
                 ranges,
                 rules: vec![sheetcore::cf::CfRule { kind, stop, priority: next }],
+                ..Default::default()
             });
             true
-        }) {
+        }) && self.net.is_none()
+        {
             self.status = "已添加条件格式".into();
         }
     }
@@ -10387,8 +10472,10 @@ impl SheetApp {
     /// 精确清除所选矩形内的条件格式：对部分相交的规则自动按上下左右拆保留未选区域！
     fn clear_cf(&mut self) {
         let cut = self.sel_rect();
+        let mut ran = false;
         let mut any = false;
         let ok = self.mutate_cf("清除条件格式", |cf| {
+            ran = true;
             let mut next_blocks = Vec::with_capacity(cf.blocks.len());
             for mut blk in cf.blocks.drain(..) {
                 let before = blk.ranges.clone();
@@ -10404,8 +10491,10 @@ impl SheetApp {
             any
         });
         if ok {
-            self.status = "已清除所选范围的条件格式".into();
-        } else if !any {
+            if self.net.is_none() {
+                self.status = "已清除所选范围的条件格式".into();
+            }
+        } else if ran && !any {
             self.status = "所选范围没有条件格式".into();
         }
     }
@@ -11540,11 +11629,19 @@ impl SheetApp {
         ctx_menu_ops::build_head_ctx_menu_rows(&input)
     }
 
-    /// 动态计算工作表标签右键菜单各行灰态（委托至 `ctx_menu_ops::build_tab_ctx_menu_rows`）
+    /// 动态计算工作表标签右键菜单各行灰态（委托至 `ctx_menu_ops::build_tab_ctx_menu_rows_with_visibility`）
     pub(crate) fn tab_ctx_menu_rows(&self, _idx: usize) -> Vec<CtxRow> {
-        ctx_menu_ops::build_tab_ctx_menu_rows(
+        let vis_ok = structural_ops::sheet_visibility_unavailable_reason(
+            &self.wb,
+            self.is_collab_guest(),
+            self.doc.collab.room_lost,
+            self.tasks.open_rx.is_some(),
+        )
+        .is_none();
+        ctx_menu_ops::build_tab_ctx_menu_rows_with_visibility(
             &self.wb,
             self.sheet_structure_unavailable_reason().is_none(),
+            vis_ok,
         )
     }
 
@@ -13741,11 +13838,11 @@ impl small_dialogs::cell_sheet::CellSheetHost for SheetApp {
     fn mark_sheet_layout_synced(&mut self, si: usize, layout_was_clean_or_synced: bool) {
         SheetApp::mark_sheet_layout_synced(self, si, layout_was_clean_or_synced);
     }
-    fn cf_dxf(&mut self, bold: bool, fg: Option<[u8; 3]>, bg: Option<[u8; 3]>) -> usize {
-        SheetApp::cf_dxf(self, bold, fg, bg)
-    }
     fn add_cf(&mut self, kind: sheetcore::cf::CfKind) {
         SheetApp::add_cf(self, kind);
+    }
+    fn add_cf_with_dxf(&mut self, want: sheetcore::cf::Dxf, kind: sheetcore::cf::CfKind) {
+        SheetApp::add_cf_with_dxf(self, want, kind);
     }
     fn open_cf_new_rule_dlg(&mut self) {
         SheetApp::open_cf_new_rule_dlg(self);

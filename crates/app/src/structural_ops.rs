@@ -1614,7 +1614,7 @@ pub(crate) fn record_outline_undo(
 
 /// 自动分级显示：扫描当前区域内的 SUBTOTAL/SUM 汇总行与汇总列，自动建立行/列分级大纲。
 pub(crate) fn auto_outline(host: &mut impl StructuralOpsHost) {
-    if host.edit_blocked() {
+    if host.edit_blocked() || host.block_unsynced_guest_edit("分级显示") {
         return;
     }
     let (before_rows, before_cols, groups_added) = {
@@ -1708,12 +1708,19 @@ pub(crate) fn auto_outline(host: &mut impl StructuralOpsHost) {
     let ctx = host.ctx_mut();
     ctx.wb.dirty = true;
     *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-    *ctx.status = format!("已自动建立 {groups_added} 组分级显示");
+    if ctx.net.is_some() {
+        host.set_status_level(
+            crate::app_state::StatusLevel::Warn,
+            format!("已自动建立 {groups_added} 组分级显示（协作期间分级大纲仅保留在本机，暂不同步给其他成员）"),
+        );
+    } else {
+        *ctx.status = format!("已自动建立 {groups_added} 组分级显示");
+    }
 }
 
 /// 清除工作表全部分级显示（支持 Ctrl+Z 撤销）
 pub(crate) fn clear_outline(host: &mut impl StructuralOpsHost) {
-    if host.edit_blocked() {
+    if host.edit_blocked() || host.block_unsynced_guest_edit("分级显示") {
         return;
     }
     let (before_rows, before_cols) = {
@@ -1743,7 +1750,14 @@ pub(crate) fn clear_outline(host: &mut impl StructuralOpsHost) {
     let ctx = host.ctx_mut();
     ctx.wb.dirty = true;
     *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-    *ctx.status = "已清除全部分级显示".into();
+    if ctx.net.is_some() {
+        host.set_status_level(
+            crate::app_state::StatusLevel::Warn,
+            "已清除全部分级显示（协作期间分级大纲仅保留在本机，暂不同步给其他成员）".into(),
+        );
+    } else {
+        *ctx.status = "已清除全部分级显示".into();
+    }
 }
 
 /// 组合：整列选区组合列，其余组合行
@@ -1764,7 +1778,7 @@ pub(crate) fn ungroup_selection(host: &mut impl StructuralOpsHost) {
 }
 
 pub(crate) fn group_cols(host: &mut impl StructuralOpsHost) {
-    if host.edit_blocked() {
+    if host.edit_blocked() || host.block_unsynced_guest_edit("分级显示") {
         return;
     }
     let (_r1, c1, _r2, c2) = host.sel_rect();
@@ -1793,11 +1807,18 @@ pub(crate) fn group_cols(host: &mut impl StructuralOpsHost) {
     let ctx = host.ctx_mut();
     ctx.wb.dirty = true;
     *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-    *ctx.status = format!("已组合 {}~{} 列", col_label(c1), col_label(c2));
+    if ctx.net.is_some() {
+        host.set_status_level(
+            crate::app_state::StatusLevel::Warn,
+            format!("已组合 {}~{} 列（协作期间分级大纲仅保留在本机，暂不同步给其他成员）", col_label(c1), col_label(c2)),
+        );
+    } else {
+        *ctx.status = format!("已组合 {}~{} 列", col_label(c1), col_label(c2));
+    }
 }
 
 pub(crate) fn ungroup_cols(host: &mut impl StructuralOpsHost) {
-    if host.edit_blocked() {
+    if host.edit_blocked() || host.block_unsynced_guest_edit("分级显示") {
         return;
     }
     let (_r1, c1, _r2, c2) = host.sel_rect();
@@ -1825,12 +1846,19 @@ pub(crate) fn ungroup_cols(host: &mut impl StructuralOpsHost) {
     let ctx = host.ctx_mut();
     ctx.wb.dirty = true;
     *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-    *ctx.status = format!("已取消组合 {}~{} 列", col_label(c1), col_label(c2));
+    if ctx.net.is_some() {
+        host.set_status_level(
+            crate::app_state::StatusLevel::Warn,
+            format!("已取消组合 {}~{} 列（协作期间分级大纲仅保留在本机，暂不同步给其他成员）", col_label(c1), col_label(c2)),
+        );
+    } else {
+        *ctx.status = format!("已取消组合 {}~{} 列", col_label(c1), col_label(c2));
+    }
 }
 
 /// 组合：把选区整体升一级（Excel 的「组合」）
 pub(crate) fn group_rows(host: &mut impl StructuralOpsHost) {
-    if host.edit_blocked() {
+    if host.edit_blocked() || host.block_unsynced_guest_edit("分级显示") {
         return;
     }
     let (r1, _c1, r2, _c2) = host.sel_rect();
@@ -1863,12 +1891,19 @@ pub(crate) fn group_rows(host: &mut impl StructuralOpsHost) {
     let ctx = host.ctx_mut();
     ctx.wb.dirty = true;
     *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-    *ctx.status = format!("已组合第 {}~{} 行", r1 + 1, r2 + 1);
+    if ctx.net.is_some() {
+        host.set_status_level(
+            crate::app_state::StatusLevel::Warn,
+            format!("已组合第 {}~{} 行（协作期间分级大纲仅保留在本机，暂不同步给其他成员）", r1 + 1, r2 + 1),
+        );
+    } else {
+        *ctx.status = format!("已组合第 {}~{} 行", r1 + 1, r2 + 1);
+    }
 }
 
 /// 取消组合：选区降一级，级别归零就从表里删掉
 pub(crate) fn ungroup_rows(host: &mut impl StructuralOpsHost) {
-    if host.edit_blocked() {
+    if host.edit_blocked() || host.block_unsynced_guest_edit("分级显示") {
         return;
     }
     let (r1, _c1, r2, _c2) = host.sel_rect();
@@ -1896,13 +1931,26 @@ pub(crate) fn ungroup_rows(host: &mut impl StructuralOpsHost) {
     let ctx = host.ctx_mut();
     ctx.wb.dirty = true;
     *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-    *ctx.status = format!("已取消组合第 {}~{} 行", r1 + 1, r2 + 1);
+    if ctx.net.is_some() {
+        host.set_status_level(
+            crate::app_state::StatusLevel::Warn,
+            format!("已取消组合第 {}~{} 行（协作期间分级大纲仅保留在本机，暂不同步给其他成员）", r1 + 1, r2 + 1),
+        );
+    } else {
+        *ctx.status = format!("已取消组合第 {}~{} 行", r1 + 1, r2 + 1);
+    }
 }
 
 /// 隐藏/显示明细：选区落在哪个分级区域里，就收起/展开那个区域的明细行
 pub(crate) fn toggle_detail(host: &mut impl StructuralOpsHost, hide: bool) {
+    if host.edit_blocked() {
+        return;
+    }
     // 整列选区走列的分级
     if selection_is_columns(host) {
+        if host.prot_denied(ProtOp::FormatColumns, "分级显示") {
+            return;
+        }
         let (_r1, c1, _r2, c2) = host.sel_rect();
         let groups: Vec<(u32, u32, u8)> = outline_groups(host)
             .cols
@@ -1915,6 +1963,19 @@ pub(crate) fn toggle_detail(host: &mut impl StructuralOpsHost, hide: bool) {
             *ctx.status = "选区不在任何列分级区域里".into();
             return;
         }
+        let si = *ctx.sheet_idx;
+        let changes: Vec<(u32, bool)> = {
+            let sh = ctx.wb.sheet(si);
+            let mut out = Vec::new();
+            for &(a, b, _lv) in &groups {
+                for c in a..=b {
+                    if sh.hidden_cols.contains(&c) != hide {
+                        out.push((c, hide));
+                    }
+                }
+            }
+            out
+        };
         {
             let sh = ctx.wb.sheet_mut(*ctx.sheet_idx);
             for (a, b, _lv) in groups {
@@ -1928,6 +1989,16 @@ pub(crate) fn toggle_detail(host: &mut impl StructuralOpsHost, hide: bool) {
             }
             sh.layout_dirty = true;
         }
+        if !changes.is_empty() {
+            if let Some(net) = ctx.net {
+                ctx.collab.send_ordered_sheet_meta(
+                    ctx.doc_uid,
+                    net,
+                    si,
+                    SheetMetaKind::HiddenCols(changes),
+                );
+            }
+        }
         ctx.wb.dirty = true;
         *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
         *ctx.status = if hide {
@@ -1935,6 +2006,9 @@ pub(crate) fn toggle_detail(host: &mut impl StructuralOpsHost, hide: bool) {
         } else {
             "已显示列的明细".to_string()
         };
+        return;
+    }
+    if host.prot_denied(ProtOp::FormatRows, "分级显示") {
         return;
     }
     let (r1, _c1, r2, _c2) = host.sel_rect();
@@ -1949,6 +2023,19 @@ pub(crate) fn toggle_detail(host: &mut impl StructuralOpsHost, hide: bool) {
         *ctx.status = "选区不在任何分级区域里".into();
         return;
     }
+    let si = *ctx.sheet_idx;
+    let changes: Vec<(u32, bool)> = {
+        let sh = ctx.wb.sheet(si);
+        let mut out = Vec::new();
+        for &(a, b, _lv) in &groups {
+            for r in a..=b {
+                if sh.hidden_rows_user.contains(&r) != hide {
+                    out.push((r, hide));
+                }
+            }
+        }
+        out
+    };
     {
         let sh = ctx.wb.sheet_mut(*ctx.sheet_idx);
         for (a, b, _lv) in groups {
@@ -1961,6 +2048,16 @@ pub(crate) fn toggle_detail(host: &mut impl StructuralOpsHost, hide: bool) {
             }
         }
         sh.layout_dirty = true;
+    }
+    if !changes.is_empty() {
+        if let Some(net) = ctx.net {
+            ctx.collab.send_ordered_sheet_meta(
+                ctx.doc_uid,
+                net,
+                si,
+                SheetMetaKind::HiddenRows(changes),
+            );
+        }
     }
     ctx.wb.dirty = true;
     *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
@@ -2002,6 +2099,42 @@ pub(crate) fn pivot_new_sheet_unavailable_reason(
     } else {
         None
     }
+}
+
+pub(crate) fn sheet_visibility_unavailable_reason(
+    wb: &Workbook,
+    is_guest: bool,
+    room_lost: bool,
+    open_rx_active: bool,
+) -> Option<&'static str> {
+    if wb.protection.as_ref().is_some_and(|p| p.lock_structure) {
+        Some("工作簿结构已受保护，无法隐藏或取消隐藏工作表")
+    } else if is_guest {
+        Some("协作访客暂不支持隐藏或取消隐藏工作表，请由主持人操作")
+    } else if room_lost {
+        Some("协作连接中断，重连后再调整工作表可见性")
+    } else if open_rx_active {
+        Some("正在加载或重算，完成后再调整工作表")
+    } else {
+        None
+    }
+}
+
+pub(crate) fn can_change_sheet_visibility(host: &mut impl StructuralOpsHost) -> bool {
+    {
+        let ctx = host.ctx_mut();
+        let is_guest = ctx.net.is_some_and(|n| !n.hosting);
+        if let Some(reason) = sheet_visibility_unavailable_reason(
+            ctx.wb,
+            is_guest,
+            ctx.collab.room_lost,
+            ctx.tasks.open_rx.is_some(),
+        ) {
+            *ctx.status = reason.into();
+            return false;
+        }
+    }
+    host.finish_pending_edit()
 }
 
 pub(crate) fn can_change_sheets(host: &mut impl StructuralOpsHost) -> bool {
@@ -2571,7 +2704,7 @@ pub(crate) fn sheet_list_matches(wb: &Workbook, query: &str) -> Vec<usize> {
 
 /// 隐藏当前工作表（至少留一张可见）
 pub(crate) fn hide_current_sheet(host: &mut impl StructuralOpsHost) {
-    if !can_change_sheets(host) {
+    if !can_change_sheet_visibility(host) {
         return;
     }
     // 隐藏会切表，必须先提交正在编辑的内容；验证拒绝时保留原表、编辑文本、选区。

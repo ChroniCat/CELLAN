@@ -1599,6 +1599,9 @@ impl SheetApp {
                 self.status = "已取消打印区域".into();
             }
             "PageBreakInsert" => {
+                if self.edit_blocked() || self.block_unsynced_guest_edit("调整分页符") {
+                    return;
+                }
                 // Excel：在活动格左上方同时插入水平+垂直分页符
                 let (r, c) = self.sel;
                 let sh = self.wb.sheet_mut(self.sheet_idx);
@@ -1614,24 +1617,52 @@ impl SheetApp {
                 }
                 sh.page_dirty = true;
                 self.wb.dirty = true;
-                self.status = format!("已在第 {} 行、第 {} 列前插入分页符", r + 1, c + 1);
+                if self.net.is_some() {
+                    self.set_status_warn(format!(
+                        "已在第 {} 行、第 {} 列前插入分页符（协作期间分页符仅保留在本机，暂不同步给其他成员）",
+                        r + 1,
+                        c + 1
+                    ));
+                } else {
+                    self.status = format!("已在第 {} 行、第 {} 列前插入分页符", r + 1, c + 1);
+                }
             }
             "PageBreakRemove" => {
+                if self.edit_blocked() || self.block_unsynced_guest_edit("调整分页符") {
+                    return;
+                }
                 let (r, c) = self.sel;
                 let sh = self.wb.sheet_mut(self.sheet_idx);
                 sh.page.row_breaks.retain(|x| *x != r);
                 sh.page.col_breaks.retain(|x| *x != c);
                 sh.page_dirty = true;
                 self.wb.dirty = true;
-                self.status = format!("已删除第 {} 行、第 {} 列的分页符", r + 1, c + 1);
+                if self.net.is_some() {
+                    self.set_status_warn(format!(
+                        "已删除第 {} 行、第 {} 列的分页符（协作期间分页符仅保留在本机，暂不同步给其他成员）",
+                        r + 1,
+                        c + 1
+                    ));
+                } else {
+                    self.status = format!("已删除第 {} 行、第 {} 列的分页符", r + 1, c + 1);
+                }
             }
             "PageBreakResetAll" => {
+                if self.edit_blocked() || self.block_unsynced_guest_edit("调整分页符") {
+                    return;
+                }
                 let sh = self.wb.sheet_mut(self.sheet_idx);
                 sh.page.row_breaks.clear();
                 sh.page.col_breaks.clear();
                 sh.page_dirty = true;
                 self.wb.dirty = true;
-                self.status = "已重置当前工作表的所有手动分页符".into();
+                if self.net.is_some() {
+                    self.set_status_warn(
+                        "已重置当前工作表的所有手动分页符（协作期间分页符仅保留在本机，暂不同步给其他成员）",
+                    );
+                } else {
+                    self.status = "已重置当前工作表的所有手动分页符".into();
+                }
             }
             "ZoomToSelection" => {
                 let (r1, c1, r2, c2) = self.sel_rect();

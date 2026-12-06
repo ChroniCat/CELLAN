@@ -853,7 +853,14 @@ impl SheetApp {
             false,
         );
         self.interaction.tb_sel = Some(idx);
-        self.status = format!("已插入{}：可在对话框中编辑文字与样式", kind.label());
+        if self.net.is_some() {
+            self.set_status_warn(format!(
+                "已插入{}（协作期间形状修改仅保留在本机，暂不同步给其他成员）",
+                kind.label()
+            ));
+        } else {
+            self.status = format!("已插入{}：可在对话框中编辑文字与样式", kind.label());
+        }
     }
 
     /// 选中的文本框进编辑对话框
@@ -1064,7 +1071,7 @@ impl SheetApp {
 
     /// 删除选中的文本框
     pub(crate) fn tb_delete(&mut self, idx: usize) {
-        if self.prot_denied(sheetcore::protection::ProtOp::EditObjects, "删除文本框") {
+        if !self.object_edit_allowed("删除文本框") {
             return;
         }
         let before = self.wb.sheet(self.sheet_idx).textboxes.clone();
@@ -1099,7 +1106,11 @@ impl SheetApp {
             false,
         );
         self.interaction.tb_sel = None;
-        self.status = "已删除文本框".into();
+        if self.net.is_some() {
+            self.set_status_warn("已删除文本框（协作期间形状修改仅保留在本机，暂不同步给其他成员）");
+        } else {
+            self.status = "已删除文本框".into();
+        }
     }
 
     /// 文本框对话框：文字 / 字号 / 粗斜体 / 颜色 / 填充 / 边框 / 对齐 / 换行

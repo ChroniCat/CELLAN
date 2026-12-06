@@ -189,6 +189,7 @@ pub(crate) struct OutboxChunk {
     session_id: String,
     commit_seq: u64,
     payload: OutboxPayload,
+    before_styles: Vec<Option<CellStyle>>,
 }
 
 #[cfg(test)]
@@ -289,6 +290,7 @@ impl CollabOutbox {
                 session_id: session_id.to_owned(),
                 commit_seq,
                 payload: OutboxPayload::Cells(batch),
+                before_styles: Vec::new(),
             });
         }
         commit_seq
@@ -313,6 +315,7 @@ impl CollabOutbox {
             if batch.is_empty() {
                 break;
             }
+            let before_styles = vec![None; batch.len()];
             self.chunks.push_back(OutboxChunk {
                 doc_uid,
                 session_id: session_id.to_owned(),
@@ -321,6 +324,44 @@ impl CollabOutbox {
                     sheet,
                     items: batch,
                 },
+                before_styles,
+            });
+        }
+        commit_seq
+    }
+
+    /// 压入携带改前样式基线的样式更新批次（断线回收至离线补发队列时可精确执行 CAS 冲突检测）。
+    pub(crate) fn enqueue_styles_with_before(
+        &mut self,
+        doc_uid: u64,
+        session_id: &str,
+        sheet: usize,
+        items: Vec<(u32, u32, CellStyle, CellStyle)>,
+    ) -> u64 {
+        if items.is_empty() {
+            return 0;
+        }
+        let commit_seq = self.alloc_commit_seq();
+        let mut iter = items.into_iter();
+        loop {
+            let mut batch: Vec<(u32, u32, CellStyle)> = Vec::new();
+            let mut before: Vec<Option<CellStyle>> = Vec::new();
+            for (r, c, b, a) in iter.by_ref().take(STYLE_PALETTE_CHUNK_ITEMS) {
+                batch.push((r, c, a));
+                before.push(Some(b));
+            }
+            if batch.is_empty() {
+                break;
+            }
+            self.chunks.push_back(OutboxChunk {
+                doc_uid,
+                session_id: session_id.to_owned(),
+                commit_seq,
+                payload: OutboxPayload::Styles {
+                    sheet,
+                    items: batch,
+                },
+                before_styles: before,
             });
         }
         commit_seq
@@ -340,6 +381,7 @@ impl CollabOutbox {
             session_id: session_id.to_owned(),
             commit_seq,
             payload: OutboxPayload::SheetMeta { sheet, kind },
+            before_styles: Vec::new(),
         });
         commit_seq
     }
@@ -359,6 +401,7 @@ impl CollabOutbox {
             session_id: session_id.to_owned(),
             commit_seq,
             payload: OutboxPayload::Merge { sheet, rect, on },
+            before_styles: Vec::new(),
         });
         commit_seq
     }
@@ -424,6 +467,7 @@ impl CollabOutbox {
                                     session_id: session_id.to_owned(),
                                     commit_seq,
                                     payload: unsent,
+                                    before_styles: Vec::new(),
                                 });
                                 report.stopped_by_transport = true;
                                 break;
@@ -448,6 +492,7 @@ impl CollabOutbox {
                         .push((commit_seq, op.sheet, op.row, op.col, op.ts));
                 }
             }
+            let before_styles = chunk.before_styles;
             match send(chunk.payload) {
                 Ok(()) => {
                     report.dispatched_chunks += 1;
@@ -461,6 +506,7 @@ impl CollabOutbox {
                         session_id: chunk.session_id,
                         commit_seq,
                         payload: unsent,
+                        before_styles,
                     });
                     report.stopped_by_transport = true;
                     break;
@@ -527,11 +573,19 @@ impl CollabOutbox {
                     !ops.is_empty()
                 }
                 OutboxPayload::Styles { sheet: si, items } if *si == sheet => {
-                    items.retain_mut(|(r, c, _)| {
-                        let Some(pos) = shift.map_cell(*r, *c) else { return false };
-                        (*r, *c) = pos;
-                        true
-                    });
+                    let mut next_items = Vec::with_capacity(items.len());
+                    let mut next_before = Vec::with_capacity(chunk.before_styles.len());
+                    let old_items = std::mem::take(items);
+                    let mut old_before = std::mem::take(&mut chunk.before_styles).into_iter();
+                    for (r, c, st) in old_items {
+                        let b = old_before.next().unwrap_or(None);
+                        if let Some((nr, nc)) = shift.map_cell(r, c) {
+                            next_items.push((nr, nc, st));
+                            next_before.push(b);
+                        }
+                    }
+                    *items = next_items;
+                    chunk.before_styles = next_before;
                     !items.is_empty()
                 }
                 OutboxPayload::Merge { sheet: si, rect, .. } if *si == sheet => {
@@ -563,7 +617,7 @@ impl CollabOutbox {
         self.chunks.iter().filter(|c| c.doc_uid == doc_uid && c.session_id == session)
             .any(|chunk| match &chunk.payload {
                 OutboxPayload::Cells(ops) => ops.iter().any(|cell| shifted_cell(cell, names, shift)),
-                OutboxPayload::Styles { sheet, items } => *sheet == shift.target_sheet()
+                OutboxPayload::Styles { sheet, items, .. } => *sheet == shift.target_sheet()
                     && items.iter().any(|&(r, c, _)| shift.map_cell(r, c) != Some((r, c))),
                 OutboxPayload::Merge { sheet, rect, .. } => *sheet == shift.target_sheet() && shift.rect_changes(*rect),
                 OutboxPayload::SheetMeta { sheet, kind } => *sheet == shift.target_sheet() && shifted_meta_point(kind, shift),
@@ -575,7 +629,7 @@ impl CollabOutbox {
     /// the intersecting edits for conflict recovery and keep the rest in FIFO.
     pub(crate) fn take_shift_conflicts(
         &mut self, doc_uid: u64, session: &str, names: &[String], shift: &CoordTransform,
-    ) -> Vec<OutboxPayload> {
+    ) -> Vec<(OutboxPayload, Vec<Option<CellStyle>>)> {
         let sheet = shift.target_sheet();
         let touches = |r, c| shift.map_cell(r, c) != Some((r, c));
         let mut conflicts = Vec::new();
@@ -589,21 +643,46 @@ impl CollabOutbox {
                         if affected { moved.push(cell.clone()); }
                         !affected
                     });
-                    if !moved.is_empty() { conflicts.push(OutboxPayload::Cells(moved)); }
+                    if !moved.is_empty() { conflicts.push((OutboxPayload::Cells(moved), Vec::new())); }
                     !ops.is_empty()
                 }
                 OutboxPayload::Styles { sheet: si, items } if *si == sheet => {
-                    let moved: Vec<_> = items.extract_if(.., |(r, c, _)| touches(*r, *c)).collect();
-                    if !moved.is_empty() { conflicts.push(OutboxPayload::Styles { sheet, items: moved }); }
+                    let mut keep_items = Vec::with_capacity(items.len());
+                    let mut keep_before = Vec::with_capacity(chunk.before_styles.len());
+                    let mut moved_items = Vec::new();
+                    let mut moved_before = Vec::new();
+                    let old_items = std::mem::take(items);
+                    let mut old_before = std::mem::take(&mut chunk.before_styles).into_iter();
+                    for (r, c, st) in old_items {
+                        let b = old_before.next().unwrap_or(None);
+                        if touches(r, c) {
+                            moved_items.push((r, c, st));
+                            moved_before.push(b);
+                        } else {
+                            keep_items.push((r, c, st));
+                            keep_before.push(b);
+                        }
+                    }
+                    *items = keep_items;
+                    chunk.before_styles = keep_before;
+                    if !moved_items.is_empty() {
+                        conflicts.push((
+                            OutboxPayload::Styles {
+                                sheet,
+                                items: moved_items,
+                            },
+                            moved_before,
+                        ));
+                    }
                     !items.is_empty()
                 }
                 OutboxPayload::Merge { sheet: si, rect, .. } if *si == sheet && shift.rect_changes(*rect) => {
-                    conflicts.push(chunk.payload.clone());
+                    conflicts.push((chunk.payload.clone(), Vec::new()));
                     false
                 }
                 OutboxPayload::SheetMeta { sheet: si, kind } if *si == sheet => {
                     let affected = shifted_meta_point(kind, shift);
-                    if affected { conflicts.push(chunk.payload.clone()); }
+                    if affected { conflicts.push((chunk.payload.clone(), Vec::new())); }
                     !affected
                 }
                 _ => true,
@@ -634,7 +713,7 @@ impl CollabOutbox {
     /// Cells are recovered once, by the existing peer/ACK reconciliation.
     pub(crate) fn begin_guest_session(
         &mut self, doc_uid: u64, session_id: &str, coord: &crate::cell_shift::OutboxCoord,
-    ) -> Vec<OutboxPayload> {
+    ) -> Vec<(OutboxPayload, Vec<Option<CellStyle>>)> {
         let mut unsent = Vec::new();
         if let Some(old) = self.guest_session.replace(session_id.to_owned())
             && old != session_id
@@ -651,7 +730,7 @@ impl CollabOutbox {
                         OutboxPayload::SheetMeta { sheet, kind } => {
                             self.rejoin_meta.push((doc_uid, coord.clone(), sheet, kind));
                         }
-                        payload => unsent.push(payload),
+                        payload => unsent.push((payload, chunk.before_styles)),
                     }
                 }
             }

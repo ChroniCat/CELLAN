@@ -92,12 +92,18 @@ pub(crate) trait CellStyleHost {
         items: Vec<(u32, u32, sheetcore::style::CellStyle)>,
     );
     fn broadcast_net_merge(&mut self, sheet_idx: usize, rect: (u32, u32, u32, u32), on: bool);
-    fn queue_or_broadcast_style(
+    fn sync_style_edits_with_before(
         &mut self,
         sheet_idx: usize,
-        items: Vec<(u32, u32, sheetcore::style::CellStyle)>,
+        items: Vec<(u32, u32, sheetcore::style::CellStyle, sheetcore::style::CellStyle)>,
     );
     fn queue_or_broadcast_merge(&mut self, sheet_idx: usize, rect: (u32, u32, u32, u32), on: bool);
+    fn sync_merge_edit(&mut self, sheet_idx: usize, rect: (u32, u32, u32, u32), on: bool);
+    fn commit_cf_edits(
+        &mut self,
+        label: &str,
+        f: Box<dyn FnOnce(&mut sheetcore::cf::CfSheet) -> bool>,
+    );
     fn sync_local_cell_ops_live(&mut self, sheet_idx: usize, cells: &[(u32, u32)]);
     fn broadcast_peer_cell_ops(&mut self, sheet_idx: usize, cells: &[(u32, u32)]);
 
@@ -1285,36 +1291,44 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
             .iter()
             .map(|&osi| (osi, sheetcore::undo::capture(ctx.wb.sheet(osi), osi, &keys)))
             .collect();
-        let mut wire: Vec<(u32, u32, sheetcore::style::CellStyle)> = Vec::with_capacity(keys.len());
+        let mut wire: Vec<(u32, u32, sheetcore::style::CellStyle, sheetcore::style::CellStyle)> =
+            Vec::with_capacity(keys.len());
         for &(r, c) in &keys {
             let old = ctx.wb.sheet(si).style_of(r, c);
-            let mut st = ctx.wb.styles.get(old).clone();
+            let before_st = ctx.wb.styles.get(old).clone();
+            let mut st = before_st.clone();
             f(&mut st, r, c);
             let id = ctx.wb.styles.intern_derived(old, st.clone());
             ctx.wb.sheet_mut(si).set_style(r, c, id);
-            wire.push((r, c, st));
+            wire.push((r, c, before_st, st));
         }
         (before_main, before_extras, wire)
     };
-    host.queue_or_broadcast_style(si, wire);
+    host.sync_style_edits_with_before(si, wire);
     let collect_extra_wire = host.should_collect_style_wire();
     for &osi in &extra_sheets {
         let ewire = {
             let ctx = host.ctx_mut();
-            let mut ewire: Vec<(u32, u32, sheetcore::style::CellStyle)> = Vec::new();
+            let mut ewire: Vec<(
+                u32,
+                u32,
+                sheetcore::style::CellStyle,
+                sheetcore::style::CellStyle,
+            )> = Vec::new();
             for &(r, c) in &keys {
                 let old = ctx.wb.sheet(osi).style_of(r, c);
-                let mut st = ctx.wb.styles.get(old).clone();
+                let before_st = ctx.wb.styles.get(old).clone();
+                let mut st = before_st.clone();
                 f(&mut st, r, c);
                 let id = ctx.wb.styles.intern_derived(old, st.clone());
                 ctx.wb.sheet_mut(osi).set_style(r, c, id);
                 if collect_extra_wire {
-                    ewire.push((r, c, st));
+                    ewire.push((r, c, before_st, st));
                 }
             }
             ewire
         };
-        host.queue_or_broadcast_style(osi, ewire);
+        host.sync_style_edits_with_before(osi, ewire);
     }
     let all_deltas = {
         let ctx = host.ctx_mut();
@@ -2423,6 +2437,122 @@ pub(crate) fn apply_painter_merges_and_cf(
     }
 }
 
+/// 仅向 `CfSheet` 平铺格式刷携带的条件格式块，便于经由统一条件格式事务路径（`mutate_cf`）提交并协作同步。
+fn apply_painter_cf_to_sheet(
+    cf: &mut sheetcore::cf::CfSheet,
+    sheet_name: &str,
+    p: &FormatPainter,
+    target: (u32, u32, u32, u32),
+    sh: u32,
+    sw: u32,
+) -> bool {
+    const MAX_PAINTER_TILED_CF_RANGES: usize = 65_536;
+    if p.cf_blocks.is_empty() {
+        return false;
+    }
+    let (tr1, tc1, tr2, tc2) = target;
+    let before = cf.clone();
+    let mut dxf_map = Vec::with_capacity(p.cf_dxfs.len());
+    for dxf in &p.cf_dxfs {
+        if let Some(pos) = cf.dxfs.iter().position(|x| x == dxf) {
+            dxf_map.push(pos);
+        } else {
+            dxf_map.push(cf.dxfs.len());
+            cf.dxfs.push(dxf.clone());
+        }
+    }
+    for blk in &p.cf_blocks {
+        let mut tiled_ranges: Vec<(u32, u32, u32, u32)> = Vec::new();
+        if blk.ranges.len() == 1 && blk.ranges[0] == (0, 0, sh - 1, sw - 1) {
+            tiled_ranges.push((tr1, tc1, tr2, tc2));
+        } else {
+            for &(dr1, dc1, dr2, dc2) in &blk.ranges {
+                let full_h = dr1 == 0 && dr2 + 1 >= sh;
+                let full_w = dc1 == 0 && dc2 + 1 >= sw;
+                if full_h && full_w {
+                    tiled_ranges.push((tr1, tc1, tr2, tc2));
+                } else if full_h {
+                    let mut tc_off = 0u32;
+                    while tc1.saturating_add(tc_off) <= tc2
+                        && tiled_ranges.len() < MAX_PAINTER_TILED_CF_RANGES
+                    {
+                        let nc1 = tc1 + tc_off + dc1;
+                        let nc2 = (tc1 + tc_off + dc2).min(tc2);
+                        if nc1 <= nc2 {
+                            tiled_ranges.push((tr1, nc1, tr2, nc2));
+                        }
+                        let Some(next_c) = tc_off.checked_add(sw) else {
+                            break;
+                        };
+                        tc_off = next_c;
+                    }
+                } else if full_w {
+                    let mut tr_off = 0u32;
+                    while tr1.saturating_add(tr_off) <= tr2
+                        && tiled_ranges.len() < MAX_PAINTER_TILED_CF_RANGES
+                    {
+                        let nr1 = tr1 + tr_off + dr1;
+                        let nr2 = (tr1 + tr_off + dr2).min(tr2);
+                        if nr1 <= nr2 {
+                            tiled_ranges.push((nr1, tc1, nr2, tc2));
+                        }
+                        let Some(next_r) = tr_off.checked_add(sh) else {
+                            break;
+                        };
+                        tr_off = next_r;
+                    }
+                } else {
+                    let mut tr_off = 0u32;
+                    'cf_tile_outer: while tr1.saturating_add(tr_off) <= tr2 {
+                        let mut tc_off = 0u32;
+                        while tc1.saturating_add(tc_off) <= tc2 {
+                            let nr1 = tr1 + tr_off + dr1;
+                            let nc1 = tc1 + tc_off + dc1;
+                            let nr2 = (tr1 + tr_off + dr2).min(tr2);
+                            let nc2 = (tc1 + tc_off + dc2).min(tc2);
+                            if nr1 <= nr2 && nc1 <= nc2 {
+                                tiled_ranges.push((nr1, nc1, nr2, nc2));
+                                if tiled_ranges.len() >= MAX_PAINTER_TILED_CF_RANGES {
+                                    break 'cf_tile_outer;
+                                }
+                            }
+                            let Some(next_c) = tc_off.checked_add(sw) else {
+                                break;
+                            };
+                            tc_off = next_c;
+                        }
+                        let Some(next_r) = tr_off.checked_add(sh) else {
+                            break;
+                        };
+                        tr_off = next_r;
+                    }
+                }
+            }
+        }
+        if !tiled_ranges.is_empty() {
+            let mut rules = blk.rules.clone();
+            for r_item in &mut rules {
+                r_item.kind.remap_dxf(&dxf_map);
+            }
+            if let (Some(&(rel_r1, rel_c1, _, _)), Some(&(dst_r1, dst_c1, _, _))) =
+                (blk.ranges.first(), tiled_ranges.first())
+            {
+                let src_ar = p.rect.0.saturating_add(rel_r1);
+                let src_ac = p.rect.1.saturating_add(rel_c1);
+                let dr = i64::from(dst_r1) - i64::from(src_ar);
+                let dc = i64::from(dst_c1) - i64::from(src_ac);
+                translate_cf_rules(&mut rules, dr, dc, sheet_name);
+            }
+            cf.blocks.push(sheetcore::cf::CfBlock {
+                ranges: tiled_ranges,
+                rules,
+                ..Default::default()
+            });
+        }
+    }
+    *cf != before
+}
+
 /// 格式刷：把源区域样式（含同簿跨表、合并格与条件格式）按行列重复铺到当前选区，支持撤销。
 pub(crate) fn apply_format_painter(host: &mut impl CellStyleHost) {
     let p = {
@@ -2515,12 +2645,15 @@ pub(crate) fn apply_format_painter(host: &mut impl CellStyleHost) {
         return;
     }
     let has_net = host.has_net();
-    let (changes, wire, before_merges, after_merges, before_cf, cf_after, focus, undo_site) = {
+    let in_collab = has_net || host.should_queue_rejoin_outbox();
+    let (changes, wire, before_merges, after_merges, focus, undo_site, sheet_name) = {
         let ctx = host.ctx_mut();
         let mut changes = Vec::new();
         let mut wire = Vec::new();
         let before_merges = ctx.wb.sheet(si).merges.to_vec();
-        let before_cf = (!p.cf_blocks.is_empty()).then(|| ctx.wb.sheet(si).cf.clone());
+        let sheet_name = ctx.wb.sheet(si).name.clone();
+        let mut p_merges_only = p_eff.clone();
+        p_merges_only.cf_blocks.clear();
         {
             let sheet = &mut ctx.wb.sheets[si];
             for (row, col) in keys {
@@ -2540,14 +2673,18 @@ pub(crate) fn apply_format_painter(host: &mut impl CellStyleHost) {
                     });
                 }
                 sheet.set_style(row, col, sid);
-                if has_net && before_style != sid {
-                    wire.push((row, col, ctx.wb.styles.get(sid).clone()));
+                if in_collab && before_style != sid {
+                    wire.push((
+                        row,
+                        col,
+                        ctx.wb.styles.get(before_style).clone(),
+                        ctx.wb.styles.get(sid).clone(),
+                    ));
                 }
             }
-            apply_painter_merges_and_cf(sheet, &p_eff, (tr1, tc1, tr2, tc2), sh, sw);
+            apply_painter_merges_and_cf(sheet, &p_merges_only, (tr1, tc1, tr2, tc2), sh, sw);
         }
         let after_merges = ctx.wb.sheet(si).merges.to_vec();
-        let cf_after = before_cf.as_ref().map(|_| ctx.wb.sheet(si).cf.clone());
         let focus = (si, ctx.sel.0, ctx.sel.1);
         let undo_site = ctx.undo.site;
         (
@@ -2555,20 +2692,19 @@ pub(crate) fn apply_format_painter(host: &mut impl CellStyleHost) {
             wire,
             before_merges,
             after_merges,
-            before_cf,
-            cf_after,
             focus,
             undo_site,
+            sheet_name,
         )
     };
     let merge_edit = sheetcore::undo::MergeEdit::between(si, &before_merges, &after_merges);
-    if has_net {
-        host.broadcast_net_style(si, wire);
+    if in_collab {
+        host.sync_style_edits_with_before(si, wire);
         if merge_edit.is_some() {
             let before_set: HashSet<_> = before_merges.iter().copied().collect();
             for &m in &after_merges {
                 if !before_set.contains(&m) {
-                    host.broadcast_net_merge(si, m, true);
+                    host.sync_merge_edit(si, m, true);
                 }
             }
         }
@@ -2592,22 +2728,6 @@ pub(crate) fn apply_format_painter(host: &mut impl CellStyleHost) {
             false,
         );
     }
-    if let (Some(cf_before), Some(cf_after)) = (before_cf, cf_after) {
-        if cf_after != cf_before {
-            host.commit_meta_tx(
-                "格式刷（条件格式）",
-                focus,
-                sheetcore::undo::MetaEdit {
-                    sheet: si,
-                    cf: Some((cf_before, cf_after)),
-                    ..Default::default()
-                },
-                sheetcore::tx::RecalcScope::None,
-                true,
-                Vec::new(),
-            );
-        }
-    }
     let ctx = host.ctx_mut();
     ctx.wb.dirty = true;
     *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
@@ -2616,6 +2736,14 @@ pub(crate) fn apply_format_painter(host: &mut impl CellStyleHost) {
     } else {
         *ctx.format_painter = None;
         *ctx.status = "已套用格式".into();
+    }
+    if !p_eff.cf_blocks.is_empty() {
+        host.commit_cf_edits(
+            "格式刷（条件格式）",
+            Box::new(move |cf| {
+                apply_painter_cf_to_sheet(cf, &sheet_name, &p_eff, (tr1, tc1, tr2, tc2), sh, sw)
+            }),
+        );
     }
 }
 
@@ -2832,10 +2960,10 @@ mod tests {
 
         fn broadcast_net_merge(&mut self, _sheet_idx: usize, _rect: (u32, u32, u32, u32), _on: bool) {}
 
-        fn queue_or_broadcast_style(
+        fn sync_style_edits_with_before(
             &mut self,
             _sheet_idx: usize,
-            _items: Vec<(u32, u32, sheetcore::style::CellStyle)>,
+            _items: Vec<(u32, u32, sheetcore::style::CellStyle, sheetcore::style::CellStyle)>,
         ) {
         }
 
@@ -2845,6 +2973,40 @@ mod tests {
             _rect: (u32, u32, u32, u32),
             _on: bool,
         ) {
+        }
+
+        fn sync_merge_edit(&mut self, _sheet_idx: usize, _rect: (u32, u32, u32, u32), _on: bool) {}
+
+        fn commit_cf_edits(
+            &mut self,
+            label: &str,
+            f: Box<dyn FnOnce(&mut sheetcore::cf::CfSheet) -> bool>,
+        ) {
+            let si = self.sheet_idx;
+            let before = self.wb.sheet(si).cf.clone();
+            let changed = {
+                let sh = self.wb.sheet_mut(si);
+                let ok = f(&mut sh.cf);
+                if ok {
+                    sh.cf_dirty = true;
+                }
+                ok
+            };
+            if changed {
+                let after = self.wb.sheet(si).cf.clone();
+                self.commit_meta_tx(
+                    label,
+                    (si, self.sel.0, self.sel.1),
+                    sheetcore::undo::MetaEdit {
+                        sheet: si,
+                        cf: Some((before, after)),
+                        ..Default::default()
+                    },
+                    sheetcore::tx::RecalcScope::None,
+                    true,
+                    Vec::new(),
+                );
+            }
         }
 
         fn sync_local_cell_ops_live(&mut self, _sheet_idx: usize, _cells: &[(u32, u32)]) {}

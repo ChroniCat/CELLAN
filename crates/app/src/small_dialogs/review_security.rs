@@ -1834,7 +1834,11 @@ pub(crate) fn protect_dialog<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
             sh.protection = None;
             sh.protect_dirty = true;
             ctx.wb.dirty = true;
-            *ctx.status = "已撤销工作表保护".into();
+            *ctx.status = if ctx.has_net {
+                "已撤销工作表保护（协作期间暂不支持实时推送保护状态，在线访客重连后生效）".into()
+            } else {
+                "已撤销工作表保护".into()
+            };
         } else {
             let mut p = sheetcore::protection::SheetProtection::new_with_password(&d.pw);
             p.perms = d.perms;
@@ -1844,7 +1848,11 @@ pub(crate) fn protect_dialog<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
             sh.protection = Some(p);
             sh.protect_dirty = true;
             ctx.wb.dirty = true;
-            *ctx.status = "工作表已保护".into();
+            *ctx.status = if ctx.has_net {
+                "工作表已保护（协作期间暂不支持实时推送保护状态，在线访客重连后生效）".into()
+            } else {
+                "工作表已保护".into()
+            };
         }
         open = false;
     }
