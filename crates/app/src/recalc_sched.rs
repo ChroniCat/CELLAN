@@ -98,6 +98,8 @@ fn set_background_thread_priority() {
 
 #[cfg(test)]
 pub(crate) static DISPOSED_LARGE_WORKBOOKS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static DISPOSED_LARGE_DEPS: AtomicUsize = AtomicUsize::new(0);
 
 // Cached formula results can replace a large audit snapshot during first paint.
 // Keep the UI nonblocking without retaining an unbounded queue of old workbooks.
@@ -154,6 +156,8 @@ pub(crate) fn drop_large_boxed_workbook_and_collect(wb: Box<Workbook>) {
 #[inline]
 pub(crate) fn drop_large_deps_and_collect(deps: Arc<Deps>) {
     if Arc::strong_count(&deps) == 1 && !deps.is_empty() {
+        #[cfg(test)]
+        DISPOSED_LARGE_DEPS.fetch_add(1, Ordering::Relaxed);
         dispose_large(Box::new(deps));
     }
 }
@@ -2761,5 +2765,71 @@ mod tests {
         );
         assert!(host.tasks.needs_full);
         assert!(host.wb.dirty);
+    }
+
+    #[test]
+    fn poll_silent_recalc_structural_merge_offloads_old_deps_from_structural_recalc() {
+        let mut host = MockRecalcHost::new();
+        host.wb.sheets[0].set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+        host.wb.sheets[0].set(
+            0,
+            1,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=A1*2".into()),
+            },
+        );
+        let old_deps: Arc<Deps> = Deps::build(&host.wb).into();
+        let old_weak = Arc::downgrade(&old_deps);
+        host.calc.deps = old_deps.clone();
+        host.calc.deps_built = false;
+        host.tasks.needs_full = true;
+        host.tasks.structural_recalc = Some(StructuralCalculation {
+            generation: host.doc_gen,
+            sheet: 0,
+            op: sheetcore::structural::Structural::InsertRows { at: 0, n: 1 },
+            complex: false,
+            graph: old_deps,
+        });
+        assert_eq!(Arc::strong_count(&host.calc.deps), 2);
+
+        let mut calculated_wb = host.wb.clone();
+        sheetcore::formula::recalc_all(&mut calculated_wb);
+        let new_deps = Box::new(Deps::build_after_recalc(&calculated_wb));
+        let revisions = host.wb.sheets.iter().map(|s| s.cell_revision()).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send((
+            host.doc_uid,
+            host.wb_epoch,
+            host.doc_gen,
+            CalculatedSnapshot {
+                revisions,
+                workbook: Box::new(calculated_wb),
+            },
+            Some(new_deps),
+        ))
+        .unwrap();
+        host.calc.bg_recalc_rx = Some(rx);
+
+        let before = DISPOSED_LARGE_DEPS.load(Ordering::Relaxed);
+        poll_silent_recalc(&mut host);
+        let after = DISPOSED_LARGE_DEPS.load(Ordering::Relaxed);
+
+        assert!(host.tasks.structural_recalc.is_none());
+        assert!(!host.tasks.needs_full);
+        assert_eq!(host.wb.sheets[0].value(0, 1), Value::Number(20.0));
+        assert!(
+            after > before,
+            "clearing structural_recalc after replace_deps must offload the last old Arc<Deps> ref"
+        );
+        let start = Instant::now();
+        while old_weak.strong_count() > 0 && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            old_weak.strong_count(),
+            0,
+            "offloaded old Arc<Deps> should be freed by disposal worker"
+        );
     }
 }

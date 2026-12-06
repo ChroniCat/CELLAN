@@ -28,6 +28,15 @@ impl StructuralCalculation {
     }
 }
 
+impl Drop for StructuralCalculation {
+    fn drop(&mut self) {
+        if std::sync::Arc::strong_count(&self.graph) == 1 && !self.graph.is_empty() {
+            let old = std::mem::take(&mut self.graph);
+            crate::recalc_sched::drop_large_deps_and_collect(old);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct AuditSaveContext {
     pub baseline: Option<std::sync::Arc<Workbook>>,
@@ -1935,5 +1944,74 @@ mod partial_calc_tests {
             assert!(tasks.needs_full, "filter change during save must keep needs_full=true");
             assert!(wb.dirty);
         }
+    }
+
+    #[test]
+    fn structural_calculation_drop_offloads_last_deps_ref_off_thread() {
+        use std::sync::{Arc, atomic::Ordering};
+
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(7.0), formula: None });
+        wb.sheets[0].set(
+            0,
+            1,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=A1+3".into()),
+            },
+        );
+        let deps = Arc::new(sheetcore::formula::deps::Deps::build(&wb));
+        assert!(!deps.is_empty());
+        let weak = Arc::downgrade(&deps);
+
+        // Two holders: simulated live `ctx.calc.deps` + `ctx.tasks.structural_recalc`.
+        let mut live_deps = deps.clone();
+        let structural = StructuralCalculation {
+            generation: 1,
+            sheet: 0,
+            op: sheetcore::structural::Structural::InsertRows { at: 0, n: 1 },
+            complex: false,
+            graph: deps,
+        };
+        assert_eq!(Arc::strong_count(&live_deps), 2);
+
+        // Dropping a clone while strong_count > 1 must only decrement refcount without freeing.
+        let extra_clone = structural.clone();
+        assert_eq!(Arc::strong_count(&live_deps), 3);
+        drop(extra_clone);
+        assert_eq!(Arc::strong_count(&live_deps), 2);
+        assert_eq!(weak.strong_count(), 2);
+
+        // Replacing `live_deps` drops strong_count 2 -> 1; `structural` still holds the last ref.
+        crate::recalc_sched::replace_deps(&mut live_deps, Arc::default());
+        assert_eq!(weak.strong_count(), 1);
+
+        // Dropping `structural` (last strong ref) must offload `Deps` via `drop_large_deps_and_collect`.
+        let before = crate::recalc_sched::DISPOSED_LARGE_DEPS.load(Ordering::Relaxed);
+        drop(structural);
+        let after = crate::recalc_sched::DISPOSED_LARGE_DEPS.load(Ordering::Relaxed);
+        assert!(
+            after > before,
+            "dropping StructuralCalculation with the last non-empty Arc<Deps> must offload disposal"
+        );
+        let start = Instant::now();
+        while weak.strong_count() > 0 && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "disposal worker must release the offloaded Arc<Deps>"
+        );
+
+        // Dropping an empty StructuralCalculation should not touch the disposal worker.
+        let empty_structural = StructuralCalculation {
+            generation: 2,
+            sheet: 0,
+            op: sheetcore::structural::Structural::DeleteRows { at: 0, n: 1 },
+            complex: false,
+            graph: Arc::default(),
+        };
+        drop(empty_structural);
     }
 }
