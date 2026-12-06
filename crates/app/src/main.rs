@@ -430,8 +430,10 @@ pub(crate) struct MergePending {
     sheet: usize,
     rect: (u32, u32, u32, u32),
     anchor: sheetcore::model::Cell,
+    anchor_display: String,
     removed: Vec<(u32, u32, sheetcore::model::Cell)>,
     across: bool,
+    confirmed: bool,
 }
 
 #[derive(Default, Clone)]
@@ -1325,6 +1327,7 @@ impl structural_ops::StructuralOpsHost for SheetApp {
             invalid_gen: &mut self.caches.invalid_gen,
             outline_cache: &mut self.caches.outline_cache,
             sort_warn_dlg: &mut self.dialogs.data.sort_warn_dlg,
+            delete_sheet_confirm: &mut self.dialogs.collab_chart_app.delete_sheet_confirm,
         }
     }
 
@@ -1422,6 +1425,10 @@ impl structural_ops::StructuralOpsHost for SheetApp {
 
     fn clear_notice_tag(&mut self, tag: &str) {
         SheetApp::clear_notice_tag(self, tag);
+    }
+
+    fn set_status_level(&mut self, level: app_state::StatusLevel, msg: String) {
+        SheetApp::set_status_with_level(self, level, msg);
     }
 
     fn pivot_at_sel(&self) -> Option<usize> {
@@ -2447,6 +2454,11 @@ impl SheetApp {
                 win_geom_dirty_at: None,
                 status_at: 0.0,
                 status_seen: String::new(),
+                status_level: app_state::StatusLevel::Info,
+                status_explicit_text: None,
+                status_history: std::collections::VecDeque::new(),
+                status_history_open: false,
+                status_history_anchor: None,
                 unhandled_action: None,
                 last_typing_input: None,
                 multipass_nav_streak: 0,
@@ -2898,6 +2910,8 @@ impl SheetApp {
                     profile_msg: String::new(),
                     options_dlg_open: false,
                     options_dlg_tab: 0,
+                    name_onboarding: None,
+                    delete_sheet_confirm: None,
                 },
             },
         };
@@ -3150,7 +3164,7 @@ impl SheetApp {
     // coexist with a cell generation, including metadata handlers which don't bump it.
     pub(crate) fn block_unsynced_guest_edit(&mut self, what: &str) -> bool {
         if self.is_collab_guest() {
-            self.status = format!("协同访客暂不支持同步「{what}」，请由宿主操作，或先「断开协作」/「另存为」本地副本");
+            self.status = format!("协作访客暂不支持同步「{what}」，请由主持人操作，或先「断开协作」/「另存为」本地副本");
             return true;
         }
         false
@@ -3953,10 +3967,25 @@ impl SheetApp {
 
     /// 推送顶部可关闭分级消息条（按 Error > Warn > Info 优先级排队且按 tag 去重），并同步写入 `self.status`。
     fn set_notice(&mut self, banner: NoticeBanner) {
-        if banner.detail.is_empty() {
-            self.status = banner.title.clone();
+        let title = banner.title.trim();
+        let detail = banner.detail.trim();
+        if detail.is_empty() {
+            self.status = title.to_string();
+        } else if title.ends_with("保存失败") {
+            let stripped = detail
+                .strip_prefix("保存失败：")
+                .or_else(|| detail.strip_prefix("保存失败:"))
+                .map(str::trim)
+                .unwrap_or(detail);
+            self.status = if stripped.is_empty() {
+                title.to_string()
+            } else {
+                format!("{title}：{stripped}")
+            };
+        } else if detail.starts_with(title) {
+            self.status = detail.to_string();
         } else {
-            self.status = format!("{}：{}", banner.title, banner.detail);
+            self.status = format!("{title}：{detail}");
         }
         self.doc.load.push_notice(banner);
     }
@@ -4975,13 +5004,27 @@ impl SheetApp {
         );
     }
 
-    /// UI-22：Ctrl+Q 命令搜索（数据来自 ribbon 控件，执行走同一 ribbon_action）。
+    /// UI-22：Ctrl+Q / Alt+Q 命令搜索（数据来自 ribbon 控件，执行走同一 ribbon_action）。
     fn command_palette(&mut self, ctx: &egui::Context) {
-        let shortcut = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Q));
+        let shortcut = ctx.input(|i| {
+            let ctrl_q = (i.modifiers.ctrl || i.modifiers.command)
+                && !i.modifiers.alt
+                && !i.modifiers.shift
+                && i.key_pressed(Key::Q);
+            let alt_q = i.modifiers.alt
+                && !i.modifiers.ctrl
+                && !i.modifiers.command
+                && !i.modifiers.shift
+                && i.key_pressed(Key::Q);
+            ctrl_q || alt_q
+        });
         if shortcut {
             self.chrome.palette_open = true;
             self.chrome.palette_q.clear();
             self.chrome.palette_idx = 0;
+            self.chrome.keytips = false;
+            self.chrome.keytip_tab = None;
+            self.chrome.keytip_prefix.clear();
         }
         if !self.chrome.palette_open {
             return;
@@ -5079,7 +5122,7 @@ impl SheetApp {
         if dry.overwritten > 0 && self.dialogs.data.split_confirm != Some((self.doc_gen, dry.overwritten)) {
             self.dialogs.data.split_confirm = Some((self.doc_gen, dry.overwritten));
             self.status = format!(
-                "分列会覆盖右侧 {} 个非空格子，再点一次「执行」确认",
+                "分列会覆盖右侧 {} 个非空单元格，再点一次「执行」确认",
                 dry.overwritten
             );
             return;
@@ -5304,6 +5347,7 @@ impl SheetApp {
             ctx,
             &mut members_ui::MembersWindowCtx {
                 open: &mut self.dialogs.collab_chart_app.members_open,
+                my_name: self.app.my_name.clone(),
                 join_addr: &mut self.dialogs.collab_chart_app.join_addr,
                 room_password: &mut self.doc.collab.room_password,
                 auto_share: &mut self.doc.collab.auto_share,
@@ -5347,10 +5391,10 @@ impl SheetApp {
                                     "已标记为协作目录，其他用户打开同一文件即可自动进入实时协作"
                                         .into()
                                 } else {
-                                    "已取消当前目录的协同共享标记".into()
+                                    "已取消当前目录的协作共享标记".into()
                                 };
                             }
-                            Err(e) => self.status = format!("设置协同目录失败：{e}"),
+                            Err(e) => self.status = format!("设置协作目录失败：{e}"),
                         }
                     }
                 }
@@ -5363,7 +5407,7 @@ impl SheetApp {
                     self.status = "已取消加入协作".into();
                 }
                 members_ui::MembersUiAction::StartHost => {
-                    self.start_host();
+                    self.request_start_host(false);
                 }
                 members_ui::MembersUiAction::PasteAndJoin => {
                     let clip = arboard::Clipboard::new()
@@ -5371,8 +5415,8 @@ impl SheetApp {
                         .and_then(|mut cb| cb.get_text().ok())
                         .unwrap_or_default();
                     if clip.trim().is_empty() {
-                        let msg = "剪贴板为空，请先复制其他用户发来的邀请消息或邀请码".to_string();
-                        self.status = msg.clone();
+                        let msg = "剪贴板为空，请先复制同事发来的共享链接或邀请消息".to_string();
+                        self.set_status_warn(msg.clone());
                         self.dialogs.collab_chart_app.members_join_error = Some(msg);
                     } else {
                         self.dialogs.collab_chart_app.join_addr = clip;
@@ -5395,6 +5439,9 @@ impl SheetApp {
                 members_ui::MembersUiAction::CheckUpdate => {
                     self.check_update();
                 }
+                members_ui::MembersUiAction::UpdateDisplayName(new_name) => {
+                    let _ = self.apply_display_name(&new_name);
+                }
                 members_ui::MembersUiAction::JumpToCell {
                     sheet_idx: sh,
                     row: r,
@@ -5411,10 +5458,7 @@ impl SheetApp {
             }
         }
         if do_join {
-            self.join_shared();
-            if self.net.is_none() && self.dialogs.collab_chart_app.members_join_error.is_none() {
-                self.dialogs.collab_chart_app.members_join_error = Some(self.status.clone());
-            }
+            self.request_join_shared();
         }
     }
 
@@ -5798,6 +5842,26 @@ impl SheetApp {
 
     fn delete_sheet(&mut self, idx: usize) {
         structural_ops::delete_sheet(self, idx);
+    }
+
+    #[allow(dead_code)]
+    fn delete_sheet_immediate(&mut self, idx: usize) {
+        structural_ops::delete_sheet_immediate(self, idx);
+    }
+
+    fn confirm_delete_sheet(&mut self) -> bool {
+        structural_ops::confirm_delete_sheet(self)
+    }
+
+    fn cancel_delete_sheet(&mut self) {
+        structural_ops::cancel_delete_sheet(self);
+    }
+
+    pub(crate) fn resolve_merge_pending(
+        &mut self,
+        choice: small_dialogs::workspace_info::MergeConfirmChoice,
+    ) -> bool {
+        cell_edit_ops::resolve_merge_pending(self, choice)
     }
 
     fn move_sheet(&mut self, idx: usize, delta: i32) {
@@ -8624,6 +8688,233 @@ impl SheetApp {
         small_dialogs::cell_sheet::symbol_window(self, ctx);
     }
 
+    /// 显式设置状态栏消息与严重级别，并写入最近消息历史（30 条环形缓冲）。
+    pub(crate) fn set_status_with_level(
+        &mut self,
+        level: app_state::StatusLevel,
+        msg: impl Into<String>,
+    ) {
+        let msg = msg.into();
+        self.status = msg.clone();
+        self.app.apply_explicit_status(level, &msg);
+    }
+
+    pub(crate) fn set_status_info(&mut self, msg: impl Into<String>) {
+        self.set_status_with_level(app_state::StatusLevel::Info, msg);
+    }
+
+    pub(crate) fn set_status_warn(&mut self, msg: impl Into<String>) {
+        self.set_status_with_level(app_state::StatusLevel::Warn, msg);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_status_error(&mut self, msg: impl Into<String>) {
+        self.set_status_with_level(app_state::StatusLevel::Error, msg);
+    }
+
+    fn draw_status_history_popup(&mut self, ctx: &egui::Context) {
+        let act = small_dialogs::workspace_info::draw_status_history_popup(
+            ctx,
+            &mut self.app.status_history_open,
+            self.app.status_history_anchor,
+            &self.app.status_history,
+        );
+        if let Some(act) = act {
+            match act {
+                small_dialogs::workspace_info::StatusHistoryPopupAction::CopyAll => {
+                    let joined: String = self
+                        .app
+                        .status_history
+                        .iter()
+                        .rev()
+                        .map(|e| format!("[{} {}] {}", e.timestamp, e.level.label(), e.text))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    ctx.copy_text(joined);
+                    self.set_status_info("已复制全部历史消息");
+                }
+                small_dialogs::workspace_info::StatusHistoryPopupAction::CopyOne(text) => {
+                    ctx.copy_text(text);
+                    self.set_status_info("已复制状态消息");
+                }
+                small_dialogs::workspace_info::StatusHistoryPopupAction::Clear => {
+                    self.app.clear_status_history();
+                    self.app.status_history_open = false;
+                }
+            }
+        }
+    }
+
+    fn merge_confirm_dialog(&mut self, ctx: &egui::Context) {
+        if self.editor.merge_pending.is_none() {
+            return;
+        }
+        if !cell_edit_ops::merge_pending_is_live(self) {
+            self.editor.merge_pending = None;
+            self.set_status_warn("选区或单元格内容已变化，已取消本次合并确认");
+            return;
+        }
+        self.chrome.dialog_modal = true;
+        let (across, anchor_display, loss) = {
+            let p = self.editor.merge_pending.as_ref().unwrap();
+            (p.across, p.anchor_display.clone(), p.removed.len())
+        };
+        if let Some(choice) = small_dialogs::workspace_info::merge_confirm_window(
+            ctx,
+            across,
+            &anchor_display,
+            loss,
+        ) {
+            self.resolve_merge_pending(choice);
+        }
+    }
+
+    fn delete_sheet_confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dlg) = self.dialogs.collab_chart_app.delete_sheet_confirm.clone() else {
+            return;
+        };
+        let still_valid = dlg.wb_epoch == self.workspace.wb_epoch
+            && self
+                .wb
+                .sheets
+                .iter()
+                .any(|s| s.identity == dlg.sheet_identity);
+        if !still_valid {
+            self.dialogs.collab_chart_app.delete_sheet_confirm = None;
+            return;
+        }
+        self.chrome.dialog_modal = true;
+        if let Some(choice) =
+            small_dialogs::workspace_info::delete_sheet_confirm_window(ctx, &dlg)
+        {
+            match choice {
+                small_dialogs::workspace_info::DeleteSheetConfirmChoice::ConfirmDelete => {
+                    self.confirm_delete_sheet();
+                }
+                small_dialogs::workspace_info::DeleteSheetConfirmChoice::Cancel => {
+                    self.cancel_delete_sheet();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn needs_display_name_onboarding(&self) -> bool {
+        self.app.prefs.user_name.trim().is_empty()
+            && !self.app.prefs.name_onboarded
+            && debug_flags::var("SC_USER_NAME")
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+    }
+
+    pub(crate) fn open_name_onboarding(&mut self, pending: app_state::NameOnboardingAction) {
+        self.dialogs.collab_chart_app.name_onboarding = Some(app_state::NameOnboardingDialog {
+            draft: String::new(),
+            error: String::new(),
+            pending,
+        });
+    }
+
+    pub(crate) fn request_start_host(&mut self, open_members: bool) {
+        if self.needs_display_name_onboarding() {
+            self.open_name_onboarding(app_state::NameOnboardingAction::StartHost { open_members });
+            return;
+        }
+        self.start_host();
+        if open_members {
+            self.dialogs.collab_chart_app.members_open = true;
+        }
+    }
+
+    pub(crate) fn request_join_shared(&mut self) {
+        if self.needs_display_name_onboarding() {
+            self.open_name_onboarding(app_state::NameOnboardingAction::JoinShared);
+            return;
+        }
+        self.join_shared();
+        if self.net.is_none() && self.dialogs.collab_chart_app.members_join_error.is_none() {
+            self.dialogs.collab_chart_app.members_join_error = Some(self.status.clone());
+        }
+    }
+
+    pub(crate) fn resolve_name_onboarding(
+        &mut self,
+        choice: small_dialogs::workspace_info::NameOnboardingChoice,
+        ctx: Option<&egui::Context>,
+    ) -> bool {
+        use small_dialogs::workspace_info::NameOnboardingChoice;
+        let Some(mut dlg) = self.dialogs.collab_chart_app.name_onboarding.take() else {
+            return false;
+        };
+        match choice {
+            NameOnboardingChoice::Cancel => false,
+            NameOnboardingChoice::SaveAndContinue(raw) => {
+                let clean = clean_user_name(&raw);
+                if clean.is_empty() {
+                    dlg.error = "请输入显示名，或点击「暂用默认名」".into();
+                    self.dialogs.collab_chart_app.name_onboarding = Some(dlg);
+                    return false;
+                }
+                let _ = self.apply_display_name(&clean);
+                self.continue_name_onboarding_action(dlg.pending, ctx);
+                true
+            }
+            NameOnboardingChoice::UseDefault => {
+                self.app.prefs.name_onboarded = true;
+                self.app.prefs.save();
+                self.continue_name_onboarding_action(dlg.pending, ctx);
+                true
+            }
+        }
+    }
+
+    fn continue_name_onboarding_action(
+        &mut self,
+        action: app_state::NameOnboardingAction,
+        ctx: Option<&egui::Context>,
+    ) {
+        match action {
+            app_state::NameOnboardingAction::StartHost { open_members } => {
+                self.start_host();
+                if open_members {
+                    self.dialogs.collab_chart_app.members_open = true;
+                }
+            }
+            app_state::NameOnboardingAction::JoinShared => {
+                self.join_shared();
+                if self.net.is_none() && self.dialogs.collab_chart_app.members_join_error.is_none()
+                {
+                    self.dialogs.collab_chart_app.members_join_error = Some(self.status.clone());
+                }
+            }
+            app_state::NameOnboardingAction::OpenNoteEditor { anchor } => {
+                self.open_note_editor_at_direct(ctx, anchor);
+            }
+            app_state::NameOnboardingAction::ReplyComment {
+                sheet,
+                row,
+                col,
+                text,
+            } => {
+                let _ = self.reply_comment_cell(sheet, row, col, &text, None);
+            }
+        }
+    }
+
+    fn name_onboarding_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dlg) = self.dialogs.collab_chart_app.name_onboarding.take() else {
+            return;
+        };
+        self.chrome.dialog_modal = true;
+        let choice =
+            small_dialogs::workspace_info::name_onboarding_window(ctx, &self.app.my_name, &mut dlg);
+        self.dialogs.collab_chart_app.name_onboarding = Some(dlg);
+        if let Some(choice) = choice {
+            self.resolve_name_onboarding(choice, Some(ctx));
+        }
+    }
+
     /// 应用右上角账户窗口里的显示名。
     fn apply_display_name(&mut self, raw: &str) -> bool {
         let mut dctx = small_dialogs::workspace_info::DisplayNameCtx {
@@ -9124,6 +9415,27 @@ impl SheetApp {
     }
 
     pub(crate) fn open_note_editor_at(&mut self, ctx: Option<&egui::Context>, anchor: Option<egui::Pos2>) {
+        if self.edit_blocked() {
+            return;
+        }
+        if self.editing.is_some() && !self.finish_pending_edit() {
+            return;
+        }
+        let (r, c) = self.note_anchor(self.sel.0, self.sel.1);
+        if !self.write_preflight(&[(r, c)], "编辑批注") {
+            return;
+        }
+        if self.needs_display_name_onboarding() {
+            self.open_name_onboarding(app_state::NameOnboardingAction::OpenNoteEditor { anchor });
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+            return;
+        }
+        self.open_note_editor_at_direct(ctx, anchor);
+    }
+
+    fn open_note_editor_at_direct(&mut self, ctx: Option<&egui::Context>, anchor: Option<egui::Pos2>) {
         if self.edit_blocked() {
             return;
         }
@@ -9916,8 +10228,7 @@ impl SheetApp {
                     self.dialogs.page_setup.print_preview = true;
                 }
                 backstage_ui::BackstageAction::StartHost => {
-                    self.start_host();
-                    self.dialogs.collab_chart_app.members_open = true;
+                    self.request_start_host(true);
                 }
                 backstage_ui::BackstageAction::OpenMembers => {
                     self.dialogs.collab_chart_app.members_open = true;
@@ -9969,6 +10280,9 @@ impl SheetApp {
                 }
                 backstage_ui::OptionsAction::RecalcAll => self.recalc_all_async(),
                 backstage_ui::OptionsAction::CheckUpdate => self.check_update(),
+                backstage_ui::OptionsAction::RegisterFileAssoc => {
+                    self.register_file_association(true);
+                }
                 backstage_ui::OptionsAction::OpenRecovery => {
                     self.app.recovery_orphans = recovery::scan_orphaned_entries();
                     self.app.recovery_dlg_open = true;
@@ -11196,6 +11510,7 @@ impl SheetApp {
             is_native_pivot,
             is_ext_pivot: !is_native_pivot && self.external_pivot_at(self.sel).is_some(),
             pivot_sidebar_open: self.pivot_ui.desktop_sidebar_open(),
+            audit_active: self.doc.audit.audit_state.tracking_active(&self.wb),
         };
         let native_rows = is_native_pivot.then(|| self.pivot_ctx_menu_rows());
         ctx_menu_ops::build_cell_ctx_menu_rows(&input, native_rows)
@@ -12428,6 +12743,10 @@ impl SheetApp {
             || self.dialogs.cell_sheet.fill_series_dlg.is_some()
             || self.dialogs.cell_sheet.cf_rule_dlg.is_some()
             || self.workspace.tab_close_confirm.is_some()
+            || self.editor.merge_pending.is_some()
+            || self.dialogs.collab_chart_app.delete_sheet_confirm.is_some()
+            || self.dialogs.collab_chart_app.name_onboarding.is_some()
+            || self.app.status_history_open
             || self.app.update_ui.dialog_open
             || (self.tasks.busy && self.tasks.open_rx.is_some())
     }
@@ -12558,7 +12877,11 @@ impl SheetApp {
             | ((self.dialogs.cell_sheet.fill_series_dlg.is_some() as u64) << 49)
             | ((self.dialogs.cell_sheet.cf_rule_dlg.is_some() as u64) << 50)
             | ((self.workspace.tab_close_confirm.is_some() as u64) << 51)
-            | ((self.app.update_ui.dialog_open as u64) << 52);
+            | ((self.app.update_ui.dialog_open as u64) << 52)
+            | ((self.editor.merge_pending.is_some() as u64) << 53)
+            | ((self.dialogs.collab_chart_app.delete_sheet_confirm.is_some() as u64) << 54)
+            | ((self.dialogs.collab_chart_app.name_onboarding.is_some() as u64) << 55)
+            | ((self.app.status_history_open as u64) << 56);
         mix(bits2);
         mix(self.find.tab as u64);
         mix(self.app.backstage_page as u64);
@@ -12793,6 +13116,9 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         self.draw_fill_series_dlg(ctx);
         self.draw_cf_rule_dlg(ctx);
         self.account_window(ctx);
+        self.name_onboarding_dialog(ctx);
+        self.merge_confirm_dialog(ctx);
+        self.delete_sheet_confirm_dialog(ctx);
         self.about_window(ctx);
         self.help_window(ctx);
         self.tab_close_confirm_dialog(ctx);
@@ -12868,6 +13194,7 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         self.eval_formula_dialog(ctx);
         self.draw_cross_trace_popup(ctx);
         self.draw_undo_history_popup(ctx);
+        self.draw_status_history_popup(ctx);
         self.color_popup_window(ctx);
         self.dv_alert_window(ctx);
     }
@@ -14966,6 +15293,9 @@ impl doc_io::DocIoHost for SheetApp {
             || self.app.csv_job.is_some()
             || self.dialogs.security.pw_prompt.is_some()
             || self.editor.dv_alert.is_some()
+            || self.editor.merge_pending.is_some()
+            || self.dialogs.collab_chart_app.delete_sheet_confirm.is_some()
+            || self.dialogs.collab_chart_app.name_onboarding.is_some()
             || self.workspace.tab_close_confirm.is_some()
     }
     fn has_sort_warn_dlg(&self) -> bool { self.dialogs.data.sort_warn_dlg.is_some() }

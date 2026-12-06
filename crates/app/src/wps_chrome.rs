@@ -973,7 +973,7 @@ impl SheetApp {
 
                         menu_sep_line(ui);
 
-                        let r_au = row(ui, Icon::Revision, "防篡改审计记录…", "", false, false);
+                        let r_au = row(ui, Icon::Revision, "编辑审计记录…", "", false, false);
                         emit(&r_au, cur_i, FileMenuAction::AuditLog);
                         cur_i += 1;
                         let r_en = row(ui, Icon::Lock, "加密文档", "", false, false);
@@ -1363,8 +1363,10 @@ impl SheetApp {
         let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
         let bg = pal.title_bg;
         let fg = pal.text;
-        let hover = match pal.theme {
-            crate::theme::AppTheme::Light => Color32::from_rgb(208, 216, 228),
+        let hover = match pal.theme.resolve() {
+            crate::theme::AppTheme::Light | crate::theme::AppTheme::System => {
+                Color32::from_rgb(208, 216, 228)
+            }
             crate::theme::AppTheme::EyeCare => Color32::from_rgb(190, 211, 193),
             crate::theme::AppTheme::Dark => Color32::from_rgb(31, 36, 46),
             crate::theme::AppTheme::HighContrast => pal.hover_on_page,
@@ -1374,8 +1376,10 @@ impl SheetApp {
         } else {
             ui_kit::lerp_color(pal.title_bg, pal.page_bg, 0.62)
         };
-        let tab_divider_col = match pal.theme {
-            crate::theme::AppTheme::Light => Color32::from_rgb(186, 195, 208),
+        let tab_divider_col = match pal.theme.resolve() {
+            crate::theme::AppTheme::Light | crate::theme::AppTheme::System => {
+                Color32::from_rgb(186, 195, 208)
+            }
             crate::theme::AppTheme::EyeCare => Color32::from_rgb(165, 189, 169),
             crate::theme::AppTheme::Dark => Color32::from_rgb(48, 55, 68),
             crate::theme::AppTheme::HighContrast => pal.card_border,

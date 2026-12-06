@@ -407,7 +407,7 @@ impl SheetApp {
                 && !coord.room_id.is_empty()
                 && old_room != coord.room_id
             {
-                "协作房间已切换".to_string()
+                "协作会话已切换".to_string()
             } else {
                 "工作表坐标已改变".to_string()
             };

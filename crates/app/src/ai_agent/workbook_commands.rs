@@ -111,7 +111,7 @@ fn native_consent_needed(app: &SheetApp) -> bool {
 
 fn host_metadata_scope(app: &SheetApp, command: &Command) -> Option<&'static str> {
     (app.net.as_ref().is_some_and(|n| n.hosting) && !matches!(command, Command::Structure(_)))
-        .then_some("此工作簿元数据保存在宿主文档中。在线访客看到的网格可能只包含部分结果；完整规则和对象以宿主保存的文件为准。")
+        .then_some("此工作簿元数据保存在主持人文档中。在线访客看到的网格可能只包含部分结果；完整规则和对象以主持人保存的文件为准。")
 }
 
 fn structural_examples(
@@ -196,7 +196,7 @@ fn command_target(app: &SheetApp, name: &str, args: &JsonValue) -> Result<(usize
         return Err("工作簿仍在构建依赖或等待协作同步，请稍后重试".into());
     }
     if !matches!(name, "edit_structure" | "manage_pivot") && app.is_collab_guest() {
-        return Err("该工作簿元数据操作需由协作宿主执行".into());
+        return Err("该工作簿元数据操作需由协作主持人执行".into());
     }
     let site = app.net.as_ref().map_or(0, |n| n.site);
     if let Some(((.., r, c), h)) = app.doc.collab.locks.iter().find(|((s, r, c), h)| {
@@ -422,7 +422,7 @@ impl SheetApp {
             {
                 Ok(undo)
             }
-            Some(_) => Err("宿主回执与预览的结构操作不一致，未关联本轮撤销".into()),
+            Some(_) => Err("主持人回执与预览的结构操作不一致，未关联本轮撤销".into()),
             None => Err(err.unwrap_or("结构操作未应用").into()),
         };
         let _ = receipt.result.set(result);
@@ -452,7 +452,7 @@ impl SheetApp {
         match Plan::build(self, name, args).and_then(|plan| plan.apply(self)) {
             Ok(result) => (
                 if result["pending_structure"] == true {
-                    "正在等待宿主确认".into()
+                    "正在等待主持人确认".into()
                 } else {
                     format!("已处理 {name}")
                 },

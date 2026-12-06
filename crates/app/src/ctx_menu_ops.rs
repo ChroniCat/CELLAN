@@ -279,7 +279,7 @@ pub(crate) const TAB_COLORS: [(&str, [u8; 3]); 8] = [
 /// 菜单的像素尺寸（本机 Excel 365 实测：宽 246、行高 26、图标 16）
 pub(crate) const CTX_W: f32 = 246.0;
 pub(crate) const CTX_ROW_H: f32 = 26.0;
-pub(crate) const CTX_STRIP_H: f32 = 34.0;
+pub(crate) const CTX_STRIP_H: f32 = 50.0;
 
 // ============================================================================
 // 2. Pure Menu Row Builders & Focus Navigation Helpers
@@ -366,9 +366,9 @@ pub(crate) fn ctx_tab_rows() -> Vec<CtxRow> {
     ]
 }
 
-/// 单元格右键菜单的条目（照本机 Excel 365 的单元格菜单排）
-pub(crate) fn ctx_menu_rows(has_filter: bool) -> Vec<CtxRow> {
-    vec![
+/// 单元格右键菜单的条目（照本机 Excel 365 的单元格菜单排；仅工作簿开启编辑审计或已有审计记录时展示修改记录入口）
+pub(crate) fn ctx_menu_rows(has_filter: bool, audit_active: bool) -> Vec<CtxRow> {
+    let mut rows = vec![
         CtxRow::item("剪切", Some(Icon::Cut), "Ctrl+X", CtxAct::Cut),
         CtxRow::item("复制", Some(Icon::Copy), "Ctrl+C", CtxAct::Copy),
         CtxRow::item("粘贴", Some(Icon::Paste), "Ctrl+V", CtxAct::Paste),
@@ -442,9 +442,17 @@ pub(crate) fn ctx_menu_rows(has_filter: bool) -> Vec<CtxRow> {
         CtxRow::sep(),
         CtxRow::item("设置单元格格式…", Some(Icon::FontColor), "Ctrl+1", CtxAct::FormatCells),
         CtxRow::item("超链接…", Some(Icon::Link), "Ctrl+K", CtxAct::Hyperlink),
-        CtxRow::sep(),
-        CtxRow::item("查看此格修改溯源 (审计)…", Some(Icon::Lock), "", CtxAct::CellAuditBlame),
-    ]
+    ];
+    if audit_active {
+        rows.push(CtxRow::sep());
+        rows.push(CtxRow::item(
+            "查看此格修改记录…",
+            Some(Icon::Lock),
+            "",
+            CtxAct::CellAuditBlame,
+        ));
+    }
+    rows
 }
 
 pub(crate) fn ctx_menu_height(rows: &[CtxRow]) -> f32 {
@@ -518,6 +526,7 @@ pub(crate) struct CellCtxMenuInput {
     pub(crate) is_native_pivot: bool,
     pub(crate) is_ext_pivot: bool,
     pub(crate) pivot_sidebar_open: bool,
+    pub(crate) audit_active: bool,
 }
 
 /// 动态计算单元格右键菜单各行灰态（保留 Excel 365 固定顺序与高度，不可用项置灰禁用而非隐藏）
@@ -591,9 +600,9 @@ pub(crate) fn build_cell_ctx_menu_rows(
     };
 
     let mut rows = if input.is_native_pivot {
-        native_pivot_rows.unwrap_or_else(|| ctx_menu_rows(input.has_filter))
+        native_pivot_rows.unwrap_or_else(|| ctx_menu_rows(input.has_filter, input.audit_active))
     } else {
-        ctx_menu_rows(input.has_filter)
+        ctx_menu_rows(input.has_filter, input.audit_active)
     };
     if !input.is_native_pivot && input.is_ext_pivot {
         let mut pivot_rows = vec![
@@ -1296,6 +1305,7 @@ mod tests {
             is_native_pivot: false,
             is_ext_pivot: false,
             pivot_sidebar_open: false,
+            audit_active: false,
         }
     }
 
@@ -1313,7 +1323,7 @@ mod tests {
 
     #[test]
     fn menu_height_and_focus_navigation_skip_separators_strip_and_disabled() {
-        let mut rows = ctx_menu_rows(false);
+        let mut rows = ctx_menu_rows(false, false);
         // Disable Cut (index 0) and Paste (index 2); index 1 is Copy (enabled), index 3 is paste strip, index 4 is sep.
         rows[0].enabled = false;
         rows[2].enabled = false;
@@ -1352,6 +1362,18 @@ mod tests {
         assert!(find_row(&blocked_rows, CtxAct::Copy).unwrap().enabled);
         assert!(!find_row(&blocked_rows, CtxAct::Cut).unwrap().enabled);
         assert!(!find_row(&blocked_rows, CtxAct::FormatCells).unwrap().enabled);
+        assert!(
+            find_row(&blocked_rows, CtxAct::CellAuditBlame).is_none(),
+            "audit_active=false 时应省略 CellAuditBlame"
+        );
+
+        let mut audit_input = default_cell_input();
+        audit_input.audit_active = true;
+        let audit_rows = build_cell_ctx_menu_rows(&audit_input, None);
+        let audit_row = find_row(&audit_rows, CtxAct::CellAuditBlame)
+            .expect("audit_active=true 时应显示 CellAuditBlame");
+        assert_eq!(audit_row.label.as_ref(), "查看此格修改记录…");
+        assert!(audit_row.enabled);
     }
 
     #[test]

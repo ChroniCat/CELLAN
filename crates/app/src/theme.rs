@@ -1,9 +1,11 @@
-//! 应用主题与运行时调色板（浅色 / 护眼 / 深色 / 高对比）。
+//! 应用主题与运行时调色板（浅色 / 护眼 / 深色 / 高对比 / 跟随系统）。
 //!
-//! 通过全局原子槽存储当前主题，使 `ui_kit` / 表格渲染 / 对话框在不改动数百处函数签名的前提下
+//! 通过全局原子槽存储当前解析后的具体主题，使 `ui_kit` / 表格渲染 / 对话框在不改动数百处函数签名的前提下
 //! 实时读取当前主题配色。
 
+use crate::win_chrome::SystemThemeState;
 use eframe::egui::{self, Color32, Stroke};
+#[cfg(not(test))]
 use std::sync::atomic::{AtomicU8, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -14,6 +16,41 @@ pub enum AppTheme {
     EyeCare = 1,
     Dark = 2,
     HighContrast = 3,
+    System = 4,
+}
+
+/// 将操作系统高对比度 / 深色模式状态解析为具体主题（优先级：高对比度 > 深色 > 浅色）。
+pub fn resolve_system_theme(sys: SystemThemeState) -> AppTheme {
+    if sys.high_contrast {
+        AppTheme::HighContrast
+    } else if sys.dark_mode {
+        AppTheme::Dark
+    } else {
+        AppTheme::Light
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SYSTEM_THEME: std::cell::Cell<Option<SystemThemeState>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// 测试专用：注入当前线程的模拟操作系统主题状态（传 `None` 恢复默认浅色）。
+#[cfg(test)]
+pub fn set_test_system_theme(state: Option<SystemThemeState>) {
+    TEST_SYSTEM_THEME.with(|c| c.set(state));
+}
+
+fn current_system_theme_state() -> SystemThemeState {
+    #[cfg(not(test))]
+    {
+        crate::win_chrome::cached_system_theme()
+    }
+    #[cfg(test)]
+    {
+        TEST_SYSTEM_THEME.with(|c| c.get()).unwrap_or_default()
+    }
 }
 
 impl AppTheme {
@@ -22,6 +59,7 @@ impl AppTheme {
             1 => Self::EyeCare,
             2 => Self::Dark,
             3 => Self::HighContrast,
+            4 => Self::System,
             _ => Self::Light,
         }
     }
@@ -31,6 +69,7 @@ impl AppTheme {
             "eyecare" | "eye_care" | "eye-care" | "护眼" => Self::EyeCare,
             "dark" | "深色" => Self::Dark,
             "high_contrast" | "high-contrast" | "hc" | "高对比" => Self::HighContrast,
+            "system" | "auto" | "follow_system" | "follow-system" | "跟随系统" => Self::System,
             _ => Self::Light,
         }
     }
@@ -41,23 +80,72 @@ impl AppTheme {
             Self::EyeCare => "eyecare",
             Self::Dark => "dark",
             Self::HighContrast => "high_contrast",
+            Self::System => "system",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Light => "浅色（默认）",
+            Self::Light => "浅色",
             Self::EyeCare => "护眼豆沙绿",
             Self::Dark => "深色夜间",
             Self::HighContrast => "高对比度",
+            Self::System => "跟随系统",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Light => "浅色",
+            Self::EyeCare => "护眼",
+            Self::Dark => "深色",
+            Self::HighContrast => "高对比",
+            Self::System => "跟随系统",
+        }
+    }
+
+    /// 供状态栏快捷按钮循环切换下一主题。
+    pub fn next(self) -> Self {
+        match self {
+            Self::Light => Self::EyeCare,
+            Self::EyeCare => Self::Dark,
+            Self::Dark => Self::HighContrast,
+            Self::HighContrast => Self::System,
+            Self::System => Self::Light,
+        }
+    }
+
+    /// 按显式系统状态将 `System` 解析为具体主题；其它主题原样返回。
+    pub fn resolve_with(self, sys: SystemThemeState) -> Self {
+        match self {
+            Self::System => resolve_system_theme(sys),
+            concrete => concrete,
+        }
+    }
+
+    /// 将 `System` 解析为当前生效的具体主题（`Light` / `Dark` / `HighContrast`）。
+    pub fn resolve(self) -> Self {
+        match self {
+            Self::System => resolve_system_theme(current_system_theme_state()),
+            concrete => concrete,
         }
     }
 
     pub fn is_dark(self) -> bool {
-        matches!(self, Self::Dark | Self::HighContrast)
+        matches!(self.resolve(), Self::Dark | Self::HighContrast)
     }
 
+    /// 全部具体调色板主题（不含动态代理 `System`）。
     pub const ALL: [Self; 4] = [Self::Light, Self::EyeCare, Self::Dark, Self::HighContrast];
+
+    /// 选项界面可供用户选择的全部主题（含 `跟随系统`）。
+    pub const CHOICES: [Self; 5] = [
+        Self::System,
+        Self::Light,
+        Self::EyeCare,
+        Self::Dark,
+        Self::HighContrast,
+    ];
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -106,8 +194,8 @@ impl ThemePalette {
 
     /// Subtle secondary surface inside floating cards/panels (headers, inset containers, idle inputs).
     pub fn surface_subtle(self) -> Color32 {
-        match self.theme {
-            AppTheme::Light => Color32::from_rgb(248, 249, 252),
+        match self.theme.resolve() {
+            AppTheme::Light | AppTheme::System => Color32::from_rgb(248, 249, 252),
             AppTheme::EyeCare => Color32::from_rgb(230, 241, 231),
             AppTheme::Dark => Color32::from_rgb(28, 32, 40),
             AppTheme::HighContrast => Color32::from_rgb(18, 18, 18),
@@ -116,8 +204,8 @@ impl ThemePalette {
 
     /// Theme-aware floating card shadow color.
     pub fn shadow_color(self) -> Color32 {
-        match self.theme {
-            AppTheme::Light => Color32::from_black_alpha(14),
+        match self.theme.resolve() {
+            AppTheme::Light | AppTheme::System => Color32::from_black_alpha(14),
             AppTheme::EyeCare => Color32::from_rgba_unmultiplied(15, 32, 20, 16),
             AppTheme::Dark => Color32::from_black_alpha(48),
             AppTheme::HighContrast => Color32::TRANSPARENT,
@@ -163,8 +251,8 @@ impl ThemePalette {
 
     /// Accessible brand navy/blue ink for assistant accents and context badges across all themes.
     pub fn brand_ink(self) -> Color32 {
-        match self.theme {
-            AppTheme::Light => crate::ui_kit::BRAND_NAVY,
+        match self.theme.resolve() {
+            AppTheme::Light | AppTheme::System => crate::ui_kit::BRAND_NAVY,
             AppTheme::EyeCare => Color32::from_rgb(24, 82, 152),
             AppTheme::Dark => Color32::from_rgb(122, 174, 255),
             AppTheme::HighContrast => self.info_fg,
@@ -173,8 +261,8 @@ impl ThemePalette {
 
     /// High-contrast foreground color for text placed on solid `self.accent` fills.
     pub fn on_accent(self) -> Color32 {
-        match self.theme {
-            AppTheme::Light | AppTheme::EyeCare => Color32::WHITE,
+        match self.theme.resolve() {
+            AppTheme::Light | AppTheme::EyeCare | AppTheme::System => Color32::WHITE,
             AppTheme::Dark => Color32::from_rgb(10, 24, 18),
             AppTheme::HighContrast => Color32::BLACK,
         }
@@ -210,20 +298,22 @@ pub fn current_theme() -> AppTheme {
 }
 
 pub fn set_current_theme(theme: AppTheme) {
+    let resolved = theme.resolve();
     #[cfg(not(test))]
     {
-        ACTIVE_THEME.store(theme as u8, Ordering::Relaxed);
+        ACTIVE_THEME.store(resolved as u8, Ordering::Relaxed);
     }
     #[cfg(test)]
     {
-        TEST_ACTIVE_THEME.with(|c| c.set(theme as u8));
+        TEST_ACTIVE_THEME.with(|c| c.set(resolved as u8));
     }
 }
 
 pub fn palette_for(theme: AppTheme) -> ThemePalette {
+    let theme = theme.resolve();
     match theme {
-        AppTheme::Light => ThemePalette {
-            theme,
+        AppTheme::Light | AppTheme::System => ThemePalette {
+            theme: AppTheme::Light,
             ribbon_bg: Color32::WHITE,
             page_bg: Color32::from_rgb(243, 245, 248),
             card_bg: Color32::WHITE,
@@ -358,8 +448,9 @@ pub fn palette() -> ThemePalette {
     palette_for(current_theme())
 }
 
-/// 将指定主题同步到 `egui::Context` 的 `Visuals` 与全局运行时调色板。
+/// 将指定主题（若为 `System` 则先解析为具体主题）同步到 `egui::Context` 的 `Visuals` 与全局运行时调色板。
 pub fn apply_app_theme(ctx: &egui::Context, theme: AppTheme) {
+    let theme = theme.resolve();
     set_current_theme(theme);
     let p = palette_for(theme);
     let egui_theme = if theme.is_dark() {
@@ -377,7 +468,7 @@ pub fn apply_app_theme(ctx: &egui::Context, theme: AppTheme) {
         // 浅色/护眼主题不强写 override_text_color（保留控件各自语义色），深色/高对比主题确保默认文本清晰可见。
         v.override_text_color = if theme.is_dark() { Some(p.text) } else { None };
         match theme {
-            AppTheme::Light => {
+            AppTheme::Light | AppTheme::System => {
                 v.selection.bg_fill = Color32::from_rgb(186, 224, 204);
                 v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(20, 74, 45));
                 v.text_cursor.stroke = Stroke::new(1.25, p.text);
@@ -525,6 +616,119 @@ mod tests {
                 "{theme:?} selection contrast too low"
             );
         }
+        apply_app_theme(&ctx, AppTheme::Light);
+    }
+
+    #[test]
+    fn system_theme_resolution_priority_high_contrast_over_dark_over_light() {
+        assert_eq!(
+            resolve_system_theme(SystemThemeState {
+                high_contrast: false,
+                dark_mode: false,
+            }),
+            AppTheme::Light
+        );
+        assert_eq!(
+            resolve_system_theme(SystemThemeState {
+                high_contrast: false,
+                dark_mode: true,
+            }),
+            AppTheme::Dark
+        );
+        assert_eq!(
+            resolve_system_theme(SystemThemeState {
+                high_contrast: true,
+                dark_mode: false,
+            }),
+            AppTheme::HighContrast
+        );
+        assert_eq!(
+            resolve_system_theme(SystemThemeState {
+                high_contrast: true,
+                dark_mode: true,
+            }),
+            AppTheme::HighContrast
+        );
+
+        let hc_and_dark = SystemThemeState {
+            high_contrast: true,
+            dark_mode: true,
+        };
+        assert_eq!(AppTheme::System.resolve_with(hc_and_dark), AppTheme::HighContrast);
+        assert_eq!(AppTheme::Light.resolve_with(hc_and_dark), AppTheme::Light);
+        assert_eq!(AppTheme::EyeCare.resolve_with(hc_and_dark), AppTheme::EyeCare);
+        assert_eq!(AppTheme::Dark.resolve_with(hc_and_dark), AppTheme::Dark);
+        assert_eq!(
+            AppTheme::HighContrast.resolve_with(hc_and_dark),
+            AppTheme::HighContrast
+        );
+
+        assert_eq!(AppTheme::from_u8(0), AppTheme::Light);
+        assert_eq!(AppTheme::from_u8(1), AppTheme::EyeCare);
+        assert_eq!(AppTheme::from_u8(2), AppTheme::Dark);
+        assert_eq!(AppTheme::from_u8(3), AppTheme::HighContrast);
+        assert_eq!(AppTheme::from_u8(4), AppTheme::System);
+        assert_eq!(AppTheme::from_u8(99), AppTheme::Light);
+        assert_eq!(AppTheme::from_str("system"), AppTheme::System);
+        assert_eq!(AppTheme::from_str("跟随系统"), AppTheme::System);
+        assert_eq!(AppTheme::System.key(), "system");
+        assert_eq!(AppTheme::System.label(), "跟随系统");
+
+        // next() 完整遍历全部 5 档
+        let mut cur = AppTheme::Light;
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            seen.push(cur);
+            cur = cur.next();
+        }
+        assert_eq!(
+            seen,
+            vec![
+                AppTheme::Light,
+                AppTheme::EyeCare,
+                AppTheme::Dark,
+                AppTheme::HighContrast,
+                AppTheme::System,
+            ]
+        );
+        assert_eq!(cur, AppTheme::Light);
+    }
+
+    #[test]
+    fn apply_app_theme_system_resolves_concrete_palette_and_dark_mode() {
+        let ctx = egui::Context::default();
+        for (state, expected) in [
+            (
+                SystemThemeState {
+                    high_contrast: false,
+                    dark_mode: false,
+                },
+                AppTheme::Light,
+            ),
+            (
+                SystemThemeState {
+                    high_contrast: false,
+                    dark_mode: true,
+                },
+                AppTheme::Dark,
+            ),
+            (
+                SystemThemeState {
+                    high_contrast: true,
+                    dark_mode: true,
+                },
+                AppTheme::HighContrast,
+            ),
+        ] {
+            set_test_system_theme(Some(state));
+            apply_app_theme(&ctx, AppTheme::System);
+            assert_eq!(current_theme(), expected);
+            assert_eq!(palette().theme, expected);
+            assert_eq!(palette_for(AppTheme::System).theme, expected);
+            assert_eq!(AppTheme::System.is_dark(), expected.is_dark());
+            assert_eq!(ctx.style().visuals.dark_mode, expected.is_dark());
+        }
+        set_test_system_theme(None);
         apply_app_theme(&ctx, AppTheme::Light);
     }
 }

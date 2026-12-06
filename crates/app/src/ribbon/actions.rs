@@ -253,11 +253,7 @@ impl SheetApp {
             "PromoteHost" => st.visible = self.net.is_some() && self.doc.collab.room_lost,
             "PaperSize" => {
                 let page = &self.wb.sheet(self.sheet_idx).page;
-                st.label = Some(if page.paper == 9 {
-                    "纸张：A4".into()
-                } else {
-                    "纸张：Letter".into()
-                });
+                st.label = Some(format!("纸张：{}", page.paper_label()));
             }
             "PageOrientation" => {
                 let page = &self.wb.sheet(self.sheet_idx).page;
@@ -1436,10 +1432,10 @@ impl SheetApp {
             "TrackChanges" => {
                 self.open_audit_panel();
             }
-            // 审阅：显示更改（统一打开编辑与审计记录）、批注导航、辅助功能检查器
+            // 审阅：显示更改（统一打开编辑审计记录）、批注导航、辅助功能检查器
             "ShowChanges" => {
                 self.open_audit_panel();
-                self.status = "编辑与审计记录已打开".into();
+                self.status = "编辑审计记录已打开".into();
             }
             // UI-30：宏的三个入口从旧「审阅」菜单搬进 Ribbon（查看只读、运行走临时副本）
             "MacroView" => {
@@ -1909,7 +1905,7 @@ impl SheetApp {
             _ => {
                 // UI-30：未命中的命令必须留痕并让用户看见，不能只写环境变量日志。
                 self.app.unhandled_action = Some(action.to_string());
-                self.status = format!("这个命令还没有接入：{action}");
+                self.status = "该功能暂未支持".into();
                 if crate::debug_flags::ribbon_log() {
                     eprintln!("[ribbon] 未实现的命令：{action}");
                 }

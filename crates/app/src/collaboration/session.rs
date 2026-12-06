@@ -593,7 +593,7 @@ impl SheetApp {
             {
                 doc.state.load.notice = Some(NoticeBanner {
                     level: NoticeLevel::Warn,
-                    title: "后台标签页检测到不兼容协议宿主".into(),
+                    title: "后台标签页检测到不兼容协议主持人".into(),
                     detail: format!(
                         "{who}（{}）正在主持此工作簿，但{reason}。已停止本标签页重复共享并保留未保存改动。",
                         winner.host
@@ -605,7 +605,7 @@ impl SheetApp {
             } else {
                 doc.state.load.notice = Some(NoticeBanner {
                     level: NoticeLevel::Warn,
-                    title: "后台标签页检测到双宿主冲突".into(),
+                    title: "后台标签页检测到双主持人冲突".into(),
                     detail: format!(
                         "{who}（{}）已在主持此工作簿，已自动停止该标签页的重复共享以保护未保存改动。",
                         winner.host
@@ -777,7 +777,7 @@ impl SheetApp {
                     "已退出局域网协作会话（退出前连接已断开，部分改动未确认同步）".into()
                 }
                 DeliveryFlushOutcome::Rejected => {
-                    "已退出局域网协作会话（部分冲突改动已被宿主拒绝）".into()
+                    "已退出局域网协作会话（部分冲突改动已被主持人拒绝）".into()
                 }
             };
         }
@@ -863,7 +863,7 @@ impl SheetApp {
             self.dialogs.collab_chart_app.members_join_error = Some(err_msg.clone());
             self.set_notice(NoticeBanner {
                 level: NoticeLevel::Warn,
-                title: "检测到不兼容协议宿主，已保留本地未保存改动".into(),
+                title: "检测到不兼容协议主持人，已保留本地未保存改动".into(),
                 detail: format!(
                     "{who}（{}）已在主持此工作簿，但{reason}。已停止重复共享并保留本地未保存编辑，请检查更新。",
                     winner.host
@@ -878,7 +878,7 @@ impl SheetApp {
             self.status = err_msg;
         } else {
             self.status = format!(
-                "检测到双宿主冲突：{who}（{}）已在主持此工作簿，已自动停止本机重复共享以保护数据完整性",
+                "检测到双主持人冲突：{who}（{}）已在主持此工作簿，已自动停止本机重复共享以保护数据完整性",
                 winner.host
             );
         }
@@ -1058,7 +1058,7 @@ impl SheetApp {
                 self.status = "正在检测协作会话并开启共享…".into();
             }
             HostStartKind::Promote { .. } => {
-                self.status = "正在检测原宿主状态并准备接任…".into();
+                self.status = "正在检测原主持人状态并准备接任…".into();
             }
             HostStartKind::AutoHost | HostStartKind::AutoJoin => {}
         }
@@ -1155,7 +1155,7 @@ impl SheetApp {
             HostStartPreflightOutcome::Cancelled | HostStartPreflightOutcome::NoAction => {}
             HostStartPreflightOutcome::OldHostStillOnline { old_addr } => {
                 self.status = format!(
-                    "原宿主 {old_addr} 仍在线，无需接任宿主（正在重连或请重新加入）"
+                    "原主持人 {old_addr} 仍在线，无需接任主持人（正在重连或请重新加入）"
                 );
             }
             HostStartPreflightOutcome::DeferToHost {
@@ -1240,7 +1240,7 @@ impl SheetApp {
             || self.doc.collab.pending_edit.is_some()
             || self.editor.dv_alert.is_some()
         {
-            self.status = "请完成或取消当前输入后再接任协作宿主".into();
+            self.status = "请完成或取消当前输入后再接任协作主持人".into();
             return;
         }
         if self.dialogs.collab_chart_app.join_addr.is_empty() && self.net.is_none() {
@@ -1360,7 +1360,7 @@ impl SheetApp {
         self.dialogs.collab_chart_app.join_addr = info.host.clone();
         self.dialogs.collab_chart_app.members_open = true;
         self.status = format!(
-            "检测到 {who}（{}）正在主持此文件的协作，已为你填入地址，请点击「加入」避免双宿主冲突",
+            "检测到 {who}（{}）正在主持此文件的协作，已为你填入地址，请点击「加入」避免双主持人冲突",
             info.host
         );
     }
@@ -1434,7 +1434,7 @@ impl SheetApp {
             if !auto_open_pw.is_empty() {
                 (auto_open_pw, String::new())
             } else if self.wb.path.is_none() {
-                self.status = "尚未保存的工作簿开启共享前，请先在协作面板设置房间口令".into();
+                self.status = "尚未保存的工作簿开启共享前，请先在协作面板设置口令".into();
                 self.dialogs.collab_chart_app.members_open = true;
                 return;
             } else {
@@ -1566,11 +1566,11 @@ impl SheetApp {
                 if is_promotion {
                     let active_port = self.active_net_port();
                     self.status = format!(
-                        "已接任宿主，其他用户可通过此地址重新加入：{}:{}",
+                        "已接任主持人，其他用户可通过此地址重新加入：{}:{}",
                         local_ip_hint(),
                         active_port
                     );
-                    eprintln!("[net] 接任宿主 {}", self.status);
+                    eprintln!("[net] 接任主持人 {}", self.status);
                 } else if !allow_auto_join {
                     let doc_label = self.tab_title(self.workspace.active_tab);
                     self.status = format!(
@@ -1746,7 +1746,7 @@ impl SheetApp {
                 self.doc.collab.outbox.clear();
                 self.net = Some(n);
                 self.dialogs.collab_chart_app.join_addr = info.host.clone();
-                self.status = format!("正在与 {} 实时协同…", who);
+                self.status = format!("正在与 {} 实时协作…", who);
                 eprintln!("[net] {}", self.status);
             }
             Err(e) => {
@@ -2185,7 +2185,7 @@ impl SheetApp {
     pub(crate) fn join_shared_with_mode(&mut self, protect_unrelated_workbook: bool) {
         let raw_input = self.dialogs.collab_chart_app.join_addr.trim().to_string();
         let Some((addr, invite_secret)) = session_lock::parse_share_invite(&raw_input) else {
-            let msg = "请粘贴其他用户发来的邀请消息 / cellan:// 邀请码，或填写宿主地址（如 192.168.1.20:7878）".to_string();
+            let msg = "请粘贴其他用户发来的邀请消息或共享链接，或填写主持人地址（如 192.168.1.20:7878）".to_string();
             self.status = msg.clone();
             self.dialogs.collab_chart_app.members_join_error = Some(msg);
             return;
@@ -3156,7 +3156,7 @@ mod collab_outbox_session_tests {
                 promoter.status
             );
             assert!(
-                promoter.status.contains("已接任宿主"),
+                promoter.status.contains("已接任主持人"),
                 "接任后应更新接任状态文案，实际：{}",
                 promoter.status
             );

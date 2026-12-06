@@ -743,7 +743,7 @@ impl SheetApp {
 
     pub(super) fn object_edit_allowed(&mut self, action: &str) -> bool {
         if self.doc.collab.room_lost {
-            self.status = format!("协作连接中断，重连后再{action}");
+            self.set_status_warn(format!("协作连接中断，重连后再{action}"));
             return false;
         }
         !self.waiting_for_shared_snapshot()
@@ -829,7 +829,13 @@ impl SheetApp {
         self.pivot_ui.sidebar_open = false;
         self.chart_studio.sidebar_open = true;
         self.chart_studio.selected_series = 0;
-        self.status = format!("已插入{kind_label}（{series_cnt} 个系列，Ctrl+Z 可撤销）");
+        if self.net.is_some() {
+            self.set_status_info(format!(
+                "已插入{kind_label}（{series_cnt} 个系列，协作期间不支持结构撤销）"
+            ));
+        } else {
+            self.set_status_info(format!("已插入{kind_label}（{series_cnt} 个系列，Ctrl+Z 可撤销）"));
+        }
         Some(new_idx)
     }
 
@@ -1005,7 +1011,11 @@ impl SheetApp {
         } else {
             removed.title.as_str()
         };
-        self.status = format!("已删除图表「{name}」（Ctrl+Z 可恢复）");
+        if self.net.is_some() {
+            self.set_status_info(format!("已删除图表「{name}」（协作期间不支持结构撤销）"));
+        } else {
+            self.set_status_info(format!("已删除图表「{name}」（Ctrl+Z 可恢复）"));
+        }
     }
 
     pub(crate) fn delete_selected_chart(&mut self) {

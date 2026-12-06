@@ -174,6 +174,59 @@ pub fn by_action(action: &str) -> Option<&'static Command> {
     COMMANDS.iter().find(|c| c.action == action)
 }
 
+/// 统一查询 Ribbon / 命令面板 `action` 对应的已实装快捷键文案。
+/// 优先取 `COMMANDS`（应用级命令），其余与 `key_dispatch` / `main::handle_keys` 一一对应，
+/// 严禁登记未实际接入的快捷键。
+pub fn shortcut_for_action(action: &str) -> Option<String> {
+    if let Some(cmd) = by_action(action) {
+        return Some(cmd.shortcut());
+    }
+    let s = match action {
+        "Copy" => "Ctrl+C",
+        "Cut" => "Ctrl+X",
+        "Paste" => "Ctrl+V",
+        "PasteValues" => "Ctrl+Shift+V",
+        "PasteSpecial" => "Ctrl+Alt+V",
+        "Bold" => "Ctrl+B",
+        "Italic" => "Ctrl+I",
+        "Underline" => "Ctrl+U",
+        "StrikeThrough" => "Ctrl+5",
+        "BorderNone" => "Ctrl+Shift+-",
+        "BorderOuter" => "Ctrl+Shift+7",
+        "PercentStyle" => "Ctrl+Shift+5",
+        "FormatCellsDialog" => "Ctrl+1",
+        "InsertSheet" => "Shift+F11",
+        "HideRows" => "Ctrl+9",
+        "UnhideRows" => "Ctrl+Shift+9",
+        "HideCols" => "Ctrl+0",
+        "UnhideCols" => "Ctrl+Shift+0",
+        "AutoSum" => "Alt+=",
+        "FillDown" => "Ctrl+D",
+        "FillRight" => "Ctrl+R",
+        "FlashFill" => "Ctrl+E",
+        "InsertToday" => "Ctrl+;",
+        "InsertNow" => "Ctrl+Shift+;",
+        "ClearValues" => "Delete",
+        "Filter" => "Ctrl+Shift+L",
+        "FindOpen" => "Ctrl+F",
+        "ReplaceOpen" => "Ctrl+H",
+        "GotoOpen" => "Ctrl+G",
+        "SelectVisibleCells" => "Alt+;",
+        "Hyperlink" => "Ctrl+K",
+        "InsertTable" => "Ctrl+T",
+        "InsertComment" | "NewComment" => "Shift+F2",
+        "RefreshPivot" | "PivotRefresh" => "Alt+F5",
+        "PivotRefreshAll" => "Ctrl+Alt+F5",
+        "ShowFormulas" => "Ctrl+`",
+        "CalculateNow" => "F9",
+        "CalculateSheet" => "Shift+F9",
+        "GroupSelection" | "PivotGroupSelection" => "Shift+Alt+→",
+        "UngroupSelection" | "PivotUngroup" => "Shift+Alt+←",
+        _ => return None,
+    };
+    Some(s.to_string())
+}
+
 /// 功能区控件 id → 命令 action。多数控件 id 与 action 同名，
 /// 只有打印预览一个动作挂了三个位置的按钮。
 pub fn action_for_ctl(id: &str) -> &str {

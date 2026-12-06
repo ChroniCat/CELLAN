@@ -256,6 +256,7 @@ pub(crate) struct StructuralOpsCtx<'a> {
     pub(crate) invalid_gen: &'a mut u64,
     pub(crate) outline_cache: &'a mut Option<((u64, u64, u64), Arc<OutlineGroups>)>,
     pub(crate) sort_warn_dlg: &'a mut Option<SortWarnDlg>,
+    pub(crate) delete_sheet_confirm: &'a mut Option<crate::app_state::DeleteSheetConfirm>,
 }
 
 /// 结构命令与工作表/导航操作对应用宿主的窄回调门面。
@@ -290,6 +291,7 @@ pub(crate) trait StructuralOpsHost {
     fn cancel_layout_drags(&mut self);
     fn clear_internal_clip(&mut self);
     fn clear_notice_tag(&mut self, tag: &str);
+    fn set_status_level(&mut self, level: crate::app_state::StatusLevel, msg: String);
 
     fn pivot_at_sel(&self) -> Option<usize>;
     fn cell_in_any_pivot(&self, sheet_idx: usize, r: u32, c: u32) -> bool;
@@ -2096,7 +2098,72 @@ pub(crate) fn add_sheet(host: &mut impl StructuralOpsHost) {
     *host.ctx_mut().status = format!("已新建 {name}");
 }
 
+/// 统计待删除工作表的非空内容（单元格、图表、透视表、批注、图片、文本框）。
+pub(crate) fn inspect_sheet_for_delete(
+    wb: &Workbook,
+    wb_epoch: u64,
+    idx: usize,
+) -> Option<crate::app_state::DeleteSheetConfirm> {
+    let sh = wb.sheets.get(idx)?;
+    let has_cells = !sh.is_empty() && sh.iter().any(|(_, cell)| !cell.is_blank());
+    let chart_count = sh.charts.len();
+    let pivot_count = wb
+        .pivots
+        .iter()
+        .filter(|p| p.target_sheet == idx)
+        .count()
+        + wb.external_pivots
+            .iter()
+            .filter(|ep| ep.sheet_id == sh.identity)
+            .count();
+    let mut comment_keys: std::collections::HashSet<sheetcore::model::CellRef> =
+        sh.notes.keys().copied().collect();
+    comment_keys.extend(sh.threads.keys().copied());
+    let comment_count = comment_keys.len();
+    let image_count = sh.pictures.len();
+    let textbox_count = sh.textboxes.len();
+    Some(crate::app_state::DeleteSheetConfirm {
+        wb_epoch,
+        sheet_idx: idx,
+        sheet_identity: sh.identity,
+        sheet_name: sh.name.clone(),
+        has_cells,
+        chart_count,
+        pivot_count,
+        comment_count,
+        image_count,
+        textbox_count,
+    })
+}
+
 pub(crate) fn delete_sheet(host: &mut impl StructuralOpsHost, idx: usize) {
+    if idx >= host.ctx_mut().wb.sheets.len() || !can_change_sheets(host) {
+        return;
+    }
+    let confirm = {
+        let ctx = host.ctx_mut();
+        if ctx.wb.sheets.len() <= 1 {
+            *ctx.status = "至少保留一张工作表".into();
+            return;
+        }
+        inspect_sheet_for_delete(ctx.wb, ctx.wb_epoch, idx)
+    };
+    if let Some(info) = confirm
+        && info.is_non_empty()
+    {
+        let name = info.sheet_name.clone();
+        *host.ctx_mut().delete_sheet_confirm = Some(info);
+        host.set_status_level(
+            crate::app_state::StatusLevel::Warn,
+            format!("工作表「{name}」包含内容，请在弹窗中确认删除"),
+        );
+        return;
+    }
+    delete_sheet_immediate(host, idx);
+}
+
+/// 跳过二次确认直接执行工作表删除（空白表、弹窗确认后、以及跨工作簿移出工作表共用）。
+pub(crate) fn delete_sheet_immediate(host: &mut impl StructuralOpsHost, idx: usize) {
     if idx >= host.ctx_mut().wb.sheets.len() || !can_change_sheets(host) {
         return;
     }
@@ -2116,6 +2183,41 @@ pub(crate) fn delete_sheet(host: &mut impl StructuralOpsHost, idx: usize) {
         return;
     }
     *host.ctx_mut().status = format!("已删除 {name}（可 Ctrl+Z 撤销）");
+}
+
+/// 确认删除工作表确认框中的待删工作表（按 `sheet_identity` 与 `wb_epoch` 复核防误删）。
+pub(crate) fn confirm_delete_sheet(host: &mut impl StructuralOpsHost) -> bool {
+    let pending = host.ctx_mut().delete_sheet_confirm.take();
+    let Some(info) = pending else {
+        return false;
+    };
+    let target_idx = {
+        let ctx = host.ctx_mut();
+        if ctx.wb_epoch != info.wb_epoch {
+            return false;
+        }
+        ctx.wb
+            .sheets
+            .iter()
+            .position(|s| s.identity == info.sheet_identity)
+    };
+    let Some(actual_idx) = target_idx else {
+        host.set_status_level(
+            crate::app_state::StatusLevel::Warn,
+            "目标工作表已不存在，已取消删除".into(),
+        );
+        return false;
+    };
+    let len_before = host.ctx_mut().wb.sheets.len();
+    delete_sheet_immediate(host, actual_idx);
+    host.ctx_mut().wb.sheets.len() < len_before
+}
+
+/// 取消工作表删除确认框。
+pub(crate) fn cancel_delete_sheet(host: &mut impl StructuralOpsHost) {
+    if host.ctx_mut().delete_sheet_confirm.take().is_some() {
+        *host.ctx_mut().status = "已取消删除工作表".into();
+    }
 }
 
 pub(crate) fn move_sheet(host: &mut impl StructuralOpsHost, idx: usize, delta: i32) {
@@ -2372,7 +2474,7 @@ pub(crate) fn transfer_sheet_to_workbook(
         sheetcore::sheet_ops::insert_sheet(&mut new_wb, idx, sh);
         new_wb.dirty = true;
         if !copy {
-            delete_sheet(host, from);
+            delete_sheet_immediate(host, from);
         }
         host.open_transferred_workbook_in_new_tab(new_wb);
         *host.ctx_mut().status = format!(
@@ -2417,7 +2519,7 @@ pub(crate) fn transfer_sheet_to_workbook(
         doc.title.clone()
     };
     if !copy {
-        delete_sheet(host, from);
+        delete_sheet_immediate(host, from);
     }
     *host.ctx_mut().status = format!(
         "已将「{placed}」{}到「{dst_title}」",
@@ -3220,7 +3322,10 @@ pub(crate) fn table_filter_sync_unavailable(host: &mut impl StructuralOpsHost) -
         return true;
     }
     if ctx.net.is_some_and(|n| !n.supports_table_filters()) {
-        *ctx.status = "当前协作房间版本不支持同步表格筛选，请升级后再试".into();
+        host.set_status_level(
+            crate::app_state::StatusLevel::Warn,
+            "当前协作会话版本不支持同步表格筛选，请升级后再试".into(),
+        );
         return true;
     }
     false
@@ -3706,19 +3811,23 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
         let ctx = host.ctx_mut();
         let changes_dv = ctx.undo.next_changes_pasted_validation(redo);
         if changes_dv && (ctx.net.is_some() || ctx.collab.room_lost) {
-            *ctx.status = "协作房间暂不支持同步数据验证，请在本地副本中撤销或重做".into();
+            drop(ctx);
+            host.set_status_level(
+                crate::app_state::StatusLevel::Warn,
+                "协作会话暂不支持同步数据验证，请在本地副本中撤销或重做".into(),
+            );
             return false;
         }
         let changes_cf = ctx.undo.next_changes_conditional_formats(redo);
         if changes_cf && (ctx.net.is_some() || ctx.collab.room_lost) {
             *ctx.status =
-                "此条条件格式历史来自本地编辑，尚无宿主事务记录，请在本地副本中撤销或重做".into();
+                "此条条件格式历史来自本地编辑，尚无主持人事务记录，请在本地副本中撤销或重做".into();
             return false;
         }
         let moves_references = ctx.undo.next_moves_references(redo);
         if moves_references && ctx.net.is_some() {
             *ctx.status =
-                "此条名称或图表引用历史来自本地剪切，尚无宿主事务记录，请在本地副本中撤销或重做"
+                "此条名称或图表引用历史来自本地剪切，尚无主持人事务记录，请在本地副本中撤销或重做"
                     .into();
             return false;
         }
@@ -3730,7 +3839,11 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
         let cell_shift = ctx.undo.next_is_cell_shift(redo);
         let is_pivot = ctx.undo.next_is_pivot(redo);
         if ctx.net.is_some() && structural_flag && !is_pivot {
-            *ctx.status = "协作期间不能撤销或重做整表结构，请先断开协作".into();
+            drop(ctx);
+            host.set_status_level(
+                crate::app_state::StatusLevel::Warn,
+                "协作期间不能撤销或重做整表结构，请先断开协作".into(),
+            );
             return false;
         }
         let pivot_undo_snapshot = (is_pivot && (ctx.net.is_some() || ctx.collab.room_lost))
@@ -5145,6 +5258,8 @@ mod tests {
         invalid_gen: u64,
         outline_cache: Option<((u64, u64, u64), Arc<OutlineGroups>)>,
         sort_warn_dlg: Option<SortWarnDlg>,
+        delete_sheet_confirm: Option<crate::app_state::DeleteSheetConfirm>,
+        status_level: crate::app_state::StatusLevel,
         denied_ops: Vec<ProtOp>,
         meta_commits: Vec<String>,
         structure_commits: Vec<String>,
@@ -5181,6 +5296,8 @@ mod tests {
                 invalid_gen: 0,
                 outline_cache: None,
                 sort_warn_dlg: None,
+                delete_sheet_confirm: None,
+                status_level: crate::app_state::StatusLevel::Info,
                 denied_ops: Vec::new(),
                 meta_commits: Vec::new(),
                 structure_commits: Vec::new(),
@@ -5223,6 +5340,7 @@ mod tests {
                 invalid_gen: &mut self.invalid_gen,
                 outline_cache: &mut self.outline_cache,
                 sort_warn_dlg: &mut self.sort_warn_dlg,
+                delete_sheet_confirm: &mut self.delete_sheet_confirm,
             }
         }
 
@@ -5331,6 +5449,10 @@ mod tests {
         fn cancel_layout_drags(&mut self) {}
         fn clear_internal_clip(&mut self) {}
         fn clear_notice_tag(&mut self, _tag: &str) {}
+        fn set_status_level(&mut self, level: crate::app_state::StatusLevel, msg: String) {
+            self.status_level = level;
+            self.status = msg;
+        }
 
         fn pivot_at_sel(&self) -> Option<usize> {
             None
@@ -5760,5 +5882,54 @@ mod tests {
         toggle_totals_row(&mut host, "Table1");
         assert!(host.wb.sheet(0).tables[0].totals_row);
         assert_eq!(host.wb.sheet(0).value(3, 1), Value::Number(35.0));
+    }
+
+    #[test]
+    fn delete_sheet_prompts_for_non_empty_and_deletes_blank_immediately() {
+        let mut host = MockStructuralHost::new();
+        host.wb.sheets.push(Sheet::new("BlankSheet"));
+        host.wb.sheets.push(Sheet::new("CommentSheet"));
+        host.wb.sheets.push(Sheet::new("ChartSheet"));
+        host.wb.sheets.push(Sheet::new("PicSheet"));
+
+        // 1. Blank sheet deletes immediately without confirmation dialog (2 initial + 4 pushed = 6 -> 5)
+        delete_sheet(&mut host, 2);
+        assert!(host.delete_sheet_confirm.is_none());
+        assert_eq!(host.wb.sheets.len(), 5);
+
+        // 2. Non-empty sheet (cell data) opens confirmation dialog; cancel preserves it, confirm deletes & supports undo
+        host.wb.sheet_mut(1).set(0, 0, Cell { value: Value::Number(123.0), formula: None });
+        delete_sheet(&mut host, 1);
+        assert_eq!(host.wb.sheets.len(), 5, "非空表未确认前不得删除");
+        let dlg = host.delete_sheet_confirm.as_ref().expect("应弹出确认框");
+        assert_eq!(dlg.sheet_name, "Sheet2");
+        assert!(dlg.has_cells);
+        assert_eq!(host.status_level, crate::app_state::StatusLevel::Warn);
+
+        cancel_delete_sheet(&mut host);
+        assert!(host.delete_sheet_confirm.is_none());
+        assert_eq!(host.wb.sheets.len(), 5);
+
+        delete_sheet(&mut host, 1);
+        assert!(confirm_delete_sheet(&mut host));
+        assert!(host.delete_sheet_confirm.is_none());
+        assert_eq!(host.wb.sheets.len(), 4);
+        assert!(apply_undo(&mut host, false), "单机模式下确认删除后应可 Ctrl+Z 撤销");
+        assert_eq!(host.wb.sheets.len(), 5);
+
+        // 3. Sheet containing only a comment requires confirmation
+        host.wb.sheet_mut(2).notes.insert(
+            sheetcore::model::CellRef::new(0, 0),
+            sheetcore::notes::Note { r: 0, c: 0, text: "核对".into(), author: "审计".into() },
+        );
+        delete_sheet(&mut host, 2);
+        assert!(host.delete_sheet_confirm.as_ref().is_some_and(|d| d.comment_count == 1));
+        cancel_delete_sheet(&mut host);
+
+        // 4. Sheet containing only a chart requires confirmation
+        host.wb.sheet_mut(3).charts.push(sheetcore::charts::Chart::default());
+        delete_sheet(&mut host, 3);
+        assert!(host.delete_sheet_confirm.as_ref().is_some_and(|d| d.chart_count == 1));
+        cancel_delete_sheet(&mut host);
     }
 }

@@ -1992,7 +1992,7 @@ pub(crate) fn revision_panel<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
     };
     let mut jump: Option<(String, u32, u32)> = None;
     let mut revert: Option<usize> = None;
-    ui_kit::window(egui_ctx, "编辑与审计记录", 820.0)
+    ui_kit::window(egui_ctx, "编辑审计记录", 820.0)
         .open(&mut open)
         .resizable(true)
         .collapsible(false)
@@ -2108,7 +2108,7 @@ pub(crate) fn revert_revision<H: ReviewSecurityHost>(host: &mut H, idx: usize) {
             }
         }
     }
-    host.txn_end("撤回修订", txn);
+    host.txn_end("撤回编辑审计记录", txn);
     {
         let ctx = host.ctx_mut();
         ctx.wb.dirty = true;

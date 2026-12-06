@@ -604,12 +604,24 @@ impl SheetApp {
         self.clipboard.eager_cut_source = cut.then(|| Box::new(office_clipboard::delayed::Range::new(&self.wb, si, rect)));
         self.capture_clip_metadata(si, (r1, c1, r2, c2), None, None);
         self.clipboard.clip = Some(Clip { deferred: None, sheet: si, rect: (r1, c1, r2, c2), source_rows: None, source_cols: None, cells, merges, cut });
-        self.status = format!(
-            "已{} {:?}（{} 行 × {} 列）",
-            if cut { "剪切" } else { "复制" },
-            (r1, c1, r2, c2),
-            r2 - r1 + 1,
-            c2 - c1 + 1
-        );
+        self.status = format_copy_status(cut, (r1, c1, r2, c2));
     }
+}
+
+pub(crate) fn format_copy_status(cut: bool, (r1, c1, r2, c2): (u32, u32, u32, u32)) -> String {
+    let range = if r1 == r2 && c1 == c2 {
+        sheetcore::model::cell_name(r1, c1)
+    } else {
+        format!(
+            "{}:{}",
+            sheetcore::model::cell_name(r1, c1),
+            sheetcore::model::cell_name(r2, c2)
+        )
+    };
+    format!(
+        "已{} {range}（{} 行 × {} 列）",
+        if cut { "剪切" } else { "复制" },
+        r2 - r1 + 1,
+        c2 - c1 + 1
+    )
 }

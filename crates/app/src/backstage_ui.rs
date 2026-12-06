@@ -48,7 +48,9 @@ pub(crate) enum BackstageAction {
     ExportPdf,
     ExportCleanCopy,
     ProtectSheet,
+    #[allow(dead_code)]
     CheckUpdate,
+    #[allow(dead_code)]
     RegisterFileAssoc,
     ClearOpenPassword,
     OpenEncryptDialog,
@@ -284,6 +286,11 @@ pub(crate) fn show_backstage(
                                     close = true;
                                 }
                             });
+                            ui.label(
+                                egui::RichText::new("本地版本历史：按保存时间恢复整份文件，与下方单元格级编辑审计相互独立。")
+                                    .size(11.0)
+                                    .color(bs_pal.text_weak),
+                            );
                             dlg_section(ui, "权限与密码保护");
                             ui.horizontal_wrapped(|ui| {
                                 if ui_kit::secondary_button(ui, "保护工作表…").clicked() {
@@ -301,15 +308,6 @@ pub(crate) fn show_backstage(
                                     );
                                 } else if ui_kit::secondary_button(ui, "用密码加密…").clicked() {
                                     actions.push(BackstageAction::OpenEncryptDialog);
-                                }
-                            });
-                            dlg_section(ui, "应用与系统集成");
-                            ui.horizontal_wrapped(|ui| {
-                                if ui_kit::secondary_button(ui, "检查更新").clicked() {
-                                    actions.push(BackstageAction::CheckUpdate);
-                                }
-                                if ui_kit::secondary_button(ui, "设为默认应用").clicked() {
-                                    actions.push(BackstageAction::RegisterFileAssoc);
                                 }
                             });
                             if let Some(cb) = render_audit.take() {
@@ -437,7 +435,7 @@ pub(crate) fn show_backstage(
                             });
                             ui.add_space(6.0);
                             ui.label(
-                                egui::RichText::new("对外干净副本会剥离所有内嵌防篡改审计记录与历史痕迹，适合发给外部客户、甲方或供应商。")
+                                egui::RichText::new("对外干净副本会剥离所有内嵌编辑审计记录与历史痕迹，适合发给外部客户、甲方或供应商。")
                                     .size(12.0)
                                     .color(bs_pal.text_weak),
                             );
@@ -476,7 +474,7 @@ pub(crate) fn show_backstage(
                                     ui.add_space(4.0);
                                     ui.horizontal(|ui| {
                                         ui.label(
-                                            egui::RichText::new(format!("邀请码：{link}"))
+                                            egui::RichText::new(format!("共享链接：{link}"))
                                                 .monospace()
                                                 .size(12.0)
                                                 .color(bs_pal.text),
@@ -580,6 +578,7 @@ pub(crate) enum OptionsAction {
     SaveErrorCheck,
     RecalcAll,
     CheckUpdate,
+    RegisterFileAssoc,
     OpenRecovery,
     OpenVersionHistory,
     OpenProfileDialog,
@@ -598,6 +597,7 @@ pub(crate) fn show_options_dialog(
     let mut ec_dirty = false;
     let mut do_recalc = false;
     let mut do_check_update = false;
+    let mut do_register_file_assoc = false;
     let mut do_open_recovery = false;
     let mut do_open_history = false;
     let mut do_open_profile = false;
@@ -617,14 +617,13 @@ pub(crate) fn show_options_dialog(
                 0 => {
                     dlg_section(ui, "界面主题");
                     let gap = 8.0;
-                    let cols = if ui.available_width() >= 432.0 { 4 } else { 2 };
+                    let cols = if ui.available_width() >= 450.0 { 5 } else { 2 };
                     let width =
                         ((ui.available_width() - gap * (cols - 1) as f32) / cols as f32).floor();
-                    for row in theme::AppTheme::ALL.chunks(cols) {
+                    for row in theme::AppTheme::CHOICES.chunks(cols) {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
                             for &t in row {
-                                let sample = theme::palette_for(t);
                                 let selected = opts.prefs.theme == t as u8;
                                 let (card, resp) =
                                     ui.allocate_exact_size(Vec2::new(width, 50.0), Sense::click());
@@ -645,40 +644,84 @@ pub(crate) fn show_options_dialog(
                                     ),
                                     egui::StrokeKind::Inside,
                                 );
-                                // The swatch uses the candidate theme's worksheet, header and selection colors.
+                                // The swatch uses the candidate theme's worksheet, header and selection colors
+                                // (for Follow System, split Light/Dark preview so auto-follow is obvious at a glance).
                                 let swatch = Rect::from_min_max(
                                     card.min + Vec2::new(8.0, 7.0),
                                     egui::pos2(card.right() - 8.0, card.top() + 23.0),
                                 );
-                                ui.painter().rect_filled(swatch, 2.0, sample.grid_bg);
-                                let head =
-                                    Rect::from_min_size(swatch.min, Vec2::new(swatch.width(), 4.0));
-                                ui.painter().rect_filled(head, 1.0, sample.header_bg);
-                                for n in 1..4 {
-                                    let x = swatch.left() + swatch.width() * n as f32 / 4.0;
+                                if t == theme::AppTheme::System {
+                                    let light_s = theme::palette_for(theme::AppTheme::Light);
+                                    let dark_s = theme::palette_for(theme::AppTheme::Dark);
+                                    let mid_x = swatch.center().x;
+                                    let left_sw = Rect::from_min_max(
+                                        swatch.min,
+                                        egui::pos2(mid_x, swatch.bottom()),
+                                    );
+                                    let right_sw = Rect::from_min_max(
+                                        egui::pos2(mid_x, swatch.top()),
+                                        swatch.max,
+                                    );
+                                    ui.painter().rect_filled(left_sw, 2.0, light_s.grid_bg);
+                                    ui.painter().rect_filled(right_sw, 2.0, dark_s.grid_bg);
+                                    let left_head = Rect::from_min_size(
+                                        left_sw.min,
+                                        Vec2::new(left_sw.width(), 4.0),
+                                    );
+                                    let right_head = Rect::from_min_size(
+                                        right_sw.min,
+                                        Vec2::new(right_sw.width(), 4.0),
+                                    );
+                                    ui.painter().rect_filled(left_head, 1.0, light_s.header_bg);
+                                    ui.painter().rect_filled(right_head, 1.0, dark_s.header_bg);
                                     ui.painter().vline(
-                                        x,
+                                        mid_x,
                                         swatch.y_range(),
-                                        Stroke::new(1.0_f32, sample.grid_line),
+                                        Stroke::new(1.0_f32, pal.card_border),
+                                    );
+                                    ui.painter().rect_stroke(
+                                        swatch,
+                                        2.0,
+                                        Stroke::new(1.0_f32, pal.card_border),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                } else {
+                                    let sample = theme::palette_for(t);
+                                    ui.painter().rect_filled(swatch, 2.0, sample.grid_bg);
+                                    let head = Rect::from_min_size(
+                                        swatch.min,
+                                        Vec2::new(swatch.width(), 4.0),
+                                    );
+                                    ui.painter().rect_filled(head, 1.0, sample.header_bg);
+                                    for n in 1..4 {
+                                        let x = swatch.left() + swatch.width() * n as f32 / 4.0;
+                                        ui.painter().vline(
+                                            x,
+                                            swatch.y_range(),
+                                            Stroke::new(1.0_f32, sample.grid_line),
+                                        );
+                                    }
+                                    let cell = Rect::from_min_size(
+                                        head.left_bottom(),
+                                        Vec2::new(
+                                            swatch.width() / 4.0,
+                                            swatch.height() - head.height(),
+                                        ),
+                                    );
+                                    ui.painter().rect(
+                                        cell,
+                                        1.0,
+                                        sample.header_sel,
+                                        Stroke::new(1.0_f32, sample.accent),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    ui.painter().rect_stroke(
+                                        swatch,
+                                        2.0,
+                                        Stroke::new(1.0_f32, sample.card_border),
+                                        egui::StrokeKind::Inside,
                                     );
                                 }
-                                let cell = Rect::from_min_size(
-                                    head.left_bottom(),
-                                    Vec2::new(swatch.width() / 4.0, swatch.height() - head.height()),
-                                );
-                                ui.painter().rect(
-                                    cell,
-                                    1.0,
-                                    sample.header_sel,
-                                    Stroke::new(1.0_f32, sample.accent),
-                                    egui::StrokeKind::Inside,
-                                );
-                                ui.painter().rect_stroke(
-                                    swatch,
-                                    2.0,
-                                    Stroke::new(1.0_f32, sample.card_border),
-                                    egui::StrokeKind::Inside,
-                                );
                                 let label = Rect::from_min_max(
                                     egui::pos2(swatch.left(), swatch.bottom() + 2.0),
                                     card.max - Vec2::new(5.0, 2.0),
@@ -699,6 +742,79 @@ pub(crate) fn show_options_dialog(
                             }
                         });
                     }
+                    if opts.prefs.theme == theme::AppTheme::System as u8 {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "当前已跟随系统主题：{}（Windows 切换深色或高对比度时自动同步）",
+                                theme::AppTheme::System.resolve().label()
+                            ))
+                            .size(11.0)
+                            .color(pal.text_weak),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    dlg_section(ui, "界面缩放");
+                    let cur_scale = ui_prefs::clamp_ui_scale_pct(opts.prefs.ui_scale_pct);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for pct in ui_prefs::UI_SCALE_PRESETS {
+                            let selected = cur_scale == pct;
+                            let lbl = format!("{pct}%");
+                            let (btn_rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(72.0, 28.0), Sense::click());
+                            let fill = if selected {
+                                pal.accent_tint
+                            } else if resp.hovered() {
+                                pal.hover
+                            } else {
+                                pal.card_bg
+                            };
+                            ui.painter().rect(
+                                btn_rect,
+                                5.0,
+                                fill,
+                                Stroke::new(
+                                    if selected { 1.5_f32 } else { 1.0_f32 },
+                                    if selected { pal.accent } else { pal.card_border },
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.painter().text(
+                                btn_rect.center(),
+                                Align2::CENTER_CENTER,
+                                &lbl,
+                                ui_kit::medium_in(ctx, 12.0),
+                                pal.text,
+                            );
+                            ui_kit::a11y_name(
+                                &resp,
+                                &format!("界面缩放 {pct}%"),
+                                true,
+                                Some(selected),
+                            );
+                            ui_kit::focus_ring(ui, &resp, btn_rect, 5.0);
+                            if resp.clicked() && !selected {
+                                opts.prefs.ui_scale_pct = pct;
+                                prefs_dirty = true;
+                            }
+                        }
+                        if !ui_prefs::UI_SCALE_PRESETS.contains(&cur_scale) {
+                            ui.label(
+                                egui::RichText::new(format!("当前：{cur_scale}%"))
+                                    .size(11.0)
+                                    .color(pal.text_weak),
+                            );
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "按比例缩放功能区、菜单与面板字体（叠加在系统 DPI 之上，独立于工作表缩放）。",
+                        )
+                        .size(11.0)
+                        .color(pal.text_weak),
+                    );
                     ui.add_space(8.0);
                     dlg_section(ui, "编辑与浏览");
                     if ui
@@ -831,11 +947,14 @@ pub(crate) fn show_options_dialog(
                             .on_hover_text(opts.my_name);
                     });
                     ui.add_space(8.0);
-                    dlg_section(ui, "版本更新");
-                    ui.horizontal(|ui| {
+                    dlg_section(ui, "版本更新与默认应用");
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(format!("当前版本：{} v{}", update::APP_NAME, update::VERSION));
                         if ui_kit::secondary_button(ui, "立即检查更新").clicked() {
                             do_check_update = true;
+                        }
+                        if ui_kit::secondary_button(ui, "设为默认应用").clicked() {
+                            do_register_file_assoc = true;
                         }
                     });
                     if !opts.prefs.update_snoozed_version.is_empty() {
@@ -877,6 +996,9 @@ pub(crate) fn show_options_dialog(
     }
     if do_check_update {
         actions.push(OptionsAction::CheckUpdate);
+    }
+    if do_register_file_assoc {
+        actions.push(OptionsAction::RegisterFileAssoc);
     }
     if do_open_profile {
         actions.push(OptionsAction::OpenProfileDialog);
@@ -984,5 +1106,259 @@ mod tests {
             },
         );
         assert!(open);
+    }
+
+    fn collect_painted_texts(ctx: &egui::Context, out: &egui::FullOutput) -> Vec<String> {
+        let mut texts = Vec::new();
+        fn walk(shape: &egui::epaint::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => texts.push(t.galley.text().to_string()),
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &out.shapes {
+            walk(&clipped.shape, &mut texts);
+        }
+        let _ = ctx;
+        texts
+    }
+
+    #[test]
+    fn info_page_removes_app_integration_and_options_wires_default_app() {
+        let egui_ctx = egui::Context::default();
+        let bs = BackstageCtx {
+            page: 0,
+            wb_path: None,
+            sheet_count: 1,
+            cell_count: 0,
+            link_count: 0,
+            file_size_txt: None,
+            has_encryption: false,
+            recent_entries: Vec::new(),
+            share: None,
+        };
+        let mut info_out = egui::FullOutput::default();
+        for _ in 0..2 {
+            info_out = egui_ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1024.0, 720.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = show_backstage(ctx, &bs, |_ui, _close| {});
+                },
+            );
+        }
+        let info_texts = collect_painted_texts(&egui_ctx, &info_out);
+        let joined = info_texts.join("\n");
+        assert!(!joined.contains("应用与系统集成"), "信息页不应保留应用级系统集成区块");
+        assert!(!joined.contains("设为默认应用"), "信息页不应保留设为默认应用按钮");
+        assert!(
+            joined.contains("按保存时间恢复整份文件"),
+            "信息页应简明说明本地版本历史与编辑审计的区别：{joined}"
+        );
+
+        // 选项 → 更新与协作（tab 3）包含「设为默认应用」并正确触发 RegisterFileAssoc
+        let mut open = true;
+        let mut tab = 3u8;
+        let mut prefs = ui_prefs::UiPrefs::default();
+        let mut autosave = false;
+        let mut ec = ErrorCheckOptions::default();
+        let mut manual = false;
+        let mut wb_manual = false;
+        let mut opt_out = egui::FullOutput::default();
+        for _ in 0..2 {
+            opt_out = egui_ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1024.0, 720.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let mut octx = OptionsCtx {
+                        open: &mut open,
+                        tab: &mut tab,
+                        prefs: &mut prefs,
+                        autosave: &mut autosave,
+                        ec: &mut ec,
+                        manual_calc: &mut manual,
+                        wb_calc_manual: &mut wb_manual,
+                        my_name: "Alice",
+                        wheel_scroll_lines: 3,
+                        has_wb_path: false,
+                    };
+                    let _ = show_options_dialog(ctx, &mut octx);
+                },
+            );
+        }
+        let mut btn_pos = None;
+        fn find_text_pos(shape: &egui::epaint::Shape, needle: &str, found: &mut Option<egui::Pos2>) {
+            match shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == needle => {
+                    *found = Some(t.pos + t.galley.size() * 0.5);
+                }
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        find_text_pos(s, needle, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &opt_out.shapes {
+            find_text_pos(&clipped.shape, "设为默认应用", &mut btn_pos);
+        }
+        let pos = btn_pos.expect("选项→更新与协作必须展示「设为默认应用」按钮");
+        let mut emitted = Vec::new();
+        for pressed in [true, false] {
+            let _ = egui_ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1024.0, 720.0))),
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    let mut octx = OptionsCtx {
+                        open: &mut open,
+                        tab: &mut tab,
+                        prefs: &mut prefs,
+                        autosave: &mut autosave,
+                        ec: &mut ec,
+                        manual_calc: &mut manual,
+                        wb_calc_manual: &mut wb_manual,
+                        my_name: "Alice",
+                        wheel_scroll_lines: 3,
+                        has_wb_path: false,
+                    };
+                    emitted.extend(show_options_dialog(ctx, &mut octx));
+                },
+            );
+        }
+        assert!(
+            emitted.iter().any(|a| matches!(a, OptionsAction::RegisterFileAssoc)),
+            "点击选项中的「设为默认应用」应触发 OptionsAction::RegisterFileAssoc"
+        );
+    }
+
+    #[test]
+    fn options_dialog_exposes_follow_system_theme_and_ui_scale_presets() {
+        use egui::accesskit::{Role, Toggled};
+        let egui_ctx = egui::Context::default();
+        egui_ctx.enable_accesskit();
+        let mut open = true;
+        let mut tab = 0u8;
+        let mut prefs = ui_prefs::UiPrefs {
+            theme: theme::AppTheme::Light as u8,
+            ui_scale_pct: 100,
+            ..ui_prefs::UiPrefs::default()
+        };
+        let mut autosave = false;
+        let mut ec = ErrorCheckOptions::default();
+        let mut manual = false;
+        let mut wb_manual = false;
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1024.0, 720.0));
+        let mut run = |events: Vec<egui::Event>, prefs: &mut ui_prefs::UiPrefs| {
+            let mut actions = Vec::new();
+            let out = egui_ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let mut octx = OptionsCtx {
+                        open: &mut open,
+                        tab: &mut tab,
+                        prefs,
+                        autosave: &mut autosave,
+                        ec: &mut ec,
+                        manual_calc: &mut manual,
+                        wb_calc_manual: &mut wb_manual,
+                        my_name: "Alice",
+                        wheel_scroll_lines: 3,
+                        has_wb_path: false,
+                    };
+                    actions = show_options_dialog(ctx, &mut octx);
+                },
+            );
+            (out, actions)
+        };
+
+        let _ = run(Vec::new(), &mut prefs);
+        let (out, _) = run(Vec::new(), &mut prefs);
+        let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+        let find_btn = |label: &str| {
+            let node = tree
+                .nodes
+                .iter()
+                .map(|(_, n)| n)
+                .find(|n| n.role() == Role::Button && n.label() == Some(label))
+                .unwrap_or_else(|| panic!("missing options control `{label}`"));
+            let b = node.bounds().expect("button should have bounds");
+            (
+                egui::pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32),
+                node.toggled(),
+            )
+        };
+
+        for label in ["跟随系统", "浅色", "护眼豆沙绿", "深色夜间", "高对比度"] {
+            let _ = find_btn(label);
+        }
+        for pct in ui_prefs::UI_SCALE_PRESETS {
+            let (_, toggled) = find_btn(&format!("界面缩放 {pct}%"));
+            assert_eq!(
+                toggled,
+                Some(if pct == 100 { Toggled::True } else { Toggled::False })
+            );
+        }
+
+        // 点击「跟随系统」与「125%」应更新偏好并触发保存动作
+        let (sys_pos, _) = find_btn("跟随系统");
+        let click = |pos| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let (_, acts1) = run(click(sys_pos), &mut prefs);
+        assert_eq!(prefs.theme, theme::AppTheme::System as u8);
+        assert!(acts1.iter().any(|a| matches!(a, OptionsAction::SavePrefs)));
+
+        let (out2, _) = run(Vec::new(), &mut prefs);
+        let tree2 = out2.platform_output.accesskit_update.as_ref().unwrap();
+        let scale_node = tree2
+            .nodes
+            .iter()
+            .map(|(_, n)| n)
+            .find(|n| n.role() == Role::Button && n.label() == Some("界面缩放 125%"))
+            .unwrap();
+        let sb = scale_node.bounds().unwrap();
+        let scale_pos = egui::pos2(((sb.x0 + sb.x1) * 0.5) as f32, ((sb.y0 + sb.y1) * 0.5) as f32);
+        let (_, acts2) = run(click(scale_pos), &mut prefs);
+        assert_eq!(prefs.ui_scale_pct, 125);
+        assert!(acts2.iter().any(|a| matches!(a, OptionsAction::SavePrefs)));
     }
 }

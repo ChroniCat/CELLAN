@@ -920,6 +920,9 @@ impl SheetApp {
                             });
                         });
                     if !ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !panel.response.clicked_elsewhere() {
+                        if st.crit_dlg.is_none() && st.top_dlg.is_none() {
+                            st.focus_search = true;
+                        }
                         self.dialogs.data.filter_popup = Some(st);
                         ctx.request_repaint_after(std::time::Duration::from_millis(16));
                     }

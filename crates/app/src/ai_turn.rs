@@ -717,6 +717,16 @@ impl ActiveTurn {
     pub(super) fn has_pending_calculation(&self) -> bool {
         self.calculation.is_some()
     }
+
+    #[cfg(test)]
+    pub(super) fn prompt_text(&self) -> &str {
+        &self.prompt
+    }
+
+    #[cfg(test)]
+    pub(super) fn push_pending_call_for_test(&mut self, call: WireToolCall) {
+        self.pending_calls.push_back(call);
+    }
 }
 
 fn bounded(mut text: String, bytes: usize) -> String {
@@ -1006,14 +1016,30 @@ impl SheetApp {
     }
 
     pub(crate) fn start_ai_prompt(&mut self, user_text: String) {
-        let prompt = user_text.trim().to_owned();
-        if prompt.is_empty() || self.ai.busy {
+        self.start_ai_prompt_with_wire(user_text, None);
+    }
+
+    pub(crate) fn start_ai_prompt_with_wire(
+        &mut self,
+        display_text: String,
+        wire_override: Option<String>,
+    ) {
+        let display_prompt = display_text.trim().to_owned();
+        if display_prompt.is_empty() || self.ai.busy {
             return;
         }
+        let raw_wire = wire_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&display_prompt)
+            .to_owned();
+        self.ai.confirm_new_chat = false;
+        self.ai.pending_turbo_confirm = None;
         if !self.finish_pending_edit() {
             self.ai.status_hint = self.status.clone();
             if self.ai.draft.trim().is_empty() {
-                self.ai.draft = prompt;
+                self.ai.draft = display_prompt;
             }
             return;
         }
@@ -1023,7 +1049,7 @@ impl SheetApp {
             self.ai.settings_open = true;
             self.ai.draft_cfg = self.ai.cfg.clone();
             if self.ai.draft.trim().is_empty() {
-                self.ai.draft = prompt;
+                self.ai.draft = display_prompt;
             }
             return;
         }
@@ -1033,8 +1059,12 @@ impl SheetApp {
         }
         self.ai.bound_doc_uid = Some(self.doc_uid);
         self.ai.calc_base = None;
-        let ingested = pasted_paths::ingest_pasted_paths_in_prompt(&mut self.ai, self.doc_uid, &prompt);
+        let ingested =
+            pasted_paths::ingest_pasted_paths_in_prompt(&mut self.ai, self.doc_uid, &raw_wire);
         let wire_prompt = ingested.wire_prompt;
+        self.ai.last_quick_action_wire = wire_override
+            .filter(|w| !w.trim().is_empty())
+            .map(|_| (display_prompt.clone(), wire_prompt.clone()));
         let messages = self.ai_prompt_messages(&wire_prompt);
         let turn_start_idx = messages.len();
         self.ai.active_round = Some(ActiveTurn {
@@ -1063,7 +1093,10 @@ impl SheetApp {
             self.ai.messages.drain(..discard);
             self.ai.card_heights.clear();
         }
-        for (role, content) in [(AiRole::User, prompt), (AiRole::Assistant, String::new())] {
+        for (role, content) in [
+            (AiRole::User, display_prompt),
+            (AiRole::Assistant, String::new()),
+        ] {
             self.ai.messages.push(AiMessage {
                 role,
                 content,
@@ -1335,7 +1368,7 @@ impl SheetApp {
             self.ai.active_round = None;
             self.ai.calc_base = None;
         }
-        self.ai.status_hint = error.clone();
+        self.ai.status_hint = split_ai_error(&error).0.to_owned();
         if let Some(last) = self.ai.messages.last_mut() {
             last.error = Some(error);
         }
@@ -1896,16 +1929,18 @@ impl SheetApp {
             })
     }
 
-    /// 实时切换 AI 执行模式（手动 / 自动 / 极速），持久化写入 `ai.ini`，
+    /// 实时切换 AI 执行模式（手动 / 自动 / 极速）。
+    /// 手动与自动模式持久化写入 `ai.ini`；极速模式仅在当前会话内生效（不持久化到磁盘），
     /// 并在当前存在待确认操作且新模式允许自动放行时立即批准继续执行。
     pub(crate) fn set_ai_execution_mode(&mut self, mode: AiExecutionMode, ctx: &egui::Context) {
         let changed = self.ai.cfg.execution_mode != mode;
+        self.ai.pending_turbo_confirm = None;
         self.ai.cfg.execution_mode = mode;
         self.ai.draft_cfg.execution_mode = mode;
         if let Some(turn) = self.ai.active_round.as_mut() {
             turn.cfg.execution_mode = mode;
         }
-        if changed {
+        if changed && mode != AiExecutionMode::Turbo {
             self.ai.cfg.save();
         }
         if self.ai.confirmation_label.is_some() {
@@ -1924,7 +1959,7 @@ impl SheetApp {
             self.ai.status_hint = match mode {
                 AiExecutionMode::Confirm => "已切换至手动模式",
                 AiExecutionMode::Auto => "已切换至自动模式",
-                AiExecutionMode::Turbo => "已切换至极速模式",
+                AiExecutionMode::Turbo => "已启用极速模式（仅本次会话，高风险操作将免确认执行）",
             }
             .into();
         }

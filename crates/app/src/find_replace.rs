@@ -2031,13 +2031,15 @@ fn render_find_results_list(
                 let (hl_fg, hl_bg) = if active {
                     (pal.on_accent(), pal.accent)
                 } else {
-                    match pal.theme {
+                    match pal.theme.resolve() {
                         theme::AppTheme::HighContrast => (pal.on_accent(), pal.accent),
                         theme::AppTheme::Dark => (
                             Color32::from_rgb(254, 243, 199),
                             Color32::from_rgb(92, 72, 16),
                         ),
-                        theme::AppTheme::Light | theme::AppTheme::EyeCare => {
+                        theme::AppTheme::Light
+                        | theme::AppTheme::EyeCare
+                        | theme::AppTheme::System => {
                             (pal.text, Color32::from_rgb(254, 240, 138))
                         }
                     }

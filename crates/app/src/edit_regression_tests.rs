@@ -4021,17 +4021,29 @@ fn issue_23_unbound_deleted_reference_undo_redo_preserves_unrelated_changes() {
 
 #[test]
 fn ctx_menu_rows_match_excel_cell_menu() {
-    let rows = ctx_menu_rows(false);
+    let rows = ctx_menu_rows(false, false);
     let labels: Vec<&str> = rows.iter().filter(|r| !r.is_sep() && !r.strip).map(|r| r.label.as_ref()).collect();
     assert_eq!(
         labels,
         [
             "剪切", "复制", "粘贴", "选择性粘贴…", "插入", "删除", "清除内容",
             "筛选", "排序", "合并单元格", "取消合并", "插入/编辑批注", "删除批注",
-            "设置单元格格式…", "超链接…", "查看此格修改溯源 (审计)…"
+            "设置单元格格式…", "超链接…"
         ],
-        "条目包含标准操作与 CELLAN 的修改溯源入口"
+        "默认未开启审计时不应展示编辑审计入口"
     );
+    assert!(
+        !rows.iter().any(|r| r.act == Some(CtxAct::CellAuditBlame)),
+        "audit_active=false 时应隐藏 CellAuditBlame"
+    );
+    assert!(!rows.last().unwrap().is_sep(), "隐藏审计项时不得残留末尾分隔线");
+
+    let rows_audit = ctx_menu_rows(false, true);
+    let audit_labels: Vec<&str> = rows_audit.iter().filter(|r| !r.is_sep() && !r.strip).map(|r| r.label.as_ref()).collect();
+    assert_eq!(audit_labels.last().copied(), Some("查看此格修改记录…"));
+    assert!(rows_audit[rows_audit.len() - 2].is_sep());
+    assert_eq!(rows_audit.last().unwrap().act, Some(CtxAct::CellAuditBlame));
+
     // 五个子菜单（含 WPS 竖线分栏「清除内容 | >」）
     let parents: Vec<&str> = rows.iter().filter(|r| !r.children.is_empty()).map(|r| r.label.as_ref()).collect();
     assert_eq!(parents, ["插入", "删除", "清除内容", "筛选", "排序"]);
@@ -4075,10 +4087,12 @@ fn ctx_menu_rows_match_excel_cell_menu() {
     let strip_at = rows.iter().position(|r| r.strip).unwrap();
     assert_eq!(rows[strip_at - 1].label, "粘贴");
     assert_eq!(rows[strip_at + 2].label, "选择性粘贴…");
-    // 高度：246 宽、行高 26
+    // 高度：246 宽、行高 26、粘贴条含标题 50
     assert_eq!(CTX_W, 246.0);
     assert_eq!(CTX_ROW_H, 26.0);
-    assert_eq!(ctx_menu_height(&rows), 506.0);
+    assert_eq!(CTX_STRIP_H, 50.0);
+    assert_eq!(ctx_menu_height(&rows), 488.0);
+    assert_eq!(ctx_menu_height(&rows_audit), 522.0);
 }
 
 #[test]
@@ -7435,11 +7449,18 @@ fn merge_warns_cancel_keeps_data_and_confirm_is_undoable() {
     assert!(app.wb.sheet(0).merges.is_empty(), "提示阶段不能合并");
     assert_eq!(app.wb.sheet(0).get(0, 1).unwrap().value, Value::Text("乙".into()));
     assert_eq!(app.wb.sheet(0).get(0, 2).unwrap().value, Value::Number(9.0));
-    assert!(app.status.contains("再点一次"), "status 应说明要二次确认: {}", app.status);
-    // 取消 = 不再点；数据完整
+    assert!(
+        app.status.contains("弹窗中确认") && app.status.contains("非空单元格"),
+        "status 应提示在弹窗中确认合并: {}",
+        app.status
+    );
+    // 取消 = 不确认；数据完整
     assert!(app.editor.merge_pending.is_some());
-    // 再次点击同一区域才执行
-    app.toggle_merge(true);
+    assert_eq!(app.editor.merge_pending.as_ref().unwrap().anchor_display, "甲");
+    // 在弹窗中点击「确认合并（清除其余内容）」才执行
+    assert!(app.resolve_merge_pending(
+        small_dialogs::workspace_info::MergeConfirmChoice::ConfirmDiscard
+    ));
     assert!(app.editor.merge_pending.is_none());
     assert_eq!(app.wb.sheet(0).merges, vec![(0, 0, 0, 2)]);
     assert_eq!(app.wb.sheet(0).get(0, 0).unwrap().value, Value::Text("甲".into()));
@@ -7655,12 +7676,17 @@ fn merge_confirmation_is_scoped_to_document_sheet_rect_and_content() {
 
     // 同表同矩形但待删内容变了：旧确认必须失效，且这一下不能删
     app.wb.sheet_mut(0).set(0, 1, text("乙改"));
-    app.toggle_merge(true);
+    assert!(
+        !app.resolve_merge_pending(
+            small_dialogs::workspace_info::MergeConfirmChoice::ConfirmDiscard
+        ),
+        "内容变化后旧确认不得执行删除"
+    );
     assert!(app.wb.sheet(0).merges.is_empty());
     assert_eq!(app.wb.sheet(0).get(0, 1).unwrap().value, Value::Text("乙改".into()));
-    assert!(app.status.contains("再点一次"), "内容变化后必须重新确认: {}", app.status);
+    assert!(app.editor.merge_pending.is_none(), "内容变化后旧确认应立即清除");
 
-    // 换到另一张表，同矩形一次点击也不能复用 A 表的确认
+    // 换到另一张表，同矩形也不能复用 A 表的确认
     app.wb.sheet_mut(0).set(0, 1, text("乙"));
     app.toggle_merge(true);
     assert!(app.editor.merge_pending.is_some());
@@ -7671,10 +7697,17 @@ fn merge_confirmation_is_scoped_to_document_sheet_rect_and_content() {
     app.sheet_idx = 1;
     app.sel = (0, 0);
     app.sel_end = (0, 1);
-    app.toggle_merge(true);
+    assert!(
+        !app.resolve_merge_pending(
+            small_dialogs::workspace_info::MergeConfirmChoice::ConfirmDiscard
+        ),
+        "B 表不能被 A 表确认删内容"
+    );
     assert!(app.wb.sheet(1).merges.is_empty(), "B 表不能被 A 表确认删内容");
     assert_eq!(app.wb.sheet(1).get(0, 1).unwrap().value, Value::Text("丁".into()));
-    assert!(app.status.contains("再点一次"));
+    app.toggle_merge(true);
+    assert!(app.editor.merge_pending.is_some());
+    assert!(app.status.contains("弹窗中确认"));
 
     // 合并警告仍在时启用格式刷，再按一次真实 Esc：两个挂起状态必须一起失效，
     // 不能因为格式刷分支提前 return 而留下旧合并确认。
@@ -7687,7 +7720,7 @@ fn merge_confirmation_is_scoped_to_document_sheet_rect_and_content() {
     assert!(app.status.contains("格式刷与未确认的合并已取消"), "{}", app.status);
     app.toggle_merge(true);
     assert!(app.wb.sheet(1).merges.is_empty(), "Esc 后不能沿用旧确认直接删内容");
-    assert!(app.status.contains("再点一次"), "{}", app.status);
+    assert!(app.status.contains("弹窗中确认"), "{}", app.status);
 
     // 只有合并警告、没有格式刷时，Esc 仍是原来的单义提示。
     run_keys(&mut app, &ctx, vec![key_event(egui::Key::Escape, false)]);
@@ -7764,7 +7797,9 @@ fn overlapping_merge_redo_conflict_keeps_values_and_both_structures_intact() {
     app.sel_end = (0, 1);
     app.toggle_merge(true);
     assert!(app.editor.merge_pending.is_some(), "第一次只提示");
-    app.toggle_merge(true);
+    assert!(app.resolve_merge_pending(
+        small_dialogs::workspace_info::MergeConfirmChoice::ConfirmDiscard
+    ));
     assert_eq!(app.wb.sheet(0).merges, vec![(0, 0, 0, 1)]);
     assert_eq!(app.wb.sheet(0).value(0, 1), Value::Empty);
 
@@ -7958,7 +7993,9 @@ fn overlapping_merge_redo_conflict_does_not_broadcast_or_touch_peer() {
     a.sel = (0, 0);
     a.sel_end = (0, 1);
     a.toggle_merge(true);
-    a.toggle_merge(true);
+    assert!(a.resolve_merge_pending(
+        small_dialogs::workspace_info::MergeConfirmChoice::ConfirmDiscard
+    ));
     assert_eq!(a.wb.sheet(0).merges, vec![(0, 0, 0, 1)]);
     assert_eq!(a.wb.sheet(0).value(0, 1), Value::Empty);
     for _ in 0..100 {
@@ -11306,14 +11343,73 @@ fn unknown_ribbon_action_is_reported_to_the_user() {
         Some("ThisCommandDoesNotExist"),
         "未命中的命令必须留在 unhandled_action 里，不能只写日志"
     );
+    assert_eq!(
+        app.status, "该功能暂未支持",
+        "状态栏要给用户清晰提示且不暴露内部命令 ID，实际是：{}",
+        app.status
+    );
     assert!(
-        app.status.contains("还没有接入"),
-        "状态栏要告诉用户，实际是：{}",
+        !app.status.contains("ThisCommandDoesNotExist"),
+        "用户可见状态栏不应暴露内部命令 ID：{}",
         app.status
     );
     // 后续成功命令要把它清掉，避免一直挂着旧值
     app.ribbon_action("Undo", &ctx);
     assert!(app.app.unhandled_action.is_none(), "成功命令后应清空未命中标记");
+}
+
+#[test]
+fn paper_size_ribbon_label_displays_all_supported_papers() {
+    let mut app = app();
+    let cases = [
+        (1, "纸张：Letter"),
+        (3, "纸张：Tabloid"),
+        (4, "纸张：Ledger"),
+        (5, "纸张：Legal"),
+        (6, "纸张：Statement"),
+        (7, "纸张：Executive"),
+        (8, "纸张：A3"),
+        (9, "纸张：A4"),
+        (11, "纸张：A5"),
+        (12, "纸张：B4"),
+        (13, "纸张：B5"),
+        (70, "纸张：A6"),
+    ];
+    for (paper, expected) in cases {
+        app.wb.sheet_mut(0).page.paper = paper;
+        let st = app.ctl_state("PaperSize");
+        assert_eq!(
+            st.label.as_deref(),
+            Some(expected),
+            "纸张代码 {paper} 应显示 {expected}"
+        );
+    }
+}
+
+#[test]
+fn save_notice_never_duplicates_prefix() {
+    let mut app = app();
+    app.set_notice(NoticeBanner {
+        level: NoticeLevel::Error,
+        title: "保存失败".into(),
+        detail: "保存失败: 文件被占用".into(),
+        actions: Vec::new(),
+        tag: Some("save_err"),
+        target_doc_uid: Some(app.doc_uid),
+    });
+    assert_eq!(app.status, "保存失败：文件被占用");
+    assert!(!app.status.contains("保存失败：保存失败"));
+
+    app.set_notice(NoticeBanner {
+        level: NoticeLevel::Error,
+        title: "报表.xlsx 保存失败".into(),
+        detail: "保存失败：没有写入权限".into(),
+        actions: Vec::new(),
+        tag: Some("save_err"),
+        target_doc_uid: Some(app.doc_uid),
+    });
+    assert_eq!(app.status, "报表.xlsx 保存失败：没有写入权限");
+    assert!(!app.status.contains("保存失败：保存失败"));
 }
 
 #[test]
@@ -13731,6 +13827,190 @@ fn gap10_palette_cmdusage_toggles_and_mini_toolbar_aliases() {
 }
 
 #[test]
+fn ux_ribbon_menu_palette_shortcuts_alt_q_mini_font_and_audit_ctx_visibility() {
+    let _env = crate::test_env::TestEnv::new("ux-ribbon-menu-suite");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+
+    // 1) 命令面板已填充大量真实快捷键（远大于原先的 8 项）
+    let entries = crate::palette::entries(&app);
+    let with_shortcuts: Vec<(&str, &str)> = entries
+        .iter()
+        .filter(|e| !e.shortcut.is_empty())
+        .map(|e| (e.action.as_str(), e.shortcut.as_str()))
+        .collect();
+    assert!(
+        with_shortcuts.len() >= 30,
+        "命令面板应包含至少 30 个真实快捷键条目，当前仅 {} 项: {with_shortcuts:?}",
+        with_shortcuts.len()
+    );
+    for (act, want) in [
+        ("Copy", "Ctrl+C"),
+        ("Cut", "Ctrl+X"),
+        ("Paste", "Ctrl+V"),
+        ("PasteValues", "Ctrl+Shift+V"),
+        ("Bold", "Ctrl+B"),
+        ("Italic", "Ctrl+I"),
+        ("Underline", "Ctrl+U"),
+        ("FindOpen", "Ctrl+F"),
+        ("ReplaceOpen", "Ctrl+H"),
+        ("GotoOpen", "Ctrl+G"),
+        ("Hyperlink", "Ctrl+K"),
+        ("FormatCellsDialog", "Ctrl+1"),
+        ("Filter", "Ctrl+Shift+L"),
+        ("InsertTable", "Ctrl+T"),
+        ("FillDown", "Ctrl+D"),
+        ("FillRight", "Ctrl+R"),
+        ("AutoSum", "Alt+="),
+        ("CalculateNow", "F9"),
+        ("InsertComment", "Shift+F2"),
+        ("ClearValues", "Delete"),
+    ] {
+        let got = entries
+            .iter()
+            .find(|e| e.action == act)
+            .map(|e| e.shortcut.as_str());
+        assert_eq!(got, Some(want), "命令 {act} 快捷键应为 {want}");
+    }
+
+    // 2) Ctrl+Q 与 Alt+Q 均可打开命令搜索面板，且 Alt+Q 会清掉 KeyTips
+    app.chrome.palette_open = false;
+    app.chrome.keytips = true;
+    app.chrome.keytip_tab = Some(1);
+    let alt_q_input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))),
+        modifiers: egui::Modifiers::ALT,
+        events: vec![egui::Event::Key {
+            key: egui::Key::Q,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::ALT,
+        }],
+        ..Default::default()
+    };
+    let _ = ctx.run(alt_q_input, |ctx| app.command_palette(ctx));
+    assert!(app.chrome.palette_open, "Alt+Q 应打开命令搜索面板");
+    assert!(!app.chrome.keytips && app.chrome.keytip_tab.is_none(), "Alt+Q 打开命令面板后应退出 KeyTips");
+
+    app.chrome.palette_open = false;
+    let ctrl_q_input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))),
+        modifiers: egui::Modifiers::CTRL,
+        events: vec![egui::Event::Key {
+            key: egui::Key::Q,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        }],
+        ..Default::default()
+    };
+    let _ = ctx.run(ctrl_q_input, |ctx| app.command_palette(ctx));
+    assert!(app.chrome.palette_open, "Ctrl+Q 应继续打开命令搜索面板");
+    app.chrome.palette_open = false;
+
+    // 3) 单元格右键菜单：未开启审计时隐藏修改记录入口，开启后展示「查看此格修改记录…」
+    let rows_off = app.cell_ctx_menu_rows();
+    assert!(
+        !rows_off.iter().any(|r| r.act == Some(CtxAct::CellAuditBlame)),
+        "空白工作簿默认未开启审计时不应显示单元格审计入口"
+    );
+    app.opt_in_audit_for_current_workbook(false);
+    let rows_on = app.cell_ctx_menu_rows();
+    let audit_row = rows_on
+        .iter()
+        .find(|r| r.act == Some(CtxAct::CellAuditBlame))
+        .expect("开启编辑审计后应显示单元格修改记录入口");
+    assert_eq!(audit_row.label.as_ref(), "查看此格修改记录…");
+
+    // 4) 迷你工具栏默认字体显示「思源黑体」，且上下文菜单渲染「粘贴选项」标题
+    app.interaction.ctx_menu = Some(CtxMenuState {
+        pos: egui::pos2(120.0, 120.0),
+        frame: ctx.cumulative_pass_nr(),
+        sub: None,
+        kind: CtxKind::Cell,
+        idx: 0,
+        key: 0,
+        sub_key: 0,
+    });
+    let mut out = None;
+    for _ in 0..3 {
+        out = Some(ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))),
+                ..Default::default()
+            },
+            |ctx| app.ctx_menu_window(ctx),
+        ));
+    }
+    let out = out.unwrap();
+    fn collect_shape_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+            egui::Shape::Vec(v) => {
+                for child in v {
+                    collect_shape_texts(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut texts = Vec::new();
+    for s in &out.shapes {
+        collect_shape_texts(&s.shape, &mut texts);
+    }
+    assert!(
+        texts.iter().any(|t| t == "思源黑体"),
+        "迷你工具栏默认字体应显示「思源黑体」，实际文本：{texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t == "粘贴选项"),
+        "右键菜单粘贴图标条上方应显示「粘贴选项」标题，实际文本：{texts:?}"
+    );
+
+    // 点开迷你工具栏字体下拉，确认空字体选项文案为「默认（思源黑体）」
+    let mini_rect = app.interaction.ctx_rects[1];
+    let font_btn = egui::pos2(mini_rect.left() + 36.0, mini_rect.top() + 16.0);
+    for pressed in [true, false] {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))),
+                events: vec![
+                    egui::Event::PointerMoved(font_btn),
+                    egui::Event::PointerButton {
+                        pos: font_btn,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| app.ctx_menu_window(ctx),
+        );
+    }
+    let mut pop_out = None;
+    for _ in 0..3 {
+        pop_out = Some(ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))),
+                ..Default::default()
+            },
+            |ctx| app.ctx_menu_window(ctx),
+        ));
+    }
+    let mut pop_texts = Vec::new();
+    for s in &pop_out.unwrap().shapes {
+        collect_shape_texts(&s.shape, &mut pop_texts);
+    }
+    assert!(
+        pop_texts.iter().any(|t| t == "默认（思源黑体）"),
+        "迷你工具栏字体下拉首项应显示「默认（思源黑体）」，实际文本：{pop_texts:?}"
+    );
+}
+
+#[test]
 fn gap10_hyperlinks_formula_jump_and_dialog_prefill() {
     let _env = crate::test_env::TestEnv::new("gap10-hyperlinks");
     let mut app = app();
@@ -13902,6 +14182,7 @@ fn gap10_shortcuts_table_borders_general_note_and_new_sheet() {
     let _env = crate::test_env::TestEnv::new("gap10-shortcuts");
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);
+    app.app.prefs.name_onboarded = true;
     for r in 0..3u32 {
         app.wb.sheet_mut(0).set(r, 0, if r == 0 { text("项目") } else { text("A") });
         app.wb.sheet_mut(0).set(r, 1, if r == 0 { text("金额") } else { number(100.0) });
@@ -15606,8 +15887,10 @@ fn phase3_tx_sheet_tab_rename_move_copy_delete_undo_redo_preserves_views_and_for
     assert_eq!(app.wb.sheet(0).name, "Sales (2)");
     assert_eq!(app.doc.view.sheet_views.get(&s2_id).map(|v| v.sel), Some((5, 1)));
 
-    // 6) Delete "Sales" (index 2); Sheet2 formula becomes #REF!.
+    // 6) Delete "Sales" (index 2); non-empty sheet prompts for confirmation before deleting.
     app.delete_sheet(2);
+    assert!(app.dialogs.collab_chart_app.delete_sheet_confirm.is_some());
+    assert!(app.confirm_delete_sheet());
     assert_eq!(app.wb.sheets.len(), 2);
     assert_eq!(app.wb.sheet(1).identity, s2_id);
     assert_eq!(app.wb.sheet(1).value(0, 0).display(), "#REF!");

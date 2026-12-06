@@ -252,7 +252,7 @@ pub(crate) fn show_note_dialog(
     );
 
     let pal = crate::theme::palette();
-    let (bg_col, border_col) = match pal.theme {
+    let (bg_col, border_col) = match pal.theme.resolve() {
         crate::theme::AppTheme::HighContrast => (pal.dialog_bg, pal.accent),
         crate::theme::AppTheme::Dark => {
             if is_resolved {
@@ -261,7 +261,9 @@ pub(crate) fn show_note_dialog(
                 (Color32::from_rgb(44, 41, 31), Color32::from_rgb(164, 138, 82))
             }
         }
-        crate::theme::AppTheme::Light | crate::theme::AppTheme::EyeCare => {
+        crate::theme::AppTheme::Light
+        | crate::theme::AppTheme::EyeCare
+        | crate::theme::AppTheme::System => {
             if is_resolved {
                 (Color32::from_rgb(242, 251, 245), Color32::from_rgb(134, 198, 158))
             } else {

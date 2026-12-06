@@ -6,6 +6,7 @@ fn wps_app(ctx: &egui::Context) -> SheetApp {
     crate::clear_test_clipboard();
     let mut app = SheetApp::new_with_context(ctx, None);
     app.workspace.show_start = false;
+    app.app.prefs.name_onboarded = true;
     app
 }
 
@@ -713,7 +714,7 @@ fn terminology_has_no_colleague_or_slang_in_ribbon() {
 fn ai_config_defaults_and_roundtrip() {
     let def = ai_agent::AiConfig::default();
     assert_eq!(def.provider_id, "deepseek-local");
-    assert_eq!(def.display_name, "DeepSeek Local H200");
+    assert_eq!(def.display_name, "AI 助手");
     assert_eq!(def.base_url, "https://deepseek.hollantex.net/v1");
     assert_eq!(def.model, "deepseek-v4.1-flash");
     assert!(def.native_tools);

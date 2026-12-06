@@ -705,7 +705,7 @@ fn failed_save_in_the_close_frame_keeps_the_window_open() {
     assert!(output.viewport_output[&egui::ViewportId::ROOT].commands.iter()
         .any(|command| matches!(command, egui::ViewportCommand::CancelClose)));
     assert!(parked(&app, 0).core.wb.dirty);
-    assert!(app.status.contains("disk full"));
+    assert!(app.status.contains("磁盘空间不足"), "actual: {}", app.status);
 }
 
 #[test]
@@ -787,9 +787,9 @@ fn close_window_with_expired_host_request_requires_a_decision_and_keeps_original
     app.advance_save_and_exit(&egui::Context::default());
     assert!(app.wb.dirty && !app.has_pending_save() && !app.workspace.save_all_before_exit);
     assert_eq!(app.workspace.tab_close_confirm, Some(app.doc_uid));
-    assert!(app.workspace.close_save_error.as_deref().unwrap().contains("宿主"));
+    assert!(app.workspace.close_save_error.as_deref().unwrap().contains("主持人"));
     app.save(false);
-    assert!(app.wb.dirty && !app.has_pending_save() && app.status.contains("宿主"));
+    assert!(app.wb.dirty && !app.has_pending_save() && app.status.contains("主持人"));
     assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheets[0].value(0, 0), Value::Number(12.0));
 }
 
@@ -928,7 +928,7 @@ fn save_and_exit_stops_on_background_failure_and_preserves_dirty_workbook() {
     let output = ctx.run(Default::default(), |ctx| app.advance_save_and_exit(ctx));
     assert!(!app.workspace.save_all_before_exit);
     assert!(parked(&app, 0).core.wb.dirty);
-    assert!(app.status.contains("disk full"));
+    assert!(app.status.contains("磁盘空间不足"), "actual: {}", app.status);
     assert!(!output.viewport_output[&egui::ViewportId::ROOT].commands.iter()
         .any(|cmd| matches!(cmd, egui::ViewportCommand::Close)));
 }
@@ -954,6 +954,8 @@ fn sheet_handlers_update_references_dependencies_and_indexed_state() {
     assert_eq!(app.wb.sheets[0].name, "Other");
     assert_eq!(app.wb.names[0].1, Some(0));
     app.delete_sheet(1);
+    assert!(app.dialogs.collab_chart_app.delete_sheet_confirm.is_some());
+    assert!(app.confirm_delete_sheet());
     assert_eq!(app.wb.sheets.len(), 1);
     assert_eq!(app.wb.sheets[0].value(0, 0).display(), "#REF!");
 }

@@ -1,4 +1,4 @@
-//! UI-22 命令搜索浮层（Ctrl+Q）：纯窄上下文 `Ctx -> Vec<CommandPaletteAction>` 渲染模块。
+//! UI-22 命令搜索浮层（Ctrl+Q / Alt+Q）：纯窄上下文 `Ctx -> Vec<CommandPaletteAction>` 渲染模块。
 //!
 //! 本模块不持有或引用应用外壳类型，仅接收命令条目切片与搜索浮层最小状态，
 //! 由调用方负责在关闭/执行后派发焦点清理与功能区命令。

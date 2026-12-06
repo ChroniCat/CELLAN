@@ -430,8 +430,12 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
             if avail - used >= 92.0 {
                 let x0 = ui.cursor().min.x;
                 let g_icon = first_group_icon(&g.children);
-                menu_chevron(ui, &g.label, g_icon, |ui| {
-                    nodes(app, ui, rc, &g.children);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.add_space(6.0);
+                    menu_chevron(ui, &g.label, g_icon, |ui| {
+                        nodes(app, ui, rc, &g.children);
+                    });
                 });
                 used += (ui.cursor().min.x - x0).max(52.0);
                 i += 1;
@@ -450,10 +454,14 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
             };
             let clip = ui.clip_rect();
             if clip.right() - ui.cursor().min.x >= 56.0 {
-                more(ui);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.add_space(6.0);
+                    more(ui);
+                });
             } else {
                 let rect = egui::Rect::from_min_size(
-                    egui::pos2((clip.right() - 56.0).max(clip.left()), ui.cursor().min.y),
+                    egui::pos2((clip.right() - 56.0).max(clip.left()), ui.cursor().min.y + 6.0),
                     egui::Vec2::new(54.0, 76.0),
                 );
                 ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| more(ui));
@@ -2619,7 +2627,7 @@ fn font_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             for name in sheetcore::style::FONT_CHOICES {
-                                let label = if name.is_empty() { "默认" } else { *name };
+                                let label = if name.is_empty() { "默认（思源黑体）" } else { *name };
                                 let preview = egui::RichText::new(label);
                                 let preview = match sheetcore::style::font_class(name) {
                                     sheetcore::style::FontClass::Serif => preview
@@ -3016,17 +3024,13 @@ fn gallery_compact(
         .or(st.label.as_deref())
         .filter(|l| !l.is_empty())
         .unwrap_or("单元格样式");
-    let vis_label: &str = if rc.mid && full_label == "单元格样式" {
-        "样式"
-    } else {
-        full_label
-    };
+    let vis_label: &str = full_label;
     let enabled = on_enabled(c, &st);
     let ic = c.image.as_deref().and_then(icon_of).unwrap_or(Icon::CellStyle);
     let r = ui
         .add_enabled_ui(enabled, |ui| {
             let galley = layout_text(ui, vis_label, 12.0);
-            let w = (galley.size().x + 14.0).max(if vis_label != full_label { 46.0 } else { 62.0 });
+            let w = (galley.size().x + 14.0).max(62.0);
             let resp = ui_kit::big_sized_menu_galley(ui, ic, Some(galley), Vec2::new(w, 76.0));
             attach_lazy_tip(resp, st.tip.as_deref(), c)
         })
@@ -3644,5 +3648,151 @@ mod compact_tests {
             missing.is_empty(),
             "这些 imageMso 没映射图标，会退化成同一个网格占位图：{missing:?}"
         );
+    }
+
+    #[test]
+    fn ribbon_collapsed_chevrons_and_more_align_with_neighboring_big_buttons() {
+        let _env = crate::test_env::TestEnv::new("ribbon-chevron-align");
+        // 测试中档屏宽组折叠「组名 ▾」、窄屏「更多 ▾」以及极窄裁切兜底分支，
+        // 均须与普通分组的 76px 大按钮（top=y0, bottom=y0+76）像素级对齐。
+        for width in [1320.0_f32, 920.0_f32, 420.0_f32] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            app.workspace.show_start = false;
+            app.chrome.ribbon_tab = 1; // 开始
+            let mut out = None;
+            for _ in 0..4 {
+                out = Some(ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            Vec2::new(width, 200.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            ui.horizontal_top(|ui| body(&mut app, ui));
+                        });
+                    },
+                ));
+            }
+            let out = out.unwrap();
+            let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+            let bounds_of = |name: &str| {
+                nodes
+                    .iter()
+                    .find(|(_, n)| n.label() == Some(name))
+                    .and_then(|(_, n)| n.bounds())
+            };
+            // 普通分组内 76px 大按钮顶边：优先取完整 76px 菜单按钮，否则取「粘贴」拆分按钮顶边
+            let (ref_y0, ref_y1) = if let Some(b) = bounds_of("查找和选择")
+                .or_else(|| bounds_of("排序和筛选"))
+                .or_else(|| bounds_of("条件格式"))
+            {
+                (b.y0, b.y1)
+            } else {
+                let top = bounds_of("粘贴").expect("粘贴大按钮应存在");
+                (top.y0, top.y0 + 76.0)
+            };
+            let collapsed = bounds_of("更多")
+                .or_else(|| bounds_of("冻结"))
+                .or_else(|| bounds_of("编辑"))
+                .expect("窄屏下应出现折叠分组按钮或「更多」按钮");
+            assert!(
+                (collapsed.y0 - ref_y0).abs() < 0.5 && (collapsed.y1 - ref_y1).abs() < 0.5,
+                "width={width}: 折叠按钮 y=({:.2}..{:.2}) 必须与普通组 76px 大按钮 y=({:.2}..{:.2}) 像素级对齐",
+                collapsed.y0,
+                collapsed.y1,
+                ref_y0,
+                ref_y1
+            );
+        }
+    }
+
+    #[test]
+    fn home_mid_tier_labels_and_data_tab_groups_fit_without_premature_collapse() {
+        let _env = crate::test_env::TestEnv::new("ribbon-mid-tier-layout");
+        // 1) Home Tab 在 1440px 中档宽度下保留「条件格式」与「单元格样式」，不再出现重复「样式」
+        {
+            let ctx = egui::Context::default();
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            app.workspace.show_start = false;
+            app.chrome.ribbon_tab = 1;
+            let mut out = None;
+            for _ in 0..4 {
+                out = Some(ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            Vec2::new(1440.0, 200.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            ui.horizontal_top(|ui| body(&mut app, ui));
+                        });
+                    },
+                ));
+            }
+            let texts: Vec<String> = out
+                .unwrap()
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert!(texts.iter().any(|t| t == "条件格式"), "中档屏宽应显示完整「条件格式」: {texts:?}");
+            assert!(texts.iter().any(|t| t == "单元格样式"), "中档屏宽应显示「单元格样式」而非重复「样式」: {texts:?}");
+            assert_eq!(
+                texts.iter().filter(|t| t.as_str() == "样式").count(),
+                1,
+                "「样式」只应作为底部分组标题出现一次"
+            );
+        }
+
+        // 2) Data Tab 在 1440px 与 1600px 下「数据工具」保持展开不退化成单折叠箭头
+        for width in [1440.0_f32, 1600.0_f32] {
+            let ctx = egui::Context::default();
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            app.workspace.show_start = false;
+            app.chrome.ribbon_tab = 5; // 数据
+            let mut out = None;
+            for _ in 0..4 {
+                out = Some(ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            Vec2::new(width, 200.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            ui.horizontal_top(|ui| body(&mut app, ui));
+                        });
+                    },
+                ));
+            }
+            let texts: Vec<String> = out
+                .unwrap()
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                    _ => None,
+                })
+                .collect();
+            for expected in ["导入 CSV/TSV", "删除重复项", "数据验证", "快速填充", "财务与脱敏"] {
+                assert!(
+                    texts.iter().any(|t| t == expected),
+                    "width={width} 下数据页签应展开显示「{expected}」，实际：{texts:?}"
+                );
+            }
+        }
     }
 }

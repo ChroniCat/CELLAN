@@ -375,12 +375,17 @@ fn mid_short_label(raw: &str) -> Option<&'static str> {
         "自动换行" => "换行",
         "合并后居中" => "合并",
         "自动求和" => "求和",
-        "条件格式" => "条件",
+        "条件格式" => "条件格式",
         "套用表格格式" => "表格样式",
         "排序和筛选" => "筛选",
         "查找和选择" => "查找",
         "冻结窗格" => "冻结",
         "格式刷" => "格式刷",
+        "从另一张表取数" => "跨表取数",
+        "刷新全部透视表" => "刷新透视表",
+        "拒绝录入重复项" => "拒绝重复",
+        "合并相同单元格" => "合并相同",
+        "多表与批处理" => "表与批处理",
         _ => return None,
     })
 }
@@ -431,14 +436,23 @@ fn precompute_mid_nodes(nodes: &mut [Node]) {
         match n {
             Node::Button(c) => {
                 let clear_w = c.id == "TextDirection";
-                c.mid = build_mid_ctl(c, clear_w, None, None);
+                let fw = match c.id.as_str() {
+                    "ImportCsv" | "ImportWorkbook" | "LinkSheet" => Some(106.0),
+                    "TextToColumns" | "RefreshImport" | "DataRefreshPivots" => Some(96.0),
+                    "RemoveDuplicates" | "HighlightDuplicates" | "RejectDuplicates" => Some(94.0),
+                    "MergeSameCells" => Some(98.0),
+                    "FlashFill" | "Consolidate" | "CFManager" => Some(84.0),
+                    _ => None,
+                };
+                c.mid = build_mid_ctl(c, clear_w, fw, None);
             }
             Node::Toggle(c) => {
                 c.mid = build_mid_ctl(c, false, None, None);
             }
             Node::Split { ctl, .. } => {
                 let is_sum = ctl.id == "AutoSum";
-                ctl.mid = build_mid_ctl(ctl, is_sum, None, is_sum.then_some(15.0));
+                let fw = (ctl.id == "DataValidationBtn").then_some(82.0);
+                ctl.mid = build_mid_ctl(ctl, is_sum, fw, is_sum.then_some(15.0));
             }
             Node::Menu(m) => {
                 let clear_w = matches!(
@@ -476,22 +490,33 @@ fn compute_compact_leaf_count(list: &[Node]) -> usize {
 }
 
 fn compute_compact_needs_text(list: &[Node]) -> bool {
-    let no_icon_long = |c: &Ctl| {
+    use std::collections::HashSet;
+    fn inspect<'a>(c: &'a Ctl, seen_icons: &mut HashSet<&'a str>) -> bool {
         let len = c.label.as_deref().map(|s| s.chars().count()).unwrap_or(0);
-        (c.image.is_none() && len > 2) || len > 5
-    };
-    list.iter().any(|n| match n {
-        Node::Button(c) | Node::Toggle(c) => no_icon_long(c),
-        Node::Split { ctl, .. } => no_icon_long(ctl),
-        Node::Menu(m) => no_icon_long(&m.ctl),
-        Node::DropDown { ctl, .. }
-        | Node::Gallery { ctl, .. }
-        | Node::ComboBox { ctl, .. }
-        | Node::EditBox { ctl, .. }
-        | Node::Slider { ctl, .. } => no_icon_long(ctl),
-        Node::Box { children, .. } => compute_compact_needs_text(children),
-        Node::Label(_) | Node::Spacer(_) | Node::Separator => false,
-    })
+        if len <= 2 {
+            return false;
+        }
+        match c.image.as_deref() {
+            None => true,
+            // 同组内若有两个长标签按钮共用同一图标，压缩成纯图标会彼此不可区分
+            Some(img) => !seen_icons.insert(img),
+        }
+    }
+    fn check<'a>(list: &'a [Node], seen_icons: &mut HashSet<&'a str>) -> bool {
+        list.iter().any(|n| match n {
+            Node::Button(c) | Node::Toggle(c) => inspect(c, seen_icons),
+            Node::Split { ctl, .. } => inspect(ctl, seen_icons),
+            Node::Menu(m) => inspect(&m.ctl, seen_icons),
+            Node::DropDown { ctl, .. }
+            | Node::Gallery { ctl, .. }
+            | Node::ComboBox { ctl, .. }
+            | Node::EditBox { ctl, .. }
+            | Node::Slider { ctl, .. } => inspect(ctl, seen_icons),
+            Node::Box { children, .. } => check(children, seen_icons),
+            Node::Label(_) | Node::Spacer(_) | Node::Separator => false,
+        })
+    }
+    check(list, &mut HashSet::new())
 }
 
 /// UI-23.1：XML 里未写 keytip 的控件补一个页签内唯一的序列。
@@ -1187,5 +1212,64 @@ pub(crate) mod tests {
                 check_nodes(&c.tab.label, &g.label, &g.children);
             }
         }
+    }
+
+    #[test]
+    fn data_tab_order_unpacked_tools_mid_labels_and_canonical_terminology() {
+        let r = load();
+        let data = r.tabs.iter().find(|t| t.id == "TabData").expect("TabData");
+        let group_labels: Vec<&str> = data.groups.iter().map(|g| g.label.as_str()).collect();
+        assert_eq!(
+            group_labels,
+            [
+                "获取数据",
+                "排序和筛选",
+                "数据工具",
+                "财务与批处理",
+                "模拟分析",
+                "预测",
+                "分级显示",
+                "链接",
+            ],
+            "数据页签分组顺序应高频靠左、高级分析靠右"
+        );
+        let tools_grp = data
+            .groups
+            .iter()
+            .find(|g| g.id == "GroupDataTools")
+            .expect("GroupDataTools");
+        assert!(
+            !tools_grp.compact_needs_text,
+            "数据工具所有按钮均有独立图标，窄屏时应支持二级图标压缩而非直接退化成单折叠箭头"
+        );
+        let wps_grp = data
+            .groups
+            .iter()
+            .find(|g| g.id == "GroupWpsData")
+            .expect("GroupWpsData");
+        let wps_menu_labels: Vec<&str> = wps_grp
+            .children
+            .iter()
+            .filter_map(|n| match n {
+                Node::Menu(m) => m.ctl.label.as_deref(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(wps_menu_labels, ["多表与批处理", "财务与脱敏"]);
+
+        // 中档屏宽下「条件格式」保持完整 4 字，不截断为「条件」
+        assert_eq!(mid_short_label("条件格式"), Some("条件格式"));
+
+        // 规范术语校验：主持人、编辑审计
+        let xml = include_str!("../../assets/ribbon/customUI.xml");
+        assert!(xml.contains("label=\"接任主持人\""));
+        assert!(!xml.contains("接任宿主"));
+        assert!(!xml.contains("宿主已离线"));
+        assert!(!xml.contains("修订与审计"));
+        assert!(!xml.contains("修订记录"));
+        let review = r.tabs.iter().find(|t| t.id == "TabReview").expect("TabReview");
+        assert!(review.groups.iter().any(|g| g.id == "GroupChanges" && g.label == "编辑审计"));
+        let view = r.tabs.iter().find(|t| t.id == "TabView").expect("TabView");
+        assert!(view.groups.iter().any(|g| g.id == "GroupViewChanges" && g.label == "编辑审计"));
     }
 }

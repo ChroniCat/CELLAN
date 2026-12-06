@@ -318,7 +318,7 @@ impl SheetApp {
         if (self.net.is_some() || self.doc.collab.room_lost)
             && self.net.as_ref().is_none_or(|n| !n.supports_conditional_paste())
         {
-            self.status = "此协作房间尚未协商条件格式粘贴，请升级后重试或仅粘贴值".into();
+            self.status = "此协作会话尚未协商条件格式粘贴，请升级后重试或仅粘贴值".into();
             return false;
         }
         let req = crate::tx_exec::AccessRequirements::for_sheet(self.sheet_idx).with_format_cells();

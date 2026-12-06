@@ -42,7 +42,7 @@ impl SheetApp {
         let mut queue = std::mem::take(&mut self.doc.collab.shift_intro.conditional_queue);
         for q in &mut queue {
             q.state =
-                State::Conflict("协作会话已切换，此笔编辑仍保留在原房间的坐标与内容上".into());
+                State::Conflict("协作会话已切换，此笔编辑仍保留在原协作会话的坐标与内容上".into());
         }
         self.doc.collab.shift_intro = Default::default();
         self.doc.collab.shift_intro.conditional_queue = queue;
@@ -82,11 +82,11 @@ impl SheetApp {
     ) -> bool {
         let draft = std::mem::replace(&mut self.wb, original);
         let Some(net) = &self.net else {
-            self.status = "协作房间已关闭，已保留输入".into();
+            self.status = "协作会话已关闭，已保留输入".into();
             return false;
         };
         if !net.supports_conditional_paste() {
-            self.status = "协作宿主版本较旧，请升级后再执行此编辑".into();
+            self.status = "协作主持人版本较旧，请升级后再执行此编辑".into();
             return false;
         }
         let Some(p) = ConditionalPastePatch::between_with_cut_targets(
@@ -117,13 +117,13 @@ impl SheetApp {
     pub(crate) fn submit_room_drag(&mut self, original: Workbook, keys: Vec<(u32,u32)>) -> bool {
         let draft = std::mem::replace(&mut self.wb, original);
         if self.net.is_none() {
-            self.status = "协作房间已关闭，源与目标已保留".into();
+            self.status = "协作会话已关闭，源与目标已保留".into();
             return false;
         }
         let Some(patch) = ConditionalPastePatch::between_with_cut_targets(
             &self.wb, &draft, self.sheet_idx, true, false, keys,
         ) else {
-            self.status = "协作房间无法完整提交本次移动，源与目标已保留".into();
+            self.status = "协作会话无法完整提交本次移动，源与目标已保留".into();
             return false;
         };
         if patch.is_empty() { return true; }
@@ -149,7 +149,7 @@ impl SheetApp {
             return false;
         };
         if !net.supports_conditional_paste() {
-            self.status = "协作宿主版本较旧，请升级后重试".into();
+            self.status = "协作主持人版本较旧，请升级后重试".into();
             return false;
         }
         if self
@@ -158,7 +158,7 @@ impl SheetApp {
             .iter()
             .any(|q| q.id == id && q.phase == phase)
         {
-            self.status = "此笔协作编辑已排队，等待宿主确认".into();
+            self.status = "此笔协作编辑已排队，等待主持人确认".into();
             return true;
         }
         if let Err(reason) = self.check_room_tx(net.site, phase, &patch) {
@@ -168,7 +168,7 @@ impl SheetApp {
         let coord = self.current_outbox_coord();
         let offline = self.doc.collab.room_lost || !net.is_live();
         let state = if offline || !self.doc.collab.shift_intro.conditional_queue.is_empty() {
-            self.status = "编辑已排队，连接恢复后将由宿主核对并提交".into();
+            self.status = "编辑已排队，连接恢复后将由主持人核对并提交".into();
             State::Waiting
         } else {
             if self.flush_before_ordered_change().is_err() {
@@ -179,7 +179,7 @@ impl SheetApp {
                 self.status = reason;
                 return false;
             }
-            self.status = "正在等待宿主确认编辑".into();
+            self.status = "正在等待主持人确认编辑".into();
             State::Submitted
         };
         self.doc.collab.shift_intro.conditional_queue.push_back(QueuedPaste {
@@ -226,7 +226,9 @@ impl SheetApp {
         if let Some(q) = self.doc.collab.shift_intro.conditional_queue.front_mut()
             && matches!(q.state, State::Submitted)
         {
-            q.state = if reason.contains("重连后宿主未确认") {
+            q.state = if reason.contains("重连后宿主未确认")
+                || reason.contains("重连后主持人未确认")
+            {
                 State::Waiting
             } else {
                 State::Conflict(reason.into())
@@ -239,7 +241,7 @@ impl SheetApp {
         };
         let Some(net) = &self.net else {
             if matches!(q.state, State::Submitted) {
-                self.reject_queued_paste("已失去原协作会话，核对宿主状态后可以重试或放弃此笔编辑");
+                self.reject_queued_paste("已失去原协作会话，核对主持人状态后可以重试或放弃此笔编辑");
             }
             return;
         };
@@ -267,7 +269,7 @@ impl SheetApp {
         let result = if !history_ok {
             Err("撤销或重做的历史已变更，请核对原编辑".into())
         } else if q.doc != self.doc_uid || q.coord != current {
-            Err("共享房间或工作表坐标已变更，请核对排队的编辑".into())
+            Err("协作会话或工作表坐标已变更，请核对排队的编辑".into())
         } else {
             self.check_room_tx(net.site, q.phase, &q.patch)
                 .and_then(|()| net.request_room_tx(q.id, q.phase, q.patch.clone()))

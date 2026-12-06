@@ -881,10 +881,12 @@ pub(crate) fn ref_color_for_theme(idx: usize, theme: crate::theme::AppTheme) -> 
         egui::Color32::from_rgb(255, 120, 145),
         egui::Color32::from_rgb(90, 255, 255),
     ];
-    let pal = match theme {
+    let pal = match theme.resolve() {
         crate::theme::AppTheme::Dark => &DARK_PALETTE,
         crate::theme::AppTheme::HighContrast => &HIGH_CONTRAST_PALETTE,
-        crate::theme::AppTheme::Light | crate::theme::AppTheme::EyeCare => &LIGHT_PALETTE,
+        crate::theme::AppTheme::Light
+        | crate::theme::AppTheme::EyeCare
+        | crate::theme::AppTheme::System => &LIGHT_PALETTE,
     };
     pal[idx % pal.len()]
 }

@@ -1099,7 +1099,7 @@ impl SheetApp {
             return;
         }
         if self.net.as_ref().is_some_and(|n| !n.hosting) {
-            self.status = "当前处于协作访客状态，请由协作宿主开启审计记录".into();
+            self.status = "当前处于协作访客状态，请由协作主持人开启编辑审计".into();
             return;
         }
         if is_ooxml_audit_unsupported_path(self.wb.path.as_deref()) {
@@ -1151,7 +1151,7 @@ impl SheetApp {
             return;
         }
         if self.net.as_ref().is_some_and(|n| !n.hosting) {
-            self.status = "当前处于协作访客状态，请由协作宿主升级严格防篡改模式".into();
+            self.status = "当前处于协作访客状态，请由协作主持人升级严格防篡改模式".into();
             return;
         }
         if !self.doc.audit.audit_state.can_upgrade_to_strict(&self.wb) {
@@ -1184,12 +1184,12 @@ impl SheetApp {
     #[cfg(test)]
     fn enable_audit_for_current_workbook_with_policy(&mut self, strict: bool) {
         if self.wb.audit.log.is_some() {
-            self.status = "当前工作簿已开启防篡改审计记录（开启后不可关闭）".into();
+            self.status = "当前工作簿已开启编辑审计记录（开启后不可关闭）".into();
             self.open_audit_panel();
             return;
         }
         if self.net.as_ref().is_some_and(|n| !n.hosting) {
-            self.status = "当前处于协作访客状态，请由协作宿主开启防篡改审计记录".into();
+            self.status = "当前处于协作访客状态，请由协作主持人开启编辑审计记录".into();
             return;
         }
         if let Some(p) = self.wb.path.as_ref() {
@@ -1236,7 +1236,7 @@ impl SheetApp {
                 if let Some(net) = self.net.as_ref().filter(|n| n.hosting) {
                     net.broadcast_audit_sync(&arc);
                 }
-                self.status = "已开启防篡改审计记录（创世基线 #1 已生成，请按 Ctrl+S 保存生效）".into();
+                self.status = "已开启编辑审计记录（创世基线 #1 已生成，请按 Ctrl+S 保存生效）".into();
                 self.dialogs.review.rev_open = true;
             }
             Err(e) => {
@@ -2084,7 +2084,7 @@ impl SheetApp {
     /// 导入并对照当前文件内嵌的 Rollup 锚点密码学验真 `.cellan-audit` 冷归档包
     pub(crate) fn verify_cold_archive_dialog(&mut self) {
         let Some(log) = self.wb.audit.log.as_ref().cloned() else {
-            self.dialogs.review.audit_archive_msg = Some((false, "当前工作簿未启用防篡改审计".into()));
+            self.dialogs.review.audit_archive_msg = Some((false, "当前工作簿未开启编辑审计".into()));
             return;
         };
         let Some(src) = rfd::FileDialog::new()
@@ -2152,7 +2152,7 @@ impl SheetApp {
                 e.label.clone()
             };
             let hover_tip = if self.wb.audit.log.is_some() || self.doc.audit.audit_state.auto_enable_active(&self.wb) {
-                "尚未保存落盘的编辑记录；按 Ctrl+S 保存 .xlsx 后将自动计算净变更并用 ECDSA P-256 私钥签名上链。".to_string()
+                "尚未保存落盘的编辑记录；按 Ctrl+S 保存 .xlsx 后将自动计算净变更并写入防篡改编辑审计记录。".to_string()
             } else if is_ooxml_audit_unsupported_path(self.wb.path.as_deref()) {
                 "本次会话编辑记录（当前文件格式不支持内嵌审计签名链）".to_string()
             } else {
@@ -2224,7 +2224,7 @@ impl SheetApp {
                     let ctag = if co.attested_by_peer {
                         "已验签：协作者独立私钥联署"
                     } else {
-                        "宿主代签"
+                        "主持人代签"
                     };
                     tip_lines.push(format!("协作参与：{cname}（{} 格 · {ctag}）", co.change_count));
                 }
@@ -2664,7 +2664,12 @@ impl SheetApp {
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(6.0);
-        ui.label(RichText::new("编辑与审计记录").strong().size(13.0));
+        ui.label(RichText::new("编辑审计").strong().size(13.0));
+        ui.label(
+            RichText::new("按单元格记录修改人、时间与前后变化，便于追溯单格改动（区别于上方按保存时间恢复的本地版本历史）。")
+                .size(11.0)
+                .color(pal.text_weak),
+        );
         ui.add_space(4.0);
         if let Some(ver) = self.doc.audit.audit_state.verification.clone() {
             let is_stripped = ver
@@ -2729,7 +2734,7 @@ impl SheetApp {
             }
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                if ui_kit::primary_button(ui, "查看编辑与审计记录").clicked() {
+                if ui_kit::primary_button(ui, "查看编辑审计记录").clicked() {
                     self.open_audit_panel();
                     *close = true;
                 }
@@ -2767,16 +2772,16 @@ impl SheetApp {
             );
             ui.label(
                 RichText::new(if strict {
-                    "保存时将内嵌 ECDSA P-256 签名链并锁定严格告警：外部软件修改或清除审计记录将触发高危红警。"
+                    "保存时将内嵌防篡改修改记录并锁定严格告警：外部软件修改或清除审计记录将触发高危红警。"
                 } else {
-                    "保存时将内嵌 ECDSA P-256 签名链与单元格溯源；与 WPS/Excel 交叉编辑时仅温和衔接，不弹红警。"
+                    "保存时将内嵌防篡改修改记录与单元格修改历史；与 WPS/Excel 交叉编辑时仅温和衔接，不弹红警。"
                 })
                 .size(11.0)
                 .weak(),
             );
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                if ui_kit::primary_button(ui, "查看编辑与审计记录").clicked() {
+                if ui_kit::primary_button(ui, "查看编辑审计记录").clicked() {
                     self.open_audit_panel();
                     *close = true;
                 }
@@ -2794,13 +2799,13 @@ impl SheetApp {
                     .color(pal.text_weak),
             );
             ui.label(
-                RichText::new("按需开启后，保存 .xlsx 时内嵌 ECDSA P-256 修改记录与单元格溯源；定稿跨软件防篡改也可在上方使用「整簿数字签名」。")
+                RichText::new("按需开启后，保存 .xlsx 时内嵌防篡改修改记录与单元格修改历史，便于追溯单元格改动。")
                     .size(11.0)
                     .weak(),
             );
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                if !is_guest && ui_kit::primary_button(ui, "开启编辑审计").clicked() {
+                if !is_guest && ui_kit::secondary_button(ui, "开启编辑审计").clicked() {
                     self.opt_in_audit_for_current_workbook(false);
                 }
                 if !is_guest && ui_kit::secondary_button(ui, "开启严格防篡改").clicked() {
@@ -3023,7 +3028,7 @@ impl SheetApp {
                                         RichText::new(if strict {
                                             "已勾选「严格防篡改审计」· 按 Ctrl+S 保存 .xlsx 后生成签名链并锁定严格告警"
                                         } else {
-                                            "已勾选「编辑审计记录」· 按 Ctrl+S 保存 .xlsx 后生成 ECDSA P-256 签名链（兼容 WPS/Excel）"
+                                            "已勾选「编辑审计记录」· 按 Ctrl+S 保存 .xlsx 后生成防篡改修改记录（兼容 WPS/Excel）"
                                         })
                                         .size(12.0)
                                         .color(pal.accent),
@@ -3049,7 +3054,7 @@ impl SheetApp {
                         ui.vertical(|ui| {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new("编辑审计默认关闭，方便与 WPS / Excel 自由交替编辑；按需开启后可留存签名修改历史与单元格溯源（定稿跨软件防篡改也可使用「文件 → 信息 → 整簿数字签名」）。")
+                                    RichText::new("编辑审计默认关闭，方便与 WPS / Excel 自由交替编辑；按需开启后可留存防篡改修改记录与单元格修改历史。")
                                         .size(12.0)
                                         .color(pal.text),
                                 )
@@ -3589,7 +3594,7 @@ impl SheetApp {
             let rows_to_export: Vec<&UnifiedAuditRow> =
                 filtered_indices.iter().map(|&i| &all_rows[i]).collect();
             if let Some(dest) = rfd::FileDialog::new()
-                .set_file_name("编辑与审计记录.csv")
+                .set_file_name("编辑审计记录.csv")
                 .add_filter("CSV 表格", &["csv"])
                 .save_file()
             {
@@ -3804,7 +3809,7 @@ impl SheetApp {
                         }
                         let (ok, cancel) = ui_kit::footer_ok_cancel(
                             ui,
-                            "查看全部编辑与审计记录",
+                            "查看全部编辑审计记录",
                             true,
                             "关闭",
                         );
@@ -3818,7 +3823,7 @@ impl SheetApp {
                         ui.label("已开启编辑审计记录。按 Ctrl+S 保存为 .xlsx 后，将自动生成签名审计链并可查看该单元格的修改人与历史记录。");
                         let (ok, cancel) = ui_kit::footer_ok_cancel(
                             ui,
-                            "查看编辑与审计记录",
+                            "查看编辑审计记录",
                             true,
                             "关闭",
                         );
@@ -5233,5 +5238,66 @@ mod tests {
         app.doc.audit.audit_state.auto_enable_disabled = false;
         let _ = app.refresh_unified_audit_panel_cache();
         assert_eq!(app.doc.audit.audit_state.panel_cache.rows_builds, 4);
+    }
+
+    #[test]
+    fn audit_copy_has_no_dead_whole_workbook_signature_pointers_or_ecdsa_jargon() {
+        let _env = crate::test_env::TestEnv::new("audit-copy-clean");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+
+        fn collect_texts(out: &egui::FullOutput) -> String {
+            fn walk(shape: &egui::epaint::Shape, buf: &mut Vec<String>) {
+                match shape {
+                    egui::epaint::Shape::Text(t) => buf.push(t.galley.text().to_string()),
+                    egui::epaint::Shape::Vec(v) => {
+                        for s in v {
+                            walk(s, buf);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut buf = Vec::new();
+            for c in &out.shapes {
+                walk(&c.shape, &mut buf);
+            }
+            buf.join("\n")
+        }
+
+        // 1. 默认未开启状态下渲染「文件 → 信息」审计区块与统一审计面板
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1024.0, 720.0))),
+            ..Default::default()
+        };
+        let out_off = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut close = false;
+                app.draw_backstage_audit_section(ui, &mut close);
+                let mut jump = None;
+                let mut revert = None;
+                app.draw_unified_audit_panel(ui, &mut jump, &mut revert);
+            });
+        });
+        let text_off = collect_texts(&out_off);
+        assert!(!text_off.contains("整簿数字签名"), "未开启界面不得残留无效「整簿数字签名」指引：{text_off}");
+        assert!(!text_off.contains("ECDSA"), "普通说明文案不得暴露 ECDSA 术语：{text_off}");
+        assert!(text_off.contains("本地版本历史"), "应说明与本地版本历史的区别：{text_off}");
+
+        // 2. 勾选开启编辑审计（待保存状态）后同样不得出现 ECDSA / 整簿数字签名
+        app.opt_in_audit_for_current_workbook(false);
+        let out_opt_in = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut close = false;
+                app.draw_backstage_audit_section(ui, &mut close);
+                let mut jump = None;
+                let mut revert = None;
+                app.draw_unified_audit_panel(ui, &mut jump, &mut revert);
+            });
+        });
+        let text_opt_in = collect_texts(&out_opt_in);
+        assert!(!text_opt_in.contains("整簿数字签名"), "待保存界面不得残留「整簿数字签名」：{text_opt_in}");
+        assert!(!text_opt_in.contains("ECDSA"), "待保存界面不得暴露 ECDSA 术语：{text_opt_in}");
+        assert!(!text_opt_in.contains("编辑与审计记录"), "应统一使用编辑审计记录术语：{text_opt_in}");
     }
 }
