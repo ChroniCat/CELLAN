@@ -686,7 +686,6 @@ impl ChromeState {
 /// 8a. 单元格格式对话框状态（19 字段）。
 pub(crate) struct FormatDialogState {
     pub(crate) fmt_dlg: bool,
-    pub(crate) fmt_pending_tab: Option<u8>,
     pub(crate) fmt_merge_pending: Option<bool>,
     pub(crate) fmt_state: FmtState,
     pub(crate) fmt_orig: FmtState,
@@ -938,7 +937,6 @@ impl DialogsState {
         self.what_if.dtable_dlg = false;
 
         self.format.fmt_dlg = false;
-        self.format.fmt_pending_tab = None;
         self.format.fmt_merge_pending = None;
 
         self.page_setup.page_setup_open = false;

@@ -2668,7 +2668,6 @@ mod tests {
                 painter_double: false,
                 format_dlg: FormatDialogState {
                     fmt_dlg: false,
-                    fmt_pending_tab: None,
                     fmt_merge_pending: None,
                     fmt_state: FmtState::default(),
                     fmt_orig: FmtState::default(),

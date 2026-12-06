@@ -477,10 +477,6 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
         used += w;
         i += 1;
     }
-    // 原 group_l 的语义：点分组右下角斜箭头 → 打开单元格格式并定位至对应页签
-    if let Some(tab) = app.dialogs.format.fmt_pending_tab.take() {
-        app.open_format_dialog_on_tab(tab);
-    }
     popup(app, ui);
 }
 

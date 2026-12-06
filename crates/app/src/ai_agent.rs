@@ -2064,10 +2064,13 @@ impl SheetApp {
                                 self.ai.settings_error = None;
                                 self.ai.advanced_settings_open = false;
                                 self.ai.confirm_new_chat = false;
-                            } else if self.ai.pending_turbo_confirm
-                                == Some(PendingTurboConfirm::Settings)
-                            {
-                                self.ai.pending_turbo_confirm = None;
+                            } else {
+                                self.ai.draft_mode_explicitly_set = false;
+                                if self.ai.pending_turbo_confirm
+                                    == Some(PendingTurboConfirm::Settings)
+                                {
+                                    self.ai.pending_turbo_confirm = None;
+                                }
                             }
                         }
                         let has_session = !self.ai.messages.is_empty()
@@ -2249,6 +2252,8 @@ impl SheetApp {
                                                         .clicked()
                                                         {
                                                             self.ai.settings_open = false;
+                                                            self.ai.draft_mode_explicitly_set =
+                                                                false;
                                                             self.ai.settings_error = None;
                                                             if self.ai.pending_turbo_confirm
                                                                 == Some(PendingTurboConfirm::Settings)
@@ -3077,19 +3082,10 @@ impl SheetApp {
                                     ui.painter().rect_filled(cdiv, 0.0, card_border);
                                     let allow_quick_auto =
                                         self.pending_confirmation_allows_auto() && !is_high_risk;
-                                    ui.horizontal_wrapped(|ui| {
+                                    ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                                         if ui_kit::primary_button(ui, "执行此操作").clicked() {
                                             tool_approval = Some(true);
-                                        }
-                                        if allow_quick_auto
-                                            && ui_kit::secondary_button(ui, "本次会话切至自动继续")
-                                                .on_hover_text(
-                                                    "仅在本次会话切换为自动模式并立即执行常规表内操作（不改写已保存配置；高风险操作与批量覆盖 ≥50 格仍会确认，均支持一键撤销）",
-                                                )
-                                                .clicked()
-                                        {
-                                            next_exec_mode = Some((AiExecutionMode::Auto, false));
                                         }
                                         if !is_python_confirm
                                             && self
@@ -3107,6 +3103,18 @@ impl SheetApp {
                                             tool_approval = Some(false);
                                         }
                                     });
+                                    if allow_quick_auto {
+                                        ui.horizontal(|ui| {
+                                            if ui_kit::secondary_button(ui, "本次会话切至自动继续")
+                                                .on_hover_text(
+                                                    "仅在本次会话切换为自动模式并立即执行常规表内操作（不改写已保存配置；高风险操作与批量覆盖 ≥50 格仍会确认，均支持一键撤销）",
+                                                )
+                                                .clicked()
+                                            {
+                                                next_exec_mode = Some((AiExecutionMode::Auto, false));
+                                            }
+                                        });
+                                    }
                                 });
                             let r = banner.response.rect;
                             ui.painter().rect_filled(
@@ -8251,6 +8259,7 @@ mod grouped_undo_tests {
         let ctx = egui::Context::default();
         let mut app = SheetApp::new_with_context(&ctx, None);
         app.ai.open = true;
+        app.ai.cfg.api_key = "test-api-key".into();
         app.ai.cfg.execution_mode = AiExecutionMode::Confirm;
         app.ai.persisted_exec_mode = AiExecutionMode::Confirm;
         app.ai.cfg.try_save().unwrap();
@@ -8308,6 +8317,17 @@ mod grouped_undo_tests {
             on_disk.execution_mode,
             AiExecutionMode::Confirm,
             "saving Settings while in session-only Turbo must NOT upgrade Confirm -> Auto on disk"
+        );
+
+        // 3) Explicit persisted Auto after session-only Auto MUST flush `auto` to `ai.ini`
+        app.set_ai_execution_mode_with_persist(AiExecutionMode::Auto, false, &ctx);
+        assert_eq!(AiConfig::load().execution_mode, AiExecutionMode::Confirm);
+        app.set_ai_execution_mode(AiExecutionMode::Auto, &ctx);
+        assert_eq!(app.ai.persisted_exec_mode, AiExecutionMode::Auto);
+        assert_eq!(
+            AiConfig::load().execution_mode,
+            AiExecutionMode::Auto,
+            "explicitly choosing persistent Auto after session-only Auto must save to ai.ini"
         );
     }
 

@@ -1731,7 +1731,7 @@ pub fn rollback_target_to_prev(target_exe: &Path) -> Result<SignedManifest, Stri
     let _ = std::fs::remove_file(&staged);
     std::fs::rename(&prev, &staged).map_err(|e| format!("准备回滚备份文件失败：{e}"))?;
 
-    let discarded_old = parent.join(format!("{file_name}.{pid}.old"));
+    let discarded_old = parent.join(format!("{file_name}.{pid}.rollback.old"));
     let _ = std::fs::remove_file(&discarded_old);
     if target_exe.exists() {
         if let Err(e) = std::fs::rename(target_exe, &discarded_old) {
@@ -1780,14 +1780,17 @@ pub fn cleanup_old_exe_for_target(target_exe: &Path, my_pid: u32, promote_prev: 
     if let Ok(rd) = std::fs::read_dir(parent) {
         for entry in rd.flatten() {
             let fname = entry.file_name().to_string_lossy().to_string();
-            let is_old = fname == exact_old
-                || (fname.starts_with(&old_prefix) && fname.ends_with(".old"));
+            let is_rollback_old =
+                fname.starts_with(&old_prefix) && fname.ends_with(".rollback.old");
+            let is_old = !is_rollback_old
+                && (fname == exact_old
+                    || (fname.starts_with(&old_prefix) && fname.ends_with(".old")));
             let is_stale_new = fname != own_new
                 && fname.starts_with(&new_prefix)
                 && fname.ends_with(".new");
             let is_stale_prev_swap =
                 fname.starts_with(&new_prefix) && fname.ends_with(".prev.old");
-            if is_stale_new || is_stale_prev_swap {
+            if is_rollback_old || is_stale_new || is_stale_prev_swap {
                 let _ = std::fs::remove_file(entry.path());
             } else if is_old {
                 let mtime = entry
@@ -1809,7 +1812,9 @@ pub fn cleanup_old_exe_for_target(target_exe: &Path, my_pid: u32, promote_prev: 
     if promote_prev {
         let prev = parent.join(format!("{name}.prev"));
         for (_, _, path) in &old_candidates {
-            if inspect_signed_exe(path).is_some() {
+            if path.symlink_metadata().is_ok_and(|m| m.file_type().is_file())
+                && inspect_signed_exe(path).is_some()
+            {
                 let stale_prev = parent.join(format!(".{name}.{my_pid}.prev.old"));
                 let _ = std::fs::remove_file(&stale_prev);
                 let had_prev = prev.exists();
@@ -2662,17 +2667,22 @@ mod tests {
         );
         assert!(rollback_target_to_prev(&target_exe).is_err());
 
-        // 5. Valid signed .prev rolls back atomically to v1, and `--no-promote-prev` cleans discarded v2
+        // 5. Valid signed .prev rolls back atomically to v1, and even `promote_prev=true`
+        //    (e.g. delayed frame-1 cleanup) deletes `.rollback.old` without re-promoting v2 into `.prev`
         std::fs::write(&prev, &full_v1).unwrap();
         let rolled = rollback_target_to_prev(&target_exe).expect("合法签名 .prev 应回滚成功");
         assert_eq!(rolled.version, m_v1.version);
         assert_eq!(std::fs::read(&target_exe).unwrap(), full_v1);
         assert!(!prev.exists(), "回滚后原 .prev 已被迁回主程序");
-        assert!(has_any_old_exe(&target_exe), "被替换掉的坏版本应暂存为 .old 待清理");
+        assert!(
+            dir.join(format!("CELLAN.exe.{pid}.rollback.old")).exists(),
+            "被替换掉的坏版本应暂存为 .rollback.old 待清理"
+        );
+        assert!(has_any_old_exe(&target_exe));
 
-        cleanup_old_exe_for_target(&target_exe, pid, false);
-        assert!(!has_any_old_exe(&target_exe), "回滚后重启清理应删除旧坏版本");
-        assert!(!prev.exists(), "--no-promote-prev 不得把坏版本重新晋升为 .prev");
+        cleanup_old_exe_for_target(&target_exe, pid, true);
+        assert!(!has_any_old_exe(&target_exe), "即便首帧 promote_prev=true 清理也应删除 .rollback.old");
+        assert!(!prev.exists(), ".rollback.old 绝不得被重新晋升为 .prev");
         assert_eq!(m_v2.version, "99.2");
     }
 }

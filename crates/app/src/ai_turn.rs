@@ -1043,6 +1043,7 @@ impl SheetApp {
             self.ai.status_hint = err;
             self.ai.settings_open = true;
             self.ai.draft_cfg = self.ai.cfg.clone();
+            self.ai.draft_mode_explicitly_set = false;
             if self.ai.draft.trim().is_empty() {
                 self.ai.draft = display_prompt;
             }
@@ -1946,8 +1947,9 @@ impl SheetApp {
             turn.cfg.execution_mode = mode;
         }
         if persist && mode != AiExecutionMode::Turbo {
+            let persisted_changed = self.ai.persisted_exec_mode != mode;
             self.ai.persisted_exec_mode = mode;
-            if changed {
+            if changed || persisted_changed {
                 self.ai.cfg.save();
             }
         }
