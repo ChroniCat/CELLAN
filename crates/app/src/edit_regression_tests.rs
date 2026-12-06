@@ -4021,17 +4021,29 @@ fn issue_23_unbound_deleted_reference_undo_redo_preserves_unrelated_changes() {
 
 #[test]
 fn ctx_menu_rows_match_excel_cell_menu() {
-    let rows = ctx_menu_rows(false);
+    let rows = ctx_menu_rows(false, false);
     let labels: Vec<&str> = rows.iter().filter(|r| !r.is_sep() && !r.strip).map(|r| r.label.as_ref()).collect();
     assert_eq!(
         labels,
         [
             "剪切", "复制", "粘贴", "选择性粘贴…", "插入", "删除", "清除内容",
             "筛选", "排序", "合并单元格", "取消合并", "插入/编辑批注", "删除批注",
-            "设置单元格格式…", "超链接…", "查看此格修改溯源 (审计)…"
+            "设置单元格格式…", "超链接…"
         ],
-        "条目包含标准操作与 CELLAN 的修改溯源入口"
+        "默认未开启审计时不应展示编辑审计入口"
     );
+    assert!(
+        !rows.iter().any(|r| r.act == Some(CtxAct::CellAuditBlame)),
+        "audit_active=false 时应隐藏 CellAuditBlame"
+    );
+    assert!(!rows.last().unwrap().is_sep(), "隐藏审计项时不得残留末尾分隔线");
+
+    let rows_audit = ctx_menu_rows(false, true);
+    let audit_labels: Vec<&str> = rows_audit.iter().filter(|r| !r.is_sep() && !r.strip).map(|r| r.label.as_ref()).collect();
+    assert_eq!(audit_labels.last().copied(), Some("查看此格修改记录…"));
+    assert!(rows_audit[rows_audit.len() - 2].is_sep());
+    assert_eq!(rows_audit.last().unwrap().act, Some(CtxAct::CellAuditBlame));
+
     // 五个子菜单（含 WPS 竖线分栏「清除内容 | >」）
     let parents: Vec<&str> = rows.iter().filter(|r| !r.children.is_empty()).map(|r| r.label.as_ref()).collect();
     assert_eq!(parents, ["插入", "删除", "清除内容", "筛选", "排序"]);
@@ -4075,10 +4087,12 @@ fn ctx_menu_rows_match_excel_cell_menu() {
     let strip_at = rows.iter().position(|r| r.strip).unwrap();
     assert_eq!(rows[strip_at - 1].label, "粘贴");
     assert_eq!(rows[strip_at + 2].label, "选择性粘贴…");
-    // 高度：246 宽、行高 26
+    // 高度：246 宽、行高 26、粘贴条含标题 50
     assert_eq!(CTX_W, 246.0);
     assert_eq!(CTX_ROW_H, 26.0);
-    assert_eq!(ctx_menu_height(&rows), 506.0);
+    assert_eq!(CTX_STRIP_H, 50.0);
+    assert_eq!(ctx_menu_height(&rows), 488.0);
+    assert_eq!(ctx_menu_height(&rows_audit), 522.0);
 }
 
 #[test]
@@ -13728,6 +13742,190 @@ fn gap10_palette_cmdusage_toggles_and_mini_toolbar_aliases() {
 
     // 5) 7 套内置财务模板就绪
     assert_eq!(crate::templates::ALL.len(), 7);
+}
+
+#[test]
+fn ux_ribbon_menu_palette_shortcuts_alt_q_mini_font_and_audit_ctx_visibility() {
+    let _env = crate::test_env::TestEnv::new("ux-ribbon-menu-suite");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+
+    // 1) 命令面板已填充大量真实快捷键（远大于原先的 8 项）
+    let entries = crate::palette::entries(&app);
+    let with_shortcuts: Vec<(&str, &str)> = entries
+        .iter()
+        .filter(|e| !e.shortcut.is_empty())
+        .map(|e| (e.action.as_str(), e.shortcut.as_str()))
+        .collect();
+    assert!(
+        with_shortcuts.len() >= 30,
+        "命令面板应包含至少 30 个真实快捷键条目，当前仅 {} 项: {with_shortcuts:?}",
+        with_shortcuts.len()
+    );
+    for (act, want) in [
+        ("Copy", "Ctrl+C"),
+        ("Cut", "Ctrl+X"),
+        ("Paste", "Ctrl+V"),
+        ("PasteValues", "Ctrl+Shift+V"),
+        ("Bold", "Ctrl+B"),
+        ("Italic", "Ctrl+I"),
+        ("Underline", "Ctrl+U"),
+        ("FindOpen", "Ctrl+F"),
+        ("ReplaceOpen", "Ctrl+H"),
+        ("GotoOpen", "Ctrl+G"),
+        ("Hyperlink", "Ctrl+K"),
+        ("FormatCellsDialog", "Ctrl+1"),
+        ("Filter", "Ctrl+Shift+L"),
+        ("InsertTable", "Ctrl+T"),
+        ("FillDown", "Ctrl+D"),
+        ("FillRight", "Ctrl+R"),
+        ("AutoSum", "Alt+="),
+        ("CalculateNow", "F9"),
+        ("InsertComment", "Shift+F2"),
+        ("ClearValues", "Delete"),
+    ] {
+        let got = entries
+            .iter()
+            .find(|e| e.action == act)
+            .map(|e| e.shortcut.as_str());
+        assert_eq!(got, Some(want), "命令 {act} 快捷键应为 {want}");
+    }
+
+    // 2) Ctrl+Q 与 Alt+Q 均可打开命令搜索面板，且 Alt+Q 会清掉 KeyTips
+    app.chrome.palette_open = false;
+    app.chrome.keytips = true;
+    app.chrome.keytip_tab = Some(1);
+    let alt_q_input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))),
+        modifiers: egui::Modifiers::ALT,
+        events: vec![egui::Event::Key {
+            key: egui::Key::Q,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::ALT,
+        }],
+        ..Default::default()
+    };
+    let _ = ctx.run(alt_q_input, |ctx| app.command_palette(ctx));
+    assert!(app.chrome.palette_open, "Alt+Q 应打开命令搜索面板");
+    assert!(!app.chrome.keytips && app.chrome.keytip_tab.is_none(), "Alt+Q 打开命令面板后应退出 KeyTips");
+
+    app.chrome.palette_open = false;
+    let ctrl_q_input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))),
+        modifiers: egui::Modifiers::CTRL,
+        events: vec![egui::Event::Key {
+            key: egui::Key::Q,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        }],
+        ..Default::default()
+    };
+    let _ = ctx.run(ctrl_q_input, |ctx| app.command_palette(ctx));
+    assert!(app.chrome.palette_open, "Ctrl+Q 应继续打开命令搜索面板");
+    app.chrome.palette_open = false;
+
+    // 3) 单元格右键菜单：未开启审计时隐藏修改记录入口，开启后展示「查看此格修改记录…」
+    let rows_off = app.cell_ctx_menu_rows();
+    assert!(
+        !rows_off.iter().any(|r| r.act == Some(CtxAct::CellAuditBlame)),
+        "空白工作簿默认未开启审计时不应显示单元格审计入口"
+    );
+    app.opt_in_audit_for_current_workbook(false);
+    let rows_on = app.cell_ctx_menu_rows();
+    let audit_row = rows_on
+        .iter()
+        .find(|r| r.act == Some(CtxAct::CellAuditBlame))
+        .expect("开启编辑审计后应显示单元格修改记录入口");
+    assert_eq!(audit_row.label.as_ref(), "查看此格修改记录…");
+
+    // 4) 迷你工具栏默认字体显示「思源黑体」，且上下文菜单渲染「粘贴选项」标题
+    app.interaction.ctx_menu = Some(CtxMenuState {
+        pos: egui::pos2(120.0, 120.0),
+        frame: ctx.cumulative_pass_nr(),
+        sub: None,
+        kind: CtxKind::Cell,
+        idx: 0,
+        key: 0,
+        sub_key: 0,
+    });
+    let mut out = None;
+    for _ in 0..3 {
+        out = Some(ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))),
+                ..Default::default()
+            },
+            |ctx| app.ctx_menu_window(ctx),
+        ));
+    }
+    let out = out.unwrap();
+    fn collect_shape_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+            egui::Shape::Vec(v) => {
+                for child in v {
+                    collect_shape_texts(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut texts = Vec::new();
+    for s in &out.shapes {
+        collect_shape_texts(&s.shape, &mut texts);
+    }
+    assert!(
+        texts.iter().any(|t| t == "思源黑体"),
+        "迷你工具栏默认字体应显示「思源黑体」，实际文本：{texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t == "粘贴选项"),
+        "右键菜单粘贴图标条上方应显示「粘贴选项」标题，实际文本：{texts:?}"
+    );
+
+    // 点开迷你工具栏字体下拉，确认空字体选项文案为「默认（思源黑体）」
+    let mini_rect = app.interaction.ctx_rects[1];
+    let font_btn = egui::pos2(mini_rect.left() + 36.0, mini_rect.top() + 16.0);
+    for pressed in [true, false] {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))),
+                events: vec![
+                    egui::Event::PointerMoved(font_btn),
+                    egui::Event::PointerButton {
+                        pos: font_btn,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| app.ctx_menu_window(ctx),
+        );
+    }
+    let mut pop_out = None;
+    for _ in 0..3 {
+        pop_out = Some(ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))),
+                ..Default::default()
+            },
+            |ctx| app.ctx_menu_window(ctx),
+        ));
+    }
+    let mut pop_texts = Vec::new();
+    for s in &pop_out.unwrap().shapes {
+        collect_shape_texts(&s.shape, &mut pop_texts);
+    }
+    assert!(
+        pop_texts.iter().any(|t| t == "默认（思源黑体）"),
+        "迷你工具栏字体下拉首项应显示「默认（思源黑体）」，实际文本：{pop_texts:?}"
+    );
 }
 
 #[test]

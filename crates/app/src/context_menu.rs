@@ -6,8 +6,8 @@ use super::{
 };
 use eframe::egui::{self, Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, Vec2};
 
-const SPLIT_ARROW_W: f32 = 24.0;
-const SPLIT_GAP: f32 = 3.0;
+const SPLIT_ARROW_W: f32 = 26.0;
+const SPLIT_GAP: f32 = 4.0;
 const SUBMENU_GRACE_SECS: f64 = 0.15;
 const SUBMENU_GRACE_MAX_SECS: f64 = 0.45;
 
@@ -104,7 +104,22 @@ fn paste_strip(ui: &mut egui::Ui, rect: Rect, enabled: bool) -> Option<CtxAct> {
         (CtxAct::PasteFormats, Icon::Brush, "仅粘贴格式"),
         (CtxAct::PasteAsPicture, Icon::PastePic, "粘贴为图片"),
     ];
-    let strip = rect.shrink2(Vec2::new(6.0, 2.0));
+    let header_color = if enabled {
+        pal.text_weak
+    } else {
+        pal.text_muted
+    };
+    ui.painter().text(
+        Pos2::new(rect.left() + 10.0, rect.top() + 9.0),
+        Align2::LEFT_CENTER,
+        "粘贴选项",
+        FontId::proportional(11.0),
+        header_color,
+    );
+    let strip = Rect::from_min_max(
+        Pos2::new(rect.left() + 6.0, rect.top() + 18.0),
+        Pos2::new(rect.right() - 6.0, rect.bottom() - 2.0),
+    );
     ui.painter().rect_filled(strip, 4.0, pal.header_bg);
     let slot = strip.width() / tools.len() as f32;
     for (idx, (action, icon, label)) in tools.into_iter().enumerate() {
@@ -282,6 +297,7 @@ impl MenuPanel<'_> {
                 let main_on = row.enabled
                     && (main_resp.hovered()
                         || (self.selected == Some(idx) && !arrow_open && !arrow_resp.hovered()));
+                let row_active = main_on || arrow_on;
                 let main_hov = ui_kit::anim_hover(ui.ctx(), id.with("split_main_hov"), main_on);
                 let main_fill = if row.enabled && main_resp.is_pointer_button_down_on() {
                     pal.pressed
@@ -292,25 +308,45 @@ impl MenuPanel<'_> {
                     ui.painter().rect_filled(main_bg, 4.0, main_fill);
                 }
                 let arrow_hov = ui_kit::anim_hover(ui.ctx(), id.with("split_arrow_hov"), arrow_on);
+                let arrow_idle = if row.enabled {
+                    ui_kit::lerp_color(Color32::TRANSPARENT, pal.header_bg, 0.6)
+                } else {
+                    Color32::TRANSPARENT
+                };
                 let arrow_fill = if row.enabled && arrow_resp.is_pointer_button_down_on() {
                     pal.pressed
                 } else {
-                    ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, arrow_hov)
+                    ui_kit::lerp_color(arrow_idle, pal.hover, arrow_hov)
                 };
-                if arrow_fill != Color32::TRANSPARENT {
-                    ui.painter().rect_filled(arrow_bg, 4.0, arrow_fill);
-                }
-                let div_color = if row.enabled {
-                    ui_kit::lerp_color(pal.card_border, pal.text_muted, 0.25)
+                let arrow_stroke = if arrow_open {
+                    Stroke::new(1.0, pal.accent)
+                } else if arrow_on || main_on {
+                    Stroke::new(1.0, pal.card_border)
                 } else {
+                    Stroke::NONE
+                };
+                if arrow_fill != Color32::TRANSPARENT || arrow_stroke != Stroke::NONE {
+                    ui.painter().rect(
+                        arrow_bg,
+                        4.0,
+                        arrow_fill,
+                        arrow_stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                let div_color = if !row.enabled {
                     pal.card_border
+                } else if row_active {
+                    pal.text_weak
+                } else {
+                    ui_kit::lerp_color(pal.card_border, pal.text_weak, 0.55)
                 };
                 ui.painter().line_segment(
                     [
-                        Pos2::new(divider_x, r.center().y - 7.0),
-                        Pos2::new(divider_x, r.center().y + 7.0),
+                        Pos2::new(divider_x, r.center().y - 8.5),
+                        Pos2::new(divider_x, r.center().y + 8.5),
                     ],
-                    Stroke::new(1.0 / ppp, div_color),
+                    Stroke::new(1.0, div_color),
                 );
                 if let Some(icon) = row.icon {
                     if row.enabled {
@@ -321,7 +357,7 @@ impl MenuPanel<'_> {
                 }
                 let mut label = Rect::from_min_max(
                     Pos2::new(r.left() + inset, r.top()),
-                    Pos2::new(main_bg.right() - 8.0, r.bottom()),
+                    Pos2::new(main_bg.right() - 10.0, r.bottom()),
                 );
                 if !row.shortcut.is_empty() {
                     let hint = ui.painter().text(
@@ -340,11 +376,18 @@ impl MenuPanel<'_> {
                     FontId::proportional(12.0),
                     fg,
                 );
+                let caret_col = if arrow_open {
+                    pal.accent
+                } else if arrow_on {
+                    fg
+                } else {
+                    secondary
+                };
                 let c = arrow_bg.center();
                 if opens_left(self.rect, screen_bounds, child_width(&row.children)) {
-                    ui_kit::caret_left(ui, c, secondary);
+                    ui_kit::caret_left(ui, c, caret_col);
                 } else {
-                    ui_kit::caret_right(ui, c, secondary);
+                    ui_kit::caret_right(ui, c, caret_col);
                 }
                 if ui_kit::is_accesskit_active(ui.ctx()) {
                     let _ = ui.ctx().accesskit_node_builder(main_resp.id, |node| {

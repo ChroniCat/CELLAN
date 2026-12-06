@@ -162,9 +162,7 @@ fn push(app: &SheetApp, c: &crate::ribbon::Ctl, tab: &str, group: &str, out: &mu
         return;
     }
     let icon = c.image.as_deref().and_then(crate::ribbon::ui::icon_of);
-    let shortcut = crate::command::by_action(action)
-        .map(|cmd| cmd.shortcut())
-        .unwrap_or_default();
+    let shortcut = crate::command::shortcut_for_action(action).unwrap_or_default();
     let order = out.len();
     out.push(Entry {
         action: action.to_string(),

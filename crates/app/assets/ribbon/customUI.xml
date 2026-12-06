@@ -46,7 +46,7 @@
             <button id="JoinRoom" label="按地址加入" imageMso="Link" screentip="未通过共享目录打开时，输入对方地址直接加入协作" onAction="JoinRoom" sizeString="96"/>
           </box>
           <button id="FileOnlinePeers" label="在线" size="large" imageMso="Online" screentip="查看当前同时打开此文件的在线用户" onAction="ShowMembers"/>
-          <button id="PromoteHost" label="接任宿主" imageMso="HostTakeover" screentip="宿主已离线：以本机当前文档接管并继续协作会话" onAction="PromoteHost" sizeString="90"/>
+          <button id="PromoteHost" label="接任主持人" imageMso="HostTakeover" screentip="主持人已离线：以本机当前文档接管并继续协作会话" onAction="PromoteHost" sizeString="100"/>
         </group>
         <group id="GroupMore" label="更多">
           <box boxStyle="vertical">
@@ -848,6 +848,88 @@
 
       <!-- ======================================================== 数据 -->
       <tab id="TabData" label="数据" keytip="A">
+        <group id="GroupGetData" label="获取数据">
+          <box boxStyle="vertical" paddingTop="0" gap="2">
+            <button id="ImportCsv" label="导入 CSV/TSV" imageMso="ImportCsv" onAction="ImportCsv" sizeString="108"/>
+            <button id="ImportWorkbook" label="导入工作簿" imageMso="ImportBook" screentip="把另一个 xlsx 的表复制进来" onAction="ImportWorkbook" sizeString="108"/>
+            <button id="LinkSheet" label="从另一张表取数" imageMso="SheetRef" onAction="LinkSheet" sizeString="108"/>
+          </box>
+          <box boxStyle="vertical" paddingTop="0" gap="2">
+            <button id="TextToColumns" label="分列" imageMso="SplitColumns" onAction="TextToColumns" sizeString="110"/>
+            <button id="RefreshImport" label="刷新导入" imageMso="Refresh" onAction="RefreshImport" sizeString="110"/>
+            <button id="DataRefreshPivots" label="刷新全部透视表" imageMso="PivotRefresh" onAction="PivotRefreshAll" sizeString="110" screentip="刷新工作簿内的所有数据透视表 (Ctrl+Alt+F5)"/>
+          </box>
+        </group>
+        <group id="GroupSortFilter" label="排序和筛选">
+          <box boxStyle="vertical" paddingTop="10" gap="6">
+            <button id="SortAscending" label="升序" imageMso="SortAsc" onAction="SortAscending" sizeString="64" keytip="SA"/>
+            <button id="SortDescending" label="降序" imageMso="SortDesc" onAction="SortDescending" sizeString="64" keytip="SD"/>
+          </box>
+          <box boxStyle="vertical" paddingTop="10" gap="6">
+            <toggleButton id="DataFilter" label="筛选" imageMso="Filter" keytip="F" screentip="按当前区域启用筛选" onAction="Filter" sizeString="70"/>
+            <button id="MultiSort" label="排序..." imageMso="SortDialog" onAction="MultiSort" sizeString="70" keytip="SS"/>
+          </box>
+          <box boxStyle="vertical" paddingTop="0" gap="2">
+            <button id="FilterClear" label="清除" imageMso="Eraser" onAction="FilterClear" sizeString="84" keytip="C"/>
+            <button id="FilterReapply" label="重新应用" imageMso="FilterReapply" onAction="FilterReapply" sizeString="84" keytip="Y"/>
+            <button id="FilterAdvanced" label="高级筛选" imageMso="Filter" screentip="按条件区域原地筛选或复制到其他位置（支持唯一记录）" onAction="FilterAdvanced" sizeString="84" keytip="Q"/>
+          </box>
+        </group>
+        <group id="GroupDataTools" label="数据工具">
+          <box boxStyle="vertical" paddingTop="0" gap="2">
+            <button id="RemoveDuplicates" label="删除重复项" imageMso="RemoveDup" onAction="RemoveDuplicates" sizeString="96"/>
+            <button id="HighlightDuplicates" label="高亮重复项" imageMso="HighlightDup" screentip="条件格式高亮选中区域内的重复值" onAction="HighlightDuplicates" sizeString="96"/>
+            <button id="RejectDuplicates" label="拒绝录入重复项" imageMso="RejectDup" screentip="禁止在所选区域输入重复值" onAction="RejectDuplicates" sizeString="110"/>
+          </box>
+          <box boxStyle="vertical" paddingTop="10" gap="6">
+            <splitButton id="DataValidationSplit" sizeString="110" arrowWidth="16">
+              <button id="DataValidationBtn" label="数据验证" imageMso="Validation" onAction="DataValidation" sizeString="94"/>
+              <menu id="DataValidationMenu">
+                <button id="DvMenuOpen" label="数据验证…" imageMso="Validation" onAction="DataValidation"/>
+                <button id="DvMenuCircle" label="圈释无效数据" imageMso="ValidationCircleInvalid" onAction="DvCircleInvalid"/>
+                <button id="DvMenuClearCircle" label="清除无效数据圈释" onAction="DvClearCircles"/>
+                <menuSeparator id="DvMenuSep1"/>
+                <button id="DvMenuClearAll" label="清除所选区域验证" imageMso="Eraser" onAction="DvClearValidation"/>
+              </menu>
+            </splitButton>
+            <button id="MergeSameCells" label="合并相同单元格" imageMso="MergeSame" screentip="纵向自动合并连续相同的单元格" onAction="MergeSameCells" sizeString="110"/>
+          </box>
+          <box boxStyle="vertical" paddingTop="0" gap="2">
+            <button id="FlashFill" label="快速填充" imageMso="Fx" screentip="从示例反推规则并填充" onAction="FlashFill" sizeString="86" keytip="FF"/>
+            <button id="Consolidate" label="合并计算" imageMso="Consolidate" screentip="按行/列标签把多张表汇总" onAction="Consolidate" sizeString="86"/>
+            <button id="CFManager" label="条件格式" imageMso="Cf" onAction="CFManager" sizeString="86"/>
+          </box>
+        </group>
+        <group id="GroupWpsData" label="财务与批处理">
+          <menu id="WpsDataMenu" label="多表与批处理" imageMso="Table" size="large" screentip="合并/拆分多表、对账、工作表批量管理、文本与数值批处理及单元格图片">
+            <button id="MergeTables" label="合并多表…" onAction="MergeTables"/>
+            <button id="SplitTable" label="按列拆分…" onAction="SplitTable"/>
+            <button id="ReconcileTables" label="两表对账…" onAction="ReconcileTables"/>
+            <button id="SheetDirectory" label="生成超链接目录" onAction="SheetDirectory"/>
+            <button id="ManageWorksheets" label="批量管理工作表…" onAction="ManageWorksheets"/>
+            <menuSeparator id="WpsDataSepTrim"/>
+            <button id="TrimSpaces" label="去除首尾空格" screentip="批量去除所选单元格文本的首尾空白（不修改公式、数字与动态数组溢出尾格）" onAction="TrimSpaces"/>
+            <button id="SelectionUppercase" label="文本转为大写" screentip="将选区中的文本转为大写，保留公式和数值" onAction="SelectionUppercase"/>
+            <button id="SelectionLowercase" label="文本转为小写" screentip="将选区中的文本转为小写，保留公式和数值" onAction="SelectionLowercase"/>
+            <menuSeparator id="WpsDataSepSelectionNumbers"/>
+            <button id="SelectionMultiply" label="选中数值乘以…" screentip="输入乘数，批量修改选区中直接输入的数值" onAction="SelectionMultiply"/>
+            <button id="SelectionDivide" label="选中数值除以…" screentip="输入非零除数，批量修改选区中直接输入的数值" onAction="SelectionDivide"/>
+            <button id="SelectionNumberFormat" label="设置小数位和千分位…" screentip="设置数字的显示格式，不改变实际数值" onAction="SelectionNumberFormat"/>
+            <menuSeparator id="WpsDataSepImage"/>
+            <button id="InsertCellImage" label="嵌入本地图片到单元格…" onAction="InsertCellImage"/>
+            <button id="LoadImageLinks" label="允许本工作簿加载 IMAGE 网络图片" onAction="LoadImageLinks"/>
+          </menu>
+          <menu id="WpsFinanceMenu" label="财务与脱敏" imageMso="Currency" size="large" screentip="人民币大写、身份证提取与校验、手机号与银行卡号脱敏">
+            <button id="RmbText" label="金额转人民币大写文本" onAction="RmbText"/>
+            <menuSeparator id="WpsFinanceSepId"/>
+            <button id="IdBirthday" label="身份证提取出生日期" onAction="IdBirthday"/>
+            <button id="IdSex" label="身份证提取性别" onAction="IdSex"/>
+            <button id="IdCheck" label="校验身份证" onAction="IdCheck"/>
+            <menuSeparator id="WpsFinanceSepMask"/>
+            <button id="MaskPhone" label="手机号脱敏" onAction="MaskPhone"/>
+            <button id="MaskCard" label="银行卡号脱敏" onAction="MaskCard"/>
+          </menu>
+        </group>
         <group id="GroupWhatIf" label="模拟分析">
           <box boxStyle="vertical" paddingTop="10" gap="6">
             <button id="Solver" label="规划求解" imageMso="GoalSeek" screentip="在线性约束下求目标单元格的最优值" onAction="Solver" sizeString="98"/>
@@ -874,83 +956,6 @@
             <button id="HideDetail" label="隐藏明细" imageMso="HideDetail" onAction="HideDetail" sizeString="84"/>
             <button id="ShowDetail" label="显示明细" imageMso="ShowDetail" onAction="ShowDetail" sizeString="84"/>
             <button id="OutlineAuto" label="自动分级" imageMso="OutlineLevels" screentip="按表内 SUBTOTAL/SUM 汇总自动生成分级" onAction="OutlineAuto" sizeString="84"/>
-          </box>
-        </group>
-        <group id="GroupGetData" label="获取数据">
-          <box boxStyle="vertical" paddingTop="0" gap="2">
-            <button id="ImportCsv" label="导入 CSV/TSV" imageMso="ImportCsv" onAction="ImportCsv" sizeString="108"/>
-            <button id="ImportWorkbook" label="导入工作簿" imageMso="ImportBook" screentip="把另一个 xlsx 的表复制进来" onAction="ImportWorkbook" sizeString="108"/>
-            <button id="LinkSheet" label="从另一张表取数" imageMso="SheetRef" onAction="LinkSheet" sizeString="108"/>
-          </box>
-          <box boxStyle="vertical" paddingTop="0" gap="2">
-            <button id="TextToColumns" label="分列" imageMso="SplitColumns" onAction="TextToColumns" sizeString="110"/>
-            <button id="RefreshImport" label="刷新导入" imageMso="Refresh" onAction="RefreshImport" sizeString="110"/>
-            <button id="DataRefreshPivots" label="刷新全部透视表" imageMso="PivotRefresh" onAction="PivotRefreshAll" sizeString="110" screentip="刷新工作簿内的所有数据透视表 (Ctrl+Alt+F5)"/>
-          </box>
-        </group>
-        <group id="GroupSortFilter" label="排序和筛选">
-          <box boxStyle="vertical" paddingTop="10" gap="6">
-            <button id="SortAscending" label="升序" imageMso="SortAsc" onAction="SortAscending" sizeString="74" keytip="SA"/>
-            <button id="SortDescending" label="降序" imageMso="SortDesc" onAction="SortDescending" sizeString="74" keytip="SD"/>
-          </box>
-          <box boxStyle="vertical" paddingTop="10" gap="6">
-            <toggleButton id="DataFilter" label="筛选" imageMso="Filter" keytip="F" screentip="按当前区域启用筛选" onAction="Filter" sizeString="78"/>
-            <button id="MultiSort" label="排序..." imageMso="SortDialog" onAction="MultiSort" sizeString="78" keytip="SS"/>
-          </box>
-          <box boxStyle="vertical" paddingTop="0" gap="2">
-            <button id="FilterClear" label="清除" imageMso="Eraser" onAction="FilterClear" sizeString="84" keytip="C"/>
-            <button id="FilterReapply" label="重新应用" imageMso="FilterReapply" onAction="FilterReapply" sizeString="84" keytip="Y"/>
-            <button id="FilterAdvanced" label="高级筛选" imageMso="Filter" screentip="按条件区域原地筛选或复制到其他位置（支持唯一记录）" onAction="FilterAdvanced" sizeString="84" keytip="Q"/>
-          </box>
-        </group>
-        <group id="GroupWpsData" label="财务与行政">
-          <menu id="WpsDataMenu" label="表格工具" imageMso="Validation" size="large">
-            <button id="InsertCellImage" label="嵌入本地图片到单元格…" onAction="InsertCellImage"/>
-            <button id="LoadImageLinks" label="允许本工作簿加载 IMAGE 网络图片" onAction="LoadImageLinks"/>
-            <button id="MergeTables" label="合并多表…" onAction="MergeTables"/>
-            <button id="SplitTable" label="按列拆分…" onAction="SplitTable"/>
-            <button id="ReconcileTables" label="两表对账…" onAction="ReconcileTables"/>
-            <button id="SheetDirectory" label="生成超链接目录" onAction="SheetDirectory"/>
-            <button id="ManageWorksheets" label="批量管理工作表…" onAction="ManageWorksheets"/>
-            <button id="RmbText" label="金额转人民币大写文本" onAction="RmbText"/>
-            <button id="IdBirthday" label="身份证提取出生日期" onAction="IdBirthday"/>
-            <button id="IdSex" label="身份证提取性别" onAction="IdSex"/>
-            <button id="IdCheck" label="校验身份证" onAction="IdCheck"/>
-            <button id="MaskPhone" label="手机号脱敏" onAction="MaskPhone"/>
-            <button id="MaskCard" label="银行卡号脱敏" onAction="MaskCard"/>
-            <menuSeparator id="WpsDataSepTrim"/>
-            <button id="TrimSpaces" label="去除首尾空格" screentip="批量去除所选单元格文本的首尾空白（不修改公式、数字与动态数组溢出尾格）" onAction="TrimSpaces"/>
-            <button id="SelectionUppercase" label="文本转为大写" screentip="将选区中的文本转为大写，保留公式和数值" onAction="SelectionUppercase"/>
-            <button id="SelectionLowercase" label="文本转为小写" screentip="将选区中的文本转为小写，保留公式和数值" onAction="SelectionLowercase"/>
-            <menuSeparator id="WpsDataSepSelectionNumbers"/>
-            <button id="SelectionMultiply" label="选中数值乘以…" screentip="输入乘数，批量修改选区中直接输入的数值" onAction="SelectionMultiply"/>
-            <button id="SelectionDivide" label="选中数值除以…" screentip="输入非零除数，批量修改选区中直接输入的数值" onAction="SelectionDivide"/>
-            <button id="SelectionNumberFormat" label="设置小数位和千分位…" screentip="设置数字的显示格式，不改变实际数值" onAction="SelectionNumberFormat"/>
-          </menu>
-        </group>
-        <group id="GroupDataTools" label="数据工具">
-          <box boxStyle="vertical" paddingTop="0" gap="2">
-            <button id="RemoveDuplicates" label="删除重复项" imageMso="RemoveDup" onAction="RemoveDuplicates" sizeString="96"/>
-            <button id="HighlightDuplicates" label="高亮重复项" imageMso="HighlightDup" screentip="条件格式高亮选中区域内的重复值" onAction="HighlightDuplicates" sizeString="96"/>
-            <button id="RejectDuplicates" label="拒绝录入重复项" imageMso="RejectDup" screentip="禁止在所选区域输入重复值" onAction="RejectDuplicates" sizeString="110"/>
-          </box>
-          <box boxStyle="vertical" paddingTop="10" gap="6">
-            <splitButton id="DataValidationSplit" sizeString="110" arrowWidth="16">
-              <button id="DataValidationBtn" label="数据验证" imageMso="Validation" onAction="DataValidation" sizeString="94"/>
-              <menu id="DataValidationMenu">
-                <button id="DvMenuOpen" label="数据验证…" imageMso="Validation" onAction="DataValidation"/>
-                <button id="DvMenuCircle" label="圈释无效数据" imageMso="ValidationCircleInvalid" onAction="DvCircleInvalid"/>
-                <button id="DvMenuClearCircle" label="清除无效数据圈释" onAction="DvClearCircles"/>
-                <menuSeparator id="DvMenuSep1"/>
-                <button id="DvMenuClearAll" label="清除所选区域验证" imageMso="Eraser" onAction="DvClearValidation"/>
-              </menu>
-            </splitButton>
-            <button id="MergeSameCells" label="合并相同单元格" imageMso="MergeSame" screentip="纵向自动合并连续相同的单元格" onAction="MergeSameCells" sizeString="110"/>
-          </box>
-          <box boxStyle="vertical" paddingTop="0" gap="2">
-            <button id="FlashFill" label="快速填充" imageMso="Fx" screentip="从示例反推规则并填充" onAction="FlashFill" sizeString="86" keytip="FF"/>
-            <button id="Consolidate" label="合并计算" imageMso="Consolidate" screentip="按行/列标签把多张表汇总" onAction="Consolidate" sizeString="86"/>
-            <button id="CFManager" label="条件格式" imageMso="Cf" onAction="CFManager" sizeString="86"/>
           </box>
         </group>
         <group id="GroupDataLinks" label="链接">
@@ -998,8 +1003,8 @@
         <group id="GroupProtect" label="保护">
           <button id="ProtectSheet" label="保护工作表" size="large" imageMso="Lock" onAction="ProtectSheet"/>
         </group>
-        <group id="GroupChanges" label="修订">
-          <button id="ReviewTrackChanges" label="修订与审计" size="large" imageMso="Revision" screentip="查看单元格修改轨迹、签名链验证与撤回变更" onAction="TrackChanges" keytip="G"/>
+        <group id="GroupChanges" label="编辑审计">
+          <button id="ReviewTrackChanges" label="编辑审计" size="large" imageMso="Revision" screentip="查看单元格编辑审计记录、防篡改校验与撤回变更" onAction="TrackChanges" keytip="G"/>
         </group>
         <group id="GroupReviewShare" label="共享">
           <button id="ReviewShare" label="共享" size="large" imageMso="Share" onAction="Share"/>
@@ -1077,8 +1082,8 @@
             <toggleButton id="PageBreakPreview" label="分页预览" imageMso="PageBreak" screentip="显示分页符和页码" onAction="PageBreakPreview" sizeString="96" keytip="I"/>
           </box>
         </group>
-        <group id="GroupViewChanges" label="修订">
-          <button id="ViewTrackChanges" label="修订记录" size="large" imageMso="Revision" onAction="TrackChanges"/>
+        <group id="GroupViewChanges" label="编辑审计">
+          <button id="ViewTrackChanges" label="编辑审计" size="large" imageMso="Revision" onAction="TrackChanges"/>
         </group>
       </tab>
 
