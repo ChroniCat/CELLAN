@@ -509,7 +509,7 @@ impl SheetApp {
                         // Row 1: 字体(74) + 字号(40) + A+(21) + A-(21) + B(22) + I(22) + U(22) = 222 + 12 = 234
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
-                            let flabel = if cur.font.is_empty() { "默认" } else { cur.font.as_str() };
+                            let flabel = if cur.font.is_empty() { "思源黑体" } else { cur.font.as_str() };
                             let (fr, fresp) = ui.allocate_exact_size(Vec2::new(74.0, 22.0), Sense::click());
                             let f_hov = ui_kit::anim_hover(ui.ctx(), fresp.id.with("hov"), fresp.hovered() || pop_mode == 1);
                             ui.painter().rect(
@@ -647,7 +647,7 @@ impl SheetApp {
                                 .show(ui, |ui| {
                                 if pop_mode == 1 {
                                     for name in sheetcore::style::FONT_CHOICES {
-                                        let lbl = if name.is_empty() { "默认" } else { *name };
+                                        let lbl = if name.is_empty() { "默认（思源黑体）" } else { *name };
                                         if ui_kit::popup_item(ui, lbl, true, pop_w - 8.0).clicked() {
                                             set_font = Some((*name).to_string());
                                             pop_mode = 0;

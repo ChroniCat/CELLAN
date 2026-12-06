@@ -4990,13 +4990,27 @@ impl SheetApp {
         );
     }
 
-    /// UI-22：Ctrl+Q 命令搜索（数据来自 ribbon 控件，执行走同一 ribbon_action）。
+    /// UI-22：Ctrl+Q / Alt+Q 命令搜索（数据来自 ribbon 控件，执行走同一 ribbon_action）。
     fn command_palette(&mut self, ctx: &egui::Context) {
-        let shortcut = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Q));
+        let shortcut = ctx.input(|i| {
+            let ctrl_q = (i.modifiers.ctrl || i.modifiers.command)
+                && !i.modifiers.alt
+                && !i.modifiers.shift
+                && i.key_pressed(Key::Q);
+            let alt_q = i.modifiers.alt
+                && !i.modifiers.ctrl
+                && !i.modifiers.command
+                && !i.modifiers.shift
+                && i.key_pressed(Key::Q);
+            ctrl_q || alt_q
+        });
         if shortcut {
             self.chrome.palette_open = true;
             self.chrome.palette_q.clear();
             self.chrome.palette_idx = 0;
+            self.chrome.keytips = false;
+            self.chrome.keytip_tab = None;
+            self.chrome.keytip_prefix.clear();
         }
         if !self.chrome.palette_open {
             return;
@@ -11173,6 +11187,7 @@ impl SheetApp {
             is_native_pivot,
             is_ext_pivot: !is_native_pivot && self.external_pivot_at(self.sel).is_some(),
             pivot_sidebar_open: self.pivot_ui.desktop_sidebar_open(),
+            audit_active: self.doc.audit.audit_state.tracking_active(&self.wb),
         };
         let native_rows = is_native_pivot.then(|| self.pivot_ctx_menu_rows());
         ctx_menu_ops::build_cell_ctx_menu_rows(&input, native_rows)
