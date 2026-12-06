@@ -148,7 +148,7 @@ const CHART_CATEGORIES: &[(&str, &[ChartKind])] = &[
         ],
     ),
     (
-        "财务/组合",
+        "组合/瀑布",
         &[ChartKind::Combo, ChartKind::Waterfall, ChartKind::Funnel],
     ),
     (

@@ -325,7 +325,7 @@ pub fn reconcile(
             fields.entry(name).or_insert((None, None)).1 = Some(c);
         }
     }
-    let mut out = Sheet::new("对账差异");
+    let mut out = Sheet::new("核对差异");
     for (c, title) in [
         "主键",
         "核对结果",

@@ -307,7 +307,7 @@ impl SheetApp {
                     &mut styles,
                 )?;
                 self.wb.styles = styles;
-                self.add_tool_sheets(vec![report], "已生成对账差异")
+                self.add_tool_sheets(vec![report], "已生成核对差异")
             }
             "ManageWorksheets" => {
                 ensure!(self.can_change_sheets(), "{}", self.status);
@@ -380,7 +380,7 @@ impl SheetApp {
         let title = match d.action.as_str() {
             "MergeTables" => "合并多表",
             "SplitTable" => "按列拆分",
-            "ReconcileTables" => "两表对账",
+            "ReconcileTables" => "两表核对",
             _ => "批量工作表管理",
         };
         let visible: Vec<_> = self

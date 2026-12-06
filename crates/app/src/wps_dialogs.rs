@@ -172,14 +172,14 @@ fn format_category_desc(cat: u8) -> &'static str {
         0 => "常规单元格格式不包含任何特定的数字格式，按输入内容原样显示。",
         1 => "用于一般数字显示，可自定义小数位数、千分位分隔符及负数样式。",
         2 => "用于表示一般货币数值，支持 160+ 种全球 ISO 4217 币种与负数格式。",
-        3 => "对一列数值的货币符号和小数点自动垂直对齐，适合财务凭证与报表。",
+        3 => "对一列数值的货币符号和小数点自动垂直对齐，适合金额明细与统计报表。",
         4 => "将日期序列值显示为指定的年、月、日日期文本。",
         5 => "将小数时间序列值显示为时、分、秒时间文本。",
         6 => "将单元格数值乘以 100 并附加百分号 (%) 显示。",
         7 => "将小数按指定分母位数近似显示为分数形式。",
         8 => "以科学计数指数形式（如 1.23E+05）显示极大或极小数值。",
         9 => "在文本单元格格式中，数字也将严格作为纯文本原样保存与显示（@）。",
-        10 => "内置中文财务特色格式，支持人民币大写及中文大小写数字。",
+        10 => "内置中文特色数字格式，支持人民币大写及中文大小写数字。",
         _ => "按自定义数字格式代码规则分别定制正数、负数、零值与文本的显示方式。",
     }
 }
@@ -1210,7 +1210,7 @@ impl SheetApp {
                                         ui.label(egui::RichText::new("在文本单元格格式中，数字作为文本处理（@）。").size(ui_kit::T_BODY).color(pal.text_weak));
                                     }
                                     10 => {
-                                        ui.label(egui::RichText::new("中文特色财务与数字格式：").size(ui_kit::T_BODY).color(pal.text_weak));
+                                        ui.label(egui::RichText::new("中文特色数字格式：").size(ui_kit::T_BODY).color(pal.text_weak));
                                         for (lbl, code) in [
                                             ("人民币大写（壹万贰仟叁佰元整）", "[DBNum2][$¥-804]#,##0.00"),
                                             ("中文大写数字（壹万贰仟叁佰）", "[DBNum2]G/通用格式"),
@@ -1455,7 +1455,7 @@ impl SheetApp {
                             Color32::from_rgb(st.color[0], st.color[1], st.color[2])
                         };
                         let sample_size = st.size.clamp(11.0, 22.0);
-                        let mut sample_rt = egui::RichText::new("AaBbCc 1234 财务示例")
+                        let mut sample_rt = egui::RichText::new("AaBbCc 1234 中文示例")
                             .size(sample_size)
                             .color(sample_fg);
                         if st.bold {

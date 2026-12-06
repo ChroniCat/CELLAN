@@ -1352,10 +1352,23 @@ fn home_page_clean_minimal_layout_without_subtitle_sidecards_or_preset_templates
         "部门经营预算",
         "项目里程碑排期",
         "精选模板",
+        "常用财务模板",
+        "常用模板",
+        "科目余额表",
+        "利润表",
+        "现金流量表",
+        "固定资产折旧台账",
     ] {
         assert!(
             !joined.contains(removed),
             "主页不应再渲染已删除文案 `{removed}`，实际文本：\n{joined}"
+        );
+    }
+    for tpl in templates::ALL.iter().skip(1) {
+        assert!(
+            !joined.contains(tpl.name),
+            "主页应保持极简，不应再展开模板快捷条 `{}`，实际文本：\n{joined}",
+            tpl.name
         );
     }
 
@@ -1390,7 +1403,7 @@ fn home_page_clean_minimal_layout_without_subtitle_sidecards_or_preset_templates
         joined2.contains("report_8.xlsx"),
         "900p 高度下最近打开卡片应自适应铺满并显示第 8 条记录，实际：\n{joined2}"
     );
-    // 主页保持极简（只展示『空白工作簿』+『打开本地文件』），后台「新建」内置 1 个空白 + 6 套财务模板
+    // 主页保持极简（只展示快捷入口卡片 + 最近打开），后台「新建」内置 1 个空白 + 6 套通用模板
     assert_eq!(templates::ALL.len(), 7);
     assert_eq!(templates::ALL[0].name, "空白工作簿");
 }

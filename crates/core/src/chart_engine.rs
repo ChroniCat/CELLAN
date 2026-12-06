@@ -1823,13 +1823,13 @@ pub fn analyze_selection(
         });
     }
 
-    // 财务正负增减 / 含总计关键词 → 瀑布图
+    // 正负增减 / 含总计关键词 → 瀑布图
     if numeric_series_count == 1 && (has_negative || has_total_keyword) && data_rows >= 3 && data_rows <= 24 {
         recs.push(ChartRecommendation {
             kind: ChartKind::Waterfall,
-            title: "财务损益瀑布图".into(),
+            title: "增减瀑布图".into(),
             reason: "检测到正负变动或总计项，瀑布桥图可清晰拆解增减贡献".into(),
-            badge: "财务利器",
+            badge: "增减拆解",
             score: 95,
         });
     }
