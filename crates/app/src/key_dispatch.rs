@@ -111,6 +111,7 @@ pub(crate) enum PreModalAction {
     FindNext { backwards: bool },
     RecalcSheet,
     RecalcAll,
+    OpenProof,
     OpenNoteEditor,
     AddSheet,
     OpenCellContextMenu,
@@ -175,6 +176,15 @@ pub(crate) fn classify_pre_modal(
         } else {
             PreModalAction::RecalcAll
         }
+    } else if !ctx.editing
+        && !ctx.dialog_modal
+        && !ctx.wants_keyboard_input
+        && !m.shift
+        && !m.command
+        && !m.alt
+        && snap.key_pressed(Key::F7)
+    {
+        PreModalAction::OpenProof
     } else if !ctx.editing
         && !ctx.dialog_modal
         && !ctx.wants_keyboard_input
@@ -1260,5 +1270,35 @@ mod tests {
             ..KeyDispatchContext::default()
         };
         assert!(!is_toggle_ai_shortcut(&modal_ctx, &snap));
+    }
+
+    #[test]
+    fn f7_opens_proof_only_when_unmodified_and_idle() {
+        let f7 = snap_key(egui::Modifiers::NONE, Key::F7);
+        assert_eq!(
+            classify_pre_modal(&KeyDispatchContext::default(), &f7).action,
+            PreModalAction::OpenProof
+        );
+        let editing = KeyDispatchContext {
+            editing: true,
+            ..KeyDispatchContext::default()
+        };
+        assert_eq!(
+            classify_pre_modal(&editing, &f7).action,
+            PreModalAction::Continue
+        );
+        let modal = KeyDispatchContext {
+            dialog_modal: true,
+            ..KeyDispatchContext::default()
+        };
+        assert_eq!(
+            classify_pre_modal(&modal, &f7).action,
+            PreModalAction::Continue
+        );
+        let shift_f7 = snap_key(egui::Modifiers::SHIFT, Key::F7);
+        assert_eq!(
+            classify_pre_modal(&KeyDispatchContext::default(), &shift_f7).action,
+            PreModalAction::Continue
+        );
     }
 }

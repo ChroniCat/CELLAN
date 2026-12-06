@@ -2,6 +2,7 @@ use super::*;
 
 type CellRect = (u32, u32, u32, u32);
 const DIFF_SAMPLE: usize = 512;
+pub(super) const AUTO_BULK_OVERWRITE_THRESHOLD: usize = 50;
 
 pub(super) fn data_bounds(
     sheet: &sheetcore::model::Sheet,
@@ -207,6 +208,7 @@ impl SheetApp {
                             .and_then(JsonValue::as_str)
                             .is_some_and(python_code_may_export_disk)
                 }
+                "set_cells" | "fill_formula_range" => self.ai_call_bulk_overwrites_existing(call),
                 "data_operation" => matches!(
                     call.arguments.get("op").and_then(JsonValue::as_str),
                     Some("clear_contents" | "deduplicate")
@@ -226,6 +228,60 @@ impl SheetApp {
         }
     }
 
+    fn ai_call_bulk_overwrites_existing(&self, call: &ToolCallSpec) -> bool {
+        let requested_sheet = call.arguments.get("sheet").and_then(JsonValue::as_str);
+        let Some(index) = self.resolve_sheet_index(requested_sheet) else {
+            return false;
+        };
+        let sheet = self.wb.sheet(index);
+        match call.name.as_str() {
+            "set_cells" => {
+                let Some(edits) = call.arguments.get("edits").and_then(JsonValue::as_array) else {
+                    return false;
+                };
+                if edits.len() < AUTO_BULK_OVERWRITE_THRESHOLD {
+                    return false;
+                }
+                let mut overwritten = BTreeSet::new();
+                for edit in edits {
+                    let Ok(parsed) = ParsedEdit::parse(edit) else {
+                        continue;
+                    };
+                    if parsed.cell.is_some()
+                        && sheet
+                            .get(parsed.row, parsed.col)
+                            .is_some_and(|cell| !cell.is_blank())
+                    {
+                        overwritten.insert((parsed.row, parsed.col));
+                        if overwritten.len() >= AUTO_BULK_OVERWRITE_THRESHOLD {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            "fill_formula_range" => {
+                let Some(range) = call.arguments.get("range").and_then(JsonValue::as_str) else {
+                    return false;
+                };
+                let Some(rect) = checked_ai_range(range) else {
+                    return false;
+                };
+                let mut count = 0usize;
+                for (_, cell) in sheetcore::sync::iter_sheet_rect(sheet, rect) {
+                    if !cell.is_blank() {
+                        count += 1;
+                        if count >= AUTO_BULK_OVERWRITE_THRESHOLD {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     /// Returns `true` when the currently pending AI confirmation represents a high-risk action
     /// (Python disk export, clearing sheet contents, deleting rows/columns/objects/comments, or
     /// bulk destructive overwrites of existing data).
@@ -239,7 +295,7 @@ impl SheetApp {
                 .iter()
                 .filter(|(_, _, old, _)| !old.is_empty())
                 .count()
-                >= 50
+                >= AUTO_BULK_OVERWRITE_THRESHOLD
         });
         if bulk_overwrite {
             return true;
@@ -428,13 +484,16 @@ impl SheetApp {
                 }
                 let cells = overwritten
                     .iter()
+                    .take(12)
                     .map(|&(r, c)| cell_name(r, c))
                     .collect::<Vec<_>>()
                     .join("、");
                 format!(
-                    "覆盖「{}」中已有内容的 {} 个单元格：{cells}",
+                    "覆盖「{}」中已有内容的 {} 个单元格：{}{}",
                     sheet.name,
-                    overwritten.len()
+                    overwritten.len(),
+                    cells,
+                    if overwritten.len() > 12 { "…" } else { "" }
                 )
             }
             "manage_comments" => {

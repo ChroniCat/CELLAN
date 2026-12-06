@@ -67,8 +67,8 @@ impl AiExecutionMode {
     pub const fn short_tip(self) -> &'static str {
         match self {
             Self::Confirm => "手动确认：覆盖单元格、格式/结构修改与 Python 脚本执行前逐项确认",
-            Self::Auto => "自动模式：表内写入、排版与不写外盘的 Python 自动执行（均支持一键撤销）；仅清空/去重/删除或向 /output 外盘导出前确认",
-            Self::Turbo => "高风险 · 极速模式（仅本次会话）：删除行列、清空内容、去重及导出文件等高风险操作都将跳过确认直接执行（重启后自动恢复为自动模式）",
+            Self::Auto => "自动模式：常规表内写入、排版与不写外盘的 Python 自动执行（均支持一键撤销）；批量覆盖已有数据（≥50 格）、清空/去重/删除或向 /output 外盘导出前确认",
+            Self::Turbo => "高风险 · 极速模式（仅本次会话）：删除行列、清空内容、去重、批量覆盖及导出文件等高风险操作都将跳过确认直接执行（重启后自动恢复已保存的安全模式）",
         }
     }
 
@@ -209,7 +209,7 @@ impl AiConfig {
                 _ => {}
             }
         }
-        if legacy_key && let Err(error) = cfg.save_if_current(path, Some(&txt)) {
+        if legacy_key && let Err(error) = cfg.save_if_current(path, Some(&txt), cfg.execution_mode) {
             // A failed migration leaves the original file readable for the next launch.
             return (cfg, format!("旧配置的密钥尚未加密保存：{error}"));
         }
@@ -228,10 +228,23 @@ impl AiConfig {
     }
 
     pub fn try_save_to(&self, path: &Path) -> Result<(), String> {
-        self.save_if_current(path, None)
+        self.save_if_current(path, None, self.execution_mode)
     }
 
-    fn save_if_current(&self, path: &Path, legacy: Option<&str>) -> Result<(), String> {
+    pub fn try_save_to_with_persisted_mode(
+        &self,
+        path: &Path,
+        persisted_mode: AiExecutionMode,
+    ) -> Result<(), String> {
+        self.save_if_current(path, None, persisted_mode)
+    }
+
+    fn save_if_current(
+        &self,
+        path: &Path,
+        legacy: Option<&str>,
+        persisted_mode: AiExecutionMode,
+    ) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败：{e}"))?;
         }
@@ -286,7 +299,7 @@ impl AiConfig {
                 clean_line(&self.model),
                 clean_line(&self.trusted_lan_endpoint),
                 u8::from(self.confirm_blank_writes),
-                self.execution_mode.persisted_mode().as_str(),
+                persisted_mode.persisted_mode().as_str(),
                 u8::from(self.native_tools),
                 u8::from(self.allow_unframed_text),
             )
@@ -325,6 +338,16 @@ impl AiConfig {
             return Err("无法定位配置目录".into());
         };
         self.try_save_to(&p)
+    }
+
+    pub fn try_save_with_persisted_mode(
+        &self,
+        persisted_mode: AiExecutionMode,
+    ) -> Result<(), String> {
+        let Some(p) = config_path() else {
+            return Err("无法定位配置目录".into());
+        };
+        self.try_save_to_with_persisted_mode(&p, persisted_mode)
     }
 
     pub fn save(&self) {

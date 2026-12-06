@@ -1440,6 +1440,7 @@ pub fn group(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) ->
 }
 
 /// 分组的“对话框启动器”：与底部组名水平居中对齐，离右分隔线与底边线均留出充足边距
+#[allow(dead_code)]
 pub fn launcher_at(ui: &mut egui::Ui, group_rect: Rect, id: &str) -> bool {
     launcher_at_tip(ui, group_rect, id, "")
 }
@@ -1491,9 +1492,20 @@ pub fn launcher_at_tip(ui: &mut egui::Ui, group_rect: Rect, id: &str, tip: &str)
 }
 
 /// 带对话框启动器的分组
+#[allow(dead_code)]
 pub fn group_l(ui: &mut egui::Ui, title: &str, id: &str, add: impl FnOnce(&mut egui::Ui)) -> bool {
+    group_l_tip(ui, title, id, "", add)
+}
+
+pub fn group_l_tip(
+    ui: &mut egui::Ui,
+    title: &str,
+    id: &str,
+    tip: &str,
+    add: impl FnOnce(&mut egui::Ui),
+) -> bool {
     let r = group(ui, title, add);
-    launcher_at(ui, r, id)
+    launcher_at_tip(ui, r, id, tip)
 }
 pub fn big_sized(ui: &mut egui::Ui, icon: Icon, label: &str, size: Vec2) -> Response {
     let pal = crate::theme::palette();

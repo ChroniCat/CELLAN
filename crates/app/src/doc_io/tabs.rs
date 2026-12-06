@@ -553,11 +553,77 @@ pub(crate) fn restart_for_update_now<H: DocIoHost>(host: &mut H, ctx: &egui::Con
     }
 }
 
+pub(crate) fn rollback_to_prev_now<H: DocIoHost>(
+    host: &mut H,
+    ctx: &egui::Context,
+) -> Result<(), String> {
+    if !can_manual_restart_after_update(host) {
+        return Err("请先保存未保存的工作簿并结束正在进行的任务后再回滚".into());
+    }
+    let manifest = update::rollback_in_place()?;
+    let saved_session = save_restart_session(host);
+    let reopen_path = if saved_session {
+        None
+    } else {
+        host.io_ref().0.wb.path.clone()
+    };
+    match update::spawn_restarted_after_rollback(reopen_path.as_deref()) {
+        Ok(()) => {
+            host.io_mut().0.doc.collab.pending_exit_reason =
+                Some(crate::collab_outbox::SessionExitReason::CloseWindow);
+            host.detach_session_for_navigation();
+            {
+                let (c, _) = host.io_mut();
+                for tab in &mut c.workspace.tabs {
+                    if let TabSlot::Parked(doc) = tab {
+                        doc.state.collab.pending_exit_reason =
+                            Some(crate::collab_outbox::SessionExitReason::CloseWindow);
+                        H::stop_parked_doc_session(doc);
+                        if let Some(report) = doc.state.collab.last_exit_report.take() {
+                            c.doc.collab.last_exit_report = Some(report);
+                        }
+                    }
+                }
+                *c.status = format!("已回滚至 CELLAN v{}，正在重启…", manifest.version);
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            Ok(())
+        }
+        Err(e) => Err(format!(
+            "已将程序替换为上一版本 v{}，但自动重启失败（{e}），请手动关闭并重新打开 CELLAN。",
+            manifest.version
+        )),
+    }
+}
+
 pub(crate) fn trigger_restart_into_updated_exe<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
     if !safe_to_restart_after_update(host) {
         return;
     }
     restart_for_update_now(host, ctx);
+}
+
+/// 清理超过 24 小时的孤立宏执行临时副本（`%TEMP%\sc_macro_run_*`），避免残留又不误删当次结果。
+pub(crate) fn cleanup_stale_macro_temp_files() {
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(24 * 3600))
+        .unwrap_or(std::time::UNIX_EPOCH);
+    let Ok(rd) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("sc_macro_run_") {
+            continue;
+        }
+        let is_stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t < cutoff);
+        if is_stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// 启动后后台静默检查一次更新（绝不阻塞首帧、离线静默不报错）并轮询更新任务结果。
@@ -571,6 +637,7 @@ pub(crate) fn update_probe<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                 std::thread::spawn(|| {
                     update::cleanup_old_exe();
                     sheetcore::xlsx::cleanup_stale_workbook_temp_dirs();
+                    cleanup_stale_macro_temp_files();
                 });
                 if force_probe
                     || !update::candidate_http_urls().is_empty()

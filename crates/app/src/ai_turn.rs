@@ -1928,6 +1928,16 @@ impl SheetApp {
     /// 手动与自动模式持久化写入 `ai.ini`；极速模式仅在当前会话内生效（不持久化到磁盘），
     /// 并在当前存在待确认操作且新模式允许自动放行时立即批准继续执行。
     pub(crate) fn set_ai_execution_mode(&mut self, mode: AiExecutionMode, ctx: &egui::Context) {
+        self.set_ai_execution_mode_with_persist(mode, true, ctx);
+    }
+
+    /// 切换 AI 执行模式；`persist == false` 时仅对当前会话生效，不改写 `ai.ini` 或已保存的默认模式。
+    pub(crate) fn set_ai_execution_mode_with_persist(
+        &mut self,
+        mode: AiExecutionMode,
+        persist: bool,
+        ctx: &egui::Context,
+    ) {
         let changed = self.ai.cfg.execution_mode != mode;
         self.ai.pending_turbo_confirm = None;
         self.ai.cfg.execution_mode = mode;
@@ -1935,8 +1945,11 @@ impl SheetApp {
         if let Some(turn) = self.ai.active_round.as_mut() {
             turn.cfg.execution_mode = mode;
         }
-        if changed && mode != AiExecutionMode::Turbo {
-            self.ai.cfg.save();
+        if persist && mode != AiExecutionMode::Turbo {
+            self.ai.persisted_exec_mode = mode;
+            if changed {
+                self.ai.cfg.save();
+            }
         }
         if self.ai.confirmation_label.is_some() {
             let can_auto_approve = self
@@ -1951,10 +1964,15 @@ impl SheetApp {
             }
         }
         if changed && !self.ai.busy {
-            self.ai.status_hint = match mode {
-                AiExecutionMode::Confirm => "已切换至手动模式",
-                AiExecutionMode::Auto => "已切换至自动模式",
-                AiExecutionMode::Turbo => "已启用极速模式（仅本次会话，高风险操作将免确认执行）",
+            self.ai.status_hint = match (mode, persist) {
+                (AiExecutionMode::Confirm, _) => "已切换至手动模式",
+                (AiExecutionMode::Auto, true) => "已切换至自动模式",
+                (AiExecutionMode::Auto, false) => {
+                    "已切换为本次会话自动模式（重启后恢复已保存模式）"
+                }
+                (AiExecutionMode::Turbo, _) => {
+                    "已启用极速模式（仅本次会话，高风险操作将免确认执行）"
+                }
             }
             .into();
         }

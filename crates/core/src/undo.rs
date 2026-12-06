@@ -5549,14 +5549,14 @@ impl UndoStack {
         self.done.iter().map(Entry::id).filter(|id| *id >= checkpoint).collect()
     }
 
-    /// Move a complete group to the top only if it commutes with every newer
-    /// unselected action. A structural edit or an overlapping cell is a barrier.
-    pub fn prepare_group_undo(&mut self, ids: &[u64]) -> bool {
+    /// Read-only check mirroring `prepare_group_undo`: returns `true` iff every id in `ids`
+    /// is still present on the undo stack and commutes with every newer unselected action.
+    pub fn can_group_undo(&self, ids: &[u64]) -> bool {
         let Some(first) = ids.first().and_then(|id| self.done.iter().position(|e| e.id() == *id)) else {
             return false;
         };
         let wanted: HashSet<_> = ids.iter().copied().collect();
-        let suffix = &mut self.done[first..];
+        let suffix = &self.done[first..];
         let mut later_cells = HashSet::new();
         let mut has_later_edit = false;
         let mut structural_barrier = false;
@@ -5579,10 +5579,20 @@ impl UndoStack {
                 }
             }
         }
-        if found != ids.len() {
+        found == ids.len()
+    }
+
+    /// Move a complete group to the top only if it commutes with every newer
+    /// unselected action. A structural edit or an overlapping cell is a barrier.
+    pub fn prepare_group_undo(&mut self, ids: &[u64]) -> bool {
+        if !self.can_group_undo(ids) {
             return false;
         }
-        suffix.sort_by_key(|entry| wanted.contains(&entry.id()));
+        let Some(first) = ids.first().and_then(|id| self.done.iter().position(|e| e.id() == *id)) else {
+            return false;
+        };
+        let wanted: HashSet<_> = ids.iter().copied().collect();
+        self.done[first..].sort_by_key(|entry| wanted.contains(&entry.id()));
         true
     }
 

@@ -82,7 +82,8 @@ pub(crate) struct DocIoAppRefs<'a> {
     pub(crate) xlink_tab_uids: &'a mut HashMap<(u64, usize), u64>,
     pub(crate) xlink_bg_rx: &'a mut Option<Receiver<XlinkWatchResult>>,
     pub(crate) xlinks_trusted_docs: &'a mut HashSet<u64>,
-    pub(crate) macro_run_rx: &'a mut Option<Receiver<String>>,
+    pub(crate) macro_run_rx: &'a mut Option<Receiver<Result<(String, PathBuf), String>>>,
+    pub(crate) macro_result_dlg: &'a mut Option<(String, PathBuf)>,
     pub(crate) has_csv_job: bool,
 }
 
@@ -323,7 +324,8 @@ mod tests {
         xlink_tab_uids: HashMap<(u64, usize), u64>,
         xlink_bg_rx: Option<Receiver<XlinkWatchResult>>,
         xlinks_trusted_docs: HashSet<u64>,
-        macro_run_rx: Option<Receiver<String>>,
+        macro_run_rx: Option<Receiver<Result<(String, PathBuf), String>>>,
+        macro_result_dlg: Option<(String, PathBuf)>,
         modify_password_prompt: Option<(u64, String, bool)>,
         pw_prompt: Option<(PathBuf, String, String)>,
         enc_dlg: Option<(String, String, String)>,
@@ -402,6 +404,7 @@ mod tests {
                 xlink_bg_rx: None,
                 xlinks_trusted_docs: HashSet::new(),
                 macro_run_rx: None,
+                macro_result_dlg: None,
                 modify_password_prompt: None,
                 pw_prompt: None,
                 enc_dlg: None,
@@ -462,6 +465,7 @@ mod tests {
                     xlink_bg_rx: &mut self.xlink_bg_rx,
                     xlinks_trusted_docs: &mut self.xlinks_trusted_docs,
                     macro_run_rx: &mut self.macro_run_rx,
+                    macro_result_dlg: &mut self.macro_result_dlg,
                     has_csv_job: false,
                 },
             )

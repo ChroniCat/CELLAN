@@ -1653,11 +1653,27 @@ pub fn install_in_place(verified_exe: &Path) -> Result<PathBuf, String> {
     Ok(current)
 }
 
-/// 拉起替换后的新版 `CELLAN.exe`（传入 `--after-update=<当前PID>` 以便新进程等待旧进程释放单实例端口并清理 `.old`）
+/// 拉起替换后的新版 `CELLAN.exe`（传入 `--after-update=<当前PID>` 以便新进程等待旧进程释放单实例端口并整理旧版本备份）
 pub fn spawn_restarted_process(reopen_file: Option<&Path>) -> Result<(), String> {
+    spawn_restarted_process_inner(reopen_file, false)
+}
+
+/// 拉起回滚后的上一版本 `CELLAN.exe`（传入 `--after-update=<当前PID> --no-promote-prev`：
+/// 兼容旧版客户端等待退出的同时，防止新版客户端把刚回滚掉的坏版本重新晋升回 `.prev`）
+pub fn spawn_restarted_after_rollback(reopen_file: Option<&Path>) -> Result<(), String> {
+    spawn_restarted_process_inner(reopen_file, true)
+}
+
+fn spawn_restarted_process_inner(
+    reopen_file: Option<&Path>,
+    no_promote_prev: bool,
+) -> Result<(), String> {
     let current = std::env::current_exe().map_err(|e| format!("无法获取程序路径：{e}"))?;
     let mut cmd = std::process::Command::new(&current);
     cmd.arg(format!("--after-update={}", std::process::id()));
+    if no_promote_prev {
+        cmd.arg("--no-promote-prev");
+    }
     if let Some(f) = reopen_file {
         if f.is_file() {
             cmd.arg(f);
@@ -1668,31 +1684,187 @@ pub fn spawn_restarted_process(reopen_file: Option<&Path>) -> Result<(), String>
     Ok(())
 }
 
-/// 清理上一次原地自更新遗留的 `CELLAN.exe.old` / `.CELLAN.exe.*.new` 与过期的 `updates/` 临时文件
-pub fn cleanup_old_exe() {
-    let my_pid = std::process::id();
-    if let Ok(current) = std::env::current_exe()
-        && let Some(parent) = current.parent()
-        && let Some(name) = current.file_name().map(|n| n.to_string_lossy().to_string())
-    {
-        let old_prefix = format!("{name}.");
-        let new_prefix = format!(".{name}.");
-        let own_new = format!(".{name}.{my_pid}.new");
-        if let Ok(rd) = std::fs::read_dir(parent) {
-            for entry in rd.flatten() {
-                let fname = entry.file_name().to_string_lossy().to_string();
-                let is_old = fname == format!("{name}.old")
-                    || (fname.starts_with(&old_prefix) && fname.ends_with(".old"));
-                let is_stale_new = fname != own_new
-                    && fname.starts_with(&new_prefix)
-                    && fname.ends_with(".new");
-                if is_old || is_stale_new {
-                    let _ = std::fs::remove_file(entry.path());
+/// 给定目标可执行文件路径，返回用于回滚的上一版本备份路径（同目录 `<exe>.prev`）。
+pub fn prev_backup_path_for(target_exe: &Path) -> Option<PathBuf> {
+    let parent = target_exe.parent()?;
+    let name = target_exe.file_name()?.to_string_lossy();
+    Some(parent.join(format!("{name}.prev")))
+}
+
+/// 快速检查目标程序同目录是否存在带有合法官方 `CLNUPD01` 签名尾部的上一版本备份（仅读末尾 <= 8 KB，适合 UI 展示）。
+pub fn inspect_rollback_backup_for(target_exe: &Path) -> Option<SignedManifest> {
+    let prev = prev_backup_path_for(target_exe)?;
+    if !prev.symlink_metadata().ok()?.file_type().is_file() {
+        return None;
+    }
+    inspect_signed_exe_trailer(&prev)
+}
+
+/// 快速检查当前运行程序是否存在可回滚的上一版本官方签名备份。
+pub fn inspect_rollback_backup() -> Option<SignedManifest> {
+    let current = std::env::current_exe().ok()?;
+    inspect_rollback_backup_for(&current)
+}
+
+/// 将目标可执行文件原子回滚到同目录的 `<exe>.prev` 备份：
+/// 1. 严格校验 `<exe>.prev` 的全文件 SHA-256 与官方 ECDSA P-256 数字签名（绝不回滚未签名或遭篡改的文件）；
+/// 2. 原子替换 `target_exe`，原损坏/待回滚文件重命名为 `<exe>.<pid>.old` 供重启后清理；
+/// 3. 任一步失败自动还原 `target_exe` 与 `.prev`。
+pub fn rollback_target_to_prev(target_exe: &Path) -> Result<SignedManifest, String> {
+    let parent = target_exe
+        .parent()
+        .ok_or_else(|| "无法定位当前程序所在目录".to_string())?;
+    let file_name = target_exe
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "CELLAN.exe".into());
+    let prev = prev_backup_path_for(target_exe)
+        .ok_or_else(|| "无法定位上一版本备份路径".to_string())?;
+    if !prev.symlink_metadata().is_ok_and(|m| m.file_type().is_file()) {
+        return Err("未找到上一版本备份文件，无法回滚".into());
+    }
+    let manifest = inspect_signed_exe(&prev)
+        .ok_or_else(|| "上一版本备份的数字签名或完整性校验失败，已拒绝回滚".to_string())?;
+
+    let pid = std::process::id();
+    let staged = parent.join(format!(".{file_name}.{pid}.new"));
+    let _ = std::fs::remove_file(&staged);
+    std::fs::rename(&prev, &staged).map_err(|e| format!("准备回滚备份文件失败：{e}"))?;
+
+    let discarded_old = parent.join(format!("{file_name}.{pid}.old"));
+    let _ = std::fs::remove_file(&discarded_old);
+    if target_exe.exists() {
+        if let Err(e) = std::fs::rename(target_exe, &discarded_old) {
+            let _ = std::fs::rename(&staged, &prev);
+            return Err(format!("备份当前运行程序失败：{e}"));
+        }
+    }
+
+    if let Err(e) = std::fs::rename(&staged, target_exe) {
+        let restored_target = std::fs::rename(&discarded_old, target_exe).is_ok();
+        let _ = std::fs::rename(&staged, &prev);
+        return Err(if restored_target {
+            format!("回滚替换程序失败（已保留当前版本）：{e}")
+        } else {
+            format!(
+                "回滚替换程序失败且自动还原失败（原程序位于 {}）：{e}",
+                discarded_old.display()
+            )
+        });
+    }
+    Ok(manifest)
+}
+
+/// 原地回滚当前正在运行的 `CELLAN.exe` 到上一版本签名备份。
+pub fn rollback_in_place() -> Result<SignedManifest, String> {
+    let current = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
+    rollback_target_to_prev(&current)
+}
+
+/// 整理上一次原地自更新遗留的 `CELLAN.exe.old` / `.CELLAN.exe.*.new` 与过期的 `updates/` 临时文件：
+/// - 若 `promote_prev == true` 且存在通过完整官方验签的 `.old`，将其保留为单份 `CELLAN.exe.prev` 回滚备份；
+/// - 其余 `.old`、过期 `.new` 与残留 `.prev.old` 临时文件一律清理；永远不删除合法的 `CELLAN.exe.prev`。
+pub fn cleanup_old_exe_for_target(target_exe: &Path, my_pid: u32, promote_prev: bool) {
+    let Some(parent) = target_exe.parent() else {
+        return;
+    };
+    let Some(name) = target_exe.file_name().map(|n| n.to_string_lossy().to_string()) else {
+        return;
+    };
+    let exact_old = format!("{name}.old");
+    let old_prefix = format!("{name}.");
+    let new_prefix = format!(".{name}.");
+    let own_new = format!(".{name}.{my_pid}.new");
+
+    let mut old_candidates: Vec<(bool, std::time::SystemTime, PathBuf)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(parent) {
+        for entry in rd.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            let is_old = fname == exact_old
+                || (fname.starts_with(&old_prefix) && fname.ends_with(".old"));
+            let is_stale_new = fname != own_new
+                && fname.starts_with(&new_prefix)
+                && fname.ends_with(".new");
+            let is_stale_prev_swap =
+                fname.starts_with(&new_prefix) && fname.ends_with(".prev.old");
+            if is_stale_new || is_stale_prev_swap {
+                let _ = std::fs::remove_file(entry.path());
+            } else if is_old {
+                let mtime = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                old_candidates.push((fname == exact_old, mtime, entry.path()));
+            }
+        }
+    }
+
+    if old_candidates.is_empty() {
+        return;
+    }
+    // 优先 `<exe>.old`，其次按修改时间最新排序
+    old_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut promoted: Option<PathBuf> = None;
+    if promote_prev {
+        let prev = parent.join(format!("{name}.prev"));
+        for (_, _, path) in &old_candidates {
+            if inspect_signed_exe(path).is_some() {
+                let stale_prev = parent.join(format!(".{name}.{my_pid}.prev.old"));
+                let _ = std::fs::remove_file(&stale_prev);
+                let had_prev = prev.exists();
+                let moved_prev = had_prev && std::fs::rename(&prev, &stale_prev).is_ok();
+                if had_prev && !moved_prev {
+                    let _ = std::fs::remove_file(&prev);
+                }
+                if std::fs::rename(path, &prev).is_ok() {
+                    if moved_prev {
+                        let _ = std::fs::remove_file(&stale_prev);
+                    }
+                    promoted = Some(path.clone());
+                    break;
+                } else if moved_prev {
+                    let _ = std::fs::rename(&stale_prev, &prev);
                 }
             }
         }
     }
+
+    for (_, _, path) in old_candidates {
+        if promoted.as_ref() != Some(&path) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// 清理上一次原地自更新遗留的 `.old` / `.new` 临时文件，并保留一份已验签的 `CELLAN.exe.prev` 回滚备份。
+pub fn cleanup_old_exe() {
+    cleanup_old_exe_with_opts(true);
+}
+
+pub fn cleanup_old_exe_with_opts(promote_prev: bool) {
+    let my_pid = std::process::id();
+    if let Ok(current) = std::env::current_exe() {
+        cleanup_old_exe_for_target(&current, my_pid, promote_prev);
+    }
     cleanup_stale_update_cache(my_pid);
+}
+
+fn has_any_old_exe(target_exe: &Path) -> bool {
+    let Some(parent) = target_exe.parent() else {
+        return false;
+    };
+    let Some(name) = target_exe.file_name().map(|n| n.to_string_lossy().to_string()) else {
+        return false;
+    };
+    let exact = format!("{name}.old");
+    let prefix = format!("{name}.");
+    std::fs::read_dir(parent).ok().is_some_and(|rd| {
+        rd.flatten().any(|entry| {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            fname == exact || (fname.starts_with(&prefix) && fname.ends_with(".old"))
+        })
+    })
 }
 
 fn cleanup_stale_update_cache(my_pid: u32) {
@@ -1723,8 +1895,13 @@ fn cleanup_stale_update_cache(my_pid: u32) {
     }
 }
 
-/// 新进程收到 `--after-update=<old_pid>` 时调用：等待旧进程退出释放单实例端口，随后立刻清理 `.old`
+/// 新进程收到 `--after-update=<old_pid>` 时调用：等待旧进程退出释放单实例端口，
+/// 并整理 `.old`（常规更新将已验签旧版晋升保存为 `CELLAN.exe.prev`；回滚后直接清理坏版本）。
 pub fn wait_for_old_process_and_cleanup(old_pid: Option<u32>) {
+    wait_for_old_process_and_cleanup_opts(old_pid, true);
+}
+
+pub fn wait_for_old_process_and_cleanup_opts(old_pid: Option<u32>, promote_prev: bool) {
     #[cfg(windows)]
     if let Some(pid) = old_pid {
         #[link(name = "kernel32")]
@@ -1751,18 +1928,11 @@ pub fn wait_for_old_process_and_cleanup(old_pid: Option<u32>) {
         std::thread::sleep(Duration::from_millis(250));
     }
     for _ in 0..8 {
-        cleanup_old_exe();
+        cleanup_old_exe_with_opts(promote_prev);
         let Ok(current) = std::env::current_exe() else {
             break;
         };
-        let old = current
-            .parent()
-            .and_then(|p| {
-                current
-                    .file_name()
-                    .map(|n| p.join(format!("{}.old", n.to_string_lossy())))
-            });
-        if old.as_ref().is_none_or(|p| !p.exists()) {
+        if !has_any_old_exe(&current) {
             break;
         }
         std::thread::sleep(Duration::from_millis(80));
@@ -2434,5 +2604,75 @@ mod tests {
             assert!(!err.contains("HTTP "), "{name}: 不应暴露原始 HTTP 码：{err}");
             assert!(!err.contains("签名发版脚本"), "{name}: 不应暴露发版脚本术语：{err}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn update_cleanup_retains_signed_prev_and_rollback_verifies_signature() {
+        let env = crate::test_env::TestEnv::new("update-rollback-prev");
+        let kp = cng::TestKeyPair::generate();
+        let attacker_kp = cng::TestKeyPair::generate();
+        env.sc("SC_UPDATE_PUBKEY", &kp.pubkey_hex);
+
+        let (m_v1, full_v1) = make_test_signed_release(&kp, "99.1", b"MZ-v1-good-binary", "v1");
+        let (m_v2, full_v2) = make_test_signed_release(&kp, "99.2", b"MZ-v2-bad-binary", "v2");
+
+        let dir = env.path("install_dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let target_exe = dir.join("CELLAN.exe");
+        let staged_v2 = dir.join("staged_v2.exe");
+        std::fs::write(&target_exe, &full_v1).unwrap();
+        std::fs::write(&staged_v2, &full_v2).unwrap();
+
+        // 1. Install v2 over v1 -> target becomes v2, v1 moves to .old
+        install_to_target(&staged_v2, &target_exe).unwrap();
+        assert_eq!(std::fs::read(&target_exe).unwrap(), full_v2);
+        assert!(dir.join("CELLAN.exe.old").exists());
+
+        // 2. Post-update cleanup promotes verified signed .old -> .prev (NOT deleted!)
+        let pid = std::process::id();
+        cleanup_old_exe_for_target(&target_exe, pid, true);
+        let prev = prev_backup_path_for(&target_exe).unwrap();
+        assert!(!dir.join("CELLAN.exe.old").exists(), ".old 应已晋升为 .prev");
+        assert!(prev.exists(), "已验签的旧版必须保留为 .prev 回滚备份");
+        assert_eq!(std::fs::read(&prev).unwrap(), full_v1);
+
+        // 3. Subsequent frame-1 cleanup must NOT delete .prev!
+        cleanup_old_exe_for_target(&target_exe, pid, true);
+        assert!(prev.exists(), "首帧或后续启动清理不得删除 .prev 回滚备份");
+        let inspected = inspect_rollback_backup_for(&target_exe).expect("应能读出 .prev 签名版本");
+        assert_eq!(inspected.version, m_v1.version);
+
+        // 4. Tampered or attacker-signed .prev must be rejected by rollback
+        let mut tampered = full_v1.clone();
+        tampered[0] ^= 0xFF;
+        std::fs::write(&prev, &tampered).unwrap();
+        assert!(
+            rollback_target_to_prev(&target_exe).is_err(),
+            "篡改 1 字节的 .prev 必须被回滚验签拦截"
+        );
+        assert_eq!(std::fs::read(&target_exe).unwrap(), full_v2);
+
+        let (_, evil_prev) =
+            make_test_signed_release(&attacker_kp, "99.0", b"MZ-evil", "fake");
+        std::fs::write(&prev, &evil_prev).unwrap();
+        assert!(
+            inspect_rollback_backup_for(&target_exe).is_none(),
+            "非官方密钥签名的 .prev 不应展示为合法备份"
+        );
+        assert!(rollback_target_to_prev(&target_exe).is_err());
+
+        // 5. Valid signed .prev rolls back atomically to v1, and `--no-promote-prev` cleans discarded v2
+        std::fs::write(&prev, &full_v1).unwrap();
+        let rolled = rollback_target_to_prev(&target_exe).expect("合法签名 .prev 应回滚成功");
+        assert_eq!(rolled.version, m_v1.version);
+        assert_eq!(std::fs::read(&target_exe).unwrap(), full_v1);
+        assert!(!prev.exists(), "回滚后原 .prev 已被迁回主程序");
+        assert!(has_any_old_exe(&target_exe), "被替换掉的坏版本应暂存为 .old 待清理");
+
+        cleanup_old_exe_for_target(&target_exe, pid, false);
+        assert!(!has_any_old_exe(&target_exe), "回滚后重启清理应删除旧坏版本");
+        assert!(!prev.exists(), "--no-promote-prev 不得把坏版本重新晋升为 .prev");
+        assert_eq!(m_v2.version, "99.2");
     }
 }

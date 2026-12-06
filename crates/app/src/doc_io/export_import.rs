@@ -375,9 +375,15 @@ pub(crate) fn poll_bg_import_and_macro(host: &mut impl DocIoHost, ctx: &egui::Co
         }
         if let Some(rx) = &*a.macro_run_rx {
             match rx.try_recv() {
-                Ok(status) => {
+                Ok(Ok((status, copy_path))) => {
                     *a.macro_run_rx = None;
-                    *c.status = status;
+                    *c.status = status.clone();
+                    *a.macro_result_dlg = Some((status, copy_path));
+                    ctx.request_repaint();
+                }
+                Ok(Err(err)) => {
+                    *a.macro_run_rx = None;
+                    *c.status = err;
                     ctx.request_repaint();
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {

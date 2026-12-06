@@ -601,7 +601,7 @@ pub(crate) fn proof_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
         let mut fix_one = false;
         let mut do_rescan = false;
         let mut fix_cells: Vec<(u32, u32)> = Vec::new();
-        ui_kit::window(egui_ctx, "拼写检查", 600.0)
+        ui_kit::window(egui_ctx, "排版校对", 600.0)
             .open(&mut open)
             .show(egui_ctx, |ui| {
                 ui.horizontal(|ui| {

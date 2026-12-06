@@ -20743,3 +20743,76 @@ fn size_dialog_col_width_spin_clicks_persist_and_cancel_discards() {
     assert!((app.wb.sheet(0).cols.size(1) - (base_w - 2.0)).abs() < 0.01);
     assert!((app.wb.sheet(0).cols.size(2) - (base_w - 2.0)).abs() < 0.01);
 }
+
+#[test]
+fn ux_audit_3a_3c_3d_3f_proof_f7_macro_dirty_launchers_and_page_tips() {
+    let ctx = egui::Context::default();
+    let mut app = app();
+
+    // 3a: "拼写检查" renamed honestly to "排版校对" + F7 shortcut registered & wired
+    let xml = include_str!("../assets/ribbon/customUI.xml");
+    assert!(xml.contains("id=\"Spelling\" label=\"排版校对\""), "XML Spelling label should be 排版校对");
+    assert!(!xml.contains("label=\"拼写检查\""), "XML must not claim 拼写检查");
+    assert_eq!(crate::command::shortcut_for_action("Spelling").as_deref(), Some("F7"));
+    assert!(!app.dialogs.review.proof_dlg);
+    let mut raw = egui::RawInput::default();
+    raw.events.push(egui::Event::Key {
+        key: egui::Key::F7,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = ctx.run(raw, |ctx| app.handle_keys(ctx));
+    assert!(app.dialogs.review.proof_dlg, "pressing F7 should open 排版校对 dialog");
+
+    // 3c: MacroRun label is honest + dirty workbook blocks Excel temp-copy execution
+    assert!(xml.contains("id=\"MacroRun\" label=\"用 Excel 运行宏…\""));
+    app.wb.path = Some(std::path::PathBuf::from("fake.xlsm"));
+    app.wb.dirty = true;
+    app.run_macro_via_excel("Module1.Test");
+    assert!(
+        app.status.contains("当前有未保存修改"),
+        "dirty workbook must block running macro on stale disk copy: {}",
+        app.status
+    );
+    assert!(app.app.macro_run_rx.is_none());
+
+    // 3d: Format group dialog launchers open matching Format Cells tabs (0/1/2/4)
+    assert!(xml.contains("id=\"FontLauncher\" screentip=\"设置字体格式（Ctrl+1）\" onAction=\"FormatFontDialog\""));
+    assert!(xml.contains("id=\"AlignLauncher\" screentip=\"设置对齐方式（Ctrl+1）\" onAction=\"FormatAlignDialog\""));
+    assert!(xml.contains("id=\"TextAlignDialog\" label=\"设置单元格对齐方式…\" onAction=\"FormatAlignDialog\""));
+    assert!(xml.contains("id=\"NumberLauncher\" screentip=\"设置数字格式（Ctrl+1）\" onAction=\"FormatNumberDialog\""));
+    assert!(xml.contains("id=\"StylesLauncher\" screentip=\"设置填充与单元格样式（Ctrl+1）\" onAction=\"FormatFillDialog\""));
+    for (action, expected_tab) in [
+        ("FormatNumberDialog", 0u8),
+        ("FormatAlignDialog", 1u8),
+        ("FormatFontDialog", 2u8),
+        ("FormatFillDialog", 4u8),
+    ] {
+        app.dialogs.format.fmt_dlg = false;
+        app.ribbon_action(action, &ctx);
+        assert!(app.dialogs.format.fmt_dlg, "{action} should open Format Cells dialog");
+        assert_eq!(app.dialogs.format.fmt_tab, expected_tab, "{action} should open tab {expected_tab}");
+    }
+
+    // 3f: Honest PageMargins/PageOrientation tooltips + dynamic PageMargins label (still opens Page Setup)
+    assert!(!xml.contains("在常规 / 窄 / 宽之间切换"));
+    let ori_tip = app.ctl_state("PageOrientation").tip.unwrap_or_default();
+    assert!(ori_tip.contains("打开页面设置"), "PageOrientation tip must be honest: {ori_tip}");
+    assert!(!ori_tip.contains("点击改横向") && !ori_tip.contains("点击改纵向"), "{ori_tip}");
+
+    let margin_cases: &[([f32; 6], &str)] = &[
+        ([0.7, 0.7, 0.75, 0.75, 0.3, 0.3], "页边距：常规"),
+        ([0.25, 0.25, 0.75, 0.75, 0.3, 0.3], "页边距：窄"),
+        ([1.0, 1.0, 1.0, 1.0, 0.5, 0.5], "页边距：宽"),
+        ([0.4, 0.4, 0.5, 0.5, 0.3, 0.3], "页边距：自定义"),
+    ];
+    for &(margins, expected_lbl) in margin_cases {
+        app.wb.sheet_mut(0).page.margins = margins;
+        let st = app.ctl_state("PageMargins");
+        assert_eq!(st.label.as_deref(), Some(expected_lbl));
+        let tip = st.tip.unwrap_or_default();
+        assert!(tip.contains("打开页面设置"), "PageMargins tip must be honest: {tip}");
+    }
+}
