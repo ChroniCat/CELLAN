@@ -614,7 +614,7 @@ pub(crate) fn update_probe<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                 a.update_ui.checking = false;
                 a.update_ui.downloading = false;
                 a.update_ui.progress = None;
-                a.update_ui.error = Some("更新后台线程意外中止".into());
+                a.update_ui.error = Some("检查或下载更新意外中断，请重试".into());
             }
         }
         msgs
@@ -646,7 +646,7 @@ pub(crate) fn update_probe<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                         Ok(Some(avail)) => match &avail.source {
                             update::UpdateSource::LegacyNoticeOnly { exe_path } => {
                                 let detail = format!(
-                                    "发现新版本 {}（{}）。该共享目录包未附带数字签名，请使用签名发版脚本重新发布",
+                                    "发现新版本 {}，但安装包缺少安全签名，请联系管理员重新发布（{}）",
                                     avail.manifest.version,
                                     exe_path.display()
                                 );
@@ -1188,7 +1188,7 @@ pub(crate) fn request_close_tab<H: DocIoHost>(host: &mut H, idx: usize) {
             switch_tab(host, idx);
         }
         *host.io_mut().0.status =
-            "此工作簿有待宿主确认的编辑，确认后可关闭，也可在状态栏处理排队的编辑".into();
+            "此工作簿有待主持人确认的编辑，确认后可关闭，也可在状态栏处理排队的编辑".into();
         return;
     }
     let pivot_running = host.pivot_bg_running();
@@ -1229,7 +1229,7 @@ pub(crate) fn request_close_tab<H: DocIoHost>(host: &mut H, idx: usize) {
                 && std::env::var_os("SC_NO_CLOSE_PROMPT").is_none()
             {
                 let err = if idx == c.workspace.active_tab && delegated && !covers {
-                    Some("本地改动超出了宿主可确认的单元格内容，请另存副本。".into())
+                    Some("本地改动超出了主持人可确认的单元格内容，请另存副本。".into())
                 } else {
                     None
                 };

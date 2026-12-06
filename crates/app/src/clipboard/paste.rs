@@ -61,7 +61,7 @@ impl SheetApp {
         if (self.net.is_some() || self.doc.collab.room_lost)
             && self.net.as_ref().is_none_or(|n| !n.supports_validation_sync())
         {
-            self.status = "此协作房间尚未协商数据验证同步，请升级后重试或仅粘贴值".into();
+            self.status = "此协作会话尚未协商数据验证同步，请升级后重试或仅粘贴值".into();
             return false;
         }
         if self.wb.sheet(self.sheet_idx).protection.as_ref().is_some_and(|p| p.sheet) {

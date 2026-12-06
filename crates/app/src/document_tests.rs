@@ -787,9 +787,9 @@ fn close_window_with_expired_host_request_requires_a_decision_and_keeps_original
     app.advance_save_and_exit(&egui::Context::default());
     assert!(app.wb.dirty && !app.has_pending_save() && !app.workspace.save_all_before_exit);
     assert_eq!(app.workspace.tab_close_confirm, Some(app.doc_uid));
-    assert!(app.workspace.close_save_error.as_deref().unwrap().contains("宿主"));
+    assert!(app.workspace.close_save_error.as_deref().unwrap().contains("主持人"));
     app.save(false);
-    assert!(app.wb.dirty && !app.has_pending_save() && app.status.contains("宿主"));
+    assert!(app.wb.dirty && !app.has_pending_save() && app.status.contains("主持人"));
     assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheets[0].value(0, 0), Value::Number(12.0));
 }
 
