@@ -3,16 +3,176 @@
 //! 2. 为无边框窗口提供 Win11 最大化按钮贴靠布局（Snap Layouts：`WM_NCHITTEST -> HTMAXBUTTON`）子类化钩子；
 //! 3. 多显示器窗口位置合法性校验（防止外接屏拔出后窗口恢复到屏外）；
 //! 4. 无边框窗口最小化 `160×28` 客户区防护与息屏/休眠/解锁后的渲染表面自动恢复；
-//! 5. 原生 `winspool.drv` 快速枚举本机打印机（替代阻塞主线程的 PowerShell 子进程）。
+//! 5. 原生 `winspool.drv` 快速枚举本机打印机（替代阻塞主线程的 PowerShell 子进程）；
+//! 6. Windows 系统深色模式（`AppsUseLightTheme`）与高对比度（`SPI_GETHIGHCONTRAST`）检测与事件失效缓存。
 
 use eframe::egui;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
-#[cfg(any(feature = "wgpu", test))]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicIsize, AtomicU32};
+
+/// Windows 系统主题探测状态（高对比度优先级高于深色模式）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct SystemThemeState {
+    pub high_contrast: bool,
+    pub dark_mode: bool,
+}
+
+const SYSTEM_THEME_REFRESH_INTERVAL_MS: u64 = 2_000;
+const SYSTEM_THEME_BIT_DARK: u8 = 0b001;
+const SYSTEM_THEME_BIT_HC: u8 = 0b010;
+const SYSTEM_THEME_BIT_VALID: u8 = 0b100;
+
+static SYSTEM_THEME_EPOCH: OnceLock<Instant> = OnceLock::new();
+static SYSTEM_THEME_LAST_MS: AtomicU64 = AtomicU64::new(0);
+static SYSTEM_THEME_BITS: AtomicU8 = AtomicU8::new(0);
+static SYSTEM_THEME_DIRTY: AtomicBool = AtomicBool::new(true);
+
+#[inline]
+fn decode_system_theme_bits(bits: u8) -> SystemThemeState {
+    SystemThemeState {
+        dark_mode: (bits & SYSTEM_THEME_BIT_DARK) != 0,
+        high_contrast: (bits & SYSTEM_THEME_BIT_HC) != 0,
+    }
+}
+
+#[inline]
+fn encode_system_theme_bits(state: SystemThemeState) -> u8 {
+    SYSTEM_THEME_BIT_VALID
+        | if state.dark_mode { SYSTEM_THEME_BIT_DARK } else { 0 }
+        | if state.high_contrast { SYSTEM_THEME_BIT_HC } else { 0 }
+}
+
+/// 标记系统主题缓存失效（例如收到 `WM_SETTINGCHANGE`/`WM_THEMECHANGED` 或窗口重新获得焦点时）。
+pub fn invalidate_system_theme_cache() {
+    SYSTEM_THEME_DIRTY.store(true, Ordering::Release);
+}
+
+#[cfg(windows)]
+fn query_windows_high_contrast() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETHIGHCONTRAST,
+    };
+    const HCF_HIGHCONTRASTON: u32 = 0x0000_0001;
+    #[repr(C)]
+    struct HighContrastW {
+        cb_size: u32,
+        dw_flags: u32,
+        lpsz_default_scheme: *mut u16,
+    }
+    let mut hc = HighContrastW {
+        cb_size: std::mem::size_of::<HighContrastW>() as u32,
+        dw_flags: 0,
+        lpsz_default_scheme: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            hc.cb_size,
+            (&mut hc as *mut HighContrastW).cast(),
+            0,
+        )
+    };
+    ok != 0 && (hc.dw_flags & HCF_HIGHCONTRASTON) != 0
+}
+
+#[cfg(windows)]
+fn query_windows_dark_mode() -> bool {
+    const HKEY_CURRENT_USER: *mut core::ffi::c_void =
+        (-2147483647i32 as isize) as *mut core::ffi::c_void;
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+    const ERROR_SUCCESS: i32 = 0;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            hkey: *mut core::ffi::c_void,
+            lp_sub_key: *const u16,
+            lp_value: *const u16,
+            dw_flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut core::ffi::c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+
+    static SUBKEY: OnceLock<Vec<u16>> = OnceLock::new();
+    static VALUE: OnceLock<Vec<u16>> = OnceLock::new();
+    let subkey = SUBKEY.get_or_init(|| {
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+            .encode_utf16()
+            .collect()
+    });
+    let value = VALUE.get_or_init(|| "AppsUseLightTheme\0".encode_utf16().collect());
+
+    let mut apps_use_light: u32 = 1;
+    let mut cb_data: u32 = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut apps_use_light as *mut u32).cast(),
+            &mut cb_data,
+        )
+    };
+    status == ERROR_SUCCESS && apps_use_light == 0
+}
+
+/// 直接向操作系统查询当前高对比度与深色模式状态（不做节流缓存）。
+pub fn query_system_theme_raw() -> SystemThemeState {
+    #[cfg(windows)]
+    {
+        SystemThemeState {
+            high_contrast: query_windows_high_contrast(),
+            dark_mode: query_windows_dark_mode(),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        SystemThemeState::default()
+    }
+}
+
+#[inline]
+pub(crate) fn should_refresh_system_theme(
+    initialized: bool,
+    dirty: bool,
+    now_ms: u64,
+    last_ms: u64,
+    interval_ms: u64,
+) -> bool {
+    !initialized || dirty || now_ms.saturating_sub(last_ms) >= interval_ms
+}
+
+/// 带 2 秒无锁缓存与事件失效的系统主题查询，避免 60fps 每帧访问注册表或 Win32 API。
+pub fn cached_system_theme() -> SystemThemeState {
+    let epoch = *SYSTEM_THEME_EPOCH.get_or_init(Instant::now);
+    let now_ms = Instant::now().saturating_duration_since(epoch).as_millis() as u64;
+    let bits = SYSTEM_THEME_BITS.load(Ordering::Acquire);
+    let initialized = (bits & SYSTEM_THEME_BIT_VALID) != 0;
+    let dirty = SYSTEM_THEME_DIRTY.load(Ordering::Acquire);
+    let last_ms = SYSTEM_THEME_LAST_MS.load(Ordering::Acquire);
+    if !should_refresh_system_theme(
+        initialized,
+        dirty,
+        now_ms,
+        last_ms,
+        SYSTEM_THEME_REFRESH_INTERVAL_MS,
+    ) {
+        return decode_system_theme_bits(bits);
+    }
+    SYSTEM_THEME_DIRTY.store(false, Ordering::Release);
+    let state = query_system_theme_raw();
+    SYSTEM_THEME_BITS.store(encode_system_theme_bits(state), Ordering::Release);
+    SYSTEM_THEME_LAST_MS.store(now_ms, Ordering::Release);
+    state
+}
 
 /// Windows 滚轮系统设置：`u32::MAX`（`WHEEL_PAGESCROLL`）表示一次滚一屏；否则表示滚动行数（默认 3）。
 pub fn system_wheel_scroll_lines() -> u32 {
@@ -1209,8 +1369,9 @@ unsafe extern "system" fn snap_wndproc(
         SIZE_MINIMIZED, SIZE_RESTORED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
         SWP_NOZORDER, WA_INACTIVE, WM_ACTIVATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
         WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE,
-        WM_NCMOUSEMOVE, WM_POWERBROADCAST, WM_SETCURSOR, WM_SIZE, WM_WINDOWPOSCHANGED,
-        WM_WTSSESSION_CHANGE, WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT, WTS_SESSION_UNLOCK,
+        WM_NCMOUSEMOVE, WM_POWERBROADCAST, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE,
+        WM_THEMECHANGED, WM_WINDOWPOSCHANGED, WM_WTSSESSION_CHANGE, WTS_CONSOLE_CONNECT,
+        WTS_REMOTE_CONNECT, WTS_SESSION_UNLOCK,
     };
     const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 
@@ -1311,10 +1472,14 @@ unsafe extern "system" fn snap_wndproc(
                 SURFACE_RESYNC_ON_WAKE.store(true, Ordering::Release);
             }
         }
+    } else if msg == WM_SETTINGCHANGE || msg == WM_THEMECHANGED {
+        invalidate_system_theme_cache();
+        request_egui_repaint(Duration::ZERO);
     } else if msg == WM_ACTIVATE {
         let active_kind = (wparam & 0xFFFF) as u32;
         let minimized = ((wparam >> 16) & 0xFFFF) != 0;
         if active_kind != WA_INACTIVE && !minimized && unsafe { IsIconic(hwnd) == 0 } {
+            invalidate_system_theme_cache();
             let need_wake = SURFACE_RESYNC_ON_WAKE.swap(false, Ordering::AcqRel);
             let mut client = RECT::default();
             let size_drift = if unsafe { GetClientRect(hwnd, &mut client) } != 0 {
@@ -2086,5 +2251,20 @@ mod surface_recovery_tests {
             LAST_DELIVERED_CLIENT_SIZE.load(Ordering::Acquire),
             pack_client_size(800, 500)
         );
+    }
+
+    #[test]
+    fn system_theme_cache_throttle_and_live_probe() {
+        assert!(should_refresh_system_theme(false, false, 0, 0, 2_000));
+        assert!(!should_refresh_system_theme(true, false, 500, 0, 2_000));
+        assert!(!should_refresh_system_theme(true, false, 1_999, 0, 2_000));
+        assert!(should_refresh_system_theme(true, false, 2_000, 0, 2_000));
+        assert!(should_refresh_system_theme(true, true, 10, 0, 2_000));
+
+        // 确认实时探测与缓存失效在当前平台安全执行且无副作用。
+        invalidate_system_theme_cache();
+        let raw = query_system_theme_raw();
+        let cached = cached_system_theme();
+        assert_eq!(cached, raw);
     }
 }

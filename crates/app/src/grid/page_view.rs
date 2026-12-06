@@ -27,8 +27,8 @@ pub(crate) fn visible_page_index_range(
 /// 按当前主题生成页面布局 / 分页预览的桌面底色、纸面色、投影、描边与水印色。
 #[inline]
 fn page_view_colors(pal: theme::ThemePalette) -> (Color32, Color32, Color32, Color32, Color32, Color32) {
-    match pal.theme {
-        theme::AppTheme::Light => (
+    match pal.theme.resolve() {
+        theme::AppTheme::Light | theme::AppTheme::System => (
             Color32::from_rgb(191, 191, 191),
             Color32::WHITE,
             Color32::from_rgb(150, 150, 150),

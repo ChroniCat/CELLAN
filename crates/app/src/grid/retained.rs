@@ -21,8 +21,8 @@ pub(crate) struct CellRenderCtx<'a> {
 
 #[inline]
 pub(super) fn hyperlink_color(pal: theme::ThemePalette) -> Color32 {
-    match pal.theme {
-        theme::AppTheme::Light => Color32::from_rgb(5, 99, 193),
+    match pal.theme.resolve() {
+        theme::AppTheme::Light | theme::AppTheme::System => Color32::from_rgb(5, 99, 193),
         theme::AppTheme::EyeCare => Color32::from_rgb(14, 92, 168),
         theme::AppTheme::Dark => Color32::from_rgb(120, 186, 255),
         theme::AppTheme::HighContrast => Color32::from_rgb(120, 225, 255),
@@ -112,8 +112,8 @@ pub(super) fn theme_table_fill(
 ) -> Option<Color32> {
     let rgb = raw_rgb?;
     let base = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-    match pal.theme {
-        theme::AppTheme::Light | theme::AppTheme::EyeCare => Some(base),
+    match pal.theme.resolve() {
+        theme::AppTheme::Light | theme::AppTheme::EyeCare | theme::AppTheme::System => Some(base),
         theme::AppTheme::Dark => {
             if is_header {
                 Some(base.lerp_to_gamma(pal.header_bg, 0.24))
