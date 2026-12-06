@@ -1570,7 +1570,14 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                     (sh, on)
                 };
                 let (as_r, as_resp) = tab_ui.allocate_exact_size(
-                    Vec2::new(if full.width() >= 1120.0 { 78.0 } else { 34.0 }, 20.0),
+                    Vec2::new(
+                        if full.width() >= 1120.0 {
+                            if delegated { 90.0 } else { 78.0 }
+                        } else {
+                            34.0
+                        },
+                        20.0,
+                    ),
                     Sense::click(),
                 );
                 let as_pill = Rect::from_min_size(
@@ -1629,13 +1636,13 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                     tab_ui.painter().text(
                         egui::pos2(as_pill.right() + 5.0, as_r.center().y),
                         Align2::LEFT_CENTER,
-                        if delegated { "宿主管理" } else { "自动保存" },
+                        if delegated { "主持人管理" } else { "自动保存" },
                         FontId::proportional(11.0),
                         if delegated { ribbon_pal.text_weak } else { ribbon_pal.text },
                     );
                 }
                 let hover_tip = if delegated {
-                    "协作原文件由宿主管理。Ctrl+S 可立即请求保存。"
+                    "协作原文件由主持人管理。Ctrl+S 可立即请求保存。"
                 } else if shared_host {
                     "切换这份共享工作簿的自动保存。关闭后仍可按 Ctrl+S 保存。"
                 } else {
@@ -1847,7 +1854,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                 if room_lost { "协作已断开" } else { "连接中断" },
                                 96.0,
                                 ribbon_pal.err_fg,
-                                "协作连接已断开，当前改动仅在本地保存。点击打开协作面板重连或接任宿主",
+                                "协作连接已断开，当前改动仅在本地保存。点击打开协作面板重连或接任主持人",
                             )
                             .clicked()
                             {

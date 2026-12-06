@@ -3821,13 +3821,13 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
         let changes_cf = ctx.undo.next_changes_conditional_formats(redo);
         if changes_cf && (ctx.net.is_some() || ctx.collab.room_lost) {
             *ctx.status =
-                "此条条件格式历史来自本地编辑，尚无宿主事务记录，请在本地副本中撤销或重做".into();
+                "此条条件格式历史来自本地编辑，尚无主持人事务记录，请在本地副本中撤销或重做".into();
             return false;
         }
         let moves_references = ctx.undo.next_moves_references(redo);
         if moves_references && ctx.net.is_some() {
             *ctx.status =
-                "此条名称或图表引用历史来自本地剪切，尚无宿主事务记录，请在本地副本中撤销或重做"
+                "此条名称或图表引用历史来自本地剪切，尚无主持人事务记录，请在本地副本中撤销或重做"
                     .into();
             return false;
         }

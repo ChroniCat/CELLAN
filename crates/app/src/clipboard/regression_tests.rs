@@ -1692,7 +1692,7 @@ fn paste_options_restore_conditional_rules_when_switching_to_values_and_back() {
     assert_eq!(pasted.blocks.len(),2);
     app.doc.collab.room_lost = true;
     app.do_undo(false);
-    assert!(app.status.contains("尚无宿主事务记录"), "{}",app.status);
+    assert!(app.status.contains("尚无主持人事务记录"), "{}",app.status);
     assert_eq!(app.wb.sheet(0).cf,pasted);
     app.doc.collab.room_lost = false;
     app.reapply_last_paste(1);
