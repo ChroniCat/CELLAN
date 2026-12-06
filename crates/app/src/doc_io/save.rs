@@ -8,7 +8,7 @@ use sheetcore::Workbook;
 use crate::audit_ui;
 use crate::doc_session::TabSlot;
 use crate::document_sign_ui;
-use crate::document_tasks::DocumentTasks;
+use crate::document_tasks::{DocumentTasks, SaveCalcAdoption};
 use crate::recovery;
 use crate::session_lock;
 use crate::single_instance;
@@ -563,9 +563,16 @@ pub(crate) fn start_document_save_to(
 /// Poll each save against the workbook that owns its channel, even off-screen.
 pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
     host.poll_history_warnings();
+    if host.io_ref().0.tasks.saving.is_some()
+        && !host.io_ref().0.doc.calc.pending_dep_updates.is_empty()
+    {
+        let _ = host.flush_pending_dep_updates();
+    }
     let mut close_failure: Option<(u64, String)> = None;
     let mut leave_source: Option<PathBuf> = None;
     let mut active_applied = false;
+    let mut active_partial_adopted = false;
+    let mut active_cancel_stale_bg = false;
     let mut clear_load_incomplete = false;
     let mut notices_to_set: Vec<NoticeBanner> = Vec::new();
     {
@@ -590,12 +597,30 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
             None
         };
         let used_dirty_graph = c.tasks.saving.as_ref().is_some_and(|s| s.used_dirty_graph);
-        if let Some(result) = c.tasks.poll_save(c.wb) {
+        if c.tasks.saving.is_some()
+            && c.wb.dirty
+            && c.doc.calc.deps_built
+            && c.doc.calc.pending_dep_updates.is_empty()
+        {
+            c.tasks.save_poll_deps = Some(c.doc.calc.deps.clone());
+        }
+        let poll_res = c.tasks.poll_save(c.wb);
+        c.tasks.save_poll_deps = None;
+        if let Some(result) = poll_res {
             match result {
                 Ok((path, applied)) => {
-                    if applied {
-                        active_applied = true;
-                        c.doc.calc.deps_built &= used_dirty_graph;
+                    let partial = !applied
+                        && c.tasks.last_save_adoption == SaveCalcAdoption::PartialAdopted;
+                    if applied || partial {
+                        if applied {
+                            active_applied = true;
+                            c.doc.calc.deps_built &= used_dirty_graph;
+                        } else {
+                            active_partial_adopted = true;
+                            if !c.tasks.needs_full {
+                                active_cancel_stale_bg = true;
+                            }
+                        }
                         *c.doc_gen = c.doc_gen.wrapping_add(1);
                     }
                     if new_path {
@@ -706,6 +731,13 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                 .saving
                 .as_ref()
                 .is_some_and(|s| s.used_dirty_graph);
+            if doc.core.tasks.saving.is_some()
+                && doc.core.wb.dirty
+                && doc.state.calc.deps_built
+                && doc.state.calc.pending_dep_updates.is_empty()
+            {
+                doc.core.tasks.save_poll_deps = Some(doc.state.calc.deps.clone());
+            }
             if let Some(result) = doc.core.tasks.poll_save(&mut doc.core.wb) {
                 match result {
                     Ok((path, applied)) => {
@@ -715,8 +747,13 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                             }
                             *a.recent_cache = None;
                         }
-                        if applied {
-                            doc.state.calc.deps_built &= used_dirty_graph;
+                        let partial = !applied
+                            && doc.core.tasks.last_save_adoption
+                                == SaveCalcAdoption::PartialAdopted;
+                        if applied || partial {
+                            if applied {
+                                doc.state.calc.deps_built &= used_dirty_graph;
+                            }
                             doc.core.doc_gen = doc.core.doc_gen.wrapping_add(1);
                         }
                         doc.title = path
@@ -799,6 +836,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                     }
                 }
             }
+            doc.core.tasks.save_poll_deps = None;
         }
         if let Some((uid, title, error)) = parked_save_err {
             notices_to_set.push(NoticeBanner {
@@ -814,8 +852,10 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
             });
         }
     }
-    if active_applied {
+    if active_applied || active_cancel_stale_bg {
         host.cancel_silent_recalc();
+    }
+    if active_applied || active_partial_adopted {
         host.invalidate_cf_stats();
     }
     if let Some(source) = leave_source.as_deref() {
@@ -916,11 +956,15 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
                 (active, false)
             } else {
                 let last_typing = a.last_typing_input;
+                let active_bg_recalc = c.doc.calc.bg_recalc_rx.is_some();
                 let due = match &mut c.workspace.tabs[index] {
-                    TabSlot::Active => {
-                        c.tasks
-                            .autosave_due_while_editing(c.wb, ctx, is_editing, last_typing)
-                    }
+                    TabSlot::Active => c.tasks.autosave_due_while_editing_and_recalc(
+                        c.wb,
+                        ctx,
+                        is_editing,
+                        last_typing,
+                        active_bg_recalc,
+                    ),
                     TabSlot::Parked(doc) => doc.core.tasks.autosave_due_while_editing(
                         &doc.core.wb,
                         ctx,

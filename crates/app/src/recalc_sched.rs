@@ -86,6 +86,19 @@ fn dispose_and_collect(value: Box<dyn Send>) {
     }
 }
 
+fn set_background_thread_priority() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+#[cfg(test)]
+pub(crate) static DISPOSED_LARGE_WORKBOOKS: AtomicUsize = AtomicUsize::new(0);
+
 // Cached formula results can replace a large audit snapshot during first paint.
 // Keep the UI nonblocking without retaining an unbounded queue of old workbooks.
 pub(crate) fn disposal_worker() -> &'static std::sync::mpsc::SyncSender<Box<dyn Send>> {
@@ -94,6 +107,7 @@ pub(crate) fn disposal_worker() -> &'static std::sync::mpsc::SyncSender<Box<dyn 
     WORKER.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::sync_channel(2);
         std::thread::spawn(move || {
+            set_background_thread_priority();
             for value in rx {
                 dispose_and_collect(value);
             }
@@ -107,16 +121,33 @@ fn dispose_large(value: Box<dyn Send>) {
     match disposal_worker().try_send(value) {
         Ok(()) => {}
         Err(TrySendError::Full(value) | TrySendError::Disconnected(value)) => {
-            std::thread::spawn(move || dispose_and_collect(value));
+            std::thread::spawn(move || {
+                set_background_thread_priority();
+                dispose_and_collect(value);
+            });
         }
     }
 }
 
+pub(crate) const LARGE_WORKBOOK_DISPOSAL_CELLS: usize = 32_768;
+
 #[inline]
 pub(crate) fn drop_large_workbook_and_collect(wb: Workbook) {
     let total_cells: usize = wb.sheets.iter().map(|s| s.len()).sum();
-    if total_cells >= 32_768 {
+    if total_cells >= LARGE_WORKBOOK_DISPOSAL_CELLS {
+        #[cfg(test)]
+        DISPOSED_LARGE_WORKBOOKS.fetch_add(1, Ordering::Relaxed);
         dispose_large(Box::new(wb));
+    }
+}
+
+#[inline]
+pub(crate) fn drop_large_boxed_workbook_and_collect(wb: Box<Workbook>) {
+    let total_cells: usize = wb.sheets.iter().map(|s| s.len()).sum();
+    if total_cells >= LARGE_WORKBOOK_DISPOSAL_CELLS {
+        #[cfg(test)]
+        DISPOSED_LARGE_WORKBOOKS.fetch_add(1, Ordering::Relaxed);
+        dispose_large(wb);
     }
 }
 
@@ -369,6 +400,7 @@ pub(crate) fn ensure_deps_ready_or_bg(host: &mut impl RecalcSchedHost) {
         let (tx, rx) = std::sync::mpsc::channel();
         ctx.calc.bg_deps_rx = Some(rx);
         std::thread::spawn(move || {
+            set_background_thread_priority();
             let deps = Deps::build(&sk);
             let _ = tx.send((uid, epoch, generation, Box::new(deps)));
         });
@@ -391,15 +423,51 @@ pub(crate) fn fresh_deps_for_worker(host: &mut impl RecalcSchedHost) -> Option<A
     (ctx.calc.deps_built && flushed).then(|| ctx.calc.deps.clone())
 }
 
+pub(crate) const BG_RECALC_BURST_DEBOUNCE: Duration = Duration::from_millis(250);
+pub(crate) const BG_RECALC_MAX_DEBOUNCE: Duration = Duration::from_millis(1_500);
+
+/// Observe `tasks.last_edit` transitions for edits that defer to background recalculation.
+/// An isolated edit (gap >= 250ms since prior bg-recalc edit/dispatch) dispatches immediately;
+/// rapid consecutive edits (< 250ms apart) switch the current wave into burst debounce mode.
+fn note_bg_recalc_edit_activity(tasks: &mut DocumentTasks) {
+    let Some(edit_ts) = tasks.last_edit else {
+        return;
+    };
+    if tasks.bg_recalc_prev_edit == Some(edit_ts) {
+        return;
+    }
+    let rapid_after_prev = tasks.bg_recalc_prev_edit.is_some_and(|prev| {
+        edit_ts >= prev && edit_ts.duration_since(prev) < BG_RECALC_BURST_DEBOUNCE
+    });
+    let rapid_after_dispatch = tasks.bg_recalc_prev_edit.is_none()
+        && tasks.bg_recalc_last_dispatch.is_some_and(|disp| {
+            edit_ts >= disp && edit_ts.duration_since(disp) < BG_RECALC_BURST_DEBOUNCE
+        });
+    if rapid_after_prev || rapid_after_dispatch {
+        tasks.bg_recalc_debouncing = true;
+    }
+    tasks.bg_recalc_prev_edit = Some(edit_ts);
+}
+
+#[inline]
+fn mark_save_concurrent_overflow(tasks: &mut DocumentTasks) {
+    if tasks.saving.is_some() && tasks.save_recalculating {
+        tasks.save_concurrent_edits.clear();
+        tasks.save_concurrent_edits_overflow = true;
+    }
+}
+
 pub(crate) fn request_silent_bg_recalc(host: &mut impl RecalcSchedHost) {
     {
         let ctx = host.ctx_mut();
         if ctx.tasks.open_rx.is_some() {
             ctx.calc.open_edited_keys_overflow = true;
         }
+        mark_save_concurrent_overflow(ctx.tasks);
         ctx.tasks.structural_recalc = None;
         ctx.tasks.needs_full = true;
         ctx.tasks.dirty_recalc_seeds.clear();
+        note_bg_recalc_edit_activity(ctx.tasks);
     }
     cancel_silent_recalc(host);
 }
@@ -455,18 +523,18 @@ pub(crate) fn cancel_silent_recalc(host: &mut impl RecalcSchedHost) {
     if let Some(c) = ctx.calc.bg_recalc_cancel.take() {
         c.store(true, Ordering::Relaxed);
     }
-    ctx.calc.bg_recalc_rx = None;
+    if let Some(rx) = ctx.calc.bg_recalc_rx.take()
+        && let Ok((_, _, _, calculated, deps)) = rx.try_recv()
+    {
+        drop(calculated);
+        if let Some(d) = deps {
+            drop_large_deps_and_collect(d.into());
+        }
+    }
 }
 
 pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
     let _ = flush_pending_dep_updates(host);
-    let cancel_for_save = {
-        let ctx = host.ctx_mut();
-        ctx.tasks.saving.is_some() && ctx.tasks.recalc_pending()
-    };
-    if cancel_for_save {
-        cancel_silent_recalc(host);
-    }
     {
         let ctx = host.ctx_mut();
         if let Some(rx) = &ctx.calc.bg_deps_rx {
@@ -501,20 +569,28 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
 
     let recv_recalc = {
         let ctx = host.ctx_mut();
-        match ctx.calc.bg_recalc_rx.as_ref().map(|rx| rx.try_recv()) {
-            Some(Ok(msg)) => {
-                ctx.calc.bg_recalc_rx = None;
-                ctx.calc.bg_recalc_cancel = None;
-                let concurrent = std::mem::take(&mut ctx.calc.bg_recalc_concurrent_edits);
-                Some((msg, concurrent))
+        // Do not cancel an already-running background recalc when a save starts, so in-flight
+        // progress is never starved or wasted if the save fails or has concurrent edits. While a
+        // recalculating save is in flight, defer draining `bg_recalc_rx` until the save finishes
+        // so live sheet revisions stay aligned with the save receipt (e.g. `=RAND()` consistency).
+        if ctx.tasks.saving.is_some() && ctx.tasks.save_recalculating {
+            None
+        } else {
+            match ctx.calc.bg_recalc_rx.as_ref().map(|rx| rx.try_recv()) {
+                Some(Ok(msg)) => {
+                    ctx.calc.bg_recalc_rx = None;
+                    ctx.calc.bg_recalc_cancel = None;
+                    let concurrent = std::mem::take(&mut ctx.calc.bg_recalc_concurrent_edits);
+                    Some((msg, concurrent))
+                }
+                Some(Err(TryRecvError::Disconnected)) => {
+                    ctx.calc.bg_recalc_rx = None;
+                    ctx.calc.bg_recalc_cancel = None;
+                    ctx.calc.bg_recalc_concurrent_edits.clear();
+                    None
+                }
+                Some(Err(TryRecvError::Empty)) | None => None,
             }
-            Some(Err(TryRecvError::Disconnected)) => {
-                ctx.calc.bg_recalc_rx = None;
-                ctx.calc.bg_recalc_cancel = None;
-                ctx.calc.bg_recalc_concurrent_edits.clear();
-                None
-            }
-            Some(Err(TryRecvError::Empty)) | None => None,
         }
     };
 
@@ -552,7 +628,7 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
             }
             (Some(outcome), true)
         } else {
-            drop_large_workbook_and_collect(*calculated.workbook);
+            drop(calculated);
             if let Some(d) = d {
                 drop_large_deps_and_collect(d.into());
             }
@@ -639,7 +715,7 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
                             ctx.calc.bg_recalc_first_dirty = Some(Instant::now());
                             if ctx.calc.bg_recalc_rx.is_none()
                                 && !ctx.tasks.busy
-                                && ctx.tasks.saving.is_none()
+                                && !(ctx.tasks.saving.is_some() && ctx.tasks.save_recalculating)
                                 && !ctx.calc.manual_calc
                                 && !ctx.wb.calc_manual
                                 && deps_fresh
@@ -654,7 +730,7 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
                             ctx.calc.bg_recalc_first_dirty = Some(Instant::now());
                             if ctx.calc.bg_recalc_rx.is_none()
                                 && !ctx.tasks.busy
-                                && ctx.tasks.saving.is_none()
+                                && !(ctx.tasks.saving.is_some() && ctx.tasks.save_recalculating)
                                 && !ctx.calc.manual_calc
                                 && !ctx.wb.calc_manual
                             {
@@ -708,6 +784,8 @@ pub(crate) fn spawn_silent_recalc_worker(
     let ctx = host.ctx_mut();
     ctx.calc.bg_recalc_concurrent_edits.clear();
     ctx.calc.bg_recalc_first_dirty = None;
+    ctx.tasks.bg_recalc_last_dispatch = Some(Instant::now());
+    ctx.tasks.bg_recalc_debouncing = false;
     let wb_now = ctx.wb.clone();
     let revisions = wb_now.sheets.iter().map(|sh| sh.cell_revision()).collect();
     let incremental = (!ctx.tasks.needs_full && ctx.calc.deps_built).then(|| {
@@ -730,6 +808,7 @@ pub(crate) fn spawn_silent_recalc_worker(
     let (tx, rx) = std::sync::mpsc::channel();
     ctx.calc.bg_recalc_rx = Some(rx);
     std::thread::spawn(move || {
+        set_background_thread_priority();
         let mut wb2 = wb_now;
         let rebuilt = if let Some((deps, seeds)) = incremental {
             if !sheetcore::formula::recalc_dirty_cancelable(&mut wb2, &deps, &seeds, &cancel) {
@@ -783,7 +862,7 @@ pub(crate) fn spawn_silent_recalc_worker(
 }
 
 pub(crate) fn start_silent_recalc(host: &mut impl RecalcSchedHost, egui_ctx: &egui::Context) {
-    let (should_spawn, needs_flush_check, should_repaint_wait) = {
+    let (should_spawn, needs_flush_check, repaint_wait) = {
         let ctx = host.ctx_mut();
         ctx.calc.bg_recalc_wake = Some(egui_ctx.clone());
         // The open worker owns the first calculation. Edits made meanwhile remain pending.
@@ -793,27 +872,63 @@ pub(crate) fn start_silent_recalc(host: &mut impl RecalcSchedHost, egui_ctx: &eg
         // The assistant waits for this job instead of calculating its own copy.
         let pending_recalc =
             !ctx.calc.manual_calc && !ctx.wb.calc_manual && ctx.tasks.recalc_pending();
-        if pending_recalc && ctx.calc.bg_recalc_first_dirty.is_none() {
-            ctx.calc.bg_recalc_first_dirty = Some(Instant::now());
+        if !pending_recalc {
+            ctx.tasks.bg_recalc_debouncing = false;
+            return;
         }
-        let debounce_ready = ctx
-            .tasks
-            .last_edit
-            .map(|t| t.elapsed().as_millis() >= 250)
-            .unwrap_or(true)
-            || ctx
-                .calc
-                .bg_recalc_first_dirty
-                .is_some_and(|t| t.elapsed().as_millis() >= 1_500);
-        if pending_recalc
-            && ctx.calc.bg_recalc_rx.is_none()
+        let now = Instant::now();
+        note_bg_recalc_edit_activity(ctx.tasks);
+        if ctx.calc.bg_recalc_first_dirty.is_none() {
+            ctx.calc.bg_recalc_first_dirty = Some(now);
+            // Guard same-tick / unchanged `last_edit` bursts right after a prior dispatch.
+            if let (Some(edit_ts), Some(disp)) =
+                (ctx.tasks.last_edit, ctx.tasks.bg_recalc_last_dispatch)
+                && edit_ts <= disp
+                && now.saturating_duration_since(disp) < BG_RECALC_BURST_DEBOUNCE
+            {
+                ctx.tasks.bg_recalc_debouncing = true;
+            }
+        }
+        let debounce_ready = if !ctx.tasks.bg_recalc_debouncing {
+            true
+        } else {
+            ctx.tasks
+                .last_edit
+                .map(|t| now.saturating_duration_since(t) >= BG_RECALC_BURST_DEBOUNCE)
+                .unwrap_or(true)
+                || ctx
+                    .calc
+                    .bg_recalc_first_dirty
+                    .is_some_and(|t| now.saturating_duration_since(t) >= BG_RECALC_MAX_DEBOUNCE)
+        };
+        let save_blocks_spawn = ctx.tasks.saving.is_some() && ctx.tasks.save_recalculating;
+        if ctx.calc.bg_recalc_rx.is_none()
             && !ctx.tasks.busy
-            && ctx.tasks.saving.is_none()
+            && !save_blocks_spawn
             && debounce_ready
         {
-            (true, !ctx.tasks.needs_full && ctx.calc.deps_built, false)
+            (true, !ctx.tasks.needs_full && ctx.calc.deps_built, None)
+        } else if ctx.calc.bg_recalc_rx.is_none() {
+            let wait = if !debounce_ready {
+                let rem_edit = ctx.tasks.last_edit.map(|t| {
+                    BG_RECALC_BURST_DEBOUNCE.saturating_sub(now.saturating_duration_since(t))
+                });
+                let rem_max = ctx.calc.bg_recalc_first_dirty.map(|t| {
+                    BG_RECALC_MAX_DEBOUNCE.saturating_sub(now.saturating_duration_since(t))
+                });
+                match (rem_edit, rem_max) {
+                    (Some(a), Some(b)) => a.min(b),
+                    (Some(a), None) => a,
+                    (None, Some(b)) => b,
+                    (None, None) => Duration::from_millis(50),
+                }
+                .max(Duration::from_millis(1))
+            } else {
+                Duration::from_millis(50)
+            };
+            (false, false, Some(wait))
         } else {
-            (false, false, pending_recalc && ctx.calc.bg_recalc_rx.is_none())
+            (false, false, None)
         }
     };
 
@@ -825,8 +940,8 @@ pub(crate) fn start_silent_recalc(host: &mut impl RecalcSchedHost, egui_ctx: &eg
             return;
         }
         spawn_silent_recalc_worker(host, Some(egui_ctx.clone()));
-    } else if should_repaint_wait {
-        egui_ctx.request_repaint_after(Duration::from_millis(260));
+    } else if let Some(wait) = repaint_wait {
+        egui_ctx.request_repaint_after(wait);
     }
 }
 
@@ -888,6 +1003,35 @@ pub(crate) fn fast_recalc_cells_with_deadline(
                 for si in touched_sheets {
                     if let Some(sh) = ctx.wb.sheets.get(si) {
                         ctx.tasks.open_tracked_revs[si] = sh.cell_revision();
+                    }
+                }
+            }
+        }
+        if ctx.tasks.saving.is_some()
+            && ctx.tasks.save_recalculating
+            && !ctx.tasks.save_concurrent_edits_overflow
+        {
+            let mut touched_sheets = Vec::new();
+            for &(si, _, _) in keys {
+                if !touched_sheets.contains(&si) {
+                    touched_sheets.push(si);
+                }
+            }
+            let other_sheets_clean = ctx.tasks.save_tracked_revs.len() == ctx.wb.sheets.len()
+                && ctx.wb.sheets.iter().enumerate().all(|(si, sh)| {
+                    touched_sheets.contains(&si)
+                        || sh.cell_revision() == ctx.tasks.save_tracked_revs[si]
+                });
+            if !other_sheets_clean
+                || ctx.tasks.save_concurrent_edits.len().saturating_add(keys.len()) > 2_048
+            {
+                ctx.tasks.save_concurrent_edits.clear();
+                ctx.tasks.save_concurrent_edits_overflow = true;
+            } else {
+                ctx.tasks.save_concurrent_edits.extend(keys.iter().copied());
+                for si in touched_sheets {
+                    if let Some(sh) = ctx.wb.sheets.get(si) {
+                        ctx.tasks.save_tracked_revs[si] = sh.cell_revision();
                     }
                 }
             }
@@ -955,6 +1099,7 @@ pub(crate) fn fast_recalc_cells_with_deadline(
                     || dep_update_keys.len() > 64
                 {
                     ctx.tasks.dirty_recalc_seeds.extend(keys.iter().copied());
+                    note_bg_recalc_edit_activity(ctx.tasks);
                     BulkAction::CancelSilent
                 } else {
                     BulkAction::Interactive {
@@ -1014,6 +1159,7 @@ pub(crate) fn fast_recalc_cells_with_deadline(
             if !ctx.tasks.needs_full {
                 ctx.tasks.dirty_recalc_seeds.extend(keys.iter().copied());
                 ctx.wb.calc_pending = true;
+                note_bg_recalc_edit_activity(ctx.tasks);
             }
             if need_cancel {
                 EarlyExit::CancelAndDone
@@ -1043,6 +1189,7 @@ pub(crate) fn fast_recalc_cells_with_deadline(
                     .count();
                 if formula_seeds > 64 {
                     ctx.tasks.dirty_recalc_seeds.extend(keys.iter().copied());
+                    note_bg_recalc_edit_activity(ctx.tasks);
                     EarlyExit::CancelAndDone
                 } else {
                     EarlyExit::Continue
@@ -1080,9 +1227,22 @@ pub(crate) fn fast_recalc_cells_with_deadline(
             deadline,
             seeds_already_evaluated,
         );
+        // Refresh tracked save revisions after interactive formula evaluation so formula-cache
+        // updates produced by this tracked edit (same-sheet or cross-sheet) do not invalidate
+        // `tracked_revs_ok` or trigger false overflow on subsequent edits during the save.
+        if ctx.tasks.saving.is_some()
+            && ctx.tasks.save_recalculating
+            && !ctx.tasks.save_concurrent_edits_overflow
+            && ctx.tasks.save_tracked_revs.len() == ctx.wb.sheets.len()
+        {
+            for (slot, sh) in ctx.tasks.save_tracked_revs.iter_mut().zip(&ctx.wb.sheets) {
+                *slot = sh.cell_revision();
+            }
+        }
         use sheetcore::formula::InteractiveRecalc;
         match plan {
             InteractiveRecalc::BackgroundFull => {
+                mark_save_concurrent_overflow(ctx.tasks);
                 if ctx.tasks.open_rx.is_some()
                     && !ctx.calc.deps_built
                     && !ctx.calc.open_edited_keys_overflow
@@ -1093,16 +1253,19 @@ pub(crate) fn fast_recalc_cells_with_deadline(
                     ctx.tasks.structural_recalc = None;
                     ctx.tasks.needs_full = true;
                     ctx.tasks.dirty_recalc_seeds.clear();
+                    note_bg_recalc_edit_activity(ctx.tasks);
                     PlanAction::CancelSilent
                 } else if ctx.calc.bg_recalc_rx.is_none() || keys.len() > 64 {
                     PlanAction::RequestSilentBg
                 } else {
                     ctx.tasks.needs_full = true;
+                    note_bg_recalc_edit_activity(ctx.tasks);
                     PlanAction::None
                 }
             }
             InteractiveRecalc::BackgroundDirty if !ctx.tasks.needs_full => {
                 ctx.tasks.dirty_recalc_seeds.extend(keys.iter().copied());
+                note_bg_recalc_edit_activity(ctx.tasks);
                 if ctx.calc.bg_recalc_rx.is_none() || keys.len() > 64 {
                     PlanAction::CancelSilent
                 } else {
@@ -1162,6 +1325,7 @@ pub(crate) fn recalc_after_structural(
         if ctx.tasks.open_rx.is_some() {
             ctx.calc.open_edited_keys_overflow = true;
         }
+        mark_save_concurrent_overflow(ctx.tasks);
     }
     let keys = match updates {
         StructuralRecalc::Local(keys) => keys,
@@ -1243,6 +1407,7 @@ pub(crate) fn recalc_after_structural(
         } else {
             ctx.tasks.dirty_recalc_seeds.extend(keys);
             ctx.wb.calc_pending = true;
+            note_bg_recalc_edit_activity(ctx.tasks);
             true
         }
     };
@@ -1261,12 +1426,17 @@ pub(crate) fn recalc_all_and_deps_adaptive(host: &mut impl RecalcSchedHost) {
         if ctx.tasks.open_rx.is_some() {
             ctx.calc.open_edited_keys_overflow = true;
         }
+        mark_save_concurrent_overflow(ctx.tasks);
         ctx.tasks.structural_recalc = None;
     }
     cancel_silent_recalc(host);
     let need_bg = {
         let ctx = host.ctx_mut();
-        ctx.calc.bg_deps_rx = None;
+        if let Some(rx) = ctx.calc.bg_deps_rx.take()
+            && let Ok((_, _, _, deps)) = rx.try_recv()
+        {
+            drop_large_deps_and_collect(deps.into());
+        }
         ctx.calc.pending_dep_updates.clear();
         ctx.tasks.dirty_recalc_seeds.clear();
         ctx.tasks.needs_full = false;
@@ -1379,6 +1549,7 @@ pub(crate) fn recalc_after_filter_visibility_change(
 ) {
     {
         let ctx = host.ctx_mut();
+        mark_save_concurrent_overflow(ctx.tasks);
         if ctx.calc.deps.is_empty() && ctx.wb.sheets.iter().any(|sheet| sheet.has_formulas()) {
             ctx.calc.deps_built = false;
         }
@@ -1407,6 +1578,7 @@ pub(crate) fn recalc_after_filter_visibility_change(
             }
             Some(seeds) if !ctx.tasks.needs_full => {
                 ctx.tasks.dirty_recalc_seeds.extend(seeds);
+                note_bg_recalc_edit_activity(ctx.tasks);
                 VisAction::CancelSilent
             }
             Some(_) => VisAction::None,
@@ -2205,5 +2377,389 @@ mod tests {
         apply_recalculated_workbook(&mut live, calc);
         assert_eq!(live.sheet(0).value(0, 1), Value::Number(8.0));
         assert!(!live.calc_pending);
+    }
+
+    #[test]
+    fn single_edit_dispatches_bg_recalc_immediately_while_rapid_burst_debounces_with_ceiling() {
+        let ctx = egui::Context::default();
+        let mut host = MockRecalcHost::new();
+        host.wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(5.0),
+                formula: None,
+            },
+        );
+        host.wb.sheet_mut(0).set(
+            1,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=A1*4".into()),
+            },
+        );
+
+        // 1) First isolated committed edit dispatches immediately (no 250ms debounce wait).
+        let t0 = Instant::now();
+        host.tasks.last_edit = Some(t0);
+        host.tasks.needs_full = true;
+        start_silent_recalc(&mut host, &ctx);
+        assert!(
+            host.calc.bg_recalc_rx.is_some(),
+            "isolated first edit must dispatch background recalc immediately"
+        );
+        assert!(!host.tasks.bg_recalc_debouncing);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while (host.tasks.recalc_pending() || host.calc.bg_recalc_rx.is_some())
+            && Instant::now() < deadline
+        {
+            poll_silent_recalc(&mut host);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(host.wb.sheet(0).value(1, 0), Value::Number(20.0));
+
+        // 2) Rapid follow-up edit (< 250ms after first) enters burst debounce mode and requests
+        //    only the remaining delay (not a hardcoded 260ms).
+        host.wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(9.0),
+                formula: None,
+            },
+        );
+        host.tasks.last_edit = Some(Instant::now());
+        host.tasks.needs_full = true;
+        let out = ctx.run(egui::RawInput::default(), |c| {
+            start_silent_recalc(&mut host, c);
+        });
+        assert!(
+            host.calc.bg_recalc_rx.is_none(),
+            "rapid consecutive edit within 250ms must debounce"
+        );
+        assert!(host.tasks.bg_recalc_debouncing);
+        let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert!(
+            delay <= BG_RECALC_BURST_DEBOUNCE,
+            "repaint_delay ({delay:?}) must reflect exact remaining debounce, not hardcoded 260ms"
+        );
+
+        // 3) Approaching the 1500ms anti-starvation ceiling shrinks repaint_delay to the ceiling gap.
+        let now = Instant::now();
+        host.tasks.last_edit = Some(now);
+        host.calc.bg_recalc_first_dirty = Some(now - Duration::from_millis(1_450));
+        let out_near_cap = ctx.run(egui::RawInput::default(), |c| {
+            start_silent_recalc(&mut host, c);
+        });
+        assert!(host.calc.bg_recalc_rx.is_none());
+        let cap_delay = out_near_cap.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert!(
+            cap_delay <= Duration::from_millis(80),
+            "repaint_delay ({cap_delay:?}) must clamp to remaining 1500ms ceiling"
+        );
+
+        // 4) Once the 1500ms ceiling is reached, continuous edits still flush immediately.
+        let now2 = Instant::now();
+        host.tasks.last_edit = Some(now2);
+        host.calc.bg_recalc_first_dirty = Some(now2 - Duration::from_millis(1_550));
+        start_silent_recalc(&mut host, &ctx);
+        assert!(
+            host.calc.bg_recalc_rx.is_some(),
+            "1500ms anti-starvation ceiling must flush continuous edit bursts"
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while (host.tasks.recalc_pending() || host.calc.bg_recalc_rx.is_some())
+            && Instant::now() < deadline
+        {
+            poll_silent_recalc(&mut host);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(host.wb.sheet(0).value(1, 0), Value::Number(36.0));
+
+        // 5) After an idle pause >= 250ms, the next single edit dispatches immediately again.
+        let past = Instant::now() - Duration::from_millis(300);
+        host.tasks.bg_recalc_prev_edit = Some(past);
+        host.tasks.bg_recalc_last_dispatch = Some(past);
+        host.tasks.last_edit = Some(Instant::now());
+        host.tasks.needs_full = true;
+        start_silent_recalc(&mut host, &ctx);
+        assert!(
+            host.calc.bg_recalc_rx.is_some(),
+            "isolated edit after >= 250ms pause must dispatch immediately"
+        );
+        cancel_silent_recalc(&mut host);
+    }
+
+    #[test]
+    fn poll_silent_recalc_preserves_bg_recalc_during_recalc_save_and_allows_non_recalc_save() {
+        let ctx = egui::Context::default();
+        let mut host = MockRecalcHost::new();
+        host.wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(6.0),
+                formula: None,
+            },
+        );
+        host.wb.sheet_mut(0).set(
+            1,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=A1*5".into()),
+            },
+        );
+        host.tasks.needs_full = true;
+
+        // Pre-populate a completed bg_recalc result on the channel.
+        let revisions = host.wb.sheets.iter().map(|s| s.cell_revision()).collect();
+        let mut calc_wb = host.wb.clone();
+        sheetcore::formula::recalc_all(&mut calc_wb);
+        let rebuilt = Box::new(Deps::build_after_recalc(&calc_wb));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        host.calc.bg_recalc_rx = Some(rx);
+        host.calc.bg_recalc_cancel = Some(cancel_flag.clone());
+        tx.send((
+            host.doc_uid,
+            host.wb_epoch,
+            host.doc_gen,
+            CalculatedSnapshot {
+                revisions,
+                workbook: Box::new(calc_wb),
+            },
+            Some(rebuilt),
+        ))
+        .unwrap();
+
+        // A) While a recalculating save is in flight, poll_silent_recalc must NOT cancel the
+        //    already-running bg_recalc; it defers draining so live revisions match the save receipt.
+        let (_save_tx, save_rx) = std::sync::mpsc::channel();
+        host.tasks.saving = Some(crate::document_tasks::PendingSave {
+            target: std::path::PathBuf::from("recalc.xlsx"),
+            rx: save_rx,
+            quiet: true,
+            used_dirty_graph: false,
+            host: None,
+        });
+        host.tasks.save_recalculating = true;
+        poll_silent_recalc(&mut host);
+        assert!(
+            !cancel_flag.load(Ordering::Relaxed),
+            "recalculating save must not cancel already-running bg_recalc"
+        );
+        assert!(host.calc.bg_recalc_rx.is_some());
+        assert_eq!(host.wb.sheet(0).value(1, 0), Value::Empty);
+
+        // If the save finishes without applying (e.g. failed or errored), the parked bg_recalc
+        // result is adopted immediately on the next poll with zero wasted computation.
+        host.tasks.saving = None;
+        host.tasks.save_recalculating = false;
+        poll_silent_recalc(&mut host);
+        assert_eq!(host.wb.sheet(0).value(1, 0), Value::Number(30.0));
+        assert!(!host.tasks.needs_full);
+
+        // B) While a NON-recalculating save (pure disk/ZIP I/O) is in flight, a new edit's
+        //    bg_recalc can start and complete without being blocked or cancelled.
+        let (_save_tx2, save_rx2) = std::sync::mpsc::channel();
+        host.tasks.saving = Some(crate::document_tasks::PendingSave {
+            target: std::path::PathBuf::from("io-only.xlsx"),
+            rx: save_rx2,
+            quiet: true,
+            used_dirty_graph: false,
+            host: None,
+        });
+        host.tasks.save_recalculating = false;
+        host.wb.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(8.0),
+                formula: None,
+            },
+        );
+        host.tasks.needs_full = true;
+        host.tasks.bg_recalc_prev_edit = None;
+        host.tasks.bg_recalc_last_dispatch = None;
+        host.tasks.last_edit = Some(Instant::now());
+        start_silent_recalc(&mut host, &ctx);
+        assert!(
+            host.calc.bg_recalc_rx.is_some(),
+            "non-recalculating save must not block starting bg_recalc"
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while (host.tasks.recalc_pending() || host.calc.bg_recalc_rx.is_some())
+            && Instant::now() < deadline
+        {
+            poll_silent_recalc(&mut host);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(host.wb.sheet(0).value(1, 0), Value::Number(40.0));
+    }
+
+    #[test]
+    fn cancel_silent_recalc_offloads_ready_large_snapshot_disposal() {
+        let mut live = Workbook::new_blank();
+        {
+            let sh = live.sheet_mut(0);
+            for r in 0..LARGE_WORKBOOK_DISPOSAL_CELLS as u32 {
+                sh.set(
+                    r,
+                    0,
+                    Cell {
+                        value: Value::Number(f64::from(r)),
+                        formula: None,
+                    },
+                );
+            }
+        }
+        // Cancelling a silent recalc with a ready large snapshot in its channel offloads drop.
+        let mut host = MockRecalcHost::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        host.calc.bg_recalc_rx = Some(rx);
+        tx.send((
+            host.doc_uid,
+            host.wb_epoch,
+            host.doc_gen,
+            CalculatedSnapshot {
+                revisions: vec![live.sheet(0).cell_revision()],
+                workbook: Box::new(live),
+            },
+            None,
+        ))
+        .unwrap();
+        let before_cancel = DISPOSED_LARGE_WORKBOOKS.load(Ordering::Relaxed);
+        cancel_silent_recalc(&mut host);
+        let after_cancel = DISPOSED_LARGE_WORKBOOKS.load(Ordering::Relaxed);
+        assert!(
+            after_cancel > before_cancel,
+            "cancel_silent_recalc must offload ready large snapshot to disposal worker"
+        );
+    }
+
+    #[test]
+    fn fast_recalc_cells_during_recalculating_save_preserves_tracked_revs_for_partial_adoption() {
+        let env = crate::test_env::TestEnv::new("fast-recalc-during-save");
+        let path = env.path("interactive_during_save.xlsx");
+        let mut host = MockRecalcHost::new();
+        host.wb.sheets[0].name = "SelfContained".into();
+        host.wb.sheets.push(Sheet::new("Shared"));
+        host.wb.sheets.push(Sheet::new("CrossRef"));
+        host.wb.sheets[0].set(0, 0, Cell { value: Value::Number(7.0), formula: None });
+        host.wb.sheets[0].set(0, 1, Cell { value: Value::Empty, formula: Some("=A1*2".into()) });
+        host.wb.sheets[1].set(0, 0, Cell { value: Value::Number(5.0), formula: None });
+        host.wb.sheets[1].set(1, 0, Cell { value: Value::Number(3.0), formula: None });
+        host.wb.sheets[1].set(0, 1, Cell { value: Value::Number(10.0), formula: None });
+        host.wb.sheets[2].set(0, 0, Cell { value: Value::Empty, formula: Some("=Shared!A1+1".into()) });
+        host.wb.sheets[2].set(1, 0, Cell { value: Value::Empty, formula: Some("=Shared!A2+2".into()) });
+        host.wb.sheets[2].set(0, 1, Cell { value: Value::Empty, formula: Some("=Shared!B1*10".into()) });
+        host.calc.deps = Deps::build(&host.wb).into();
+        host.calc.deps_built = true;
+
+        host.tasks.needs_full = true;
+        host.tasks.start_save(&mut host.wb, path.clone());
+        assert!(host.tasks.save_recalculating);
+
+        // Two consecutive real interactive edits via `fast_recalc_cells` during the save,
+        // each updating cross-sheet formula caches on Sheet 2 (`CrossRef`).
+        host.wb.sheets[1].set(0, 0, Cell { value: Value::Number(50.0), formula: None });
+        host.wb.dirty = true;
+        fast_recalc_cells(&mut host, &[(1, 0, 0)]);
+        assert_eq!(host.wb.sheets[2].value(0, 0), Value::Number(51.0));
+        assert!(!host.tasks.save_concurrent_edits_overflow);
+
+        host.wb.sheets[1].set(1, 0, Cell { value: Value::Number(60.0), formula: None });
+        host.wb.dirty = true;
+        fast_recalc_cells(&mut host, &[(1, 1, 0)]);
+        assert_eq!(host.wb.sheets[2].value(1, 0), Value::Number(62.0));
+        assert!(!host.tasks.save_concurrent_edits_overflow);
+
+        let start = Instant::now();
+        let adoption = loop {
+            host.tasks.save_poll_deps = Some(host.calc.deps.clone());
+            let res = host.tasks.poll_save(&mut host.wb);
+            host.tasks.save_poll_deps = None;
+            if let Some(res) = res {
+                let (saved_path, applied) = res.unwrap();
+                assert_eq!(saved_path, path);
+                assert!(!applied);
+                break host.tasks.last_save_adoption;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(adoption, crate::document_tasks::SaveCalcAdoption::PartialAdopted);
+        assert_eq!(host.wb.sheets[0].value(0, 1), Value::Number(14.0));
+        assert_eq!(host.wb.sheets[2].value(0, 1), Value::Number(100.0));
+        assert_eq!(host.wb.sheets[2].value(0, 0), Value::Number(51.0));
+        assert_eq!(host.wb.sheets[2].value(1, 0), Value::Number(62.0));
+        assert!(!host.tasks.needs_full);
+        assert!(host.tasks.dirty_recalc_seeds.contains(&(1, 0, 0)));
+        assert!(host.tasks.dirty_recalc_seeds.contains(&(1, 1, 0)));
+        assert!(host.wb.dirty);
+    }
+
+    #[test]
+    fn filter_visibility_change_during_recalculating_save_preserves_subtotal_and_needs_full() {
+        let env = crate::test_env::TestEnv::new("filter-vis-during-save");
+        let path = env.path("filter_vis_save.xlsx");
+        let mut host = MockRecalcHost::new();
+        {
+            let sh = &mut host.wb.sheets[0];
+            sh.name = "Filtered".into();
+            sh.set(0, 0, Cell { value: Value::Text("Val".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Number(10.0), formula: None });
+            sh.set(2, 0, Cell { value: Value::Number(20.0), formula: None });
+            sh.set(3, 0, Cell { value: Value::Number(30.0), formula: Some("=SUBTOTAL(109,A2:A3)".into()) });
+            let mut filter = Filter::new(0, 0, 2, 0);
+            filter.criteria.insert(0, Criterion::new(CmpOp::Gt, "15"));
+            sh.filter = Some(filter);
+        }
+        host.wb.sheets.push(Sheet::new("Edited"));
+        host.wb.sheets[1].set(0, 0, Cell { value: Value::Number(5.0), formula: None });
+        host.calc.deps = Deps::build(&host.wb).into();
+        host.calc.deps_built = true;
+
+        // Start a recalculating save with `needs_full = true` before the filter hides row 1.
+        host.tasks.needs_full = true;
+        host.tasks.start_save(&mut host.wb, path.clone());
+        assert!(host.tasks.save_recalculating);
+
+        // Concurrent tracked edit on Sheet 1 + AutoFilter visibility change on Sheet 0.
+        host.wb.sheets[1].set(0, 0, Cell { value: Value::Number(42.0), formula: None });
+        host.wb.dirty = true;
+        fast_recalc_cells(&mut host, &[(1, 0, 0)]);
+        recalc_filter_hidden(&mut host);
+        assert!(host.wb.sheets[0].hidden_rows.contains(&1));
+        assert_eq!(host.wb.sheets[0].value(3, 0), Value::Number(20.0));
+        assert!(
+            host.tasks.save_concurrent_edits_overflow,
+            "filter visibility change during recalculating save must set overflow even when needs_full=true"
+        );
+
+        let start = Instant::now();
+        loop {
+            host.tasks.save_poll_deps = Some(host.calc.deps.clone());
+            let res = host.tasks.poll_save(&mut host.wb);
+            host.tasks.save_poll_deps = None;
+            if let Some(res) = res {
+                let (saved_path, applied) = res.unwrap();
+                assert_eq!(saved_path, path);
+                assert!(!applied);
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            host.wb.sheets[0].value(3, 0),
+            Value::Number(20.0),
+            "save completion must not overwrite post-filter SUBTOTAL(20) with pre-filter cache(30)"
+        );
+        assert!(host.tasks.needs_full);
+        assert!(host.wb.dirty);
     }
 }
