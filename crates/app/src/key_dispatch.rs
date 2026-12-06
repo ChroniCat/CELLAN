@@ -136,7 +136,8 @@ pub(crate) struct PreModalDecision {
 
 #[inline]
 pub(crate) fn is_toggle_ai_shortcut(ctx: &KeyDispatchContext, snap: &KeyFrameSnapshot) -> bool {
-    !ctx.dialog_modal
+    !ctx.editing
+        && !ctx.dialog_modal
         && snap.modifiers.command
         && snap.modifiers.shift
         && !snap.modifiers.alt
@@ -1219,5 +1220,45 @@ mod tests {
         assert!(m_f2.start_edit);
         let m_shift_f2 = classify_grid_motion(&snap_key(egui::Modifiers::SHIFT, Key::F2));
         assert!(!m_shift_f2.start_edit);
+    }
+
+    #[test]
+    fn ctrl_shift_a_does_not_toggle_ai_while_editing_cell_or_formula() {
+        let cmd_shift = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        let snap = snap_key(cmd_shift, Key::A);
+
+        let idle_ctx = KeyDispatchContext::default();
+        assert!(is_toggle_ai_shortcut(&idle_ctx, &snap));
+        assert_eq!(
+            classify_pre_modal(&idle_ctx, &snap).action,
+            PreModalAction::ToggleAiAssistant
+        );
+
+        let plain_edit = KeyDispatchContext {
+            editing: true,
+            ..KeyDispatchContext::default()
+        };
+        assert!(!is_toggle_ai_shortcut(&plain_edit, &snap));
+        assert_eq!(
+            classify_pre_modal(&plain_edit, &snap).action,
+            PreModalAction::Continue
+        );
+
+        let formula_edit = KeyDispatchContext {
+            editing: true,
+            editing_is_formula: true,
+            ..KeyDispatchContext::default()
+        };
+        assert!(!is_toggle_ai_shortcut(&formula_edit, &snap));
+        assert_eq!(
+            classify_pre_modal(&formula_edit, &snap).action,
+            PreModalAction::Continue
+        );
+
+        let modal_ctx = KeyDispatchContext {
+            dialog_modal: true,
+            ..KeyDispatchContext::default()
+        };
+        assert!(!is_toggle_ai_shortcut(&modal_ctx, &snap));
     }
 }

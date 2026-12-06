@@ -109,7 +109,7 @@ fn draw_home_page(
         0.0,
         pal.card_border,
     );
-    let items = [("主页", 0usize), ("AI 表格助手", 3), ("局域网协作", 4)];
+    let items = [("主页", 0usize), ("AI 助手", 3), ("局域网协作", 4)];
     let mut open_ai_from_home = false;
     let mut open_members_from_home = false;
     let mut y = rail.top() + 14.0;
@@ -341,7 +341,7 @@ fn draw_home_page(
     let quick_cards: [(usize, &str); 4] = [
         (0, "空白工作簿"),
         (1, "打开本地文件"),
-        (2, "AI 表格助手"),
+        (2, "AI 助手"),
         (3, "局域网协作"),
     ];
     for (i, (kind, title)) in quick_cards.iter().enumerate() {
@@ -1210,7 +1210,7 @@ pub(crate) fn paint_home_quick_card(
             );
         }
         2 => {
-            // AI 表格助手：细网格 + 智能选区高亮 + 中心星芒徽章
+            // AI 助手：细网格 + 智能选区高亮 + 中心星芒徽章
             draw_base_grid(&pv_clip);
             let col_h = 15.0;
             let row_w = 22.0;
@@ -1443,5 +1443,44 @@ mod tests {
             });
         });
         assert!(matches!(emitted.as_slice(), [HomePageAction::ReturnToWorkbook]));
+    }
+
+    #[test]
+    fn home_page_uses_unified_ai_assistant_label() {
+        fn collect_texts(shapes: &[egui::epaint::Shape], out: &mut Vec<String>) {
+            for s in shapes {
+                match s {
+                    egui::epaint::Shape::Text(ts) => out.push(ts.galley.job.text.clone()),
+                    egui::epaint::Shape::Vec(inner) => collect_texts(inner, out),
+                    _ => {}
+                }
+            }
+        }
+        let egui_ctx = egui::Context::default();
+        let mut query = String::new();
+        let mut thumbs = HashMap::new();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let out = egui_ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut hctx = HomePageCtx {
+                    has_open_workbook: false,
+                    modal_blocking_escape: false,
+                    home_query: &mut query,
+                    recent_entries: &[],
+                    home_thumbs: &mut thumbs,
+                };
+                let _ = show_home_page(ui, &mut hctx);
+            });
+        });
+        let mut texts = Vec::new();
+        for cs in &out.shapes {
+            collect_texts(std::slice::from_ref(&cs.shape), &mut texts);
+        }
+        let joined = texts.join("\n");
+        assert!(joined.contains("AI 助手"), "{joined}");
+        assert!(!joined.contains("AI 表格助手"), "{joined}");
     }
 }
