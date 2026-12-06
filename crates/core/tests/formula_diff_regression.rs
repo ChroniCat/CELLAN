@@ -450,25 +450,39 @@ fn minimized_regression_loader_runs_builtin_and_checked_in_jsonl_suites() {
         .join("tests")
         .join("fixtures")
         .join("formula_diff_regressions");
-    if suite_dir.is_dir() {
-        let mut files: Vec<_> = std::fs::read_dir(&suite_dir)
-            .expect("read regression fixture dir")
-            .filter_map(|e| e.ok().map(|x| x.path()))
-            .filter(|p| {
-                p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
-            })
-            .collect();
-        files.sort();
-        for file in files {
-            verify_regression_jsonl(&file, dir.path());
-        }
+    assert!(
+        suite_dir.is_dir(),
+        "expected regression fixture directory {}",
+        suite_dir.display()
+    );
+    let mut files: Vec<_> = std::fs::read_dir(&suite_dir)
+        .expect("read regression fixture dir")
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
+        })
+        .collect();
+    files.sort();
+    assert!(
+        files.iter().any(|p| p.file_name().and_then(|n| n.to_str()) == Some("phase2_top_bugs.jsonl")),
+        "expected phase2_top_bugs.jsonl in {}",
+        suite_dir.display()
+    );
+    let mut total_checked_in = 0usize;
+    for file in files {
+        total_checked_in += verify_regression_jsonl(&file, dir.path());
     }
+    assert!(
+        total_checked_in >= 80,
+        "expected >= 80 checked-in phase2 regression cases, got {total_checked_in}"
+    );
 }
 
-fn verify_regression_jsonl(cases_path: &Path, work_dir: &Path) {
+fn verify_regression_jsonl(cases_path: &Path, work_dir: &Path) -> usize {
     let cases: Vec<CaseRecord> = read_jsonl(cases_path);
+    let case_count = cases.len();
     let out_path = work_dir.join(format!(
         "{}.actual.jsonl",
         cases_path
@@ -513,6 +527,7 @@ fn verify_regression_jsonl(cases_path: &Path, work_dir: &Path) {
             outcome
         );
     }
+    case_count
 }
 
 #[test]
@@ -667,5 +682,89 @@ fn schema_value_obj_handles_nonfinite_and_negative_zero_strictly() {
     assert_eq!(serde_json::to_string(&nan_v).unwrap(), r#"{"type":"nonfinite","value":"NaN"}"#);
     assert!(!compare_values(&nan_v, &nan_v, 1e-12, 1e-9).is_match());
     assert!(!compare_values(&ValueObj::Blank, &ValueObj::String(String::new()), 1e-12, 1e-9).is_match());
+}
+
+#[test]
+fn corpus_long_binary_chain_4096_terms_and_subtotal_ref() {
+    let dir = TempDir::new().expect("tempdir");
+    let cases_path = dir.path().join("long_chain.jsonl");
+    let out_path = dir.path().join("long_chain_actual.jsonl");
+
+    // 4,096-term chained addition (reproducing `01_formula_engine.xlsx` `嵌套与长公式!C12`)
+    let mut sum_4096 = String::with_capacity(8192);
+    sum_4096.push('=');
+    for i in 0..4096 {
+        if i > 0 {
+            sum_4096.push('+');
+        }
+        sum_4096.push('1');
+    }
+
+    // 1,000-term left-associative alternating subtraction/addition (`1000 - 1 + 1 - ... - 1`)
+    let mut alt_chain = String::with_capacity(2200);
+    alt_chain.push_str("=1000");
+    for i in 0..1000 {
+        if i % 2 == 0 {
+            alt_chain.push_str("-1");
+        } else {
+            alt_chain.push_str("+1");
+        }
+    }
+
+    // Reproducing `货柜跟踪表.xls` `D15` `=SUBTOTAL(9,#REF!,#REF!,...)`
+    let mut subtotal_refs = String::from("=SUBTOTAL(9");
+    for _ in 0..16 {
+        subtotal_refs.push_str(",#REF!");
+    }
+    subtotal_refs.push(')');
+
+    let payload = [
+        serde_json::json!({
+            "id": "CORPUS-CHAIN-4096",
+            "formula": sum_4096,
+            "function": "(EXPR)"
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": "CORPUS-CHAIN-ALT-1000",
+            "formula": alt_chain,
+            "function": "(EXPR)"
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": "CORPUS-SUBTOTAL-REF16",
+            "formula": subtotal_refs,
+            "function": "SUBTOTAL"
+        })
+        .to_string(),
+    ]
+    .join("\n");
+    std::fs::write(&cases_path, payload).expect("write long_chain.jsonl");
+
+    let meta = eval_batch::run_eval_batch(eval_batch::EvalBatchOpts {
+        cases: cases_path,
+        fixture: None,
+        output: out_path.clone(),
+    })
+    .expect("eval-batch long_chain succeeded");
+
+    assert_eq!(meta.total_cases, 3);
+    assert_eq!(meta.ok_cases, 3);
+    assert_eq!(meta.error_cases, 0);
+
+    let recs: HashMap<String, ActualRecord> = read_jsonl::<ActualRecord>(&out_path)
+        .into_iter()
+        .map(|r| (r.id.clone(), r))
+        .collect();
+
+    assert_eq!(recs["CORPUS-CHAIN-4096"].result, Some(ValueObj::Number(4096.0)));
+    assert_eq!(recs["CORPUS-CHAIN-ALT-1000"].result, Some(ValueObj::Number(1000.0)));
+    assert_eq!(
+        recs["CORPUS-SUBTOTAL-REF16"].result,
+        Some(ValueObj::Error {
+            value: "#REF!".to_string(),
+            detail: None,
+        })
+    );
 }
 

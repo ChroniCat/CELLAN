@@ -198,6 +198,50 @@ const MAX_FORMULA_BYTES: usize = 65_536;
 const MAX_PARSE_DEPTH: usize = 128;
 /// AST 最大总高度（含二元左结合链与后缀链，确保求值/遍历/析构不超主线程栈）
 const MAX_AST_HEIGHT: usize = 256;
+/// 扁平二元链最大项数（支持 Excel 8,192 字符及 65,536 字节内所有长公式如 4,096 项连加，保持 O(1) 栈深度）
+const MAX_BINARY_CHAIN: usize = 16_384;
+
+#[inline]
+fn binop_to_code(op: BinOp) -> f64 {
+    match op {
+        BinOp::Add => 0.0,
+        BinOp::Sub => 1.0,
+        BinOp::FinalAdd => 2.0,
+        BinOp::FinalSub => 3.0,
+        BinOp::Mul => 4.0,
+        BinOp::Div => 5.0,
+        BinOp::Pow => 6.0,
+        BinOp::Concat => 7.0,
+        BinOp::Eq => 8.0,
+        BinOp::Ne => 9.0,
+        BinOp::Lt => 10.0,
+        BinOp::Le => 11.0,
+        BinOp::Gt => 12.0,
+        BinOp::Ge => 13.0,
+    }
+}
+
+#[inline]
+fn binop_from_node(node: &Node) -> Option<BinOp> {
+    let Node::Number(n) = node else { return None };
+    match *n as u8 {
+        0 => Some(BinOp::Add),
+        1 => Some(BinOp::Sub),
+        2 => Some(BinOp::FinalAdd),
+        3 => Some(BinOp::FinalSub),
+        4 => Some(BinOp::Mul),
+        5 => Some(BinOp::Div),
+        6 => Some(BinOp::Pow),
+        7 => Some(BinOp::Concat),
+        8 => Some(BinOp::Eq),
+        9 => Some(BinOp::Ne),
+        10 => Some(BinOp::Lt),
+        11 => Some(BinOp::Le),
+        12 => Some(BinOp::Gt),
+        13 => Some(BinOp::Ge),
+        _ => None,
+    }
+}
 /// 动态数组与区域物化上限（遵循 Excel 行列边界并防 OOM）
 pub(super) const MAX_ARRAY_ROWS: usize = 1_048_576;
 pub(super) const MAX_ARRAY_COLS: usize = 16_384;
@@ -549,9 +593,36 @@ impl Parser {
         res
     }
 
+    /// Unwinds a left-associative `Node::Binary` spine of `steps` hops into a flat
+    /// `[term0, op1, term1, ...]` list so long binary chains (e.g. 4,096 `+` terms)
+    /// stay O(1) AST depth for evaluation, dependency walking, cloning, and drop.
+    fn flatten_left_binary_chain(mut node: Node, steps: usize) -> Vec<Node> {
+        let mut pairs: Vec<(BinOp, Node)> = Vec::with_capacity(steps);
+        for _ in 0..steps {
+            match node {
+                Node::Binary(op, l, r) => {
+                    pairs.push((op, *r));
+                    node = *l;
+                }
+                other => {
+                    node = other;
+                    break;
+                }
+            }
+        }
+        let mut flat = Vec::with_capacity(1 + pairs.len() * 2 + 16);
+        flat.push(node);
+        for (op, rhs) in pairs.into_iter().rev() {
+            flat.push(Node::Number(binop_to_code(op)));
+            flat.push(rhs);
+        }
+        flat
+    }
+
     fn parse_cmp(&mut self) -> Result<Node, ErrKind> {
         let mut left = self.parse_concat()?;
         let mut chain = 0usize;
+        let mut flat: Option<Vec<Node>> = None;
         loop {
             let op = match self.peek() {
                 Some(Tok::Op("=")) => BinOp::Eq,
@@ -563,35 +634,69 @@ impl Parser {
                 _ => break,
             };
             chain += 1;
-            if self.depth + chain > MAX_AST_HEIGHT {
+            if chain > MAX_BINARY_CHAIN {
                 return Err(ErrKind::Value);
             }
             self.pos += 1;
             let right = self.parse_concat()?;
-            left = Node::Binary(op, Box::new(left), Box::new(right));
+            if let Some(items) = &mut flat {
+                items.push(Node::Number(binop_to_code(op)));
+                items.push(right);
+            } else if self.depth + chain > MAX_AST_HEIGHT {
+                let mut items = Self::flatten_left_binary_chain(
+                    std::mem::replace(&mut left, Node::Empty),
+                    chain - 1,
+                );
+                items.push(Node::Number(binop_to_code(op)));
+                items.push(right);
+                flat = Some(items);
+            } else {
+                left = Node::Binary(op, Box::new(left), Box::new(right));
+            }
         }
-        Ok(left)
+        Ok(match flat {
+            Some(items) => Node::Func(FuncName::from_id(FuncId::InternalBinChain), items),
+            None => left,
+        })
     }
 
     fn parse_concat(&mut self) -> Result<Node, ErrKind> {
         let mut left = self.parse_add()?;
         let mut chain = 0usize;
+        let mut flat: Option<Vec<Node>> = None;
         while matches!(self.peek(), Some(Tok::Op("&"))) {
             chain += 1;
-            if self.depth + chain > MAX_AST_HEIGHT {
+            if chain > MAX_BINARY_CHAIN {
                 return Err(ErrKind::Value);
             }
             self.pos += 1;
             let right = self.parse_add()?;
-            left = Node::Binary(BinOp::Concat, Box::new(left), Box::new(right));
+            if let Some(items) = &mut flat {
+                items.push(Node::Number(binop_to_code(BinOp::Concat)));
+                items.push(right);
+            } else if self.depth + chain > MAX_AST_HEIGHT {
+                let mut items = Self::flatten_left_binary_chain(
+                    std::mem::replace(&mut left, Node::Empty),
+                    chain - 1,
+                );
+                items.push(Node::Number(binop_to_code(BinOp::Concat)));
+                items.push(right);
+                flat = Some(items);
+            } else {
+                left = Node::Binary(BinOp::Concat, Box::new(left), Box::new(right));
+            }
         }
-        Ok(left)
+        Ok(match flat {
+            Some(items) => Node::Func(FuncName::from_id(FuncId::InternalBinChain), items),
+            None => left,
+        })
     }
 
     fn parse_add(&mut self) -> Result<Node, ErrKind> {
         let starts_formula = self.pos == 0;
         let mut left = self.parse_mul()?;
         let mut chain = 0usize;
+        let mut flat: Option<Vec<Node>> = None;
         loop {
             let op = match self.peek() {
                 Some(Tok::Op("+")) => BinOp::Add,
@@ -599,7 +704,7 @@ impl Parser {
                 _ => break,
             };
             chain += 1;
-            if self.depth + chain > MAX_AST_HEIGHT {
+            if chain > MAX_BINARY_CHAIN {
                 return Err(ErrKind::Value);
             }
             self.pos += 1;
@@ -609,14 +714,31 @@ impl Parser {
             } else {
                 op
             };
-            left = Node::Binary(op, Box::new(left), Box::new(right));
+            if let Some(items) = &mut flat {
+                items.push(Node::Number(binop_to_code(op)));
+                items.push(right);
+            } else if self.depth + chain > MAX_AST_HEIGHT {
+                let mut items = Self::flatten_left_binary_chain(
+                    std::mem::replace(&mut left, Node::Empty),
+                    chain - 1,
+                );
+                items.push(Node::Number(binop_to_code(op)));
+                items.push(right);
+                flat = Some(items);
+            } else {
+                left = Node::Binary(op, Box::new(left), Box::new(right));
+            }
         }
-        Ok(left)
+        Ok(match flat {
+            Some(items) => Node::Func(FuncName::from_id(FuncId::InternalBinChain), items),
+            None => left,
+        })
     }
 
     fn parse_mul(&mut self) -> Result<Node, ErrKind> {
         let mut left = self.parse_pow()?;
         let mut chain = 0usize;
+        let mut flat: Option<Vec<Node>> = None;
         loop {
             let op = match self.peek() {
                 Some(Tok::Op("*")) => BinOp::Mul,
@@ -624,29 +746,62 @@ impl Parser {
                 _ => break,
             };
             chain += 1;
-            if self.depth + chain > MAX_AST_HEIGHT {
+            if chain > MAX_BINARY_CHAIN {
                 return Err(ErrKind::Value);
             }
             self.pos += 1;
             let right = self.parse_pow()?;
-            left = Node::Binary(op, Box::new(left), Box::new(right));
+            if let Some(items) = &mut flat {
+                items.push(Node::Number(binop_to_code(op)));
+                items.push(right);
+            } else if self.depth + chain > MAX_AST_HEIGHT {
+                let mut items = Self::flatten_left_binary_chain(
+                    std::mem::replace(&mut left, Node::Empty),
+                    chain - 1,
+                );
+                items.push(Node::Number(binop_to_code(op)));
+                items.push(right);
+                flat = Some(items);
+            } else {
+                left = Node::Binary(op, Box::new(left), Box::new(right));
+            }
         }
-        Ok(left)
+        Ok(match flat {
+            Some(items) => Node::Func(FuncName::from_id(FuncId::InternalBinChain), items),
+            None => left,
+        })
     }
 
     fn parse_pow(&mut self) -> Result<Node, ErrKind> {
         let mut left = self.parse_unary()?;
         let mut chain = 0usize;
+        let mut flat: Option<Vec<Node>> = None;
         while matches!(self.peek(), Some(Tok::Op("^"))) {
             chain += 1;
-            if self.depth + chain > MAX_AST_HEIGHT {
+            if chain > MAX_BINARY_CHAIN {
                 return Err(ErrKind::Value);
             }
             self.pos += 1;
             let right = self.parse_unary()?;
-            left = Node::Binary(BinOp::Pow, Box::new(left), Box::new(right));
+            if let Some(items) = &mut flat {
+                items.push(Node::Number(binop_to_code(BinOp::Pow)));
+                items.push(right);
+            } else if self.depth + chain > MAX_AST_HEIGHT {
+                let mut items = Self::flatten_left_binary_chain(
+                    std::mem::replace(&mut left, Node::Empty),
+                    chain - 1,
+                );
+                items.push(Node::Number(binop_to_code(BinOp::Pow)));
+                items.push(right);
+                flat = Some(items);
+            } else {
+                left = Node::Binary(BinOp::Pow, Box::new(left), Box::new(right));
+            }
         }
-        Ok(left)
+        Ok(match flat {
+            Some(items) => Node::Func(FuncName::from_id(FuncId::InternalBinChain), items),
+            None => left,
+        })
     }
 
     fn parse_postfix(&mut self) -> Result<Node, ErrKind> {
@@ -5164,6 +5319,46 @@ impl<'a> Calc<'a> {
                     env: self.env_stack.clone(),
                 }))
             }
+            FuncId::InternalBinChain if !nodes.is_empty() && nodes.len() % 2 == 1 => {
+                let mut acc = self.operand_block(&nodes[0], si);
+                for pair in nodes[1..].chunks_exact(2) {
+                    let Some(op) = binop_from_node(&pair[0]) else {
+                        return FValue::Error(ErrKind::Value);
+                    };
+                    let rhs_node = &pair[1];
+                    if let Arg::Val(ref lv) = acc
+                        && !matches!(lv, FValue::Array(_))
+                        && matches!(
+                            rhs_node,
+                            Node::Ref(_) | Node::Number(_) | Node::Text(_) | Node::Bool(_) | Node::Empty
+                        )
+                    {
+                        let rv = self.eval_node(rhs_node, si);
+                        if !matches!(rv, FValue::Array(_)) {
+                            acc = Arg::Val(bin_scalar(op, lv, &rv));
+                            continue;
+                        }
+                        acc = Arg::Val(apply_binary_args(op, &acc, &Arg::Val(rv)));
+                        continue;
+                    }
+                    let right = self.operand_block(rhs_node, si);
+                    acc = Arg::Val(apply_binary_args(op, &acc, &right));
+                }
+                match acc {
+                    Arg::Val(v) => v,
+                    Arg::Range { values, rows, cols } => {
+                        if rows == 1 && cols == 1 {
+                            values.first().cloned().unwrap_or(FValue::Empty)
+                        } else {
+                            FValue::Array(std::sync::Arc::new(value::Array::new(
+                                rows,
+                                cols,
+                                (*values).clone(),
+                            )))
+                        }
+                    }
+                }
+            }
             FuncId::InternalCall if !nodes.is_empty() => {
                 if let Node::ScopedName { book: None, sheet: Some(sheet), name: scoped_name } = &nodes[0] {
                     let Ok(target) = self.sheet_index(Some(sheet), si) else { return FValue::Error(ErrKind::Ref); };
@@ -6832,7 +7027,7 @@ impl<'a> Calc<'a> {
         {
             return db_res;
         }
-        let mut args = self.function_args(id, nodes, si);
+        let mut args = self.function_args_named(id, name.as_str(), nodes, si);
         if self.requested.is_some() { return FValue::Error(ErrKind::Ref); }
         if matches!(name.as_str(), "TEXTBEFORE" | "TEXTAFTER") {
             // A trailing comma omits the fallback. A supplied empty cell is a
@@ -7204,7 +7399,9 @@ impl<'a> Calc<'a> {
                 return FValue::Error(ErrKind::Value);
             }
             let vertical = id == FuncId::VLookup;
-            let col_idx_val = self.eval_node(&nodes[2], si);
+            let mut ci_ref = ReturnedRef::Value;
+            let col_idx_val = self.eval_return_node(&nodes[2], si, Some(&mut ci_ref));
+            let ci_is_ref = ci_ref != ReturnedRef::Value;
             let approx_val = match nodes.get(3) {
                 Some(n) => self.eval_node(n, si),
                 None => FValue::Bool(true),
@@ -7254,17 +7451,14 @@ impl<'a> Calc<'a> {
                 if let FValue::Error(e) = k {
                     return FValue::Error(*e);
                 }
-                let col_idx_f = match ci_v.to_number() {
-                    Ok(v) => v,
+                if let FValue::Error(e) = ci_v {
+                    return FValue::Error(*e);
+                }
+                let col_idx_res: Result<f64, ErrKind> = match ci_v.to_number() {
+                    Ok(v) => Ok(v),
+                    Err(_) if ci_is_ref => Err(ErrKind::Ref),
                     Err(e) => return FValue::Error(e),
                 };
-                if !col_idx_f.is_finite() || col_idx_f.trunc() < 1.0 {
-                    return FValue::Error(ErrKind::Value);
-                }
-                let col_idx = col_idx_f.trunc() as usize;
-                if col_idx > limit {
-                    return FValue::Error(ErrKind::Ref);
-                }
                 let approx = match ap_v.to_bool() {
                     Ok(b) => b,
                     Err(e) => return FValue::Error(e),
@@ -7359,6 +7553,17 @@ impl<'a> Calc<'a> {
                 };
                 match best {
                     Some(i) => {
+                        let col_idx_f = match col_idx_res {
+                            Ok(v) => v,
+                            Err(e) => return FValue::Error(e),
+                        };
+                        if !col_idx_f.is_finite() || col_idx_f.trunc() < 1.0 {
+                            return FValue::Error(ErrKind::Value);
+                        }
+                        let col_idx = col_idx_f.trunc() as usize;
+                        if col_idx > limit {
+                            return FValue::Error(ErrKind::Ref);
+                        }
                         let (tr, tc) = if vertical {
                             (r1 + i as i64, c1 + col_idx as i64 - 1)
                         } else {
@@ -11732,6 +11937,9 @@ impl<'a> Calc<'a> {
         skip_nested: bool,
         require_ref: bool,
     ) -> Result<Arg, ErrKind> {
+        if let Node::Err(e) = part {
+            return Err(*e);
+        }
         if matches!(part, Node::Ref(r) if r.sheet2.is_some())
             || matches!(part, Node::Range(a,b) if a.sheet2.is_some() || b.sheet2.is_some())
         {
@@ -11779,6 +11987,10 @@ impl<'a> Calc<'a> {
     }
 
     fn function_args(&mut self, id: FuncId, nodes: &[Node], si: usize) -> Vec<Arg> {
+        self.function_args_named(id, id.as_str(), nodes, si)
+    }
+
+    fn function_args_named(&mut self, id: FuncId, name: &str, nodes: &[Node], si: usize) -> Vec<Arg> {
         let mut args: Vec<Arg> = Vec::with_capacity(nodes.len());
         let amounts = if matches!(id, FuncId::SumIf | FuncId::AverageIf) { self.sumif_amount_node_shifted(nodes) } else { None };
         for (i, n) in nodes.iter().enumerate() {
@@ -11874,7 +12086,7 @@ impl<'a> Calc<'a> {
             }
             if let Node::Range(a, b) = n && a.sheet2.is_none() && b.sheet2.is_none() {
                 args.push(self.range_values(a, b, si).unwrap_or_else(|e| Arg::Val(FValue::Error(e))));
-            } else if id.preserves_scalar_reference() {
+            } else if id.preserves_scalar_reference_name(name) {
                 let mut reference = ReturnedRef::Value;
                 let value = self.eval_return_node(n, si, Some(&mut reference));
                 if reference != ReturnedRef::Value && !matches!(value, FValue::Array(_)) {
@@ -11896,7 +12108,7 @@ impl<'a> Calc<'a> {
                 Err(e) => FValue::Error(e),
             };
         }
-        let args = self.function_args(id, nodes, si);
+        let args = self.function_args_named(id, name, nodes, si);
         functions::call_id_in(self.ctx, id, name, &args)
     }
 
@@ -12163,35 +12375,7 @@ impl<'a> Calc<'a> {
         let left = self.operand_block(l, si);
         let right = self.operand_block(r, si);
         self.crop_floor = prev_floor;
-        let (lr, lc) = functions::range_dims(&left);
-        let (rr, rc) = functions::range_dims(&right);
-        let (lv, rv) = (left.slice(), right.slice());
-        if lv.is_empty() || rv.is_empty() { return FValue::Error(ErrKind::Value); }
-        if lr.checked_mul(lc).is_none_or(|n| lv.len() < n)
-            || rr.checked_mul(rc).is_none_or(|n| rv.len() < n)
-        {
-            return FValue::Error(ErrKind::Value);
-        }
-        if lr == 1 && lc == 1 && rr == 1 && rc == 1 {
-            return bin_scalar(op, &lv[0], &rv[0]);
-        }
-        // Excel 动态数组广播：输出为 `(max(lr, rr), max(lc, rc))`，长度 1 的轴重复，其余越界槽位填 `#N/A`（`DA-4`）
-        let Some((rows, cols)) = broadcast_dims((lr, lc), (rr, rc)) else {
-            return FValue::Error(ErrKind::Value);
-        };
-        let total = match checked_array_len(rows, cols, MAX_ARRAY_CELLS) {
-            Ok(n) => n,
-            Err(e) => return FValue::Error(e),
-        };
-        let mut out = Vec::with_capacity(total);
-        for i in 0..rows {
-            for j in 0..cols {
-                let le = broadcast_get(lv, lr, lc, i, j);
-                let re = broadcast_get(rv, rr, rc, i, j);
-                out.push(bin_scalar(op, &le, &re));
-            }
-        }
-        FValue::Array(std::sync::Arc::new(value::Array::new(rows, cols, out)))
+        apply_binary_args(op, &left, &right)
     }
 
     fn validate_ext_or_3d_ref(&self, re: &RefExpr) -> Result<(), ErrKind> {
@@ -13666,6 +13850,104 @@ fn row_off_div(off: usize, cols: usize) -> usize {
     off / cols
 }
 
+fn apply_binary_args(op: BinOp, left: &Arg, right: &Arg) -> FValue {
+    let (lr, lc) = functions::range_dims(left);
+    let (rr, rc) = functions::range_dims(right);
+    let (lv, rv) = (left.slice(), right.slice());
+    if lv.is_empty() || rv.is_empty() {
+        return FValue::Error(ErrKind::Value);
+    }
+    if lr.checked_mul(lc).is_none_or(|n| lv.len() < n)
+        || rr.checked_mul(rc).is_none_or(|n| rv.len() < n)
+    {
+        return FValue::Error(ErrKind::Value);
+    }
+    if lr == 1 && lc == 1 && rr == 1 && rc == 1 {
+        return bin_scalar(op, &lv[0], &rv[0]);
+    }
+    // Excel 动态数组广播：输出为 `(max(lr, rr), max(lc, rc))`，长度 1 的轴重复，其余越界槽位填 `#N/A`（`DA-4`）
+    let Some((rows, cols)) = broadcast_dims((lr, lc), (rr, rc)) else {
+        return FValue::Error(ErrKind::Value);
+    };
+    let total = match checked_array_len(rows, cols, MAX_ARRAY_CELLS) {
+        Ok(n) => n,
+        Err(e) => return FValue::Error(e),
+    };
+    let mut out = Vec::with_capacity(total);
+    for i in 0..rows {
+        for j in 0..cols {
+            let le = broadcast_get(lv, lr, lc, i, j);
+            let re = broadcast_get(rv, rr, rc, i, j);
+            out.push(bin_scalar(op, &le, &re));
+        }
+    }
+    FValue::Array(std::sync::Arc::new(value::Array::new(rows, cols, out)))
+}
+
+fn format_concat_number(n: f64) -> String {
+    if n.is_nan() || n.is_infinite() {
+        return "#NUM!".to_owned();
+    }
+    if n == 0.0 {
+        return "0".to_owned();
+    }
+    let abs = n.abs();
+    if (1e-10..1e15).contains(&abs) {
+        return crate::model::format_number(n);
+    }
+    // Excel formula number-to-text emits up to 15 significant digits in fixed notation
+    // when the unsigned string fits within 20 characters (e.g. 1E-12 -> "0.000000000001",
+    // 1E19 -> "10000000000000000000", while 1E-19 -> "1E-19" and 1E20 -> "1E+20").
+    let scientific = format!("{:.14e}", abs);
+    if let Some((mant, exp_s)) = scientific.split_once('e') {
+        let mant = mant.trim_end_matches('0').trim_end_matches('.');
+        let exp: i32 = exp_s.parse().unwrap_or(0);
+        let digits = mant.replace('.', "");
+        let decimal = exp + 1;
+        let width = if decimal <= 0 {
+            2 - decimal + digits.len() as i32
+        } else if decimal < digits.len() as i32 {
+            digits.len() as i32 + 1
+        } else {
+            decimal
+        };
+        if width <= 20 {
+            let mut out = String::with_capacity(width as usize + usize::from(n.is_sign_negative()));
+            if n.is_sign_negative() {
+                out.push('-');
+            }
+            if decimal <= 0 {
+                out.push_str("0.");
+                for _ in 0..(-decimal) {
+                    out.push('0');
+                }
+                out.push_str(&digits);
+            } else if decimal < digits.len() as i32 {
+                let split = decimal as usize;
+                out.push_str(&digits[..split]);
+                out.push('.');
+                out.push_str(&digits[split..]);
+            } else {
+                out.push_str(&digits);
+                for _ in 0..(decimal - digits.len() as i32) {
+                    out.push('0');
+                }
+            }
+            return out;
+        }
+    }
+    crate::model::format_number(n)
+}
+
+#[inline]
+fn concat_operand_text(v: &FValue) -> Result<crate::model::CellText, ErrKind> {
+    match v {
+        FValue::Array(a) => concat_operand_text(&a.get(0, 0)),
+        FValue::Number(n) => Ok(format_concat_number(*n).into()),
+        other => other.cell_text(),
+    }
+}
+
 fn bin_scalar(op: BinOp, lv: &FValue, rv: &FValue) -> FValue {
     if let FValue::Error(e) = lv {
         return FValue::Error(*e);
@@ -13676,7 +13958,7 @@ fn bin_scalar(op: BinOp, lv: &FValue, rv: &FValue) -> FValue {
 
     match op {
         BinOp::Concat => {
-            match (lv.cell_text(), rv.cell_text()) {
+            match (concat_operand_text(lv), concat_operand_text(rv)) {
                 (Ok(a), Ok(b)) => FValue::Text(a.concat(&b)),
                 (Err(e), _) | (_, Err(e)) => FValue::Error(e),
             }
@@ -13728,6 +14010,17 @@ fn bin_scalar(op: BinOp, lv: &FValue, rv: &FValue) -> FValue {
                         } else {
                             FValue::number(0.0)
                         }
+                    } else if a < 0.0 && b.fract() != 0.0 {
+                        // Excel evaluates (-a)^(1/n) for odd integer n (e.g. (-8)^(1/3) = -2)
+                        // as a real root, while returning #NUM! for even roots or non-unit numerators.
+                        let inv = 1.0 / b;
+                        if inv.is_finite() && inv.abs() < 9_007_199_254_740_992.0 {
+                            let n = inv.round();
+                            if (n as i64) % 2 != 0 && (inv - n).abs() <= 1e-12 * n.abs() {
+                                return FValue::number(-((-a).powf(b)));
+                            }
+                        }
+                        FValue::Error(ErrKind::Num)
                     } else {
                         FValue::number(a.powf(b))
                     }
@@ -16439,5 +16732,70 @@ mod calc_sheet_tests {
         wb.sheets[0].set(10, 5, f("=SUM(F1:F20)"));
         deps.update_cell(&wb, (0, 10, 5));
         let _ = recalc_interactive_plan(&mut wb, &deps, &[(0, 10, 5)], true);
+    }
+
+    #[test]
+    fn group_a_core_eval_long_chain_subtotal_ref_pow_concat_and_lookup_order() {
+        let mut wb = Workbook::new_blank();
+        // 1. 4,096-term chained addition (8,192 chars, Excel max formula length) without stack overflow
+        let long_add = format!("=1{}", "+1".repeat(4095));
+        assert_eq!(long_add.len(), 8192);
+        wb.sheets[0].set(0, 0, f(&long_add));
+        // Mixed +/- long chain with cell ref at the end to verify left-to-right + deps walking
+        wb.sheets[0].set(0, 1, Cell { value: crate::Value::Number(10.0), formula: None });
+        let mixed_chain = format!("=1000{}+B1", "-1".repeat(400));
+        wb.sheets[0].set(1, 0, f(&mixed_chain));
+
+        // 2. SUBTOTAL(9, #REF!, ...) propagates #REF! instead of #VALUE!
+        wb.sheets[0].set(2, 0, f("=SUBTOTAL(9,#REF!,#REF!)"));
+        wb.sheets[0].set(2, 1, f("=SUBTOTAL(9,123)"));
+
+        // 3. Negative base odd-root power vs even/non-unit power
+        wb.sheets[0].set(3, 0, f("=(-8)^(1/3)"));
+        wb.sheets[0].set(3, 1, f("=(-8)^(2/3)"));
+        wb.sheets[0].set(3, 2, f("=(-1)^0.5"));
+        wb.sheets[0].set(3, 3, f("=(-8)^(-1/3)"));
+
+        // 4. OP_CONCAT tiny number formatting (1E-12 -> "0.000000000001")
+        wb.sheets[0].set(4, 0, Cell { value: crate::Value::Number(1e-12), formula: None });
+        wb.sheets[0].set(4, 1, Cell { value: crate::Value::Number(-0.0), formula: None });
+        wb.sheets[0].set(4, 2, f("=A5&B5"));
+        wb.sheets[0].set(4, 3, f("=1E+100&1E+100"));
+
+        // 5. VLOOKUP / HLOOKUP missing key returns #N/A before col_idx range check,
+        //    and cell-ref non-numeric col_idx returns #REF! on hit vs #VALUE! for direct literal.
+        wb.sheets[0].set(6, 0, Cell { value: crate::Value::Text("a".into()), formula: None });
+        wb.sheets[0].set(6, 1, Cell { value: crate::Value::Number(10.0), formula: None });
+        wb.sheets[0].set(7, 0, Cell { value: crate::Value::Text("b".into()), formula: None });
+        wb.sheets[0].set(7, 1, Cell { value: crate::Value::Number(20.0), formula: None });
+        wb.sheets[0].set(6, 3, f("=\"\"")); // D7 = ""
+        wb.sheets[0].set(6, 4, f("=VLOOKUP(\"miss\",A7:B8,-1,FALSE)"));
+        wb.sheets[0].set(6, 5, f("=VLOOKUP(\"miss\",A7:B8,5,FALSE)"));
+        wb.sheets[0].set(6, 6, f("=VLOOKUP(\"a\",A7:B8,D7,FALSE)"));
+        wb.sheets[0].set(6, 7, f("=VLOOKUP(\"a\",A7:B8,\"bad\",FALSE)"));
+        wb.sheets[0].set(6, 8, f("=VLOOKUP(\"a\",A7:B8,0,FALSE)"));
+
+        recalc_all_force(&mut wb);
+        assert_eq!(wb.sheets[0].value(0, 0), crate::Value::Number(4096.0));
+        assert_eq!(wb.sheets[0].value(1, 0), crate::Value::Number(610.0));
+        assert_eq!(wb.sheets[0].value(2, 0), crate::Value::Error(ErrKind::Ref));
+        assert_eq!(wb.sheets[0].value(2, 1), crate::Value::Error(ErrKind::Value));
+        match wb.sheets[0].value(3, 0) {
+            crate::Value::Number(v) => assert!((v + 2.0).abs() < 1e-12, "got {v}"),
+            other => panic!("expected -2, got {other:?}"),
+        }
+        assert_eq!(wb.sheets[0].value(3, 1), crate::Value::Error(ErrKind::Num));
+        assert_eq!(wb.sheets[0].value(3, 2), crate::Value::Error(ErrKind::Num));
+        match wb.sheets[0].value(3, 3) {
+            crate::Value::Number(v) => assert!((v + 0.5).abs() < 1e-12, "got {v}"),
+            other => panic!("expected -0.5, got {other:?}"),
+        }
+        assert_eq!(wb.sheets[0].value(4, 2), crate::Value::Text("0.0000000000010".into()));
+        assert_eq!(wb.sheets[0].value(4, 3), crate::Value::Text("1E+1001E+100".into()));
+        assert_eq!(wb.sheets[0].value(6, 4), crate::Value::Error(ErrKind::Na));
+        assert_eq!(wb.sheets[0].value(6, 5), crate::Value::Error(ErrKind::Na));
+        assert_eq!(wb.sheets[0].value(6, 6), crate::Value::Error(ErrKind::Ref));
+        assert_eq!(wb.sheets[0].value(6, 7), crate::Value::Error(ErrKind::Value));
+        assert_eq!(wb.sheets[0].value(6, 8), crate::Value::Error(ErrKind::Value));
     }
 }

@@ -152,7 +152,10 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
         "SEQUENCE" => r(|| {
             let rows_i = int_arg(args, 0)?;
             let cols_i = opt_int_arg(args, 1, 1)?;
-            if rows_i <= 0 || cols_i <= 0 {
+            if rows_i < 0 || cols_i < 0 {
+                return Err(ErrKind::Value);
+            }
+            if rows_i == 0 || cols_i == 0 {
                 return Err(ErrKind::Calc);
             }
             let rows = usize::try_from(rows_i).map_err(|_| ErrKind::Num)?;
@@ -422,14 +425,27 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
             }
         }),
         "SORTBY" => r(|| {
-            let (rows, cols, data) = args.first().ok_or(ErrKind::Value)?.grid_slice();
-            if args.len() < 2 || rows == 0 || cols == 0 {
+            let array = args.first().ok_or(ErrKind::Value)?;
+            if args.len() < 2 {
+                return Err(ErrKind::Value);
+            }
+            if let Arg::Val(FValue::Error(e)) = array {
+                return Err(*e);
+            }
+            let (rows, cols, data) = array.grid_slice();
+            if rows == 0 || cols == 0 {
                 return Err(ErrKind::Value);
             }
             let (br0, bc0, _) = args[1].grid_slice();
             let is_row_key = bc0 == 1 && br0 == rows;
             let is_col_key = br0 == 1 && bc0 == cols;
             if !is_row_key && !is_col_key {
+                if rows == 1
+                    && cols == 1
+                    && let FValue::Error(e) = unbox_scalar(&data[0])
+                {
+                    return Err(*e);
+                }
                 return Err(ErrKind::Value);
             }
             let by_col = is_col_key && !is_row_key;
@@ -515,9 +531,6 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
                 None | Some(Arg::Val(FValue::Empty)) => None,
                 Some(_) => Some(int_arg(args, 2)?),
             };
-            if opt_rows.is_none() && opt_cols.is_none() {
-                return Err(ErrKind::Value);
-            }
             let pick = |opt: Option<i64>, total: usize| -> Result<(usize, usize), ErrKind> {
                 match opt {
                     None => Ok((0, total)),
@@ -701,7 +714,21 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
             }
         }),
         "EXPAND" => r(|| {
-            let (rows, cols, data) = args.first().ok_or(ErrKind::Value)?.grid_slice();
+            let array = args.first().ok_or(ErrKind::Value)?;
+            match array {
+                Arg::Val(FValue::Error(e)) => return Err(*e),
+                Arg::Range {
+                    values,
+                    rows: 1,
+                    cols: 1,
+                } => {
+                    if let Some(FValue::Error(e)) = values.first() {
+                        return Err(*e);
+                    }
+                }
+                _ => {}
+            }
+            let (rows, cols, data) = array.grid_slice();
             let req_rows = opt_int_arg(args, 1, rows as i64)?;
             let req_cols = opt_int_arg(args, 2, cols as i64)?;
             if req_rows < rows as i64 || req_cols < cols as i64 || req_rows <= 0 || req_cols <= 0 {
@@ -725,6 +752,11 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
             let (r1, c1, d1) = args.first().ok_or(ErrKind::Value)?.grid_slice();
             let (r2, c2, d2) = args.get(1).ok_or(ErrKind::Value)?.grid_slice();
             if r1 == 0 || c1 == 0 || r2 == 0 || c2 == 0 || c1 != r2 {
+                for v in d1.iter().chain(d2.iter()) {
+                    if let FValue::Error(e) = unbox_scalar(v) {
+                        return Err(*e);
+                    }
+                }
                 return Err(ErrKind::Value);
             }
             let out_total = super::checked_array_len(r1, c2, super::MAX_ARRAY_CELLS)?;
