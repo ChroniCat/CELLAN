@@ -2125,7 +2125,7 @@ const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/collaboration/rejoin.rs", 2),
     ("crates/app/src/csv_import.rs", 1),
     ("crates/app/src/ctx_menu_ops.rs", 1),
-    ("crates/app/src/data_reorder.rs", 4),
+    ("crates/app/src/data_reorder.rs", 2),
     ("crates/app/src/document_tasks.rs", 1),
     ("crates/app/src/grid/mod.rs", 2),
     ("crates/app/src/headless_probes.rs", 3),
