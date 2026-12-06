@@ -366,6 +366,11 @@ pub(crate) fn status_history_closed_pass_id() -> egui::Id {
     egui::Id::new("status_history_closed_pass")
 }
 
+/// 记录刚打开消息历史弹窗的 pass 号，避免同 pass 内被触发打开的点击立刻判为外部点击关闭。
+pub(crate) fn status_history_opened_pass_id() -> egui::Id {
+    egui::Id::new("status_history_opened_pass")
+}
+
 /// 状态栏紧凑「消息历史」弹出面板（最新在前，支持单条复制、全部复制、清空）。
 pub(crate) fn draw_status_history_popup(
     ctx: &egui::Context,
@@ -551,17 +556,26 @@ pub(crate) fn draw_status_history_popup(
             });
         });
 
-    let outside_click = ctx.input(|i| i.pointer.any_click())
-        && ctx
-            .input(|i| i.pointer.interact_pos())
-            .is_some_and(|p| !area.response.rect.contains(p));
-    if close_now || ctx.input(|i| i.key_pressed(Key::Escape)) || outside_click {
+    let cur_pass = ctx.cumulative_pass_nr();
+    let opened_this_pass = ctx
+        .data(|d| d.get_temp::<u64>(status_history_opened_pass_id()))
+        .is_some_and(|p| p == cur_pass);
+    let (escape_pressed, outside_click) = ctx.input(|i| {
+        let outside = !opened_this_pass
+            && i.pointer.any_click()
+            && i.pointer
+                .interact_pos()
+                .is_some_and(|p| !area.response.rect.contains(p));
+        (i.key_pressed(Key::Escape), outside)
+    });
+    if close_now || escape_pressed || outside_click {
         *open = false;
         if outside_click {
             ctx.data_mut(|d| {
-                d.insert_temp(status_history_closed_pass_id(), ctx.cumulative_pass_nr());
+                d.insert_temp(status_history_closed_pass_id(), cur_pass);
             });
         }
+        ctx.request_repaint();
     }
     action
 }
@@ -1641,6 +1655,143 @@ mod tests {
             let _ = draw_status_history_popup(ctx, &mut open, None, &entries);
         });
         assert!(!open);
+    }
+
+    #[test]
+    fn status_history_popup_closes_on_outside_click_without_deadlock() {
+        let mut entries = std::collections::VecDeque::new();
+        entries.push_back(StatusHistoryEntry {
+            level: StatusLevel::Info,
+            text: "已打开，已复用公式缓存".into(),
+            timestamp: "23:00:29".into(),
+        });
+
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1024.0, 768.0));
+        let outside_pos = egui::pos2(900.0, 120.0);
+        let ctx = egui::Context::default();
+        let mut open = true;
+
+        // Frame 1: initial paint establishes popup rect near bottom-left.
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = draw_status_history_popup(
+                    ctx,
+                    &mut open,
+                    Some(egui::pos2(40.0, 740.0)),
+                    &entries,
+                );
+            },
+        );
+        assert!(open);
+
+        // Frame 2: pointer down outside popup (not yet a click).
+        let mut down = egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(0.1),
+            ..Default::default()
+        };
+        down.events.push(egui::Event::PointerMoved(outside_pos));
+        down.events.push(egui::Event::PointerButton {
+            pos: outside_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(down, |ctx| {
+            let _ = draw_status_history_popup(
+                ctx,
+                &mut open,
+                Some(egui::pos2(40.0, 740.0)),
+                &entries,
+            );
+        });
+        assert!(open);
+
+        // Frame 3: pointer release outside popup triggers `outside_click`.
+        // Previously deadlocked by calling `ctx.cumulative_pass_nr()` inside `ctx.data_mut`.
+        let mut up = egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(0.15),
+            ..Default::default()
+        };
+        up.events.push(egui::Event::PointerButton {
+            pos: outside_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut observed_pass = None;
+        let mut closed_pass = None;
+        let _ = ctx.run(up, |ctx| {
+            observed_pass = Some(ctx.cumulative_pass_nr());
+            let _ = draw_status_history_popup(
+                ctx,
+                &mut open,
+                Some(egui::pos2(40.0, 740.0)),
+                &entries,
+            );
+            closed_pass = ctx.data(|d| d.get_temp::<u64>(status_history_closed_pass_id()));
+        });
+        assert!(!open, "outside click should close status history popup");
+        assert_eq!(
+            closed_pass, observed_pass,
+            "closing pass number must be recorded so same-pass toggle button does not reopen it"
+        );
+
+        // Same-pass open guard: if marked opened on the current pass, an outside click must not
+        // dismiss it immediately.
+        let mut reopened = true;
+        let mut down2 = egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(0.3),
+            ..Default::default()
+        };
+        down2.events.push(egui::Event::PointerMoved(outside_pos));
+        down2.events.push(egui::Event::PointerButton {
+            pos: outside_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(down2, |ctx| {
+            let _ = draw_status_history_popup(
+                ctx,
+                &mut reopened,
+                Some(egui::pos2(40.0, 740.0)),
+                &entries,
+            );
+        });
+        let mut up2 = egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(0.35),
+            ..Default::default()
+        };
+        up2.events.push(egui::Event::PointerButton {
+            pos: outside_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(up2, |ctx| {
+            let cur_pass = ctx.cumulative_pass_nr();
+            ctx.data_mut(|d| {
+                d.insert_temp(status_history_opened_pass_id(), cur_pass);
+            });
+            let _ = draw_status_history_popup(
+                ctx,
+                &mut reopened,
+                Some(egui::pos2(40.0, 740.0)),
+                &entries,
+            );
+        });
+        assert!(
+            reopened,
+            "popup marked opened on the current pass must ignore same-pass outside clicks"
+        );
     }
 
     #[test]

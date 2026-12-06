@@ -4057,19 +4057,32 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                             }
                         }
                         if let Some(anchor) = toggle_history_at {
+                            let cur_pass = ctx.cumulative_pass_nr();
                             let closed_this_pass = ctx
                                 .data(|d| {
                                     d.get_temp::<u64>(
                                         crate::small_dialogs::workspace_info::status_history_closed_pass_id(),
                                     )
                                 })
-                                .is_some_and(|p| p == ctx.cumulative_pass_nr());
+                                .is_some_and(|p| p == cur_pass);
                             if !closed_this_pass {
-                                let st = host.ctx_mut();
-                                st.app.status_history_open = !st.app.status_history_open;
-                                if st.app.status_history_open {
-                                    st.app.status_history_anchor = Some(anchor);
+                                let opened_now = {
+                                    let st = host.ctx_mut();
+                                    st.app.status_history_open = !st.app.status_history_open;
+                                    if st.app.status_history_open {
+                                        st.app.status_history_anchor = Some(anchor);
+                                    }
+                                    st.app.status_history_open
+                                };
+                                if opened_now {
+                                    ctx.data_mut(|d| {
+                                        d.insert_temp(
+                                            crate::small_dialogs::workspace_info::status_history_opened_pass_id(),
+                                            cur_pass,
+                                        );
+                                    });
                                 }
+                                ctx.request_repaint();
                             }
                         }
                     })
