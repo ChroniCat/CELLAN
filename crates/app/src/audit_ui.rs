@@ -43,6 +43,123 @@ pub(crate) struct PendingStructuralOp {
     pub post_dirty_cell_authors: Option<HashMap<(u64, u32, u32), AuditAuthor>>,
 }
 
+/// 统一审计面板缓存键（用于零分配判断是否需重建 `all_rows` 与 `user_counts`）
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AuditRowsCacheKey {
+    doc_uid: u64,
+    doc_gen: u64,
+    wb_epoch: u64,
+    rev_len: usize,
+    rev_count_at_last_save: usize,
+    rev_first_ts: Option<u64>,
+    rev_last_sig: Option<(u64, usize, usize, usize, usize, bool)>,
+    log_sig: Option<(String, usize, Option<u64>, String, bool, usize)>,
+    auto_enable_active: bool,
+    path: Option<PathBuf>,
+}
+
+impl AuditRowsCacheKey {
+    #[allow(clippy::too_many_arguments)]
+    fn matches(
+        &self,
+        doc_uid: u64,
+        doc_gen: u64,
+        wb_epoch: u64,
+        rev_len: usize,
+        rev_count_at_last_save: usize,
+        rev_first_ts: Option<u64>,
+        rev_last_sig: Option<(u64, usize, usize, usize, usize, bool)>,
+        log: Option<&AuditLog>,
+        auto_enable_active: bool,
+        path: Option<&Path>,
+    ) -> bool {
+        if self.doc_uid != doc_uid
+            || self.doc_gen != doc_gen
+            || self.wb_epoch != wb_epoch
+            || self.rev_len != rev_len
+            || self.rev_count_at_last_save != rev_count_at_last_save
+            || self.rev_first_ts != rev_first_ts
+            || self.rev_last_sig != rev_last_sig
+            || self.auto_enable_active != auto_enable_active
+            || self.path.as_deref() != path
+        {
+            return false;
+        }
+        match (&self.log_sig, log) {
+            (None, None) => true,
+            (Some((doc_id, commits_len, head_seq, head_hash, strict, authors_len)), Some(l)) => {
+                *commits_len == l.commits.len()
+                    && *strict == l.is_strict_tamper_alert()
+                    && *authors_len == l.author_dict.len()
+                    && *head_seq == l.commits.last().map(|c| c.seq)
+                    && doc_id.as_str() == l.doc_id.as_str()
+                    && head_hash.as_str()
+                        == l.commits
+                            .last()
+                            .map(|c| c.commit_hash.as_str())
+                            .unwrap_or("")
+            }
+            _ => false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_state(
+        doc_uid: u64,
+        doc_gen: u64,
+        wb_epoch: u64,
+        rev_len: usize,
+        rev_count_at_last_save: usize,
+        rev_first_ts: Option<u64>,
+        rev_last_sig: Option<(u64, usize, usize, usize, usize, bool)>,
+        log: Option<&AuditLog>,
+        auto_enable_active: bool,
+        path: Option<&Path>,
+    ) -> Self {
+        Self {
+            doc_uid,
+            doc_gen,
+            wb_epoch,
+            rev_len,
+            rev_count_at_last_save,
+            rev_first_ts,
+            rev_last_sig,
+            log_sig: log.map(|l| {
+                (
+                    l.doc_id.clone(),
+                    l.commits.len(),
+                    l.commits.last().map(|c| c.seq),
+                    l.commits
+                        .last()
+                        .map(|c| c.commit_hash.clone())
+                        .unwrap_or_default(),
+                    l.is_strict_tamper_alert(),
+                    l.author_dict.len(),
+                )
+            }),
+            auto_enable_active,
+            path: path.map(Path::to_path_buf),
+        }
+    }
+}
+
+/// 统一审计面板的缓存数据（`Arc` 共享使 `DocAuditState::clone` 与每帧命中均 O(1) 零拷贝）
+#[derive(Clone, Default)]
+pub(crate) struct UnifiedAuditPanelCache {
+    rows_key: Option<AuditRowsCacheKey>,
+    rows_version: u64,
+    all_rows: Arc<Vec<UnifiedAuditRow>>,
+    user_counts: Arc<Vec<(String, usize)>>,
+    filter_valid: bool,
+    filter_rows_version: u64,
+    filter_who: String,
+    filter_kw: String,
+    filtered_indices: Arc<Vec<usize>>,
+    pub(crate) rows_builds: u64,
+    pub(crate) filter_builds: u64,
+    pub(crate) last_visible_rows: usize,
+}
+
 /// 单份文档标签页专属的审计运行态（与 `ParkedDoc` 一同停放/恢复）
 #[derive(Clone, Default)]
 pub(crate) struct DocAuditState {
@@ -86,6 +203,8 @@ pub(crate) struct DocAuditState {
     /// 将每次提交的 O(K) 脏格扫描 + SHA-256 摘要 + CNG 签名防抖合并到停手后异步执行。
     pub guest_attest_first_dirty: Option<std::time::Instant>,
     pub guest_attest_last_dirty: Option<std::time::Instant>,
+    /// 统一编辑与审计记录面板行/用户汇总/筛选结果缓存（避免 60fps 每帧全量重建与 lowercase）
+    pub(crate) panel_cache: UnifiedAuditPanelCache,
 }
 
 pub(crate) fn is_ooxml_audit_unsupported_path(path: Option<&Path>) -> bool {
@@ -2237,6 +2356,129 @@ impl SheetApp {
         rows
     }
 
+    /// 缓存并按需刷新统一审计面板的 `all_rows`、`user_counts` 与 `filtered_indices`。
+    /// 稳态帧零分配、仅返回 `Arc` 引用计数克隆；仅改筛选词或筛选用户时只重算 `filtered_indices`。
+    pub(crate) fn refresh_unified_audit_panel_cache(
+        &mut self,
+    ) -> (
+        Arc<Vec<UnifiedAuditRow>>,
+        Arc<Vec<(String, usize)>>,
+        Arc<Vec<usize>>,
+    ) {
+        let doc_uid = self.doc_uid;
+        let doc_gen = self.doc_gen;
+        let wb_epoch = self.workspace.wb_epoch;
+        let rev_len = self.doc.audit.rev.len();
+        let rev_count_at_last_save = self.doc.audit.audit_state.rev_count_at_last_save;
+        let rev_first_ts = self.doc.audit.rev.first().map(|e| e.ts);
+        let rev_last_sig = self
+            .doc
+            .audit
+            .rev
+            .last()
+            .map(|e| (e.ts, e.cells.len(), e.who.len(), e.label.len(), e.note.len(), e.remote));
+        let auto_enable_active = self.doc.audit.audit_state.auto_enable_active(&self.wb);
+
+        let rows_hit = self
+            .doc
+            .audit
+            .audit_state
+            .panel_cache
+            .rows_key
+            .as_ref()
+            .is_some_and(|k| {
+                k.matches(
+                    doc_uid,
+                    doc_gen,
+                    wb_epoch,
+                    rev_len,
+                    rev_count_at_last_save,
+                    rev_first_ts,
+                    rev_last_sig,
+                    self.wb.audit.log.as_deref(),
+                    auto_enable_active,
+                    self.wb.path.as_deref(),
+                )
+            });
+
+        if !rows_hit {
+            let built_rows = self.build_unified_audit_rows();
+            let built_counts = collect_user_filter_counts(&built_rows);
+            let new_key = AuditRowsCacheKey::from_state(
+                doc_uid,
+                doc_gen,
+                wb_epoch,
+                rev_len,
+                rev_count_at_last_save,
+                rev_first_ts,
+                rev_last_sig,
+                self.wb.audit.log.as_deref(),
+                auto_enable_active,
+                self.wb.path.as_deref(),
+            );
+            let cache = &mut self.doc.audit.audit_state.panel_cache;
+            cache.rows_key = Some(new_key);
+            cache.rows_version = cache.rows_version.wrapping_add(1);
+            cache.all_rows = Arc::new(built_rows);
+            cache.user_counts = Arc::new(built_counts);
+            cache.filter_valid = false;
+            cache.rows_builds = cache.rows_builds.saturating_add(1);
+        }
+
+        if !self.dialogs.review.rev_filter_who.is_empty()
+            && !self
+                .doc
+                .audit
+                .audit_state
+                .panel_cache
+                .user_counts
+                .iter()
+                .any(|(u, _)| u == &self.dialogs.review.rev_filter_who)
+        {
+            self.dialogs.review.rev_filter_who.clear();
+        }
+
+        let cache = &mut self.doc.audit.audit_state.panel_cache;
+        let filter_hit = cache.filter_valid
+            && cache.filter_rows_version == cache.rows_version
+            && cache.filter_who == self.dialogs.review.rev_filter_who
+            && cache.filter_kw == self.dialogs.review.rev_filter_kw;
+
+        if !filter_hit {
+            let who = self.dialogs.review.rev_filter_who.as_str();
+            let kw_q = self.dialogs.review.rev_filter_kw.trim().to_lowercase();
+            let filtered: Vec<usize> = cache
+                .all_rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| {
+                    if !who.is_empty() && r.user_name != who {
+                        return false;
+                    }
+                    if !kw_q.is_empty() && !r.search_haystack.contains(&kw_q) {
+                        return false;
+                    }
+                    true
+                })
+                .map(|(i, _)| i)
+                .collect();
+            cache.filtered_indices = Arc::new(filtered);
+            cache.filter_rows_version = cache.rows_version;
+            cache.filter_who.clear();
+            cache.filter_who.push_str(&self.dialogs.review.rev_filter_who);
+            cache.filter_kw.clear();
+            cache.filter_kw.push_str(&self.dialogs.review.rev_filter_kw);
+            cache.filter_valid = true;
+            cache.filter_builds = cache.filter_builds.saturating_add(1);
+        }
+
+        (
+            Arc::clone(&cache.all_rows),
+            Arc::clone(&cache.user_counts),
+            Arc::clone(&cache.filtered_indices),
+        )
+    }
+
     /// 底部状态栏右侧审计状态徽章（未开启审计的普通文档不显示，避免打扰；点击直达统一编辑与审计记录面板）
     pub(crate) fn draw_audit_status_pill(&mut self, ui: &mut egui::Ui) {
         let pal = crate::theme::palette();
@@ -2853,29 +3095,8 @@ impl SheetApp {
 
         ui.add_space(6.0);
 
-        // 2. 组装统一记录行 & 动态用户下拉选项（仅显示编辑修改过的用户，含记录数并按记录数降序排列）
-        let all_rows = self.build_unified_audit_rows();
-        let user_counts = collect_user_filter_counts(&all_rows);
-        if !self.dialogs.review.rev_filter_who.is_empty()
-            && !user_counts.iter().any(|(u, _)| u == &self.dialogs.review.rev_filter_who)
-        {
-            self.dialogs.review.rev_filter_who.clear();
-        }
-        let kw_q = self.dialogs.review.rev_filter_kw.trim().to_lowercase();
-        let filtered_indices: Vec<usize> = all_rows
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| {
-                if !self.dialogs.review.rev_filter_who.is_empty() && r.user_name != self.dialogs.review.rev_filter_who {
-                    return false;
-                }
-                if !kw_q.is_empty() && !r.search_haystack.contains(&kw_q) {
-                    return false;
-                }
-                true
-            })
-            .map(|(i, _)| i)
-            .collect();
+        // 2. 从文档缓存读取统一记录行、动态用户下拉选项与筛选索引（稳态帧零重建/零分配）
+        let (all_rows, user_counts, filtered_indices) = self.refresh_unified_audit_panel_cache();
 
         // 3. 统一筛选与导出工具栏（动态用户下拉框 + 关键词搜索 + 导出功能）
         let all_users_label = format_all_users_filter_label(user_counts.len());
@@ -2918,7 +3139,7 @@ impl SheetApp {
                     }
                     if !user_counts.is_empty() {
                         ui.separator();
-                        for (uname, cnt) in &user_counts {
+                        for (uname, cnt) in user_counts.iter() {
                             let opt_label = format_user_filter_option(uname, *cnt);
                             if ui_kit::combo_option_row(
                                 ui,
@@ -3000,11 +3221,13 @@ impl SheetApp {
 
         let my_pk = self.my_audit_pubkey().map(|s| s.to_string());
 
-        // 5. 统一记录双向滚动表（表头 + 行 + 历史冷归档节点对齐）
-        egui::ScrollArea::both()
-            .id_salt("unified_audit_scroll")
-            .max_height(410.0)
-            .auto_shrink([false, false])
+        // 5. 统一记录表：外层横向滚动同步固定表头与虚拟化行区，内层 `show_rows` 仅布局可见行
+        const AUDIT_ROW_H: f32 = 24.0;
+        let has_rollups = log_opt.as_ref().is_some_and(|l| !l.rollups.is_empty());
+        let mut rendered_rows = 0usize;
+        egui::ScrollArea::horizontal()
+            .id_salt("unified_audit_hscroll")
+            .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.set_min_width(table_w);
                 ui.horizontal(|ui| {
@@ -3029,7 +3252,7 @@ impl SheetApp {
                 });
                 ui.separator();
 
-                if filtered_indices.is_empty() && log_opt.as_ref().is_none_or(|l| l.rollups.is_empty()) {
+                if filtered_indices.is_empty() && !has_rollups {
                     ui.add_space(12.0);
                     let empty_txt = if all_rows.is_empty() {
                         "尚无编辑修改记录。修改单元格后会实时记录，按 Ctrl+S 保存 .xlsx 时自动签名保护。"
@@ -3038,245 +3261,319 @@ impl SheetApp {
                     };
                     ui.label(RichText::new(empty_txt).weak());
                     ui.add_space(12.0);
-                }
-
-                for &idx in &filtered_indices {
-                    let row = &all_rows[idx];
-                    ui.horizontal(|ui| {
-                        crate::dlg_col(ui, ts_w, |ui| {
-                            let ts_txt = if row.ts_ms == 0 {
-                                "-".to_string()
-                            } else {
-                                sheetcore::audit::format_local_ms(row.ts_ms)
-                            };
-                            let lbl = ui.add(
-                                egui::Label::new(
-                                    RichText::new(&ts_txt).size(11.0).color(pal.text_weak),
-                                )
-                                .truncate(),
-                            );
-                            if row.pending && row.ts_ms > 0 {
-                                let rel = crate::rel_time(row.ts_ms);
-                                let tip = if row.hover_tip.is_empty() {
-                                    format!("{ts_txt}（{rel}）")
-                                } else {
-                                    format!("{ts_txt}（{rel}）\n{}", row.hover_tip)
-                                };
-                                lbl.on_hover_text(tip);
-                            } else if !row.hover_tip.is_empty() {
-                                lbl.on_hover_text(&row.hover_tip);
-                            }
-                        });
-                        crate::dlg_col(ui, user_w, |ui| {
-                            let mut key_changed = false;
-                            let mut name_color: Option<Color32> = None;
-                            let mut author_tip = String::new();
-                            if let Some(ref au) = row.author {
-                                let badge = audit_store::trust_badge_for_author(au, my_pk.as_deref());
-                                let bt = match badge {
-                                    AuthorTrustBadge::SelfDevice => "本机签名",
-                                    AuthorTrustBadge::KnownTrusted => "已信任设备",
-                                    AuthorTrustBadge::FirstSeen => "首次见设备",
-                                    AuthorTrustBadge::KeyChanged => {
-                                        key_changed = true;
-                                        name_color = Some(pal.err_fg);
-                                        "警告：身份密钥发生变化"
-                                    }
-                                };
-                                author_tip = format!(
-                                    "{}（Windows：{} · 设备：{}）\n信任状态：{bt} · 指纹：{}",
-                                    au.display_name,
-                                    if au.os_user.is_empty() { "-" } else { &au.os_user },
-                                    if au.machine.is_empty() { "-" } else { &au.machine },
-                                    au.fingerprint(),
-                                );
-                            }
-                            if key_changed {
-                                let (irect, _) = ui.allocate_exact_size(
-                                    egui::Vec2::splat(12.0),
-                                    egui::Sense::hover(),
-                                );
-                                ui_icons::draw_warn_vector(ui.painter(), irect, pal.err_fg);
-                            }
-                            let mut rt = RichText::new(&row.user_name).strong().size(12.0);
-                            if let Some(c) = name_color {
-                                rt = rt.color(c);
-                            }
-                            let lbl = ui.add(egui::Label::new(rt).truncate());
-                            if !author_tip.is_empty() {
-                                lbl.on_hover_text(author_tip);
-                            } else {
-                                lbl.on_hover_text(&row.user_name);
-                            }
-                        });
-                        crate::dlg_col(ui, action_w, |ui| {
-                            let rt = if row.pending {
-                                RichText::new(&row.action).size(11.0).color(pal.warn_fg)
-                            } else {
-                                RichText::new(&row.action).size(12.0)
-                            };
-                            let lbl = ui.add(egui::Label::new(rt).truncate());
-                            if !row.hover_tip.is_empty() {
-                                lbl.on_hover_text(&row.hover_tip);
-                            }
-                        });
-                        crate::dlg_col(ui, loc_w, |ui| {
-                            if let Some((ref sh, r, c)) = row.jump {
-                                if ui.link(&row.location).clicked() {
-                                    *jump = Some((sh.clone(), r, c));
+                } else if !filtered_indices.is_empty() {
+                    let rows_max_h = if has_rollups { 260.0 } else { 380.0 };
+                    let sep_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+                    ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        egui::ScrollArea::vertical()
+                            .id_salt("unified_audit_scroll")
+                            .max_height(rows_max_h)
+                            .auto_shrink([false, false])
+                            .show_rows(ui, AUDIT_ROW_H, filtered_indices.len(), |ui, row_range| {
+                                rendered_rows = row_range.len();
+                                for pos in row_range {
+                                    let idx = filtered_indices[pos];
+                                    let row = &all_rows[idx];
+                                    ui.push_id(pos, |ui| {
+                                        let row_resp = ui.allocate_ui_with_layout(
+                                            egui::Vec2::new(table_w, AUDIT_ROW_H),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                crate::dlg_col(ui, ts_w, |ui| {
+                                                    let ts_txt = if row.ts_ms == 0 {
+                                                        "-".to_string()
+                                                    } else {
+                                                        sheetcore::audit::format_local_ms(row.ts_ms)
+                                                    };
+                                                    let lbl = ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&ts_txt)
+                                                                .size(11.0)
+                                                                .color(pal.text_weak),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                    if row.pending && row.ts_ms > 0 {
+                                                        let rel = crate::rel_time(row.ts_ms);
+                                                        let tip = if row.hover_tip.is_empty() {
+                                                            format!("{ts_txt}（{rel}）")
+                                                        } else {
+                                                            format!("{ts_txt}（{rel}）\n{}", row.hover_tip)
+                                                        };
+                                                        lbl.on_hover_text(tip);
+                                                    } else if !row.hover_tip.is_empty() {
+                                                        lbl.on_hover_text(&row.hover_tip);
+                                                    }
+                                                });
+                                                crate::dlg_col(ui, user_w, |ui| {
+                                                    let mut key_changed = false;
+                                                    let mut name_color: Option<Color32> = None;
+                                                    let mut author_tip = String::new();
+                                                    if let Some(ref au) = row.author {
+                                                        let badge = audit_store::trust_badge_for_author(
+                                                            au,
+                                                            my_pk.as_deref(),
+                                                        );
+                                                        let bt = match badge {
+                                                            AuthorTrustBadge::SelfDevice => "本机签名",
+                                                            AuthorTrustBadge::KnownTrusted => "已信任设备",
+                                                            AuthorTrustBadge::FirstSeen => "首次见设备",
+                                                            AuthorTrustBadge::KeyChanged => {
+                                                                key_changed = true;
+                                                                name_color = Some(pal.err_fg);
+                                                                "警告：身份密钥发生变化"
+                                                            }
+                                                        };
+                                                        author_tip = format!(
+                                                            "{}（Windows：{} · 设备：{}）\n信任状态：{bt} · 指纹：{}",
+                                                            au.display_name,
+                                                            if au.os_user.is_empty() { "-" } else { &au.os_user },
+                                                            if au.machine.is_empty() { "-" } else { &au.machine },
+                                                            au.fingerprint(),
+                                                        );
+                                                    }
+                                                    if key_changed {
+                                                        let (irect, _) = ui.allocate_exact_size(
+                                                            egui::Vec2::splat(12.0),
+                                                            egui::Sense::hover(),
+                                                        );
+                                                        ui_icons::draw_warn_vector(
+                                                            ui.painter(),
+                                                            irect,
+                                                            pal.err_fg,
+                                                        );
+                                                    }
+                                                    let mut rt =
+                                                        RichText::new(&row.user_name).strong().size(12.0);
+                                                    if let Some(c) = name_color {
+                                                        rt = rt.color(c);
+                                                    }
+                                                    let lbl = ui.add(egui::Label::new(rt).truncate());
+                                                    if !author_tip.is_empty() {
+                                                        lbl.on_hover_text(author_tip);
+                                                    } else {
+                                                        lbl.on_hover_text(&row.user_name);
+                                                    }
+                                                });
+                                                crate::dlg_col(ui, action_w, |ui| {
+                                                    let rt = if row.pending {
+                                                        RichText::new(&row.action)
+                                                            .size(11.0)
+                                                            .color(pal.warn_fg)
+                                                    } else {
+                                                        RichText::new(&row.action).size(12.0)
+                                                    };
+                                                    let lbl = ui.add(egui::Label::new(rt).truncate());
+                                                    if !row.hover_tip.is_empty() {
+                                                        lbl.on_hover_text(&row.hover_tip);
+                                                    }
+                                                });
+                                                crate::dlg_col(ui, loc_w, |ui| {
+                                                    if let Some((ref sh, r, c)) = row.jump {
+                                                        if ui.link(&row.location).clicked() {
+                                                            *jump = Some((sh.clone(), r, c));
+                                                        }
+                                                    } else {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&row.location)
+                                                                    .size(11.0)
+                                                                    .weak(),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                    }
+                                                });
+                                                crate::dlg_col(ui, detail_w, |ui| {
+                                                    let lbl = ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&row.detail).size(11.0),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                    if !row.hover_tip.is_empty() {
+                                                        lbl.on_hover_text(format!(
+                                                            "{}\n\n{}",
+                                                            row.detail, row.hover_tip
+                                                        ));
+                                                    } else {
+                                                        lbl.on_hover_text(&row.detail);
+                                                    }
+                                                });
+                                                crate::dlg_col(ui, status_w, |ui| {
+                                                    if let Some(rev_idx) = row.revert_rev_idx {
+                                                        if ui.small_button("撤回").clicked() {
+                                                            *revert = Some(rev_idx);
+                                                        }
+                                                    } else if let Some(ref btxt) = row.badge_text {
+                                                        let col = if row.badge_is_warn {
+                                                            pal.err_fg
+                                                        } else if row.pending {
+                                                            pal.warn_fg
+                                                        } else {
+                                                            pal.accent
+                                                        };
+                                                        if row.badge_is_warn {
+                                                            let (irect, _) = ui.allocate_exact_size(
+                                                                egui::Vec2::splat(12.0),
+                                                                egui::Sense::hover(),
+                                                            );
+                                                            ui_icons::draw_warn_vector(
+                                                                ui.painter(),
+                                                                irect,
+                                                                pal.err_fg,
+                                                            );
+                                                        }
+                                                        let lbl = ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(btxt)
+                                                                    .size(11.0)
+                                                                    .color(col),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                        if !row.hover_tip.is_empty() {
+                                                            lbl.on_hover_text(&row.hover_tip);
+                                                        }
+                                                    }
+                                                });
+                                            },
+                                        );
+                                        let rect = row_resp.response.rect;
+                                        ui.painter().hline(
+                                            rect.left()..=rect.right(),
+                                            rect.bottom() - 0.5,
+                                            sep_stroke,
+                                        );
+                                    });
                                 }
-                            } else {
-                                ui.add(
-                                    egui::Label::new(RichText::new(&row.location).size(11.0).weak())
-                                        .truncate(),
-                                );
-                            }
-                        });
-                        crate::dlg_col(ui, detail_w, |ui| {
-                            let lbl = ui.add(
-                                egui::Label::new(RichText::new(&row.detail).size(11.0))
-                                    .truncate(),
-                            );
-                            if !row.hover_tip.is_empty() {
-                                lbl.on_hover_text(format!("{}\n\n{}", row.detail, row.hover_tip));
-                            } else {
-                                lbl.on_hover_text(&row.detail);
-                            }
-                        });
-                        crate::dlg_col(ui, status_w, |ui| {
-                            if let Some(rev_idx) = row.revert_rev_idx {
-                                if ui.small_button("撤回").clicked() {
-                                    *revert = Some(rev_idx);
-                                }
-                            } else if let Some(ref btxt) = row.badge_text {
-                                let col = if row.badge_is_warn {
-                                    pal.err_fg
-                                } else if row.pending {
-                                    pal.warn_fg
-                                } else {
-                                    pal.accent
-                                };
-                                if row.badge_is_warn {
-                                    let (irect, _) = ui.allocate_exact_size(
-                                        egui::Vec2::splat(12.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    ui_icons::draw_warn_vector(ui.painter(), irect, pal.err_fg);
-                                }
-                                let lbl = ui.add(
-                                    egui::Label::new(RichText::new(btxt).size(11.0).color(col))
-                                        .truncate(),
-                                );
-                                if !row.hover_tip.is_empty() {
-                                    lbl.on_hover_text(&row.hover_tip);
-                                }
-                            }
-                        });
+                            });
                     });
-                    ui.separator();
                 }
 
                 // 历史滚动折叠归档节点
-                if let Some(ref log) = log_opt {
-                    for (ridx, rollup) in log.rollups.iter().enumerate().rev() {
-                        let authors_txt: String = rollup
-                            .author_counts
-                            .iter()
-                            .filter_map(|&(au, cnt)| {
-                                log.author_of(au).map(|a| format!("{}({cnt}次)", a.display_name))
-                            })
-                            .collect::<Vec<_>>()
-                            .join("、");
-                        egui::Frame::NONE
-                            .fill(pal.surface_subtle())
-                            .stroke(egui::Stroke::new(1.0, pal.card_border))
-                            .corner_radius(5.0)
-                            .inner_margin(egui::Margin::symmetric(8, 6))
-                            .show(ui, |ui| {
-                                ui.set_width((table_w - 18.0).max(260.0));
-                                ui.horizontal(|ui| {
-                                    let (irect, _) = ui.allocate_exact_size(
-                                        egui::Vec2::splat(14.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    ui_icons::draw_mono(
-                                        ui.painter(),
-                                        irect,
-                                        ui_icons::Icon::Open,
-                                        pal.text_weak,
-                                    );
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(format!(
-                                                "历史归档折叠 #{}..#{}（{} ~ {}）",
-                                                rollup.from_seq,
-                                                rollup.to_seq,
-                                                sheetcore::audit::format_local_ms(rollup.from_ts_ms),
-                                                sheetcore::audit::format_local_ms(rollup.to_ts_ms),
-                                            ))
-                                            .strong()
-                                            .size(12.0),
-                                        )
-                                        .wrap(),
-                                    );
-                                });
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!(
-                                            "参与人：{authors_txt} · 累计 {} 格改动 · Merkle根：{}…（可导入 .cellan-audit 归档包验真）",
-                                            rollup.total_cell_changes,
-                                            &rollup.commit_merkle_root[..rollup.commit_merkle_root.len().min(14)],
-                                        ))
-                                        .size(11.0)
-                                        .weak(),
-                                    )
-                                    .wrap(),
-                                );
-                                if let Some((ref res, ref arch)) = self.doc.audit.audit_state.verified_cold_archive
-                                    && res.matched_rollup_idx == Some(ridx)
-                                {
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        let (crect, _) = ui.allocate_exact_size(
-                                            egui::Vec2::splat(12.0),
-                                            egui::Sense::hover(),
-                                        );
-                                        ui_kit::paint_check(
-                                            ui.painter(),
-                                            crect.center(),
-                                            10.0,
-                                            pal.accent,
-                                        );
-                                        ui.label(
-                                            RichText::new(format!("已加载冷归档包：{}", res.summary))
+                if let Some(ref log) = log_opt
+                    && !log.rollups.is_empty()
+                {
+                    ui.add_space(4.0);
+                    let rollup_max_h = if filtered_indices.is_empty() { 380.0 } else { 120.0 };
+                    egui::ScrollArea::vertical()
+                        .id_salt("unified_audit_rollups_scroll")
+                        .max_height(rollup_max_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for (ridx, rollup) in log.rollups.iter().enumerate().rev() {
+                                let authors_txt: String = rollup
+                                    .author_counts
+                                    .iter()
+                                    .filter_map(|&(au, cnt)| {
+                                        log.author_of(au)
+                                            .map(|a| format!("{}({cnt}次)", a.display_name))
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("、");
+                                egui::Frame::NONE
+                                    .fill(pal.surface_subtle())
+                                    .stroke(egui::Stroke::new(1.0_f32, pal.card_border))
+                                    .corner_radius(5.0)
+                                    .inner_margin(egui::Margin::symmetric(8, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_width((table_w - 18.0).max(260.0));
+                                        ui.horizontal(|ui| {
+                                            let (irect, _) = ui.allocate_exact_size(
+                                                egui::Vec2::splat(14.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            ui_icons::draw_mono(
+                                                ui.painter(),
+                                                irect,
+                                                ui_icons::Icon::Open,
+                                                pal.text_weak,
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "历史归档折叠 #{}..#{}（{} ~ {}）",
+                                                        rollup.from_seq,
+                                                        rollup.to_seq,
+                                                        sheetcore::audit::format_local_ms(
+                                                            rollup.from_ts_ms
+                                                        ),
+                                                        sheetcore::audit::format_local_ms(
+                                                            rollup.to_ts_ms
+                                                        ),
+                                                    ))
+                                                    .strong()
+                                                    .size(12.0),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!(
+                                                    "参与人：{authors_txt} · 累计 {} 格改动 · Merkle根：{}…（可导入 .cellan-audit 归档包验真）",
+                                                    rollup.total_cell_changes,
+                                                    &rollup.commit_merkle_root
+                                                        [..rollup.commit_merkle_root.len().min(14)],
+                                                ))
                                                 .size(11.0)
-                                                .color(pal.accent),
+                                                .weak(),
+                                            )
+                                            .wrap(),
                                         );
+                                        if let Some((ref res, ref arch)) =
+                                            self.doc.audit.audit_state.verified_cold_archive
+                                            && res.matched_rollup_idx == Some(ridx)
+                                        {
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                let (crect, _) = ui.allocate_exact_size(
+                                                    egui::Vec2::splat(12.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                ui_kit::paint_check(
+                                                    ui.painter(),
+                                                    crect.center(),
+                                                    10.0,
+                                                    pal.accent,
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "已加载冷归档包：{}",
+                                                        res.summary
+                                                    ))
+                                                    .size(11.0)
+                                                    .color(pal.accent),
+                                                );
+                                            });
+                                            for hc in arch.commits.iter().rev().take(30) {
+                                                let who = arch
+                                                    .author_dict
+                                                    .get(hc.committer_idx as usize)
+                                                    .map(|a| a.display_name.as_str())
+                                                    .unwrap_or("?");
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "  #{} {} · {} · {}（{} 格）",
+                                                        hc.seq,
+                                                        sheetcore::audit::format_local_ms(hc.ts_ms),
+                                                        who,
+                                                        hc.action,
+                                                        hc.total_cell_changes
+                                                    ))
+                                                    .size(11.0),
+                                                );
+                                            }
+                                        }
                                     });
-                                    for hc in arch.commits.iter().rev().take(30) {
-                                        let who = arch
-                                            .author_dict
-                                            .get(hc.committer_idx as usize)
-                                            .map(|a| a.display_name.as_str())
-                                            .unwrap_or("?");
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "  #{} {} · {} · {}（{} 格）",
-                                                hc.seq,
-                                                sheetcore::audit::format_local_ms(hc.ts_ms),
-                                                who,
-                                                hc.action,
-                                                hc.total_cell_changes
-                                            ))
-                                            .size(11.0),
-                                        );
-                                    }
-                                }
-                            });
-                        ui.add_space(4.0);
-                    }
+                                ui.add_space(4.0);
+                            }
+                        });
                 }
             });
+        self.doc.audit.audit_state.panel_cache.last_visible_rows = rendered_rows;
 
         if do_reverify {
             self.refresh_audit_verification_now();
@@ -4821,5 +5118,120 @@ mod tests {
             "合规保存将状态降级为历史提醒后必须清除过期的 audit_tamper 红条: {:?}",
             app3.doc.load.notice
         );
+    }
+
+    #[test]
+    fn unified_audit_panel_cache_invalidation_and_virtualized_rendering() {
+        let _env = crate::test_env::TestEnv::new("audit-panel-cache-virt");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+
+        let make_entry = |i: usize, who: &str| {
+            let new_cell = Cell {
+                value: Value::Text(format!("VAL_{i}").into()),
+                formula: None,
+            };
+            sheetcore::revision::Entry {
+                ts: 1_700_000_000_000 + i as u64 * 1000,
+                who: who.to_string(),
+                site: 0,
+                remote: false,
+                sheet: "Sheet1".to_string(),
+                label: "输入".to_string(),
+                cells: vec![sheetcore::revision::Change {
+                    r: i as u32,
+                    c: 0,
+                    before: sheetcore::revision::Snap::default(),
+                    after: sheetcore::revision::Snap::from_cell(&new_cell),
+                    before_style: None,
+                    after_style: None,
+                }],
+                note: String::new(),
+            }
+        };
+
+        for i in 0..1200 {
+            let who = if i % 2 == 0 { "张三" } else { "李四" };
+            app.doc.audit.rev.push(make_entry(i, who));
+        }
+
+        // 1. 首次刷新建立缓存，稳态二次调用直接命中（Arc 指针一致，零重建）
+        let (rows1, users1, filt1) = app.refresh_unified_audit_panel_cache();
+        assert_eq!(rows1.len(), 1200);
+        assert_eq!(users1.len(), 2);
+        assert_eq!(filt1.len(), 1200);
+        assert_eq!(app.doc.audit.audit_state.panel_cache.rows_builds, 1);
+        assert_eq!(app.doc.audit.audit_state.panel_cache.filter_builds, 1);
+
+        let (rows2, users2, filt2) = app.refresh_unified_audit_panel_cache();
+        assert!(Arc::ptr_eq(&rows1, &rows2));
+        assert!(Arc::ptr_eq(&users1, &users2));
+        assert!(Arc::ptr_eq(&filt1, &filt2));
+        assert_eq!(app.doc.audit.audit_state.panel_cache.rows_builds, 1);
+        assert_eq!(app.doc.audit.audit_state.panel_cache.filter_builds, 1);
+
+        // 2. 仅更改关键词/用户筛选：只重算 filtered_indices，不重建 all_rows 与 user_counts
+        app.dialogs.review.rev_filter_kw = "val_999".into();
+        let (rows3, users3, filt3) = app.refresh_unified_audit_panel_cache();
+        assert!(Arc::ptr_eq(&rows1, &rows3));
+        assert!(Arc::ptr_eq(&users1, &users3));
+        assert_eq!(filt3.len(), 1);
+        assert_eq!(app.doc.audit.audit_state.panel_cache.rows_builds, 1);
+        assert_eq!(app.doc.audit.audit_state.panel_cache.filter_builds, 2);
+
+        app.dialogs.review.rev_filter_kw.clear();
+        app.dialogs.review.rev_filter_who = "张三".into();
+        let (rows4, _, filt4) = app.refresh_unified_audit_panel_cache();
+        assert!(Arc::ptr_eq(&rows1, &rows4));
+        assert_eq!(filt4.len(), 600);
+        assert_eq!(app.doc.audit.audit_state.panel_cache.rows_builds, 1);
+        assert_eq!(app.doc.audit.audit_state.panel_cache.filter_builds, 3);
+
+        // 3. 清除筛选并用 egui 连续渲染两帧：验证虚拟化仅布局可见窗口内的少量行，且零行重建
+        app.dialogs.review.rev_filter_who.clear();
+        for _ in 0..2 {
+            let mut jump = None;
+            let mut revert = None;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(1200.0, 800.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::Window::new("audit_virtual_test")
+                        .default_width(900.0)
+                        .show(ctx, |ui| {
+                            app.draw_unified_audit_panel(ui, &mut jump, &mut revert);
+                        });
+                },
+            );
+        }
+        assert_eq!(app.doc.audit.audit_state.panel_cache.rows_builds, 1);
+        assert_eq!(app.doc.audit.audit_state.panel_cache.filter_builds, 4);
+        let visible_rows = app.doc.audit.audit_state.panel_cache.last_visible_rows;
+        assert!(
+            visible_rows > 0 && visible_rows <= 40,
+            "1200 行审计表必须走 show_rows 虚拟化，实际渲染行数={visible_rows}"
+        );
+
+        // 4. 新增修订或变更 doc_gen / auto_enable 时缓存必须失效并重建
+        app.doc.audit.rev.push(make_entry(1200, "王五"));
+        let (rows5, users5, filt5) = app.refresh_unified_audit_panel_cache();
+        assert_eq!(rows5.len(), 1201);
+        assert_eq!(users5.len(), 3);
+        assert_eq!(filt5.len(), 1201);
+        assert_eq!(app.doc.audit.audit_state.panel_cache.rows_builds, 2);
+
+        app.doc_gen = app.doc_gen.wrapping_add(1);
+        let _ = app.refresh_unified_audit_panel_cache();
+        assert_eq!(app.doc.audit.audit_state.panel_cache.rows_builds, 3);
+
+        app.doc.audit.audit_state.opt_in_enable = true;
+        app.doc.audit.audit_state.auto_enable_disabled = false;
+        let _ = app.refresh_unified_audit_panel_cache();
+        assert_eq!(app.doc.audit.audit_state.panel_cache.rows_builds, 4);
     }
 }

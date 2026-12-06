@@ -1,6 +1,70 @@
 use super::*;
 
+const SHOW_ALL_COMMENTS_CAP: usize = 64;
+const SHOW_ALL_COMMENTS_CACHE_ID: &str = "grid_show_all_comment_keys_cache";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ShowAllCommentKeysKey {
+    doc_uid: u64,
+    sheet_identity: u64,
+    doc_gen: u64,
+    wb_epoch: u64,
+    notes_len: usize,
+    threads_len: usize,
+}
+
+#[derive(Clone)]
+struct ShowAllCommentKeysCache {
+    key: ShowAllCommentKeysKey,
+    keys: std::sync::Arc<[(u32, u32)]>,
+    builds: u64,
+}
+
 impl SheetApp {
+    /// 缓存当前工作表「显示全部批注」模式下已排序去重的前 64 个批注坐标，避免 60fps 稳态帧重复全表收集与排序。
+    pub(crate) fn cached_show_all_comment_keys(
+        &self,
+        ctx: &egui::Context,
+    ) -> std::sync::Arc<[(u32, u32)]> {
+        let Some(sh) = self.wb.sheets.get(self.sheet_idx) else {
+            return std::sync::Arc::from(Vec::new());
+        };
+        let cache_key = ShowAllCommentKeysKey {
+            doc_uid: self.doc_uid,
+            sheet_identity: sh.identity,
+            doc_gen: self.doc_gen,
+            wb_epoch: self.workspace.wb_epoch,
+            notes_len: sh.notes.len(),
+            threads_len: sh.threads.len(),
+        };
+        let id = egui::Id::new(SHOW_ALL_COMMENTS_CACHE_ID);
+        let hit: Option<std::sync::Arc<[(u32, u32)]>> = ctx.data(|d| {
+            d.get_temp::<ShowAllCommentKeysCache>(id)
+                .filter(|e| e.key == cache_key)
+                .map(|e| std::sync::Arc::clone(&e.keys))
+        });
+        if let Some(keys) = hit {
+            return keys;
+        }
+        let mut keys = self.sheet_comment_keys(self.sheet_idx);
+        keys.truncate(SHOW_ALL_COMMENTS_CAP);
+        let arc: std::sync::Arc<[(u32, u32)]> = std::sync::Arc::from(keys);
+        ctx.data_mut(|d| {
+            let prev_builds = d
+                .get_temp::<ShowAllCommentKeysCache>(id)
+                .map_or(0, |e| e.builds);
+            d.insert_temp(
+                id,
+                ShowAllCommentKeysCache {
+                    key: cache_key,
+                    keys: std::sync::Arc::clone(&arc),
+                    builds: prev_builds.saturating_add(1),
+                },
+            );
+        });
+        arc
+    }
+
     pub(super) fn draw_grid_comments(&mut self, ctx: &egui::Context, surface: &GridSurface, has_notes: bool) {
         let view = surface.view;
         let pg = surface.view.page;
@@ -179,8 +243,8 @@ impl SheetApp {
             let mut cards: Vec<CalloutCard> = Vec::new();
             let mut seen_keys = std::collections::HashSet::new();
             if self.app.show_all_comments && !readonly {
-                let keys = self.sheet_comment_keys(self.sheet_idx);
-                for (kr, kc) in keys.into_iter().take(64) {
+                let keys = self.cached_show_all_comment_keys(ctx);
+                for &(kr, kc) in keys.iter() {
                     if let Some(card) = resolve_card(kr, kc, false) {
                         if seen_keys.insert((card.mr1, card.mc1)) {
                             cards.push(card);
@@ -834,5 +898,167 @@ impl SheetApp {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sheetcore::model::CellRef;
+    use sheetcore::notes::{new_ooxml_guid, Note, ThreadEntry, ThreadedComment};
+
+    fn make_thread(r: u32, c: u32, author: &str, text: &str) -> ThreadedComment {
+        ThreadedComment {
+            r,
+            c,
+            resolved: false,
+            entries: vec![ThreadEntry {
+                id: new_ooxml_guid(),
+                author: author.into(),
+                timestamp: "2026-12-06T08:00:00Z".into(),
+                text: text.into(),
+            }],
+        }
+    }
+
+    fn cache_builds(ctx: &egui::Context) -> u64 {
+        let id = egui::Id::new(SHOW_ALL_COMMENTS_CACHE_ID);
+        ctx.data(|d| {
+            d.get_temp::<ShowAllCommentKeysCache>(id)
+                .map_or(0, |e| e.builds)
+        })
+    }
+
+    #[test]
+    fn selection_has_comment_matches_comment_keys_in_sel_including_merges() {
+        let _env = crate::test_env::TestEnv::new("comments-sel-has-equiv");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.notes.insert(
+                CellRef::new(2, 2),
+                Note { r: 2, c: 2, text: "普通批注".into(), author: "甲".into() },
+            );
+            sh.threads.insert(
+                CellRef::new(5, 4),
+                make_thread(5, 4, "乙", "普通线程"),
+            );
+            sh.merges.push((10, 1, 12, 3));
+            sh.notes.insert(
+                CellRef::new(10, 1),
+                Note { r: 10, c: 1, text: "合并格批注".into(), author: "丙".into() },
+            );
+            sh.merges.push((20, 1, 22, 3));
+            sh.threads.insert(
+                CellRef::new(20, 1),
+                make_thread(20, 1, "丁", "合并格线程"),
+            );
+            sh.merges.push((30, 1, 32, 3));
+        }
+
+        let cases: &[((u32, u32), (u32, u32), Vec<(u32, u32, u32, u32)>, bool)] = &[
+            ((0, 0), (0, 0), vec![], false),
+            ((2, 2), (2, 2), vec![], true),
+            ((5, 4), (5, 4), vec![], true),
+            ((10, 1), (10, 1), vec![], true),
+            ((11, 2), (11, 2), vec![], true),
+            ((12, 3), (12, 3), vec![], true),
+            ((22, 3), (22, 3), vec![], true),
+            ((31, 2), (31, 2), vec![], false),
+            ((12, 3), (15, 5), vec![], true),
+            ((6, 0), (9, 5), vec![], false),
+            ((0, 0), (0, 0), vec![(11, 2, 11, 2)], true),
+            ((0, 0), (0, 0), vec![(31, 2, 31, 2)], false),
+            ((0, 0), (1, 1), vec![(21, 2, 23, 4)], true),
+        ];
+
+        for &(sel, sel_end, ref extra, want) in cases {
+            app.sel = sel;
+            app.sel_end = sel_end;
+            app.doc.view.extra_sel = extra.clone();
+            let fast = app.selection_has_comment();
+            let ref_has = !app.comment_keys_in_sel().is_empty();
+            assert_eq!(
+                fast, ref_has,
+                "sel={sel:?}..={sel_end:?} extra={extra:?} 应与 !comment_keys_in_sel().is_empty() 严格一致"
+            );
+            assert_eq!(fast, want, "sel={sel:?}..={sel_end:?} extra={extra:?}");
+        }
+    }
+
+    #[test]
+    fn show_all_comments_cache_hits_and_invalidates() {
+        let _env = crate::test_env::TestEnv::new("comments-show-all-cache");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+
+        {
+            let sh = app.wb.sheet_mut(0);
+            for r in 1..=120u32 {
+                sh.notes.insert(
+                    CellRef::new(r, 1),
+                    Note { r, c: 1, text: format!("N{r}"), author: "A".into() },
+                );
+            }
+            for r in 1..=40u32 {
+                sh.threads
+                    .insert(CellRef::new(r, 2), make_thread(r, 2, "B", &format!("T{r}")));
+            }
+            // 同格重叠 note + thread，验证去重顺序与 sheet_comment_keys 一致
+            sh.threads
+                .insert(CellRef::new(1, 1), make_thread(1, 1, "B", "Overlap"));
+        }
+
+        let k1 = app.cached_show_all_comment_keys(&ctx);
+        assert_eq!(cache_builds(&ctx), 1);
+        assert_eq!(k1.len(), SHOW_ALL_COMMENTS_CAP);
+        assert_eq!(k1.as_ref(), &app.sheet_comment_keys(0)[..SHOW_ALL_COMMENTS_CAP]);
+
+        // 稳态重复帧：命中缓存，返回同一 Arc 且 builds 不增
+        let k2 = app.cached_show_all_comment_keys(&ctx);
+        assert!(std::sync::Arc::ptr_eq(&k1, &k2));
+        assert_eq!(cache_builds(&ctx), 1);
+
+        // doc_gen 变化 -> 失效重建
+        app.doc_gen = app.doc_gen.wrapping_add(1);
+        let _ = app.cached_show_all_comment_keys(&ctx);
+        assert_eq!(cache_builds(&ctx), 2);
+
+        // wb_epoch 变化 -> 失效重建
+        app.workspace.wb_epoch = app.workspace.wb_epoch.wrapping_add(1);
+        let _ = app.cached_show_all_comment_keys(&ctx);
+        assert_eq!(cache_builds(&ctx), 3);
+
+        // 新增批注（notes.len 变化）-> 失效重建并反映最新首位坐标
+        app.wb.sheet_mut(0).notes.insert(
+            CellRef::new(0, 0),
+            Note { r: 0, c: 0, text: "First".into(), author: "A".into() },
+        );
+        let k4 = app.cached_show_all_comment_keys(&ctx);
+        assert_eq!(cache_builds(&ctx), 4);
+        assert_eq!(k4[0], (0, 0));
+
+        // 新增线程（threads.len 变化）-> 失效重建
+        app.wb
+            .sheet_mut(0)
+            .threads
+            .insert(CellRef::new(0, 1), make_thread(0, 1, "B", "Second"));
+        let k5 = app.cached_show_all_comment_keys(&ctx);
+        assert_eq!(cache_builds(&ctx), 5);
+        assert_eq!(k5[1], (0, 1));
+
+        // 切换工作表（sheet.identity 变化）-> 失效重建
+        app.wb.sheets.push(sheetcore::model::Sheet::new("Sheet2"));
+        app.sheet_idx = 1;
+        let k6 = app.cached_show_all_comment_keys(&ctx);
+        assert_eq!(cache_builds(&ctx), 6);
+        assert!(k6.is_empty());
+
+        // doc_uid 变化 -> 失效重建
+        app.doc_uid = app.doc_uid.wrapping_add(1);
+        let _ = app.cached_show_all_comment_keys(&ctx);
+        assert_eq!(cache_builds(&ctx), 7);
     }
 }

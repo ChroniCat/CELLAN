@@ -538,6 +538,7 @@ impl SheetApp {
 
         // 网格坐标锚点（无网格信息时如无头测试回退到 1:1 屏幕坐标）
         let grid_anchor = self.pivot_ui.last_grid_origin;
+        let mut rendered_slicer_rows = 0usize;
 
         for pidx in 0..self.wb.pivots.len() {
             if self.wb.pivots[pidx].options.slicers.is_empty() {
@@ -576,7 +577,7 @@ impl SheetApp {
                     continue;
                 }
 
-                let items = self.distinct_items_for_col(&model_snap, sl.col, &GroupBy::None);
+                let items = self.distinct_items_for_col_arc(&model_snap, sl.col, &GroupBy::None);
                 let existing_keep = slicer_active_keep(&self.wb.pivots[pidx], sl.col);
                 let is_filtered = !existing_keep.is_empty();
                 let saved: HashSet<&str> = existing_keep.iter().map(String::as_str).collect();
@@ -1110,7 +1111,7 @@ impl SheetApp {
                                             return;
                                         }
 
-                                        // ===== 多列按钮切片器网格 =====
+                                        // ===== 多列按钮切片器网格（虚拟化仅布局可见行） =====
                                         let max_fit_cols =
                                             ((card_w - 16.0 + 5.0) / 53.0).floor().max(1.0) as usize;
                                         let cols_n = (sl.columns as usize)
@@ -1121,71 +1122,107 @@ impl SheetApp {
                                             .max(48.0);
                                         let multi = sl.multi_select
                                             || ui.input(|i| i.modifiers.command);
-                                        egui::ScrollArea::vertical()
-                                            .id_salt(area_id.with("sc"))
-                                            .max_height(body_h)
-                                            .auto_shrink([false, false])
-                                            .show(ui, |ui| {
-                                                for chunk in items.chunks(cols_n) {
-                                                    ui.horizontal(|ui| {
-                                                        ui.spacing_mut().item_spacing.x = 5.0;
-                                                        for it in chunk {
-                                                            let active = saved.is_empty()
-                                                                || member_is_selected(
-                                                                    &it.key, &saved,
-                                                                );
-                                                            let fill = if active {
-                                                                active_fill
-                                                            } else {
-                                                                pal.surface_subtle()
-                                                            };
-                                                            let stroke = if active {
-                                                                Stroke::new(1.0_f32, accent)
-                                                            } else {
-                                                                Stroke::new(
-                                                                    1.0_f32,
-                                                                    pal.card_border,
-                                                                )
-                                                            };
-                                                            let fg = if active {
-                                                                active_fg
-                                                            } else {
-                                                                pal.text_weak
-                                                            };
-                                                            let btn = egui::Button::new(
-                                                                egui::RichText::new(&it.label)
-                                                                    .size(12.0)
-                                                                    .color(fg),
-                                                            )
-                                                            .truncate()
-                                                            .fill(fill)
-                                                            .stroke(stroke)
-                                                            .corner_radius(4.0);
-                                                            let btn_resp = ui
-                                                                .add_enabled_ui(!blocked, |ui| {
-                                                                    ui.add_sized([btn_w, 24.0], btn)
-                                                                })
-                                                                .inner;
-                                                            if btn_resp
-                                                                .on_hover_text(format!(
-                                                                    "{}（单击筛选；开启「多选」或按住 Ctrl 可多选）",
-                                                                    it.label
-                                                                ))
-                                                                .clicked()
-                                                            {
-                                                                new_keep = Some((
-                                                                    grid_filter::slicer_click_selection(
-                                                                        &items, &saved, &it.key,
-                                                                        multi,
-                                                                    ),
-                                                                    None,
-                                                                ));
-                                                            }
+                                        let num_rows = items.len().div_ceil(cols_n);
+                                        const SLICER_BTN_H: f32 = 24.0;
+                                        ui.scope(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 4.0;
+                                            egui::ScrollArea::vertical()
+                                                .id_salt(area_id.with("sc"))
+                                                .max_height(body_h)
+                                                .auto_shrink([false, false])
+                                                .show_rows(
+                                                    ui,
+                                                    SLICER_BTN_H,
+                                                    num_rows,
+                                                    |ui, row_range| {
+                                                        rendered_slicer_rows += row_range.len();
+                                                        for row_idx in row_range {
+                                                            let start = row_idx * cols_n;
+                                                            let end =
+                                                                (start + cols_n).min(items.len());
+                                                            let chunk = &items[start..end];
+                                                            ui.push_id(row_idx, |ui| {
+                                                                ui.horizontal(|ui| {
+                                                                    ui.set_height(SLICER_BTN_H);
+                                                                    ui.spacing_mut()
+                                                                        .item_spacing
+                                                                        .x = 5.0;
+                                                                    for it in chunk {
+                                                                        let active = saved.is_empty()
+                                                                            || member_is_selected(
+                                                                                &it.key, &saved,
+                                                                            );
+                                                                        let fill = if active {
+                                                                            active_fill
+                                                                        } else {
+                                                                            pal.surface_subtle()
+                                                                        };
+                                                                        let stroke = if active {
+                                                                            Stroke::new(
+                                                                                1.0_f32, accent,
+                                                                            )
+                                                                        } else {
+                                                                            Stroke::new(
+                                                                                1.0_f32,
+                                                                                pal.card_border,
+                                                                            )
+                                                                        };
+                                                                        let fg = if active {
+                                                                            active_fg
+                                                                        } else {
+                                                                            pal.text_weak
+                                                                        };
+                                                                        let btn = egui::Button::new(
+                                                                            egui::RichText::new(
+                                                                                &it.label,
+                                                                            )
+                                                                            .size(12.0)
+                                                                            .color(fg),
+                                                                        )
+                                                                        .truncate()
+                                                                        .fill(fill)
+                                                                        .stroke(stroke)
+                                                                        .corner_radius(4.0);
+                                                                        let btn_resp = ui
+                                                                            .add_enabled_ui(
+                                                                                !blocked,
+                                                                                |ui| {
+                                                                                    ui.add_sized(
+                                                                                        [
+                                                                                            btn_w,
+                                                                                            SLICER_BTN_H,
+                                                                                        ],
+                                                                                        btn,
+                                                                                    )
+                                                                                },
+                                                                            )
+                                                                            .inner;
+                                                                        if btn_resp
+                                                                            .on_hover_ui(|ui| {
+                                                                                ui.label(format!(
+                                                                                    "{}（单击筛选；开启「多选」或按住 Ctrl 可多选）",
+                                                                                    it.label
+                                                                                ));
+                                                                            })
+                                                                            .clicked()
+                                                                        {
+                                                                            new_keep = Some((
+                                                                                grid_filter::slicer_click_selection(
+                                                                                    &items,
+                                                                                    &saved,
+                                                                                    &it.key,
+                                                                                    multi,
+                                                                                ),
+                                                                                None,
+                                                                            ));
+                                                                        }
+                                                                    }
+                                                                });
+                                                            });
                                                         }
-                                                    });
-                                                    ui.add_space(4.0);
-                                                }
-                                            });
+                                                    },
+                                                );
+                                        });
                                     });
                             });
                     });
@@ -1292,6 +1329,8 @@ impl SheetApp {
             }
         }
 
+        self.pivot_ui.last_slicer_rendered_rows = rendered_slicer_rows;
+
         if let Some(cfg) = open_settings {
             self.pivot_ui.slicer_settings_dialog = Some(cfg);
         }
@@ -1379,3 +1418,117 @@ impl SheetApp {
 
 #[allow(dead_code)]
 pub(super) fn _keep_slicer_spec_import(_s: &PivotSlicerSpec) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sheetcore::model::{Cell, Value};
+    use sheetcore::pivot_multi::PivotSpec2;
+
+    #[test]
+    fn slicer_arc_cache_and_virtualized_button_rows() {
+        let _env = crate::test_env::TestEnv::new("slicer-arc-cache-virt");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+
+        // 构造含 600 个唯一类目（2 列切片器共 300 行按钮）的数据源表
+        let (src_name, src_id) = {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Text("类目".into()), formula: None });
+            sh.set(0, 1, Cell { value: Value::Text("金额".into()), formula: None });
+            for r in 1..=600u32 {
+                sh.set(
+                    r,
+                    0,
+                    Cell {
+                        value: Value::Text(format!("ITEM_{r:04}").into()),
+                        formula: None,
+                    },
+                );
+                sh.set(
+                    r,
+                    1,
+                    Cell {
+                        value: Value::Number(r as f64),
+                        formula: None,
+                    },
+                );
+            }
+            (sh.name.clone(), sh.identity)
+        };
+        let spec = PivotSpec2 {
+            source: (0, 0, 600, 1),
+            rows: Vec::new(),
+            cols: Vec::new(),
+            values: Vec::new(),
+            filters: Vec::new(),
+            layout: sheetcore::pivot_multi::PivotLayout::default(),
+        };
+        let mut model = PivotTableModel::new(
+            "透视表1".into(),
+            src_name,
+            Some(src_id),
+            0,
+            (0, 4),
+            spec,
+        );
+        model.options.slicers.push(PivotSlicerSpec {
+            id: 101,
+            col: 0,
+            title: "类目".into(),
+            pos: [20.0, 20.0],
+            width: 240.0,
+            height: 220.0,
+            columns: 2,
+            timeline: false,
+            ..Default::default()
+        });
+        app.wb.pivots.push(model.clone());
+
+        // 1. Arc 缓存命中必须共享同一底层分配（零 Vec 克隆），不同 GroupBy 互不冲突
+        let a1 = app.distinct_items_for_col_arc(&model, 0, &GroupBy::None);
+        let a2 = app.distinct_items_for_col_arc(&model, 0, &GroupBy::None);
+        assert_eq!(a1.len(), 600);
+        assert!(std::sync::Arc::ptr_eq(&a1, &a2), "缓存命中应返回 O(1) Arc::clone");
+
+        let b1 = app.distinct_items_for_col_arc(&model, 1, &GroupBy::Bucket(50.0));
+        let b2 = app.distinct_items_for_col_arc(&model, 1, &GroupBy::Bucket(50.0));
+        let b3 = app.distinct_items_for_col_arc(&model, 1, &GroupBy::Bucket(100.0));
+        assert!(std::sync::Arc::ptr_eq(&b1, &b2));
+        assert!(!std::sync::Arc::ptr_eq(&b1, &b3));
+
+        // 2. 连续两帧渲染 600 项多列切片器：必须仅布局可视窗口内的少量按钮行（远小于 300 行）
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(1280.0, 800.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.draw_modern_pivot_slicers(ctx);
+                },
+            );
+        }
+        let rendered = app.pivot_ui.last_slicer_rendered_rows;
+        assert!(
+            rendered > 0 && rendered <= 25,
+            "600 项(300 行)切片器必须虚拟化仅渲染可见行，实际渲染行数={rendered}"
+        );
+
+        // 3. 源数据单元格变更（cell_revision 递增）后缓存必须失效并刷新
+        app.wb.sheet_mut(0).set(
+            1,
+            0,
+            Cell {
+                value: Value::Text("ITEM_UPDATED".into()),
+                formula: None,
+            },
+        );
+        let a3 = app.distinct_items_for_col_arc(&model, 0, &GroupBy::None);
+        assert!(!std::sync::Arc::ptr_eq(&a1, &a3));
+        assert!(a3.iter().any(|it| it.key == "ITEM_UPDATED"));
+    }
+}
