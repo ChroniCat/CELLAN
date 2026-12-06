@@ -740,87 +740,91 @@ pub(crate) fn cf_blocks_xml_with_tables(blocks: &[crate::cf::CfBlock], formula_n
     out
 }
 
-/// 去掉一段 XML 里的 <conditionalFormatting> 块
+/// 去掉一段 XML 里的 <conditionalFormatting>（或 `<x:conditionalFormatting>`）块，不误删 `<x14:conditionalFormatting>`
 pub fn strip_cf(xml: &str) -> String {
-    let mut out = String::with_capacity(xml.len());
-    let mut rest = xml;
-    while let Some(start) = rest.find("<conditionalFormatting") {
-        out.push_str(&rest[..start]);
-        if let Some(end) = rest[start..].find("</conditionalFormatting>") {
-            rest = &rest[start + end + "</conditionalFormatting>".len()..];
-        } else if let Some(end) = rest[start..].find("/>") {
-            // 自闭合形式
-            rest = &rest[start + end + 2..];
-        } else {
-            rest = "";
-        }
-    }
-    out.push_str(rest);
-    out
+    let pfx = worksheet_root_prefix(xml);
+    strip_tag_for_prefix(xml, "conditionalFormatting", pfx)
 }
 
-/// 把条件格式块插到 worksheet 里正确的位置（mergeCells 之后、dataValidations 之前）
+/// 把条件格式块插到 worksheet 里正确的位置（mergeCells 之后、dataValidations 之前），支持 `<x:worksheet>` 等命名空间前缀
 pub fn insert_cf(xml: &str, blocks_xml: &str) -> String {
     let xml = strip_cf(xml);
     if blocks_xml.is_empty() {
         return xml;
     }
-    const ANCHORS: [&str; 10] = [
-        "<dataValidations",
-        "<hyperlinks",
-        "<printOptions",
-        "<pageMargins",
-        "<pageSetup",
-        "<headerFooter",
-        "<drawing",
-        "<legacyDrawing",
-        "<tableParts",
-        "</worksheet>",
+    let pfx = worksheet_root_prefix(&xml);
+    let blocks_out = apply_xml_prefix(blocks_xml, pfx);
+    const AFTER_CF: &[&str] = &[
+        "dataValidations",
+        "hyperlinks",
+        "printOptions",
+        "pageMargins",
+        "pageSetup",
+        "headerFooter",
+        "rowBreaks",
+        "colBreaks",
+        "customProperties",
+        "cellWatches",
+        "ignoredErrors",
+        "smartTags",
+        "drawing",
+        "legacyDrawing",
+        "drawingHF",
+        "picture",
+        "oleObjects",
+        "controls",
+        "webPublishItems",
+        "tableParts",
+        "extLst",
     ];
-    let mut at = xml.len();
-    for a in ANCHORS {
-        if let Some(i) = xml.find(a) {
-            if i < at {
-                at = i;
-            }
-        }
-    }
-    let mut out = String::with_capacity(xml.len() + blocks_xml.len());
+    let at = find_worksheet_insert_pos(&xml, pfx, true, AFTER_CF);
+    let mut out = String::with_capacity(xml.len() + blocks_out.len());
     out.push_str(&xml[..at]);
-    out.push_str(blocks_xml);
+    out.push_str(&blocks_out);
     out.push_str(&xml[at..]);
     out
 }
 
-/// 用我们的 dxf 全表替换 styles.xml 里的 <dxfs>
+/// 用我们的 dxf 全表替换 styles.xml 里的 <dxfs>（支持 `<x:styleSheet>` 前缀）
 pub fn replace_dxfs(xml: &str, dxfs: &[crate::cf::Dxf]) -> String {
-    let mut body = String::from("<dxfs count=\"");
-    body.push_str(&dxfs.len().to_string());
-    body.push_str("\">");
+    let pfx = stylesheet_root_prefix(xml);
+    let mut raw_body = String::from("<dxfs count=\"");
+    raw_body.push_str(&dxfs.len().to_string());
+    raw_body.push_str("\">");
     for d in dxfs {
-        body.push_str(&dxf_xml(d));
+        raw_body.push_str(&dxf_xml(d));
     }
-    body.push_str("</dxfs>");
+    raw_body.push_str("</dxfs>");
+    let body = apply_xml_prefix(&raw_body, pfx);
 
     // 1) 先摘掉旧段：umya 写出来的 styles.xml 里 dxfs 就排在 <extLst> 后面，
     //    只做「原地替换」会把它留在非法位置（CT_Stylesheet 要求 dxfs 在
-    //    tableStyles / extLst 之前），Excel 会直接判整个包损坏。
-    let mut rest = xml.to_string();
-    if let Some(start) = rest.find("<dxfs") {
-        let end = rest[start..]
-            .find("</dxfs>")
-            .map(|k| start + k + "</dxfs>".len())
-            .or_else(|| rest[start..].find("/>").map(|k| start + k + 2));
-        if let Some(end) = end {
-            rest.replace_range(start..end, "");
+    //    tableStyles / colors / extLst 之前），Excel 会直接判整个包损坏。
+    let rest = strip_tag_for_prefix(xml, "dxfs", pfx);
+
+    // 2) 按 schema 顺序插回去（支持带前缀的 <x:styleSheet> / <x:tableStyles> / <x:colors> / <x:extLst>）
+    let mut anchor: Option<usize> = None;
+    for tag in ["tableStyles", "colors", "extLst"] {
+        if !pfx.is_empty() {
+            let prefixed = format!("<{pfx}{tag}");
+            if let Some(i) = find_exact_open_tag(&rest, &prefixed) {
+                anchor = Some(anchor.map_or(i, |cur| cur.min(i)));
+            }
+        }
+        let plain = format!("<{tag}");
+        if let Some(i) = find_exact_open_tag(&rest, &plain) {
+            anchor = Some(anchor.map_or(i, |cur| cur.min(i)));
         }
     }
-
-    // 2) 按 schema 顺序插回去
-    let anchor = rest
-        .find("<tableStyles")
-        .or_else(|| rest.find("<extLst"))
-        .or_else(|| rest.find("</styleSheet>"));
+    if !pfx.is_empty() {
+        let close_ss = format!("</{pfx}styleSheet>");
+        if let Some(i) = rest.rfind(&close_ss) {
+            anchor = Some(anchor.map_or(i, |cur| cur.min(i)));
+        }
+    }
+    if let Some(i) = rest.rfind("</styleSheet>") {
+        anchor = Some(anchor.map_or(i, |cur| cur.min(i)));
+    }
     match anchor {
         Some(k) => {
             let mut out = String::with_capacity(rest.len() + body.len());
@@ -1036,20 +1040,8 @@ pub(crate) fn dv_xml_with_tables(list: &[crate::dv::DataValidation], formula_nam
 }
 
 pub fn strip_dv(xml: &str) -> String {
-    let mut out = String::with_capacity(xml.len());
-    let mut rest = xml;
-    while let Some(start) = rest.find("<dataValidations") {
-        out.push_str(&rest[..start]);
-        if let Some(end) = rest[start..].find("</dataValidations>") {
-            rest = &rest[start + end + "</dataValidations>".len()..];
-        } else if let Some(end) = rest[start..].find("/>") {
-            rest = &rest[start + end + 2..];
-        } else {
-            rest = "";
-        }
-    }
-    out.push_str(rest);
-    out
+    let pfx = worksheet_root_prefix(xml);
+    strip_tag_for_prefix(xml, "dataValidations", pfx)
 }
 
 pub fn insert_dv(xml: &str, dv: &str) -> String {
@@ -1057,27 +1049,34 @@ pub fn insert_dv(xml: &str, dv: &str) -> String {
     if dv.is_empty() {
         return xml;
     }
-    const ANCHORS: [&str; 8] = [
-        "<hyperlinks",
-        "<printOptions",
-        "<pageMargins",
-        "<pageSetup",
-        "<headerFooter",
-        "<drawing",
-        "<legacyDrawing",
-        "</worksheet>",
+    let pfx = worksheet_root_prefix(&xml);
+    let dv_out = apply_xml_prefix(dv, pfx);
+    const AFTER_DV: &[&str] = &[
+        "hyperlinks",
+        "printOptions",
+        "pageMargins",
+        "pageSetup",
+        "headerFooter",
+        "rowBreaks",
+        "colBreaks",
+        "customProperties",
+        "cellWatches",
+        "ignoredErrors",
+        "smartTags",
+        "drawing",
+        "legacyDrawing",
+        "drawingHF",
+        "picture",
+        "oleObjects",
+        "controls",
+        "webPublishItems",
+        "tableParts",
+        "extLst",
     ];
-    let mut at = xml.len();
-    for a in ANCHORS {
-        if let Some(i) = xml.find(a) {
-            if i < at {
-                at = i;
-            }
-        }
-    }
-    let mut out = String::with_capacity(xml.len() + dv.len());
+    let at = find_worksheet_insert_pos(&xml, pfx, true, AFTER_DV);
+    let mut out = String::with_capacity(xml.len() + dv_out.len());
     out.push_str(&xml[..at]);
-    out.push_str(dv);
+    out.push_str(&dv_out);
     out.push_str(&xml[at..]);
     out
 }
@@ -1134,7 +1133,7 @@ mod dv_tests {
 // 冻结窗格
 // ---------------------------------------------------------------------------
 
-fn worksheet_root_prefix(xml: &str) -> &str {
+fn root_element_prefix<'a>(xml: &'a str, expected_local: &str) -> &'a str {
     let mut s = xml.trim_start_matches('\u{feff}').trim_start();
     loop {
         if let Some(rest) = s.strip_prefix("<?") {
@@ -1162,9 +1161,17 @@ fn worksheet_root_prefix(xml: &str) -> &str {
         .unwrap_or(rest.len());
     let qname = &rest[..name_end];
     match qname.split_once(':') {
-        Some((p, "worksheet")) if !p.is_empty() => &qname[..p.len() + 1],
+        Some((p, local)) if !p.is_empty() && local == expected_local => &qname[..p.len() + 1],
         _ => "",
     }
+}
+
+fn worksheet_root_prefix(xml: &str) -> &str {
+    root_element_prefix(xml, "worksheet")
+}
+
+fn stylesheet_root_prefix(xml: &str) -> &str {
+    root_element_prefix(xml, "styleSheet")
 }
 
 /// 写入/清除 <pane>：没有就建成 <sheetView>…</sheetView>，有就先删掉旧的（支持 `<x:worksheet>` 前缀）
@@ -1676,6 +1683,92 @@ pub fn strip_auto_filter(xml: &str) -> String {
     out
 }
 
+fn strip_tag_for_prefix(xml: &str, local: &str, pfx: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    let open_prefixed = (!pfx.is_empty()).then(|| format!("<{pfx}{local}"));
+    let open_plain = format!("<{local}");
+    loop {
+        let m_pfx = open_prefixed
+            .as_deref()
+            .and_then(|pat| find_exact_open_tag(rest, pat).map(|i| (i, pat.len())));
+        let m_plain = find_exact_open_tag(rest, &open_plain).map(|i| (i, open_plain.len()));
+        let next = match (m_pfx, m_plain) {
+            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some((open_start, open_len)) = next else {
+            break;
+        };
+        let qname = &rest[open_start + 1..open_start + open_len];
+        out.push_str(&rest[..open_start]);
+        let tail = &rest[open_start..];
+        let Some(gt) = tail.find('>') else {
+            rest = "";
+            break;
+        };
+        if tail[..gt].ends_with('/') {
+            rest = &tail[gt + 1..];
+        } else {
+            let close = format!("</{qname}>");
+            if let Some(e) = tail[gt + 1..].find(&close) {
+                rest = &tail[gt + 1 + e + close.len()..];
+            } else {
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn find_worksheet_insert_pos(
+    xml: &str,
+    pfx: &str,
+    after_sheet_data: bool,
+    anchors: &[&str],
+) -> usize {
+    let search_start = if after_sheet_data {
+        find_sheet_data_end(xml, pfx)
+    } else {
+        0
+    };
+    let tail = &xml[search_start..];
+    let mut rel_at = tail.len();
+    for tag in anchors {
+        if !pfx.is_empty() {
+            let prefixed = format!("<{pfx}{tag}");
+            if let Some(i) = find_exact_open_tag(tail, &prefixed) {
+                if i < rel_at {
+                    rel_at = i;
+                }
+            }
+        }
+        let plain = format!("<{tag}");
+        if let Some(i) = find_exact_open_tag(tail, &plain) {
+            if i < rel_at {
+                rel_at = i;
+            }
+        }
+    }
+    if !pfx.is_empty() {
+        let close_ws = format!("</{pfx}worksheet>");
+        if let Some(i) = tail.rfind(&close_ws) {
+            if i < rel_at {
+                rel_at = i;
+            }
+        }
+    }
+    if let Some(i) = tail.rfind("</worksheet>") {
+        if i < rel_at {
+            rel_at = i;
+        }
+    }
+    search_start + rel_at
+}
+
 /// autoFilter 在 schema 里紧跟 sheetData（在 sortState / mergeCells 之前），支持 `<x:worksheet>` 等命名空间前缀
 pub fn insert_auto_filter(xml: &str, af: &str) -> String {
     let xml = strip_auto_filter(xml);
@@ -1684,8 +1777,6 @@ pub fn insert_auto_filter(xml: &str, af: &str) -> String {
     }
     let pfx = worksheet_root_prefix(&xml);
     let af_out = apply_xml_prefix(af, pfx);
-    let search_start = find_sheet_data_end(&xml, pfx);
-    let tail = &xml[search_start..];
     const AFTER_AUTO_FILTER: &[&str] = &[
         "sortState",
         "dataConsolidate",
@@ -1715,37 +1806,7 @@ pub fn insert_auto_filter(xml: &str, af: &str) -> String {
         "tableParts",
         "extLst",
     ];
-    let mut rel_at = tail.len();
-    for tag in AFTER_AUTO_FILTER {
-        if !pfx.is_empty() {
-            let prefixed = format!("<{pfx}{tag}");
-            if let Some(i) = find_exact_open_tag(tail, &prefixed) {
-                if i < rel_at {
-                    rel_at = i;
-                }
-            }
-        }
-        let plain = format!("<{tag}");
-        if let Some(i) = find_exact_open_tag(tail, &plain) {
-            if i < rel_at {
-                rel_at = i;
-            }
-        }
-    }
-    if !pfx.is_empty() {
-        let close_ws = format!("</{pfx}worksheet>");
-        if let Some(i) = tail.rfind(&close_ws) {
-            if i < rel_at {
-                rel_at = i;
-            }
-        }
-    }
-    if let Some(i) = tail.rfind("</worksheet>") {
-        if i < rel_at {
-            rel_at = i;
-        }
-    }
-    let at = search_start + rel_at;
+    let at = find_worksheet_insert_pos(&xml, pfx, true, AFTER_AUTO_FILTER);
     let mut out = String::with_capacity(xml.len() + af_out.len());
     out.push_str(&xml[..at]);
     out.push_str(&af_out);
@@ -2242,41 +2303,171 @@ mod filter_tests {
             );
         }
     }
+
+    #[test]
+    fn prefixed_worksheet_and_stylesheet_patchers_stay_schema_valid() {
+        const SS_NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+
+        // 1) insert_cf / strip_cf on <x:worksheet> (must preserve <x14:conditionalFormatting> in <x:extLst>)
+        let ws_cf = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x:sheetViews><x:sheetView workbookViewId="0"><x:extLst/></x:sheetView></x:sheetViews><x:sheetData><x:row r="1"><x:c r="A1"/></x:row></x:sheetData><x:mergeCells count="1"><x:mergeCell ref="A2:B2"/></x:mergeCells><x:conditionalFormatting sqref="A1:A5"><x:cfRule type="cellIs" operator="greaterThan" dxfId="0" priority="1"><x:formula>10</x:formula></x:cfRule></x:conditionalFormatting><x:pageMargins left="0.7"/><x:extLst><x:ext uri="{78C0D931-6437-407d-A8EE-F0AAD7539E65}"><x14:conditionalFormattings><x14:conditionalFormatting><x14:cfRule type="dataBar" priority="1"/><xm:sqref>K6:K10</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></x:ext></x:extLst></x:worksheet>"#;
+        let new_cf = "<conditionalFormatting sqref=\"C1:C9\"><cfRule type=\"cellIs\" operator=\"equal\" dxfId=\"0\" priority=\"1\"><formula>42</formula></cfRule></conditionalFormatting>";
+        let out_cf = insert_cf(ws_cf, new_cf);
+        let doc_cf = roxmltree::Document::parse(&out_cf).expect("x:worksheet insert_cf 必须良构");
+        assert!(out_cf.contains("<x:conditionalFormatting sqref=\"C1:C9\">"), "{out_cf}");
+        assert!(!out_cf.contains("sqref=\"A1:A5\""), "旧 x:conditionalFormatting 应被替换: {out_cf}");
+        assert!(out_cf.contains("<x14:conditionalFormatting>"), "不得误删 x14 扩展条件格式: {out_cf}");
+        assert!(out_cf.find("<x:mergeCells").unwrap() < out_cf.find("<x:conditionalFormatting").unwrap());
+        assert!(out_cf.find("<x:conditionalFormatting").unwrap() < out_cf.find("<x:pageMargins").unwrap());
+        let cf_node = doc_cf
+            .root_element()
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "conditionalFormatting")
+            .unwrap();
+        assert_eq!(cf_node.tag_name().namespace(), Some(SS_NS));
+        for d in cf_node.descendants().filter(|n| n.is_element()) {
+            assert_eq!(d.tag_name().namespace(), Some(SS_NS));
+        }
+
+        // 2) insert_dv / strip_dv on <x:worksheet>
+        let ws_dv = r#"<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheetData/><x:dataValidations count="1"><x:dataValidation type="whole" sqref="A1"><x:formula1>1</x:formula1></x:dataValidation></x:dataValidations><x:pageMargins left="0.7"/></x:worksheet>"#;
+        let dv = dv_xml(&[crate::dv::DataValidation {
+            ranges: vec![(1, 1, 5, 1)],
+            kind: crate::dv::DvKind::Whole,
+            op: crate::dv::DvOp::Between,
+            f1: "1".into(),
+            f2: "99".into(),
+            ..Default::default()
+        }]);
+        let out_dv = insert_dv(ws_dv, &dv);
+        let doc_dv = roxmltree::Document::parse(&out_dv).expect("x:worksheet insert_dv 必须良构");
+        assert!(out_dv.contains("<x:dataValidations count=\"1\">"), "{out_dv}");
+        assert!(!out_dv.contains("sqref=\"A1\""), "{out_dv}");
+        assert!(out_dv.find("<x:dataValidations").unwrap() < out_dv.find("<x:pageMargins").unwrap());
+        let dv_node = doc_dv
+            .root_element()
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "dataValidations")
+            .unwrap();
+        for d in dv_node.descendants().filter(|n| n.is_element()) {
+            assert_eq!(d.tag_name().namespace(), Some(SS_NS));
+        }
+
+        // 3) replace_dxfs on <x:styleSheet>
+        let ss_xml = r#"<x:styleSheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:cellXfs count="1"><x:xf/></x:cellXfs><x:dxfs count="0"/><x:tableStyles count="0"/><x:extLst/></x:styleSheet>"#;
+        let dxfs = vec![crate::cf::Dxf {
+            bold: true,
+            fill: Some([0xFF, 0xEE, 0xAA]),
+            ..Default::default()
+        }];
+        let out_ss = replace_dxfs(ss_xml, &dxfs);
+        let doc_ss = roxmltree::Document::parse(&out_ss).expect("x:styleSheet replace_dxfs 必须良构");
+        assert!(out_ss.contains("<x:dxfs count=\"1\">"), "{out_ss}");
+        assert!(out_ss.find("<x:dxfs").unwrap() < out_ss.find("<x:tableStyles").unwrap());
+        let dxfs_node = doc_ss
+            .root_element()
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "dxfs")
+            .unwrap();
+        for d in dxfs_node.descendants().filter(|n| n.is_element()) {
+            assert_eq!(d.tag_name().namespace(), Some(SS_NS));
+        }
+        let ss_no_table_styles = r#"<x:styleSheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:cellXfs count="1"><x:xf/></x:cellXfs></x:styleSheet>"#;
+        let out_ss2 = replace_dxfs(ss_no_table_styles, &dxfs);
+        assert!(roxmltree::Document::parse(&out_ss2).is_ok(), "{out_ss2}");
+        assert!(out_ss2.find("<x:dxfs").unwrap() < out_ss2.find("</x:styleSheet>").unwrap());
+
+        // 4) set_page_setup / set_page_xml + set_ignored_errors + set_outline_pr + set_tab_color + set_sheet_view_xml on <x:worksheet>
+        let mut ps = crate::page::PageSetup::default();
+        ps.landscape = true;
+        ps.fit_to_page = true;
+        ps.fit_width = 1;
+        ps.fit_height = 0;
+        ps.header = "&C页眉".into();
+        ps.row_breaks = vec![10];
+        let ws_page = r#"<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheetPr><x:tabColor rgb="FF112233"/></x:sheetPr><x:sheetViews><x:sheetView showGridLines="0" workbookViewId="0"/></x:sheetViews><x:sheetData/><x:pageMargins left="0.7"/><x:tableParts count="1"/></x:worksheet>"#;
+        let out_page = set_page_setup(ws_page, &ps);
+        let doc_page = roxmltree::Document::parse(&out_page).expect("x:worksheet set_page_setup 必须良构");
+        assert!(out_page.contains("<x:pageSetUpPr fitToPage=\"1\"/>"), "{out_page}");
+        assert!(out_page.contains("<x:pageSetup "), "{out_page}");
+        assert!(out_page.contains("<x:headerFooter><x:oddHeader>&amp;C页眉</x:oddHeader></x:headerFooter>"), "{out_page}");
+        assert!(out_page.find("<x:pageSetup ").unwrap() < out_page.find("<x:tableParts").unwrap());
+        assert_eq!(out_page.matches("pageMargins").count(), 1, "{out_page}");
+        for ch in doc_page.root_element().children().filter(|n| n.is_element()) {
+            assert_eq!(ch.tag_name().namespace(), Some(SS_NS));
+        }
+
+        // Update existing <x:pageSetUpPr fitToPage="1"/> to 0 and test worksheet without <x:sheetPr>
+        let mut ps2 = crate::page::PageSetup::default();
+        ps2.fit_to_page = false;
+        let out_page2 = set_page_setup(&out_page, &ps2);
+        assert!(roxmltree::Document::parse(&out_page2).is_ok(), "{out_page2}");
+        assert!(out_page2.contains("<x:pageSetUpPr fitToPage=\"0\"/>"), "{out_page2}");
+
+        let ws_bare = r#"<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheetData/></x:worksheet>"#;
+        let out_bare = set_page_setup(ws_bare, &ps);
+        let out_bare = set_ignored_errors(&out_bare, &[(0, 0), (1, 2)]);
+        let out_bare = set_outline_pr(&out_bare, false, true, false);
+        let out_bare = set_tab_color(&out_bare, Some([0x22, 0x44, 0x66]));
+        let out_bare = set_sheet_view_xml(&out_bare, 125, false, false);
+        let doc_bare = roxmltree::Document::parse(&out_bare).expect("全套 x:worksheet patcher 组合后必须良构");
+        assert!(out_bare.contains("<x:ignoredErrors><x:ignoredError sqref=\"A1 C2\""), "{out_bare}");
+        assert!(out_bare.contains("<x:outlinePr summaryBelow=\"0\" summaryRight=\"1\" showOutlineSymbols=\"0\"/>"), "{out_bare}");
+        assert!(out_bare.contains("<x:tabColor rgb=\"FF224466\"/>"), "{out_bare}");
+        assert!(out_bare.contains("<x:sheetViews><x:sheetView zoomScale=\"125\" showGridLines=\"0\" showRowColHeaders=\"0\" workbookViewId=\"0\"/></x:sheetViews>"), "{out_bare}");
+        assert!(out_bare.find("<x:pageSetup ").unwrap() < out_bare.find("<x:ignoredErrors>").unwrap());
+        assert!(out_bare.find("<x:ignoredErrors>").unwrap() < out_bare.find("</x:worksheet>").unwrap());
+        for d in doc_bare.root_element().descendants().filter(|n| n.is_element()) {
+            assert_eq!(d.tag_name().namespace(), Some(SS_NS), "子元素 {:?} 命名空间错误", d.tag_name());
+        }
+
+        // Update existing <x:sheetView> and clear tabColor / ignoredErrors
+        let out_updated = set_sheet_view_xml(&out_bare, 80, true, true);
+        let out_updated = set_tab_color(&out_updated, None);
+        let out_updated = set_ignored_errors(&out_updated, &[]);
+        assert!(roxmltree::Document::parse(&out_updated).is_ok(), "{out_updated}");
+        assert!(out_updated.contains("<x:sheetView workbookViewId=\"0\" zoomScale=\"80\"/>"), "{out_updated}");
+        assert!(!out_updated.contains("showGridLines="), "{out_updated}");
+        assert!(!out_updated.contains("showRowColHeaders="), "{out_updated}");
+        assert!(!out_updated.contains("tabColor"), "{out_updated}");
+        assert!(!out_updated.contains("ignoredErrors"), "{out_updated}");
+    }
+
+    #[test]
+    fn acceptance_01_formula_engine_save_with_cf_dv_page_and_filter_dirty() {
+        let src = std::path::Path::new(r"D:\CELLAN-acceptance\01_formula_engine.xlsx");
+        if !src.exists() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("01_formula_engine.xlsx");
+        std::fs::copy(src, &copy).unwrap();
+        let mut wb = crate::xlsx::load(&copy).unwrap();
+        // sheet[1] 含 dataValidations, sheet[4] 含 conditionalFormatting + tableParts + pageMargins
+        wb.sheets[1].dv_dirty = true;
+        wb.sheets[4].cf_dirty = true;
+        wb.sheets[4].page_dirty = true;
+        wb.sheets[4].view_dirty = true;
+        wb.sheets[4].tab_color_dirty = true;
+        wb.sheets[4].outline_pr_dirty = true;
+        wb.sheets[4].ignored_errors.insert((0, 0));
+        wb.sheets[4].ignored_errors_dirty = true;
+        let mut f = crate::sort_filter::Filter::new(0, 0, 2, 0);
+        f.color_filters
+            .insert(0, crate::sort_filter::ColorFilter::Fill(Some([0xFF, 0xEE, 0xAA])));
+        wb.sheets[4].filter = Some(f);
+        wb.sheets[4].filter_dirty = true;
+        wb.dirty = true;
+        crate::xlsx::save_atomic(&copy, &wb)
+            .expect("01_formula_engine.xlsx 同时写回 CF/DV/DXFs/Page/View/TabColor/OutlinePr/IgnoredErrors/Filter 后保存必须成功");
+        let reopened = crate::xlsx::load(&copy).unwrap();
+        assert_eq!(reopened.sheets[4].filter.as_ref().map(|x| x.range), Some((0, 0, 2, 0)));
+    }
 }
 
 // ---------------------------------------------------------------------------
 // 页面设置
 // ---------------------------------------------------------------------------
-
-fn strip_tag(xml: &str, tag: &str) -> String {
-    let open = format!("<{tag}");
-    let close = format!("</{tag}>");
-    let mut out = String::with_capacity(xml.len());
-    let mut rest = xml;
-    while let Some(i) = rest.find(&open) {
-        let after = rest.as_bytes().get(i + open.len()).copied();
-        if !matches!(after, Some(b' ' | b'>' | b'/' | b'\t' | b'\r' | b'\n')) {
-            out.push_str(&rest[..i + open.len()]);
-            rest = &rest[i + open.len()..];
-            continue;
-        }
-        out.push_str(&rest[..i]);
-        let tail = &rest[i..];
-        let Some(gt) = tail.find('>') else {
-            rest = "";
-            break;
-        };
-        if tail[..gt].ends_with('/') {
-            rest = &tail[gt + 1..];
-        } else if let Some(e) = tail[gt + 1..].find(&close) {
-            rest = &tail[gt + 1 + e + close.len()..];
-        } else {
-            rest = &tail[gt + 1..];
-        }
-    }
-    out.push_str(rest);
-    out
-}
 
 /// 序列化 `<headerFooter>` 元素（含首页不同 / 奇偶页不同）
 fn header_footer_xml(ps: &crate::page::PageSetup) -> String {
@@ -3513,29 +3704,11 @@ pub fn apply_outline(xml: &str, rows: &[(u32, u8)], cols: &[(u32, u8)]) -> Strin
     layout_xml::apply(xml, &layout_xml::Changes::outline(rows, cols)).unwrap_or_else(|_| xml.into())
 }
 
-/// 写 <ignoredErrors>：被用户忽略错误的单元格（Excel 的「忽略错误」）。
-/// 空列表表示清空。元素必须排在 drawing / tableParts / extLst 之前。
+/// 写 <ignoredErrors>：被用户忽略错误的单元格（Excel 的「忽略错误」），支持 `<x:worksheet>` 前缀。
+/// 空列表表示清空。元素必须排在 smartTags / drawing / tableParts / extLst 之前。
 pub fn set_ignored_errors(xml: &str, cells: &[(u32, u32)]) -> String {
-    let mut x = String::with_capacity(xml.len() + 64);
-    // 先删旧的
-    let mut rest = xml;
-    while let Some(i) = rest.find("<ignoredErrors") {
-        x.push_str(&rest[..i]);
-        let tail = &rest[i..];
-        if let Some(gt) = tail.find('>') {
-            if tail[..gt].ends_with('/') {
-                rest = &tail[gt + 1..];
-            } else if let Some(end) = tail.find("</ignoredErrors>") {
-                rest = &tail[end + "</ignoredErrors>".len()..];
-            } else {
-                rest = &tail[gt + 1..];
-            }
-        } else {
-            rest = tail;
-            break;
-        }
-    }
-    x.push_str(rest);
+    let pfx = worksheet_root_prefix(xml);
+    let mut x = strip_tag_for_prefix(xml, "ignoredErrors", pfx);
     if cells.is_empty() {
         return x;
     }
@@ -3548,72 +3721,62 @@ pub fn set_ignored_errors(xml: &str, cells: &[(u32, u32)]) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     let block = format!(
-        "<ignoredErrors><ignoredError sqref=\"{sqref}\" evalError=\"1\" numberStoredAsText=\"1\"/></ignoredErrors>"
+        "<{pfx}ignoredErrors><{pfx}ignoredError sqref=\"{sqref}\" evalError=\"1\" numberStoredAsText=\"1\"/></{pfx}ignoredErrors>"
     );
-    let mut at = x.len();
-    for tag in ["<smartTags", "<drawing", "<legacyDrawing", "<tableParts", "<extLst"] {
-        if let Some(i) = x.find(tag) {
-            if i < at {
-                at = i;
-            }
-        }
-    }
-    if at == x.len() {
-        if let Some(i) = x.rfind("</worksheet>") {
-            at = i;
-        }
-    }
+    const AFTER_IGNORED_ERRORS: &[&str] = &[
+        "smartTags",
+        "drawing",
+        "legacyDrawing",
+        "drawingHF",
+        "picture",
+        "oleObjects",
+        "controls",
+        "webPublishItems",
+        "tableParts",
+        "extLst",
+    ];
+    let at = find_worksheet_insert_pos(&x, pfx, true, AFTER_IGNORED_ERRORS);
     x.insert_str(at, &block);
     x
 }
 
-/// 写 `<sheetPr><outlinePr …/></sheetPr>`：分级显示的明细位置与符号开关。
+/// 写 `<sheetPr><outlinePr …/></sheetPr>`：分级显示的明细位置与符号开关，支持 `<x:worksheet>` 前缀。
 /// schema 顺序是 tabColor → outlinePr → pageSetUpPr，插错位置 Excel 会判损坏。
 pub fn set_outline_pr(xml: &str, below: bool, right: bool, symbols: bool) -> String {
+    let pfx = worksheet_root_prefix(xml);
     let tag = format!(
-        "<outlinePr summaryBelow=\"{}\" summaryRight=\"{}\" showOutlineSymbols=\"{}\"/>",
+        "<{pfx}outlinePr summaryBelow=\"{}\" summaryRight=\"{}\" showOutlineSymbols=\"{}\"/>",
         if below { 1 } else { 0 },
         if right { 1 } else { 0 },
         if symbols { 1 } else { 0 }
     );
-    let mut x = xml.to_string();
-    // 先删旧的 outlinePr
-    while let Some(i) = x.find("<outlinePr") {
-        let tail = &x[i..];
-        if let Some(gt) = tail.find('>') {
-            if tail[..gt].ends_with('/') {
-                x.replace_range(i..i + gt + 1, "");
-            } else if let Some(end) = tail.find("</outlinePr>") {
-                x.replace_range(i..i + end + "</outlinePr>".len(), "");
-            } else {
-                x.replace_range(i..i + gt + 1, "");
-            }
-        } else {
-            break;
-        }
-    }
-    if let Some(sp) = x.find("<sheetPr") {
+    let mut x = strip_tag_for_prefix(xml, "outlinePr", pfx);
+    let sp_open = format!("<{pfx}sheetPr");
+    let sp_close = format!("</{pfx}sheetPr>");
+    let psp_open = format!("<{pfx}pageSetUpPr");
+    if let Some(sp) = find_exact_open_tag(&x, &sp_open) {
         let Some(gt) = x[sp..].find('>') else {
             return x;
         };
         let end = sp + gt + 1;
         if x[sp..end].ends_with("/>") {
-            // <sheetPr/> 自闭合：展开
-            let open = x[sp..end].replace("/>", ">");
-            x.replace_range(sp..end, &format!("{open}{tag}</sheetPr>"));
+            let open = format!("{}>", x[sp..end - 1].trim_end().trim_end_matches('/'));
+            x.replace_range(sp..end, &format!("{open}{tag}{sp_close}"));
         } else {
-            // 放在 pageSetUpPr 之前，没有就放 </sheetPr> 前
-            let at = x[end..]
-                .find("<pageSetUpPr")
+            let sp_end = x[end..].find(&sp_close).map(|e| end + e).unwrap_or(x.len());
+            let at = find_exact_open_tag(&x[end..sp_end], &psp_open)
                 .map(|i| end + i)
-                .or_else(|| x[end..].find("</sheetPr>").map(|i| end + i))
-                .unwrap_or(end);
+                .unwrap_or(sp_end);
             x.insert_str(at, &tag);
         }
-    } else if let Some(i) = x.find("<dimension") {
-        // 没有 sheetPr：紧跟在 <worksheet …> 之后建一个
+    } else if let Some(ws) = find_exact_open_tag(&x, &format!("<{pfx}worksheet"))
+        && let Some(gt) = x[ws..].find('>')
+    {
+        let at = ws + gt + 1;
+        x.insert_str(at, &format!("<{pfx}sheetPr>{tag}</{pfx}sheetPr>"));
+    } else if let Some(i) = find_exact_open_tag(&x, &format!("<{pfx}dimension")) {
         let at = x[..i].rfind('>').map(|p| p + 1).unwrap_or(i);
-        x.insert_str(at, &format!("<sheetPr>{tag}</sheetPr>"));
+        x.insert_str(at, &format!("<{pfx}sheetPr>{tag}</{pfx}sheetPr>"));
     }
     x
 }
@@ -3751,46 +3914,36 @@ pub(crate) fn apply_layout_except_cols_only_for(
     })
 }
 
-/// 写工作表标签颜色；None 表示删除颜色
+/// 写工作表标签颜色；None 表示删除颜色，支持 `<x:worksheet>` 前缀
 pub fn set_tab_color(xml: &str, rgb: Option<[u8; 3]>) -> String {
-    // 先删掉已有的 tabColor
-    let mut x = xml.to_string();
-    while let Some(i) = x.find("<tabColor") {
-        if let Some(gt) = x[i..].find('>') {
-            x.replace_range(i..i + gt + 1, "");
-        } else {
-            break;
-        }
-    }
+    let pfx = worksheet_root_prefix(xml);
+    let mut x = strip_tag_for_prefix(xml, "tabColor", pfx);
     let Some(c) = rgb else { return x };
     let tag = format!(
-        "<tabColor rgb=\"FF{:02X}{:02X}{:02X}\"/>",
+        "<{pfx}tabColor rgb=\"FF{:02X}{:02X}{:02X}\"/>",
         c[0], c[1], c[2]
     );
-    if let Some(i) = x.find("<sheetPr") {
+    let sp_open = format!("<{pfx}sheetPr");
+    let sp_close = format!("</{pfx}sheetPr>");
+    if let Some(i) = find_exact_open_tag(&x, &sp_open) {
         let Some(gt) = x[i..].find('>') else {
             return x;
         };
         let end = i + gt;
         if x[i..end].trim_end().ends_with('/') {
-            // <sheetPr .../> → <sheetPr ...><tabColor/></sheetPr>
-            let slash = match x[i..end].rfind('/') {
-                Some(v) => i + v,
-                None => return x,
-            };
-            x.replace_range(slash..slash + 1, "");
-            x.insert_str(slash + 1, &format!("{tag}</sheetPr>"));
+            let open = format!("{}>", x[i..end].trim_end().trim_end_matches('/'));
+            x.replace_range(i..=end, &format!("{open}{tag}{sp_close}"));
         } else {
             x.insert_str(end + 1, &tag);
         }
         x
-    } else if let Some(ws) = x.find("<worksheet") {
+    } else if let Some(ws) = find_exact_open_tag(&x, &format!("<{pfx}worksheet")) {
         // schema 要求 sheetPr 是 worksheet 的第一个子元素
         let Some(gt) = x[ws..].find('>') else {
             return x;
         };
         let at = ws + gt + 1;
-        x.insert_str(at, &format!("<sheetPr>{tag}</sheetPr>"));
+        x.insert_str(at, &format!("<{pfx}sheetPr>{tag}</{pfx}sheetPr>"));
         x
     } else {
         x
@@ -3951,13 +4104,14 @@ pub fn apply_protection(path: &std::path::Path, wb: &crate::model::Workbook) -> 
     })
 }
 
-/// 写回 `<sheetView zoomScale showGridLines showRowColHeaders>` 属性（保留已有 `<pane>` 等子元素）
+/// 写回 `<sheetView zoomScale showGridLines showRowColHeaders>` 属性（保留已有 `<pane>` 等子元素，支持 `<x:worksheet>` 前缀）
 pub fn set_sheet_view_xml(
     xml: &str,
     zoom_scale: u16,
     show_gridlines: bool,
     show_headings: bool,
 ) -> String {
+    let pfx = worksheet_root_prefix(xml);
     let z = zoom_scale.clamp(10, 400);
     let mut extra = String::new();
     if z != 100 {
@@ -3969,29 +4123,21 @@ pub fn set_sheet_view_xml(
     if !show_headings {
         extra.push_str(" showRowColHeaders=\"0\"");
     }
-    let mut found = None;
-    let mut from = 0usize;
-    while let Some(rel) = xml[from..].find("<sheetView") {
-        let i = from + rel;
-        let after = xml[i + "<sheetView".len()..].chars().next();
-        if matches!(after, Some(' ') | Some('>') | Some('/')) {
-            found = Some(i);
-            break;
-        }
-        from = i + 1;
-    }
+    let sv_open = format!("<{pfx}sheetView");
+    let found = find_exact_open_tag(xml, &sv_open);
     let Some(i) = found else {
         if extra.is_empty() {
             return xml.to_string();
         }
-        let anchor = xml
-            .find("<sheetFormatPr")
-            .or_else(|| xml.find("<cols"))
-            .or_else(|| xml.find("<sheetData"));
+        let anchor = find_exact_open_tag(xml, &format!("<{pfx}sheetFormatPr"))
+            .or_else(|| find_exact_open_tag(xml, &format!("<{pfx}cols")))
+            .or_else(|| find_exact_open_tag(xml, &format!("<{pfx}sheetData")));
         let Some(at) = anchor else {
             return xml.to_string();
         };
-        let block = format!("<sheetViews><sheetView{extra} workbookViewId=\"0\"/></sheetViews>");
+        let block = format!(
+            "<{pfx}sheetViews><{pfx}sheetView{extra} workbookViewId=\"0\"/></{pfx}sheetViews>"
+        );
         let mut out = String::with_capacity(xml.len() + block.len());
         out.push_str(&xml[..at]);
         out.push_str(&block);
@@ -4102,15 +4248,16 @@ pub fn apply_workbook_protection(
     Ok(())
 }
 
-/// 页面设置写回：严格按 OOXML Schema 顺序写回 printOptions / pageMargins / pageSetup / headerFooter / rowBreaks / colBreaks
+/// 页面设置写回：严格按 OOXML Schema 顺序写回 printOptions / pageMargins / pageSetup / headerFooter / rowBreaks / colBreaks，支持 `<x:worksheet>` 前缀
 pub fn set_page_setup(xml: &str, p: &crate::page::PageSetup) -> String {
+    let pfx = worksheet_root_prefix(xml);
     let mut x = xml.to_string();
     for tag in ["printOptions", "pageMargins", "pageSetup", "headerFooter", "rowBreaks", "colBreaks"] {
-        x = strip_tag(&x, tag);
+        x = strip_tag_for_prefix(&x, tag, pfx);
     }
     let page_setup_el = page_setup_attrs_xml(p);
     let hf_el = header_footer_xml(p);
-    let mut block = format!(
+    let mut raw_block = format!(
         "<printOptions gridLines=\"{}\" headings=\"{}\" horizontalCentered=\"{}\" verticalCentered=\"{}\"/>\
 <pageMargins left=\"{}\" right=\"{}\" top=\"{}\" bottom=\"{}\" header=\"{}\" footer=\"{}\"/>\
 {page_setup_el}{hf_el}",
@@ -4121,101 +4268,109 @@ pub fn set_page_setup(xml: &str, p: &crate::page::PageSetup) -> String {
         p.margins[0], p.margins[1], p.margins[2], p.margins[3], p.margins[4], p.margins[5],
     );
     if !p.row_breaks.is_empty() {
-        block.push_str(&format!(
+        raw_block.push_str(&format!(
             "<rowBreaks count=\"{}\" manualBreakCount=\"{}\">",
             p.row_breaks.len(),
             p.row_breaks.len()
         ));
         for r in &p.row_breaks {
-            block.push_str(&format!("<brk id=\"{r}\" max=\"16383\" man=\"1\"/>"));
+            raw_block.push_str(&format!("<brk id=\"{r}\" max=\"16383\" man=\"1\"/>"));
         }
-        block.push_str("</rowBreaks>");
+        raw_block.push_str("</rowBreaks>");
     }
     if !p.col_breaks.is_empty() {
-        block.push_str(&format!(
+        raw_block.push_str(&format!(
             "<colBreaks count=\"{}\" manualBreakCount=\"{}\">",
             p.col_breaks.len(),
             p.col_breaks.len()
         ));
         for c in &p.col_breaks {
-            block.push_str(&format!("<brk id=\"{c}\" max=\"1048575\" man=\"1\"/>"));
+            raw_block.push_str(&format!("<brk id=\"{c}\" max=\"1048575\" man=\"1\"/>"));
         }
-        block.push_str("</colBreaks>");
+        raw_block.push_str("</colBreaks>");
     }
+    let block = apply_xml_prefix(&raw_block, pfx);
     // fitToPage 由 sheetPr/pageSetUpPr 控制；不关掉的话 Excel 会忽略 scale
     let fit_flag = if p.fit_to_page { "1" } else { "0" };
-    if let Some(sp) = x.find("<sheetPr") {
+    let sp_open = format!("<{pfx}sheetPr");
+    let sp_close = format!("</{pfx}sheetPr>");
+    let psp_open = format!("<{pfx}pageSetUpPr");
+    if let Some(sp) = find_exact_open_tag(&x, &sp_open) {
         let end = x[sp..].find('>').map(|e| sp + e + 1).unwrap_or(sp);
         if x[sp..end].ends_with("/>") {
-            let inner = format!("<pageSetUpPr fitToPage=\"{fit_flag}\"/>");
-            let open = x[sp..end].replace("/>", ">");
-            x.replace_range(sp..end, &format!("{open}{inner}</sheetPr>"));
-        } else if let Some(psp) = x[sp..].find("<pageSetUpPr") {
-            let at = sp + psp;
-            let pe = x[at..].find('>').map(|e| at + e).unwrap_or(at);
-            let tag = &x[at..=pe];
-            let mut newtag = tag.to_string();
-            if tag.contains("fitToPage=") {
-                let re_start = tag.find("fitToPage=\"").unwrap();
-                let v0 = re_start + "fitToPage=\"".len();
-                let v1 = tag[v0..].find('"').map(|q| v0 + q).unwrap_or(v0);
-                newtag.replace_range(v0..v1, fit_flag);
-            } else {
-                newtag = newtag.replacen(
-                    "<pageSetUpPr",
-                    &format!("<pageSetUpPr fitToPage=\"{fit_flag}\" "),
-                    1,
-                );
-            }
-            x.replace_range(at..=pe, &newtag);
+            let inner = format!("<{pfx}pageSetUpPr fitToPage=\"{fit_flag}\"/>");
+            let open = format!("{}>", x[sp..end - 1].trim_end().trim_end_matches('/'));
+            x.replace_range(sp..end, &format!("{open}{inner}{sp_close}"));
         } else {
-            fn after_child(xml: &str, start: usize, tag: &str) -> Option<usize> {
-                let rel = xml.get(start..)?.find(&format!("<{tag}"))?;
-                let at = start + rel;
-                let tail = &xml[at..];
-                let gt = tail.find('>')?;
-                if tail[..gt].ends_with('/') {
-                    Some(at + gt + 1)
+            let sp_end = x[end..].find(&sp_close).map(|e| end + e).unwrap_or(x.len());
+            if let Some(psp_rel) = find_exact_open_tag(&x[end..sp_end], &psp_open) {
+                let at = end + psp_rel;
+                let pe = x[at..].find('>').map(|e| at + e).unwrap_or(at);
+                let tag = &x[at..=pe];
+                let mut newtag = tag.to_string();
+                if let Some(re_start) = tag.find("fitToPage=\"") {
+                    let v0 = re_start + "fitToPage=\"".len();
+                    let v1 = tag[v0..].find('"').map(|q| v0 + q).unwrap_or(v0);
+                    newtag.replace_range(v0..v1, fit_flag);
+                } else if let Some(re_start) = tag.find("fitToPage='") {
+                    let v0 = re_start + "fitToPage='".len();
+                    let v1 = tag[v0..].find('\'').map(|q| v0 + q).unwrap_or(v0);
+                    newtag.replace_range(v0..v1, fit_flag);
                 } else {
-                    tail.find(&format!("</{tag}>"))
-                        .map(|e| at + e + format!("</{tag}>").len())
-                        .or(Some(at + gt + 1))
+                    newtag = newtag.replacen(
+                        &psp_open,
+                        &format!("{psp_open} fitToPage=\"{fit_flag}\""),
+                        1,
+                    );
                 }
+                x.replace_range(at..=pe, &newtag);
+            } else {
+                fn after_child(xml: &str, start: usize, limit: usize, pfx: &str, tag: &str) -> Option<usize> {
+                    let open = format!("<{pfx}{tag}");
+                    let rel = find_exact_open_tag(xml.get(start..limit)?, &open)?;
+                    let at = start + rel;
+                    let tail = &xml[at..limit];
+                    let gt = tail.find('>')?;
+                    if tail[..gt].ends_with('/') {
+                        Some(at + gt + 1)
+                    } else {
+                        let close = format!("</{pfx}{tag}>");
+                        tail.find(&close)
+                            .map(|e| at + e + close.len())
+                            .or(Some(at + gt + 1))
+                    }
+                }
+                let at = after_child(&x, end, sp_end, pfx, "outlinePr")
+                    .or_else(|| after_child(&x, end, sp_end, pfx, "tabColor"))
+                    .unwrap_or(end);
+                x.insert_str(at, &format!("<{pfx}pageSetUpPr fitToPage=\"{fit_flag}\"/>"));
             }
-            let at = after_child(&x, end, "outlinePr")
-                .or_else(|| after_child(&x, end, "tabColor"))
-                .unwrap_or(end);
-            x.insert_str(at, &format!("<pageSetUpPr fitToPage=\"{fit_flag}\"/>"));
         }
-    } else if let Some(ws) = x.find("<worksheet")
+    } else if let Some(ws) = find_exact_open_tag(&x, &format!("<{pfx}worksheet"))
         && let Some(gt) = x[ws..].find('>')
     {
         let at = ws + gt + 1;
         x.insert_str(
             at,
-            &format!("<sheetPr><pageSetUpPr fitToPage=\"{fit_flag}\"/></sheetPr>"),
+            &format!("<{pfx}sheetPr><{pfx}pageSetUpPr fitToPage=\"{fit_flag}\"/></{pfx}sheetPr>"),
         );
     }
-    let markers = [
-        "<customProperties",
-        "<cellWatches",
-        "<ignoredErrors",
-        "<smartTags",
-        "<drawing",
-        "<legacyDrawing",
-        "<picture",
-        "<oleObjects",
-        "<controls",
-        "<webPublishItems",
-        "<tableParts",
-        "<extLst",
-        "</worksheet>",
+    const AFTER_PAGE_SETUP: &[&str] = &[
+        "customProperties",
+        "cellWatches",
+        "ignoredErrors",
+        "smartTags",
+        "drawing",
+        "legacyDrawing",
+        "drawingHF",
+        "picture",
+        "oleObjects",
+        "controls",
+        "webPublishItems",
+        "tableParts",
+        "extLst",
     ];
-    let at = markers
-        .iter()
-        .filter_map(|m| x.find(m))
-        .min()
-        .unwrap_or(x.len());
+    let at = find_worksheet_insert_pos(&x, pfx, true, AFTER_PAGE_SETUP);
     x.insert_str(at, &block);
     x
 }
