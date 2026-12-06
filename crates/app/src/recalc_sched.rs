@@ -1227,9 +1227,22 @@ pub(crate) fn fast_recalc_cells_with_deadline(
             deadline,
             seeds_already_evaluated,
         );
+        // Refresh tracked save revisions after interactive formula evaluation so formula-cache
+        // updates produced by this tracked edit (same-sheet or cross-sheet) do not invalidate
+        // `tracked_revs_ok` or trigger false overflow on subsequent edits during the save.
+        if ctx.tasks.saving.is_some()
+            && ctx.tasks.save_recalculating
+            && !ctx.tasks.save_concurrent_edits_overflow
+            && ctx.tasks.save_tracked_revs.len() == ctx.wb.sheets.len()
+        {
+            for (slot, sh) in ctx.tasks.save_tracked_revs.iter_mut().zip(&ctx.wb.sheets) {
+                *slot = sh.cell_revision();
+            }
+        }
         use sheetcore::formula::InteractiveRecalc;
         match plan {
             InteractiveRecalc::BackgroundFull => {
+                mark_save_concurrent_overflow(ctx.tasks);
                 if ctx.tasks.open_rx.is_some()
                     && !ctx.calc.deps_built
                     && !ctx.calc.open_edited_keys_overflow
@@ -1536,6 +1549,7 @@ pub(crate) fn recalc_after_filter_visibility_change(
 ) {
     {
         let ctx = host.ctx_mut();
+        mark_save_concurrent_overflow(ctx.tasks);
         if ctx.calc.deps.is_empty() && ctx.wb.sheets.iter().any(|sheet| sheet.has_formulas()) {
             ctx.calc.deps_built = false;
         }
@@ -1563,7 +1577,6 @@ pub(crate) fn recalc_after_filter_visibility_change(
                 VisAction::None
             }
             Some(seeds) if !ctx.tasks.needs_full => {
-                mark_save_concurrent_overflow(ctx.tasks);
                 ctx.tasks.dirty_recalc_seeds.extend(seeds);
                 note_bg_recalc_edit_activity(ctx.tasks);
                 VisAction::CancelSilent
@@ -2625,5 +2638,128 @@ mod tests {
             after_cancel > before_cancel,
             "cancel_silent_recalc must offload ready large snapshot to disposal worker"
         );
+    }
+
+    #[test]
+    fn fast_recalc_cells_during_recalculating_save_preserves_tracked_revs_for_partial_adoption() {
+        let env = crate::test_env::TestEnv::new("fast-recalc-during-save");
+        let path = env.path("interactive_during_save.xlsx");
+        let mut host = MockRecalcHost::new();
+        host.wb.sheets[0].name = "SelfContained".into();
+        host.wb.sheets.push(Sheet::new("Shared"));
+        host.wb.sheets.push(Sheet::new("CrossRef"));
+        host.wb.sheets[0].set(0, 0, Cell { value: Value::Number(7.0), formula: None });
+        host.wb.sheets[0].set(0, 1, Cell { value: Value::Empty, formula: Some("=A1*2".into()) });
+        host.wb.sheets[1].set(0, 0, Cell { value: Value::Number(5.0), formula: None });
+        host.wb.sheets[1].set(1, 0, Cell { value: Value::Number(3.0), formula: None });
+        host.wb.sheets[1].set(0, 1, Cell { value: Value::Number(10.0), formula: None });
+        host.wb.sheets[2].set(0, 0, Cell { value: Value::Empty, formula: Some("=Shared!A1+1".into()) });
+        host.wb.sheets[2].set(1, 0, Cell { value: Value::Empty, formula: Some("=Shared!A2+2".into()) });
+        host.wb.sheets[2].set(0, 1, Cell { value: Value::Empty, formula: Some("=Shared!B1*10".into()) });
+        host.calc.deps = Deps::build(&host.wb).into();
+        host.calc.deps_built = true;
+
+        host.tasks.needs_full = true;
+        host.tasks.start_save(&mut host.wb, path.clone());
+        assert!(host.tasks.save_recalculating);
+
+        // Two consecutive real interactive edits via `fast_recalc_cells` during the save,
+        // each updating cross-sheet formula caches on Sheet 2 (`CrossRef`).
+        host.wb.sheets[1].set(0, 0, Cell { value: Value::Number(50.0), formula: None });
+        host.wb.dirty = true;
+        fast_recalc_cells(&mut host, &[(1, 0, 0)]);
+        assert_eq!(host.wb.sheets[2].value(0, 0), Value::Number(51.0));
+        assert!(!host.tasks.save_concurrent_edits_overflow);
+
+        host.wb.sheets[1].set(1, 0, Cell { value: Value::Number(60.0), formula: None });
+        host.wb.dirty = true;
+        fast_recalc_cells(&mut host, &[(1, 1, 0)]);
+        assert_eq!(host.wb.sheets[2].value(1, 0), Value::Number(62.0));
+        assert!(!host.tasks.save_concurrent_edits_overflow);
+
+        let start = Instant::now();
+        let adoption = loop {
+            host.tasks.save_poll_deps = Some(host.calc.deps.clone());
+            let res = host.tasks.poll_save(&mut host.wb);
+            host.tasks.save_poll_deps = None;
+            if let Some(res) = res {
+                let (saved_path, applied) = res.unwrap();
+                assert_eq!(saved_path, path);
+                assert!(!applied);
+                break host.tasks.last_save_adoption;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(adoption, crate::document_tasks::SaveCalcAdoption::PartialAdopted);
+        assert_eq!(host.wb.sheets[0].value(0, 1), Value::Number(14.0));
+        assert_eq!(host.wb.sheets[2].value(0, 1), Value::Number(100.0));
+        assert_eq!(host.wb.sheets[2].value(0, 0), Value::Number(51.0));
+        assert_eq!(host.wb.sheets[2].value(1, 0), Value::Number(62.0));
+        assert!(!host.tasks.needs_full);
+        assert!(host.tasks.dirty_recalc_seeds.contains(&(1, 0, 0)));
+        assert!(host.tasks.dirty_recalc_seeds.contains(&(1, 1, 0)));
+        assert!(host.wb.dirty);
+    }
+
+    #[test]
+    fn filter_visibility_change_during_recalculating_save_preserves_subtotal_and_needs_full() {
+        let env = crate::test_env::TestEnv::new("filter-vis-during-save");
+        let path = env.path("filter_vis_save.xlsx");
+        let mut host = MockRecalcHost::new();
+        {
+            let sh = &mut host.wb.sheets[0];
+            sh.name = "Filtered".into();
+            sh.set(0, 0, Cell { value: Value::Text("Val".into()), formula: None });
+            sh.set(1, 0, Cell { value: Value::Number(10.0), formula: None });
+            sh.set(2, 0, Cell { value: Value::Number(20.0), formula: None });
+            sh.set(3, 0, Cell { value: Value::Number(30.0), formula: Some("=SUBTOTAL(109,A2:A3)".into()) });
+            let mut filter = Filter::new(0, 0, 2, 0);
+            filter.criteria.insert(0, Criterion::new(CmpOp::Gt, "15"));
+            sh.filter = Some(filter);
+        }
+        host.wb.sheets.push(Sheet::new("Edited"));
+        host.wb.sheets[1].set(0, 0, Cell { value: Value::Number(5.0), formula: None });
+        host.calc.deps = Deps::build(&host.wb).into();
+        host.calc.deps_built = true;
+
+        // Start a recalculating save with `needs_full = true` before the filter hides row 1.
+        host.tasks.needs_full = true;
+        host.tasks.start_save(&mut host.wb, path.clone());
+        assert!(host.tasks.save_recalculating);
+
+        // Concurrent tracked edit on Sheet 1 + AutoFilter visibility change on Sheet 0.
+        host.wb.sheets[1].set(0, 0, Cell { value: Value::Number(42.0), formula: None });
+        host.wb.dirty = true;
+        fast_recalc_cells(&mut host, &[(1, 0, 0)]);
+        recalc_filter_hidden(&mut host);
+        assert!(host.wb.sheets[0].hidden_rows.contains(&1));
+        assert_eq!(host.wb.sheets[0].value(3, 0), Value::Number(20.0));
+        assert!(
+            host.tasks.save_concurrent_edits_overflow,
+            "filter visibility change during recalculating save must set overflow even when needs_full=true"
+        );
+
+        let start = Instant::now();
+        loop {
+            host.tasks.save_poll_deps = Some(host.calc.deps.clone());
+            let res = host.tasks.poll_save(&mut host.wb);
+            host.tasks.save_poll_deps = None;
+            if let Some(res) = res {
+                let (saved_path, applied) = res.unwrap();
+                assert_eq!(saved_path, path);
+                assert!(!applied);
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            host.wb.sheets[0].value(3, 0),
+            Value::Number(20.0),
+            "save completion must not overwrite post-filter SUBTOTAL(20) with pre-filter cache(30)"
+        );
+        assert!(host.tasks.needs_full);
+        assert!(host.wb.dirty);
     }
 }

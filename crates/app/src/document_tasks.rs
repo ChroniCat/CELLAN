@@ -591,8 +591,18 @@ impl CalculatedSnapshot {
         }
         // 2) Partial cell-level adoption across ALL non-fully-adopted sheets (including untouched
         //    sheets with cross-sheet refs or defined names) outside the tainted closure.
+        //    Require all sheets' tables, filter/user hidden rows, and arrays to match the
+        //    snapshot so visibility-sensitive (`SUBTOTAL`/`AGGREGATE`) or structured table
+        //    formulas on the same or another sheet are never overwritten with stale caches.
+        let sheets_structurally_match = live.sheets.iter().zip(&calc.sheets).all(|(sh, res)| {
+            sh.tables == res.tables
+                && sh.hidden_rows == res.hidden_rows
+                && sh.hidden_rows_user == res.hidden_rows_user
+                && sh.arrays == res.arrays
+        });
         if !concurrent_edits.is_empty()
             && !live.calc_iterate
+            && sheets_structurally_match
             && let Some(d) = deps
             && !d.requires_full_recalc()
         {
@@ -1879,6 +1889,50 @@ mod partial_calc_tests {
             assert_eq!(adoption, SaveCalcAdoption::None);
             assert_eq!(wb.sheets[0].value(0, 1), Value::Empty);
             assert!(tasks.needs_full);
+            assert!(wb.dirty);
+        }
+
+        // E) Filter/hidden-row change during save must prevent Step 2 partial adoption from
+        //    overwriting SUBTOTAL with pre-filter caches or clearing needs_full.
+        {
+            let path = env.path("filter-during-save.xlsx");
+            let mut wb = Workbook::new_blank();
+            wb.sheets[0].name = "Filtered".into();
+            wb.sheets.push(Sheet::new("Edited"));
+            wb.sheets[0].set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+            wb.sheets[0].set(1, 0, Cell { value: Value::Number(20.0), formula: None });
+            wb.sheets[0].set(
+                2,
+                0,
+                Cell {
+                    value: Value::Number(30.0),
+                    formula: Some("=SUBTOTAL(109,A1:A2)".into()),
+                },
+            );
+            wb.sheets[1].set(0, 0, Cell { value: Value::Number(5.0), formula: None });
+            let deps = std::sync::Arc::new(sheetcore::formula::deps::Deps::build(&wb));
+
+            let mut tasks = DocumentTasks::default();
+            tasks.needs_full = true;
+            tasks.start_save(&mut wb, path.clone());
+
+            // Simulate concurrent filter hiding row 0 (SUBTOTAL becomes 20.0) + tracked edit on Sheet 1.
+            wb.sheets[0].hidden_rows.insert(0);
+            wb.sheets[0].set_formula_cache(2, 0, Value::Number(20.0));
+            wb.sheets[1].set(0, 0, Cell { value: Value::Number(99.0), formula: None });
+            wb.dirty = true;
+            tasks.save_concurrent_edits.push((1, 0, 0));
+            tasks.save_tracked_revs[0] = wb.sheets[0].cell_revision();
+            tasks.save_tracked_revs[1] = wb.sheets[1].cell_revision();
+
+            let (_, adoption) = wait_save(&mut tasks, &mut wb, Some(deps));
+            assert_eq!(adoption, SaveCalcAdoption::None);
+            assert_eq!(
+                wb.sheets[0].value(2, 0),
+                Value::Number(20.0),
+                "stale pre-filter SUBTOTAL cache (30.0) must NOT overwrite post-filter value (20.0)"
+            );
+            assert!(tasks.needs_full, "filter change during save must keep needs_full=true");
             assert!(wb.dirty);
         }
     }
