@@ -206,11 +206,11 @@ fn finish_template(wb: &mut Workbook, widths: &[f32]) {
 
 /// 1. 项目进度计划表（计划起止日期 + 自动工期/状态判断 + 总体进度汇总）
 fn project_schedule() -> Workbook {
-    let mut wb = Workbook::new_blank();
-    wb.sheets[0].name = "项目进度计划".into();
-    let st = make_styles(&mut wb);
-    wb.sheets[0].merges.push((0, 0, 0, 7));
-    set_txt(&mut wb, 0, 0, "项目进度计划表", st.title);
+    let mut book = Workbook::new_blank();
+    book.sheets[0].name = "项目进度计划".into();
+    let st = make_styles(&mut book);
+    book.sheets[0].merges.push((0, 0, 0, 7));
+    set_txt(&mut book, 0, 0, "项目进度计划表", st.title);
     for (c, h) in [
         "序号", "任务名称", "负责人", "开始日期",
         "计划天数", "预计结束", "完成进度", "状态",
@@ -218,7 +218,7 @@ fn project_schedule() -> Workbook {
     .iter()
     .enumerate()
     {
-        set_txt(&mut wb, 1, c as u32, h, st.header);
+        set_txt(&mut book, 1, c as u32, h, st.header);
     }
     let rows: [(u32, &str, &str, (u32, u32, u32), f64, f64); 5] = [
         (1, "需求调研与方案评审", "林涛", (2026, 11, 2), 5.0, 1.0),
@@ -230,15 +230,15 @@ fn project_schedule() -> Workbook {
     for (i, &(idx, task, owner, (y, m, d), days, prog)) in rows.iter().enumerate() {
         let r = 2 + i as u32;
         let rn = r + 1;
-        set_num(&mut wb, r, 0, idx as f64, st.text_center);
-        set_txt(&mut wb, r, 1, task, st.text);
-        set_txt(&mut wb, r, 2, owner, st.text_center);
-        set_fx(&mut wb, r, 3, &format!("=DATE({y},{m},{d})"), st.date);
-        set_num(&mut wb, r, 4, days, st.int_num);
-        set_fx(&mut wb, r, 5, &format!("=D{rn}+E{rn}"), st.date);
-        set_num(&mut wb, r, 6, prog, st.pct);
+        set_num(&mut book, r, 0, idx as f64, st.text_center);
+        set_txt(&mut book, r, 1, task, st.text);
+        set_txt(&mut book, r, 2, owner, st.text_center);
+        set_fx(&mut book, r, 3, &format!("=DATE({y},{m},{d})"), st.date);
+        set_num(&mut book, r, 4, days, st.int_num);
+        set_fx(&mut book, r, 5, &format!("=D{rn}+E{rn}"), st.date);
+        set_num(&mut book, r, 6, prog, st.pct);
         set_fx(
-            &mut wb,
+            &mut book,
             r,
             7,
             &format!("=IF(G{rn}>=1,\"已完成\",IF(G{rn}>0,\"进行中\",\"未开始\"))"),
@@ -246,25 +246,25 @@ fn project_schedule() -> Workbook {
         );
     }
     let tot = 7u32;
-    set_txt(&mut wb, tot, 0, "汇总", st.total_label);
-    set_fx(&mut wb, tot, 1, "=\"共 \"&COUNTA(B3:B7)&\" 项任务\"", st.total_label);
-    set_txt(&mut wb, tot, 2, "", st.total_label);
-    set_fx(&mut wb, tot, 3, "=MIN(D3:D7)", st.total_date);
-    set_fx(&mut wb, tot, 4, "=SUM(E3:E7)", st.total_int);
-    set_fx(&mut wb, tot, 5, "=MAX(F3:F7)", st.total_date);
-    set_fx(&mut wb, tot, 6, "=AVERAGE(G3:G7)", st.total_pct);
-    set_fx(&mut wb, tot, 7, "=\"已完成 \"&COUNTIF(H3:H7,\"已完成\")&\" 项\"", st.total_label);
-    finish_template(&mut wb, &[52.0, 180.0, 78.0, 104.0, 78.0, 104.0, 84.0, 96.0]);
-    wb
+    set_txt(&mut book, tot, 0, "汇总", st.total_label);
+    set_fx(&mut book, tot, 1, "=\"共 \"&COUNTA(B3:B7)&\" 项任务\"", st.total_label);
+    set_txt(&mut book, tot, 2, "", st.total_label);
+    set_fx(&mut book, tot, 3, "=MIN(D3:D7)", st.total_date);
+    set_fx(&mut book, tot, 4, "=SUM(E3:E7)", st.total_int);
+    set_fx(&mut book, tot, 5, "=MAX(F3:F7)", st.total_date);
+    set_fx(&mut book, tot, 6, "=AVERAGE(G3:G7)", st.total_pct);
+    set_fx(&mut book, tot, 7, "=\"已完成 \"&COUNTIF(H3:H7,\"已完成\")&\" 项\"", st.total_label);
+    finish_template(&mut book, &[52.0, 180.0, 78.0, 104.0, 78.0, 104.0, 84.0, 96.0]);
+    book
 }
 
 /// 2. 销售业绩统计表（目标完成率 + 环比增长 + 达标状态自动判定）
 fn sales_summary() -> Workbook {
-    let mut wb = Workbook::new_blank();
-    wb.sheets[0].name = "销售业绩统计".into();
-    let st = make_styles(&mut wb);
-    wb.sheets[0].merges.push((0, 0, 0, 7));
-    set_txt(&mut wb, 0, 0, "销售业绩统计表（单位：元）", st.title);
+    let mut book = Workbook::new_blank();
+    book.sheets[0].name = "销售业绩统计".into();
+    let st = make_styles(&mut book);
+    book.sheets[0].merges.push((0, 0, 0, 7));
+    set_txt(&mut book, 0, 0, "销售业绩统计表（单位：元）", st.title);
     for (c, h) in [
         "区域", "负责人", "目标业绩", "实际完成",
         "达成率", "上期业绩", "环比增长", "达标状态",
@@ -272,7 +272,7 @@ fn sales_summary() -> Workbook {
     .iter()
     .enumerate()
     {
-        set_txt(&mut wb, 1, c as u32, h, st.header);
+        set_txt(&mut book, 1, c as u32, h, st.header);
     }
     let rows = [
         ("华东区", "王芳", 420_000.0, 468_000.0, 410_000.0),
@@ -283,37 +283,37 @@ fn sales_summary() -> Workbook {
     for (i, &(region, owner, target, actual, prev)) in rows.iter().enumerate() {
         let r = 2 + i as u32;
         let rn = r + 1;
-        set_txt(&mut wb, r, 0, region, st.text_center);
-        set_txt(&mut wb, r, 1, owner, st.text_center);
-        set_num(&mut wb, r, 2, target, st.money);
-        set_num(&mut wb, r, 3, actual, st.money);
-        set_fx(&mut wb, r, 4, &format!("=IF(C{rn}=0,0,D{rn}/C{rn})"), st.pct);
-        set_num(&mut wb, r, 5, prev, st.money);
-        set_fx(&mut wb, r, 6, &format!("=IF(F{rn}=0,0,(D{rn}-F{rn})/F{rn})"), st.pct);
-        set_fx(&mut wb, r, 7, &format!("=IF(E{rn}>=1,\"已达标\",\"待冲刺\")"), st.text_center);
+        set_txt(&mut book, r, 0, region, st.text_center);
+        set_txt(&mut book, r, 1, owner, st.text_center);
+        set_num(&mut book, r, 2, target, st.money);
+        set_num(&mut book, r, 3, actual, st.money);
+        set_fx(&mut book, r, 4, &format!("=IF(C{rn}=0,0,D{rn}/C{rn})"), st.pct);
+        set_num(&mut book, r, 5, prev, st.money);
+        set_fx(&mut book, r, 6, &format!("=IF(F{rn}=0,0,(D{rn}-F{rn})/F{rn})"), st.pct);
+        set_fx(&mut book, r, 7, &format!("=IF(E{rn}>=1,\"已达标\",\"待冲刺\")"), st.text_center);
     }
     let tot = 6u32;
-    set_txt(&mut wb, tot, 0, "合计", st.total_label);
-    set_txt(&mut wb, tot, 1, "", st.total_label);
-    set_fx(&mut wb, tot, 2, "=SUM(C3:C6)", st.total_money);
-    set_fx(&mut wb, tot, 3, "=SUM(D3:D6)", st.total_money);
-    set_fx(&mut wb, tot, 4, "=IF(C7=0,0,D7/C7)", st.total_pct);
-    set_fx(&mut wb, tot, 5, "=SUM(F3:F6)", st.total_money);
-    set_fx(&mut wb, tot, 6, "=IF(F7=0,0,(D7-F7)/F7)", st.total_pct);
-    set_fx(&mut wb, tot, 7, "=IF(E7>=1,\"整体达标\",\"继续推进\")", st.total_label);
-    finish_template(&mut wb, &[82.0, 78.0, 112.0, 112.0, 82.0, 112.0, 86.0, 88.0]);
-    wb
+    set_txt(&mut book, tot, 0, "合计", st.total_label);
+    set_txt(&mut book, tot, 1, "", st.total_label);
+    set_fx(&mut book, tot, 2, "=SUM(C3:C6)", st.total_money);
+    set_fx(&mut book, tot, 3, "=SUM(D3:D6)", st.total_money);
+    set_fx(&mut book, tot, 4, "=IF(C7=0,0,D7/C7)", st.total_pct);
+    set_fx(&mut book, tot, 5, "=SUM(F3:F6)", st.total_money);
+    set_fx(&mut book, tot, 6, "=IF(F7=0,0,(D7-F7)/F7)", st.total_pct);
+    set_fx(&mut book, tot, 7, "=IF(E7>=1,\"整体达标\",\"继续推进\")", st.total_label);
+    finish_template(&mut book, &[82.0, 78.0, 112.0, 112.0, 82.0, 112.0, 86.0, 88.0]);
+    book
 }
 
 /// 3. 月度收支预算表（预算与实际对比、差额、执行率及超支提醒）
 fn monthly_budget() -> Workbook {
-    let mut wb = Workbook::new_blank();
-    wb.sheets[0].name = "月度收支预算".into();
-    let st = make_styles(&mut wb);
-    wb.sheets[0].merges.push((0, 0, 0, 6));
-    set_txt(&mut wb, 0, 0, "月度收支预算表（单位：元）", st.title);
+    let mut book = Workbook::new_blank();
+    book.sheets[0].name = "月度收支预算".into();
+    let st = make_styles(&mut book);
+    book.sheets[0].merges.push((0, 0, 0, 6));
+    set_txt(&mut book, 0, 0, "月度收支预算表（单位：元）", st.title);
     for (c, h) in ["分类", "项目名称", "预算金额", "实际金额", "预算差额", "执行率", "状态"].iter().enumerate() {
-        set_txt(&mut wb, 1, c as u32, h, st.header);
+        set_txt(&mut book, 1, c as u32, h, st.header);
     }
     let rows = [
         ("办公采购", "办公设备与日常耗材", 18_000.0, 15_420.0),
@@ -325,35 +325,35 @@ fn monthly_budget() -> Workbook {
     for (i, &(cat, item, budget, actual)) in rows.iter().enumerate() {
         let r = 2 + i as u32;
         let rn = r + 1;
-        set_txt(&mut wb, r, 0, cat, st.text_center);
-        set_txt(&mut wb, r, 1, item, st.text);
-        set_num(&mut wb, r, 2, budget, st.money);
-        set_num(&mut wb, r, 3, actual, st.money);
-        set_fx(&mut wb, r, 4, &format!("=C{rn}-D{rn}"), st.money);
-        set_fx(&mut wb, r, 5, &format!("=IF(C{rn}=0,0,D{rn}/C{rn})"), st.pct);
-        set_fx(&mut wb, r, 6, &format!("=IF(D{rn}>C{rn},\"超预算\",\"正常\")"), st.text_center);
+        set_txt(&mut book, r, 0, cat, st.text_center);
+        set_txt(&mut book, r, 1, item, st.text);
+        set_num(&mut book, r, 2, budget, st.money);
+        set_num(&mut book, r, 3, actual, st.money);
+        set_fx(&mut book, r, 4, &format!("=C{rn}-D{rn}"), st.money);
+        set_fx(&mut book, r, 5, &format!("=IF(C{rn}=0,0,D{rn}/C{rn})"), st.pct);
+        set_fx(&mut book, r, 6, &format!("=IF(D{rn}>C{rn},\"超预算\",\"正常\")"), st.text_center);
     }
     let tot = 7u32;
-    set_txt(&mut wb, tot, 0, "合计", st.total_label);
-    set_txt(&mut wb, tot, 1, "", st.total_label);
-    set_fx(&mut wb, tot, 2, "=SUM(C3:C7)", st.total_money);
-    set_fx(&mut wb, tot, 3, "=SUM(D3:D7)", st.total_money);
-    set_fx(&mut wb, tot, 4, "=C8-D8", st.total_money);
-    set_fx(&mut wb, tot, 5, "=IF(C8=0,0,D8/C8)", st.total_pct);
-    set_fx(&mut wb, tot, 6, "=IF(D8>C8,\"整体超支\",\"预算可控\")", st.total_label);
-    finish_template(&mut wb, &[88.0, 172.0, 112.0, 112.0, 108.0, 82.0, 88.0]);
-    wb
+    set_txt(&mut book, tot, 0, "合计", st.total_label);
+    set_txt(&mut book, tot, 1, "", st.total_label);
+    set_fx(&mut book, tot, 2, "=SUM(C3:C7)", st.total_money);
+    set_fx(&mut book, tot, 3, "=SUM(D3:D7)", st.total_money);
+    set_fx(&mut book, tot, 4, "=C8-D8", st.total_money);
+    set_fx(&mut book, tot, 5, "=IF(C8=0,0,D8/C8)", st.total_pct);
+    set_fx(&mut book, tot, 6, "=IF(D8>C8,\"整体超支\",\"预算可控\")", st.total_label);
+    finish_template(&mut book, &[88.0, 172.0, 112.0, 112.0, 108.0, 82.0, 88.0]);
+    book
 }
 
 /// 4. 费用报销单（明细含税价 + 税额计算 + 大写金额 NUMBERSTRING）
 fn expense_claim() -> Workbook {
-    let mut wb = Workbook::new_blank();
-    wb.sheets[0].name = "费用报销单".into();
-    let st = make_styles(&mut wb);
-    wb.sheets[0].merges.push((0, 0, 0, 7));
-    set_txt(&mut wb, 0, 0, "费用报销单", st.title);
+    let mut book = Workbook::new_blank();
+    book.sheets[0].name = "费用报销单".into();
+    let st = make_styles(&mut book);
+    book.sheets[0].merges.push((0, 0, 0, 7));
+    set_txt(&mut book, 0, 0, "费用报销单", st.title);
     for (c, h) in ["序号", "费用日期", "费用类别", "事由摘要", "不含税金额", "税率", "税额", "价税合计"].iter().enumerate() {
-        set_txt(&mut wb, 1, c as u32, h, st.header);
+        set_txt(&mut book, 1, c as u32, h, st.header);
     }
     let rows = [
         (1, "2026-11-10", "差旅费", "上海客户拜访高铁往返", 1106.0, 0.09),
@@ -364,33 +364,33 @@ fn expense_claim() -> Workbook {
     for (i, &(idx, dt, cat, desc, amt, rate)) in rows.iter().enumerate() {
         let r = 2 + i as u32;
         let rn = r + 1;
-        set_num(&mut wb, r, 0, idx as f64, st.text_center);
-        set_txt(&mut wb, r, 1, dt, st.text_center);
-        set_txt(&mut wb, r, 2, cat, st.text_center);
-        set_txt(&mut wb, r, 3, desc, st.text);
-        set_num(&mut wb, r, 4, amt, st.money);
-        set_num(&mut wb, r, 5, rate, st.pct);
-        set_fx(&mut wb, r, 6, &format!("=ROUND(E{rn}*F{rn},2)"), st.money);
-        set_fx(&mut wb, r, 7, &format!("=E{rn}+G{rn}"), st.money);
+        set_num(&mut book, r, 0, idx as f64, st.text_center);
+        set_txt(&mut book, r, 1, dt, st.text_center);
+        set_txt(&mut book, r, 2, cat, st.text_center);
+        set_txt(&mut book, r, 3, desc, st.text);
+        set_num(&mut book, r, 4, amt, st.money);
+        set_num(&mut book, r, 5, rate, st.pct);
+        set_fx(&mut book, r, 6, &format!("=ROUND(E{rn}*F{rn},2)"), st.money);
+        set_fx(&mut book, r, 7, &format!("=E{rn}+G{rn}"), st.money);
     }
-    set_txt(&mut wb, 6, 0, "合计", st.total_label);
-    wb.sheets[0].merges.push((6, 1, 6, 3));
-    set_fx(&mut wb, 6, 1, "=\"人民币大写：\"&NUMBERSTRING(INT(H7),2)&\"元整\"", st.total_label);
-    set_fx(&mut wb, 6, 4, "=SUM(E3:E6)", st.total_money);
-    set_txt(&mut wb, 6, 5, "", st.total_label);
-    set_fx(&mut wb, 6, 6, "=SUM(G3:G6)", st.total_money);
-    set_fx(&mut wb, 6, 7, "=SUM(H3:H6)", st.total_money);
-    finish_template(&mut wb, &[52.0, 96.0, 92.0, 185.0, 108.0, 68.0, 96.0, 112.0]);
-    wb
+    set_txt(&mut book, 6, 0, "合计", st.total_label);
+    book.sheets[0].merges.push((6, 1, 6, 3));
+    set_fx(&mut book, 6, 1, "=\"人民币大写：\"&NUMBERSTRING(INT(H7),2)&\"元整\"", st.total_label);
+    set_fx(&mut book, 6, 4, "=SUM(E3:E6)", st.total_money);
+    set_txt(&mut book, 6, 5, "", st.total_label);
+    set_fx(&mut book, 6, 6, "=SUM(G3:G6)", st.total_money);
+    set_fx(&mut book, 6, 7, "=SUM(H3:H6)", st.total_money);
+    finish_template(&mut book, &[52.0, 96.0, 92.0, 185.0, 108.0, 68.0, 96.0, 112.0]);
+    book
 }
 
 /// 5. 库存进销存台账（期初/入库/出库自动结存、库存金额与低库存预警）
 fn inventory_ledger() -> Workbook {
-    let mut wb = Workbook::new_blank();
-    wb.sheets[0].name = "库存进销存".into();
-    let st = make_styles(&mut wb);
-    wb.sheets[0].merges.push((0, 0, 0, 9));
-    set_txt(&mut wb, 0, 0, "库存进销存台账", st.title);
+    let mut book = Workbook::new_blank();
+    book.sheets[0].name = "库存进销存".into();
+    let st = make_styles(&mut book);
+    book.sheets[0].merges.push((0, 0, 0, 9));
+    set_txt(&mut book, 0, 0, "库存进销存台账", st.title);
     for (c, h) in [
         "货品编码", "货品名称", "规格型号", "期初库存", "本期入库",
         "本期出库", "结存数量", "单价", "库存金额", "库存状态",
@@ -398,7 +398,7 @@ fn inventory_ledger() -> Workbook {
     .iter()
     .enumerate()
     {
-        set_txt(&mut wb, 1, c as u32, h, st.header);
+        set_txt(&mut book, 1, c as u32, h, st.header);
     }
     let rows = [
         ("SKU-001", "无线键鼠套装", "标准静音版", 48.0, 30.0, 26.0, 169.0),
@@ -409,38 +409,38 @@ fn inventory_ledger() -> Workbook {
     for (i, &(sku, name, spec, open, inc, out, price)) in rows.iter().enumerate() {
         let r = 2 + i as u32;
         let rn = r + 1;
-        set_txt(&mut wb, r, 0, sku, st.text_center);
-        set_txt(&mut wb, r, 1, name, st.text);
-        set_txt(&mut wb, r, 2, spec, st.text_center);
-        set_num(&mut wb, r, 3, open, st.int_num);
-        set_num(&mut wb, r, 4, inc, st.int_num);
-        set_num(&mut wb, r, 5, out, st.int_num);
-        set_fx(&mut wb, r, 6, &format!("=D{rn}+E{rn}-F{rn}"), st.int_num);
-        set_num(&mut wb, r, 7, price, st.money);
-        set_fx(&mut wb, r, 8, &format!("=ROUND(G{rn}*H{rn},2)"), st.money);
-        set_fx(&mut wb, r, 9, &format!("=IF(G{rn}<20,\"需补货\",\"充足\")"), st.text_center);
+        set_txt(&mut book, r, 0, sku, st.text_center);
+        set_txt(&mut book, r, 1, name, st.text);
+        set_txt(&mut book, r, 2, spec, st.text_center);
+        set_num(&mut book, r, 3, open, st.int_num);
+        set_num(&mut book, r, 4, inc, st.int_num);
+        set_num(&mut book, r, 5, out, st.int_num);
+        set_fx(&mut book, r, 6, &format!("=D{rn}+E{rn}-F{rn}"), st.int_num);
+        set_num(&mut book, r, 7, price, st.money);
+        set_fx(&mut book, r, 8, &format!("=ROUND(G{rn}*H{rn},2)"), st.money);
+        set_fx(&mut book, r, 9, &format!("=IF(G{rn}<20,\"需补货\",\"充足\")"), st.text_center);
     }
     let tot = 6u32;
-    set_txt(&mut wb, tot, 0, "合计", st.total_label);
-    set_txt(&mut wb, tot, 1, "", st.total_label);
-    set_txt(&mut wb, tot, 2, "", st.total_label);
+    set_txt(&mut book, tot, 0, "合计", st.total_label);
+    set_txt(&mut book, tot, 1, "", st.total_label);
+    set_txt(&mut book, tot, 2, "", st.total_label);
     for (c, col) in [(3, "D"), (4, "E"), (5, "F"), (6, "G")] {
-        set_fx(&mut wb, tot, c, &format!("=SUM({col}3:{col}6)"), st.total_int);
+        set_fx(&mut book, tot, c, &format!("=SUM({col}3:{col}6)"), st.total_int);
     }
-    set_txt(&mut wb, tot, 7, "", st.total_label);
-    set_fx(&mut wb, tot, 8, "=SUM(I3:I6)", st.total_money);
-    set_fx(&mut wb, tot, 9, "=COUNTIF(J3:J6,\"需补货\")&\" 项需补货\"", st.total_label);
-    finish_template(&mut wb, &[84.0, 146.0, 108.0, 78.0, 78.0, 78.0, 78.0, 88.0, 112.0, 88.0]);
-    wb
+    set_txt(&mut book, tot, 7, "", st.total_label);
+    set_fx(&mut book, tot, 8, "=SUM(I3:I6)", st.total_money);
+    set_fx(&mut book, tot, 9, "=COUNTIF(J3:J6,\"需补货\")&\" 项需补货\"", st.total_label);
+    finish_template(&mut book, &[84.0, 146.0, 108.0, 78.0, 78.0, 78.0, 78.0, 88.0, 112.0, 88.0]);
+    book
 }
 
 /// 6. 员工考勤统计表（出勤天数、出勤率与全勤状态自动统计）
 fn attendance_sheet() -> Workbook {
-    let mut wb = Workbook::new_blank();
-    wb.sheets[0].name = "员工考勤统计".into();
-    let st = make_styles(&mut wb);
-    wb.sheets[0].merges.push((0, 0, 0, 8));
-    set_txt(&mut wb, 0, 0, "月度员工考勤统计表", st.title);
+    let mut book = Workbook::new_blank();
+    book.sheets[0].name = "员工考勤统计".into();
+    let st = make_styles(&mut book);
+    book.sheets[0].merges.push((0, 0, 0, 8));
+    set_txt(&mut book, 0, 0, "月度员工考勤统计表", st.title);
     for (c, h) in [
         "工号", "姓名", "部门", "应出勤(天)", "实出勤(天)",
         "请假(天)", "加班(小时)", "出勤率", "考勤状态",
@@ -448,7 +448,7 @@ fn attendance_sheet() -> Workbook {
     .iter()
     .enumerate()
     {
-        set_txt(&mut wb, 1, c as u32, h, st.header);
+        set_txt(&mut book, 1, c as u32, h, st.header);
     }
     let rows = [
         ("E001", "张敏", "产品部", 22.0, 0.0, 6.0),
@@ -459,27 +459,27 @@ fn attendance_sheet() -> Workbook {
     for (i, &(id, name, dept, sched, leave, ot)) in rows.iter().enumerate() {
         let r = 2 + i as u32;
         let rn = r + 1;
-        set_txt(&mut wb, r, 0, id, st.text_center);
-        set_txt(&mut wb, r, 1, name, st.text_center);
-        set_txt(&mut wb, r, 2, dept, st.text_center);
-        set_num(&mut wb, r, 3, sched, st.int_num);
-        set_fx(&mut wb, r, 4, &format!("=MAX(0,D{rn}-F{rn})"), st.int_num);
-        set_num(&mut wb, r, 5, leave, st.int_num);
-        set_num(&mut wb, r, 6, ot, st.int_num);
-        set_fx(&mut wb, r, 7, &format!("=IF(D{rn}=0,0,E{rn}/D{rn})"), st.pct);
-        set_fx(&mut wb, r, 8, &format!("=IF(F{rn}=0,\"全勤\",\"有请假\")"), st.text_center);
+        set_txt(&mut book, r, 0, id, st.text_center);
+        set_txt(&mut book, r, 1, name, st.text_center);
+        set_txt(&mut book, r, 2, dept, st.text_center);
+        set_num(&mut book, r, 3, sched, st.int_num);
+        set_fx(&mut book, r, 4, &format!("=MAX(0,D{rn}-F{rn})"), st.int_num);
+        set_num(&mut book, r, 5, leave, st.int_num);
+        set_num(&mut book, r, 6, ot, st.int_num);
+        set_fx(&mut book, r, 7, &format!("=IF(D{rn}=0,0,E{rn}/D{rn})"), st.pct);
+        set_fx(&mut book, r, 8, &format!("=IF(F{rn}=0,\"全勤\",\"有请假\")"), st.text_center);
     }
     let tot = 6u32;
-    set_txt(&mut wb, tot, 0, "汇总", st.total_label);
-    set_txt(&mut wb, tot, 1, "", st.total_label);
-    set_txt(&mut wb, tot, 2, "", st.total_label);
+    set_txt(&mut book, tot, 0, "汇总", st.total_label);
+    set_txt(&mut book, tot, 1, "", st.total_label);
+    set_txt(&mut book, tot, 2, "", st.total_label);
     for (c, col) in [(3, "D"), (4, "E"), (5, "F"), (6, "G")] {
-        set_fx(&mut wb, tot, c, &format!("=SUM({col}3:{col}6)"), st.total_int);
+        set_fx(&mut book, tot, c, &format!("=SUM({col}3:{col}6)"), st.total_int);
     }
-    set_fx(&mut wb, tot, 7, "=AVERAGE(H3:H6)", st.total_pct);
-    set_fx(&mut wb, tot, 8, "=\"全勤 \"&COUNTIF(I3:I6,\"全勤\")&\" 人\"", st.total_label);
-    finish_template(&mut wb, &[68.0, 74.0, 82.0, 88.0, 88.0, 78.0, 88.0, 82.0, 88.0]);
-    wb
+    set_fx(&mut book, tot, 7, "=AVERAGE(H3:H6)", st.total_pct);
+    set_fx(&mut book, tot, 8, "=\"全勤 \"&COUNTIF(I3:I6,\"全勤\")&\" 人\"", st.total_label);
+    finish_template(&mut book, &[68.0, 74.0, 82.0, 88.0, 88.0, 78.0, 88.0, 82.0, 88.0]);
+    book
 }
 
 // ---------------------------------------------------------------- 缩略图数据
