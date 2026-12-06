@@ -2520,6 +2520,152 @@ impl Sheet {
         }
     }
 
+    /// Slab-level style remap across every cell in `(r1..=r2, c1..=c2)` combining explicit styles,
+    /// `row_styles`, `col_styles`, and default `0`. Returns `true` if any cell style changed.
+    pub fn remap_style_rect(
+        &mut self,
+        r1: u32,
+        c1: u32,
+        r2: u32,
+        c2: u32,
+        map_id: impl FnMut(u16) -> u16,
+    ) -> bool {
+        let (r1, r2) = (r1.min(r2), r1.max(r2));
+        let (c1, c2) = (c1.min(c2), c1.max(c2));
+        let changed = self.styles.remap_rect_with_defaults(
+            (r1, c1, r2, c2),
+            &self.row_styles,
+            &self.col_styles,
+            map_id,
+            &mut self.style_edits,
+        );
+        if changed {
+            self.display_style_revision = next_sheet_identity();
+            if !self.loading {
+                self.edited = true;
+                self.styles_dirty = true;
+            }
+        }
+        changed
+    }
+
+    /// Slab-level remap of existing explicit styles in `(r1..=r2, c1..=c2)`.
+    /// Retains explicit `0` overrides wherever `row_styles` or `col_styles` still apply.
+    pub fn remap_existing_styles_in_rect(
+        &mut self,
+        r1: u32,
+        c1: u32,
+        r2: u32,
+        c2: u32,
+        map_id: impl FnMut(u16) -> u16,
+    ) -> bool {
+        let (r1, r2) = (r1.min(r2), r1.max(r2));
+        let (c1, c2) = (c1.min(c2), c1.max(c2));
+        let has_rows = !self.row_styles.is_empty();
+        let changed = self.styles.remap_existing_in_rect(
+            (r1, c1, r2, c2),
+            map_id,
+            |c| self.col_styles.contains_key(&c),
+            |r| self.row_styles.contains_key(&r),
+            has_rows,
+            &mut self.style_edits,
+        );
+        if changed {
+            self.display_style_revision = next_sheet_identity();
+            if !self.loading {
+                self.edited = true;
+                self.styles_dirty = true;
+            }
+        }
+        changed
+    }
+
+    /// Batch-update `col_styles` with a single `Arc::make_mut`, pre-reserved capacity, and a single
+    /// dirty/revision update. Returns `true` if any column style changed.
+    pub fn set_col_styles_batch(
+        &mut self,
+        entries: impl IntoIterator<Item = (u32, u16)>,
+        reserve_hint: usize,
+    ) -> bool {
+        let mut iter = entries.into_iter().peekable();
+        if iter.peek().is_none() {
+            return false;
+        }
+        let mut changed = false;
+        let mut reserved = false;
+        for (c, id) in iter {
+            let cur = self.col_styles.get(&c).copied().unwrap_or(0);
+            if cur == id {
+                continue;
+            }
+            if !reserved && reserve_hint > 0 {
+                let target = reserve_hint.saturating_sub(self.col_styles.len());
+                if target > 0 {
+                    self.col_styles.reserve(target);
+                }
+                reserved = true;
+            }
+            if id == 0 {
+                self.col_styles.remove(&c);
+            } else {
+                self.col_styles.insert(c, id);
+            }
+            changed = true;
+        }
+        if changed {
+            self.display_style_revision = next_sheet_identity();
+            if !self.loading {
+                self.edited = true;
+                self.styles_dirty = true;
+                self.col_styles_dirty = true;
+            }
+        }
+        changed
+    }
+
+    /// Batch-update `row_styles` with a single `Arc::make_mut`, pre-reserved capacity, and a single
+    /// dirty/revision update. Returns `true` if any row style changed.
+    pub fn set_row_styles_batch(
+        &mut self,
+        entries: impl IntoIterator<Item = (u32, u16)>,
+        reserve_hint: usize,
+    ) -> bool {
+        let mut iter = entries.into_iter().peekable();
+        if iter.peek().is_none() {
+            return false;
+        }
+        let mut changed = false;
+        let mut reserved = false;
+        for (r, id) in iter {
+            let cur = self.row_styles.get(&r).copied().unwrap_or(0);
+            if cur == id {
+                continue;
+            }
+            if !reserved && reserve_hint > 0 {
+                let target = reserve_hint.saturating_sub(self.row_styles.len());
+                if target > 0 {
+                    self.row_styles.reserve(target);
+                }
+                reserved = true;
+            }
+            if id == 0 {
+                self.row_styles.remove(&r);
+            } else {
+                self.row_styles.insert(r, id);
+            }
+            changed = true;
+        }
+        if changed {
+            self.display_style_revision = next_sheet_identity();
+            if !self.loading {
+                self.edited = true;
+                self.styles_dirty = true;
+                self.row_styles_dirty = true;
+            }
+        }
+        changed
+    }
+
     /// 批量清空矩形区域单元格内容（跳过空页并整块释放完整列页），返回被清空的非空格数。
     pub fn clear_cells_rect(&mut self, r1: u32, c1: u32, r2: u32, c2: u32) -> usize {
         let (r1, r2) = (r1.min(r2), r1.max(r2));
@@ -3110,6 +3256,500 @@ impl Workbook {
             return false;
         }
         true
+    }
+
+    /// Slab-level style remap across every cell in `rect` on `sheet_idx` using `cache` so each
+    /// unique `old_style_id` is transformed & interned at most once.
+    pub fn remap_sheet_style_rect_cached(
+        &mut self,
+        sheet_idx: usize,
+        rect: (u32, u32, u32, u32),
+        cache: &mut StyleRemapCache,
+        f: &mut impl FnMut(&mut crate::style::CellStyle),
+    ) -> bool {
+        let styles = &mut self.styles;
+        let sheet = &mut self.sheets[sheet_idx];
+        sheet.remap_style_rect(rect.0, rect.1, rect.2, rect.3, |old_id| {
+            cache.map(styles, old_id, f)
+        })
+    }
+
+    /// Slab-level remap of existing explicit styles in `rect` on `sheet_idx` using `cache`.
+    pub fn remap_sheet_existing_styles_cached(
+        &mut self,
+        sheet_idx: usize,
+        rect: (u32, u32, u32, u32),
+        preserve_protection_bits: bool,
+        cache: &mut StyleRemapCache,
+        f: &mut impl FnMut(&mut crate::style::CellStyle),
+    ) -> bool {
+        let styles = &mut self.styles;
+        let sheet = &mut self.sheets[sheet_idx];
+        sheet.remap_existing_styles_in_rect(rect.0, rect.1, rect.2, rect.3, |old_id| {
+            cache.map_preserving_protection(styles, old_id, preserve_protection_bits, f)
+        })
+    }
+
+    /// Swap a sheet's `col_styles` map in place (used to preserve pre-update column styles
+    /// while materializing protected row-column intersections).
+    pub fn swap_sheet_col_styles(
+        &mut self,
+        sheet_idx: usize,
+        cols: &mut CellMetadata<u32, u16>,
+    ) {
+        std::mem::swap(&mut self.sheets[sheet_idx].col_styles, cols);
+    }
+
+    /// Apply a coordinate-independent style transform across axis rects (`full_sheet`,
+    /// sorted/merged `full_cols`, sorted/merged `full_rows`, and mixed `other_rects`) using
+    /// `StyleRemapCache`, batched `row_styles`/`col_styles`, and slab-level explicit style remap.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_axis_style_uniform_to_sheet<F: FnMut(&mut crate::style::CellStyle)>(
+        &mut self,
+        sheet_idx: usize,
+        full_sheet: bool,
+        full_cols: &[(u32, u32)],
+        full_rows: &[(u32, u32)],
+        other_rects: &[(u32, u32, u32, u32)],
+        preserve_bits: bool,
+        protect_rows: bool,
+        collect_wire: bool,
+        mut f: F,
+    ) -> AxisStyleApplyResult {
+        let mut res = AxisStyleApplyResult::default();
+        let styles = &mut self.styles;
+        let sheet = &mut self.sheets[sheet_idx];
+
+        let mut cache = StyleRemapCache::new(styles);
+        let default_new = cache.map_preserving_protection(styles, 0, preserve_bits, &mut f);
+
+        let owned_rows: Vec<(u32, u32)>;
+        let owned_cols: Vec<(u32, u32)>;
+        let (eff_rows, eff_cols): (&[(u32, u32)], &[(u32, u32)]) = if full_sheet {
+            owned_rows = sheet.row_styles.keys().map(|&r| (r, r)).collect();
+            owned_cols = vec![(0, crate::sync::MAX_COLS - 1)];
+            (&owned_rows, &owned_cols)
+        } else {
+            (full_rows, full_cols)
+        };
+
+        // 1) Update `row_styles` in batch (recording intersection candidates when `protect_rows`).
+        if !eff_rows.is_empty() {
+            let row_count: usize = eff_rows.iter().map(|&(a, b)| (b - a + 1) as usize).sum();
+            let mut row_updates: Vec<(u32, u16)> = Vec::with_capacity(row_count);
+            for &(r1, r2) in eff_rows {
+                for r in r1..=r2 {
+                    let old = sheet.row_styles.get(&r).copied().unwrap_or(0);
+                    let id = if old == 0 {
+                        default_new
+                    } else {
+                        cache.map_preserving_protection(styles, old, preserve_bits, &mut f)
+                    };
+                    if id != old {
+                        row_updates.push((r, id));
+                        if protect_rows && (old == 0) != (id == 0) {
+                            res.pending_intersections.push((r, old, id));
+                        }
+                        if collect_wire {
+                            res.axis_patch
+                                .rows
+                                .push((r, (id != 0).then(|| styles.get(id).clone())));
+                        }
+                    }
+                }
+            }
+            if !row_updates.is_empty() {
+                let reserve = if default_new != 0 { row_updates.len() } else { 0 };
+                sheet.set_row_styles_batch(row_updates, reserve);
+            }
+        }
+
+        // Snapshot `col_styles` prior to column updates if protected row-col intersections need it.
+        if protect_rows && !res.pending_intersections.is_empty() && !eff_cols.is_empty() {
+            res.col_styles_before = Some(sheet.col_styles.clone());
+        }
+
+        // 2) Update `col_styles` in batch.
+        if !eff_cols.is_empty() {
+            let col_count: usize = eff_cols.iter().map(|&(a, b)| (b - a + 1) as usize).sum();
+            let mut col_updates: Vec<(u32, u16)> = Vec::with_capacity(col_count);
+            for &(c1, c2) in eff_cols {
+                for c in c1..=c2 {
+                    let old = sheet.col_styles.get(&c).copied().unwrap_or(0);
+                    let id = if old == 0 {
+                        default_new
+                    } else {
+                        cache.map_preserving_protection(styles, old, preserve_bits, &mut f)
+                    };
+                    if id != old {
+                        col_updates.push((c, id));
+                        if collect_wire {
+                            res.axis_patch
+                                .cols
+                                .push((c, (id != 0).then(|| styles.get(id).clone())));
+                        }
+                    }
+                }
+            }
+            if !col_updates.is_empty() {
+                let reserve = if default_new != 0 { col_updates.len() } else { 0 };
+                sheet.set_col_styles_batch(col_updates, reserve);
+            }
+        }
+
+        // 3) Remap pre-existing explicit cell styles in affected rects (before intersection inserts).
+        let explicit_rects = disjoint_axis_explicit_rects(full_sheet, eff_cols, eff_rows);
+        if !collect_wire {
+            for rect in explicit_rects {
+                sheet.remap_existing_styles_in_rect(rect.0, rect.1, rect.2, rect.3, |old_id| {
+                    cache.map_preserving_protection(styles, old_id, preserve_bits, &mut f)
+                });
+            }
+        } else {
+            let mut explicit_changes: Vec<(u32, u32, u16)> = Vec::new();
+            for rect in explicit_rects {
+                for (k, old_id) in sheet.styles.iter_rect(rect) {
+                    let new_id =
+                        cache.map_preserving_protection(styles, old_id, preserve_bits, &mut f);
+                    if new_id != old_id
+                        || (new_id == 0
+                            && !sheet.row_styles.contains_key(&k.row)
+                            && !sheet.col_styles.contains_key(&k.col))
+                    {
+                        explicit_changes.push((k.row, k.col, new_id));
+                    }
+                }
+            }
+            res.sparse_wire.reserve(explicit_changes.len());
+            for (r, c, new_id) in explicit_changes {
+                sheet.set_style(r, c, new_id);
+                res.sparse_wire.push((r, c, styles.get(new_id).clone()));
+            }
+        }
+
+        // 4) Mixed selection: non-axis rects alongside axis rects (excluding already covered coords).
+        if !full_sheet && !other_rects.is_empty() {
+            let mut seen: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+            for &(r1, c1, r2, c2) in other_rects {
+                if u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1) > 200_000 {
+                    continue;
+                }
+                for r in r1..=r2 {
+                    if intervals_contain(eff_rows, r) {
+                        continue;
+                    }
+                    for c in c1..=c2 {
+                        if intervals_contain(eff_cols, c) || !seen.insert((r, c)) {
+                            continue;
+                        }
+                        let old = sheet.style_of(r, c);
+                        let id =
+                            cache.map_preserving_protection(styles, old, preserve_bits, &mut f);
+                        if id != old {
+                            sheet.set_style(r, c, id);
+                            if collect_wire {
+                                res.sparse_wire.push((r, c, styles.get(id).clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        res
+    }
+
+    /// Apply a coordinate-dependent style transform across axis rects (`full_sheet`,
+    /// sorted/merged `full_cols`, sorted/merged `full_rows`, and mixed `other_rects`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_axis_style_xy_to_sheet<F: FnMut(&mut crate::style::CellStyle, u32, u32)>(
+        &mut self,
+        sheet_idx: usize,
+        full_sheet: bool,
+        full_cols: &[(u32, u32)],
+        full_rows: &[(u32, u32)],
+        other_rects: &[(u32, u32, u32, u32)],
+        preserve_bits: bool,
+        protect_rows: bool,
+        collect_wire: bool,
+        mut f: F,
+    ) -> AxisStyleApplyResult {
+        let mut res = AxisStyleApplyResult::default();
+        let styles = &mut self.styles;
+        let sheet = &mut self.sheets[sheet_idx];
+
+        let mut format = |style: &mut crate::style::CellStyle, r: u32, c: u32| {
+            let bits = (style.locked, style.hidden);
+            f(style, r, c);
+            if preserve_bits {
+                (style.locked, style.hidden) = bits;
+            }
+        };
+
+        let owned_rows: Vec<(u32, u32)>;
+        let owned_cols: Vec<(u32, u32)>;
+        let (eff_rows, eff_cols): (&[(u32, u32)], &[(u32, u32)]) = if full_sheet {
+            owned_rows = sheet.row_styles.keys().map(|&r| (r, r)).collect();
+            owned_cols = vec![(0, crate::sync::MAX_COLS - 1)];
+            (&owned_rows, &owned_cols)
+        } else {
+            (full_rows, full_cols)
+        };
+
+        // 1) Update `row_styles` in batch.
+        if !eff_rows.is_empty() {
+            let row_count: usize = eff_rows.iter().map(|&(a, b)| (b - a + 1) as usize).sum();
+            let mut row_updates: Vec<(u32, u16)> = Vec::with_capacity(row_count);
+            let mut inserted = 0usize;
+            for &(r1, r2) in eff_rows {
+                for r in r1..=r2 {
+                    let old = sheet.row_styles.get(&r).copied().unwrap_or(0);
+                    let mut st = styles.get(old).clone();
+                    format(&mut st, r, 0);
+                    let id = if collect_wire {
+                        let id = styles.intern_derived(old, st.clone());
+                        if id != old {
+                            res.axis_patch.rows.push((r, (id != 0).then_some(st)));
+                        }
+                        id
+                    } else {
+                        styles.intern_derived(old, st)
+                    };
+                    if id != old {
+                        row_updates.push((r, id));
+                        if id != 0 {
+                            inserted += 1;
+                        }
+                        if protect_rows && (old == 0) != (id == 0) {
+                            res.pending_intersections.push((r, old, id));
+                        }
+                    }
+                }
+            }
+            if !row_updates.is_empty() {
+                sheet.set_row_styles_batch(row_updates, inserted);
+            }
+        }
+
+        // Snapshot `col_styles` prior to column updates if protected row-col intersections need it.
+        if protect_rows && !res.pending_intersections.is_empty() && !eff_cols.is_empty() {
+            res.col_styles_before = Some(sheet.col_styles.clone());
+        }
+
+        // 2) Update `col_styles` in batch.
+        if !eff_cols.is_empty() {
+            let col_count: usize = eff_cols.iter().map(|&(a, b)| (b - a + 1) as usize).sum();
+            let mut col_updates: Vec<(u32, u16)> = Vec::with_capacity(col_count);
+            let mut inserted = 0usize;
+            for &(c1, c2) in eff_cols {
+                for c in c1..=c2 {
+                    let old = sheet.col_styles.get(&c).copied().unwrap_or(0);
+                    let mut st = styles.get(old).clone();
+                    format(&mut st, 0, c);
+                    let id = if collect_wire {
+                        let id = styles.intern_derived(old, st.clone());
+                        if id != old {
+                            res.axis_patch.cols.push((c, (id != 0).then_some(st)));
+                        }
+                        id
+                    } else {
+                        styles.intern_derived(old, st)
+                    };
+                    if id != old {
+                        col_updates.push((c, id));
+                        if id != 0 {
+                            inserted += 1;
+                        }
+                    }
+                }
+            }
+            if !col_updates.is_empty() {
+                sheet.set_col_styles_batch(col_updates, inserted);
+            }
+        }
+
+        // 3) Remap pre-existing explicit cell styles in affected rects.
+        let explicit_rects = disjoint_axis_explicit_rects(full_sheet, eff_cols, eff_rows);
+        let mut explicit_updates: Vec<(u32, u32, u16)> = Vec::new();
+        for rect in explicit_rects {
+            for (k, old) in sheet.styles.iter_rect(rect) {
+                let mut st = styles.get(old).clone();
+                format(&mut st, k.row, k.col);
+                let id = styles.intern_derived(old, st);
+                if id != old
+                    || (id == 0
+                        && !sheet.row_styles.contains_key(&k.row)
+                        && !sheet.col_styles.contains_key(&k.col))
+                {
+                    explicit_updates.push((k.row, k.col, id));
+                }
+            }
+        }
+        if collect_wire {
+            res.sparse_wire.reserve(explicit_updates.len());
+        }
+        for (r, c, id) in explicit_updates {
+            sheet.set_style(r, c, id);
+            if collect_wire {
+                res.sparse_wire.push((r, c, styles.get(id).clone()));
+            }
+        }
+
+        // 4) Mixed selection: non-axis rects alongside axis rects.
+        if !full_sheet && !other_rects.is_empty() {
+            let mut seen: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+            for &(r1, c1, r2, c2) in other_rects {
+                if u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1) > 200_000 {
+                    continue;
+                }
+                for r in r1..=r2 {
+                    if intervals_contain(eff_rows, r) {
+                        continue;
+                    }
+                    for c in c1..=c2 {
+                        if intervals_contain(eff_cols, c) || !seen.insert((r, c)) {
+                            continue;
+                        }
+                        let old = sheet.style_of(r, c);
+                        let mut st = styles.get(old).clone();
+                        format(&mut st, r, c);
+                        let id = styles.intern_derived(old, st.clone());
+                        if id != old {
+                            sheet.set_style(r, c, id);
+                            if collect_wire {
+                                res.sparse_wire.push((r, c, st));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        res
+    }
+}
+
+/// Output of applying an axis-style edit onto a single sheet.
+#[derive(Default)]
+pub struct AxisStyleApplyResult {
+    pub axis_patch: crate::sync::AxisStylePatch,
+    pub sparse_wire: Vec<(u32, u32, crate::style::CellStyle)>,
+    /// `(row, old_row_style_id, new_row_style_id)` rows whose `row_styles` presence toggled while
+    /// sheet protection required row-column intersection preservation.
+    pub pending_intersections: Vec<(u32, u16, u16)>,
+    /// Snapshot of `col_styles` prior to column updates when protected row-column intersections
+    /// must be computed against pre-update column defaults.
+    pub col_styles_before: Option<CellMetadata<u32, u16>>,
+}
+
+fn intervals_contain(sorted_merged: &[(u32, u32)], v: u32) -> bool {
+    let idx = sorted_merged.partition_point(|&(lo, _)| lo <= v);
+    idx > 0 && v <= sorted_merged[idx - 1].1
+}
+
+fn complement_intervals(lo: u32, hi: u32, excluded: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let mut cur = lo;
+    for &(ex_lo, ex_hi) in excluded {
+        if ex_hi < cur {
+            continue;
+        }
+        if ex_lo > hi {
+            break;
+        }
+        if ex_lo > cur {
+            out.push((cur, ex_lo - 1));
+        }
+        if ex_hi >= hi {
+            return out;
+        }
+        cur = ex_hi + 1;
+    }
+    if cur <= hi {
+        out.push((cur, hi));
+    }
+    out
+}
+
+fn disjoint_axis_explicit_rects(
+    full_sheet: bool,
+    full_cols: &[(u32, u32)],
+    full_rows: &[(u32, u32)],
+) -> Vec<(u32, u32, u32, u32)> {
+    let max_r = crate::sync::MAX_ROWS - 1;
+    let max_c = crate::sync::MAX_COLS - 1;
+    let mut explicit_rects = Vec::new();
+    if full_sheet {
+        explicit_rects.push((0, 0, max_r, max_c));
+    } else {
+        for &(c1, c2) in full_cols {
+            explicit_rects.push((0, c1, max_r, c2));
+        }
+        if full_cols.is_empty() {
+            for &(r1, r2) in full_rows {
+                explicit_rects.push((r1, 0, r2, max_c));
+            }
+        } else if !full_rows.is_empty() {
+            let col_segs = complement_intervals(0, max_c, full_cols);
+            for &(r1, r2) in full_rows {
+                for &(sc1, sc2) in &col_segs {
+                    explicit_rects.push((r1, sc1, r2, sc2));
+                }
+            }
+        }
+    }
+    explicit_rects
+}
+
+/// Fast direct-indexed `old_style_id -> new_style_id` cache for bulk coordinate-independent
+/// formatting (avoids hashing and repeated `CellStyle::clone` + `StyleTable::intern_derived`).
+pub struct StyleRemapCache {
+    map: Vec<u32>,
+}
+
+impl StyleRemapCache {
+    pub fn new(styles: &crate::style::StyleTable) -> Self {
+        Self {
+            map: vec![u32::MAX; styles.len()],
+        }
+    }
+
+    #[inline]
+    pub fn map(
+        &mut self,
+        styles: &mut crate::style::StyleTable,
+        old_id: u16,
+        f: &mut impl FnMut(&mut crate::style::CellStyle),
+    ) -> u16 {
+        self.map_preserving_protection(styles, old_id, false, f)
+    }
+
+    #[inline]
+    pub fn map_preserving_protection(
+        &mut self,
+        styles: &mut crate::style::StyleTable,
+        old_id: u16,
+        preserve_bits: bool,
+        f: &mut impl FnMut(&mut crate::style::CellStyle),
+    ) -> u16 {
+        let idx = old_id as usize;
+        if let Some(&cached) = self.map.get(idx)
+            && cached != u32::MAX
+        {
+            return cached as u16;
+        }
+        let mut st = styles.get(old_id).clone();
+        let bits = (st.locked, st.hidden);
+        f(&mut st);
+        if preserve_bits {
+            (st.locked, st.hidden) = bits;
+        }
+        let new_id = styles.intern_derived(old_id, st);
+        if idx >= self.map.len() {
+            self.map.resize(idx + 1, u32::MAX);
+        }
+        self.map[idx] = u32::from(new_id);
+        new_id
     }
 }
 

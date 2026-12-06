@@ -4010,15 +4010,22 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
         host.recalc_filter_hidden_on(sheet);
     }
 
-    // 重算受影响格子（纯行高/列宽调整无公式与数值变化，无需重算整簿）并走统一后处理
+    // 重算受影响格子（纯行高/列宽调整或纯样式撤销无公式与数值变化，无需重算整簿）并走统一后处理
     let pure_size_undo = applied.structural
         && applied.touched_count() == 0
         && !meta_recalc
         && (applied.label == "自动调整列宽" || applied.label == "自动调整行高");
+    let pure_style_undo = applied.style_only && !applied.structural && !meta_recalc;
     let (recalc_scope, invalidate_deps) = if pure_size_undo {
         (RecalcScope::None, false)
     } else if applied.structural || meta_recalc {
         (RecalcScope::Full, true)
+    } else if pure_style_undo {
+        if host.ctx_mut().wb.precision_as_displayed {
+            (RecalcScope::Full, true)
+        } else {
+            (RecalcScope::None, false)
+        }
     } else if let Some((sh, journal)) = &applied.recalc_journal {
         if journal.is_empty() {
             if host.ctx_mut().wb.precision_as_displayed {

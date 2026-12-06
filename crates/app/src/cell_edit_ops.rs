@@ -391,24 +391,9 @@ pub(crate) fn apply_format_dialog(host: &mut impl CellStyleHost) {
         }
         let font = st.font.clone();
         let format = st.format.clone();
-        let rects = host.sel_rects();
-        let applied = apply_style_xy(host, move |s, r, c| {
-            if let Some(&(t, l, b, right)) = rects
-                .iter()
-                .find(|&&(t, l, b, right)| r >= t && r <= b && c >= l && c <= right)
-            {
-                for (i, at_edge) in [c == l, c == right, r == t, r == b].into_iter().enumerate() {
-                    if at_edge && side_changed[i] {
-                        s.border[i] = lines[i];
-                    }
-                    if !at_edge && i < 2 && inside_v_changed {
-                        s.border[i] = lines[5];
-                    }
-                    if !at_edge && i >= 2 && inside_h_changed {
-                        s.border[i] = lines[4];
-                    }
-                }
-            }
+        let any_border_edge =
+            side_changed.iter().any(|&x| x) || inside_v_changed || inside_h_changed;
+        let apply_non_edge = move |s: &mut sheetcore::style::CellStyle| {
             if edited[6] || edited[7] {
                 let old = s.diagonal.as_ref();
                 let up = if edited[6] {
@@ -459,7 +444,32 @@ pub(crate) fn apply_format_dialog(host: &mut impl CellStyleHost) {
             if want_format { s.format = format.clone(); }
             if want_locked { s.locked = st.locked; }
             if want_hidden { s.hidden = st.hidden; }
-        });
+        };
+        let applied = if !any_border_edge {
+            apply_style_cached(host, apply_non_edge)
+        } else {
+            let rects = host.sel_rects();
+            apply_style_xy(host, move |s, r, c| {
+                if let Some(&(t, l, b, right)) = rects
+                    .iter()
+                    .find(|&&(t, l, b, right)| r >= t && r <= b && c >= l && c <= right)
+                {
+                    for (i, at_edge) in [c == l, c == right, r == t, r == b].into_iter().enumerate()
+                    {
+                        if at_edge && side_changed[i] {
+                            s.border[i] = lines[i];
+                        }
+                        if !at_edge && i < 2 && inside_v_changed {
+                            s.border[i] = lines[5];
+                        }
+                        if !at_edge && i >= 2 && inside_h_changed {
+                            s.border[i] = lines[4];
+                        }
+                    }
+                }
+                apply_non_edge(s);
+            })
+        };
         if !applied {
             return;
         }
@@ -612,24 +622,302 @@ pub(crate) fn current_style(
     current_style_ref(wb, sheet_idx, sel).clone()
 }
 
+#[inline]
+fn is_axis_rect((r1, c1, r2, c2): (u32, u32, u32, u32)) -> bool {
+    (r1 == 0 && r2 >= 1_000_000) || (c1 == 0 && c2 >= 16_000)
+}
+
+/// Highest row with actual content, styling, filter, table, merge, or filter-hidden marker.
+fn sheet_effective_max_row(sh: &sheetcore::Sheet) -> Option<u32> {
+    [
+        sh.used_bounds().map(|b| b.2),
+        sh.styles.max_coords().map(|(r, _)| r),
+        sh.row_styles.keys().copied().max(),
+        sh.filters().map(|f| f.range.2).max(),
+        sh.tables.iter().map(|t| t.range.2).max(),
+        sh.max_merge_row(),
+        sh.hidden_rows.intervals().last().map(|&(_, hi)| hi),
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+}
+
+/// Prevent unbounded visible row tails (`r1 > 0 && r2 >= 1_000_000`, e.g. Ctrl+A or whole-column
+/// split by `visible_rects_for_filter`, or selecting rows `k..=1_048_575`) from expanding into 1M
+/// `row_styles` / explicit style entries and polluting row `1_048_575` (which breaks `InsertRows`
+/// with `CellShiftConflict::Overflow`).
+fn clamp_unbounded_row_tails(
+    sh: &sheetcore::Sheet,
+    rects: &mut Vec<(u32, u32, u32, u32)>,
+) {
+    let has_hidden = !sh.hidden_rows.is_empty();
+    let needs_clamp = rects.iter().any(|&(r1, c1, r2, c2)| {
+        r1 > 0 && r2 >= 1_000_000 && (has_hidden || (c1 == 0 && c2 >= 16_000))
+    });
+    if !needs_clamp {
+        return;
+    }
+    let bound = sheet_effective_max_row(sh);
+    rects.retain_mut(|(r1, c1, r2, c2)| {
+        if *r1 > 0 && *r2 >= 1_000_000 && (has_hidden || (*c1 == 0 && *c2 >= 16_000)) {
+            match bound {
+                Some(mr) if mr >= *r1 => {
+                    *r2 = (*r2).min(mr);
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            true
+        }
+    });
+}
+
+fn merge_inclusive_intervals(intervals: &mut Vec<(u32, u32)>) {
+    if intervals.len() <= 1 {
+        return;
+    }
+    intervals.sort_unstable();
+    let mut write = 0usize;
+    for read in 1..intervals.len() {
+        let (lo, hi) = intervals[read];
+        if lo <= intervals[write].1.saturating_add(1) {
+            intervals[write].1 = intervals[write].1.max(hi);
+        } else {
+            write += 1;
+            intervals[write] = (lo, hi);
+        }
+    }
+    intervals.truncate(write + 1);
+}
+
+fn classify_axis_rects(
+    rects: &[(u32, u32, u32, u32)],
+) -> (bool, Vec<(u32, u32)>, Vec<(u32, u32)>, Vec<(u32, u32, u32, u32)>) {
+    let mut full_sheet = false;
+    let mut full_cols = Vec::new();
+    let mut full_rows = Vec::new();
+    let mut other_rects = Vec::new();
+    for &(r1, c1, r2, c2) in rects {
+        if r1 == 0 && r2 >= 1_000_000 && c1 == 0 && c2 >= 16_000 {
+            full_sheet = true;
+        } else if r1 == 0 && r2 >= 1_000_000 {
+            full_cols.push((c1, c2));
+        } else if c1 == 0 && c2 >= 16_000 {
+            full_rows.push((r1, r2));
+        } else {
+            other_rects.push((r1, c1, r2, c2));
+        }
+    }
+    if full_sheet {
+        full_cols.clear();
+        full_rows.clear();
+        other_rects.clear();
+    } else {
+        merge_inclusive_intervals(&mut full_cols);
+        merge_inclusive_intervals(&mut full_rows);
+    }
+    (full_sheet, full_cols, full_rows, other_rects)
+}
+
+fn axis_lock_and_preflight(
+    host: &mut impl CellStyleHost,
+    si: usize,
+    rects: &[(u32, u32, u32, u32)],
+    full_sheet: bool,
+    full_cols: &[(u32, u32)],
+    full_rows: &[(u32, u32)],
+    other_rects: &[(u32, u32, u32, u32)],
+) -> bool {
+    let mut check_rects: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(rects.len());
+    if full_sheet {
+        check_rects.push((
+            0,
+            0,
+            sheetcore::sync::MAX_ROWS - 1,
+            sheetcore::sync::MAX_COLS - 1,
+        ));
+    } else {
+        for &(c1, c2) in full_cols {
+            check_rects.push((0, c1, sheetcore::sync::MAX_ROWS - 1, c2));
+        }
+        for &(r1, r2) in full_rows {
+            check_rects.push((r1, 0, r2, sheetcore::sync::MAX_COLS - 1));
+        }
+        check_rects.extend_from_slice(other_rects);
+    }
+    for rect in check_rects {
+        if let Some((holder, lr, lc)) = host.lock_conflict_rect(si, rect) {
+            *host.ctx_mut().status = format!(
+                "{holder} 正在编辑 {}，不能设置格式",
+                sheetcore::cell_name(lr, lc)
+            );
+            return false;
+        }
+    }
+    host.write_preflight_on_op(
+        si,
+        &[],
+        "设置格式",
+        Some(sheetcore::protection::ProtOp::FormatCells),
+    )
+}
+
+/// Fast single-user/offline axis-style formatting for coordinate-independent `f`:
+/// routes workbook mutations through `Workbook::apply_axis_style_uniform_to_sheet`
+/// (`StyleRemapCache` + batched `row_styles`/`col_styles` + slab-level `CellStyles` remap,
+/// skipping collab wire construction) and commits via `commit_cow_batch_tx` so axis styles
+/// are fully undoable and redoable.
+fn apply_axis_style_uniform_offline<F: Fn(&mut sheetcore::style::CellStyle)>(
+    host: &mut impl CellStyleHost,
+    rects: &[(u32, u32, u32, u32)],
+    f: F,
+) -> bool {
+    if host.should_queue_rejoin_outbox() {
+        *host.ctx_mut().status = "与宿主的连接已中断，整行或整列格式需要在重连后设置".into();
+        return false;
+    }
+    let si = host.ctx_mut().sheet_idx;
+    let (full_sheet, full_cols, full_rows, other_rects) = classify_axis_rects(rects);
+    if !axis_lock_and_preflight(host, si, rects, full_sheet, &full_cols, &full_rows, &other_rects)
+    {
+        return false;
+    }
+    let axis_res = {
+        let ctx = host.ctx_mut();
+        let sh = ctx.wb.sheet(si);
+        let protected = sh.protection.as_ref().filter(|p| p.sheet);
+        if protected.is_some_and(|p| {
+            ((full_sheet || !full_rows.is_empty())
+                && !p.can(sheetcore::protection::ProtOp::FormatRows))
+                || ((full_sheet || !full_cols.is_empty())
+                    && !p.can(sheetcore::protection::ProtOp::FormatColumns))
+        }) {
+            *ctx.status = "工作表保护未允许设置所选行或列的格式".into();
+            None
+        } else {
+            let protect_rows = protected.is_some()
+                && !sh.col_styles.is_empty()
+                && (full_sheet || !full_rows.is_empty());
+            if protect_rows {
+                let mut budget_cache: HashMap<u16, (bool, usize)> = HashMap::new();
+                let default_st = ctx.wb.styles.get(0);
+                let whole = full_sheet
+                    .then(|| sh.row_styles.keys().copied())
+                    .into_iter()
+                    .flatten();
+                let selected = full_rows
+                    .iter()
+                    .filter(|_| !full_sheet)
+                    .flat_map(|&(a, b)| a..=b);
+                let rows = whole.chain(selected).map(|row| {
+                    let old_id = sh.row_styles.get(&row).copied().unwrap_or(0);
+                    let (has_default, text_len) =
+                        *budget_cache.entry(old_id).or_insert_with(|| {
+                            let old = ctx.wb.styles.get(old_id);
+                            let mut requested = old.clone();
+                            f(&mut requested);
+                            (
+                                protected_axis::has_sanitized_default(
+                                    old,
+                                    Some(&requested),
+                                    default_st,
+                                ),
+                                requested.font.len() + requested.format.len(),
+                            )
+                        });
+                    (row, has_default, text_len)
+                });
+                if protected_axis::exceeds_budget(ctx.wb, si, rows) {
+                    *ctx.status = protected_axis::LIMIT_MESSAGE.into();
+                    return false;
+                }
+            }
+
+            let before_sheet = ctx.wb.sheet(si).clone();
+            let preserve_bits = protected.is_some();
+            let applied = ctx.wb.apply_axis_style_uniform_to_sheet(
+                si,
+                full_sheet,
+                &full_cols,
+                &full_rows,
+                &other_rects,
+                preserve_bits,
+                protect_rows,
+                false,
+                &f,
+            );
+
+            let mut intersections = protected_axis::ProtectedRowIntersections::default();
+            if protect_rows && !applied.pending_intersections.is_empty() {
+                if let Some(mut prev_cols) = applied.col_styles_before {
+                    ctx.wb.swap_sheet_col_styles(si, &mut prev_cols);
+                    for (r, old, id) in applied.pending_intersections {
+                        intersections.preserve(ctx.wb, si, r, old, id);
+                    }
+                    ctx.wb.swap_sheet_col_styles(si, &mut prev_cols);
+                } else {
+                    for (r, old, id) in applied.pending_intersections {
+                        intersections.preserve(ctx.wb, si, r, old, id);
+                    }
+                }
+            }
+
+            let corrected = !intersections.is_empty();
+            let focus = (si, ctx.sel.0, ctx.sel.1);
+            let recalc = if ctx.wb.precision_as_displayed {
+                sheetcore::tx::RecalcScope::Full
+            } else {
+                sheetcore::tx::RecalcScope::None
+            };
+            Some((before_sheet, corrected, focus, recalc))
+        }
+    };
+    let Some((before_sheet, corrected, focus, recalc)) = axis_res else {
+        return false;
+    };
+    let label = if corrected {
+        protected_axis::UNDO_LABEL
+    } else {
+        "设置格式"
+    };
+    let committed = host.commit_cow_batch_tx(label, si, &before_sheet, focus, recalc, false);
+    if let Some(undo_id) = committed {
+        host.audit_note_style_rects("设置整行/整列格式", si, rects, Some(undo_id));
+    }
+    true
+}
+
 /// 对选区每个格子套用坐标无关的样式改动：建立 `old_id -> new_id` 缓存，
-/// 按旧样式分区直接走 `set_style_rect`（自动 `Uniform` 页压缩 + `push_cow_batch`），
-/// 彻底解除单人模式 20 万格刷格式上限。
+/// 走页/块级 `CellStyles` 样式重映射 + `commit_cow_batch_tx`，
+/// 彻底解除单人模式 20 万格刷格式上限并加速全表/整列/整行格式化。
 pub(crate) fn apply_style<F: Fn(&mut sheetcore::style::CellStyle)>(
     host: &mut impl CellStyleHost,
     f: F,
 ) {
+    let _ = apply_style_cached(host, f);
+}
+
+fn apply_style_cached<F: Fn(&mut sheetcore::style::CellStyle)>(
+    host: &mut impl CellStyleHost,
+    mut f: F,
+) -> bool {
     {
         let ctx = host.ctx_mut();
         if ctx.deps_pending {
             *ctx.status = "大型工作簿正在后台构建依赖图，请稍候再编辑".into();
-            return;
+            return false;
         }
     }
     let sel_rects = host.sel_rects();
-    let rects = host.visible_rects_for_filter(&sel_rects);
+    let mut rects = host.visible_rects_for_filter(&sel_rects);
+    {
+        let ctx = host.ctx_mut();
+        clamp_unbounded_row_tails(ctx.wb.sheet(ctx.sheet_idx), &mut rects);
+    }
     if rects.is_empty() {
-        return;
+        return false;
     }
     let prot_denied = {
         let ctx = host.ctx_mut();
@@ -642,11 +930,11 @@ pub(crate) fn apply_style<F: Fn(&mut sheetcore::style::CellStyle)>(
     if prot_denied && host.rects_have_locked(&rects) {
         *host.ctx_mut().status =
             "工作表受保护：选区含锁定单元格，且未授予「设置单元格格式」权限".into();
-        return;
+        return false;
     }
-    let is_axis_rect = |(r1, c1, r2, c2): (u32, u32, u32, u32)| {
-        (r1 == 0 && r2 >= 1_000_000) || (c1 == 0 && c2 >= 16_000)
-    };
+    if !host.has_net() && rects.iter().any(|&rc| is_axis_rect(rc)) {
+        return apply_axis_style_uniform_offline(host, &rects, f);
+    }
     let total: u64 = rects
         .iter()
         .map(|&(r1, c1, r2, c2)| u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1))
@@ -659,11 +947,7 @@ pub(crate) fn apply_style<F: Fn(&mut sheetcore::style::CellStyle)>(
                 a2 < c1 || c2 < a1 || b2 < d1 || d2 < b1
             })
         });
-    if !host.has_net()
-        && !rects.iter().any(|&rc| is_axis_rect(rc))
-        && pairwise_disjoint
-        && total > 1_024
-    {
+    if !host.has_net() && pairwise_disjoint && total > 1_024 {
         let si = host.ctx_mut().sheet_idx;
         for &rect in &rects {
             if let Some((holder, row, col)) = host.lock_conflict_rect(si, rect) {
@@ -671,89 +955,15 @@ pub(crate) fn apply_style<F: Fn(&mut sheetcore::style::CellStyle)>(
                     "{holder} 正在编辑 {}，不能设置格式",
                     sheetcore::cell_name(row, col)
                 );
-                return;
+                return false;
             }
         }
         let (before_sheet, focus, recalc) = {
             let ctx = host.ctx_mut();
             let before_sheet = ctx.wb.sheet(si).clone();
-            let mut id_map: HashMap<u16, u16> = HashMap::new();
-            let mut map_id = |styles: &mut sheetcore::style::StyleTable, old_id: u16| -> u16 {
-                if let Some(&mapped) = id_map.get(&old_id) {
-                    return mapped;
-                }
-                let mut st = styles.get(old_id).clone();
-                f(&mut st);
-                let new_id = styles.intern_derived(old_id, st);
-                id_map.insert(old_id, new_id);
-                new_id
-            };
-            let default_new = map_id(&mut ctx.wb.styles, 0);
-            for &(r1, c1, r2, c2) in &rects {
-                let explicit_old: Vec<(u32, u32, u16)> = ctx
-                    .wb
-                    .sheet(si)
-                    .styles
-                    .iter_rect((r1, c1, r2, c2))
-                    .map(|(k, sid)| (k.row, k.col, sid))
-                    .collect();
-                let col_old: Vec<(u32, u16)> = ctx
-                    .wb
-                    .sheet(si)
-                    .col_styles
-                    .iter()
-                    .filter(|&(&c, _)| c >= c1 && c <= c2)
-                    .map(|(&c, &sid)| (c, sid))
-                    .collect();
-                let row_old: Vec<(u32, u16)> = ctx
-                    .wb
-                    .sheet(si)
-                    .row_styles
-                    .iter()
-                    .filter(|&(&r, _)| r >= r1 && r <= r2)
-                    .map(|(&r, &sid)| (r, sid))
-                    .collect();
-
-                // Layer in reverse priority order: base(0) -> col_styles -> row_styles -> explicit overrides.
-                ctx.wb.sheet_mut(si).set_style_rect(r1, c1, r2, c2, default_new);
-                for (c, old_sid) in col_old {
-                    let new_sid = map_id(&mut ctx.wb.styles, old_sid);
-                    if new_sid != default_new {
-                        ctx.wb.sheet_mut(si).set_style_rect(r1, c, r2, c, new_sid);
-                    }
-                }
-                for (r, old_sid) in row_old {
-                    let new_sid = map_id(&mut ctx.wb.styles, old_sid);
-                    ctx.wb.sheet_mut(si).set_style_rect(r, c1, r, c2, new_sid);
-                }
-                // Apply explicit overrides grouped into contiguous runs by `(col, new_sid)`.
-                if !explicit_old.is_empty() {
-                    let mut grouped: Vec<(u32, u32, u16)> = explicit_old
-                        .into_iter()
-                        .map(|(r, c, old_sid)| (c, r, map_id(&mut ctx.wb.styles, old_sid)))
-                        .collect();
-                    grouped.sort_unstable_by_key(|&(c, r, _)| (c, r));
-                    let sh = ctx.wb.sheet_mut(si);
-                    let mut idx = 0usize;
-                    while idx < grouped.len() {
-                        let (col, r_start, new_sid) = grouped[idx];
-                        let mut r_end = r_start;
-                        idx += 1;
-                        while idx < grouped.len()
-                            && grouped[idx].0 == col
-                            && grouped[idx].2 == new_sid
-                            && grouped[idx].1 == r_end + 1
-                        {
-                            r_end = grouped[idx].1;
-                            idx += 1;
-                        }
-                        if r_end > r_start {
-                            sh.set_style_rect(r_start, col, r_end, col, new_sid);
-                        } else {
-                            sh.set_style(r_start, col, new_sid);
-                        }
-                    }
-                }
+            let mut cache = sheetcore::model::StyleRemapCache::new(&ctx.wb.styles);
+            for &rect in &rects {
+                ctx.wb.remap_sheet_style_rect_cached(si, rect, &mut cache, &mut f);
             }
             let focus = (si, ctx.sel.0, ctx.sel.1);
             let recalc = if ctx.wb.precision_as_displayed {
@@ -766,10 +976,9 @@ pub(crate) fn apply_style<F: Fn(&mut sheetcore::style::CellStyle)>(
         host.commit_cow_batch_tx("设置格式", si, &before_sheet, focus, recalc, false);
         let undo_id = host.ctx_mut().undo.top_undo_id();
         host.audit_note_style_rects("设置格式", si, &rects, undo_id);
-        std::thread::spawn(move || drop(before_sheet));
-        return;
+        return true;
     }
-    apply_style_xy(host, move |st, _r, _c| f(st));
+    apply_style_xy(host, move |st, _r, _c| f(st))
 }
 
 /// 同上，但闭包能拿到格子坐标（画边框要用）。
@@ -798,92 +1007,29 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
             "工作表受保护：选区含锁定单元格，且未授予「设置单元格格式」权限".into();
         return false;
     }
-    let rects = host.visible_rects_for_filter(&sel_rects);
+    let mut rects = host.visible_rects_for_filter(&sel_rects);
+    {
+        let ctx = host.ctx_mut();
+        clamp_unbounded_row_tails(ctx.wb.sheet(ctx.sheet_idx), &mut rects);
+    }
     if rects.is_empty() {
         return false;
     }
-    let is_axis_rect = |(r1, c1, r2, c2): (u32, u32, u32, u32)| {
-        (r1 == 0 && r2 >= 1_000_000) || (c1 == 0 && c2 >= 16_000)
-    };
     if rects.iter().any(|&rc| is_axis_rect(rc)) {
         if host.should_queue_rejoin_outbox() {
             *host.ctx_mut().status = "与宿主的连接已中断，整行或整列格式需要在重连后设置".into();
             return false;
         }
-        let (si, sparse_keys, full_sheet, mut full_cols, mut full_rows) = {
-            let ctx = host.ctx_mut();
-            let si = ctx.sheet_idx;
-            let mut sparse_keys: Vec<(u32, u32)> = Vec::new();
-            let mut full_sheet = false;
-            let mut full_cols: Vec<(u32, u32)> = Vec::new();
-            let mut full_rows: Vec<(u32, u32)> = Vec::new();
-            {
-                let sh = ctx.wb.sheet(si);
-                let mut set = BTreeSet::new();
-                for &(r1, c1, r2, c2) in &rects {
-                    if r1 == 0 && r2 >= 1_000_000 && c1 == 0 && c2 >= 16_000 {
-                        full_sheet = true;
-                        for k in sh.styles.keys() {
-                            set.insert((k.row, k.col));
-                        }
-                    } else if r1 == 0 && r2 >= 1_000_000 {
-                        full_cols.push((c1, c2));
-                        for k in sh.styles.keys() {
-                            if k.col >= c1 && k.col <= c2 {
-                                set.insert((k.row, k.col));
-                            }
-                        }
-                    } else if c1 == 0 && c2 >= 16_000 {
-                        full_rows.push((r1, r2));
-                        for k in sh.styles.keys() {
-                            if k.row >= r1 && k.row <= r2 {
-                                set.insert((k.row, k.col));
-                            }
-                        }
-                    } else if (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64 <= 200_000 {
-                        for k in sheetcore::undo::rect_keys(r1, c1, r2, c2) {
-                            set.insert(k);
-                        }
-                    }
-                }
-                sparse_keys.extend(set);
-            }
-            (si, sparse_keys, full_sheet, full_cols, full_rows)
-        };
-        // 整行/整列/全表样式会修改默认样式格：必须按整个轴向矩形做编辑租约预检，
-        // 避免只查 `sh.styles.keys()` 时漏掉未显式设过样式但正被他人持锁的单元格。
-        {
-            let mut axis_rects: Vec<(u32, u32, u32, u32)> = Vec::new();
-            if full_sheet {
-                axis_rects.push((
-                    0,
-                    0,
-                    sheetcore::sync::MAX_ROWS - 1,
-                    sheetcore::sync::MAX_COLS - 1,
-                ));
-            } else {
-                for &(c1, c2) in &full_cols {
-                    axis_rects.push((0, c1, sheetcore::sync::MAX_ROWS - 1, c2));
-                }
-                for &(r1, r2) in &full_rows {
-                    axis_rects.push((r1, 0, r2, sheetcore::sync::MAX_COLS - 1));
-                }
-            }
-            for rect in axis_rects {
-                if let Some((holder, lr, lc)) = host.lock_conflict_rect(si, rect) {
-                    *host.ctx_mut().status = format!(
-                        "{holder} 正在编辑 {}，不能设置格式",
-                        sheetcore::cell_name(lr, lc)
-                    );
-                    return false;
-                }
-            }
-        }
-        if !host.write_preflight_on_op(
+        let si = host.ctx_mut().sheet_idx;
+        let (full_sheet, full_cols, full_rows, other_rects) = classify_axis_rects(&rects);
+        if !axis_lock_and_preflight(
+            host,
             si,
-            &sparse_keys,
-            "设置格式",
-            Some(sheetcore::protection::ProtOp::FormatCells),
+            &rects,
+            full_sheet,
+            &full_cols,
+            &full_rows,
+            &other_rects,
         ) {
             return false;
         }
@@ -935,60 +1081,32 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
                         return false;
                     }
                 }
-                let before_axis = protect_rows.then(|| ctx.wb.sheet(si).clone());
+                let before_sheet = ctx.wb.sheet(si).clone();
                 let preserve_bits = protected.is_some();
+                let applied = ctx.wb.apply_axis_style_xy_to_sheet(
+                    si,
+                    full_sheet,
+                    &full_cols,
+                    &full_rows,
+                    &other_rects,
+                    preserve_bits,
+                    protect_rows,
+                    has_net,
+                    &f,
+                );
                 let mut intersections = protected_axis::ProtectedRowIntersections::default();
-                let txn = sheetcore::undo::capture(ctx.wb.sheet(si), si, &sparse_keys);
-                let mut axis_patch = sheetcore::sync::AxisStylePatch::default();
-                let mut sparse_wire: Vec<(u32, u32, sheetcore::style::CellStyle)> =
-                    Vec::with_capacity(sparse_keys.len());
-                if full_sheet {
-                    full_rows = ctx
-                        .wb
-                        .sheet(si)
-                        .row_styles
-                        .keys()
-                        .map(|&r| (r, r))
-                        .collect();
-                    full_cols = vec![(0, sheetcore::sync::MAX_COLS - 1)];
-                }
-                let format = |style: &mut sheetcore::style::CellStyle, r, c| {
-                    let bits = (style.locked, style.hidden);
-                    f(style, r, c);
-                    if preserve_bits {
-                        (style.locked, style.hidden) = bits;
-                    }
-                };
-                for (r1, r2) in full_rows {
-                    for r in r1..=r2 {
-                        let old = ctx.wb.sheet(si).row_styles.get(&r).copied().unwrap_or(0);
-                        let mut st = ctx.wb.styles.get(old).clone();
-                        format(&mut st, r, 0);
-                        let id = ctx.wb.styles.intern_derived(old, st.clone());
-                        ctx.wb.sheet_mut(si).set_row_style(r, id);
-                        if protect_rows {
+                if protect_rows && !applied.pending_intersections.is_empty() {
+                    if let Some(mut prev_cols) = applied.col_styles_before {
+                        ctx.wb.swap_sheet_col_styles(si, &mut prev_cols);
+                        for (r, old, id) in applied.pending_intersections {
                             intersections.preserve(ctx.wb, si, r, old, id);
                         }
-                        axis_patch.rows.push((r, (id != 0).then_some(st)));
+                        ctx.wb.swap_sheet_col_styles(si, &mut prev_cols);
+                    } else {
+                        for (r, old, id) in applied.pending_intersections {
+                            intersections.preserve(ctx.wb, si, r, old, id);
+                        }
                     }
-                }
-                for (c1, c2) in full_cols {
-                    for c in c1..=c2 {
-                        let old = ctx.wb.sheet(si).col_styles.get(&c).copied().unwrap_or(0);
-                        let mut st = ctx.wb.styles.get(old).clone();
-                        format(&mut st, 0, c);
-                        let id = ctx.wb.styles.intern_derived(old, st.clone());
-                        ctx.wb.sheet_mut(si).set_col_style(c, id);
-                        axis_patch.cols.push((c, (id != 0).then_some(st)));
-                    }
-                }
-                for &(r, c) in &sparse_keys {
-                    let old = ctx.wb.sheet(si).style_of(r, c);
-                    let mut st = ctx.wb.styles.get(old).clone();
-                    format(&mut st, r, c);
-                    let id = ctx.wb.styles.intern_derived(old, st.clone());
-                    ctx.wb.sheet_mut(si).set_style(r, c, id);
-                    sparse_wire.push((r, c, st));
                 }
                 let corrected = !intersections.is_empty();
                 let wire_intersections = if has_net {
@@ -997,69 +1115,53 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
                     Vec::new()
                 };
                 let focus = (si, ctx.sel.0, ctx.sel.1);
+                let recalc = if ctx.wb.precision_as_displayed {
+                    sheetcore::tx::RecalcScope::Full
+                } else {
+                    sheetcore::tx::RecalcScope::None
+                };
                 Some((
-                    before_axis,
-                    txn,
-                    axis_patch,
-                    sparse_wire,
+                    before_sheet,
+                    applied.axis_patch,
+                    applied.sparse_wire,
                     corrected,
                     wire_intersections,
                     focus,
+                    recalc,
                 ))
             }
         };
         let Some((
-            before_axis,
-            txn,
+            before_sheet,
             axis_patch,
             sparse_wire,
             corrected,
             wire_intersections,
             focus,
+            recalc,
         )) = axis_res
         else {
             return false;
         };
         if has_net {
             if !host.broadcast_local_axis_styles(si, axis_patch, wire_intersections) {
-                if let Some(before) = before_axis {
-                    let ctx = host.ctx_mut();
-                    ctx.wb.sheets[si] = before;
-                    *ctx.status = "所选行或列中有其他人正在编辑，格式修改已撤回".into();
-                    return false;
-                }
+                let ctx = host.ctx_mut();
+                ctx.wb.sheets[si] = before_sheet;
+                *ctx.status = "所选行或列中有其他人正在编辑，格式修改已撤回".into();
+                return false;
             }
             if !sparse_wire.is_empty() {
                 host.broadcast_net_style(si, sparse_wire);
             }
         }
-        if let (true, Some(before)) = (corrected, before_axis) {
-            host.commit_cow_batch_tx(
-                protected_axis::UNDO_LABEL,
-                si,
-                &before,
-                focus,
-                sheetcore::tx::RecalcScope::None,
-                false,
-            );
+        let label = if corrected {
+            protected_axis::UNDO_LABEL
         } else {
-            let deltas = {
-                let ctx = host.ctx_mut();
-                sheetcore::undo::finish(txn, ctx.wb.sheet(si))
-            };
-            host.record_deltas("设置格式", deltas);
-        }
-        if host.ctx_mut().wb.precision_as_displayed {
-            host.recalc_all_and_deps_adaptive();
-        }
-        if sparse_keys.is_empty() {
-            let undo_id = host.ctx_mut().undo.top_undo_id();
-            host.audit_note_style_rects("设置整行/整列格式", si, &rects, undo_id);
-        }
-        {
-            let ctx = host.ctx_mut();
-            ctx.wb.dirty = true;
-            *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+            "设置格式"
+        };
+        let committed = host.commit_cow_batch_tx(label, si, &before_sheet, focus, recalc, false);
+        if let Some(undo_id) = committed {
+            host.audit_note_style_rects("设置整行/整列格式", si, &rects, Some(undo_id));
         }
         return true;
     }
@@ -2897,5 +2999,325 @@ mod tests {
 
         clear_selection(&mut host);
         assert_eq!(host.clear_calls, 1);
+    }
+
+    fn test_app() -> crate::SheetApp {
+        let mut app = crate::SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app
+    }
+
+    #[test]
+    fn axis_style_undo_redo_reverts_whole_col_row_and_select_all_empty_and_populated() {
+        let _env = crate::test_env::TestEnv::new("axis-style-undo-redo");
+        let mut app = test_app();
+
+        // Seed a prior unrelated value edit so we prove axis undo never pops a prior edit.
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        app.begin_edit(Some("123".into()));
+        app.commit_edit(None);
+        assert_eq!(app.wb.sheet(0).value(0, 0), sheetcore::Value::Number(123.0));
+        assert_eq!(app.undo.depth(), (1, 0));
+
+        // 1) 0 explicit styled cells: whole-col C bold -> undo -> redo
+        app.sel = (0, 2);
+        app.sel_end = (1_048_575, 2);
+        app.apply_style(|s| s.bold = true);
+        assert_eq!(app.undo.depth(), (2, 0));
+        assert!(app.wb.sheet(0).col_styles.contains_key(&2));
+        assert!(app.wb.styles.get(app.wb.sheet(0).style_of(500_000, 2)).bold);
+        assert!(app.apply_undo(false));
+        assert!(app.wb.sheet(0).col_styles.is_empty());
+        assert!(!app.wb.styles.get(app.wb.sheet(0).style_of(500_000, 2)).bold);
+        assert_eq!(
+            app.wb.sheet(0).value(0, 0),
+            sheetcore::Value::Number(123.0),
+            "undoing whole-col style must not undo prior A1 edit"
+        );
+        assert!(app.apply_undo(true));
+        assert!(app.wb.sheet(0).col_styles.contains_key(&2));
+        assert!(app.wb.styles.get(app.wb.sheet(0).style_of(500_000, 2)).bold);
+
+        // 2) Whole-row 5 italic -> undo -> redo
+        app.sel = (5, 0);
+        app.sel_end = (5, 16_383);
+        app.apply_style(|s| s.italic = true);
+        assert!(app.wb.sheet(0).row_styles.contains_key(&5));
+        assert!(app.apply_undo(false));
+        assert!(!app.wb.sheet(0).row_styles.contains_key(&5));
+        assert!(app.apply_undo(true));
+        assert!(app.wb.sheet(0).row_styles.contains_key(&5));
+
+        // 3) Select-all fill -> undo -> redo (with existing col_styles, row_styles, and explicit styles)
+        let red_id = app.wb.styles.intern(sheetcore::style::CellStyle {
+            fill: Some([255, 0, 0]),
+            ..Default::default()
+        });
+        app.wb.sheet_mut(0).set_style_rect(0, 0, 511, 0, red_id); // Uniform pages
+        app.wb.sheet_mut(0).set_style(10, 3, red_id); // Sparse page
+        let snap_before_all = app.wb.sheet(0).clone();
+
+        app.sel = (0, 0);
+        app.sel_end = (1_048_575, 16_383);
+        app.apply_style(|s| s.underline = true);
+        assert!(app.wb.styles.get(app.wb.sheet(0).style_of(10, 3)).underline);
+        assert!(app.wb.styles.get(app.wb.sheet(0).style_of(300, 0)).underline);
+        assert!(app.wb.styles.get(app.wb.sheet(0).style_of(500_000, 900)).underline);
+        assert!(app.wb.styles.get(app.wb.sheet(0).style_of(5, 900)).underline);
+
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.sheet(0).row_styles, snap_before_all.row_styles);
+        assert_eq!(app.wb.sheet(0).col_styles, snap_before_all.col_styles);
+        assert_eq!(app.wb.sheet(0).styles, snap_before_all.styles);
+        assert!(!app.wb.styles.get(app.wb.sheet(0).style_of(500_000, 900)).underline);
+
+        assert!(app.apply_undo(true));
+        assert!(app.wb.styles.get(app.wb.sheet(0).style_of(10, 3)).underline);
+        assert!(app.wb.styles.get(app.wb.sheet(0).style_of(500_000, 900)).underline);
+
+        // 4) Direct apply_style_xy on whole-col also undoes col_styles cleanly
+        app.sel = (0, 4);
+        app.sel_end = (1_048_575, 4);
+        assert!(app.apply_style_xy(|s, _, _| s.strikethrough = true));
+        assert!(app.wb.styles.get(app.wb.sheet(0).style_of(100, 4)).strikethrough);
+        assert!(app.apply_undo(false));
+        assert!(!app.wb.styles.get(app.wb.sheet(0).style_of(100, 4)).strikethrough);
+    }
+
+    #[test]
+    fn filtered_sheet_select_all_and_whole_col_do_not_explode_row_styles_or_break_insert_rows() {
+        let _env = crate::test_env::TestEnv::new("filtered-select-all-no-overflow");
+        let mut app = test_app();
+        {
+            let sh = app.wb.sheet_mut(0);
+            for r in 0..=40u32 {
+                sh.set(
+                    r,
+                    0,
+                    sheetcore::Cell {
+                        value: sheetcore::Value::Number(f64::from(r)),
+                        formula: None,
+                    },
+                );
+            }
+            // Hide rows 1..=30 via AutoFilter (leaving header row 0 and rows 31..=40 visible).
+            sh.hidden_rows.insert_range(1, 30);
+        }
+
+        // Ctrl+A bold on filtered sheet
+        app.sel = (0, 0);
+        app.sel_end = (1_048_575, 16_383);
+        app.apply_style(|s| s.bold = true);
+
+        {
+            let sh = app.wb.sheet(0);
+            assert!(
+                sh.row_styles.len() <= 20,
+                "filtered Ctrl+A must not materialize 1M row_styles, got {}",
+                sh.row_styles.len()
+            );
+            assert!(
+                !sh.row_styles.contains_key(&1_048_575),
+                "filtered Ctrl+A must never pollute row 1_048_575"
+            );
+            assert!(app.wb.styles.get(sh.style_of(0, 0)).bold, "header row 0 must be bold");
+            assert!(app.wb.styles.get(sh.style_of(35, 0)).bold, "visible row 35 must be bold");
+            assert!(
+                !app.wb.styles.get(sh.style_of(10, 0)).bold,
+                "filter-hidden row 10 must remain untouched"
+            );
+            assert!(
+                !app.wb.styles.get(sh.style_of(30, 0)).bold,
+                "filter-hidden row 30 must remain untouched"
+            );
+        }
+
+        // Subsequent InsertRows must succeed without CellShiftConflict::Overflow!
+        app.status.clear();
+        app.structural(sheetcore::structural::Structural::InsertRows { at: 1, n: 1 });
+        assert!(
+            !app.status.contains("溢出") && !app.status.contains("越界") && !app.status.contains("最后一行"),
+            "InsertRows after filtered Ctrl+A must not overflow, status={}",
+            app.status
+        );
+        assert_eq!(app.wb.sheet(0).value(2, 0), sheetcore::Value::Number(1.0));
+
+        // Undo InsertRows, then undo filtered Ctrl+A bold -> row_styles reverts cleanly.
+        assert!(app.apply_undo(false));
+        assert!(app.apply_undo(false));
+        assert!(app.wb.sheet(0).row_styles.is_empty());
+        assert!(!app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).bold);
+
+        // Also test whole-column C on filtered sheet -> must not pollute row 1_048_575 in `styles`.
+        app.sel = (0, 2);
+        app.sel_end = (1_048_575, 2);
+        app.apply_style(|s| s.italic = true);
+        {
+            let sh = app.wb.sheet(0);
+            assert!(app.wb.styles.get(sh.style_of(0, 2)).italic);
+            assert!(app.wb.styles.get(sh.style_of(35, 2)).italic);
+            assert!(!app.wb.styles.get(sh.style_of(10, 2)).italic);
+            assert!(sh.explicit_style_of(1_048_575, 2).is_none());
+        }
+        app.status.clear();
+        app.structural(sheetcore::structural::Structural::InsertRows { at: 1, n: 1 });
+        assert_eq!(app.wb.sheet(0).value(2, 0), sheetcore::Value::Number(1.0));
+    }
+
+    #[test]
+    fn pure_style_undo_skips_recalc_and_preserves_deps_unless_precision_as_displayed() {
+        let _env = crate::test_env::TestEnv::new("pure-style-undo-no-recalc");
+        let mut app = test_app();
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(
+                0,
+                0,
+                sheetcore::Cell {
+                    value: sheetcore::Value::Empty,
+                    formula: Some("=1+0.234".into()),
+                },
+            );
+            sh.set(
+                0,
+                1,
+                sheetcore::Cell {
+                    value: sheetcore::Value::Empty,
+                    formula: Some("=A1*2".into()),
+                },
+            );
+        }
+        app.recalc_all_and_deps_adaptive();
+        assert!(app.doc.calc.deps_built);
+        match app.wb.sheet(0).value(0, 1) {
+            sheetcore::Value::Number(n) => assert!((n - 2.468).abs() < 1e-9, "got {n}"),
+            other => panic!("expected Number(2.468), got {other:?}"),
+        }
+
+        // Plant a sentinel cache on B1; any recalc of A1/B1 would overwrite 999.0 back to 2.468.
+        app.wb.sheet_mut(0).set(
+            0,
+            1,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(999.0),
+                formula: Some("=A1*2".into()),
+            },
+        );
+        assert!(!app.wb.precision_as_displayed);
+
+        // 1) Small single-cell Action style edit -> undo & redo must NOT recalc or wipe deps.
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        app.apply_style(|s| s.bold = true);
+        assert!(app.apply_undo(false));
+        assert!(app.doc.calc.deps_built);
+        assert!(app.doc.calc.bg_recalc_rx.is_none());
+        assert!(!app.tasks.recalc_pending());
+        assert_eq!(app.wb.sheet(0).value(0, 1), sheetcore::Value::Number(999.0));
+        assert!(app.apply_undo(true));
+        assert!(app.doc.calc.deps_built);
+        assert_eq!(app.wb.sheet(0).value(0, 1), sheetcore::Value::Number(999.0));
+
+        // 2) Large rect CoW style edit (>1024 cells covering A1:B600) -> undo & redo skip recalc.
+        app.sel = (0, 0);
+        app.sel_end = (599, 1);
+        app.apply_style(|s| s.italic = true);
+        assert!(app.apply_undo(false));
+        assert!(app.doc.calc.deps_built);
+        assert!(app.doc.calc.bg_recalc_rx.is_none());
+        assert!(!app.tasks.recalc_pending());
+        assert_eq!(app.wb.sheet(0).value(0, 1), sheetcore::Value::Number(999.0));
+        assert!(app.apply_undo(true));
+        assert_eq!(app.wb.sheet(0).value(0, 1), sheetcore::Value::Number(999.0));
+
+        // 3) Select-all axis CoW style edit -> undo & redo skip recalc.
+        app.sel = (0, 0);
+        app.sel_end = (1_048_575, 16_383);
+        app.apply_style(|s| s.underline = true);
+        assert!(app.apply_undo(false));
+        assert!(app.doc.calc.deps_built);
+        assert!(app.doc.calc.bg_recalc_rx.is_none());
+        assert!(!app.tasks.recalc_pending());
+        assert_eq!(app.wb.sheet(0).value(0, 1), sheetcore::Value::Number(999.0));
+
+        // 4) With `precision_as_displayed = true`, undoing number-format edit MUST recalculate
+        //    across both Action and CowBatchAction (large rect + select-all axis)!
+        app.wb.precision_as_displayed = true;
+
+        // 4a) Single-cell Action
+        app.sel = (0, 0);
+        app.sel_end = (0, 0);
+        app.apply_style(|s| s.format = "0".into());
+        assert_eq!(app.wb.sheet(0).value(0, 1), sheetcore::Value::Number(2.0));
+        assert!(app.apply_undo(false), "Action undo failed: {}", app.status);
+        match app.wb.sheet(0).value(0, 1) {
+            sheetcore::Value::Number(n) => assert!(
+                (n - 2.468).abs() < 1e-9,
+                "precision_as_displayed Action style undo must recalculate, got {n}"
+            ),
+            other => panic!("expected Number(2.468), got {other:?}"),
+        }
+
+        // 4b) Large rect CowBatchAction
+        app.sel = (0, 0);
+        app.sel_end = (599, 1);
+        app.apply_style(|s| s.format = "0".into());
+        assert_eq!(app.wb.sheet(0).value(0, 1), sheetcore::Value::Number(2.0));
+        assert!(app.apply_undo(false), "CowBatch rect undo failed: {}", app.status);
+        match app.wb.sheet(0).value(0, 1) {
+            sheetcore::Value::Number(n) => assert!(
+                (n - 2.468).abs() < 1e-9,
+                "precision_as_displayed CowBatch rect style undo must recalculate, got {n}"
+            ),
+            other => panic!("expected Number(2.468), got {other:?}"),
+        }
+
+        // 4c) Select-all axis CowBatchAction
+        app.sel = (0, 0);
+        app.sel_end = (1_048_575, 16_383);
+        app.apply_style(|s| s.format = "0".into());
+        assert_eq!(app.wb.sheet(0).value(0, 1), sheetcore::Value::Number(2.0));
+        assert!(app.apply_undo(false), "CowBatch axis undo failed: {}", app.status);
+        match app.wb.sheet(0).value(0, 1) {
+            sheetcore::Value::Number(n) => assert!(
+                (n - 2.468).abs() < 1e-9,
+                "precision_as_displayed CowBatch axis style undo must recalculate, got {n}"
+            ),
+            other => panic!("expected Number(2.468), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fast_axis_apply_style_preserves_protected_axis_intersections_and_undo() {
+        let _env = crate::test_env::TestEnv::new("fast-axis-protected-intersections");
+        let mut app = test_app();
+        let unlocked = app.wb.styles.intern(sheetcore::style::CellStyle {
+            locked: false,
+            hidden: true,
+            ..Default::default()
+        });
+        app.wb.sheet_mut(0).set_col_style(1, unlocked);
+        let mut prot = sheetcore::protection::SheetProtection::new_with_password("pw");
+        prot.perms.format_cells = true;
+        prot.perms.format_rows = true;
+        app.wb.sheet_mut(0).protection = Some(prot);
+
+        app.sel = (12, 0);
+        app.sel_end = (12, sheetcore::sync::MAX_COLS - 1);
+        app.apply_style(|s| s.bold = true);
+
+        assert_eq!(app.undo.undo_label(), Some(protected_axis::UNDO_LABEL));
+        let st_12_1 = app.wb.styles.get(app.wb.sheet(0).style_of(12, 1));
+        assert!(st_12_1.bold && !st_12_1.locked && st_12_1.hidden);
+        let st_12_0 = app.wb.styles.get(app.wb.sheet(0).style_of(12, 0));
+        assert!(st_12_0.bold && st_12_0.locked && !st_12_0.hidden);
+
+        assert!(app.apply_undo(false));
+        assert!(app.wb.sheet(0).row_styles.get(&12).is_none());
+        assert!(app.wb.sheet(0).explicit_style_of(12, 1).is_none());
+        let st_12_1_after = app.wb.styles.get(app.wb.sheet(0).style_of(12, 1));
+        assert!(!st_12_1_after.bold && !st_12_1_after.locked && st_12_1_after.hidden);
     }
 }
