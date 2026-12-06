@@ -8997,7 +8997,48 @@ impl SheetApp {
     }
 
     pub(crate) fn selection_has_comment(&self) -> bool {
-        !self.comment_keys_in_sel().is_empty()
+        let sh = self.wb.sheet(self.sheet_idx);
+        if sh.notes.is_empty() && sh.threads.is_empty() {
+            return false;
+        }
+        let primary = self.sel_rect();
+        let extra = &self.doc.view.extra_sel;
+        if extra.is_empty() && primary.0 == primary.2 && primary.1 == primary.3 {
+            let direct = sheetcore::model::CellRef::new(primary.0, primary.1);
+            if sh.notes.contains_key(&direct) || sh.threads.contains_key(&direct) {
+                return true;
+            }
+            if let Some((mr1, mc1, _, _)) = self.merge_at_fast(primary.0, primary.1) {
+                let anchor = sheetcore::model::CellRef::new(mr1, mc1);
+                return sh.notes.contains_key(&anchor) || sh.threads.contains_key(&anchor);
+            }
+            return false;
+        }
+        let rect_contains = |r: u32, c: u32| {
+            extra
+                .iter()
+                .copied()
+                .chain(std::iter::once(primary))
+                .any(|(r1, c1, r2, c2)| r >= r1 && r <= r2 && c >= c1 && c <= c2)
+        };
+        let rect_overlaps = |mr1: u32, mc1: u32, mr2: u32, mc2: u32| {
+            extra
+                .iter()
+                .copied()
+                .chain(std::iter::once(primary))
+                .any(|(r1, c1, r2, c2)| mr1 <= r2 && mr2 >= r1 && mc1 <= c2 && mc2 >= c1)
+        };
+        sh.notes.keys().chain(sh.threads.keys()).any(|&k| {
+            if rect_contains(k.row, k.col) {
+                return true;
+            }
+            if let Some((mr1, mc1, mr2, mc2)) = self.merge_at_fast(k.row, k.col) {
+                if (k.row, k.col) == (mr1, mc1) {
+                    return rect_overlaps(mr1, mc1, mr2, mc2);
+                }
+            }
+            false
+        })
     }
 
     pub(crate) fn merge_at_fast(&self, r: u32, c: u32) -> Option<(u32, u32, u32, u32)> {

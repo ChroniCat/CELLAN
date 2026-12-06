@@ -1134,14 +1134,26 @@ mod dv_tests {
 // 冻结窗格
 // ---------------------------------------------------------------------------
 
-fn freeze_root_prefix(xml: &str) -> &str {
-    let trimmed = xml.trim_start_matches('\u{feff}').trim_start();
-    let after_decl = if let Some(rest) = trimmed.strip_prefix("<?xml") {
-        rest.find("?>").map_or(trimmed, |i| rest[i + 2..].trim_start())
-    } else {
-        trimmed
-    };
-    let Some(rest) = after_decl.strip_prefix('<') else {
+fn worksheet_root_prefix(xml: &str) -> &str {
+    let mut s = xml.trim_start_matches('\u{feff}').trim_start();
+    loop {
+        if let Some(rest) = s.strip_prefix("<?") {
+            if let Some(end) = rest.find("?>") {
+                s = rest[end + 2..].trim_start();
+                continue;
+            }
+            return "";
+        }
+        if let Some(rest) = s.strip_prefix("<!--") {
+            if let Some(end) = rest.find("-->") {
+                s = rest[end + 3..].trim_start();
+                continue;
+            }
+            return "";
+        }
+        break;
+    }
+    let Some(rest) = s.strip_prefix('<') else {
         return "";
     };
     let name_end = rest
@@ -1157,7 +1169,7 @@ fn freeze_root_prefix(xml: &str) -> &str {
 
 /// 写入/清除 <pane>：没有就建成 <sheetView>…</sheetView>，有就先删掉旧的（支持 `<x:worksheet>` 前缀）
 pub fn set_freeze_xml(xml: &str, freeze: Option<(u32, u32)>) -> String {
-    let pfx = freeze_root_prefix(xml);
+    let pfx = worksheet_root_prefix(xml);
     let pane_open = format!("<{pfx}pane");
     let pane_close = format!("</{pfx}pane>");
     // 先去掉已有的 pane
@@ -1486,48 +1498,257 @@ pub fn auto_filter_xml_with_dxfs(
     out
 }
 
+fn find_exact_open_tag(haystack: &str, open_tag: &str) -> Option<usize> {
+    let bytes = haystack.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = haystack[from..].find(open_tag) {
+        let pos = from + rel;
+        let end = pos + open_tag.len();
+        if matches!(
+            bytes.get(end).copied(),
+            Some(b' ' | b'>' | b'/' | b'\t' | b'\r' | b'\n')
+        ) {
+            return Some(pos);
+        }
+        from = end;
+    }
+    None
+}
+
+fn find_open_tag_any_prefix(haystack: &str, local: &str) -> Option<(usize, usize)> {
+    let bytes = haystack.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = haystack[from..].find(local) {
+        let name_start = from + rel;
+        let name_end = name_start + local.len();
+        let after_ok = matches!(
+            bytes.get(name_end).copied(),
+            Some(b' ' | b'>' | b'/' | b'\t' | b'\r' | b'\n')
+        );
+        if after_ok && name_start > 0 {
+            if bytes[name_start - 1] == b'<' {
+                return Some((name_start - 1, name_end));
+            }
+            if bytes[name_start - 1] == b':' {
+                let mut p = name_start - 1;
+                while p > 0 {
+                    let b = bytes[p - 1];
+                    if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.') {
+                        p -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                if p < name_start - 1 && p > 0 && bytes[p - 1] == b'<' {
+                    return Some((p - 1, name_end));
+                }
+            }
+        }
+        from = name_end;
+    }
+    None
+}
+
+fn find_sheet_data_end(xml: &str, pfx: &str) -> usize {
+    if !pfx.is_empty() {
+        let close = format!("</{pfx}sheetData>");
+        if let Some(i) = xml.find(&close) {
+            return i + close.len();
+        }
+        let open = format!("<{pfx}sheetData");
+        if let Some(i) = find_exact_open_tag(xml, &open) {
+            if let Some(gt) = xml[i..].find('>') {
+                if xml[i..i + gt].ends_with('/') {
+                    return i + gt + 1;
+                }
+            }
+        }
+    }
+    if let Some(i) = xml.find("</sheetData>") {
+        return i + "</sheetData>".len();
+    }
+    if let Some(i) = find_exact_open_tag(xml, "<sheetData") {
+        if let Some(gt) = xml[i..].find('>') {
+            if xml[i..i + gt].ends_with('/') {
+                return i + gt + 1;
+            }
+        }
+    }
+    0
+}
+
+fn apply_xml_prefix(fragment: &str, pfx: &str) -> String {
+    if pfx.is_empty() || fragment.is_empty() {
+        return fragment.to_owned();
+    }
+    if let Some(gt) = fragment.find('>') {
+        let root_open = &fragment[..gt];
+        if root_open.contains(" xmlns=")
+            || root_open.contains("\txmlns=")
+            || root_open.contains("\nxmlns=")
+            || root_open.contains("\rxmlns=")
+        {
+            return fragment.to_owned();
+        }
+    }
+    let bytes = fragment.as_bytes();
+    let mut out = String::with_capacity(fragment.len() + pfx.len() * 8);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if fragment[i..].starts_with("<!--") {
+                if let Some(end) = fragment[i + 4..].find("-->") {
+                    let next = i + 4 + end + 3;
+                    out.push_str(&fragment[i..next]);
+                    i = next;
+                    continue;
+                }
+            } else if fragment[i..].starts_with("<![CDATA[") {
+                if let Some(end) = fragment[i + 9..].find("]]>") {
+                    let next = i + 9 + end + 3;
+                    out.push_str(&fragment[i..next]);
+                    i = next;
+                    continue;
+                }
+            } else if bytes.get(i + 1).is_some_and(|&b| b == b'?' || b == b'!') {
+                if let Some(end) = fragment[i..].find('>') {
+                    let next = i + end + 1;
+                    out.push_str(&fragment[i..next]);
+                    i = next;
+                    continue;
+                }
+            }
+            let is_close = bytes.get(i + 1) == Some(&b'/');
+            let name_start = i + if is_close { 2 } else { 1 };
+            if name_start < bytes.len()
+                && (bytes[name_start].is_ascii_alphabetic() || bytes[name_start] == b'_')
+            {
+                let mut name_end = name_start;
+                while name_end < bytes.len()
+                    && !bytes[name_end].is_ascii_whitespace()
+                    && bytes[name_end] != b'>'
+                    && bytes[name_end] != b'/'
+                {
+                    name_end += 1;
+                }
+                let qname = &fragment[name_start..name_end];
+                out.push_str(&fragment[i..name_start]);
+                if !qname.contains(':') {
+                    out.push_str(pfx);
+                }
+                out.push_str(qname);
+                i = name_end;
+                continue;
+            }
+        }
+        let next_lt = fragment[i + 1..]
+            .find('<')
+            .map_or(bytes.len(), |rel| i + 1 + rel);
+        out.push_str(&fragment[i..next_lt]);
+        i = next_lt;
+    }
+    out
+}
+
 pub fn strip_auto_filter(xml: &str) -> String {
     let mut out = String::with_capacity(xml.len());
     let mut rest = xml;
-    while let Some(i) = rest.find("<autoFilter") {
-        out.push_str(&rest[..i]);
-        if let Some(e) = rest[i..].find("</autoFilter>") {
-            rest = &rest[i + e + "</autoFilter>".len()..];
-        } else if let Some(e) = rest[i..].find("/>") {
-            rest = &rest[i + e + 2..];
-        } else {
+    while let Some((open_start, name_end)) = find_open_tag_any_prefix(rest, "autoFilter") {
+        let qname = &rest[open_start + 1..name_end];
+        out.push_str(&rest[..open_start]);
+        let tail = &rest[open_start..];
+        let Some(gt) = tail.find('>') else {
             rest = "";
+            break;
+        };
+        if tail[..gt].ends_with('/') {
+            rest = &tail[gt + 1..];
+        } else {
+            let close = format!("</{qname}>");
+            if let Some(e) = tail[gt + 1..].find(&close) {
+                rest = &tail[gt + 1 + e + close.len()..];
+            } else {
+                rest = "";
+            }
         }
     }
     out.push_str(rest);
     out
 }
 
-/// autoFilter 在 schema 里紧跟 sheetData（在 mergeCells 之前）
+/// autoFilter 在 schema 里紧跟 sheetData（在 sortState / mergeCells 之前），支持 `<x:worksheet>` 等命名空间前缀
 pub fn insert_auto_filter(xml: &str, af: &str) -> String {
     let xml = strip_auto_filter(xml);
     if af.is_empty() {
         return xml;
     }
-    let mut at = xml.len();
-    for a in [
-        "<phoneticPr",
-        "<mergeCells",
-        "<conditionalFormatting",
-        "<dataValidations",
-        "<hyperlinks",
-        "<pageMargins",
-        "</worksheet>",
-    ] {
-        if let Some(i) = xml.find(a) {
-            if i < at {
-                at = i;
+    let pfx = worksheet_root_prefix(&xml);
+    let af_out = apply_xml_prefix(af, pfx);
+    let search_start = find_sheet_data_end(&xml, pfx);
+    let tail = &xml[search_start..];
+    const AFTER_AUTO_FILTER: &[&str] = &[
+        "sortState",
+        "dataConsolidate",
+        "customSheetViews",
+        "mergeCells",
+        "phoneticPr",
+        "conditionalFormatting",
+        "dataValidations",
+        "hyperlinks",
+        "printOptions",
+        "pageMargins",
+        "pageSetup",
+        "headerFooter",
+        "rowBreaks",
+        "colBreaks",
+        "customProperties",
+        "cellWatches",
+        "ignoredErrors",
+        "smartTags",
+        "drawing",
+        "legacyDrawing",
+        "drawingHF",
+        "picture",
+        "oleObjects",
+        "controls",
+        "webPublishItems",
+        "tableParts",
+        "extLst",
+    ];
+    let mut rel_at = tail.len();
+    for tag in AFTER_AUTO_FILTER {
+        if !pfx.is_empty() {
+            let prefixed = format!("<{pfx}{tag}");
+            if let Some(i) = find_exact_open_tag(tail, &prefixed) {
+                if i < rel_at {
+                    rel_at = i;
+                }
+            }
+        }
+        let plain = format!("<{tag}");
+        if let Some(i) = find_exact_open_tag(tail, &plain) {
+            if i < rel_at {
+                rel_at = i;
             }
         }
     }
-    let mut out = String::with_capacity(xml.len() + af.len());
+    if !pfx.is_empty() {
+        let close_ws = format!("</{pfx}worksheet>");
+        if let Some(i) = tail.rfind(&close_ws) {
+            if i < rel_at {
+                rel_at = i;
+            }
+        }
+    }
+    if let Some(i) = tail.rfind("</worksheet>") {
+        if i < rel_at {
+            rel_at = i;
+        }
+    }
+    let at = search_start + rel_at;
+    let mut out = String::with_capacity(xml.len() + af_out.len());
     out.push_str(&xml[..at]);
-    out.push_str(af);
+    out.push_str(&af_out);
     out.push_str(&xml[at..]);
     out
 }
@@ -1786,11 +2007,13 @@ pub fn remove_filter_database(path: &Path, sheet_name: &str) -> Result<()> {
     )
 }
 
-/// 给 <row r="N"> 加/去 hidden 属性
+/// 给 <row r="N">（或 `<x:row r="N">`）加/去 hidden 属性
 pub fn set_hidden_rows(xml: &str, hidden: &std::collections::HashSet<u32>) -> String {
+    let pfx = worksheet_root_prefix(xml);
+    let row_open = format!("<{pfx}row ");
     let mut out = String::with_capacity(xml.len() + hidden.len() * 12);
     let mut rest = xml;
-    while let Some(i) = rest.find("<row ") {
+    while let Some(i) = rest.find(&row_open) {
         out.push_str(&rest[..i]);
         let tail = &rest[i..];
         let Some(gt) = tail.find('>') else {
@@ -1867,6 +2090,157 @@ mod filter_tests {
         let cleared = set_hidden_rows(&out, &HashSet::new());
         assert_eq!(cleared.matches("hidden=\"1\"").count(), 0, "{cleared}");
         assert!(cleared.contains("<row r=\"1\" spans=\"1:3\">"));
+    }
+
+    #[test]
+    fn prefixed_worksheet_inserts_replaces_and_strips_auto_filter() {
+        const SS_NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        let mut f = crate::sort_filter::Filter::new(0, 0, 9, 3);
+        let mut allow = HashSet::new();
+        allow.insert("研发".to_string());
+        f.allows.insert(1, allow);
+        f.color_filters
+            .insert(2, crate::sort_filter::ColorFilter::Fill(Some([0xFF, 0xCC, 0x00])));
+        let mut dxfs = Vec::new();
+        let af_xml = auto_filter_xml_with_dxfs(&f, &mut dxfs);
+
+        // 含前置 <x:sheetView><x:extLst/> 与后置 <x:sheetCalcPr/> + <x:mergeCells/> 的 <x:worksheet>
+        let sheet = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheetViews><x:sheetView workbookViewId="0"><x:extLst/></x:sheetView></x:sheetViews><x:sheetData><x:row r="1"><x:c r="A1"/></x:row><x:row r="2"><x:c r="A2"/></x:row></x:sheetData><x:sheetCalcPr fullCalcOnLoad="1"/><x:mergeCells count="1"><x:mergeCell ref="A1:B1"/></x:mergeCells><x:pageMargins left="0.7"/></x:worksheet>"#;
+
+        let out = insert_auto_filter(sheet, &af_xml);
+        let doc = roxmltree::Document::parse(&out).expect("带 x: 前缀插入 autoFilter 后必须是良构 XML");
+        assert_eq!(doc.root_element().tag_name().name(), "worksheet");
+        let sd_end = out.find("</x:sheetData>").unwrap();
+        let af_pos = out.find("<x:autoFilter ").expect("应自动补齐 x: 前缀");
+        let mc_pos = out.find("<x:mergeCells").unwrap();
+        let ws_end = out.find("</x:worksheet>").unwrap();
+        assert!(sd_end < af_pos && af_pos < mc_pos && mc_pos < ws_end, "{out}");
+
+        // 确认 autoFilter 及所有 SpreadsheetML 子元素都处于正确的命名空间，cln 扩展属性保留完整
+        let af_node = doc
+            .root_element()
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "autoFilter")
+            .expect("worksheet 直接子节点必须包含 autoFilter");
+        assert_eq!(af_node.tag_name().namespace(), Some(SS_NS));
+        for desc in af_node.descendants().filter(|n| n.is_element()) {
+            assert_eq!(
+                desc.tag_name().namespace(),
+                Some(SS_NS),
+                "子元素 {:?} 必须绑定 SpreadsheetML 命名空间",
+                desc.tag_name()
+            );
+        }
+
+        // 再次插入新筛选：旧的 <x:autoFilter>...</x:autoFilter> 必须被替换而非重复叠加
+        let f2 = crate::sort_filter::Filter::new(0, 0, 5, 1);
+        let af_xml2 = auto_filter_xml(&f2);
+        let replaced = insert_auto_filter(&out, &af_xml2);
+        let doc2 = roxmltree::Document::parse(&replaced).expect("替换已有 x:autoFilter 后必须良构");
+        let af_count = doc2
+            .root_element()
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == "autoFilter")
+            .count();
+        assert_eq!(af_count, 1, "{replaced}");
+        assert!(replaced.contains("<x:autoFilter ref=\"A1:B6\">"));
+        assert!(!replaced.contains("A1:D10"));
+
+        // 替换自闭合 <x:autoFilter .../> 并彻底清除
+        let with_self_closing = r#"<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheetData/><x:autoFilter ref="A1:C3"/><x:pageMargins left="0.7"/></x:worksheet>"#;
+        let replaced_sc = insert_auto_filter(with_self_closing, &af_xml2);
+        assert!(roxmltree::Document::parse(&replaced_sc).is_ok(), "{replaced_sc}");
+        assert_eq!(replaced_sc.matches("autoFilter").count(), 2, "仅开闭一对标签: {replaced_sc}");
+        let stripped = insert_auto_filter(&replaced_sc, "");
+        assert!(!stripped.contains("autoFilter"), "{stripped}");
+        assert!(roxmltree::Document::parse(&stripped).is_ok(), "{stripped}");
+
+        // 仅含 </s:worksheet> 无其他尾标签时，仍插入在 </s:worksheet> 之前（支持任意前缀）
+        let custom_pfx = r#"<s:worksheet xmlns:s="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><s:sheetData/></s:worksheet>"#;
+        let out_s = insert_auto_filter(custom_pfx, &af_xml2);
+        assert!(roxmltree::Document::parse(&out_s).is_ok(), "{out_s}");
+        assert!(out_s.find("<s:autoFilter ").unwrap() < out_s.find("</s:worksheet>").unwrap());
+
+        // <x:row> 隐藏行开关也必须兼容前缀
+        let mut hidden = HashSet::new();
+        hidden.insert(1u32);
+        let hid_xml = set_hidden_rows(&out, &hidden);
+        assert!(hid_xml.contains("<x:row r=\"2\" hidden=\"1\">"), "{hid_xml}");
+        let unhid_xml = set_hidden_rows(&hid_xml, &HashSet::new());
+        assert!(!unhid_xml.contains("hidden=\"1\""), "{unhid_xml}");
+    }
+
+    #[test]
+    fn prefixed_xlsx_round_trip_save_with_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("prefixed_sheet.xlsx");
+
+        // 构造真实含 <x:worksheet> 前缀 XML 的最小 .xlsx 包（结构与 01_formula_engine / 02_rendering_layout 一致）
+        let mut wb = crate::model::Workbook::new_blank();
+        wb.sheets[0].set(0, 0, crate::model::Cell { value: crate::model::Value::Text("部门".into()), formula: None });
+        wb.sheets[0].set(1, 0, crate::model::Cell { value: crate::model::Value::Text("研发".into()), formula: None });
+        wb.sheets[0].set(2, 0, crate::model::Cell { value: crate::model::Value::Text("财务".into()), formula: None });
+        crate::xlsx::save_atomic(&file, &wb).unwrap();
+
+        // 把 sheet1.xml 改写为显式 x: 前缀格式（无默认 xmlns）
+        let prefixed_sheet = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheetViews><x:sheetView tabSelected="1" workbookViewId="0"/></x:sheetViews><x:sheetData><x:row r="1"><x:c r="A1" t="inlineStr"><x:is><x:t>部门</x:t></x:is></x:c></x:row><x:row r="2"><x:c r="A2" t="inlineStr"><x:is><x:t>研发</x:t></x:is></x:c></x:row><x:row r="3"><x:c r="A3" t="inlineStr"><x:is><x:t>财务</x:t></x:is></x:c></x:row></x:sheetData><x:pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/></x:worksheet>"#;
+        rewrite_zip_where(
+            &file,
+            |n| n == "xl/worksheets/sheet1.xml",
+            |_, _| prefixed_sheet.as_bytes().to_vec(),
+        )
+        .unwrap();
+
+        // 打开 -> 开启筛选并隐藏第 3 行 -> 保存（须通过保存产物完整性校验）-> 重开验真
+        let mut loaded = crate::xlsx::load(&file).unwrap();
+        let mut f = crate::sort_filter::Filter::new(0, 0, 2, 0);
+        let mut allow = HashSet::new();
+        allow.insert("研发".to_string());
+        f.allows.insert(0, allow);
+        loaded.sheets[0].filter = Some(f);
+        loaded.sheets[0].hidden_rows = [2u32].into_iter().collect();
+        loaded.sheets[0].filter_dirty = true;
+        loaded.dirty = true;
+        crate::xlsx::save_atomic(&file, &loaded).expect("带 x: 前缀工作表开启筛选后保存必须成功");
+
+        let reopened = crate::xlsx::load(&file).unwrap();
+        let rf = reopened.sheets[0].filter.as_ref().expect("重开后筛选必须保留");
+        assert_eq!(rf.range, (0, 0, 2, 0));
+        assert!(rf.allows.get(&0).is_some_and(|s| s.contains("研发")));
+        assert!(reopened.sheets[0].hidden_rows.contains(&2), "筛选隐藏行必须持久化保留");
+    }
+
+    #[test]
+    fn acceptance_prefixed_workbooks_save_after_enabling_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, sheet_idx) in [
+            ("01_formula_engine.xlsx", 4usize),
+            ("02_rendering_layout.xlsx", 20usize),
+        ] {
+            let src = std::path::Path::new(r"D:\CELLAN-acceptance").join(name);
+            if !src.exists() {
+                continue;
+            }
+            let copy = dir.path().join(name);
+            std::fs::copy(&src, &copy).unwrap();
+            let mut wb = crate::xlsx::load(&copy).unwrap();
+            assert!(sheet_idx < wb.sheets.len());
+            let f = crate::sort_filter::Filter::new(0, 0, 2, 0);
+            wb.sheets[sheet_idx].filter = Some(f);
+            wb.sheets[sheet_idx].hidden_rows = [2u32].into_iter().collect();
+            wb.sheets[sheet_idx].filter_dirty = true;
+            wb.dirty = true;
+            crate::xlsx::save_atomic(&copy, &wb)
+                .unwrap_or_else(|e| panic!("{name} 开启筛选后保存失败: {e:#}"));
+            let reopened = crate::xlsx::load(&copy).unwrap();
+            assert_eq!(
+                reopened.sheets[sheet_idx].filter.as_ref().map(|x| x.range),
+                Some((0, 0, 2, 0)),
+                "{name} 重开后筛选范围必须保留"
+            );
+        }
     }
 }
 

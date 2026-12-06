@@ -248,6 +248,105 @@ pub(crate) struct PivotOptionsDraft {
     pub error_msg: Option<String>,
 }
 
+#[inline]
+fn f64_cache_bits(v: f64) -> u64 {
+    if v == 0.0 {
+        0.0_f64.to_bits()
+    } else if v.is_nan() {
+        f64::NAN.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+/// 零分配可哈希的 `GroupBy` 缓存键，替代每帧 `format!("{group:?}")`
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum GroupByCacheKey {
+    None,
+    Year,
+    Quarter,
+    Month,
+    Week,
+    Day,
+    Hours,
+    Minutes,
+    Seconds,
+    DayInterval {
+        start_bits: u64,
+        end_bits: u64,
+        step_days: u32,
+        auto_start: bool,
+        auto_end: bool,
+    },
+    Bucket(u64),
+    MonthOfYear,
+    QuarterOfYear,
+    BoundedBucket {
+        start_bits: u64,
+        end_bits: u64,
+        step_bits: u64,
+        auto_start: bool,
+        auto_end: bool,
+    },
+    Manual(std::sync::Arc<std::collections::BTreeMap<String, String>>),
+}
+
+impl GroupByCacheKey {
+    pub(crate) fn from_group(group: &GroupBy) -> Self {
+        match group {
+            GroupBy::None => Self::None,
+            GroupBy::Year => Self::Year,
+            GroupBy::Quarter => Self::Quarter,
+            GroupBy::Month => Self::Month,
+            GroupBy::Week => Self::Week,
+            GroupBy::Day => Self::Day,
+            GroupBy::Hours => Self::Hours,
+            GroupBy::Minutes => Self::Minutes,
+            GroupBy::Seconds => Self::Seconds,
+            GroupBy::DayInterval {
+                start,
+                end,
+                step_days,
+                auto_start,
+                auto_end,
+            } => Self::DayInterval {
+                start_bits: f64_cache_bits(*start),
+                end_bits: f64_cache_bits(*end),
+                step_days: *step_days,
+                auto_start: *auto_start,
+                auto_end: *auto_end,
+            },
+            GroupBy::Bucket(w) => Self::Bucket(f64_cache_bits(*w)),
+            GroupBy::MonthOfYear => Self::MonthOfYear,
+            GroupBy::QuarterOfYear => Self::QuarterOfYear,
+            GroupBy::BoundedBucket {
+                start,
+                end,
+                step,
+                auto_start,
+                auto_end,
+            } => Self::BoundedBucket {
+                start_bits: f64_cache_bits(*start),
+                end_bits: f64_cache_bits(*end),
+                step_bits: f64_cache_bits(*step),
+                auto_start: *auto_start,
+                auto_end: *auto_end,
+            },
+            GroupBy::Manual(map) => Self::Manual(std::sync::Arc::clone(map)),
+        }
+    }
+}
+
+/// 去重字段项缓存键
+pub(crate) type DistinctItemsCacheKey = (
+    u64,
+    u64,
+    u64,
+    (u32, u32, u32, u32),
+    u32,
+    GroupByCacheKey,
+);
+
 #[derive(Default)]
 pub(crate) struct PivotUiState {
     desktop: desktop::DesktopState,
@@ -289,11 +388,13 @@ pub(crate) struct PivotUiState {
     /// 隐藏数据透视图上的交互式字段筛选按钮
     pub hide_chart_field_buttons: bool,
     pub profiles_cache: Option<(u64, u64, u64, (u32, u32, u32, u32), Vec<FieldProfile>)>,
-    /// 去重字段项缓存（切片器与值字段设置共用，避免每帧 60fps 全表重扫）
+    /// 去重字段项缓存（`Arc` 共享，切片器与值字段设置共用，避免每帧 60fps 全表重扫与整表克隆）
     pub distinct_items_cache: std::collections::HashMap<
-        (u64, u64, u64, (u32, u32, u32, u32), u32, String),
-        Vec<DistinctFieldItem>,
+        DistinctItemsCacheKey,
+        std::sync::Arc<[DistinctFieldItem]>,
     >,
+    /// 最近一帧现代切片器实际虚拟化渲染的按钮行数（用于回归校验）
+    pub(crate) last_slicer_rendered_rows: usize,
     /// 本帧表内透视表交互覆盖层（[+]/[-]、▾、刷新浮标）命中矩形，用于阻止网格点击穿透与公式取引用
     pub overlay_hit_rects: Vec<Rect>,
     /// 记录网格筛选弹窗因点击外部关闭时的帧号，防止同一点击松手时立即重新打开
@@ -4887,37 +4988,50 @@ impl SheetApp {
         rect
     }
 
+    pub(super) fn distinct_items_for_col_arc(
+        &mut self,
+        model: &PivotTableModel,
+        col: u32,
+        group: &GroupBy,
+    ) -> std::sync::Arc<[DistinctFieldItem]> {
+        let Some(si) = self.source_sheet_index_of(model) else {
+            return std::sync::Arc::from(Vec::new());
+        };
+        let sheet_id = self.wb.sheets[si].identity;
+        let rev = self.wb.sheets[si].cell_revision();
+        let src = model.spec.source;
+        let grp_key = GroupByCacheKey::from_group(group);
+        let key = (self.doc_uid, sheet_id, rev, src, col, grp_key);
+        if let Some(cached) = self.pivot_ui.distinct_items_cache.get(&key) {
+            return std::sync::Arc::clone(cached);
+        }
+        let items: std::sync::Arc<[DistinctFieldItem]> = std::sync::Arc::from(
+            sheetcore::formula::with_date_system(self.wb.date_system, || {
+                distinct_field_items_with_styles(
+                    &self.wb.sheets[si],
+                    Some(&self.wb.styles),
+                    src,
+                    col,
+                    group,
+                )
+            }),
+        );
+        if self.pivot_ui.distinct_items_cache.len() >= 64 {
+            self.pivot_ui.distinct_items_cache.clear();
+        }
+        self.pivot_ui
+            .distinct_items_cache
+            .insert(key, std::sync::Arc::clone(&items));
+        items
+    }
+
     fn distinct_items_for_col(
         &mut self,
         model: &PivotTableModel,
         col: u32,
         group: &GroupBy,
     ) -> Vec<DistinctFieldItem> {
-        let Some(si) = self.source_sheet_index_of(model) else {
-            return Vec::new();
-        };
-        let sheet_id = self.wb.sheets[si].identity;
-        let rev = self.wb.sheets[si].cell_revision();
-        let src = model.spec.source;
-        let grp_key = format!("{group:?}");
-        let key = (self.doc_uid, sheet_id, rev, src, col, grp_key);
-        if let Some(cached) = self.pivot_ui.distinct_items_cache.get(&key) {
-            return cached.clone();
-        }
-        let items = sheetcore::formula::with_date_system(self.wb.date_system, || {
-            distinct_field_items_with_styles(
-                &self.wb.sheets[si],
-                Some(&self.wb.styles),
-                src,
-                col,
-                group,
-            )
-        });
-        if self.pivot_ui.distinct_items_cache.len() >= 64 {
-            self.pivot_ui.distinct_items_cache.clear();
-        }
-        self.pivot_ui.distinct_items_cache.insert(key, items.clone());
-        items
+        self.distinct_items_for_col_arc(model, col, group).to_vec()
     }
 
     // =========================================================================
@@ -5092,7 +5206,7 @@ impl SheetApp {
                                             .find(|f| f.col == col)
                                             .map(|f| f.group.clone())
                                             .unwrap_or(GroupBy::None);
-                                        let base_items = self.distinct_items_for_col(model, col, &grp);
+                                        let base_items = self.distinct_items_for_col_arc(model, col, &grp);
                                         let display = |item: &str| match item {
                                             PREVIOUS_ITEM => "（上一项）".to_owned(),
                                             NEXT_ITEM => "（下一项）".to_owned(),
