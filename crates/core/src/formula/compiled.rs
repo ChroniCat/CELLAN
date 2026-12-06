@@ -169,7 +169,7 @@ pub(crate) fn summarize_template_refs(node: &Node) -> TemplateRefSummary {
             }
             Node::Func(name, args) => {
                 let id = name.id();
-                if !id.is_known_builtin()
+                if (!id.is_known_builtin() && id != super::FuncId::InternalBinChain)
                     || matches!(
                         id,
                         super::FuncId::Let

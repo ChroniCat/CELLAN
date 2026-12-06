@@ -6,9 +6,17 @@ impl Calc<'_> {
         if nodes.len() < 2 || nodes.len() % 2 != 0 {
             return FValue::Error(ErrKind::Value);
         }
-        let name = match self.eval_node(&nodes[0], si).to_text() {
-            Ok(s) => s,
-            Err(e) => return FValue::Error(e),
+        // Excel/WPS do not dereference a cell-reference `data_field` (e.g. Data!$B$35)
+        // before confirming that `pivot_table` lies inside a pivot table, whereas
+        // non-reference value expressions (e.g. 1/0) evaluate eagerly and propagate errors.
+        let deferred_name_ref = self.resolve_node_rect(&nodes[0], si).is_ok();
+        let mut name = if deferred_name_ref {
+            String::new()
+        } else {
+            match self.eval_node(&nodes[0], si).to_text() {
+                Ok(s) => s,
+                Err(e) => return FValue::Error(e),
+            }
         };
         let Ok((sheet, r, c, _, _)) = self.resolve_node_rect(&nodes[1], si) else {
             if let FValue::Error(e) = self.eval_node(&nodes[1], si) {
@@ -33,26 +41,44 @@ impl Calc<'_> {
         }
         // Refresh can relocate a result or make a formerly hidden item visible.
         // Watch the report footprint even when this particular field/item is absent.
-        let watch_rect = |sheet, (r1, c1, r2, c2): (u32, u32, u32, u32)| {
-            if let Some(deps) = self.deps_watch {
+        let watch_rect = |this: &Self, sheet, (r1, c1, r2, c2): (u32, u32, u32, u32)| {
+            if let Some(deps) = this.deps_watch {
                 deps.record_dynamic_watch(
-                    (self.cur_sheet, self.cur.0, self.cur.1), sheet,
+                    (this.cur_sheet, this.cur.0, this.cur.1), sheet,
                     r1.into(), c1.into(), r2.into(), c2.into(),
                 );
             }
         };
-        let Some(p) = self
+        let internal_idx = self
             .wb
             .pivots
             .iter()
-            .find(|p| p.contains_cell(sheet, r as u32, c as u32))
+            .position(|p| p.contains_cell(sheet, r as u32, c as u32));
+        let external_idx = if internal_idx.is_none() {
+            let host_id = self.wb.sheet(sheet).identity();
+            self.wb
+                .external_pivots
+                .iter()
+                .position(|p| p.contains(host_id, (r as u32, c as u32)))
+        } else {
+            None
+        };
+        let Some(pivot_rect) = internal_idx
+            .map(|i| self.wb.pivots[i].rect)
+            .or_else(|| external_idx.map(|i| self.wb.external_pivots[i].rect))
         else {
-            let host = self.wb.sheet(sheet);
-            let Some(pivot) = self.wb.external_pivots.iter()
-                .find(|p| p.contains(host.identity(), (r as u32, c as u32))) else {
-                return FValue::Error(ErrKind::Ref);
+            return FValue::Error(ErrKind::Ref);
+        };
+        watch_rect(self, sheet, pivot_rect);
+        if deferred_name_ref {
+            name = match self.eval_node(&nodes[0], si).to_text() {
+                Ok(s) => s,
+                Err(e) => return FValue::Error(e),
             };
-            watch_rect(sheet, pivot.rect);
+        }
+        if let Some(ext_idx) = external_idx {
+            let host = self.wb.sheet(sheet);
+            let pivot = &self.wb.external_pivots[ext_idx];
             let cell_pos = pivot.cached_data_cell(&name, &fields).or_else(|| {
                 let mut iso_fields = fields.clone();
                 let mut changed = false;
@@ -77,8 +103,8 @@ impl Calc<'_> {
                 return FValue::Error(ErrKind::Ref);
             }
             return to_fvalue(&value);
-        };
-        watch_rect(sheet, p.rect);
+        }
+        let p = &self.wb.pivots[internal_idx.unwrap()];
         let Some((src_idx, src)) = self
             .wb
             .sheets
@@ -88,7 +114,7 @@ impl Calc<'_> {
             return FValue::Error(ErrKind::Ref);
         };
         let (r1, c1, _, c2) = p.spec.source;
-        watch_rect(src_idx, (r1, c1, r1, c2));
+        watch_rect(self, src_idx, (r1, c1, r1, c2));
         let src_names = crate::pivot_engine::source_field_names(src, p.spec.source);
         let header = |col: u32| {
             col.checked_sub(c1)

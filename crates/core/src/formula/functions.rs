@@ -185,6 +185,63 @@ pub(super) fn date_arg(sys: DateSystem, args: &[Arg], i: usize) -> Result<f64, E
     date_val(sys, &arg(args, i))
 }
 
+#[inline]
+fn strict_date_val(sys: DateSystem, v: &FValue) -> Result<f64, ErrKind> {
+    match v {
+        FValue::Bool(_) => Err(ErrKind::Value),
+        _ => date_val(sys, v),
+    }
+}
+
+#[inline]
+fn strict_date_arg(sys: DateSystem, args: &[Arg], i: usize) -> Result<f64, ErrKind> {
+    strict_date_val(sys, &arg(args, i))
+}
+
+/// ATP 整数聚合参数收集（GCD/LCM）：单格引用或标量参数拒绝空白与布尔（返 `#VALUE!`），
+/// 多格区域/数组常数按常规忽略非数值并传播错误。
+fn atp_int_list(args: &[Arg]) -> Result<Vec<f64>, ErrKind> {
+    if args.is_empty() {
+        return Err(ErrKind::Value);
+    }
+    let mut out = Vec::new();
+    for a in args {
+        match a {
+            Arg::Range { values, rows: 1, cols: 1 } => {
+                let v = values.first().unwrap_or(&FValue::Empty);
+                match v {
+                    FValue::Error(e) => return Err(*e),
+                    FValue::Number(n) => out.push(*n),
+                    FValue::Text(_) => out.push(v.to_number()?),
+                    _ => return Err(ErrKind::Value),
+                }
+            }
+            Arg::Range { .. } | Arg::Val(FValue::Array(_)) => {
+                out.extend(a.numbers()?);
+            }
+            Arg::Val(v) => match v {
+                FValue::Error(e) => return Err(*e),
+                FValue::Number(n) => out.push(*n),
+                FValue::Text(_) => out.push(v.to_number()?),
+                _ => return Err(ErrKind::Value),
+            },
+        }
+    }
+    Ok(out)
+}
+
+#[inline]
+fn is_single_blank_arg(args: &[Arg]) -> bool {
+    args.len() == 1
+        && match &args[0] {
+            Arg::Range { rows: 1, cols: 1, values } => {
+                matches!(values.first(), Some(FValue::Empty))
+            }
+            Arg::Val(FValue::Empty) => true,
+            _ => false,
+        }
+}
+
 pub(crate) fn text(args: &[Arg], i: usize) -> Result<String, ErrKind> {
     arg(args, i).to_text()
 }
@@ -2168,25 +2225,57 @@ impl LookupKind {
 pub(super) fn search_sorted(
     data: &[FValue], len: usize, stride: usize, positions: Option<&[usize]>, needle: &FValue, ascending: bool,
 ) -> Option<usize> {
+    use std::cmp::Ordering;
     let needle = if matches!(needle, FValue::Empty) { &FValue::Number(0.0) } else { needle };
     let index = |i| positions.map_or(i, |p| p[i]);
     let count = positions.map_or(len, |p| p.len());
-    let (mut lo, mut hi) = (0, count);
-    while lo < hi {
+    if count == 0 {
+        return None;
+    }
+    if !ascending {
+        // Excel `MATCH(..., -1)` 从索引 0 起线性早停扫描：
+        // - 首个精确匹配立即返回；
+        // - 遇到 `< needle` 立即停止并返回之前最后一个 `> needle` 的位置。
+        let mut best = None;
+        for i in 0..count {
+            let idx = index(i);
+            match data[idx * stride].compare(needle).ok()? {
+                Ordering::Greater => best = Some(idx),
+                Ordering::Equal => return Some(idx),
+                Ordering::Less => break,
+            }
+        }
+        return best;
+    }
+    // Excel 升序近似查找：闭区间 `[0, count - 1]` 二分（`mid = (lo + hi) / 2`），
+    // 命中相等项时线性向后推进至最后一个连续相等项并立即返回。
+    let (mut lo, mut hi) = (0usize, count - 1);
+    let mut best = None;
+    while lo <= hi {
         let mid = lo + (hi - lo) / 2;
-        let order = data[index(mid) * stride].compare(needle).ok()?;
-        if (ascending && !order.is_gt()) || (!ascending && order.is_gt()) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
+        match data[index(mid) * stride].compare(needle).ok()? {
+            Ordering::Equal => {
+                let mut k = mid;
+                while k + 1 < count
+                    && matches!(data[index(k + 1) * stride].compare(needle), Ok(Ordering::Equal))
+                {
+                    k += 1;
+                }
+                return Some(index(k));
+            }
+            Ordering::Less => {
+                best = Some(index(mid));
+                lo = mid + 1;
+            }
+            Ordering::Greater => {
+                if mid == 0 {
+                    break;
+                }
+                hi = mid - 1;
+            }
         }
     }
-    // MATCH(...,-1) returns the first exact duplicate. For a missing key it
-    // returns the last entry at the next greater value.
-    if !ascending && lo < count && data[index(lo) * stride].compare(needle).ok()?.is_eq() {
-        return Some(index(lo));
-    }
-    lo.checked_sub(1).map(index)
+    best
 }
 
 pub(super) fn approximate_match(data: &[FValue], len: usize, stride: usize, needle: &FValue, ascending: bool) -> Option<usize> {
@@ -2638,8 +2727,11 @@ pub(super) fn call_by_id_in(
         FuncId::Log => r(|| {
             let n = num(args, 0)?;
             let b = opt_num(args, 1, 10.0)?;
-            if n <= 0.0 || b <= 0.0 || b == 1.0 {
+            if n <= 0.0 || b <= 0.0 {
                 return Err(ErrKind::Num);
+            }
+            if b == 1.0 {
+                return Err(ErrKind::Div0);
             }
             Ok(FValue::number(n.log(b)))
         }),
@@ -2676,7 +2768,7 @@ pub(super) fn call_by_id_in(
         }),
         FuncId::Gcd => r(|| {
             const MAX_INT: f64 = 9_007_199_254_740_992.0; // 2^53
-            let v = numbers(args, 0)?;
+            let v = atp_int_list(args)?;
             let mut g = 0u64;
             for x in v {
                 if !x.is_finite() || x < 0.0 || x.trunc() > MAX_INT {
@@ -2696,7 +2788,7 @@ pub(super) fn call_by_id_in(
         FuncId::Lcm => r(|| {
             const MAX_INT: f64 = 9_007_199_254_740_992.0; // 2^53
             const MAX_INT_U128: u128 = 9_007_199_254_740_992;
-            let v = numbers(args, 0)?;
+            let v = atp_int_list(args)?;
             let mut l: u128 = 1;
             let mut has_zero = false;
             for x in v {
@@ -2738,7 +2830,7 @@ pub(super) fn call_by_id_in(
         }),
         FuncId::Ceiling => r(|| {
             let n = num(args, 0)?;
-            let s = opt_num(args, 1, 1.0)?;
+            let s = if args.len() >= 2 { num(args, 1)? } else { 1.0 };
             if n == 0.0 || s == 0.0 {
                 return Ok(FValue::number(0.0));
             }
@@ -2750,7 +2842,7 @@ pub(super) fn call_by_id_in(
         }),
         FuncId::Floor => r(|| {
             let n = num(args, 0)?;
-            let s = opt_num(args, 1, 1.0)?;
+            let s = if args.len() >= 2 { num(args, 1)? } else { 1.0 };
             if s == 0.0 {
                 return if n == 0.0 {
                     Ok(FValue::number(0.0))
@@ -2818,6 +2910,9 @@ pub(super) fn call_by_id_in(
                 if let Arg::Val(FValue::Error(e)) = a {
                     return Err(*e);
                 }
+            }
+            if is_single_blank_arg(args) {
+                return Err(ErrKind::Value);
             }
             let grids: Vec<_> = args
                 .iter()
@@ -3335,6 +3430,9 @@ pub(super) fn call_by_id_in(
             }
         }),
         FuncId::Mode => r(|| {
+            if is_single_blank_arg(args) {
+                return Err(ErrKind::Value);
+            }
             let v = numbers(args, 0)?;
             // O(N) frequency table preserving Excel's first-occurrence tie-break.
             let mut counts: FxHashMap<u64, (f64, usize, usize)> = FxHashMap::default();
@@ -3450,6 +3548,9 @@ pub(super) fn call_by_id_in(
         }),
         FuncId::DevSq => r(|| {
             let v = numbers(args, 0)?;
+            if v.is_empty() {
+                return Err(ErrKind::Num);
+            }
             let m = v.iter().sum::<f64>() / v.len() as f64;
             Ok(FValue::number(v.iter().map(|x| (x - m).powi(2)).sum::<f64>()))
         }),
@@ -3462,7 +3563,10 @@ pub(super) fn call_by_id_in(
         }),
         FuncId::HarMean => r(|| {
             let v = numbers(args, 0)?;
-            if v.is_empty() || v.iter().any(|x| *x <= 0.0) {
+            if v.is_empty() {
+                return Err(ErrKind::Na);
+            }
+            if v.iter().any(|x| *x <= 0.0) {
                 return Err(ErrKind::Num);
             }
             Ok(FValue::number(v.len() as f64 / v.iter().map(|x| 1.0 / x).sum::<f64>()))
@@ -4077,19 +4181,21 @@ pub(super) fn call_by_id_in(
             if let Some(approx_arg) = args.get(3) {
                 lift_vec.push(approx_arg);
             }
+            let idx_is_ref = matches!(idx_arg, Arg::Range { .. });
             lift_broadcast(&lift_vec, |vals| {
                 let needle = vals[0];
                 check_legacy_key(needle)?;
                 if let FValue::Error(e) = needle {
                     return Err(*e);
                 }
-                let idx_f = vals[1].to_number()?;
-                if !idx_f.is_finite() || idx_f < 1.0 {
-                    return Err(ErrKind::Value);
+                if let FValue::Error(e) = vals[1] {
+                    return Err(*e);
                 }
-                let idx = idx_f.trunc() as usize - 1;
-                if idx >= limit {
-                    return Err(ErrKind::Ref);
+                let idx_res = vals[1].to_number();
+                if let Err(e) = idx_res
+                    && !idx_is_ref
+                {
+                    return Err(e);
                 }
                 let approx = match vals.get(2) {
                     None => true,
@@ -4102,14 +4208,22 @@ pub(super) fn call_by_id_in(
                         legacy_exact_eq(data.get(i * stride).unwrap_or(&FValue::Empty), needle)
                     })
                 };
-                match best {
-                    Some(i) => Ok(if is_v {
-                        range_get(table, i, idx)
-                    } else {
-                        range_get(table, idx, i)
-                    }),
-                    None => Err(ErrKind::Na),
+                let Some(i) = best else {
+                    return Err(ErrKind::Na);
+                };
+                let idx_f = idx_res.map_err(|_| ErrKind::Ref)?;
+                if !idx_f.is_finite() || idx_f.trunc() < 1.0 {
+                    return Err(ErrKind::Value);
                 }
+                let idx = idx_f.trunc() as usize - 1;
+                if idx >= limit {
+                    return Err(ErrKind::Ref);
+                }
+                Ok(if is_v {
+                    range_get(table, i, idx)
+                } else {
+                    range_get(table, idx, i)
+                })
             })
         }),
         FuncId::Match => r(|| {
@@ -4468,7 +4582,11 @@ pub(super) fn call_by_id_in(
             let base = date_to_serial_in(ctx.date_system, y2_i32, m2, 1).ok_or(ErrKind::Num)?;
             let serial = base + d as f64 - 1.0;
             let max_serial = max_date_serial(ctx.date_system) as f64;
-            if !serial.is_finite() || serial < 0.0 || serial > max_serial {
+            if !serial.is_finite()
+                || serial < 0.0
+                || serial > max_serial
+                || (!ctx.date_system.is_1904() && y2 < 1900 && serial == 0.0)
+            {
                 return Err(ErrKind::Num);
             }
             Ok(FValue::number(serial))
@@ -4543,6 +4661,9 @@ pub(super) fn call_by_id_in(
             let (y, m, d) = serial_to_date_in(ctx.date_system, serial).ok_or(ErrKind::Num)?;
             let total = y as i64 * 12 + (m as i64 - 1) + months;
             let (y2, m2) = (total.div_euclid(12) as i32, (total.rem_euclid(12) + 1) as u32);
+            if !ctx.date_system.is_1904() && y2 < 1900 {
+                return Err(ErrKind::Num);
+            }
             let out = if d == 0 {
                 if months == 0 {
                     0.0
@@ -4564,6 +4685,9 @@ pub(super) fn call_by_id_in(
             let (y, m, _) = serial_to_date_in(ctx.date_system, serial).ok_or(ErrKind::Num)?;
             let total = y as i64 * 12 + (m as i64 - 1) + months;
             let (y2, m2) = (total.div_euclid(12) as i32, (total.rem_euclid(12) + 1) as u32);
+            if !ctx.date_system.is_1904() && y2 < 1900 {
+                return Err(ErrKind::Num);
+            }
             let out = date_to_serial_in(ctx.date_system, y2, m2, days_in_month(y2, m2))
                 .ok_or(ErrKind::Num)?;
             if !out.is_finite() || out < 0.0 || out > max_date_serial(ctx.date_system) as f64 {
@@ -4572,9 +4696,9 @@ pub(super) fn call_by_id_in(
             Ok(FValue::number(out))
         }),
         FuncId::Days => r(|| {
-            let end = date_arg(ctx.date_system, args, 0)?.floor();
-            let start = date_arg(ctx.date_system, args, 1)?.floor();
-            Ok(FValue::number(end - start))
+            let end = checked_date_serial(ctx.date_system, date_arg(ctx.date_system, args, 0)?)?;
+            let start = checked_date_serial(ctx.date_system, date_arg(ctx.date_system, args, 1)?)?;
+            Ok(FValue::number((end - start) as f64))
         }),
         FuncId::DateDif => r(|| {
             let a = date_arg(ctx.date_system, args, 0)?.floor();
@@ -4649,8 +4773,8 @@ pub(super) fn call_by_id_in(
             Ok(FValue::number(((serial - jan1 + offset) / 7.0).floor() + 1.0))
         }),
         FuncId::NetworkDays => r(|| {
-            let a = date_arg(ctx.date_system, args, 0)?;
-            let b = date_arg(ctx.date_system, args, 1)?;
+            let a = strict_date_arg(ctx.date_system, args, 0)?;
+            let b = strict_date_arg(ctx.date_system, args, 1)?;
             let mut holidays = Vec::new();
             if let Some(h_arg) = args.get(2) {
                 for v in h_arg.slice() {
@@ -4658,7 +4782,7 @@ pub(super) fn call_by_id_in(
                         FValue::Empty => {}
                         FValue::Error(e) => return Err(*e),
                         _ => {
-                            let hf = date_val(ctx.date_system, v)?;
+                            let hf = strict_date_val(ctx.date_system, v)?;
                             if !hf.is_finite() {
                                 return Err(ErrKind::Num);
                             }
@@ -4706,6 +4830,9 @@ pub(super) fn call_by_id_in(
             let pv = num(args, 2)?;
             let fv = opt_num(args, 3, 0.0)?;
             let t = if opt_num(args, 4, 0.0)? != 0.0 { 1.0 } else { 0.0 };
+            if rate == -1.0 || nper == 0.0 {
+                return Err(ErrKind::Num);
+            }
             Ok(FValue::number(pmt(rate, nper, pv, fv, t)))
         }),
         FuncId::Fv => r(|| {
@@ -4722,7 +4849,7 @@ pub(super) fn call_by_id_in(
             let pmt_v = num(args, 2)?;
             let fv_ = opt_num(args, 3, 0.0)?;
             let t = if opt_num(args, 4, 0.0)? != 0.0 { 1.0 } else { 0.0 };
-            Ok(FValue::number(pv(rate, nper, pmt_v, fv_, t)))
+            Ok(FValue::number(pv(rate, nper, pmt_v, fv_, t)?))
         }),
         FuncId::Nper => r(|| {
             let rate = num(args, 0)?;
@@ -4735,6 +4862,9 @@ pub(super) fn call_by_id_in(
                     return Err(ErrKind::Div0);
                 }
                 return Ok(FValue::number(-(pv_ + fv_) / pmt_v));
+            }
+            if rate <= -1.0 {
+                return Err(ErrKind::Num);
             }
             let z = pmt_v * (1.0 + rate * t) / rate;
             let num_ = z - fv_;
@@ -4765,12 +4895,25 @@ pub(super) fn call_by_id_in(
             let pv_ = num(args, 3)?;
             let fv_ = opt_num(args, 4, 0.0)?;
             let t = if opt_num(args, 5, 0.0)? != 0.0 { 1.0 } else { 0.0 };
-            if per < 1.0 || per > nper {
+            if per < 1.0 || per > nper || rate == -1.0 {
                 return Err(ErrKind::Num);
             }
-            let p = pmt(rate, nper, pv_, fv_, t);
-            let interest = ipmt_calc(rate, per, p, pv_, t);
-            Ok(FValue::number(p - interest))
+            if rate == 0.0 {
+                return Ok(FValue::number(-(pv_ + fv_) / nper));
+            }
+            if t != 0.0 && per <= 1.0 {
+                return Ok(FValue::number(pmt(rate, nper, pv_, fv_, t)));
+            }
+            // 使用代数消元闭式 `-(r*(pv+fv))*q^exp / (q^n - 1)`，避免 `p - interest` 在大利率下发生灾难性相消
+            let q = 1.0 + rate;
+            let exp = if t != 0.0 { per - 2.0 } else { per - 1.0 };
+            let p_n = q.powf(nper);
+            let principal = if p_n.is_infinite() {
+                -(rate * (pv_ + fv_)) * q.powf(exp - nper)
+            } else {
+                -(rate * (pv_ + fv_)) * q.powf(exp) / (p_n - 1.0)
+            };
+            Ok(FValue::number(principal))
         }),
         FuncId::Npv => r(|| {
             let rate = num(args, 0)?;
@@ -4795,7 +4938,7 @@ pub(super) fn call_by_id_in(
             let salvage = num(args, 1)?;
             let life = num(args, 2)?;
             let per = num(args, 3)?;
-            if life <= 0.0 || per <= 0.0 || per > life {
+            if salvage < 0.0 || life <= 0.0 || per <= 0.0 || per > life {
                 return Err(ErrKind::Num);
             }
             Ok(FValue::number((cost - salvage) * (life - per + 1.0) * 2.0 / (life * (life + 1.0))))
@@ -4975,12 +5118,15 @@ fn fv(rate: f64, nper: f64, pmt_v: f64, pv: f64, t: f64) -> f64 {
     -(pv * p + pmt_v * (1.0 + rate * t) * (p - 1.0) / rate)
 }
 
-fn pv(rate: f64, nper: f64, pmt_v: f64, fv: f64, t: f64) -> f64 {
+fn pv(rate: f64, nper: f64, pmt_v: f64, fv: f64, t: f64) -> Result<f64, ErrKind> {
     if rate == 0.0 {
-        return -(fv + pmt_v * nper);
+        return Ok(-(fv + pmt_v * nper));
     }
     let p = (1.0 + rate).powf(nper);
-    -(fv + pmt_v * (1.0 + rate * t) * (p - 1.0) / rate) / p
+    if p == 0.0 {
+        return Err(ErrKind::Div0);
+    }
+    Ok(-(fv + pmt_v * (1.0 + rate * t) * (p - 1.0) / rate) / p)
 }
 
 fn fv_after(rate: f64, nper: f64, pmt_v: f64, pv: f64, t: f64) -> f64 {

@@ -49,6 +49,7 @@ define_func_ids! {
     Single => "SINGLE",
     Lambda => "LAMBDA",
     InternalCall => "__CALL__",
+    InternalBinChain => "\0BIN_CHAIN",
     IsOmitted => "ISOMITTED",
     IsFormula => "ISFORMULA",
     FormulaText => "FORMULATEXT",
@@ -273,7 +274,14 @@ impl FuncId {
     pub(super) fn preserves_scalar_reference(self) -> bool {
         matches!(
             self,
-            Self::Product | Self::SumSq | Self::Median | Self::Mode
+            Self::Product | Self::SumSq | Self::SumProduct
+                | Self::Gcd | Self::Lcm
+                | Self::Npv
+                | Self::Large | Self::Small
+                | Self::Percentile | Self::PercentileInc
+                | Self::Quartile | Self::QuartileInc
+                | Self::Rank | Self::RankEq
+                | Self::Median | Self::Mode
                 | Self::ModeSngl | Self::ModeMult
                 | Self::Stdev | Self::StdevS | Self::StdevP | Self::StdevDotP
                 | Self::StdevA | Self::StdevPA
@@ -294,6 +302,49 @@ impl FuncId {
                 | Self::Or
                 | Self::Xor
         )
+    }
+
+    /// Extends [`Self::preserves_scalar_reference`] to `FuncId::Other` functions
+    /// implemented in `extra.rs` whose single-cell reference semantics differ
+    /// from direct scalar literals.
+    pub(super) fn preserves_scalar_reference_name(self, name: &str) -> bool {
+        if self.preserves_scalar_reference() {
+            return true;
+        }
+        self == Self::Other
+            && matches!(
+                name,
+                "PERCENTILE.EXC"
+                    | "QUARTILE.EXC"
+                    | "TRIMMEAN"
+                    | "PERCENTRANK"
+                    | "PERCENTRANK.INC"
+                    | "PERCENTRANK.EXC"
+                    | "RANK.AVG"
+                    | "IRR"
+                    | "MIRR"
+                    | "FREQUENCY"
+                    | "Z.TEST"
+                    | "ZTEST"
+                    | "F.TEST"
+                    | "FTEST"
+                    | "PERCENTOF"
+                    | "ARRAYTOTEXT"
+                    | "TEXTSPLIT"
+                    | "WRAPCOLS"
+                    | "WRAPROWS"
+                    | "MULTINOMIAL"
+                    | "DCOUNT"
+                    | "DCOUNTA"
+                    | "FORECAST.ETS"
+                    | "FORECAST.ETS.CONFINT"
+                    | "FORECAST.ETS.SEASONALITY"
+                    | "FORECAST.ETS.STAT"
+                    | "FILTER"
+                    | "DROP"
+                    | "TAKE"
+                    | "EXPAND"
+            )
     }
 
     #[inline]
@@ -349,7 +400,7 @@ impl FuncId {
 
     #[inline]
     pub(crate) fn is_known_builtin(self) -> bool {
-        !matches!(self, Self::Other | Self::InternalCall)
+        !matches!(self, Self::Other | Self::InternalCall | Self::InternalBinChain)
     }
 }
 
@@ -403,6 +454,11 @@ impl FuncName {
             Some(s) => s,
             None => self.id.as_str(),
         }
+    }
+
+    #[inline]
+    pub(super) fn preserves_scalar_reference(&self) -> bool {
+        self.id.preserves_scalar_reference_name(self.as_str())
     }
 }
 

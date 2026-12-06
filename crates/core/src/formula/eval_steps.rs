@@ -744,7 +744,7 @@ fn find_redex_inner(
                     "BYROW" | "BYCOL" | "MAP" | "REDUCE" | "SCAN" | "MAKEARRAY"
                 );
             for (i, a) in args.iter().enumerate() {
-                if name.id().preserves_scalar_reference() && can_return_reference(a) {
+                if name.preserves_scalar_reference() && can_return_reference(a) {
                     continue;
                 }
                 // A scalar step cannot represent a closure or an eta-reduced
