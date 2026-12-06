@@ -24,8 +24,161 @@ use crate::data_reorder;
 use crate::debug_flags;
 use crate::document_tasks::{CalculatedSnapshot, DocumentTasks};
 use crate::net;
+use crate::session_lock;
 use crate::ui_prefs;
 use crate::{EditSpot, HostHeartbeat, NoticeBanner};
+
+/// RAII 选主凭证：只要后台预检线程成功抢得 `.elect`（尚未交由活跃宿主 `Net` 接管），
+/// 无论因切标签、关文档、取消、通道断开还是并发前置条件失效而中止，都会自动释放该 `.elect`，
+/// 防止僵尸选主卡阻塞其他成员 20 秒。
+pub(crate) struct ElectedGuard {
+    path: PathBuf,
+    session_id: String,
+    armed: bool,
+}
+
+impl ElectedGuard {
+    pub(crate) fn new(path: PathBuf, session_id: String) -> Self {
+        Self {
+            path,
+            session_id,
+            armed: true,
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    pub(crate) fn release_now(mut self) {
+        if self.armed {
+            self.armed = false;
+            session_lock::release_election_for(&self.path, &self.session_id);
+        }
+    }
+}
+
+impl Drop for ElectedGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let path = std::mem::take(&mut self.path);
+        let session_id = std::mem::take(&mut self.session_id);
+        if session_lock::is_remote_network_share(&path) {
+            let fallback_path = path.clone();
+            let fallback_sid = session_id.clone();
+            if std::thread::Builder::new()
+                .name("cellan-elect-release".into())
+                .spawn(move || {
+                    session_lock::release_election_for(&path, &session_id);
+                })
+                .is_err()
+            {
+                session_lock::release_election_for(&fallback_path, &fallback_sid);
+            }
+        } else {
+            session_lock::release_election_for(&path, &session_id);
+        }
+    }
+}
+
+/// 异步宿主启动/接任/自动发现预检类型。
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum HostStartKind {
+    ManualStart,
+    AutoHost,
+    Promote {
+        old_addr: String,
+        original_room_id: String,
+    },
+    AutoJoin,
+}
+
+impl HostStartKind {
+    pub(crate) fn is_explicit_user_intent(&self) -> bool {
+        matches!(self, Self::ManualStart | Self::Promote { .. })
+    }
+
+    pub(crate) fn is_promotion(&self) -> bool {
+        matches!(self, Self::Promote { .. })
+    }
+}
+
+/// 后台宿主启动/接任预检的完整结构化结果（在工作线程完成锁文件读写、TCP 探活与选主后回传 UI 线程收口）。
+pub(crate) enum HostStartPreflightOutcome {
+    ReadyToHost {
+        session_id: String,
+        started_ms: u64,
+        election: Option<ElectedGuard>,
+        is_remote_share: bool,
+        mark_auto_join_tried: bool,
+    },
+    DeferToHost {
+        info: session_lock::LockInfo,
+        mark_auto_join_tried: bool,
+    },
+    FirewalledHost {
+        info: session_lock::LockInfo,
+        write_hint_sent: bool,
+        mark_auto_join_tried: bool,
+    },
+    OldHostStillOnline {
+        old_addr: String,
+    },
+    ElectionBusy {
+        mark_auto_join_tried: bool,
+    },
+    NoAction,
+    Cancelled,
+}
+
+impl HostStartPreflightOutcome {
+    pub(crate) fn release_election_now(self) {
+        if let Self::ReadyToHost {
+            election: Some(guard),
+            ..
+        } = self
+        {
+            guard.release_now();
+        }
+    }
+}
+
+/// 已通过预检并取得选主凭证的就绪宿主启动参数（由 `apply_host_start_outcome` 同步移交给 `start_host_with_options` 立即消费）。
+pub(crate) struct ReadyHostStart {
+    pub(crate) session_id: String,
+    pub(crate) started_ms: u64,
+    pub(crate) election: Option<ElectedGuard>,
+    pub(crate) is_remote_share: bool,
+    pub(crate) is_promotion: bool,
+    pub(crate) wake_ctx: Option<egui::Context>,
+}
+
+/// 正在后台进行的单文档宿主启动/接任/自动发现预检任务。
+pub(crate) struct PendingHostStart {
+    pub(crate) doc_uid: u64,
+    pub(crate) wb_epoch: u64,
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) kind: HostStartKind,
+    pub(crate) allow_auto_join: bool,
+    pub(crate) cancelled: Arc<AtomicBool>,
+    pub(crate) rx: Receiver<HostStartPreflightOutcome>,
+}
+
+impl PendingHostStart {
+    pub(crate) fn cancel(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Drop for PendingHostStart {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
 
 pub(crate) fn default_auto_share() -> bool {
     debug_flags::auto_share_enabled()
@@ -274,6 +427,12 @@ pub(crate) struct DocCollabState {
     pub(crate) cancelled_offline_draft_index: HashMap<cell_shift::CancelledDraftKey, usize>,
     /// 超出容量上限而被截断丢弃的冲突草稿条数
     pub(crate) cancelled_offline_drafts_dropped: usize,
+    /// 后台宿主启动/接任/自动发现预检任务（在 `tick_session_monitor` 中每帧无阻塞轮询收口）
+    pub(crate) pending_host_start: Option<PendingHostStart>,
+    /// 供 `apply_host_start_outcome` 同步交接给 `start_host_with_options` 的已预检选主参数（单次消费）
+    pub(crate) ready_host_start: Option<ReadyHostStart>,
+    /// 最近一次 UI 帧上下文（供后台预检完成后主动唤醒重绘）
+    pub(crate) host_start_wake_ctx: Option<egui::Context>,
 }
 
 impl DocCollabState {
@@ -330,6 +489,9 @@ impl DocCollabState {
             cancelled_offline_drafts: Vec::new(),
             cancelled_offline_draft_index: HashMap::new(),
             cancelled_offline_drafts_dropped: 0,
+            pending_host_start: None,
+            ready_host_start: None,
+            host_start_wake_ctx: None,
         }
     }
 
@@ -350,6 +512,11 @@ impl DocCollabState {
         self.cancelled_offline_drafts.clear();
         self.cancelled_offline_draft_index.clear();
         self.cancelled_offline_drafts_dropped = 0;
+        if let Some(pending) = self.pending_host_start.take() {
+            pending.cancel();
+        }
+        self.ready_host_start = None;
+        self.host_start_wake_ctx = None;
     }
 }
 
