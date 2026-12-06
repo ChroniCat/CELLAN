@@ -650,7 +650,7 @@ impl SheetApp {
             self.enqueue_collab_cell_ops(&extra_cells);
         }
         if has_rich_run_additions && self.net.is_some() {
-            self.status = "富文本字符格式增量需通过协作房间事务同步，已同步单元格文本内容".into();
+            self.status = "富文本字符格式增量需通过协作会话事务同步，已同步单元格文本内容".into();
         }
 
         // 3. Sheet metadata updates (`Msg::SheetMeta`) routed through CollabOutbox to preserve FIFO order.

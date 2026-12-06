@@ -242,7 +242,7 @@ impl SheetApp {
         }
         if !self.object_edit_allowed("插入图片") {
             if self.is_collab_guest() {
-                self.status = "协同访客暂不支持同步浮动图片，可按住 Shift 拖入以单元格图片同步插入".into();
+                self.status = "协作访客暂不支持同步浮动图片，可按住 Shift 拖入以单元格图片同步插入".into();
             }
             return 0;
         }

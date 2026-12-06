@@ -871,11 +871,11 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                     let (c, a) = host.io_mut();
                     let n: usize = c.wb.sheets.iter().map(|s| s.len()).sum();
                     *c.status = if c.doc.calc.manual_calc {
-                        format!("已打开（{n} 个非空格，手动计算：按 F9 重算）")
+                        format!("已打开（{n} 个非空单元格，手动计算：按 F9 重算）")
                     } else if checking_formulas {
-                        format!("已打开（{n} 个非空格），正在更新公式…")
+                        format!("已打开（{n} 个非空单元格），正在更新公式…")
                     } else {
-                        format!("已打开（{n} 个非空格）")
+                        format!("已打开（{n} 个非空单元格）")
                     };
                     let sharing_notice = c.wb.file_sharing.as_ref().and_then(|sharing| {
                         (sharing.requires_password() || sharing.read_only_recommended).then(|| {
@@ -1265,14 +1265,14 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                                 diag.summary()
                             } else if !xlinks_auto_updated.is_empty() {
                                 format!(
-                                    "已打开并自动同步外部链接：{}（共 {} 个非空格）",
+                                    "已打开并自动同步外部链接：{}（共 {} 个非空单元格）",
                                     xlinks_auto_updated.join("、"),
                                     n
                                 )
                             } else if c.doc.calc.manual_calc {
-                                format!("已打开（{n} 个非空格，手动计算：按 F9 重算）")
+                                format!("已打开（{n} 个非空单元格，手动计算：按 F9 重算）")
                             } else {
-                                format!("已打开并重算完成（{n} 个非空格）")
+                                format!("已打开并重算完成（{n} 个非空单元格）")
                             };
                             eprintln!("[open] 后台重算完成 {n} 格");
                             let need_sc_filter = std::env::var("SC_FILTER").is_ok()

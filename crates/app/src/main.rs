@@ -3150,7 +3150,7 @@ impl SheetApp {
     // coexist with a cell generation, including metadata handlers which don't bump it.
     pub(crate) fn block_unsynced_guest_edit(&mut self, what: &str) -> bool {
         if self.is_collab_guest() {
-            self.status = format!("协同访客暂不支持同步「{what}」，请由宿主操作，或先「断开协作」/「另存为」本地副本");
+            self.status = format!("协作访客暂不支持同步「{what}」，请由主持人操作，或先「断开协作」/「另存为」本地副本");
             return true;
         }
         false
@@ -3953,10 +3953,25 @@ impl SheetApp {
 
     /// 推送顶部可关闭分级消息条（按 Error > Warn > Info 优先级排队且按 tag 去重），并同步写入 `self.status`。
     fn set_notice(&mut self, banner: NoticeBanner) {
-        if banner.detail.is_empty() {
-            self.status = banner.title.clone();
+        let title = banner.title.trim();
+        let detail = banner.detail.trim();
+        if detail.is_empty() {
+            self.status = title.to_string();
+        } else if title.ends_with("保存失败") {
+            let stripped = detail
+                .strip_prefix("保存失败：")
+                .or_else(|| detail.strip_prefix("保存失败:"))
+                .map(str::trim)
+                .unwrap_or(detail);
+            self.status = if stripped.is_empty() {
+                title.to_string()
+            } else {
+                format!("{title}：{stripped}")
+            };
+        } else if detail.starts_with(title) {
+            self.status = detail.to_string();
         } else {
-            self.status = format!("{}：{}", banner.title, banner.detail);
+            self.status = format!("{title}：{detail}");
         }
         self.doc.load.push_notice(banner);
     }
@@ -5079,7 +5094,7 @@ impl SheetApp {
         if dry.overwritten > 0 && self.dialogs.data.split_confirm != Some((self.doc_gen, dry.overwritten)) {
             self.dialogs.data.split_confirm = Some((self.doc_gen, dry.overwritten));
             self.status = format!(
-                "分列会覆盖右侧 {} 个非空格子，再点一次「执行」确认",
+                "分列会覆盖右侧 {} 个非空单元格，再点一次「执行」确认",
                 dry.overwritten
             );
             return;
@@ -5347,10 +5362,10 @@ impl SheetApp {
                                     "已标记为协作目录，其他用户打开同一文件即可自动进入实时协作"
                                         .into()
                                 } else {
-                                    "已取消当前目录的协同共享标记".into()
+                                    "已取消当前目录的协作共享标记".into()
                                 };
                             }
-                            Err(e) => self.status = format!("设置协同目录失败：{e}"),
+                            Err(e) => self.status = format!("设置协作目录失败：{e}"),
                         }
                     }
                 }
@@ -9928,6 +9943,9 @@ impl SheetApp {
                 }
                 backstage_ui::OptionsAction::RecalcAll => self.recalc_all_async(),
                 backstage_ui::OptionsAction::CheckUpdate => self.check_update(),
+                backstage_ui::OptionsAction::RegisterFileAssoc => {
+                    self.register_file_association(true);
+                }
                 backstage_ui::OptionsAction::OpenRecovery => {
                     self.app.recovery_orphans = recovery::scan_orphaned_entries();
                     self.app.recovery_dlg_open = true;

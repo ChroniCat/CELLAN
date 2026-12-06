@@ -88,14 +88,15 @@ pub(crate) fn receive_host_save_with_watermark(
 }
 
 pub(crate) fn format_save_error_detail(wb: &Workbook, error: String) -> String {
+    let humanized = crate::document_tasks::humanize_save_error_text(&error);
     if error.contains("原包写回只接受已有单元格的数值、布尔值或文本")
         && wb.sheets.iter().any(|sh| sh.dv_dirty)
     {
         format!(
-            "{error}\n当前 .xls 兼容模式下修改了数据验证/格式/结构，无法原位写回旧版 .xls；请点击「另存为」保存为 .xlsx 副本。"
+            "{humanized}\n当前 .xls 兼容模式下修改了数据验证/格式/结构，无法原位写回旧版 .xls；请点击「另存为」保存为 .xlsx 副本。"
         )
     } else {
-        error
+        humanized
     }
 }
 
@@ -146,7 +147,7 @@ pub(crate) fn save_with_certificate<H: DocIoHost>(
         } else if !force_dialog && delegated {
             if !covers {
                 *c.status =
-                    "当前工作簿含有宿主无法确认的本地改动，请使用「另存为」保留副本。".into();
+                    "当前工作簿含有主持人无法确认的本地改动，请使用「另存为」保留副本。".into();
                 (force_dialog, None, true, false)
             } else {
                 (force_dialog, None, false, c.net.is_some())
@@ -179,7 +180,7 @@ pub(crate) fn save_with_certificate<H: DocIoHost>(
     let mut other_paths = other_document_paths(host, active_tab);
     if shared_requires_host {
         if !force_dialog {
-            *host.io_mut().0.status = "请重新连接协作宿主后保存，或另存为副本。".into();
+            *host.io_mut().0.status = "请重新连接协作主持人后保存，或另存为副本。".into();
             return;
         }
         let wb_path = host.io_mut().0.wb.path.clone();
@@ -639,8 +640,8 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                     if xls_dropped_audit {
                         notices_to_set.push(NoticeBanner {
                             level: NoticeLevel::Warn,
-                            title: "另存为 .xls 已停止防篡改审计".into(),
-                            detail: "旧版 .xls 格式不支持内嵌防篡改审计记录，新保存的文件不含审计链；如需保留审计链请另存为 .xlsx。".into(),
+                            title: "另存为 .xls 已停止编辑审计".into(),
+                            detail: "旧版 .xls 格式不支持内嵌编辑审计记录，新保存的文件不含审计链；如需保留审计链请另存为 .xlsx。".into(),
                             actions: Vec::new(),
                             tag: Some("audit_xls_loss"),
                             target_doc_uid: Some(*c.doc_uid),
@@ -762,8 +763,8 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                         if xls_dropped_audit {
                             doc.state.load.notice = Some(NoticeBanner {
                                 level: NoticeLevel::Warn,
-                                title: "另存为 .xls 已停止防篡改审计".into(),
-                                detail: "旧版 .xls 格式不支持内嵌防篡改审计记录，新保存的文件不含审计链；如需保留审计链请另存为 .xlsx。".into(),
+                                title: "另存为 .xls 已停止编辑审计".into(),
+                                detail: "旧版 .xls 格式不支持内嵌编辑审计记录，新保存的文件不含审计链；如需保留审计链请另存为 .xlsx。".into(),
                                 actions: Vec::new(),
                                 tag: Some("audit_xls_loss"),
                                 target_doc_uid: Some(doc.core.doc_uid),
@@ -1265,7 +1266,7 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
                     }
                     PreAction::Pause(
                         uid,
-                        Some("协作宿主尚未确认保存。请重试或另存副本。".into()),
+                        Some("协作主持人尚未确认保存。请重试或另存副本。".into()),
                     )
                 } else {
                     PreAction::Return
@@ -1274,7 +1275,7 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
                 if !covers {
                     PreAction::Pause(
                         uid,
-                        Some("本地改动超出了宿主可确认的单元格内容，请另存副本。".into()),
+                        Some("本地改动超出了主持人可确认的单元格内容，请另存副本。".into()),
                     )
                 } else if let Some(net) = &*c.net {
                     net.request_save();
@@ -1284,7 +1285,7 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
                 } else if shared_requires_host {
                     PreAction::Pause(
                         uid,
-                        Some("请重新连接协作宿主后保存，或另存为副本。".into()),
+                        Some("请重新连接协作主持人后保存，或另存为副本。".into()),
                     )
                 } else if signed {
                     PreAction::ResignActive(uid)
@@ -1300,7 +1301,7 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
                 if requires_host {
                     PreAction::Pause(
                         uid,
-                        Some("请重新连接协作宿主后保存，或另存为副本。".into()),
+                        Some("请重新连接协作主持人后保存，或另存为副本。".into()),
                     )
                 } else if signed {
                     PreAction::ResignActive(uid)

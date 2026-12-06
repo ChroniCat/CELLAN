@@ -2325,7 +2325,7 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
                 return;
             }
         } else if host.collab_blocks_validation_sync() {
-            *host.ctx_mut().status = "此协作房间尚未协商数据验证同步，请升级后重试或仅粘贴值".into();
+            *host.ctx_mut().status = "此协作会话尚未协商数据验证同步，请升级后重试或仅粘贴值".into();
             return;
         }
         let protected_other = {
@@ -3226,7 +3226,7 @@ pub(crate) fn shift_insert_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
     let source_fits = fits(post_r, post_c);
     if host.in_room() {
         *host.ctx_mut().status =
-            "当前协作房间不能原子提交插入并移动，请使用整行/整列拖动或普通剪切".into();
+            "当前协作会话不能原子提交插入并移动，请使用整行/整列拖动或普通剪切".into();
         if too_large || splits_source || !target_fits || !source_fits {
             return;
         }

@@ -1176,7 +1176,7 @@ impl SheetApp {
         }
         let shared = self.net.is_some() || self.doc.collab.room_lost;
         if shared && self.net.is_none() {
-            self.status = "协作房间已关闭，请重新连接后再执行数据重排".into();
+            self.status = "协作会话已关闭，请重新连接后再执行数据重排".into();
             return;
         }
         let sheet = self.wb.sheet(self.sheet_idx);

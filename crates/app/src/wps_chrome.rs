@@ -973,7 +973,7 @@ impl SheetApp {
 
                         menu_sep_line(ui);
 
-                        let r_au = row(ui, Icon::Revision, "防篡改审计记录…", "", false, false);
+                        let r_au = row(ui, Icon::Revision, "编辑审计记录…", "", false, false);
                         emit(&r_au, cur_i, FileMenuAction::AuditLog);
                         cur_i += 1;
                         let r_en = row(ui, Icon::Lock, "加密文档", "", false, false);

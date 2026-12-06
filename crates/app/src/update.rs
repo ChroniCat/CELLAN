@@ -462,7 +462,7 @@ pub fn check(dir: &Path) -> std::io::Result<Option<Remote>> {
     let text = std::fs::read_to_string(dir.join("manifest.txt"))?;
     let Some((version, exe, _sha256)) = parse_manifest(&text) else {
         return Err(std::io::Error::other(
-            "manifest.txt 格式不对（version 只能是数字与点，exe 只能是发版目录里的 .exe 文件名，sha256 须为 64 位十六进制）",
+            "共享目录中的更新信息格式无效，请联系管理员重新发布",
         ));
     };
     if !is_newer(&version, VERSION) {
@@ -470,9 +470,12 @@ pub fn check(dir: &Path) -> std::io::Result<Option<Remote>> {
     }
     let exe_path = dir.join(exe);
     if !exe_path.is_file() {
+        let name = exe_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("CELLAN.exe");
         return Err(std::io::Error::other(format!(
-            "manifest 指向的 {} 不存在",
-            exe_path.display()
+            "共享目录中缺少安装包（{name}），请联系管理员重新发布"
         )));
     }
     Ok(Some(Remote {
@@ -1092,8 +1095,8 @@ fn connect_http_direct(base: &ParsedHttpBase, timeout: Duration) -> Result<TcpSt
         }
     }
     Err(match last_err {
-        Some(e) => format!("连接更新源超时或未在线：{e}"),
-        None => "连接更新源超时或未在线".into(),
+        Some(_) => "连接内网更新服务超时或暂未在线，请稍后重试".into(),
+        None => "连接内网更新服务超时或暂未在线，请稍后重试".into(),
     })
 }
 
@@ -1105,10 +1108,10 @@ fn read_bounded_http_line(
     deadline: std::time::Instant,
 ) -> Result<Option<String>, String> {
     let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
-        return Err("读取 HTTP 响应超时".into());
+        return Err("检查更新超时，请稍后重试".into());
     };
     if remaining.is_zero() {
-        return Err("读取 HTTP 响应超时".into());
+        return Err("检查更新超时，请稍后重试".into());
     }
     let _ = reader.get_ref().set_read_timeout(Some(remaining));
     let mut buf = Vec::new();
@@ -1116,14 +1119,15 @@ fn read_bounded_http_line(
         .by_ref()
         .take((max_len as u64).saturating_add(1))
         .read_until(b'\n', &mut buf)
-        .map_err(|e| format!("读取 HTTP 数据失败：{e}"))?;
+        .map_err(|_| "检查更新时网络连接中断，请稍后重试".to_string())?;
     if n == 0 {
         return Ok(None);
     }
     if buf.len() > max_len {
-        return Err("HTTP 行长度超出安全上限".into());
+        return Err("更新服务响应格式异常，请联系管理员检查更新源".into());
     }
-    let line = String::from_utf8(buf).map_err(|_| "HTTP 头部包含非法 UTF-8".to_string())?;
+    let line = String::from_utf8(buf)
+        .map_err(|_| "更新服务响应格式异常，请联系管理员检查更新源".to_string())?;
     Ok(Some(line))
 }
 
@@ -1139,7 +1143,7 @@ fn read_http_response_head(
     let code: u16 = parts
         .next()
         .and_then(|s| s.parse().ok())
-        .ok_or_else(|| "无效的 HTTP 状态行".to_string())?;
+        .ok_or_else(|| "更新服务响应格式异常，请联系管理员检查更新源".to_string())?;
     let mut content_len: Option<u64> = None;
     let mut header_bytes = 0usize;
     loop {
@@ -1151,7 +1155,7 @@ fn read_http_response_head(
         }
         header_bytes += line.len();
         if header_bytes > 16 * 1024 {
-            return Err("HTTP 响应头过长".into());
+            return Err("更新服务响应格式异常，请联系管理员检查更新源".into());
         }
         if let Some((name, val)) = line.split_once(':') {
             if name.trim().eq_ignore_ascii_case("content-length") {
@@ -1178,46 +1182,52 @@ fn check_http_with_pubkey(
     stream
         .write_all(req.as_bytes())
         .and_then(|_| stream.flush())
-        .map_err(|e| format!("发送更新检查请求失败：{e}"))?;
+        .map_err(|_| "连接更新服务失败，请检查网络连接后重试".to_string())?;
 
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
     let mut reader = BufReader::new(stream);
     let (code, content_len) = read_http_response_head(&mut reader, deadline)?;
     if code != 200 {
-        return Err(format!("更新源返回 HTTP {code}"));
+        return Err(match code {
+            404 => "更新服务暂未发布安装包，请联系管理员检查更新源".into(),
+            401 | 403 => "无权访问内网更新源，请联系管理员检查访问权限".into(),
+            500..=599 => "内网更新服务暂时不可用，请稍后重试或联系管理员".into(),
+            _ => "更新服务响应异常，请稍后重试或联系管理员检查更新源".into(),
+        });
     }
     if let Some(len) = content_len {
         if len > MAX_MANIFEST_BYTES as u64 {
-            return Err("远端 manifest.txt 体积异常".into());
+            return Err("更新服务返回的更新信息异常，已忽略此更新源，请联系管理员重新发布".into());
         }
     }
     let mut body = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
         let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
-            return Err("读取 manifest.txt 超时".into());
+            return Err("检查更新超时，请稍后重试或联系管理员检查网络".into());
         };
         if remaining.is_zero() {
-            return Err("读取 manifest.txt 超时".into());
+            return Err("检查更新超时，请稍后重试或联系管理员检查网络".into());
         }
         let _ = reader.get_ref().set_read_timeout(Some(remaining));
         let n = reader
             .read(&mut chunk)
-            .map_err(|e| format!("读取 manifest.txt 失败：{e}"))?;
+            .map_err(|_| "读取更新信息失败，请检查网络连接后重试".to_string())?;
         if n == 0 {
             break;
         }
         body.extend_from_slice(&chunk[..n]);
         if body.len() > MAX_MANIFEST_BYTES {
-            return Err("远端 manifest.txt 超出长度上限".into());
+            return Err("更新服务返回的更新信息异常，已忽略此更新源，请联系管理员重新发布".into());
         }
     }
-    let text = String::from_utf8(body).map_err(|_| "manifest.txt 不是合法 UTF-8".to_string())?;
-    let manifest =
-        parse_signed_manifest(&text).ok_or_else(|| "远端 manifest.txt 缺少签名或格式无效".to_string())?;
+    let text = String::from_utf8(body)
+        .map_err(|_| "更新包信息格式无效，已忽略此更新源，请联系管理员重新发布".to_string())?;
+    let manifest = parse_signed_manifest(&text)
+        .ok_or_else(|| "更新包缺少安全签名或格式无效，已忽略此更新源，请联系管理员重新发布".to_string())?;
     let sig_ok = pubkey_hex.is_some_and(|pk| verify_manifest_sig_with_pubkey(&manifest, pk));
     if !sig_ok {
-        return Err("远端 manifest.txt 数字签名不匹配，已忽略".into());
+        return Err("更新包安全校验未通过，已忽略此更新源，请联系管理员重新发布".into());
     }
     let clean_url = base_url.trim().trim_end_matches('/').to_string();
     if !is_newer(&manifest.version, VERSION) {
@@ -1247,18 +1257,21 @@ fn check_shared_dir_with_pubkey(
     pubkey_hex: Option<&str>,
 ) -> Result<Option<AvailableUpdate>, String> {
     let text = std::fs::read_to_string(dir.join("manifest.txt"))
-        .map_err(|e| format!("读取共享目录 manifest.txt 失败：{e}"))?;
+        .map_err(|_| "无法读取共享目录中的更新信息，请确认共享路径可访问或联系管理员".to_string())?;
     if let Some(signed) = parse_signed_manifest(&text) {
         let sig_ok = pubkey_hex.is_some_and(|pk| verify_manifest_sig_with_pubkey(&signed, pk));
         if !sig_ok {
-            return Err("共享盘更新包签名校验失败，已拒绝".into());
+            return Err("共享目录中的更新包安全校验未通过，已忽略，请联系管理员重新发布".into());
         }
         if !is_newer(&signed.version, VERSION) {
             return Ok(None);
         }
         let exe_path = dir.join(&signed.exe);
         if !exe_path.is_file() {
-            return Err(format!("共享目录中缺少 {}", exe_path.display()));
+            return Err(format!(
+                "共享目录中缺少安装包（{}），请联系管理员重新发布",
+                signed.exe
+            ));
         }
         return Ok(Some(AvailableUpdate {
             manifest: signed,
@@ -1484,7 +1497,7 @@ fn download_from_http(
     let mut reader = BufReader::new(stream);
     let (code, content_len) = read_http_response_head(&mut reader, head_deadline)?;
     if code != 200 {
-        return Err(format!("下载更新包失败（HTTP {code}）"));
+        return Err("下载更新包失败，更新服务响应异常，请稍后重试或联系管理员".into());
     }
     let total = content_len.unwrap_or(manifest.size).max(manifest.size);
     if total > MAX_EXE_BYTES + (MAX_MANIFEST_BYTES as u64) + 64 {
@@ -2365,6 +2378,56 @@ mod tests {
                 verify_and_finalize_staged_exe_with_sha(&staged, &old_manifest, None).is_err(),
                 "downgrade signed manifest must be rejected by verifier"
             );
+        }
+    }
+
+    #[test]
+    fn http_update_errors_use_plain_chinese_without_developer_jargon() {
+        let cases: &[(&str, Vec<u8>)] = &[
+            (
+                "404",
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found"
+                    .to_vec(),
+            ),
+            (
+                "non-utf8",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n\xFF\xFE\xFD\xFC"
+                    .to_vec(),
+            ),
+            (
+                "unsigned",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\nversion=99.0\n"
+                    .to_vec(),
+            ),
+            (
+                "bad-sig",
+                format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nversion=99.0\nexe=CELLAN.exe\nsize=10\nsha256={}\nsig={}\n",
+                    "a".repeat(64),
+                    "b".repeat(128)
+                )
+                .into_bytes(),
+            ),
+        ];
+        for (name, resp) in cases {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let payload = resp.clone();
+            let h = std::thread::spawn(move || {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf);
+                    let _ = s.write_all(&payload);
+                    let _ = s.flush();
+                }
+            });
+            let url = format!("http://127.0.0.1:{port}");
+            let err = check_http_with_pubkey(&url, Some(&"0".repeat(128))).unwrap_err();
+            let _ = h.join();
+            assert!(!err.contains("manifest.txt"), "{name}: 不应暴露 manifest.txt：{err}");
+            assert!(!err.contains("UTF-8"), "{name}: 不应暴露 UTF-8：{err}");
+            assert!(!err.contains("HTTP "), "{name}: 不应暴露原始 HTTP 码：{err}");
+            assert!(!err.contains("签名发版脚本"), "{name}: 不应暴露发版脚本术语：{err}");
         }
     }
 }

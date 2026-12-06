@@ -1162,7 +1162,10 @@ impl DocumentTasks {
                                     snapshot.audit.parse_error = None;
                                 }
                                 Err(e) => {
-                                    let _ = tx.send(Err(format!("生成审计签名失败: {e:#}")));
+                                    let _ = tx.send(Err(format!(
+                                        "生成编辑审计签名失败：{}",
+                                        humanize_save_anyhow(&e)
+                                    )));
                                     return;
                                 }
                             }
@@ -1300,7 +1303,7 @@ impl DocumentTasks {
                     }
                     (receipt, calculated, workbook_time)
                 })
-                .map_err(|e| format!("保存失败: {e:#}"));
+                .map_err(|e| humanize_save_anyhow(&e));
             let _ = tx.send(result);
         });
     }
@@ -1350,6 +1353,154 @@ impl DocumentTasks {
                 Err(error)
             }
         })
+    }
+}
+
+/// 将底层保存 `anyhow::Error` 链转换为面向普通用户的简洁中文提示（不含重复的「保存失败」前缀）。
+pub(crate) fn humanize_save_anyhow(err: &anyhow::Error) -> String {
+    for cause in err.chain() {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            if let Some(msg) = humanize_save_io_error(io_err) {
+                return msg.to_string();
+            }
+        }
+    }
+    humanize_save_error_text(&format!("{err:#}"))
+}
+
+fn humanize_save_io_error(err: &std::io::Error) -> Option<&'static str> {
+    match err.raw_os_error() {
+        Some(32 | 33) => {
+            return Some(
+                "文件可能正被其他程序（如 Excel 或 WPS）占用，请关闭后再重试，或点击「另存为」保存到新位置。",
+            );
+        }
+        Some(5) => {
+            return Some(
+                "没有写入权限，目标文件或文件夹可能为只读，请检查权限或点击「另存为」保存到其他目录。",
+            );
+        }
+        Some(2 | 3) => {
+            return Some(
+                "找不到目标目录或路径，请确认文件夹或网络共享盘仍可访问，或点击「另存为」重新选择位置。",
+            );
+        }
+        Some(39 | 112) => {
+            return Some(
+                "目标磁盘空间不足，请清理磁盘空间后重试，或点击「另存为」保存到其他磁盘。",
+            );
+        }
+        Some(123 | 206) => {
+            return Some(
+                "目标路径过长或包含非法字符，请缩短文件名或点击「另存为」保存到更浅的目录。",
+            );
+        }
+        _ => {}
+    }
+    match err.kind() {
+        std::io::ErrorKind::PermissionDenied => Some(
+            "没有写入权限，目标文件或文件夹可能为只读，请检查权限或点击「另存为」保存到其他目录。",
+        ),
+        std::io::ErrorKind::NotFound => Some(
+            "找不到目标目录或路径，请确认文件夹或网络共享盘仍可访问，或点击「另存为」重新选择位置。",
+        ),
+        _ => None,
+    }
+}
+
+fn contains_os_error_code(lower: &str, code: &str) -> bool {
+    let needle = format!("os error {code}");
+    let mut start = 0;
+    while let Some(pos) = lower[start..].find(&needle) {
+        let end = start + pos + needle.len();
+        let next_is_digit = lower[end..]
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_digit());
+        if !next_is_digit {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
+
+/// 清理保存错误文本：去掉重复的「保存失败」前缀、识别常见系统/IO 错误文案并转为易懂指引，
+/// 其他错误保留简洁原因摘要而非原样堆叠底层错误链。
+pub(crate) fn humanize_save_error_text(raw: &str) -> String {
+    let mut text = raw.trim();
+    loop {
+        if let Some(rest) = text
+            .strip_prefix("保存失败：")
+            .or_else(|| text.strip_prefix("保存失败:"))
+        {
+            text = rest.trim();
+        } else {
+            break;
+        }
+    }
+    if text.is_empty() {
+        return "写入文件时发生未知错误，请重试或点击「另存为」保存到其他位置。".into();
+    }
+    let lower = text.to_ascii_lowercase();
+    if contains_os_error_code(&lower, "32")
+        || contains_os_error_code(&lower, "33")
+        || lower.contains("being used by another process")
+        || lower.contains("sharing violation")
+        || lower.contains("lock violation")
+        || text.contains("另一个程序正在使用此文件")
+        || text.contains("文件被占用")
+    {
+        return "文件可能正被其他程序（如 Excel 或 WPS）占用，请关闭后再重试，或点击「另存为」保存到新位置。".into();
+    }
+    if contains_os_error_code(&lower, "5")
+        || lower.contains("access is denied")
+        || lower.contains("permission denied")
+        || text.contains("拒绝访问")
+    {
+        return "没有写入权限，目标文件或文件夹可能为只读，请检查权限或点击「另存为」保存到其他目录。".into();
+    }
+    if contains_os_error_code(&lower, "112")
+        || contains_os_error_code(&lower, "39")
+        || lower.contains("not enough space")
+        || lower.contains("no space left")
+        || lower.contains("disk full")
+        || text.contains("磁盘空间不足")
+    {
+        return "目标磁盘空间不足，请清理磁盘空间后重试，或点击「另存为」保存到其他磁盘。".into();
+    }
+    if contains_os_error_code(&lower, "2")
+        || contains_os_error_code(&lower, "3")
+        || lower.contains("cannot find the path")
+        || lower.contains("cannot find the file")
+        || lower.contains("no such file or directory")
+        || text.contains("系统找不到指定的路径")
+        || text.contains("系统找不到指定的文件")
+    {
+        return "找不到目标目录或路径，请确认文件夹或网络共享盘仍可访问，或点击「另存为」重新选择位置。".into();
+    }
+    if contains_os_error_code(&lower, "206")
+        || contains_os_error_code(&lower, "123")
+        || lower.contains("filename or extension is too long")
+        || text.contains("文件名、目录名或卷标语法不正确")
+    {
+        return "目标路径过长或包含非法字符，请缩短文件名或点击「另存为」保存到更浅的目录。".into();
+    }
+    let parts: Vec<&str> = text
+        .split(": ")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() > 2 {
+        let first = parts[0];
+        let last = parts[parts.len() - 1];
+        if first == last || first.contains(last) {
+            first.to_string()
+        } else {
+            format!("{first}（{last}）")
+        }
+    } else {
+        text.to_string()
     }
 }
 
@@ -1443,5 +1594,48 @@ mod partial_calc_tests {
         tasks.autosave_dirty_since = Some(now);
         tasks.manual_save_queued = true;
         assert!(tasks.autosave_due_while_editing(&wb, None, true, Some(now)));
+    }
+
+    #[test]
+    fn save_error_humanization_maps_os_errors_and_avoids_double_prefix() {
+        let locked = anyhow::Error::new(std::io::Error::from_raw_os_error(32))
+            .context("写入临时文件失败");
+        let locked_msg = humanize_save_anyhow(&locked);
+        assert!(locked_msg.contains("占用"), "实际：{locked_msg}");
+        assert!(!locked_msg.starts_with("保存失败"), "不应自带重复前缀：{locked_msg}");
+
+        let denied = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Access is denied. (os error 5)",
+        ))
+        .context("打开目标文件失败");
+        let denied_msg = humanize_save_anyhow(&denied);
+        assert!(denied_msg.contains("权限") || denied_msg.contains("只读"), "实际：{denied_msg}");
+        assert!(!denied_msg.contains("os error 5"), "不应暴露底层错误码：{denied_msg}");
+
+        let disk_full = anyhow::Error::new(std::io::Error::from_raw_os_error(112))
+            .context("落盘失败");
+        let full_msg = humanize_save_anyhow(&disk_full);
+        assert!(full_msg.contains("磁盘空间不足"), "实际：{full_msg}");
+
+        let not_found = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "The system cannot find the path specified. (os error 3)",
+        ));
+        let nf_msg = humanize_save_anyhow(&not_found);
+        assert!(nf_msg.contains("找不到目标目录"), "实际：{nf_msg}");
+
+        let dedup = humanize_save_error_text("保存失败：保存失败: 保存子步骤 layout 失败: 注入的保存子步骤失败: layout");
+        assert!(!dedup.starts_with("保存失败"), "应去除重复前缀：{dedup}");
+        assert!(dedup.contains("layout"), "应保留简明步骤信息：{dedup}");
+        assert!(!dedup.contains("注入的保存子步骤失败"), "应折叠冗余错误链：{dedup}");
+
+        let wb = Workbook::new_blank();
+        let detail = crate::doc_io::save::format_save_error_detail(
+            &wb,
+            "保存失败: The process cannot access the file because it is being used by another process. (os error 32)".into(),
+        );
+        assert!(detail.contains("占用"), "实际：{detail}");
+        assert!(!detail.starts_with("保存失败"), "实际：{detail}");
     }
 }

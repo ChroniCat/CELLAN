@@ -11306,14 +11306,73 @@ fn unknown_ribbon_action_is_reported_to_the_user() {
         Some("ThisCommandDoesNotExist"),
         "未命中的命令必须留在 unhandled_action 里，不能只写日志"
     );
+    assert_eq!(
+        app.status, "该功能暂未支持",
+        "状态栏要给用户清晰提示且不暴露内部命令 ID，实际是：{}",
+        app.status
+    );
     assert!(
-        app.status.contains("还没有接入"),
-        "状态栏要告诉用户，实际是：{}",
+        !app.status.contains("ThisCommandDoesNotExist"),
+        "用户可见状态栏不应暴露内部命令 ID：{}",
         app.status
     );
     // 后续成功命令要把它清掉，避免一直挂着旧值
     app.ribbon_action("Undo", &ctx);
     assert!(app.app.unhandled_action.is_none(), "成功命令后应清空未命中标记");
+}
+
+#[test]
+fn paper_size_ribbon_label_displays_all_supported_papers() {
+    let mut app = app();
+    let cases = [
+        (1, "纸张：Letter"),
+        (3, "纸张：Tabloid"),
+        (4, "纸张：Ledger"),
+        (5, "纸张：Legal"),
+        (6, "纸张：Statement"),
+        (7, "纸张：Executive"),
+        (8, "纸张：A3"),
+        (9, "纸张：A4"),
+        (11, "纸张：A5"),
+        (12, "纸张：B4"),
+        (13, "纸张：B5"),
+        (70, "纸张：A6"),
+    ];
+    for (paper, expected) in cases {
+        app.wb.sheet_mut(0).page.paper = paper;
+        let st = app.ctl_state("PaperSize");
+        assert_eq!(
+            st.label.as_deref(),
+            Some(expected),
+            "纸张代码 {paper} 应显示 {expected}"
+        );
+    }
+}
+
+#[test]
+fn save_notice_never_duplicates_prefix() {
+    let mut app = app();
+    app.set_notice(NoticeBanner {
+        level: NoticeLevel::Error,
+        title: "保存失败".into(),
+        detail: "保存失败: 文件被占用".into(),
+        actions: Vec::new(),
+        tag: Some("save_err"),
+        target_doc_uid: Some(app.doc_uid),
+    });
+    assert_eq!(app.status, "保存失败：文件被占用");
+    assert!(!app.status.contains("保存失败：保存失败"));
+
+    app.set_notice(NoticeBanner {
+        level: NoticeLevel::Error,
+        title: "报表.xlsx 保存失败".into(),
+        detail: "保存失败：没有写入权限".into(),
+        actions: Vec::new(),
+        tag: Some("save_err"),
+        target_doc_uid: Some(app.doc_uid),
+    });
+    assert_eq!(app.status, "报表.xlsx 保存失败：没有写入权限");
+    assert!(!app.status.contains("保存失败：保存失败"));
 }
 
 #[test]

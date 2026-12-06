@@ -898,7 +898,7 @@ fn clipboard_data_validation_protection_and_room_preflight_precede_cell_writes()
     app.wb.sheet_mut(1).protection = None;
     app.doc.collab.room_lost = true;
     app.clip_paste(false, app.clipboard.clip_stamp.clone());
-    assert!(app.status.contains("协作房间"), "{}", app.status);
+    assert!(app.status.contains("协作会话"), "{}", app.status);
     assert!(app.wb.sheet(1).dv.is_empty());
     assert_eq!(app.wb.sheet(1).value(0, 0), Value::Empty);
     app.clip_paste(true, app.clipboard.clip_stamp.clone());
@@ -4349,4 +4349,35 @@ fn m53a_paste_cut_family_zero_raw_undo_and_dirty_ratchet_locked() {
         "M5.3a paste/cut family must have 0 raw undo.push* and 0 raw wb.dirty = true:\n{}",
         violations.join("\n")
     );
+}
+
+#[test]
+fn copy_and_cut_status_uses_excel_a1_notation() {
+    assert_eq!(
+        super::copy::format_copy_status(false, (0, 0, 4, 2)),
+        "已复制 A1:C5（5 行 × 3 列）"
+    );
+    assert_eq!(
+        super::copy::format_copy_status(true, (1, 1, 1, 1)),
+        "已剪切 B2（1 行 × 1 列）"
+    );
+    assert_eq!(
+        super::copy::format_copy_status(false, (9, 27, 9, 27)),
+        "已复制 AB10（1 行 × 1 列）"
+    );
+
+    let _env = TestEnv::new("copy-status-a1");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+    app.sel = (0, 0);
+    app.sel_end = (4, 2);
+    app.clip_copy(false, &ctx);
+    assert_eq!(app.status, "已复制 A1:C5（5 行 × 3 列）");
+    assert!(!app.status.contains("(0, 0"), "不得暴露内部元组坐标：{}", app.status);
+
+    app.sel = (1, 1);
+    app.sel_end = (1, 1);
+    app.clip_copy(true, &ctx);
+    assert_eq!(app.status, "已剪切 B2（1 行 × 1 列）");
 }
