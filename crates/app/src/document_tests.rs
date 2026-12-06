@@ -705,7 +705,7 @@ fn failed_save_in_the_close_frame_keeps_the_window_open() {
     assert!(output.viewport_output[&egui::ViewportId::ROOT].commands.iter()
         .any(|command| matches!(command, egui::ViewportCommand::CancelClose)));
     assert!(parked(&app, 0).core.wb.dirty);
-    assert!(app.status.contains("disk full"));
+    assert!(app.status.contains("磁盘空间不足"), "actual: {}", app.status);
 }
 
 #[test]
@@ -928,7 +928,7 @@ fn save_and_exit_stops_on_background_failure_and_preserves_dirty_workbook() {
     let output = ctx.run(Default::default(), |ctx| app.advance_save_and_exit(ctx));
     assert!(!app.workspace.save_all_before_exit);
     assert!(parked(&app, 0).core.wb.dirty);
-    assert!(app.status.contains("disk full"));
+    assert!(app.status.contains("磁盘空间不足"), "actual: {}", app.status);
     assert!(!output.viewport_output[&egui::ViewportId::ROOT].commands.iter()
         .any(|cmd| matches!(cmd, egui::ViewportCommand::Close)));
 }

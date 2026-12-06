@@ -227,7 +227,7 @@ mod tests {
         until(&mut host, &mut guest, |h, g| {
             visible_state(h, false, true)
                 && visible_state(g, false, true)
-                && g.status.contains("已恢复宿主")
+                && g.status.contains("已恢复主持人")
         });
         let history = guest.undo.depth();
         assert!(!guest.apply_undo(false));

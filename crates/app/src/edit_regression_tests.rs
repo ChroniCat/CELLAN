@@ -14182,6 +14182,7 @@ fn gap10_shortcuts_table_borders_general_note_and_new_sheet() {
     let _env = crate::test_env::TestEnv::new("gap10-shortcuts");
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);
+    app.app.prefs.name_onboarded = true;
     for r in 0..3u32 {
         app.wb.sheet_mut(0).set(r, 0, if r == 0 { text("项目") } else { text("A") });
         app.wb.sheet_mut(0).set(r, 1, if r == 0 { text("金额") } else { number(100.0) });
