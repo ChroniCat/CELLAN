@@ -767,4 +767,3 @@ fn corpus_long_binary_chain_4096_terms_and_subtotal_ref() {
         })
     );
 }
-
