@@ -1221,3 +1221,107 @@ fn p0_bleeding_fixes_app_regression_suite() {
 
     drop(env);
 }
+
+#[test]
+fn a11y_system_theme_auto_follow_and_ui_scale_ppp_with_sc_ppp_precedence() {
+    let env = TestEnv::new("a11y-system-theme-and-ui-scale");
+    let ctx = egui::Context::default();
+    let mut app = new_app(&ctx);
+
+    // 1) compute_effective_ppp：叠加原生 DPI 与用户界面缩放（夹紧 90..=150），SC_PPP 始终最高优先
+    assert!((frame_pipeline::compute_effective_ppp(1.0, 100, None) - 1.0).abs() < 1e-5);
+    assert!((frame_pipeline::compute_effective_ppp(1.5, 110, None) - 1.65).abs() < 1e-5);
+    assert!((frame_pipeline::compute_effective_ppp(1.5, 125, None) - 1.875).abs() < 1e-5);
+    assert!((frame_pipeline::compute_effective_ppp(1.25, 150, None) - 1.875).abs() < 1e-5);
+    assert!((frame_pipeline::compute_effective_ppp(1.0, 40, None) - 0.9).abs() < 1e-5);
+    assert!((frame_pipeline::compute_effective_ppp(1.0, 260, None) - 1.5).abs() < 1e-5);
+    assert!(
+        (frame_pipeline::compute_effective_ppp(1.5, 125, Some(2.0)) - 2.0).abs() < 1e-5,
+        "SC_PPP QA 覆写必须优先于 ui_scale_pct"
+    );
+
+    // 2) AppTheme::System 随系统状态动态切换（高对比度 > 深色 > 浅色）并实时刷新 doc_gen
+    app.app.prefs.theme = theme::AppTheme::System as u8;
+    theme::set_test_system_theme(Some(win_chrome::SystemThemeState {
+        high_contrast: false,
+        dark_mode: false,
+    }));
+    run_frame(&mut app, &ctx);
+    assert_eq!(theme::current_theme(), theme::AppTheme::Light);
+    assert_eq!(theme::palette().theme, theme::AppTheme::Light);
+
+    let gen_before_dark = app.doc_gen;
+    theme::set_test_system_theme(Some(win_chrome::SystemThemeState {
+        high_contrast: false,
+        dark_mode: true,
+    }));
+    run_frame(&mut app, &ctx);
+    assert_eq!(theme::current_theme(), theme::AppTheme::Dark);
+    assert!(theme::palette().theme.is_dark());
+    assert_ne!(app.doc_gen, gen_before_dark, "系统切深色应递增 doc_gen 重绘网格");
+
+    let gen_before_hc = app.doc_gen;
+    theme::set_test_system_theme(Some(win_chrome::SystemThemeState {
+        high_contrast: true,
+        dark_mode: true,
+    }));
+    run_frame(&mut app, &ctx);
+    assert_eq!(theme::current_theme(), theme::AppTheme::HighContrast);
+    assert_eq!(theme::palette().theme, theme::AppTheme::HighContrast);
+    assert_ne!(app.doc_gen, gen_before_hc, "系统开启高对比度应优先切到 HighContrast");
+
+    // 3) 全局界面缩放与原生 DPI 相乘生效，且继续保持 egui 键盘缩放禁用（不抢占表格 Ctrl++/-）
+    let run_dpi_frame = |app: &mut SheetApp, ctx: &egui::Context, native_ppp: f32| {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        raw.viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(native_ppp);
+        let mut frame = eframe::Frame::_new_kittest();
+        let _ = ctx.run(raw, |ctx| eframe::App::update(app, ctx, &mut frame));
+    };
+
+    app.app.prefs.ui_scale_pct = 125;
+    run_dpi_frame(&mut app, &ctx, 1.5);
+    run_dpi_frame(&mut app, &ctx, 1.5);
+    assert!(
+        (ctx.pixels_per_point() - 1.875).abs() < 0.001,
+        "1.5x OS DPI × 125% UI scale 应得到 1.875 ppp，实际 {}",
+        ctx.pixels_per_point()
+    );
+    assert!(
+        !ctx.options(|o| o.zoom_with_keyboard),
+        "启用界面缩放后仍必须保持 zoom_with_keyboard = false"
+    );
+
+    // 切回 100% 后恢复原生 DPI
+    app.app.prefs.ui_scale_pct = 100;
+    run_dpi_frame(&mut app, &ctx, 1.5);
+    run_dpi_frame(&mut app, &ctx, 1.5);
+    assert!(
+        (ctx.pixels_per_point() - 1.5).abs() < 0.001,
+        "恢复 100% 界面缩放后应回到 1.5 ppp，实际 {}",
+        ctx.pixels_per_point()
+    );
+
+    // 4) SC_PPP 环境变量在运行时帧中也优先于 ui_scale_pct
+    app.app.prefs.ui_scale_pct = 125;
+    env.sc("SC_PPP", "2.0");
+    run_dpi_frame(&mut app, &ctx, 1.5);
+    run_dpi_frame(&mut app, &ctx, 1.5);
+    assert!(
+        (ctx.pixels_per_point() - 2.0).abs() < 0.001,
+        "SC_PPP=2.0 必须覆盖 ui_scale_pct=125，实际 {}",
+        ctx.pixels_per_point()
+    );
+
+    theme::set_test_system_theme(None);
+    theme::apply_app_theme(&ctx, theme::AppTheme::Light);
+    drop(env);
+}

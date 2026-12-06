@@ -427,6 +427,25 @@ pub(crate) fn run_frame(
 // 4. Phase 1 & Phase 2
 // ============================================================================
 
+/// 计算当前帧生效的 `pixels_per_point`：`SC_PPP` 环境变量覆写始终优先，
+/// 否则在操作系统原生 DPI（`native_ppp`）之上叠加用户「界面缩放」百分比（安全夹紧 `90..=150`）。
+pub(crate) fn compute_effective_ppp(
+    native_ppp: f32,
+    ui_scale_pct: u16,
+    sc_ppp_override: Option<f32>,
+) -> f32 {
+    if let Some(ppp) = sc_ppp_override.filter(|p| p.is_finite() && *p > 0.0) {
+        return ppp;
+    }
+    let base = if native_ppp.is_finite() && native_ppp > 0.0 {
+        native_ppp
+    } else {
+        1.0
+    };
+    let pct = crate::ui_prefs::clamp_ui_scale_pct(ui_scale_pct);
+    base * (pct as f32 / 100.0)
+}
+
 /// 帧阶段 1：首帧主题/窗口几何防抖、撤销压缩、异步任务/网络/重算轮询与模态门禁初值。
 pub(crate) fn update_phase1_frame_init_and_async_polls(
     host: &mut impl FramePipelineHost,
@@ -435,17 +454,27 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
     {
         let st = host.ctx_mut();
         st.app.recent_metadata.poll(st.app.recent_cache.as_mut());
-        // 运行时主题实时同步（浅色 / 护眼 / 深色 / 高对比）；首次启动仅初始化视觉样式，不递增 doc_gen
-        if st.app.theme_applied != Some(st.app.prefs.theme) {
+        // 运行时主题实时同步（浅色 / 护眼 / 深色 / 高对比 / 跟随系统）；首次启动仅初始化视觉样式，不递增 doc_gen
+        let pref_theme = theme::AppTheme::from_u8(st.app.prefs.theme);
+        if pref_theme == theme::AppTheme::System
+            && ctx.input(|i| {
+                i.events
+                    .iter()
+                    .any(|ev| matches!(ev, egui::Event::WindowFocused(true)))
+            })
+        {
+            win_chrome::invalidate_system_theme_cache();
+        }
+        let resolved_theme = pref_theme.resolve();
+        if st.app.theme_applied != Some(resolved_theme as u8) {
             let switched = st.app.theme_applied.is_some();
-            let app_theme = theme::AppTheme::from_u8(st.app.prefs.theme);
-            theme::apply_app_theme(ctx, app_theme);
+            theme::apply_app_theme(ctx, resolved_theme);
             #[cfg(windows)]
             win_chrome::apply_frame_theme(
-                app_theme.is_dark(),
-                theme::palette_for(app_theme).card_border,
+                resolved_theme.is_dark(),
+                theme::palette_for(resolved_theme).card_border,
             );
-            st.app.theme_applied = Some(st.app.prefs.theme);
+            st.app.theme_applied = Some(resolved_theme as u8);
             if switched {
                 st.caches.cf_inputs.grid.cells.clear();
                 *st.doc_gen = st.doc_gen.wrapping_add(1);
@@ -633,14 +662,20 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
                     }
                 }
             }
-            // QA-05.2：SC_PPP 强制指定缩放因子（DPI 验收用；不设就走系统值）
-            if let Some(v) = debug_flags::var("SC_PPP") {
-                if let Ok(ppp) = v.parse::<f32>() {
-                    if (ctx.pixels_per_point() - ppp).abs() > 0.001 {
-                        ctx.set_pixels_per_point(ppp);
-                    }
-                }
-            }
+        }
+        // 全局界面缩放（100% / 110% / 125% / 150%）与 QA-05.2 SC_PPP 覆写（SC_PPP 始终优先）
+        let sc_ppp_override = if debug_flags::has_any_sc() {
+            debug_flags::var("SC_PPP")
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|p| p.is_finite() && *p > 0.0)
+        } else {
+            None
+        };
+        let native_ppp = ctx.native_pixels_per_point().unwrap_or(1.0);
+        let target_ppp =
+            compute_effective_ppp(native_ppp, st.app.prefs.ui_scale_pct, sc_ppp_override);
+        if (ctx.pixels_per_point() - target_ppp).abs() > 0.001 {
+            ctx.set_pixels_per_point(target_ppp);
         }
         system_fonts::begin_frame(ctx);
         if std::mem::take(&mut st.clipboard.clip_seq_pending_sync) {
@@ -3378,16 +3413,16 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                     if zoom_step_button(ui, false, z_now > 0.1).clicked() {
                         host.set_zoom(z_now - 0.1);
                     }
-                    // 一键切换主题（浅色 / 护眼 / 深色 / 高对比）
+                    // 一键切换主题（跟随系统 / 浅色 / 护眼 / 深色 / 高对比）
                     let cur_theme = theme::AppTheme::from_u8(host.ctx().app.prefs.theme);
-                    let theme_short = match cur_theme {
-                        theme::AppTheme::Light => "浅色",
-                        theme::AppTheme::EyeCare => "护眼",
-                        theme::AppTheme::Dark => "深色",
-                        theme::AppTheme::HighContrast => "高对比",
+                    let theme_short = cur_theme.short_label();
+                    let theme_btn_w = if cur_theme == theme::AppTheme::System {
+                        52.0
+                    } else {
+                        40.0
                     };
                     let (tr_rect, theme_response) =
-                        ui.allocate_exact_size(Vec2::new(40.0, 18.0), Sense::click());
+                        ui.allocate_exact_size(Vec2::new(theme_btn_w, 18.0), Sense::click());
                     let th_hov = ui_kit::anim_hover(
                         ui.ctx(),
                         theme_response.id.with("hov"),
@@ -3410,15 +3445,20 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                     );
                     ui_kit::a11y_name(&theme_response, "切换主题", true, None);
                     ui_kit::focus_ring(ui, &theme_response, theme_response.rect, 3.0);
-                    if theme_response
-                        .on_hover_text(format!(
+                    let theme_tip = if cur_theme == theme::AppTheme::System {
+                        format!(
+                            "当前主题：跟随系统（当前：{}；点击切换下一主题，或在「文件 → 选项」中设置）",
+                            cur_theme.resolve().label()
+                        )
+                    } else {
+                        format!(
                             "当前主题：{}（点击切换下一主题，或在「文件 → 选项」中设置）",
                             cur_theme.label()
-                        ))
-                        .clicked()
-                    {
+                        )
+                    };
+                    if theme_response.on_hover_text(theme_tip).clicked() {
                         let st = host.ctx_mut();
-                        st.app.prefs.theme = (st.app.prefs.theme + 1) % 4;
+                        st.app.prefs.theme = cur_theme.next() as u8;
                         st.app.prefs.save();
                     }
                     ui.add_space(4.0);

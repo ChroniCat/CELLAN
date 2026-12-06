@@ -617,14 +617,13 @@ pub(crate) fn show_options_dialog(
                 0 => {
                     dlg_section(ui, "界面主题");
                     let gap = 8.0;
-                    let cols = if ui.available_width() >= 432.0 { 4 } else { 2 };
+                    let cols = if ui.available_width() >= 450.0 { 5 } else { 2 };
                     let width =
                         ((ui.available_width() - gap * (cols - 1) as f32) / cols as f32).floor();
-                    for row in theme::AppTheme::ALL.chunks(cols) {
+                    for row in theme::AppTheme::CHOICES.chunks(cols) {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
                             for &t in row {
-                                let sample = theme::palette_for(t);
                                 let selected = opts.prefs.theme == t as u8;
                                 let (card, resp) =
                                     ui.allocate_exact_size(Vec2::new(width, 50.0), Sense::click());
@@ -645,40 +644,84 @@ pub(crate) fn show_options_dialog(
                                     ),
                                     egui::StrokeKind::Inside,
                                 );
-                                // The swatch uses the candidate theme's worksheet, header and selection colors.
+                                // The swatch uses the candidate theme's worksheet, header and selection colors
+                                // (for Follow System, split Light/Dark preview so auto-follow is obvious at a glance).
                                 let swatch = Rect::from_min_max(
                                     card.min + Vec2::new(8.0, 7.0),
                                     egui::pos2(card.right() - 8.0, card.top() + 23.0),
                                 );
-                                ui.painter().rect_filled(swatch, 2.0, sample.grid_bg);
-                                let head =
-                                    Rect::from_min_size(swatch.min, Vec2::new(swatch.width(), 4.0));
-                                ui.painter().rect_filled(head, 1.0, sample.header_bg);
-                                for n in 1..4 {
-                                    let x = swatch.left() + swatch.width() * n as f32 / 4.0;
+                                if t == theme::AppTheme::System {
+                                    let light_s = theme::palette_for(theme::AppTheme::Light);
+                                    let dark_s = theme::palette_for(theme::AppTheme::Dark);
+                                    let mid_x = swatch.center().x;
+                                    let left_sw = Rect::from_min_max(
+                                        swatch.min,
+                                        egui::pos2(mid_x, swatch.bottom()),
+                                    );
+                                    let right_sw = Rect::from_min_max(
+                                        egui::pos2(mid_x, swatch.top()),
+                                        swatch.max,
+                                    );
+                                    ui.painter().rect_filled(left_sw, 2.0, light_s.grid_bg);
+                                    ui.painter().rect_filled(right_sw, 2.0, dark_s.grid_bg);
+                                    let left_head = Rect::from_min_size(
+                                        left_sw.min,
+                                        Vec2::new(left_sw.width(), 4.0),
+                                    );
+                                    let right_head = Rect::from_min_size(
+                                        right_sw.min,
+                                        Vec2::new(right_sw.width(), 4.0),
+                                    );
+                                    ui.painter().rect_filled(left_head, 1.0, light_s.header_bg);
+                                    ui.painter().rect_filled(right_head, 1.0, dark_s.header_bg);
                                     ui.painter().vline(
-                                        x,
+                                        mid_x,
                                         swatch.y_range(),
-                                        Stroke::new(1.0_f32, sample.grid_line),
+                                        Stroke::new(1.0_f32, pal.card_border),
+                                    );
+                                    ui.painter().rect_stroke(
+                                        swatch,
+                                        2.0,
+                                        Stroke::new(1.0_f32, pal.card_border),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                } else {
+                                    let sample = theme::palette_for(t);
+                                    ui.painter().rect_filled(swatch, 2.0, sample.grid_bg);
+                                    let head = Rect::from_min_size(
+                                        swatch.min,
+                                        Vec2::new(swatch.width(), 4.0),
+                                    );
+                                    ui.painter().rect_filled(head, 1.0, sample.header_bg);
+                                    for n in 1..4 {
+                                        let x = swatch.left() + swatch.width() * n as f32 / 4.0;
+                                        ui.painter().vline(
+                                            x,
+                                            swatch.y_range(),
+                                            Stroke::new(1.0_f32, sample.grid_line),
+                                        );
+                                    }
+                                    let cell = Rect::from_min_size(
+                                        head.left_bottom(),
+                                        Vec2::new(
+                                            swatch.width() / 4.0,
+                                            swatch.height() - head.height(),
+                                        ),
+                                    );
+                                    ui.painter().rect(
+                                        cell,
+                                        1.0,
+                                        sample.header_sel,
+                                        Stroke::new(1.0_f32, sample.accent),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    ui.painter().rect_stroke(
+                                        swatch,
+                                        2.0,
+                                        Stroke::new(1.0_f32, sample.card_border),
+                                        egui::StrokeKind::Inside,
                                     );
                                 }
-                                let cell = Rect::from_min_size(
-                                    head.left_bottom(),
-                                    Vec2::new(swatch.width() / 4.0, swatch.height() - head.height()),
-                                );
-                                ui.painter().rect(
-                                    cell,
-                                    1.0,
-                                    sample.header_sel,
-                                    Stroke::new(1.0_f32, sample.accent),
-                                    egui::StrokeKind::Inside,
-                                );
-                                ui.painter().rect_stroke(
-                                    swatch,
-                                    2.0,
-                                    Stroke::new(1.0_f32, sample.card_border),
-                                    egui::StrokeKind::Inside,
-                                );
                                 let label = Rect::from_min_max(
                                     egui::pos2(swatch.left(), swatch.bottom() + 2.0),
                                     card.max - Vec2::new(5.0, 2.0),
@@ -699,6 +742,79 @@ pub(crate) fn show_options_dialog(
                             }
                         });
                     }
+                    if opts.prefs.theme == theme::AppTheme::System as u8 {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "当前已跟随系统主题：{}（Windows 切换深色或高对比度时自动同步）",
+                                theme::AppTheme::System.resolve().label()
+                            ))
+                            .size(11.0)
+                            .color(pal.text_weak),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    dlg_section(ui, "界面缩放");
+                    let cur_scale = ui_prefs::clamp_ui_scale_pct(opts.prefs.ui_scale_pct);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for pct in ui_prefs::UI_SCALE_PRESETS {
+                            let selected = cur_scale == pct;
+                            let lbl = format!("{pct}%");
+                            let (btn_rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(72.0, 28.0), Sense::click());
+                            let fill = if selected {
+                                pal.accent_tint
+                            } else if resp.hovered() {
+                                pal.hover
+                            } else {
+                                pal.card_bg
+                            };
+                            ui.painter().rect(
+                                btn_rect,
+                                5.0,
+                                fill,
+                                Stroke::new(
+                                    if selected { 1.5_f32 } else { 1.0_f32 },
+                                    if selected { pal.accent } else { pal.card_border },
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.painter().text(
+                                btn_rect.center(),
+                                Align2::CENTER_CENTER,
+                                &lbl,
+                                ui_kit::medium_in(ctx, 12.0),
+                                pal.text,
+                            );
+                            ui_kit::a11y_name(
+                                &resp,
+                                &format!("界面缩放 {pct}%"),
+                                true,
+                                Some(selected),
+                            );
+                            ui_kit::focus_ring(ui, &resp, btn_rect, 5.0);
+                            if resp.clicked() && !selected {
+                                opts.prefs.ui_scale_pct = pct;
+                                prefs_dirty = true;
+                            }
+                        }
+                        if !ui_prefs::UI_SCALE_PRESETS.contains(&cur_scale) {
+                            ui.label(
+                                egui::RichText::new(format!("当前：{cur_scale}%"))
+                                    .size(11.0)
+                                    .color(pal.text_weak),
+                            );
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "按比例缩放功能区、菜单与面板字体（叠加在系统 DPI 之上，独立于工作表缩放）。",
+                        )
+                        .size(11.0)
+                        .color(pal.text_weak),
+                    );
                     ui.add_space(8.0);
                     dlg_section(ui, "编辑与浏览");
                     if ui
@@ -984,5 +1100,115 @@ mod tests {
             },
         );
         assert!(open);
+    }
+
+    #[test]
+    fn options_dialog_exposes_follow_system_theme_and_ui_scale_presets() {
+        use egui::accesskit::{Role, Toggled};
+        let egui_ctx = egui::Context::default();
+        egui_ctx.enable_accesskit();
+        let mut open = true;
+        let mut tab = 0u8;
+        let mut prefs = ui_prefs::UiPrefs {
+            theme: theme::AppTheme::Light as u8,
+            ui_scale_pct: 100,
+            ..ui_prefs::UiPrefs::default()
+        };
+        let mut autosave = false;
+        let mut ec = ErrorCheckOptions::default();
+        let mut manual = false;
+        let mut wb_manual = false;
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1024.0, 720.0));
+        let mut run = |events: Vec<egui::Event>, prefs: &mut ui_prefs::UiPrefs| {
+            let mut actions = Vec::new();
+            let out = egui_ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let mut octx = OptionsCtx {
+                        open: &mut open,
+                        tab: &mut tab,
+                        prefs,
+                        autosave: &mut autosave,
+                        ec: &mut ec,
+                        manual_calc: &mut manual,
+                        wb_calc_manual: &mut wb_manual,
+                        my_name: "Alice",
+                        wheel_scroll_lines: 3,
+                        has_wb_path: false,
+                    };
+                    actions = show_options_dialog(ctx, &mut octx);
+                },
+            );
+            (out, actions)
+        };
+
+        let _ = run(Vec::new(), &mut prefs);
+        let (out, _) = run(Vec::new(), &mut prefs);
+        let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+        let find_btn = |label: &str| {
+            let node = tree
+                .nodes
+                .iter()
+                .map(|(_, n)| n)
+                .find(|n| n.role() == Role::Button && n.label() == Some(label))
+                .unwrap_or_else(|| panic!("missing options control `{label}`"));
+            let b = node.bounds().expect("button should have bounds");
+            (
+                egui::pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32),
+                node.toggled(),
+            )
+        };
+
+        for label in ["跟随系统", "浅色", "护眼豆沙绿", "深色夜间", "高对比度"] {
+            let _ = find_btn(label);
+        }
+        for pct in ui_prefs::UI_SCALE_PRESETS {
+            let (_, toggled) = find_btn(&format!("界面缩放 {pct}%"));
+            assert_eq!(
+                toggled,
+                Some(if pct == 100 { Toggled::True } else { Toggled::False })
+            );
+        }
+
+        // 点击「跟随系统」与「125%」应更新偏好并触发保存动作
+        let (sys_pos, _) = find_btn("跟随系统");
+        let click = |pos| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let (_, acts1) = run(click(sys_pos), &mut prefs);
+        assert_eq!(prefs.theme, theme::AppTheme::System as u8);
+        assert!(acts1.iter().any(|a| matches!(a, OptionsAction::SavePrefs)));
+
+        let (out2, _) = run(Vec::new(), &mut prefs);
+        let tree2 = out2.platform_output.accesskit_update.as_ref().unwrap();
+        let scale_node = tree2
+            .nodes
+            .iter()
+            .map(|(_, n)| n)
+            .find(|n| n.role() == Role::Button && n.label() == Some("界面缩放 125%"))
+            .unwrap();
+        let sb = scale_node.bounds().unwrap();
+        let scale_pos = egui::pos2(((sb.x0 + sb.x1) * 0.5) as f32, ((sb.y0 + sb.y1) * 0.5) as f32);
+        let (_, acts2) = run(click(scale_pos), &mut prefs);
+        assert_eq!(prefs.ui_scale_pct, 125);
+        assert!(acts2.iter().any(|a| matches!(a, OptionsAction::SavePrefs)));
     }
 }

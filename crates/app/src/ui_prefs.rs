@@ -20,6 +20,15 @@ pub fn variant_from_u8(n: u8) -> Variant {
     }
 }
 
+pub const UI_SCALE_MIN_PCT: u16 = 90;
+pub const UI_SCALE_MAX_PCT: u16 = 150;
+pub const UI_SCALE_DEFAULT_PCT: u16 = 100;
+pub const UI_SCALE_PRESETS: [u16; 4] = [100, 110, 125, 150];
+
+pub fn clamp_ui_scale_pct(pct: u16) -> u16 {
+    pct.clamp(UI_SCALE_MIN_PCT, UI_SCALE_MAX_PCT)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct UiPrefs {
     /// 上次用的简繁变体（0 通用 / 1 台湾 / 2 香港）
@@ -39,8 +48,10 @@ pub struct UiPrefs {
     /// 后台自动恢复草稿间隔（秒），默认 60 秒。
     pub autorecover_secs: u32,
     pub local_history: bool,
-    /// 应用主题：0 浅色 / 1 护眼 / 2 深色 / 3 高对比。
+    /// 应用主题：0 浅色 / 1 护眼 / 2 深色 / 3 高对比 / 4 跟随系统。
     pub theme: u8,
+    /// 全局界面缩放百分比（预设 100 / 110 / 125 / 150，安全夹紧 90..=150）。
+    pub ui_scale_pct: u16,
     /// 记忆的窗口位置与尺寸（逻辑像素）及最大化状态。
     pub win_x: Option<f32>,
     pub win_y: Option<f32>,
@@ -74,7 +85,8 @@ impl Default for UiPrefs {
             autorecover: true,
             autorecover_secs: 60,
             local_history: true,
-            theme: 0,
+            theme: crate::theme::AppTheme::System as u8,
+            ui_scale_pct: UI_SCALE_DEFAULT_PCT,
             win_x: None,
             win_y: None,
             win_w: None,
@@ -337,7 +349,14 @@ impl UiPrefs {
                 }
                 "theme" => {
                     if let Ok(n) = v.parse::<u8>() {
-                        me.theme = n.min(3);
+                        me.theme = if n <= 4 { n } else { 0 };
+                    } else if !v.is_empty() {
+                        me.theme = crate::theme::AppTheme::from_str(v) as u8;
+                    }
+                }
+                "ui_scale_pct" => {
+                    if let Ok(n) = v.parse::<u16>() {
+                        me.ui_scale_pct = clamp_ui_scale_pct(n);
                     }
                 }
                 "win_x" => me.win_x = v.parse::<f32>().ok().filter(|n| n.is_finite()),
@@ -380,7 +399,7 @@ impl UiPrefs {
         }
         let fmt_opt = |v: Option<f32>| v.map(|n| format!("{n:.1}")).unwrap_or_default();
         let mut text = format!(
-            "zh_variant={}\nproof_group={}\nstat_mask={}\nuser_name={}\nspotlight={}\nautosave={}\nautorecover={}\nautorecover_secs={}\ntheme={}\nwin_x={}\nwin_y={}\nwin_w={}\nwin_h={}\nwin_maximized={}\nupdate_snoozed_version={}\nupdate_snoozed_until={}\nsmooth_scroll={}\nautocomplete={}\ngpu_backend={}\ngpu_backend_env={}\n",
+            "zh_variant={}\nproof_group={}\nstat_mask={}\nuser_name={}\nspotlight={}\nautosave={}\nautorecover={}\nautorecover_secs={}\ntheme={}\nui_scale_pct={}\nwin_x={}\nwin_y={}\nwin_w={}\nwin_h={}\nwin_maximized={}\nupdate_snoozed_version={}\nupdate_snoozed_until={}\nsmooth_scroll={}\nautocomplete={}\ngpu_backend={}\ngpu_backend_env={}\n",
             self.zh_variant,
             self.proof_group as u8,
             self.stat_mask,
@@ -390,6 +409,7 @@ impl UiPrefs {
             self.autorecover as u8,
             self.autorecover_secs,
             self.theme,
+            clamp_ui_scale_pct(self.ui_scale_pct),
             fmt_opt(self.win_x),
             fmt_opt(self.win_y),
             fmt_opt(self.win_w),
@@ -455,6 +475,55 @@ mod tests {
         assert!(!got.local_history);
         assert_eq!(got.gpu_backend, "wgpu");
         assert_eq!(got.gpu_backend_env, "windows-x86_64|DEVBOX|console");
+    }
+
+    #[test]
+    fn theme_system_and_ui_scale_pct_persistence_clamping_and_legacy_compat() {
+        let dir = crate::test_env::scratch("ui-prefs-a11y");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ui.ini");
+
+        // 新用户默认跟随系统主题且界面缩放 100%
+        let def = UiPrefs::default();
+        assert_eq!(def.theme, crate::theme::AppTheme::System as u8);
+        assert_eq!(def.ui_scale_pct, 100);
+
+        // 兼容旧版 ui.ini（仅含 theme=0/1/2/3、无 ui_scale_pct 字段）
+        for legacy in 0u8..=3 {
+            std::fs::write(&file, format!("theme={legacy}\n")).unwrap();
+            let got = UiPrefs::load_from(&file);
+            assert_eq!(got.theme, legacy, "legacy theme={legacy} must stay compatible");
+            assert_eq!(got.ui_scale_pct, 100, "missing ui_scale_pct must default to 100");
+        }
+
+        // System(4) 与合法缩放档位持久化往返
+        let p = UiPrefs {
+            theme: crate::theme::AppTheme::System as u8,
+            ui_scale_pct: 125,
+            ..UiPrefs::default()
+        };
+        p.save_to(&file);
+        let got = UiPrefs::load_from(&file);
+        assert_eq!(got.theme, 4);
+        assert_eq!(got.ui_scale_pct, 125);
+
+        // 越界缩放值在读盘与写盘均被安全夹紧到 90..=150，越界主题回退到 Light(0)
+        std::fs::write(&file, "theme=99\nui_scale_pct=40\n").unwrap();
+        let low = UiPrefs::load_from(&file);
+        assert_eq!(low.theme, 0);
+        assert_eq!(low.ui_scale_pct, 90);
+
+        std::fs::write(&file, "theme=system\nui_scale_pct=260\n").unwrap();
+        let high = UiPrefs::load_from(&file);
+        assert_eq!(high.theme, crate::theme::AppTheme::System as u8);
+        assert_eq!(high.ui_scale_pct, 150);
+
+        let mut extreme = UiPrefs::default();
+        extreme.ui_scale_pct = 999;
+        extreme.save_to(&file);
+        assert_eq!(UiPrefs::load_from(&file).ui_scale_pct, 150);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
