@@ -1978,7 +1978,7 @@ impl SheetApp {
                 });
                 ui.separator();
 
-                // 一键财务预设（作用于当前选中页签：常规页 / 首页 / 偶数页）
+                // 一键快捷预设（作用于当前选中页签：常规页 / 首页 / 偶数页）
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new("快捷预设：").size(12.0).weak());
                     let (h, f) = match draft.tab {
@@ -1989,10 +1989,10 @@ impl SheetApp {
                     if ui.small_button("标准页码（第 1 页 / 共 N 页）").clicked() {
                         *f = [String::new(), "第 &P 页 / 共 &N 页".into(), String::new()];
                     }
-                    if ui.small_button("财务审计归档").clicked() {
+                    if ui.small_button("标准归档预设").clicked() {
                         *h = ["&F".into(), "&A".into(), "制表日期：&D".into()];
                         *f = [
-                            "内部财务报表".into(),
+                            "内部资料".into(),
                             "第 &P 页，共 &N 页".into(),
                             "&T".into(),
                         ];

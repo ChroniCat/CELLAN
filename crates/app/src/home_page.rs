@@ -400,60 +400,9 @@ fn draw_home_page(
         }
     }
 
-    // ---------------- 内置专业财务模板快捷条（宽屏/充足高度时展示，一键开箱使用） ----------------
-    let cards_bottom = cards_top + cards_h;
-    let show_tpl_strip = !compact_cards && main.height() >= 620.0 && content_w >= 680.0;
-    let tpl_strip_bottom = if show_tpl_strip {
-        let strip_top = cards_bottom + 14.0;
-        let tpl_h = 30.0;
-        p.text(
-            egui::pos2(left, strip_top + 11.0),
-            Align2::LEFT_CENTER,
-            "常用财务模板",
-            ui_kit::medium_in(ui.ctx(), 12.0),
-            pal.text_weak,
-        );
-        let mut tx = left + 86.0;
-        for (ti, tpl) in templates::ALL.iter().enumerate().skip(1) {
-            let g = p.layout_no_wrap(tpl.name.to_owned(), FontId::proportional(12.0), pal.text);
-            let pw = g.size().x + 22.0;
-            if tx + pw > left + content_w {
-                break;
-            }
-            let pr = Rect::from_min_size(egui::pos2(tx, strip_top - 2.0), Vec2::new(pw, 26.0));
-            let resp = ui.interact(pr, egui::Id::new(("home_tpl_pill", ti)), Sense::click());
-            let hov = ui_kit::anim_hover(ui.ctx(), resp.id.with("hov"), resp.hovered());
-            if resp.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            p.rect(
-                pr,
-                13.0,
-                ui_kit::lerp_color(pal.card_bg, pal.accent_tint, hov),
-                Stroke::new(1.0_f32, ui_kit::lerp_color(pal.card_border, pal.accent, hov)),
-                egui::StrokeKind::Inside,
-            );
-            p.text(
-                pr.center(),
-                Align2::CENTER_CENTER,
-                tpl.name,
-                FontId::proportional(12.0),
-                ui_kit::lerp_color(pal.text, pal.accent, hov),
-            );
-            ui_kit::a11y_name(&resp, tpl.name, true, None);
-            ui_kit::focus_ring(ui, &resp, pr, 13.0);
-            if resp.on_hover_text(format!("基于「{}」新建工作簿", tpl.name)).clicked() {
-                new_template = Some(ti);
-            }
-            tx += pw + 8.0;
-        }
-        strip_top + tpl_h
-    } else {
-        cards_bottom
-    };
-
     // ---------------- 最近打开（自适应占满页面下方剩余高度，支持滚轮浏览全部记录） ----------------
-    let list_top = tpl_strip_bottom + if compact_cards { 12.0 } else { 14.0 };
+    let cards_bottom = cards_top + cards_h;
+    let list_top = cards_bottom + if compact_cards { 12.0 } else { 20.0 };
     let list_bottom = (rect.bottom() - margin).max(list_top + 80.0);
     let table_card_h = list_bottom - list_top;
 

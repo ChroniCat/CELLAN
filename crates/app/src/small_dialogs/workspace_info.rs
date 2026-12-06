@@ -854,7 +854,7 @@ pub(crate) fn name_onboarding_window(
                     .color(pal.text),
             );
             ui.add_space(3.0);
-            let resp = ui_kit::text_input(ui, &mut dlg.draft, "输入姓名或昵称（例如：张会计、李明）");
+            let resp = ui_kit::text_input(ui, &mut dlg.draft, "输入姓名或昵称（例如：王敏、李明）");
             ui_kit::autofocus(ui, &resp);
             if resp.changed() {
                 dlg.error.clear();
