@@ -1068,6 +1068,60 @@ pub fn probe_host_for_file(file: &Path, info: &LockInfo) -> HostLiveness {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ProbeCacheKey {
+    session: String,
+    join_spec: String,
+    beat: u64,
+    pid: u32,
+}
+
+impl ProbeCacheKey {
+    fn from_lock(info: &LockInfo) -> Self {
+        Self {
+            session: info.session.clone(),
+            join_spec: info.join_spec(),
+            beat: info.beat,
+            pid: info.pid,
+        }
+    }
+}
+
+/// 单次启动/接任/自动发现尝试内的探活结果缓存，以 `(session, join_spec, beat, pid)` 为键：
+/// - 消除同一轮次内 pre-check -> `claim_election_takeover` -> post-check 对同一过期/受阻占用卡的重复 1.2s TCP 超时；
+/// - 只要磁盘占用卡切换为新会话、新地址集或续期心跳，立即缓存未命中并重新实测探活，100% 保持双宿主防脑裂语义。
+#[derive(Clone, Debug, Default)]
+pub struct ProbeCache {
+    entries: std::collections::HashMap<ProbeCacheKey, HostLiveness>,
+    #[cfg(test)]
+    probe_calls: usize,
+}
+
+impl ProbeCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn probe_host_for_file(&mut self, file: &Path, info: &LockInfo) -> HostLiveness {
+        let key = ProbeCacheKey::from_lock(info);
+        if let Some(&cached) = self.entries.get(&key) {
+            return cached;
+        }
+        #[cfg(test)]
+        {
+            self.probe_calls += 1;
+        }
+        let liveness = probe_host_for_file(file, info);
+        self.entries.insert(key, liveness);
+        liveness
+    }
+
+    #[cfg(test)]
+    pub fn probe_calls(&self) -> usize {
+        self.probe_calls
+    }
+}
+
 #[cfg(windows)]
 fn winsock_local_ipv4s() -> Vec<std::net::Ipv4Addr> {
     use std::os::windows::io::AsRawSocket;
@@ -1402,7 +1456,7 @@ fn read_election_with_retry(file: &Path) -> Option<ElectionRecord> {
 fn election_is_stale_inner(
     file: &Path,
     my_session: Option<&str>,
-    already_dead_lock_session: Option<&str>,
+    probe_cache: &mut ProbeCache,
 ) -> bool {
     let p = elect_path(file);
     let elect = read_election_with_retry(file);
@@ -1422,10 +1476,8 @@ fn election_is_stale_inner(
             Some(ms) => is_owned_by_session(li, Some(ms)),
             None => false,
         };
-        let skip_reprobe = already_dead_lock_session
-            .is_some_and(|dead| !dead.is_empty() && li.session == dead);
-        if !is_self && !skip_reprobe {
-            let liveness = probe_host_for_file(file, li);
+        if !is_self {
+            let liveness = probe_cache.probe_host_for_file(file, li);
             if liveness == HostLiveness::Reachable {
                 return false;
             }
@@ -1558,7 +1610,8 @@ pub fn has_fresh_election(file: &Path) -> bool {
     if !p.exists() {
         return false;
     }
-    !election_is_stale_inner(file, None, None) && p.exists()
+    let mut probe_cache = ProbeCache::new();
+    !election_is_stale_inner(file, None, &mut probe_cache) && p.exists()
 }
 
 /// 尝试当选宿主；已有新鲜的选主文件或活跃 TCP 宿主就返回 false
@@ -1574,6 +1627,16 @@ pub fn claim_election_takeover(
     file: &Path,
     session: &str,
     expected_dead: Option<&str>,
+) -> bool {
+    let mut probe_cache = ProbeCache::new();
+    claim_election_takeover_with_cache(file, session, expected_dead, &mut probe_cache)
+}
+
+pub fn claim_election_takeover_with_cache(
+    file: &Path,
+    session: &str,
+    expected_dead: Option<&str>,
+    probe_cache: &mut ProbeCache,
 ) -> bool {
     let p = elect_path(file);
     let body = format_election(session);
@@ -1598,7 +1661,6 @@ pub fn claim_election_takeover(
     // 活宿主硬保护（位于一切回收与过期判断之前）：
     // 只要目录里存在外部宿主的占用卡且 TCP 探测可达，无论墙钟偏移多严重或心跳多旧，绝不抢占 `.elect`！
     let my_sess = (!session.is_empty()).then_some(session);
-    let mut checked_dead_lock_session: Option<String> = None;
     // Legacy hosts and a host between heartbeats can have a discovery card
     // without an election file. Check it before the first create_new as well.
     let lock = read(file);
@@ -1610,7 +1672,7 @@ pub fn claim_election_takeover(
         None => !is_mine(li),
     });
     if let Some(ref li) = foreign_lock {
-        let liveness = probe_host_for_file(file, li);
+        let liveness = probe_cache.probe_host_for_file(file, li);
         match liveness {
             HostLiveness::Reachable => return false,
             HostLiveness::UnreachableButFresh => {
@@ -1620,11 +1682,7 @@ pub fn claim_election_takeover(
                     return false;
                 }
             }
-            HostLiveness::Dead => {
-                if !li.session.is_empty() {
-                    checked_dead_lock_session = Some(li.session.clone());
-                }
-            }
+            HostLiveness::Dead => {}
         }
 
         // 原宿主异常退出或断电但选主心跳尚未满 20 秒：
@@ -1649,14 +1707,14 @@ pub fn claim_election_takeover(
         return true;
     }
 
-    if !election_is_stale_inner(file, my_sess, checked_dead_lock_session.as_deref()) {
+    if !election_is_stale_inner(file, my_sess, probe_cache) {
         return false;
     }
     // Several clients can observe the same expired lease. Serialize reclamation
     // of this generation, then ensure the observed owner and lease are still
     // stale. Renaming a path alone cannot distinguish a newly elected owner.
     change_election_if_current(file, elect_info.as_ref(), || {
-        election_is_stale_inner(file, my_sess, checked_dead_lock_session.as_deref())
+        election_is_stale_inner(file, my_sess, probe_cache)
             && claim_stale_file_via_tombstone(&p)
             && create().is_ok()
     })
@@ -1683,8 +1741,9 @@ pub fn refresh_election(file: &Path, session: &str) {
         return;
     }
     let my_sess = (!session.is_empty()).then_some(session);
-    if election_is_stale_inner(file, my_sess, None) {
-        let _ = claim_election_for(file, session);
+    let mut probe_cache = ProbeCache::new();
+    if election_is_stale_inner(file, my_sess, &mut probe_cache) {
+        let _ = claim_election_takeover_with_cache(file, session, None, &mut probe_cache);
     }
 }
 
@@ -1761,6 +1820,86 @@ fn normalize_win_verbatim(text: &str) -> (&str, bool) {
 /// 并排除本地扩展路径 `\\?\C:\...` 与设备路径 `\\.\...`）。
 pub fn is_unc_path(file: &Path) -> bool {
     normalize_win_verbatim(&file.to_string_lossy()).1
+}
+
+fn extract_drive_letter_for_remote_check(file: &Path) -> Option<u8> {
+    let text = file.to_string_lossy();
+    if text.starts_with(r"\\.\") {
+        return None;
+    }
+    let (stripped, is_unc) = normalize_win_verbatim(&text);
+    if is_unc {
+        return None;
+    }
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(bytes[0].to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+fn drive_remote_cache(
+) -> &'static std::sync::Mutex<[Option<(std::time::Instant, bool)>; 26]> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<[Option<(std::time::Instant, bool)>; 26]>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new([None; 26]))
+}
+
+#[cfg(windows)]
+fn query_drive_is_remote(drive_upper: u8) -> bool {
+    // DRIVE_REMOTE = 4（映射的局域网 SMB/WebDAV 驱动器）
+    const DRIVE_REMOTE: u32 = 4;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
+    }
+    let wide: [u16; 4] = [drive_upper as u16, b':' as u16, b'\\' as u16, 0];
+    unsafe { GetDriveTypeW(wide.as_ptr()) == DRIVE_REMOTE }
+}
+
+#[cfg(not(windows))]
+fn query_drive_is_remote(_drive_upper: u8) -> bool {
+    false
+}
+
+fn is_remote_drive_cached(drive_upper: u8) -> bool {
+    const TTL: std::time::Duration = std::time::Duration::from_secs(30);
+    if !drive_upper.is_ascii_uppercase() {
+        return false;
+    }
+    let idx = (drive_upper - b'A') as usize;
+    if let Ok(guard) = drive_remote_cache().lock() {
+        if let Some((at, val)) = guard[idx] {
+            if at.elapsed() < TTL {
+                return val;
+            }
+        }
+    }
+    let val = query_drive_is_remote(drive_upper);
+    if let Ok(mut guard) = drive_remote_cache().lock() {
+        guard[idx] = Some((std::time::Instant::now(), val));
+    }
+    val
+}
+
+/// 判断路径是否位于 Windows 映射网络驱动器（`GetDriveTypeW == DRIVE_REMOTE`，按盘符缓存 30 秒，零子进程）。
+pub fn is_mapped_network_drive(file: &Path) -> bool {
+    extract_drive_letter_for_remote_check(file).is_some_and(is_remote_drive_cached)
+}
+
+fn is_remote_network_share_with(file: &Path, probe_drive: impl FnOnce(u8) -> bool) -> bool {
+    if is_unc_path(file) {
+        return true;
+    }
+    extract_drive_letter_for_remote_check(file).is_some_and(probe_drive)
+}
+
+/// 判断路径是否为远端网络共享文件系统（UNC 路径或 Windows 映射网络驱动器 `DRIVE_REMOTE`）：
+/// 与 `is_unc_path` 一致用于把高延迟 SMB/WebDAV 上的 `.lock`/`.elect` 首卡写入与回收移出 UI 线程。
+pub fn is_remote_network_share(file: &Path) -> bool {
+    is_remote_network_share_with(file, is_remote_drive_cached)
 }
 
 #[cfg(any(windows, test))]
@@ -1940,6 +2079,9 @@ pub fn invalidate_network_path_cache() {
     if let Ok(mut guard) = network_path_cache().lock() {
         guard.clear();
     }
+    if let Ok(mut guard) = drive_remote_cache().lock() {
+        *guard = [None; 26];
+    }
 }
 
 /// 路径是不是网盘/共享目录：支持 UNC、SMB 映射网络盘、本机已开启 Windows 共享的文件夹、主流企业云盘/同步盘及显式标记的协同目录。
@@ -1984,18 +2126,8 @@ fn is_network_path_uncached(file: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        let bytes = stripped.as_bytes();
-        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-            let root = format!("{}:\\", bytes[0] as char);
-            let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
-            #[link(name = "kernel32")]
-            unsafe extern "system" {
-                fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
-            }
-            // DRIVE_REMOTE = 4（映射的局域网 SMB/WebDAV 驱动器）
-            if unsafe { GetDriveTypeW(wide.as_ptr()) == 4 } {
-                return true;
-            }
+        if is_mapped_network_drive(file) {
+            return true;
         }
         if is_local_windows_smb_share(file) {
             return true;
@@ -3017,6 +3149,109 @@ beat={}
                 .contains("升级客户端")
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_network_share_detects_unc_and_mapped_drives_and_probe_cache_deduplicates() {
+        // 1. is_remote_network_share_with 识别 UNC 与映射网络驱动器（DRIVE_REMOTE），同时不改变 is_unc_path 语义
+        let is_z_remote = |drive: u8| drive == b'Z';
+        assert!(is_remote_network_share_with(Path::new(r"\\NAS01\Share\book.xlsx"), is_z_remote));
+        assert!(is_remote_network_share_with(Path::new("//nas01/share/book.xlsx"), is_z_remote));
+        assert!(is_remote_network_share_with(Path::new(r"\\?\UNC\NAS01\Share\book.xlsx"), is_z_remote));
+        assert!(is_remote_network_share_with(Path::new(r"\\?\unc\NAS01\Share\book.xlsx"), is_z_remote));
+        assert!(is_remote_network_share_with(Path::new(r"Z:\财务部\book.xlsx"), is_z_remote));
+        assert!(is_remote_network_share_with(Path::new("z:/财务部/book.xlsx"), is_z_remote));
+        assert!(is_remote_network_share_with(Path::new(r"\\?\Z:\财务部\book.xlsx"), is_z_remote));
+        assert!(!is_remote_network_share_with(Path::new(r"C:\local\book.xlsx"), is_z_remote));
+        assert!(!is_remote_network_share_with(Path::new(r"\\?\C:\local\book.xlsx"), is_z_remote));
+        assert!(!is_remote_network_share_with(Path::new(r"\\.\Z:\book.xlsx"), is_z_remote));
+        assert!(!is_remote_network_share_with(Path::new("book.xlsx"), is_z_remote));
+        assert!(!is_unc_path(Path::new(r"Z:\book.xlsx")));
+
+        // 验证盘符缓存命中与失效路径不崩溃且返回一致结果
+        invalidate_network_path_cache();
+        let first_c = is_mapped_network_drive(Path::new(r"C:\local\book.xlsx"));
+        let second_c = is_mapped_network_drive(Path::new(r"c:/other/book.xlsx"));
+        assert_eq!(first_c, second_c);
+        invalidate_network_path_cache();
+
+        // 2. ProbeCache 消除 pre-check -> claim_election_takeover_with_cache -> post-check 对同一过期占用卡的重复探活
+        let dir = crate::test_env::scratch("lock-probe-cache-dedup");
+        let f = dir.join("dedup.xlsx");
+        std::fs::write(&f, b"x").unwrap();
+
+        let stale_beat = now_secs().saturating_sub(STALE_SECS + 30);
+        let dead_lock = format!(
+            "version=2\nfile=dedup.xlsx\nhost=10.255.255.1:7878\nhosts=10.255.255.1:7878\nuser=旧宿主\nmachine=OLD\npid=11\nbeat={stale_beat}\nsession=sess-dead-1\nstarted_ms=1000\n"
+        );
+        let dead_elect = format!("machine=OLD\npid=11\nbeat={stale_beat}\nsession=sess-dead-1\n");
+        std::fs::write(lock_path(&f), dead_lock).unwrap();
+        backdate_mtime(&lock_path(&f), STALE_SECS + 30);
+        std::fs::write(elect_path(&f), dead_elect).unwrap();
+        backdate_mtime(&elect_path(&f), STALE_SECS + 30);
+
+        let info = read(&f).expect("read stale lock");
+        let mut cache = ProbeCache::new();
+        assert_eq!(cache.probe_host_for_file(&f, &info), HostLiveness::Dead);
+        assert_eq!(cache.probe_calls(), 1);
+        assert!(
+            claim_election_takeover_with_cache(&f, "sess-new-1", None, &mut cache),
+            "过期死宿主选主应被成功接管"
+        );
+        assert_eq!(cache.probe_host_for_file(&f, &info), HostLiveness::Dead);
+        assert_eq!(
+            cache.probe_calls(),
+            1,
+            "同一 (session, join_spec, beat, pid) 在 pre-check + claim_election + post-check 中只应探活 1 次"
+        );
+        assert_eq!(read_election(&f).map(|e| e.0), Some("sess-new-1".to_string()));
+        release_election_for(&f, "sess-new-1");
+
+        // 3. 当磁盘 .lock 切换为新活宿主时，ProbeCache 立即未命中并重新实测探活，保持防脑裂硬保护
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_addr = listener.local_addr().unwrap().to_string();
+        write_session_full(&f, &live_addr, &[], "活宿主", "sess-live-2", 2000, "", Some(2)).unwrap();
+        let live_info = read(&f).expect("read live lock");
+        assert_eq!(cache.probe_host_for_file(&f, &live_info), HostLiveness::Reachable);
+        assert_eq!(cache.probe_calls(), 2, "新会话占用卡必须触发重新探活");
+        assert!(
+            !claim_election_takeover_with_cache(&f, "sess-rogue", None, &mut cache),
+            "存在可达活宿主时绝不可抢占选主"
+        );
+        assert_eq!(cache.probe_calls(), 2, "同次内已确认 Reachable 无需重复探测");
+        drop(listener);
+        remove(&f);
+
+        // 4. expected_dead 接任防火墙超时且 mtime 新鲜的旧宿主：同样只探测 1 次并原子回收 .elect
+        let fw_beat = now_secs();
+        let fw_lock = format!(
+            "version=2\nfile=dedup.xlsx\nhost=10.255.255.1:7878\nhosts=10.255.255.1:7878\nuser=断网原宿主\nmachine=FW\npid=22\nbeat={fw_beat}\nsession=sess-fw-dead\nstarted_ms=3000\n"
+        );
+        let fw_elect = format!("machine=FW\npid=22\nbeat={fw_beat}\nsession=sess-fw-dead\n");
+        std::fs::write(lock_path(&f), fw_lock).unwrap();
+        std::fs::write(elect_path(&f), fw_elect).unwrap();
+        let fw_info = read(&f).expect("read fw lock");
+        let mut fw_cache = ProbeCache::new();
+        assert_eq!(
+            fw_cache.probe_host_for_file(&f, &fw_info),
+            HostLiveness::UnreachableButFresh
+        );
+        assert!(
+            claim_election_takeover_with_cache(&f, "sess-promoter", Some("sess-fw-dead"), &mut fw_cache),
+            "expected_dead 接任应复用缓存探活结果并原子回收 .elect"
+        );
+        assert_eq!(
+            fw_cache.probe_host_for_file(&f, &fw_info),
+            HostLiveness::UnreachableButFresh
+        );
+        assert_eq!(
+            fw_cache.probe_calls(),
+            1,
+            "expected_dead 接任全流程对同一占用卡只应执行 1 次 TCP 探测"
+        );
+        assert_eq!(read_election(&f).map(|e| e.0), Some("sess-promoter".to_string()));
+        release_election_for(&f, "sess-promoter");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

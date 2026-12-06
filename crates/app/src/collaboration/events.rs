@@ -2,6 +2,28 @@
 
 use crate::*;
 
+/// Capture `CellShiftOverlay` off the UI thread from an O(pages) CoW `Workbook` snapshot so
+/// guest joins with large pictures, ZIP part reads, or full-file `crypto::decrypt` never stall frames.
+fn spawn_overlay_capture(
+    wb_snap: sheetcore::model::Workbook,
+    first_reply: std::sync::mpsc::Sender<sheetcore::cell_shift_patch::CellShiftOverlay>,
+    extra_replies: Vec<std::sync::mpsc::Sender<sheetcore::cell_shift_patch::CellShiftOverlay>>,
+) {
+    let res = std::thread::Builder::new()
+        .name("cellan-overlay-capture".into())
+        .spawn(move || {
+            let overlay = sheetcore::cell_shift_patch::CellShiftOverlay::capture(&wb_snap);
+            for reply in extra_replies {
+                let _ = reply.send(overlay.clone());
+            }
+            let _ = first_reply.send(overlay);
+            crate::recalc_sched::drop_large_workbook_and_collect(wb_snap);
+        });
+    if let Err(err) = res {
+        eprintln!("[net] failed to spawn overlay capture worker: {err}");
+    }
+}
+
 impl SheetApp {
     pub(crate) fn poll_net(&mut self) {
         let mut raw_events = Vec::new();
@@ -46,11 +68,19 @@ impl SheetApp {
                 (_, other) => events.push(other),
             }
         }
-        for e in events {
+        let mut events_iter = events.into_iter().peekable();
+        while let Some(e) = events_iter.next() {
             match e {
                 net::NetEvent::CaptureCellShiftOverlay(reply) => {
+                    let mut extra_replies = Vec::new();
+                    while matches!(events_iter.peek(), Some(net::NetEvent::CaptureCellShiftOverlay(_))) {
+                        if let Some(net::NetEvent::CaptureCellShiftOverlay(extra)) = events_iter.next() {
+                            extra_replies.push(extra);
+                        }
+                    }
                     self.wb.calc_manual |= self.doc.calc.manual_calc;
-                    let _ = reply.send(sheetcore::cell_shift_patch::CellShiftOverlay::capture(&self.wb));
+                    let wb_snap = self.wb.clone();
+                    spawn_overlay_capture(wb_snap, reply, extra_replies);
                 }
                 net::NetEvent::CellShiftOverlay { overlay, seq } => {
                     self.doc.collab.shift_intro.overlay = Some((seq, overlay));
@@ -1777,5 +1807,102 @@ impl SheetApp {
                 net::NetEvent::Error(msg) => self.status = msg,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod overlay_capture_async_tests {
+    use super::*;
+    use crate::test_env::TestEnv;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn capture_cell_shift_overlay_runs_off_ui_thread_with_pictures_and_coalesces_burst() {
+        let env = TestEnv::new("overlay-capture-async");
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        let mut host = SheetApp::new_with_context(&egui::Context::default(), None);
+        host.wb.sheets[0].name = "资产表".into();
+        host.doc.calc.manual_calc = true;
+        // 构造 2 MiB 图片载荷，验证 poll_net 立即返回且后台完整编码回传、且不受后续 UI 线程改写影响（CoW 隔离）
+        let mut pic_bytes = vec![0u8; 2 * 1024 * 1024];
+        pic_bytes[..8].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        for (i, b) in pic_bytes[8..].iter_mut().enumerate() {
+            *b = ((i * 31 + 17) & 0xFF) as u8;
+        }
+        host.wb.sheets[0].pictures.push(sheetcore::pic::Picture {
+            rect: (1, 1, 6, 4),
+            off: [0; 4],
+            part: "xl/media/image1.png".into(),
+            data: Some(Arc::new(pic_bytes.clone())),
+            ext: "png".into(),
+            name: "图1".into(),
+            rot_deg: 0.0,
+            crop: [0.0; 4],
+        });
+
+        let (net_host, _addr) = net::host_for_test(1, "宿主", "资产表.xlsx", "pw");
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        net_host.inject_event_for_test(net::NetEvent::CaptureCellShiftOverlay(tx1));
+        net_host.inject_event_for_test(net::NetEvent::CaptureCellShiftOverlay(tx2));
+        host.net = Some(net_host);
+
+        let started = Instant::now();
+        host.poll_net();
+        let ui_elapsed = started.elapsed();
+        assert!(
+            ui_elapsed < Duration::from_millis(500),
+            "poll_net 应将 CellShiftOverlay::capture 卸载至后台线程，实际耗时 {ui_elapsed:?}"
+        );
+        assert!(
+            host.wb.calc_manual,
+            "poll_net 必须在 CoW 快照前同步 manual_calc 标志"
+        );
+
+        // 紧接着在 UI 线程清空图片并改名工作表，验证后台线程持有的 CoW 快照不受污染
+        host.wb.sheets[0].pictures.clear();
+        host.wb.sheets[0].name = "已改名".into();
+        host.wb.calc_manual = false;
+
+        let ov1 = rx1
+            .recv_timeout(Duration::from_secs(5))
+            .expect("首个 CaptureCellShiftOverlay 请求应异步收到快照");
+        let ov2 = rx2
+            .recv_timeout(Duration::from_secs(5))
+            .expect("同帧合并的第二个 CaptureCellShiftOverlay 请求也应异步收到快照");
+
+        for (idx, ov) in [(1, ov1), (2, ov2)] {
+            assert!(ov.wire_valid(), "overlay #{idx} 必须通过合法性校验");
+            let mut restored = sheetcore::model::Workbook::new_blank();
+            assert!(
+                ov.apply_to_adopting_sheets(&mut restored),
+                "overlay #{idx} apply_to_adopting_sheets 应成功"
+            );
+            assert!(
+                restored.calc_manual,
+                "overlay #{idx} 应保留快照时刻 calc_manual=true"
+            );
+            assert_eq!(
+                restored.sheets[0].name, "资产表",
+                "overlay #{idx} 不得被 UI 后续改名污染"
+            );
+            assert_eq!(
+                restored.sheets[0].pictures.len(),
+                1,
+                "overlay #{idx} 应包含完整图片资产"
+            );
+            let restored_bytes = restored.sheets[0].pictures[0]
+                .data
+                .as_deref()
+                .expect("应用 overlay 后应还原图片字节");
+            assert_eq!(
+                restored_bytes.as_slice(),
+                pic_bytes.as_slice(),
+                "overlay #{idx} 图片字节必须与原图逐字节一致"
+            );
+        }
+
+        host.leave_session();
     }
 }

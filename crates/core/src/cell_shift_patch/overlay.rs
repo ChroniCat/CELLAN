@@ -1505,14 +1505,15 @@ impl CellShiftOverlay {
                             skipped_pictures = skipped_pictures.saturating_add(1);
                             continue;
                         }
-                        let mut raw_bytes: Option<Vec<u8>> = pic
+                        let mut raw_bytes: Option<std::borrow::Cow<'_, [u8]>> = pic
                             .data
-                            .as_ref()
-                            .map(|b| (**b).clone())
+                            .as_deref()
+                            .map(|b| std::borrow::Cow::Borrowed(b.as_slice()))
                             .or_else(|| {
                                 wb.path
                                     .as_deref()
                                     .and_then(|p| crate::pic::read_part(p, &pic.part))
+                                    .map(std::borrow::Cow::Owned)
                             });
                         // 加密工作簿（OLE 容器）不能直接按普通 ZIP 读取，需用源文件打开密码解密后再提取图片部件
                         if raw_bytes.is_none() && wb.path.is_some() {
@@ -1529,7 +1530,7 @@ impl CellShiftOverlay {
                                 if let Ok(mut entry) = archive.by_name(&pic.part) {
                                     let mut buf = Vec::new();
                                     if std::io::Read::read_to_end(&mut entry, &mut buf).is_ok() {
-                                        raw_bytes = Some(buf);
+                                        raw_bytes = Some(std::borrow::Cow::Owned(buf));
                                     }
                                 }
                             }
@@ -1580,7 +1581,7 @@ impl CellShiftOverlay {
                             name: pic_name,
                             rot_deg,
                             crop,
-                            data_b64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                            data_b64: base64::engine::general_purpose::STANDARD.encode(bytes.as_ref()),
                         };
                         if asset.valid() {
                             total_pic_bytes = total_pic_bytes.saturating_add(bytes.len());
