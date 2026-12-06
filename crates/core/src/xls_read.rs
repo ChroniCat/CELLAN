@@ -229,6 +229,9 @@ pub(crate) fn biff_unmodeled_feature(id: u16, body: &[u8]) -> Option<&'static st
         0x009B | 0x009D | 0x009E | 0x087E => Some("筛选条件"),
         0x01B8 if crate::xls_hyperlink::decode(body).is_none() => Some("复杂超链接"),
         0x0800 => Some("超链接提示文本"),
+        crate::xls_layout::HEADERFOOTER if crate::xls_layout::has_unmodeled_header_footer(body) => {
+            Some("首页或奇偶页不同页眉页脚")
+        }
         0x0018 if !crate::xls_formula::is_passive_future_function_name(body) => Some("定义名称"),
         _ => None,
     }
@@ -1651,6 +1654,30 @@ fn parse_biff_worksheet_slot(
             }
             0x005D | 0x01B6 | CONTINUE | 0x001C => {
                 note_state.feed(typ, body);
+            }
+            crate::xls_layout::HEADER | crate::xls_layout::FOOTER => {
+                let (payload, after) = assemble_continued(stream, bs, len);
+                crate::xls_layout::apply_page_record(&mut sh.page, typ, &payload);
+                p = after;
+                continue;
+            }
+            crate::xls_layout::HORIZONTALPAGEBREAKS | crate::xls_layout::VERTICALPAGEBREAKS => {
+                let (payload, after) = assemble_continued(stream, bs, len);
+                crate::xls_layout::apply_page_record(&mut sh.page, typ, &payload);
+                p = after;
+                continue;
+            }
+            crate::xls_layout::LEFTMARGIN
+            | crate::xls_layout::RIGHTMARGIN
+            | crate::xls_layout::TOPMARGIN
+            | crate::xls_layout::BOTTOMMARGIN
+            | crate::xls_layout::PRINTHEADERS
+            | crate::xls_layout::PRINTGRIDLINES
+            | crate::xls_layout::WSBOOL
+            | crate::xls_layout::HCENTER
+            | crate::xls_layout::VCENTER
+            | crate::xls_layout::SETUP => {
+                crate::xls_layout::apply_page_record(&mut sh.page, typ, body);
             }
             NUMBER | RK | MULRK | LABELSST | LABEL | BOOLERR | BLANK | MULBLANK | FORMULA => {
                 values_complete = false;

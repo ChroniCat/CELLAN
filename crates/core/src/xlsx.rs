@@ -47,6 +47,7 @@ fn apply_xls_meta_stream(stream: &[u8], wb: &mut Workbook) {
         if let Some(percent) = sz.zoom_scale {
             sheet.zoom_scale = percent;
         }
+        sheet.page = sz.page.clone();
         for (address,link) in &sz.links {sheet.hyperlinks.insert(*address, link.clone());}
         sheet.protection = sz.protection.clone().filter(|p|p.sheet || p.objects || p.scenarios);
         sheet.hidden = sz.visibility != crate::model::SheetVisibility::Visible;
@@ -1326,7 +1327,15 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
                                 sheet.source_needs_dom_repair |= implicit_coordinates;
                                 layouts.insert(name.clone(), crate::merges::sheet_layout_with_theme(&shell, &fallback_dxfs, fallback_dxf_ext, &theme_book));
                                 sheet.page = crate::page::parse_page_setup(&shell);
-                                sheet.textboxes = crate::textbox::load_from_sheet(path, part, &shell);
+                                let loaded_draw = crate::textbox::load_from_sheet_with_theme(
+                                    path,
+                                    part,
+                                    &shell,
+                                    &theme_book.palette,
+                                );
+                                sheet.textboxes = loaded_draw.textboxes;
+                                sheet.display_shapes = loaded_draw.display_shapes;
+                                sheet.foreign_anchors = loaded_draw.foreign_anchors;
                                 sheet.hyperlinks = crate::hyperlinks::load_sheet(path, part, &shell).into();
                                 if shell.contains("sparkline") {
                                     sheet.sparklines = crate::sparkline::parse_sheet(&shell);
@@ -2351,6 +2360,7 @@ fn collect_trusted_signatures(wb: &Workbook) -> std::collections::HashMap<String
                 && !sheet.ignored_errors_dirty
                 && !sheet.sparklines_dirty
                 && !sheet.textboxes_dirty
+                && !sheet.foreign_anchors_dirty
                 && !sheet.pictures_dirty
                 && !sheet.hyperlinks_dirty;
             let (sheet_sig, sst_sig, style_sig) = src.trusted_signatures();
@@ -5333,6 +5343,7 @@ fn save_plain_at(
             || !s.deleted_charts.is_empty()
             || s.pictures_dirty
             || s.textboxes_dirty
+            || s.foreign_anchors_dirty
             || s.source_part.is_none()
             || s.charts.iter().any(|c| c.part.is_empty())
     }) || wb.links_removed
@@ -5735,7 +5746,7 @@ fn save_plain_at(
     if wb
         .sheets
         .iter()
-        .any(|s| s.textboxes_dirty || s.pictures_dirty)
+        .any(|s| s.textboxes_dirty || s.foreign_anchors_dirty || s.pictures_dirty)
     {
         crate::patch::commit_stage(path).context("保存多媒体前落盘失败")?;
     }

@@ -398,6 +398,8 @@ pub(super) fn same_sheet_metadata(before: &Sheet, after: &Sheet) -> bool {
         && before.outline_symbols == after.outline_symbols
         && before.sparklines == after.sparklines
         && before.textboxes == after.textboxes
+        && before.display_shapes == after.display_shapes
+        && before.foreign_anchors == after.foreign_anchors
         && before.rich == after.rich
         && before.hyperlinks == after.hyperlinks
         && before.merges.as_slice() == after.merges.as_slice()

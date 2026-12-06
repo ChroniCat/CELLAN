@@ -15,6 +15,137 @@ pub(crate) fn formula_might_be_cell_image(raw: &str) -> bool {
     name.eq_ignore_ascii_case("DISPIMG") || name.eq_ignore_ascii_case("IMAGE")
 }
 
+fn paint_shape_geometry(
+    pt: &egui::Painter,
+    r: Rect,
+    kind: sheetcore::textbox::ShapeKind,
+    fill_c: Option<Color32>,
+    line_s: Option<Stroke>,
+    fallback_line: Color32,
+) {
+    let w = r.width();
+    let h = r.height();
+    match kind {
+        sheetcore::textbox::ShapeKind::TextBox | sheetcore::textbox::ShapeKind::Rect => {
+            if let Some(fc) = fill_c {
+                pt.rect_filled(r, 1.0, fc);
+            }
+            if let Some(st) = line_s {
+                pt.rect_stroke(r, 1.0, st, egui::StrokeKind::Inside);
+            }
+        }
+        sheetcore::textbox::ShapeKind::RoundedRect => {
+            let rad = (w.min(h) * 0.22).clamp(6.0, 20.0);
+            if let Some(fc) = fill_c {
+                pt.rect_filled(r, rad, fc);
+            }
+            if let Some(st) = line_s {
+                pt.rect_stroke(r, rad, st, egui::StrokeKind::Inside);
+            }
+        }
+        sheetcore::textbox::ShapeKind::Line => {
+            let st = line_s.unwrap_or_else(|| Stroke::new(2.0_f32, fallback_line));
+            pt.line_segment(
+                [egui::pos2(r.left() + 2.0, r.center().y), egui::pos2(r.right() - 2.0, r.center().y)],
+                st,
+            );
+        }
+        sheetcore::textbox::ShapeKind::Ellipse => {
+            let cx = r.center().x;
+            let cy = r.center().y;
+            let rx = (w * 0.5 - 1.0).max(2.0);
+            let ry = (h * 0.5 - 1.0).max(2.0);
+            let pts: Vec<egui::Pos2> = (0..36)
+                .map(|k| {
+                    let a = (k as f32) * std::f32::consts::TAU / 36.0;
+                    egui::pos2(cx + rx * a.cos(), cy + ry * a.sin())
+                })
+                .collect();
+            pt.add(egui::Shape::convex_polygon(
+                pts,
+                fill_c.unwrap_or(Color32::TRANSPARENT),
+                line_s.unwrap_or(Stroke::NONE),
+            ));
+        }
+        sheetcore::textbox::ShapeKind::Diamond => {
+            let pts = vec![
+                egui::pos2(r.center().x, r.top() + 1.0),
+                egui::pos2(r.right() - 1.0, r.center().y),
+                egui::pos2(r.center().x, r.bottom() - 1.0),
+                egui::pos2(r.left() + 1.0, r.center().y),
+            ];
+            pt.add(egui::Shape::convex_polygon(
+                pts,
+                fill_c.unwrap_or(Color32::TRANSPARENT),
+                line_s.unwrap_or(Stroke::NONE),
+            ));
+        }
+        sheetcore::textbox::ShapeKind::RightArrow => {
+            let head_x = r.left() + w * 0.62;
+            let shaft_top = r.top() + h * 0.25;
+            let shaft_bot = r.bottom() - h * 0.25;
+            if let Some(fc) = fill_c {
+                let shaft = Rect::from_min_max(
+                    egui::pos2(r.left() + 1.0, shaft_top),
+                    egui::pos2(head_x, shaft_bot),
+                );
+                pt.rect_filled(shaft, 0.0, fc);
+                let head = vec![
+                    egui::pos2(head_x, r.top() + 1.0),
+                    egui::pos2(r.right() - 1.0, r.center().y),
+                    egui::pos2(head_x, r.bottom() - 1.0),
+                ];
+                pt.add(egui::Shape::convex_polygon(head, fc, Stroke::NONE));
+            }
+            if let Some(st) = line_s {
+                let outline = vec![
+                    egui::pos2(r.left() + 1.0, shaft_top),
+                    egui::pos2(head_x, shaft_top),
+                    egui::pos2(head_x, r.top() + 1.0),
+                    egui::pos2(r.right() - 1.0, r.center().y),
+                    egui::pos2(head_x, r.bottom() - 1.0),
+                    egui::pos2(head_x, shaft_bot),
+                    egui::pos2(r.left() + 1.0, shaft_bot),
+                ];
+                pt.add(egui::Shape::closed_line(outline, st));
+            }
+        }
+        sheetcore::textbox::ShapeKind::Callout => {
+            let body_h = (h * 0.78).max(16.0);
+            let body = Rect::from_min_size(r.min, Vec2::new(w, body_h));
+            let tail = vec![
+                egui::pos2(r.left() + w * 0.18, body.bottom() - 1.0),
+                egui::pos2(r.left() + w * 0.34, body.bottom() - 1.0),
+                egui::pos2(r.left() + w * 0.12, r.bottom() - 1.0),
+            ];
+            if let Some(fc) = fill_c {
+                pt.rect_filled(body, 6.0, fc);
+                pt.add(egui::Shape::convex_polygon(tail.clone(), fc, Stroke::NONE));
+            }
+            if let Some(st) = line_s {
+                pt.rect_stroke(body, 6.0, st, egui::StrokeKind::Inside);
+                pt.line_segment([tail[0], tail[2]], st);
+                pt.line_segment([tail[1], tail[2]], st);
+            }
+        }
+    }
+}
+
+fn paint_arrow_head(pt: &egui::Painter, tip: egui::Pos2, from: egui::Pos2, color: Color32, width: f32) {
+    let dir = tip - from;
+    let len = dir.length();
+    if len <= 2.0 {
+        return;
+    }
+    let u = dir / len;
+    let perp = Vec2::new(-u.y, u.x);
+    let head_len = (7.0 + width * 1.5).min(len * 0.45);
+    let half_w = 3.5 + width * 0.7;
+    let base = tip - u * head_len;
+    let tri = vec![tip, base + perp * half_w, base - perp * half_w];
+    pt.add(egui::Shape::convex_polygon(tri, color, Stroke::NONE));
+}
+
 impl SheetApp {
     pub(super) fn draw_grid_textboxes(&mut self, surface: &GridSurface, dumping: bool, dump: &mut Vec<String>) -> Vec<(usize, Rect)> {
         let view = surface.view;
@@ -31,6 +162,79 @@ impl SheetApp {
         .intersect(painter.clip_rect());
         let base_x = view.x.body(0);
         let base_y = view.y.body(0);
+        // 连接线（cxnSp）与组合子形状（grpSp）只读渲染（绝不加入 tb_rects，避免误选/拆平写回）
+        for (i, ds) in self.wb.sheet(self.sheet_idx).display_shapes.iter().enumerate() {
+            let (x, y, w, h) = ds.rect_px(&cols, &rows);
+            let r = Rect::from_min_size(egui::pos2(base_x + x, base_y + y), Vec2::new(w, h));
+            if ds.is_connector {
+                if !r.expand(ds.line_width_px + 8.0).intersects(grid_body_clip) {
+                    continue;
+                }
+                let pt = painter.with_clip_rect(grid_body_clip);
+                let mut p0 = egui::pos2(r.left(), r.top());
+                let mut p1 = egui::pos2(r.right(), r.bottom());
+                if ds.flip_h {
+                    std::mem::swap(&mut p0.x, &mut p1.x);
+                }
+                if ds.flip_v {
+                    std::mem::swap(&mut p0.y, &mut p1.y);
+                }
+                let lc = ds
+                    .line
+                    .map(|l| Color32::from_rgb(l[0], l[1], l[2]))
+                    .unwrap_or(grid_pal.info_fg);
+                let st = Stroke::new(ds.line_width_px, lc);
+                pt.line_segment([p0, p1], st);
+                if ds.head_arrow {
+                    paint_arrow_head(&pt, p0, p1, lc, ds.line_width_px);
+                }
+                if ds.tail_arrow {
+                    paint_arrow_head(&pt, p1, p0, lc, ds.line_width_px);
+                }
+            } else {
+                if !r.intersects(grid_body_clip) {
+                    continue;
+                }
+                let pt = painter.with_clip_rect(r.intersect(grid_body_clip));
+                let fill_c = ds.fill.map(|f| Color32::from_rgb(f[0], f[1], f[2]));
+                let line_s = ds
+                    .line
+                    .map(|l| Stroke::new(ds.line_width_px, Color32::from_rgb(l[0], l[1], l[2])));
+                paint_shape_geometry(&pt, r, ds.kind, fill_c, line_s, grid_pal.info_fg);
+                if !ds.text.is_empty() {
+                    let fs = (ds.size * 4.0 / 3.0 * self.interaction.paint_scale * self.doc.view.zoom)
+                        .max(6.0);
+                    let (fam, fsz, _) = if ds.bold {
+                        bold_font("", fs)
+                    } else {
+                        (cell_family(""), fs, false)
+                    };
+                    let font = FontId::new(fsz, fam);
+                    let col = Color32::from_rgb(ds.color[0], ds.color[1], ds.color[2]);
+                    let max_w = (w - 8.0).max(8.0);
+                    let galley = pt.layout(ds.text.clone(), font, col, max_w);
+                    let gx0 = match ds.align {
+                        1 => r.center().x - galley.size().x / 2.0,
+                        2 => r.right() - 4.0 - galley.size().x,
+                        _ => r.left() + 4.0,
+                    };
+                    pt.galley(egui::pos2(gx0, r.top() + 3.0), galley, col);
+                }
+            }
+            if dumping {
+                dump.push(format!(
+                    "display_shape ({i}) name={:?} conn={} rect=({:.0},{:.0},{:.0},{:.0}) 填充={:?} 边框={:?}",
+                    ds.name,
+                    ds.is_connector,
+                    r.left(),
+                    r.top(),
+                    r.width(),
+                    r.height(),
+                    ds.fill,
+                    ds.line
+                ));
+            }
+        }
         let mut tb_rects: Vec<(usize, Rect)> =
             Vec::with_capacity(self.wb.sheet(self.sheet_idx).textboxes.len());
         for (i, tb) in self.wb.sheet(self.sheet_idx).textboxes.iter().enumerate() {
@@ -47,107 +251,7 @@ impl SheetApp {
             let pt = painter.with_clip_rect(clip);
             let fill_c = tb.fill.map(|f| Color32::from_rgb(f[0], f[1], f[2]));
             let line_s = tb.line.map(|l| Stroke::new(1.25_f32, Color32::from_rgb(l[0], l[1], l[2])));
-            match tb.kind {
-                sheetcore::textbox::ShapeKind::TextBox | sheetcore::textbox::ShapeKind::Rect => {
-                    if let Some(fc) = fill_c {
-                        pt.rect_filled(r, 1.0, fc);
-                    }
-                    if let Some(st) = line_s {
-                        pt.rect_stroke(r, 1.0, st, egui::StrokeKind::Inside);
-                    }
-                }
-                sheetcore::textbox::ShapeKind::RoundedRect => {
-                    let rad = (w.min(h) * 0.22).clamp(6.0, 20.0);
-                    if let Some(fc) = fill_c {
-                        pt.rect_filled(r, rad, fc);
-                    }
-                    if let Some(st) = line_s {
-                        pt.rect_stroke(r, rad, st, egui::StrokeKind::Inside);
-                    }
-                }
-                sheetcore::textbox::ShapeKind::Line => {
-                    let st = line_s.unwrap_or_else(|| Stroke::new(2.0_f32, grid_pal.info_fg));
-                    pt.line_segment([egui::pos2(r.left() + 2.0, r.center().y), egui::pos2(r.right() - 2.0, r.center().y)], st);
-                }
-                sheetcore::textbox::ShapeKind::Ellipse => {
-                    let cx = r.center().x;
-                    let cy = r.center().y;
-                    let rx = (w * 0.5 - 1.0).max(2.0);
-                    let ry = (h * 0.5 - 1.0).max(2.0);
-                    let pts: Vec<egui::Pos2> = (0..36)
-                        .map(|k| {
-                            let a = (k as f32) * std::f32::consts::TAU / 36.0;
-                            egui::pos2(cx + rx * a.cos(), cy + ry * a.sin())
-                        })
-                        .collect();
-                    pt.add(egui::Shape::convex_polygon(
-                        pts,
-                        fill_c.unwrap_or(Color32::TRANSPARENT),
-                        line_s.unwrap_or(Stroke::NONE),
-                    ));
-                }
-                sheetcore::textbox::ShapeKind::Diamond => {
-                    let pts = vec![
-                        egui::pos2(r.center().x, r.top() + 1.0),
-                        egui::pos2(r.right() - 1.0, r.center().y),
-                        egui::pos2(r.center().x, r.bottom() - 1.0),
-                        egui::pos2(r.left() + 1.0, r.center().y),
-                    ];
-                    pt.add(egui::Shape::convex_polygon(
-                        pts,
-                        fill_c.unwrap_or(Color32::TRANSPARENT),
-                        line_s.unwrap_or(Stroke::NONE),
-                    ));
-                }
-                sheetcore::textbox::ShapeKind::RightArrow => {
-                    let head_x = r.left() + w * 0.62;
-                    let shaft_top = r.top() + h * 0.25;
-                    let shaft_bot = r.bottom() - h * 0.25;
-                    if let Some(fc) = fill_c {
-                        let shaft = Rect::from_min_max(
-                            egui::pos2(r.left() + 1.0, shaft_top),
-                            egui::pos2(head_x, shaft_bot),
-                        );
-                        pt.rect_filled(shaft, 0.0, fc);
-                        let head = vec![
-                            egui::pos2(head_x, r.top() + 1.0),
-                            egui::pos2(r.right() - 1.0, r.center().y),
-                            egui::pos2(head_x, r.bottom() - 1.0),
-                        ];
-                        pt.add(egui::Shape::convex_polygon(head, fc, Stroke::NONE));
-                    }
-                    if let Some(st) = line_s {
-                        let outline = vec![
-                            egui::pos2(r.left() + 1.0, shaft_top),
-                            egui::pos2(head_x, shaft_top),
-                            egui::pos2(head_x, r.top() + 1.0),
-                            egui::pos2(r.right() - 1.0, r.center().y),
-                            egui::pos2(head_x, r.bottom() - 1.0),
-                            egui::pos2(head_x, shaft_bot),
-                            egui::pos2(r.left() + 1.0, shaft_bot),
-                        ];
-                        pt.add(egui::Shape::closed_line(outline, st));
-                    }
-                }
-                sheetcore::textbox::ShapeKind::Callout => {
-                    let body_h = (h * 0.78).max(16.0);
-                    let body = Rect::from_min_size(r.min, Vec2::new(w, body_h));
-                    let tail = vec![
-                        egui::pos2(r.left() + w * 0.18, body.bottom() - 1.0),
-                        egui::pos2(r.left() + w * 0.34, body.bottom() - 1.0),
-                        egui::pos2(r.left() + w * 0.12, r.bottom() - 1.0),
-                    ];
-                    if let Some(fc) = fill_c {
-                        pt.rect_filled(body, 6.0, fc);
-                        pt.add(egui::Shape::convex_polygon(tail.clone(), fc, Stroke::NONE));
-                    }
-                    if let Some(st) = line_s {
-                        pt.rect_stroke(body, 6.0, st, egui::StrokeKind::Inside);
-                        pt.line_segment([tail[0], tail[2]], st);
-                        pt.line_segment([tail[1], tail[2]], st);
-                    }
-                }
-            }
+            paint_shape_geometry(&pt, r, tb.kind, fill_c, line_s, grid_pal.info_fg);
             if !tb.text.is_empty() {
                 let fs = (tb.size * 4.0 / 3.0 * self.interaction.paint_scale * self.doc.view.zoom).max(6.0);
                 let (fam, fsz, _) = if tb.bold { bold_font("", fs) } else { (cell_family(""), fs, false) };
@@ -1048,7 +1152,7 @@ impl SheetApp {
 
 #[cfg(test)]
 mod tests {
-    use super::formula_might_be_cell_image;
+    use super::*;
 
     #[test]
     fn cell_image_formula_zero_alloc_filter_matches_only_image_and_dispimg() {
@@ -1061,5 +1165,73 @@ mod tests {
         assert!(!formula_might_be_cell_image("=VLOOKUP(A1,Sheet2!A:D,3,FALSE)"));
         assert!(!formula_might_be_cell_image("=A1+B1"));
         assert!(!formula_might_be_cell_image(""));
+    }
+
+    #[test]
+    fn display_shapes_render_read_only_without_entering_tb_rects() {
+        let _env = crate::test_env::TestEnv::new("canvas_display_shapes");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../core/tests/fixtures/qa01/formats/shapes.xlsx");
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx, None);
+        app.wb = sheetcore::xlsx::load(&fixture).expect("load shapes.xlsx");
+        app.sheet_idx = 0;
+
+        let mut tb_rect_count = 0usize;
+        let mut dump = Vec::new();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let (cols, rows) = {
+            let sh = app.wb.sheet(app.sheet_idx);
+            (sh.cols.clone(), sh.rows.clone())
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let rect = ui.available_rect_before_wrap();
+                let (resp, painter) = ui.allocate_painter(rect.size(), egui::Sense::hover());
+                let header = egui::vec2(48.0, 24.0);
+                let body = rect.min + header;
+                let view = super::GridViewport::new(
+                    rect,
+                    header,
+                    body,
+                    (&cols, &rows),
+                    (0, 0),
+                    egui::Vec2::ZERO,
+                    egui::Vec2::ZERO,
+                    false,
+                    None,
+                    1.0,
+                );
+                let surface = super::GridSurface {
+                    view: &view,
+                    response: &resp,
+                    painter: &painter,
+                    readonly: false,
+                };
+                let tb_rects = app.draw_grid_textboxes(&surface, true, &mut dump);
+                tb_rect_count = tb_rects.len();
+            });
+        });
+
+        assert_eq!(tb_rect_count, 1, "only editable BoxB should be in tb_rects");
+        assert!(dump.iter().any(|l| l.contains("textbox (0)")), "BoxB must render: {dump:?}");
+        assert!(
+            dump.iter().any(|l| l.contains("display_shape") && l.contains("LinkAB") && l.contains("conn=true")),
+            "LinkAB connector must render read-only: {dump:?}"
+        );
+        assert!(
+            dump.iter().any(|l| l.contains("display_shape") && l.contains("BoxA") && l.contains("conn=false")),
+            "GroupAC child BoxA must render read-only: {dump:?}"
+        );
+        assert!(
+            dump.iter().any(|l| l.contains("display_shape") && l.contains("OvalC") && l.contains("conn=false")),
+            "GroupAC child OvalC must render read-only: {dump:?}"
+        );
     }
 }

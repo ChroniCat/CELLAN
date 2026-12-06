@@ -19,6 +19,7 @@ pub struct SheetSizes {
     pub hidden_rows: Vec<u32>,
     pub freeze: Option<(u32,u32)>,
     pub zoom_scale: Option<u16>,
+    pub page: crate::page::PageSetup,
     pub links:Vec<((u32,u32),crate::hyperlinks::Hyperlink)>,
     /// (起列, 止列, 像素宽) —— 起止都含，0-based
     pub cols: Vec<(u32, u32, f32)>,
@@ -38,9 +39,203 @@ const COLINFO: u16 = 0x007D;
 const ROW: u16 = 0x0208;
 pub(crate) const WINDOW2: u16 = 0x023E;
 pub(crate) const SCL: u16 = 0x00A0;
+pub(crate) const HEADER: u16 = 0x0014;
+pub(crate) const FOOTER: u16 = 0x0015;
+pub(crate) const VERTICALPAGEBREAKS: u16 = 0x001A;
+pub(crate) const HORIZONTALPAGEBREAKS: u16 = 0x001B;
+pub(crate) const LEFTMARGIN: u16 = 0x0026;
+pub(crate) const RIGHTMARGIN: u16 = 0x0027;
+pub(crate) const TOPMARGIN: u16 = 0x0028;
+pub(crate) const BOTTOMMARGIN: u16 = 0x0029;
+pub(crate) const PRINTHEADERS: u16 = 0x002A;
+pub(crate) const PRINTGRIDLINES: u16 = 0x002B;
+pub(crate) const WSBOOL: u16 = 0x0081;
+pub(crate) const HCENTER: u16 = 0x0083;
+pub(crate) const VCENTER: u16 = 0x0084;
+pub(crate) const SETUP: u16 = 0x00A1;
+pub(crate) const HEADERFOOTER: u16 = 0x089C;
 
 fn u16le(b: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes([*b.get(at)?, *b.get(at + 1)?]))
+}
+
+fn f64le(b: &[u8], at: usize) -> Option<f64> {
+    let slice = b.get(at..at + 8)?;
+    Some(f64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
+fn decode_xl_unicode_str(body: &[u8]) -> Option<String> {
+    if body.is_empty() {
+        return Some(String::new());
+    }
+    let cch = usize::from(u16le(body, 0)?);
+    let flags = *body.get(2)?;
+    let mut off = 3usize;
+    if (flags & 0x08) != 0 {
+        off += 2;
+    }
+    if (flags & 0x04) != 0 {
+        off += 4;
+    }
+    let wide = (flags & 0x01) != 0;
+    let byte_len = cch.checked_mul(if wide { 2 } else { 1 })?;
+    let raw = body.get(off..off.checked_add(byte_len)?)?;
+    if !wide {
+        Some(raw.iter().map(|&b| char::from(b)).collect())
+    } else {
+        let units: Vec<u16> = raw
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        Some(String::from_utf16_lossy(&units))
+    }
+}
+
+/// MS-XLS §2.4.140 HeaderFooter (0x089C): Excel 2007+ always writes a 38-byte
+/// default record with `fHFDiffOddEven=0`, `fHFDiffFirst=0`, and zero lengths.
+/// Only return true when distinct first/even header/footer content or flags exist.
+pub(crate) fn has_unmodeled_header_footer(body: &[u8]) -> bool {
+    let Some(grbit) = u16le(body, 28) else {
+        return true;
+    };
+    if (grbit & 0x0003) != 0 {
+        return true;
+    }
+    [30usize, 32, 34, 36]
+        .into_iter()
+        .any(|off| u16le(body, off).is_none_or(|cch| cch != 0))
+}
+
+/// Parse a single worksheet-level BIFF8 page setup / print / break record into `PageSetup`.
+pub(crate) fn apply_page_record(page: &mut crate::page::PageSetup, typ: u16, body: &[u8]) -> bool {
+    match typ {
+        HEADER => {
+            if let Some(text) = decode_xl_unicode_str(body) {
+                page.header = text;
+            }
+            true
+        }
+        FOOTER => {
+            if let Some(text) = decode_xl_unicode_str(body) {
+                page.footer = text;
+            }
+            true
+        }
+        LEFTMARGIN | RIGHTMARGIN | TOPMARGIN | BOTTOMMARGIN => {
+            if let Some(v) = f64le(body, 0)
+                && v.is_finite()
+                && (0.0..=50.0).contains(&v)
+            {
+                let idx = usize::from(typ - LEFTMARGIN);
+                page.margins[idx] = v as f32;
+            }
+            true
+        }
+        PRINTHEADERS => {
+            if let Some(v) = u16le(body, 0) {
+                page.headings = v != 0;
+            }
+            true
+        }
+        PRINTGRIDLINES => {
+            if let Some(v) = u16le(body, 0) {
+                page.gridlines = v != 0;
+            }
+            true
+        }
+        HCENTER => {
+            if let Some(v) = u16le(body, 0) {
+                page.center_h = v != 0;
+            }
+            true
+        }
+        VCENTER => {
+            if let Some(v) = u16le(body, 0) {
+                page.center_v = v != 0;
+            }
+            true
+        }
+        WSBOOL => {
+            if let Some(grbit) = u16le(body, 0) {
+                page.fit_to_page = (grbit & 0x0100) != 0;
+            }
+            true
+        }
+        SETUP => {
+            if body.len() >= 34 {
+                let paper = u16le(body, 0).unwrap();
+                let scale = u16le(body, 2).unwrap();
+                let page_start = u16le(body, 4).unwrap();
+                let fit_w = u16le(body, 6).unwrap();
+                let fit_h = u16le(body, 8).unwrap();
+                let grbit = u16le(body, 10).unwrap();
+                let no_pls = (grbit & 0x0004) != 0;
+                let no_orient = (grbit & 0x0040) != 0;
+                if !no_pls {
+                    if paper > 0 {
+                        page.paper = paper;
+                    }
+                    if (10..=400).contains(&scale) {
+                        page.scale = scale;
+                    }
+                    if !no_orient {
+                        // MS-XLS §2.4.254: bit 1 (`fLandscape`) = 1 for Portrait, 0 for Landscape.
+                        page.landscape = (grbit & 0x0002) == 0;
+                    }
+                }
+                page.fit_width = fit_w;
+                page.fit_height = fit_h;
+                page.page_order_over_then_down = (grbit & 0x0001) != 0;
+                page.black_and_white = (grbit & 0x0008) != 0;
+                page.draft = (grbit & 0x0010) != 0;
+                page.print_comments = if (grbit & 0x0020) == 0 {
+                    0
+                } else if (grbit & 0x0200) != 0 {
+                    1
+                } else {
+                    2
+                };
+                page.first_page_number = ((grbit & 0x0080) != 0).then_some(u32::from(page_start));
+                page.print_errors = ((grbit >> 10) & 0x03) as u8;
+                if let Some(hdr) = f64le(body, 16)
+                    && hdr.is_finite()
+                    && (0.0..=50.0).contains(&hdr)
+                {
+                    page.margins[4] = hdr as f32;
+                }
+                if let Some(ftr) = f64le(body, 24)
+                    && ftr.is_finite()
+                    && (0.0..=50.0).contains(&ftr)
+                {
+                    page.margins[5] = ftr as f32;
+                }
+            }
+            true
+        }
+        HORIZONTALPAGEBREAKS | VERTICALPAGEBREAKS => {
+            if let Some(count) = u16le(body, 0) {
+                let target = if typ == HORIZONTALPAGEBREAKS {
+                    &mut page.row_breaks
+                } else {
+                    &mut page.col_breaks
+                };
+                for k in 0..usize::from(count) {
+                    let Some(idx) = u16le(body, 2 + k * 6) else {
+                        break;
+                    };
+                    if idx > 0 {
+                        target.push(u32::from(idx));
+                    }
+                }
+                target.sort_unstable();
+                target.dedup();
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 /// MS-XLS Scl stores a ratio of positive signed integers, from 1/10 to 4.
@@ -204,7 +399,9 @@ pub fn parse(stream: &[u8]) -> XlsSizes {
                         }
                     }
                 }
-                _ => {}
+                _ => {
+                    apply_page_record(&mut out.sheets[si].page, typ, body);
+                }
             }
         }
         let next = (i + 4 + len).min(stream.len());

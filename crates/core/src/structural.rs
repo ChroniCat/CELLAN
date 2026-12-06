@@ -1273,6 +1273,119 @@ impl Sheet {
             }
             self.textboxes_dirty |= changed;
         }
+        if !self.foreign_anchors.is_empty() || !self.display_shapes.is_empty() {
+            let map_one_axis = |v: u32, other: u32| -> u32 {
+                if rows {
+                    transform
+                        .map_cell(v, other)
+                        .map(|(r, _)| r)
+                        .unwrap_or_else(|| map_anchor_fallback(v))
+                } else {
+                    transform
+                        .map_cell(other, v)
+                        .map(|(_, c)| c)
+                        .unwrap_or_else(|| map_anchor_fallback(v))
+                }
+            };
+            let shift_anchor = |edit_as: crate::textbox::AnchorEditAs,
+                                from: &mut (u32, i64, u32, i64),
+                                to: Option<&mut (u32, i64, u32, i64)>|
+             -> bool {
+                match edit_as {
+                    crate::textbox::AnchorEditAs::Absolute => false,
+                    crate::textbox::AnchorEditAs::OneCell => {
+                        let (c1, dx1, r1, dy1) = *from;
+                        if rows {
+                            let nr1 = map_one_axis(r1, c1);
+                            let mut changed = nr1 != r1;
+                            *from = (c1, dx1, nr1, dy1);
+                            if let Some(t) = to {
+                                let (c2, dx2, r2, dy2) = *t;
+                                let nr2 = nr1
+                                    .saturating_add(r2.saturating_sub(r1))
+                                    .min(crate::sync::MAX_ROWS - 1);
+                                if nr2 != r2 {
+                                    *t = (c2, dx2, nr2, dy2);
+                                    changed = true;
+                                }
+                            }
+                            changed
+                        } else {
+                            let nc1 = map_one_axis(c1, r1);
+                            let mut changed = nc1 != c1;
+                            *from = (nc1, dx1, r1, dy1);
+                            if let Some(t) = to {
+                                let (c2, dx2, r2, dy2) = *t;
+                                let nc2 = nc1
+                                    .saturating_add(c2.saturating_sub(c1))
+                                    .min(crate::sync::MAX_COLS - 1);
+                                if nc2 != c2 {
+                                    *t = (nc2, dx2, r2, dy2);
+                                    changed = true;
+                                }
+                            }
+                            changed
+                        }
+                    }
+                    crate::textbox::AnchorEditAs::TwoCell => {
+                        let (c1, dx1, r1, dy1) = *from;
+                        if let Some(t) = to {
+                            let (c2, dx2, r2, dy2) = *t;
+                            if let Some((nr1, nc1, nr2, nc2)) = transform
+                                .map_rect((r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)))
+                            {
+                                if (nr1, nc1, nr2, nc2) != (r1, c1, r2, c2) {
+                                    *from = (nc1, dx1, nr1, dy1);
+                                    *t = (nc2, dx2, nr2, dy2);
+                                    return true;
+                                }
+                            } else if rows {
+                                let nr1 = map_anchor_fallback(r1);
+                                let nr2 = map_anchor_fallback(r2).max(nr1);
+                                if (nr1, nr2) != (r1, r2) {
+                                    *from = (c1, dx1, nr1, dy1);
+                                    *t = (c2, dx2, nr2, dy2);
+                                    return true;
+                                }
+                            } else {
+                                let nc1 = map_anchor_fallback(c1);
+                                let nc2 = map_anchor_fallback(c2).max(nc1);
+                                if (nc1, nc2) != (c1, c2) {
+                                    *from = (nc1, dx1, r1, dy1);
+                                    *t = (nc2, dx2, r2, dy2);
+                                    return true;
+                                }
+                            }
+                            false
+                        } else if rows {
+                            let nr1 = map_one_axis(r1, c1);
+                            if nr1 != r1 {
+                                *from = (c1, dx1, nr1, dy1);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            let nc1 = map_one_axis(c1, r1);
+                            if nc1 != c1 {
+                                *from = (nc1, dx1, r1, dy1);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    }
+                }
+            };
+            let mut changed = false;
+            for fa in &mut self.foreign_anchors {
+                changed |= shift_anchor(fa.edit_as, &mut fa.from, fa.to.as_mut());
+            }
+            self.foreign_anchors_dirty |= changed;
+            for ds in &mut self.display_shapes {
+                shift_anchor(ds.edit_as, &mut ds.from, Some(&mut ds.to));
+            }
+        }
         if !self.charts.is_empty() {
             let mut changed = false;
             for ch in &mut self.charts {
@@ -2031,6 +2144,88 @@ impl Sheet {
                 }
             }
             self.textboxes_dirty |= changed;
+        }
+        if !self.foreign_anchors.is_empty() || !self.display_shapes.is_empty() {
+            let shift_anchor = |edit_as: crate::textbox::AnchorEditAs,
+                                from: &mut (u32, i64, u32, i64),
+                                to: Option<&mut (u32, i64, u32, i64)>|
+             -> bool {
+                match edit_as {
+                    crate::textbox::AnchorEditAs::Absolute => false,
+                    crate::textbox::AnchorEditAs::OneCell => {
+                        let (c1, dx1, r1, dy1) = *from;
+                        if rows {
+                            let nr1 = map_anchor_point(r1);
+                            let mut changed = nr1 != r1;
+                            *from = (c1, dx1, nr1, dy1);
+                            if let Some(t) = to {
+                                let (c2, dx2, r2, dy2) = *t;
+                                let nr2 = nr1
+                                    .saturating_add(r2.saturating_sub(r1))
+                                    .min(crate::sync::MAX_ROWS - 1);
+                                if nr2 != r2 {
+                                    *t = (c2, dx2, nr2, dy2);
+                                    changed = true;
+                                }
+                            }
+                            changed
+                        } else {
+                            let nc1 = map_anchor_point(c1);
+                            let mut changed = nc1 != c1;
+                            *from = (nc1, dx1, r1, dy1);
+                            if let Some(t) = to {
+                                let (c2, dx2, r2, dy2) = *t;
+                                let nc2 = nc1
+                                    .saturating_add(c2.saturating_sub(c1))
+                                    .min(crate::sync::MAX_COLS - 1);
+                                if nc2 != c2 {
+                                    *t = (nc2, dx2, r2, dy2);
+                                    changed = true;
+                                }
+                            }
+                            changed
+                        }
+                    }
+                    crate::textbox::AnchorEditAs::TwoCell => {
+                        let (c1, dx1, r1, dy1) = *from;
+                        if rows {
+                            let nr1 = map_anchor_point(r1);
+                            let mut changed = nr1 != r1;
+                            *from = (c1, dx1, nr1, dy1);
+                            if let Some(t) = to {
+                                let (c2, dx2, r2, dy2) = *t;
+                                let nr2 = map_anchor_point(r2).max(nr1);
+                                if nr2 != r2 {
+                                    *t = (c2, dx2, nr2, dy2);
+                                    changed = true;
+                                }
+                            }
+                            changed
+                        } else {
+                            let nc1 = map_anchor_point(c1);
+                            let mut changed = nc1 != c1;
+                            *from = (nc1, dx1, r1, dy1);
+                            if let Some(t) = to {
+                                let (c2, dx2, r2, dy2) = *t;
+                                let nc2 = map_anchor_point(c2).max(nc1);
+                                if nc2 != c2 {
+                                    *t = (nc2, dx2, r2, dy2);
+                                    changed = true;
+                                }
+                            }
+                            changed
+                        }
+                    }
+                }
+            };
+            let mut changed = false;
+            for fa in &mut self.foreign_anchors {
+                changed |= shift_anchor(fa.edit_as, &mut fa.from, fa.to.as_mut());
+            }
+            self.foreign_anchors_dirty |= changed;
+            for ds in &mut self.display_shapes {
+                shift_anchor(ds.edit_as, &mut ds.from, Some(&mut ds.to));
+            }
         }
         if !self.charts.is_empty() {
             let mut changed = false;
@@ -3374,6 +3569,54 @@ impl Sheet {
                 }
             }
             self.textboxes_dirty |= changed;
+        }
+        if !self.foreign_anchors.is_empty() || !self.display_shapes.is_empty() {
+            let shift_row_anchor = |edit_as: crate::textbox::AnchorEditAs,
+                                    from: &mut (u32, i64, u32, i64),
+                                    to: Option<&mut (u32, i64, u32, i64)>|
+             -> bool {
+                match edit_as {
+                    crate::textbox::AnchorEditAs::Absolute => false,
+                    crate::textbox::AnchorEditAs::OneCell => {
+                        let (c1, dx1, r1, dy1) = *from;
+                        let nr1 = map_anchor_point(r1);
+                        let mut changed = nr1 != r1;
+                        *from = (c1, dx1, nr1, dy1);
+                        if let Some(t) = to {
+                            let (c2, dx2, r2, dy2) = *t;
+                            let nr2 = nr1.saturating_add(r2.saturating_sub(r1)).min(max_row);
+                            if nr2 != r2 {
+                                *t = (c2, dx2, nr2, dy2);
+                                changed = true;
+                            }
+                        }
+                        changed
+                    }
+                    crate::textbox::AnchorEditAs::TwoCell => {
+                        let (c1, dx1, r1, dy1) = *from;
+                        let nr1 = map_anchor_point(r1);
+                        let mut changed = nr1 != r1;
+                        *from = (c1, dx1, nr1, dy1);
+                        if let Some(t) = to {
+                            let (c2, dx2, r2, dy2) = *t;
+                            let nr2 = map_anchor_point(r2).max(nr1);
+                            if nr2 != r2 {
+                                *t = (c2, dx2, nr2, dy2);
+                                changed = true;
+                            }
+                        }
+                        changed
+                    }
+                }
+            };
+            let mut changed = false;
+            for fa in &mut self.foreign_anchors {
+                changed |= shift_row_anchor(fa.edit_as, &mut fa.from, fa.to.as_mut());
+            }
+            self.foreign_anchors_dirty |= changed;
+            for ds in &mut self.display_shapes {
+                shift_row_anchor(ds.edit_as, &mut ds.from, Some(&mut ds.to));
+            }
         }
         if !self.charts.is_empty() {
             let mut changed = false;

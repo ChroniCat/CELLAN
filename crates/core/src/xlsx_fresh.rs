@@ -875,6 +875,7 @@ pub(super) fn can_write_direct(wb: &Workbook, wants_macro: bool) -> bool {
             && s.sparklines.is_empty()
             && s.hyperlinks.is_empty()
             && s.textboxes.is_empty()
+            && !s.foreign_anchors_dirty
             && s.pictures.is_empty()
             && s.charts.is_empty()
             && s.tables.is_empty()

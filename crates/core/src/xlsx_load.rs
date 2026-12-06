@@ -2801,8 +2801,15 @@ pub(super) fn worksheets<'a>(
                     loaded.sheet.page = crate::page::parse_page_setup(&shell);
                     if has_drawing && shell.contains("drawing") {
                         if let Some(p) = path_for_rels {
-                            loaded.sheet.textboxes =
-                                crate::textbox::load_from_sheet(p, part, &shell);
+                            let loaded_draw = crate::textbox::load_from_sheet_with_theme(
+                                p,
+                                part,
+                                &shell,
+                                &style_lookup.parsed.theme_palette,
+                            );
+                            loaded.sheet.textboxes = loaded_draw.textboxes;
+                            loaded.sheet.display_shapes = loaded_draw.display_shapes;
+                            loaded.sheet.foreign_anchors = loaded_draw.foreign_anchors;
                         }
                     }
                     if shell.contains("hyperlink") {
