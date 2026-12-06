@@ -484,7 +484,7 @@ impl SheetApp {
 
     pub(super) fn thread_change_allowed(&mut self, needed: bool) -> bool {
         if needed && self.net.as_ref().is_some_and(|net| !net.supports_thread_changes()) {
-            self.status = "此操作会更改批注会话，请先升级协作宿主再重试".into();
+            self.set_status_warn("此操作会更改批注会话，请先升级协作主持人再重试");
             return false;
         }
         true
@@ -2669,7 +2669,18 @@ impl SheetApp {
                     self.status = format!("已复制 {addr} 的批注");
                 }
                 PanelAction::SendReply(si, r, c, draft) => {
-                    let _ = self.reply_comment_cell(si, r, c, &draft, None);
+                    if self.needs_display_name_onboarding() {
+                        self.open_name_onboarding(
+                            crate::app_state::NameOnboardingAction::ReplyComment {
+                                sheet: si,
+                                row: r,
+                                col: c,
+                                text: draft,
+                            },
+                        );
+                    } else {
+                        let _ = self.reply_comment_cell(si, r, c, &draft, None);
+                    }
                 }
                 PanelAction::NewAtSelection => {
                     self.open_note_editor(Some(ctx));
@@ -2684,6 +2695,110 @@ impl SheetApp {
                     self.batch_delete_comments(&coords, "批量删除批注");
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod ux_safety_onboarding_tests {
+    use super::*;
+    use crate::small_dialogs::workspace_info::NameOnboardingChoice;
+
+    #[test]
+    fn display_name_onboarding_triggers_once_and_continues_comment_and_share_actions() {
+        let _env = crate::test_env::TestEnv::new("ux-safety-name-onboarding");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+
+        // Fresh profile without user_name requires onboarding
+        assert!(app.app.prefs.user_name.is_empty());
+        assert!(!app.app.prefs.name_onboarded);
+        assert!(app.needs_display_name_onboarding());
+
+        // 1. Opening comment editor pauses on onboarding modal
+        app.sel = (1, 1);
+        app.sel_end = (1, 1);
+        app.open_note_editor(Some(&ctx));
+        assert!(app.dialogs.note.note_edit.is_none(), "引导完成前不得直接弹出批注编辑框");
+        assert!(app.dialogs.collab_chart_app.name_onboarding.is_some());
+
+        // 2. Submitting blank name keeps dialog open with validation error
+        assert!(!app.resolve_name_onboarding(
+            NameOnboardingChoice::SaveAndContinue("   ".into()),
+            Some(&ctx),
+        ));
+        assert!(
+            app.dialogs
+                .collab_chart_app
+                .name_onboarding
+                .as_ref()
+                .is_some_and(|d| !d.error.is_empty())
+        );
+
+        // 3. Saving a real display name persists prefs, closes modal, and resumes opening note editor
+        assert!(app.resolve_name_onboarding(
+            NameOnboardingChoice::SaveAndContinue("张会计".into()),
+            Some(&ctx),
+        ));
+        assert!(app.dialogs.collab_chart_app.name_onboarding.is_none());
+        assert_eq!(app.app.my_name, "张会计");
+        assert_eq!(app.app.prefs.user_name, "张会计");
+        assert!(app.app.prefs.name_onboarded);
+        assert!(!app.needs_display_name_onboarding());
+        assert_eq!(
+            app.dialogs.note.note_edit.as_ref().map(|(r, c, _)| (*r, *c)),
+            Some((1, 1)),
+            "保存显示名后应自动继续打开原目标格的批注编辑器"
+        );
+
+        // Persisted ui.ini remembers user_name & name_onboarded across restarts
+        let reloaded = crate::ui_prefs::UiPrefs::load();
+        assert_eq!(reloaded.user_name, "张会计");
+        assert!(reloaded.name_onboarded);
+        drop(app);
+        drop(_env);
+
+        // 4. Fresh profile choosing "暂用默认名" on request_start_host marks onboarded and starts hosting
+        {
+            let _env2 = crate::test_env::TestEnv::new("ux-safety-name-onboarding-default");
+            let mut app2 = SheetApp::new_with_context(&ctx, None);
+            app2.workspace.show_start = false;
+            app2.workspace.has_open_workbook = true;
+            assert!(app2.needs_display_name_onboarding());
+
+            // Cancel leaves onboarded false and does NOT start host
+            app2.request_start_host(false);
+            assert!(app2.dialogs.collab_chart_app.name_onboarding.is_some());
+            assert!(app2.net.is_none());
+            assert!(!app2.resolve_name_onboarding(NameOnboardingChoice::Cancel, Some(&ctx)));
+            assert!(!app2.app.prefs.name_onboarded);
+            assert!(app2.net.is_none());
+
+            // UseDefault marks onboarded true and continues hosting
+            app2.request_start_host(false);
+            assert!(app2.resolve_name_onboarding(NameOnboardingChoice::UseDefault, Some(&ctx)));
+            assert!(app2.app.prefs.name_onboarded);
+            assert!(app2.app.prefs.user_name.is_empty());
+            assert!(app2.net.as_ref().is_some_and(|n| n.hosting));
+            app2.leave_session();
+        }
+
+        // 5. Fresh profile on request_join_shared triggers onboarding
+        {
+            let _env3 = crate::test_env::TestEnv::new("ux-safety-name-onboarding-join");
+            let mut app3 = SheetApp::new_with_context(&ctx, None);
+            app3.workspace.show_start = false;
+            app3.dialogs.collab_chart_app.join_addr = "127.0.0.1:7878".into();
+            app3.request_join_shared();
+            assert!(matches!(
+                app3.dialogs
+                    .collab_chart_app
+                    .name_onboarding
+                    .as_ref()
+                    .map(|d| &d.pending),
+                Some(crate::app_state::NameOnboardingAction::JoinShared)
+            ));
         }
     }
 }

@@ -99,6 +99,175 @@ pub(crate) enum NonAiSidebar {
     Recovery,
 }
 
+/// 状态栏消息历史最大留存条数（环形缓冲）。
+pub(crate) const STATUS_HISTORY_CAP: usize = 30;
+
+/// 状态栏消息显式严重级别（避免仅凭脆弱关键词或纯颜色区分信息/警告/错误）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum StatusLevel {
+    #[default]
+    Info,
+    Warn,
+    Error,
+}
+
+impl StatusLevel {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Info => "提示",
+            Self::Warn => "警告",
+            Self::Error => "错误",
+        }
+    }
+}
+
+/// 单条状态栏消息历史记录。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StatusHistoryEntry {
+    pub(crate) level: StatusLevel,
+    pub(crate) text: String,
+    pub(crate) timestamp: String,
+}
+
+/// 计算状态栏消息的可见性、透明度与下一次定点唤醒秒数：
+/// - `Error`：常驻（不自动消失），不安排定时重绘；
+/// - `Warn`：展示 12 秒，最后 1 秒（11..12s）平滑淡出；
+/// - `Info`：展示 8 秒，最后 1 秒（7..8s）平滑淡出。
+pub(crate) fn status_message_visibility(
+    level: StatusLevel,
+    elapsed: f64,
+    animate: bool,
+) -> (bool, f32, Option<f64>) {
+    let elapsed = elapsed.max(0.0);
+    let lifetime = match level {
+        StatusLevel::Error => return (true, 1.0, None),
+        StatusLevel::Warn => 12.0_f64,
+        StatusLevel::Info => 8.0_f64,
+    };
+    if elapsed >= lifetime {
+        return (false, 0.0, None);
+    }
+    let fade_start = lifetime - 1.0;
+    if !animate {
+        return (true, 1.0, Some((lifetime - elapsed + 0.05).max(0.05)));
+    }
+    if elapsed < fade_start {
+        (true, 1.0, Some((fade_start - elapsed).max(0.05)))
+    } else {
+        let alpha = ((lifetime - elapsed) / 1.0).clamp(0.0, 1.0) as f32;
+        (true, alpha, Some(0.033))
+    }
+}
+
+/// 面向未迁移原始 `self.status = ...` 写入的兜底级别分类器。
+pub(crate) fn classify_status_message(text: &str) -> StatusLevel {
+    if text.contains("失败")
+        || text.contains("错误")
+        || text.contains("无法")
+        || text.contains("冲突")
+    {
+        StatusLevel::Error
+    } else if text.contains("不能")
+        || text.contains("找不到")
+        || text.contains("中断")
+        || text.contains("警告")
+        || text.contains("已清空")
+        || text.contains("不支持")
+        || text.contains("超出")
+    {
+        StatusLevel::Warn
+    } else {
+        StatusLevel::Info
+    }
+}
+
+/// 状态历史用的本地墙钟时间（UTC+8，格式 `HH:MM:SS`）。
+pub(crate) fn status_now_hhmmss() -> String {
+    let ts_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+        .saturating_add(8 * 3600);
+    let rem = ts_secs % 86_400;
+    format!(
+        "{:02}:{:02}:{:02}",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// 非空工作表删除前的确认弹窗状态。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DeleteSheetConfirm {
+    pub(crate) wb_epoch: u64,
+    pub(crate) sheet_idx: usize,
+    pub(crate) sheet_identity: u64,
+    pub(crate) sheet_name: String,
+    pub(crate) has_cells: bool,
+    pub(crate) chart_count: usize,
+    pub(crate) pivot_count: usize,
+    pub(crate) comment_count: usize,
+    pub(crate) image_count: usize,
+    pub(crate) textbox_count: usize,
+}
+
+impl DeleteSheetConfirm {
+    pub(crate) fn is_non_empty(&self) -> bool {
+        self.has_cells
+            || self.chart_count > 0
+            || self.pivot_count > 0
+            || self.comment_count > 0
+            || self.image_count > 0
+            || self.textbox_count > 0
+    }
+
+    pub(crate) fn content_summary(&self) -> String {
+        let mut parts = Vec::new();
+        if self.has_cells {
+            parts.push("单元格数据".to_string());
+        }
+        if self.chart_count > 0 {
+            parts.push(format!("{} 个图表", self.chart_count));
+        }
+        if self.pivot_count > 0 {
+            parts.push(format!("{} 个数据透视表", self.pivot_count));
+        }
+        if self.comment_count > 0 {
+            parts.push(format!("{} 条批注", self.comment_count));
+        }
+        if self.image_count > 0 {
+            parts.push(format!("{} 张图片", self.image_count));
+        }
+        if self.textbox_count > 0 {
+            parts.push(format!("{} 个文本框", self.textbox_count));
+        }
+        parts.join("、")
+    }
+}
+
+/// 完成首次显示名引导后自动续执行的原始意图。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum NameOnboardingAction {
+    StartHost { open_members: bool },
+    JoinShared,
+    OpenNoteEditor { anchor: Option<Pos2> },
+    ReplyComment {
+        sheet: usize,
+        row: u32,
+        col: u32,
+        text: String,
+    },
+}
+
+/// 首次协作/批注「设置协作显示名」引导弹窗状态。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NameOnboardingDialog {
+    pub(crate) draft: String,
+    pub(crate) error: String,
+    pub(crate) pending: NameOnboardingAction,
+}
+
 /// 2. 应用级运行态：偏好、单实例、更新、审计密钥/写队列、开始页/后台页、自动恢复、外链监控与后台任务通道（62 字段）。
 pub(crate) struct AppRuntimeState {
     /// 界面偏好（简繁变体、校对分组等，持久化）
@@ -129,6 +298,15 @@ pub(crate) struct AppRuntimeState {
     /// 状态消息出现的时间（秒）
     pub(crate) status_at: f64,
     pub(crate) status_seen: String,
+    /// 当前状态栏消息的严重级别
+    pub(crate) status_level: StatusLevel,
+    /// 若通过 `set_status_*` 显式设置级别，则保存对应文本，防止帧循环二次记录或覆盖级别
+    pub(crate) status_explicit_text: Option<String>,
+    /// 最近状态栏消息历史（环形缓冲，最多 30 条，最新在队尾）
+    pub(crate) status_history: VecDeque<StatusHistoryEntry>,
+    /// 状态栏「消息历史」弹出面板开关与锚点
+    pub(crate) status_history_open: bool,
+    pub(crate) status_history_anchor: Option<Pos2>,
     /// UI-30：最近一次未命中的 Ribbon 命令
     pub(crate) unhandled_action: Option<String>,
     /// 最近一次键入（Key/Text/Ime）时间戳
@@ -197,6 +375,49 @@ pub(crate) struct AppRuntimeState {
     pub(crate) last_collab_exit: Option<crate::collab_outbox::SessionExitReport>,
     /// 当前占据单槽位的非 AI 侧边栏（用于双开互斥仲裁：仅允许 AI 助手 + 1 个其他侧边栏）。
     pub(crate) active_non_ai_sidebar: Option<NonAiSidebar>,
+}
+
+impl AppRuntimeState {
+    pub(crate) fn record_status_history(&mut self, level: StatusLevel, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed == "就绪" {
+            return;
+        }
+        self.status_history.push_back(StatusHistoryEntry {
+            level,
+            text: trimmed.to_string(),
+            timestamp: status_now_hhmmss(),
+        });
+        while self.status_history.len() > STATUS_HISTORY_CAP {
+            self.status_history.pop_front();
+        }
+    }
+
+    pub(crate) fn clear_status_history(&mut self) {
+        self.status_history.clear();
+    }
+
+    pub(crate) fn apply_explicit_status(&mut self, level: StatusLevel, text: &str) {
+        self.status_level = level;
+        self.status_explicit_text = Some(text.to_string());
+        self.record_status_history(level, text);
+        // 清空 status_seen，使下一帧刷新计时器（即便相同文本再次触发也重新展示）
+        self.status_seen.clear();
+    }
+
+    /// 帧循环观测当前 `status` 文本变化：若不是显式设置的文本，自动分类并写入消息历史。
+    pub(crate) fn observe_status_text(&mut self, current: &str, now_t: f64) -> StatusLevel {
+        if current != self.status_seen {
+            self.status_seen = current.to_string();
+            self.status_at = now_t;
+            if self.status_explicit_text.as_deref() != Some(current) {
+                self.status_explicit_text = None;
+                self.status_level = classify_status_message(current);
+                self.record_status_history(self.status_level, current);
+            }
+        }
+        self.status_level
+    }
 }
 
 /// 3. 编辑会话辅助态：跨工作簿公式点选、名称框、重复动作与提交确认护栏（26 字段）。
@@ -657,6 +878,8 @@ pub(crate) struct CollabChartAppDialogsState {
     pub(crate) profile_msg: String,
     pub(crate) options_dlg_open: bool,
     pub(crate) options_dlg_tab: u8,
+    pub(crate) name_onboarding: Option<NameOnboardingDialog>,
+    pub(crate) delete_sheet_confirm: Option<DeleteSheetConfirm>,
 }
 
 /// 8. 全部对话框状态集合（10 子域，合计 157 字段）。
@@ -776,6 +999,8 @@ impl DialogsState {
         self.collab_chart_app.macro_win = None;
         self.collab_chart_app.macro_run_dlg = None;
         self.collab_chart_app.members_join_error = None;
+        self.collab_chart_app.name_onboarding = None;
+        self.collab_chart_app.delete_sheet_confirm = None;
     }
 }
 

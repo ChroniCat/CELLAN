@@ -4892,7 +4892,13 @@ impl SheetApp {
                 n: hi - lo + 1,
             });
             if self.doc_gen != gen_before {
-                self.status = format!("已删除 {total_deleted} 个空行（可 Ctrl+Z 撤销）");
+                if self.net.is_some() {
+                    self.set_status_info(format!(
+                        "已删除 {total_deleted} 个空行（协作期间不支持结构撤销）"
+                    ));
+                } else {
+                    self.set_status_info(format!("已删除 {total_deleted} 个空行（可 Ctrl+Z 撤销）"));
+                }
             }
             return;
         }
@@ -4920,7 +4926,9 @@ impl SheetApp {
                     n: hi - lo + 1,
                 });
             }
-            self.status = format!("已删除 {total_deleted} 个空行");
+            self.set_status_info(format!(
+                "已删除 {total_deleted} 个空行（协作期间不支持结构撤销）"
+            ));
             return;
         }
         let first_lo = intervals[0].0;

@@ -954,6 +954,8 @@ fn sheet_handlers_update_references_dependencies_and_indexed_state() {
     assert_eq!(app.wb.sheets[0].name, "Other");
     assert_eq!(app.wb.names[0].1, Some(0));
     app.delete_sheet(1);
+    assert!(app.dialogs.collab_chart_app.delete_sheet_confirm.is_some());
+    assert!(app.confirm_delete_sheet());
     assert_eq!(app.wb.sheets.len(), 1);
     assert_eq!(app.wb.sheets[0].value(0, 0).display(), "#REF!");
 }

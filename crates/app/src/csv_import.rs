@@ -900,14 +900,17 @@ impl SheetApp {
 
     pub(super) fn start_sheet_link(&mut self, spec: &str, target: Target) {
         let Some((Some(name), rect)) = sheetcore::sparkline::parse_ref(spec) else {
-            self.status = "请输入有效的工作表及区域，例如 销售!A1:C10".into();
+            self.set_status_warn("请输入有效的工作表及区域，例如 销售!A1:C10");
             return;
         };
         let Some(sheet) = self.wb.sheets.iter().find(|s| s.name.eq_ignore_ascii_case(&name)) else {
-            self.status = format!("找不到来源表 {name}");
+            self.set_status_warn(format!("找不到来源表 {name}"));
             return;
         };
-        if !target.valid(self) { self.status = "目标工作表已改变，请重新取数".into(); return; }
+        if !target.valid(self) {
+            self.set_status_warn("目标工作表已改变，请重新取数");
+            return;
+        }
         let source = Source {
             name: String::new(),
             kind: Kind::Internal { sheet: sheet.name.clone(), rect },

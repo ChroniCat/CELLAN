@@ -71,6 +71,8 @@ pub struct UiPrefs {
     pub gpu_backend: String,
     /// 与 `gpu_backend` 绑定的轻量环境特征（OS-架构 | 主机名 | console/rdp 会话类型）
     pub gpu_backend_env: String,
+    /// 是否已完成或跳过首次协作/批注显示名引导
+    pub name_onboarded: bool,
 }
 
 impl Default for UiPrefs {
@@ -99,6 +101,7 @@ impl Default for UiPrefs {
             generate_getpivotdata: true,
             gpu_backend: String::new(),
             gpu_backend_env: String::new(),
+            name_onboarded: false,
         }
     }
 }
@@ -379,6 +382,7 @@ impl UiPrefs {
                 "gpu_backend_env" => {
                     me.gpu_backend_env = sanitize_ini_value(v);
                 }
+                "name_onboarded" => me.name_onboarded = v == "1",
                 _ => {}
             }
         }
@@ -424,6 +428,7 @@ impl UiPrefs {
         );
         text.push_str(if self.local_history { "local_history=1\n" } else { "local_history=0\n" });
         text.push_str(if self.generate_getpivotdata { "generate_getpivotdata=1\n" } else { "generate_getpivotdata=0\n" });
+        text.push_str(if self.name_onboarded { "name_onboarded=1\n" } else { "name_onboarded=0\n" });
         let _ = std::fs::write(p, text);
     }
 
@@ -834,5 +839,21 @@ mod view_tests {
             .collect();
         assert_eq!(back, views);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn name_onboarded_roundtrips_and_defaults_false() {
+        assert!(!UiPrefs::default().name_onboarded);
+        let dir = crate::test_env::scratch("ui-prefs-name-onboarded");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ui.ini");
+        let p = UiPrefs {
+            name_onboarded: true,
+            ..UiPrefs::default()
+        };
+        p.save_to(&file);
+        let got = UiPrefs::load_from(&file);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(got.name_onboarded);
     }
 }

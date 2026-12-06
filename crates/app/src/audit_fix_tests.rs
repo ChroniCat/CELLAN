@@ -962,7 +962,9 @@ fn reg_m7_m8_l4_l7_ctrl_enter_cse_undo_merge_across_chart_filter_and_shortcuts()
     app.merge_across();
     assert!(app.editor.merge_pending.as_ref().is_some_and(|p| p.across));
     assert_eq!(app.wb.sheet(0).value(6, 1), Value::Text("将被删".into()));
-    app.merge_across();
+    assert!(app.resolve_merge_pending(
+        small_dialogs::workspace_info::MergeConfirmChoice::ConfirmDiscard
+    ));
     assert!(app.editor.merge_pending.is_none());
     assert_eq!(app.wb.sheet(0).value(6, 1), Value::Empty);
 
