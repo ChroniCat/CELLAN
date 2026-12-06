@@ -6,6 +6,7 @@ fn wps_app(ctx: &egui::Context) -> SheetApp {
     crate::clear_test_clipboard();
     let mut app = SheetApp::new_with_context(ctx, None);
     app.workspace.show_start = false;
+    app.app.prefs.name_onboarded = true;
     app
 }
 

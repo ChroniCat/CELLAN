@@ -5,11 +5,13 @@
 //! - 使用帮助与快捷键指南窗口 (`help_window`)
 //! - 并排比较只读视图窗格 / 独立窗口 / 文件选择 (`draw_compare_pane`, `show_compare_window`, `open_compare`)
 
-use crate::app_state::RenderCacheState;
+use crate::app_state::{
+    DeleteSheetConfirm, NameOnboardingDialog, RenderCacheState, StatusHistoryEntry, StatusLevel,
+};
 use crate::doc_session::{DocCollabState, DocCompareState, TabSlot};
 use crate::{
     about_version_detail_text, about_version_pill_text, clean_user_name, net, session_lock, theme,
-    ui_kit, ui_prefs, update,
+    ui_icons, ui_kit, ui_prefs, update,
 };
 use eframe::egui::{self, Align2, Color32, FontId, Key, Rect, Sense, Stroke, Vec2};
 use sheetcore::model::Workbook;
@@ -123,12 +125,18 @@ pub(crate) fn apply_display_name(ctx: &mut DisplayNameCtx<'_>, raw: &str) -> boo
         return false;
     }
     if name == *ctx.my_name {
+        if ctx.prefs.user_name.trim().is_empty() || !ctx.prefs.name_onboarded {
+            ctx.prefs.user_name = name.clone();
+            ctx.prefs.name_onboarded = true;
+            ctx.prefs.save();
+        }
         ctx.profile_msg.clear();
         *ctx.status = "显示名称未改变".into();
         return true;
     }
     *ctx.my_name = name.clone();
     ctx.prefs.user_name = name.clone();
+    ctx.prefs.name_onboarded = true;
     ctx.prefs.save();
     // 名字变了，下一帧必须重发光标，否则别人看到的还是旧名字。
     ctx.collab.last_cursor = None;
@@ -314,6 +322,566 @@ pub(crate) fn account_window(
         *profile_open = false;
     }
     save_draft
+}
+
+/// 纯矢量圆形错误图标（圆圈 + 居中 ×），在非纯色/色弱视角下与三角形警告及圆形信息图标清晰区分。
+pub(crate) fn draw_status_error_vector(p: &egui::Painter, rect: Rect, color: Color32) {
+    let s = rect.width().min(rect.height());
+    if s < 6.0 {
+        return;
+    }
+    let c = rect.center();
+    let r = s * 0.41;
+    let st = Stroke::new((s * 0.105).clamp(1.1, 1.6), color);
+    p.circle_stroke(c, r, st);
+    let d = s * 0.17;
+    p.line_segment([egui::pos2(c.x - d, c.y - d), egui::pos2(c.x + d, c.y + d)], st);
+    p.line_segment([egui::pos2(c.x + d, c.y - d), egui::pos2(c.x - d, c.y + d)], st);
+}
+
+/// 按状态栏消息级别绘制对应矢量图标。
+pub(crate) fn draw_status_level_icon(
+    p: &egui::Painter,
+    rect: Rect,
+    level: StatusLevel,
+    color: Color32,
+) {
+    match level {
+        StatusLevel::Error => draw_status_error_vector(p, rect, color),
+        StatusLevel::Warn => ui_icons::draw_warn_vector(p, rect, color),
+        StatusLevel::Info => ui_icons::draw_info_vector(p, rect, color),
+    }
+}
+
+/// 状态栏「消息历史」弹窗的用户操作。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StatusHistoryPopupAction {
+    CopyAll,
+    CopyOne(String),
+    Clear,
+}
+
+/// 记录刚因外部点击而关闭消息历史弹窗的帧号，避免点击状态栏同一按钮立刻重新弹出。
+pub(crate) fn status_history_closed_pass_id() -> egui::Id {
+    egui::Id::new("status_history_closed_pass")
+}
+
+/// 状态栏紧凑「消息历史」弹出面板（最新在前，支持单条复制、全部复制、清空）。
+pub(crate) fn draw_status_history_popup(
+    ctx: &egui::Context,
+    open: &mut bool,
+    anchor: Option<egui::Pos2>,
+    entries: &std::collections::VecDeque<StatusHistoryEntry>,
+) -> Option<StatusHistoryPopupAction> {
+    if !*open {
+        return None;
+    }
+    let screen = ctx.screen_rect();
+    let popup_w = 396.0_f32.min((screen.width() - 16.0).max(240.0));
+    let est_h = if entries.is_empty() {
+        104.0
+    } else {
+        (68.0 + (entries.len().min(6) as f32) * 44.0).min(310.0)
+    };
+    let raw_pos = anchor.unwrap_or_else(|| egui::pos2(screen.left() + 12.0, screen.bottom() - 28.0));
+    let px = raw_pos
+        .x
+        .clamp(screen.left() + 8.0, (screen.right() - popup_w - 8.0).max(screen.left() + 8.0));
+    let py = (raw_pos.y - est_h - 6.0).clamp(screen.top() + 8.0, (screen.bottom() - 80.0).max(screen.top() + 8.0));
+
+    let mut action: Option<StatusHistoryPopupAction> = None;
+    let mut close_now = false;
+
+    let area = egui::Area::new(egui::Id::new("status_history_popup"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(egui::pos2(px, py))
+        .show(ctx, |ui| {
+            ui_kit::popup_frame(ui.style()).show(ui, |ui| {
+                ui.set_width(popup_w);
+                let pal = theme::palette();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("消息历史")
+                            .font(ui_kit::medium_in(ctx, 13.0))
+                            .color(pal.text),
+                    );
+                    if !entries.is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!("（最近 {} 条）", entries.len()))
+                                .size(11.0)
+                                .color(pal.text_weak),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("×").size(14.0).color(pal.text_weak),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text("关闭")
+                            .clicked()
+                        {
+                            close_now = true;
+                        }
+                        if !entries.is_empty() {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("清空").size(11.0).color(pal.text_weak),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("清空全部历史消息")
+                                .clicked()
+                            {
+                                action = Some(StatusHistoryPopupAction::Clear);
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("复制全部").size(11.0).color(pal.info_fg),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("复制所有历史消息到剪贴板")
+                                .clicked()
+                            {
+                                action = Some(StatusHistoryPopupAction::CopyAll);
+                            }
+                        }
+                    });
+                });
+                ui.separator();
+                if entries.is_empty() {
+                    ui.add_space(10.0);
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            egui::RichText::new("暂无状态消息记录")
+                                .size(12.0)
+                                .color(pal.text_weak),
+                        );
+                    });
+                    ui.add_space(10.0);
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("status_history_scroll")
+                        .max_height(240.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 5.0;
+                            for (idx, entry) in entries.iter().rev().enumerate() {
+                                let (fg, bg) = match entry.level {
+                                    StatusLevel::Error => (pal.err_fg, pal.err_bg),
+                                    StatusLevel::Warn => (pal.warn_fg, pal.warn_bg),
+                                    StatusLevel::Info => (pal.info_fg, pal.card_bg),
+                                };
+                                egui::Frame::NONE
+                                    .fill(bg)
+                                    .stroke(Stroke::new(
+                                        1.0_f32,
+                                        if entry.level == StatusLevel::Info {
+                                            pal.card_border
+                                        } else {
+                                            fg.gamma_multiply(0.35)
+                                        },
+                                    ))
+                                    .corner_radius(egui::CornerRadius::same(6))
+                                    .inner_margin(egui::Margin::symmetric(8, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            let (ir, _) = ui.allocate_exact_size(
+                                                Vec2::splat(13.0),
+                                                Sense::hover(),
+                                            );
+                                            draw_status_level_icon(ui.painter(), ir, entry.level, fg);
+                                            ui.label(
+                                                egui::RichText::new(entry.level.label())
+                                                    .font(ui_kit::medium_in(ctx, 11.0))
+                                                    .color(fg),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(&entry.timestamp)
+                                                    .size(11.0)
+                                                    .color(pal.text_weak),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    let copy_id =
+                                                        egui::Id::new(("status_hist_copy", idx));
+                                                    if ui
+                                                        .push_id(copy_id, |ui| {
+                                                            ui.add(
+                                                                egui::Button::new(
+                                                                    egui::RichText::new("复制")
+                                                                        .size(11.0)
+                                                                        .color(pal.info_fg),
+                                                                )
+                                                                .frame(false),
+                                                            )
+                                                        })
+                                                        .inner
+                                                        .clicked()
+                                                    {
+                                                        action = Some(
+                                                            StatusHistoryPopupAction::CopyOne(
+                                                                entry.text.clone(),
+                                                            ),
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(2.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&entry.text)
+                                                    .size(11.5)
+                                                    .color(pal.text),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                            }
+                        });
+                }
+            });
+        });
+
+    let outside_click = ctx.input(|i| i.pointer.any_click())
+        && ctx
+            .input(|i| i.pointer.interact_pos())
+            .is_some_and(|p| !area.response.rect.contains(p));
+    if close_now || ctx.input(|i| i.key_pressed(Key::Escape)) || outside_click {
+        *open = false;
+        if outside_click {
+            ctx.data_mut(|d| {
+                d.insert_temp(status_history_closed_pass_id(), ctx.cumulative_pass_nr());
+            });
+        }
+    }
+    action
+}
+
+/// 合并丢内容确认弹窗的用户选择。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MergeConfirmChoice {
+    ConfirmDiscard,
+    KeepAllContents,
+    Cancel,
+}
+
+/// 合并单元格丢内容确认模态弹窗。
+pub(crate) fn merge_confirm_window(
+    ctx: &egui::Context,
+    across: bool,
+    anchor_display: &str,
+    loss: usize,
+) -> Option<MergeConfirmChoice> {
+    let mut open = true;
+    let mut choice: Option<MergeConfirmChoice> = None;
+    let title = if across {
+        "确认跨越合并"
+    } else {
+        "确认合并单元格"
+    };
+    let width = if across { 440.0 } else { 476.0 };
+    ui_kit::window(ctx, title, width)
+        .open(&mut open)
+        .show(ctx, |ui| {
+            let pal = theme::palette();
+            egui::Frame::NONE
+                .fill(pal.warn_bg)
+                .stroke(Stroke::new(1.0_f32, pal.warn_fg.gamma_multiply(0.42)))
+                .corner_radius(egui::CornerRadius::same(7))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_top(|ui| {
+                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                        ui_icons::draw_warn_vector(ui.painter(), ir, pal.warn_fg);
+                        ui.vertical(|ui| {
+                            let lead = if across {
+                                format!(
+                                    "跨越合并每行仅保留最左侧单元格的内容，其余 {loss} 个非空单元格的内容将被清除。"
+                                )
+                            } else {
+                                format!(
+                                    "合并单元格仅保留左上角单元格的内容，其余 {loss} 个非空单元格的内容将被清除。"
+                                )
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(lead)
+                                        .font(ui_kit::medium_in(ctx, 12.5))
+                                        .color(pal.text),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    });
+                });
+            ui.add_space(8.0);
+            egui::Frame::NONE
+                .fill(pal.card_bg)
+                .stroke(Stroke::new(1.0_f32, pal.card_border))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let shown = super::elide_middle(anchor_display, 36);
+                    let keep_lbl = if across {
+                        format!("首行最左侧保留内容：「{shown}」")
+                    } else {
+                        format!("将保留的左上角内容：「{shown}」")
+                    };
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(keep_lbl).size(12.0).color(pal.text))
+                            .wrap(),
+                    )
+                    .on_hover_text(anchor_display);
+                    ui.add_space(3.0);
+                    ui.label(
+                        egui::RichText::new(format!("将被清除的非空单元格：{loss} 个"))
+                            .size(12.0)
+                            .color(pal.warn_fg),
+                    );
+                });
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new("合并后仍可使用 Ctrl+Z 撤销恢复原有内容。")
+                    .size(11.0)
+                    .color(pal.text_weak),
+            );
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                choice = Some(MergeConfirmChoice::Cancel);
+            }
+            ui_kit::footer(ui, |ui| {
+                // right_to_left：最右「取消」，左侧「保留全部内容并合并」，最左「确认合并（清除其余内容）」
+                if ui_kit::secondary_button(ui, "取消").clicked() {
+                    choice = Some(MergeConfirmChoice::Cancel);
+                }
+                if !across && ui_kit::secondary_button(ui, "保留全部内容并合并").clicked() {
+                    choice = Some(MergeConfirmChoice::KeepAllContents);
+                }
+                if ui_kit::primary_button(ui, "确认合并（清除其余内容）").clicked() {
+                    choice = Some(MergeConfirmChoice::ConfirmDiscard);
+                }
+            });
+        });
+    if !open && choice.is_none() {
+        choice = Some(MergeConfirmChoice::Cancel);
+    }
+    choice
+}
+
+/// 删除非空工作表确认弹窗的用户选择。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeleteSheetConfirmChoice {
+    ConfirmDelete,
+    Cancel,
+}
+
+/// 非空工作表删除确认模态弹窗。
+pub(crate) fn delete_sheet_confirm_window(
+    ctx: &egui::Context,
+    dlg: &DeleteSheetConfirm,
+) -> Option<DeleteSheetConfirmChoice> {
+    let mut open = true;
+    let mut choice: Option<DeleteSheetConfirmChoice> = None;
+    let title = format!("确认删除工作表「{}」？", dlg.sheet_name);
+    ui_kit::window(ctx, &title, 436.0)
+        .open(&mut open)
+        .show(ctx, |ui| {
+            let pal = theme::palette();
+            egui::Frame::NONE
+                .fill(pal.err_bg)
+                .stroke(Stroke::new(1.0_f32, pal.err_border()))
+                .corner_radius(egui::CornerRadius::same(7))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_top(|ui| {
+                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                        ui_icons::draw_warn_vector(ui.painter(), ir, pal.err_fg);
+                        ui.vertical(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!(
+                                        "确认删除工作表「{}」？",
+                                        dlg.sheet_name
+                                    ))
+                                    .font(ui_kit::medium_in(ctx, 13.0))
+                                    .color(pal.text),
+                                )
+                                .wrap(),
+                            );
+                            let summary = dlg.content_summary();
+                            if !summary.is_empty() {
+                                ui.add_space(3.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!("该工作表包含：{summary}。"))
+                                            .size(12.0)
+                                            .color(pal.err_fg),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        });
+                    });
+                });
+            ui.add_space(8.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(
+                        "删除后引用此工作表的公式将显示 #REF!。单机模式下支持按 Ctrl+Z 撤销恢复。",
+                    )
+                    .size(12.0)
+                    .color(pal.text_weak),
+                )
+                .wrap(),
+            );
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                choice = Some(DeleteSheetConfirmChoice::Cancel);
+            }
+            ui_kit::footer(ui, |ui| {
+                if ui_kit::secondary_button(ui, "取消").clicked() {
+                    choice = Some(DeleteSheetConfirmChoice::Cancel);
+                }
+                let del_resp = ui
+                    .scope(|ui| {
+                        ui.spacing_mut().button_padding = Vec2::new(14.0, 6.0);
+                        let w = &mut ui.visuals_mut().widgets;
+                        let bg_idle = pal.err_fg;
+                        let bg_hov = ui_kit::lerp_color(pal.err_fg, Color32::BLACK, 0.14);
+                        let bg_act = ui_kit::lerp_color(pal.err_fg, Color32::BLACK, 0.24);
+                        w.inactive.weak_bg_fill = bg_idle;
+                        w.inactive.bg_fill = bg_idle;
+                        w.inactive.bg_stroke = Stroke::NONE;
+                        w.hovered.weak_bg_fill = bg_hov;
+                        w.hovered.bg_fill = bg_hov;
+                        w.hovered.bg_stroke = Stroke::NONE;
+                        w.active.weak_bg_fill = bg_act;
+                        w.active.bg_fill = bg_act;
+                        w.active.bg_stroke = Stroke::NONE;
+                        ui.add(
+                            egui::Button::new(
+                                egui::RichText::new("确认删除")
+                                    .font(ui_kit::medium_in(ctx, 12.0))
+                                    .color(pal.on_err()),
+                            )
+                            .corner_radius(6.0)
+                            .min_size(Vec2::new(92.0, 32.0)),
+                        )
+                    })
+                    .inner;
+                if del_resp.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                ui_kit::focus_ring(ui, &del_resp, del_resp.rect, 6.0);
+                if del_resp.clicked() {
+                    choice = Some(DeleteSheetConfirmChoice::ConfirmDelete);
+                }
+            });
+        });
+    if !open && choice.is_none() {
+        choice = Some(DeleteSheetConfirmChoice::Cancel);
+    }
+    choice
+}
+
+/// 首次「设置协作显示名」引导弹窗的用户选择。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NameOnboardingChoice {
+    SaveAndContinue(String),
+    UseDefault,
+    Cancel,
+}
+
+/// 首次协作或批注前的「设置协作显示名」引导模态弹窗。
+pub(crate) fn name_onboarding_window(
+    ctx: &egui::Context,
+    current_default: &str,
+    dlg: &mut NameOnboardingDialog,
+) -> Option<NameOnboardingChoice> {
+    let mut open = true;
+    let mut choice: Option<NameOnboardingChoice> = None;
+    ui_kit::window(ctx, "设置协作显示名", 436.0)
+        .open(&mut open)
+        .show(ctx, |ui| {
+            let pal = theme::palette();
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(
+                        "在协作会话与单元格批注中，同事会看到你的显示名。建议设为真实姓名或常用昵称，随时可在右上角账户或共享面板修改。",
+                    )
+                    .size(12.0)
+                    .color(pal.text_weak),
+                )
+                .wrap(),
+            );
+            ui.add_space(8.0);
+            egui::Frame::NONE
+                .fill(pal.card_bg)
+                .stroke(Stroke::new(1.0_f32, pal.card_border))
+                .corner_radius(egui::CornerRadius::same(7))
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("当前默认名：")
+                                .size(12.0)
+                                .color(pal.text_weak),
+                        );
+                        let disp = super::elide_middle(current_default, 32);
+                        ui.label(
+                            egui::RichText::new(disp)
+                                .font(ui_kit::medium_in(ctx, 12.0))
+                                .color(pal.text),
+                        )
+                        .on_hover_text(current_default);
+                    });
+                });
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new("你的显示名")
+                    .font(ui_kit::medium_in(ctx, 12.0))
+                    .color(pal.text),
+            );
+            ui.add_space(3.0);
+            let resp = ui_kit::text_input(ui, &mut dlg.draft, "输入姓名或昵称（例如：张会计、李明）");
+            ui_kit::autofocus(ui, &resp);
+            if resp.changed() {
+                dlg.error.clear();
+            }
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                choice = Some(NameOnboardingChoice::SaveAndContinue(dlg.draft.clone()));
+            }
+            if !dlg.error.is_empty() {
+                ui.add_space(4.0);
+                ui.colored_label(pal.err_fg, &dlg.error);
+            }
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                choice = Some(NameOnboardingChoice::Cancel);
+            }
+            ui_kit::footer(ui, |ui| {
+                if ui_kit::secondary_button(ui, "暂用默认名").clicked() {
+                    choice = Some(NameOnboardingChoice::UseDefault);
+                }
+                if ui_kit::primary_button(ui, "保存并继续").clicked() {
+                    choice = Some(NameOnboardingChoice::SaveAndContinue(dlg.draft.clone()));
+                }
+            });
+        });
+    if !open && choice.is_none() {
+        choice = Some(NameOnboardingChoice::Cancel);
+    }
+    choice
 }
 
 /// 关于软件对话框。
@@ -982,5 +1550,148 @@ mod tests {
         });
         assert!(saved.is_none());
         assert!(!profile_open);
+    }
+
+    #[test]
+    fn status_classifier_visibility_and_history_popup_work() {
+        use crate::app_state::{
+            STATUS_HISTORY_CAP, StatusLevel, classify_status_message, status_message_visibility,
+        };
+        use std::collections::VecDeque;
+
+        assert_eq!(classify_status_message("保存失败：磁盘已满"), StatusLevel::Error);
+        assert_eq!(classify_status_message("解析错误"), StatusLevel::Error);
+        assert_eq!(classify_status_message("无法连接主持人"), StatusLevel::Error);
+        assert_eq!(classify_status_message("合并冲突"), StatusLevel::Error);
+
+        assert_eq!(classify_status_message("协作期间不能撤销或重做整表结构"), StatusLevel::Warn);
+        assert_eq!(classify_status_message("找不到来源表 销售"), StatusLevel::Warn);
+        assert_eq!(classify_status_message("协作连接中断，重连后再插入图表"), StatusLevel::Warn);
+        assert_eq!(classify_status_message("警告：超出上限"), StatusLevel::Warn);
+        assert_eq!(classify_status_message("李四：插入 1 行（本地撤销记录已清空）"), StatusLevel::Warn);
+        assert_eq!(classify_status_message("当前版本暂不支持此功能"), StatusLevel::Warn);
+        assert_eq!(classify_status_message("已合并选区"), StatusLevel::Info);
+
+        // Error is sticky
+        assert_eq!(status_message_visibility(StatusLevel::Error, 9999.0, true), (true, 1.0, None));
+        // Warn lasts 12s with fade during final 1s (11..12s)
+        let (vis_w0, a_w0, rem_w0) = status_message_visibility(StatusLevel::Warn, 5.0, true);
+        assert!(vis_w0 && (a_w0 - 1.0).abs() < 1e-4 && rem_w0.is_some());
+        let (vis_wf, a_wf, _) = status_message_visibility(StatusLevel::Warn, 11.5, true);
+        assert!(vis_wf && (a_wf - 0.5).abs() < 0.05);
+        assert_eq!(status_message_visibility(StatusLevel::Warn, 12.0, true).0, false);
+        // Info lasts 8s with fade during final 1s (7..8s)
+        let (vis_i0, a_i0, _) = status_message_visibility(StatusLevel::Info, 3.0, true);
+        assert!(vis_i0 && (a_i0 - 1.0).abs() < 1e-4);
+        let (vis_if, a_if, _) = status_message_visibility(StatusLevel::Info, 7.5, true);
+        assert!(vis_if && (a_if - 0.5).abs() < 0.05);
+        assert_eq!(status_message_visibility(StatusLevel::Info, 8.0, true).0, false);
+
+        // History ring buffer popup renders cleanly and closes on Escape
+        let mut entries = VecDeque::new();
+        for i in 0..(STATUS_HISTORY_CAP + 5) {
+            if entries.len() >= STATUS_HISTORY_CAP {
+                entries.pop_front();
+            }
+            entries.push_back(StatusHistoryEntry {
+                level: if i % 3 == 0 {
+                    StatusLevel::Error
+                } else if i % 3 == 1 {
+                    StatusLevel::Warn
+                } else {
+                    StatusLevel::Info
+                },
+                text: format!("消息 #{i}"),
+                timestamp: "12:00:00".into(),
+            });
+        }
+        assert_eq!(entries.len(), STATUS_HISTORY_CAP);
+        let ctx = egui::Context::default();
+        let mut open = true;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1024.0, 768.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                let act = draw_status_history_popup(
+                    ctx,
+                    &mut open,
+                    Some(egui::pos2(40.0, 740.0)),
+                    &entries,
+                );
+                assert!(act.is_none());
+            },
+        );
+        assert!(open);
+        let mut esc = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1024.0, 768.0))),
+            ..Default::default()
+        };
+        esc.events.push(egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(esc, |ctx| {
+            let _ = draw_status_history_popup(ctx, &mut open, None, &entries);
+        });
+        assert!(!open);
+    }
+
+    #[test]
+    fn safety_confirm_and_onboarding_windows_render_and_cancel_on_escape() {
+        let ctx = egui::Context::default();
+        let mut esc = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1024.0, 768.0))),
+            ..Default::default()
+        };
+        esc.events.push(egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+
+        let mut merge_choice = None;
+        let _ = ctx.run(esc.clone(), |ctx| {
+            merge_choice = merge_confirm_window(ctx, false, "销售额", 3);
+        });
+        assert_eq!(merge_choice, Some(MergeConfirmChoice::Cancel));
+
+        let del_info = DeleteSheetConfirm {
+            wb_epoch: 1,
+            sheet_idx: 1,
+            sheet_identity: 42,
+            sheet_name: "预算表".into(),
+            has_cells: true,
+            chart_count: 1,
+            pivot_count: 0,
+            comment_count: 2,
+            image_count: 0,
+            textbox_count: 0,
+        };
+        assert!(del_info.is_non_empty());
+        assert!(del_info.content_summary().contains("单元格数据"));
+        assert!(del_info.content_summary().contains("1 个图表"));
+        let mut del_choice = None;
+        let _ = ctx.run(esc.clone(), |ctx| {
+            del_choice = delete_sheet_confirm_window(ctx, &del_info);
+        });
+        assert_eq!(del_choice, Some(DeleteSheetConfirmChoice::Cancel));
+
+        let mut ob_dlg = NameOnboardingDialog {
+            draft: String::new(),
+            error: String::new(),
+            pending: crate::app_state::NameOnboardingAction::StartHost { open_members: false },
+        };
+        let mut ob_choice = None;
+        let _ = ctx.run(esc, |ctx| {
+            ob_choice = name_onboarding_window(ctx, "Administrator@WORKPC", &mut ob_dlg);
+        });
+        assert_eq!(ob_choice, Some(NameOnboardingChoice::Cancel));
     }
 }

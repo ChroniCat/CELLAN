@@ -63,7 +63,11 @@ impl SheetApp {
             deleted_after: sh.deleted_charts.clone(),
         };
         self.commit_chart_tx(label, (si, self.sel.0, self.sel.1), edit);
-        self.status = "图表位置已更新（Ctrl+Z 可撤销）".into();
+        if self.net.is_some() {
+            self.set_status_info("图表位置已更新（协作期间不支持结构撤销）");
+        } else {
+            self.set_status_info("图表位置已更新（Ctrl+Z 可撤销）");
+        }
     }
 
     pub(super) fn finish_picture_drag(&mut self, d: PicDrag) {
@@ -186,7 +190,7 @@ impl SheetApp {
             ("调整行高", ProtOp::FormatRows)
         };
         if self.doc.collab.room_lost {
-            self.status = format!("协作连接中断，重连后再{label}");
+            self.set_status_warn(format!("协作连接中断，重连后再{label}"));
             return;
         }
         if self.waiting_for_shared_snapshot() || self.prot_denied(op, label) {

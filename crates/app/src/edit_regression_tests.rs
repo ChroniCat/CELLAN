@@ -7435,11 +7435,18 @@ fn merge_warns_cancel_keeps_data_and_confirm_is_undoable() {
     assert!(app.wb.sheet(0).merges.is_empty(), "提示阶段不能合并");
     assert_eq!(app.wb.sheet(0).get(0, 1).unwrap().value, Value::Text("乙".into()));
     assert_eq!(app.wb.sheet(0).get(0, 2).unwrap().value, Value::Number(9.0));
-    assert!(app.status.contains("再点一次"), "status 应说明要二次确认: {}", app.status);
-    // 取消 = 不再点；数据完整
+    assert!(
+        app.status.contains("弹窗中确认") && app.status.contains("非空单元格"),
+        "status 应提示在弹窗中确认合并: {}",
+        app.status
+    );
+    // 取消 = 不确认；数据完整
     assert!(app.editor.merge_pending.is_some());
-    // 再次点击同一区域才执行
-    app.toggle_merge(true);
+    assert_eq!(app.editor.merge_pending.as_ref().unwrap().anchor_display, "甲");
+    // 在弹窗中点击「确认合并（清除其余内容）」才执行
+    assert!(app.resolve_merge_pending(
+        small_dialogs::workspace_info::MergeConfirmChoice::ConfirmDiscard
+    ));
     assert!(app.editor.merge_pending.is_none());
     assert_eq!(app.wb.sheet(0).merges, vec![(0, 0, 0, 2)]);
     assert_eq!(app.wb.sheet(0).get(0, 0).unwrap().value, Value::Text("甲".into()));
@@ -7655,12 +7662,17 @@ fn merge_confirmation_is_scoped_to_document_sheet_rect_and_content() {
 
     // 同表同矩形但待删内容变了：旧确认必须失效，且这一下不能删
     app.wb.sheet_mut(0).set(0, 1, text("乙改"));
-    app.toggle_merge(true);
+    assert!(
+        !app.resolve_merge_pending(
+            small_dialogs::workspace_info::MergeConfirmChoice::ConfirmDiscard
+        ),
+        "内容变化后旧确认不得执行删除"
+    );
     assert!(app.wb.sheet(0).merges.is_empty());
     assert_eq!(app.wb.sheet(0).get(0, 1).unwrap().value, Value::Text("乙改".into()));
-    assert!(app.status.contains("再点一次"), "内容变化后必须重新确认: {}", app.status);
+    assert!(app.editor.merge_pending.is_none(), "内容变化后旧确认应立即清除");
 
-    // 换到另一张表，同矩形一次点击也不能复用 A 表的确认
+    // 换到另一张表，同矩形也不能复用 A 表的确认
     app.wb.sheet_mut(0).set(0, 1, text("乙"));
     app.toggle_merge(true);
     assert!(app.editor.merge_pending.is_some());
@@ -7671,10 +7683,17 @@ fn merge_confirmation_is_scoped_to_document_sheet_rect_and_content() {
     app.sheet_idx = 1;
     app.sel = (0, 0);
     app.sel_end = (0, 1);
-    app.toggle_merge(true);
+    assert!(
+        !app.resolve_merge_pending(
+            small_dialogs::workspace_info::MergeConfirmChoice::ConfirmDiscard
+        ),
+        "B 表不能被 A 表确认删内容"
+    );
     assert!(app.wb.sheet(1).merges.is_empty(), "B 表不能被 A 表确认删内容");
     assert_eq!(app.wb.sheet(1).get(0, 1).unwrap().value, Value::Text("丁".into()));
-    assert!(app.status.contains("再点一次"));
+    app.toggle_merge(true);
+    assert!(app.editor.merge_pending.is_some());
+    assert!(app.status.contains("弹窗中确认"));
 
     // 合并警告仍在时启用格式刷，再按一次真实 Esc：两个挂起状态必须一起失效，
     // 不能因为格式刷分支提前 return 而留下旧合并确认。
@@ -7687,7 +7706,7 @@ fn merge_confirmation_is_scoped_to_document_sheet_rect_and_content() {
     assert!(app.status.contains("格式刷与未确认的合并已取消"), "{}", app.status);
     app.toggle_merge(true);
     assert!(app.wb.sheet(1).merges.is_empty(), "Esc 后不能沿用旧确认直接删内容");
-    assert!(app.status.contains("再点一次"), "{}", app.status);
+    assert!(app.status.contains("弹窗中确认"), "{}", app.status);
 
     // 只有合并警告、没有格式刷时，Esc 仍是原来的单义提示。
     run_keys(&mut app, &ctx, vec![key_event(egui::Key::Escape, false)]);
@@ -7764,7 +7783,9 @@ fn overlapping_merge_redo_conflict_keeps_values_and_both_structures_intact() {
     app.sel_end = (0, 1);
     app.toggle_merge(true);
     assert!(app.editor.merge_pending.is_some(), "第一次只提示");
-    app.toggle_merge(true);
+    assert!(app.resolve_merge_pending(
+        small_dialogs::workspace_info::MergeConfirmChoice::ConfirmDiscard
+    ));
     assert_eq!(app.wb.sheet(0).merges, vec![(0, 0, 0, 1)]);
     assert_eq!(app.wb.sheet(0).value(0, 1), Value::Empty);
 
@@ -7958,7 +7979,9 @@ fn overlapping_merge_redo_conflict_does_not_broadcast_or_touch_peer() {
     a.sel = (0, 0);
     a.sel_end = (0, 1);
     a.toggle_merge(true);
-    a.toggle_merge(true);
+    assert!(a.resolve_merge_pending(
+        small_dialogs::workspace_info::MergeConfirmChoice::ConfirmDiscard
+    ));
     assert_eq!(a.wb.sheet(0).merges, vec![(0, 0, 0, 1)]);
     assert_eq!(a.wb.sheet(0).value(0, 1), Value::Empty);
     for _ in 0..100 {
@@ -15606,8 +15629,10 @@ fn phase3_tx_sheet_tab_rename_move_copy_delete_undo_redo_preserves_views_and_for
     assert_eq!(app.wb.sheet(0).name, "Sales (2)");
     assert_eq!(app.doc.view.sheet_views.get(&s2_id).map(|v| v.sel), Some((5, 1)));
 
-    // 6) Delete "Sales" (index 2); Sheet2 formula becomes #REF!.
+    // 6) Delete "Sales" (index 2); non-empty sheet prompts for confirmation before deleting.
     app.delete_sheet(2);
+    assert!(app.dialogs.collab_chart_app.delete_sheet_confirm.is_some());
+    assert!(app.confirm_delete_sheet());
     assert_eq!(app.wb.sheets.len(), 2);
     assert_eq!(app.wb.sheet(1).identity, s2_id);
     assert_eq!(app.wb.sheet(1).value(0, 0).display(), "#REF!");

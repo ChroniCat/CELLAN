@@ -268,7 +268,7 @@ impl SheetApp {
                     self.ai_structural_reply(None, Some(&reason));
                     self.reject_queued_paste(&reason);
                     if let Some(net) = &self.net { net.finish_structure(); }
-                    self.status = reason;
+                    self.set_status_warn(reason);
                 }
                 crate::net::NetEvent::Structural { site, sheet, op } => {
                     if let Some(net) = &self.net {
@@ -296,6 +296,8 @@ impl SheetApp {
                         self.shift_collab_coordinates(sheet, &op);
                         self.doc.collab.struct_history.push((sheet, op.clone()));
                         self.retire_struct_history();
+                        let (u_depth, r_depth) = self.undo.depth();
+                        let cleared_local_undo = u_depth > 0 || r_depth > 0;
                         // 远端插删行/列已改变全表坐标基准，清空本地撤销栈避免旧坐标回放写错行/列
                         self.undo.clear();
                         self.tasks.last_edit = Some(std::time::Instant::now());
@@ -311,11 +313,16 @@ impl SheetApp {
                         self.audit_note_structural(Some(site), sheet, &op, None);
                         self.record_remote_note_revision(site, "远端结构改动", sheet, label.clone());
                         let who = self.peer_display_name(site);
-                        self.status = if site != 0 {
+                        let base_msg = if site != 0 {
                             format!("{who}：{label}")
                         } else {
                             format!("收到远端改动：{label}")
                         };
+                        if cleared_local_undo {
+                            self.set_status_warn(format!("{base_msg}（本地撤销记录已清空）"));
+                        } else {
+                            self.set_status_info(base_msg);
+                        }
                     }
                 }
                 crate::net::NetEvent::Styles { site, items, snapshot } => {
@@ -757,7 +764,7 @@ impl SheetApp {
                     } else if holder == 0 {
                         format!("工作表坐标已变更，对 {} 旧位置的修改已撤回", cell_name(row, col))
                     } else {
-                        format!("{holder_name} 正在编辑 {}，冲突修改已被宿主驳回并回滚", cell_name(row, col))
+                        format!("{holder_name} 正在编辑 {}，冲突修改已被主持人驳回并回滚", cell_name(row, col))
                     };
                 }
                 crate::net::NetEvent::LockRelease { site, sheet, row, col } => {
@@ -1454,7 +1461,7 @@ impl SheetApp {
                 }
                 net::NetEvent::SheetMeta { site, sheet, kind, snapshot } => {
                     if site == 0 && !snapshot && matches!(kind, sheetcore::sync::SheetMetaKind::TableFilter { .. }) {
-                        self.status = "该表格的筛选已变化，已恢复宿主的筛选条件".into();
+                        self.status = "该表格的筛选已变化，已恢复主持人的筛选条件".into();
                     }
                     let hosting = self.net.as_ref().is_some_and(|n| n.hosting);
                     let shared_cells_only = self.only_shared_cell_edits();
@@ -1466,7 +1473,7 @@ impl SheetApp {
                     if let Some((uid, _)) = self.doc.collab.delegated_save_pending.take() {
                         if uid == self.doc_uid { self.tasks.autosave_after_detach = Some(false); }
                         if self.closing_document(uid) {
-                            self.pause_close(uid, Some("与协作宿主的连接中断，尚未确认保存。请重试或另存副本。".into()));
+                            self.pause_close(uid, Some("与协作主持人的连接中断，尚未确认保存。请重试或另存副本。".into()));
                         }
                     }
                     if !self.doc.collab.joined_doc {
@@ -1504,7 +1511,7 @@ impl SheetApp {
                             self.status = err_msg.clone();
                             self.revert_pending_home_join(Some(err_msg));
                         } else if is_refused {
-                            self.status = format!("{msg}（原宿主可能已退出，正在重新发现会话）");
+                            self.status = format!("{msg}（原主持人可能已退出，正在重新发现会话）");
                             if self.dialogs.collab_chart_app.members_open {
                                 self.dialogs.collab_chart_app.members_join_error = Some(format!("连接失败：{msg}"));
                             }
@@ -1522,7 +1529,7 @@ impl SheetApp {
                         self.set_notice(NoticeBanner {
                             level: NoticeLevel::Warn,
                             title: "协作连接已断开".into(),
-                            detail: format!("{msg}，当前改动仅保留在本地，正在后台重连或可手动接任宿主。"),
+                            detail: format!("{msg}，当前改动仅保留在本地，正在后台重连或可手动接任主持人。"),
                             actions: vec![("打开协作面板".into(), NoticeAction::ReconnectCollab)],
                             tag: Some("collab_lost"),
                             target_doc_uid: Some(self.doc_uid),
@@ -1558,7 +1565,7 @@ impl SheetApp {
                     if let Some((uid, _)) = self.doc.collab.delegated_save_pending.take() {
                         if uid == self.doc_uid { self.tasks.autosave_after_detach = Some(false); }
                         if self.closing_document(uid) {
-                            self.pause_close(uid, Some("与协作宿主的连接中断，尚未确认保存。请重试或另存副本。".into()));
+                            self.pause_close(uid, Some("与协作主持人的连接中断，尚未确认保存。请重试或另存副本。".into()));
                         }
                     }
                     let is_protocol_rejection = self
@@ -1777,5 +1784,193 @@ impl SheetApp {
                 net::NetEvent::Error(msg) => self.status = msg,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ux_safety_collab_tests {
+    use super::*;
+    use crate::app_state::StatusLevel;
+    use eframe::egui;
+    use sheetcore::model::{Cell, Value};
+
+    #[test]
+    fn remote_structural_warns_only_when_local_undo_stack_was_cleared() {
+        let mut env = crate::test_env::TestEnv::new("ux-safety-remote-undo-clear");
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        let ctx = egui::Context::default();
+        let mut host = SheetApp::new_with_context(&ctx, None);
+        let mut guest = SheetApp::new_with_context(&ctx, None);
+        host.workspace.has_open_workbook = true;
+        guest.workspace.has_open_workbook = true;
+        host.app.prefs.name_onboarded = true;
+        guest.app.prefs.name_onboarded = true;
+
+        host.start_host();
+        let (host_addr, share_secret) = host.active_share_addr_and_secret();
+        let host_addr = host_addr.expect("host should expose active share address");
+        guest.dialogs.collab_chart_app.join_addr =
+            crate::session_lock::format_share_link(&host_addr, &share_secret);
+        guest.join_shared();
+
+        // Wait for live connection & snapshot completion
+        for _ in 0..200 {
+            host.poll_net();
+            guest.poll_net();
+            if guest.doc.collab.joined_doc
+                && guest.net.as_ref().is_some_and(|n| n.is_live())
+                && !guest.doc.collab.in_snapshot
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(guest.doc.collab.joined_doc, "guest must join session");
+        assert!(guest.net.as_ref().is_some_and(|n| n.is_live()));
+
+        // Case 1: Guest has EMPTY local undo stack -> remote structural change is Info (does not claim undo cleared)
+        guest.undo.clear();
+        host.structural(sheetcore::structural::Structural::InsertRows { at: 0, n: 1 });
+        for _ in 0..80 {
+            host.poll_net();
+            guest.poll_net();
+            if guest.status.contains("插入") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert_eq!(guest.app.status_level, StatusLevel::Info, "status={}", guest.status);
+        assert!(
+            !guest.status.contains("本地撤销记录已清空"),
+            "本地撤销栈为空时不应误报已清空: {}",
+            guest.status
+        );
+
+        // Case 2: Guest makes a local edit (undo stack non-empty), wait for edit & lease release to reach host,
+        // then host performs structural change -> guest clears undo & emits Warn!
+        guest.sel = (2, 0);
+        guest.sel_end = (2, 0);
+        guest.begin_edit(Some("本地草稿".into()));
+        assert!(guest.commit_edit(None));
+        assert!(guest.undo.depth().0 > 0, "访客应有本地撤销记录");
+        for _ in 0..100 {
+            host.poll_net();
+            guest.poll_net();
+            if host.wb.sheet(0).value(2, 0) == Value::Text("本地草稿".into())
+                && host.doc.collab.locks.is_empty()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        host.structural(sheetcore::structural::Structural::InsertRows { at: 0, n: 1 });
+        for _ in 0..120 {
+            host.poll_net();
+            guest.poll_net();
+            if guest.status.contains("本地撤销记录已清空") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            guest.undo.depth(),
+            (0, 0),
+            "远端结构改动后应清空本地撤销栈 (host.status={}, guest.status={})",
+            host.status,
+            guest.status
+        );
+        assert_eq!(
+            guest.app.status_level,
+            StatusLevel::Warn,
+            "清空非空撤销栈必须发出 Warn 级别提示: {}",
+            guest.status
+        );
+        assert!(
+            guest.status.contains("本地撤销记录已清空"),
+            "状态文本必须明确告知本地撤销记录已清空: {}",
+            guest.status
+        );
+
+        // Case 3: Honest collab undo messages (chart insert/delete & blank row delete must not claim Ctrl+Z)
+        host.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(10.0), formula: None });
+        host.wb.sheet_mut(0).set(1, 0, Cell { value: Value::Number(20.0), formula: None });
+        let ch = sheetcore::chart_write::chart_from_selection(
+            host.wb.sheet(0),
+            &host.wb.sheet(0).name,
+            (0, 0, 1, 0),
+            "测试图",
+            sheetcore::charts::ChartKind::Column,
+        );
+        let idx = host.insert_chart_in_memory(ch).expect("应允许主持人插入图表");
+        assert!(
+            host.status.contains("协作期间不支持结构撤销") && !host.status.contains("Ctrl+Z"),
+            "协作中插入图表不应误称 Ctrl+Z 可撤销: {}",
+            host.status
+        );
+        // Attempting undo on structural chart entry during collab emits explicit Warn
+        assert!(!host.apply_undo(false));
+        assert_eq!(host.app.status_level, StatusLevel::Warn);
+        assert!(host.status.contains("协作期间不能撤销或重做整表结构"), "{}", host.status);
+
+        host.delete_chart_at(idx);
+        assert!(
+            host.status.contains("协作期间不支持结构撤销") && !host.status.contains("Ctrl+Z"),
+            "协作中删除图表不应误称 Ctrl+Z 可恢复: {}",
+            host.status
+        );
+
+        // Blank row delete during collab does not claim Ctrl+Z (use fresh rows 10..=12 with row 11 empty)
+        host.wb.sheet_mut(0).set(10, 0, Cell { value: Value::Number(1.0), formula: None });
+        host.wb.sheet_mut(0).set(12, 0, Cell { value: Value::Number(2.0), formula: None });
+        host.sel = (10, 0);
+        host.sel_end = (12, 0);
+        host.delete_empty_rows_in_sel();
+        assert!(
+            host.status.contains("协作期间不支持结构撤销") && !host.status.contains("Ctrl+Z"),
+            "协作中删空行不应误称可 Ctrl+Z 撤销: {}",
+            host.status
+        );
+
+        guest.leave_session();
+        host.leave_session();
+    }
+
+    #[test]
+    fn explicit_status_warn_tags_on_missing_source_and_disconnected_ops() {
+        let _env = crate::test_env::TestEnv::new("ux-safety-explicit-status-tags");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+
+        // 1. Missing sheet source in csv_import.rs -> explicit Warn + recorded in status_history
+        let target = crate::sheet_edit_target::SheetEditTarget::current(&app, (0, 0));
+        app.start_sheet_link("不存在的表!A1:B2", target);
+        assert_eq!(app.app.status_level, StatusLevel::Warn);
+        assert!(app.status.contains("找不到来源表"));
+        assert!(
+            app.app
+                .status_history
+                .back()
+                .is_some_and(|e| e.level == StatusLevel::Warn && e.text.contains("找不到来源表"))
+        );
+
+        // 2. Disconnected object edit in chart_ui.rs -> explicit Warn
+        app.doc.collab.room_lost = true;
+        assert!(!app.object_edit_allowed("插入图表"));
+        assert_eq!(app.app.status_level, StatusLevel::Warn);
+        assert!(app.status.contains("协作连接中断"));
+
+        // 3. Disconnected axis drag in layout_drag.rs -> explicit Warn
+        app.interaction.col_drag = Some(crate::AxisDrag {
+            targets: std::sync::Arc::from([(0u32, 80.0f32)]),
+            anchor: 0,
+            start_pos: 0.0,
+            start_size: 80.0,
+            preview: Some((120.0, std::sync::Arc::new(app.wb.sheet(0).cols.clone()))),
+            unhiding: false,
+        });
+        app.finish_axis_drag(true);
+        assert_eq!(app.app.status_level, StatusLevel::Warn);
+        assert!(app.status.contains("协作连接中断"));
     }
 }

@@ -363,7 +363,7 @@ impl SheetApp {
 
     fn cancellation_reason(coord: &OutboxCoord, cur_room: &str) -> String {
         if !coord.room_id.is_empty() && !cur_room.is_empty() && coord.room_id != cur_room {
-            "协作房间已切换".into()
+            "协作会话已切换".into()
         } else {
             "工作表坐标已改变".into()
         }
@@ -1110,7 +1110,7 @@ impl SheetApp {
         ) {
             self.status = reason;
         } else {
-            self.status = "正在等待宿主确认单元格位移".into();
+            self.status = "正在等待主持人确认单元格位移".into();
         }
     }
 
@@ -1179,7 +1179,7 @@ impl SheetApp {
             self.status = reason;
             return false;
         }
-        self.status = "正在等待宿主确认单元格位移".into();
+        self.status = "正在等待主持人确认单元格位移".into();
         true
     }
 
@@ -1239,7 +1239,7 @@ impl SheetApp {
             let shift = sheetcore::transform::CoordTransform::from_cell_shift(sheet, &effective_op);
             let names: Vec<_> = self.wb.sheets.iter().map(|s| s.name.clone()).collect();
             if self.doc.collab.outbox.intersects_shift(self.doc_uid, &net.outbox_session_id(), &names, &shift) {
-                return Err("宿主正在同步受影响区域的编辑，请稍后重试".into());
+                return Err("主持人正在同步受影响区域的编辑，请稍后重试".into());
             }
         }
         if let Err(err) =
@@ -1376,7 +1376,7 @@ impl SheetApp {
     }
 
     pub(super) fn resync_room_cell_shift(&mut self) {
-        self.status = "工作表与宿主快照不一致，正在重新同步".into();
+        self.status = "工作表与主持人快照不一致，正在重新同步".into();
         if let Some(net) = &self.net {
             net.request_snapshot_resync();
         }
@@ -1456,7 +1456,7 @@ impl SheetApp {
             self.status = reason;
             return Ok(false);
         }
-        self.status = "正在等待宿主确认名称更改".into();
+        self.status = "正在等待主持人确认名称更改".into();
         Ok(true)
     }
 
@@ -1479,9 +1479,9 @@ impl SheetApp {
         };
         self.request_room_tx(RoomTxPatch::AxisPermute(patch))?;
         self.status = if axis == Axis::Row {
-            "正在等待宿主确认移动行".into()
+            "正在等待主持人确认移动行".into()
         } else {
-            "正在等待宿主确认移动列".into()
+            "正在等待主持人确认移动列".into()
         };
         Ok(true)
     }
@@ -1489,13 +1489,13 @@ impl SheetApp {
     fn request_room_tx(&mut self, patch: RoomTxPatch) -> Result<(), String> {
         self.flush_before_ordered_change()?;
         let Some(net) = &self.net else {
-            return Err("当前未处于协作房间".into());
+            return Err("当前未处于协作会话".into());
         };
         if !net.supports_room_tx() {
-            return Err("协作宿主版本较旧，请升级后再执行该协作操作".into());
+            return Err("协作主持人版本较旧，请升级后再执行该协作操作".into());
         }
         if matches!(patch, RoomTxPatch::AxisPermute(_)) && !net.supports_full_tx_overlay() {
-            return Err("协作宿主版本较旧，不支持完整元数据快照，请升级宿主后再移动行或列".into());
+            return Err("协作主持人版本较旧，不支持完整元数据快照，请升级主持人后再移动行或列".into());
         }
         self.check_room_tx(net.site, CellShiftPhase::Forward, &patch)?;
         let Ok(id) = getrandom::u64() else {
@@ -1560,7 +1560,7 @@ impl SheetApp {
             self.status = reason;
             return false;
         }
-        self.status = "正在等待宿主确认协作事务".into();
+        self.status = "正在等待主持人确认协作事务".into();
         true
     }
 
@@ -1897,10 +1897,16 @@ impl SheetApp {
                         CellShiftPhase::Redo => format!("已重做{label}"),
                     };
                 } else {
+                    let (u_depth, r_depth) = self.undo.depth();
+                    let cleared_local_undo = u_depth > 0 || r_depth > 0;
                     self.undo.clear();
                     self.record_remote_note_revision(site, "远端移动行列", ap.sheet, label.into());
                     let who = self.peer_display_name(site);
-                    self.status = format!("{who}：{label}");
+                    if cleared_local_undo {
+                        self.set_status_warn(format!("{who}：{label}（本地撤销记录已清空）"));
+                    } else {
+                        self.set_status_info(format!("{who}：{label}"));
+                    }
                 }
                 true
             }

@@ -1,4 +1,4 @@
-//! 局域网实时协作与共享中心弹窗（单文件共享、邀请码秒加、在线成员与锁定定位）。
+//! 局域网实时协作与共享中心弹窗（单文件共享、口令与共享链接秒加、在线成员与锁定定位）。
 //!
 //! 本模块采用纯 `Ctx -> Vec<MembersUiAction>` 动作返回模式，生产代码严禁出现应用外壳类型，
 //! 不直接操作网络会话或切换工作表，所有连接/共享/跳转均由宿主按返回动作派发。
@@ -140,6 +140,7 @@ pub(crate) fn build_peer_rows(
 /// 成员协作窗口的最小渲染上下文。
 pub(crate) struct MembersWindowCtx<'a> {
     pub(crate) open: &'a mut bool,
+    pub(crate) my_name: String,
     pub(crate) join_addr: &'a mut String,
     pub(crate) room_password: &'a mut String,
     pub(crate) auto_share: &'a mut bool,
@@ -173,6 +174,7 @@ pub(crate) enum MembersUiAction {
     OpenFirewallPort,
     CheckUpdate,
     JumpToCell { sheet_idx: usize, row: u32, col: u32 },
+    UpdateDisplayName(String),
     SetStatus(String),
     ClosedWhileHomeJoining,
 }
@@ -316,10 +318,14 @@ pub(crate) fn show(
     let mut clear_join_err = false;
     let mut do_cancel_home_join = false;
     let mut copied_status: Option<String> = None;
+    let mut update_display_name: Option<String> = None;
 
     let copied_id = egui::Id::new("share_panel_copied_at");
     let folder_opts_id = egui::Id::new("share_panel_folder_opts_open");
     let confirm_stop_id = egui::Id::new("share_panel_confirm_stop_host");
+    let edit_name_open_id = egui::Id::new("share_panel_edit_name_open");
+    let edit_name_buf_id = egui::Id::new("share_panel_edit_name_buf");
+    let edit_name_err_id = egui::Id::new("share_panel_edit_name_err");
     let now = ctx.input(|i| i.time);
     let copied_elapsed = ctx
         .data(|d| d.get_temp::<f64>(copied_id))
@@ -350,6 +356,119 @@ pub(crate) fn show(
         .show(ctx, |ui| {
             let pal = theme::palette();
 
+            // 顶部内联当前显示名条：随时就地修改协作显示名，无需跳转到二级账户弹窗
+            let mut editing_name = ctx.data(|d| d.get_temp::<bool>(edit_name_open_id).unwrap_or(false));
+            egui::Frame::NONE
+                .fill(pal.card_bg)
+                .stroke(Stroke::new(1.0_f32, pal.card_border))
+                .corner_radius(egui::CornerRadius::same(7))
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if editing_name {
+                        let mut draft = ctx.data(|d| {
+                            d.get_temp::<String>(edit_name_buf_id)
+                                .unwrap_or_else(|| state.my_name.clone())
+                        });
+                        let mut err = ctx
+                            .data(|d| d.get_temp::<String>(edit_name_err_id).unwrap_or_default());
+                        let mut commit_name = false;
+                        let mut cancel_name = false;
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("显示名")
+                                    .size(11.5)
+                                    .color(pal.text_weak),
+                            );
+                            let input_w = (ui.available_width() - 108.0).max(120.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(input_w, 28.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    let r = ui_kit::text_input(ui, &mut draft, "输入协作显示名");
+                                    ui_kit::autofocus(ui, &r);
+                                    if r.changed() {
+                                        err.clear();
+                                    }
+                                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                        commit_name = true;
+                                    }
+                                },
+                            );
+                            if ui.small_button("保存").clicked() {
+                                commit_name = true;
+                            }
+                            if ui.small_button("取消").clicked()
+                                || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+                            {
+                                cancel_name = true;
+                            }
+                        });
+                        if commit_name {
+                            let clean = crate::clean_user_name(&draft);
+                            if clean.is_empty() {
+                                err = "显示名称不能为空".into();
+                            } else {
+                                update_display_name = Some(clean);
+                                editing_name = false;
+                                err.clear();
+                            }
+                        } else if cancel_name {
+                            editing_name = false;
+                            err.clear();
+                        }
+                        if !err.is_empty() {
+                            ui.label(egui::RichText::new(&err).size(11.0).color(pal.err_fg));
+                        }
+                        ctx.data_mut(|d| {
+                            d.insert_temp(edit_name_open_id, editing_name);
+                            d.insert_temp(edit_name_buf_id, draft);
+                            d.insert_temp(edit_name_err_id, err);
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("当前显示名：")
+                                    .size(11.5)
+                                    .color(pal.text_weak),
+                            );
+                            let shown_name = crate::small_dialogs::elide_middle(&state.my_name, 24);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(shown_name)
+                                        .font(ui_kit::medium_in(ctx, 12.0))
+                                        .color(pal.text),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&state.my_name);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let edit_btn = ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("修改")
+                                                .size(11.5)
+                                                .color(pal.info_fg),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_text("就地修改你在协作会话与批注中的显示名称");
+                                if edit_btn.hovered() {
+                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if edit_btn.clicked() {
+                                    ctx.data_mut(|d| {
+                                        d.insert_temp(edit_name_open_id, true);
+                                        d.insert_temp(edit_name_buf_id, state.my_name.clone());
+                                        d.insert_temp(edit_name_err_id, String::new());
+                                    });
+                                }
+                            });
+                        });
+                    }
+                });
+            ui.add_space(8.0);
+
             if state.show_home_join_card {
                 // 首页入口：不新建空白工作簿，直接展示精简的「加入局域网协作」卡片
                 egui::Frame::NONE
@@ -375,7 +494,7 @@ pub(crate) fn show(
                         ui.add_space(5.0);
                         ui.label(
                             egui::RichText::new(
-                                "直接粘贴其他用户发来的邀请消息、cellan:// 邀请码，或 IP:端口即可进入实时协作。",
+                                "直接粘贴同事发来的共享链接或邀请消息即可加入协作会话（也支持 IP:端口）。",
                             )
                             .size(12.0)
                             .color(pal.text_weak),
@@ -390,7 +509,7 @@ pub(crate) fn show(
                                     let r = ui_kit::text_input(
                                         ui,
                                         state.join_addr,
-                                        "粘贴邀请消息 / cellan:// 邀请码 / IP:端口",
+                                        "粘贴共享链接或邀请消息（也可输入 IP:端口）",
                                     );
                                     if r.changed() {
                                         clear_join_err = true;
@@ -423,7 +542,7 @@ pub(crate) fn show(
                                 let join_resp = ui
                                     .add_enabled_ui(can_join, |ui| ui_kit::secondary_button(ui, "加入"))
                                     .inner
-                                    .on_disabled_hover_text("请先输入有效的局域网共享码或地址");
+                                    .on_disabled_hover_text("请先输入有效的共享链接或地址");
                                 if join_resp.clicked() {
                                     do_join = true;
                                 }
@@ -537,7 +656,7 @@ pub(crate) fn show(
                                     ui_kit::text_input(
                                         ui,
                                         state.room_password,
-                                        "留空自动生成随机邀请码（推荐）",
+                                        "留空自动生成随机口令（推荐）",
                                     );
                                 },
                             );
@@ -548,7 +667,7 @@ pub(crate) fn show(
                                 do_host = true;
                             }
                             if ui_kit::secondary_button(ui, "放行防火墙")
-                                .on_hover_text("若其他用户无法连接，点此放行局域网协作端口 7878-7898")
+                                .on_hover_text("若同事无法连接，点此自动配置本机局域网防火墙（协作端口 7878-7898）")
                                 .clicked()
                             {
                                 do_fw = true;
@@ -558,10 +677,10 @@ pub(crate) fn show(
 
                 ui.add_space(10.0);
 
-                // 2. 加入其他用户共享的表格（支持粘贴整段邀请消息或 cellan:// 邀请码）
+                // 2. 加入其他用户共享的表格（支持粘贴整段邀请消息或共享链接）
                 dlg_section(ui, "加入其他用户共享的表格");
                 ui.label(
-                    egui::RichText::new("直接粘贴其他用户发来的邀请消息、cellan:// 邀请码，或 IP:端口（将在新标签页打开，不覆盖当前表格）")
+                    egui::RichText::new("直接粘贴同事发来的共享链接或邀请消息，将在新标签页加入协作会话（也支持 IP:端口）")
                         .size(11.0)
                         .color(pal.text_weak),
                 );
@@ -574,7 +693,7 @@ pub(crate) fn show(
                         let r = ui_kit::text_input(
                             ui,
                             state.join_addr,
-                            "粘贴邀请消息 / cellan:// 邀请码 / IP:端口",
+                            "粘贴共享链接或邀请消息（也可输入 IP:端口）",
                         );
                         if r.changed() {
                             clear_join_err = true;
@@ -587,7 +706,7 @@ pub(crate) fn show(
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui_kit::secondary_button(ui, "粘贴并加入")
-                        .on_hover_text("从剪贴板自动识别邀请消息或邀请码并直接加入协作")
+                        .on_hover_text("从剪贴板自动识别共享链接或邀请消息并直接加入协作会话")
                         .clicked()
                     {
                         do_paste_join = true;
@@ -596,7 +715,7 @@ pub(crate) fn show(
                     let join_resp = ui
                         .add_enabled_ui(can_join, |ui| ui_kit::secondary_button(ui, "加入"))
                         .inner
-                        .on_disabled_hover_text("请先输入有效的局域网共享码或地址");
+                        .on_disabled_hover_text("请先输入有效的共享链接或地址");
                     if join_resp.clicked() {
                         do_join = true;
                     }
@@ -711,9 +830,9 @@ pub(crate) fn show(
                     )
                 } else {
                     let sub = if !state.has_file_path {
-                        "你的修改实时同步至房主原文件 · 仅访问此单个表格（Ctrl+S 可另存本地副本）"
+                        "你的修改实时同步至主持人原文件 · 仅访问此单个表格（Ctrl+S 可另存本地副本）"
                     } else {
-                        "已接入共享文件实时协同，改动实时同步"
+                        "已接入共享文件实时协作，改动实时同步"
                     };
                     (
                         pal.info_bg,
@@ -1031,7 +1150,10 @@ pub(crate) fn show(
                             if danger_button(ui, "停止共享", false).clicked() {
                                 ctx.data_mut(|d| d.insert_temp(confirm_stop_id, true));
                             }
-                            if ui_kit::secondary_button(ui, "放行防火墙").clicked() {
+                            if ui_kit::secondary_button(ui, "放行防火墙")
+                                .on_hover_text("若同事无法连接，点此自动配置本机局域网防火墙（协作端口 7878-7898）")
+                                .clicked()
+                            {
                                 do_fw = true;
                             }
                         }
@@ -1039,7 +1161,10 @@ pub(crate) fn show(
                         if ui_kit::secondary_button(ui, "断开协作").clicked() {
                             do_leave = true;
                         }
-                        if ui_kit::secondary_button(ui, "放行防火墙").clicked() {
+                        if ui_kit::secondary_button(ui, "放行防火墙")
+                            .on_hover_text("若同事无法连接，点此自动配置本机局域网防火墙（协作端口 7878-7898）")
+                            .clicked()
+                        {
                             do_fw = true;
                         }
                     }
@@ -1047,6 +1172,9 @@ pub(crate) fn show(
             }
         });
 
+    if let Some(new_name) = update_display_name {
+        actions.push(MembersUiAction::UpdateDisplayName(new_name));
+    }
     if let Some(status) = copied_status {
         actions.push(MembersUiAction::SetStatus(status));
     }
@@ -1069,7 +1197,10 @@ pub(crate) fn show(
         actions.push(MembersUiAction::PasteAndJoin);
     }
     if !open {
-        ctx.data_mut(|d| d.insert_temp(confirm_stop_id, false));
+        ctx.data_mut(|d| {
+            d.insert_temp(confirm_stop_id, false);
+            d.insert_temp(edit_name_open_id, false);
+        });
         if state.home_joining {
             actions.push(MembersUiAction::ClosedWhileHomeJoining);
         }
@@ -1140,6 +1271,7 @@ mod tests {
                 ctx,
                 &mut MembersWindowCtx {
                     open: &mut open,
+                    my_name: "Alice".into(),
                     join_addr: &mut join_addr,
                     room_password: &mut room_password,
                     auto_share: &mut auto_share,
@@ -1190,6 +1322,7 @@ mod tests {
                 ctx,
                 &mut MembersWindowCtx {
                     open: &mut open,
+                    my_name: "Alice".into(),
                     join_addr: &mut join_addr,
                     room_password: &mut room_password,
                     auto_share: &mut auto_share,
@@ -1219,6 +1352,7 @@ mod tests {
                 ctx,
                 &mut MembersWindowCtx {
                     open: &mut open,
+                    my_name: "Alice".into(),
                     join_addr: &mut join_addr,
                     room_password: &mut room_password,
                     auto_share: &mut auto_share,
@@ -1254,6 +1388,7 @@ mod tests {
                 ctx,
                 &mut MembersWindowCtx {
                     open: &mut open,
+                    my_name: "Alice".into(),
                     join_addr: &mut join_addr,
                     room_password: &mut room_password,
                     auto_share: &mut auto_share,
@@ -1283,5 +1418,113 @@ mod tests {
         });
         assert!(open);
         assert!(emitted.is_empty());
+    }
+
+    fn collect_painted_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    collect_painted_texts(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn members_window_shows_inline_display_name_and_canonical_terminology() {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1024.0, 768.0))),
+            ..Default::default()
+        };
+        let mut open = true;
+        let mut join_addr = String::new();
+        let mut room_password = String::new();
+        let mut auto_share = false;
+
+        // 1. Disconnected mode: run 2 frames so egui window settles and paints all text
+        let mut out_disc = None;
+        for _ in 0..2 {
+            out_disc = Some(ctx.run(raw.clone(), |ctx| {
+                let _ = show(
+                    ctx,
+                    &mut MembersWindowCtx {
+                        open: &mut open,
+                        my_name: "张会计".into(),
+                        join_addr: &mut join_addr,
+                        room_password: &mut room_password,
+                        auto_share: &mut auto_share,
+                        has_file_path: true,
+                        hosting: false,
+                        connected: false,
+                        show_home_join_card: false,
+                        home_joining: false,
+                        marked: false,
+                        auto_net: false,
+                        host_addr: None,
+                        share_secret: String::new(),
+                        current_doc_name: "预算.xlsx".into(),
+                        remote_doc_name: String::new(),
+                        join_err: String::new(),
+                        protocol_notice: None,
+                        peers: Vec::new(),
+                    },
+                );
+            }));
+        }
+        let mut texts = Vec::new();
+        for cs in &out_disc.unwrap().shapes {
+            collect_painted_texts(&cs.shape, &mut texts);
+        }
+        let joined = texts.join("\n");
+        assert!(joined.contains("当前显示名"), "应显示内联显示名行:\n{joined}");
+        assert!(joined.contains("张会计"), "应显示当前用户名:\n{joined}");
+        assert!(joined.contains("修改"), "应提供就地修改入口:\n{joined}");
+        assert!(joined.contains("口令"), "应统一使用口令术语:\n{joined}");
+        assert!(joined.contains("共享链接"), "应统一使用共享链接术语:\n{joined}");
+        assert!(!joined.contains("邀请码"), "不应残留邀请码:\n{joined}");
+        assert!(!joined.contains("共享码"), "不应残留共享码:\n{joined}");
+
+        // 2. Guest connected mode (no local file): uses 主持人 instead of 房主
+        let mut out_guest = None;
+        for _ in 0..2 {
+            out_guest = Some(ctx.run(raw.clone(), |ctx| {
+                let _ = show(
+                    ctx,
+                    &mut MembersWindowCtx {
+                        open: &mut open,
+                        my_name: "张会计".into(),
+                        join_addr: &mut join_addr,
+                        room_password: &mut room_password,
+                        auto_share: &mut auto_share,
+                        has_file_path: false,
+                        hosting: false,
+                        connected: true,
+                        show_home_join_card: false,
+                        home_joining: false,
+                        marked: false,
+                        auto_net: false,
+                        host_addr: Some("192.168.1.10:7878".into()),
+                        share_secret: "pw".into(),
+                        current_doc_name: "预算.xlsx".into(),
+                        remote_doc_name: "预算.xlsx".into(),
+                        join_err: String::new(),
+                        protocol_notice: None,
+                        peers: Vec::new(),
+                    },
+                );
+            }));
+        }
+        let mut guest_texts = Vec::new();
+        for cs in &out_guest.unwrap().shapes {
+            collect_painted_texts(&cs.shape, &mut guest_texts);
+        }
+        let guest_joined = guest_texts.join("\n");
+        assert!(guest_joined.contains("主持人"), "访客提示应使用主持人:\n{guest_joined}");
+        assert!(!guest_joined.contains("房主"), "不应残留房主:\n{guest_joined}");
+        assert!(!guest_joined.contains("实时协同"), "不应残留实时协同:\n{guest_joined}");
     }
 }

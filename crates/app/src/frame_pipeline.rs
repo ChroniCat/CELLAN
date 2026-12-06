@@ -3575,7 +3575,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                             host.ctx_mut().dialogs.formula.xlink_dlg = true;
                         }
                     }
-                    let load_tag: Option<(String, Color32)> = {
+                    let load_tag: Option<(String, crate::app_state::StatusLevel, Color32)> = {
                         let rd = host.ctx();
                         rd.doc
                             .load
@@ -3589,29 +3589,75 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                                     } else {
                                         "原格式保存限制"
                                     };
-                                    (label.into(), status_pal.text)
+                                    (label.into(), crate::app_state::StatusLevel::Info, status_pal.text)
                                 } else if host.is_biff8_compat_inplace_open(d) {
                                     (
                                         format!("原格式受限兼容 {}", d.problems.len()),
+                                        crate::app_state::StatusLevel::Warn,
                                         status_pal.warn_fg,
                                     )
                                 } else if d.has_fatal() {
-                                    (format!("加载问题 {}", d.problems.len()), status_pal.err_fg)
+                                    (
+                                        format!("加载问题 {}", d.problems.len()),
+                                        crate::app_state::StatusLevel::Error,
+                                        status_pal.err_fg,
+                                    )
                                 } else {
-                                    (format!("加载提示 {}", d.problems.len()), status_pal.warn_fg)
+                                    (
+                                        format!("加载提示 {}", d.problems.len()),
+                                        crate::app_state::StatusLevel::Warn,
+                                        status_pal.warn_fg,
+                                    )
                                 }
                             })
                     };
-                    if let Some((tag, col)) = load_tag {
+                    if let Some((tag, lvl, col)) = load_tag {
                         ui.add_space(8.0);
-                        if ui
-                            .add(
-                                egui::Label::new(egui::RichText::new(tag).size(11.0).color(col))
-                                    .sense(Sense::click()),
-                            )
+                        let (pill_bg, pill_stroke) = match lvl {
+                            crate::app_state::StatusLevel::Error => (
+                                status_pal.err_bg,
+                                egui::Stroke::new(1.0, status_pal.err_fg.gamma_multiply(0.35)),
+                            ),
+                            crate::app_state::StatusLevel::Warn => (
+                                status_pal.warn_bg,
+                                egui::Stroke::new(1.0, status_pal.warn_fg.gamma_multiply(0.35)),
+                            ),
+                            crate::app_state::StatusLevel::Info => {
+                                (Color32::TRANSPARENT, egui::Stroke::NONE)
+                            }
+                        };
+                        let clicked = egui::Frame::NONE
+                            .fill(pill_bg)
+                            .stroke(pill_stroke)
+                            .corner_radius(egui::CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(5, 1))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let (ir, ire) = ui.allocate_exact_size(
+                                        Vec2::splat(11.0),
+                                        Sense::click(),
+                                    );
+                                    crate::small_dialogs::workspace_info::draw_status_level_icon(
+                                        ui.painter(),
+                                        ir,
+                                        lvl,
+                                        col,
+                                    );
+                                    let lre = ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(tag).size(11.0).color(col),
+                                        )
+                                        .sense(Sense::click()),
+                                    );
+                                    ire.union(lre)
+                                })
+                                .inner
+                            })
+                            .inner
                             .on_hover_text("点击重新查看工作簿加载诊断详情")
-                            .clicked()
-                        {
+                            .clicked();
+                        if clicked {
                             host.ctx_mut().doc.load.show_load_diag = true;
                         }
                     }
@@ -3706,15 +3752,39 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                             };
                             let mut copy_drafts = false;
                             let mut clear_drafts = false;
-                            let btn = ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new(label)
-                                            .size(11.0)
-                                            .color(status_pal.warn_fg),
-                                    )
-                                    .frame(false),
-                                )
+                            let btn = egui::Frame::NONE
+                                .fill(status_pal.warn_bg)
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    status_pal.warn_fg.gamma_multiply(0.35),
+                                ))
+                                .corner_radius(egui::CornerRadius::same(4))
+                                .inner_margin(egui::Margin::symmetric(5, 1))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        let (ir, ire) = ui.allocate_exact_size(
+                                            Vec2::splat(11.0),
+                                            Sense::click(),
+                                        );
+                                        crate::ui_icons::draw_warn_vector(
+                                            ui.painter(),
+                                            ir,
+                                            status_pal.warn_fg,
+                                        );
+                                        let bre = ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(label)
+                                                    .size(11.0)
+                                                    .color(status_pal.warn_fg),
+                                            )
+                                            .sense(Sense::click()),
+                                        );
+                                        ire.union(bre)
+                                    })
+                                    .inner
+                                })
+                                .inner
                                 .on_hover_text(hover);
                             if btn.clicked() {
                                 copy_drafts = true;
@@ -3774,18 +3844,42 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                                 format!("循环引用: {}", cell_name(c0.0, c0.1))
                             };
                             ui.add_space(10.0);
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new(txt)
-                                            .size(11.0)
-                                            .color(status_pal.err_fg),
-                                    )
-                                    .frame(false),
-                                )
+                            let cyc_clicked = egui::Frame::NONE
+                                .fill(status_pal.err_bg)
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    status_pal.err_fg.gamma_multiply(0.35),
+                                ))
+                                .corner_radius(egui::CornerRadius::same(4))
+                                .inner_margin(egui::Margin::symmetric(5, 1))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        let (ir, ire) = ui.allocate_exact_size(
+                                            Vec2::splat(11.0),
+                                            Sense::click(),
+                                        );
+                                        crate::small_dialogs::workspace_info::draw_status_error_vector(
+                                            ui.painter(),
+                                            ir,
+                                            status_pal.err_fg,
+                                        );
+                                        let lre = ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(txt)
+                                                    .size(11.0)
+                                                    .color(status_pal.err_fg),
+                                            )
+                                            .sense(Sense::click()),
+                                        );
+                                        ire.union(lre)
+                                    })
+                                    .inner
+                                })
+                                .inner
                                 .on_hover_text("点击跳到参与循环的单元格")
-                                .clicked()
-                            {
+                                .clicked();
+                            if cyc_clicked {
                                 {
                                     let st = host.ctx_mut();
                                     *st.sel = c0;
@@ -3794,49 +3888,141 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                                 host.ensure_visible();
                             }
                         }
-                        // 后台粘贴进度提示始终独立可见（不依赖 8s 瞬态状态文本计时器）
+                        // 后台粘贴进度提示始终独立可见（不依赖瞬态状态文本计时器）
                         host.show_queued_paste(ui);
-                        // 消息区：非致命提示 8 秒后自动淡出，并安排定点唤醒；致命错误常驻并以 err_fg 高亮。
+                        // 消息区：显式严重级别 + 矢量图标 + Error 常驻 / Warn 12s / Info 8s（最后 1s 平滑淡出）+ 可点击消息历史
                         let now_t = ui.input(|i| i.time);
-                        let (show_msg, sticky_err, status_text, dismiss_after) = {
+                        let animate_fade = ctx.style().animation_time > 0.0;
+                        let (show_msg, status_level, status_alpha, status_text, dismiss_after, history_len) = {
                             let st = host.ctx_mut();
-                            if *st.status != st.app.status_seen {
-                                st.app.status_seen = st.status.clone();
-                                st.app.status_at = now_t;
-                            }
-                            let sticky = st.status.contains("失败")
-                                || st.status.contains("错误")
-                                || st.status.contains("无法")
-                                || st.status.contains("冲突");
+                            let lvl = st.app.observe_status_text(st.status, now_t);
+                            let non_trivial = !st.status.is_empty() && *st.status != "就绪";
                             let elapsed = (now_t - st.app.status_at).max(0.0);
-                            let show = !st.status.is_empty()
-                                && *st.status != "就绪"
-                                && (sticky || elapsed < 8.0);
-                            let rem = (!sticky && show).then(|| (8.05 - elapsed).max(0.1));
-                            (show, sticky, show.then(|| st.status.clone()), rem)
+                            let (vis, alpha, rem) = if non_trivial {
+                                crate::app_state::status_message_visibility(lvl, elapsed, animate_fade)
+                            } else {
+                                (false, 0.0, None)
+                            };
+                            (
+                                vis,
+                                lvl,
+                                alpha,
+                                vis.then(|| st.status.clone()),
+                                rem,
+                                st.app.status_history.len(),
+                            )
                         };
                         if let Some(sec) = dismiss_after {
                             ctx.request_repaint_after(Duration::from_secs_f64(sec));
                         }
-                        if show_msg && ui.cursor().left() + 18.0 < left_rect.right() {
+                        let mut toggle_history_at: Option<egui::Pos2> = None;
+                        if history_len > 0 && ui.cursor().left() + 44.0 < left_rect.right() {
                             ui.add_space(6.0);
+                            let hist_open = host.ctx().app.status_history_open;
+                            let pill_bg = if hist_open {
+                                status_pal.accent_tint
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let pill_fg = if hist_open {
+                                status_pal.accent
+                            } else {
+                                status_pal.text_weak
+                            };
+                            let hist_resp = egui::Frame::NONE
+                                .fill(pill_bg)
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    if hist_open {
+                                        status_pal.accent.gamma_multiply(0.4)
+                                    } else {
+                                        status_pal.card_border
+                                    },
+                                ))
+                                .corner_radius(egui::CornerRadius::same(4))
+                                .inner_margin(egui::Margin::symmetric(5, 1))
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(format!("消息 {history_len}"))
+                                                .size(10.5)
+                                                .color(pill_fg),
+                                        )
+                                        .sense(Sense::click()),
+                                    )
+                                })
+                                .inner
+                                .on_hover_text("点击查看最近状态消息历史");
+                            if hist_resp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if hist_resp.clicked() {
+                                toggle_history_at = Some(egui::pos2(hist_resp.rect.left(), bar.top()));
+                            }
+                        }
+                        if show_msg && ui.cursor().left() + 24.0 < left_rect.right() {
+                            ui.add_space(6.0);
+                            let base_fg = match status_level {
+                                crate::app_state::StatusLevel::Error => status_pal.err_fg,
+                                crate::app_state::StatusLevel::Warn => status_pal.warn_fg,
+                                crate::app_state::StatusLevel::Info => status_pal.text_weak,
+                            };
+                            let fg = base_fg.gamma_multiply(status_alpha);
+                            if matches!(
+                                status_level,
+                                crate::app_state::StatusLevel::Warn
+                                    | crate::app_state::StatusLevel::Error
+                            ) {
+                                let (ir, ire) = ui.allocate_exact_size(
+                                    Vec2::splat(12.0),
+                                    Sense::click(),
+                                );
+                                crate::small_dialogs::workspace_info::draw_status_level_icon(
+                                    ui.painter(),
+                                    ir,
+                                    status_level,
+                                    fg,
+                                );
+                                if ire.clicked() {
+                                    toggle_history_at = Some(egui::pos2(ir.left(), bar.top()));
+                                }
+                            }
                             let max_width = (left_rect.right() - ui.cursor().left()).max(1.0);
                             if let Some(txt) = status_text {
-                                ui.add_sized(
-                                    [max_width, 18.0],
-                                    egui::Label::new(
-                                        egui::RichText::new(&txt)
-                                            .size(11.0)
-                                            .color(if sticky_err {
-                                                status_pal.err_fg
-                                            } else {
-                                                status_pal.text_weak
-                                            }),
+                                let msg_resp = ui
+                                    .add_sized(
+                                        [max_width, 18.0],
+                                        egui::Label::new(
+                                            egui::RichText::new(&txt).size(11.0).color(fg),
+                                        )
+                                        .truncate()
+                                        .halign(egui::Align::Min)
+                                        .sense(Sense::click()),
                                     )
-                                    .truncate()
-                                    .halign(egui::Align::Min),
-                                )
-                                .on_hover_text(&txt);
+                                    .on_hover_text(format!("{txt}\n点击查看消息历史"));
+                                if msg_resp.hovered() {
+                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if msg_resp.clicked() {
+                                    toggle_history_at =
+                                        Some(egui::pos2(msg_resp.rect.left(), bar.top()));
+                                }
+                            }
+                        }
+                        if let Some(anchor) = toggle_history_at {
+                            let closed_this_pass = ctx
+                                .data(|d| {
+                                    d.get_temp::<u64>(
+                                        crate::small_dialogs::workspace_info::status_history_closed_pass_id(),
+                                    )
+                                })
+                                .is_some_and(|p| p == ctx.cumulative_pass_nr());
+                            if !closed_this_pass {
+                                let st = host.ctx_mut();
+                                st.app.status_history_open = !st.app.status_history_open;
+                                if st.app.status_history_open {
+                                    st.app.status_history_anchor = Some(anchor);
+                                }
                             }
                         }
                     })

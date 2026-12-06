@@ -807,7 +807,7 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
     };
     if rects.iter().any(|&rc| is_axis_rect(rc)) {
         if host.should_queue_rejoin_outbox() {
-            *host.ctx_mut().status = "与宿主的连接已中断，整行或整列格式需要在重连后设置".into();
+            *host.ctx_mut().status = "与主持人的连接已中断，整行或整列格式需要在重连后设置".into();
             return false;
         }
         let (si, sparse_keys, full_sheet, mut full_cols, mut full_rows) = {
@@ -1405,7 +1405,7 @@ pub(crate) fn toggle_merge(host: &mut impl CellStyleHost, on: bool) {
             *ctx.status = "所选区域已是合并单元格".into();
             None
         } else {
-            // 合并只保留左上角内容；其余非空格会被删掉，先让用户确认。
+            // 合并只保留左上角内容；其余非空单元格会被删掉，弹出模态确认框让用户选择。
             let mut loss = 0u64;
             let anchor: sheetcore::model::Cell;
             let mut removed_cells: Vec<(u32, u32, sheetcore::model::Cell)> = Vec::new();
@@ -1428,7 +1428,8 @@ pub(crate) fn toggle_merge(host: &mut impl CellStyleHost, on: bool) {
             }
             let confirmed = loss > 0
                 && ctx.merge_pending.as_ref().is_some_and(|p| {
-                    !p.across
+                    p.confirmed
+                        && !p.across
                         && p.wb_epoch == ctx.wb_epoch
                         && p.doc_gen == *ctx.doc_gen
                         && p.sheet == si
@@ -1449,11 +1450,13 @@ pub(crate) fn toggle_merge(host: &mut impl CellStyleHost, on: bool) {
                     sheet: si,
                     rect: (r1, c1, r2, c2),
                     anchor,
+                    anchor_display: shown.clone(),
                     removed: removed_cells,
                     across: false,
+                    confirmed: false,
                 });
                 *ctx.status = format!(
-                    "合并只保留左上角「{shown}」的内容，其余 {loss} 格内容会被删除；再点一次合并确认"
+                    "合并仅保留左上角「{shown}」的内容，其余 {loss} 个非空单元格的内容将被清除，请在弹窗中确认"
                 );
                 None
             } else {
@@ -1613,7 +1616,8 @@ pub(crate) fn merge_across(host: &mut impl CellStyleHost) {
         let loss = removed_cells.len();
         let confirmed = loss > 0
             && ctx.merge_pending.as_ref().is_some_and(|p| {
-                p.across
+                p.confirmed
+                    && p.across
                     && p.wb_epoch == ctx.wb_epoch
                     && p.doc_gen == *ctx.doc_gen
                     && p.sheet == si
@@ -1622,17 +1626,25 @@ pub(crate) fn merge_across(host: &mut impl CellStyleHost) {
                     && p.removed == removed_cells
             });
         if loss > 0 && !confirmed {
+            let anchor_disp = ctx.wb.display_cell(si, r1, c1);
+            let shown = if anchor_disp.is_empty() {
+                "（空）".to_string()
+            } else {
+                anchor_disp
+            };
             *ctx.merge_pending = Some(MergePending {
                 wb_epoch: ctx.wb_epoch,
                 doc_gen: *ctx.doc_gen,
                 sheet: si,
                 rect: (r1, c1, r2, c2),
                 anchor,
+                anchor_display: shown,
                 removed: removed_cells,
                 across: true,
+                confirmed: false,
             });
             *ctx.status = format!(
-                "跨越合并每行只保留最左侧单元格的内容，其余 {loss} 格内容会被删除；再点一次跨越合并确认"
+                "跨越合并每行仅保留最左侧单元格的内容，其余 {loss} 个非空单元格的内容将被清除，请在弹窗中确认"
             );
             None
         } else {
@@ -1702,6 +1714,100 @@ pub(crate) fn merge_across(host: &mut impl CellStyleHost) {
         }
         host.set_repeat_action(RepeatAction::MergeAcross);
         *host.ctx_mut().status = format!("已跨越合并 {} 行", r2 - r1 + 1);
+    }
+}
+
+/// 校验当前待确认的合并快照是否仍与实时选区、工作表和单元格内容完全一致。
+pub(crate) fn merge_pending_is_live(host: &mut impl CellStyleHost) -> bool {
+    let sel_rect = host.sel_rect();
+    let ctx = host.ctx_mut();
+    let Some(p) = ctx.merge_pending.as_ref() else {
+        return false;
+    };
+    if p.wb_epoch != ctx.wb_epoch
+        || p.doc_gen != *ctx.doc_gen
+        || p.sheet != ctx.sheet_idx
+        || p.rect != sel_rect
+        || p.sheet >= ctx.wb.sheets.len()
+    {
+        return false;
+    }
+    let (r1, c1, r2, c2) = p.rect;
+    let sh = ctx.wb.sheet(p.sheet);
+    let anchor = sh.get(r1, c1).map(|c| c.into_owned()).unwrap_or_default();
+    if anchor != p.anchor {
+        return false;
+    }
+    let mut live_removed = Vec::new();
+    for r in r1..=r2 {
+        let start_c = if p.across { c1 + 1 } else { c1 };
+        for c in start_c..=c2 {
+            if !p.across && r == r1 && c == c1 {
+                continue;
+            }
+            if let Some(cell) = sh.get(r, c)
+                && !cell.is_blank()
+            {
+                live_removed.push((r, c, cell.into_owned()));
+            }
+        }
+    }
+    live_removed == p.removed
+}
+
+/// 响应「确认合并单元格 / 确认跨越合并」模态弹窗的按钮动作。
+pub(crate) fn resolve_merge_pending(
+    host: &mut impl CellStyleHost,
+    choice: crate::small_dialogs::workspace_info::MergeConfirmChoice,
+) -> bool {
+    use crate::small_dialogs::workspace_info::MergeConfirmChoice;
+    match choice {
+        MergeConfirmChoice::Cancel => {
+            let ctx = host.ctx_mut();
+            let had = ctx.merge_pending.take().is_some();
+            if had {
+                *ctx.status = "已取消合并".into();
+            }
+            false
+        }
+        MergeConfirmChoice::ConfirmDiscard => {
+            if !merge_pending_is_live(host) {
+                let ctx = host.ctx_mut();
+                *ctx.merge_pending = None;
+                *ctx.status = "选区或单元格内容已变化，已取消本次合并确认".into();
+                return false;
+            }
+            let across = {
+                let ctx = host.ctx_mut();
+                if let Some(p) = ctx.merge_pending.as_mut() {
+                    p.confirmed = true;
+                    p.across
+                } else {
+                    return false;
+                }
+            };
+            if across {
+                merge_across(host);
+            } else {
+                toggle_merge(host, true);
+            }
+            host.ctx_mut().merge_pending.is_none()
+        }
+        MergeConfirmChoice::KeepAllContents => {
+            let across = host
+                .ctx_mut()
+                .merge_pending
+                .as_ref()
+                .is_some_and(|p| p.across);
+            if across || !merge_pending_is_live(host) {
+                let ctx = host.ctx_mut();
+                *ctx.merge_pending = None;
+                *ctx.status = "选区或单元格内容已变化，已取消本次合并确认".into();
+                return false;
+            }
+            merge_contents(host);
+            true
+        }
     }
 }
 
@@ -2794,12 +2900,21 @@ mod tests {
         host.sel = (0, 0);
         host.sel_end = (0, 1);
 
-        // 首次合并不直接删 B1，先进入确认态；再次点击确认执行
+        // 首次合并不直接删 B1，弹出确认弹窗；通过确认动作才执行
+        toggle_merge(&mut host, true);
+        assert!(host.merge_pending.is_some());
+        assert_eq!(host.merge_pending.as_ref().unwrap().anchor_display, "A");
+        assert!(host.wb.sheet(0).merges.is_empty());
+
+        // 仅重复调用 toggle_merge 不得静默确认删数据
         toggle_merge(&mut host, true);
         assert!(host.merge_pending.is_some());
         assert!(host.wb.sheet(0).merges.is_empty());
 
-        toggle_merge(&mut host, true);
+        assert!(resolve_merge_pending(
+            &mut host,
+            crate::small_dialogs::workspace_info::MergeConfirmChoice::ConfirmDiscard
+        ));
         assert!(host.merge_pending.is_none());
         assert_eq!(host.wb.sheet(0).merges, vec![(0, 0, 0, 1)]);
         assert!(host.wb.sheet(0).value(0, 1).is_empty());
@@ -2897,5 +3012,47 @@ mod tests {
 
         clear_selection(&mut host);
         assert_eq!(host.clear_calls, 1);
+    }
+
+    #[test]
+    fn merge_confirm_dialog_actions_keep_all_cancel_and_across() {
+        use crate::small_dialogs::workspace_info::MergeConfirmChoice;
+
+        let mut host = MockCellStyleHost::new();
+        host.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Text("收入".into()), formula: None });
+        host.wb.sheet_mut(0).set(0, 1, Cell { value: Value::Text("成本".into()), formula: None });
+        host.sel = (0, 0);
+        host.sel_end = (0, 1);
+
+        // 1. Trigger confirmation dialog and cancel -> data intact, MergePending cleared
+        toggle_merge(&mut host, true);
+        assert!(host.merge_pending.is_some());
+        assert!(!host.status.contains("再点一次"));
+        assert!(!resolve_merge_pending(&mut host, MergeConfirmChoice::Cancel));
+        assert!(host.merge_pending.is_none());
+        assert!(host.wb.sheet(0).merges.is_empty());
+        assert_eq!(host.wb.sheet(0).value(0, 1), Value::Text("成本".into()));
+
+        // 2. Trigger confirmation dialog and pick "保留全部内容并合并" -> calls merge_contents
+        toggle_merge(&mut host, true);
+        assert!(host.merge_pending.is_some());
+        assert!(resolve_merge_pending(&mut host, MergeConfirmChoice::KeepAllContents));
+        assert!(host.merge_pending.is_none());
+        assert_eq!(host.wb.sheet(0).merges, vec![(0, 0, 0, 1)]);
+        assert_eq!(host.wb.sheet(0).value(0, 0), Value::Text("收入 成本".into()));
+        assert!(host.wb.sheet(0).value(0, 1).is_empty());
+
+        // 3. Merge across with loss > 0 opens dialog, rejects KeepAllContents, executes on ConfirmDiscard
+        host.wb.sheet_mut(0).set(2, 0, Cell { value: Value::Text("行1左".into()), formula: None });
+        host.wb.sheet_mut(0).set(2, 1, Cell { value: Value::Text("行1右".into()), formula: None });
+        host.sel = (2, 0);
+        host.sel_end = (2, 1);
+        merge_across(&mut host);
+        assert!(host.merge_pending.as_ref().is_some_and(|p| p.across));
+        assert!(resolve_merge_pending(&mut host, MergeConfirmChoice::ConfirmDiscard));
+        assert!(host.merge_pending.is_none());
+        assert!(host.wb.sheet(0).merges.contains(&(2, 0, 2, 1)));
+        assert_eq!(host.wb.sheet(0).value(2, 0), Value::Text("行1左".into()));
+        assert!(host.wb.sheet(0).value(2, 1).is_empty());
     }
 }
