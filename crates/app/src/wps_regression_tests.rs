@@ -713,7 +713,7 @@ fn terminology_has_no_colleague_or_slang_in_ribbon() {
 fn ai_config_defaults_and_roundtrip() {
     let def = ai_agent::AiConfig::default();
     assert_eq!(def.provider_id, "deepseek-local");
-    assert_eq!(def.display_name, "DeepSeek Local H200");
+    assert_eq!(def.display_name, "AI 助手");
     assert_eq!(def.base_url, "https://deepseek.hollantex.net/v1");
     assert_eq!(def.model, "deepseek-v4.1-flash");
     assert!(def.native_tools);

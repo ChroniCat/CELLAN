@@ -141,7 +141,7 @@ impl ObjectPlan {
             Action::NewChart(_) | Action::EditChart { .. } | Action::DeleteChart(_)
         );
         if !is_pivot && (app.doc.collab.room_lost || app.is_collab_guest()) {
-            return Err("请在本地工作簿或协作宿主上管理分析对象".into());
+            return Err("请在本地工作簿或协作主持人端管理分析对象".into());
         }
         if is_pivot && app.pivot_ui.bg_rx.is_some() {
             return Err("数据透视表正在后台刷新，请稍后再试".into());

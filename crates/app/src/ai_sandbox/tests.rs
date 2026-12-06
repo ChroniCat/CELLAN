@@ -2829,14 +2829,20 @@ fn execution_mode_config_persistence_and_policy_matrix() {
     assert_eq!(legacy.execution_mode, AiExecutionMode::Confirm);
     assert!(!legacy.confirm_blank_writes);
 
-    // 2. Round-trip persistence for Confirm / Auto / Turbo
-    for mode in AiExecutionMode::ALL {
+    // 2. Round-trip persistence: Confirm & Auto persist cleanly; Turbo is session-only and falls back to safe Auto.
+    for (saved_mode, expected_loaded) in [
+        (AiExecutionMode::Confirm, AiExecutionMode::Confirm),
+        (AiExecutionMode::Auto, AiExecutionMode::Auto),
+        (AiExecutionMode::Turbo, AiExecutionMode::Auto),
+    ] {
         let mut cfg = AiConfig::default();
-        cfg.execution_mode = mode;
+        cfg.execution_mode = saved_mode;
         cfg.try_save_to(&cfg_path).unwrap();
         let loaded = AiConfig::load_from(&cfg_path);
-        assert_eq!(loaded.execution_mode, mode);
+        assert_eq!(loaded.execution_mode, expected_loaded);
     }
+    std::fs::write(&cfg_path, "execution_mode=turbo\n").unwrap();
+    assert_eq!(AiConfig::load_from(&cfg_path).execution_mode, AiExecutionMode::Auto);
 
     // 3. Policy matrix across tools
     let ctx = egui::Context::default();

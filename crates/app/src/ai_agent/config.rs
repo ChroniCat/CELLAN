@@ -2,7 +2,7 @@ use crate::update;
 use std::path::{Path, PathBuf};
 
 const DEFAULT_PROVIDER_ID: &str = "deepseek-local";
-const DEFAULT_DISPLAY_NAME: &str = "DeepSeek Local H200";
+const DEFAULT_DISPLAY_NAME: &str = "AI 助手";
 const DEFAULT_BASE_URL: &str = "https://deepseek.hollantex.net/v1";
 const DEFAULT_MODEL: &str = "deepseek-v4.1-flash";
 
@@ -46,6 +46,14 @@ impl AiExecutionMode {
     }
 
     #[must_use]
+    pub const fn persisted_mode(self) -> Self {
+        match self {
+            Self::Confirm => Self::Confirm,
+            Self::Auto | Self::Turbo => Self::Auto,
+        }
+    }
+
+    #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Confirm => "手动",
@@ -60,7 +68,7 @@ impl AiExecutionMode {
         match self {
             Self::Confirm => "手动确认：覆盖单元格、格式/结构修改与 Python 脚本执行前逐项确认",
             Self::Auto => "自动模式：表内写入、排版与不写外盘的 Python 自动执行（均支持一键撤销）；仅清空/去重/删除或向 /output 外盘导出前确认",
-            Self::Turbo => "极速模式：所有表内操作与 Python 沙箱全程免确认自动执行（仍受只读挂载、/output 仅新建、保护与一键撤销约束）",
+            Self::Turbo => "高风险 · 极速模式（仅本次会话）：删除行列、清空内容、去重及导出文件等高风险操作都将跳过确认直接执行（重启后自动恢复为自动模式）",
         }
     }
 
@@ -70,7 +78,7 @@ impl AiExecutionMode {
         match self {
             Self::Confirm => "已切换至手动模式",
             Self::Auto => "已切换至自动模式",
-            Self::Turbo => "已切换至极速模式",
+            Self::Turbo => "已启用极速模式（仅本次会话）",
         }
     }
 }
@@ -163,13 +171,19 @@ impl AiConfig {
             let v = v.trim();
             match k.trim() {
                 "provider_id" if !v.is_empty() => cfg.provider_id = v.to_string(),
-                "display_name" if !v.is_empty() => cfg.display_name = v.to_string(),
+                "display_name" if !v.is_empty() => {
+                    cfg.display_name = if v == "DeepSeek Local H200" {
+                        DEFAULT_DISPLAY_NAME.to_string()
+                    } else {
+                        v.to_string()
+                    };
+                }
                 "base_url" if !v.is_empty() => cfg.base_url = v.to_string(),
                 "trusted_lan_endpoint" => cfg.trusted_lan_endpoint = v.to_owned(),
                 "confirm_blank_writes" => cfg.confirm_blank_writes = v != "0",
                 "execution_mode" => {
                     if let Some(mode) = AiExecutionMode::from_str_opt(v) {
-                        cfg.execution_mode = mode;
+                        cfg.execution_mode = mode.persisted_mode();
                     }
                 }
                 // 旧版本用这个占位符指代随程序分发的密钥；新版使用 DPAPI 加密落盘。
@@ -272,7 +286,7 @@ impl AiConfig {
                 clean_line(&self.model),
                 clean_line(&self.trusted_lan_endpoint),
                 u8::from(self.confirm_blank_writes),
-                self.execution_mode.as_str(),
+                self.execution_mode.persisted_mode().as_str(),
                 u8::from(self.native_tools),
                 u8::from(self.allow_unframed_text),
             )
@@ -319,10 +333,10 @@ impl AiConfig {
 
     pub(super) fn endpoint(&self) -> Result<ParsedUrl, String> {
         if self.api_key.chars().any(char::is_control) {
-            return Err("API Key 包含无效控制字符".into());
+            return Err("访问密钥 (API Key) 包含无效控制字符".into());
         }
         if self.model.trim().is_empty() {
-            return Err("请填写模型服务已安装的模型 ID".into());
+            return Err("请填写模型名称或 ID".into());
         }
         let mut ep = parse_endpoint(&self.base_url)?;
         let local = is_loopback_host(&ep.host);
@@ -331,16 +345,16 @@ impl AiConfig {
         if !ep.https && !local {
             if !trusted {
                 return Err(
-                    "远程服务需使用 https；可在设置中单独允许此内网 IP 或内网 DNS 地址的无密钥服务"
+                    "远程服务需使用 https 安全连接；如为内网免密钥服务，可在设置中允许此内网地址"
                         .into(),
                 );
             }
             if self.has_api_key() {
-                return Err("内网 HTTP 仅允许免密钥服务。传送 API Key 请使用 https".into());
+                return Err("内网明文连接仅允许免密钥服务；传送访问密钥请改用 https 地址".into());
             }
         }
         if !self.has_api_key() && !local && !trusted {
-            return Err("请先在「设置」里填写模型服务的 API Key".into());
+            return Err("请先在「设置」中填写访问密钥 (API Key)".into());
         }
         ep.pin_private_dns = trusted && !ep.https && !is_private_ip(&ep.host);
         Ok(ep)
