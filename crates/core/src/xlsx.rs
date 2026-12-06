@@ -3247,6 +3247,10 @@ fn save_unsigned_copy(target: &SaveTarget, wb: &Workbook) -> Result<SaveReceipt>
     Ok(receipt)
 }
 
+fn sync_save_file(file: &std::fs::File) -> Result<()> {
+    save_step("sync-all", || file.sync_all().context("保存临时文件刷盘失败"))
+}
+
 fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<SaveReceipt> {
     let blocked: Vec<_> = wb.sheets.iter().enumerate().flat_map(|(si, sheet)| {
         sheet.blocked_spills_for_save().into_iter().map(move |spill| (si, spill))
@@ -3471,7 +3475,7 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
                 f.read_to_end(&mut bytes)?;
                 // 替换原文件前刷盘，降低断电导致目录项已改名但数据未落盘的风险；
                 // 提前在同卷暂存文件上完成 sync_all，避免 rename 后二次写打开 `.saving-*` 触发杀软重扫。
-                let _ = f.sync_all();
+                sync_save_file(&f)?;
                 synced_staged = true;
                 drop(f);
                 let digest: [u8; 32] = Sha256::digest(&bytes).into();
@@ -3535,32 +3539,30 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
     let _ = std::fs::create_dir_all(dir);
     let mut synced_tmp = false;
     if let Some(bytes) = cross_vol_bytes.take() {
-        let write_res = (|| -> std::io::Result<()> {
+        let write_res = (|| -> Result<()> {
             use std::io::Write;
             let mut out = std::fs::File::create(&tmp)?;
             out.write_all(&bytes)?;
-            let _ = out.sync_all();
-            Ok(())
+            sync_save_file(&out)
         })();
         drop(bytes);
         if let Err(e) = write_res {
             let _ = std::fs::remove_file(&tmp);
-            return Err(anyhow::Error::new(e).context(format!("写入 {} 失败", path.display())));
+            return Err(e.context(format!("写入 {} 失败", path.display())));
         }
         synced_tmp = true;
     } else if same_vol && std::fs::rename(&staged, &tmp).is_ok() {
         synced_tmp = synced_staged;
     } else if let Some(DeferredRetain::Async { bytes, .. }) = deferred_retain.as_ref() {
-        let write_res = (|| -> std::io::Result<()> {
+        let write_res = (|| -> Result<()> {
             use std::io::Write;
             let mut out = std::fs::File::create(&tmp)?;
             out.write_all(bytes)?;
-            let _ = out.sync_all();
-            Ok(())
+            sync_save_file(&out)
         })();
         if let Err(e) = write_res {
             let _ = std::fs::remove_file(&tmp);
-            return Err(anyhow::Error::new(e).context(format!("写入 {} 失败", path.display())));
+            return Err(e.context(format!("写入 {} 失败", path.display())));
         }
         synced_tmp = true;
         // 若 rename 到目标目录失败（如挂载点跨卷），staged 仍在 `%TEMP%`，顺手 O(1) 移入保留目录免后台重写。
@@ -3604,8 +3606,12 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
     }
     // 跨卷复制或未提前刷盘时，在替换原文件前对 tmp 刷盘
     if !synced_tmp {
-        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&tmp) {
-            let _ = f.sync_all();
+        let sync_result = std::fs::File::options().write(true).open(&tmp)
+            .context("无法打开保存临时文件进行刷盘")
+            .and_then(|file| sync_save_file(&file));
+        if let Err(error) = sync_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error.context(format!("写入 {} 失败", path.display())));
         }
     }
     // 立即清理隐藏暂存目录，保证进入替换窗口（含 SC_SAVE_PAUSE_MS）及函数退出前零残留
@@ -6099,17 +6105,18 @@ fn apply_cf_patch(
             Vec<crate::arr::ArrayFml>,
         ),
     > = std::collections::HashMap::new();
-    // An unchanged filter in another part still references the saved DXF index.
-    // After a save without reopening, colors allocated by the previous writer
-    // may only exist in styles.xml, not in the sheet's conditional formats.
-    let keep_color_ids = !force_all_sheets && wb.sheets.iter().any(|s| {
-        !s.filter_dirty && s.filters().any(|f| f.has_any_color_filter())
+    // The saved DXF indices are shared by CF, table/worksheet filters and
+    // extensions. Never compact the original list, even when two entries
+    // look identical to our model. A validation-only edit needs no DXFs.
+    let needs_dxfs = do_cf || wb.sheets.iter().any(|s| {
+        (do_filter || table_filters.contains_key(&s.name))
+            && s.filters().any(|f| f.has_any_color_filter())
     });
-    let mut dxfs = if keep_color_ids {
-        crate::patch::stage_read_part(path, "xl/styles.xml")
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .map(|xml| crate::cf::parse_dxfs_with_theme(&xml, &crate::style_theme::load(path, &[])))
-            .unwrap_or_default()
+    let mut dxfs = if needs_dxfs && !force_all_sheets
+        && let Some(bytes) = crate::patch::stage_read_part(path, "xl/styles.xml")
+    {
+        let xml = patch_xml_text(&bytes, "xl/styles.xml")?;
+        crate::cf::parse_dxfs_with_theme(&xml, &crate::style_theme::load(path, &[]))
     } else {
         Vec::new()
     };
@@ -6117,9 +6124,15 @@ fn apply_cf_patch(
     // 合并所有工作表的 dxfs 并按表建立 dxfId 重映射，防止跨表各自添加 dxf 后越界或串色
     let mut sheet_dxf_maps: Vec<Vec<usize>> = Vec::with_capacity(wb.sheets.len());
     for sheet in wb.sheets.iter() {
+        if !do_cf {
+            sheet_dxf_maps.push(Vec::new());
+            continue;
+        }
         let mut map = Vec::with_capacity(sheet.cf.dxfs.len());
-        for d in &sheet.cf.dxfs {
-            if let Some(pos) = dxfs.iter().position(|x| x == d) {
+        for (i, d) in sheet.cf.dxfs.iter().enumerate() {
+            if dxfs.get(i) == Some(d) {
+                map.push(i);
+            } else if let Some(pos) = dxfs.iter().position(|x| x == d) {
                 map.push(pos);
             } else {
                 let pos = dxfs.len();
@@ -6282,7 +6295,11 @@ fn apply_cf_patch(
                     return Ok(None);
                 }
                 let xml = patch_xml_text(buf,name)?;
-                let edited = crate::patch::replace_dxfs(&xml,&dxfs);
+                let edited = if saved_dxfs == 0 {
+                    crate::patch::replace_dxfs(&xml, &dxfs)
+                } else {
+                    crate::patch::append_dxfs(&xml, saved_dxfs, &dxfs[saved_dxfs..])?
+                };
                 return Ok((edited != xml).then(|| edited.into_bytes()));
             }
             Ok(None)
@@ -7802,6 +7819,114 @@ mod tests {
         assert!(diag2.is_complete());
         assert_eq!(reopened.sheets[0].value(0, 0), Value::Number(42.0));
         assert_eq!(reopened.sheets[0].value(0, 1), Value::Text("fallback-ok".into()));
+    }
+
+    fn save_c17_with_validation(path: &Path, fixture: &str) -> String {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/c17").join(fixture);
+        std::fs::copy(src, path).unwrap();
+        let mut wb = load(path).unwrap();
+        assert!(!wb.sheets[0].cf_dirty);
+        wb.sheets[0].dv.push(crate::dv::DataValidation {
+            ranges: vec![(1, 4, 3, 4)],
+            kind: crate::dv::DvKind::List,
+            f1: "甲,乙".into(),
+            ..Default::default()
+        });
+        wb.sheets[0].dv_dirty = true;
+        save_atomic(path, &wb).unwrap();
+        let reopened = load(path).unwrap();
+        assert_eq!(reopened.sheets[0].dv.len(), 1);
+        assert_eq!(reopened.sheets[0].dv[0].ranges, [(1, 4, 3, 4)]);
+        assert_eq!(reopened.sheets[0].cf.dxfs, wb.sheets[0].cf.dxfs);
+        String::from_utf8(read_part(path, "xl/worksheets/sheet1.xml").unwrap()).unwrap()
+    }
+
+    #[test]
+    fn validation_only_save_preserves_duplicate_dxf_indices() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("priority.xlsx");
+        let sheet = save_c17_with_validation(&path, "priority.xlsx");
+        let styles = String::from_utf8(read_part(&path, "xl/styles.xml").unwrap()).unwrap();
+        let styles = roxmltree::Document::parse(&styles).unwrap();
+        let list = styles.root_element().children().find(|n| n.has_tag_name("dxfs")).unwrap();
+        assert_eq!(list.attribute("count"), Some("4"));
+        let count = list.children().filter(|n| n.has_tag_name("dxf")).count();
+        assert_eq!(count, 4);
+        let doc = roxmltree::Document::parse(&sheet).unwrap();
+        let ids: Vec<usize> = doc.descendants().filter(|n| n.has_tag_name("cfRule"))
+            .filter_map(|n| n.attribute("dxfId")).map(|id| id.parse().unwrap()).collect();
+        assert_eq!(ids, [3, 2, 1, 0]);
+        assert!(ids.iter().all(|&id| id < count));
+    }
+
+    #[test]
+    fn validation_only_save_skips_nested_data_bar_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let sheet = save_c17_with_validation(&dir.path().join("bar.xlsx"), "x14bar.xlsx");
+        let doc = roxmltree::Document::parse(&sheet).unwrap();
+        let root = doc.root_element();
+        let lists: Vec<_> = doc.descendants().filter(|n| n.has_tag_name("dataValidations")).collect();
+        assert_eq!(lists.len(), 1);
+        assert_eq!(lists[0].parent(), Some(root));
+        assert_eq!(lists[0].tag_name().namespace(), root.tag_name().namespace());
+        let rule = lists[0].children().find(|n| n.has_tag_name("dataValidation")).unwrap();
+        assert_eq!(rule.attribute("sqref"), Some("E2:E4"));
+        let cf = root.children().find(|n| n.has_tag_name("conditionalFormatting")).unwrap();
+        let margins = root.children().find(|n| n.has_tag_name("pageMargins")).unwrap();
+        assert!(cf.range().end <= lists[0].range().start && lists[0].range().end <= margins.range().start);
+        assert!(cf.descendants().any(|n| n.has_tag_name("extLst")
+            && n.parent().is_some_and(|p| p.has_tag_name("cfRule"))));
+    }
+
+    #[test]
+    fn saving_new_dxf_skips_nested_xf_extensions_and_keeps_empty_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        for (count, original) in [
+            (0, ""),
+            (2, r#"<dxfs count="2"><dxf/><dxf><font><b/></font></dxf></dxfs>"#),
+        ] {
+            let path = dir.path().join(format!("slots-{count}.xlsx"));
+            save(&path, &Workbook::new_blank()).unwrap();
+            let mut styles = String::from_utf8(read_part(&path, "xl/styles.xml").unwrap()).unwrap();
+            let doc = roxmltree::Document::parse(&styles).unwrap();
+            let list = doc.root_element().children().find(|n| n.has_tag_name("dxfs")).unwrap();
+            styles.replace_range(list.range(), original);
+            let doc = roxmltree::Document::parse(&styles).unwrap();
+            let xf = doc.root_element().children().find(|n| n.has_tag_name("cellXfs")).unwrap()
+                .children().find(|n| n.has_tag_name("xf")).unwrap();
+            let styles = crate::patch::append_to_node(&styles, xf, r#"<extLst><ext uri="test"/></extLst>"#).unwrap();
+            crate::fixups::write_parts(&path, &[("xl/styles.xml".into(), styles.into_bytes())]).unwrap();
+
+            let mut wb = load(&path).unwrap();
+            let sh = &mut wb.sheets[0];
+            assert_eq!(sh.cf.dxfs.len(), count);
+            sh.cf.dxfs.push(crate::cf::Dxf { fill: Some([11, 22, 33]), ..Default::default() });
+            sh.cf.blocks.push(crate::cf::CfBlock {
+                ranges: vec![(0, 0, 1, 0)],
+                rules: vec![crate::cf::CfRule {
+                    kind: crate::cf::CfKind::CellIs {
+                        op: crate::cf::CfOp::Greater, a: "1".into(), b: String::new(), dxf: count,
+                    },
+                    stop: false,
+                    priority: 1,
+                }],
+            });
+            sh.cf_dirty = true;
+            save_atomic(&path, &wb).unwrap();
+
+            let styles = String::from_utf8(read_part(&path, "xl/styles.xml").unwrap()).unwrap();
+            let doc = roxmltree::Document::parse(&styles).unwrap();
+            let lists: Vec<_> = doc.descendants().filter(|n| n.has_tag_name("dxfs")).collect();
+            assert_eq!(lists.len(), 1);
+            assert_eq!(lists[0].parent(), Some(doc.root_element()));
+            assert_eq!(lists[0].attribute("count").unwrap().parse::<usize>().unwrap(), count + 1);
+            assert!(doc.descendants().any(|n| n.has_tag_name("extLst")
+                && n.parent().is_some_and(|p| p.has_tag_name("xf"))));
+            let reopened = load(&path).unwrap();
+            let cf = &reopened.sheets[0].cf;
+            assert_eq!(cf.dxfs, wb.sheets[0].cf.dxfs);
+            assert_eq!(cf.blocks[0].rules[0].kind.dxf_id(), Some(count));
+        }
     }
 
     #[test]

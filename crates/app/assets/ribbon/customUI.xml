@@ -200,7 +200,7 @@
                   <button id="MergeCenterItem" label="合并后居中" onAction="MergeCenter" keytip="M"/>
                   <button id="MergeAcrossItem" label="跨越合并" onAction="MergeAcross"/>
                   <button id="MergeCellsItem" label="合并单元格" onAction="MergeCells"/>
-                  <button id="MergeContentsItem" label="合并内容" onAction="MergeContents"/>
+                  <button id="MergeContentsItem" label="拼接显示文本并合并" onAction="MergeContents"/>
                   <menuSeparator id="MergeSep1"/>
                   <button id="UnmergeCellsItem" label="取消合并" onAction="UnmergeCells"/>
                   <button id="UnmergeFillItem" label="拆分并填充内容" onAction="UnmergeFill"/>

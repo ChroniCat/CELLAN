@@ -217,7 +217,7 @@ fn swap_row_col_button(ui: &mut egui::Ui, compact: bool) -> egui::Response {
         rect,
         4.0,
         fill,
-        Stroke::new(1.0, border),
+        Stroke::new(1.0_f32, border),
         egui::StrokeKind::Inside,
     );
     let icon_r = Rect::from_center_size(
@@ -1283,7 +1283,7 @@ impl SheetApp {
             }
             let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), fill_alpha);
             p.rect_filled(rect, 0.0, fill);
-            p.rect_stroke(rect, 0.0, Stroke::new(1.75, color), egui::StrokeKind::Inside);
+            p.rect_stroke(rect, 0.0, Stroke::new(1.75_f32, color), egui::StrokeKind::Inside);
         };
 
         let mut drawn_cats = std::collections::HashSet::new();
@@ -1358,7 +1358,7 @@ impl SheetApp {
                         egui::Frame::NONE
                             .fill(Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 26))
                             .stroke(Stroke::new(
-                                1.0,
+                                1.0_f32,
                                 Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 105),
                             ))
                             .corner_radius(4.0)
@@ -1412,9 +1412,9 @@ impl SheetApp {
                                         pal.surface_subtle()
                                     };
                                     let stroke = if sel {
-                                        Stroke::new(1.5, pal.accent)
+                                        Stroke::new(1.5_f32, pal.accent)
                                     } else {
-                                        Stroke::new(1.0, pal.card_border)
+                                        Stroke::new(1.0_f32, pal.card_border)
                                     };
                                     let resp = egui::Frame::NONE
                                         .fill(fill)
@@ -1528,9 +1528,9 @@ impl SheetApp {
                                     r,
                                     4.0,
                                     if sel {
-                                        Stroke::new(1.8, pal.accent)
+                                        Stroke::new(1.8_f32, pal.accent)
                                     } else {
-                                        Stroke::new(1.0, rgb(spec.border))
+                                        Stroke::new(1.0_f32, rgb(spec.border))
                                     },
                                     egui::StrokeKind::Inside,
                                 );
@@ -2108,9 +2108,9 @@ impl SheetApp {
                     r,
                     5.0,
                     if sel {
-                        Stroke::new(1.8, pal.accent)
+                        Stroke::new(1.8_f32, pal.accent)
                     } else {
-                        Stroke::new(1.0, rgb(spec.border))
+                        Stroke::new(1.0_f32, rgb(spec.border))
                     },
                     egui::StrokeKind::Inside,
                 );
@@ -2437,7 +2437,7 @@ impl SheetApp {
                 };
                 ui.painter().circle_filled(dot_r.center(), 4.5, dot_col);
                 ui.painter()
-                    .circle_stroke(dot_r.center(), 4.5, Stroke::new(0.75, pal.card_border));
+                    .circle_stroke(dot_r.center(), 4.5, Stroke::new(0.75_f32, pal.card_border));
                 let label = if s.name.is_empty() {
                     format!("系列 {}", si + 1)
                 } else {
@@ -2488,7 +2488,7 @@ impl SheetApp {
         ui.add_space(6.0);
         egui::Frame::NONE
             .fill(pal.surface_subtle())
-            .stroke(Stroke::new(1.0, pal.card_border))
+            .stroke(Stroke::new(1.0_f32, pal.card_border))
             .corner_radius(6.0)
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {

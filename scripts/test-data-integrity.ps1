@@ -37,12 +37,26 @@ try {
     }
 
     Invoke-RequiredTests @("-p", "sheetcore", "--lib") @(
+        "guest_write_permissions_and_clock_are_checked_against_room_state",
+        "appending_dxfs_keeps_existing_prefixed_entries_intact",
+        "empty_dxf_slots_keep_indices_and_empty_lists_end_immediately",
+        "saving_new_dxf_skips_nested_xf_extensions_and_keeps_empty_slots",
+        "prefixed_validation_ignores_nested_and_commented_anchors",
+        "validation_only_save_preserves_duplicate_dxf_indices",
+        "validation_only_save_skips_nested_data_bar_extensions",
+        "preexisting_dxfs_survive_when_sheet_without_cf_blocks_adds_new_cf_rule",
         "m41_rebase_keeps_conflicting_and_untargeted_spills_owned",
         "retiring_anchor_with_literal_and_style_tail_writes_replays_in_either_order",
         "manual_cut_keeps_cached_formula_results_on_wire_and_through_undo",
         "native_xlsb_import_reads_brt_calc_prop_full_precision",
         "transform_text_in_rect_uses_authored_input_and_skips_spills_and_non_text",
         "tx_commit_contract_is_exact_across_noop_style_value_mixed_rich_and_remote")
+    Invoke-RequiredTests @("-p", "sheetcore", "--test", "audit_extra_dist") @(
+        "dated_cash_flows_keep_amounts_and_dates_on_the_same_row",
+        "ols_limits_scratch_and_work_before_solving",
+        "db_skips_full_periods_and_prorates_first_and_last")
+    Invoke-RequiredTests @("-p", "sheetcore", "--test", "save_failure_injection") @(
+        "injected_step_failures_do_not_report_success")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "release_192_fixes") @(
         "excel_precision_and_truncation_caches_survive_save_and_reopen",
         "displayed_precision_respects_formats_inputs_and_cross_sheet_dependents",
@@ -87,6 +101,19 @@ try {
         "undo_conflict_rejects_regenerated_spill_tail_when_expecting_authored_literal",
         "compressed_history_preserves_styled_spill_tail_redo_and_style_conflict_parity")
     Invoke-RequiredTests @("-p", "app", "--no-default-features", "--features", "glow", "--bin", "app") @(
+        "merge_preserves_all_note_owners_through_undo_redo_and_save",
+        "merge_confirm_dialog_actions_join_text_cancel_and_across",
+        "merge_confirmation_is_scoped_to_document_sheet_rect_and_content",
+        "merge_undo_and_redo_broadcast_to_second_client_preserving_its_new_merge",
+        "join_display_text_requires_live_consent_for_formulas_and_numbers",
+        "join_display_text_guards_hidden_and_reformatted_text",
+        "audit_pivot_cell_protection_ctrl_a_full_delete_and_ctx_menu",
+        "guest_sheet_tab_delete_is_denied_before_relay_or_metadata_mutation",
+        "guest_clock_jump_is_denied_before_ack_commit_and_snapshot",
+        "transient_disconnect_resumes_via_watermark_without_resending_baseline",
+        "preauth_deadline_covers_every_fragment_of_hello",
+        "http_header_deadline_covers_every_fragment_of_a_line",
+        "about_version_shows_build_commit_and_full_version",
         "m41_replace_disconnect_host_leave",
         "m41_replace_disconnect_guest_leave",
         "m41_replace_disconnect_guest_navigation",

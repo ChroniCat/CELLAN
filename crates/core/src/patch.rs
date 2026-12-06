@@ -777,12 +777,36 @@ pub fn insert_cf(xml: &str, blocks_xml: &str) -> String {
         "tableParts",
         "extLst",
     ];
-    let at = find_worksheet_insert_pos(&xml, pfx, true, AFTER_CF);
+    let at = find_worksheet_insert_pos(&xml, pfx, AFTER_CF);
     let mut out = String::with_capacity(xml.len() + blocks_out.len());
     out.push_str(&xml[..at]);
     out.push_str(&blocks_out);
     out.push_str(&xml[at..]);
     out
+}
+
+/// Keep the old XML verbatim, including any formatting we do not model.
+pub(crate) fn append_dxfs(xml: &str, saved: usize, new: &[crate::cf::Dxf]) -> Result<String> {
+    let doc = roxmltree::Document::parse(xml)?;
+    let root = doc.root_element();
+    let ns = root.tag_name().namespace();
+    let list = root.children()
+        .find(|n| n.has_tag_name("dxfs") && n.tag_name().namespace() == ns)
+        .context("样式表缺少原有的差异格式列表")?;
+    let count = list.children()
+        .filter(|n| n.has_tag_name("dxf") && n.tag_name().namespace() == ns)
+        .count();
+    anyhow::ensure!(count == saved, "原有差异格式索引不一致，无法安全追加格式");
+    let prefix = root_element_prefix(&xml[list.range()], "dxfs");
+    let mut markup = String::new();
+    for dxf in new {
+        markup.push_str(&dxf_xml(dxf));
+    }
+    let mut updated = append_to_node(xml, list, &apply_xml_prefix(&markup, prefix))?;
+    if let Some(attr) = list.attribute_node("count") {
+        updated.replace_range(attr.range_value(), &(saved + new.len()).to_string());
+    }
+    Ok(updated)
 }
 
 /// 用我们的 dxf 全表替换 styles.xml 里的 <dxfs>（支持 `<x:styleSheet>` 前缀）
@@ -802,29 +826,8 @@ pub fn replace_dxfs(xml: &str, dxfs: &[crate::cf::Dxf]) -> String {
     //    tableStyles / colors / extLst 之前），Excel 会直接判整个包损坏。
     let rest = strip_tag_for_prefix(xml, "dxfs", pfx);
 
-    // 2) 按 schema 顺序插回去（支持带前缀的 <x:styleSheet> / <x:tableStyles> / <x:colors> / <x:extLst>）
-    let mut anchor: Option<usize> = None;
-    for tag in ["tableStyles", "colors", "extLst"] {
-        if !pfx.is_empty() {
-            let prefixed = format!("<{pfx}{tag}");
-            if let Some(i) = find_exact_open_tag(&rest, &prefixed) {
-                anchor = Some(anchor.map_or(i, |cur| cur.min(i)));
-            }
-        }
-        let plain = format!("<{tag}");
-        if let Some(i) = find_exact_open_tag(&rest, &plain) {
-            anchor = Some(anchor.map_or(i, |cur| cur.min(i)));
-        }
-    }
-    if !pfx.is_empty() {
-        let close_ss = format!("</{pfx}styleSheet>");
-        if let Some(i) = rest.rfind(&close_ss) {
-            anchor = Some(anchor.map_or(i, |cur| cur.min(i)));
-        }
-    }
-    if let Some(i) = rest.rfind("</styleSheet>") {
-        anchor = Some(anchor.map_or(i, |cur| cur.min(i)));
-    }
+    // A nested xf/extLst is not the styleSheet's extension list.
+    let anchor = find_root_child_insert_pos(&rest, pfx, &["tableStyles", "colors", "extLst"], 0);
     match anchor {
         Some(k) => {
             let mut out = String::with_capacity(rest.len() + body.len());
@@ -937,6 +940,20 @@ mod tests {
         assert!(x.contains("<b/>"));
         assert!(x.contains("FF9C0006"));
         assert!(x.contains("FFFFC7CE"));
+    }
+
+    #[test]
+    fn appending_dxfs_keeps_existing_prefixed_entries_intact() {
+        let original = r#"<s:dxf><s:border><s:diagonal style="thin"/></s:border></s:dxf>"#;
+        let xml = format!(r#"<s:styleSheet xmlns:s="urn:sheet"><s:dxfs count="2">{original}{original}</s:dxfs></s:styleSheet>"#);
+        let added = crate::cf::Dxf { bold: true, ..Default::default() };
+        let out = append_dxfs(&xml, 2, &[added]).unwrap();
+        assert_eq!(out.matches(original).count(), 2);
+        let doc = roxmltree::Document::parse(&out).unwrap();
+        let list = doc.root_element().first_element_child().unwrap();
+        assert_eq!(list.attribute("count"), Some("3"));
+        assert_eq!(list.children().filter(|n| n.has_tag_name(("urn:sheet", "dxf"))).count(), 3);
+        assert!(list.descendants().any(|n| n.has_tag_name(("urn:sheet", "b"))));
     }
 
     #[test]
@@ -1073,7 +1090,7 @@ pub fn insert_dv(xml: &str, dv: &str) -> String {
         "tableParts",
         "extLst",
     ];
-    let at = find_worksheet_insert_pos(&xml, pfx, true, AFTER_DV);
+    let at = find_worksheet_insert_pos(&xml, pfx, AFTER_DV);
     let mut out = String::with_capacity(xml.len() + dv_out.len());
     out.push_str(&xml[..at]);
     out.push_str(&dv_out);
@@ -1105,6 +1122,17 @@ mod dv_tests {
         // 再插一次应替换而不是叠加
         let out2 = insert_dv(&out, &xml);
         assert_eq!(out2.matches("<dataValidations").count(), 1);
+    }
+
+    #[test]
+    fn prefixed_validation_ignores_nested_and_commented_anchors() {
+        let xml = r#"<s:worksheet xmlns:s="urn:sheet"><s:sheetData/><!--<s:pageMargins/>--><s:conditionalFormatting><s:cfRule><s:extLst/></s:cfRule></s:conditionalFormatting><s:extLst/></s:worksheet>"#;
+        let out = insert_dv(xml, r#"<dataValidations count="1"><dataValidation sqref="A1"/></dataValidations>"#);
+        let doc = roxmltree::Document::parse(&out).unwrap();
+        let children: Vec<_> = doc.root_element().children().filter(|n| n.is_element())
+            .map(|n| n.tag_name().name()).collect();
+        assert_eq!(children, ["sheetData", "conditionalFormatting", "dataValidations", "extLst"]);
+        assert!(out.contains("<!--<s:pageMargins/>-->"));
     }
 
     #[test]
@@ -1724,49 +1752,42 @@ fn strip_tag_for_prefix(xml: &str, local: &str, pfx: &str) -> String {
     out
 }
 
-fn find_worksheet_insert_pos(
-    xml: &str,
-    pfx: &str,
-    after_sheet_data: bool,
-    anchors: &[&str],
-) -> usize {
-    let search_start = if after_sheet_data {
-        find_sheet_data_end(xml, pfx)
-    } else {
-        0
-    };
-    let tail = &xml[search_start..];
-    let mut rel_at = tail.len();
-    for tag in anchors {
-        if !pfx.is_empty() {
-            let prefixed = format!("<{pfx}{tag}");
-            if let Some(i) = find_exact_open_tag(tail, &prefixed) {
-                if i < rel_at {
-                    rel_at = i;
+fn find_worksheet_insert_pos(xml: &str, pfx: &str, anchors: &[&str]) -> usize {
+    // Only worksheet children are valid anchors. In particular a data-bar
+    // cfRule can contain its own extLst before the worksheet's extLst.
+    // Scan the metadata tail only, without tokenizing all the cells.
+    let offset = find_sheet_data_end(xml, pfx);
+    find_root_child_insert_pos(xml, pfx, anchors, offset)
+        .or_else(|| xml.rfind(&format!("</{pfx}worksheet>")))
+        .unwrap_or(xml.len())
+}
+
+/// A nonzero offset starts immediately after a child of the root element.
+fn find_root_child_insert_pos(xml: &str, pfx: &str, anchors: &[&str], offset: usize) -> Option<usize> {
+    let mut reader = Reader::from_str(&xml[offset..]);
+    reader.config_mut().allow_unmatched_ends = offset != 0;
+    let mut depth = usize::from(offset != 0);
+    loop {
+        let at = offset + reader.buffer_position() as usize;
+        let event = match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(event) => event,
+        };
+        match &event {
+            Event::Start(tag) | Event::Empty(tag) => {
+                let name = tag.name();
+                let local = name.0.strip_prefix(pfx).unwrap_or(name.0);
+                if depth == 1 && anchors.contains(&local) {
+                    return Some(at);
                 }
+                depth += usize::from(matches!(event, Event::Start(_)));
             }
-        }
-        let plain = format!("<{tag}");
-        if let Some(i) = find_exact_open_tag(tail, &plain) {
-            if i < rel_at {
-                rel_at = i;
-            }
+            Event::End(_) if depth == 1 => return Some(at),
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ => {}
         }
     }
-    if !pfx.is_empty() {
-        let close_ws = format!("</{pfx}worksheet>");
-        if let Some(i) = tail.rfind(&close_ws) {
-            if i < rel_at {
-                rel_at = i;
-            }
-        }
-    }
-    if let Some(i) = tail.rfind("</worksheet>") {
-        if i < rel_at {
-            rel_at = i;
-        }
-    }
-    search_start + rel_at
+    None
 }
 
 /// autoFilter 在 schema 里紧跟 sheetData（在 sortState / mergeCells 之前），支持 `<x:worksheet>` 等命名空间前缀
@@ -1806,7 +1827,7 @@ pub fn insert_auto_filter(xml: &str, af: &str) -> String {
         "tableParts",
         "extLst",
     ];
-    let at = find_worksheet_insert_pos(&xml, pfx, true, AFTER_AUTO_FILTER);
+    let at = find_worksheet_insert_pos(&xml, pfx, AFTER_AUTO_FILTER);
     let mut out = String::with_capacity(xml.len() + af_out.len());
     out.push_str(&xml[..at]);
     out.push_str(&af_out);
@@ -3735,7 +3756,7 @@ pub fn set_ignored_errors(xml: &str, cells: &[(u32, u32)]) -> String {
         "tableParts",
         "extLst",
     ];
-    let at = find_worksheet_insert_pos(&x, pfx, true, AFTER_IGNORED_ERRORS);
+    let at = find_worksheet_insert_pos(&x, pfx, AFTER_IGNORED_ERRORS);
     x.insert_str(at, &block);
     x
 }
@@ -4370,7 +4391,7 @@ pub fn set_page_setup(xml: &str, p: &crate::page::PageSetup) -> String {
         "tableParts",
         "extLst",
     ];
-    let at = find_worksheet_insert_pos(&x, pfx, true, AFTER_PAGE_SETUP);
+    let at = find_worksheet_insert_pos(&x, pfx, AFTER_PAGE_SETUP);
     x.insert_str(at, &block);
     x
 }

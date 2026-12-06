@@ -1,3 +1,4 @@
+#![deny(float_literal_f32_fallback)]
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 #[cfg(all(windows, not(debug_assertions)))]
@@ -38,6 +39,7 @@ mod data_reorder;
 mod cell_shift;
 mod tx_exec;
 mod selection_edit;
+mod read_deadline;
 mod recalc_sched;
 mod structural_ops;
 pub(crate) use recalc_sched::{
@@ -421,6 +423,13 @@ pub(crate) struct FormatPainter {
     sheet: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MergeKind {
+    Standard,
+    Across,
+    JoinText,
+}
+
 /// 合并丢内容的待确认状态。绑定文档、表、矩形与待删内容快照；
 /// 任何一项变化都要求重新提示，不能靠一次旧确认删掉别处的内容。
 #[derive(Clone)]
@@ -432,7 +441,7 @@ pub(crate) struct MergePending {
     anchor: sheetcore::model::Cell,
     anchor_display: String,
     removed: Vec<(u32, u32, sheetcore::model::Cell)>,
-    across: bool,
+    kind: MergeKind,
     confirmed: bool,
 }
 
@@ -3405,7 +3414,7 @@ impl SheetApp {
                            max_w: Option<f32>| {
             let mut frame = egui::Frame::NONE
                 .fill(bg)
-                .stroke(Stroke::new(1.0, border))
+                .stroke(Stroke::new(1.0_f32, border))
                 .corner_radius(8.0)
                 .inner_margin(egui::Margin {
                     left: 13,
@@ -3451,7 +3460,7 @@ impl SheetApp {
                                         .color(accent),
                                 )
                                 .fill(pal.card_bg)
-                                .stroke(Stroke::new(1.0, border))
+                                .stroke(Stroke::new(1.0_f32, border))
                                 .corner_radius(6.0),
                             )
                             .clicked()
@@ -8755,15 +8764,9 @@ impl SheetApp {
             return;
         }
         self.chrome.dialog_modal = true;
-        let (across, anchor_display, loss) = {
-            let p = self.editor.merge_pending.as_ref().unwrap();
-            (p.across, p.anchor_display.clone(), p.removed.len())
-        };
+        let p = self.editor.merge_pending.as_ref().unwrap();
         if let Some(choice) = small_dialogs::workspace_info::merge_confirm_window(
-            ctx,
-            across,
-            &anchor_display,
-            loss,
+            ctx, p.kind, &p.anchor_display, p.removed.len(),
         ) {
             self.resolve_merge_pending(choice);
         }
@@ -13294,7 +13297,7 @@ fn scrollbar(
     let p = ui.painter();
     p.rect_filled(rect, if horizontal { 6.0 } else { 0.0 }, track_bg);
     if !horizontal && pal.theme == theme::AppTheme::HighContrast {
-        p.line_segment([rect.left_top(), rect.left_bottom()], Stroke::new(1.0, pal.card_border));
+        p.line_segment([rect.left_top(), rect.left_bottom()], Stroke::new(1.0_f32, pal.card_border));
     }
     // 两端箭头按钮（细线 V 形，替代生硬的实心黑三角）
     let arrow = if horizontal { 14.0 } else { 15.0 };
@@ -13315,7 +13318,7 @@ fn scrollbar(
             ),
         )
     };
-    let arrow_st = Stroke::new(1.15, pal.text_weak);
+    let arrow_st = Stroke::new(1.15_f32, pal.text_weak);
     for (i, ar) in [a1, a2].iter().enumerate() {
         let c = ar.center();
         let dir = if i == 0 { -1.0 } else { 1.0 };
@@ -15457,7 +15460,11 @@ pub(crate) fn about_version_pill_text() -> String {
 }
 
 pub(crate) fn about_version_detail_text() -> String {
-    format!("版本 {}", update::FULL_VERSION)
+    let version = format!("版本 {}", update::FULL_VERSION);
+    match option_env!("CELLAN_BUILD_COMMIT") {
+        Some(rev) => format!("{version} · Git {}", &rev[..12]),
+        None => version, // Source archives may lack Git. Signed builds require it in build.rs.
+    }
 }
 
 pub(crate) fn append_crash_log(kind: &str, detail: &str) -> Option<PathBuf> {
@@ -15933,7 +15940,7 @@ fn run_app(
 fn accounting_underlines(rect: Rect, double: bool, color: Color32) -> impl Iterator<Item = egui::Shape> {
     (0..=u8::from(double)).filter(move |_| rect.width() > 6.0).map(move |i| {
         let y = rect.bottom() - 2.0 - f32::from(i) * 2.0;
-        egui::Shape::line_segment([egui::pos2(rect.left() + 3.0, y), egui::pos2(rect.right() - 3.0, y)], Stroke::new(1.0, color))
+        egui::Shape::line_segment([egui::pos2(rect.left() + 3.0, y), egui::pos2(rect.right() - 3.0, y)], Stroke::new(1.0_f32, color))
     })
 }
 

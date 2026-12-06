@@ -92,7 +92,7 @@ pub(super) fn paint_outside_dropdown_button(
         pal.text_weak
     };
     painter.rect_filled(btn, 2.5, fill);
-    painter.rect_stroke(btn, 2.5, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    painter.rect_stroke(btn, 2.5, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
     let c = btn.center();
     painter.add(egui::Shape::line(
         vec![
@@ -100,7 +100,7 @@ pub(super) fn paint_outside_dropdown_button(
             c + Vec2::new(0.0, 2.0),
             c + Vec2::new(3.2, -1.2),
         ],
-        Stroke::new(1.3, caret_col),
+        Stroke::new(1.3_f32, caret_col),
     ));
 }
 
@@ -402,7 +402,7 @@ impl SheetApp {
                 ui.painter().rect_stroke(
                     rect,
                     0.0,
-                    Stroke::new(2.0, border_color),
+                    Stroke::new(2.0_f32, border_color),
                     egui::StrokeKind::Inside,
                 );
                 // 浮层编辑框内框（不含 2px 外描边）注册在网格底板之上、TextEdit 之下：
@@ -1095,7 +1095,7 @@ impl SheetApp {
                                                 ui.painter().rect_stroke(
                                                     row_rect,
                                                     4.0,
-                                                    Stroke::new(1.0, pal.accent),
+                                                    Stroke::new(1.0_f32, pal.accent),
                                                     egui::StrokeKind::Inside,
                                                 );
                                             }
@@ -1109,7 +1109,7 @@ impl SheetApp {
                                                     ui.painter().rect_stroke(
                                                         cb,
                                                         3.0,
-                                                        Stroke::new(1.0, pal.accent),
+                                                        Stroke::new(1.0_f32, pal.accent),
                                                         egui::StrokeKind::Inside,
                                                     );
                                                     ui_kit::paint_check(
@@ -1124,7 +1124,7 @@ impl SheetApp {
                                                         cb,
                                                         3.0,
                                                         Stroke::new(
-                                                            1.0,
+                                                            1.0_f32,
                                                             if resp.hovered() { pal.accent } else { pal.card_border },
                                                         ),
                                                         egui::StrokeKind::Inside,

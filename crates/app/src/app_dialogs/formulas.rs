@@ -62,7 +62,7 @@ impl SheetApp {
                         let under = egui::TextFormat {
                             font_id: font,
                             color: pal.accent,
-                            underline: Stroke::new(1.5, pal.accent),
+                            underline: Stroke::new(1.5_f32, pal.accent),
                             ..Default::default()
                         };
                         if let Some((s, e)) = step.highlight

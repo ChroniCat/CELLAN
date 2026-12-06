@@ -979,7 +979,7 @@ impl SheetApp {
                 } else if direction == egui::Direction::RightToLeft {
                     ui.painter().add(egui::Shape::line(vec![
                         c + Vec2::new(1.5, -2.5), c + Vec2::new(-1.5, 0.0), c + Vec2::new(1.5, 2.5),
-                    ], Stroke::new(1.0, pal.text_weak)));
+                    ], Stroke::new(1.0_f32, pal.text_weak)));
                 } else {
                     ui_kit::caret_right(ui, c, pal.text_weak);
                 }

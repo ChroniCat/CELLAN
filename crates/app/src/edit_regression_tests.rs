@@ -7432,6 +7432,134 @@ fn tsv_parsing_keeps_blank_rows_between_values() {
     assert_eq!(rows[2][0].0.value, sheetcore::model::Value::Text("乙".into()));
 }
 
+#[test]
+fn merge_preserves_all_note_owners_through_undo_redo_and_save() {
+    use sheetcore::notes::{Note, ThreadEntry, ThreadedComment};
+    let env = crate::test_env::TestEnv::new("merge-note-owners");
+    let mut app = app();
+    let sh = app.wb.sheet_mut(0);
+    for (c, body) in [(0, "已付款"), (1, "缺发票")] {
+        sh.notes.insert(sheetcore::CellRef::new(0, c), Note {
+            r: 0, c, author: "甲".into(), text: body.into(),
+        });
+    }
+    let thread = ThreadedComment {
+        r: 0, c: 2, resolved: false,
+        entries: vec![ThreadEntry {
+            id: sheetcore::notes::new_ooxml_guid(), author: "乙".into(),
+            timestamp: "2026-01-01T00:00:00Z".into(), text: "请复核".into(),
+        }],
+    };
+    let key = sheetcore::CellRef::new(0, 2);
+    sh.notes.insert(key, thread.summary_note());
+    sh.threads.insert(key, thread.clone());
+    sh.threads_dirty = true;
+    sh.notes_dirty = true;
+    let notes = sh.notes.clone();
+    app.sel = (0, 0);
+    app.sel_end = (0, 2);
+    app.ribbon_action("MergeCells", &egui::Context::default());
+    assert_eq!(app.wb.sheet(0).merges, vec![(0, 0, 0, 2)]);
+    assert_eq!(app.wb.sheet(0).notes, notes);
+    app.do_undo(false);
+    assert!(app.wb.sheet(0).merges.is_empty());
+    assert_eq!(app.wb.sheet(0).notes, notes);
+    app.do_undo(true);
+    assert_eq!(app.wb.sheet(0).notes, notes);
+    assert_eq!(app.wb.sheet(0).threads.get(&key), Some(&thread));
+    let out = env.path("notes.xlsx");
+    sheetcore::xlsx::save_atomic(&out, &app.wb).unwrap();
+    let back = sheetcore::xlsx::load(&out).unwrap();
+    assert_eq!(back.sheet(0).merges, vec![(0, 0, 0, 2)]);
+    for (c, body) in [(0, "已付款"), (1, "缺发票")] {
+        assert_eq!(back.sheet(0).notes.get(&sheetcore::CellRef::new(0, c)).unwrap().text, body);
+    }
+    assert_eq!(back.sheet(0).threads.get(&key).unwrap().entries[0].text, "请复核");
+}
+
+#[test]
+fn join_display_text_guards_hidden_and_reformatted_text() {
+    let _env = crate::test_env::TestEnv::new("join-formatted-text");
+    let mut app = app();
+    app.sel = (0, 0);
+    app.sel_end = (0, 1);
+    app.wb.sheet_mut(0).set(0, 0, text("甲"));
+    app.wb.sheet_mut(0).set(0, 1, text("乙"));
+    let mut style = sheetcore::style::CellStyle::default_dark();
+    style.format = ";;;".into();
+    let hidden = app.wb.styles.intern(style.clone());
+    app.wb.sheet_mut(0).set_style(0, 1, hidden);
+    assert_eq!(app.wb.display_cell(0, 0, 1), "");
+    app.merge_contents();
+    assert!(app.status.contains("保留原始内容"));
+    assert!(app.editor.merge_pending.is_none());
+    assert!(app.wb.sheet(0).merges.is_empty());
+    assert_eq!(app.wb.sheet(0).value(0, 1), Value::Text("乙".into()));
+
+    style.format = r#"0;0;0;"前缀"@"#.into();
+    let formatted = app.wb.styles.intern(style);
+    app.wb.sheet_mut(0).set_style(0, 1, formatted);
+    assert_eq!(app.wb.display_cell(0, 0, 1), "前缀乙");
+    app.merge_contents();
+    assert!(app.editor.merge_pending.as_ref().is_some_and(|p| p.kind == MergeKind::JoinText));
+    assert_eq!(app.wb.sheet(0).value(0, 1), Value::Text("乙".into()));
+}
+
+#[test]
+fn join_display_text_requires_live_consent_for_formulas_and_numbers() {
+    use small_dialogs::workspace_info::MergeConfirmChoice::{Cancel, JoinText};
+    let env = crate::test_env::TestEnv::new("join-display-text");
+    let mut app = app();
+    let ctx = egui::Context::default();
+    app.sel = (0, 0);
+    app.sel_end = (0, 1);
+    let original = Cell { value: Value::Number(3.), formula: Some("=1+2".into()) };
+    app.wb.sheet_mut(0).set(0, 0, original.clone());
+    app.wb.sheet_mut(0).set(0, 1, number(4.));
+    let depth = app.undo.depth();
+    let generation = app.doc_gen;
+    app.ribbon_action("MergeContents", &ctx);
+    assert!(app.editor.merge_pending.as_ref().is_some_and(|p| p.kind == MergeKind::JoinText));
+    assert!(app.wb.sheet(0).merges.is_empty());
+    assert!(!app.resolve_merge_pending(Cancel));
+    assert_eq!(app.undo.depth(), depth);
+    assert_eq!(app.doc_gen, generation);
+    app.merge_contents();
+    app.wb.sheet_mut(0).set(0, 1, number(5.));
+    assert!(!app.resolve_merge_pending(JoinText));
+    assert_eq!(app.wb.sheet(0).get(0, 0).unwrap().as_ref(), &original);
+    app.merge_contents();
+    assert!(app.resolve_merge_pending(JoinText));
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Text("3 5".into()));
+    assert!(app.wb.sheet(0).value(0, 1).is_empty());
+    let path = env.path("joined.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+    let back = sheetcore::xlsx::load(&path).unwrap();
+    assert_eq!(back.sheet(0).value(0, 0), Value::Text("3 5".into()));
+    assert!(back.sheet(0).get(0, 0).unwrap().formula.is_none());
+    assert_eq!(back.sheet(0).merges, vec![(0, 0, 0, 1)]);
+
+    // Repeat must ask again, even with just one populated input at the anchor.
+    app.sel = (1, 0);
+    app.sel_end = (1, 1);
+    app.wb.sheet_mut(0).set(1, 0, number(7.));
+    app.repeat_last_action(&ctx);
+    assert!(app.editor.merge_pending.as_ref().is_some_and(|p| p.kind == MergeKind::JoinText));
+    assert!(!app.resolve_merge_pending(Cancel));
+    assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(7.));
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).get(0, 0).unwrap().formula, original.formula);
+    assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(5.));
+    app.sel = (0, 0);
+    app.sel_end = (0, 1);
+    app.wb.sheet_mut(0).set(0, 0, text(&"甲".repeat(32_767)));
+    app.wb.sheet_mut(0).set(0, 1, text("乙"));
+    app.merge_contents();
+    assert!(app.status.contains("长度上限"));
+    assert!(app.wb.sheet(0).merges.is_empty());
+    assert_eq!(app.wb.sheet(0).value(0, 1), Value::Text("乙".into()));
+}
+
 /// UI-27.1：合并先提示丢内容；取消不动；确认后只保留锚点、可撤销/重做并保存。
 #[test]
 fn merge_warns_cancel_keeps_data_and_confirm_is_undoable() {

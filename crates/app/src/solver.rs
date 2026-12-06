@@ -732,7 +732,7 @@ impl SheetApp {
                 if let Some(sol) = &d.preview {
                     egui::Frame::NONE
                         .fill(pal.header_bg)
-                        .stroke(egui::Stroke::new(1.0, pal.card_border))
+                        .stroke(egui::Stroke::new(1.0_f32, pal.card_border))
                         .corner_radius(6.0)
                         .inner_margin(egui::Margin::symmetric(10, 8))
                         .show(ui, |ui| {

@@ -5983,6 +5983,9 @@ impl Net {
     /// 广播工作表高频非单元格元数据变更（列宽/行高/隐藏/冻结/批注/超链接/筛选/工作表标签）。
     /// 返回 `true` 表示载荷合法并已提交发送队列；超限或非法载荷返回 `false`（调用方不得误标为已同步）。
     pub fn broadcast_sheet_meta(&self, sheet: usize, kind: sheetcore::sync::SheetMetaKind) -> bool {
+        if !self.hosting && matches!(kind, sheetcore::sync::SheetMetaKind::SheetTab(_)) {
+            return false;
+        }
         if matches!(kind, sheetcore::sync::SheetMetaKind::TableFilter { .. }) {
             if !self.supports_table_filters() || !self.is_live() || !kind.valid(sheet)
                 || !serde_json::to_vec(&kind).is_ok_and(|bytes| bytes.len() < MAX_PLAIN_LINE - 1024)
@@ -7196,19 +7199,13 @@ fn host_initialized(
                     let mut reader = reader;
                     loop {
                         let allow_binary = hello_site.is_some();
-                        if !allow_binary {
-                            let Some(rem) =
-                                preauth_deadline.checked_duration_since(std::time::Instant::now())
-                            else {
-                                break;
-                            };
-                            if rem.is_zero() {
-                                break;
-                            }
-                            let _ = stream.set_read_timeout(Some(rem));
-                        }
-                        let limit = if allow_binary { MAX_LINE } else { MAX_PREAUTH_LINE };
-                        let Ok(Some(frame)) = read_wire_frame(&mut reader, limit, allow_binary) else { break };
+                        let frame = if allow_binary {
+                            read_wire_frame(&mut reader, MAX_LINE, true)
+                        } else {
+                            let mut timed = crate::read_deadline::DeadlineReader::new(&mut reader, preauth_deadline);
+                            read_wire_frame(&mut timed, MAX_PREAUTH_LINE, false)
+                        };
+                        let Ok(Some(frame)) = frame else { break };
                         let mut raw_json_line: Option<String> = None;
                         let decoded_msg: Option<Msg> = match frame {
                             WireFrame::Text(line) => match sess.open(&line) {
@@ -7264,6 +7261,15 @@ fn host_initialized(
                         }
                         // A connection can introduce itself once. No workbook frames precede Hello.
                         if matches!(msg, Msg::Hello { .. }) != hello_site.is_none() {
+                            break;
+                        }
+                        // Fail before touching the comment map, ACKs, watermark or any shared grid.
+                        // Denied terminates optimistic writes, including pending sort/flush waiters.
+                        if hello_site.is_some()
+                            && let Err(reason) = msg.validate_guest_write(host_max_clock.load(Ordering::Acquire))
+                        {
+                            let denial = Msg::Denied { reason: reason.into() };
+                            let _ = tx.send(serde_json::to_string(&denial).unwrap());
                             break;
                         }
                         match msg {
@@ -11096,6 +11102,17 @@ pub(crate) use tests::host_for_test;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn preauth_deadline_covers_every_fragment_of_hello() {
+        let _env = crate::test_env::TestEnv::new("slow-hello");
+        let (mut reader, deadline, writer) = crate::read_deadline::slow_line();
+        let mut timed = crate::read_deadline::DeadlineReader::new(&mut reader, deadline);
+        let result = super::read_wire_frame(&mut timed, super::MAX_PREAUTH_LINE, false);
+        writer.join().unwrap();
+        assert!(matches!(result, Err(e) if matches!(e.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)));
+    }
+
     use super::*;
     use sheetcore::sync::ValueWire;
 
@@ -11857,6 +11874,73 @@ mod integrity_tests {
     use super::tests::{op,wait_for};
 
     #[test]
+    fn guest_sheet_tab_delete_is_denied_before_relay_or_metadata_mutation() {
+        use sheetcore::sync::{SheetMetaKind, SheetTabSync};
+        let _env = crate::test_env::TestEnv::new("guest_tab_guard");
+        let (host, port) = host_for_test(1, "Host", "doc", "pw");
+        let addr = format!("127.0.0.1:{port}");
+        let guest = join(2, "Guest".into(), "doc".into(), &addr, "pw".into()).unwrap();
+        let observer = join(3, "Observer".into(), "doc".into(), &addr, "pw".into()).unwrap();
+        for client in [&guest, &observer] {
+            assert!(wait_for(client, 5, |e| matches!(e, NetEvent::SnapshotDone)));
+        }
+        assert!(host.broadcast_sheet_meta(1, SheetMetaKind::Note {
+            row: 2, col: 3, author: "Host".into(), text: Some("keep".into()),
+        }));
+        let before = host.current_watermark_cursor();
+        let kind = SheetMetaKind::SheetTab(SheetTabSync::Delete { index: 0 });
+        assert!(!guest.broadcast_sheet_meta(0, kind.clone()));
+        // Bypass the sender's UI/API guard and exercise the authenticated receive path.
+        guest.cmd.send(Cmd::BroadcastMsg(Msg::SheetMetaOp { site: 2, sheet: 0, ts: 0, kind })).unwrap();
+        assert!(wait_for(&guest, 5, |e| matches!(e, NetEvent::Denied(reason) if reason.contains("工作表标签"))));
+        assert_eq!(guest.write_deny_count(), 1);
+        for client in [&host, &observer] {
+            assert!(wait_for(client, 5, |e| {
+                assert!(!matches!(e, NetEvent::SheetMeta { kind: SheetMetaKind::SheetTab(_), .. }));
+                matches!(e, NetEvent::PeerLeft(2))
+            }));
+        }
+        assert_eq!(host.current_watermark_cursor(), before);
+        assert_eq!(lock_unpoison(host.host_meta_log.as_ref().unwrap()).len(), 1);
+        assert!(lock_unpoison(host.host_threads.as_ref().unwrap()).contains_key(&(1, 2, 3)));
+    }
+
+    #[test]
+    fn guest_clock_jump_is_denied_before_ack_commit_and_snapshot() {
+        use sheetcore::sync::{MAX_LOGICAL_TS, SortPermutation};
+        let _env = crate::test_env::TestEnv::new("guest_clock_guard");
+        let (host, port) = host_for_test(1, "Host", "doc", "pw");
+        let addr = format!("127.0.0.1:{port}");
+        let before = host.current_watermark_cursor();
+        for (site, msg) in [
+            (2, Msg::Op(op(0, 1., MAX_LOGICAL_TS, 2))),
+            (3, Msg::Ops { ops: vec![op(1, 2., 2, 3), op(2, 3., 1 << 40, 3)] }),
+            (4, Msg::SortPermutation(SortPermutation {
+                structural_revision: 0, sheet: 0, name: "Sheet1".into(), region: (0, 0, 1, 0),
+                horizontal: false, order: vec![1, 0], first_ts: MAX_LOGICAL_TS - 1, site: 4, digest: [0; 32],
+            })),
+        ] {
+            let guest = join(site, "Guest".into(), "doc".into(), &addr, "pw".into()).unwrap();
+            assert!(wait_for(&guest, 5, |e| matches!(e, NetEvent::SnapshotDone)));
+            guest.cmd.send(Cmd::BroadcastMsg(msg)).unwrap();
+            assert!(wait_for(&guest, 5, |e| matches!(e, NetEvent::Denied(reason) if reason.contains("时间戳"))));
+            assert_eq!(host.current_watermark_cursor(), before);
+            assert_eq!(host.host_max_clock.as_ref().unwrap().load(Ordering::Acquire), 1);
+            assert!(!lock_unpoison(host.host_acked_ts.as_ref().unwrap()).contains_key(&site));
+            assert_eq!(lock_unpoison(host.state.as_ref().unwrap()).len(), 0);
+        }
+        let healthy = join(5, "Healthy".into(), "doc".into(), &addr, "pw".into()).unwrap();
+        assert!(wait_for(&healthy, 5, |e| matches!(e, NetEvent::Welcome { clock: 1, .. })));
+        assert!(wait_for(&healthy, 5, |e| matches!(e, NetEvent::SnapshotDone)));
+        healthy.broadcast_op(op(3, 42., 2, 5));
+        assert!(wait_for(&host, 5, |e| match e {
+            NetEvent::Ops(ops) => { assert_eq!(ops.as_slice(), [op(3, 42., 2, 5)]); true }
+            NetEvent::Sorted(_) => panic!("rejected sort entered host state"),
+            _ => false,
+        }));
+    }
+
+    #[test]
     fn guest_insert_seeds_late_join_with_local_and_cross_sheet_formula_references() {
         let _env = crate::test_env::TestEnv::new("structural_formula_snapshot");
         let (host,port) = host_for_test(1,"H","doc","pw");
@@ -12445,26 +12529,30 @@ mod integrity_tests {
         // Drop Guest's TCP socket transiently while Host writes a new cell.
         guest.disconnect_socket_for_test();
         assert!(wait_event(&guest, 5000, |e| matches!(e, NetEvent::Disconnected(_))).is_some());
+        let high_clock = 1_u64 << 40;
         host.broadcast_op(sheetcore::sync::Op {
             sheet: 0,
             row: 5,
             col: 3,
             value: sheetcore::sync::ValueWire::Number(9876.0),
             formula: None,
-            ts: 5000,
+            ts: high_clock,
             site: 1,
         });
 
         // Guest reconnects automatically using its recorded watermark -> delta_sync == true!
         let second_welcome = wait_event(&guest, 8000, |e| matches!(e, NetEvent::Welcome { .. }));
         assert!(
-            matches!(second_welcome, Some(NetEvent::Welcome { delta_sync: true, .. })),
+            matches!(second_welcome, Some(NetEvent::Welcome { delta_sync: true, clock, .. }) if clock == high_clock),
             "transient reconnect must resume incrementally via watermark: {second_welcome:?}"
         );
         let delta_op = wait_event(&guest, 5000, |e| {
             matches!(e, NetEvent::Ops(ops) if ops.iter().any(|o| o.row == 5 && o.col == 3 && o.value == sheetcore::sync::ValueWire::Number(9876.0)))
         });
         assert!(delta_op.is_some(), "missed incremental op during transient disconnect");
+        assert!(wait_for(&guest, 5, |e| matches!(e, NetEvent::SnapshotDone)));
+        guest.broadcast_op(op(6, 22., high_clock + 1, 2));
+        assert!(wait_for(&host, 5, |e| matches!(e, NetEvent::Ops(ops) if ops.iter().any(|o| o.ts == high_clock + 1))));
     }
 
     #[test]

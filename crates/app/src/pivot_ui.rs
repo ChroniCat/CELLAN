@@ -4151,7 +4151,7 @@ impl SheetApp {
                                         (None, Some(&next)) => next - 10.0,
                                         (None, None) => rect.top() + 22.0,
                                     }.clamp(rect.top() + 19.0, rect.bottom() - 4.0);
-                                    ui.painter().hline((rect.left() + 5.0)..=(rect.right() - 5.0), y, Stroke::new(2.0, pal.accent));
+                                    ui.painter().hline((rect.left() + 5.0)..=(rect.right() - 5.0), y, Stroke::new(2.0_f32, pal.accent));
                                     Some((zone, at))
                                 });
                                 if ctx.input(|i| i.pointer.primary_released()) {
@@ -4235,7 +4235,7 @@ impl SheetApp {
                                             r,
                                             3.0,
                                             Stroke::new(
-                                                if active { 2.0 } else { 1.0 },
+                                                if active { 2.0 } else { 1.0_f32 },
                                                 if active { pal.accent } else { pal.card_border },
                                             ),
                                             egui::StrokeKind::Inside,
@@ -4357,7 +4357,7 @@ impl SheetApp {
         let pal = theme::palette();
         egui::Frame::NONE
             .fill(pal.page_bg)
-            .stroke(Stroke::new(1.0, pal.card_border))
+            .stroke(Stroke::new(1.0_f32, pal.card_border))
             .corner_radius(5.0)
             .inner_margin(egui::Margin::same(6))
             .show(ui, |ui| {
@@ -4954,11 +4954,11 @@ impl SheetApp {
         let hovered = is_dragging && pointer_pos.is_some_and(|p| rect.contains(p));
         let fill = if hovered { pal.accent_tint } else { pal.page_bg };
         let stroke = if hovered {
-            Stroke::new(1.8, pal.accent)
+            Stroke::new(1.8_f32, pal.accent)
         } else if is_dragging {
-            Stroke::new(1.2, pal.accent.gamma_multiply(0.55))
+            Stroke::new(1.2_f32, pal.accent.gamma_multiply(0.55))
         } else {
-            Stroke::new(1.0, pal.card_border)
+            Stroke::new(1.0_f32, pal.card_border)
         };
         ui.painter().rect(rect, 5.0, fill, stroke, egui::StrokeKind::Inside);
 
@@ -6936,7 +6936,7 @@ impl SheetApp {
                         zrect.shrink(1.0),
                         3.0,
                         fill,
-                        Stroke::new(if hovered { 1.8 } else { 1.0 }, stroke_col),
+                        Stroke::new(if hovered { 1.8 } else { 1.0_f32 }, stroke_col),
                         egui::StrokeKind::Inside,
                     );
                     p_clip.text(
@@ -7001,7 +7001,7 @@ impl SheetApp {
                         .show(ui.ctx(), |ui| {
                             egui::Frame::popup(ui.style())
                                 .fill(pal.card_bg)
-                                .stroke(Stroke::new(1.0, pal.card_border))
+                                .stroke(Stroke::new(1.0_f32, pal.card_border))
                                 .inner_margin(egui::Margin::symmetric(8, 5))
                                 .show(ui, |ui| {
                                     ui.label(egui::RichText::new(tip).size(11.0).color(pal.text));
@@ -9611,8 +9611,15 @@ mod tests {
         assert!(app.clipboard.clip.is_none(), "透视表区域禁止剪切");
         app.sel = (p_rect.0, p_rect.1);
         app.sel_end = (p_rect.0, p_rect.1 + 1);
-        app.toggle_merge(true);
-        assert!(app.wb.sheet(0).merges.is_empty(), "透视表区域禁止合并单元格");
+        let before = (app.doc_gen, app.undo.depth(), app.wb.sheet(0).cell_revision());
+        for action in ["MergeCells", "MergeAcross", "MergeContents"] {
+            app.status.clear();
+            app.ribbon_action(action, &ctx);
+            assert!(app.status.contains("数据透视表"), "{action}: {}", app.status);
+            assert!(app.wb.sheet(0).merges.is_empty(), "{action}");
+            assert!(app.editor.merge_pending.is_none(), "{action}");
+            assert_eq!((app.doc_gen, app.undo.depth(), app.wb.sheet(0).cell_revision()), before, "{action}");
+        }
         app.sort_region(p_rect, p_rect.1, true);
         assert!(app.status.contains("透视排序"));
         app.sel = (p_rect.0 + 1, p_rect.1);

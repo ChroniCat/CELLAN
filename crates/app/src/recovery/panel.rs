@@ -800,7 +800,7 @@ impl SheetApp {
                                         egui::Frame::NONE
                                             .fill(pal.card_bg)
                                             .stroke(Stroke::new(
-                                                if needs_pw { 1.25 } else { 1.0 },
+                                                if needs_pw { 1.25 } else { 1.0_f32 },
                                                 if needs_pw {
                                                     pal.warn_border()
                                                 } else {

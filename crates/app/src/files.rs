@@ -944,7 +944,7 @@ fn fluent_input_28(ui: &mut egui::Ui, buf: &mut String, hint: &str, width: f32) 
     let border = if focused {
         Stroke::new(crate::tokens::stroke::FOCUS, pal.accent)
     } else {
-        Stroke::new(1.0, ui_kit::lerp_color(pal.card_border, pal.text_muted, hov_t))
+        Stroke::new(1.0_f32, ui_kit::lerp_color(pal.card_border, pal.text_muted, hov_t))
     };
     ui.painter().set(
         shape,
@@ -960,7 +960,7 @@ fn fluent_input_28(ui: &mut egui::Ui, buf: &mut String, hint: &str, width: f32) 
 }
 
 fn chevron(p: &egui::Painter, c: Pos2, open: bool, color: Color32) {
-    let st = Stroke::new(1.15, color);
+    let st = Stroke::new(1.15_f32, color);
     if open {
         p.line_segment([c + Vec2::new(-2.8, -1.5), c + Vec2::new(0.0, 1.5)], st);
         p.line_segment([c + Vec2::new(0.0, 1.5), c + Vec2::new(2.8, -1.5)], st);
@@ -978,7 +978,7 @@ fn folder_icon(p: &egui::Painter, c: Pos2) {
     p.rect_stroke(
         body,
         2.0,
-        Stroke::new(1.0, Color32::from_rgb(198, 148, 58)),
+        Stroke::new(1.0_f32, Color32::from_rgb(198, 148, 58)),
         egui::StrokeKind::Inside,
     );
 }

@@ -1181,14 +1181,14 @@ impl SheetApp {
                             ui.painter().rect_stroke(
                                 r,
                                 2.0,
-                                egui::Stroke::new(1.0, theme::palette().card_border),
+                                egui::Stroke::new(1.0_f32, theme::palette().card_border),
                                 egui::StrokeKind::Inside,
                             );
                             if *cur == Some(c) {
                                 ui.painter().rect_stroke(
                                     r.expand(1.0),
                                     2.0,
-                                    egui::Stroke::new(2.0, theme::palette().accent),
+                                    egui::Stroke::new(2.0_f32, theme::palette().accent),
                                     egui::StrokeKind::Inside,
                                 );
                             }

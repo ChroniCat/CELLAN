@@ -176,7 +176,7 @@ impl SheetApp {
                                     ui.allocate_exact_size(Vec2::new(61., 19.), Sense::click());
                                 let selected = self.dialogs.format.fmt_border_style == style;
                                 let surface = if selected {
-                                    ui.painter().rect(r, 3.0, pal.accent_tint, Stroke::new(1.0, pal.accent), egui::StrokeKind::Inside);
+                                    ui.painter().rect(r, 3.0, pal.accent_tint, Stroke::new(1.0_f32, pal.accent), egui::StrokeKind::Inside);
                                     pal.accent_tint
                                 } else if response.hovered() {
                                     ui.painter().rect_filled(r, 3.0, pal.hover);
@@ -298,7 +298,7 @@ impl SheetApp {
                         outer,
                         1.,
                         Color32::WHITE,
-                        Stroke::new(1., Color32::LIGHT_GRAY),
+                        Stroke::new(1_f32, Color32::LIGHT_GRAY),
                         egui::StrokeKind::Inside,
                     );
                     let cell = outer.shrink(7.);

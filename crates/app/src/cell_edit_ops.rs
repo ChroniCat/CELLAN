@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::app_state::FormatDialogState;
 use crate::{
-    FmtMixed, FmtState, FmtTouched, FormatPainter, MergePending, RepeatAction, protected_axis,
+    FmtMixed, FmtState, FmtTouched, FormatPainter, MergeKind, MergePending, RepeatAction, protected_axis,
 };
 
 /// 单元格样式 / 合并 / 格式刷操作所需的最小可变状态视图。
@@ -1363,6 +1363,20 @@ pub(crate) fn outer_border(host: &mut impl CellStyleHost, style: u8, color: [u8;
 // 4. 合并 / 取消合并 / 跨越合并 / 合并内容 / 拆分并填充
 // ============================================================================
 
+fn merge_overlaps_pivot(
+    host: &mut impl CellStyleHost,
+    sheet: usize,
+    rect: (u32, u32, u32, u32),
+) -> bool {
+    if !host.rect_overlaps_any_pivot(sheet, rect) {
+        return false;
+    }
+    let ctx = host.ctx_mut();
+    *ctx.merge_pending = None;
+    *ctx.status = "不能在数据透视表区域合并单元格".into();
+    true
+}
+
 pub(crate) fn toggle_merge(host: &mut impl CellStyleHost, on: bool) {
     if host.edit_blocked() {
         return;
@@ -1481,8 +1495,7 @@ pub(crate) fn toggle_merge(host: &mut impl CellStyleHost, on: bool) {
         return;
     }
     let si = host.ctx_mut().sheet_idx;
-    if host.rect_overlaps_any_pivot(si, (r1, c1, r2, c2)) {
-        *host.ctx_mut().status = "不能在数据透视表区域合并单元格".into();
+    if merge_overlaps_pivot(host, si, (r1, c1, r2, c2)) {
         return;
     }
     let area = (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64;
@@ -1531,7 +1544,7 @@ pub(crate) fn toggle_merge(host: &mut impl CellStyleHost, on: bool) {
             let confirmed = loss > 0
                 && ctx.merge_pending.as_ref().is_some_and(|p| {
                     p.confirmed
-                        && !p.across
+                        && p.kind == MergeKind::Standard
                         && p.wb_epoch == ctx.wb_epoch
                         && p.doc_gen == *ctx.doc_gen
                         && p.sheet == si
@@ -1554,7 +1567,7 @@ pub(crate) fn toggle_merge(host: &mut impl CellStyleHost, on: bool) {
                     anchor,
                     anchor_display: shown.clone(),
                     removed: removed_cells,
-                    across: false,
+                    kind: MergeKind::Standard,
                     confirmed: false,
                 });
                 *ctx.status = format!(
@@ -1579,33 +1592,8 @@ pub(crate) fn toggle_merge(host: &mut impl CellStyleHost, on: bool) {
                             },
                         );
                     }
-                    // 合并区内非左上角若有批注：若锚点无批注则自动迁移至锚点，否则清理非锚点幽灵批注
-                    let anchor_key = sheetcore::model::CellRef::new(r1, c1);
-                    let mut non_anchor_keys: Vec<sheetcore::model::CellRef> = sheet
-                        .notes
-                        .keys()
-                        .copied()
-                        .filter(|k| {
-                            k.row >= r1
-                                && k.row <= r2
-                                && k.col >= c1
-                                && k.col <= c2
-                                && *k != anchor_key
-                        })
-                        .collect();
-                    if !non_anchor_keys.is_empty() {
-                        non_anchor_keys.sort_by_key(|k| (k.row, k.col));
-                        for nk in non_anchor_keys {
-                            if let Some(mut note) = sheet.notes.remove(&nk) {
-                                if !sheet.notes.contains_key(&anchor_key) {
-                                    note.r = r1;
-                                    note.c = c1;
-                                    sheet.notes.insert(anchor_key, note);
-                                }
-                                sheet.notes_dirty = true;
-                            }
-                        }
-                    }
+                    // Merge geometry never changes note or thread ownership. Keeping
+                    // original coordinates also makes unmerge, undo and peers agree.
                     sheet.merge_range(r1, c1, r2, c2);
                 }
                 let after_merges = ctx.wb.sheet(si).merges.clone();
@@ -1689,6 +1677,9 @@ pub(crate) fn merge_across(host: &mut impl CellStyleHost) {
         return;
     }
     let si = host.ctx_mut().sheet_idx;
+    if merge_overlaps_pivot(host, si, (r1, c1, r2, c2)) {
+        return;
+    }
     let keys = sheetcore::undo::rect_keys(r1, c1, r2, c2);
     if !host.write_preflight_on_op(si, &keys, "跨越合并", None) {
         return;
@@ -1719,7 +1710,7 @@ pub(crate) fn merge_across(host: &mut impl CellStyleHost) {
         let confirmed = loss > 0
             && ctx.merge_pending.as_ref().is_some_and(|p| {
                 p.confirmed
-                    && p.across
+                    && p.kind == MergeKind::Across
                     && p.wb_epoch == ctx.wb_epoch
                     && p.doc_gen == *ctx.doc_gen
                     && p.sheet == si
@@ -1742,7 +1733,7 @@ pub(crate) fn merge_across(host: &mut impl CellStyleHost) {
                 anchor,
                 anchor_display: shown,
                 removed: removed_cells,
-                across: true,
+                kind: MergeKind::Across,
                 confirmed: false,
             });
             *ctx.status = format!(
@@ -1842,9 +1833,9 @@ pub(crate) fn merge_pending_is_live(host: &mut impl CellStyleHost) -> bool {
     }
     let mut live_removed = Vec::new();
     for r in r1..=r2 {
-        let start_c = if p.across { c1 + 1 } else { c1 };
+        let start_c = if p.kind == MergeKind::Across { c1 + 1 } else { c1 };
         for c in start_c..=c2 {
-            if !p.across && r == r1 && c == c1 {
+            if r == r1 && c == c1 {
                 continue;
             }
             if let Some(cell) = sh.get(r, c)
@@ -1873,7 +1864,9 @@ pub(crate) fn resolve_merge_pending(
             false
         }
         MergeConfirmChoice::ConfirmDiscard => {
-            if !merge_pending_is_live(host) {
+            if host.ctx_mut().merge_pending.as_ref().is_some_and(|p| p.kind == MergeKind::JoinText)
+                || !merge_pending_is_live(host)
+            {
                 let ctx = host.ctx_mut();
                 *ctx.merge_pending = None;
                 *ctx.status = "选区或单元格内容已变化，已取消本次合并确认".into();
@@ -1883,7 +1876,7 @@ pub(crate) fn resolve_merge_pending(
                 let ctx = host.ctx_mut();
                 if let Some(p) = ctx.merge_pending.as_mut() {
                     p.confirmed = true;
-                    p.across
+                    p.kind == MergeKind::Across
                 } else {
                     return false;
                 }
@@ -1895,26 +1888,35 @@ pub(crate) fn resolve_merge_pending(
             }
             host.ctx_mut().merge_pending.is_none()
         }
-        MergeConfirmChoice::KeepAllContents => {
+        MergeConfirmChoice::JoinText => {
             let across = host
                 .ctx_mut()
                 .merge_pending
                 .as_ref()
-                .is_some_and(|p| p.across);
+                .is_some_and(|p| p.kind == MergeKind::Across);
             if across || !merge_pending_is_live(host) {
                 let ctx = host.ctx_mut();
                 *ctx.merge_pending = None;
                 *ctx.status = "选区或单元格内容已变化，已取消本次合并确认".into();
                 return false;
             }
+            let ctx = host.ctx_mut();
+            let before = *ctx.doc_gen;
+            let Some(pending) = ctx.merge_pending.as_mut() else { return false };
+            pending.kind = MergeKind::JoinText;
+            pending.confirmed = true;
             merge_contents(host);
-            true
+            *host.ctx_mut().doc_gen != before
         }
     }
 }
 
 /// 合并内容（WPS 特性）：按行优先拼接选区内所有非空单元格文本到左上角，再合并为单个单元格。
 pub(crate) fn merge_contents(host: &mut impl CellStyleHost) {
+    // Consume the verified dialog choice once, including on preflight failure.
+    // A direct ribbon command or F4 cannot reuse a previous confirmation.
+    let confirmed = host.ctx_mut().merge_pending.take()
+        .is_some_and(|p| p.kind == MergeKind::JoinText && p.confirmed);
     if host.edit_blocked() {
         return;
     }
@@ -1929,35 +1931,64 @@ pub(crate) fn merge_contents(host: &mut impl CellStyleHost) {
         return;
     }
     let si = host.ctx_mut().sheet_idx;
+    if merge_overlaps_pivot(host, si, (r1, c1, r2, c2)) {
+        return;
+    }
     let keys = sheetcore::undo::rect_keys(r1, c1, r2, c2);
     if !host.write_preflight_on_op(si, &keys, "合并内容", None) {
         return;
     }
     let (before_merges, after_merges, deltas, changed_cells, focus) = {
         let ctx = host.ctx_mut();
-        *ctx.merge_pending = None;
-        let mut parts: Vec<String> = Vec::new();
-        {
-            let sh = ctx.wb.sheet(si);
-            for r in r1..=r2 {
-                for c in c1..=c2 {
-                    if let Some(cell) = sh.get(r, c) {
-                        if !cell.is_blank() {
-                            let st = ctx.wb.styles.get(sh.style_of(r, c));
-                            let s = sheetcore::style::format_value_in(
-                                ctx.wb.date_system,
-                                &cell.value,
-                                &st.format,
-                            );
-                            if !s.is_empty() {
-                                parts.push(s);
-                            }
-                        }
-                    }
-                }
+        let sh = ctx.wb.sheet(si);
+        let mut joined = String::new();
+        let mut units = 0usize;
+        let mut converts_inputs = false;
+        for &(r, c) in &keys {
+            let Some(cell) = sh.get(r, c) else { continue };
+            if cell.is_blank() {
+                continue;
             }
+            let display = ctx.wb.display_cell(si, r, c);
+            if display.is_empty() {
+                *ctx.status = "存在未显示内容的非空单元格，已取消拼接并保留原始内容".into();
+                return;
+            }
+            converts_inputs |= cell.formula.is_some()
+                || !matches!(&cell.value, sheetcore::Value::Text(raw) if raw.as_ref() == display);
+            units += display.encode_utf16().count() + usize::from(!joined.is_empty());
+            if units > 32_767 {
+                *ctx.status = "拼接结果超过单元格长度上限，已取消合并".into();
+                return;
+            }
+            if !joined.is_empty() {
+                joined.push(' ');
+            }
+            joined.push_str(&display);
         }
-        let joined = parts.join(" ");
+        // Direct ribbon and F4 actions have not passed through the discard dialog.
+        if converts_inputs && !confirmed {
+            let removed = keys.iter().copied()
+                .filter(|&pos| pos != (r1, c1))
+                .filter_map(|(r, c)| {
+                    let cell = sh.get(r, c)?;
+                    (!cell.is_blank()).then(|| (r, c, cell.into_owned()))
+                })
+                .collect();
+            *ctx.merge_pending = Some(MergePending {
+                wb_epoch: ctx.wb_epoch,
+                doc_gen: *ctx.doc_gen,
+                sheet: si,
+                rect: (r1, c1, r2, c2),
+                anchor: sh.get(r1, c1).map(|cell| cell.into_owned()).unwrap_or_default(),
+                anchor_display: ctx.wb.display_cell(si, r1, c1),
+                removed,
+                kind: MergeKind::JoinText,
+                confirmed: false,
+            });
+            *ctx.status = "拼接会把原始内容转为静态显示文本，请确认后继续".into();
+            return;
+        }
         let before_merges = ctx.wb.sheet(si).merges.clone();
         let deltas = sheetcore::undo::capture(ctx.wb.sheet(si), si, &keys);
         let mut changed_cells: Vec<(u32, u32)> = Vec::new();
@@ -2028,7 +2059,7 @@ pub(crate) fn merge_contents(host: &mut impl CellStyleHost) {
             host.fast_recalc_cells(&touched);
         }
         host.set_repeat_action(RepeatAction::MergeContents);
-        *host.ctx_mut().status = "已合并单元格并保留全部内容".into();
+        *host.ctx_mut().status = "已将显示文本拼接到左上角并合并单元格".into();
     }
 }
 
@@ -3437,7 +3468,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_confirm_dialog_actions_keep_all_cancel_and_across() {
+    fn merge_confirm_dialog_actions_join_text_cancel_and_across() {
         use crate::small_dialogs::workspace_info::MergeConfirmChoice;
 
         let mut host = MockCellStyleHost::new();
@@ -3455,22 +3486,22 @@ mod tests {
         assert!(host.wb.sheet(0).merges.is_empty());
         assert_eq!(host.wb.sheet(0).value(0, 1), Value::Text("成本".into()));
 
-        // 2. Trigger confirmation dialog and pick "保留全部内容并合并" -> calls merge_contents
+        // 2. Trigger confirmation dialog and pick "拼接显示文本并合并" -> calls merge_contents
         toggle_merge(&mut host, true);
         assert!(host.merge_pending.is_some());
-        assert!(resolve_merge_pending(&mut host, MergeConfirmChoice::KeepAllContents));
+        assert!(resolve_merge_pending(&mut host, MergeConfirmChoice::JoinText));
         assert!(host.merge_pending.is_none());
         assert_eq!(host.wb.sheet(0).merges, vec![(0, 0, 0, 1)]);
         assert_eq!(host.wb.sheet(0).value(0, 0), Value::Text("收入 成本".into()));
         assert!(host.wb.sheet(0).value(0, 1).is_empty());
 
-        // 3. Merge across with loss > 0 opens dialog, rejects KeepAllContents, executes on ConfirmDiscard
+        // 3. Merge across with loss > 0 opens dialog, rejects JoinText, executes on ConfirmDiscard
         host.wb.sheet_mut(0).set(2, 0, Cell { value: Value::Text("行1左".into()), formula: None });
         host.wb.sheet_mut(0).set(2, 1, Cell { value: Value::Text("行1右".into()), formula: None });
         host.sel = (2, 0);
         host.sel_end = (2, 1);
         merge_across(&mut host);
-        assert!(host.merge_pending.as_ref().is_some_and(|p| p.across));
+        assert!(host.merge_pending.as_ref().is_some_and(|p| p.kind == MergeKind::Across));
         assert!(resolve_merge_pending(&mut host, MergeConfirmChoice::ConfirmDiscard));
         assert!(host.merge_pending.is_none());
         assert!(host.wb.sheet(0).merges.contains(&(2, 0, 2, 1)));

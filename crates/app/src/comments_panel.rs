@@ -2091,7 +2091,7 @@ impl SheetApp {
                                         Stroke::new(crate::tokens::stroke::FOCUS, pal.accent)
                                     } else {
                                         Stroke::new(
-                                            1.0,
+                                            1.0_f32,
                                             ui_kit::lerp_color(
                                                 pal.card_border,
                                                 pal.text_muted,
@@ -2254,7 +2254,7 @@ impl SheetApp {
 
                     let card_resp = egui::Frame::NONE
                         .fill(card_bg)
-                        .stroke(Stroke::new(if is_selected { 1.4 } else { 1.0 }, card_border))
+                        .stroke(Stroke::new(if is_selected { 1.4 } else { 1.0_f32 }, card_border))
                         .corner_radius(8.0)
                         .shadow(ui_kit::card_shadow(pal, 4, 1))
                         .inner_margin(egui::Margin::symmetric(10, 8))

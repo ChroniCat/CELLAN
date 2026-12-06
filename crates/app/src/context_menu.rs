@@ -319,9 +319,9 @@ impl MenuPanel<'_> {
                     ui_kit::lerp_color(arrow_idle, pal.hover, arrow_hov)
                 };
                 let arrow_stroke = if arrow_open {
-                    Stroke::new(1.0, pal.accent)
+                    Stroke::new(1.0_f32, pal.accent)
                 } else if arrow_on || main_on {
-                    Stroke::new(1.0, pal.card_border)
+                    Stroke::new(1.0_f32, pal.card_border)
                 } else {
                     Stroke::NONE
                 };
@@ -346,7 +346,7 @@ impl MenuPanel<'_> {
                         Pos2::new(divider_x, r.center().y - 8.5),
                         Pos2::new(divider_x, r.center().y + 8.5),
                     ],
-                    Stroke::new(1.0, div_color),
+                    Stroke::new(1.0_f32, div_color),
                 );
                 if let Some(icon) = row.icon {
                     if row.enabled {
@@ -450,14 +450,14 @@ impl MenuPanel<'_> {
                     swatch,
                     2.0,
                     fill,
-                    Stroke::new(1.0, pal.text_muted),
+                    Stroke::new(1.0_f32, pal.text_muted),
                     egui::StrokeKind::Inside,
                 );
                 if row.swatch.is_none() {
                     let mark = swatch.shrink(2.0);
                     ui.painter().line_segment(
                         [mark.left_bottom(), mark.right_top()],
-                        Stroke::new(1.3, pal.text_weak),
+                        Stroke::new(1.3_f32, pal.text_weak),
                     );
                 }
             }

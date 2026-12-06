@@ -144,7 +144,7 @@ fn fmt_checked_pill(ui: &mut egui::Ui, checked: bool, label: &str, tip: &str) ->
     } else {
         pal.card_border
     };
-    ui.painter().rect(rect, 5.0, bg, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    ui.painter().rect(rect, 5.0, bg, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
     let ink = if !enabled {
         ui_kit::disabled_color(pal)
     } else if checked {
@@ -216,7 +216,7 @@ pub(crate) fn draw_currency_picker(
         btn_rect,
         4.0,
         bg,
-        Stroke::new(if was_open || btn_resp.has_focus() { 1.5 } else { 1.0 }, border),
+        Stroke::new(if was_open || btn_resp.has_focus() { 1.5 } else { 1.0_f32 }, border),
         egui::StrokeKind::Inside,
     );
     let label_text = cur_spec.short_label(mode);
@@ -516,7 +516,7 @@ impl SheetApp {
                                 fr,
                                 4.0,
                                 ui_kit::lerp_color(pal.grid_bg, pal.hover, f_hov),
-                                Stroke::new(1.0, if pop_mode == 1 { pal.accent } else { pal.card_border }),
+                                Stroke::new(1.0_f32, if pop_mode == 1 { pal.accent } else { pal.card_border }),
                                 egui::StrokeKind::Inside,
                             );
                             let font_label = Rect::from_min_max(
@@ -541,7 +541,7 @@ impl SheetApp {
                                 sr,
                                 4.0,
                                 ui_kit::lerp_color(pal.grid_bg, pal.hover, s_hov),
-                                Stroke::new(1.0, if pop_mode == 2 { pal.accent } else { pal.card_border }),
+                                Stroke::new(1.0_f32, if pop_mode == 2 { pal.accent } else { pal.card_border }),
                                 egui::StrokeKind::Inside,
                             );
                             ui.painter().text(
@@ -724,7 +724,7 @@ impl SheetApp {
                     r,
                     5.0,
                     ui_kit::lerp_color(pal.page_bg, pal.card_bg, hov),
-                    Stroke::new(1.0, if is_open { pal.accent } else { ui_kit::lerp_color(pal.card_border, pal.text_muted, hov) }),
+                    Stroke::new(1.0_f32, if is_open { pal.accent } else { ui_kit::lerp_color(pal.card_border, pal.text_muted, hov) }),
                     egui::StrokeKind::Inside,
                 );
                 ui.painter().text(
@@ -848,7 +848,7 @@ impl SheetApp {
                     r,
                     5.0,
                     ui_kit::lerp_color(pal.page_bg, pal.card_bg, hov),
-                    Stroke::new(1.0, if is_open { pal.accent } else { ui_kit::lerp_color(pal.card_border, pal.text_muted, hov) }),
+                    Stroke::new(1.0_f32, if is_open { pal.accent } else { ui_kit::lerp_color(pal.card_border, pal.text_muted, hov) }),
                     egui::StrokeKind::Inside,
                 );
                 ui.painter().text(
@@ -985,7 +985,7 @@ impl SheetApp {
                             // 左栏：12 个分类列表
                             egui::Frame::NONE
                                 .fill(pal.page_bg)
-                                .stroke(Stroke::new(1.0, pal.card_border))
+                                .stroke(Stroke::new(1.0_f32, pal.card_border))
                                 .corner_radius(6.0)
                                 .inner_margin(egui::Margin::same(6))
                                 .show(ui, |ui| {
@@ -1031,7 +1031,7 @@ impl SheetApp {
                                 let sample_box = |ui: &mut egui::Ui, preview: &str| {
                                     egui::Frame::NONE
                                         .fill(pal.header_bg)
-                                        .stroke(Stroke::new(1.0, pal.card_border))
+                                        .stroke(Stroke::new(1.0_f32, pal.card_border))
                                         .corner_radius(6.0)
                                         .inner_margin(egui::Margin::symmetric(10, 8))
                                         .show(ui, |ui| {
@@ -1246,7 +1246,7 @@ impl SheetApp {
                                 ui.add_space(6.0);
                                 egui::Frame::NONE
                                     .fill(pal.surface_subtle())
-                                    .stroke(Stroke::new(1.0, pal.card_border))
+                                    .stroke(Stroke::new(1.0_f32, pal.card_border))
                                     .corner_radius(6.0)
                                     .inner_margin(egui::Margin::symmetric(10, 8))
                                     .show(ui, |ui| {
@@ -1433,7 +1433,7 @@ impl SheetApp {
                                     let selected = !color_mixed && self.dialogs.format.fmt_state.color == rgb;
                                     let border = if selected || resp.has_focus() { pal.accent }
                                         else if resp.hovered() { pal.text_weak } else { pal.card_border };
-                                    ui.painter().rect_stroke(r, 4.0, Stroke::new(if selected { 2.0 } else { 1.0 }, border), egui::StrokeKind::Inside);
+                                    ui.painter().rect_stroke(r, 4.0, Stroke::new(if selected { 2.0 } else { 1.0_f32 }, border), egui::StrokeKind::Inside);
                                     ui.painter().rect_filled(r.shrink(3.0), 2.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
                                     ui_kit::a11y_name(&resp, label, ui.is_enabled(), Some(selected));
                                     let resp = resp.on_hover_text(label);
@@ -1484,7 +1484,7 @@ impl SheetApp {
                         };
                         egui::Frame::NONE
                             .fill(pal.header_bg)
-                            .stroke(Stroke::new(1.0, pal.card_border))
+                            .stroke(Stroke::new(1.0_f32, pal.card_border))
                             .corner_radius(6.0)
                             .inner_margin(egui::Margin::symmetric(12, 10))
                             .show(ui, |ui| {

@@ -46,7 +46,7 @@ impl SheetApp {
             let clip = r.intersect(grid_body_clip);
             let pt = painter.with_clip_rect(clip);
             let fill_c = tb.fill.map(|f| Color32::from_rgb(f[0], f[1], f[2]));
-            let line_s = tb.line.map(|l| Stroke::new(1.25, Color32::from_rgb(l[0], l[1], l[2])));
+            let line_s = tb.line.map(|l| Stroke::new(1.25_f32, Color32::from_rgb(l[0], l[1], l[2])));
             match tb.kind {
                 sheetcore::textbox::ShapeKind::TextBox | sheetcore::textbox::ShapeKind::Rect => {
                     if let Some(fc) = fill_c {
@@ -66,7 +66,7 @@ impl SheetApp {
                     }
                 }
                 sheetcore::textbox::ShapeKind::Line => {
-                    let st = line_s.unwrap_or_else(|| Stroke::new(2.0, grid_pal.info_fg));
+                    let st = line_s.unwrap_or_else(|| Stroke::new(2.0_f32, grid_pal.info_fg));
                     pt.line_segment([egui::pos2(r.left() + 2.0, r.center().y), egui::pos2(r.right() - 2.0, r.center().y)], st);
                 }
                 sheetcore::textbox::ShapeKind::Ellipse => {
@@ -190,7 +190,7 @@ impl SheetApp {
                             r.left_bottom(),
                             r.left_top(),
                         ],
-                        Stroke::new(1.0, grid_pal.accent),
+                        Stroke::new(1.0_f32, grid_pal.accent),
                         4.0,
                         3.0,
                     ));
@@ -212,7 +212,7 @@ impl SheetApp {
                         sel_p.rect_stroke(
                             Rect::from_center_size(p, Vec2::splat(6.0)),
                             0.0,
-                            Stroke::new(1.0, grid_pal.accent),
+                            Stroke::new(1.0_f32, grid_pal.accent),
                             egui::StrokeKind::Inside,
                         );
                     }
@@ -404,7 +404,7 @@ impl SheetApp {
                     p2.rect_stroke(
                         rect,
                         2.0,
-                        Stroke::new(1.0, grid_pal.card_border),
+                        Stroke::new(1.0_f32, grid_pal.card_border),
                         egui::StrokeKind::Inside,
                     );
                 }
@@ -412,7 +412,7 @@ impl SheetApp {
                     p2.rect_stroke(
                         rect,
                         0.0,
-                        Stroke::new(1.0, grid_pal.err_fg),
+                        Stroke::new(1.0_f32, grid_pal.err_fg),
                         egui::StrokeKind::Inside,
                     );
                     if dumping {
@@ -493,7 +493,7 @@ impl SheetApp {
                         p2.rect_stroke(
                             rect,
                             4.0,
-                            Stroke::new(1.5, grid_pal.accent),
+                            Stroke::new(1.5_f32, grid_pal.accent),
                             egui::StrokeKind::Inside,
                         );
                         for p in [
@@ -514,7 +514,7 @@ impl SheetApp {
                             p2.rect_stroke(
                                 Rect::from_center_size(p, Vec2::splat(6.0)),
                                 1.0,
-                                Stroke::new(1.0, grid_pal.accent),
+                                Stroke::new(1.0_f32, grid_pal.accent),
                                 egui::StrokeKind::Inside,
                             );
                         }
@@ -613,7 +613,7 @@ impl SheetApp {
                                 } else {
                                     pal.text
                                 };
-                                p2.rect(pr, 3.0, bg, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+                                p2.rect(pr, 3.0, bg, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
                                 let text_clip = Rect::from_min_max(
                                     egui::pos2(pr.left() + 5.0, pr.top()),
                                     egui::pos2((pr.right() - 15.0).max(pr.left() + 6.0), pr.bottom()),
@@ -634,7 +634,7 @@ impl SheetApp {
                                         cc + Vec2::new(0.0, 1.7),
                                         cc + Vec2::new(3.0, -1.3),
                                     ],
-                                    Stroke::new(1.25, caret_col),
+                                    Stroke::new(1.25_f32, caret_col),
                                 ));
                                 if active {
                                     p2.circle_filled(cc + Vec2::new(3.6, 3.0), 1.4, pal.accent);
@@ -689,7 +689,7 @@ impl SheetApp {
                 if rect.expand(4.0).intersects(pic_clip) {
                     let pic_sel_p = painter.with_clip_rect(pic_clip);
                     let accent = grid_pal.accent;
-                    pic_sel_p.rect_stroke(rect, 0.0, Stroke::new(1.5, accent), egui::StrokeKind::Inside);
+                    pic_sel_p.rect_stroke(rect, 0.0, Stroke::new(1.5_f32, accent), egui::StrokeKind::Inside);
                     for pt in [
                         rect.left_top(),
                         egui::pos2(rect.center().x, rect.top()),
@@ -702,7 +702,7 @@ impl SheetApp {
                     ] {
                         let hr = Rect::from_center_size(pt, Vec2::splat(7.0));
                         pic_sel_p.rect_filled(hr, 1.0, grid_pal.card_bg);
-                        pic_sel_p.rect_stroke(hr, 1.0, Stroke::new(1.2, accent), egui::StrokeKind::Inside);
+                        pic_sel_p.rect_stroke(hr, 1.0, Stroke::new(1.2_f32, accent), egui::StrokeKind::Inside);
                     }
                 }
                 if !readonly && !dumping && !self.chrome.dialog_modal && self.interaction.pic_drag.is_none() {
@@ -715,7 +715,7 @@ impl SheetApp {
                             let pal = crate::theme::palette();
                             egui::Frame::NONE
                                 .fill(pal.card_bg)
-                                .stroke(Stroke::new(1.0, pal.card_border))
+                                .stroke(Stroke::new(1.0_f32, pal.card_border))
                                 .corner_radius(4.0)
                                 .inner_margin(egui::Margin::symmetric(6, 3))
                                 .show(ui, |ui| {

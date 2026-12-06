@@ -1351,10 +1351,10 @@ impl SheetApp {
                 let (r1, c1, r2, c2) = t.range;
                 let tr = Rect::from_min_max(egui::pos2(view.x.body(c1), view.y.body(r1)), egui::pos2(view.x.body(c2 + 1), view.y.body(r2 + 1)));
                 if tr.intersects(body_clip) && tr.width() > 0.0 && tr.height() > 0.0 {
-                    body_painter.rect_stroke(tr, 0.0, Stroke::new(1.0, tbl_border), egui::StrokeKind::Inside);
+                    body_painter.rect_stroke(tr, 0.0, Stroke::new(1.0_f32, tbl_border), egui::StrokeKind::Inside);
                     if t.header_row {
                         let y = view.y.body(r1 + 1);
-                        body_painter.line_segment([egui::pos2(tr.left(), y), egui::pos2(tr.right(), y)], Stroke::new(1.0, tbl_hdr_sep));
+                        body_painter.line_segment([egui::pos2(tr.left(), y), egui::pos2(tr.right(), y)], Stroke::new(1.0_f32, tbl_hdr_sep));
                     }
                 }
             }
@@ -1522,7 +1522,7 @@ impl SheetApp {
                             egui::Shape::rect_stroke(
                                 tr,
                                 0.0,
-                                Stroke::new(1.0, tbl_border),
+                                Stroke::new(1.0_f32, tbl_border),
                                 egui::StrokeKind::Inside,
                             ),
                         );
@@ -1532,7 +1532,7 @@ impl SheetApp {
                                 body_clip,
                                 egui::Shape::line_segment(
                                     [egui::pos2(tr.left(), y), egui::pos2(tr.right(), y)],
-                                    Stroke::new(1.0, tbl_hdr_sep),
+                                    Stroke::new(1.0_f32, tbl_hdr_sep),
                                 ),
                             );
                         }
@@ -1697,7 +1697,7 @@ impl SheetApp {
                     let pos = if horizontal { egui::pos2(clip.left(), edge) } else { egui::pos2(edge, clip.top()) };
                     let end = if horizontal { egui::pos2(clip.right(), edge) } else { egui::pos2(edge, clip.bottom()) };
                     if !page_mode && in_clip {
-                        pb_painter.extend(egui::Shape::dashed_line(&[pos, end], Stroke::new(1., pb_dash_col), 4., 3.));
+                        pb_painter.extend(egui::Shape::dashed_line(&[pos, end], Stroke::new(1_f32, pb_dash_col), 4., 3.));
                     }
                     if readonly || self.chrome.dialog_modal { continue; }
                     let gap = if page_mode { PAGE_GAP } else { 0. };
@@ -1717,7 +1717,7 @@ impl SheetApp {
                     if let Some(p) = drag.interact_pointer_pos() {
                         if drag.dragged() {
                             let delta = if horizontal { Vec2::new(0., p.y - edge) } else { Vec2::new(p.x - edge, 0.) };
-                            pb_painter.line_segment([pos + delta, end + delta], Stroke::new(2., grid_pal.info_fg));
+                            pb_painter.line_segment([pos + delta, end + delta], Stroke::new(2_f32, grid_pal.info_fg));
                         }
                         if drag.drag_stopped() {
                             let target = if horizontal { view.y.index_at(p.y).max(r1.saturating_add(1)) } else { view.x.index_at(p.x).max(c1.saturating_add(1)) };
@@ -1879,7 +1879,7 @@ impl SheetApp {
                 sel_painter.rect_stroke(
                     Rect::from_min_size(egui::pos2(sx, sy), Vec2::new(sw, sh)),
                     0.0,
-                    Stroke::new(2.0, grid_pal.accent),
+                    Stroke::new(2.0_f32, grid_pal.accent),
                     egui::StrokeKind::Inside,
                 );
                 // 若选中格含批注，在 2px 选区框内侧补绘清晰的右上角批注红三角，防止被选区边框吃掉
@@ -1934,7 +1934,7 @@ impl SheetApp {
                 }
                 painter.add(egui::Shape::line(
                     pts,
-                    Stroke::new(1.5, grid_pal.err_fg),
+                    Stroke::new(1.5_f32, grid_pal.err_fg),
                 ));
             }
         }
@@ -2078,7 +2078,7 @@ impl SheetApp {
                             painter.rect_stroke(
                                 pv,
                                 0.0,
-                                Stroke::new(1.5, if is_clear { grid_pal.text_muted } else { grid_pal.accent }),
+                                Stroke::new(1.5_f32, if is_clear { grid_pal.text_muted } else { grid_pal.accent }),
                                 egui::StrokeKind::Inside,
                             );
                         }
@@ -2223,7 +2223,7 @@ impl SheetApp {
                         view.y.end_position(start.row.max(end.row)),
                     ),
                 );
-                let preview = Stroke::new(1.5, grid_pal.accent);
+                let preview = Stroke::new(1.5_f32, grid_pal.accent);
                 match start.side.filter(|&s| {
                     mode != BorderBrush::Grid
                         && ((s < 2 && start.col == end.col) || (s >= 2 && start.row == end.row))
@@ -2417,7 +2417,7 @@ impl SheetApp {
                                 0.0,
                                 Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), fill_alpha),
                             );
-                            let st = egui::Stroke::new(1.5, col);
+                            let st = egui::Stroke::new(1.5_f32, col);
                             let inset = qvis.shrink(0.75);
                             if edges == [true, true, true, true] {
                                 qpainter.rect_stroke(qvis.shrink(0.5), 0.0, st, egui::StrokeKind::Inside);
@@ -2499,7 +2499,7 @@ impl SheetApp {
                 if local_refs.is_empty() {
                     if let Some((pr1, pc1, pr2, pc2)) = self.editor.pick_rect {
                         let col = ref_color(0);
-                        let st = egui::Stroke::new(1.5, col);
+                        let st = egui::Stroke::new(1.5_f32, col);
                         for (qraw, qclip, edges) in split_ref_quads(pr1, pc1, pr2, pc2) {
                             let qpainter = painter.with_clip_rect(qclip);
                             let qvis = qraw.intersect(qclip.expand(8.0));
@@ -2647,7 +2647,7 @@ impl SheetApp {
                 painter.rect_stroke(
                     rect,
                     3.0,
-                    Stroke::new(1.0, grid_pal.err_border()),
+                    Stroke::new(1.0_f32, grid_pal.err_border()),
                     egui::StrokeKind::Inside,
                 );
                 painter.galley(rect.min + egui::vec2(8.0, 6.0), galley, fg);
@@ -2692,7 +2692,7 @@ impl SheetApp {
                         painter.rect_stroke(
                             rect,
                             3.0,
-                            Stroke::new(1.0, grid_pal.warn_border()),
+                            Stroke::new(1.0_f32, grid_pal.warn_border()),
                             egui::StrokeKind::Inside,
                         );
                         painter.galley(rect.min + egui::vec2(6.0, 5.0), galley, color);

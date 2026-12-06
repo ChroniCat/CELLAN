@@ -494,7 +494,7 @@ impl SheetApp {
                     .show(ctx, |ui| {
                         egui::Frame::new()
                             .fill(bg_col)
-                            .stroke(Stroke::new(1.0, border_col))
+                            .stroke(Stroke::new(1.0_f32, border_col))
                             .corner_radius(egui::CornerRadius::same(6))
                             .shadow(egui::Shadow {
                                 offset: [0, 2],
@@ -806,7 +806,7 @@ impl SheetApp {
                         egui::pos2(actual_rect.right(), (actual_rect.top() + 24.0).min(actual_rect.bottom())),
                     );
                     card_p.rect_filled(hdr_rect, 6.0, hdr_bg);
-                    card_p.rect_stroke(actual_rect, 6.0, Stroke::new(1.0, border_col), egui::StrokeKind::Inside);
+                    card_p.rect_stroke(actual_rect, 6.0, Stroke::new(1.0_f32, border_col), egui::StrokeKind::Inside);
                     card_p.galley(
                         egui::pos2(actual_rect.left() + 8.0, actual_rect.top() + 5.0),
                         hdr_g,
@@ -851,7 +851,7 @@ impl SheetApp {
                 } else {
                     egui::pos2(actual_rect.center().x, actual_rect.top())
                 };
-                measure_p.line_segment([anchor_pt, target_pt], Stroke::new(1.0, border_col));
+                measure_p.line_segment([anchor_pt, target_pt], Stroke::new(1.0_f32, border_col));
             }
 
             if let Some(hk) = hovered_card_key {

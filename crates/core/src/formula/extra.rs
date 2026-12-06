@@ -630,20 +630,39 @@ fn atp_date_num(sys: DateSystem, args: &[Arg], i: usize) -> Result<f64, ErrKind>
     atp_date_val(sys, &arg(args, i))
 }
 
-fn date_series(sys: DateSystem, a: &Arg) -> Result<Vec<f64>, ErrKind> {
+/// Keep the original positions until each amount has a matching date. Only
+/// entirely blank pairs may be skipped. The second component is years from day 0.
+fn dated_cash_flows(sys: DateSystem, amounts: &Arg, dates: &Arg) -> Result<Vec<(f64, f64)>, ErrKind> {
+    let scalar_amount = matches!(amounts, Arg::Val(FValue::Text(_) | FValue::Bool(_)));
+    let (amounts, dates) = (amounts.slice(), dates.slice());
+    if amounts.len() != dates.len() {
+        return Err(ErrKind::Num);
+    }
     let mut out = Vec::new();
-    for v in a.slice() {
-        match v {
-            FValue::Error(e) => return Err(*e),
-            FValue::Number(n) => out.push(*n),
-            FValue::Text(s) => {
-                let d = v
-                    .to_number()
-                    .or_else(|_| parse_excel_datetime_str(s, sys.is_1904()).ok_or(ErrKind::Value))?;
-                out.push(d);
-            }
-            _ => {}
+    let mut first_day = None;
+    for (amount, date) in amounts.iter().zip(dates) {
+        let cash = match (amount, date) {
+            (FValue::Error(e), _) | (_, FValue::Error(e)) => return Err(*e),
+            (FValue::Empty, FValue::Empty) => continue,
+            (FValue::Number(n), _) => *n,
+            _ if scalar_amount => amount.to_number()?,
+            _ => return Err(ErrKind::Num),
+        };
+        let day = match date {
+            FValue::Number(n) => *n,
+            FValue::Text(s) => date
+                .to_number()
+                .or_else(|_| parse_excel_datetime_str(s, sys.is_1904()).ok_or(ErrKind::Value))?,
+            _ => return Err(ErrKind::Num),
+        }.floor();
+        let start = *first_day.get_or_insert(day);
+        if day < start {
+            return Err(ErrKind::Num);
         }
+        out.push((cash, (day - start) / 365.0));
+    }
+    if out.is_empty() {
+        return Err(ErrKind::Num);
     }
     Ok(out)
 }
@@ -1555,64 +1574,40 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         }),
         "XNPV" => r(|| {
             let rate = atp_num(args, 0)?;
-            let flows = args.get(1).ok_or(ErrKind::Value)?.numbers()?;
-            let dates = date_series(sys, args.get(2).ok_or(ErrKind::Value)?)?;
-            if flows.len() != dates.len() || flows.is_empty() || rate <= 0.0 {
+            let flows = dated_cash_flows(
+                sys,
+                args.get(1).ok_or(ErrKind::Value)?,
+                args.get(2).ok_or(ErrKind::Value)?,
+            )?;
+            if rate <= 0.0 {
                 return Err(ErrKind::Num);
             }
-            let d0 = dates[0].floor();
-            let mut s = 0.0;
-            for i in 0..flows.len() {
-                let di = dates[i].floor();
-                if di < d0 {
-                    return Err(ErrKind::Num);
-                }
-                s += flows[i] / (1.0 + rate).powf((di - d0) / 365.0);
-            }
-            Ok(FValue::number(s))
+            Ok(FValue::number(flows.iter().map(|&(cash, t)| cash / (1.0 + rate).powf(t)).sum()))
         }),
         "XIRR" => r(|| {
-            let flows = args.first().ok_or(ErrKind::Value)?.numbers()?;
-            let dates = date_series(sys, args.get(1).ok_or(ErrKind::Value)?)?;
+            let mut flows = dated_cash_flows(
+                sys,
+                args.first().ok_or(ErrKind::Value)?,
+                args.get(1).ok_or(ErrKind::Value)?,
+            )?;
             let guess = opt_num(args, 2, 0.1)?;
-            if flows.len() != dates.len() || flows.is_empty() {
-                return Err(ErrKind::Num);
-            }
-            let has_pos = flows.iter().any(|&v| v > 0.0);
-            let has_neg = flows.iter().any(|&v| v < 0.0);
+            let has_pos = flows.iter().any(|&(cash, _)| cash > 0.0);
+            let has_neg = flows.iter().any(|&(cash, _)| cash < 0.0);
             if !has_pos || !has_neg {
                 return Err(ErrKind::Num);
             }
-            let d0 = dates[0].floor();
-            let mut days = Vec::with_capacity(dates.len());
-            for &d in &dates {
-                let df = d.floor();
-                if df < d0 {
-                    return Err(ErrKind::Num);
-                }
-                days.push((df - d0) / 365.0);
-            }
-            let scale = flows.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+            let scale = flows.iter().map(|(cash, _)| cash.abs()).fold(0.0f64, f64::max);
             if scale == 0.0 || !scale.is_finite() {
                 return Err(ErrKind::Num);
             }
-            let scaled: Vec<f64> = flows.iter().map(|v| v / scale).collect();
+            for (cash, _) in &mut flows {
+                *cash /= scale;
+            }
             let f = |rate: f64| -> f64 {
-                scaled
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| v / (1.0 + rate).powf(days[i]))
-                    .sum()
+                flows.iter().map(|&(cash, t)| cash / (1.0 + rate).powf(t)).sum()
             };
             let df = |rate: f64| -> f64 {
-                scaled
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| {
-                        let t = days[i];
-                        -t * v / (1.0 + rate).powf(t + 1.0)
-                    })
-                    .sum()
+                flows.iter().map(|&(cash, t)| -t * cash / (1.0 + rate).powf(t + 1.0)).sum()
             };
             solve_financial_root(f, df, guess).map(FValue::number)
         }),
@@ -1755,30 +1750,29 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             {
                 return Err(ErrKind::Num);
             }
-            let p_target = period.trunc() as i64;
-            let max_period = life.trunc() as i64 + if month < 12.0 { 1 } else { 0 };
-            if p_target < 1 || p_target > max_period {
+            // Keep these as whole-valued floats: a large life saturates an i64
+            // conversion and adding the partial final period would overflow it.
+            let p_target = period.trunc();
+            let max_period = life.trunc() + if month < 12.0 { 1.0 } else { 0.0 };
+            if p_target > max_period {
                 return Err(ErrKind::Num);
             }
             if cost == 0.0 {
                 return Ok(FValue::number(0.0));
             }
             let rate = (1.0 - (salvage / cost).powf(1.0 / life)).round_to(3);
-            let mut book = cost;
-            let mut dep = 0.0;
-            for p in 1..=p_target {
-                dep = if p == 1 {
-                    book * rate * month / 12.0
-                } else if (p as f64) > life {
-                    book * rate * (12.0 - month) / 12.0
-                } else {
-                    book * rate
-                };
-                if p == p_target {
-                    break;
-                }
-                book -= dep;
+            let first = cost * rate * month / 12.0;
+            if p_target == 1.0 {
+                return Ok(FValue::number(first));
             }
+            // After the prorated first period, each full period multiplies
+            // the remaining book value by (1 - rate). Skip them in one step.
+            let book = (cost - first) * (1.0 - rate).powf(p_target - 2.0);
+            let dep = if p_target > life {
+                book * rate * (12.0 - month) / 12.0
+            } else {
+                book * rate
+            };
             Ok(FValue::number(dep))
         }),
         "CUMIPMT" | "CUMPRINC" => r(|| {
@@ -6002,7 +5996,8 @@ fn extract_ols_x(
     yc: usize,
     horiz_y: bool,
 ) -> Result<(Vec<Vec<f64>>, usize), ErrKind> {
-    let n = yr * yc;
+    // Each observation becomes its own allocated row, including flattened grids.
+    let n = yr.checked_mul(yc).filter(|&n| n <= super::MAX_ARRAY_ROWS).ok_or(ErrKind::Num)?;
     let Some(a) = x_arg.filter(|a| !matches!(a, Arg::Val(FValue::Empty))) else {
         let rows: Vec<Vec<f64>> = (1..=n).map(|i| vec![i as f64]).collect();
         return Ok((rows, 1));
@@ -6051,6 +6046,9 @@ fn ols_fit(ys: &[f64], xs_rows: &[Vec<f64>], k: usize, with_const: bool) -> Resu
     if n == 0 || xs_rows.len() != n || k == 0 {
         return Err(ErrKind::Value);
     }
+    if k >= super::MAX_ARRAY_COLS {
+        return Err(ErrKind::Num);
+    }
     if n == 1 && with_const {
         return Ok(OlsResult {
             slopes: vec![0.0; k],
@@ -6066,8 +6064,19 @@ fn ols_fit(ys: &[f64], xs_rows: &[Vec<f64>], k: usize, with_const: bool) -> Resu
         });
     }
     let p = k + usize::from(with_const);
+    // A design with fewer observations than coefficients is rank deficient.
+    // Bound all four p² scratch blocks (XᵀX, augmented matrix, inverse) and
+    // the dominant inner loops of the normal equations and Gauss-Jordan pass.
+    if p > n {
+        return Err(ErrKind::Num);
+    }
+    let square = super::checked_array_len(p, p, super::MAX_ARRAY_CELLS / 4)?;
+    const MAX_OLS_WORK: usize = 128_000_000;
+    if square.saturating_mul(n.saturating_add(2 * p)) > MAX_OLS_WORK {
+        return Err(ErrKind::Num);
+    }
     // 构建正规方程 X^T X 和 X^T y
-    let mut xtx = vec![0.0f64; p * p];
+    let mut xtx = vec![0.0f64; square];
     let mut xty = vec![0.0f64; p];
     for i in 0..n {
         let row = &xs_rows[i];
@@ -6092,7 +6101,7 @@ fn ols_fit(ys: &[f64], xs_rows: &[Vec<f64>], k: usize, with_const: bool) -> Resu
     }
     let piv_tol = xtx_norm * 1e-15;
     // Gauss-Jordan 求 (X^T X)^-1，同时求解 beta = (X^T X)^-1 X^T y
-    let mut aug = vec![0.0f64; p * (2 * p)];
+    let mut aug = vec![0.0f64; 2 * square];
     for i in 0..p {
         for j in 0..p {
             aug[i * 2 * p + j] = xtx[i * p + j];
@@ -6133,7 +6142,7 @@ fn ols_fit(ys: &[f64], xs_rows: &[Vec<f64>], k: usize, with_const: bool) -> Resu
             }
         }
     }
-    let mut inv = vec![0.0f64; p * p];
+    let mut inv = vec![0.0f64; square];
     let mut beta = vec![0.0f64; p];
     for i in 0..p {
         for j in 0..p {

@@ -342,7 +342,7 @@ pub fn draw_icon(painter: &egui::Painter, cell: Rect, mark: &IconMark) {
                 }
                 painter.add(egui::Shape::mesh(mesh));
             }
-            painter.circle_stroke(center, rad, Stroke::new(0.85, ring));
+            painter.circle_stroke(center, rad, Stroke::new(0.85_f32, ring));
         }
         IconStyle::RedToBlack => {
             let rad = size * 0.5 - 0.5;

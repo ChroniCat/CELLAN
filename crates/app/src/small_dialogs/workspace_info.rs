@@ -570,20 +570,24 @@ pub(crate) fn draw_status_history_popup(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MergeConfirmChoice {
     ConfirmDiscard,
-    KeepAllContents,
+    JoinText,
     Cancel,
 }
 
 /// 合并单元格丢内容确认模态弹窗。
 pub(crate) fn merge_confirm_window(
     ctx: &egui::Context,
-    across: bool,
+    kind: crate::MergeKind,
     anchor_display: &str,
     loss: usize,
 ) -> Option<MergeConfirmChoice> {
     let mut open = true;
     let mut choice: Option<MergeConfirmChoice> = None;
-    let title = if across {
+    let across = kind == crate::MergeKind::Across;
+    let join_only = kind == crate::MergeKind::JoinText;
+    let title = if join_only {
+        "确认拼接显示文本"
+    } else if across {
         "确认跨越合并"
     } else {
         "确认合并单元格"
@@ -604,7 +608,9 @@ pub(crate) fn merge_confirm_window(
                         let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
                         ui_icons::draw_warn_vector(ui.painter(), ir, pal.warn_fg);
                         ui.vertical(|ui| {
-                            let lead = if across {
+                            let lead = if join_only {
+                                "所有单元格的显示文本将以空格分隔，合并到左上角。".to_string()
+                            } else if across {
                                 format!(
                                     "跨越合并每行仅保留最左侧单元格的内容，其余 {loss} 个非空单元格的内容将被清除。"
                                 )
@@ -633,7 +639,9 @@ pub(crate) fn merge_confirm_window(
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let shown = super::elide_middle(anchor_display, 36);
-                    let keep_lbl = if across {
+                    let keep_lbl = if join_only {
+                        format!("当前左上角显示：「{shown}」")
+                    } else if across {
                         format!("首行最左侧保留内容：「{shown}」")
                     } else {
                         format!("将保留的左上角内容：「{shown}」")
@@ -645,14 +653,23 @@ pub(crate) fn merge_confirm_window(
                     .on_hover_text(anchor_display);
                     ui.add_space(3.0);
                     ui.label(
-                        egui::RichText::new(format!("将被清除的非空单元格：{loss} 个"))
+                        egui::RichText::new(if join_only {
+                            format!("左上角以外参与拼接的非空单元格共 {loss} 个")
+                        } else {
+                            format!("将被清除的非空单元格：{loss} 个")
+                        })
                             .size(12.0)
                             .color(pal.warn_fg),
                     );
                 });
             ui.add_space(6.0);
+            if !across {
+                ui.label(egui::RichText::new(
+                    "拼接只保留当前显示的文本和精度。公式将不再计算，数值和带格式的文本也会转为静态文本。"
+                ).color(pal.warn_fg));
+            }
             ui.label(
-                egui::RichText::new("合并后仍可使用 Ctrl+Z 撤销恢复原有内容。")
+                egui::RichText::new("批注保留在原单元格。合并后可使用 Ctrl+Z 撤销。")
                     .size(11.0)
                     .color(pal.text_weak),
             );
@@ -660,14 +677,14 @@ pub(crate) fn merge_confirm_window(
                 choice = Some(MergeConfirmChoice::Cancel);
             }
             ui_kit::footer(ui, |ui| {
-                // right_to_left：最右「取消」，左侧「保留全部内容并合并」，最左「确认合并（清除其余内容）」
+                // right_to_left：最右「取消」，左侧「拼接显示文本并合并」，最左「确认合并（清除其余内容）」
                 if ui_kit::secondary_button(ui, "取消").clicked() {
                     choice = Some(MergeConfirmChoice::Cancel);
                 }
-                if !across && ui_kit::secondary_button(ui, "保留全部内容并合并").clicked() {
-                    choice = Some(MergeConfirmChoice::KeepAllContents);
+                if !across && ui_kit::secondary_button(ui, "拼接显示文本并合并").clicked() {
+                    choice = Some(MergeConfirmChoice::JoinText);
                 }
-                if ui_kit::primary_button(ui, "确认合并（清除其余内容）").clicked() {
+                if !join_only && ui_kit::primary_button(ui, "确认合并（清除其余内容）").clicked() {
                     choice = Some(MergeConfirmChoice::ConfirmDiscard);
                 }
             });
@@ -954,15 +971,7 @@ pub(crate) fn about_window(ctx: &egui::Context, about_open: &mut bool) {
                 pill_font.clone(),
                 pal.info_fg,
             );
-            let detail_base = about_version_detail_text();
-            let release_rev = option_env!("CELLAN_RELEASE_COMMIT");
-            let popup_detail = match release_rev {
-                Some(revision) => {
-                    let short = &revision[..revision.len().min(12)];
-                    format!("{detail_base} · 构建提交 {short}")
-                }
-                None => detail_base,
-            };
+            let subtitle = about_version_detail_text();
             {
                 let popup = ui.id().with("about_build_revision");
                 let badge = ui.interact(vpill, popup.with("badge"), Sense::click());
@@ -978,21 +987,14 @@ pub(crate) fn about_window(ctx: &egui::Context, about_open: &mut bool) {
                         &badge,
                         egui::PopupCloseBehavior::CloseOnClickOutside,
                         |ui| {
-                            ui.label(&popup_detail);
+                            ui.label(&subtitle);
                         },
                     );
                 } else {
-                    badge.on_hover_text(&popup_detail);
+                    badge.on_hover_text(&subtitle);
                 }
             }
 
-            let subtitle = match release_rev {
-                Some(revision) => {
-                    let short = &revision[..revision.len().min(8)];
-                    format!("构建提交 {short} · 原生高性能电子表格与局域网实时协作")
-                }
-                None => "原生高性能电子表格 · 局域网实时协作".to_string(),
-            };
             ui.painter().text(
                 egui::pos2(hero.left() + 66.0, hero.center().y + 13.0),
                 egui::Align2::LEFT_CENTER,
@@ -1047,7 +1049,7 @@ pub(crate) fn about_window(ctx: &egui::Context, about_open: &mut bool) {
                         egui::pos2(mid_x, box_r.top() + pad_y + 4.0),
                         egui::pos2(mid_x, box_r.bottom() - pad_y - 4.0),
                     ],
-                    Stroke::new(1.0, pal.chrome_separator()),
+                    Stroke::new(1.0_f32, pal.chrome_separator()),
                 );
             }
             for (ri, row_pair) in pairs.chunks(cols).enumerate() {
@@ -1058,7 +1060,7 @@ pub(crate) fn about_window(ctx: &egui::Context, about_open: &mut bool) {
                             egui::pos2(box_r.left() + pad_x, row_top),
                             egui::pos2(box_r.right() - pad_x, row_top),
                         ],
-                        Stroke::new(1.0, pal.chrome_separator()),
+                        Stroke::new(1.0_f32, pal.chrome_separator()),
                     );
                 }
                 for (ci, (desc, key)) in row_pair.iter().enumerate() {
@@ -1658,7 +1660,7 @@ mod tests {
 
         let mut merge_choice = None;
         let _ = ctx.run(esc.clone(), |ctx| {
-            merge_choice = merge_confirm_window(ctx, false, "销售额", 3);
+            merge_choice = merge_confirm_window(ctx, crate::MergeKind::Standard, "销售额", 3);
         });
         assert_eq!(merge_choice, Some(MergeConfirmChoice::Cancel));
 

@@ -1443,15 +1443,23 @@ fn poll_open_requests_opens_distinct_file_in_new_tab_and_switches_to_parked_dupl
 
 
 #[test]
-fn about_version_displays_explicit_version_without_git_hash() {
+fn about_version_shows_build_commit_and_full_version() {
+    let _env = crate::test_env::TestEnv::new("about-build-commit");
     let pill = crate::about_version_pill_text();
     let detail = crate::about_version_detail_text();
     assert_eq!(pill, format!("v{}", crate::update::VERSION));
-    assert_eq!(detail, format!("版本 {}", crate::update::FULL_VERSION));
-    assert!(!pill.contains("Git") && !detail.contains("Git"));
-    let numeric = detail
-        .strip_prefix("版本 ")
-        .expect("about detail must have 版本 prefix");
+    let numeric = crate::update::FULL_VERSION;
+    let head = std::process::Command::new("git")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output().ok().filter(|o| o.status.success())
+        .map(|o| String::from_utf8(o.stdout).unwrap().trim().to_owned());
+    if let Some(rev) = head {
+        assert_eq!(option_env!("CELLAN_BUILD_COMMIT"), Some(rev.as_str()));
+        assert_eq!(detail, format!("版本 {numeric} · Git {}", &rev[..12]));
+    } else if option_env!("CELLAN_BUILD_COMMIT").is_none() {
+        assert_eq!(detail, format!("版本 {numeric}"));
+    }
     assert!(
         crate::update::is_valid_version_str(numeric),
         "about version detail must be numeric dotted version, got: {detail}"

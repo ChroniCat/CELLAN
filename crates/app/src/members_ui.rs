@@ -270,13 +270,13 @@ fn danger_button(ui: &mut egui::Ui, label: &str, solid: bool) -> egui::Response 
             } else {
                 w.inactive.weak_bg_fill = pal.err_bg;
                 w.inactive.bg_fill = pal.err_bg;
-                w.inactive.bg_stroke = Stroke::new(1.0, pal.err_border());
+                w.inactive.bg_stroke = Stroke::new(1.0_f32, pal.err_border());
                 w.hovered.weak_bg_fill = ui_kit::lerp_color(pal.err_bg, pal.err_fg, 0.12);
                 w.hovered.bg_fill = ui_kit::lerp_color(pal.err_bg, pal.err_fg, 0.12);
-                w.hovered.bg_stroke = Stroke::new(1.0, pal.err_fg);
+                w.hovered.bg_stroke = Stroke::new(1.0_f32, pal.err_fg);
                 w.active.weak_bg_fill = ui_kit::lerp_color(pal.err_bg, pal.err_fg, 0.22);
                 w.active.bg_fill = ui_kit::lerp_color(pal.err_bg, pal.err_fg, 0.22);
-                w.active.bg_stroke = Stroke::new(1.0, pal.err_fg);
+                w.active.bg_stroke = Stroke::new(1.0_f32, pal.err_fg);
                 let btn = egui::Button::new(
                     egui::RichText::new(label)
                         .font(ui_kit::medium_in(ui.ctx(), 12.0))

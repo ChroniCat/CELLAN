@@ -3663,11 +3663,11 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                         let (pill_bg, pill_stroke) = match lvl {
                             crate::app_state::StatusLevel::Error => (
                                 status_pal.err_bg,
-                                egui::Stroke::new(1.0, status_pal.err_fg.gamma_multiply(0.35)),
+                                egui::Stroke::new(1.0_f32, status_pal.err_fg.gamma_multiply(0.35)),
                             ),
                             crate::app_state::StatusLevel::Warn => (
                                 status_pal.warn_bg,
-                                egui::Stroke::new(1.0, status_pal.warn_fg.gamma_multiply(0.35)),
+                                egui::Stroke::new(1.0_f32, status_pal.warn_fg.gamma_multiply(0.35)),
                             ),
                             crate::app_state::StatusLevel::Info => {
                                 (Color32::TRANSPARENT, egui::Stroke::NONE)
@@ -3802,7 +3802,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                             let btn = egui::Frame::NONE
                                 .fill(status_pal.warn_bg)
                                 .stroke(egui::Stroke::new(
-                                    1.0,
+                                    1.0_f32,
                                     status_pal.warn_fg.gamma_multiply(0.35),
                                 ))
                                 .corner_radius(egui::CornerRadius::same(4))
@@ -3894,7 +3894,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                             let cyc_clicked = egui::Frame::NONE
                                 .fill(status_pal.err_bg)
                                 .stroke(egui::Stroke::new(
-                                    1.0,
+                                    1.0_f32,
                                     status_pal.err_fg.gamma_multiply(0.35),
                                 ))
                                 .corner_radius(egui::CornerRadius::same(4))
@@ -3979,7 +3979,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                             let hist_resp = egui::Frame::NONE
                                 .fill(pill_bg)
                                 .stroke(egui::Stroke::new(
-                                    1.0,
+                                    1.0_f32,
                                     if hist_open {
                                         status_pal.accent.gamma_multiply(0.4)
                                     } else {

@@ -85,13 +85,13 @@ pub(crate) fn palette_reset(ui: &mut egui::Ui, lbl: &str, selected: bool) -> egu
         sw,
         2.0,
         if is_none { pal.card_bg } else { pal.grid_bg },
-        Stroke::new(1.0, pal.card_border),
+        Stroke::new(1.0_f32, pal.card_border),
         egui::StrokeKind::Inside,
     );
     if is_none {
         ui.painter().line_segment(
             [sw.left_bottom(), sw.right_top()],
-            Stroke::new(1.2, pal.err_fg),
+            Stroke::new(1.2_f32, pal.err_fg),
         );
     } else {
         ui.painter().rect_filled(sw.shrink(2.0), 1.0, pal.text);
@@ -104,7 +104,7 @@ pub(crate) fn palette_reset(ui: &mut egui::Ui, lbl: &str, selected: bool) -> egu
         pal.text,
     );
     if selected {
-        ui.painter().rect_stroke(r, 4.0, Stroke::new(1.0, pal.accent), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(r, 4.0, Stroke::new(1.0_f32, pal.accent), egui::StrokeKind::Inside);
     }
     ui_kit::focus_ring(ui, &resp, r, 4.0);
     ui_kit::a11y_name(&resp, lbl, ui.is_enabled(), Some(selected));
@@ -140,16 +140,16 @@ pub(crate) fn paint_wps_color_palette(
                     let color = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
                     let current = selected == Some(rgb);
                     let border = if current || resp.has_focus() || resp.hovered() { pal.accent } else { pal.card_border };
-                    ui.painter().rect(rect, 2.0, color, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+                    ui.painter().rect(rect, 2.0, color, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
                     if current {
                         let mark = if egui::Rgba::from(color).intensity() > 0.18 { Color32::BLACK } else { Color32::WHITE };
                         let mid = rect.center();
                         ui.painter().add(egui::Shape::line(vec![
                             mid + egui::vec2(-4.0, 0.0), mid + egui::vec2(-1.0, 3.0), mid + egui::vec2(4.0, -3.0),
-                        ], Stroke::new(1.6, mark)));
+                        ], Stroke::new(1.6_f32, mark)));
                     }
                     if resp.has_focus() {
-                        ui.painter().rect_stroke(rect.expand(1.0), 3.0, Stroke::new(1.5, pal.accent), egui::StrokeKind::Outside);
+                        ui.painter().rect_stroke(rect.expand(1.0), 3.0, Stroke::new(1.5_f32, pal.accent), egui::StrokeKind::Outside);
                     }
                     if resp.clicked() {
                         *picked = Some(rgb);
@@ -216,7 +216,7 @@ fn menu_sep_line(ui: &mut egui::Ui) {
     let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(16.0), 7.0), Sense::hover());
     ui.painter().line_segment(
         [egui::pos2(r.left() + 6.0, r.center().y), egui::pos2(r.right() - 6.0, r.center().y)],
-        Stroke::new(1.0, pal.card_border),
+        Stroke::new(1.0_f32, pal.card_border),
     );
 }
 
@@ -1286,7 +1286,7 @@ impl SheetApp {
             .show(ctx, |ui| {
                 egui::Frame::NONE
                     .fill(pal.dialog_bg)
-                    .stroke(Stroke::new(1.0, pal.card_border))
+                    .stroke(Stroke::new(1.0_f32, pal.card_border))
                     .corner_radius(8.0)
                     .shadow(ui_kit::card_shadow(pal, 16, 6))
                     .inner_margin(egui::Margin::same(10))
@@ -1384,7 +1384,7 @@ impl SheetApp {
             crate::theme::AppTheme::Dark => Color32::from_rgb(48, 55, 68),
             crate::theme::AppTheme::HighContrast => pal.card_border,
         };
-        let chrome_tab_stroke = is_hc.then(|| Stroke::new(1.25, pal.card_border));
+        let chrome_tab_stroke = is_hc.then(|| Stroke::new(1.25_f32, pal.card_border));
 
         let mut tab_metas: Vec<(u64, String, bool, bool)> = Vec::new();
         if self.workspace.has_open_workbook {
@@ -1751,7 +1751,7 @@ impl SheetApp {
                             painter.vline(
                                 div_x,
                                 (inactive_pill.center().y - 7.0)..=(inactive_pill.center().y + 7.0),
-                                Stroke::new(1.0, tab_divider_col),
+                                Stroke::new(1.0_f32, tab_divider_col),
                             );
                         }
                         if item.active {
@@ -1780,7 +1780,7 @@ impl SheetApp {
                             if lift_t > 0.05 {
                                 let border = ui_kit::lerp_color(Color32::TRANSPARENT, pal.card_border, lift_t * 0.9);
                                 if border != Color32::TRANSPARENT {
-                                    painter.rect_stroke(inactive_pill, 7.0, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+                                    painter.rect_stroke(inactive_pill, 7.0, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
                                 }
                             }
                         }
@@ -1805,8 +1805,8 @@ impl SheetApp {
                         }
                         let cc = ui_kit::lerp_color(pal.text_weak, pal.text, close_hov);
                         let cc0 = close.center();
-                        painter.line_segment([egui::pos2(cc0.x - 3.2, cc0.y - 3.2), egui::pos2(cc0.x + 3.2, cc0.y + 3.2)], Stroke::new(1.1, cc));
-                        painter.line_segment([egui::pos2(cc0.x + 3.2, cc0.y - 3.2), egui::pos2(cc0.x - 3.2, cc0.y + 3.2)], Stroke::new(1.1, cc));
+                        painter.line_segment([egui::pos2(cc0.x - 3.2, cc0.y - 3.2), egui::pos2(cc0.x + 3.2, cc0.y + 3.2)], Stroke::new(1.1_f32, cc));
+                        painter.line_segment([egui::pos2(cc0.x + 3.2, cc0.y - 3.2), egui::pos2(cc0.x - 3.2, cc0.y + 3.2)], Stroke::new(1.1_f32, cc));
                         let tab_tip = if item.dirty {
                             format!("{}（有未保存的修改）", item.title)
                         } else {
@@ -1928,8 +1928,8 @@ impl SheetApp {
                         }
                         let pc = plus.center();
                         let plus_col = ui_kit::lerp_color(pal.text_weak, pal.text, plus_hov);
-                        painter.line_segment([egui::pos2(pc.x - 4.5, pc.y), egui::pos2(pc.x + 4.5, pc.y)], Stroke::new(1.3, plus_col));
-                        painter.line_segment([egui::pos2(pc.x, pc.y - 4.5), egui::pos2(pc.x, pc.y + 4.5)], Stroke::new(1.3, plus_col));
+                        painter.line_segment([egui::pos2(pc.x - 4.5, pc.y), egui::pos2(pc.x + 4.5, pc.y)], Stroke::new(1.3_f32, plus_col));
+                        painter.line_segment([egui::pos2(pc.x, pc.y - 4.5), egui::pos2(pc.x, pc.y + 4.5)], Stroke::new(1.3_f32, plus_col));
                         ui_kit::focus_ring(ui, &pr, plus, 12.0);
                         if pr.on_hover_text("新建空白标签页 (Ctrl+N)").clicked() {
                             new_tab = true;
@@ -1962,7 +1962,7 @@ impl SheetApp {
                     };
                     if !compact_search {
                         let s_border = ui_kit::lerp_color(pal.card_border, pal.text_muted, search_hov);
-                        painter.rect(sr, 6.0, fill, Stroke::new(1.0, s_border), egui::StrokeKind::Inside);
+                        painter.rect(sr, 6.0, fill, Stroke::new(1.0_f32, s_border), egui::StrokeKind::Inside);
                         ui_icons::draw_mono(
                             &painter,
                             Rect::from_center_size(egui::pos2(sr.left() + 15.0, sr.center().y), Vec2::splat(13.0)),
@@ -2010,7 +2010,7 @@ impl SheetApp {
                 }
                 let ac = egui::pos2(acc.left() + 13.0, acc.center().y);
                 painter.circle_filled(ac, 9.5, pal.info_bg);
-                painter.circle_stroke(ac, 9.5, Stroke::new(1.0, pal.info_fg));
+                painter.circle_stroke(ac, 9.5, Stroke::new(1.0_f32, pal.info_fg));
                 painter.text(
                     ac,
                     Align2::CENTER_CENTER,
@@ -2623,7 +2623,7 @@ impl SheetApp {
                         }
                         let c = b.center();
                         let st = Stroke::new(
-                            1.1,
+                            1.1_f32,
                             if can {
                                 ui_kit::lerp_color(pal.text_weak, pal.text, nav_hov)
                             } else {
@@ -2672,7 +2672,7 @@ impl SheetApp {
                 }
                 let c = nb.center();
                 let st = Stroke::new(
-                    1.2,
+                    1.2_f32,
                     if can_add {
                         ui_kit::lerp_color(pal.text_weak, pal.text, add_hov)
                     } else {

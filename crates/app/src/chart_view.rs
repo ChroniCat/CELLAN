@@ -198,12 +198,12 @@ impl<'a> ChartCanvas<'a> {
             MarkerStyle::None => {}
             MarkerStyle::Auto | MarkerStyle::Circle => {
                 self.circle_filled(p, radius, bg);
-                self.circle_stroke(p, radius, Stroke::new(1.6, color));
+                self.circle_stroke(p, radius, Stroke::new(1.6_f32, color));
             }
             MarkerStyle::Square => {
                 let r = Rect::from_center_size(p, Vec2::splat(radius * 1.9));
                 self.rect_filled(r, 1.0, bg);
-                self.rect_stroke(r, 1.0, Stroke::new(1.5, color), egui::StrokeKind::Inside);
+                self.rect_stroke(r, 1.0, Stroke::new(1.5_f32, color), egui::StrokeKind::Inside);
             }
             MarkerStyle::Diamond => {
                 let d = radius * 1.25;
@@ -213,7 +213,7 @@ impl<'a> ChartCanvas<'a> {
                     Pos2::new(p.x, p.y + d),
                     Pos2::new(p.x - d, p.y),
                 ];
-                self.shapes.push(egui::Shape::convex_polygon(pts, color, Stroke::new(1.0, bg)));
+                self.shapes.push(egui::Shape::convex_polygon(pts, color, Stroke::new(1.0_f32, bg)));
             }
             MarkerStyle::Triangle => {
                 let d = radius * 1.3;
@@ -222,7 +222,7 @@ impl<'a> ChartCanvas<'a> {
                     Pos2::new(p.x + d * 0.95, p.y + d * 0.8),
                     Pos2::new(p.x - d * 0.95, p.y + d * 0.8),
                 ];
-                self.shapes.push(egui::Shape::convex_polygon(pts, color, Stroke::new(1.0, bg)));
+                self.shapes.push(egui::Shape::convex_polygon(pts, color, Stroke::new(1.0_f32, bg)));
             }
         }
     }
@@ -787,7 +787,7 @@ fn paint_chart_into(cv: &mut ChartCanvas<'_>, rect: Rect, chart: &Chart, sys: Da
             cv.rect_filled(shadow, cr, Color32::from_rgba_unmultiplied(15, 23, 42, 18));
         }
         cv.rect_filled(rect, cr, rgb(th.bg));
-        cv.rect_stroke(rect, cr, Stroke::new(1.0, rgb(th.border)), egui::StrokeKind::Inside);
+        cv.rect_stroke(rect, cr, Stroke::new(1.0_f32, rgb(th.border)), egui::StrokeKind::Inside);
     }
 
     if matches!(chart.kind, ChartKind::Unknown) {
@@ -846,7 +846,7 @@ fn paint_chart_into(cv: &mut ChartCanvas<'_>, rect: Rect, chart: &Chart, sys: Da
             Vec2::new(bw, 18.0),
         );
         cv.rect_filled(badge_r, 9.0, rgba(badge_col, 34));
-        cv.rect_stroke(badge_r, 9.0, Stroke::new(1.0, rgba(badge_col, 130)), egui::StrokeKind::Inside);
+        cv.rect_stroke(badge_r, 9.0, Stroke::new(1.0_f32, rgba(badge_col, 130)), egui::StrokeKind::Inside);
         cv.text(
             badge_r.center(),
             Align2::CENTER_CENTER,
@@ -894,7 +894,7 @@ fn paint_chart_into(cv: &mut ChartCanvas<'_>, rect: Rect, chart: &Chart, sys: Da
             LegendSwatch::LineMarker(ms) => {
                 let x0 = item_r.min.x;
                 let x1 = x0 + 15.0;
-                cv.line_segment([Pos2::new(x0, cy), Pos2::new(x1, cy)], Stroke::new(2.0, swatch_c));
+                cv.line_segment([Pos2::new(x0, cy), Pos2::new(x1, cy)], Stroke::new(2.0_f32, swatch_c));
                 if ms != MarkerStyle::None {
                     let m_style = if ms == MarkerStyle::Auto {
                         MarkerStyle::Circle
@@ -926,7 +926,7 @@ fn paint_chart_into(cv: &mut ChartCanvas<'_>, rect: Rect, chart: &Chart, sys: Da
         if entry.hidden {
             cv.line_segment(
                 [Pos2::new(tr.min.x, tr.center().y), Pos2::new(tr.max.x, tr.center().y)],
-                Stroke::new(1.0, rgb(th.muted_fg)),
+                Stroke::new(1.0_f32, rgb(th.muted_fg)),
             );
         }
     }
@@ -965,9 +965,9 @@ fn paint_plot_frame_and_y_grid(
     if !chart.style.transparent_bg {
         cv.rect_filled(plot, 2.0, rgb(th.plot_bg));
     }
-    let grid_stroke = Stroke::new(1.0, rgb(th.grid));
-    let minor_stroke = Stroke::new(0.6, rgb(th.minor_grid));
-    let axis_stroke = Stroke::new(1.1, rgb(th.axis_line));
+    let grid_stroke = Stroke::new(1.0_f32, rgb(th.grid));
+    let minor_stroke = Stroke::new(0.6_f32, rgb(th.minor_grid));
+    let axis_stroke = Stroke::new(1.1_f32, rgb(th.axis_line));
     let txt_c = rgb(th.muted_fg);
 
     for (idx, &t) in sc.ticks.iter().enumerate() {
@@ -1007,7 +1007,7 @@ fn paint_plot_frame_and_y_grid(
         let zy = plot.max.y - plot.height() * sc.zero_norm();
         cv.line_segment(
             [Pos2::new(plot.min.x, zy), Pos2::new(plot.max.x, zy)],
-            Stroke::new(1.1, rgb(th.axis_line)),
+            Stroke::new(1.1_f32, rgb(th.axis_line)),
         );
     }
     let x_ax = chart.effective_x_axis();
@@ -1112,7 +1112,7 @@ fn paint_reference_lines(
                 cv.dashed_segment(
                     Pos2::new(plot.min.x, y),
                     Pos2::new(plot.max.x, y),
-                    Stroke::new(1.5, c),
+                    Stroke::new(1.5_f32, c),
                     rl.dash,
                 );
                 let pill_pos = Pos2::new(plot.max.x - 4.0, (y - 3.0).max(plot.min.y + 11.0));
@@ -1129,13 +1129,13 @@ fn paint_reference_lines(
                 cv.dashed_segment(
                     Pos2::new(br.min.x, br.min.y),
                     Pos2::new(br.max.x, br.min.y),
-                    Stroke::new(1.0, rgba(rl.color, 130)),
+                    Stroke::new(1.0_f32, rgba(rl.color, 130)),
                     LineDash::Dot,
                 );
                 cv.dashed_segment(
                     Pos2::new(br.min.x, br.max.y),
                     Pos2::new(br.max.x, br.max.y),
-                    Stroke::new(1.0, rgba(rl.color, 130)),
+                    Stroke::new(1.0_f32, rgba(rl.color, 130)),
                     LineDash::Dot,
                 );
                 cv.text(
@@ -1382,7 +1382,7 @@ fn paint_secondary_axis(
     if chart.has_secondary_axis() {
         cv.line_segment(
             [Pos2::new(plot.max.x, plot.min.y), Pos2::new(plot.max.x, plot.max.y)],
-            Stroke::new(1.1, rgb(th.axis_line)),
+            Stroke::new(1.1_f32, rgb(th.axis_line)),
         );
         for &t in &sc2.ticks {
             let y = plot.max.y - plot.height() * sc2.norm(t);
@@ -1788,7 +1788,7 @@ fn paint_cartesian(
             if let Some(eb) = &s.error_bars {
                 let deltas = compute_error_bar_deltas(&s.vals, eb);
                 let ecol = eb.color.map(rgb).unwrap_or(rgb(th.axis_line));
-                let estroke = Stroke::new(1.2, ecol);
+                let estroke = Stroke::new(1.2_f32, ecol);
                 let eb_step = (n / max_buckets).max(1);
                 for (i, (&v, &d)) in s.vals.iter().zip(deltas.iter()).enumerate().take(n).step_by(eb_step) {
                     if !v.is_finite() || d <= 0.0 {
@@ -1836,7 +1836,7 @@ fn paint_cartesian(
                             Pos2::new(sx, sy)
                         })
                         .collect();
-                    cv.dashed_polyline(&tpts, Stroke::new(1.7, tcol), tl.dash);
+                    cv.dashed_polyline(&tpts, Stroke::new(1.7_f32, tcol), tl.dash);
                     if (tl.show_equation || tl.show_r2) && !tpts.is_empty() {
                         let mut txt = String::new();
                         if tl.show_equation {
@@ -1891,7 +1891,7 @@ fn paint_cartesian(
                     plot.max.y - plot.height() * sc.norm(v),
                 );
                 cv.circle_filled(p, 4.5, rgb(badge_c));
-                cv.circle_stroke(p, 4.5, Stroke::new(1.5, rgb(th.bg)));
+                cv.circle_stroke(p, 4.5, Stroke::new(1.5_f32, rgb(th.bg)));
                 let _ = col;
                 cv.text(
                     Pos2::new(p.x, (p.y - 7.0).max(plot.min.y + 10.0)),
@@ -1952,7 +1952,7 @@ fn paint_horizontal_bars(
         cv.dashed_segment(
             Pos2::new(x, plot.min.y),
             Pos2::new(x, plot.max.y),
-            Stroke::new(1.0, rgb(th.grid)),
+            Stroke::new(1.0_f32, rgb(th.grid)),
             LineDash::Dot,
         );
         let lbl = format_chart_number(t, &y_ax.num_fmt, sys);
@@ -1970,11 +1970,11 @@ fn paint_horizontal_bars(
     }
     cv.line_segment(
         [Pos2::new(plot.min.x, plot.min.y), Pos2::new(plot.min.x, plot.max.y)],
-        Stroke::new(1.1, rgb(th.axis_line)),
+        Stroke::new(1.1_f32, rgb(th.axis_line)),
     );
     cv.line_segment(
         [Pos2::new(plot.min.x, plot.max.y), Pos2::new(plot.max.x, plot.max.y)],
-        Stroke::new(1.1, rgb(th.axis_line)),
+        Stroke::new(1.1_f32, rgb(th.axis_line)),
     );
     let x_ax = chart.effective_x_axis();
     if !x_ax.title.is_empty() {
@@ -2201,7 +2201,7 @@ fn paint_waterfall(
             cv.dashed_segment(
                 Pos2::new(r.max.x, yb),
                 Pos2::new(next_bx, yb),
-                Stroke::new(1.0, rgb(th.axis_line)),
+                Stroke::new(1.0_f32, rgb(th.axis_line)),
                 LineDash::Dot,
             );
         }
@@ -2376,14 +2376,14 @@ fn paint_histogram(
     }
     if chart.analytics.show_pareto_line && pareto_pts.len() >= 2 {
         let pcol = rgb(th.palette[1]);
-        cv.dashed_polyline(&pareto_pts, Stroke::new(2.0, pcol), LineDash::Solid);
+        cv.dashed_polyline(&pareto_pts, Stroke::new(2.0_f32, pcol), LineDash::Solid);
         for &p in &pareto_pts {
             cv.marker(p, 3.0, MarkerStyle::Circle, pcol, rgb(th.bg));
         }
         // 右侧 0%~100% 帕累托次纵轴与刻度（right_pad 已预留充足宽度避免裁切）
         cv.line_segment(
             [Pos2::new(plot.max.x, plot.min.y), Pos2::new(plot.max.x, plot.max.y)],
-            Stroke::new(1.1, rgb(th.axis_line)),
+            Stroke::new(1.1_f32, rgb(th.axis_line)),
         );
         for k in 0..=4 {
             let f = k as f32 / 4.0;
@@ -2433,7 +2433,7 @@ fn paint_box_whisker(
         let cx = plot.min.x + (i as f32 + 0.5) * slot;
         let y_of = |v: f64| plot.max.y - plot.height() * sc.norm(v);
         let col = rgb(th.palette[i % th.palette.len()]);
-        let st = Stroke::new(1.6, col);
+        let st = Stroke::new(1.6_f32, col);
         let y_lo = y_of(b.whisker_lo);
         let y_hi = y_of(b.whisker_hi);
         let y_q1 = y_of(b.q1);
@@ -2450,7 +2450,7 @@ fn paint_box_whisker(
         );
         cv.rect_filled(box_r, 2.0, rgba(th.palette[i % th.palette.len()], 60));
         cv.rect_stroke(box_r, 2.0, st, egui::StrokeKind::Inside);
-        cv.line_segment([Pos2::new(box_r.min.x, y_med), Pos2::new(box_r.max.x, y_med)], Stroke::new(2.4, col));
+        cv.line_segment([Pos2::new(box_r.min.x, y_med), Pos2::new(box_r.max.x, y_med)], Stroke::new(2.4_f32, col));
         // 均值叉号
         cv.line_segment([Pos2::new(cx - 3.5, y_mean - 3.5), Pos2::new(cx + 3.5, y_mean + 3.5)], st);
         cv.line_segment([Pos2::new(cx + 3.5, y_mean - 3.5), Pos2::new(cx - 3.5, y_mean + 3.5)], st);
@@ -2517,7 +2517,7 @@ fn paint_scatter_bubble(
             cv.dashed_segment(
                 Pos2::new(x, plot.min.y),
                 Pos2::new(x, plot.max.y),
-                Stroke::new(1.0, rgb(th.grid)),
+                Stroke::new(1.0_f32, rgb(th.grid)),
                 LineDash::Dot,
             );
         }
@@ -2596,7 +2596,7 @@ fn paint_xy_series(
             let sz = s.sizes.get(i).copied().unwrap_or(10.0).max(0.1);
             let r = (4.5 + 22.0 * (sz / smax).sqrt() as f32).clamp(4.0, 26.0);
             cv.circle_filled(Pos2::new(px, py), r, rgba(rgb_c, 130));
-            cv.circle_stroke(Pos2::new(px, py), r, Stroke::new(1.4, col));
+            cv.circle_stroke(Pos2::new(px, py), r, Stroke::new(1.4_f32, col));
         } else {
             cv.marker(Pos2::new(px, py), 3.8, marker_style, col, col);
         }
@@ -2614,7 +2614,7 @@ fn paint_xy_series(
                     )
                 })
                 .collect();
-            cv.dashed_polyline(&tpts, Stroke::new(1.7, tcol), tl.dash);
+            cv.dashed_polyline(&tpts, Stroke::new(1.7_f32, tcol), tl.dash);
             if (tl.show_equation || tl.show_r2) && !tpts.is_empty() {
                 let mut txt = if tl.show_equation {
                     comp.equation.clone()
@@ -2668,7 +2668,7 @@ fn paint_radar(cv: &mut ChartCanvas<'_>, plot: Rect, chart: &Chart, th: &ChartTh
         .max(1e-9);
     let center = plot.center();
     let radius = plot.width().min(plot.height()) * 0.37;
-    let web = Stroke::new(0.8, rgb(th.grid));
+    let web = Stroke::new(0.8_f32, rgb(th.grid));
     for ring in 1..=4 {
         let r = radius * ring as f32 / 4.0;
         let mut pts = Vec::with_capacity(n + 1);
@@ -2730,7 +2730,7 @@ fn paint_radar(cv: &mut ChartCanvas<'_>, plot: Rect, chart: &Chart, th: &ChartTh
         if pts.len() >= 2 {
             let mut closed = pts.clone();
             closed.push(pts[0]);
-            cv.add(egui::Shape::line(closed, Stroke::new(2.0, col)));
+            cv.add(egui::Shape::line(closed, Stroke::new(2.0_f32, col)));
         }
         if chart.radar_style != "filled" {
             for &p in &pts {
@@ -2863,7 +2863,7 @@ fn paint_pie(
         cv.add(egui::Shape::mesh(mesh));
     }
     if dividers.len() > 1 {
-        let sep = Stroke::new(1.2, rgb(th.bg));
+        let sep = Stroke::new(1.2_f32, rgb(th.bg));
         for (scenter, a) in dividers {
             let (ca, sa) = (a.cos(), a.sin());
             cv.line_segment(
@@ -2885,7 +2885,7 @@ fn paint_pie(
             plot.max.y - 8.0,
             13.0,
         );
-        let line_s = Stroke::new(0.9, rgb(th.axis_line));
+        let line_s = Stroke::new(0.9_f32, rgb(th.axis_line));
         for c in callouts {
             if chart.label_opts.leader_lines || show_callout {
                 cv.line_segment([Pos2::new(c.anchor_x, c.anchor_y), Pos2::new(c.elbow_x, c.elbow_y)], line_s);
@@ -3124,7 +3124,7 @@ fn paint_chart_quick_bar(
             p.rect_stroke(
                 bar_r,
                 6.0,
-                Stroke::new(1.0, Color32::from_rgb(70, 92, 128)),
+                Stroke::new(1.0_f32, Color32::from_rgb(70, 92, 128)),
                 egui::StrokeKind::Inside,
             );
             for (&(lbl, act), (off, width)) in pills.iter().zip(positions) {
@@ -3354,7 +3354,7 @@ fn paint_hover_tooltip(
         }
         if let Some((_, si, _, pos, x, y, sz)) = best {
             let c = series_color(chart, si);
-            painter.circle_stroke(pos, 7.0, Stroke::new(2.0, c));
+            painter.circle_stroke(pos, 7.0, Stroke::new(2.0_f32, c));
             header = chart.series[si].name.clone();
             let mut line = format!(
                 "X={}  Y={}",
@@ -3433,7 +3433,7 @@ fn paint_hover_tooltip(
                     for (i, t) in tiles.iter().enumerate() {
                         let r = Rect::from_min_size(Pos2::new(t.x, t.y), Vec2::new(t.w, t.h));
                         if r.contains(pp) {
-                            painter.rect_stroke(r, 3.0, Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Inside);
+                            painter.rect_stroke(r, 3.0, Stroke::new(2.0_f32, Color32::WHITE), egui::StrokeKind::Inside);
                             header = t.label.clone();
                             rows.push((
                                 Some(rgb(th.palette[i % th.palette.len()])),
@@ -3486,7 +3486,7 @@ fn paint_hover_tooltip(
                         let cx = plot.min.x + (idx as f32 + 0.5) * slot;
                         painter.extend(egui::Shape::dashed_line(
                             &[Pos2::new(cx, plot.min.y), Pos2::new(cx, plot.max.y)],
-                            Stroke::new(1.0, rgb(th.axis_line)),
+                            Stroke::new(1.0_f32, rgb(th.axis_line)),
                             4.0,
                             3.0,
                         ));
@@ -3586,7 +3586,7 @@ fn paint_hover_tooltip(
                     );
                     painter.extend(egui::Shape::dashed_line(
                         &[center, tip],
-                        Stroke::new(1.3, rgb(th.axis_line)),
+                        Stroke::new(1.3_f32, rgb(th.axis_line)),
                         4.0,
                         3.0,
                     ));
@@ -3609,7 +3609,7 @@ fn paint_hover_tooltip(
                         );
                         let c = series_color(chart, si);
                         painter.circle_filled(pt, 4.5, c);
-                        painter.circle_stroke(pt, 5.5, Stroke::new(1.5, rgb(th.bg)));
+                        painter.circle_stroke(pt, 5.5, Stroke::new(1.5_f32, rgb(th.bg)));
                         let name = if s.name.is_empty() {
                             format!("系列 {}", si + 1)
                         } else {
@@ -3648,7 +3648,7 @@ fn paint_hover_tooltip(
                 let cy = plot.min.y + (i as f32 + 0.5) * step;
                 painter.extend(egui::Shape::dashed_line(
                     &[Pos2::new(plot.min.x, cy), Pos2::new(plot.max.x, cy)],
-                    Stroke::new(1.0, rgb(th.axis_line)),
+                    Stroke::new(1.0_f32, rgb(th.axis_line)),
                     4.0,
                     3.0,
                 ));
@@ -3661,7 +3661,7 @@ fn paint_hover_tooltip(
                 let cx = plot.min.x + (i as f32 + 0.5) * step;
                 painter.extend(egui::Shape::dashed_line(
                     &[Pos2::new(cx, plot.min.y), Pos2::new(cx, plot.max.y)],
-                    Stroke::new(1.0, rgb(th.axis_line)),
+                    Stroke::new(1.0_f32, rgb(th.axis_line)),
                     4.0,
                     3.0,
                 ));
@@ -3696,7 +3696,7 @@ fn paint_hover_tooltip(
                     let gap_frac = (chart.style.gap_width as f32 / 100.0).clamp(0.2, 3.0);
                     let group_fill = (1.0 / (1.0 + gap_frac * 0.35)).clamp(0.45, 0.86);
                     let hi_stroke = Stroke::new(
-                        2.0,
+                        2.0_f32,
                         if th.is_dark {
                             Color32::WHITE
                         } else {
@@ -3791,7 +3791,7 @@ fn paint_hover_tooltip(
                                 let c = series_color(chart, si);
                                 let pt = Pos2::new(cx, y1);
                                 painter.circle_filled(pt, 4.0, c);
-                                painter.circle_stroke(pt, 5.0, Stroke::new(1.5, rgb(th.bg)));
+                                painter.circle_stroke(pt, 5.0, Stroke::new(1.5_f32, rgb(th.bg)));
                                 if matches!(
                                     chart.kind,
                                     ChartKind::AreaStacked | ChartKind::AreaStacked100
@@ -3830,7 +3830,7 @@ fn paint_hover_tooltip(
                                 painter.circle_stroke(
                                     Pos2::new(cx, py),
                                     5.5,
-                                    Stroke::new(1.5, rgb(th.bg)),
+                                    Stroke::new(1.5_f32, rgb(th.bg)),
                                 );
                             }
                         }
@@ -3854,7 +3854,7 @@ fn paint_hover_tooltip(
                                 painter.circle_stroke(
                                     Pos2::new(vx, py),
                                     5.0,
-                                    Stroke::new(1.5, rgb(th.bg)),
+                                    Stroke::new(1.5_f32, rgb(th.bg)),
                                 );
                             }
                         }
@@ -3985,7 +3985,7 @@ fn paint_hover_tooltip(
         Color32::from_rgba_unmultiplied(0, 0, 0, 28),
     );
     painter.rect_filled(tip_r, 6.0, bg);
-    painter.rect_stroke(tip_r, 6.0, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    painter.rect_stroke(tip_r, 6.0, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
 
     let mut cy = tip_r.min.y + pad_y;
     if let Some(hg) = header_g {

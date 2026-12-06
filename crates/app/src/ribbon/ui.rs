@@ -598,7 +598,7 @@ fn draw_pivot_style_gallery_group(app: &mut SheetApp, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing.x = 4.0;
         egui::Frame::NONE
             .fill(pal.page_bg)
-            .stroke(egui::Stroke::new(1.0, pal.card_border))
+            .stroke(egui::Stroke::new(1.0_f32, pal.card_border))
             .corner_radius(4.0)
             .inner_margin(egui::Margin::symmetric(5, 6))
             .show(ui, |ui| {
@@ -1568,7 +1568,7 @@ fn paint_value_selector(ui: &egui::Ui, resp: &egui::Response, popup: Option<&Pop
         rect,
         4.0,
         bg,
-        egui::Stroke::new(1.0, border_col),
+        egui::Stroke::new(1.0_f32, border_col),
         egui::StrokeKind::Inside,
     );
 }
@@ -1788,7 +1788,7 @@ fn label(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, l: &Labe
             cr,
             6.0,
             pal.card_bg,
-            egui::Stroke::new(1.0, pal.card_border),
+            egui::Stroke::new(1.0_f32, pal.card_border),
             egui::StrokeKind::Inside,
         );
         ui.painter().text(
@@ -1993,13 +1993,13 @@ fn popup_menu_row(
             ui.painter().rect_stroke(
                 sw,
                 2.5,
-                egui::Stroke::new(1.0, pal.card_border),
+                egui::Stroke::new(1.0_f32, pal.card_border),
                 egui::StrokeKind::Inside,
             );
             if is_none {
                 ui.painter().line_segment(
                     [sw.left_bottom(), sw.right_top()],
-                    egui::Stroke::new(1.2, pal.err_fg),
+                    egui::Stroke::new(1.2_f32, pal.err_fg),
                 );
             }
         } else if let Some(ic) = icon {
@@ -2087,7 +2087,7 @@ fn paste_visual_grid(
                     tr,
                     5.0,
                     fill,
-                    egui::Stroke::new(1.0, stroke_col),
+                    egui::Stroke::new(1.0_f32, stroke_col),
                     egui::StrokeKind::Inside,
                 );
                 crate::ui_icons::draw_excel(
@@ -2113,7 +2113,7 @@ fn paste_visual_grid(
             egui::pos2(sr.left() + 6.0, sr.center().y),
             egui::pos2(sr.right() - 6.0, sr.center().y),
         ],
-        egui::Stroke::new(1.0, crate::theme::palette().card_border),
+        egui::Stroke::new(1.0_f32, crate::theme::palette().card_border),
     );
     ui.add_space(2.0);
 }
@@ -2183,7 +2183,7 @@ fn draw_menu_nodes(
             } else {
                 Color32::from_gray(246)
             };
-            ui.painter().rect(preview, 2.0, background, egui::Stroke::new(1.0, pal.card_border), egui::StrokeKind::Inside);
+            ui.painter().rect(preview, 2.0, background, egui::Stroke::new(1.0_f32, pal.card_border), egui::StrokeKind::Inside);
             crate::border_lines::paint(ui.painter(), start, end, id, color, 1.0);
             if row.clicked() {
                 app.clipboard.border_brush_style = id;
@@ -2217,7 +2217,7 @@ fn draw_menu_nodes(
                         egui::pos2(sr.left() + 6.0, sr.center().y),
                         egui::pos2(sr.right() - 6.0, sr.center().y),
                     ],
-                    egui::Stroke::new(1.0, crate::theme::palette().card_border),
+                    egui::Stroke::new(1.0_f32, crate::theme::palette().card_border),
                 );
                 ui.add_space(2.0);
             }
@@ -2380,7 +2380,7 @@ fn popup(app: &mut SheetApp, ui: &mut egui::Ui) {
                                         sw,
                                         3.0,
                                         bg,
-                                        egui::Stroke::new(1.0, Color32::from_rgb(198, 206, 218)),
+                                        egui::Stroke::new(1.0_f32, Color32::from_rgb(198, 206, 218)),
                                         egui::StrokeKind::Inside,
                                     );
                                     ui.painter().text(
@@ -2547,7 +2547,7 @@ fn font_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
             crect,
             4.0,
             fill_col,
-            egui::Stroke::new(1.0, stroke_col),
+            egui::Stroke::new(1.0_f32, stroke_col),
             egui::StrokeKind::Inside,
         );
         let arrow_rect = Rect::from_min_max(
@@ -2695,7 +2695,7 @@ fn size_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
             crect,
             4.0,
             fill_col,
-            egui::Stroke::new(1.0, stroke_col),
+            egui::Stroke::new(1.0_f32, stroke_col),
             egui::StrokeKind::Inside,
         );
         let arrow_rect = Rect::from_min_max(
@@ -2863,7 +2863,7 @@ fn gallery(
             r,
             3.0,
             bg,
-            egui::Stroke::new(1.0, if resp.hovered() { pal.accent } else { pal.card_border }),
+            egui::Stroke::new(1.0_f32, if resp.hovered() { pal.accent } else { pal.card_border }),
             egui::StrokeKind::Inside,
         );
         if bg != Color32::WHITE {
@@ -2877,7 +2877,7 @@ fn gallery(
             FontId::proportional(12.0)
         };
         ui.painter().text(pos, Align2::CENTER_CENTER, "Aa", font, fg);
-        let line = egui::Stroke::new(1.0, Color32::from_black_alpha(26));
+        let line = egui::Stroke::new(1.0_f32, Color32::from_black_alpha(26));
         let y_line = r.top() + 36.0;
         ui.painter().line_segment(
             [egui::pos2(r.left() + 6.0, y_line), egui::pos2(r.right() - 6.0, y_line)],
@@ -3261,7 +3261,7 @@ mod compact_tests {
                 }).expect("value selector should paint a control surface");
                 assert_eq!(face.fill, if open { pal.pressed } else { pal.grid_bg });
                 let expected_stroke = if open { pal.accent } else { pal.chrome_separator() };
-                assert_eq!(face.stroke, egui::Stroke::new(1.0, expected_stroke));
+                assert_eq!(face.stroke, egui::Stroke::new(1.0_f32, expected_stroke));
             }
         }
         set_current_theme(original);

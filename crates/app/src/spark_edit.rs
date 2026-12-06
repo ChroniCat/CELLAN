@@ -434,7 +434,7 @@ impl SheetApp {
                         rect,
                         2.0,
                         pal.grid_bg,
-                        egui::Stroke::new(1.0, pal.card_border),
+                        egui::Stroke::new(1.0_f32, pal.card_border),
                         egui::StrokeKind::Inside,
                     );
                     let mut prev = sheetcore::sparkline::Sparkline {
@@ -478,7 +478,7 @@ impl SheetApp {
                             ui.painter().rect_stroke(
                                 rect,
                                 2.0,
-                                egui::Stroke::new(2.0, pal.accent),
+                                egui::Stroke::new(2.0_f32, pal.accent),
                                 egui::StrokeKind::Inside,
                             );
                         }

@@ -624,7 +624,7 @@ pub fn paint_chrome_tab_lifted(
                 egui::pos2(center.x + r_aa * a.cos(), center.y + r_aa * a.sin())
             })
             .collect();
-        painter.add(egui::Shape::line(aa_pts, Stroke::new(0.75, fill)));
+        painter.add(egui::Shape::line(aa_pts, Stroke::new(0.75_f32, fill)));
     };
 
     let center_l = egui::pos2(rect.left() - r, rect.bottom() - r);
@@ -684,7 +684,7 @@ pub fn paint_chrome_tab_lifted(
         let pal = crate::theme::palette();
         let lift_border = lerp_color(Color32::TRANSPARENT, pal.card_border, lift_t * 0.85);
         if lift_border != Color32::TRANSPARENT {
-            painter.rect_stroke(body, corners, Stroke::new(1.0, lift_border), egui::StrokeKind::Inside);
+            painter.rect_stroke(body, corners, Stroke::new(1.0_f32, lift_border), egui::StrokeKind::Inside);
         }
     }
 }
@@ -718,7 +718,7 @@ pub fn card_outline(painter: &egui::Painter, rect: Rect, r: f32, bg: Color32, bo
     painter.rect_stroke(
         rect,
         egui::CornerRadius::same(r as u8),
-        Stroke::new(1.0, border),
+        Stroke::new(1.0_f32, border),
         egui::StrokeKind::Inside,
     );
 }
@@ -868,7 +868,7 @@ pub fn draw_clean_icon(painter: &egui::Painter, rect: Rect, kind: u8, col: Color
     let sq = Rect::from_center_size(rect.center(), Vec2::splat(s));
     let px = |u: f32| sq.left() + u * s;
     let py = |v: f32| sq.top() + v * s;
-    let st = Stroke::new(1.45, col);
+    let st = Stroke::new(1.45_f32, col);
     match kind {
         0 => {
             // 主页：对称屋脊 + 墙体 + 门框
@@ -916,7 +916,7 @@ pub fn draw_clean_icon(painter: &egui::Painter, rect: Rect, kind: u8, col: Color
             painter.line_segment([egui::pos2(l, b), egui::pos2(l, t)], st);
             painter.line_segment(
                 [egui::pos2(l, py(0.44)), egui::pos2(r, py(0.44))],
-                Stroke::new(1.0, col.gamma_multiply(0.55)),
+                Stroke::new(1.0_f32, col.gamma_multiply(0.55)),
             );
         }
     }
@@ -1241,7 +1241,7 @@ pub fn apply_theme(ctx: &egui::Context) {
         v.window_fill = Color32::WHITE;
         v.window_corner_radius = egui::CornerRadius::same(8);
         v.menu_corner_radius = egui::CornerRadius::same(8);
-        v.window_stroke = Stroke::new(1.0, CARD_BORDER);
+        v.window_stroke = Stroke::new(1.0_f32, CARD_BORDER);
         v.popup_shadow = egui::epaint::Shadow {
             offset: [0, 6],
             blur: 18,
@@ -1257,27 +1257,27 @@ pub fn apply_theme(ctx: &egui::Context) {
         v.extreme_bg_color = Color32::from_rgb(249, 250, 251);
         v.faint_bg_color = Color32::from_rgb(246, 247, 249);
         v.widgets.noninteractive.bg_fill = Color32::WHITE;
-        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(232, 235, 240));
-        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(232, 235, 240));
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
         v.widgets.inactive.bg_fill = Color32::from_rgb(245, 247, 250);
         v.widgets.inactive.weak_bg_fill = Color32::WHITE;
-        v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(214, 218, 224));
-        v.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(214, 218, 224));
+        v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
         v.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
         v.widgets.hovered.bg_fill = Color32::from_rgb(238, 241, 246);
         v.widgets.hovered.weak_bg_fill = HOVER;
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(180, 186, 196));
-        v.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT);
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(180, 186, 196));
+        v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT);
         v.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
         v.widgets.active.bg_fill = Color32::from_rgb(229, 233, 240);
         v.widgets.active.weak_bg_fill = PRESSED;
-        v.widgets.active.bg_stroke = Stroke::new(1.5, BRAND_NAVY);
-        v.widgets.active.fg_stroke = Stroke::new(1.0, TEXT);
+        v.widgets.active.bg_stroke = Stroke::new(1.5_f32, BRAND_NAVY);
+        v.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT);
         v.widgets.active.corner_radius = egui::CornerRadius::same(6);
         v.widgets.open = v.widgets.active;
         v.selection.bg_fill = Color32::from_rgb(204, 228, 215);
-        v.selection.stroke = Stroke::new(1.0, ACCENT);
-        v.text_cursor.stroke = Stroke::new(1.25, TEXT);
+        v.selection.stroke = Stroke::new(1.0_f32, ACCENT);
+        v.text_cursor.stroke = Stroke::new(1.25_f32, TEXT);
         v.hyperlink_color = Color32::from_rgb(5, 99, 193);
         v
     };
@@ -1289,7 +1289,7 @@ pub fn apply_theme(ctx: &egui::Context) {
         v.window_fill = Color32::from_rgb(38, 42, 49);
         v.window_corner_radius = egui::CornerRadius::same(8);
         v.menu_corner_radius = egui::CornerRadius::same(8);
-        v.window_stroke = Stroke::new(1.0, Color32::from_rgb(55, 62, 76));
+        v.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(55, 62, 76));
         v.popup_shadow = egui::epaint::Shadow {
             offset: [0, 6],
             blur: 18,
@@ -1305,24 +1305,24 @@ pub fn apply_theme(ctx: &egui::Context) {
         v.extreme_bg_color = Color32::from_rgb(24, 27, 31);
         v.faint_bg_color = Color32::from_rgb(36, 40, 46);
         v.widgets.noninteractive.bg_fill = Color32::from_rgb(38, 42, 49);
-        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(58, 64, 74));
-        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(228, 231, 236));
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(58, 64, 74));
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(228, 231, 236));
         v.widgets.inactive.bg_fill = Color32::from_rgb(44, 49, 57);
         v.widgets.inactive.weak_bg_fill = Color32::from_rgb(44, 49, 57);
-        v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(62, 68, 79));
-        v.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(224, 227, 233));
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(62, 68, 79));
+        v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(224, 227, 233));
         v.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
         v.widgets.hovered.bg_fill = Color32::from_rgb(55, 62, 72);
         v.widgets.hovered.weak_bg_fill = Color32::from_rgb(55, 62, 72);
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(86, 95, 110));
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(86, 95, 110));
         v.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
         v.widgets.active.bg_fill = Color32::from_rgb(62, 72, 86);
         v.widgets.active.weak_bg_fill = Color32::from_rgb(62, 72, 86);
         v.widgets.active.corner_radius = egui::CornerRadius::same(6);
         v.widgets.open = v.widgets.active;
         v.selection.bg_fill = Color32::from_rgb(45, 74, 112);
-        v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(147, 197, 253));
-        v.text_cursor.stroke = Stroke::new(1.25, Color32::from_rgb(228, 231, 236));
+        v.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(147, 197, 253));
+        v.text_cursor.stroke = Stroke::new(1.25_f32, Color32::from_rgb(228, 231, 236));
         v.hyperlink_color = Color32::from_rgb(96, 165, 250);
         v
     };
@@ -1341,7 +1341,7 @@ pub fn popup_frame(style: &egui::Style) -> egui::Frame {
     let pal = crate::theme::palette();
     egui::Frame::NONE
         .fill(pal.dialog_bg)
-        .stroke(Stroke::new(1.0, pal.card_border))
+        .stroke(Stroke::new(1.0_f32, pal.card_border))
         .corner_radius(egui::CornerRadius::same(8))
         .shadow(card_shadow(pal, 18, 6))
         .inner_margin(egui::Margin::same(6))
@@ -1474,7 +1474,7 @@ pub fn launcher_at_tip(ui: &mut egui::Ui, group_rect: Rect, id: &str, tip: &str)
     focus_ring(ui, &resp, rect, 3.0);
     let c = lerp_color(pal.text_weak, pal.accent, hov_t);
     let p = ui.painter();
-    let st = Stroke::new(1.15, c);
+    let st = Stroke::new(1.15_f32, c);
     let inner = rect.shrink(4.0);
     // 标准 Office 右下角对话框启动器（半框 + 右下斜箭头）
     p.line_segment([inner.left_top(), egui::pos2(inner.right() - 2.0, inner.top())], st);
@@ -1665,12 +1665,12 @@ pub fn big_sized_split_galley(
             ui.painter().rect_stroke(
                 rect,
                 5.0,
-                Stroke::new(1.0, outline_col),
+                Stroke::new(1.0_f32, outline_col),
                 egui::StrokeKind::Inside,
             );
             ui.painter().line_segment(
                 [egui::pos2(rect.left() + 1.0, split_y), egui::pos2(rect.right() - 1.0, split_y)],
-                Stroke::new(1.0, outline_col),
+                Stroke::new(1.0_f32, outline_col),
             );
         }
     }
@@ -1763,7 +1763,7 @@ pub fn check_row(ui: &mut egui::Ui, label: &str, checked: bool, enabled: bool, w
         ui.painter().rect_filled(box_rect, 2.0, pal.accent);
         let p = ui.painter();
         let tick_col = pal.on_accent();
-        let st = Stroke::new(1.8, tick_col);
+        let st = Stroke::new(1.8_f32, tick_col);
         p.line_segment(
             [
                 egui::pos2(box_rect.left() + 3.0, box_rect.center().y),
@@ -1783,7 +1783,7 @@ pub fn check_row(ui: &mut egui::Ui, label: &str, checked: bool, enabled: bool, w
             box_rect,
             2.0,
             pal.card_bg,
-            Stroke::new(1.0, if enabled { pal.text_weak } else { pal.card_border }),
+            Stroke::new(1.0_f32, if enabled { pal.text_weak } else { pal.card_border }),
             egui::StrokeKind::Inside,
         );
     }
@@ -1916,7 +1916,7 @@ pub fn labeled_tint(
 /// 选项右侧的小三角（下拉菜单按钮用）
 pub fn caret(ui: &mut egui::Ui, center: egui::Pos2, color: Color32) {
     // 细 V 形折线（Excel 下拉箭头），1px 描边
-    let st = Stroke::new(1.0, color);
+    let st = Stroke::new(1.0_f32, color);
     let (w, h) = (2.5, 1.5);
     ui.painter()
         .line_segment([center + Vec2::new(-w, -h), center + Vec2::new(0.0, h)], st);
@@ -1926,7 +1926,7 @@ pub fn caret(ui: &mut egui::Ui, center: egui::Pos2, color: Color32) {
 
 /// 右向细折线箭头（子菜单 / 折叠展开）
 pub fn caret_right(ui: &mut egui::Ui, center: egui::Pos2, color: Color32) {
-    let st = Stroke::new(1.1, color);
+    let st = Stroke::new(1.1_f32, color);
     ui.painter()
         .line_segment([center + Vec2::new(-1.5, -2.5), center + Vec2::new(1.5, 0.0)], st);
     ui.painter()
@@ -1935,7 +1935,7 @@ pub fn caret_right(ui: &mut egui::Ui, center: egui::Pos2, color: Color32) {
 
 /// 左向细折线箭头（翻页 / 左翻子菜单）
 pub fn caret_left(ui: &mut egui::Ui, center: egui::Pos2, color: Color32) {
-    let st = Stroke::new(1.1, color);
+    let st = Stroke::new(1.1_f32, color);
     ui.painter()
         .line_segment([center + Vec2::new(1.5, -2.5), center + Vec2::new(-1.5, 0.0)], st);
     ui.painter()
@@ -1944,7 +1944,7 @@ pub fn caret_left(ui: &mut egui::Ui, center: egui::Pos2, color: Color32) {
 
 /// 向上细折线箭头（收起面板）
 pub fn caret_up(ui: &mut egui::Ui, center: egui::Pos2, color: Color32) {
-    let st = Stroke::new(1.1, color);
+    let st = Stroke::new(1.1_f32, color);
     let (w, h) = (2.5, 1.5);
     ui.painter()
         .line_segment([center + Vec2::new(-w, h), center + Vec2::new(0.0, -h)], st);
@@ -2138,7 +2138,7 @@ pub fn text_toggle(
             // 未注册 `ui-italic` 时绘制清晰光学倾斜矢量 `I`（顶部衬线 + 14° 倾斜竖干 + 底部衬线）
             let p = ui.painter();
             let c = rect.center();
-            let st = Stroke::new(1.35, col);
+            let st = Stroke::new(1.35_f32, col);
             p.line_segment([egui::pos2(c.x - 1.2, c.y - 4.8), egui::pos2(c.x + 3.6, c.y - 4.8)], st);
             p.line_segment([egui::pos2(c.x + 1.2, c.y - 4.8), egui::pos2(c.x - 1.2, c.y + 4.8)], st);
             p.line_segment([egui::pos2(c.x - 3.6, c.y + 4.8), egui::pos2(c.x + 1.2, c.y + 4.8)], st);
@@ -2163,7 +2163,7 @@ pub fn text_toggle(
         let uy = pos.y + 6.5;
         ui.painter().line_segment(
             [egui::pos2(pos.x - 4.5, uy), egui::pos2(pos.x + 4.5, uy)],
-            Stroke::new(1.25, col),
+            Stroke::new(1.25_f32, col),
         );
     }
     if !tip.is_empty() && (resp.hovered() || resp.contains_pointer()) {
@@ -2247,7 +2247,7 @@ pub fn tab_ex(ui: &mut egui::Ui, layout: (Arc<egui::Galley>, f32), active: bool,
             ui.painter().rect_stroke(
                 pill,
                 5.0,
-                Stroke::new(1.0, pal.accent),
+                Stroke::new(1.0_f32, pal.accent),
                 egui::StrokeKind::Inside,
             );
         }
@@ -2257,7 +2257,7 @@ pub fn tab_ex(ui: &mut egui::Ui, layout: (Arc<egui::Galley>, f32), active: bool,
             ui.painter().rect_stroke(
                 pill,
                 5.0,
-                Stroke::new(1.0, pal.card_border),
+                Stroke::new(1.0_f32, pal.card_border),
                 egui::StrokeKind::Inside,
             );
             let bar_w = (pill.width() - 14.0).max(12.0);
@@ -2300,7 +2300,7 @@ pub fn footer(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     let r = ui.available_rect_before_wrap();
     ui.painter().line_segment(
         [egui::pos2(r.left(), r.top()), egui::pos2(r.right(), r.top())],
-        Stroke::new(1.0, crate::theme::palette().card_border),
+        Stroke::new(1.0_f32, crate::theme::palette().card_border),
     );
     ui.add_space(12.0);
     ui.allocate_ui_with_layout(
@@ -2323,7 +2323,7 @@ pub fn footer_split(
     let r = ui.available_rect_before_wrap();
     ui.painter().line_segment(
         [egui::pos2(r.left(), r.top()), egui::pos2(r.right(), r.top())],
-        Stroke::new(1.0, crate::theme::palette().card_border),
+        Stroke::new(1.0_f32, crate::theme::palette().card_border),
     );
     ui.add_space(12.0);
     ui.horizontal(|ui| {
@@ -2474,7 +2474,7 @@ pub fn combo_box_custom(
     let border = if is_open || focused {
         Stroke::new(crate::tokens::stroke::FOCUS, pal.accent)
     } else {
-        Stroke::new(1.0, lerp_color(pal.card_border, pal.text_muted, hov_t))
+        Stroke::new(1.0_f32, lerp_color(pal.card_border, pal.text_muted, hov_t))
     };
     ui.painter().rect(rect, 4.0, fill, border, egui::StrokeKind::Inside);
 
@@ -2668,7 +2668,7 @@ pub fn password_input(
     let border = if focused {
         Stroke::new(crate::tokens::stroke::FOCUS, pal.accent)
     } else {
-        Stroke::new(1.0, lerp_color(pal.card_border, pal.text_muted, hov_t))
+        Stroke::new(1.0_f32, lerp_color(pal.card_border, pal.text_muted, hov_t))
     };
     ui.painter().set(
         shape,
@@ -2830,7 +2830,7 @@ pub fn vector_zoom_slider(
     let mid_x = snap(rail_l + rail_w * 0.5);
     p.line_segment(
         [egui::pos2(mid_x, cy - 4.5), egui::pos2(mid_x, cy + 4.5)],
-        Stroke::new(1.0, track_col),
+        Stroke::new(1.0_f32, track_col),
     );
     let t = to_t(*zoom);
     let thumb_x = rail_l + rail_w * t;
@@ -2842,7 +2842,7 @@ pub fn vector_zoom_slider(
     p.circle_stroke(
         egui::pos2(thumb_x, cy),
         thumb_r,
-        Stroke::new(1.5, if resp.dragged() { pal.accent_hover } else { pal.accent }),
+        Stroke::new(1.5_f32, if resp.dragged() { pal.accent_hover } else { pal.accent }),
     );
     focus_ring(ui, &resp, rect, 4.0);
     let _ = resp.on_hover_text(format!("{a11y_label} {pct:.0}%（中点为 100%）"));
@@ -2874,7 +2874,7 @@ pub fn zoom_step_btn(ui: &mut egui::Ui, plus: bool, enabled: bool, label: &str) 
     } else {
         disabled_color(pal)
     };
-    let st = Stroke::new(1.25, col);
+    let st = Stroke::new(1.25_f32, col);
     ui.painter().line_segment([egui::pos2(c.x - 4.0, c.y), egui::pos2(c.x + 4.0, c.y)], st);
     if plus {
         ui.painter().line_segment([egui::pos2(c.x, c.y - 4.0), egui::pos2(c.x, c.y + 4.0)], st);
@@ -3015,7 +3015,7 @@ pub fn state_banner(
     };
     let resp = egui::Frame::NONE
         .fill(bg)
-        .stroke(Stroke::new(1.0, border))
+        .stroke(Stroke::new(1.0_f32, border))
         .corner_radius(6.0)
         .inner_margin(egui::Margin {
             left: 12,
@@ -3270,7 +3270,7 @@ pub fn primary_button(ui: &mut egui::Ui, label: &str) -> BtnResp {
             let btn = if enabled {
                 btn
             } else {
-                btn.fill(pal.surface_subtle()).stroke(Stroke::new(1.0, pal.card_border))
+                btn.fill(pal.surface_subtle()).stroke(Stroke::new(1.0_f32, pal.card_border))
             };
             ui.add(btn)
         })
@@ -3296,13 +3296,13 @@ pub fn secondary_button(ui: &mut egui::Ui, label: &str) -> Response {
         let w = &mut ui.visuals_mut().widgets;
         w.inactive.weak_bg_fill = pal.card_bg;
         w.inactive.bg_fill = pal.card_bg;
-        w.inactive.bg_stroke = Stroke::new(1.0, pal.card_border);
+        w.inactive.bg_stroke = Stroke::new(1.0_f32, pal.card_border);
         w.hovered.weak_bg_fill = pal.hover;
         w.hovered.bg_fill = pal.hover;
-        w.hovered.bg_stroke = Stroke::new(1.0, pal.accent);
+        w.hovered.bg_stroke = Stroke::new(1.0_f32, pal.accent);
         w.active.weak_bg_fill = pal.pressed;
         w.active.bg_fill = pal.pressed;
-        w.active.bg_stroke = Stroke::new(1.0, pal.accent);
+        w.active.bg_stroke = Stroke::new(1.0_f32, pal.accent);
         let btn = egui::Button::new(
             RichText::new(label)
                 .color(if enabled { pal.text } else { pal.text_weak })
@@ -3314,7 +3314,7 @@ pub fn secondary_button(ui: &mut egui::Ui, label: &str) -> Response {
             btn
         } else {
             // 禁用态使用清晰的浅灰底 + 实线边框，防止在白底弹窗上二次透明后消失成幽灵文字
-            btn.fill(pal.page_bg).stroke(Stroke::new(1.0, pal.card_border))
+            btn.fill(pal.page_bg).stroke(Stroke::new(1.0_f32, pal.card_border))
         };
         ui.add(btn)
     })
@@ -3357,7 +3357,7 @@ pub fn text_input(ui: &mut egui::Ui, buf: &mut String, hint: &str) -> Response {
     let border = if focused {
         Stroke::new(crate::tokens::stroke::FOCUS, pal.accent)
     } else {
-        Stroke::new(1.0, lerp_color(pal.card_border, pal.text_muted, hov_t))
+        Stroke::new(1.0_f32, lerp_color(pal.card_border, pal.text_muted, hov_t))
     };
     ui.painter().set(shape, egui::epaint::RectShape::new(
         response.rect,
@@ -3530,11 +3530,11 @@ pub fn paint_sheet_tab_face(
         // 左右与底部细框（顶部与网格无缝衔接）+ 底部主题绿/自定义表色指示条
         painter.line_segment(
             [chip.left_top(), egui::pos2(chip.left(), chip.bottom() - 4.0)],
-            Stroke::new(1.0, pal.card_border),
+            Stroke::new(1.0_f32, pal.card_border),
         );
         painter.line_segment(
             [chip.right_top(), egui::pos2(chip.right(), chip.bottom() - 4.0)],
-            Stroke::new(1.0, pal.card_border),
+            Stroke::new(1.0_f32, pal.card_border),
         );
         let accent_bar_col = color
             .map(|[r, g, b]| Color32::from_rgb(r, g, b))
@@ -3549,7 +3549,7 @@ pub fn paint_sheet_tab_face(
         let border_col = lerp_color(pal.card_border, pal.accent, 0.35);
         let stroke_col = lerp_color(Color32::TRANSPARENT, border_col, lift_t * 0.9);
         if stroke_col != Color32::TRANSPARENT {
-            painter.rect_stroke(chip, 5.0, Stroke::new(1.0, stroke_col), egui::StrokeKind::Inside);
+            painter.rect_stroke(chip, 5.0, Stroke::new(1.0_f32, stroke_col), egui::StrokeKind::Inside);
         }
     }
 
@@ -3557,7 +3557,7 @@ pub fn paint_sheet_tab_face(
     let color_offset = if let Some([r, g, b]) = color {
         let swatch = Rect::from_center_size(egui::pos2(draw_rect.left() + 10.0, center_y), Vec2::splat(8.0));
         let edge = if active && is_hc { text_color } else { pal.text_weak };
-        painter.rect(swatch, 2.0, Color32::from_rgb(r, g, b), Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+        painter.rect(swatch, 2.0, Color32::from_rgb(r, g, b), Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
         5.0
     } else {
         0.0
@@ -4234,7 +4234,7 @@ pub fn spin(ui: &mut egui::Ui, v: &mut f64, min: f64, max: f64, step: f64, width
             egui::pos2(rect.right() - step_w, rect.top() + 3.0),
             egui::pos2(rect.right() - step_w, rect.bottom() - 3.0),
         ],
-        Stroke::new(1.0, pal.card_border),
+        Stroke::new(1.0_f32, pal.card_border),
     );
     let pointer = resp.hover_pos();
     for (r, up, enabled) in [(a, true, *v < max), (b, false, *v > min)] {
@@ -4250,7 +4250,7 @@ pub fn spin(ui: &mut egui::Ui, v: &mut f64, min: f64, max: f64, step: f64, width
         }
         let c = r.center();
         let st = Stroke::new(
-            1.3,
+            1.3_f32,
             if !enabled {
                 disabled_color(pal)
             } else {
@@ -4264,7 +4264,7 @@ pub fn spin(ui: &mut egui::Ui, v: &mut f64, min: f64, max: f64, step: f64, width
     }
     ui.painter().line_segment(
         [egui::pos2(a.left() + 2.0, a.bottom()), egui::pos2(a.right() - 2.0, a.bottom())],
-        Stroke::new(1.0, pal.card_border),
+        Stroke::new(1.0_f32, pal.card_border),
     );
     let changed = resp.changed();
     if elided {
@@ -4367,7 +4367,7 @@ pub fn dialog_tabs(ui: &mut egui::Ui, sel: &mut u8, tabs: &[&str]) {
             egui::pos2(strip.response.rect.left(), line_y),
             egui::pos2(strip.response.rect.left() + width.max(strip.response.rect.width()), line_y),
         ],
-        Stroke::new(1.0, pal.card_border),
+        Stroke::new(1.0_f32, pal.card_border),
     );
     if let Some(index) = clicked {
         *sel = index;
@@ -4744,7 +4744,7 @@ impl SidePanelCard {
                 .fill(bg)
                 .inner_margin(self.inner_margin);
             if self.flush_border {
-                f = f.stroke(Stroke::new(1.0, pal.card_border));
+                f = f.stroke(Stroke::new(1.0_f32, pal.card_border));
             }
             f
         };
@@ -4793,7 +4793,7 @@ impl SidePanelCard {
                     );
                     let mut card = egui::Frame::NONE
                         .fill(bg)
-                        .stroke(Stroke::new(1.0, pal.card_border))
+                        .stroke(Stroke::new(1.0_f32, pal.card_border))
                         .corner_radius(CARD_R)
                         .inner_margin(self.inner_margin);
                     if self.card_shadow && pal.theme != crate::theme::AppTheme::HighContrast {
@@ -4837,7 +4837,7 @@ impl SidePanelCard {
                         ui.painter().rect_stroke(
                             card_resp.response.rect,
                             CARD_R,
-                            Stroke::new(1.0, pal.card_border),
+                            Stroke::new(1.0_f32, pal.card_border),
                             egui::StrokeKind::Inside,
                         );
                     }
@@ -4985,7 +4985,7 @@ pub fn checklist_row_with_count(
     p.rect_stroke(
         boxr,
         2.5,
-        Stroke::new(1.0, if active { pal.accent } else { pal.text_muted }),
+        Stroke::new(1.0_f32, if active { pal.accent } else { pal.text_muted }),
         egui::StrokeKind::Inside,
     );
     if mixed {
@@ -4995,7 +4995,7 @@ pub fn checklist_row_with_count(
             ink,
         );
     } else if checked {
-        let st_ck = Stroke::new(1.6, ink);
+        let st_ck = Stroke::new(1.6_f32, ink);
         let mid = egui::pos2(boxr.left() + box_sz * 0.4, boxr.bottom() - box_sz * 0.25);
         p.line_segment([egui::pos2(boxr.left() + box_sz * 0.2, boxr.center().y), mid], st_ck);
         p.line_segment([mid, egui::pos2(boxr.right() - box_sz * 0.17, boxr.top() + box_sz * 0.25)], st_ck);
@@ -5076,7 +5076,7 @@ pub fn scroll_list_frame<R>(
     let pal = crate::theme::palette();
     egui::Frame::NONE
         .fill(pal.page_bg)
-        .stroke(Stroke::new(1.0, pal.card_border))
+        .stroke(Stroke::new(1.0_f32, pal.card_border))
         .corner_radius(4.0)
         .inner_margin(egui::Margin::symmetric(4, 4))
         .show(ui, |ui| {
@@ -5217,7 +5217,7 @@ pub fn filter_list_box<T, S: std::hash::Hash>(
     let mut scroll_y = 0.0;
     egui::Frame::NONE
         .fill(pal.page_bg)
-        .stroke(Stroke::new(1.0, pal.card_border))
+        .stroke(Stroke::new(1.0_f32, pal.card_border))
         .corner_radius(4.0)
         .inner_margin(egui::Margin::symmetric(4, 4))
         .show(ui, |ui| {

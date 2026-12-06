@@ -2633,7 +2633,7 @@ impl SheetApp {
             ui.painter().rect_stroke(
                 rect,
                 3.0,
-                egui::Stroke::new(1.0, fg.gamma_multiply(0.55)),
+                egui::Stroke::new(1.0_f32, fg.gamma_multiply(0.55)),
                 egui::StrokeKind::Inside,
             );
         }
@@ -3683,7 +3683,7 @@ impl SheetApp {
                             };
                             egui::Frame::NONE
                                 .fill(pal.accent_tint)
-                                .stroke(egui::Stroke::new(1.0, pal.accent.gamma_multiply(0.35)))
+                                .stroke(egui::Stroke::new(1.0_f32, pal.accent.gamma_multiply(0.35)))
                                 .corner_radius(6.0)
                                 .inner_margin(egui::Margin::symmetric(10, 8))
                                 .show(ui, |ui| {
@@ -3736,7 +3736,7 @@ impl SheetApp {
                                     for h in &history {
                                         egui::Frame::NONE
                                             .fill(pal.surface_subtle())
-                                            .stroke(egui::Stroke::new(1.0, pal.card_border))
+                                            .stroke(egui::Stroke::new(1.0_f32, pal.card_border))
                                             .corner_radius(6.0)
                                             .inner_margin(egui::Margin::symmetric(10, 7))
                                             .show(ui, |ui| {
@@ -3750,7 +3750,7 @@ impl SheetApp {
                                                             egui::Frame::NONE
                                                                 .fill(pal.accent_tint)
                                                                 .stroke(egui::Stroke::new(
-                                                                    1.0,
+                                                                    1.0_f32,
                                                                     pal.accent_border(),
                                                                 ))
                                                                 .corner_radius(4.0)

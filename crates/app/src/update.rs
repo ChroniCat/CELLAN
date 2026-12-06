@@ -1107,19 +1107,15 @@ fn read_bounded_http_line(
     max_len: usize,
     deadline: std::time::Instant,
 ) -> Result<Option<String>, String> {
-    let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
-        return Err("检查更新超时，请稍后重试".into());
-    };
-    if remaining.is_zero() {
-        return Err("检查更新超时，请稍后重试".into());
-    }
-    let _ = reader.get_ref().set_read_timeout(Some(remaining));
     let mut buf = Vec::new();
-    let n = reader
-        .by_ref()
+    let n = crate::read_deadline::DeadlineReader::new(reader, deadline)
         .take((max_len as u64).saturating_add(1))
         .read_until(b'\n', &mut buf)
-        .map_err(|_| "检查更新时网络连接中断，请稍后重试".to_string())?;
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock =>
+                "检查更新超时，请稍后重试".to_string(),
+            _ => "检查更新时网络连接中断，请稍后重试".to_string(),
+        })?;
     if n == 0 {
         return Ok(None);
     }
@@ -2379,6 +2375,15 @@ mod tests {
                 "downgrade signed manifest must be rejected by verifier"
             );
         }
+    }
+
+    #[test]
+    fn http_header_deadline_covers_every_fragment_of_a_line() {
+        let _env = crate::test_env::TestEnv::new("slow-http-header");
+        let (mut reader, deadline, writer) = crate::read_deadline::slow_line();
+        let result = read_bounded_http_line(&mut reader, MAX_HTTP_LINE_BYTES, deadline);
+        writer.join().unwrap();
+        assert!(result.unwrap_err().contains("超时"));
     }
 
     #[test]

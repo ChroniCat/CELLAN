@@ -1259,14 +1259,14 @@ pub(crate) fn formula_layout_job_with_caret(
                 font_id: font.clone(),
                 color: pal.accent,
                 background: pal.accent_tint,
-                underline: egui::Stroke::new(1.5, pal.accent),
+                underline: egui::Stroke::new(1.5_f32, pal.accent),
                 ..Default::default()
             },
             SpanKind::UnmatchedParen => egui::TextFormat {
                 font_id: font.clone(),
                 color: pal.err_fg,
                 background: pal.err_bg,
-                underline: egui::Stroke::new(1.5, pal.err_fg),
+                underline: egui::Stroke::new(1.5_f32, pal.err_fg),
                 ..Default::default()
             },
         };

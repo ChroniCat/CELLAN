@@ -210,7 +210,7 @@ pub(super) fn draw_zone_chip(
             pal.card_bg
         })
         .stroke(egui::Stroke::new(
-            1.0,
+            1.0_f32,
             if highlighted {
                 pal.accent
             } else {
@@ -335,7 +335,7 @@ pub(super) fn draw_values_virtual_chip(
     };
     let frame = egui::Frame::NONE
         .fill(pal.accent_tint)
-        .stroke(egui::Stroke::new(1.0, pal.accent))
+        .stroke(egui::Stroke::new(1.0_f32, pal.accent))
         .corner_radius(4.0)
         .inner_margin(egui::Margin::symmetric(6, 2))
         .show(ui, |ui| {

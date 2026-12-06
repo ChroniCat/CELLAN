@@ -2225,7 +2225,7 @@ fn grid_rulers_use_physical_pixel_lines_and_selected_range_tracks_the_theme() {
                 &s.shape, egui::Shape::Rect(r) if r.fill == pal.accent.gamma_multiply(0.13)
             )), "missing range fill in {theme:?}");
             assert!(output.shapes.iter().any(|s| matches!(
-                &s.shape, egui::Shape::Rect(r) if r.stroke == Stroke::new(2.0, pal.accent)
+                &s.shape, egui::Shape::Rect(r) if r.stroke == Stroke::new(2.0_f32, pal.accent)
             )), "missing selection border in {theme:?}");
             let mut saw_row = false;
             let mut saw_col = false;

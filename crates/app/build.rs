@@ -27,6 +27,9 @@ fn verify_release_commit() {
     }
     let revision = git(&["rev-parse", "--verify", "HEAD"])
         .filter(|rev| rev.len() >= 12 && rev.bytes().all(|ch| ch.is_ascii_hexdigit()));
+    if let Some(rev) = &revision {
+        println!("cargo:rustc-env=CELLAN_BUILD_COMMIT={rev}");
+    }
     if let Ok(expected) = std::env::var("CELLAN_RELEASE_COMMIT") {
         assert_eq!(revision.as_ref(), Some(&expected), "发布提交与实际源码不符");
     }

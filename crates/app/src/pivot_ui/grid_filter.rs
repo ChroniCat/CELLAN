@@ -397,7 +397,7 @@ impl GridFilterField {
 
         egui::Frame::NONE
             .fill(pal.page_bg)
-            .stroke(Stroke::new(1.0, pal.card_border))
+            .stroke(Stroke::new(1.0_f32, pal.card_border))
             .corner_radius(4.0)
             .inner_margin(egui::Margin::same(4))
             .show(ui, |ui| {
@@ -1010,7 +1010,7 @@ impl SheetApp {
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style())
                     .fill(pal.card_bg)
-                    .stroke(Stroke::new(1.0, pal.card_border))
+                    .stroke(Stroke::new(1.0_f32, pal.card_border))
                     .corner_radius(6.0)
                     .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {

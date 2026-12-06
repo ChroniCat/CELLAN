@@ -97,7 +97,7 @@ impl SheetApp {
             let path_text = dialog.path.display().to_string();
             egui::Frame::NONE
                 .fill(pal.surface_subtle())
-                .stroke(egui::Stroke::new(1.0, pal.card_border))
+                .stroke(egui::Stroke::new(1.0_f32, pal.card_border))
                 .corner_radius(6.0)
                 .inner_margin(egui::Margin::symmetric(10, 6))
                 .show(ui, |ui| {
@@ -179,9 +179,9 @@ impl SheetApp {
                                 pal.card_bg
                             };
                             let stroke = if selected {
-                                egui::Stroke::new(1.5, pal.accent)
+                                egui::Stroke::new(1.5_f32, pal.accent)
                             } else {
-                                egui::Stroke::new(1.0, pal.card_border)
+                                egui::Stroke::new(1.0_f32, pal.card_border)
                             };
                             let meta = format!(
                                 "有效期至 {}  ·  指纹 {}",
@@ -204,7 +204,7 @@ impl SheetApp {
                                             rc,
                                             6.5,
                                             egui::Stroke::new(
-                                                if selected { 1.5 } else { 1.0 },
+                                                if selected { 1.5 } else { 1.0_f32 },
                                                 if selected { pal.accent } else { pal.text_muted },
                                             ),
                                         );

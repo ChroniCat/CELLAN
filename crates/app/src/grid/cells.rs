@@ -157,7 +157,7 @@ impl SheetApp {
                     painter.rect_stroke(
                         bar_rect,
                         0.0,
-                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(bar.color[0], bar.color[1], bar.color[2], 230)),
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(bar.color[0], bar.color[1], bar.color[2], 230)),
                         egui::StrokeKind::Inside,
                     );
                     if dumping {
@@ -168,7 +168,7 @@ impl SheetApp {
                     let ax_x = inner.min.x + inner.width() * ax.clamp(0.0, 1.0);
                     painter.line_segment(
                         [egui::pos2(ax_x, inner.min.y), egui::pos2(ax_x, inner.max.y)],
-                        egui::Stroke::new(1.0, pal.text_muted),
+                        egui::Stroke::new(1.0_f32, pal.text_muted),
                     );
                 }
             }
@@ -434,13 +434,13 @@ impl SheetApp {
                             let uy = y + gh - 1.0;
                             clipped.line_segment(
                                 [egui::pos2(x, uy), egui::pos2(x + w, uy)],
-                                Stroke::new(1.0, color),
+                                Stroke::new(1.0_f32, color),
                             );
                             if st.double_underline {
                                 let uy2 = uy + 2.0;
                                 clipped.line_segment(
                                     [egui::pos2(x, uy2), egui::pos2(x + w, uy2)],
-                                    Stroke::new(1.0, color),
+                                    Stroke::new(1.0_f32, color),
                                 );
                             }
                         }
@@ -479,13 +479,13 @@ impl SheetApp {
                         let uy = top + uh - 1.0;
                         clipped.line_segment(
                             [egui::pos2(x, uy), egui::pos2(x + uw, uy)],
-                            Stroke::new(1.0, color),
+                            Stroke::new(1.0_f32, color),
                         );
                         if st.double_underline {
                             let uy2 = uy + 2.0;
                             clipped.line_segment(
                                 [egui::pos2(x, uy2), egui::pos2(x + uw, uy2)],
-                                Stroke::new(1.0, color),
+                                Stroke::new(1.0_f32, color),
                             );
                         }
                     }
@@ -493,7 +493,7 @@ impl SheetApp {
                         let sy = top + uh * 0.52;
                         clipped.line_segment(
                             [egui::pos2(x, sy), egui::pos2(x + uw, sy)],
-                            Stroke::new(1.0, color),
+                            Stroke::new(1.0_f32, color),
                         );
                     }
                 } else {
@@ -634,13 +634,13 @@ impl SheetApp {
                         let uy = y0 + gh - 1.0;
                         clipped.line_segment(
                             [egui::pos2(x0, uy), egui::pos2(x0 + w, uy)],
-                            Stroke::new(1.0, color),
+                            Stroke::new(1.0_f32, color),
                         );
                         if st.double_underline {
                             let uy2 = uy + 2.0;
                             clipped.line_segment(
                                 [egui::pos2(x0, uy2), egui::pos2(x0 + w, uy2)],
-                                Stroke::new(1.0, color),
+                                Stroke::new(1.0_f32, color),
                             );
                         }
                     }
@@ -648,7 +648,7 @@ impl SheetApp {
                         let sy = y0 + gh * 0.52;
                         clipped.line_segment(
                             [egui::pos2(x0, sy), egui::pos2(x0 + w, sy)],
-                            Stroke::new(1.0, color),
+                            Stroke::new(1.0_f32, color),
                         );
                     }
                     if is_link {
@@ -659,7 +659,7 @@ impl SheetApp {
                             .with_clip_rect(text_cell_rect.intersect(painter.clip_rect()))
                             .line_segment(
                                 [egui::pos2(x0, uy), egui::pos2(x0 + lw, uy)],
-                                Stroke::new(1.0, color),
+                                Stroke::new(1.0_f32, color),
                             );
                     }
                 }
@@ -698,7 +698,7 @@ impl SheetApp {
                 if inner.width() > 4.0 && inner.height() > 4.0 {
                     let stripe_p = painter.with_clip_rect(inner.intersect(painter.clip_rect()));
                     let st = egui::Stroke::new(
-                        1.0,
+                        1.0_f32,
                         egui::Color32::from_rgba_unmultiplied(wf.r(), wf.g(), wf.b(), 44),
                     );
                     let h = inner.height();
@@ -714,7 +714,7 @@ impl SheetApp {
                 painter.rect_stroke(
                     rect,
                     0.0,
-                    egui::Stroke::new(1.8, wf),
+                    egui::Stroke::new(1.8_f32, wf),
                     egui::StrokeKind::Inside,
                 );
                 if dumping {

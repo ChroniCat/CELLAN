@@ -172,7 +172,7 @@ impl SheetApp {
             pal.card_border
         };
         painter.rect_filled(btn, 2.5, fill);
-        painter.rect_stroke(btn, 2.5, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+        painter.rect_stroke(btn, 2.5, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
         let c = btn.center();
         if active {
             let fg = if pal.theme == theme::AppTheme::HighContrast {
@@ -190,7 +190,7 @@ impl SheetApp {
                     c + Vec2::new(-1.0, 0.3),
                     c + Vec2::new(-3.8, -3.2),
                 ],
-                Stroke::new(1.1, fg),
+                Stroke::new(1.1_f32, fg),
             ));
             painter.circle_filled(c + Vec2::new(3.6, 3.0), 1.6, pal.accent);
         } else {
@@ -201,7 +201,7 @@ impl SheetApp {
                     c + Vec2::new(0.0, 2.0),
                     c + Vec2::new(3.2, -1.2),
                 ],
-                Stroke::new(1.3, fg),
+                Stroke::new(1.3_f32, fg),
             ));
         }
     }
@@ -224,7 +224,7 @@ impl SheetApp {
         rec.push_overlay(clip, egui::Shape::rect_filled(button, 2.5, fill));
         rec.push_overlay(
             clip,
-            egui::Shape::rect_stroke(button, 2.5, Stroke::new(1.0, border), egui::StrokeKind::Inside),
+            egui::Shape::rect_stroke(button, 2.5, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside),
         );
         if active {
             let fg = if pal.theme == theme::AppTheme::HighContrast {
@@ -244,7 +244,7 @@ impl SheetApp {
                         c + Vec2::new(-1.0, 0.3),
                         c + Vec2::new(-3.8, -3.2),
                     ],
-                    Stroke::new(1.1, fg),
+                    Stroke::new(1.1_f32, fg),
                 ),
             );
             rec.push_overlay(
@@ -260,7 +260,7 @@ impl SheetApp {
                         c + Vec2::new(0.0, 2.0),
                         c + Vec2::new(3.2, -1.2),
                     ],
-                    Stroke::new(1.3, pal.text_weak),
+                    Stroke::new(1.3_f32, pal.text_weak),
                 ),
             );
         }
@@ -769,12 +769,12 @@ impl SheetApp {
                                 color: rc_col,
                                 italics: ri,
                                 underline: if run.underline {
-                                    Stroke::new(1.0, rc_col)
+                                    Stroke::new(1.0_f32, rc_col)
                                 } else {
                                     Stroke::NONE
                                 },
                                 strikethrough: if run.strikethrough {
-                                    Stroke::new(1.0, rc_col)
+                                    Stroke::new(1.0_f32, rc_col)
                                 } else {
                                     Stroke::NONE
                                 },
@@ -1571,7 +1571,7 @@ impl SheetApp {
                             eff_clip,
                             egui::Shape::line_segment(
                                 [egui::pos2(pos.x, uy), egui::pos2(pos.x + w, uy)],
-                                Stroke::new(1.0, *color),
+                                Stroke::new(1.0_f32, *color),
                             ),
                         );
                         if *underline == 2 {
@@ -1580,7 +1580,7 @@ impl SheetApp {
                                 eff_clip,
                                 egui::Shape::line_segment(
                                     [egui::pos2(pos.x, uy + 2.0), egui::pos2(pos.x + w, uy + 2.0)],
-                                    Stroke::new(1.0, *color),
+                                    Stroke::new(1.0_f32, *color),
                                 ),
                             );
                         }
@@ -1592,7 +1592,7 @@ impl SheetApp {
                             eff_clip,
                             egui::Shape::line_segment(
                                 [egui::pos2(pos.x, sy), egui::pos2(pos.x + w, sy)],
-                                Stroke::new(1.0, *color),
+                                Stroke::new(1.0_f32, *color),
                             ),
                         );
                     }
@@ -1615,7 +1615,7 @@ impl SheetApp {
                         lclip,
                         egui::Shape::line_segment(
                             [egui::pos2(x0, y), egui::pos2(x0 + lw, y)],
-                            Stroke::new(1.0, *color),
+                            Stroke::new(1.0_f32, *color),
                         ),
                     );
                 }
@@ -1652,7 +1652,7 @@ impl SheetApp {
                         tclip,
                         egui::Shape::line_segment(
                             [egui::pos2(pos.x, uy), egui::pos2(pos.x + uw, uy)],
-                            Stroke::new(1.0, *color),
+                            Stroke::new(1.0_f32, *color),
                         ),
                     );
                     if *underline == 2 {
@@ -1661,7 +1661,7 @@ impl SheetApp {
                             tclip,
                             egui::Shape::line_segment(
                                 [egui::pos2(pos.x, uy + 2.0), egui::pos2(pos.x + uw, uy + 2.0)],
-                                Stroke::new(1.0, *color),
+                                Stroke::new(1.0_f32, *color),
                             ),
                         );
                     }
@@ -1673,7 +1673,7 @@ impl SheetApp {
                         tclip,
                         egui::Shape::line_segment(
                             [egui::pos2(pos.x, sy), egui::pos2(pos.x + uw, sy)],
-                            Stroke::new(1.0, *color),
+                            Stroke::new(1.0_f32, *color),
                         ),
                     );
                 }
@@ -1718,7 +1718,7 @@ impl SheetApp {
                         tclip,
                         egui::Shape::line_segment(
                             [egui::pos2(pos.x, uy), egui::pos2(pos.x + uw, uy)],
-                            Stroke::new(1.0, *color),
+                            Stroke::new(1.0_f32, *color),
                         ),
                     );
                     if *underline == 2 {
@@ -1727,7 +1727,7 @@ impl SheetApp {
                             tclip,
                             egui::Shape::line_segment(
                                 [egui::pos2(pos.x, uy + 2.0), egui::pos2(pos.x + uw, uy + 2.0)],
-                                Stroke::new(1.0, *color),
+                                Stroke::new(1.0_f32, *color),
                             ),
                         );
                     }
@@ -1739,7 +1739,7 @@ impl SheetApp {
                         tclip,
                         egui::Shape::line_segment(
                             [egui::pos2(pos.x, sy), egui::pos2(pos.x + uw, sy)],
-                            Stroke::new(1.0, *color),
+                            Stroke::new(1.0_f32, *color),
                         ),
                     );
                 }
@@ -1793,7 +1793,7 @@ impl SheetApp {
                     text_rec.push_quadrant(
                         quad_clip,
                         tclip,
-                        egui::Shape::line_segment([egui::pos2(x0, uy), egui::pos2(x1, uy)], Stroke::new(1.0, *color)),
+                        egui::Shape::line_segment([egui::pos2(x0, uy), egui::pos2(x1, uy)], Stroke::new(1.0_f32, *color)),
                     );
                     if *underline == 2 {
                         text_rec.push_quadrant(
@@ -1801,7 +1801,7 @@ impl SheetApp {
                             tclip,
                             egui::Shape::line_segment(
                                 [egui::pos2(x0, uy + 2.0), egui::pos2(x1, uy + 2.0)],
-                                Stroke::new(1.0, *color),
+                                Stroke::new(1.0_f32, *color),
                             ),
                         );
                     }
@@ -1811,7 +1811,7 @@ impl SheetApp {
                     text_rec.push_quadrant(
                         quad_clip,
                         tclip,
-                        egui::Shape::line_segment([egui::pos2(x0, sy), egui::pos2(x1, sy)], Stroke::new(1.0, *color)),
+                        egui::Shape::line_segment([egui::pos2(x0, sy), egui::pos2(x1, sy)], Stroke::new(1.0_f32, *color)),
                     );
                 }
             }
@@ -1860,14 +1860,14 @@ impl SheetApp {
                 let y0 = rect.min.y + *text_y0;
                 if *underline > 0 {
                     let uy = y0 + *text_h - 1.0;
-                    text_rec.push_quadrant(quad_clip, tclip, egui::Shape::line_segment([egui::pos2(x0, uy), egui::pos2(x0 + *text_w, uy)], Stroke::new(1.0, *color)));
+                    text_rec.push_quadrant(quad_clip, tclip, egui::Shape::line_segment([egui::pos2(x0, uy), egui::pos2(x0 + *text_w, uy)], Stroke::new(1.0_f32, *color)));
                     if *underline == 2 {
-                        text_rec.push_quadrant(quad_clip, tclip, egui::Shape::line_segment([egui::pos2(x0, uy + 2.0), egui::pos2(x0 + *text_w, uy + 2.0)], Stroke::new(1.0, *color)));
+                        text_rec.push_quadrant(quad_clip, tclip, egui::Shape::line_segment([egui::pos2(x0, uy + 2.0), egui::pos2(x0 + *text_w, uy + 2.0)], Stroke::new(1.0_f32, *color)));
                     }
                 }
                 if *strikethrough {
                     let sy = y0 + *text_h * 0.52;
-                    text_rec.push_quadrant(quad_clip, tclip, egui::Shape::line_segment([egui::pos2(x0, sy), egui::pos2(x0 + *text_w, sy)], Stroke::new(1.0, *color)));
+                    text_rec.push_quadrant(quad_clip, tclip, egui::Shape::line_segment([egui::pos2(x0, sy), egui::pos2(x0 + *text_w, sy)], Stroke::new(1.0_f32, *color)));
                 }
             }
         }

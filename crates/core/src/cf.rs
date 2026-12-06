@@ -3562,11 +3562,11 @@ pub fn parse_dxfs_with_theme(xml: &str, theme: &crate::style_theme::ThemeBook) -
         let name = e.name();
         let name = name.as_ref().to_string();
         let name = name.as_str();
-        if name.ends_with("dxfs") {
-            *in_dxfs = true;
+        if e.local_name().as_ref() == "dxfs" {
+            *in_dxfs = !empty;
             return;
         }
-        if *in_dxfs && name.ends_with("dxf") {
+        if *in_dxfs && e.local_name().as_ref() == "dxf" {
             *cur = Some(Dxf::default());
             return;
         }
@@ -3669,6 +3669,11 @@ pub fn parse_dxfs_with_theme(xml: &str, theme: &crate::style_theme::ThemeBook) -
                 &e, false, palette, &indexed_palette, &mut in_dxfs, &mut cur, &mut in_font,
                 &mut in_fill, &mut in_border, &mut skip_color, &mut side,
             ),
+            // An empty entry still owns an index. It has no End event to
+            // publish it, so consuming it like a Start would shift later IDs.
+            Ok(Event::Empty(e)) if in_dxfs && e.local_name().as_ref() == "dxf" => {
+                out.push(Dxf::default());
+            }
             Ok(Event::Empty(e)) => on_open(
                 &e, true, palette, &indexed_palette, &mut in_dxfs, &mut cur, &mut in_font,
                 &mut in_fill, &mut in_border, &mut skip_color, &mut side,
@@ -3688,7 +3693,7 @@ pub fn parse_dxfs_with_theme(xml: &str, theme: &crate::style_theme::ThemeBook) -
                     skip_color = false;
                 } else if side_index(&local.to_ascii_lowercase()).is_some() {
                     side = None;
-                } else if name.ends_with("dxf") {
+                } else if local == "dxf" {
                     side = None;
                     in_font = false;
                     in_fill = false;
@@ -3697,7 +3702,7 @@ pub fn parse_dxfs_with_theme(xml: &str, theme: &crate::style_theme::ThemeBook) -
                     if let Some(d) = cur.take() {
                         out.push(d);
                     }
-                } else if name.ends_with("dxfs") {
+                } else if local == "dxfs" {
                     in_dxfs = false;
                 }
             }
@@ -3775,6 +3780,18 @@ mod parse_tests {
             }
             other => panic!("规则类型不对: {other:?}"),
         }
+    }
+
+    #[test]
+    fn empty_dxf_slots_keep_indices_and_empty_lists_end_immediately() {
+        let styles = r#"<s:styleSheet xmlns:s="urn:sheet"><s:dxfs count="3"><s:dxf/><s:dxf><s:font><s:b/></s:font></s:dxf><s:dxf/></s:dxfs></s:styleSheet>"#;
+        let dxfs = parse_dxfs(styles);
+        assert_eq!(dxfs.len(), 3);
+        assert_eq!(dxfs[0], Dxf::default());
+        assert!(dxfs[1].bold);
+        assert_eq!(dxfs[2], Dxf::default());
+        let empty = r#"<styleSheet><dxfs count="0"/><extLst><ext><dxf><font><b/></font></dxf></ext></extLst></styleSheet>"#;
+        assert!(parse_dxfs(empty).is_empty());
     }
 
     #[test]

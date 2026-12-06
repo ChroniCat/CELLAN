@@ -96,7 +96,7 @@ impl SheetApp {
                     painter.rect_stroke(
                         crect,
                         1.0,
-                        Stroke::new(2.0, col),
+                        Stroke::new(2.0_f32, col),
                         egui::StrokeKind::Inside,
                     );
                     painter.rect_filled(
@@ -163,7 +163,7 @@ impl SheetApp {
                     let inner = crect.shrink(1.5);
                     if inner.width() > 4.0 && inner.height() > 4.0 {
                         let sp = painter.with_clip_rect(inner.intersect(grid_overlay_clip));
-                        let st_s = Stroke::new(1.0, Color32::from_rgba_unmultiplied(wf.r(), wf.g(), wf.b(), 44));
+                        let st_s = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(wf.r(), wf.g(), wf.b(), 44));
                         let h = inner.height();
                         let mut x0 = inner.left() - h;
                         while x0 < inner.right() {
@@ -177,7 +177,7 @@ impl SheetApp {
                     lock_painter.rect_stroke(
                         crect,
                         0.0,
-                        Stroke::new(1.8, wf),
+                        Stroke::new(1.8_f32, wf),
                         egui::StrokeKind::Inside,
                     );
                     let label = format!("{lname} 正在编辑");
@@ -359,7 +359,7 @@ impl SheetApp {
                         continue;
                     }
                     pp.rect_filled(rr, 0.0, fill);
-                    pp.rect_stroke(rr, 0.0, Stroke::new(2.0, border), egui::StrokeKind::Inside);
+                    pp.rect_stroke(rr, 0.0, Stroke::new(2.0_f32, border), egui::StrokeKind::Inside);
                     if idx == 0 {
                         let tag = Rect::from_min_size(
                             egui::pos2(rr.left(), (rr.top() - 17.0).max(origin.y + hh + 1.0)),
@@ -401,7 +401,7 @@ impl SheetApp {
                                 .show(ctx, |ui| {
                                     ui_kit::popup_frame(ui.style())
                                         .fill(grid_pal.warn_bg)
-                                        .stroke(Stroke::new(1.0, grid_pal.warn_border()))
+                                        .stroke(Stroke::new(1.0_f32, grid_pal.warn_border()))
                                         .show(ui, |ui| {
                                             ui.label(
                                                 egui::RichText::new(tip_txt)
@@ -452,7 +452,7 @@ impl SheetApp {
                 let m2 = b + nrm * off;
                 tp.add(egui::Shape::line(
                     vec![a, m1, m2, b],
-                    Stroke::new(1.5, col),
+                    Stroke::new(1.5_f32, col),
                 ));
                 tp.circle_filled(a, 2.2, col);
                 let dir = (b - m2).normalized();
@@ -497,19 +497,19 @@ impl SheetApp {
                     let t1 = ((s + 1) as f32 / steps as f32).min(1.0);
                     tp.line_segment(
                         [seg_start + delta * t0, seg_start + delta * t1],
-                        Stroke::new(1.3, dash_col),
+                        Stroke::new(1.3_f32, dash_col),
                     );
                 }
                 // 迷你工作表图标
                 tp.rect_filled(icon_rect, 2.0, grid_pal.card_bg);
-                tp.rect_stroke(icon_rect, 2.0, Stroke::new(1.2, dash_col), egui::StrokeKind::Inside);
+                tp.rect_stroke(icon_rect, 2.0, Stroke::new(1.2_f32, dash_col), egui::StrokeKind::Inside);
                 tp.line_segment(
                     [egui::pos2(icon_rect.left(), icon_rect.top() + 4.5), egui::pos2(icon_rect.right(), icon_rect.top() + 4.5)],
-                    Stroke::new(1.0, grid_pal.info_fg),
+                    Stroke::new(1.0_f32, grid_pal.info_fg),
                 );
                 tp.line_segment(
                     [egui::pos2(icon_rect.left() + 6.0, icon_rect.top() + 4.5), egui::pos2(icon_rect.left() + 6.0, icon_rect.bottom())],
-                    Stroke::new(0.9, grid_pal.card_border),
+                    Stroke::new(0.9_f32, grid_pal.card_border),
                 );
                 let ir = ui.interact(
                     icon_rect.expand(3.0),

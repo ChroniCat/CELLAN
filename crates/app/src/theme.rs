@@ -470,56 +470,56 @@ pub fn apply_app_theme(ctx: &egui::Context, theme: AppTheme) {
         match theme {
             AppTheme::Light | AppTheme::System => {
                 v.selection.bg_fill = Color32::from_rgb(186, 224, 204);
-                v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(20, 74, 45));
-                v.text_cursor.stroke = Stroke::new(1.25, p.text);
+                v.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(20, 74, 45));
+                v.text_cursor.stroke = Stroke::new(1.25_f32, p.text);
                 v.hyperlink_color = Color32::from_rgb(5, 99, 193);
             }
             AppTheme::EyeCare => {
                 v.selection.bg_fill = Color32::from_rgb(176, 218, 186);
-                v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(20, 74, 45));
-                v.text_cursor.stroke = Stroke::new(1.25, p.text);
+                v.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(20, 74, 45));
+                v.text_cursor.stroke = Stroke::new(1.25_f32, p.text);
                 v.hyperlink_color = Color32::from_rgb(14, 92, 168);
             }
             AppTheme::Dark => {
                 v.selection.bg_fill = Color32::from_rgb(44, 96, 148);
-                v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
-                v.text_cursor.stroke = Stroke::new(1.25, Color32::WHITE);
+                v.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
+                v.text_cursor.stroke = Stroke::new(1.25_f32, Color32::WHITE);
                 v.hyperlink_color = Color32::from_rgb(120, 186, 255);
             }
             AppTheme::HighContrast => {
                 v.selection.bg_fill = Color32::from_rgb(0, 90, 180);
-                v.selection.stroke = Stroke::new(1.5, Color32::WHITE);
-                v.text_cursor.stroke = Stroke::new(1.5, Color32::from_rgb(255, 230, 0));
+                v.selection.stroke = Stroke::new(1.5_f32, Color32::WHITE);
+                v.text_cursor.stroke = Stroke::new(1.5_f32, Color32::from_rgb(255, 230, 0));
                 v.hyperlink_color = Color32::from_rgb(120, 225, 255);
             }
         }
         v.widgets.noninteractive.bg_fill = p.card_bg;
         v.widgets.noninteractive.weak_bg_fill = p.card_bg;
-        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.card_border);
-        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.card_border);
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text);
         v.widgets.inactive.bg_fill = if theme == AppTheme::Light {
             p.surface_subtle()
         } else {
             p.card_bg
         };
         v.widgets.inactive.weak_bg_fill = p.card_bg;
-        v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.card_border);
-        v.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text);
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.card_border);
+        v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text);
         v.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
         v.widgets.hovered.bg_fill = p.hover;
         v.widgets.hovered.weak_bg_fill = p.hover;
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.accent);
-        v.widgets.hovered.fg_stroke = Stroke::new(1.0, p.text);
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.accent);
+        v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text);
         v.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
         v.widgets.active.bg_fill = p.pressed;
         v.widgets.active.weak_bg_fill = p.pressed;
-        v.widgets.active.bg_stroke = Stroke::new(1.5, p.accent);
-        v.widgets.active.fg_stroke = Stroke::new(1.0, p.text);
+        v.widgets.active.bg_stroke = Stroke::new(1.5_f32, p.accent);
+        v.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.text);
         v.widgets.active.corner_radius = egui::CornerRadius::same(6);
         v.widgets.open = v.widgets.active;
         v.window_corner_radius = egui::CornerRadius::same(8);
         v.menu_corner_radius = egui::CornerRadius::same(8);
-        v.window_stroke = Stroke::new(1.0, p.card_border);
+        v.window_stroke = Stroke::new(1.0_f32, p.card_border);
         if theme == AppTheme::HighContrast {
             v.popup_shadow = egui::epaint::Shadow::NONE;
             v.window_shadow = egui::epaint::Shadow::NONE;

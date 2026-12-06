@@ -191,13 +191,17 @@ fn issue_09_audit_distinguishes_colliding_prefix_long_texts_and_net_diff() {
     assert_eq!(delta.cells.len(), 1, "net diff must report the long-text cell change");
     assert_ne!(delta.cells[0].3, delta.cells[0].4);
 
-    // 4) Signed v2 audit log detects external tampering from `left` -> `right`
-    let log = AuditLog::enable(&wb_a, author, &kp, 1_700_000_000_000).expect("enable audit");
-    let ok_v = log.verify_against_workbook(&wb_a);
-    assert_eq!(ok_v.severity, AuditSeverity::Verified);
-    let tampered_v = log.verify_against_workbook(&wb_b);
-    assert_eq!(tampered_v.severity, AuditSeverity::Tampered);
-    assert!(tampered_v.issues.iter().any(|i| i.kind == AuditIssueKind::ExternalModification));
+    // Both policies must detect the collision. Only strict mode raises a tamper alert.
+    let normal = AuditLog::enable(&wb_a, author.clone(), &kp, 1_700_000_000_000).expect("enable audit");
+    let strict = AuditLog::enable_with_policy(&wb_a, author, &kp, 1_700_000_000_000, true)
+        .expect("enable strict audit");
+    for (log, expected) in [(normal, AuditSeverity::Warning), (strict, AuditSeverity::Tampered)] {
+        assert_eq!(log.verify_against_workbook(&wb_a).severity, AuditSeverity::Verified);
+        let changed = log.verify_against_workbook(&wb_b);
+        assert_eq!(changed.severity, expected);
+        assert!(changed.issues.iter().any(|i| i.kind == AuditIssueKind::ExternalModification));
+        assert_eq!(changed.should_show_top_banner(), expected == AuditSeverity::Tampered);
+    }
 }
 
 #[test]

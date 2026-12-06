@@ -597,6 +597,76 @@ fn tdf8_tdf9_tdf23_bonds_depreciation_and_financial_solvers() {
 }
 
 #[test]
+fn dated_cash_flows_keep_amounts_and_dates_on_the_same_row() {
+    let mut wb = Workbook::new_blank();
+    set_num(&mut wb, 0, 0, -100.0);
+    set_num(&mut wb, 2, 0, 121.0);
+    set_num(&mut wb, 0, 1, 45000.0);
+    set_num(&mut wb, 1, 1, 45365.0);
+    // The two ranges contain equal counts of numbers, but the second payment
+    // has no date. Never borrow B2 for A3.
+    assert_err(&wb, "=XIRR(A1:A3,B1:B3)", ErrKind::Num);
+    assert_err(&wb, "=XNPV(0.1,A1:A3,B1:B3)", ErrKind::Num);
+    assert_err(&wb, "=XIRR(A1:A3,B1:B2)", ErrKind::Num);
+
+    // A shared blank row may be skipped. Preserve fractional date truncation,
+    // actual zero payments and errors from either range.
+    set_num(&mut wb, 0, 2, 45000.9);
+    set_num(&mut wb, 2, 2, 45365.0);
+    assert_num_near(&wb, "=XIRR(A1:A3,C1:C3)", 0.21, 1e-9);
+    assert_num_near(&wb, "=XNPV(0.1,A1:A3,C1:C3)", 10.0, 1e-9);
+    set_num(&mut wb, 1, 0, 0.0);
+    set_num(&mut wb, 1, 2, 45010.0);
+    assert_num_near(&wb, "=XIRR(A1:A3,C1:C3)", 0.21, 1e-9);
+    set_err(&mut wb, 1, 2, ErrKind::Na);
+    assert_err(&wb, "=XNPV(0.1,A1:A3,C1:C3)", ErrKind::Na);
+    set_err(&mut wb, 1, 0, ErrKind::Div0);
+    assert_err(&wb, "=XIRR(A1:A3,C1:C3)", ErrKind::Div0);
+}
+
+#[test]
+fn ols_limits_scratch_and_work_before_solving() {
+    let wb = Workbook::new_blank();
+    // Two observations with 100,000 predictors would require a 74 GiB XᵀX.
+    assert_err(&wb, "=LINEST({1,2},SEQUENCE(100000,2))", ErrKind::Num);
+    for name in ["LOGEST", "TREND", "GROWTH"] {
+        let expr = format!("={name}({{1,2}},SEQUENCE(20,2))");
+        assert_err(&wb, &expr, ErrKind::Num);
+    }
+    // This one is full-rank, but exceeds the work budget even without an intercept.
+    assert_err(&wb, "=LINEST(SEQUENCE(400),MUNIT(400),FALSE)", ErrKind::Num);
+    // Preserve single-observation compatibility and small square designs.
+    assert_num_near(&wb, "=TREND({7},{2},5)", 7.0, 1e-12);
+    assert_num_near(&wb, "=TREND({2;3},MUNIT(2),{4,5},FALSE)", 23.0, 1e-12);
+}
+
+#[test]
+fn db_skips_full_periods_and_prorates_first_and_last() {
+    let wb = Workbook::new_blank();
+    assert_num_near(&wb, "=DB(10000,1000,1E12,1E12)", 0.0, 0.0);
+    assert_num_near(&wb, "=DB(10000,1000,1E30,1E30,6)", 0.0, 0.0);
+    assert_num_near(&wb, "=DB(10000,0,1E12,1E12,6)", 0.0, 0.0);
+    assert_err(&wb, "=DB(10000,1000,1E20,1E21,6)", ErrKind::Num);
+    // Compare the closed form with a short period-by-period schedule. The
+    // rounded depreciation rate for a salvage ratio of 0.1 over 5 years is 0.369.
+    for months in [1, 6, 12] {
+        let mut book = 10000.0;
+        let last = if months == 12 { 5 } else { 6 };
+        for period in 1..=last {
+            let fraction = match period {
+                1 => months as f64 / 12.0,
+                6 => (12 - months) as f64 / 12.0,
+                _ => 1.0,
+            };
+            let dep = book * 0.369 * fraction;
+            let expr = format!("=DB(10000,1000,5,{period},{months})");
+            assert_num_near(&wb, &expr, dep, 1e-9);
+            book -= dep;
+        }
+    }
+}
+
+#[test]
 fn excel_2021_engineering_functions_and_discrete_quantiles() {
     let wb = Workbook::new_blank();
     // Lower-tail probabilities and complements need more than seven significant digits.

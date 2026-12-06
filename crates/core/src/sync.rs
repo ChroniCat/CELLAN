@@ -849,7 +849,7 @@ impl SortPermutation {
         // Bound candidate reconstruction even for a syntactically valid sparse rectangle.
         let area = u64::from(r2-r1+1) * u64::from(c2-c1+1);
         let (first, last) = if self.horizontal { (c1, c2) } else { (r1, r2) };
-        if area > 16_000_000 || self.order.len() != (last-first+1) as usize { return false; }
+        if area > MAX_SORT_CELLS || self.order.len() != (last-first+1) as usize { return false; }
         let mut seen = vec![false; self.order.len()];
         self.order.iter().all(|&line| (first..=last).contains(&line)
             && !std::mem::replace(&mut seen[(line-first) as usize], true))
@@ -1873,6 +1873,7 @@ pub const MAX_COLS: u32 = 16_384;
 pub const MAX_SHEET_INDEX: usize = 4_096;
 /// 逻辑时钟上限。正常编辑一辈子也到不了 2^48；远端超过它就丢弃，本地自增也永不溢出。
 pub const MAX_LOGICAL_TS: u64 = 1 << 48;
+const MAX_SORT_CELLS: u64 = 16_000_000;
 /// 单条报文里批量条目（样式、快照、回滚）的上限
 pub const MAX_BATCH_ITEMS: usize = 2_000_000;
 pub const LIVE_OP_BATCH: usize = 512;
@@ -2171,6 +2172,35 @@ impl Msg {
             )),
             _ => None,
         }
+    }
+
+    /// 主持人通过通用范围检查后，在任何写入、回执或转发前检查访客权限和逻辑时钟。
+    /// 允许重连补发较早的操作，也允许本地排序回滚、批量合并后时钟领先。
+    /// 对端不能用自己提供的时间戳作为这次检查的基准。
+    pub fn validate_guest_write(&self, host_clock: u64) -> Result<(), &'static str> {
+        let limit = host_clock.saturating_add(MAX_SORT_CELLS + MAX_BATCH_ITEMS as u64)
+            .min(MAX_LOGICAL_TS - 2 * MAX_SORT_CELLS);
+        let allowed = match self {
+            Msg::SheetMetaOp { kind: SheetMetaKind::SheetTab(_), .. } => {
+                return Err("协作期间访客不能更改工作表标签或可见性，此次更改未同步");
+            }
+            Msg::Snapshot { .. } | Msg::SnapshotChunk { .. } | Msg::SheetMetaSnapshot { .. } => {
+                return Err("访客不能向主持人提交工作簿快照，此次更改未同步");
+            }
+            Msg::Op(op) => op.ts <= limit,
+            Msg::Ops { ops } => ops.iter().all(|op| op.ts <= limit),
+            // 排序最多连续分配 MAX_SORT_CELLS 个时间戳，预留一次完整排序和后续编辑的空间。
+            // 回退分片还会按已接受的排序计划逐格核对时间戳和总面积。
+            Msg::SortPermutation(plan) => plan.first_ts <= limit,
+            Msg::SortData { first_ts, items } => *first_ts <= limit
+                && items.iter().all(|(op, _)| op.ts < first_ts.saturating_add(MAX_SORT_CELLS)),
+            Msg::StyleOp { ts, .. } | Msg::StylePaletteOp { ts, .. }
+            | Msg::AxisStyleOp { ts, .. } | Msg::MergeOp { ts, .. }
+            | Msg::SheetMetaOp { ts, .. } => *ts <= limit,
+            // 重连游标是房间水位。结构、粘贴和透视事务的编辑时间戳由主持人分配。
+            _ => true,
+        };
+        if allowed { Ok(()) } else { Err("协作编辑时间戳异常，此次更改未同步，请检查本地副本后重新加入") }
     }
 
     /// 报文里的坐标、数量、时间戳是否都在合理范围内。越界报文应整条丢弃。
@@ -4264,6 +4294,46 @@ mod tests {
         assert!(!merge(3, MAX_COLS).is_within_limits());
         assert!(!Msg::Op(op(0, 0, 0, MAX_LOGICAL_TS + 1)).is_within_limits());
         assert!(!Msg::Rename { site: 1, name: "x".repeat(MAX_SHORT_TEXT + 1) }.is_within_limits());
+    }
+
+    #[test]
+    fn guest_write_permissions_and_clock_are_checked_against_room_state() {
+        for tab in [
+            SheetTabSync::Add { name: "New".into() },
+            SheetTabSync::Delete { index: 0 },
+            SheetTabSync::Rename { index: 0, name: "Renamed".into() },
+            SheetTabSync::Move { from: 0, to: 1 },
+            SheetTabSync::Visibility { name: "Sheet1".into(), hidden: true, very_hidden: true },
+        ] {
+            let kind = SheetMetaKind::SheetTab(tab);
+            let live = Msg::SheetMetaOp { site: 2, sheet: 0, ts: 0, kind: kind.clone() };
+            let snapshot = Msg::SheetMetaSnapshot { items: vec![(0, kind)] };
+            for msg in [live, snapshot] {
+                assert!(msg.is_within_limits(), "host messages remain valid");
+                assert!(msg.validate_guest_write(1).is_err());
+            }
+        }
+        let high = 1_u64 << 40;
+        let max = high + MAX_SORT_CELLS + MAX_BATCH_ITEMS as u64;
+        let op = |ts| Op {
+            sheet: 0, row: 0, col: 0, value: ValueWire::Number(42.), formula: None, ts, site: 2,
+        };
+        for ts in [1, high, high + 1, max] {
+            assert!(Msg::Op(op(ts)).validate_guest_write(high).is_ok());
+        }
+        assert!(Msg::Op(op(max + 1)).validate_guest_write(high).is_err());
+        assert!(Msg::Op(op(MAX_LOGICAL_TS)).validate_guest_write(MAX_LOGICAL_TS - 1).is_err());
+        assert!(Msg::SortData { first_ts: high, items: vec![(op(high + 1), None)] }
+            .validate_guest_write(high).is_ok());
+        for msg in [
+            Msg::Snapshot { ops: vec![op(high)] },
+            Msg::SnapshotChunk { ops: vec![op(high)], last: true },
+            Msg::SortData { first_ts: high, items: vec![(op(MAX_LOGICAL_TS), None)] },
+            Msg::StyleOp { site: 2, sheet: 0, ts: max + 1, items: Vec::new() },
+            Msg::SheetMetaOp { site: 2, sheet: 0, ts: max + 1, kind: SheetMetaKind::Freeze(None) },
+        ] {
+            assert!(msg.validate_guest_write(high).is_err());
+        }
     }
 
     #[test]

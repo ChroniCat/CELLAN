@@ -121,14 +121,14 @@ impl SheetApp {
                     pp.rect_stroke(
                         r,
                         0.0,
-                        Stroke::new(1.0, paper_border),
+                        Stroke::new(1.0_f32, paper_border),
                         egui::StrokeKind::Inside,
                     );
                     if self.doc.view.view_mode == 2 {
                         pp.rect_stroke(
                             r,
                             0.0,
-                            Stroke::new(1.5, pb_col),
+                            Stroke::new(1.5_f32, pb_col),
                             egui::StrokeKind::Inside,
                         );
                     }

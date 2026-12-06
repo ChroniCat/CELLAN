@@ -101,6 +101,7 @@ fn injected_step_failures_do_not_report_success() {
         "base-sheet-rels",
         "fixups-content-types-2",
         "fixups-prune-orphans-2",
+        "sync-all",
     ];
     let mut swallowed = Vec::new();
     for step in steps {
@@ -119,6 +120,11 @@ fn injected_step_failures_do_not_report_success() {
             Ok(()) => swallowed.push(step),
         }
         assert_eq!(hash(&path), before, "注入 {step} 失败时原文件不得被改写");
+        if step == "sync-all" {
+            assert!(!std::fs::read_dir(&dir).unwrap().flatten().any(|entry| {
+                entry.file_name().to_string_lossy().starts_with(".~book.xlsx.saving-")
+            }), "刷盘失败后不得留下待替换文件");
+        }
     }
 
     // 不允许任何一步被吞掉

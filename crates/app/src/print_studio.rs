@@ -480,7 +480,7 @@ fn studio_nav_icon_btn(
         rect,
         4.0,
         fill,
-        Stroke::new(1.0, border),
+        Stroke::new(1.0_f32, border),
         egui::StrokeKind::Inside,
     );
     ui_kit::focus_ring(ui, &resp, rect, 4.0);
