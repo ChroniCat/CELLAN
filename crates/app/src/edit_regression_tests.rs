@@ -20823,3 +20823,162 @@ fn ux_audit_3a_3c_3d_3f_proof_f7_macro_dirty_launchers_and_page_tips() {
         assert!(tip.contains("打开页面设置"), "PageMargins tip must be honest: {tip}");
     }
 }
+
+#[test]
+fn ctx_menu_inline_insert_count_supports_custom_rows_cols_and_cell_submenu() {
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.wb.sheet_mut(0).set(4, 0, Cell { value: Value::Text("footer".into()), formula: None });
+    app.wb.sheet_mut(0).set(0, 3, Cell { value: Value::Text("right_marker".into()), formula: None });
+    ui_frame(&mut app, &ctx, vec![]);
+
+    let open_head_menu = |app: &mut SheetApp, ctx: &egui::Context, kind: CtxKind, idx: usize| {
+        app.interaction.ctx_menu = Some(CtxMenuState {
+            pos: egui::pos2(80.0, 120.0),
+            frame: ctx.cumulative_pass_nr(),
+            sub: None,
+            kind,
+            idx,
+            key: 0,
+            sub_key: 0,
+        });
+        ui_frame(app, ctx, vec![]);
+        ui_frame(app, ctx, vec![]);
+    };
+
+    // 1) 行号右键：默认点击「插入」左侧直接插 1 行（保持一键体验）
+    app.sel = (2, 0);
+    app.sel_end = (2, 0);
+    open_head_menu(&mut app, &ctx, CtxKind::Rows, 2);
+    let head_rows = app.head_ctx_menu_rows(false);
+    let ins_idx = head_rows
+        .iter()
+        .position(|r| r.act == Some(CtxAct::InsertRows))
+        .expect("行号菜单应包含插入行");
+    let menu_rect = app.interaction.ctx_rects[0];
+    let ins_y = ctx_row_top(&head_rows, ins_idx, menu_rect.top() + 4.0) + CTX_ROW_H * 0.5;
+    let ins_main_pt = egui::pos2(menu_rect.left() + 60.0, ins_y);
+    let ins_box_pt = egui::pos2(menu_rect.right() - 50.0, ins_y);
+
+    click(&mut app, &ctx, ins_main_pt);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert!(app.interaction.ctx_menu.is_none());
+    assert_eq!(app.wb.sheet(0).value(5, 0), Value::Text("footer".into()));
+
+    // 2) 行号右键：点击行内数量框输入 20 + Enter，一次插入 20 行且支持一步撤销
+    app.sel = (2, 0);
+    app.sel_end = (2, 0);
+    open_head_menu(&mut app, &ctx, CtxKind::Rows, 2);
+    click(&mut app, &ctx, ins_box_pt);
+    assert!(
+        app.interaction.ctx_menu.is_some(),
+        "点击行内数量框不应关闭右键菜单"
+    );
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("20".into())]);
+    ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Enter, false)]);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert!(app.interaction.ctx_menu.is_none(), "输入数量后按 Enter 应执行并关闭菜单");
+    assert_eq!(
+        app.wb.sheet(0).value(25, 0),
+        Value::Text("footer".into()),
+        "应精确插入 20 行（自动全选覆盖默认 1，而不是拼成 120）"
+    );
+    // 一次撤销恢复 20 行
+    app.do_undo(false);
+    assert_eq!(app.wb.sheet(0).value(5, 0), Value::Text("footer".into()));
+
+    // 3) 行号右键：在框内按 ↑ 两次把 1 增到 3，再点左侧「插入」按钮直接插入 3 行
+    app.sel = (2, 0);
+    app.sel_end = (2, 0);
+    open_head_menu(&mut app, &ctx, CtxKind::Rows, 2);
+    click(&mut app, &ctx, ins_box_pt);
+    ui_frame(&mut app, &ctx, vec![key_event(egui::Key::ArrowUp, false)]);
+    ui_frame(&mut app, &ctx, vec![key_event(egui::Key::ArrowUp, false)]);
+    click(&mut app, &ctx, ins_main_pt);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert!(app.interaction.ctx_menu.is_none());
+    assert_eq!(app.wb.sheet(0).value(8, 0), Value::Text("footer".into()));
+
+    // 4) 行号右键：多选 3 行时默认回填 3，直接点击「插入」仍插 3 行
+    app.sel = (2, 0);
+    app.sel_end = (4, 0);
+    open_head_menu(&mut app, &ctx, CtxKind::Rows, 2);
+    click(&mut app, &ctx, ins_main_pt);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.wb.sheet(0).value(11, 0), Value::Text("footer".into()));
+
+    // 5) 行号右键：输入数字后按 Esc 取消，不插入任何行且释放焦点
+    app.sel = (2, 0);
+    app.sel_end = (2, 0);
+    open_head_menu(&mut app, &ctx, CtxKind::Rows, 2);
+    click(&mut app, &ctx, ins_box_pt);
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("50".into())]);
+    ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Escape, false)]);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert!(app.interaction.ctx_menu.is_none());
+    assert!(!ctx.wants_keyboard_input(), "Esc 关闭菜单后不应残留输入框焦点");
+    assert_eq!(app.wb.sheet(0).value(11, 0), Value::Text("footer".into()));
+
+    // 6) 列标右键：点击行内数量框输入 8 + Enter，一次插入 8 列
+    app.sel = (0, 1);
+    app.sel_end = (0, 1);
+    open_head_menu(&mut app, &ctx, CtxKind::Cols, 1);
+    let col_rows = app.head_ctx_menu_rows(true);
+    let col_ins_idx = col_rows
+        .iter()
+        .position(|r| r.act == Some(CtxAct::InsertCols))
+        .expect("列标菜单应包含插入列");
+    let col_rect = app.interaction.ctx_rects[0];
+    let col_ins_y = ctx_row_top(&col_rows, col_ins_idx, col_rect.top() + 4.0) + CTX_ROW_H * 0.5;
+    let col_box_pt = egui::pos2(col_rect.right() - 50.0, col_ins_y);
+    click(&mut app, &ctx, col_box_pt);
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("8".into())]);
+    ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Enter, false)]);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert!(app.interaction.ctx_menu.is_none());
+    assert_eq!(
+        app.wb.sheet(0).value(0, 11),
+        Value::Text("right_marker".into()),
+        "原 D1 应右移 8 列到 L1"
+    );
+
+    // 7) 单元格右键「插入 > 工作表行」同样支持输入自定义行数
+    app.sel = (2, 0);
+    app.sel_end = (2, 0);
+    let cell_rows = app.cell_ctx_menu_rows();
+    let parent_ins_idx = cell_rows
+        .iter()
+        .position(|r| r.label == "插入")
+        .expect("单元格右键应包含插入子菜单");
+    app.interaction.ctx_menu = Some(CtxMenuState {
+        pos: egui::pos2(80.0, 120.0),
+        frame: ctx.cumulative_pass_nr(),
+        sub: Some(parent_ins_idx),
+        kind: CtxKind::Cell,
+        idx: 0,
+        key: parent_ins_idx,
+        sub_key: 0,
+    });
+    ui_frame(&mut app, &ctx, vec![]);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert!(app.interaction.ctx_rects.len() >= 2, "应展开插入子菜单");
+    let sub_rect = app.interaction.ctx_rects[1];
+    let kids = &cell_rows[parent_ins_idx].children;
+    let sub_row_idx = kids
+        .iter()
+        .position(|r| r.act == Some(CtxAct::InsertRows))
+        .expect("插入子菜单应包含工作表行");
+    let sub_row_y = ctx_row_top(kids, sub_row_idx, sub_rect.top() + 4.0) + CTX_ROW_H * 0.5;
+    let sub_box_pt = egui::pos2(sub_rect.right() - 50.0, sub_row_y);
+    click(&mut app, &ctx, sub_box_pt);
+    assert!(app.interaction.ctx_menu.is_some());
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("12".into())]);
+    ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Enter, false)]);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert!(app.interaction.ctx_menu.is_none());
+    assert_eq!(
+        app.wb.sheet(0).value(23, 0),
+        Value::Text("footer".into()),
+        "单元格子菜单应支持一次插入 12 行（原第 12 行推到第 24 行）"
+    );
+}

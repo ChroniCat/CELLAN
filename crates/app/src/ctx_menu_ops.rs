@@ -30,6 +30,8 @@ pub(crate) enum CtxAct {
     InsertCells,
     InsertRows,
     InsertCols,
+    InsertRowsCount(u32),
+    InsertColsCount(u32),
     DeleteShiftLeft,
     DeleteShiftUp,
     DeleteRows,
@@ -120,6 +122,13 @@ pub(crate) enum CtxAct {
     PivotDelete,
 }
 
+/// 行内数量输入类型（用于右键菜单「插入 [N] 行/列」）
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CtxInlineCount {
+    Rows,
+    Cols,
+}
+
 /// 一行菜单项；`strip` 为真的行画粘贴选项图标条
 pub(crate) struct CtxRow {
     pub(crate) label: Cow<'static, str>,
@@ -130,6 +139,8 @@ pub(crate) struct CtxRow {
     pub(crate) strip: bool,
     /// 颜色块（标签颜色子菜单用）
     pub(crate) swatch: Option<[u8; 3]>,
+    /// 行内插入数量输入框（行号/列标右键「插入」与单元格「插入 > 工作表行/列」）
+    pub(crate) inline_count: Option<CtxInlineCount>,
     pub(crate) enabled: bool,
     pub(crate) checked: bool,
 }
@@ -149,6 +160,7 @@ impl CtxRow {
             children: Vec::new(),
             strip: false,
             swatch: None,
+            inline_count: None,
             enabled: true,
             checked: false,
         }
@@ -167,6 +179,7 @@ impl CtxRow {
             children,
             strip: false,
             swatch: None,
+            inline_count: None,
             enabled: true,
             checked: false,
         }
@@ -187,9 +200,15 @@ impl CtxRow {
             children,
             strip: false,
             swatch: None,
+            inline_count: None,
             enabled: true,
             checked: false,
         }
+    }
+
+    pub(crate) fn with_inline_count(mut self, kind: CtxInlineCount) -> Self {
+        self.inline_count = Some(kind);
+        self
     }
 
     pub(crate) fn with_checked(mut self, checked: bool) -> Self {
@@ -211,6 +230,7 @@ impl CtxRow {
             children: Vec::new(),
             strip: false,
             swatch: None,
+            inline_count: None,
             enabled: false,
             checked: false,
         }
@@ -225,6 +245,7 @@ impl CtxRow {
             children: Vec::new(),
             strip: true,
             swatch: None,
+            inline_count: None,
             enabled: true,
             checked: false,
         }
@@ -324,7 +345,12 @@ pub(crate) fn ctx_head_rows(is_col: bool) -> Vec<CtxRow> {
         CtxRow::sep(),
         CtxRow::item(p("选择性粘贴…", "Paste Special…"), None, "Ctrl+Alt+V", CtxAct::PasteSpecial),
         CtxRow::sep(),
-        CtxRow::item(p("插入", "Insert"), Some(Icon::Plus), "", ins),
+        CtxRow::item(p("插入", "Insert"), Some(Icon::Plus), "", ins)
+            .with_inline_count(if is_col {
+                CtxInlineCount::Cols
+            } else {
+                CtxInlineCount::Rows
+            }),
         CtxRow::item(p("删除", "Delete"), Some(Icon::DeleteCell), "", del),
         CtxRow::split(
             p("清除内容", "Clear Contents"),
@@ -385,8 +411,10 @@ pub(crate) fn ctx_menu_rows(has_filter: bool, audit_active: bool) -> Vec<CtxRow>
             Some(Icon::Plus),
             vec![
                 CtxRow::item(p("单元格…", "Cells…"), None, "", CtxAct::InsertCells),
-                CtxRow::item(p("工作表行", "Sheet Rows"), None, "", CtxAct::InsertRows),
-                CtxRow::item(p("工作表列", "Sheet Columns"), None, "", CtxAct::InsertCols),
+                CtxRow::item(p("工作表行", "Sheet Rows"), None, "", CtxAct::InsertRows)
+                    .with_inline_count(CtxInlineCount::Rows),
+                CtxRow::item(p("工作表列", "Sheet Columns"), None, "", CtxAct::InsertCols)
+                    .with_inline_count(CtxInlineCount::Cols),
             ],
         ),
         CtxRow::parent(
@@ -558,6 +586,8 @@ pub(crate) fn build_cell_ctx_menu_rows(
                     | CtxAct::InsertCells
                     | CtxAct::InsertRows
                     | CtxAct::InsertCols
+                    | CtxAct::InsertRowsCount(_)
+                    | CtxAct::InsertColsCount(_)
                     | CtxAct::DeleteEmptyRows
                     | CtxAct::ClearContents
                     | CtxAct::ClearAll
@@ -943,6 +973,20 @@ pub(crate) fn run_ctx_menu_action(
             CtxHostOp::Structural(sheetcore::structural::Structural::InsertCols {
                 at: c1,
                 n: n_cols,
+            }),
+            ctx,
+        ),
+        CtxAct::InsertRowsCount(n) => host.exec_op(
+            CtxHostOp::Structural(sheetcore::structural::Structural::InsertRows {
+                at: r1,
+                n: n.clamp(1, 1_048_576),
+            }),
+            ctx,
+        ),
+        CtxAct::InsertColsCount(n) => host.exec_op(
+            CtxHostOp::Structural(sheetcore::structural::Structural::InsertCols {
+                at: c1,
+                n: n.clamp(1, 16_384),
             }),
             ctx,
         ),
@@ -1467,5 +1511,49 @@ mod tests {
         host.switch_result = true;
         run_ctx_menu_action(&mut host, CtxAct::ProtectSheet, 1, &ctx);
         assert_eq!(host.ops.last(), Some(&CtxHostOp::OpenProtectSheetDialog));
+
+        // Explicit custom row/column counts clamp >= 1 and dispatch exact Structural ops
+        run_ctx_menu_action(&mut host, CtxAct::InsertRowsCount(20), 0, &ctx);
+        assert_eq!(
+            host.ops.last(),
+            Some(&CtxHostOp::Structural(
+                sheetcore::structural::Structural::InsertRows { at: 1, n: 20 }
+            ))
+        );
+        run_ctx_menu_action(&mut host, CtxAct::InsertColsCount(8), 0, &ctx);
+        assert_eq!(
+            host.ops.last(),
+            Some(&CtxHostOp::Structural(
+                sheetcore::structural::Structural::InsertCols { at: 2, n: 8 }
+            ))
+        );
+        run_ctx_menu_action(&mut host, CtxAct::InsertRowsCount(0), 0, &ctx);
+        assert_eq!(
+            host.ops.last(),
+            Some(&CtxHostOp::Structural(
+                sheetcore::structural::Structural::InsertRows { at: 1, n: 1 }
+            ))
+        );
+
+        // Header and cell menus attach inline_count metadata without altering menu labels
+        let row_head = ctx_head_rows(false);
+        assert_eq!(
+            find_row(&row_head, CtxAct::InsertRows).and_then(|r| r.inline_count),
+            Some(CtxInlineCount::Rows)
+        );
+        let col_head = ctx_head_rows(true);
+        assert_eq!(
+            find_row(&col_head, CtxAct::InsertCols).and_then(|r| r.inline_count),
+            Some(CtxInlineCount::Cols)
+        );
+        let cell_rows = ctx_menu_rows(false, false);
+        assert_eq!(
+            find_row(&cell_rows, CtxAct::InsertRows).and_then(|r| r.inline_count),
+            Some(CtxInlineCount::Rows)
+        );
+        assert_eq!(
+            find_row(&cell_rows, CtxAct::InsertCols).and_then(|r| r.inline_count),
+            Some(CtxInlineCount::Cols)
+        );
     }
 }
