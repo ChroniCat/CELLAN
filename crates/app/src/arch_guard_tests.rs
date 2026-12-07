@@ -2129,7 +2129,7 @@ const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/document_tasks.rs", 1),
     ("crates/app/src/grid/mod.rs", 2),
     ("crates/app/src/headless_probes.rs", 3),
-    ("crates/app/src/main.rs", 9),
+    ("crates/app/src/main.rs", 8),
     ("crates/app/src/page_setup.rs", 1),
     ("crates/app/src/pivot_desktop.rs", 1),
     ("crates/app/src/pivot_ui/slicer_ui.rs", 1),
@@ -2181,7 +2181,7 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/grid/mod.rs", 3),
     ("crates/app/src/headless_probes.rs", 16),
     ("crates/app/src/layout_drag.rs", 4),
-    ("crates/app/src/main.rs", 14), // 仅在线 self.wb；preview/snapshot 已豁免
+    ("crates/app/src/main.rs", 13), // 仅在线 self.wb；preview/snapshot 已豁免
     ("crates/app/src/note_editor_dialog.rs", 7),
     ("crates/app/src/page_setup.rs", 1),
     ("crates/app/src/pivot_desktop.rs", 1),
