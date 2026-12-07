@@ -19,16 +19,16 @@
 ## 界面预览 | Preview
 
 <p align="center">
-  <img src="assets/screenshots/light-pivot.png" alt="CELLAN 浅色主题 · 数据透视表与切片器" width="100%" />
+  <img src="assets/screenshots/light-pivot.png" alt="CELLAN 浅色主题 · 数据透视表、切片器与日程表" width="100%" />
 </p>
-<p align="center"><sub>浅色主题：Chrome 风格标签页、DirectWrite ClearType 原生文字渲染、数据透视表、数据条/图标集与交互式切片器</sub></p>
+<p align="center"><sub>浅色主题：Chrome 风格标签页、DirectWrite ClearType 原生文字渲染、完整「透视表分析」功能区、数据条/负值高亮、交互式切片器与可视化日程表</sub></p>
 
 <br />
 
 <p align="center">
-  <img src="assets/screenshots/dark-ai-charts.png" alt="CELLAN 深色主题 · 嵌入式图表与内置 AI 表格助手" width="100%" />
+  <img src="assets/screenshots/dark-ai-charts.png" alt="CELLAN 深色主题 · 深色自适应图表与内置 AI 助手" width="100%" />
 </p>
-<p align="center"><sub>深色主题：嵌入式图表与内置 AI 表格助手（支持流式思考链、工具调用自动折叠、长程多步推理与一键撤销）</sub></p>
+<p align="center"><sub>深色主题：深色自适应嵌入式图表与内置 AI 助手（支持流式思考链、工具调用折叠、表格 TSV 复制、沙箱附件挂载、三档执行模式与一键撤销）</sub></p>
 
 ---
 
@@ -60,7 +60,7 @@
 - **双向格式保真**：原生流式读写 `.xlsx` / `.xlsm` / `.xls` / `.csv`，保留未知 OOXML 扩展部件、VBA 宏工程二进制、加密工作簿（Agile / Standard Encryption）、批注线程、图片与文本框。
 - **高性能计算与数据分析**：
   - 多核依赖图驱动的增量/后台异步公式重算、动态数组溢出与列式紧凑存储；
-  - 完整 **数据透视表**（多维行列值汇总、计算字段、切片器、OOXML 往返）；
+  - 完整 **数据透视表**（多维行列值汇总、计算字段/项、切片器、可视化日程表、联动数据透视图与 OOXML 往返）；
   - **Chart Studio 图表引擎**（22 种专业图表类型、趋势线/分析辅助线、SVG 导出）与迷你图（Sparklines）；
   - 条件格式（色阶 / 数据条 / 图标集）、数据验证、结构化表格（Table）、分类汇总、单变量求解；
   - 统一矢量排版打印与 PDF 导出引擎（Windows GDI 原生打印通道）。
@@ -68,12 +68,12 @@
 ### 3. 原生桌面渲染与现代交互体验（`app`）
 - **单文件免安装**：静态链接 CRT（`+crt-static`）并内嵌 SIL OFL 字体子集，不依赖 WebView2、.NET 或 VC++ 运行库。
 - **GPU 硬件加速与 ClearType 文字锐度**：自适应 `wgpu`（DX12 / Vulkan）与 OpenGL 3.3（`glow`）双后端，支持硬件双源混合（Dual-Source Blending）DirectWrite ClearType 亚像素渲染、150%+ 高分屏无彩边中性灰度对齐及像素对齐矢量图标。
-- **四套完整主题**：内置浅色（Light）、护眼（EyeCare）、深色（Dark）、高对比（HighContrast）四套符合 WCAG 对比度标准的主题，支持 Chrome 风格文档标签、百万行虚拟滚动、命令面板（`Ctrl+Q`）模糊检索与 Windows UI Automation（UIA）无障碍树。
+- **四套完整主题与全局缩放**：内置浅色（Light）、护眼（EyeCare）、深色（Dark）、高对比（HighContrast）四套符合 WCAG 对比度标准的主题，支持跟随 Windows 系统主题与 90%–150% 全局界面缩放，提供 Chrome 风格文档标签、百万行虚拟滚动、命令面板（`Ctrl+Q`）模糊检索与 Windows UI Automation（UIA）无障碍树。
 
 ### 4. 内置 AI 表格助手（OpenAI 兼容微内核 Harness）
 - **对接任意内网 / 本地推理服务**：预设 OpenAI 兼容流式 SSE 协议（原生 Tool Calling 与纯文本 `<tool_call>` 网关自动兼容），API Key 经 Windows DPAPI 加密存储。
 - **无固定轮数上限的长程推理**：移除固定轮数硬截断，内置三层智能熔断（连续解析失败 / 连续工具报错 / 精准与乒乓死循环两阶段纠偏）以及主动微压缩 + HTTP 超窗自动折叠自愈。
-- **安全可控**：所有写操作统一接入工作簿事务与单步撤销栈，支持操作前预览确认与工作表保护校验，绝不把单元格文本当作控制指令。
+- **安全可控与沙箱扩展**：所有写操作统一接入工作簿事务与单步撤销栈，提供手动 / 自动 / 极速三档执行模式、大范围覆写确认、工作表保护校验、只读文件/目录挂载与 Python 隔离沙箱，绝不把单元格文本当作控制指令。
 
 ---
 
@@ -105,10 +105,10 @@ cargo test -p sheetcore
 cargo test -p app --no-default-features --features glow --bin app
 
 # 生成公开发布单文件静态签名包（不嵌入本机内网 IP，不启动后台服务）
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish.ps1 1.93 "版本更新说明" -NoServe
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish.ps1 2.1 "版本更新说明" -NoServe
 
 # 正式内网单文件静态签名发版（+crt-static、ECDSA 签名与本机内网热更新服务）
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish.ps1 1.93 "版本更新说明"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish.ps1 2.1 "版本更新说明"
 ```
 
 更多打包细节见 [packaging/README.md](packaging/README.md)，开发与发版协作规范见 [AGENTS.md](AGENTS.md)。
