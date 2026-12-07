@@ -583,6 +583,9 @@ impl ConditionalPastePatch {
     pub fn uses_validations(&self) -> bool {
         self.sheets.iter().any(|s| s.validations.is_some())
     }
+    pub fn uses_cf(&self) -> bool {
+        self.sheets.iter().any(|s| s.rules.is_some())
+    }
     pub fn image_assets(&self) -> impl Iterator<Item = (&String, &crate::cell_images::CellImage)> {
         self.images.iter()
     }
@@ -889,6 +892,19 @@ impl ConditionalPastePatch {
             })
         {
             "数据验证"
+        } else if self.cells.is_empty()
+            && self.sheets.iter().any(|s| s.rules.is_some())
+            && self.sheets.iter().all(|s| {
+                s.validations.is_none()
+                    && s.merges.is_none()
+                    && s.notes.is_empty()
+                    && s.threads.is_empty()
+                    && s.hyperlinks.is_empty()
+                    && s.rich.is_empty()
+                    && s.widths.is_empty()
+            })
+        {
+            "条件格式"
         } else {
             "粘贴"
         }

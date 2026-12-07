@@ -300,18 +300,32 @@ fn quote_sheet_name(name: &str) -> String {
     }
 }
 
-fn cf_dxf_by_preset(app: &mut SheetApp, style_idx: u8) -> usize {
-    cf_dxf_by_preset_ext(app, style_idx, false, false)
+pub(crate) fn ensure_cf_dxf(cf: &mut sheetcore::cf::CfSheet, want: sheetcore::cf::Dxf) -> usize {
+    if let Some(i) = cf.dxfs.iter().position(|d| *d == want) {
+        return i;
+    }
+    let i = cf.dxfs.len();
+    cf.dxfs.push(want);
+    i
 }
 
-fn cf_dxf_by_preset_ext(app: &mut SheetApp, style_idx: u8, bold: bool, italic: bool) -> usize {
-    match style_idx {
-        1 => app.cf_dxf_ext(bold, italic, Some([156, 101, 0]), Some([255, 235, 156])), // 黄填充深黄文本
-        2 => app.cf_dxf_ext(bold, italic, Some([0, 97, 0]), Some([198, 239, 206])),   // 绿填充深绿文本
-        3 => app.cf_dxf_ext(bold, italic, None, Some([255, 199, 206])),               // 仅浅红填充
-        4 => app.cf_dxf_ext(bold, italic, Some([192, 0, 0]), None),                   // 仅红色文本
-        5 => app.cf_dxf_ext(bold, italic, Some([31, 78, 121]), Some([217, 225, 242])),// 浅蓝填充深蓝文本
-        _ => app.cf_dxf_ext(bold, italic, Some([156, 0, 6]), Some([255, 199, 206])),  // 浅红填充深红文本
+fn preset_cf_dxf(style_idx: u8, bold: bool, italic: bool) -> sheetcore::cf::Dxf {
+    let (color, fill) = match style_idx {
+        1 => (Some([156, 101, 0]), Some([255, 235, 156])), // 黄填充深黄文本
+        2 => (Some([0, 97, 0]), Some([198, 239, 206])),     // 绿填充深绿文本
+        3 => (None, Some([255, 199, 206])),                 // 仅浅红填充
+        4 => (Some([192, 0, 0]), None),                     // 仅红色文本
+        5 => (Some([31, 78, 121]), Some([217, 225, 242])),  // 浅蓝填充深蓝文本
+        _ => (Some([156, 0, 6]), Some([255, 199, 206])),    // 浅红填充深红文本
+    };
+    sheetcore::cf::Dxf {
+        bold,
+        italic,
+        color,
+        fill,
+        font: None,
+        num_fmt: None,
+        border: None,
     }
 }
 
@@ -4068,12 +4082,12 @@ impl SheetApp {
                 let r = sheetcore::cf::parse_sqref(&st.sqref);
                 if r.is_empty() { vec![self.sel_rect()] } else { r }
             };
-            let dxf = if st.op.uses_dxf() {
-                cf_dxf_by_preset_ext(self, st.style_idx, st.bold, st.italic)
-            } else {
-                0
-            };
-            let kind = match st.op {
+            let dxf_spec = st
+                .op
+                .uses_dxf()
+                .then(|| preset_cf_dxf(st.style_idx, st.bold, st.italic));
+            let dxf = 0usize;
+            let mut kind = match st.op {
                 CfRuleOp::Greater => CfKind::CellIs { op: CfOp::Greater, a: st.v1.clone(), b: String::new(), dxf },
                 CfRuleOp::Less => CfKind::CellIs { op: CfOp::Less, a: st.v1.clone(), b: String::new(), dxf },
                 CfRuleOp::GreaterEq => CfKind::CellIs { op: CfOp::GreaterEq, a: st.v1.clone(), b: String::new(), dxf },
@@ -4133,18 +4147,30 @@ impl SheetApp {
             if let Some((bi, ri)) = st.edit_target {
                 let stop_v = st.stop;
                 if self.mutate_cf("编辑条件格式规则", |cf| {
-                    if let Some(blk) = cf.blocks.get_mut(bi) {
-                        blk.ranges = parsed_ranges;
-                        if let Some(rule) = blk.rules.get_mut(ri) {
-                            rule.kind = kind;
-                            rule.stop = stop_v;
-                            return true;
-                        }
+                    if cf
+                        .blocks
+                        .get(bi)
+                        .and_then(|b| b.rules.get(ri))
+                        .is_none()
+                    {
+                        return false;
                     }
-                    false
-                }) {
+                    if let Some(want) = dxf_spec {
+                        let idx = ensure_cf_dxf(cf, want);
+                        kind.remap_dxf(&[idx]);
+                    }
+                    let blk = &mut cf.blocks[bi];
+                    blk.ranges = parsed_ranges;
+                    let rule = &mut blk.rules[ri];
+                    rule.kind = kind;
+                    rule.stop = stop_v;
+                    true
+                }) && self.net.is_none()
+                {
                     self.status = "已更新条件格式规则".into();
                 }
+            } else if let Some(want) = dxf_spec {
+                self.add_cf_with_dxf_opts(parsed_ranges, want, kind, st.stop);
             } else {
                 self.add_cf_with_opts(parsed_ranges, kind, st.stop);
             }
@@ -4155,36 +4181,70 @@ impl SheetApp {
         }
     }
 
+    pub(crate) fn add_cf_with_dxf(&mut self, want: sheetcore::cf::Dxf, kind: CfKind) {
+        let rect = self.sel_rect();
+        self.add_cf_with_dxf_opts(vec![rect], want, kind, false);
+    }
+
+    pub(crate) fn add_cf_with_dxf_opts(
+        &mut self,
+        ranges: Vec<(u32, u32, u32, u32)>,
+        want: sheetcore::cf::Dxf,
+        mut kind: CfKind,
+        stop: bool,
+    ) {
+        if ranges.is_empty() {
+            return;
+        }
+        if self.mutate_cf("添加条件格式", |cf| {
+            let idx = ensure_cf_dxf(cf, want);
+            kind.remap_dxf(&[idx]);
+            let next = cf
+                .blocks
+                .iter()
+                .flat_map(|b| b.rules.iter().map(|r| r.priority))
+                .max()
+                .unwrap_or(0)
+                + 1;
+            cf.blocks.push(sheetcore::cf::CfBlock {
+                ranges,
+                rules: vec![sheetcore::cf::CfRule {
+                    kind,
+                    stop,
+                    priority: next,
+                }],
+                ..Default::default()
+            });
+            true
+        }) && self.net.is_none()
+        {
+            self.status = "已添加条件格式".into();
+        }
+    }
+
     pub(crate) fn apply_cf_preset(&mut self, action: &str) {
         match action {
             "CfDuplicate" => self.highlight_duplicates(),
             "CfUnique" => {
-                let dxf = cf_dxf_by_preset(self, 2);
-                self.add_cf(CfKind::Dup { unique: true, dxf });
+                self.add_cf_with_dxf(preset_cf_dxf(2, false, false), CfKind::Dup { unique: true, dxf: 0 });
             }
             "CfTop10" => {
-                let dxf = cf_dxf_by_preset(self, 0);
-                self.add_cf(CfKind::Top { top: true, n: 10, percent: false, dxf });
+                self.add_cf_with_dxf(preset_cf_dxf(0, false, false), CfKind::Top { top: true, n: 10, percent: false, dxf: 0 });
             }
             "CfTop10Pct" => {
-                let dxf = cf_dxf_by_preset(self, 0);
-                self.add_cf(CfKind::Top { top: true, n: 10, percent: true, dxf });
+                self.add_cf_with_dxf(preset_cf_dxf(0, false, false), CfKind::Top { top: true, n: 10, percent: true, dxf: 0 });
             }
             "CfBottom10" => {
-                let dxf = cf_dxf_by_preset(self, 0);
-                self.add_cf(CfKind::Top { top: false, n: 10, percent: false, dxf });
+                self.add_cf_with_dxf(preset_cf_dxf(0, false, false), CfKind::Top { top: false, n: 10, percent: false, dxf: 0 });
             }
             "CfBottom10Pct" => {
-                let dxf = cf_dxf_by_preset(self, 0);
-                self.add_cf(CfKind::Top { top: false, n: 10, percent: true, dxf });
+                self.add_cf_with_dxf(preset_cf_dxf(0, false, false), CfKind::Top { top: false, n: 10, percent: true, dxf: 0 });
             }
             "CfAboveAvg" => {
-                let dxf = cf_dxf_by_preset(self, 2);
-                self.add_cf(CfKind::Avg { above: true, dxf });
+                self.add_cf_with_dxf(preset_cf_dxf(2, false, false), CfKind::Avg { above: true, dxf: 0 });
             }
             "CfBelowAvg" => {
-                let dxf = cf_dxf_by_preset(self, 0);
-                self.add_cf(CfKind::Avg { above: false, dxf });
+                self.add_cf_with_dxf(preset_cf_dxf(0, false, false), CfKind::Avg { above: false, dxf: 0 });
             }
             "CfBarBlue" => self.add_cf_bar([99, 142, 198]),
             "CfBarGreen" => self.add_cf_bar([99, 190, 123]),
@@ -4207,7 +4267,9 @@ impl SheetApp {
             "CfIcon5Quarters" => self.add_cf_iconset("5Quarters", 5),
             "CfClearSel" => self.clear_cf(),
             "CfClearSheet" => {
+                let mut ran = false;
                 if self.mutate_cf("清除整表条件格式", |cf| {
+                    ran = true;
                     if cf.blocks.is_empty() {
                         false
                     } else {
@@ -4215,8 +4277,10 @@ impl SheetApp {
                         true
                     }
                 }) {
-                    self.status = "已清除当前工作表的全部条件格式".into();
-                } else if self.wb.sheet(self.sheet_idx).cf.blocks.is_empty() {
+                    if self.net.is_none() {
+                        self.status = "已清除当前工作表的全部条件格式".into();
+                    }
+                } else if ran && self.wb.sheet(self.sheet_idx).cf.blocks.is_empty() {
                     self.status = "当前工作表没有条件格式".into();
                 }
             }
@@ -4496,7 +4560,7 @@ impl SheetApp {
     }
 
     pub(crate) fn clear_hyperlinks_in_sel(&mut self) {
-        if self.edit_blocked() || self.block_unsynced_guest_edit("清除超链接") {
+        if self.edit_blocked() {
             return;
         }
         let si = self.sheet_idx;

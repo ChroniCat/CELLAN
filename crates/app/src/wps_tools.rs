@@ -377,8 +377,17 @@ impl SheetApp {
                 return;
             }
         }
-        let dxf_idx = self.cf_dxf(false, Some([156, 0, 6]), Some([255, 199, 206]));
+        let want = sheetcore::cf::Dxf {
+            bold: false,
+            italic: false,
+            color: Some([156, 0, 6]),
+            fill: Some([255, 199, 206]),
+            font: None,
+            num_fmt: None,
+            border: None,
+        };
         if self.mutate_cf("高亮重复值", |cf| {
+            let dxf_idx = crate::wps_menus::ensure_cf_dxf(cf, want);
             let next_prio = cf
                 .blocks
                 .iter()
@@ -396,9 +405,11 @@ impl SheetApp {
                     stop: false,
                     priority: next_prio,
                 }],
+                ..Default::default()
             });
             true
-        }) {
+        }) && self.net.is_none()
+        {
             self.status = format!("已高亮 {}:{} 中的重复值", cell_name(r1, c1), cell_name(r2, c2));
         }
     }

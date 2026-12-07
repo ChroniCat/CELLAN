@@ -5489,7 +5489,12 @@ fn tab_switch_isolates_deps_pending_and_rejoin_outboxes() {
             epoch: Default::default(),
         },
         sheet: 0,
-        items: vec![(0, 0, sheetcore::style::CellStyle::default())],
+        items: vec![(
+            0,
+            0,
+            sheetcore::style::CellStyle::default(),
+            sheetcore::style::CellStyle::default(),
+        )],
     });
     app.doc.collab.rejoin_merge_outbox.push(cell_shift::RejoinMergeEntry {
         doc_uid: uid_a,
@@ -5499,6 +5504,7 @@ fn tab_switch_isolates_deps_pending_and_rejoin_outboxes() {
         },
         sheet: 0,
         rect: (0, 0, 1, 1),
+        before_present: false,
         on: true,
     });
 

@@ -853,11 +853,21 @@ impl SheetApp {
             false,
         );
         self.interaction.tb_sel = Some(idx);
-        self.status = format!("已插入{}：可在对话框中编辑文字与样式", kind.label());
+        if self.net.is_some() {
+            self.set_status_warn(format!(
+                "已插入{}（协作期间形状修改仅保留在本机，暂不同步给其他成员）",
+                kind.label()
+            ));
+        } else {
+            self.status = format!("已插入{}：可在对话框中编辑文字与样式", kind.label());
+        }
     }
 
     /// 选中的文本框进编辑对话框
     pub(crate) fn tb_open_edit(&mut self, idx: usize) {
+        if !self.object_edit_allowed("编辑文本框") {
+            return;
+        }
         if let Some(tb) = self.wb.sheet(self.sheet_idx).textboxes.get(idx).cloned() {
             self.dialogs.collab_chart_app.tb_dlg = Some((idx, tb));
         }
@@ -865,6 +875,9 @@ impl SheetApp {
 
     /// 对话框「确定」：整组前后进撤销栈
     pub(crate) fn tb_commit(&mut self, idx: usize, draft: sheetcore::textbox::TextBox) {
+        if !self.object_edit_allowed("修改文本框") {
+            return;
+        }
         let before = self.wb.sheet(self.sheet_idx).textboxes.clone();
         let mut changed = false;
         {
@@ -902,7 +915,13 @@ impl SheetApp {
             sheetcore::tx::RecalcScope::None,
             false,
         );
-        self.status = "文本框已更新".into();
+        if self.net.is_some() {
+            self.set_status_warn(
+                "文本框已更新（协作期间形状修改仅保留在本机，暂不同步给其他成员）",
+            );
+        } else {
+            self.status = "文本框已更新".into();
+        }
     }
 
     /// 文本框拖动开始：手柄优先（缩放），其次点在框里（移动），绘制模式从起点画新框。
@@ -918,6 +937,9 @@ impl SheetApp {
             if let Some((_, (x, y, w, h))) = rects.iter().find(|(k, _)| *k == i) {
                 let r = Rect::from_min_size(egui::pos2(*x, *y), Vec2::new(*w, *h));
                 if let Some(mode) = chart_handle_at(r, pos) {
+                    if !self.object_edit_allowed("调整文本框") {
+                        return None;
+                    }
                     return Some(TbDrag {
                         idx: i,
                         mode,
@@ -930,6 +952,10 @@ impl SheetApp {
         }
         // 2) 绘制模式：mode 5 表示拖动右下角，起始矩形退化为点，首帧新建后固定 idx 避免每帧重复插入
         if self.interaction.tb_insert {
+            if !self.object_edit_allowed("插入文本框") {
+                self.interaction.tb_insert = false;
+                return None;
+            }
             return Some(TbDrag {
                 idx: usize::MAX,
                 mode: 5,
@@ -942,6 +968,9 @@ impl SheetApp {
         for (i, (x, y, w, h)) in rects.iter().rev() {
             let r = Rect::from_min_size(egui::pos2(*x, *y), Vec2::new(*w, *h));
             if r.contains(pos) {
+                if !self.object_edit_allowed("移动文本框") {
+                    return None;
+                }
                 self.interaction.tb_sel = Some(*i);
                 return Some(TbDrag {
                     idx: *i,
@@ -1054,7 +1083,13 @@ impl SheetApp {
                 sheetcore::tx::RecalcScope::None,
                 false,
             );
-            self.status = format!("{label}（保存后写回 Excel）");
+            if self.net.is_some() {
+                self.set_status_warn(format!(
+                    "{label}（协作期间形状修改仅保留在本机，暂不同步给其他成员）"
+                ));
+            } else {
+                self.status = format!("{label}（保存后写回 Excel）");
+            }
         }
         if self.interaction.tb_insert {
             self.interaction.tb_insert = false;
@@ -1064,7 +1099,7 @@ impl SheetApp {
 
     /// 删除选中的文本框
     pub(crate) fn tb_delete(&mut self, idx: usize) {
-        if self.prot_denied(sheetcore::protection::ProtOp::EditObjects, "删除文本框") {
+        if !self.object_edit_allowed("删除文本框") {
             return;
         }
         let before = self.wb.sheet(self.sheet_idx).textboxes.clone();
@@ -1099,7 +1134,11 @@ impl SheetApp {
             false,
         );
         self.interaction.tb_sel = None;
-        self.status = "已删除文本框".into();
+        if self.net.is_some() {
+            self.set_status_warn("已删除文本框（协作期间形状修改仅保留在本机，暂不同步给其他成员）");
+        } else {
+            self.status = "已删除文本框".into();
+        }
     }
 
     /// 文本框对话框：文字 / 字号 / 粗斜体 / 颜色 / 填充 / 边框 / 对齐 / 换行

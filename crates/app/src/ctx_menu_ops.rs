@@ -743,7 +743,17 @@ pub(crate) fn build_head_ctx_menu_rows(input: &HeadCtxMenuInput) -> Vec<CtxRow> 
 }
 
 /// 动态计算工作表标签右键菜单各行灰态
+#[allow(dead_code)]
 pub(crate) fn build_tab_ctx_menu_rows(wb: &sheetcore::Workbook, struct_ok: bool) -> Vec<CtxRow> {
+    build_tab_ctx_menu_rows_with_visibility(wb, struct_ok, struct_ok)
+}
+
+/// 动态计算工作表标签右键菜单各行灰态（允许协作主持人独立控制工作表隐藏/取消隐藏）。
+pub(crate) fn build_tab_ctx_menu_rows_with_visibility(
+    wb: &sheetcore::Workbook,
+    struct_ok: bool,
+    vis_ok: bool,
+) -> Vec<CtxRow> {
     let visible_sheets = wb.sheets.iter().filter(|s| !s.hidden).count();
     let any_hidden = wb.sheets.iter().any(|s| s.hidden);
     let mut rows = ctx_tab_rows();
@@ -758,8 +768,8 @@ pub(crate) fn build_tab_ctx_menu_rows(wb: &sheetcore::Workbook, struct_ok: bool)
                 | CtxAct::CopySheet
                 | CtxAct::MoveSheet => struct_ok,
                 CtxAct::DeleteSheet => struct_ok && wb.sheets.len() > 1 && visible_sheets > 1,
-                CtxAct::HideSheet => struct_ok && visible_sheets > 1,
-                CtxAct::UnhideSheet => struct_ok && any_hidden,
+                CtxAct::HideSheet => vis_ok && visible_sheets > 1,
+                CtxAct::UnhideSheet => vis_ok && any_hidden,
                 CtxAct::SheetList | CtxAct::ProtectSheet | CtxAct::TabColor(_) => true,
                 _ => struct_ok,
             };

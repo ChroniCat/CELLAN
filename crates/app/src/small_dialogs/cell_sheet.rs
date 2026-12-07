@@ -89,8 +89,8 @@ pub(crate) trait CellSheetHost {
     fn sheet_layout_is_synced(&self, si: usize) -> bool;
     fn mark_sheet_layout_synced(&mut self, si: usize, layout_was_clean_or_synced: bool);
     fn send_ordered_sheet_meta(&mut self, si: usize, kind: sheetcore::sync::SheetMetaKind) -> bool;
-    fn cf_dxf(&mut self, bold: bool, fg: Option<[u8; 3]>, bg: Option<[u8; 3]>) -> usize;
     fn add_cf(&mut self, kind: sheetcore::cf::CfKind);
+    fn add_cf_with_dxf(&mut self, want: sheetcore::cf::Dxf, kind: sheetcore::cf::CfKind);
     fn open_cf_new_rule_dlg(&mut self);
     fn clear_cf(&mut self);
     fn show_invalid(&mut self, ctx: &egui::Context);
@@ -339,25 +339,53 @@ pub(crate) fn toolbar_cf_items<H: CellSheetHost>(host: &mut H, ui: &mut egui::Ui
     let Some(cmd) = cmd else { return };
     match cmd {
         PendingCfCmd::CellIs { op, a, b } => {
-            let d = host.cf_dxf(false, Some([156, 0, 6]), Some([255, 199, 206]));
-            host.add_cf(sheetcore::cf::CfKind::CellIs { op, a, b, dxf: d });
+            let want = sheetcore::cf::Dxf {
+                bold: false,
+                italic: false,
+                color: Some([156, 0, 6]),
+                fill: Some([255, 199, 206]),
+                font: None,
+                num_fmt: None,
+                border: None,
+            };
+            host.add_cf_with_dxf(want, sheetcore::cf::CfKind::CellIs { op, a, b, dxf: 0 });
         }
         PendingCfCmd::Top { top, n } => {
-            let d = host.cf_dxf(false, Some([156, 0, 6]), Some([255, 199, 206]));
-            host.add_cf(sheetcore::cf::CfKind::Top {
-                top,
-                n,
-                percent: false,
-                dxf: d,
-            });
+            let want = sheetcore::cf::Dxf {
+                bold: false,
+                italic: false,
+                color: Some([156, 0, 6]),
+                fill: Some([255, 199, 206]),
+                font: None,
+                num_fmt: None,
+                border: None,
+            };
+            host.add_cf_with_dxf(
+                want,
+                sheetcore::cf::CfKind::Top {
+                    top,
+                    n,
+                    percent: false,
+                    dxf: 0,
+                },
+            );
         }
         PendingCfCmd::Avg { above } => {
-            let d = if above {
-                host.cf_dxf(false, Some([0, 97, 0]), Some([198, 239, 206]))
+            let (color, fill) = if above {
+                (Some([0, 97, 0]), Some([198, 239, 206]))
             } else {
-                host.cf_dxf(false, Some([156, 0, 6]), Some([255, 199, 206]))
+                (Some([156, 0, 6]), Some([255, 199, 206]))
             };
-            host.add_cf(sheetcore::cf::CfKind::Avg { above, dxf: d });
+            let want = sheetcore::cf::Dxf {
+                bold: false,
+                italic: false,
+                color,
+                fill,
+                font: None,
+                num_fmt: None,
+                border: None,
+            };
+            host.add_cf_with_dxf(want, sheetcore::cf::CfKind::Avg { above, dxf: 0 });
         }
         PendingCfCmd::Bar(rgb) => {
             host.add_cf(sheetcore::cf::CfKind::bar_default(
@@ -1998,17 +2026,37 @@ pub(crate) fn unhide_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Con
             }
         });
     if let Some(i) = show_idx {
-        if ctx.wb.protection.as_ref().is_some_and(|p| p.lock_structure) {
-            *ctx.status = "工作簿结构已受保护，无法取消隐藏工作表".into();
+        let is_guest = ctx.net.is_some_and(|n| !n.hosting);
+        if let Some(reason) = crate::structural_ops::sheet_visibility_unavailable_reason(
+            ctx.wb,
+            is_guest,
+            ctx.collab.room_lost,
+            false,
+        ) {
+            *ctx.status = reason.into();
             ctx.cell_sheet.unhide_open = false;
             return;
         }
+        let name = ctx.wb.sheet(i).name.clone();
         let sh = ctx.wb.sheet_mut(i);
         sh.set_visibility(sheetcore::model::SheetVisibility::Visible);
         ctx.wb.dirty = true;
         *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-        *ctx.status = format!("已取消隐藏「{}」", ctx.wb.sheet(i).name);
+        let broadcast = ctx.net.is_some();
+        *ctx.status = format!("已取消隐藏「{name}」");
         ctx.cell_sheet.unhide_open = false;
+        if broadcast {
+            host.send_ordered_sheet_meta(
+                i,
+                sheetcore::sync::SheetMetaKind::SheetTab(
+                    sheetcore::sync::SheetTabSync::Visibility {
+                        name,
+                        hidden: false,
+                        very_hidden: false,
+                    },
+                ),
+            );
+        }
         return;
     }
     ctx.cell_sheet.unhide_open = open;

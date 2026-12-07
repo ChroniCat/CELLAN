@@ -69,6 +69,15 @@ pub(crate) fn receive_host_save_with_watermark(
             {
                 sh.dv_dirty = false;
             }
+            if sh.cf_dirty
+                && c.doc
+                    .collab
+                    .synced_cf
+                    .get(&(doc_uid, sh.identity))
+                    .is_some_and(|cf| *cf == sh.cf)
+            {
+                sh.cf_dirty = false;
+            }
         }
         c.doc
             .collab
@@ -77,6 +86,10 @@ pub(crate) fn receive_host_save_with_watermark(
         c.doc
             .collab
             .synced_validations
+            .retain(|&(uid, _), _| uid != doc_uid);
+        c.doc
+            .collab
+            .synced_cf
             .retain(|&(uid, _), _| uid != doc_uid);
         c.wb.dirty = false;
         c.doc.collab.shared_cell_generation = Some((*c.doc_uid, *c.doc_gen));

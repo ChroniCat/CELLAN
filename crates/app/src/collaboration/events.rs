@@ -133,7 +133,26 @@ impl SheetApp {
                     self.handle_pivot_sync_rejected(id, reason);
                 }
                 net::NetEvent::CheckStructural { sheet, op, reply } => {
-                    let res = if self.doc.calc.deps_pending {
+                    let prot_err = self
+                        .wb
+                        .sheets
+                        .get(sheet)
+                        .and_then(|s| s.protection.as_ref())
+                        .filter(|p| p.sheet)
+                        .and_then(|p| {
+                            use sheetcore::protection::ProtOp;
+                            use sheetcore::structural::Structural as S;
+                            let need = match &op {
+                                S::InsertRows { .. } => ProtOp::InsertRows,
+                                S::DeleteRows { .. } => ProtOp::DeleteRows,
+                                S::InsertCols { .. } => ProtOp::InsertColumns,
+                                S::DeleteCols { .. } => ProtOp::DeleteColumns,
+                            };
+                            (!p.can(need)).then(|| format!("工作表受保护，不允许{}", op.label()))
+                        });
+                    let res = if let Some(err) = prot_err {
+                        Err(err)
+                    } else if self.doc.calc.deps_pending {
                         Err("大型工作簿正在后台构建依赖图，请稍候再操作".into())
                     } else {
                         sheetcore::tx::WorkbookTx::preflight(
@@ -1054,6 +1073,13 @@ impl SheetApp {
                                         sh.dv.clone(),
                                     );
                                 }
+                                if self.wb.sheets[si].cf_dirty {
+                                    let sh = &self.wb.sheets[si];
+                                    self.doc.collab.synced_cf.insert(
+                                        (self.doc_uid, sh.identity),
+                                        sh.cf.clone(),
+                                    );
+                                }
                             }
                             let skipped_pics = overlay.skipped_pictures();
                             if adopt_host_sheets && skipped_pics > 0 {
@@ -1065,6 +1091,22 @@ impl SheetApp {
                                     ),
                                     actions: Vec::new(),
                                     tag: Some("collab_skipped_pictures"),
+                                    target_doc_uid: Some(self.doc_uid),
+                                });
+                            }
+                            let overlay_charts = overlay.chart_ref_count();
+                            let local_charts: usize =
+                                self.wb.sheets.iter().map(|s| s.charts.len()).sum();
+                            if adopt_host_sheets && overlay_charts > local_charts {
+                                let missing_charts = overlay_charts - local_charts;
+                                self.set_notice(NoticeBanner {
+                                    level: NoticeLevel::Warn,
+                                    title: "常规图表未随邀请码快照同步".into(),
+                                    detail: format!(
+                                        "主持人工作簿中有 {missing_charts} 张图表未随邀请码快照传输，当前视图及「另存为」副本将不包含这些图表；如需查看或保留完整图表，请直接打开共享原文件。"
+                                    ),
+                                    actions: Vec::new(),
+                                    tag: Some("collab_skipped_charts"),
                                     target_doc_uid: Some(self.doc_uid),
                                 });
                             }
@@ -1217,6 +1259,7 @@ impl SheetApp {
                     if self.doc.collab.snapshot_is_delta && self.has_doc_rejoin_pivot_outbox() {
                         // Offline pivot edits (including potential sheet insertions) must replay
                         // against a fresh full authoritative snapshot rather than an un-reconciled delta.
+                        self.doc.collab.room_lost = true;
                         self.resync_room_cell_shift();
                         continue;
                     }
@@ -1227,13 +1270,28 @@ impl SheetApp {
                             .pending_cancelled_edits
                             .saturating_add(stale_discarded);
                     }
+                    let has_doc_rejoin_style_or_merge = self
+                        .doc
+                        .collab
+                        .rejoin_style_outbox
+                        .iter()
+                        .any(|e| e.doc_uid == self.doc_uid)
+                        || self
+                            .doc
+                            .collab
+                            .rejoin_merge_outbox
+                            .iter()
+                            .any(|e| e.doc_uid == self.doc_uid);
                     let needs_delta_resync = self.doc.collab.snapshot_is_delta
-                        && (stale_discarded > 0 || self.doc.collab.shift_intro.needs_delta_resync_for_stale);
+                        && (stale_discarded > 0
+                            || self.doc.collab.shift_intro.needs_delta_resync_for_stale
+                            || has_doc_rejoin_style_or_merge);
                     if needs_delta_resync {
                         // Delta snapshots do not overwrite optimistic local writes at untouched
-                        // coordinates. Force a full authoritative resync before replaying any
-                        // remaining valid outbox edits.
+                        // coordinates (or local offline styles/merges). Force a full authoritative
+                        // resync before replaying any remaining valid outbox edits.
                         self.doc.collab.shift_intro.needs_delta_resync_for_stale = false;
+                        self.doc.collab.room_lost = true;
                         self.resync_room_cell_shift();
                         continue;
                     }
@@ -1245,7 +1303,8 @@ impl SheetApp {
                     self.replay_rejoin_outbox();
                     let cancelled = std::mem::take(&mut self.doc.collab.shift_intro.pending_cancelled_edits);
                     if cancelled > 0 {
-                        self.status = self.format_cancelled_edits_status(cancelled);
+                        let msg = self.format_cancelled_edits_status(cancelled);
+                        self.set_status_warn(msg);
                         if self.doc.collab.cancelled_offline_drafts_dropped > 0 {
                             let retained = self.doc.collab.cancelled_offline_drafts.len();
                             let dropped = self.doc.collab.cancelled_offline_drafts_dropped;
@@ -1495,7 +1554,7 @@ impl SheetApp {
                     }
                     let hosting = self.net.as_ref().is_some_and(|n| n.hosting);
                     let shared_cells_only = self.only_shared_cell_edits();
-                    self.apply_remote_sheet_meta(sheet, kind, snapshot, hosting, shared_cells_only);
+                    self.handle_remote_sheet_meta(site, sheet, kind, snapshot, hosting, shared_cells_only);
                 }
                 net::NetEvent::Disconnected(msg) => {
                     if let Some(net) = &self.net { net.finish_unconfirmed_axis_structure(); }
@@ -1530,6 +1589,7 @@ impl SheetApp {
                         self.doc.collab.in_snapshot = false;
                         self.doc.collab.snapshot_is_delta = false;
                         self.doc.collab.room_lost = false;
+                        self.doc.collab.rejoin_style_baseline = None;
                         self.reset_struct_history();
                         self.doc.collab.shift_intro.baseline_struct_rev = 0;
                         self.doc.collab.shift_intro.overlay = None;
@@ -1554,6 +1614,9 @@ impl SheetApp {
                             }
                         }
                     } else {
+                        if !self.doc.collab.room_lost && self.doc.collab.rejoin_style_baseline.is_none() {
+                            self.doc.collab.rejoin_style_baseline = Some(self.wb.clone());
+                        }
                         self.doc.collab.room_lost = true;
                         self.rescue_pending_pivot_sync_on_disconnect();
                         self.set_notice(NoticeBanner {
@@ -1625,6 +1688,7 @@ impl SheetApp {
                         self.doc.collab.requested_lock = None;
                         self.doc.collab.last_cursor = None;
                         self.doc.collab.room_lost = false;
+                        self.doc.collab.rejoin_style_baseline = None;
                         self.doc.collab.joined_doc = false;
                         self.doc.collab.in_snapshot = false;
                         self.doc.collab.snapshot_is_delta = false;

@@ -1252,6 +1252,10 @@ impl CellShiftOverlay {
         self.skipped_pictures
     }
 
+    pub fn chart_ref_count(&self) -> usize {
+        self.sheets.iter().map(|s| s.chart_refs.len()).sum()
+    }
+
     pub fn sheet_count(&self) -> usize {
         self.sheets.len()
     }
