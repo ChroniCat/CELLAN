@@ -4,12 +4,111 @@ use super::{
     ctx_menu_height, ctx_row_focusable, next_ctx_row, paint_fitted_label, theme, ui_icons, ui_kit,
     CtxAct, CtxKind, CtxRow, SheetApp, CTX_ROW_H, CTX_STRIP_H, CTX_W,
 };
+use crate::ctx_menu_ops::CtxInlineCount;
 use eframe::egui::{self, Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, Vec2};
 
 const SPLIT_ARROW_W: f32 = 26.0;
 const SPLIT_GAP: f32 = 4.0;
 const SUBMENU_GRACE_SECS: f64 = 0.15;
 const SUBMENU_GRACE_MAX_SECS: f64 = 0.45;
+const COUNT_BOX_W: f32 = 46.0;
+const COUNT_BOX_H: f32 = 20.0;
+const MAX_INSERT_ROWS: u32 = 1_048_576;
+const MAX_INSERT_COLS: u32 = 16_384;
+
+#[derive(Clone, Debug, Default)]
+struct InsertCountBuf {
+    opened: u64,
+    rows_text: String,
+    cols_text: String,
+    select_all_for: Option<egui::Id>,
+}
+
+impl InsertCountBuf {
+    fn new(opened: u64, default_rows: u32, default_cols: u32) -> Self {
+        Self {
+            opened,
+            rows_text: default_rows.max(1).to_string(),
+            cols_text: default_cols.max(1).to_string(),
+            select_all_for: None,
+        }
+    }
+
+    fn text(&self, kind: CtxInlineCount) -> &str {
+        match kind {
+            CtxInlineCount::Rows => &self.rows_text,
+            CtxInlineCount::Cols => &self.cols_text,
+        }
+    }
+
+    fn text_mut(&mut self, kind: CtxInlineCount) -> &mut String {
+        match kind {
+            CtxInlineCount::Rows => &mut self.rows_text,
+            CtxInlineCount::Cols => &mut self.cols_text,
+        }
+    }
+
+    fn parsed(&self, kind: CtxInlineCount) -> u32 {
+        match kind {
+            CtxInlineCount::Rows => parse_insert_count(&self.rows_text, MAX_INSERT_ROWS),
+            CtxInlineCount::Cols => parse_insert_count(&self.cols_text, MAX_INSERT_COLS),
+        }
+    }
+
+    fn step(&mut self, kind: CtxInlineCount, delta: i32) {
+        let max_val = match kind {
+            CtxInlineCount::Rows => MAX_INSERT_ROWS,
+            CtxInlineCount::Cols => MAX_INSERT_COLS,
+        };
+        let cur = self.parsed(kind) as i64;
+        let next = (cur + delta as i64).clamp(1, max_val as i64) as u32;
+        *self.text_mut(kind) = next.to_string();
+    }
+}
+
+fn count_input_id(menu_id: egui::Id, kind: CtxInlineCount) -> egui::Id {
+    match kind {
+        CtxInlineCount::Rows => menu_id.with("insert_rows_count"),
+        CtxInlineCount::Cols => menu_id.with("insert_cols_count"),
+    }
+}
+
+fn sanitize_count_input(text: &mut String, kind: CtxInlineCount) {
+    text.retain(|ch| ch.is_ascii_digit());
+    let max_digits = match kind {
+        CtxInlineCount::Rows => 7,
+        CtxInlineCount::Cols => 5,
+    };
+    if text.len() > max_digits {
+        text.truncate(max_digits);
+    }
+}
+
+fn parse_insert_count(text: &str, max_val: u32) -> u32 {
+    text.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|&v| v >= 1)
+        .map(|v| v.min(max_val))
+        .unwrap_or(1)
+}
+
+fn select_all_text_edit(ctx: &egui::Context, input_id: egui::Id, char_len: usize) {
+    let mut st = egui::TextEdit::load_state(ctx, input_id).unwrap_or_default();
+    st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+        egui::text::CCursor::new(0),
+        egui::text::CCursor::new(char_len),
+    )));
+    st.store(ctx, input_id);
+}
+
+fn resolve_insert_action(act: CtxAct, buf: &InsertCountBuf) -> CtxAct {
+    match act {
+        CtxAct::InsertRows => CtxAct::InsertRowsCount(buf.parsed(CtxInlineCount::Rows)),
+        CtxAct::InsertCols => CtxAct::InsertColsCount(buf.parsed(CtxInlineCount::Cols)),
+        other => other,
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum RowPart {
@@ -49,6 +148,7 @@ struct MenuResponse {
     pointed: Option<(usize, RowPart)>,
     clicked: Option<(usize, RowPart)>,
     paste: Option<CtxAct>,
+    submitted_count: Option<CtxInlineCount>,
 }
 
 fn split_zones(r: Rect) -> (Rect, Rect, f32, Rect, Rect) {
@@ -67,7 +167,9 @@ fn bounded_panel(anchor: Pos2, size: Vec2, bounds: Rect) -> Rect {
 }
 
 fn child_width(rows: &[CtxRow]) -> f32 {
-    if rows.iter().any(|row| !row.shortcut.is_empty()) {
+    if rows.iter().any(|row| row.inline_count.is_some()) {
+        232.0
+    } else if rows.iter().any(|row| !row.shortcut.is_empty()) {
         220.0
     } else if rows.iter().any(|row| row.icon.is_some()) {
         208.0
@@ -162,6 +264,7 @@ fn paste_strip(ui: &mut egui::Ui, rect: Rect, enabled: bool) -> Option<CtxAct> {
 
 struct MenuPanel<'a> {
     id: egui::Id,
+    menu_id: egui::Id,
     rect: Rect,
     opened: u64,
     rows: &'a [CtxRow],
@@ -170,10 +273,11 @@ struct MenuPanel<'a> {
     reveal: bool,
     child: bool,
     tab_color: Option<[u8; 3]>,
+    count_buf: &'a mut InsertCountBuf,
 }
 
 impl MenuPanel<'_> {
-    fn show(self, ctx: &egui::Context) -> MenuResponse {
+    fn show(mut self, ctx: &egui::Context) -> MenuResponse {
         let mut result = MenuResponse::default();
         let enter = ui_kit::anim_enter(ctx, self.id.with(self.opened));
         let draw_pos = self.rect.min + Vec2::new(0.0, (1.0 - enter) * 3.0);
@@ -214,7 +318,7 @@ impl MenuPanel<'_> {
             });
         result
     }
-    fn paint_rows(&self, ui: &mut egui::Ui, result: &mut MenuResponse) {
+    fn paint_rows(&mut self, ui: &mut egui::Ui, result: &mut MenuResponse) {
         let pal = theme::palette();
         let pointer_moved = ui.input(|i| i.pointer.delta() != Vec2::ZERO);
         let any_icon_or_color = self
@@ -417,6 +521,169 @@ impl MenuPanel<'_> {
                 continue;
             }
 
+            if let Some(count_kind) = row.inline_count {
+                let unit = match count_kind {
+                    CtxInlineCount::Rows => crate::i18n::pick("行", "rows"),
+                    CtxInlineCount::Cols => crate::i18n::pick("列", "cols"),
+                };
+                let unit_font = FontId::proportional(11.5);
+                let unit_galley = ui
+                    .painter()
+                    .layout_no_wrap(unit.to_string(), unit_font, secondary);
+                let unit_w = unit_galley.size().x;
+                let unit_right = r.right() - 10.0;
+                let unit_left = unit_right - unit_w;
+                let box_right = unit_left - 5.0;
+                let box_left = (box_right - COUNT_BOX_W).max(r.left() + inset + 32.0);
+                let box_w = (box_right - box_left).max(32.0);
+                let box_rect = Rect::from_center_size(
+                    Pos2::new(box_left + box_w * 0.5, r.center().y),
+                    Vec2::new(box_w, COUNT_BOX_H),
+                );
+                let main_hit = Rect::from_min_max(
+                    r.min,
+                    Pos2::new((box_rect.left() - 3.0).max(r.left() + 1.0), r.bottom()),
+                );
+                let unit_hit = Rect::from_min_max(
+                    Pos2::new((box_rect.right() + 2.0).min(r.right() - 1.0), r.top()),
+                    r.max,
+                );
+                let main_resp = ui.interact(main_hit, id.with("count_main"), sense);
+                let unit_resp = ui.interact(unit_hit, id.with("count_unit"), sense);
+                let input_id = count_input_id(self.menu_id, count_kind);
+                let input_focused = ui.ctx().memory(|m| m.has_focus(input_id));
+                let box_hovered = ui.rect_contains_pointer(box_rect);
+                if pointer_moved && (main_resp.hovered() || unit_resp.hovered() || box_hovered) {
+                    result.pointed = Some((idx, RowPart::Full));
+                }
+                if row.enabled && (main_resp.clicked() || unit_resp.clicked()) {
+                    result.clicked = Some((idx, RowPart::Full));
+                }
+                let selected = self.selected == Some(idx)
+                    || input_focused
+                    || (row.enabled
+                        && (main_resp.hovered() || unit_resp.hovered() || box_hovered)
+                        && pointer_moved);
+                let row_hov = ui_kit::anim_hover(ui.ctx(), id.with("ctx_sel"), selected);
+                let row_bg = if row.enabled
+                    && (main_resp.is_pointer_button_down_on()
+                        || unit_resp.is_pointer_button_down_on())
+                {
+                    pal.pressed
+                } else {
+                    ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, row_hov)
+                };
+                if row_bg != Color32::TRANSPARENT {
+                    ui.painter()
+                        .rect_filled(r.shrink2(Vec2::new(4.0, 1.0)), 4.0, row_bg);
+                }
+                if let Some(icon) = row.icon {
+                    if row.enabled {
+                        ui_icons::draw_excel(ui.painter(), glyph, icon, fg, true);
+                    } else {
+                        ui_icons::draw_mono(ui.painter(), glyph, icon, fg);
+                    }
+                }
+                let label = Rect::from_min_max(
+                    Pos2::new(r.left() + inset, r.top()),
+                    Pos2::new((box_rect.left() - 8.0).max(r.left() + inset + 12.0), r.bottom()),
+                );
+                paint_fitted_label(
+                    ui.painter(),
+                    label,
+                    row.label.as_ref(),
+                    FontId::proportional(12.0),
+                    fg,
+                );
+                let unit_pos = Align2::RIGHT_CENTER
+                    .anchor_size(Pos2::new(unit_right, r.center().y), unit_galley.size())
+                    .min;
+                ui.painter().galley(unit_pos, unit_galley, secondary);
+
+                let box_fill = if row.enabled {
+                    pal.dialog_bg
+                } else {
+                    pal.surface_subtle()
+                };
+                let box_stroke = if input_focused {
+                    Stroke::new(1.5_f32, pal.accent)
+                } else if row.enabled && box_hovered {
+                    Stroke::new(1.0_f32, pal.text_weak)
+                } else {
+                    Stroke::new(1.0_f32, pal.card_border)
+                };
+                ui.painter().rect(
+                    box_rect,
+                    3.5,
+                    box_fill,
+                    box_stroke,
+                    egui::StrokeKind::Inside,
+                );
+
+                if row.enabled {
+                    let edit_rect = box_rect.shrink2(Vec2::new(4.0, 1.0));
+                    let mut child_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(edit_rect)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    child_ui.spacing_mut().interact_size = Vec2::ZERO;
+                    let text = self.count_buf.text_mut(count_kind);
+                    let te = egui::TextEdit::singleline(text)
+                        .id(input_id)
+                        .frame(false)
+                        .margin(egui::Margin::ZERO)
+                        .horizontal_align(egui::Align::Center)
+                        .vertical_align(egui::Align::Center)
+                        .font(FontId::proportional(12.0))
+                        .hint_text("1")
+                        .desired_width(edit_rect.width())
+                        .show(&mut child_ui);
+                    sanitize_count_input(text, count_kind);
+                    let len = text.chars().count();
+                    if te.response.gained_focus() {
+                        select_all_text_edit(ui.ctx(), input_id, len);
+                        self.count_buf.select_all_for = Some(input_id);
+                    } else if self.count_buf.select_all_for == Some(input_id) {
+                        if te.response.changed() {
+                            self.count_buf.select_all_for = None;
+                        } else if ui.input(|i| i.pointer.primary_released()) {
+                            select_all_text_edit(ui.ctx(), input_id, len);
+                            self.count_buf.select_all_for = None;
+                        }
+                    }
+                    if (te.response.has_focus() || te.response.lost_focus())
+                        && ui.input(|i| i.key_pressed(Key::Enter))
+                    {
+                        result.submitted_count = Some(count_kind);
+                    }
+                    let count_a11y = match count_kind {
+                        CtxInlineCount::Rows => crate::i18n::pick("插入行数", "Rows to insert"),
+                        CtxInlineCount::Cols => crate::i18n::pick("插入列数", "Columns to insert"),
+                    };
+                    ui_kit::a11y_name(&te.response, count_a11y, true, None);
+                } else {
+                    ui.painter().text(
+                        box_rect.center(),
+                        Align2::CENTER_CENTER,
+                        self.count_buf.text(count_kind),
+                        FontId::proportional(12.0),
+                        pal.text_muted,
+                    );
+                }
+
+                if ui_kit::is_accesskit_active(ui.ctx()) {
+                    let _ = ui.ctx().accesskit_node_builder(main_resp.id, |node| {
+                        node.set_role(egui::accesskit::Role::MenuItem);
+                        node.set_label(row.label.as_ref());
+                        if !row.enabled {
+                            node.set_disabled();
+                        }
+                    });
+                }
+                continue;
+            }
+
             let resp = ui.interact(r, id, sense);
             if resp.hovered() && pointer_moved {
                 result.pointed = Some((idx, RowPart::Full));
@@ -529,6 +796,9 @@ impl SheetApp {
         let engaged_id = id.with("engaged");
         let grace_id = id.with("sub_grace");
         let last_sub_id = id.with("last_sub_rect");
+        let count_buf_id = id.with("insert_count_buf");
+        let row_input_id = count_input_id(id, CtxInlineCount::Rows);
+        let col_input_id = count_input_id(id, CtxInlineCount::Cols);
         let clear_temp = |ctx: &egui::Context| {
             ui_kit::clear_popup_dismiss_pass(ctx, dismiss_pass_id);
             ctx.data_mut(|d| {
@@ -536,7 +806,13 @@ impl SheetApp {
                 d.remove_temp::<(u64, bool)>(engaged_id);
                 d.insert_temp::<Option<SubmenuGrace>>(grace_id, None);
                 d.insert_temp::<Option<(u64, usize, Rect)>>(last_sub_id, None);
+                d.remove_temp::<InsertCountBuf>(count_buf_id);
             });
+            for input_id in [row_input_id, col_input_id] {
+                if ctx.memory(|m| m.has_focus(input_id)) {
+                    ctx.memory_mut(|m| m.surrender_focus(input_id));
+                }
+            }
         };
         let Some(menu) = self.interaction.ctx_menu.as_ref() else {
             clear_temp(ctx);
@@ -544,6 +820,9 @@ impl SheetApp {
         };
         let (kind, idx, opened, anchor) = (menu.kind, menu.idx, menu.frame, menu.pos);
         let (mut key, mut child, mut sub_key) = (menu.key, menu.sub, menu.sub_key);
+        let (r1, c1, r2, c2) = self.sel_rect();
+        let default_rows = (r2 - r1 + 1).max(1);
+        let default_cols = (c2 - c1 + 1).max(1);
         let prev_opened = ctx.data(|d| d.get_temp::<u64>(session_id));
         if prev_opened != Some(opened) {
             ui_kit::clear_popup_dismiss_pass(ctx, dismiss_pass_id);
@@ -552,8 +831,21 @@ impl SheetApp {
                 d.remove_temp::<(u64, bool)>(engaged_id);
                 d.insert_temp::<Option<SubmenuGrace>>(grace_id, None);
                 d.insert_temp::<Option<(u64, usize, Rect)>>(last_sub_id, None);
+                d.insert_temp(
+                    count_buf_id,
+                    InsertCountBuf::new(opened, default_rows, default_cols),
+                );
             });
+            for input_id in [row_input_id, col_input_id] {
+                if ctx.memory(|m| m.has_focus(input_id)) {
+                    ctx.memory_mut(|m| m.surrender_focus(input_id));
+                }
+            }
         }
+        let mut count_buf = ctx
+            .data(|d| d.get_temp::<InsertCountBuf>(count_buf_id))
+            .filter(|b| b.opened == opened)
+            .unwrap_or_else(|| InsertCountBuf::new(opened, default_rows, default_cols));
         let rows = match kind {
             CtxKind::Cell => self.cell_ctx_menu_rows(),
             CtxKind::Rows => self.head_ctx_menu_rows(false),
@@ -573,20 +865,56 @@ impl SheetApp {
             rows.get(row_idx)
                 .is_some_and(|r| !r.children.is_empty() && opens_left(parent, bounds, child_width(&r.children)))
         };
-        let pressed = ctx.input_mut(|i| {
-            [
-                Key::Escape,
-                Key::ArrowLeft,
-                Key::ArrowRight,
-                Key::ArrowUp,
-                Key::ArrowDown,
-                Key::Home,
-                Key::End,
-                Key::Enter,
-            ]
-            .into_iter()
-            .find(|k| i.consume_key(egui::Modifiers::NONE, *k))
-        });
+        let focused_count = [
+            (CtxInlineCount::Rows, row_input_id),
+            (CtxInlineCount::Cols, col_input_id),
+        ]
+        .into_iter()
+        .find(|(_, input_id)| ctx.memory(|m| m.has_focus(*input_id)));
+        let pressed = if let Some((ckind, input_id)) = focused_count {
+            let k = ctx.input_mut(|i| {
+                [Key::Escape, Key::ArrowUp, Key::ArrowDown]
+                    .into_iter()
+                    .find(|k| i.consume_key(egui::Modifiers::NONE, *k))
+            });
+            match k {
+                Some(Key::Escape) => {
+                    self.interaction.ctx_menu = None;
+                    clear_temp(ctx);
+                    ctx.request_repaint();
+                    return;
+                }
+                Some(Key::ArrowUp) => {
+                    count_buf.step(ckind, 1);
+                    let len = count_buf.text(ckind).chars().count();
+                    select_all_text_edit(ctx, input_id, len);
+                    count_buf.select_all_for = None;
+                }
+                Some(Key::ArrowDown) => {
+                    count_buf.step(ckind, -1);
+                    let len = count_buf.text(ckind).chars().count();
+                    select_all_text_edit(ctx, input_id, len);
+                    count_buf.select_all_for = None;
+                }
+                _ => {}
+            }
+            None
+        } else {
+            ctx.input_mut(|i| {
+                [
+                    Key::Escape,
+                    Key::ArrowLeft,
+                    Key::ArrowRight,
+                    Key::ArrowUp,
+                    Key::ArrowDown,
+                    Key::Home,
+                    Key::End,
+                    Key::Enter,
+                ]
+                .into_iter()
+                .find(|k| i.consume_key(egui::Modifiers::NONE, *k))
+            })
+        };
         let mut action = None;
         let reveal_child = pressed.is_some();
         let reveal_parent = child.is_none() && pressed.is_some();
@@ -668,6 +996,7 @@ impl SheetApp {
         };
         let root = MenuPanel {
             id,
+            menu_id: id,
             rect: parent,
             opened,
             rows: &rows,
@@ -680,9 +1009,12 @@ impl SheetApp {
             reveal: reveal_parent,
             child: false,
             tab_color,
+            count_buf: &mut count_buf,
         }
         .show(ctx);
         self.interaction.ctx_rects.push(parent);
+        let editing_count_now = focused_count.is_some()
+            || ctx.memory(|m| m.has_focus(row_input_id) || m.has_focus(col_input_id));
 
         let (now, pointer_pos, pointer_delta) =
             ctx.input(|i| (i.time, i.pointer.hover_pos(), i.pointer.delta()));
@@ -746,7 +1078,10 @@ impl SheetApp {
                     action = rows[i].act;
                 }
             }
-        } else if let Some((i, part)) = root.pointed.filter(|_| pressed.is_none()) {
+        } else if let Some((i, part)) = root
+            .pointed
+            .filter(|_| pressed.is_none() && !(editing_count_now && child.is_some()))
+        {
             engaged = true;
             let next_child = match part {
                 RowPart::SplitMain => {
@@ -803,6 +1138,7 @@ impl SheetApp {
         if root.paste.is_some() {
             action = root.paste;
         }
+        let mut submitted_count = root.submitted_count;
         let mut rendered_sub: Option<(usize, Rect)> = None;
         if let Some(i) = child {
             let row_rect = root.rows[i];
@@ -824,6 +1160,7 @@ impl SheetApp {
                 );
                 let result = MenuPanel {
                     id: id.with(("children", i)),
+                    menu_id: id,
                     rect: panel,
                     opened,
                     rows: kids,
@@ -832,6 +1169,7 @@ impl SheetApp {
                     reveal: reveal_child,
                     child: true,
                     tab_color,
+                    count_buf: &mut count_buf,
                 }
                 .show(ctx);
                 self.interaction.ctx_rects.push(panel);
@@ -848,10 +1186,23 @@ impl SheetApp {
                 if let Some((k, _)) = result.clicked {
                     action = kids[k].act;
                 }
+                if result.submitted_count.is_some() {
+                    submitted_count = result.submitted_count;
+                }
             } else if !reveal_parent {
                 child = None;
                 grace = None;
             }
+        }
+        if let Some(ckind) = submitted_count {
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+            action = Some(match ckind {
+                CtxInlineCount::Rows => CtxAct::InsertRowsCount(count_buf.parsed(ckind)),
+                CtxInlineCount::Cols => CtxAct::InsertColsCount(count_buf.parsed(ckind)),
+            });
+        }
+        if let Some(a) = action {
+            action = Some(resolve_insert_action(a, &count_buf));
         }
         if kind == CtxKind::Cell {
             self.draw_mini_toolbar(ctx, parent);
@@ -863,6 +1214,7 @@ impl SheetApp {
                 last_sub_id,
                 rendered_sub.map(|(si, r)| (opened, si, r)),
             );
+            d.insert_temp(count_buf_id, count_buf);
         });
         let outside_click = ctx.cumulative_pass_nr() != opened
             && ctx.input(|i| {
