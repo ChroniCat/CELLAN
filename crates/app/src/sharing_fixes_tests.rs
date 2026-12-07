@@ -1752,7 +1752,9 @@ fn collab_ux_fix_6a_6b_rejoin_lww_lost_and_style_merge_cas() {
 #[test]
 fn collab_ux_fix_6b_delta_sync_reconnect_replays_styles_merges_and_coalesces_noop() {
     let env = crate::test_env::TestEnv::new("collab-ux-fix-6b-delta-sync");
-    let wb = book(10.0);
+    let mut wb = book(10.0);
+    // Pre-existing merge A5:B6 (4,0,5,1) for offline unmerge-then-smaller-merge (4,0,4,1) test
+    wb.sheet_mut(0).merges.push((4, 0, 5, 1));
     let (mut host, mut guest) = collab_ux_fix_connect_pair(&env, wb, false);
     let green = [0, 200, 0];
     let red = [200, 0, 0];
@@ -1770,6 +1772,7 @@ fn collab_ux_fix_6b_delta_sync_reconnect_replays_styles_merges_and_coalesces_noo
         |p| {
             p[1].wb.sheet(0).formula_of(2, 0) == Some("=1+2")
                 && p[1].wb.sheet(0).value(2, 0) == Value::Number(3.0)
+                && p[1].wb.sheet(0).merges.contains(&(4, 0, 5, 1))
                 && p[0]
                     .net
                     .as_ref()
@@ -1796,9 +1799,21 @@ fn collab_ux_fix_6b_delta_sync_reconnect_replays_styles_merges_and_coalesces_noo
     guest.sel = (0, 2);
     guest.sel_end = (0, 2);
     assert!(guest.apply_style_xy(move |st, _, _| st.fill = Some(green)));
+    // 2b. Net no-op style toggle on J1 (bold on then off offline) while host concurrently colors J1 -> MUST NOT archive conflict!
+    guest.sel = (0, 9);
+    guest.sel_end = (0, 9);
+    assert!(guest.apply_style_xy(|st, _, _| st.bold = true));
+    assert!(guest.apply_style_xy(|st, _, _| st.bold = false));
     // 3. Unconflicted merge F1:G1 -> MUST replay & broadcast to host
     guest.sel = (0, 5);
     guest.sel_end = (0, 6);
+    guest.toggle_merge(true);
+    // 3b. Unmerge larger A5:B6 (4,0,5,1) then merge lexicographically-smaller A5:B5 (4,0,4,1) -> unmerge must run first!
+    guest.sel = (4, 0);
+    guest.sel_end = (5, 1);
+    guest.toggle_merge(false);
+    guest.sel = (4, 0);
+    guest.sel_end = (4, 1);
     guest.toggle_merge(true);
     // 4. Overlapping merge D1:E1 -> host merges D1:D2 -> MUST skip & archive without leaving overlapping merges
     guest.sel = (0, 3);
@@ -1828,6 +1843,9 @@ fn collab_ux_fix_6b_delta_sync_reconnect_replays_styles_merges_and_coalesces_noo
     host.sel = (0, 2);
     host.sel_end = (0, 2);
     assert!(host.apply_style_xy(move |st, _, _| st.fill = Some(red)));
+    host.sel = (0, 9);
+    host.sel_end = (0, 9);
+    assert!(host.apply_style_xy(move |st, _, _| st.fill = Some(red)));
     host.sel = (0, 3);
     host.sel_end = (1, 3);
     host.toggle_merge(true);
@@ -1847,6 +1865,8 @@ fn collab_ux_fix_6b_delta_sync_reconnect_replays_styles_merges_and_coalesces_noo
                 && !p[1].doc.collab.room_lost
                 && p[0].wb.styles.get(p[0].wb.sheet(0).style_of(0, 1)).fill == Some(green)
                 && p[0].wb.sheet(0).merges.contains(&(0, 5, 0, 6))
+                && p[0].wb.sheet(0).merges.contains(&(4, 0, 4, 1))
+                && !p[0].wb.sheet(0).merges.contains(&(4, 0, 5, 1))
                 && p[1].wb.sheet(0).merges.contains(&(0, 7, 0, 8))
         },
     );
@@ -1855,7 +1875,10 @@ fn collab_ux_fix_6b_delta_sync_reconnect_replays_styles_merges_and_coalesces_noo
         let sh = peer_app.wb.sheet(0);
         assert_eq!(peer_app.wb.styles.get(sh.style_of(0, 1)).fill, Some(green));
         assert_eq!(peer_app.wb.styles.get(sh.style_of(0, 2)).fill, Some(red));
+        assert_eq!(peer_app.wb.styles.get(sh.style_of(0, 9)).fill, Some(red));
         assert!(sh.merges.contains(&(0, 5, 0, 6)), "unconflicted offline merge must converge");
+        assert!(sh.merges.contains(&(4, 0, 4, 1)), "unmerge-then-smaller-merge must apply A5:B5");
+        assert!(!sh.merges.contains(&(4, 0, 5, 1)), "unmerge-then-smaller-merge must remove A5:B6");
         assert!(sh.merges.contains(&(0, 3, 1, 3)), "host merge D1:D2 must survive");
         assert!(!sh.merges.contains(&(0, 3, 0, 4)), "conflicting overlapping merge D1:E1 must be cleared");
         assert!(sh.merges.contains(&(0, 7, 0, 8)), "guest net no-op merge toggle must not undo host merge H1:I1");
@@ -1864,7 +1887,7 @@ fn collab_ux_fix_6b_delta_sync_reconnect_replays_styles_merges_and_coalesces_noo
     assert_eq!(
         drafts.len(),
         2,
-        "only C1 style and D1:E1 merge should be archived (no false conflict on formula or no-op merge): {drafts:?}"
+        "only C1 style and D1:E1 merge should be archived (no false conflict on formula, no-op style/merge, or unmerge+shrink): {drafts:?}"
     );
     assert!(drafts.iter().any(|d| d.row == 0 && d.col == 2 && d.style_changed));
     assert!(drafts.iter().any(|d| d.merge_rect == Some((0, 3, 0, 4))));

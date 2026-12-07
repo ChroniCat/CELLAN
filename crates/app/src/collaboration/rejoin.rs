@@ -1179,7 +1179,7 @@ impl SheetApp {
             u32,
         )> = Vec::new();
         for ((sh, r, c), (entry_coord, before_st, after_st)) in coalesced_styles {
-            if sh >= self.wb.sheets.len() {
+            if sh >= self.wb.sheets.len() || before_st == after_st {
                 continue;
             }
             let cur_sid = self.wb.sheets[sh].style_of(r, c);
@@ -1268,8 +1268,15 @@ impl SheetApp {
             (u32, u32, u32, u32),
             bool,
         )> = Vec::new();
-        for ((sh, rect), (entry_coord, before_present, on)) in coalesced_merges {
-            if sh >= self.wb.sheets.len() || before_present == on {
+        // 先执行取消合并（on == false），再执行新建合并（on == true），
+        // 避免「取消大合并 + 新建子合并」按字典序误判为重叠冲突。
+        let mut ordered_merges: Vec<_> = coalesced_merges
+            .into_iter()
+            .filter(|(_, (_, before_present, on))| before_present != on)
+            .collect();
+        ordered_merges.sort_by_key(|((sh, rect), (_, _, on))| (*on, *sh, *rect));
+        for ((sh, rect), (entry_coord, before_present, on)) in ordered_merges {
+            if sh >= self.wb.sheets.len() {
                 continue;
             }
             let merges = simulated_merges
