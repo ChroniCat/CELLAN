@@ -268,6 +268,29 @@ fn push_unicode_str(out: &mut Vec<u8>, s: &str) {
     }
 }
 
+fn push_unicode_str_capped(out: &mut Vec<u8>, s: &str, max_units: usize) {
+    if s.is_ascii() {
+        let len = s.len().min(max_units).min(u16::MAX as usize);
+        push_u16(out, len as u16);
+        out.push(0);
+        out.extend_from_slice(&s.as_bytes()[..len]);
+    } else {
+        let count_pos = out.len();
+        push_u16(out, 0);
+        out.push(1);
+        let limit = max_units.min(u16::MAX as usize);
+        let mut cch = 0usize;
+        for u in s.encode_utf16() {
+            if cch >= limit {
+                break;
+            }
+            push_u16(out, u);
+            cch += 1;
+        }
+        out[count_pos..count_pos + 2].copy_from_slice(&(cch as u16).to_le_bytes());
+    }
+}
+
 fn unicode_str(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(3 + s.len() * 2);
     push_unicode_str(&mut out, s);
@@ -1006,6 +1029,117 @@ fn sheet_stream_with_xf(
     // Excel/WPS 都按自动计算打开（缓存值虽在，模式提示错误）。0=手动，1=自动。
     rec(&mut out, CALCMODE, &w16(if calc_manual { 0 } else { 1 }));
 
+    // 页面设置与打印选项（MS-XLS 标准工作表记录顺序，位于 CALCMODE 之后、DIMENSIONS 之前）
+    {
+        let page = &sheet.page;
+        rec(&mut out, crate::xls_layout::PRINTHEADERS, &w16(u16::from(page.headings)));
+        rec(&mut out, crate::xls_layout::PRINTGRIDLINES, &w16(u16::from(page.gridlines)));
+        let wsbool: u16 = 0x0401
+            | (u16::from(sheet.outline_summary_below) << 6)
+            | (u16::from(sheet.outline_summary_right) << 7)
+            | (u16::from(page.fit_to_page) << 8);
+        rec(&mut out, crate::xls_layout::WSBOOL, &w16(wsbool));
+
+        let mut row_breaks: Vec<u16> = page
+            .row_breaks
+            .iter()
+            .copied()
+            .filter(|&r| (1..=65535).contains(&r))
+            .map(|r| r as u16)
+            .collect();
+        row_breaks.sort_unstable();
+        row_breaks.dedup();
+        for chunk in row_breaks.chunks(1023) {
+            let s = begin_rec(&mut out, crate::xls_layout::HORIZONTALPAGEBREAKS);
+            push_u16(&mut out, chunk.len() as u16);
+            for &row in chunk {
+                push_u16(&mut out, row);
+                push_u16(&mut out, 0);
+                push_u16(&mut out, 255);
+            }
+            end_rec(&mut out, s);
+        }
+
+        let mut col_breaks: Vec<u16> = page
+            .col_breaks
+            .iter()
+            .copied()
+            .filter(|&c| (1..=255).contains(&c))
+            .map(|c| c as u16)
+            .collect();
+        col_breaks.sort_unstable();
+        col_breaks.dedup();
+        for chunk in col_breaks.chunks(1023) {
+            let s = begin_rec(&mut out, crate::xls_layout::VERTICALPAGEBREAKS);
+            push_u16(&mut out, chunk.len() as u16);
+            for &col in chunk {
+                push_u16(&mut out, col);
+                push_u16(&mut out, 0);
+                push_u16(&mut out, 65535);
+            }
+            end_rec(&mut out, s);
+        }
+
+        if !page.header.is_empty() {
+            let mut body = Vec::new();
+            push_unicode_str_capped(&mut body, &page.header, 4096);
+            rec(&mut out, crate::xls_layout::HEADER, &body);
+        }
+        if !page.footer.is_empty() {
+            let mut body = Vec::new();
+            push_unicode_str_capped(&mut body, &page.footer, 4096);
+            rec(&mut out, crate::xls_layout::FOOTER, &body);
+        }
+        rec(&mut out, crate::xls_layout::HCENTER, &w16(u16::from(page.center_h)));
+        rec(&mut out, crate::xls_layout::VCENTER, &w16(u16::from(page.center_v)));
+        rec(&mut out, crate::xls_layout::LEFTMARGIN, &f64::from(page.margins[0]).to_le_bytes());
+        rec(&mut out, crate::xls_layout::RIGHTMARGIN, &f64::from(page.margins[1]).to_le_bytes());
+        rec(&mut out, crate::xls_layout::TOPMARGIN, &f64::from(page.margins[2]).to_le_bytes());
+        rec(&mut out, crate::xls_layout::BOTTOMMARGIN, &f64::from(page.margins[3]).to_le_bytes());
+        {
+            let s = begin_rec(&mut out, crate::xls_layout::SETUP);
+            let mut grbit = 0u16;
+            if page.page_order_over_then_down {
+                grbit |= 0x0001;
+            }
+            // MS-XLS §2.4.254: bit 1 (`fLandscape`) = 1 表示纵向，0 表示横向。
+            if !page.landscape {
+                grbit |= 0x0002;
+            }
+            if page.black_and_white {
+                grbit |= 0x0008;
+            }
+            if page.draft {
+                grbit |= 0x0010;
+            }
+            match page.print_comments {
+                1 => grbit |= 0x0020 | 0x0200,
+                2 => grbit |= 0x0020,
+                _ => {}
+            }
+            let page_start = match page.first_page_number {
+                Some(n) => {
+                    grbit |= 0x0080;
+                    n.min(u32::from(u16::MAX)) as u16
+                }
+                None => 1,
+            };
+            grbit |= u16::from(page.print_errors & 0x03) << 10;
+            push_u16(&mut out, page.paper);
+            push_u16(&mut out, page.scale.clamp(10, 400));
+            push_u16(&mut out, page_start);
+            push_u16(&mut out, page.fit_width);
+            push_u16(&mut out, page.fit_height);
+            push_u16(&mut out, grbit);
+            push_u16(&mut out, 600); // iRes
+            push_u16(&mut out, 600); // iVRes
+            out.extend_from_slice(&f64::from(page.margins[4]).to_le_bytes());
+            out.extend_from_slice(&f64::from(page.margins[5]).to_le_bytes());
+            push_u16(&mut out, 1); // iCopies
+            end_rec(&mut out, s);
+        }
+    }
+
     let (mut rmax, mut cmax) = sheet
         .used_bounds()
         .map(|(_, _, r2, c2)| (r2, c2))
@@ -1348,6 +1482,10 @@ pub(crate) fn lossy_features(wb: &Workbook) -> Vec<String> {
     let mut has_spills = false;
     let mut has_arrays = false;
     let mut has_scenarios = false;
+    let mut has_diff_hf = false;
+    let mut has_watermark = false;
+    let mut has_print_names = false;
+    let mut has_over_breaks = false;
     let mut over_bounds = false;
     for sh in &wb.sheets {
         if sh
@@ -1366,6 +1504,18 @@ pub(crate) fn lossy_features(wb: &Workbook) -> Vec<String> {
         has_spills |= !sh.spilled.is_empty();
         has_arrays |= !sh.arrays.is_empty();
         has_scenarios |= !sh.scenarios.is_empty();
+        has_diff_hf |= sh.page.different_first_page
+            || sh.page.different_odd_even
+            || !sh.page.first_header.is_empty()
+            || !sh.page.first_footer.is_empty()
+            || !sh.page.even_header.is_empty()
+            || !sh.page.even_footer.is_empty();
+        has_watermark |= sh.page.watermark.is_active();
+        has_print_names |= sh.page.print_area.is_some()
+            || sh.page.title_rows.is_some()
+            || sh.page.title_cols.is_some();
+        has_over_breaks |= sh.page.row_breaks.iter().any(|&r| r > u16::MAX as u32)
+            || sh.page.col_breaks.iter().any(|&c| c > u8::MAX as u32);
     }
     if over_bounds {
         warns.push("存在超出 .xls 上限（65536 行 / 256 列）的数据，将无法保存为 .xls".into());
@@ -1405,6 +1555,18 @@ pub(crate) fn lossy_features(wb: &Workbook) -> Vec<String> {
     }
     if has_threads {
         warns.push(THREAD_WARNING.into());
+    }
+    if has_diff_hf {
+        warns.push("首页不同或奇偶页不同的页眉页脚在原生 .xls 写入器中不会被保留".into());
+    }
+    if has_watermark {
+        warns.push("页面水印在旧版 .xls 中不支持，将被丢弃".into());
+    }
+    if has_print_names {
+        warns.push("打印区域与重复标题行/列在原生 .xls 写入器中不会被保留".into());
+    }
+    if has_over_breaks {
+        warns.push("超出 .xls 行列范围（65536 行 / 256 列）的手动分页符将被省略".into());
     }
     if wb.audit.log.is_some() {
         warns.push("不可篡改审计记录无法写入旧版 .xls，另存后将丢失审计链（如需保留请另存为 .xlsx）".into());

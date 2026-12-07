@@ -164,6 +164,88 @@ impl TextBox {
     }
 }
 
+/// OOXML `twoCellAnchor/@editAs` 行为（行/列增删时对象的跟随模式）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum AnchorEditAs {
+    #[default]
+    TwoCell,
+    OneCell,
+    Absolute,
+}
+
+/// 非独立文本框的外来绘图锚点（`grpSp`、`cxnSp`、非图表 `graphicFrame`（如 SmartArt）、
+/// `mc:AlternateContent`、`oneCellAnchor` `<sp>` 等）。
+/// 仅记录绝对锚点坐标，行/列结构操作时更新坐标，保存时按索引原地回填 `<from>`/`<to>`，
+/// 100% 保留内部原始 OOXML 且多次保存/撤销幂等不漂移。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForeignAnchor {
+    pub edit_as: AnchorEditAs,
+    pub is_one_cell: bool,
+    pub from: (u32, i64, u32, i64),
+    pub to: Option<(u32, i64, u32, i64)>,
+}
+
+/// 连接线（`cxnSp`）与组合子形状（`grpSp`）的只读渲染投影，供画布展示，不参与选中/编辑写回。
+#[derive(Clone, Debug, PartialEq)]
+pub struct DisplayShape {
+    pub name: String,
+    pub kind: ShapeKind,
+    pub edit_as: AnchorEditAs,
+    pub from: (u32, i64, u32, i64),
+    pub to: (u32, i64, u32, i64),
+    /// 组合子形状在组合锚点框内的归一化子矩形 `[fx0, fy0, fx1, fy1]`（`0.0..=1.0`）；独立连接线为 `None`。
+    pub sub_rect: Option<[f32; 4]>,
+    pub is_connector: bool,
+    pub flip_h: bool,
+    pub flip_v: bool,
+    pub head_arrow: bool,
+    pub tail_arrow: bool,
+    pub text: String,
+    pub size: f32,
+    pub bold: bool,
+    pub italic: bool,
+    pub color: [u8; 3],
+    pub fill: Option<[u8; 3]>,
+    pub line: Option<[u8; 3]>,
+    pub line_width_px: f32,
+    pub align: u8,
+}
+
+impl DisplayShape {
+    /// 屏幕像素矩形 `(x, y, w, h)`（连接线不做最小 8px 夹紧以保持水平/垂直直线准确）。
+    pub fn rect_px(&self, cols: &Axis, rows: &Axis) -> (f32, f32, f32, f32) {
+        let x1 = cols.pos(self.from.0) + emu_to_px(self.from.1);
+        let y1 = rows.pos(self.from.2) + emu_to_px(self.from.3);
+        let x2 = cols.pos(self.to.0) + emu_to_px(self.to.1);
+        let y2 = rows.pos(self.to.2) + emu_to_px(self.to.3);
+        let (gx, gy) = (x1.min(x2), y1.min(y2));
+        let (gw, gh) = ((x2 - x1).abs(), (y2 - y1).abs());
+        if let Some([fx0, fy0, fx1, fy1]) = self.sub_rect {
+            let sx = gx + gw * fx0;
+            let sy = gy + gh * fy0;
+            let sw = (gw * (fx1 - fx0)).abs();
+            let sh = (gh * (fy1 - fy0)).abs();
+            if self.is_connector {
+                (sx, sy, sw, sh)
+            } else {
+                (sx, sy, sw.max(4.0), sh.max(4.0))
+            }
+        } else if self.is_connector {
+            (gx, gy, gw, gh)
+        } else {
+            (gx, gy, gw.max(8.0), gh.max(8.0))
+        }
+    }
+}
+
+/// 单次读取绘图部件得到的全部视图：可编辑文本框 + 只读显示形状 + 外来锚点坐标。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LoadedDrawing {
+    pub textboxes: Vec<TextBox>,
+    pub display_shapes: Vec<DisplayShape>,
+    pub foreign_anchors: Vec<ForeignAnchor>,
+}
+
 /// 像素点 → (列, 列内 EMU, 行, 行内 EMU)
 fn anchor_of(cols: &Axis, rows: &Axis, x: f32, y: f32) -> (u32, i64, u32, i64) {
     let c = cols.index_at(x);
@@ -229,152 +311,329 @@ fn anchor_pair(chunk: &str) -> Option<((u32, i64, u32, i64), (u32, i64, u32, i64
     Some((seg("from")?, seg("to")?))
 }
 
-/// 从 drawing XML 里挑出文本框（`<xdr:sp>`，排除图片与图表）
+/// 从 drawing XML 里挑出文本框（`<xdr:sp>`，排除图片与图表），使用默认 Office 主题色板。
 pub fn parse_drawing(xml: &str) -> Vec<TextBox> {
+    parse_drawing_with_theme(xml, &crate::style_theme::DEFAULT_THEME_PALETTE)
+}
+
+/// 从 drawing XML 里挑出独立可编辑形状（`<xdr:sp>`），结合工作簿主题调色板解析 `schemeClr` 与 `<xdr:style>`。
+pub fn parse_drawing_with_theme(xml: &str, palette: &[[u8; 3]]) -> Vec<TextBox> {
     let mut out = Vec::new();
-    for tag in ["twoCellAnchor", "oneCellAnchor"] {
-        for prefix in ["xdr:", ""] {
-            let open = format!("<{prefix}{tag}");
-            let close = format!("</{prefix}{tag}>");
-            let mut from = 0usize;
-            while let Some(rel) = xml[from..].find(&open) {
-                let start = from + rel;
-                let end = xml[start..]
-                    .find(&close)
-                    .map(|e| start + e + close.len())
-                    .unwrap_or(xml.len());
-                let chunk = &xml[start..end];
-                from = end;
-                if !(chunk.contains("<xdr:sp") || chunk.contains("<sp ")) {
-                    continue;
-                }
-                // 图表是 graphicFrame，图片是 xdr:pic；组合里的子形状、连接线也不归我们管，
-                // 当成独立文本框会在保存时被复制/拆平（实测 shapes 4 → 6）。
-                if chunk.contains("<xdr:pic")
-                    || chunk.contains("<xdr:graphicFrame")
-                    || chunk.contains("<xdr:grpSp")
-                    || chunk.contains("<xdr:cxnSp")
-                {
-                    continue;
-                }
-                let Some((f, t)) = anchor_pair(chunk) else {
-                    continue;
-                };
-                let mut tb = TextBox {
-                    id: attr(chunk, "id")
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(2),
-                    name: attr(chunk, "name").unwrap_or_else(|| "文本框".into()),
-                    from: f,
-                    to: t,
-                    ..Default::default()
-                };
-                // 文字：拼接所有 a:t（段落之间换行）
-                let mut lines: Vec<String> = Vec::new();
-                let mut p = 0usize;
-                while let Some(i) = chunk[p..].find("<a:p>").or_else(|| chunk[p..].find("<a:p ")) {
-                    let i = p + i;
-                    let Some(gt) = chunk[i..].find('>').map(|e| i + e) else {
-                        break;
-                    };
-                    let Some(close) = chunk[gt..].find("</a:p>").map(|e| gt + e) else {
-                        break;
-                    };
-                    let seg = &chunk[gt..close];
-                    p = close + 1;
-                    let mut txt = String::new();
-                    let mut q = 0usize;
-                    while let Some(j) = seg[q..].find("<a:t>") {
-                        let j = q + j + "<a:t>".len();
-                        let Some(k) = seg[j..].find("</a:t>") else { break };
-                        txt.push_str(&crate::model::xml_unescape(&seg[j..j + k]));
-                        q = j + k;
-                    }
-                    if !txt.is_empty() {
-                        lines.push(txt);
-                    }
-                }
-                tb.text = lines.join("\n");
-                // 字号/粗斜体：取第一个 run 的属性
-                if let Some(rpr) = find_tag(chunk, "a:rPr") {
-                    if let Some(sz) = attr(&rpr, "sz").and_then(|v| v.parse::<i64>().ok()) {
-                        tb.size = sz_to_pt(sz);
-                    }
-                    tb.bold = matches!(attr(&rpr, "b").as_deref(), Some("1") | Some("true"));
-                    tb.italic = matches!(attr(&rpr, "i").as_deref(), Some("1") | Some("true"));
-                }
-                // 颜色：rPr 里的 solidFill；没有再找 pPr 的
-                if let Some(c) = solid_fill_in(chunk) {
-                    tb.color = c;
-                }
-                // 形状预设几何：prstGeom + cNvSpPr txBox
-                let is_tx = find_tag(chunk, "xdr:cNvSpPr")
-                    .or_else(|| find_tag(chunk, "cNvSpPr"))
-                    .and_then(|t| attr(&t, "txBox"))
-                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-                if let Some(pg) = find_tag(chunk, "a:prstGeom") {
-                    if let Some(prst) = attr(&pg, "prst") {
-                        tb.kind = ShapeKind::from_prst(&prst, is_tx);
-                    }
-                } else if !is_tx {
-                    tb.kind = ShapeKind::Rect;
-                }
-                // 填充 / 边框：spPr 里的 solidFill 与 a:ln
-                let sp_pr = find_block(chunk, "xdr:spPr").or_else(|| find_block(chunk, "spPr"));
-                if let Some(sp) = sp_pr {
-                    // spPr 里第一个 solidFill 是形状填充；边框颜色在 <a:ln> 里，先摘出去
-                    let ln = find_block(&sp, "a:ln");
-                    let fill_part = strip_block(&sp, "a:ln");
-                    tb.fill = first_solid_fill(&fill_part, None);
-                    tb.line = ln.as_deref().and_then(|l| first_solid_fill(l, None));
-                }
-                // 对齐：pPr algn
-                if let Some(ppr) = find_tag(chunk, "a:pPr") {
-                    tb.align = match attr(&ppr, "algn").as_deref() {
-                        Some("ctr") => 1,
-                        Some("r") => 2,
-                        _ => 0,
-                    };
-                }
-                // 自动换行
-                if let Some(bp) = find_tag(chunk, "a:bodyPr") {
-                    tb.wrap = attr(&bp, "wrap").as_deref() != Some("none");
-                }
-                out.push(tb);
-            }
+    let mut rest = xml;
+    while let Some((start, _)) = next_anchor(rest) {
+        let Some(len) = anchor_len(&rest[start..]) else {
+            break;
+        };
+        let chunk = &rest[start..start + len];
+        rest = &rest[start + len..];
+        if !(chunk.starts_with("<xdr:twoCellAnchor") || chunk.starts_with("<twoCellAnchor")) {
+            continue;
         }
+        if !(has_tag(chunk, "xdr:sp") || has_tag(chunk, "sp")) {
+            continue;
+        }
+        // 图表是 graphicFrame，图片是 xdr:pic；组合里的子形状、连接线与 AlternateContent 不归文本框管。
+        if is_non_textbox_container(chunk) {
+            continue;
+        }
+        let Some((f, t)) = anchor_pair(chunk) else {
+            continue;
+        };
+        let mut tb = TextBox {
+            id: attr(chunk, "id")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2),
+            name: attr(chunk, "name").unwrap_or_else(|| "文本框".into()),
+            from: f,
+            to: t,
+            ..Default::default()
+        };
+        // 文字：拼接所有 a:t（段落之间换行）
+        tb.text = extract_paragraphs_text(chunk);
+        // 字号/粗斜体：取第一个 run 的属性（回退 endParaRPr / defRPr）
+        if let Some(rpr) = find_tag(chunk, "a:rPr")
+            .or_else(|| find_tag(chunk, "a:endParaRPr"))
+            .or_else(|| find_tag(chunk, "a:defRPr"))
+        {
+            if let Some(sz) = attr(&rpr, "sz").and_then(|v| v.parse::<i64>().ok()) {
+                tb.size = sz_to_pt(sz);
+            }
+            tb.bold = matches!(attr(&rpr, "b").as_deref(), Some("1") | Some("true"));
+            tb.italic = matches!(attr(&rpr, "i").as_deref(), Some("1") | Some("true"));
+        }
+        // 形状预设几何：prstGeom + cNvSpPr txBox
+        let is_tx = find_tag(chunk, "xdr:cNvSpPr")
+            .or_else(|| find_tag(chunk, "cNvSpPr"))
+            .and_then(|t| attr(&t, "txBox"))
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        if let Some(pg) = find_tag(chunk, "a:prstGeom") {
+            if let Some(prst) = attr(&pg, "prst") {
+                tb.kind = ShapeKind::from_prst(&prst, is_tx);
+            }
+        } else if !is_tx {
+            tb.kind = ShapeKind::Rect;
+        }
+        // 填充 / 边框 / 文本颜色：spPr + <xdr:style> 主题色回退
+        let (fill, line, text_color) = resolve_shape_colors(chunk, palette);
+        tb.fill = fill;
+        tb.line = line;
+        if let Some(c) = text_color {
+            tb.color = c;
+        }
+        // 对齐：pPr algn
+        if let Some(ppr) = find_tag(chunk, "a:pPr") {
+            tb.align = match attr(&ppr, "algn").as_deref() {
+                Some("ctr") => 1,
+                Some("r") => 2,
+                _ => 0,
+            };
+        }
+        // 自动换行
+        if let Some(bp) = find_tag(chunk, "a:bodyPr") {
+            tb.wrap = attr(&bp, "wrap").as_deref() != Some("none");
+        }
+        out.push(tb);
     }
     out
 }
 
-pub(crate) fn find_tag<'a>(xml: &'a str, tag: &str) -> Option<String> {
+fn is_tag_boundary(ch: Option<char>) -> bool {
+    matches!(ch, Some(' ') | Some('>') | Some('/') | Some('\t') | Some('\n') | Some('\r'))
+}
+
+fn find_tag_pos(xml: &str, tag: &str) -> Option<usize> {
     let pat = format!("<{tag}");
-    let i = xml.find(&pat)?;
+    let mut from = 0usize;
+    while let Some(rel) = xml[from..].find(&pat) {
+        let idx = from + rel;
+        let after = xml[idx + pat.len()..].chars().next();
+        if is_tag_boundary(after) {
+            return Some(idx);
+        }
+        from = idx + pat.len();
+    }
+    None
+}
+
+fn has_tag(xml: &str, tag: &str) -> bool {
+    find_tag_pos(xml, tag).is_some()
+}
+
+fn is_non_textbox_container(block: &str) -> bool {
+    has_tag(block, "xdr:pic")
+        || has_tag(block, "pic")
+        || has_tag(block, "xdr:graphicFrame")
+        || has_tag(block, "graphicFrame")
+        || has_tag(block, "xdr:grpSp")
+        || has_tag(block, "grpSp")
+        || has_tag(block, "xdr:cxnSp")
+        || has_tag(block, "cxnSp")
+        || has_tag(block, "mc:AlternateContent")
+        || has_tag(block, "AlternateContent")
+}
+
+fn is_picture_anchor(block: &str) -> bool {
+    has_tag(block, "xdr:pic") || has_tag(block, "pic")
+}
+
+fn is_chart_anchor(block: &str) -> bool {
+    (has_tag(block, "xdr:graphicFrame") || has_tag(block, "graphicFrame"))
+        && (has_tag(block, "c:chart")
+            || has_tag(block, "chart")
+            || block.contains(":chart "))
+}
+
+fn is_slicer_or_timeline_anchor(block: &str) -> bool {
+    has_tag(block, "sle:slicer")
+        || has_tag(block, "slicer")
+        || has_tag(block, "sle:timeslicer")
+        || has_tag(block, "timeslicer")
+        || block.contains(":slicer ")
+        || block.contains(":slicer/")
+        || block.contains(":timeslicer ")
+        || block.contains(":timeslicer/")
+        || block.contains("drawing/2010/slicer")
+        || block.contains("drawing/2012/timeslicer")
+}
+
+/// 判断锚点块是否属于由 `ForeignAnchor` 统一维护坐标的外来绘图对象
+/// （组合形状、连接线、SmartArt 等非图表/非切片器 graphicFrame、AlternateContent、单格锚点形状）。
+pub(crate) fn is_foreign_shiftable_anchor(block: &str) -> bool {
+    let is_two = block.starts_with("<xdr:twoCellAnchor") || block.starts_with("<twoCellAnchor");
+    let is_one = block.starts_with("<xdr:oneCellAnchor") || block.starts_with("<oneCellAnchor");
+    if !is_two && !is_one {
+        return false;
+    }
+    if is_picture_anchor(block) || is_chart_anchor(block) || is_slicer_or_timeline_anchor(block) {
+        return false;
+    }
+    has_tag(block, "xdr:grpSp")
+        || has_tag(block, "grpSp")
+        || has_tag(block, "xdr:cxnSp")
+        || has_tag(block, "cxnSp")
+        || has_tag(block, "xdr:graphicFrame")
+        || has_tag(block, "graphicFrame")
+        || has_tag(block, "mc:AlternateContent")
+        || has_tag(block, "AlternateContent")
+        || (is_one && (has_tag(block, "xdr:sp") || has_tag(block, "sp")))
+}
+
+fn parse_edit_as_from_open(block: &str) -> AnchorEditAs {
+    let head = block.find('>').map(|e| &block[..=e]).unwrap_or(block);
+    match attr(head, "editAs").as_deref() {
+        Some("oneCell") => AnchorEditAs::OneCell,
+        Some("absolute") => AnchorEditAs::Absolute,
+        _ => AnchorEditAs::TwoCell,
+    }
+}
+
+/// 从 drawing XML 中提取所有外来绘图对象的锚点（按文档顺序）。
+pub fn parse_foreign_anchors(xml: &str) -> Vec<ForeignAnchor> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some((start, _)) = next_anchor(rest) {
+        let Some(len) = anchor_len(&rest[start..]) else {
+            break;
+        };
+        let block = &rest[start..start + len];
+        rest = &rest[start + len..];
+        if !is_foreign_shiftable_anchor(block) {
+            continue;
+        }
+        let Some(from) = point_after(block, "from") else {
+            continue;
+        };
+        let is_one_cell =
+            block.starts_with("<xdr:oneCellAnchor") || block.starts_with("<oneCellAnchor");
+        let to = if is_one_cell {
+            None
+        } else {
+            point_after(block, "to")
+        };
+        let edit_as = if is_one_cell {
+            AnchorEditAs::OneCell
+        } else {
+            parse_edit_as_from_open(block)
+        };
+        out.push(ForeignAnchor {
+            edit_as,
+            is_one_cell,
+            from,
+            to,
+        });
+    }
+    out
+}
+
+/// 按绝对坐标原地更新外来绘图对象的 `<from>` / `<to>`，其余 XML 逐字节保留。
+pub fn patch_foreign_anchors(xml: &str, anchors: &[ForeignAnchor]) -> String {
+    if anchors.is_empty() {
+        return xml.to_string();
+    }
+    let mut out = String::with_capacity(xml.len() + 64);
+    let mut rest = xml;
+    let mut idx = 0usize;
+    while let Some((start, _)) = next_anchor(rest) {
+        out.push_str(&rest[..start]);
+        let Some(len) = anchor_len(&rest[start..]) else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let block = &rest[start..start + len];
+        if is_foreign_shiftable_anchor(block) && point_after(block, "from").is_some() {
+            if let Some(fa) = anchors.get(idx) {
+                let mut work = block.to_string();
+                if point_after(&work, "from") != Some(fa.from)
+                    && let Some(patched) = replace_anchor_point(&work, "from", fa.from)
+                {
+                    work = patched;
+                }
+                if !fa.is_one_cell
+                    && let Some(to) = fa.to
+                    && point_after(&work, "to") != Some(to)
+                    && let Some(patched) = replace_anchor_point(&work, "to", to)
+                {
+                    work = patched;
+                }
+                out.push_str(&work);
+            } else {
+                out.push_str(block);
+            }
+            idx += 1;
+        } else {
+            out.push_str(block);
+        }
+        rest = &rest[start + len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn extract_paragraphs_text(chunk: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut p = 0usize;
+    while let Some(rel) = find_tag_pos(&chunk[p..], "a:p") {
+        let i = p + rel;
+        let Some(gt) = chunk[i..].find('>').map(|e| i + e) else {
+            break;
+        };
+        if chunk[i..=gt].ends_with("/>") {
+            p = gt + 1;
+            continue;
+        }
+        let Some(close) = chunk[gt..].find("</a:p>").map(|e| gt + e) else {
+            break;
+        };
+        let seg = &chunk[gt..close];
+        p = close + "</a:p>".len();
+        let mut txt = String::new();
+        let mut q = 0usize;
+        while let Some(j_rel) = find_tag_pos(&seg[q..], "a:t") {
+            let j = q + j_rel;
+            let Some(t_gt) = seg[j..].find('>').map(|e| j + e) else {
+                break;
+            };
+            if seg[j..=t_gt].ends_with("/>") {
+                q = t_gt + 1;
+                continue;
+            }
+            let Some(k) = seg[t_gt + 1..].find("</a:t>") else {
+                break;
+            };
+            txt.push_str(&crate::model::xml_unescape(&seg[t_gt + 1..t_gt + 1 + k]));
+            q = t_gt + 1 + k + "</a:t>".len();
+        }
+        if !txt.is_empty() {
+            lines.push(txt);
+        }
+    }
+    lines.join("\n")
+}
+
+pub(crate) fn find_tag<'a>(xml: &'a str, tag: &str) -> Option<String> {
+    let i = find_tag_pos(xml, tag)?;
     let gt = xml[i..].find('>').map(|e| i + e)?;
     Some(xml[i..=gt].to_string())
 }
 
-/// 找 `<tag>…</tag>` 的内容（不含标签）；自闭合返回空串
+/// 找 `<tag>…</tag>` 的内容（不含外层标签）；自闭合返回空串。
 fn find_block(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}");
-    let i = xml.find(&open)?;
+    let i = find_tag_pos(xml, tag)?;
     let gt = xml[i..].find('>').map(|e| i + e)?;
     if xml[i..=gt].ends_with("/>") {
         return Some(String::new());
     }
     let close = format!("</{tag}>");
-    let rest = &xml[gt..];
+    let rest = &xml[gt + 1..];
     let j = rest.find(&close)?;
     Some(rest[..j].to_string())
 }
 
-/// 找 `<a:srgbClr val="RRGGBB"/>`
-fn srgb(tag: &str) -> Option<[u8; 3]> {
-    let i = tag.find("srgbClr")?;
-    let rest = &tag[i..];
-    let v = attr(rest, "val")?;
-    let hex = v.trim();
-    if hex.len() < 6 {
+fn hex6_rgb(hex: &str) -> Option<[u8; 3]> {
+    let hex = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
+    let hex = if hex.len() == 8 { &hex[2..] } else { hex };
+    if hex.len() != 6 {
         return None;
     }
     let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -383,50 +642,684 @@ fn srgb(tag: &str) -> Option<[u8; 3]> {
     Some([r, g, b])
 }
 
-/// 去掉 `<tag>…</tag>` 整段
+fn scheme_color_slot(name: &str) -> Option<usize> {
+    Some(match name.trim() {
+        "dk1" | "tx1" => 0,
+        "lt1" | "bg1" => 1,
+        "dk2" | "tx2" => 2,
+        "lt2" | "bg2" => 3,
+        "accent1" | "phClr" => 4,
+        "accent2" => 5,
+        "accent3" => 6,
+        "accent4" => 7,
+        "accent5" => 8,
+        "accent6" => 9,
+        "hlink" => 10,
+        "folHlink" => 11,
+        _ => return None,
+    })
+}
+
+fn preset_color_rgb(name: &str) -> Option<[u8; 3]> {
+    Some(match name.trim().to_ascii_lowercase().as_str() {
+        "black" => [0x00, 0x00, 0x00],
+        "white" => [0xFF, 0xFF, 0xFF],
+        "red" => [0xFF, 0x00, 0x00],
+        "green" => [0x00, 0x80, 0x00],
+        "lime" => [0x00, 0xFF, 0x00],
+        "blue" => [0x00, 0x00, 0xFF],
+        "yellow" => [0xFF, 0xFF, 0x00],
+        "cyan" | "aqua" => [0x00, 0xFF, 0xFF],
+        "magenta" | "fuchsia" => [0xFF, 0x00, 0xFF],
+        "gray" | "grey" => [0x80, 0x80, 0x80],
+        "dkgray" | "darkgray" | "darkgrey" => [0xA9, 0xA9, 0xA9],
+        "ltgray" | "lightgray" | "lightgrey" => [0xD3, 0xD3, 0xD3],
+        "silver" => [0xC0, 0xC0, 0xC0],
+        "maroon" => [0x80, 0x00, 0x00],
+        "olive" => [0x80, 0x80, 0x00],
+        "purple" => [0x80, 0x00, 0x80],
+        "teal" => [0x00, 0x80, 0x80],
+        "navy" => [0x00, 0x00, 0x80],
+        "orange" => [0xFF, 0xA5, 0x00],
+        "gold" => [0xFF, 0xD7, 0x00],
+        "brown" => [0xA5, 0x2A, 0x2A],
+        "pink" => [0xFF, 0xC0, 0xCB],
+        "violet" => [0xEE, 0x82, 0xEE],
+        "indigo" => [0x4B, 0x00, 0x82],
+        "coral" => [0xFF, 0x7F, 0x50],
+        "crimson" => [0xDC, 0x14, 0x3C],
+        "salmon" => [0xFA, 0x80, 0x72],
+        "tomato" => [0xFF, 0x63, 0x47],
+        "turquoise" => [0x40, 0xE0, 0xD0],
+        "skyblue" => [0x87, 0xCE, 0xEB],
+        "steelblue" => [0x46, 0x82, 0xB4],
+        "slategray" | "slategrey" => [0x70, 0x80, 0x90],
+        "dkblue" | "darkblue" => [0x00, 0x00, 0x8B],
+        "ltblue" | "lightblue" => [0xAD, 0xD8, 0xE6],
+        "dkgreen" | "darkgreen" => [0x00, 0x64, 0x00],
+        "ltgreen" | "lightgreen" => [0x90, 0xEE, 0x90],
+        "dkred" | "darkred" => [0x8B, 0x00, 0x00],
+        "medblue" | "mediumblue" => [0x00, 0x00, 0xCD],
+        "khaki" => [0xF0, 0xE6, 0x8C],
+        "lavender" => [0xE6, 0xE6, 0xFA],
+        "ivory" => [0xFF, 0xFF, 0xF0],
+        "wheat" => [0xF5, 0xDE, 0xB3],
+        "tan" => [0xD2, 0xB4, 0x8C],
+        "plum" => [0xDD, 0xA0, 0xDD],
+        "sienna" => [0xA0, 0x52, 0x2D],
+        _ => return None,
+    })
+}
+
+fn rgb_to_hsl(rgb: [u8; 3]) -> (f64, f64, f64) {
+    let r = rgb[0] as f64 / 255.0;
+    let g = rgb[1] as f64 / 255.0;
+    let b = rgb[2] as f64 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) * 0.5;
+    if (max - min).abs() < 1e-12 {
+        return (0.0, 0.0, l);
+    }
+    let d = max - min;
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
+    let h = if (max - r).abs() < 1e-12 {
+        ((g - b) / d + if g < b { 6.0 } else { 0.0 }) / 6.0
+    } else if (max - g).abs() < 1e-12 {
+        ((b - r) / d + 2.0) / 6.0
+    } else {
+        ((r - g) / d + 4.0) / 6.0
+    };
+    (h, s, l)
+}
+
+fn hsl_to_rgb(h: f64, s: f64, l: f64) -> [u8; 3] {
+    if s <= 0.0 {
+        let v = (l.clamp(0.0, 1.0) * 255.0).round() as u8;
+        return [v, v, v];
+    }
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+    let p = 2.0 * l - q;
+    let f = |mut t: f64| -> f64 {
+        if t < 0.0 {
+            t += 1.0;
+        }
+        if t > 1.0 {
+            t -= 1.0;
+        }
+        if t < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p
+        }
+    };
+    [
+        (f(h + 1.0 / 3.0).clamp(0.0, 1.0) * 255.0).round() as u8,
+        (f(h).clamp(0.0, 1.0) * 255.0).round() as u8,
+        (f(h - 1.0 / 3.0).clamp(0.0, 1.0) * 255.0).round() as u8,
+    ]
+}
+
+fn apply_color_transforms(mut rgb: [u8; 3], inner: &str) -> Option<[u8; 3]> {
+    let mut hsl: Option<(f64, f64, f64)> = None;
+    let mut pos = 0usize;
+    while let Some(rel) = inner[pos..].find('<') {
+        let i = pos + rel;
+        let Some(gt) = inner[i..].find('>').map(|e| i + e) else {
+            break;
+        };
+        let tag = &inner[i..=gt];
+        pos = gt + 1;
+        if tag.starts_with("</") || tag.starts_with("<!") || tag.starts_with("<?") {
+            continue;
+        }
+        let name = tag[1..]
+            .split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+            .next()
+            .unwrap_or("");
+        let local = name.rsplit_once(':').map(|(_, l)| l).unwrap_or(name);
+        let Some(val) = attr(tag, "val").and_then(|v| v.trim().parse::<f64>().ok()) else {
+            continue;
+        };
+        let f = val / 100_000.0;
+        match local {
+            "alpha" => {
+                if val <= 0.0 {
+                    return None;
+                }
+            }
+            "shade" => {
+                if let Some((h, s, l)) = hsl.take() {
+                    rgb = hsl_to_rgb(h, s, l);
+                }
+                let f = f.clamp(0.0, 1.0);
+                rgb = [
+                    (rgb[0] as f64 * f).round().clamp(0.0, 255.0) as u8,
+                    (rgb[1] as f64 * f).round().clamp(0.0, 255.0) as u8,
+                    (rgb[2] as f64 * f).round().clamp(0.0, 255.0) as u8,
+                ];
+            }
+            "tint" => {
+                if let Some((h, s, l)) = hsl.take() {
+                    rgb = hsl_to_rgb(h, s, l);
+                }
+                let f = f.clamp(0.0, 1.0);
+                rgb = [
+                    (rgb[0] as f64 * f + 255.0 * (1.0 - f)).round().clamp(0.0, 255.0) as u8,
+                    (rgb[1] as f64 * f + 255.0 * (1.0 - f)).round().clamp(0.0, 255.0) as u8,
+                    (rgb[2] as f64 * f + 255.0 * (1.0 - f)).round().clamp(0.0, 255.0) as u8,
+                ];
+            }
+            "lumMod" => {
+                let (h, s, l) = hsl.unwrap_or_else(|| rgb_to_hsl(rgb));
+                hsl = Some((h, s, (l * f).clamp(0.0, 1.0)));
+            }
+            "lumOff" => {
+                let (h, s, l) = hsl.unwrap_or_else(|| rgb_to_hsl(rgb));
+                hsl = Some((h, s, (l + f).clamp(0.0, 1.0)));
+            }
+            "satMod" => {
+                let (h, s, l) = hsl.unwrap_or_else(|| rgb_to_hsl(rgb));
+                hsl = Some((h, (s * f).clamp(0.0, 1.0), l));
+            }
+            "satOff" => {
+                let (h, s, l) = hsl.unwrap_or_else(|| rgb_to_hsl(rgb));
+                hsl = Some((h, (s + f).clamp(0.0, 1.0), l));
+            }
+            _ => {}
+        }
+    }
+    if let Some((h, s, l)) = hsl {
+        rgb = hsl_to_rgb(h, s, l);
+    }
+    Some(rgb)
+}
+
+/// 解析 DrawingML 颜色元素（`srgbClr`、`schemeClr`、`sysClr`、`prstClr` 及其 `shade`/`tint`/`lumMod`/`lumOff` 修饰）。
+pub(crate) fn resolve_drawing_color(xml: &str, palette: &[[u8; 3]]) -> Option<[u8; 3]> {
+    const TAGS: [&str; 8] = [
+        "a:srgbClr", "srgbClr", "a:schemeClr", "schemeClr",
+        "a:sysClr", "sysClr", "a:prstClr", "prstClr",
+    ];
+    let mut best: Option<(usize, &str)> = None;
+    for tag in TAGS {
+        if let Some(pos) = find_tag_pos(xml, tag) {
+            if best.is_none_or(|(b, _)| pos < b) {
+                best = Some((pos, tag));
+            }
+        }
+    }
+    let (start, tag) = best?;
+    let gt = xml[start..].find('>').map(|e| start + e)?;
+    let open = &xml[start..=gt];
+    let inner = if open.ends_with("/>") {
+        ""
+    } else {
+        let close = format!("</{tag}>");
+        let rest = &xml[gt + 1..];
+        rest.find(&close).map(|e| &rest[..e]).unwrap_or("")
+    };
+    let local = tag.rsplit_once(':').map(|(_, l)| l).unwrap_or(tag);
+    let base = match local {
+        "srgbClr" => attr(open, "val").and_then(|v| hex6_rgb(&v))?,
+        "schemeClr" => {
+            let slot = attr(open, "val").and_then(|v| scheme_color_slot(&v))?;
+            palette
+                .get(slot)
+                .copied()
+                .or_else(|| crate::style_theme::DEFAULT_THEME_PALETTE.get(slot).copied())?
+        }
+        "sysClr" => attr(open, "lastClr")
+            .and_then(|v| hex6_rgb(&v))
+            .or_else(|| match attr(open, "val").as_deref() {
+                Some("window") | Some("menu") | Some("highlightText") | Some("background") => {
+                    Some([0xFF, 0xFF, 0xFF])
+                }
+                Some("windowText") | Some("menuText") | Some("btnText") | Some("captionText") => {
+                    Some([0x00, 0x00, 0x00])
+                }
+                Some("btnFace") => Some([0xF0, 0xF0, 0xF0]),
+                Some("grayText") => Some([0x80, 0x80, 0x80]),
+                _ => None,
+            })?,
+        "prstClr" => attr(open, "val").and_then(|v| preset_color_rgb(&v))?,
+        _ => return None,
+    };
+    if inner.is_empty() {
+        Some(base)
+    } else {
+        apply_color_transforms(base, inner)
+    }
+}
+
+fn style_ref_color(style_xml: &str, local_ref: &str, palette: &[[u8; 3]]) -> Option<[u8; 3]> {
+    let prefixed = format!("a:{local_ref}");
+    let open = find_tag(style_xml, &prefixed).or_else(|| find_tag(style_xml, local_ref))?;
+    if attr(&open, "idx").as_deref() == Some("0") {
+        return None;
+    }
+    let body = find_block(style_xml, &prefixed).or_else(|| find_block(style_xml, local_ref))?;
+    resolve_drawing_color(&body, palette)
+}
+
+fn resolve_fill_in(xml: &str, palette: &[[u8; 3]]) -> Option<Option<[u8; 3]>> {
+    if has_tag(xml, "a:noFill") || has_tag(xml, "noFill") {
+        return Some(None);
+    }
+    if let Some(sf) = find_block(xml, "a:solidFill").or_else(|| find_block(xml, "solidFill")) {
+        return Some(resolve_drawing_color(&sf, palette));
+    }
+    if let Some(gf) = find_block(xml, "a:gradFill").or_else(|| find_block(xml, "gradFill")) {
+        return Some(resolve_drawing_color(&gf, palette));
+    }
+    if let Some(pf) = find_block(xml, "a:pattFill").or_else(|| find_block(xml, "pattFill")) {
+        let fg = find_block(&pf, "a:fgClr").or_else(|| find_block(&pf, "fgClr"));
+        return Some(fg.and_then(|f| resolve_drawing_color(&f, palette)));
+    }
+    None
+}
+
+/// 综合 `spPr` 与 `<xdr:style>` 解析形状的 `(fill, line, text_color)`。
+fn resolve_shape_colors(
+    chunk: &str,
+    palette: &[[u8; 3]],
+) -> (Option<[u8; 3]>, Option<[u8; 3]>, Option<[u8; 3]>) {
+    let sp_pr = find_block(chunk, "xdr:spPr").or_else(|| find_block(chunk, "spPr"));
+    let style = find_block(chunk, "xdr:style").or_else(|| find_block(chunk, "style"));
+
+    let fill = if let Some(ref sp) = sp_pr {
+        let fill_part = strip_block(&strip_block(sp, "a:ln"), "ln");
+        match resolve_fill_in(&fill_part, palette) {
+            Some(explicit) => explicit,
+            None => style
+                .as_deref()
+                .and_then(|st| style_ref_color(st, "fillRef", palette)),
+        }
+    } else {
+        style
+            .as_deref()
+            .and_then(|st| style_ref_color(st, "fillRef", palette))
+    };
+
+    let line = if let Some(ref sp) = sp_pr {
+        let ln = find_block(sp, "a:ln").or_else(|| find_block(sp, "ln"));
+        match ln.as_deref().and_then(|l| resolve_fill_in(l, palette)) {
+            Some(explicit) => explicit,
+            None => style
+                .as_deref()
+                .and_then(|st| style_ref_color(st, "lnRef", palette)),
+        }
+    } else {
+        style
+            .as_deref()
+            .and_then(|st| style_ref_color(st, "lnRef", palette))
+    };
+
+    let text_color = find_block(chunk, "a:rPr")
+        .and_then(|rpr| resolve_fill_in(&rpr, palette).flatten())
+        .or_else(|| {
+            find_block(chunk, "a:endParaRPr")
+                .or_else(|| find_block(chunk, "a:defRPr"))
+                .and_then(|rpr| resolve_fill_in(&rpr, palette).flatten())
+        })
+        .or_else(|| {
+            style
+                .as_deref()
+                .and_then(|st| find_block(st, "a:fontRef").or_else(|| find_block(st, "fontRef")))
+                .and_then(|fr| resolve_drawing_color(&fr, palette))
+        });
+
+    (fill, line, text_color)
+}
+
+/// 去掉 `<tag>…</tag>` 整段（严格按标签名边界匹配，避免 `<a:ln` 误伤 `<a:lnRef`）。
 fn strip_block(xml: &str, tag: &str) -> String {
-    let open = format!("<{tag}");
     let close = format!("</{tag}>");
     let mut x = xml.to_string();
-    while let Some(i) = x.find(&open) {
-        let Some(gt) = x[i..].find('>').map(|e| i + e) else { break };
+    while let Some(i) = find_tag_pos(&x, tag) {
+        let Some(gt) = x[i..].find('>').map(|e| i + e) else {
+            break;
+        };
         if x[i..=gt].ends_with("/>") {
             x.replace_range(i..=gt, "");
             continue;
         }
-        let Some(j) = x[gt..].find(&close).map(|e| gt + e + close.len()) else { break };
+        let Some(j) = x[gt..].find(&close).map(|e| gt + e + close.len()) else {
+            break;
+        };
         x.replace_range(i..j, "");
     }
     x
 }
 
-/// 第一个 solidFill 的颜色，跳过 `skip`（边框区）
-fn first_solid_fill(xml: &str, skip: Option<(usize, usize)>) -> Option<[u8; 3]> {
-    let mut from = 0usize;
-    while let Some(i) = xml[from..].find("<a:solidFill>") {
-        let i = from + i;
-        let end = xml[i..]
-            .find("</a:solidFill>")
-            .map(|e| i + e)
-            .unwrap_or(xml.len());
-        let inside = &xml[i..end];
-        from = end.max(i + 1);
-        if let Some((p, l)) = skip {
-            let here = xml.as_ptr() as usize + i;
-            if here >= p && here < p + l {
-                continue;
+/// 解析连接线（`cxnSp`）与组合形状（`grpSp`，含嵌套组合）用于只读渲染。
+pub fn parse_display_shapes_with_theme(xml: &str, palette: &[[u8; 3]]) -> Vec<DisplayShape> {
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for child in doc.root_element().children().filter(|n| n.is_element()) {
+        if child.tag_name().name() == "AlternateContent" {
+            if let Some(branch) = child
+                .children()
+                .find(|n| n.is_element() && n.tag_name().name() == "Choice")
+                .or_else(|| {
+                    child
+                        .children()
+                        .find(|n| n.is_element() && n.tag_name().name() == "Fallback")
+                })
+            {
+                for inner in branch.children().filter(|n| n.is_element()) {
+                    collect_anchor_display_shapes(xml, inner, palette, &mut out);
+                }
             }
-        }
-        if let Some(c) = srgb(inside) {
-            return Some(c);
+        } else {
+            collect_anchor_display_shapes(xml, child, palette, &mut out);
         }
     }
-    None
+    out
 }
 
-fn solid_fill_in(xml: &str) -> Option<[u8; 3]> {
-    let rpr = find_block(xml, "a:rPr")?;
-    first_solid_fill(&rpr, None)
+fn node_anchor_point(anchor: roxmltree::Node<'_, '_>, name: &str) -> Option<(u32, i64, u32, i64)> {
+    let pt = anchor
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == name)?;
+    let num = |k: &str| -> Option<i64> {
+        pt.children()
+            .find(|n| n.is_element() && n.tag_name().name() == k)
+            .and_then(|n| n.text())
+            .and_then(|t| t.trim().parse::<i64>().ok())
+    };
+    Some((
+        u32::try_from(num("col")?).ok()?,
+        num("colOff").unwrap_or(0),
+        u32::try_from(num("row")?).ok()?,
+        num("rowOff").unwrap_or(0),
+    ))
+}
+
+fn collect_anchor_display_shapes(
+    xml: &str,
+    anchor: roxmltree::Node<'_, '_>,
+    palette: &[[u8; 3]],
+    out: &mut Vec<DisplayShape>,
+) {
+    if anchor.tag_name().name() != "twoCellAnchor" {
+        return;
+    }
+    let Some(from) = node_anchor_point(anchor, "from") else {
+        return;
+    };
+    let Some(to) = node_anchor_point(anchor, "to") else {
+        return;
+    };
+    let edit_as = match anchor.attribute("editAs") {
+        Some("oneCell") => AnchorEditAs::OneCell,
+        Some("absolute") => AnchorEditAs::Absolute,
+        _ => AnchorEditAs::TwoCell,
+    };
+    for child in anchor.children().filter(|n| n.is_element()) {
+        match child.tag_name().name() {
+            "cxnSp" => {
+                if let Some(ds) = parse_cxn_sp_node(xml, child, from, to, edit_as, None, palette) {
+                    out.push(ds);
+                }
+            }
+            "grpSp" => {
+                collect_grp_sp_node(xml, child, from, to, edit_as, [0.0, 0.0, 1.0, 1.0], palette, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn xfrm_box(pr_node: roxmltree::Node<'_, '_>, child_space: bool) -> Option<(f64, f64, f64, f64, bool, bool)> {
+    let xfrm = pr_node
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "xfrm")?;
+    let flip_h = matches!(xfrm.attribute("flipH"), Some("1") | Some("true"));
+    let flip_v = matches!(xfrm.attribute("flipV"), Some("1") | Some("true"));
+    let (off_name, ext_name) = if child_space {
+        ("chOff", "chExt")
+    } else {
+        ("off", "ext")
+    };
+    let off = xfrm
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == off_name)?;
+    let ext = xfrm
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == ext_name)?;
+    let x = off.attribute("x")?.trim().parse::<f64>().ok()?;
+    let y = off.attribute("y")?.trim().parse::<f64>().ok()?;
+    let cx = ext.attribute("cx")?.trim().parse::<f64>().ok()?;
+    let cy = ext.attribute("cy")?.trim().parse::<f64>().ok()?;
+    Some((x, y, cx, cy, flip_h, flip_v))
+}
+
+fn map_sub_rect(parent: [f32; 4], ch: (f64, f64, f64, f64), item: (f64, f64, f64, f64)) -> [f32; 4] {
+    let [px0, py0, px1, py1] = parent;
+    let pw = px1 - px0;
+    let ph = py1 - py0;
+    let (ch_x, ch_y, ch_cx, ch_cy) = ch;
+    let (x, y, cx, cy) = item;
+    let fx0 = px0 + pw * ((x - ch_x) / ch_cx) as f32;
+    let fy0 = py0 + ph * ((y - ch_y) / ch_cy) as f32;
+    let fx1 = px0 + pw * ((x + cx - ch_x) / ch_cx) as f32;
+    let fy1 = py0 + ph * ((y + cy - ch_y) / ch_cy) as f32;
+    [fx0, fy0, fx1, fy1]
+}
+
+fn collect_grp_sp_node(
+    xml: &str,
+    grp: roxmltree::Node<'_, '_>,
+    from: (u32, i64, u32, i64),
+    to: (u32, i64, u32, i64),
+    edit_as: AnchorEditAs,
+    parent_rect: [f32; 4],
+    palette: &[[u8; 3]],
+    out: &mut Vec<DisplayShape>,
+) {
+    let Some(grp_pr) = grp
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "grpSpPr")
+    else {
+        return;
+    };
+    let Some((ch_x, ch_y, ch_cx, ch_cy, _, _)) = xfrm_box(grp_pr, true) else {
+        return;
+    };
+    if ch_cx <= 0.0 || ch_cy <= 0.0 {
+        return;
+    }
+    let ch = (ch_x, ch_y, ch_cx, ch_cy);
+    for child in grp.children().filter(|n| n.is_element()) {
+        match child.tag_name().name() {
+            "sp" => {
+                let Some(sp_pr) = child
+                    .children()
+                    .find(|n| n.is_element() && n.tag_name().name() == "spPr")
+                else {
+                    continue;
+                };
+                let Some((x, y, cx, cy, flip_h, flip_v)) = xfrm_box(sp_pr, false) else {
+                    continue;
+                };
+                let sub = map_sub_rect(parent_rect, ch, (x, y, cx, cy));
+                let slice = &xml[child.range()];
+                let name = child
+                    .descendants()
+                    .find(|n| n.is_element() && n.tag_name().name() == "cNvPr")
+                    .and_then(|n| n.attribute("name"))
+                    .unwrap_or("形状")
+                    .to_string();
+                let is_tx = child
+                    .descendants()
+                    .find(|n| n.is_element() && n.tag_name().name() == "cNvSpPr")
+                    .and_then(|n| n.attribute("txBox"))
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                let kind = find_tag(slice, "a:prstGeom")
+                    .and_then(|pg| attr(&pg, "prst"))
+                    .map(|prst| ShapeKind::from_prst(&prst, is_tx))
+                    .unwrap_or(if is_tx { ShapeKind::TextBox } else { ShapeKind::Rect });
+                let (fill, line, text_color) = resolve_shape_colors(slice, palette);
+                let line_width_px = find_tag(slice, "a:ln")
+                    .and_then(|ln| attr(&ln, "w"))
+                    .and_then(|w| w.trim().parse::<f64>().ok())
+                    .map(|w| (w / EMU_PER_PX) as f32)
+                    .unwrap_or(1.25)
+                    .clamp(1.0, 6.0);
+                let text = extract_paragraphs_text(slice);
+                let mut size = 11.0_f32;
+                let mut bold = false;
+                let mut italic = false;
+                if let Some(rpr) = find_tag(slice, "a:rPr")
+                    .or_else(|| find_tag(slice, "a:endParaRPr"))
+                    .or_else(|| find_tag(slice, "a:defRPr"))
+                {
+                    if let Some(sz) = attr(&rpr, "sz").and_then(|v| v.parse::<i64>().ok()) {
+                        size = sz_to_pt(sz);
+                    }
+                    bold = matches!(attr(&rpr, "b").as_deref(), Some("1") | Some("true"));
+                    italic = matches!(attr(&rpr, "i").as_deref(), Some("1") | Some("true"));
+                }
+                let align = find_tag(slice, "a:pPr")
+                    .and_then(|ppr| attr(&ppr, "algn"))
+                    .map(|a| match a.as_str() {
+                        "ctr" => 1,
+                        "r" => 2,
+                        _ => 0,
+                    })
+                    .unwrap_or(0);
+                out.push(DisplayShape {
+                    name,
+                    kind,
+                    edit_as,
+                    from,
+                    to,
+                    sub_rect: Some(sub),
+                    is_connector: false,
+                    flip_h,
+                    flip_v,
+                    head_arrow: false,
+                    tail_arrow: false,
+                    text,
+                    size,
+                    bold,
+                    italic,
+                    color: text_color.unwrap_or([0, 0, 0]),
+                    fill,
+                    line,
+                    line_width_px,
+                    align,
+                });
+            }
+            "cxnSp" => {
+                let Some(sp_pr) = child
+                    .children()
+                    .find(|n| n.is_element() && n.tag_name().name() == "spPr")
+                else {
+                    continue;
+                };
+                let Some((x, y, cx, cy, _, _)) = xfrm_box(sp_pr, false) else {
+                    continue;
+                };
+                let sub = map_sub_rect(parent_rect, ch, (x, y, cx, cy));
+                if let Some(ds) = parse_cxn_sp_node(xml, child, from, to, edit_as, Some(sub), palette) {
+                    out.push(ds);
+                }
+            }
+            "grpSp" => {
+                let Some(nested_pr) = child
+                    .children()
+                    .find(|n| n.is_element() && n.tag_name().name() == "grpSpPr")
+                else {
+                    continue;
+                };
+                let Some((x, y, cx, cy, _, _)) = xfrm_box(nested_pr, false) else {
+                    continue;
+                };
+                let nested_rect = map_sub_rect(parent_rect, ch, (x, y, cx, cy));
+                collect_grp_sp_node(xml, child, from, to, edit_as, nested_rect, palette, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_cxn_sp_node(
+    xml: &str,
+    node: roxmltree::Node<'_, '_>,
+    from: (u32, i64, u32, i64),
+    to: (u32, i64, u32, i64),
+    edit_as: AnchorEditAs,
+    sub_rect: Option<[f32; 4]>,
+    palette: &[[u8; 3]],
+) -> Option<DisplayShape> {
+    let slice = &xml[node.range()];
+    let name = node
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "cNvPr")
+        .and_then(|n| n.attribute("name"))
+        .unwrap_or("连接线")
+        .to_string();
+    let (flip_h, flip_v) = node
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "spPr")
+        .and_then(|pr| pr.children().find(|n| n.is_element() && n.tag_name().name() == "xfrm"))
+        .map(|xfrm| {
+            (
+                matches!(xfrm.attribute("flipH"), Some("1") | Some("true")),
+                matches!(xfrm.attribute("flipV"), Some("1") | Some("true")),
+            )
+        })
+        .unwrap_or((false, false));
+    let (_, line, _) = resolve_shape_colors(slice, palette);
+    let ln_tag = find_tag(slice, "a:ln");
+    let line_width_px = ln_tag
+        .as_deref()
+        .and_then(|t| attr(t, "w"))
+        .and_then(|w| w.trim().parse::<f64>().ok())
+        .map(|w| (w / EMU_PER_PX) as f32)
+        .unwrap_or(1.5)
+        .clamp(1.0, 6.0);
+    let ln_block = find_block(slice, "a:ln").unwrap_or_default();
+    let head_arrow = find_tag(&ln_block, "a:headEnd")
+        .and_then(|t| attr(&t, "type"))
+        .is_some_and(|t| !t.eq_ignore_ascii_case("none"));
+    let tail_arrow = find_tag(&ln_block, "a:tailEnd")
+        .and_then(|t| attr(&t, "type"))
+        .is_some_and(|t| !t.eq_ignore_ascii_case("none"));
+    Some(DisplayShape {
+        name,
+        kind: ShapeKind::Line,
+        edit_as,
+        from,
+        to,
+        sub_rect,
+        is_connector: true,
+        flip_h,
+        flip_v,
+        head_arrow,
+        tail_arrow,
+        text: String::new(),
+        size: 11.0,
+        bold: false,
+        italic: false,
+        color: [0, 0, 0],
+        fill: None,
+        line,
+        line_width_px,
+        align: 0,
+    })
 }
 
 // ---------------------------------------------------------------- 写
@@ -540,6 +1433,10 @@ pub fn new_drawing_xml(list: &[TextBox]) -> String {
 /// 名字能对上的形状，如果文本和锚点几何都没变，也整块保留：我们的 `anchor_xml`
 /// 写不出 Excel 的 spPr 细节（off/ext、style、effectLst），无改动的形状不该被重写。
 pub fn rewrite_drawing(xml: &str, list: &[TextBox]) -> String {
+    rewrite_drawing_with_theme(xml, list, &crate::style_theme::DEFAULT_THEME_PALETTE)
+}
+
+pub fn rewrite_drawing_with_theme(xml: &str, list: &[TextBox], palette: &[[u8; 3]]) -> String {
     let mut out = String::with_capacity(xml.len() + 256);
     let mut rest = xml;
     let mut used = vec![false; list.len()];
@@ -551,22 +1448,18 @@ pub fn rewrite_drawing(xml: &str, list: &[TextBox]) -> String {
             break;
         };
         let block = &rest[start..start + len];
-        let foreign = block.contains("<xdr:pic")
-            || block.contains("<xdr:graphicFrame")
-            || block.contains("<xdr:grpSp")
-            || block.contains("<xdr:cxnSp");
+        let is_two_cell =
+            block.starts_with("<xdr:twoCellAnchor") || block.starts_with("<twoCellAnchor");
+        let foreign = !is_two_cell || is_non_textbox_container(block);
         let mut handled = false;
         let name = anchor_name(block);
         if let Some(name) = name.as_deref() {
-            if let Some(k) = list.iter().position(|tb| tb.name == name) {
+            if !foreign && let Some(k) = list.iter().position(|tb| tb.name == name) {
                 used[k] = true;
-                if foreign {
-                    // 图片/图表/组合/连接线：整块保留，绝不能按文本框重写
+                if block_matches_with_theme(block, &list[k], palette) {
                     out.push_str(block);
-                } else if block_matches(block, &list[k]) {
-                    out.push_str(block);
-                } else if let Some(edited) = edit_block(block, &list[k]) {
-                    // 原地改文字/字号，保住 Excel 的 spPr、prstGeom、style
+                } else if let Some(edited) = edit_block_with_theme(block, &list[k], palette) {
+                    // 原地改文字/字号/锚点，保住 Excel 的 spPr、prstGeom、style、scene3d/sp3d
                     out.push_str(&edited);
                 } else {
                     out.push_str(&anchor_xml(&list[k]));
@@ -575,9 +1468,9 @@ pub fn rewrite_drawing(xml: &str, list: &[TextBox]) -> String {
             }
         }
         if !handled {
-            // 独立 `<xdr:sp>` 以模型为准：模型里没有它就等于用户删了（清空文本框时
-            // 必须整块消失）。外来块（图片/图表/组合/连接线）无条件保留。
-            let own_shape = !foreign && block.contains("<xdr:sp");
+            // 独立 twoCellAnchor `<xdr:sp>` 以模型为准：模型里没有它就等于用户删了（清空文本框时
+            // 必须整块消失）。外来块（图片/图表/组合/连接线/单格锚点/AlternateContent）无条件保留。
+            let own_shape = !foreign && (has_tag(block, "xdr:sp") || has_tag(block, "sp"));
             if !own_shape {
                 out.push_str(block);
             }
@@ -692,8 +1585,8 @@ fn replace_anchor_point(block: &str, which: &str, pt: (u32, i64, u32, i64)) -> O
 
 /// 命中形状的「原地改」：同步锚点位置、文字、rPr（字号/粗体/斜体/颜色）、对齐与换行；
 /// 若填充或边框样式相对原块发生变化且无法原地修补，则返回 None 退回整块重写以防修改静默丢失。
-fn edit_block(block: &str, tb: &TextBox) -> Option<String> {
-    let orig = parse_drawing(block).into_iter().next();
+fn edit_block_with_theme(block: &str, tb: &TextBox, palette: &[[u8; 3]]) -> Option<String> {
+    let orig = parse_drawing_with_theme(block, palette).into_iter().next();
     // 填充/边框被用户改动时，原地修补 spPr（若 spPr 缺失或结构异常则退回整块重写）
     let mut work = block.to_string();
     if anchor_points(&work).is_none_or(|(f, t)| f != tb.from || t != tb.to) {
@@ -715,37 +1608,74 @@ fn edit_block(block: &str, tb: &TextBox) -> Option<String> {
             work = patch_body_wrap(&work, tb.wrap);
         }
     }
+    // 仅位移或修改容器样式而文字与 run 样式未变时，直接返回修补后的原块：
+    // 避免空文本形状（`<a:p/>`）因缺少 `</a:p>` 被退回整块重写并丢失 `<xdr:style>` / `<a:scene3d>` / `<a:sp3d>`。
+    let text_or_run_changed = orig.as_ref().is_none_or(|parsed| {
+        parsed.text != tb.text
+            || (parsed.size - tb.size).abs() >= 0.01
+            || parsed.bold != tb.bold
+            || parsed.italic != tb.italic
+            || parsed.color != tb.color
+    });
+    if !text_or_run_changed {
+        return Some(work);
+    }
     let block = work.as_str();
-    // 空形状（Excel 写 <a:p/>，没有 <a:t>）：把文字插进第一个段落，仍然保留整块
-    if !block.contains("<a:t") {
-        // <a:endParaRPr> 必须是 <a:p> 的最后一个子元素，文字要插在它前面
-        let para_end = block.find("</a:p>")?;
-        let p = match block[..para_end].rfind("<a:endParaRPr") {
-            Some(i) => i,
-            None => para_end,
-        };
+    // 空形状（Excel 写 <a:p/> 或 <a:p><a:endParaRPr/></a:p>，没有 <a:t>）：把文字插进第一个段落，仍然保留整块
+    if !has_tag(block, "a:t") {
         let run = format!("<a:r><a:t>{}</a:t></a:r>", esc(&tb.text));
-        let mut out = String::with_capacity(block.len() + run.len());
-        out.push_str(&block[..p]);
-        out.push_str(&run);
-        out.push_str(&block[p..]);
-        return Some(tune_runs(&out, tb));
+        if let Some(para_end) = block.find("</a:p>") {
+            // <a:endParaRPr> 必须是 <a:p> 的最后一个子元素，文字要插在它前面
+            let p = block[..para_end].rfind("<a:endParaRPr").unwrap_or(para_end);
+            let mut out = String::with_capacity(block.len() + run.len());
+            out.push_str(&block[..p]);
+            out.push_str(&run);
+            out.push_str(&block[p..]);
+            return Some(tune_runs(&out, tb));
+        }
+        if let Some(p_start) = find_tag_pos(block, "a:p")
+            && let Some(gt) = block[p_start..].find('>').map(|e| p_start + e)
+            && block[p_start..=gt].ends_with("/>")
+        {
+            let mut out = String::with_capacity(block.len() + run.len() + 16);
+            out.push_str(&block[..p_start]);
+            out.push_str(&block[p_start..gt - 1]);
+            out.push('>');
+            out.push_str(&run);
+            out.push_str("</a:p>");
+            out.push_str(&block[gt + 1..]);
+            return Some(tune_runs(&out, tb));
+        }
+        return None;
     }
     let mut out = String::with_capacity(block.len() + tb.text.len());
     let mut rest = block;
     let mut done = false;
-    while let Some(i) = rest.find("<a:t") {
+    while let Some(i) = find_tag_pos(rest, "a:t") {
         out.push_str(&rest[..i]);
         let seg = &rest[i..];
         let gt = seg.find('>')?;
-        let close = seg.find("</a:t>")?;
+        if seg[..=gt].ends_with("/>") {
+            if !done {
+                out.push_str(&seg[..gt - 1]);
+                out.push('>');
+                out.push_str(&esc(&tb.text));
+                out.push_str("</a:t>");
+                done = true;
+            } else {
+                out.push_str(&seg[..=gt]);
+            }
+            rest = &seg[gt + 1..];
+            continue;
+        }
+        let close = seg[gt + 1..].find("</a:t>").map(|e| gt + 1 + e)?;
         out.push_str(&seg[..=gt]);
         if !done {
             out.push_str(&esc(&tb.text));
             done = true;
         }
         out.push_str("</a:t>");
-        rest = &seg[close + 6..];
+        rest = &seg[close + "</a:t>".len()..];
     }
     out.push_str(rest);
     Some(tune_runs(&out, tb))
@@ -840,7 +1770,7 @@ fn patch_body_wrap(xml: &str, wrap: bool) -> String {
 fn tune_runs(xml: &str, tb: &TextBox) -> String {
     let mut out = String::with_capacity(xml.len() + 32);
     let mut rest = xml;
-    while let Some(i) = rest.find("<a:rPr") {
+    while let Some(i) = find_tag_pos(rest, "a:rPr") {
         out.push_str(&rest[..i]);
         let seg = &rest[i..];
         let Some(gt) = seg.find('>') else {
@@ -855,11 +1785,12 @@ fn tune_runs(xml: &str, tb: &TextBox) -> String {
         }
         tag = set_attr(&tag, "b", if tb.bold { "1" } else { "0" });
         tag = set_attr(&tag, "i", if tb.italic { "1" } else { "0" });
-        let _ = self_closing;
         out.push_str(&tag);
         rest = &seg[gt + 1..];
-        // 颜色：紧跟着的 solidFill/srgbClr
-        if let Some(rel) = rest.find("</a:rPr>") {
+        // 颜色：仅非自闭合的 <a:rPr> 才扫描到匹配的 </a:rPr>，避免吞掉后续文本节点
+        if !self_closing
+            && let Some(rel) = rest.find("</a:rPr>")
+        {
             let inner = &rest[..rel];
             if let Some(cp) = inner.find("<a:srgbClr val=\"") {
                 let val = format!("{:02X}{:02X}{:02X}", tb.color[0], tb.color[1], tb.color[2]);
@@ -908,17 +1839,16 @@ fn anchor_name(block: &str) -> Option<String> {
 }
 
 /// 文本、锚点几何与全部已建模样式都没变 → 保留原块（避免丢 Excel 细节）
-fn block_matches(block: &str, tb: &TextBox) -> bool {
-    if anchor_text(block) != tb.text {
-        return false;
-    }
+fn block_matches_with_theme(block: &str, tb: &TextBox, palette: &[[u8; 3]]) -> bool {
     if !anchor_points(block).is_some_and(|(f, t)| f == tb.from && t == tb.to) {
         return false;
     }
-    let Some(parsed) = parse_drawing(block).into_iter().next() else {
+    let Some(parsed) = parse_drawing_with_theme(block, palette).into_iter().next() else {
         return false;
     };
-    parsed.fill == tb.fill
+    parsed.text == tb.text
+        && parsed.kind == tb.kind
+        && parsed.fill == tb.fill
         && parsed.line == tb.line
         && (parsed.size - tb.size).abs() < 0.01
         && parsed.bold == tb.bold
@@ -926,20 +1856,6 @@ fn block_matches(block: &str, tb: &TextBox) -> bool {
         && parsed.color == tb.color
         && parsed.align == tb.align
         && parsed.wrap == tb.wrap
-}
-
-fn anchor_text(block: &str) -> String {
-    let mut out = String::new();
-    let mut from = 0usize;
-    loop {
-        let Some(i) = block[from..].find("<a:t") else { break };
-        let i = from + i;
-        let Some(gt) = block[i..].find('>').map(|e| i + e) else { break };
-        let Some(end) = block[gt..].find("</a:t>").map(|e| gt + e) else { break };
-        out.push_str(&crate::model::xml_unescape(&block[gt + 1..end]));
-        from = end + 6;
-    }
-    out
 }
 
 /// 取 <xdr:from> / <xdr:to> 里的四个整数（col, colOff, row, rowOff）
@@ -1027,11 +1943,46 @@ pub(crate) fn ensure_drawing(
 }
 
 
-/// 保存收尾：把文本框写回各表（只处理 dirty 的表）
+fn read_theme_palette(path: &Path) -> Vec<[u8; 3]> {
+    let Ok(file) = std::fs::File::open(path) else {
+        return crate::style_theme::DEFAULT_THEME_PALETTE.to_vec();
+    };
+    let Ok(mut zip) = zip::ZipArchive::new(file) else {
+        return crate::style_theme::DEFAULT_THEME_PALETTE.to_vec();
+    };
+    let read_entry = |zip: &mut zip::ZipArchive<std::fs::File>, name: &str| -> Option<String> {
+        use std::io::Read;
+        let mut f = zip.by_name(name).ok()?;
+        let mut s = String::new();
+        f.read_to_string(&mut s).ok()?;
+        Some(s)
+    };
+    let theme_xml = read_entry(&mut zip, "xl/theme/theme1.xml").or_else(|| {
+        let alt = (0..zip.len()).find_map(|i| {
+            let n = zip.by_index(i).ok()?.name().to_string();
+            (n.starts_with("xl/theme/") && n.ends_with(".xml")).then_some(n)
+        })?;
+        read_entry(&mut zip, &alt)
+    });
+    if let Some(xml) = theme_xml {
+        let p = crate::style_theme::parse_palette(&xml);
+        if !p.is_empty() {
+            return p;
+        }
+    }
+    crate::style_theme::DEFAULT_THEME_PALETTE.to_vec()
+}
+
+/// 保存收尾：把文本框及外来绘图锚点位移动作写回各表（只处理 dirty 的表）
 pub fn apply(path: &Path, wb: &crate::model::Workbook) -> anyhow::Result<()> {
-    if !wb.sheets.iter().any(|s| s.textboxes_dirty) {
+    if !wb
+        .sheets
+        .iter()
+        .any(|s| s.textboxes_dirty || s.foreign_anchors_dirty)
+    {
         return Ok(());
     }
+    let palette = read_theme_palette(path);
     let targets = crate::patch::sheet_targets(path)?;
     let mut additions: Vec<(String, Vec<u8>)> = Vec::new();
     // 需要回填的已有部件
@@ -1040,7 +1991,7 @@ pub fn apply(path: &Path, wb: &crate::model::Workbook) -> anyhow::Result<()> {
     let mut ct_parts: Vec<String> = Vec::new();
     let mut next = next_drawing_no(path)?;
     for sheet in &wb.sheets {
-        if !sheet.textboxes_dirty {
+        if !sheet.textboxes_dirty && !sheet.foreign_anchors_dirty {
             continue;
         }
         let Some(sheet_part) = targets.get(&sheet.name) else {
@@ -1048,12 +1999,37 @@ pub fn apply(path: &Path, wb: &crate::model::Workbook) -> anyhow::Result<()> {
         };
         let sheet_bytes = crate::fixups::read_part_file(path,sheet_part).ok_or_else(|| anyhow::anyhow!("缺少工作表 {sheet_part}"))?;
         let sheet_xml = crate::xlsx::patch_xml_text(&sheet_bytes,sheet_part)?;
+        if !sheet.textboxes_dirty && sheet.foreign_anchors_dirty {
+            let slot = drawing_slot(&sheet_xml)?;
+            if slot.strict {
+                continue;
+            }
+            let Some(rid) = slot.rid else {
+                continue;
+            };
+            let draw_part = drawing_target(path, sheet_part, &rid, false)?;
+            let Some(bytes) = crate::fixups::read_part_file(path, &draw_part) else {
+                continue;
+            };
+            let orig = crate::xlsx::patch_xml_text(&bytes, &draw_part)?;
+            let updated = patch_foreign_anchors(&orig, &sheet.foreign_anchors);
+            if updated != orig.as_ref() {
+                patch_sheet_drawing(&mut patch_sheet, &draw_part, updated);
+            }
+            continue;
+        }
         let (draw_part, draw_rels, rid) = ensure_drawing(path, sheet_part, &sheet_xml, &mut next)?;
         // drawing 本体
         let body = if rid.is_none() {
             let bytes = crate::fixups::read_part_file(path, &draw_part)
                 .ok_or_else(|| anyhow::anyhow!("无法读取原有绘图 {draw_part}"))?;
-            rewrite_drawing(&crate::xlsx::patch_xml_text(&bytes, &draw_part)?, &sheet.textboxes)
+            let existing = crate::xlsx::patch_xml_text(&bytes, &draw_part)?;
+            let shifted = if sheet.foreign_anchors_dirty {
+                patch_foreign_anchors(&existing, &sheet.foreign_anchors)
+            } else {
+                existing.into_owned()
+            };
+            rewrite_drawing_with_theme(&shifted, &sheet.textboxes, &palette)
         } else {
             new_drawing_xml(&sheet.textboxes)
         };
@@ -1266,12 +2242,36 @@ fn drawing_target(path: &Path, sheet_part: &str, rid: &str, strict: bool) -> any
 }
 
 pub(crate) fn load_from_sheet(path: &Path, sheet_part: &str, xml: &str) -> Vec<TextBox> {
-    if !xml.contains("drawing") { return Vec::new(); }
-    let Ok(DrawingSlot {rid:Some(rid), strict,..}) = drawing_slot(xml) else { return Vec::new() };
-    let Ok(part) = drawing_target(path,sheet_part,&rid,strict) else { return Vec::new() };
-    let Some(bytes) = crate::fixups::read_part_file(path,&part) else { return Vec::new() };
-    let Ok(draw) = crate::xlsx::patch_xml_text(&bytes,&part) else { return Vec::new() };
-    parse_drawing(&draw)
+    load_from_sheet_with_theme(path, sheet_part, xml, &crate::style_theme::DEFAULT_THEME_PALETTE)
+        .textboxes
+}
+
+pub(crate) fn load_from_sheet_with_theme(
+    path: &Path,
+    sheet_part: &str,
+    xml: &str,
+    palette: &[[u8; 3]],
+) -> LoadedDrawing {
+    if !xml.contains("drawing") {
+        return LoadedDrawing::default();
+    }
+    let Ok(DrawingSlot { rid: Some(rid), strict, .. }) = drawing_slot(xml) else {
+        return LoadedDrawing::default();
+    };
+    let Ok(part) = drawing_target(path, sheet_part, &rid, strict) else {
+        return LoadedDrawing::default();
+    };
+    let Some(bytes) = crate::fixups::read_part_file(path, &part) else {
+        return LoadedDrawing::default();
+    };
+    let Ok(draw) = crate::xlsx::patch_xml_text(&bytes, &part) else {
+        return LoadedDrawing::default();
+    };
+    LoadedDrawing {
+        textboxes: parse_drawing_with_theme(&draw, palette),
+        display_shapes: parse_display_shapes_with_theme(&draw, palette),
+        foreign_anchors: parse_foreign_anchors(&draw),
+    }
 }
 
 #[cfg(test)]

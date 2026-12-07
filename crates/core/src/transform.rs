@@ -100,6 +100,7 @@ pub(crate) fn verify_sheet_field_coverage(sheet: &Sheet) {
         hyperlinks_dirty,
         sparklines_dirty,
         textboxes_dirty,
+        foreign_anchors_dirty,
         hidden_dirty,
         view_dirty,
 
@@ -138,6 +139,8 @@ pub(crate) fn verify_sheet_field_coverage(sheet: &Sheet) {
         hyperlinks,
         sparklines,
         textboxes,
+        display_shapes,
+        foreign_anchors,
     } = sheet;
 
     // CoordFree
@@ -196,6 +199,7 @@ pub(crate) fn verify_sheet_field_coverage(sheet: &Sheet) {
     assert_field_policy(hyperlinks_dirty, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(sparklines_dirty, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(textboxes_dirty, FieldCoordPolicy::DerivedOrDirty);
+    assert_field_policy(foreign_anchors_dirty, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(hidden_dirty, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(view_dirty, FieldCoordPolicy::DerivedOrDirty);
 
@@ -268,6 +272,10 @@ pub(crate) fn verify_sheet_field_coverage(sheet: &Sheet) {
     assert_field_participant(sparklines, CoordParticipant::Sparklines);
     assert_field_policy(textboxes, FieldCoordPolicy::CoordBound);
     assert_field_participant(textboxes, CoordParticipant::LayoutAndPage);
+    assert_field_policy(display_shapes, FieldCoordPolicy::CoordBound);
+    assert_field_participant(display_shapes, CoordParticipant::LayoutAndPage);
+    assert_field_policy(foreign_anchors, FieldCoordPolicy::CoordBound);
+    assert_field_participant(foreign_anchors, CoordParticipant::LayoutAndPage);
 }
 
 /// Compile-time exhaustive field-coverage guard for `crate::model::Workbook`.

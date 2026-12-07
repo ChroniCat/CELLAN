@@ -4295,6 +4295,7 @@ fn target_matches(a: &Sheet, b: &Sheet) -> bool {
         && a.protection == b.protection && a.protected_ranges == b.protected_ranges
         && a.rich == b.rich && a.hyperlinks == b.hyperlinks
         && a.sparklines == b.sparklines && a.textboxes == b.textboxes
+        && a.display_shapes == b.display_shapes && a.foreign_anchors == b.foreign_anchors
         && a.hidden == b.hidden && a.very_hidden == b.very_hidden
 }
 
@@ -4655,6 +4656,8 @@ fn restore_structure(
         || target.col_levels != current.col_levels;
     target.pictures_dirty |= current.pictures_dirty || target.pictures != current.pictures;
     target.textboxes_dirty |= current.textboxes_dirty || target.textboxes != current.textboxes;
+    target.foreign_anchors_dirty |=
+        current.foreign_anchors_dirty || target.foreign_anchors != current.foreign_anchors;
     target.scenarios_dirty |= current.scenarios_dirty
         || target.scenarios != current.scenarios
         || target.scenario_settings != current.scenario_settings;

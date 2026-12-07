@@ -1206,6 +1206,11 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                             needs_office = true;
                         }
                     }
+                    crate::xls_layout::HEADERFOOTER
+                        if crate::xls_layout::has_unmodeled_header_footer(body) =>
+                    {
+                        needs_office = true;
+                    }
                     _ => {}
                 }
 
@@ -1717,5 +1722,62 @@ mod tests {
             r#"<?xml version="1.0" encoding="UTF-8"?><meta><owner>finance</owner></meta>"#,
         );
         assert!(inspect(&bad_custom).is_err(), "arbitrary customXml must fail");
+    }
+
+    #[test]
+    fn preflight_biff_header_footer_089c_gates_only_diff_first_or_odd_even() {
+        fn rec(typ: u16, body: &[u8]) -> Vec<u8> {
+            let mut v = Vec::with_capacity(4 + body.len());
+            v.extend_from_slice(&typ.to_le_bytes());
+            v.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            v.extend_from_slice(body);
+            v
+        }
+        fn build_stream(extra: &[u8]) -> Vec<u8> {
+            let mut g = Vec::new();
+            let mut bof_wb = [0u8; 16];
+            bof_wb[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+            bof_wb[2..4].copy_from_slice(&0x0005u16.to_le_bytes());
+            g.extend_from_slice(&rec(0x0809, &bof_wb));
+            let mut bs = Vec::new();
+            bs.extend_from_slice(&0u32.to_le_bytes());
+            bs.extend_from_slice(&0u16.to_le_bytes());
+            bs.push(6);
+            bs.push(0);
+            bs.extend_from_slice(b"Sheet1");
+            let patch = g.len() + 4;
+            g.extend_from_slice(&rec(0x0085, &bs));
+            g.extend_from_slice(&rec(0x000A, &[]));
+            let off = g.len() as u32;
+            g[patch..patch + 4].copy_from_slice(&off.to_le_bytes());
+            let mut s = Vec::new();
+            let mut bof_ws = [0u8; 16];
+            bof_ws[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+            bof_ws[2..4].copy_from_slice(&0x0010u16.to_le_bytes());
+            s.extend_from_slice(&rec(0x0809, &bof_ws));
+            s.extend_from_slice(extra);
+            s.extend_from_slice(&rec(0x000A, &[]));
+            g.extend_from_slice(&s);
+            if g.len() < 4096 {
+                g.resize(4096, 0);
+            }
+            g
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut default_hf = [0u8; 38];
+        default_hf[0..2].copy_from_slice(&0x089Cu16.to_le_bytes());
+        default_hf[28..30].copy_from_slice(&0x333Cu16.to_le_bytes());
+        let clean = dir.path().join("clean_hf.xls");
+        crate::ole_write::write(&clean, &build_stream(&rec(0x089C, &default_hf))).unwrap();
+        let pf_clean = preflight_biff(&clean).unwrap().unwrap();
+        assert!(!pf_clean.needs_office, "default 0x089C must stay native");
+
+        let mut diff_hf = default_hf;
+        diff_hf[28..30].copy_from_slice(&0x000Eu16.to_le_bytes());
+        let diff = dir.path().join("diff_hf.xls");
+        crate::ole_write::write(&diff, &build_stream(&rec(0x089C, &diff_hf))).unwrap();
+        let pf_diff = preflight_biff(&diff).unwrap().unwrap();
+        assert!(pf_diff.needs_office, "diff-first 0x089C must trigger Office conversion");
     }
 }

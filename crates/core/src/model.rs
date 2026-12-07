@@ -1115,6 +1115,12 @@ pub struct Sheet {
     pub textboxes: Vec<crate::textbox::TextBox>,
     /// 文本框被改过：保存时重写 drawing 部件
     pub textboxes_dirty: bool,
+    /// 连接线（`cxnSp`）与组合子形状（`grpSp`）的只读渲染投影（不参与选中/直接重写）
+    pub display_shapes: Vec<crate::textbox::DisplayShape>,
+    /// 外来绘图锚点（`grpSp`/`cxnSp`/SmartArt/`oneCellAnchor` 形状等），结构位移时同步更新坐标
+    pub foreign_anchors: Vec<crate::textbox::ForeignAnchor>,
+    /// 外来绘图锚点被行/列结构操作移动过：保存时原地回填 `<from>`/`<to>`
+    pub foreign_anchors_dirty: bool,
     /// 工作表被隐藏（workbook.xml 的 `state="hidden"`）
     pub hidden: bool,
     /// 工作表深度隐藏（workbook.xml 的 `state="veryHidden"`；普通取消隐藏不可见）
@@ -1224,6 +1230,9 @@ impl Sheet {
             sparklines_dirty: false,
             textboxes: Vec::new(),
             textboxes_dirty: false,
+            display_shapes: Vec::new(),
+            foreign_anchors: Vec::new(),
+            foreign_anchors_dirty: false,
             hidden: false,
             very_hidden: false,
             hidden_dirty: false,
@@ -1877,6 +1886,7 @@ impl Sheet {
             || self.charts_dirty || self.tab_color_dirty || self.tables_dirty || self.protect_dirty
             || self.protected_ranges_dirty
             || self.rich_dirty || self.hyperlinks_dirty || self.sparklines_dirty || self.textboxes_dirty
+            || self.foreign_anchors_dirty
             || self.hidden_dirty || self.view_dirty
     }
 
