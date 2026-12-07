@@ -1326,12 +1326,74 @@ fn parse_pivot_table_xml(
         (crate::pivot_engine::ValuesAxis::Col, col_val_pos)
     };
     let root_el = document.root_element();
+    const SML_NS_URI: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    const KNOWN_PIVOT_HOST_NS: &[(&str, &str)] = &[
+        ("mc", "http://schemas.openxmlformats.org/markup-compatibility/2006"),
+        ("xr", "http://schemas.microsoft.com/office/spreadsheetml/2014/revision"),
+        ("x14", "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"),
+        ("xm", "http://schemas.microsoft.com/office/excel/2006/main"),
+    ];
     let raw_direct_child = |tag: &str| -> Option<String> {
-        root_el
-            .children()
-            .find(|n| n.is_element() && n.tag_name().name() == tag)
-            .and_then(|n| xml_text.get(n.range()))
-            .map(str::to_owned)
+        let node = root_el.children().find(|n| {
+            n.is_element()
+                && n.tag_name().name() == tag
+                && n.tag_name().namespace().is_none_or(|ns| ns == SML_NS_URI)
+        })?;
+        let raw = xml_text.get(node.range())?;
+        let open_end = raw.find('>')?;
+        let open_tag = &raw[..=open_end];
+        let mut extra_attrs = String::new();
+        for ns in node.namespaces() {
+            let Some(prefix) = ns.name() else { continue };
+            if prefix == "xml" {
+                continue;
+            }
+            let uri = ns.uri();
+            if KNOWN_PIVOT_HOST_NS
+                .iter()
+                .any(|&(kp, ku)| kp == prefix && ku == uri)
+            {
+                continue;
+            }
+            let needle = format!("{prefix}:");
+            let decl_dq = format!("xmlns:{prefix}=\"");
+            let decl_sq = format!("xmlns:{prefix}='");
+            if raw.contains(&needle) && !open_tag.contains(&decl_dq) && !open_tag.contains(&decl_sq) {
+                extra_attrs.push_str(&format!(" xmlns:{prefix}=\"{}\"", uri.replace('"', "&quot;")));
+            }
+        }
+        let candidate = if extra_attrs.is_empty() {
+            raw.to_owned()
+        } else {
+            let bytes = raw.as_bytes();
+            let mut i = 1usize;
+            while i < bytes.len()
+                && !matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')
+            {
+                i += 1;
+            }
+            if i <= 1 || i >= bytes.len() {
+                return None;
+            }
+            let mut out = String::with_capacity(raw.len() + extra_attrs.len());
+            out.push_str(&raw[..i]);
+            out.push_str(&extra_attrs);
+            out.push_str(&raw[i..]);
+            out
+        };
+        let mut probe = format!("<pivotTableDefinition xmlns=\"{SML_NS_URI}\"");
+        for &(kp, ku) in KNOWN_PIVOT_HOST_NS {
+            probe.push_str(&format!(" xmlns:{kp}=\"{ku}\""));
+        }
+        probe.push('>');
+        probe.push_str(&candidate);
+        probe.push_str("</pivotTableDefinition>");
+        let doc = roxmltree::Document::parse(&probe).ok()?;
+        let captured = doc.root_element().first_element_child()?;
+        if captured.tag_name().namespace() != Some(SML_NS_URI) {
+            return None;
+        }
+        Some(candidate)
     };
     model.preserved_formats_xml = raw_direct_child("formats");
     model.preserved_cf_xml = raw_direct_child("conditionalFormats");

@@ -491,7 +491,7 @@ pub(crate) fn compute_chart_layout_in(
         // 饼图/圆环图：以各扇区分类名称与扇区颜色构建图例；其余图型：以系列名与系列图例标记构建
         let mut raw_entries: Vec<(usize, String, Color32, bool, bool, LegendSwatch)> = Vec::new();
         if matches!(chart.kind, ChartKind::Pie | ChartKind::Doughnut) {
-            if let Some(s) = chart.series.first() {
+            if let Some(s) = chart.series.iter().find(|s| !s.hidden).or_else(|| chart.series.first()) {
                 for (i, &v) in s.vals.iter().enumerate() {
                     if !v.is_finite() || v <= 0.0 {
                         continue;
@@ -502,7 +502,12 @@ pub(crate) fn compute_chart_layout_in(
                         .filter(|c| !c.is_empty())
                         .cloned()
                         .unwrap_or_else(|| format!("项 {}", i + 1));
-                    let color = rgb(th.palette[i % th.palette.len()]);
+                    let color = s
+                        .point_colors
+                        .iter()
+                        .find(|&&(pi, _)| pi == i)
+                        .map(|&(_, c)| rgb(c))
+                        .unwrap_or_else(|| rgb(th.palette[i % th.palette.len()]));
                     raw_entries.push((i, label, color, false, true, LegendSwatch::Box));
                     if raw_entries.len() >= 12 {
                         break;

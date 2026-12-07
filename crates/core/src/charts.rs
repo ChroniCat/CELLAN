@@ -1356,6 +1356,104 @@ fn local(name: &str) -> &str {
     }
 }
 
+const CHART_NS_URI: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
+const KNOWN_CHART_HOST_NS: &[(&str, &str)] = &[
+    ("c", "http://schemas.openxmlformats.org/drawingml/2006/chart"),
+    ("a", "http://schemas.openxmlformats.org/drawingml/2006/main"),
+    ("r", "http://schemas.openxmlformats.org/officeDocument/2006/relationships"),
+    ("a14", "http://schemas.microsoft.com/office/drawing/2010/main"),
+    ("c14", "http://schemas.microsoft.com/office/drawing/2007/8/2/chart"),
+    ("c15", "http://schemas.microsoft.com/office/drawing/2012/chart"),
+    ("c16", "http://schemas.microsoft.com/office/drawing/2014/chart"),
+    ("c16r2", "http://schemas.microsoft.com/office/drawing/2015/06/chart"),
+    ("c16r3", "http://schemas.microsoft.com/office/drawing/2017/03/chart"),
+    ("mc", "http://schemas.openxmlformats.org/markup-compatibility/2006"),
+    ("xr", "http://schemas.microsoft.com/office/spreadsheetml/2014/revision"),
+];
+
+fn inject_opening_attrs(raw: &str, attrs: &str) -> Option<String> {
+    if attrs.is_empty() {
+        return Some(raw.to_string());
+    }
+    let bytes = raw.as_bytes();
+    if bytes.first() != Some(&b'<') {
+        return None;
+    }
+    let mut i = 1usize;
+    while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/') {
+        i += 1;
+    }
+    if i <= 1 || i >= bytes.len() {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len() + attrs.len());
+    out.push_str(&raw[..i]);
+    out.push_str(attrs);
+    out.push_str(&raw[i..]);
+    Some(out)
+}
+
+/// 捕获 `<c:dPt>` / `<c:dLbl>` / `<c:extLst>` 原样片段，并确保在 `chart_write` 的
+/// `<c:chartSpace xmlns:c="...">` 下保持合法 OOXML 命名空间（自动为无前缀默认命名空间片段补 `xmlns`，
+/// 为非标准自定义前缀补局部声明，并通过 `roxmltree` 校验不产生未绑定前缀）。
+fn capture_chart_fragment(node: roxmltree::Node<'_, '_>, xml: &str) -> Option<String> {
+    if let Some(ns) = node.tag_name().namespace()
+        && ns != CHART_NS_URI
+    {
+        return None;
+    }
+    let raw = xml.get(node.range())?;
+    let open_end = raw.find('>')?;
+    let open_tag = &raw[..=open_end];
+    let tag_token = raw[1..open_end]
+        .split(|c: char| c.is_ascii_whitespace() || c == '/')
+        .next()
+        .unwrap_or("");
+    if tag_token.is_empty() {
+        return None;
+    }
+    let mut extra_attrs = String::new();
+    let root_unprefixed = !tag_token.contains(':');
+    let has_local_default_xmlns = open_tag.contains("xmlns=\"") || open_tag.contains("xmlns='");
+    if root_unprefixed && !has_local_default_xmlns {
+        let default_uri = node.tag_name().namespace().unwrap_or(CHART_NS_URI);
+        extra_attrs.push_str(&format!(" xmlns=\"{default_uri}\""));
+    }
+    for ns in node.namespaces() {
+        let Some(prefix) = ns.name() else { continue };
+        if prefix == "xml" {
+            continue;
+        }
+        let uri = ns.uri();
+        if KNOWN_CHART_HOST_NS
+            .iter()
+            .any(|&(kp, ku)| kp == prefix && ku == uri)
+        {
+            continue;
+        }
+        let needle = format!("{prefix}:");
+        let decl_dq = format!("xmlns:{prefix}=\"");
+        let decl_sq = format!("xmlns:{prefix}='");
+        if raw.contains(&needle) && !open_tag.contains(&decl_dq) && !open_tag.contains(&decl_sq) {
+            extra_attrs.push_str(&format!(" xmlns:{prefix}=\"{}\"", uri.replace('"', "&quot;")));
+        }
+    }
+    let candidate = inject_opening_attrs(raw, &extra_attrs)?;
+    let mut probe = String::from("<c:chartSpace");
+    for &(kp, ku) in KNOWN_CHART_HOST_NS {
+        probe.push_str(&format!(" xmlns:{kp}=\"{ku}\""));
+    }
+    probe.push('>');
+    probe.push_str(&candidate);
+    probe.push_str("</c:chartSpace>");
+    let doc = roxmltree::Document::parse(&probe).ok()?;
+    let captured = doc.root_element().first_element_child()?;
+    if captured.tag_name().namespace() != Some(CHART_NS_URI) {
+        return None;
+    }
+    Some(candidate)
+}
+
 /// 补读系列颜色/平滑/标记/线型/趋势线/误差线、`<c:dPt>`/`<c:dLbl>`/`<c:extLst>`、
 /// 双轴完整属性（含 `<c:dateAx>`），以及 CELLAN `<c:extLst>` 扩展配置
 fn post_fill(ch: &mut Chart, xml: &str) {
@@ -1539,8 +1637,8 @@ fn post_fill(ch: &mut Chart, xml: &str) {
             for child in ser_node.children().filter(|n| n.is_element()) {
                 match child.tag_name().name() {
                     "dPt" => {
-                        if let Some(raw) = xml.get(child.range()) {
-                            s.raw_dpts.push(raw.to_string());
+                        if let Some(raw) = capture_chart_fragment(child, xml) {
+                            s.raw_dpts.push(raw);
                         }
                         let pt_idx = child
                             .children()
@@ -1564,13 +1662,13 @@ fn post_fill(ch: &mut Chart, xml: &str) {
                         for dl_child in child.children().filter(|n| n.is_element()) {
                             match dl_child.tag_name().name() {
                                 "dLbl" => {
-                                    if let Some(raw) = xml.get(dl_child.range()) {
-                                        s.raw_dlbls.push(raw.to_string());
+                                    if let Some(raw) = capture_chart_fragment(dl_child, xml) {
+                                        s.raw_dlbls.push(raw);
                                     }
                                 }
                                 "extLst" => {
-                                    if let Some(raw) = xml.get(dl_child.range()) {
-                                        s.raw_dlbls_ext = raw.to_string();
+                                    if let Some(raw) = capture_chart_fragment(dl_child, xml) {
+                                        s.raw_dlbls_ext = raw;
                                     }
                                 }
                                 _ => {}
@@ -1578,8 +1676,8 @@ fn post_fill(ch: &mut Chart, xml: &str) {
                         }
                     }
                     "extLst" => {
-                        if let Some(raw) = xml.get(child.range()) {
-                            s.raw_ser_ext = raw.to_string();
+                        if let Some(raw) = capture_chart_fragment(child, xml) {
+                            s.raw_ser_ext = raw;
                         }
                     }
                     _ => {}
@@ -1599,13 +1697,13 @@ fn post_fill(ch: &mut Chart, xml: &str) {
                     for dl_child in dlbls.children().filter(|n| n.is_element()) {
                         match dl_child.tag_name().name() {
                             "dLbl" => {
-                                if let Some(raw) = xml.get(dl_child.range()) {
-                                    ch.label_opts.raw_dlbls.push(raw.to_string());
+                                if let Some(raw) = capture_chart_fragment(dl_child, xml) {
+                                    ch.label_opts.raw_dlbls.push(raw);
                                 }
                             }
                             "extLst" if ch.label_opts.raw_dlbls_ext.is_empty() => {
-                                if let Some(raw) = xml.get(dl_child.range()) {
-                                    ch.label_opts.raw_dlbls_ext = raw.to_string();
+                                if let Some(raw) = capture_chart_fragment(dl_child, xml) {
+                                    ch.label_opts.raw_dlbls_ext = raw;
                                 }
                             }
                             _ => {}

@@ -89,18 +89,24 @@ fn extra_chart_namespaces(ch: &Chart) -> String {
             })
     };
     let mut ns = String::new();
+    let has_xr = has("xr:");
     for (prefix, uri) in [
+        ("a14:", "xmlns:a14=\"http://schemas.microsoft.com/office/drawing/2010/main\""),
         ("c14:", "xmlns:c14=\"http://schemas.microsoft.com/office/drawing/2007/8/2/chart\""),
         ("c15:", "xmlns:c15=\"http://schemas.microsoft.com/office/drawing/2012/chart\""),
         ("c16:", "xmlns:c16=\"http://schemas.microsoft.com/office/drawing/2014/chart\""),
         ("c16r2:", "xmlns:c16r2=\"http://schemas.microsoft.com/office/drawing/2015/06/chart\""),
         ("c16r3:", "xmlns:c16r3=\"http://schemas.microsoft.com/office/drawing/2017/03/chart\""),
         ("mc:", "xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\""),
+        ("xr:", "xmlns:xr=\"http://schemas.microsoft.com/office/spreadsheetml/2014/revision\""),
     ] {
-        if has(prefix) {
+        if has(prefix) || (prefix == "mc:" && has_xr) {
             ns.push(' ');
             ns.push_str(uri);
         }
+    }
+    if has_xr {
+        ns.push_str(" mc:Ignorable=\"xr\"");
     }
     ns
 }
@@ -1394,6 +1400,16 @@ pub fn refresh_series_from_refs(
     sheet_name: &str,
     ch: &mut Chart,
 ) -> Result<()> {
+    // 透视图在已有缓存数据时保留透视表权威数据（含稀疏 NaN 槽位、多级/日期格式化分类），
+    // 避免保存时重读工作表原始矩形导致稀疏列左移或分类退化。
+    if !ch.pivot_source.is_empty()
+        && ch
+            .series
+            .iter()
+            .any(|s| !s.vals.is_empty() || !s.cats.is_empty())
+    {
+        return Ok(());
+    }
     let find_sheet = |name: Option<&str>| -> Result<&crate::model::Sheet> {
         let n = name.unwrap_or(sheet_name);
         wb.sheets
@@ -1472,11 +1488,11 @@ pub fn refresh_series_from_refs(
                         sizes.push(sz);
                     }
                 }
-            } else if let Some(y) = y {
-                vals.push(y);
+            } else {
+                vals.push(y.unwrap_or(f64::NAN));
             }
         }
-        if vals.is_empty() {
+        if !vals.iter().any(|v| v.is_finite()) {
             anyhow::bail!("系列{} 的数值区域取不到任何数字：{}", i + 1, se.val_ref);
         }
         se.cats = cats;

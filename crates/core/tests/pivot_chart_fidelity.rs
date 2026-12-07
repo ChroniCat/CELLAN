@@ -500,3 +500,146 @@ fn date_axis_dpt_dlbl_and_datalabels_range_roundtrip() {
     assert!(back.series[0].raw_ser_ext.contains("datalabelsRange"));
     let _ = std::fs::remove_file(&out);
 }
+
+#[test]
+fn edited_pivot_chart_save_reload_preserves_sparse_nan_and_names() {
+    // 1) Saving a dirty/edited PivotChart (content_dirty = true -> xlsx.rs calls refresh_series_from_refs)
+    //    must preserve sparse NaN slots ([NaN, 50.0] on series "2026"), formatted categories, and series names.
+    let src = pivot_fixture("native-pivot-controls.xlsx");
+    let mut wb = xlsx::load(&src).expect("load native-pivot-controls.xlsx");
+    let report_idx = wb
+        .sheets
+        .iter()
+        .position(|s| s.name == "Report")
+        .expect("Report sheet");
+    {
+        let sh = wb.sheet_mut(report_idx);
+        let ch = &mut sh.charts[0];
+        ch.title = "编辑后透视图".into();
+        ch.content_dirty = true;
+        sh.charts_dirty = true;
+    }
+    let out = temp_xlsx("pivot-chart-sparse-save");
+    xlsx::save(&out, &wb).expect("save edited PivotChart");
+    let reloaded = xlsx::load(&out).expect("reload edited PivotChart");
+    let back = &reloaded.sheet(report_idx).charts[0];
+    let names: Vec<&str> = back.series.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, vec!["2024", "2025", "2026"]);
+    assert_eq!(back.series[0].cats, vec!["East", "West"]);
+    assert_eq!(back.series[0].vals, vec![20.0, 30.0]);
+    assert!(
+        back.series[2].vals.len() == 2 && back.series[2].vals[0].is_nan() && back.series[2].vals[1] == 50.0,
+        "saving edited PivotChart must preserve sparse [NaN, 50.0] on series 2026, got {:?}",
+        back.series[2].vals
+    );
+    let _ = std::fs::remove_file(&out);
+
+    // 2) Regular non-pivot sparse column in refresh_series_from_refs must also keep NaN slot instead of shifting left
+    let mut reg_wb = Workbook::new_blank();
+    reg_wb.sheets[0].name = "S1".into();
+    reg_wb.sheets[0].set(0, 0, Cell { value: Value::Text("East".into()), formula: None });
+    reg_wb.sheets[0].set(1, 0, Cell { value: Value::Text("West".into()), formula: None });
+    // B1 is empty; B2 = 50.0
+    reg_wb.sheets[0].set(1, 1, Cell { value: Value::Number(50.0), formula: None });
+    let mut reg_chart = Chart {
+        kind: ChartKind::Column,
+        series: vec![Series {
+            name: "Sparse".into(),
+            cat_ref: "S1!$A$1:$A$2".into(),
+            val_ref: "S1!$B$1:$B$2".into(),
+            ..Series::default()
+        }],
+        ..Chart::default()
+    };
+    chart_write::refresh_series_from_refs(&reg_wb, "S1", &mut reg_chart)
+        .expect("refresh regular sparse chart");
+    assert_eq!(reg_chart.series[0].vals.len(), 2);
+    assert!(reg_chart.series[0].vals[0].is_nan());
+    assert_eq!(reg_chart.series[0].vals[1], 50.0);
+}
+
+#[test]
+fn unprefixed_chart_a14_and_pivot_xr_uid_namespaces_roundtrip() {
+    // 1) Unprefixed <chartSpace xmlns="..."> (openpyxl/WPS style) with a14: inside <dPt>
+    let unprefixed_chart_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<chartSpace xmlns="http://schemas.openxmlformats.org/drawingml/2006/chart"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main">
+  <chart>
+    <plotArea>
+      <layout/>
+      <pieChart>
+        <varyColors val="1"/>
+        <ser>
+          <idx val="0"/>
+          <order val="0"/>
+          <tx><v>份额</v></tx>
+          <dPt>
+            <idx val="0"/>
+            <spPr>
+              <a:solidFill><a:srgbClr val="112233"/></a:solidFill>
+              <a:extLst><a:ext uri="{91240B29-F687-4F45-9708-019B960494DF}"><a14:m/></a:ext></a:extLst>
+            </spPr>
+          </dPt>
+          <cat><strLit><ptCount val="2"/><pt idx="0"><v>A</v></pt><pt idx="1"><v>B</v></pt></strLit></cat>
+          <val><numLit><ptCount val="2"/><pt idx="0"><v>30</v></pt><pt idx="1"><v>70</v></pt></numLit></val>
+        </ser>
+      </pieChart>
+    </plotArea>
+  </chart>
+</chartSpace>"#;
+
+    let mut ch = parse_chart(unprefixed_chart_xml).expect("parse unprefixed chartSpace");
+    assert_eq!(ch.series[0].point_colors, vec![(0, [0x11, 0x22, 0x33])]);
+    assert_eq!(ch.series[0].raw_dpts.len(), 1);
+    ch.title = "无前缀重存".into();
+    let rewritten = chart_write::chart_xml_for_test(&ch);
+    let doc = roxmltree::Document::parse(&rewritten)
+        .unwrap_or_else(|e| panic!("rewritten unprefixed+a14 chart XML must be valid: {e}\n{rewritten}"));
+    let dpt = doc
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "dPt")
+        .expect("dPt preserved");
+    assert_eq!(
+        dpt.tag_name().namespace(),
+        Some("http://schemas.openxmlformats.org/drawingml/2006/chart"),
+        "unprefixed <dPt> must stay in DrawingML Chart namespace, not empty namespace"
+    );
+    assert!(rewritten.contains("xmlns:a14="), "a14 namespace must be declared:\n{rewritten}");
+    let reparsed = parse_chart(&rewritten).expect("reparse rewritten chart");
+    assert_eq!(reparsed.series[0].point_colors, vec![(0, [0x11, 0x22, 0x33])]);
+    assert_eq!(reparsed.series[0].raw_dpts.len(), 1);
+
+    // 2) PivotTable preserved <conditionalFormats> with xr:uid + x14: must emit valid XML with xmlns:mc/xr/x14
+    let src = pivot_fixture("native-pivot-controls.xlsx");
+    let mut wb = xlsx::load(&src).expect("load fixture");
+    wb.pivots[0].preserved_cf_xml = Some(
+        r#"<conditionalFormats count="1"><conditionalFormat priority="1" xr:uid="{11111111-2222-3333-4444-555555555555}"><pivotAreas count="1"><pivotArea type="data" outline="0"/></pivotAreas></conditionalFormat></conditionalFormats>"#.into(),
+    );
+    wb.pivots[0].modified = true;
+
+    let out = temp_xlsx("pivot-xr-uid-roundtrip");
+    xlsx::save(&out, &wb).expect("save pivot with xr:uid conditionalFormats");
+    let pt_xml = read_zip_entry(&out, "xl/pivotTables/pivotTable1.xml");
+    assert!(pt_xml.contains("xmlns:xr="), "missing xmlns:xr:\n{pt_xml}");
+    assert!(pt_xml.contains("mc:Ignorable=\"xr\""), "missing mc:Ignorable=\"xr\":\n{pt_xml}");
+    let pt_doc = roxmltree::Document::parse(&pt_xml)
+        .unwrap_or_else(|e| panic!("pivotTable1.xml with xr:uid must be valid XML: {e}\n{pt_xml}"));
+    let cf_node = pt_doc
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "conditionalFormats")
+        .expect("conditionalFormats present");
+    assert_eq!(
+        cf_node.tag_name().namespace(),
+        Some("http://schemas.openxmlformats.org/spreadsheetml/2006/main")
+    );
+    let reloaded = xlsx::load(&out).expect("reload pivot with xr:uid");
+    assert!(
+        reloaded.pivots[0]
+            .preserved_cf_xml
+            .as_deref()
+            .is_some_and(|s| s.contains("11111111-2222-3333-4444-555555555555")),
+        "xr:uid in preserved conditionalFormats must survive reload"
+    );
+    let _ = std::fs::remove_file(&out);
+}
