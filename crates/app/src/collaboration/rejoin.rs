@@ -704,6 +704,19 @@ impl SheetApp {
                 self.set_status_warn("已拦截访客对受保护工作表超链接的修改并通知回滚");
                 true
             }
+            SheetMetaKind::AutoFilter { .. } if !prot.can(ProtOp::AutoFilter) => {
+                let cur_range = self
+                    .wb
+                    .sheets
+                    .get(sheet)
+                    .and_then(|sh| sh.filter.as_ref().map(|f| f.range));
+                self.send_ordered_sheet_meta(
+                    sheet,
+                    SheetMetaKind::AutoFilter { range: cur_range },
+                );
+                self.set_status_warn("已拦截访客对受保护工作表自动筛选的修改并通知回滚");
+                true
+            }
             _ => false,
         }
     }
@@ -726,15 +739,26 @@ impl SheetApp {
             sheetcore::sync::SheetMetaKind::SheetTab(sheetcore::sync::SheetTabSync::Visibility { .. })
         );
         self.apply_remote_sheet_meta(sheet, kind, snapshot, hosting, shared_cells_only);
-        if is_vis_change && self.wb.sheets.get(self.sheet_idx).is_some_and(|s| s.is_hidden()) {
-            if let Some(next) = self
-                .wb
-                .sheets
-                .iter()
-                .enumerate()
-                .position(|(k, s)| k != self.sheet_idx && !s.is_hidden())
-            {
-                self.load_sheet_view(next);
+        if is_vis_change {
+            let edit_on_hidden = self.editing.is_some()
+                && self
+                    .wb
+                    .sheets
+                    .get(self.editor.edit_sheet.unwrap_or(self.sheet_idx))
+                    .is_some_and(|s| s.is_hidden());
+            if edit_on_hidden {
+                self.cancel_edit();
+            }
+            if self.wb.sheets.get(self.sheet_idx).is_some_and(|s| s.is_hidden()) {
+                if let Some(next) = self
+                    .wb
+                    .sheets
+                    .iter()
+                    .enumerate()
+                    .position(|(k, s)| k != self.sheet_idx && !s.is_hidden())
+                {
+                    self.load_sheet_view(next);
+                }
             }
         }
     }
@@ -1072,16 +1096,14 @@ impl SheetApp {
                                 keys.push((op.sheet, op.row, op.col));
                                 to_send.push(op);
                             } else {
-                                let want_val = sheetcore::model::Value::from(&op.value);
+                                let want_cell = sheetcore::model::Cell {
+                                    value: sheetcore::model::Value::from(&op.value),
+                                    formula: op.formula.clone(),
+                                };
                                 let already_matches = self.wb.sheets[op.sheet]
                                     .authored_input(op.row, op.col)
-                                    .map(|cur| {
-                                        cur.value == want_val && cur.formula == op.formula
-                                    })
-                                    .unwrap_or_else(|| {
-                                        want_val == sheetcore::model::Value::Empty
-                                            && op.formula.is_none()
-                                    });
+                                    .map(|cur| cur.same_input(&want_cell))
+                                    .unwrap_or_else(|| want_cell.is_blank());
                                 if !already_matches {
                                     lww_lost_ops.push(op);
                                 }
@@ -1222,6 +1244,20 @@ impl SheetApp {
             self.doc.collab.rejoin_merge_outbox = keep;
             take
         };
+        // 按 (sheet, rect) 合并同一区域多次离线合并切换：保留最早改前态与最终目标态，跳过净无操作。
+        let mut coalesced_merges: std::collections::BTreeMap<
+            (usize, (u32, u32, u32, u32)),
+            (cell_shift::OutboxCoord, bool, bool),
+        > = std::collections::BTreeMap::new();
+        for entry in merge_entries {
+            if entry.sheet >= self.wb.sheets.len() {
+                continue;
+            }
+            coalesced_merges
+                .entry((entry.sheet, entry.rect))
+                .and_modify(|(_, _, last_on)| *last_on = entry.on)
+                .or_insert_with(|| (entry.coord.clone(), entry.before_present, entry.on));
+        }
         let mut simulated_merges: std::collections::HashMap<usize, Vec<(u32, u32, u32, u32)>> =
             std::collections::HashMap::new();
         let mut merge_items: Vec<(usize, (u32, u32, u32, u32), bool)> = Vec::new();
@@ -1232,16 +1268,13 @@ impl SheetApp {
             (u32, u32, u32, u32),
             bool,
         )> = Vec::new();
-        for entry in merge_entries {
-            let sh = entry.sheet;
-            if sh >= self.wb.sheets.len() {
+        for ((sh, rect), (entry_coord, before_present, on)) in coalesced_merges {
+            if sh >= self.wb.sheets.len() || before_present == on {
                 continue;
             }
             let merges = simulated_merges
                 .entry(sh)
                 .or_insert_with(|| self.wb.sheets[sh].merges.to_vec());
-            let rect = entry.rect;
-            let on = entry.on;
             let cur_present = merges.contains(&rect);
             if cur_present == on {
                 continue;
@@ -1254,7 +1287,7 @@ impl SheetApp {
                         && m.1 <= rect.3
                         && m.3 >= rect.1
                 });
-            if cur_present == entry.before_present && !overlaps_other {
+            if cur_present == before_present && !overlaps_other {
                 if on {
                     merges.push(rect);
                 } else {
@@ -1263,12 +1296,12 @@ impl SheetApp {
                 merge_items.push((sh, rect, on));
             } else {
                 merge_conflict_count += 1;
-                let room = if entry.coord.room_id.is_empty() {
+                let room = if entry_coord.room_id.is_empty() {
                     coord.room_id.clone()
                 } else {
-                    entry.coord.room_id
+                    entry_coord.room_id
                 };
-                merge_conflicts_to_archive.push((room, entry.coord.epoch, sh, rect, on));
+                merge_conflicts_to_archive.push((room, entry_coord.epoch, sh, rect, on));
             }
         }
         for (sh, rect, on) in merge_items {

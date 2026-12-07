@@ -4147,19 +4147,24 @@ impl SheetApp {
             if let Some((bi, ri)) = st.edit_target {
                 let stop_v = st.stop;
                 if self.mutate_cf("编辑条件格式规则", |cf| {
+                    if cf
+                        .blocks
+                        .get(bi)
+                        .and_then(|b| b.rules.get(ri))
+                        .is_none()
+                    {
+                        return false;
+                    }
                     if let Some(want) = dxf_spec {
                         let idx = ensure_cf_dxf(cf, want);
                         kind.remap_dxf(&[idx]);
                     }
-                    if let Some(blk) = cf.blocks.get_mut(bi) {
-                        blk.ranges = parsed_ranges;
-                        if let Some(rule) = blk.rules.get_mut(ri) {
-                            rule.kind = kind;
-                            rule.stop = stop_v;
-                            return true;
-                        }
-                    }
-                    false
+                    let blk = &mut cf.blocks[bi];
+                    blk.ranges = parsed_ranges;
+                    let rule = &mut blk.rules[ri];
+                    rule.kind = kind;
+                    rule.stop = stop_v;
+                    true
                 }) && self.net.is_none()
                 {
                     self.status = "已更新条件格式规则".into();

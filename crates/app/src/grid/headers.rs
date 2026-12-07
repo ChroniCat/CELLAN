@@ -1138,6 +1138,8 @@ impl SheetApp {
             return false;
         }
         let si = self.sheet_idx;
+        let was_shared_only = self.only_shared_cell_edits();
+        let delegated = self.is_delegated_collab_client();
         let sh = self.wb.sheet(si);
         let synced_before = !sh.layout_dirty || self.sheet_layout_is_synced(sh);
         let sh = self.wb.sheet_mut(si);
@@ -1161,6 +1163,7 @@ impl SheetApp {
             }
         }
         sh.layout_dirty = true;
+        let mut net_synced = false;
         if self.net.is_some() {
             let changes = diffs
                 .iter()
@@ -1172,6 +1175,7 @@ impl SheetApp {
                 SheetMetaKind::HiddenCols(changes)
             };
             let sent = self.send_ordered_sheet_meta(si, kind);
+            net_synced = sent;
             self.mark_sheet_layout_synced(si, sent && synced_before);
         }
         let mut edit = MetaEdit {
@@ -1191,6 +1195,9 @@ impl SheetApp {
             false,
             Vec::new(),
         );
+        if was_shared_only && delegated && net_synced {
+            self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
+        }
         true
     }
 

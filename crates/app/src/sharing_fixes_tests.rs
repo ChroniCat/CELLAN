@@ -1295,6 +1295,27 @@ fn collab_ux_fix_2a_live_cf_sync_format_painter_and_undo() {
     assert_eq!(host.wb.sheet(0).cf, guest.wb.sheet(0).cf);
     assert!(host.wb.sheet(0).cf.dxfs.contains(&green_dxf));
 
+    // 2b. Delegated host save receipt clears guest cf_dirty and prunes synced_cf
+    let shared_path = env.path("cf-delegated.xlsx");
+    guest.wb.path = Some(shared_path.clone());
+    guest.doc.collab.shared_client_source = Some((guest.doc_uid, shared_path));
+    assert!(guest.wb.sheet(0).cf_dirty);
+    assert!(!guest.doc.collab.synced_cf.is_empty());
+    assert!(
+        guest.host_receipt_covers_workbook(),
+        "delegated guest CF edits via ConditionalPastePatch must keep host_receipt_covers_workbook true"
+    );
+    let clock = guest.doc.collab.peer.as_ref().map(|p| p.clock).unwrap_or(0);
+    doc_io::save::receive_host_save(&mut guest, clock);
+    assert!(
+        !guest.wb.sheet(0).cf_dirty,
+        "delegated host save receipt must clear synced cf_dirty"
+    );
+    assert!(
+        guest.doc.collab.synced_cf.is_empty(),
+        "delegated host save receipt must prune synced_cf"
+    );
+
     // 3. Guest Format Painter copies A1 CF onto C1 -> syncs live to host
     let ctx = egui::Context::default();
     guest.sel = (0, 0);
@@ -1406,8 +1427,10 @@ fn collab_ux_fix_3_outline_visibility_hyperlinks_and_unsynced_guards() {
     let mut wb = book(1.0);
     {
         let sh = wb.sheet_mut(0);
-        sh.row_levels.insert(1, 1);
-        sh.row_levels.insert(2, 1);
+        // Nested outline groups (rows 1..=3 level 1, rows 1..=2 level 2) exercise deduplication in toggle_detail
+        sh.row_levels.insert(1, 2);
+        sh.row_levels.insert(2, 2);
+        sh.row_levels.insert(3, 1);
         sh.hyperlinks.insert(
             (0, 0),
             sheetcore::hyperlinks::Hyperlink {
@@ -1423,6 +1446,13 @@ fn collab_ux_fix_3_outline_visibility_hyperlinks_and_unsynced_guards() {
     }
     let (mut host, mut guest) = collab_ux_fix_connect_pair(&env, wb, false);
     let ctx = egui::Context::default();
+    let shared_path = env.path("outline-delegated.xlsx");
+    guest.wb.path = Some(shared_path.clone());
+    guest.doc.collab.shared_client_source = Some((guest.doc_uid, shared_path));
+    guest.wb.sheet_mut(0).hyperlinks_dirty = false;
+    guest.wb.sheet_mut(0).textboxes_dirty = false;
+    guest.wb.dirty = false;
+    assert!(guest.host_receipt_covers_workbook());
 
     // 1. Guest can collapse & expand outline visibility and it syncs live via HiddenRows
     guest.set_outline_level(true, 1);
@@ -1440,6 +1470,10 @@ fn collab_ux_fix_3_outline_visibility_hyperlinks_and_unsynced_guards() {
         6000,
         "guest toggle_detail expand syncs to host",
         |p| !p[0].wb.sheet(0).hidden_rows_user.contains(&1) && !p[0].wb.sheet(0).hidden_rows_user.contains(&2),
+    );
+    assert!(
+        guest.host_receipt_covers_workbook(),
+        "toggle_detail must mark layout synced so guest host_receipt_covers_workbook stays true"
     );
 
     // 2. Guest can clear_hyperlinks_in_sel and it syncs live to host
@@ -1461,10 +1495,34 @@ fn collab_ux_fix_3_outline_visibility_hyperlinks_and_unsynced_guards() {
     assert!(!guest.wb.sheet(0).row_levels.contains_key(&5));
     assert!(guest.status.contains("访客"), "{}", guest.status);
 
+    // Simulate a pre-existing textbox loaded from the shared file on disk (textboxes are not synced in snapshot overlay)
+    if guest.wb.sheet(0).textboxes.is_empty() {
+        guest.wb.sheet_mut(0).textboxes.push(sheetcore::textbox::TextBox {
+            text: "备注框".into(),
+            ..Default::default()
+        });
+    }
     let tb_before = guest.wb.sheet(0).textboxes.len();
+    guest.tb_open_edit(0);
+    assert!(guest.dialogs.collab_chart_app.tb_dlg.is_none());
+    assert!(guest.status.contains("访客"), "{}", guest.status);
+    let mut edited_tb = guest.wb.sheet(0).textboxes[0].clone();
+    edited_tb.text = "未授权修改".into();
+    guest.tb_commit(0, edited_tb.clone());
+    assert_eq!(guest.wb.sheet(0).textboxes[0].text, "备注框");
+    assert!(guest.status.contains("访客"), "{}", guest.status);
+    let tb_rects = vec![(0usize, (0.0, 0.0, 100.0, 60.0))];
+    let tbs_snap = guest.wb.sheet(0).textboxes.clone();
+    assert!(guest.tb_drag_begin(egui::pos2(50.0, 30.0), &tb_rects, &tbs_snap).is_none());
     guest.tb_delete(0);
     assert_eq!(guest.wb.sheet(0).textboxes.len(), tb_before);
     assert!(guest.status.contains("访客"), "{}", guest.status);
+
+    // Host tb_commit succeeds locally and emits StatusLevel::Warn
+    host.tb_commit(0, edited_tb);
+    assert_eq!(host.wb.sheet(0).textboxes[0].text, "未授权修改");
+    assert_eq!(host.app.status_level, crate::app_state::StatusLevel::Warn);
+    assert!(host.status.contains("暂不同步"), "{}", host.status);
 
     guest.sel = (4, 0);
     guest.sel_end = (4, 0);
@@ -1521,7 +1579,13 @@ fn collab_ux_fix_3_host_sheet_visibility_sync_and_guest_tab_switch() {
     guest.hide_current_sheet();
     assert!(!guest.wb.sheets[0].is_hidden());
 
-    // Host hides Sheet1 -> switches locally to Sheet2 AND broadcasts Visibility -> guest hides Sheet1 and switches to Sheet2
+    // Guest is actively editing on Sheet1 when host hides Sheet1 -> edit must be cancelled and tab switched to Sheet2
+    guest.sel = (0, 0);
+    guest.sel_end = (0, 0);
+    guest.begin_edit(Some("未提交草稿".into()));
+    assert!(guest.editing.is_some());
+
+    // Host hides Sheet1 -> switches locally to Sheet2 AND broadcasts Visibility -> guest cancels edit, hides Sheet1, switches to Sheet2
     host.hide_current_sheet();
     assert!(host.wb.sheets[0].is_hidden());
     assert_eq!(host.sheet_idx, 1);
@@ -1530,6 +1594,15 @@ fn collab_ux_fix_3_host_sheet_visibility_sync_and_guest_tab_switch() {
         6000,
         "host sheet hide syncs to guest and switches guest tab",
         |p| p[1].wb.sheets[0].is_hidden() && p[1].sheet_idx == 1,
+    );
+    assert!(
+        guest.editing.is_none(),
+        "hiding active sheet must cancel active cell edit"
+    );
+    guest.cancel_edit();
+    assert_eq!(
+        guest.sheet_idx, 1,
+        "subsequent cancel_edit must not jump guest back to hidden sheet"
     );
 
     guest.leave_session();
@@ -1677,6 +1750,131 @@ fn collab_ux_fix_6a_6b_rejoin_lww_lost_and_style_merge_cas() {
 }
 
 #[test]
+fn collab_ux_fix_6b_delta_sync_reconnect_replays_styles_merges_and_coalesces_noop() {
+    let env = crate::test_env::TestEnv::new("collab-ux-fix-6b-delta-sync");
+    let wb = book(10.0);
+    let (mut host, mut guest) = collab_ux_fix_connect_pair(&env, wb, false);
+    let green = [0, 200, 0];
+    let red = [200, 0, 0];
+
+    // Perform >= 1 live op BEFORE disconnect so guest advances resume_watermark >= 1 (triggers delta sync on reconnect!)
+    host.sel = (2, 0);
+    host.sel_end = (2, 0);
+    host.begin_edit(Some("=1+2".into()));
+    assert!(host.commit_edit(None));
+    host.drain_collab_outbox_all();
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "live formula op advances guest watermark before disconnect",
+        |p| {
+            p[1].wb.sheet(0).formula_of(2, 0) == Some("=1+2")
+                && p[1].wb.sheet(0).value(2, 0) == Value::Number(3.0)
+                && p[0]
+                    .net
+                    .as_ref()
+                    .and_then(|n| n.current_watermark_cursor())
+                    .is_some_and(|(seq, _)| seq >= 1)
+        },
+    );
+
+    // Disconnect guest cleanly
+    guest.net.as_ref().unwrap().disconnect_socket_for_test();
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "guest enters room_lost after delta watermark",
+        |p| p[1].doc.collab.room_lost,
+    );
+
+    // Offline guest edits:
+    // 1. Unconflicted style on B1 -> MUST replay & broadcast to host (not skipped by delta-retained local style!)
+    guest.sel = (0, 1);
+    guest.sel_end = (0, 1);
+    assert!(guest.apply_style_xy(move |st, _, _| st.fill = Some(green)));
+    // 2. Conflicted style on C1 -> host sets red -> MUST skip & archive
+    guest.sel = (0, 2);
+    guest.sel_end = (0, 2);
+    assert!(guest.apply_style_xy(move |st, _, _| st.fill = Some(green)));
+    // 3. Unconflicted merge F1:G1 -> MUST replay & broadcast to host
+    guest.sel = (0, 5);
+    guest.sel_end = (0, 6);
+    guest.toggle_merge(true);
+    // 4. Overlapping merge D1:E1 -> host merges D1:D2 -> MUST skip & archive without leaving overlapping merges
+    guest.sel = (0, 3);
+    guest.sel_end = (0, 4);
+    guest.toggle_merge(true);
+    // 5. Net no-op merge toggle on H1:I1 (merge then unmerge offline) -> host merges H1:I1 -> MUST NOT undo host's merge!
+    guest.sel = (0, 7);
+    guest.sel_end = (0, 8);
+    guest.toggle_merge(true);
+    guest.toggle_merge(false);
+    // 6. Stale-value formula op matching host's already-evaluated "=1+2" at (2, 0) -> MUST NOT falsely archive as LWW conflict!
+    let my_site = guest.doc.collab.peer.as_ref().unwrap().site;
+    guest.doc.collab.rejoin_outbox = Some((
+        guest.doc_uid,
+        vec![sheetcore::sync::Op {
+            sheet: 0,
+            row: 2,
+            col: 0,
+            value: sheetcore::sync::ValueWire::Empty,
+            formula: Some("=1+2".into()),
+            ts: 2,
+            site: my_site,
+        }],
+    ));
+
+    // Concurrent host edits while guest is offline
+    host.sel = (0, 2);
+    host.sel_end = (0, 2);
+    assert!(host.apply_style_xy(move |st, _, _| st.fill = Some(red)));
+    host.sel = (0, 3);
+    host.sel_end = (1, 3);
+    host.toggle_merge(true);
+    host.sel = (0, 7);
+    host.sel_end = (0, 8);
+    host.toggle_merge(true);
+    host.drain_collab_outbox_all();
+
+    // Wait for guest delta -> full resync -> clean replay!
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        12000,
+        "guest reconnects via full resync and converges styles & merges",
+        |p| {
+            p[1].doc.collab.joined_doc
+                && !p[1].doc.collab.in_snapshot
+                && !p[1].doc.collab.room_lost
+                && p[0].wb.styles.get(p[0].wb.sheet(0).style_of(0, 1)).fill == Some(green)
+                && p[0].wb.sheet(0).merges.contains(&(0, 5, 0, 6))
+                && p[1].wb.sheet(0).merges.contains(&(0, 7, 0, 8))
+        },
+    );
+
+    for peer_app in [&host, &guest] {
+        let sh = peer_app.wb.sheet(0);
+        assert_eq!(peer_app.wb.styles.get(sh.style_of(0, 1)).fill, Some(green));
+        assert_eq!(peer_app.wb.styles.get(sh.style_of(0, 2)).fill, Some(red));
+        assert!(sh.merges.contains(&(0, 5, 0, 6)), "unconflicted offline merge must converge");
+        assert!(sh.merges.contains(&(0, 3, 1, 3)), "host merge D1:D2 must survive");
+        assert!(!sh.merges.contains(&(0, 3, 0, 4)), "conflicting overlapping merge D1:E1 must be cleared");
+        assert!(sh.merges.contains(&(0, 7, 0, 8)), "guest net no-op merge toggle must not undo host merge H1:I1");
+    }
+    let drafts = &guest.doc.collab.cancelled_offline_drafts;
+    assert_eq!(
+        drafts.len(),
+        2,
+        "only C1 style and D1:E1 merge should be archived (no false conflict on formula or no-op merge): {drafts:?}"
+    );
+    assert!(drafts.iter().any(|d| d.row == 0 && d.col == 2 && d.style_changed));
+    assert!(drafts.iter().any(|d| d.merge_rect == Some((0, 3, 0, 4))));
+    assert_eq!(guest.app.status_level, crate::app_state::StatusLevel::Warn);
+
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
 fn collab_ux_fix_6c_sheet_protection_dialog_structural_and_meta_enforcement() {
     use sheetcore::protection::{ProtPerms, SheetProtection};
     use sheetcore::sync::SheetMetaKind;
@@ -1738,6 +1936,7 @@ fn collab_ux_fix_6c_sheet_protection_dialog_structural_and_meta_enforcement() {
                 ..Default::default()
             },
         );
+        gsh.filter = Some(sheetcore::sort_filter::Filter::new(0, 0, 2, 2));
     }
     let gnet = guest.net.as_ref().unwrap();
     assert!(gnet.broadcast_sheet_meta(0, SheetMetaKind::ColWidths(vec![(0, 222.0)])));
@@ -1757,6 +1956,10 @@ fn collab_ux_fix_6c_sheet_protection_dialog_structural_and_meta_enforcement() {
             tooltip: String::new(),
         }
     ));
+    assert!(gnet.broadcast_sheet_meta(
+        0,
+        SheetMetaKind::AutoFilter { range: Some((0, 0, 2, 2)) }
+    ));
 
     review_183_poll_until(
         &mut [&mut host, &mut guest],
@@ -1770,6 +1973,7 @@ fn collab_ux_fix_6c_sheet_protection_dialog_structural_and_meta_enforcement() {
                 && !gsh.hidden_rows_user.contains(&2)
                 && !gsh.notes.contains_key(&sheetcore::CellRef::new(0, 0))
                 && !gsh.hyperlinks.contains_key(&(0, 0))
+                && gsh.filter.is_none()
         },
     );
     let hsh = host.wb.sheet(0);
@@ -1779,6 +1983,7 @@ fn collab_ux_fix_6c_sheet_protection_dialog_structural_and_meta_enforcement() {
     assert!(!hsh.hidden_rows_user.contains(&2));
     assert!(!hsh.notes.contains_key(&sheetcore::CellRef::new(0, 0)));
     assert!(!hsh.hyperlinks.contains_key(&(0, 0)));
+    assert!(hsh.filter.is_none());
     assert_eq!(host.app.status_level, crate::app_state::StatusLevel::Warn);
 
     guest.leave_session();

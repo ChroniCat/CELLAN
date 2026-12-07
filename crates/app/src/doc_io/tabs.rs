@@ -1344,6 +1344,10 @@ pub(crate) fn force_close_tab<H: DocIoHost>(host: &mut H, mut idx: usize) {
             .retain(|&(doc, _), _| doc != closing_uid);
         c.doc
             .collab
+            .synced_cf
+            .retain(|&(doc, _), _| doc != closing_uid);
+        c.doc
+            .collab
             .synced_record_metadata
             .retain(|&(doc, _), _| doc != closing_uid);
         c.doc

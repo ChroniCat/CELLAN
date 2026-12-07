@@ -1958,24 +1958,36 @@ pub(crate) fn toggle_detail(host: &mut impl StructuralOpsHost, hide: bool) {
             .copied()
             .filter(|(a, b, _)| !(*b < c1 || *a > c2))
             .collect();
-        let ctx = host.ctx_mut();
-        if groups.is_empty() {
-            *ctx.status = "选区不在任何列分级区域里".into();
-            return;
-        }
-        let si = *ctx.sheet_idx;
-        let changes: Vec<(u32, bool)> = {
+        let (si, changes, layout_clean) = {
+            let ctx = host.ctx_mut();
+            if groups.is_empty() {
+                *ctx.status = "选区不在任何列分级区域里".into();
+                return;
+            }
+            let si = *ctx.sheet_idx;
             let sh = ctx.wb.sheet(si);
+            let mut seen = std::collections::BTreeSet::new();
             let mut out = Vec::new();
             for &(a, b, _lv) in &groups {
                 for c in a..=b {
-                    if sh.hidden_cols.contains(&c) != hide {
+                    if seen.insert(c) && sh.hidden_cols.contains(&c) != hide {
                         out.push((c, hide));
                     }
                 }
             }
-            out
+            if ctx.net.is_some() && out.len() > 100_000 {
+                *ctx.status = "协作模式下单次最多更改 100,000 项，请分组收展".into();
+                return;
+            }
+            (si, out, !sh.layout_dirty)
         };
+        let was_shared_only = host.only_shared_cell_edits();
+        let delegated = host.is_delegated_collab_client();
+        let layout_ok_before = layout_clean || {
+            let sh = host.ctx_mut().wb.sheet(si).clone();
+            host.sheet_layout_is_synced(&sh)
+        };
+        let ctx = host.ctx_mut();
         {
             let sh = ctx.wb.sheet_mut(*ctx.sheet_idx);
             for (a, b, _lv) in groups {
@@ -1989,23 +2001,31 @@ pub(crate) fn toggle_detail(host: &mut impl StructuralOpsHost, hide: bool) {
             }
             sh.layout_dirty = true;
         }
-        if !changes.is_empty() {
-            if let Some(net) = ctx.net {
+        let net_synced = ctx.net.map(|net| {
+            if changes.is_empty() {
+                true
+            } else {
                 ctx.collab.send_ordered_sheet_meta(
                     ctx.doc_uid,
                     net,
                     si,
                     SheetMetaKind::HiddenCols(changes),
-                );
+                )
             }
-        }
+        });
         ctx.wb.dirty = true;
         *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+        if was_shared_only && delegated && net_synced == Some(true) {
+            ctx.collab.shared_cell_generation = Some((ctx.doc_uid, *ctx.doc_gen));
+        }
         *ctx.status = if hide {
             "已隐藏列的明细".to_string()
         } else {
             "已显示列的明细".to_string()
         };
+        if let Some(synced) = net_synced {
+            host.mark_sheet_layout_synced(si, synced && layout_ok_before);
+        }
         return;
     }
     if host.prot_denied(ProtOp::FormatRows, "分级显示") {
@@ -2018,24 +2038,36 @@ pub(crate) fn toggle_detail(host: &mut impl StructuralOpsHost, hide: bool) {
         .copied()
         .filter(|(a, b, _)| !(*b < r1 || *a > r2))
         .collect();
-    let ctx = host.ctx_mut();
-    if groups.is_empty() {
-        *ctx.status = "选区不在任何分级区域里".into();
-        return;
-    }
-    let si = *ctx.sheet_idx;
-    let changes: Vec<(u32, bool)> = {
+    let (si, changes, layout_clean) = {
+        let ctx = host.ctx_mut();
+        if groups.is_empty() {
+            *ctx.status = "选区不在任何分级区域里".into();
+            return;
+        }
+        let si = *ctx.sheet_idx;
         let sh = ctx.wb.sheet(si);
+        let mut seen = std::collections::BTreeSet::new();
         let mut out = Vec::new();
         for &(a, b, _lv) in &groups {
             for r in a..=b {
-                if sh.hidden_rows_user.contains(&r) != hide {
+                if seen.insert(r) && sh.hidden_rows_user.contains(&r) != hide {
                     out.push((r, hide));
                 }
             }
         }
-        out
+        if ctx.net.is_some() && out.len() > 100_000 {
+            *ctx.status = "协作模式下单次最多更改 100,000 项，请分组收展".into();
+            return;
+        }
+        (si, out, !sh.layout_dirty)
     };
+    let was_shared_only = host.only_shared_cell_edits();
+    let delegated = host.is_delegated_collab_client();
+    let layout_ok_before = layout_clean || {
+        let sh = host.ctx_mut().wb.sheet(si).clone();
+        host.sheet_layout_is_synced(&sh)
+    };
+    let ctx = host.ctx_mut();
     {
         let sh = ctx.wb.sheet_mut(*ctx.sheet_idx);
         for (a, b, _lv) in groups {
@@ -2049,23 +2081,31 @@ pub(crate) fn toggle_detail(host: &mut impl StructuralOpsHost, hide: bool) {
         }
         sh.layout_dirty = true;
     }
-    if !changes.is_empty() {
-        if let Some(net) = ctx.net {
+    let net_synced = ctx.net.map(|net| {
+        if changes.is_empty() {
+            true
+        } else {
             ctx.collab.send_ordered_sheet_meta(
                 ctx.doc_uid,
                 net,
                 si,
                 SheetMetaKind::HiddenRows(changes),
-            );
+            )
         }
-    }
+    });
     ctx.wb.dirty = true;
     *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
+    if was_shared_only && delegated && net_synced == Some(true) {
+        ctx.collab.shared_cell_generation = Some((ctx.doc_uid, *ctx.doc_gen));
+    }
     *ctx.status = if hide {
         "已隐藏明细".to_string()
     } else {
         "已显示明细".to_string()
     };
+    if let Some(synced) = net_synced {
+        host.mark_sheet_layout_synced(si, synced && layout_ok_before);
+    }
 }
 
 // ============================================================================

@@ -1259,6 +1259,7 @@ impl SheetApp {
                     if self.doc.collab.snapshot_is_delta && self.has_doc_rejoin_pivot_outbox() {
                         // Offline pivot edits (including potential sheet insertions) must replay
                         // against a fresh full authoritative snapshot rather than an un-reconciled delta.
+                        self.doc.collab.room_lost = true;
                         self.resync_room_cell_shift();
                         continue;
                     }
@@ -1269,13 +1270,28 @@ impl SheetApp {
                             .pending_cancelled_edits
                             .saturating_add(stale_discarded);
                     }
+                    let has_doc_rejoin_style_or_merge = self
+                        .doc
+                        .collab
+                        .rejoin_style_outbox
+                        .iter()
+                        .any(|e| e.doc_uid == self.doc_uid)
+                        || self
+                            .doc
+                            .collab
+                            .rejoin_merge_outbox
+                            .iter()
+                            .any(|e| e.doc_uid == self.doc_uid);
                     let needs_delta_resync = self.doc.collab.snapshot_is_delta
-                        && (stale_discarded > 0 || self.doc.collab.shift_intro.needs_delta_resync_for_stale);
+                        && (stale_discarded > 0
+                            || self.doc.collab.shift_intro.needs_delta_resync_for_stale
+                            || has_doc_rejoin_style_or_merge);
                     if needs_delta_resync {
                         // Delta snapshots do not overwrite optimistic local writes at untouched
-                        // coordinates. Force a full authoritative resync before replaying any
-                        // remaining valid outbox edits.
+                        // coordinates (or local offline styles/merges). Force a full authoritative
+                        // resync before replaying any remaining valid outbox edits.
                         self.doc.collab.shift_intro.needs_delta_resync_for_stale = false;
+                        self.doc.collab.room_lost = true;
                         self.resync_room_cell_shift();
                         continue;
                     }
