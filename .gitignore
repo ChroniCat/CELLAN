@@ -43,7 +43,6 @@
 !crates/core/tests/data/real_macro.xlsm
 !crates/core/tests/fixtures/real_excel.xls
 !crates/core/tests/fixtures/c11_external_3d.xlsx
-!crates/core/tests/fixtures/c114_ext_book2.xlsx
 !crates/core/tests/fixtures/qa01/*.xlsx
 !crates/core/tests/fixtures/qa02/*.xlsx
 !crates/core/tests/fixtures/qa02_cf_dv/*.xlsx
@@ -65,8 +64,7 @@ Thumbs.db
 desktop.ini
 __pycache__/
 *.pyc
-!crates/core/tests/fixtures/c16/*.xlsx
 !crates/core/tests/fixtures/c19/*.xlsx
 
-# 粗体原始字面由可变字体实例化生成，不入库；只提交 subset/*-Bold.subset.ttf
-/assets/fonts/*-Bold.ttf
+# 原始未裁剪字库不入库（按需下载后由 scripts/subset_fonts.py 生成）；只提交 subset/*.subset.ttf
+/assets/fonts/*.ttf

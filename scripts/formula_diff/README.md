@@ -4,7 +4,7 @@ Industrial-grade, reproducible 3-Way formula differential testing suite comparin
 
 ## Architecture & Components
 
-All scripts live in `scripts/formula_diff/` and write runtime artifacts exclusively under `work/formula_diff/` (ignored by `.gitignore`). Source acceptance files in `D:\CELLAN-acceptance` are strictly **read-only**.
+All scripts live in `scripts/formula_diff/` and write runtime artifacts exclusively under `work/formula_diff/` (ignored by `.gitignore`). Source acceptance files in the external `--acceptance-dir` (default `D:\CELLAN-acceptance`) are strictly **read-only**.
 
 | File | Role |
 |---|---|
@@ -21,7 +21,7 @@ All scripts live in `scripts/formula_diff/` and write runtime artifacts exclusiv
 
 ## Quick Start (Windows PowerShell 5.1)
 
-Run from the worktree root (`F:\finance-native-sheets-ready\.worktrees\formula-diff-testing`):
+Run from the repository root:
 
 ```powershell
 # Full 5-pipeline end-to-end run (auto-builds release formula_diff.exe)

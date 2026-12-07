@@ -10,7 +10,7 @@
   - `crates/core`（包名 `sheetcore`）：表格核心引擎、公式计算、OOXML/BIFF8 读写、局域网协同协议（`sync.rs`）。
   - `crates/app`（包名 `app`，产物 `CELLAN.exe`）：Windows GPU 原生界面（`wgpu` + `glow`）、局域网实时协作（`net.rs`）、内网签名自更新（`update.rs`）、内置 AI 助手（`ai_agent.rs`）。
 - **工具链位置（重要）**：
-  - 本仓库使用 **Windows 原生 MSVC Rust 工具链**（位于 Windows 侧 `%USERPROFILE%\.cargo\bin\cargo.exe`，仓库 Windows 路径为 `F:\finance-native-sheets-ready`，WSL 挂载路径为 `/mnt/f/finance-native-sheets-ready`）。
+  - 本仓库使用 **Windows 原生 MSVC Rust 工具链**（位于 Windows 侧 `%USERPROFILE%\.cargo\bin\cargo.exe`）。
   - **若当前 Agent 运行在 WSL / Linux Bash 环境**：必须通过 `powershell.exe` 调用 Windows 侧的 `cargo` 与脚本，并始终附带 `-NoProfile -NonInteractive -InputFormat None` 及 `< /dev/null` 防止标准输入挂起。
   - 优先追加 `--offline` 使用本地依赖缓存构建与测试。
   - **目录收敛约束**：所有开发、测试与发布 worktree 统一创建在本仓库根目录的 `.worktrees/` 下（已在 `.gitignore` 中忽略），**严禁**在仓库外部（如 `../LANCell-*` 或 `F:\` 等盘符根目录）散落临时目录。常规开发测试如需跨 worktree 复用编译缓存可按需设置 `CARGO_TARGET_DIR`；正式发版由 `scripts/publish.ps1` 自动使用发布 worktree 自身的 `target`。
