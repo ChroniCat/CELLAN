@@ -86,21 +86,21 @@ impl AppTheme {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Light => "浅色",
-            Self::EyeCare => "护眼豆沙绿",
-            Self::Dark => "深色夜间",
-            Self::HighContrast => "高对比度",
-            Self::System => "跟随系统",
+            Self::Light => crate::i18n::pick("浅色", "Light"),
+            Self::EyeCare => crate::i18n::pick("护眼豆沙绿", "EyeCare"),
+            Self::Dark => crate::i18n::pick("深色夜间", "Dark"),
+            Self::HighContrast => crate::i18n::pick("高对比度", "High Contrast"),
+            Self::System => crate::i18n::pick("跟随系统", "Follow System"),
         }
     }
 
     pub fn short_label(self) -> &'static str {
         match self {
-            Self::Light => "浅色",
-            Self::EyeCare => "护眼",
-            Self::Dark => "深色",
-            Self::HighContrast => "高对比",
-            Self::System => "跟随系统",
+            Self::Light => crate::i18n::pick("浅色", "Light"),
+            Self::EyeCare => crate::i18n::pick("护眼", "EyeCare"),
+            Self::Dark => crate::i18n::pick("深色", "Dark"),
+            Self::HighContrast => crate::i18n::pick("高对比", "High Contrast"),
+            Self::System => crate::i18n::pick("跟随系统", "System"),
         }
     }
 

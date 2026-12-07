@@ -38,16 +38,20 @@ pub fn entries(app: &SheetApp) -> Vec<Entry> {
     let mut out = Vec::new();
     // 先遍历主功能区可见页签（开始/插入/页面布局/公式/数据/审阅/视图/帮助），再遍历 TabFile 与上下文页签
     for tab in app.chrome.ribbon.tabs.iter().filter(|t| t.id != "TabFile") {
+        let t_lbl = crate::i18n::tr_ribbon_label(&tab.id, &tab.label, false);
         for g in &tab.groups {
+            let g_lbl = crate::i18n::tr_ribbon_label(&g.id, &g.label, false);
             for n in &g.children {
-                walk(app, n, &tab.label, &g.label, &mut out);
+                walk(app, n, t_lbl, g_lbl, &mut out);
             }
         }
     }
     for tab in app.chrome.ribbon.tabs.iter().filter(|t| t.id == "TabFile") {
+        let t_lbl = crate::i18n::tr_ribbon_label(&tab.id, &tab.label, false);
         for g in &tab.groups {
+            let g_lbl = crate::i18n::tr_ribbon_label(&g.id, &g.label, false);
             for n in &g.children {
-                walk(app, n, &tab.label, &g.label, &mut out);
+                walk(app, n, t_lbl, g_lbl, &mut out);
             }
         }
     }
@@ -62,9 +66,11 @@ pub fn entries(app: &SheetApp) -> Vec<Entry> {
         if !active {
             continue;
         }
+        let t_lbl = crate::i18n::tr_ribbon_label(&ctx_tab.tab.id, &ctx_tab.tab.label, false);
         for g in &ctx_tab.tab.groups {
+            let g_lbl = crate::i18n::tr_ribbon_label(&g.id, &g.label, false);
             for n in &g.children {
-                walk(app, n, &ctx_tab.tab.label, &g.label, &mut out);
+                walk(app, n, t_lbl, g_lbl, &mut out);
             }
         }
     }
@@ -146,13 +152,15 @@ fn push(app: &SheetApp, c: &crate::ribbon::Ctl, tab: &str, group: &str, out: &mu
     if !st.visible {
         return;
     }
-    let label = st
-        .label
-        .clone()
-        .or_else(|| c.label.clone())
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| c.screentip.as_deref().map(fallback_label_from_tip))
-        .unwrap_or_default();
+    let label = if let Some(l) = st.label.as_deref().filter(|s| !s.trim().is_empty()) {
+        crate::i18n::tr_dynamic_label(l)
+    } else if let Some(l) = c.label.as_deref().filter(|s| !s.trim().is_empty()) {
+        crate::i18n::tr_ribbon_label(&c.id, l, false).replace('\n', " ")
+    } else if let Some(t) = c.screentip.as_deref() {
+        fallback_label_from_tip(crate::i18n::tr_ribbon_tip(t))
+    } else {
+        String::new()
+    };
     if label.trim().is_empty() {
         return;
     }

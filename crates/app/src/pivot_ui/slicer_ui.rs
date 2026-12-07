@@ -88,13 +88,18 @@ fn build_timeline_buckets(
     dates: &[((i32, u32, u32), &String)],
     level: u8,
 ) -> Vec<TimelineBucket> {
+    let en = crate::i18n::is_en();
+    const EN_MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
     let mut map: BTreeMap<(i32, u32, u32), (String, String, String, String, Vec<String>)> =
         BTreeMap::new();
     for &((y, m, d), key) in dates {
+        let yr_grp = if en { format!("{y} ") } else { format!("{y}年") };
         let (bk, label, grp, lo, hi) = match level {
             0 => (
                 (y, 0, 0),
-                format!("{y}年"),
+                if en { format!("{y}") } else { format!("{y}年") },
                 String::new(),
                 format!("{y:04}-01-01"),
                 format!("{y:04}-12-31"),
@@ -110,7 +115,7 @@ fn build_timeline_buckets(
                 (
                     (y, q, 0),
                     format!("Q{q}"),
-                    format!("{y}年"),
+                    yr_grp,
                     format!("{y:04}-{sm:02}-01"),
                     format!("{y:04}-{em:02}-{ed:02}"),
                 )
@@ -118,7 +123,7 @@ fn build_timeline_buckets(
             3 => (
                 (y, m, d),
                 format!("{m}/{d}"),
-                format!("{y}年"),
+                yr_grp,
                 format!("{y:04}-{m:02}-{d:02}"),
                 format!("{y:04}-{m:02}-{d:02}"),
             ),
@@ -135,10 +140,19 @@ fn build_timeline_buckets(
                     }
                     _ => 30,
                 };
+                let m_lbl = if en {
+                    EN_MONTHS
+                        .get((m.saturating_sub(1)) as usize)
+                        .copied()
+                        .unwrap_or("?")
+                        .to_string()
+                } else {
+                    format!("{m}月")
+                };
                 (
                     (y, m, 0),
-                    format!("{m}月"),
-                    format!("{y}年"),
+                    m_lbl,
+                    yr_grp,
                     format!("{y:04}-{m:02}-01"),
                     format!("{y:04}-{m:02}-{ed:02}"),
                 )
@@ -341,9 +355,9 @@ impl SheetApp {
         let mut open_connections = false;
 
         let win_title = if dlg.timeline {
-            "日程表设置"
+            crate::i18n::pick("日程表设置", "Timeline Settings")
         } else {
-            "切片器设置"
+            crate::i18n::pick("切片器设置", "Slicer Settings")
         };
         ui_kit::window(ctx, win_title, 380.0)
             .collapsible(false)
@@ -354,14 +368,14 @@ impl SheetApp {
                     .num_columns(2)
                     .spacing([10.0, 6.0])
                     .show(ui, |ui| {
-                        ui.label("标题：");
+                        ui.label(crate::i18n::pick("标题：", "Caption:"));
                         ui.add(
                             egui::TextEdit::singleline(&mut dlg.title).desired_width(220.0),
                         );
                         ui.end_row();
 
                         if !dlg.timeline {
-                            ui.label("按钮列数：");
+                            ui.label(crate::i18n::pick("按钮列数：", "Columns:"));
                             let mut c = dlg.columns.max(1) as u32;
                             if ui.add(egui::DragValue::new(&mut c).range(1..=6)).changed() {
                                 dlg.columns = c as u8;
@@ -369,7 +383,7 @@ impl SheetApp {
                             ui.end_row();
                         }
 
-                        ui.label("样式配色：");
+                        ui.label(crate::i18n::pick("样式配色：", "Style:"));
                         let pal = theme::palette();
                         ui.horizontal_wrapped(|ui| {
                             for (i, name) in SLICER_STYLE_NAMES.iter().enumerate() {
@@ -383,7 +397,7 @@ impl SheetApp {
                                     Color32::WHITE
                                 };
                                 let btn = egui::Button::new(
-                                    egui::RichText::new(*name)
+                                    egui::RichText::new(crate::i18n::tr(name))
                                         .size(11.0)
                                         .color(if selected { sel_fg } else { acc }),
                                 )
@@ -399,13 +413,24 @@ impl SheetApp {
                     });
 
                 ui.add_space(6.0);
-                if ui_kit::secondary_button(ui, "报表连接…（绑定多张同源透视表）").clicked()
+                if ui_kit::secondary_button(
+                    ui,
+                    crate::i18n::pick(
+                        "报表连接…（绑定多张同源透视表）",
+                        "Report Connections… (Link Multiple PivotTables)",
+                    ),
+                )
+                .clicked()
                 {
                     open_connections = true;
                 }
 
-                let (ok_clicked, cancel_clicked) =
-                    ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
+                    ui,
+                    crate::i18n::pick("确定", "OK"),
+                    true,
+                    crate::i18n::pick("取消", "Cancel"),
+                );
                 if ok_clicked {
                     apply = true;
                 }
@@ -479,12 +504,20 @@ impl SheetApp {
         let mut apply = false;
         let mut close_now = false;
 
-        ui_kit::window(ctx, &format!("报表连接（{}）", dlg.slicer_title), 420.0)
+        let rc_title = if crate::i18n::is_en() {
+            format!("Report Connections ({})", dlg.slicer_title)
+        } else {
+            format!("报表连接（{}）", dlg.slicer_title)
+        };
+        ui_kit::window(ctx, &rc_title, 420.0)
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
             .show(ctx, |ui| {
-                ui.label("勾选要由该切片器/日程表联动筛选的同源数据透视表：");
+                ui.label(crate::i18n::pick(
+                    "勾选要由该切片器/日程表联动筛选的同源数据透视表：",
+                    "Select PivotTables with the same data source to connect:",
+                ));
                 ui.add_space(6.0);
                 ui_kit::scroll_list_frame(ui, "prc_pivots_list", 180.0, |ui| {
                     for (pid, pname, sh_name, checked) in &mut dlg.candidates {
@@ -492,16 +525,27 @@ impl SheetApp {
                         ui.add_enabled_ui(!is_host, |ui| {
                             ui.checkbox(
                                 checked,
-                                format!(
-                                    "{pname}（工作表：{sh_name}）{}",
-                                    if is_host { " [宿主]" } else { "" }
-                                ),
+                                if crate::i18n::is_en() {
+                                    format!(
+                                        "{pname} (Sheet: {sh_name}){}",
+                                        if is_host { " [Host]" } else { "" }
+                                    )
+                                } else {
+                                    format!(
+                                        "{pname}（工作表：{sh_name}）{}",
+                                        if is_host { " [宿主]" } else { "" }
+                                    )
+                                },
                             );
                         });
                     }
                 });
-                let (ok_clicked, cancel_clicked) =
-                    ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
+                    ui,
+                    crate::i18n::pick("确定", "OK"),
+                    true,
+                    crate::i18n::pick("取消", "Cancel"),
+                );
                 if ok_clicked {
                     apply = true;
                 }
@@ -644,7 +688,14 @@ impl SheetApp {
                                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                     ui.painter().rect_filled(x_rect, 4.0, pal.hover);
                                 }
-                                if !blocked && x_resp.on_hover_text("删除此控件").clicked() {
+                                if !blocked
+                                    && x_resp
+                                        .on_hover_text(crate::i18n::pick(
+                                            "删除此控件",
+                                            "Delete this control",
+                                        ))
+                                        .clicked()
+                                {
                                     remove_slicer = Some((pid, sl.id, sl.cache_name.clone()));
                                 }
                                 crate::ui_icons::draw_mono(
@@ -671,7 +722,10 @@ impl SheetApp {
                                 }
                                 if !blocked
                                     && cfg_resp
-                                        .on_hover_text("设置标题、列数、配色与报表连接…")
+                                        .on_hover_text(crate::i18n::pick(
+                                            "设置标题、列数、配色与报表连接…",
+                                            "Caption, columns, style, and report connections…",
+                                        ))
                                         .clicked()
                                 {
                                     open_settings = Some(PivotSlicerSettingsDialog {
@@ -692,8 +746,9 @@ impl SheetApp {
 
                                 // 清除筛选按钮
                                 if is_filtered {
+                                    let clr_w = if crate::i18n::is_en() { 36.0 } else { 30.0 };
                                     let clr_rect = Rect::from_min_max(
-                                        Pos2::new(right_cursor - 30.0, trect.top() + 4.0),
+                                        Pos2::new(right_cursor - clr_w, trect.top() + 4.0),
                                         Pos2::new(right_cursor, trect.bottom() - 4.0),
                                     );
                                     right_cursor = clr_rect.left() - 2.0;
@@ -706,13 +761,20 @@ impl SheetApp {
                                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                         ui.painter().rect_filled(clr_rect, 4.0, pal.hover);
                                     }
-                                    if !blocked && clr_resp.on_hover_text("清除此筛选").clicked() {
+                                    if !blocked
+                                        && clr_resp
+                                            .on_hover_text(crate::i18n::pick(
+                                                "清除此筛选",
+                                                "Clear Filter",
+                                            ))
+                                            .clicked()
+                                    {
                                         new_keep = Some((Vec::new(), Some(None)));
                                     }
                                     ui.painter().text(
                                         clr_rect.center(),
                                         Align2::CENTER_CENTER,
-                                        "清除",
+                                        crate::i18n::pick("清除", "Clear"),
                                         FontId::proportional(11.0),
                                         accent,
                                     );
@@ -720,8 +782,9 @@ impl SheetApp {
 
                                 // 切片器标题栏「多选」切换按钮
                                 if !sl.timeline {
+                                    let ms_w = if crate::i18n::is_en() { 36.0 } else { 32.0 };
                                     let ms_rect = Rect::from_min_max(
-                                        Pos2::new(right_cursor - 32.0, trect.top() + 4.0),
+                                        Pos2::new(right_cursor - ms_w, trect.top() + 4.0),
                                         Pos2::new(right_cursor, trect.bottom() - 4.0),
                                     );
                                     right_cursor = ms_rect.left() - 4.0;
@@ -745,14 +808,19 @@ impl SheetApp {
                                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                     }
                                     if !blocked
-                                        && ms_resp.on_hover_text("切换多选模式（Alt+S）").clicked()
+                                        && ms_resp
+                                            .on_hover_text(crate::i18n::pick(
+                                                "切换多选模式（Alt+S）",
+                                                "Toggle Multi-Select (Alt+S)",
+                                            ))
+                                            .clicked()
                                     {
                                         sl.multi_select = !sl.multi_select;
                                     }
                                     ui.painter().text(
                                         ms_rect.center(),
                                         Align2::CENTER_CENTER,
-                                        "多选",
+                                        crate::i18n::pick("多选", "Multi"),
                                         FontId::proportional(11.0),
                                         if sl.multi_select {
                                             active_fg
@@ -844,7 +912,8 @@ impl SheetApp {
                                                     .map(|(i, _)| i)
                                                     .collect();
                                                 let range_text = if !is_filtered || buckets.is_empty() {
-                                                    "全部期间".to_string()
+                                                    crate::i18n::pick("全部期间", "All Periods")
+                                                        .to_string()
                                                 } else if let (Some(&lo), Some(&hi)) =
                                                     (sel_indices.first(), sel_indices.last())
                                                 {
@@ -862,7 +931,8 @@ impl SheetApp {
                                                         )
                                                     }
                                                 } else {
-                                                    "未选期间".to_string()
+                                                    crate::i18n::pick("未选期间", "No Period")
+                                                        .to_string()
                                                 };
                                                 ui.label(
                                                     egui::RichText::new(range_text)
@@ -875,17 +945,22 @@ impl SheetApp {
                                                     |ui| {
                                                         let mut lvl = cur_lvl;
                                                         ui.add_enabled_ui(!blocked, |ui| {
+                                                            let lvl_opts = [
+                                                                (0u8, crate::i18n::pick("年", "Year")),
+                                                                (1, crate::i18n::pick("季度", "Quarter")),
+                                                                (2, crate::i18n::pick("月", "Month")),
+                                                                (3, crate::i18n::pick("日", "Day")),
+                                                            ];
                                                             if ui_kit::combo_box(
                                                                 ui,
                                                                 area_id.with("tl_lvl"),
                                                                 &mut lvl,
-                                                                &[
-                                                                    (0u8, "年"),
-                                                                    (1, "季度"),
-                                                                    (2, "月"),
-                                                                    (3, "日"),
-                                                                ],
-                                                                68.0,
+                                                                &lvl_opts,
+                                                                if crate::i18n::is_en() {
+                                                                    76.0
+                                                                } else {
+                                                                    68.0
+                                                                },
                                                             ) {
                                                                 sl.timeline_level = lvl;
                                                             }
@@ -896,7 +971,13 @@ impl SheetApp {
                                             ui.add_space(4.0);
                                             let buckets = build_timeline_buckets(&dates, sl.timeline_level.min(3));
                                             if buckets.is_empty() {
-                                                ui.label(egui::RichText::new("（无有效日期）").weak());
+                                                ui.label(
+                                                    egui::RichText::new(crate::i18n::pick(
+                                                        "（无有效日期）",
+                                                        "(No valid dates)",
+                                                    ))
+                                                    .weak(),
+                                                );
                                                 return;
                                             }
                                             let sel_indices: Vec<usize> = buckets
@@ -1000,10 +1081,17 @@ impl SheetApp {
                                                                         ui.add_sized([44.0, 26.0], btn)
                                                                     })
                                                                     .inner;
-                                                                if r.on_hover_text(format!(
-                                                                    "{}{}（单击选中；Shift+单击扩展区间）",
-                                                                    b.group_header, b.label
-                                                                ))
+                                                                if r.on_hover_text(if crate::i18n::is_en() {
+                                                                    format!(
+                                                                        "{}{} (Click to select; Shift+Click to extend range)",
+                                                                        b.group_header, b.label
+                                                                    )
+                                                                } else {
+                                                                    format!(
+                                                                        "{}{}（单击选中；Shift+单击扩展区间）",
+                                                                        b.group_header, b.label
+                                                                    )
+                                                                })
                                                                 .clicked()
                                                                 {
                                                                     if shift && is_filtered {
@@ -1038,12 +1126,18 @@ impl SheetApp {
                                                         .add_enabled(
                                                             !blocked && cur_lo > 0,
                                                             egui::Button::new(
-                                                                egui::RichText::new("← 向左扩展")
-                                                                    .size(11.0),
+                                                                egui::RichText::new(crate::i18n::pick(
+                                                                    "← 向左扩展",
+                                                                    "← Expand Start",
+                                                                ))
+                                                                .size(11.0),
                                                             )
                                                             .small(),
                                                         )
-                                                        .on_hover_text("起始期间向左扩展 1 格")
+                                                        .on_hover_text(crate::i18n::pick(
+                                                            "起始期间向左扩展 1 格",
+                                                            "Extend start period earlier by 1 unit",
+                                                        ))
                                                         .clicked()
                                                     {
                                                         new_keep = Some(apply_bucket_range(
@@ -1056,12 +1150,18 @@ impl SheetApp {
                                                         .add_enabled(
                                                             !blocked && cur_lo < cur_hi,
                                                             egui::Button::new(
-                                                                egui::RichText::new("收窄起点 →")
-                                                                    .size(11.0),
+                                                                egui::RichText::new(crate::i18n::pick(
+                                                                    "收窄起点 →",
+                                                                    "Trim Start →",
+                                                                ))
+                                                                .size(11.0),
                                                             )
                                                             .small(),
                                                         )
-                                                        .on_hover_text("起始期间向右收窄 1 格")
+                                                        .on_hover_text(crate::i18n::pick(
+                                                            "起始期间向右收窄 1 格",
+                                                            "Trim start period later by 1 unit",
+                                                        ))
                                                         .clicked()
                                                     {
                                                         new_keep = Some(apply_bucket_range(
@@ -1074,12 +1174,18 @@ impl SheetApp {
                                                         .add_enabled(
                                                             !blocked && cur_hi > cur_lo,
                                                             egui::Button::new(
-                                                                egui::RichText::new("← 收窄终点")
-                                                                    .size(11.0),
+                                                                egui::RichText::new(crate::i18n::pick(
+                                                                    "← 收窄终点",
+                                                                    "← Trim End",
+                                                                ))
+                                                                .size(11.0),
                                                             )
                                                             .small(),
                                                         )
-                                                        .on_hover_text("结束期间向左收窄 1 格")
+                                                        .on_hover_text(crate::i18n::pick(
+                                                            "结束期间向左收窄 1 格",
+                                                            "Trim end period earlier by 1 unit",
+                                                        ))
                                                         .clicked()
                                                     {
                                                         new_keep = Some(apply_bucket_range(
@@ -1092,12 +1198,18 @@ impl SheetApp {
                                                         .add_enabled(
                                                             !blocked && cur_hi + 1 < buckets.len(),
                                                             egui::Button::new(
-                                                                egui::RichText::new("向右扩展 →")
-                                                                    .size(11.0),
+                                                                egui::RichText::new(crate::i18n::pick(
+                                                                    "向右扩展 →",
+                                                                    "Expand End →",
+                                                                ))
+                                                                .size(11.0),
                                                             )
                                                             .small(),
                                                         )
-                                                        .on_hover_text("结束期间向右扩展 1 格")
+                                                        .on_hover_text(crate::i18n::pick(
+                                                            "结束期间向右扩展 1 格",
+                                                            "Extend end period later by 1 unit",
+                                                        ))
                                                         .clicked()
                                                     {
                                                         new_keep = Some(apply_bucket_range(
@@ -1199,10 +1311,17 @@ impl SheetApp {
                                                                             .inner;
                                                                         if btn_resp
                                                                             .on_hover_ui(|ui| {
-                                                                                ui.label(format!(
-                                                                                    "{}（单击筛选；开启「多选」或按住 Ctrl 可多选）",
-                                                                                    it.label
-                                                                                ));
+                                                                                ui.label(if crate::i18n::is_en() {
+                                                                                    format!(
+                                                                                        "{} (Click to filter; enable Multi or hold Ctrl to multi-select)",
+                                                                                        it.label
+                                                                                    )
+                                                                                } else {
+                                                                                    format!(
+                                                                                        "{}（单击筛选；开启「多选」或按住 Ctrl 可多选）",
+                                                                                        it.label
+                                                                                    )
+                                                                                });
                                                                             })
                                                                             .clicked()
                                                                         {

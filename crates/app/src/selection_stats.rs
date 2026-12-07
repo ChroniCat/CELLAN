@@ -59,23 +59,24 @@ impl StatsAcc {
             s
         }
         let mut parts: Vec<String> = Vec::new();
+        let en = crate::i18n::is_en();
         if mask & 1 != 0 && self.nums > 0 {
-            parts.push(format!("平均值: {}", num(self.sum / self.nums as f64)));
+            parts.push(format!("{}: {}", if en { "Average" } else { "平均值" }, num(self.sum / self.nums as f64)));
         }
         if mask & 2 != 0 && self.count > 0 {
-            parts.push(format!("计数: {}", self.count));
+            parts.push(format!("{}: {}", if en { "Count" } else { "计数" }, self.count));
         }
         if mask & 4 != 0 && self.nums > 0 {
-            parts.push(format!("数值计数: {}", self.nums));
+            parts.push(format!("{}: {}", if en { "Numerical Count" } else { "数值计数" }, self.nums));
         }
         if mask & 8 != 0 && self.nums > 0 {
-            parts.push(format!("求和: {}", num(self.sum)));
+            parts.push(format!("{}: {}", if en { "Sum" } else { "求和" }, num(self.sum)));
         }
         if mask & 16 != 0 && self.nums > 0 {
-            parts.push(format!("最小值: {}", num(self.min)));
+            parts.push(format!("{}: {}", if en { "Min" } else { "最小值" }, num(self.min)));
         }
         if mask & 32 != 0 && self.nums > 0 {
-            parts.push(format!("最大值: {}", num(self.max)));
+            parts.push(format!("{}: {}", if en { "Max" } else { "最大值" }, num(self.max)));
         }
         parts.join("    ")
     }
@@ -579,7 +580,9 @@ impl SheetApp {
         if let Some((key, result, snapshot)) = self.caches.stat_cache.as_mut() {
             if key.current(self.doc_uid, sheet, rects, mask, snapshot.as_deref()) { return result.clone(); }
         }
-        if area > 4096 && self.caches.stats_job.is_some() { return "计算中…".into(); }
+        if area > 4096 && self.caches.stats_job.is_some() {
+            return crate::i18n::pick("计算中…", "Calculating…").into();
+        }
         let key = StatsKey {
             document: self.doc_uid, sheet: sheet.identity, cells: sheet.cell_version().clone(),
             rows: sheet.rows.revision(), visibility: (sheet.hidden_rows.revision(), sheet.hidden_rows_user.revision()),
@@ -603,19 +606,19 @@ impl SheetApp {
             );
             self.caches.stats_job = Some(StatsJob { id, key, snapshot, cancel });
         }
-        "计算中…".into()
+        crate::i18n::pick("计算中…", "Calculating…").into()
     }
 }
 
 /// UI-25 状态栏统计菜单：六项开关 + 复制当前结果。
 pub(super) fn stats_mask_menu(ui: &mut egui::Ui, mask: &mut u8, stat: &str) {
     for (bit, name) in [
-        (1u8, "平均值"),
-        (2, "计数"),
-        (4, "数值计数"),
-        (8, "求和"),
-        (16, "最小值"),
-        (32, "最大值"),
+        (1u8, crate::i18n::pick("平均值", "Average")),
+        (2, crate::i18n::pick("计数", "Count")),
+        (4, crate::i18n::pick("数值计数", "Numerical Count")),
+        (8, crate::i18n::pick("求和", "Sum")),
+        (16, crate::i18n::pick("最小值", "Min")),
+        (32, crate::i18n::pick("最大值", "Max")),
     ] {
         let mut on = *mask & bit != 0;
         if ui.checkbox(&mut on, name).changed() {
@@ -628,7 +631,10 @@ pub(super) fn stats_mask_menu(ui: &mut egui::Ui, mask: &mut u8, stat: &str) {
     }
     ui.separator();
     if ui
-        .add_enabled(!stat.is_empty() && stat != "计算中…", egui::Button::new("复制统计结果"))
+        .add_enabled(
+            !stat.is_empty() && stat != "计算中…" && stat != "Calculating…",
+            egui::Button::new(crate::i18n::pick("复制统计结果", "Copy Summary")),
+        )
         .clicked()
     {
         ui.ctx().copy_text(stat.to_string());

@@ -1545,16 +1545,24 @@ pub fn big_sized_galley(
     }
     focus_ring(ui, &resp, rect, 5.0);
     let col = if enabled { txt_col } else { disabled_color(pal) };
-    let icon_size = 30.0_f32.min(size.y - 26.0).max(16.0);
+    let multi = galley.as_ref().is_some_and(|g| g.rows.len() > 1);
+    let icon_size = if multi {
+        24.0_f32.min(size.y - 34.0).max(16.0)
+    } else {
+        30.0_f32.min(size.y - 26.0).max(16.0)
+    };
+    let icon_top = if multi { 5.0 } else { 8.0 };
     let icon_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.center().x, rect.top() + 8.0 + icon_size / 2.0),
+        egui::pos2(rect.center().x, rect.top() + icon_top + icon_size / 2.0),
         Vec2::splat(icon_size),
     );
     ui_icons::draw_control(ui, icon_rect, icon, col, enabled);
     if let Some(g) = galley {
-        let pos = Align2::CENTER_CENTER
-            .anchor_size(egui::pos2(rect.center().x, rect.bottom() - 15.0), g.size())
-            .min;
+        let label_y = if multi { rect.bottom() - 18.0 } else { rect.bottom() - 15.0 };
+        let pos = egui::pos2(
+            rect.center().x - g.rect.center().x,
+            label_y - g.rect.center().y,
+        );
         ui.painter().galley(pos, g, col);
     }
     resp
@@ -1606,21 +1614,29 @@ pub fn big_sized_menu_galley(
     }
     focus_ring(ui, &resp, rect, 5.0);
     let col = if enabled { txt_col } else { disabled_color(pal) };
-    let icon_size = 28.0_f32.min(size.y - 28.0).max(16.0);
+    let multi = galley.as_ref().is_some_and(|g| g.rows.len() > 1);
+    let icon_size = if multi {
+        24.0_f32.min(size.y - 36.0).max(16.0)
+    } else {
+        28.0_f32.min(size.y - 28.0).max(16.0)
+    };
+    let icon_top = if multi { 4.0 } else { 8.0 };
     let icon_rect = Rect::from_center_size(
-        egui::pos2(rect.center().x, rect.top() + 8.0 + icon_size / 2.0),
+        egui::pos2(rect.center().x, rect.top() + icon_top + icon_size / 2.0),
         Vec2::splat(icon_size),
     );
     ui_icons::draw_control(ui, icon_rect, icon, col, enabled);
     if let Some(g) = galley {
-        let pos = Align2::CENTER_CENTER
-            .anchor_size(egui::pos2(rect.center().x, rect.bottom() - 23.0), g.size())
-            .min;
+        let label_y = if multi { rect.bottom() - 26.0 } else { rect.bottom() - 23.0 };
+        let pos = egui::pos2(
+            rect.center().x - g.rect.center().x,
+            label_y - g.rect.center().y,
+        );
         ui.painter().galley(pos, g, col);
     }
     caret(
         ui,
-        egui::pos2(rect.center().x, rect.bottom() - 8.5),
+        egui::pos2(rect.center().x, rect.bottom() - if multi { 7.5 } else { 8.5 }),
         if enabled { pal.text_weak } else { disabled_color(pal) },
     );
     resp
@@ -1689,16 +1705,24 @@ pub fn big_sized_split_galley(
     focus_ring(ui, &resp, top_rect, 4.0);
     focus_ring(ui, &aresp, arrow_rect, 4.0);
     let col = if enabled { txt_col } else { disabled_color(pal) };
-    let icon_size = 28.0_f32.min(size.y - 28.0).max(16.0);
+    let multi = galley.as_ref().is_some_and(|g| g.rows.len() > 1);
+    let icon_size = if multi {
+        24.0_f32.min(size.y - 36.0).max(16.0)
+    } else {
+        28.0_f32.min(size.y - 28.0).max(16.0)
+    };
+    let icon_top = if multi { 4.0 } else { 8.0 };
     let icon_rect = Rect::from_center_size(
-        egui::pos2(rect.center().x, rect.top() + 8.0 + icon_size / 2.0),
+        egui::pos2(rect.center().x, rect.top() + icon_top + icon_size / 2.0),
         Vec2::splat(icon_size),
     );
     ui_icons::draw_control(ui, icon_rect, icon, col, enabled);
     if let Some(g) = galley {
-        let pos = Align2::CENTER_CENTER
-            .anchor_size(egui::pos2(rect.center().x, split_y - 9.0), g.size())
-            .min;
+        let label_y = if multi { split_y - 14.0 } else { split_y - 9.0 };
+        let pos = egui::pos2(
+            rect.center().x - g.rect.center().x,
+            label_y - g.rect.center().y,
+        );
         ui.painter().galley(pos, g, col);
     }
     caret(

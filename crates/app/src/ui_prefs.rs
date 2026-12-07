@@ -48,6 +48,8 @@ pub struct UiPrefs {
     /// 后台自动恢复草稿间隔（秒），默认 60 秒。
     pub autorecover_secs: u32,
     pub local_history: bool,
+    /// 界面语言：0 跟随系统 / 1 简体中文 / 2 English。
+    pub lang: u8,
     /// 应用主题：0 浅色 / 1 护眼 / 2 深色 / 3 高对比 / 4 跟随系统。
     pub theme: u8,
     /// 全局界面缩放百分比（预设 100 / 110 / 125 / 150，安全夹紧 90..=150）。
@@ -87,6 +89,7 @@ impl Default for UiPrefs {
             autorecover: true,
             autorecover_secs: 60,
             local_history: true,
+            lang: crate::i18n::AppLang::Auto as u8,
             theme: crate::theme::AppTheme::System as u8,
             ui_scale_pct: UI_SCALE_DEFAULT_PCT,
             win_x: None,
@@ -350,6 +353,13 @@ impl UiPrefs {
                         me.autorecover_secs = n.clamp(10, 3600);
                     }
                 }
+                "lang" => {
+                    if let Ok(n) = v.parse::<u8>() {
+                        me.lang = if n <= 2 { n } else { 0 };
+                    } else if !v.is_empty() {
+                        me.lang = crate::i18n::AppLang::from_str(v) as u8;
+                    }
+                }
                 "theme" => {
                     if let Ok(n) = v.parse::<u8>() {
                         me.theme = if n <= 4 { n } else { 0 };
@@ -429,6 +439,7 @@ impl UiPrefs {
         text.push_str(if self.local_history { "local_history=1\n" } else { "local_history=0\n" });
         text.push_str(if self.generate_getpivotdata { "generate_getpivotdata=1\n" } else { "generate_getpivotdata=0\n" });
         text.push_str(if self.name_onboarded { "name_onboarded=1\n" } else { "name_onboarded=0\n" });
+        text.push_str(&format!("lang={}\n", self.lang.min(2)));
         let _ = std::fs::write(p, text);
     }
 
@@ -466,6 +477,7 @@ mod tests {
             local_history: false,
             gpu_backend: "wgpu".into(),
             gpu_backend_env: "windows-x86_64|DEVBOX|console".into(),
+            lang: crate::i18n::AppLang::EnUs as u8,
             ..UiPrefs::default()
         };
         p.save_to(&file);
@@ -480,6 +492,7 @@ mod tests {
         assert!(!got.local_history);
         assert_eq!(got.gpu_backend, "wgpu");
         assert_eq!(got.gpu_backend_env, "windows-x86_64|DEVBOX|console");
+        assert_eq!(got.lang, crate::i18n::AppLang::EnUs as u8);
     }
 
     #[test]

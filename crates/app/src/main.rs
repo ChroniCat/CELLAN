@@ -91,6 +91,7 @@ mod autofit;
 mod image_cache;
 use image_cache::{ImgCache, ImgTexState};
 mod debug_flags;
+mod i18n;
 mod diagnostic_cache;
 mod filter_choices;
 mod selection_stats;
@@ -2347,6 +2348,7 @@ impl SheetApp {
         }
         // 启动期只读一次 UiPrefs，同时服务 zh_preview_variant / prefs / my_name，避免 3 次重复读盘。
         let mut loaded_prefs = view_prefs.unwrap_or_else(ui_prefs::UiPrefs::load);
+        let _ = i18n::sync_current_lang(i18n::AppLang::from_u8(loaded_prefs.lang));
         if let Some(v) = debug_flags::var("SC_STAT_MASK") {
             if let Ok(m) = v.parse::<u8>() {
                 loaded_prefs.stat_mask = m & 0b11_1111;
@@ -13850,11 +13852,11 @@ impl find_replace::FindReplaceHost for SheetApp {
 }
 
 fn zoom_step_button(ui: &mut egui::Ui, increase: bool, enabled: bool) -> egui::Response {
-    ui_kit::zoom_step_btn(ui, increase, enabled, if increase { "放大" } else { "缩小" })
+    ui_kit::zoom_step_btn(ui, increase, enabled, if increase { i18n::pick("放大", "Zoom In") } else { i18n::pick("缩小", "Zoom Out") })
 }
 
 fn zoom_bar(ui: &mut egui::Ui, zoom: &mut f32) -> bool {
-    ui_kit::vector_zoom_slider(ui, "status_zoom_slider", zoom, 96.0, "工作表缩放百分比")
+    ui_kit::vector_zoom_slider(ui, "status_zoom_slider", zoom, 96.0, i18n::pick("工作表缩放百分比", "Zoom percentage"))
 }
 
 /// 绝对路径，并且去掉 Windows 的 `\?\` 前缀（`canonicalize` 会加，加了就和盘符根对不上）

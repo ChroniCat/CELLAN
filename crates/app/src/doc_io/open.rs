@@ -415,7 +415,11 @@ pub(crate) fn open_path_plain(host: &mut impl DocIoHost, path: PathBuf) {
         };
         host.ai_sync_sandbox_mounts(uid);
         host.open_csv_dialog(&path);
-        *host.io_mut().0.status = format!("请选择导入选项：{}", path.display());
+        *host.io_mut().0.status = if crate::i18n::is_en() {
+            format!("Choose import options: {}", path.display())
+        } else {
+            format!("请选择导入选项：{}", path.display())
+        };
         return;
     }
     host.flush_revision_writer();

@@ -109,7 +109,11 @@ fn draw_home_page(
         0.0,
         pal.card_border,
     );
-    let items = [("主页", 0usize), ("AI 助手", 3), ("局域网协作", 4)];
+    let items = [
+        (crate::i18n::pick("主页", "Home"), 0usize),
+        (crate::i18n::pick("AI 助手", "AI Assistant"), 3),
+        (crate::i18n::pick("局域网协作", "LAN Collab"), 4),
+    ];
     let mut open_ai_from_home = false;
     let mut open_members_from_home = false;
     let mut y = rail.top() + 14.0;
@@ -221,7 +225,8 @@ fn draw_home_page(
         if rb.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        ui_kit::a11y_name(&rb, "返回当前表格", true, None);
+        let ret_lbl = crate::i18n::pick("返回当前表格", "Back to Workbook");
+        ui_kit::a11y_name(&rb, ret_lbl, true, None);
         ui_icons::draw_mono(
             &p,
             Rect::from_center_size(
@@ -239,13 +244,13 @@ fn draw_home_page(
             pal.accent,
         );
         if mini_rail {
-            rb.clone().on_hover_text("返回当前表格");
+            rb.clone().on_hover_text(ret_lbl);
         } else {
             ui_kit::paint_medium(
                 &p,
                 back_card.left_center() + Vec2::new(34.0, 0.0),
                 Align2::LEFT_CENTER,
-                "返回当前表格",
+                ret_lbl,
                 12.0,
                 pal.accent,
             );
@@ -287,7 +292,7 @@ fn draw_home_page(
         ),
     );
     let version = format!("{} v{}", update::APP_NAME, update::VERSION);
-    ui_kit::a11y_name(&rf, "关于 CELLAN", true, None);
+    ui_kit::a11y_name(&rf, crate::i18n::pick("关于 CELLAN", "About CELLAN"), true, None);
     if mini_rail {
         rf.clone().on_hover_text(&version);
     } else {
@@ -333,16 +338,16 @@ fn draw_home_page(
     p.text(
         egui::pos2(left, top + 18.0),
         Align2::LEFT_CENTER,
-        "开始使用",
+        crate::i18n::pick("开始使用", "Get Started"),
         ui_kit::ui_bold_in(ui.ctx(), 20.0),
         pal.text,
     );
     let cards_top = top + 44.0;
     let quick_cards: [(usize, &str); 4] = [
-        (0, "空白工作簿"),
-        (1, "打开本地文件"),
-        (2, "AI 助手"),
-        (3, "局域网协作"),
+        (0, crate::i18n::pick("空白工作簿", "Blank Workbook")),
+        (1, crate::i18n::pick("打开本地文件", "Open Local File")),
+        (2, crate::i18n::pick("AI 助手", "AI Assistant")),
+        (3, crate::i18n::pick("局域网协作", "LAN Collaborate")),
     ];
     for (i, (kind, title)) in quick_cards.iter().enumerate() {
         let (cx, cy) = (i % cols, i / cols);
@@ -428,15 +433,16 @@ fn draw_home_page(
         egui::pos2(list_card.left() + 1.0, list_card.top() + 1.0),
         Vec2::new(list_card.width() - 2.0, 47.0),
     );
+    let rec_title = crate::i18n::pick("最近打开", "Recent");
     let rec_font = ui_kit::medium_in(ui.ctx(), 14.0);
     let rec_w = p
-        .layout_no_wrap("最近打开".to_string(), rec_font.clone(), Color32::PLACEHOLDER)
+        .layout_no_wrap(rec_title.to_string(), rec_font.clone(), Color32::PLACEHOLDER)
         .size()
         .x;
     p.text(
         egui::pos2(list_card.left() + 18.0, tb_r.center().y),
         Align2::LEFT_CENTER,
-        "最近打开",
+        rec_title,
         rec_font,
         pal.text,
     );
@@ -454,13 +460,15 @@ fn draw_home_page(
         ui_kit::medium_in(ui.ctx(), 11.0),
         pal.text_weak,
     );
+    let prune_w = if crate::i18n::is_en() { 88.0 } else { 66.0 };
     if !filtered.is_empty() && list_w >= 460.0 {
+        let pr_lbl = crate::i18n::pick("清理失效", "Clean Missing");
         let pr_r = Rect::from_min_size(
             egui::pos2(cnt_pill.right() + 10.0, tb_r.center().y - 11.0),
-            Vec2::new(66.0, 22.0),
+            Vec2::new(prune_w, 22.0),
         );
         let pr_resp = ui.interact(pr_r, egui::Id::new("home_prune_recent"), Sense::click());
-        ui_kit::a11y_name(&pr_resp, "清理失效", true, None);
+        ui_kit::a11y_name(&pr_resp, pr_lbl, true, None);
         ui_kit::focus_ring(ui, &pr_resp, pr_r, 4.0);
         let pr_hov = ui_kit::anim_hover(ui.ctx(), pr_resp.id.with("hov"), pr_resp.hovered());
         let pr_bg = ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, pr_hov);
@@ -473,12 +481,15 @@ fn draw_home_page(
         p.text(
             pr_r.center(),
             Align2::CENTER_CENTER,
-            "清理失效",
+            pr_lbl,
             FontId::proportional(11.0),
             ui_kit::lerp_color(pal.text_weak, pal.text, pr_hov),
         );
         if pr_resp
-            .on_hover_text("移除已不存在的本地文件记录（网络共享盘路径不会被自动删除）")
+            .on_hover_text(crate::i18n::pick(
+                "移除已不存在的本地文件记录（网络共享盘路径不会被自动删除）",
+                "Remove missing local file entries (network share paths are preserved)",
+            ))
             .clicked()
         {
             prune_wanted = true;
@@ -495,7 +506,7 @@ fn draw_home_page(
     if list_w >= 320.0 {
         let tools_end = cnt_pill.right()
             + if !filtered.is_empty() && list_w >= 460.0 {
-                88.0
+                prune_w + 22.0
             } else {
                 12.0
             };
@@ -535,7 +546,7 @@ fn draw_home_page(
             .margin(egui::Margin::symmetric(0, 4))
             .font(FontId::proportional(12.0))
             .hint_text(
-                egui::RichText::new("搜索文件名或目录…")
+                egui::RichText::new(crate::i18n::pick("搜索文件名或目录…", "Search file name or folder…"))
                     .size(12.0)
                     .color(pal.text_weak),
             );
@@ -554,7 +565,7 @@ fn draw_home_page(
                 Vec2::splat(18.0),
             );
             let x = ui.interact(xr, egui::Id::new("home_search_clear"), Sense::click());
-            ui_kit::a11y_name(&x, "清除搜索", true, None);
+            ui_kit::a11y_name(&x, crate::i18n::pick("清除搜索", "Clear search"), true, None);
             ui_kit::focus_ring(ui, &x, xr, 4.0);
             let x_hov = ui_kit::anim_hover(ui.ctx(), x.id.with("hov"), x.hovered());
             let x_bg = ui_kit::lerp_color(Color32::TRANSPARENT, pal.pressed, x_hov);
@@ -609,9 +620,9 @@ fn draw_home_page(
             );
         }
         let title = if query.is_empty() {
-            "还没有最近打开的文件"
+            crate::i18n::pick("还没有最近打开的文件", "No recent workbooks yet")
         } else {
-            "没有匹配的文件"
+            crate::i18n::pick("没有匹配的文件", "No matching files")
         };
         ui_kit::paint_medium(
             &ep,
@@ -636,9 +647,9 @@ fn draw_home_page(
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         let label = if query.is_empty() {
-            "新建工作簿"
+            crate::i18n::pick("新建工作簿", "New Workbook")
         } else {
-            "清除搜索"
+            crate::i18n::pick("清除搜索", "Clear Search")
         };
         ui_kit::paint_medium(
             &ep,
@@ -678,7 +689,7 @@ fn draw_home_page(
         p.text(
             egui::pos2(list_card.left() + 18.0, head_r.center().y),
             Align2::LEFT_CENTER,
-            "文件名称",
+            crate::i18n::pick("文件名称", "Name"),
             FontId::proportional(11.0),
             pal.text_weak,
         );
@@ -686,7 +697,7 @@ fn draw_home_page(
             p.text(
                 egui::pos2(dir_col_x, head_r.center().y),
                 Align2::LEFT_CENTER,
-                "所在位置",
+                crate::i18n::pick("所在位置", "Location"),
                 FontId::proportional(11.0),
                 pal.text_weak,
             );
@@ -695,7 +706,7 @@ fn draw_home_page(
             p.text(
                 egui::pos2(size_col_x, head_r.center().y),
                 Align2::RIGHT_CENTER,
-                "大小",
+                crate::i18n::pick("大小", "Size"),
                 FontId::proportional(11.0),
                 pal.text_weak,
             );
@@ -703,7 +714,7 @@ fn draw_home_page(
         p.text(
             egui::pos2(list_card.right() - 62.0, head_r.center().y),
             Align2::RIGHT_CENTER,
-            "修改时间",
+            crate::i18n::pick("修改时间", "Modified"),
             FontId::proportional(11.0),
             pal.text_weak,
         );
@@ -901,10 +912,15 @@ fn draw_home_page(
             ui_kit::a11y_name(&r, name, true, None);
             ui_kit::focus_ring(ui, &r, interact_rect, 2.0);
             if show_size_col {
+                let size_disp = if ent.size_txt == "共享盘" {
+                    crate::i18n::pick("共享盘", "Network")
+                } else {
+                    ent.size_txt.as_str()
+                };
                 bp.text(
                     egui::pos2(size_col_x, row.center().y),
                     Align2::RIGHT_CENTER,
-                    &ent.size_txt,
+                    size_disp,
                     FontId::proportional(11.0),
                     pal.text_weak,
                 );
@@ -937,9 +953,9 @@ fn draw_home_page(
                     bp.rect_filled(pin_btn, 4.0, pin_bg);
                 }
                 let pin_label = if ent.pinned {
-                    "取消固定"
+                    crate::i18n::pick("取消固定", "Unpin")
                 } else {
-                    "固定到顶部"
+                    crate::i18n::pick("固定到顶部", "Pin to top")
                 };
                 ui_icons::draw_mono(
                     &bp,
@@ -971,9 +987,10 @@ fn draw_home_page(
                     Icon::Close,
                     ui_kit::lerp_color(pal.text_weak, pal.err_fg, rm_hov),
                 );
-                ui_kit::a11y_name(&rm_resp, "从最近列表移除", true, None);
+                let rm_lbl = crate::i18n::pick("从最近列表移除", "Remove from recent");
+                ui_kit::a11y_name(&rm_resp, rm_lbl, true, None);
                 ui_kit::focus_ring(ui, &rm_resp, rm_btn, 4.0);
-                if rm_resp.on_hover_text("从最近列表移除").clicked() {
+                if rm_resp.on_hover_text(rm_lbl).clicked() {
                     remove_wanted = Some(path.clone());
                     row_action_clicked = true;
                 }
@@ -1247,7 +1264,7 @@ pub(crate) fn paint_template_card(
     hovered: bool,
 ) {
     if idx == 0 {
-        paint_home_quick_card(p, 0, card, t.name, if hovered { 1.0 } else { 0.0 });
+        paint_home_quick_card(p, 0, card, t.display_name(), if hovered { 1.0 } else { 0.0 });
         return;
     }
     let pal = theme::palette();
@@ -1345,7 +1362,7 @@ pub(crate) fn paint_template_card(
         p,
         egui::pos2(draw_card.left() + 14.0, label_y),
         Align2::LEFT_CENTER,
-        t.name,
+        t.display_name(),
         14.0,
         pal.text,
     );

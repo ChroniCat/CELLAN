@@ -30,13 +30,14 @@ pub(crate) fn update_window_title(host: &mut impl DocIoHost, ctx: &egui::Context
         }
         return;
     }
+    let en = crate::i18n::is_en();
     let name = c
         .wb
         .path
         .as_ref()
         .and_then(|p| p.file_name())
         .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "未命名.xlsx".into());
+        .unwrap_or_else(|| crate::i18n::pick("未命名.xlsx", "Untitled.xlsx").into());
     let mut title = name;
     if c.wb.dirty || c.tasks.saving.is_some() {
         title.push_str(" *");
@@ -56,14 +57,28 @@ pub(crate) fn update_window_title(host: &mut impl DocIoHost, ctx: &egui::Context
             .map(|(_, n, _)| n.clone())
             .collect();
         if total > 1 {
-            title.push_str(&format!(" · {} 人协作（{}）", total, names.join("、")));
+            if en {
+                title.push_str(&format!(" · {} collaborating ({})", total, names.join(", ")));
+            } else {
+                title.push_str(&format!(" · {} 人协作（{}）", total, names.join("、")));
+            }
         } else if hosting {
-            title.push_str(" · 已共享，等待其他用户加入");
+            title.push_str(crate::i18n::pick(
+                " · 已共享，等待其他用户加入",
+                " · Shared, waiting for peers",
+            ));
         } else {
-            title.push_str(" · 已加入协作会话");
+            title.push_str(crate::i18n::pick(
+                " · 已加入协作会话",
+                " · Connected to shared session",
+            ));
         }
     } else if let Some(who) = &c.doc.collab.remote_editor {
-        title.push_str(&format!(" · {who} 正在编辑"));
+        if en {
+            title.push_str(&format!(" · {who} is editing"));
+        } else {
+            title.push_str(&format!(" · {who} 正在编辑"));
+        }
     }
     title.push_str(" - CELLAN");
     if title != *a.last_title {
@@ -1150,11 +1165,23 @@ pub(crate) fn tab_title(host: &impl DocIoHost, idx: usize) -> String {
                     .as_ref()
                     .filter(|n| !n.hosting)
                     .and_then(|n| n.connected_doc_title())
-                    .filter(|t| t != "未命名")
-                    .map(|t| format!("{t}（共享）"))
+                    .filter(|t| t != "未命名" && t != "Untitled")
+                    .map(|t| {
+                        if crate::i18n::is_en() {
+                            format!("{t} (Shared)")
+                        } else {
+                            format!("{t}（共享）")
+                        }
+                    })
             })
-            .unwrap_or_else(|| "未命名".into()),
-        Some(TabSlot::Parked(p)) => p.title.clone(),
+            .unwrap_or_else(|| crate::i18n::pick("未命名", "Untitled").into()),
+        Some(TabSlot::Parked(p)) => {
+            if p.title == "未命名" && crate::i18n::is_en() {
+                "Untitled".into()
+            } else {
+                p.title.clone()
+            }
+        }
         None => String::new(),
     }
 }

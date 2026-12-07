@@ -29,17 +29,20 @@ pub(crate) enum CommentStatusFilter {
 impl CommentStatusFilter {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::All => "全部",
-            Self::Open => "未解决",
-            Self::Resolved => "已解决",
-            Self::Threaded => "仅讨论",
-            Self::Legacy => "仅传统",
+            Self::All => crate::i18n::pick("全部", "All"),
+            Self::Open => crate::i18n::pick("未解决", "Open"),
+            Self::Resolved => crate::i18n::pick("已解决", "Resolved"),
+            Self::Threaded => crate::i18n::pick("仅讨论", "Threads"),
+            Self::Legacy => crate::i18n::pick("仅传统", "Notes"),
         }
     }
 
     pub(crate) fn tooltip(self) -> Option<&'static str> {
         match self {
-            Self::Threaded => Some("仅显示包含回复的讨论型批注"),
+            Self::Threaded => Some(crate::i18n::pick(
+                "仅显示包含回复的讨论型批注",
+                "Show threaded comments with replies only",
+            )),
             _ => None,
         }
     }
@@ -1811,8 +1814,16 @@ impl SheetApp {
         let edit_blocked = self.is_edit_blocked();
         let cur_sheet = self.sheet_idx;
         let cur_sel = self.sel;
+        let en = crate::i18n::is_en();
+        let tr = crate::i18n::pick;
         let pal = crate::theme::palette();
-        let count_pill_txt = (total_count > 0).then(|| format!("{total_count} 条"));
+        let count_pill_txt = (total_count > 0).then(|| {
+            if en {
+                format!("{total_count}")
+            } else {
+                format!("{total_count} 条")
+            }
+        });
 
         let filter_chip = |ui: &mut egui::Ui, label: &str, active: bool| -> egui::Response {
             let font = if active {
@@ -1933,25 +1944,37 @@ impl SheetApp {
                     pal.warn_bg,
                     pal.warn_border(),
                     pal.warn_fg,
-                    "批注管理",
+                    tr("批注管理", "Comments"),
                     count_pill_txt
                         .as_deref()
                         .map(|txt| (txt, pal.warn_bg, pal.warn_border(), pal.warn_fg)),
                     |ui| {
-                        if ui_kit::close_icon_button(ui, "关闭批注面板").clicked() {
+                        if ui_kit::close_icon_button(ui, tr("关闭批注面板", "Close Comments"))
+                            .clicked()
+                        {
                             actions.push(PanelAction::Close);
                         }
                         if !edit_blocked
-                            && ui_kit::pill(ui, "+ 新建", "在当前选中格新建/编辑批注 (Shift+F2)")
-                                .clicked()
+                            && ui_kit::pill(
+                                ui,
+                                tr("+ 新建", "+ New"),
+                                tr(
+                                    "在当前选中格新建/编辑批注 (Shift+F2)",
+                                    "Add or edit comment at active cell (Shift+F2)",
+                                ),
+                            )
+                            .clicked()
                         {
                             actions.push(PanelAction::NewAtSelection);
                         }
                         if total_count > 0
                             && ui_kit::pill(
                                 ui,
-                                "导出汇总",
-                                "一键生成带超链接的「批注汇总」工作表",
+                                tr("导出汇总", "Export"),
+                                tr(
+                                    "一键生成带超链接的「批注汇总」工作表",
+                                    "Generate a Comments Summary sheet with cell hyperlinks",
+                                ),
                             )
                             .clicked()
                         {
@@ -1987,15 +2010,23 @@ impl SheetApp {
                         // 范围切换 + 作者下拉
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            if filter_chip(ui, "当前表", !self.comments_panel.scope_all_sheets)
-                                .clicked()
+                            if filter_chip(
+                                ui,
+                                tr("当前表", "Sheet"),
+                                !self.comments_panel.scope_all_sheets,
+                            )
+                            .clicked()
                             {
                                 self.comments_panel.scope_all_sheets = false;
                                 self.comments_panel.confirm_batch_delete = false;
                                 self.comments_panel.confirm_delete_one = None;
                             }
-                            if filter_chip(ui, "全工作簿", self.comments_panel.scope_all_sheets)
-                                .clicked()
+                            if filter_chip(
+                                ui,
+                                tr("全工作簿", "Workbook"),
+                                self.comments_panel.scope_all_sheets,
+                            )
+                            .clicked()
                             {
                                 self.comments_panel.scope_all_sheets = true;
                                 self.comments_panel.confirm_batch_delete = false;
@@ -2004,8 +2035,9 @@ impl SheetApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
+                                    let all_authors = tr("全部作者", "All Authors");
                                     let author_lbl = if self.comments_panel.author_filter.is_empty() {
-                                        "全部作者"
+                                        all_authors
                                     } else {
                                         self.comments_panel.author_filter.as_str()
                                     };
@@ -2018,7 +2050,7 @@ impl SheetApp {
                                         |ui, close| {
                                             if ui_kit::combo_option_row(
                                                 ui,
-                                                "全部作者",
+                                                all_authors,
                                                 self.comments_panel.author_filter.is_empty(),
                                                 104.0,
                                             )
@@ -2057,8 +2089,8 @@ impl SheetApp {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if !self.comments_panel.query.is_empty()
-                                        && filter_chip(ui, "清空", false)
-                                            .on_hover_text("清空搜索条件")
+                                        && filter_chip(ui, tr("清空", "Clear"), false)
+                                            .on_hover_text(tr("清空搜索条件", "Clear search"))
                                             .clicked()
                                     {
                                         self.comments_panel.query.clear();
@@ -2075,9 +2107,12 @@ impl SheetApp {
                                             .font(egui::FontId::proportional(ui_kit::T_BODY))
                                             .text_color(pal.text)
                                             .hint_text(
-                                                egui::RichText::new("搜索批注内容、作者或单元格…")
-                                                    .size(ui_kit::T_BODY)
-                                                    .color(pal.text_weak),
+                                                egui::RichText::new(tr(
+                                                    "搜索批注内容、作者或单元格…",
+                                                    "Search comment text, author, or cell…",
+                                                ))
+                                                .size(ui_kit::T_BODY)
+                                                .color(pal.text_weak),
                                             ),
                                     );
                                     q_resp.rect += margin;
@@ -2143,10 +2178,17 @@ impl SheetApp {
                         // 统计与批量操作条
                         ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "显示 {}/{} · 未解决 {} · 已解决 {}",
-                                    filtered_len, total_count, open_threads, resolved_threads
-                                ))
+                                egui::RichText::new(if en {
+                                    format!(
+                                        "Showing {}/{} · Open {} · Resolved {}",
+                                        filtered_len, total_count, open_threads, resolved_threads
+                                    )
+                                } else {
+                                    format!(
+                                        "显示 {}/{} · 未解决 {} · 已解决 {}",
+                                        filtered_len, total_count, open_threads, resolved_threads
+                                    )
+                                })
                                 .size(11.0)
                                 .color(pal.text_weak),
                             );
@@ -2156,9 +2198,16 @@ impl SheetApp {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                                 if has_unresolved
-                                    && filter_chip(ui, "批量标已解决", false)
-                                        .on_hover_text("将当前筛选结果全部标记为已解决（可撤销）")
-                                        .clicked()
+                                    && filter_chip(
+                                        ui,
+                                        tr("批量标已解决", "Resolve All"),
+                                        false,
+                                    )
+                                    .on_hover_text(tr(
+                                        "将当前筛选结果全部标记为已解决（可撤销）",
+                                        "Mark all filtered comments as resolved (undoable)",
+                                    ))
+                                    .clicked()
                                 {
                                     let all_coords: Vec<(usize, u32, u32)> = cache
                                         .filtered_indices
@@ -2173,7 +2222,11 @@ impl SheetApp {
                                 if self.comments_panel.confirm_batch_delete {
                                     if danger_confirm_btn(
                                         ui,
-                                        &format!("确认删除 {} 条", filtered_len),
+                                        &if en {
+                                            format!("Confirm Delete ({filtered_len})")
+                                        } else {
+                                            format!("确认删除 {} 条", filtered_len)
+                                        },
                                     )
                                     .clicked()
                                     {
@@ -2188,12 +2241,20 @@ impl SheetApp {
                                             .collect();
                                         actions.push(PanelAction::BatchDelete(all_coords));
                                     }
-                                    if filter_chip(ui, "取消", false).clicked() {
+                                    if filter_chip(ui, tr("取消", "Cancel"), false).clicked() {
                                         self.comments_panel.confirm_batch_delete = false;
                                     }
-                                } else if mini_action_btn(ui, "批量删除", pal.err_fg, pal.err_bg)
-                                    .on_hover_text("删除当前筛选出的全部批注（单步可撤销）")
-                                    .clicked()
+                                } else if mini_action_btn(
+                                    ui,
+                                    tr("批量删除", "Delete All"),
+                                    pal.err_fg,
+                                    pal.err_bg,
+                                )
+                                .on_hover_text(tr(
+                                    "删除当前筛选出的全部批注（单步可撤销）",
+                                    "Delete all filtered comments (single undo step)",
+                                ))
+                                .clicked()
                                 {
                                     self.comments_panel.confirm_batch_delete = true;
                                     self.comments_panel.confirm_delete_one = None;
@@ -2269,7 +2330,7 @@ impl SheetApp {
                                     item.cell_addr.clone()
                                 };
                                 if mini_action_btn(ui, &loc_lbl, pal.info_fg, pal.info_bg)
-                                    .on_hover_text("定位到该单元格")
+                                    .on_hover_text(tr("定位到该单元格", "Jump to cell"))
                                     .clicked()
                                 {
                                     actions.push(PanelAction::Jump(
@@ -2287,9 +2348,9 @@ impl SheetApp {
                                 }
                                 if item.is_thread {
                                     let (badge, bcol) = if item.resolved {
-                                        ("已解决", pal.accent)
+                                        (tr("已解决", "Resolved"), pal.accent)
                                     } else {
-                                        ("未解决", pal.warn_fg)
+                                        (tr("未解决", "Open"), pal.warn_fg)
                                     };
                                     ui.label(
                                         egui::RichText::new(format!(
@@ -2306,9 +2367,13 @@ impl SheetApp {
                                 let val_snip: String =
                                     item.cell_value.chars().take(36).collect();
                                 ui.label(
-                                    egui::RichText::new(format!("格值: {val_snip}"))
-                                        .size(11.0)
-                                        .color(pal.text_weak),
+                                    egui::RichText::new(if en {
+                                        format!("Value: {val_snip}")
+                                    } else {
+                                        format!("格值: {val_snip}")
+                                    })
+                                    .size(11.0)
+                                    .color(pal.text_weak),
                                 );
                             }
 
@@ -2365,7 +2430,13 @@ impl SheetApp {
                             }
                             if long_body {
                                 let toggle_lbl = if expanded {
-                                    format!("收起（共 {line_count} 行）")
+                                    if en {
+                                        format!("Collapse ({line_count} lines)")
+                                    } else {
+                                        format!("收起（共 {line_count} 行）")
+                                    }
+                                } else if en {
+                                    format!("Expand ({line_count} lines)")
                                 } else {
                                     format!("展开全文（共 {line_count} 行）")
                                 };
@@ -2384,7 +2455,9 @@ impl SheetApp {
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                                if mini_action_btn(ui, "复制", pal.text_weak, pal.hover).clicked() {
+                                if mini_action_btn(ui, tr("复制", "Copy"), pal.text_weak, pal.hover)
+                                    .clicked()
+                                {
                                     actions.push(PanelAction::CopyText(
                                         item.cell_addr.clone(),
                                         item.text.clone(),
@@ -2392,7 +2465,11 @@ impl SheetApp {
                                 }
                                 if mini_action_btn(
                                     ui,
-                                    if pinned { "取消固定" } else { "固定" },
+                                    if pinned {
+                                        tr("取消固定", "Unpin")
+                                    } else {
+                                        tr("固定", "Pin")
+                                    },
                                     if pinned { pal.info_fg } else { pal.text_weak },
                                     if pinned { pal.info_bg } else { pal.hover },
                                 )
@@ -2405,7 +2482,9 @@ impl SheetApp {
                                     ));
                                 }
                                 if !edit_blocked {
-                                    if mini_action_btn(ui, "编辑", pal.text, pal.hover).clicked() {
+                                    if mini_action_btn(ui, tr("编辑", "Edit"), pal.text, pal.hover)
+                                        .clicked()
+                                    {
                                         actions.push(PanelAction::Edit(
                                             item.sheet_idx,
                                             item.row,
@@ -2416,7 +2495,11 @@ impl SheetApp {
                                         == Some((item.sheet_idx, item.row, item.col));
                                     if mini_action_btn(
                                         ui,
-                                        if is_replying { "收起回复" } else { "回复" },
+                                        if is_replying {
+                                            tr("收起回复", "Hide Reply")
+                                        } else {
+                                            tr("回复", "Reply")
+                                        },
                                         pal.info_fg,
                                         pal.info_bg,
                                     )
@@ -2434,7 +2517,11 @@ impl SheetApp {
                                     let next_res = !(item.is_thread && item.resolved);
                                     if mini_action_btn(
                                         ui,
-                                        if next_res { "标记解决" } else { "重开" },
+                                        if next_res {
+                                            tr("标记解决", "Resolve")
+                                        } else {
+                                            tr("重开", "Reopen")
+                                        },
                                         pal.accent,
                                         pal.accent_tint,
                                     )
@@ -2450,7 +2537,9 @@ impl SheetApp {
                                     let is_confirming_del =
                                         self.comments_panel.confirm_delete_one == Some(card_key);
                                     if is_confirming_del {
-                                        if danger_confirm_btn(ui, "确认删除").clicked() {
+                                        if danger_confirm_btn(ui, tr("确认删除", "Confirm Delete"))
+                                            .clicked()
+                                        {
                                             self.comments_panel.confirm_delete_one = None;
                                             actions.push(PanelAction::DeleteOne(
                                                 item.sheet_idx,
@@ -2458,14 +2547,27 @@ impl SheetApp {
                                                 item.col,
                                             ));
                                         }
-                                        if mini_action_btn(ui, "取消", pal.text_weak, pal.hover)
-                                            .clicked()
+                                        if mini_action_btn(
+                                            ui,
+                                            tr("取消", "Cancel"),
+                                            pal.text_weak,
+                                            pal.hover,
+                                        )
+                                        .clicked()
                                         {
                                             self.comments_panel.confirm_delete_one = None;
                                         }
-                                    } else if mini_action_btn(ui, "删除", pal.err_fg, pal.err_bg)
-                                        .on_hover_text("删除该批注线程（点击后需二次确认）")
-                                        .clicked()
+                                    } else if mini_action_btn(
+                                        ui,
+                                        tr("删除", "Delete"),
+                                        pal.err_fg,
+                                        pal.err_bg,
+                                    )
+                                    .on_hover_text(tr(
+                                        "删除该批注线程（点击后需二次确认）",
+                                        "Delete this comment thread (requires confirmation)",
+                                    ))
+                                    .clicked()
                                     {
                                         self.comments_panel.confirm_delete_one = Some(card_key);
                                         self.comments_panel.confirm_batch_delete = false;
@@ -2484,13 +2586,17 @@ impl SheetApp {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            let send_clicked = filter_chip(ui, "发送", true).clicked();
+                                            let send_clicked =
+                                                filter_chip(ui, tr("发送", "Send"), true).clicked();
                                             let r_resp = ui.add(
                                                 egui::TextEdit::singleline(
                                                     &mut self.comments_panel.reply_draft,
                                                 )
                                                 .desired_width(f32::INFINITY)
-                                                .hint_text("输入回复，Enter 发送…"),
+                                                .hint_text(tr(
+                                                    "输入回复，Enter 发送…",
+                                                    "Write a reply, press Enter to send…",
+                                                )),
                                             );
                                             let ime_composing = ctx.input(|i| {
                                                 i.events.iter().any(|e| {
@@ -2554,14 +2660,20 @@ impl SheetApp {
                                                 ui_kit::StateKind::Empty,
                                                 Icon::Comment,
                                                 if total_count == 0 {
-                                                    "暂无批注"
+                                                    tr("暂无批注", "No Comments Yet")
                                                 } else {
-                                                    "没有匹配的批注"
+                                                    tr("没有匹配的批注", "No Matching Comments")
                                                 },
                                                 if total_count == 0 {
-                                                    "按 Shift+F2 或点击上方「+ 新建」为当前单元格添加批注"
+                                                    tr(
+                                                        "按 Shift+F2 或点击上方「+ 新建」为当前单元格添加批注",
+                                                        "Press Shift+F2 or click + New above to add a comment",
+                                                    )
                                                 } else {
-                                                    "尝试清空搜索关键字或切换状态/作者筛选"
+                                                    tr(
+                                                        "尝试清空搜索关键字或切换状态/作者筛选",
+                                                        "Try clearing the search query or changing filters",
+                                                    )
                                                 },
                                             );
                                             return;

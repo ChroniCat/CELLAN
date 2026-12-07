@@ -1,0 +1,494 @@
+//! 应用界面多语言支持（简体中文 / English / 跟随系统）。
+//!
+//! 遵循与 `theme.rs` 一致的轻量全局状态模式：
+//! - 生产环境通过全局原子槽保存当前生效语言，不侵入数百处渲染函数签名；
+//! - 测试环境采用线程局部存储并默认固定为简体中文，确保并行单测互不干扰且既有断言零回归；
+//! - 支持 `SC_LANG=en|zh` 环境变量覆盖，便于回归测试与英文截图验收。
+
+mod ribbon_dict;
+mod ui_dict;
+
+use std::collections::HashMap;
+#[cfg(not(test))]
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::OnceLock;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum AppLang {
+    #[default]
+    Auto = 0,
+    ZhCn = 1,
+    EnUs = 2,
+}
+
+impl AppLang {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::ZhCn,
+            2 => Self::EnUs,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "zh" | "zh-cn" | "zh_cn" | "cn" | "chinese" | "简体中文" | "中文" => Self::ZhCn,
+            "en" | "en-us" | "en_us" | "english" | "英文" => Self::EnUs,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::ZhCn => "zh-CN",
+            Self::EnUs => "en-US",
+        }
+    }
+
+    /// 供「选项」界面展示的语言选项名称（保留各语言原生名称，避免切错语言后找不到入口）。
+    pub fn choice_label(self) -> &'static str {
+        match self {
+            Self::Auto => pick("跟随系统", "Follow System"),
+            Self::ZhCn => "简体中文",
+            Self::EnUs => "English",
+        }
+    }
+
+    /// 具体生效语言的展示名。
+    pub fn resolved_label(self) -> &'static str {
+        match self.resolve() {
+            Self::EnUs => "English",
+            Self::ZhCn | Self::Auto => "简体中文",
+        }
+    }
+
+    pub fn resolve(self) -> Self {
+        if let Some(forced) = env_override_lang() {
+            return forced;
+        }
+        match self {
+            Self::Auto => detect_system_lang(),
+            concrete => concrete,
+        }
+    }
+
+    pub const CHOICES: [Self; 3] = [Self::Auto, Self::ZhCn, Self::EnUs];
+}
+
+fn env_override_lang() -> Option<AppLang> {
+    let raw = crate::debug_flags::var("SC_LANG")?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "en" | "en-us" | "en_us" | "english" => Some(AppLang::EnUs),
+        "zh" | "zh-cn" | "zh_cn" | "cn" | "chinese" => Some(AppLang::ZhCn),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SYSTEM_LANG: std::cell::Cell<Option<AppLang>> = const { std::cell::Cell::new(None) };
+    static CURRENT_LANG_TLS: std::cell::Cell<u8> = const { std::cell::Cell::new(AppLang::ZhCn as u8) };
+}
+
+#[cfg(not(test))]
+static CURRENT_LANG_ATOMIC: AtomicU8 = AtomicU8::new(AppLang::ZhCn as u8);
+
+/// 测试专用：模拟当前线程的操作系统语言（`None` 时默认简体中文）。
+#[cfg(test)]
+pub fn set_test_system_lang(lang: Option<AppLang>) {
+    TEST_SYSTEM_LANG.with(|c| c.set(lang));
+}
+
+#[cfg(all(windows, not(test)))]
+fn detect_system_lang() -> AppLang {
+    static DETECTED: OnceLock<AppLang> = OnceLock::new();
+    *DETECTED.get_or_init(|| {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetUserDefaultUILanguage() -> u16;
+        }
+        let lid = unsafe { GetUserDefaultUILanguage() };
+        // Win32 PRIMARYLANGID: 0x04 = LANG_CHINESE
+        if (lid & 0x03FF) == 0x04 {
+            AppLang::ZhCn
+        } else {
+            AppLang::EnUs
+        }
+    })
+}
+
+#[cfg(all(not(windows), not(test)))]
+fn detect_system_lang() -> AppLang {
+    let lang = std::env::var("LC_ALL")
+        .or_else(|_| std::env::var("LANG"))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if lang.starts_with("zh") || lang.is_empty() {
+        AppLang::ZhCn
+    } else {
+        AppLang::EnUs
+    }
+}
+
+#[cfg(test)]
+fn detect_system_lang() -> AppLang {
+    TEST_SYSTEM_LANG
+        .with(|c| c.get())
+        .unwrap_or(AppLang::ZhCn)
+}
+
+/// 同步运行时生效语言（接受 `Auto` / `ZhCn` / `EnUs`，内部解析为具体语言）。
+pub fn set_current_lang(pref: AppLang) -> AppLang {
+    let resolved = pref.resolve();
+    #[cfg(not(test))]
+    CURRENT_LANG_ATOMIC.store(resolved as u8, Ordering::Relaxed);
+    #[cfg(test)]
+    CURRENT_LANG_TLS.with(|c| c.set(resolved as u8));
+    resolved
+}
+
+/// 同步运行时语言并返回「实际生效语言是否发生变化」（用于失效功能区组宽缓存）。
+pub fn sync_current_lang(pref: AppLang) -> bool {
+    let resolved = pref.resolve();
+    #[cfg(not(test))]
+    let prev = CURRENT_LANG_ATOMIC.swap(resolved as u8, Ordering::Relaxed);
+    #[cfg(test)]
+    let prev = CURRENT_LANG_TLS.with(|c| c.replace(resolved as u8));
+    prev != resolved as u8
+}
+
+#[inline]
+pub fn current_lang() -> AppLang {
+    #[cfg(not(test))]
+    let raw = CURRENT_LANG_ATOMIC.load(Ordering::Relaxed);
+    #[cfg(test)]
+    let raw = CURRENT_LANG_TLS.with(|c| c.get());
+    match raw {
+        2 => AppLang::EnUs,
+        _ => AppLang::ZhCn,
+    }
+}
+
+#[inline]
+pub fn is_en() -> bool {
+    current_lang() == AppLang::EnUs
+}
+
+#[inline]
+pub fn pick<'a>(zh: &'a str, en: &'a str) -> &'a str {
+    if is_en() { en } else { zh }
+}
+
+fn en_text_map() -> &'static HashMap<&'static str, &'static str> {
+    static MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut m = HashMap::with_capacity(
+            ribbon_dict::RIBBON_TEXT_EN.len() + ui_dict::UI_TEXT_EN.len() + 64,
+        );
+        for &(k, v) in ribbon_dict::RIBBON_TEXT_EN {
+            m.insert(k, v);
+        }
+        for &(k, v) in ui_dict::UI_TEXT_EN {
+            m.insert(k, v);
+        }
+        m
+    })
+}
+
+fn ribbon_id_label_map() -> &'static HashMap<&'static str, &'static str> {
+    static MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut m = HashMap::with_capacity(ribbon_dict::RIBBON_ID_LABEL_EN.len());
+        for &(k, v) in ribbon_dict::RIBBON_ID_LABEL_EN {
+            m.insert(k, v);
+        }
+        m
+    })
+}
+
+fn ribbon_id_mid_label_map() -> &'static HashMap<&'static str, &'static str> {
+    static MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut m = HashMap::with_capacity(ribbon_dict::RIBBON_ID_MID_EN.len());
+        for &(k, v) in ribbon_dict::RIBBON_ID_MID_EN {
+            m.insert(k, v);
+        }
+        m
+    })
+}
+
+/// 静态中文文案翻译：简体中文模式零开销直接返回原文；英文模式查内嵌词典，未收录时安全回退原文。
+#[inline]
+pub fn tr(zh: &'static str) -> &'static str {
+    if !is_en() {
+        return zh;
+    }
+    en_text_map().get(zh).copied().unwrap_or(zh)
+}
+
+/// 动态借用字符串翻译（用于 XML/运行态字符串）。
+#[inline]
+pub fn tr_dyn<'a>(zh: &'a str) -> &'a str {
+    if !is_en() {
+        return zh;
+    }
+    en_text_map().get(zh).copied().unwrap_or(zh)
+}
+
+/// 功能区标签翻译：优先按控件 id 匹配精准/紧凑英文，再回退通用词典。
+#[inline]
+pub fn tr_ribbon_label<'a>(id: &str, zh: &'a str, mid: bool) -> &'a str {
+    if !is_en() {
+        return zh;
+    }
+    if mid && let Some(&v) = ribbon_id_mid_label_map().get(id) {
+        return v;
+    }
+    if let Some(&v) = ribbon_id_label_map().get(id) {
+        return v;
+    }
+    en_text_map().get(zh).copied().unwrap_or(zh)
+}
+
+/// 功能区提示语翻译。
+#[inline]
+pub fn tr_ribbon_tip<'a>(zh: &'a str) -> &'a str {
+    tr_dyn(zh)
+}
+
+/// 翻译透视表与功能区常见动态字符串（如 `名称：数据透视表1`、`源 销售明细!A1:H19`、`纸张：A4`、`页边距：常规`）。
+pub fn tr_dynamic_label(raw: &str) -> String {
+    if !is_en() {
+        return raw.to_string();
+    }
+    if let Some(&exact) = en_text_map().get(raw) {
+        return exact.to_string();
+    }
+    if let Some(rest) = raw.strip_prefix("名称：").or_else(|| raw.strip_prefix("名称: ")) {
+        if let Some(inner) = rest.strip_suffix("（外部）") {
+            return format!("Name: {inner} (External)");
+        }
+        return format!("Name: {rest}");
+    }
+    if let Some(rest) = raw.strip_prefix("源 ") {
+        let translated = if rest == "工作簿数据模型 / 外部数据源" {
+            "Workbook Data Model / External"
+        } else {
+            rest
+        };
+        return format!("Source: {translated}");
+    }
+    if let Some(rest) = raw.strip_prefix("表名：") {
+        return format!("Table: {rest}");
+    }
+    if let Some(rest) = raw.strip_prefix("区域 ") {
+        return format!("Range: {rest}");
+    }
+    if let Some(rest) = raw.strip_prefix("纸张：") {
+        return format!("Size: {}", tr_dyn(rest));
+    }
+    if let Some(rest) = raw.strip_prefix("页边距：") {
+        return format!("Margins: {}", tr_dyn(rest));
+    }
+    if let Some(rest) = raw.strip_prefix("方向：") {
+        return format!("Orientation: {}", tr_dyn(rest));
+    }
+    if let Some(rest) = raw.strip_prefix("在线 ") {
+        return format!("Online {rest}");
+    }
+    if let Some(rest) = raw.strip_prefix("链接 ") {
+        return format!("Links {rest}");
+    }
+    if let Some(rest) = raw.strip_prefix("货币 (") {
+        return format!("Currency ({rest}");
+    }
+    if let Some(rest) = raw.strip_prefix("会计 (") {
+        return format!("Accounting ({rest}");
+    }
+    if let Some(num) = raw.strip_suffix(" 页") {
+        if num.trim() == "1" {
+            return "1 page".to_string();
+        }
+        return format!("{} pages", num.trim());
+    }
+    if let Some(prefix) = raw.strip_suffix(" 系列") {
+        let parts: Vec<&str> = prefix.split(" · ").collect();
+        if parts.len() == 3 {
+            return format!(
+                "{} · {} · {} series",
+                tr_dyn(parts[0]),
+                tr_dyn(parts[1]),
+                parts[2]
+            );
+        }
+    }
+    if let Some(rest) = raw.strip_prefix("当前纸张 ") {
+        if let Some(paper) = rest.strip_suffix("，点击打开页面设置选择纸张大小") {
+            return format!("Current paper size: {paper}. Click to open Page Setup.");
+        }
+    }
+    if let Some(rest) = raw.strip_prefix("当前") {
+        if let Some(kind) = rest.strip_suffix("页边距，点击打开页面设置调整") {
+            return format!("Current margins: {}. Click to open Page Setup.", tr_dyn(kind));
+        }
+    }
+    raw.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn has_cjk(s: &str) -> bool {
+        s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+    }
+
+    #[test]
+    fn app_lang_auto_resolves_system_and_override() {
+        let orig = current_lang();
+        set_test_system_lang(Some(AppLang::EnUs));
+        assert_eq!(set_current_lang(AppLang::Auto), AppLang::EnUs);
+        assert!(is_en());
+        assert_eq!(tr("开始"), "Home");
+
+        set_test_system_lang(Some(AppLang::ZhCn));
+        assert_eq!(set_current_lang(AppLang::Auto), AppLang::ZhCn);
+        assert!(!is_en());
+        assert_eq!(tr("开始"), "开始");
+
+        set_test_system_lang(None);
+        set_current_lang(orig);
+    }
+
+    #[test]
+    fn app_lang_roundtrip_and_env_override() {
+        for lang in AppLang::CHOICES {
+            assert_eq!(AppLang::from_u8(lang as u8), lang);
+            assert_eq!(AppLang::from_str(lang.key()), lang);
+        }
+        let env = crate::test_env::TestEnv::new("i18n-sc-lang");
+        env.sc("SC_LANG", "en");
+        assert_eq!(AppLang::ZhCn.resolve(), AppLang::EnUs);
+        env.sc("SC_LANG", "zh");
+        assert_eq!(AppLang::EnUs.resolve(), AppLang::ZhCn);
+    }
+
+    #[test]
+    fn custom_ui_xml_has_complete_english_coverage() {
+        let orig = current_lang();
+        set_current_lang(AppLang::EnUs);
+
+        let ribbon = crate::ribbon::load();
+        let mut missing = Vec::new();
+
+        fn check_label(missing: &mut Vec<String>, id: &str, zh: &str) {
+            if !has_cjk(zh) {
+                return;
+            }
+            let en = tr_ribbon_label(id, zh, false);
+            if has_cjk(en) {
+                missing.push(format!("label[{id}]: {zh} -> {en}"));
+            }
+        }
+        fn check_tip(missing: &mut Vec<String>, id: &str, zh: &str) {
+            if !has_cjk(zh) {
+                return;
+            }
+            let en = tr_ribbon_tip(zh);
+            if has_cjk(en) {
+                missing.push(format!("tip[{id}]: {zh} -> {en}"));
+            }
+        }
+        fn check_ctl(missing: &mut Vec<String>, c: &crate::ribbon::Ctl) {
+            if let Some(l) = c.label.as_deref() {
+                check_label(missing, &c.id, l);
+            }
+            if let Some(t) = c.screentip.as_deref() {
+                check_tip(missing, &c.id, t);
+            }
+            if let Some(t) = c.supertip.as_deref() {
+                check_tip(missing, &c.id, t);
+            }
+        }
+        fn check_menu(missing: &mut Vec<String>, m: &crate::ribbon::Menu) {
+            check_ctl(missing, &m.ctl);
+            for item in &m.items {
+                match item {
+                    crate::ribbon::MenuNode::Button(c) | crate::ribbon::MenuNode::Toggle(c) => {
+                        check_ctl(missing, c);
+                    }
+                    crate::ribbon::MenuNode::Menu(sub) => check_menu(missing, sub),
+                    crate::ribbon::MenuNode::Separator => {}
+                }
+            }
+        }
+        fn check_nodes(missing: &mut Vec<String>, nodes: &[crate::ribbon::Node]) {
+            for n in nodes {
+                match n {
+                    crate::ribbon::Node::Button(c)
+                    | crate::ribbon::Node::Toggle(c)
+                    | crate::ribbon::Node::Slider { ctl: c, .. } => check_ctl(missing, c),
+                    crate::ribbon::Node::Split { ctl, menu } => {
+                        check_ctl(missing, ctl);
+                        check_menu(missing, menu);
+                    }
+                    crate::ribbon::Node::Menu(m) => check_menu(missing, m),
+                    crate::ribbon::Node::DropDown { ctl, items }
+                    | crate::ribbon::Node::Gallery { ctl, items, .. }
+                    | crate::ribbon::Node::ComboBox { ctl, items, .. } => {
+                        check_ctl(missing, ctl);
+                        for it in items {
+                            check_label(missing, &it.id, &it.label);
+                            if let Some(t) = it.screentip.as_deref() {
+                                check_tip(missing, &it.id, t);
+                            }
+                        }
+                    }
+                    crate::ribbon::Node::EditBox { ctl, hint, .. } => {
+                        check_ctl(missing, ctl);
+                        check_tip(missing, &ctl.id, hint);
+                    }
+                    crate::ribbon::Node::Label(l) => {
+                        if let Some(t) = l.label.as_deref() {
+                            check_label(missing, &l.id, t);
+                        }
+                    }
+                    crate::ribbon::Node::Box { children, .. } => check_nodes(missing, children),
+                    crate::ribbon::Node::Spacer(_) | crate::ribbon::Node::Separator => {}
+                }
+            }
+        }
+        fn check_tab(missing: &mut Vec<String>, tab: &crate::ribbon::Tab) {
+            check_label(missing, &tab.id, &tab.label);
+            for g in &tab.groups {
+                check_label(missing, &g.id, &g.label);
+                if let Some(l) = g.launcher.as_ref() {
+                    check_ctl(missing, l);
+                }
+                check_nodes(missing, &g.children);
+            }
+        }
+
+        for tab in &ribbon.tabs {
+            check_tab(&mut missing, tab);
+        }
+        for ct in &ribbon.context {
+            check_label(&mut missing, &ct.set_id, &ct.set_label);
+            check_tab(&mut missing, &ct.tab);
+        }
+
+        set_current_lang(orig);
+        assert!(
+            missing.is_empty(),
+            "Untranslated customUI.xml entries ({}):\n{}",
+            missing.len(),
+            missing.join("\n")
+        );
+    }
+}

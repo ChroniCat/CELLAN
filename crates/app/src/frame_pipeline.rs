@@ -454,6 +454,11 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
     {
         let st = host.ctx_mut();
         st.app.recent_metadata.poll(st.app.recent_cache.as_mut());
+        // 运行时界面语言实时同步（跟随系统 / 简体中文 / English；支持 SC_LANG 环境变量覆写）
+        if crate::i18n::sync_current_lang(crate::i18n::AppLang::from_u8(st.app.prefs.lang)) {
+            st.chrome.ribbon_group_w.clear();
+            st.caches.stat_cache = None;
+        }
         // 运行时主题实时同步（浅色 / 护眼 / 深色 / 高对比 / 跟随系统）；首次启动仅初始化视觉样式，不递增 doc_gen
         let pref_theme = theme::AppTheme::from_u8(st.app.prefs.theme);
         if pref_theme == theme::AppTheme::System
@@ -1569,15 +1574,24 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                     let on = delegated || r.tasks.shared_autosave.unwrap_or(r.app.autosave);
                     (sh, on)
                 };
+                let as_label = if delegated {
+                    crate::i18n::pick("主持人管理", "Host Managed")
+                } else {
+                    crate::i18n::pick("自动保存", "AutoSave")
+                };
+                let as_w = if full.width() >= 1120.0 {
+                    if delegated {
+                        if crate::i18n::is_en() { 110.0 } else { 90.0 }
+                    } else if crate::i18n::is_en() {
+                        88.0
+                    } else {
+                        78.0
+                    }
+                } else {
+                    34.0
+                };
                 let (as_r, as_resp) = tab_ui.allocate_exact_size(
-                    Vec2::new(
-                        if full.width() >= 1120.0 {
-                            if delegated { 90.0 } else { 78.0 }
-                        } else {
-                            34.0
-                        },
-                        20.0,
-                    ),
+                    Vec2::new(as_w, 20.0),
                     Sense::click(),
                 );
                 let as_pill = Rect::from_min_size(
@@ -1636,17 +1650,26 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                     tab_ui.painter().text(
                         egui::pos2(as_pill.right() + 5.0, as_r.center().y),
                         Align2::LEFT_CENTER,
-                        if delegated { "主持人管理" } else { "自动保存" },
+                        as_label,
                         FontId::proportional(11.0),
                         if delegated { ribbon_pal.text_weak } else { ribbon_pal.text },
                     );
                 }
                 let hover_tip = if delegated {
-                    "协作原文件由主持人管理。Ctrl+S 可立即请求保存。"
+                    crate::i18n::pick(
+                        "协作原文件由主持人管理。Ctrl+S 可立即请求保存。",
+                        "Managed by the collaboration host. Press Ctrl+S to request a save.",
+                    )
                 } else if shared_host {
-                    "切换这份共享工作簿的自动保存。关闭后仍可按 Ctrl+S 保存。"
+                    crate::i18n::pick(
+                        "切换这份共享工作簿的自动保存。关闭后仍可按 Ctrl+S 保存。",
+                        "Toggle AutoSave for this shared workbook. You can still save manually with Ctrl+S.",
+                    )
                 } else {
-                    "开启后在后台自动写回原文件；同时自动在独立恢复区保留草稿，关闭修改后的工作簿会先询问。"
+                    crate::i18n::pick(
+                        "开启后在后台自动写回原文件；同时自动在独立恢复区保留草稿，关闭修改后的工作簿会先询问。",
+                        "Automatically saves changes in the background while keeping AutoRecover drafts.",
+                    )
                 };
                 if as_resp.on_hover_text(hover_tip).clicked() && !delegated {
                     let st = host.ctx_mut();
@@ -1661,9 +1684,9 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                 }
                 tab_ui.add_space(6.0);
                 for (i, (icon, action, qname)) in [
-                    (Icon::Save, "FileSave", "保存"),
-                    (Icon::Undo, "Undo", "撤销"),
-                    (Icon::Redo, "Redo", "重做"),
+                    (Icon::Save, "FileSave", crate::i18n::pick("保存", "Save")),
+                    (Icon::Undo, "Undo", crate::i18n::pick("撤销", "Undo")),
+                    (Icon::Redo, "Redo", crate::i18n::pick("重做", "Redo")),
                 ]
                 .iter()
                 .enumerate()
@@ -1724,9 +1747,9 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                             },
                         );
                         let htip = if is_undo {
-                            "撤销历史列表"
+                            crate::i18n::pick("撤销历史列表", "Undo history")
                         } else {
-                            "重做历史列表"
+                            crate::i18n::pick("重做历史列表", "Redo history")
                         };
                         if dresp.on_hover_text(htip).clicked() && on {
                             let next = (is_undo, egui::pos2(b.left(), b.bottom() + 2.0));
@@ -1757,7 +1780,11 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         let (cb, cresp) = ui.allocate_exact_size(Vec2::new(24.0, 22.0), Sense::click());
                         ui_kit::a11y_name(
                             &cresp,
-                            if collapsed { "展开功能区" } else { "折叠功能区" },
+                            if collapsed {
+                                crate::i18n::pick("展开功能区", "Expand Ribbon")
+                            } else {
+                                crate::i18n::pick("折叠功能区", "Collapse Ribbon")
+                            },
                             true,
                             Some(!collapsed),
                         );
@@ -1796,9 +1823,9 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         }
                         if cresp
                             .on_hover_text(if collapsed {
-                                "展开功能区"
+                                crate::i18n::pick("展开功能区", "Expand Ribbon")
                             } else {
-                                "收起功能区（双击页签也可切换）"
+                                crate::i18n::pick("收起功能区（双击页签也可切换）", "Collapse Ribbon (or double-click a tab)")
                             })
                             .clicked()
                         {
@@ -1826,7 +1853,13 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         if let Some((live, hosting, peer_count, room_lost)) = net_state {
                             if live {
                                 let live_label = if hosting {
-                                    format!("共享中 · {}人", peer_count)
+                                    if crate::i18n::is_en() {
+                                        format!("Sharing · {peer_count}")
+                                    } else {
+                                        format!("共享中 · {}人", peer_count)
+                                    }
+                                } else if crate::i18n::is_en() {
+                                    format!("Collab · {peer_count}")
                                 } else {
                                     format!("协作中 · {}人", peer_count)
                                 };
@@ -1834,12 +1867,18 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                     ui,
                                     Icon::Share,
                                     &live_label,
-                                    100.0,
+                                    if crate::i18n::is_en() { 108.0 } else { 100.0 },
                                     ribbon_pal.accent,
                                     if hosting {
-                                        "正在共享当前表格（仅此文件，不共享本地文件夹）；点击复制邀请或管理成员"
+                                        crate::i18n::pick(
+                                            "正在共享当前表格（仅此文件，不共享本地文件夹）；点击复制邀请或管理成员",
+                                            "Sharing this workbook on LAN (file only, not local folders). Click to copy invite or manage peers.",
+                                        )
                                     } else {
-                                        "已接入实时协作；点击查看在线成员、锁定单元格与连接状态"
+                                        crate::i18n::pick(
+                                            "已接入实时协作；点击查看在线成员、锁定单元格与连接状态",
+                                            "Connected to live collaboration. Click to view online peers and status.",
+                                        )
                                     },
                                 )
                                 .clicked()
@@ -1851,10 +1890,17 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                             } else if ui_kit::labeled_tint(
                                 ui,
                                 Icon::Share,
-                                if room_lost { "协作已断开" } else { "连接中断" },
-                                96.0,
+                                if room_lost {
+                                    crate::i18n::pick("协作已断开", "Disconnected")
+                                } else {
+                                    crate::i18n::pick("连接中断", "Reconnecting")
+                                },
+                                if crate::i18n::is_en() { 112.0 } else { 96.0 },
                                 ribbon_pal.err_fg,
-                                "协作连接已断开，当前改动仅在本地保存。点击打开协作面板重连或接任主持人",
+                                crate::i18n::pick(
+                                    "协作连接已断开，当前改动仅在本地保存。点击打开协作面板重连或接任主持人",
+                                    "Collaboration disconnected; edits are saved locally. Click to reconnect or take over host.",
+                                ),
                             )
                             .clicked()
                             {
@@ -1863,10 +1909,13 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         } else if ui_kit::labeled_tint(
                             ui,
                             Icon::Share,
-                            "共享",
+                            crate::i18n::pick("共享", "Share"),
                             64.0,
                             ribbon_pal.accent,
-                            "仅共享当前这一个表格到局域网（不共享文件夹，一键发邀请给其他用户实时协作）",
+                            crate::i18n::pick(
+                                "仅共享当前这一个表格到局域网（不共享文件夹，一键发邀请给其他用户实时协作）",
+                                "Share this workbook over LAN for real-time collaboration (single file only).",
+                            ),
                         )
                         .clicked()
                         {
@@ -1878,9 +1927,12 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         let cmt_resp = ui_kit::labeled_w(
                             ui,
                             Icon::Comment,
-                            "批注",
-                            54.0,
-                            "打开/关闭批注管理面板（Shift+F2 直接编辑当前格批注）",
+                            crate::i18n::pick("批注", "Comments"),
+                            if crate::i18n::is_en() { 86.0 } else { 54.0 },
+                            crate::i18n::pick(
+                                "打开/关闭批注管理面板（Shift+F2 直接编辑当前格批注）",
+                                "Toggle Comments panel (Shift+F2 to edit active cell comment)",
+                            ),
                         );
                         if host.ctx().comments_panel.open {
                             ui.painter().set(
@@ -1904,10 +1956,13 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         let ai_resp = ui_kit::labeled_tint(
                             ui,
                             Icon::AiSparkle,
-                            "AI 助手",
-                            74.0,
+                            crate::i18n::pick("AI 助手", "AI Assistant"),
+                            if crate::i18n::is_en() { 96.0 } else { 74.0 },
                             ai_tint,
-                            "打开内置 AI 助手（Ctrl+Shift+A）",
+                            crate::i18n::pick(
+                                "打开内置 AI 助手（Ctrl+Shift+A）",
+                                "Open built-in AI Assistant (Ctrl+Shift+A)",
+                            ),
                         );
                         if host.ctx().ai.open {
                             ui.painter().set(
@@ -1924,9 +1979,12 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         }
                         if host.ctx().wb.has_vba {
                             ui.label(
-                                egui::RichText::new("含宏（保留不执行）")
-                                    .size(11.0)
-                                    .color(ribbon_pal.warn_fg),
+                                egui::RichText::new(crate::i18n::pick(
+                                    "含宏（保留不执行）",
+                                    "Macros preserved (disabled)",
+                                ))
+                                .size(11.0)
+                                .color(ribbon_pal.warn_fg),
                             );
                         }
                     },
@@ -2163,7 +2221,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                 };
                 // UI-24.2：名称框在 UIA 里要有名字（否则只念「编辑 A1」）
                 let _ = ui.ctx().accesskit_node_builder(nb_resp.id, |node| {
-                    node.set_label("名称框".to_string());
+                    node.set_label(crate::i18n::pick("名称框", "Name Box").to_string());
                 });
                 if host.ctx().editor.name_focus_request {
                     nb_resp.request_focus();
@@ -2202,9 +2260,10 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                     nb.right_bottom(),
                 );
                 let cresp = ui.interact(caret_btn, egui::Id::new("name_caret"), Sense::click());
-                ui_kit::a11y_name(&cresp, "名称列表", true, Some(host.ctx().editor.name_dropdown));
+                let nl_lbl = crate::i18n::pick("名称列表", "Defined Names");
+                ui_kit::a11y_name(&cresp, nl_lbl, true, Some(host.ctx().editor.name_dropdown));
                 ui_kit::focus_ring(ui, &cresp, caret_btn, 3.0);
-                if cresp.clone().on_hover_text("名称列表").clicked() {
+                if cresp.clone().on_hover_text(nl_lbl).clicked() {
                     let st = host.ctx_mut();
                     st.editor.name_dropdown = !st.editor.name_dropdown;
                 }
@@ -2221,7 +2280,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                 let names = &host.ctx().wb.names;
                                 if names.is_empty() {
                                     ui.label(
-                                        egui::RichText::new("尚未定义名称")
+                                        egui::RichText::new(crate::i18n::pick("尚未定义名称", "No defined names"))
                                             .size(11.0)
                                             .color(fx_pal.text_weak),
                                     );
@@ -2378,9 +2437,9 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         ),
                     }
                     let label = match *kind {
-                        "cancel" => "取消输入 (Esc)",
-                        "ok" => "确认输入（原地提交）",
-                        _ => "插入函数",
+                        "cancel" => crate::i18n::pick("取消输入 (Esc)", "Cancel (Esc)"),
+                        "ok" => crate::i18n::pick("确认输入（原地提交）", "Enter (commit in place)"),
+                        _ => crate::i18n::pick("插入函数", "Insert Function"),
                     };
                     ui_kit::a11y_name(&resp, label, active, None);
                     ui_kit::focus_ring(ui, &resp, b, 3.0);
@@ -2436,7 +2495,11 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         cst,
                     );
                 }
-                let expand_tip = if fx_expanded { "折叠编辑栏" } else { "展开编辑栏" };
+                let expand_tip = if fx_expanded {
+                    crate::i18n::pick("折叠编辑栏", "Collapse Formula Bar")
+                } else {
+                    crate::i18n::pick("展开编辑栏", "Expand Formula Bar")
+                };
                 ui_kit::a11y_name(&cresp, expand_tip, true, Some(fx_expanded));
                 ui_kit::focus_ring(ui, &cresp, chev, 3.0);
                 if cresp.on_hover_text(expand_tip).clicked() {
@@ -3402,7 +3465,10 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                         status_pal.text,
                     );
                     ui_kit::focus_ring(ui, &zresp, zr, 3.0);
-                    if zresp.on_hover_text("点击回到 100%").clicked() {
+                    if zresp
+                        .on_hover_text(crate::i18n::pick("点击回到 100%", "Click to reset zoom to 100%"))
+                        .clicked()
+                    {
                         host.set_zoom(1.0);
                     }
                     // 从右往左布局，让百分比紧邻缩放控件；超窄屏下折叠滑杆仅保留 - / % / +。
@@ -3423,7 +3489,18 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                     // 一键切换主题（跟随系统 / 浅色 / 护眼 / 深色 / 高对比）
                     let cur_theme = theme::AppTheme::from_u8(host.ctx().app.prefs.theme);
                     let theme_short = cur_theme.short_label();
-                    let theme_btn_w = if cur_theme == theme::AppTheme::System {
+                    let theme_btn_w = if crate::i18n::is_en() {
+                        let tw = ui
+                            .painter()
+                            .layout_no_wrap(
+                                theme_short.to_owned(),
+                                FontId::proportional(11.0),
+                                status_pal.text,
+                            )
+                            .size()
+                            .x;
+                        (tw + 14.0).max(46.0)
+                    } else if cur_theme == theme::AppTheme::System {
                         52.0
                     } else {
                         40.0
@@ -3450,9 +3527,21 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                         FontId::proportional(11.0),
                         ui_kit::lerp_color(status_pal.text_weak, status_pal.text, th_hov),
                     );
-                    ui_kit::a11y_name(&theme_response, "切换主题", true, None);
+                    ui_kit::a11y_name(&theme_response, crate::i18n::pick("切换主题", "Switch Theme"), true, None);
                     ui_kit::focus_ring(ui, &theme_response, theme_response.rect, 3.0);
-                    let theme_tip = if cur_theme == theme::AppTheme::System {
+                    let theme_tip = if crate::i18n::is_en() {
+                        if cur_theme == theme::AppTheme::System {
+                            format!(
+                                "Theme: System (active: {}; click to cycle, or change in File → Options)",
+                                cur_theme.resolve().label()
+                            )
+                        } else {
+                            format!(
+                                "Theme: {} (click to cycle, or change in File → Options)",
+                                cur_theme.label()
+                            )
+                        }
+                    } else if cur_theme == theme::AppTheme::System {
                         format!(
                             "当前主题：跟随系统（当前：{}；点击切换下一主题，或在「文件 → 选项」中设置）",
                             cur_theme.resolve().label()
@@ -3475,9 +3564,9 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                     // 三个视图按钮（统一 18px 高度 + ui_icons 矢量图标）
                     let (vr, _) = ui.allocate_exact_size(Vec2::new(72.0, 18.0), Sense::hover());
                     for (i, (tip, ic)) in [
-                        ("普通", Icon::NormalView),
-                        ("页面布局", Icon::PageLayout),
-                        ("分页预览", Icon::PageBreak),
+                        (crate::i18n::pick("普通", "Normal"), Icon::NormalView),
+                        (crate::i18n::pick("页面布局", "Page Layout"), Icon::PageLayout),
+                        (crate::i18n::pick("分页预览", "Page Break Preview"), Icon::PageBreak),
                     ]
                     .iter()
                     .enumerate()
@@ -3544,8 +3633,16 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                     ui.add_space(4.0);
                     let spot_on = host.ctx().app.prefs.spotlight;
                     let compact = bar.width() < 860.0;
+                    let spot_lbl = crate::i18n::pick("聚光灯", "Spotlight");
+                    let spot_w = if compact {
+                        22.0
+                    } else if crate::i18n::is_en() {
+                        72.0
+                    } else {
+                        58.0
+                    };
                     let (sb_r, sb_resp) = ui.allocate_exact_size(
-                        Vec2::new(if compact { 22.0 } else { 58.0 }, 18.0),
+                        Vec2::new(spot_w, 18.0),
                         Sense::click(),
                     );
                     let spot_hov = ui_kit::anim_hover(
@@ -3587,18 +3684,21 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                         Icon::Spotlight,
                         spot_col,
                     );
-                    ui_kit::a11y_name(&sb_resp, "聚光灯", true, Some(spot_on));
+                    ui_kit::a11y_name(&sb_resp, spot_lbl, true, Some(spot_on));
                     if !compact {
                         ui.painter().text(
                             egui::pos2(sb_r.left() + 20.0, sb_r.center().y),
                             Align2::LEFT_CENTER,
-                            "聚光灯",
+                            spot_lbl,
                             FontId::proportional(11.0),
                             spot_col,
                         );
                     }
                     if sb_resp
-                        .on_hover_text("阅读聚光灯：高亮当前行与当前列")
+                        .on_hover_text(crate::i18n::pick(
+                            "阅读聚光灯：高亮当前行与当前列",
+                            "Reading Spotlight: highlight active row and column",
+                        ))
                         .clicked()
                     {
                         host.toggle_spotlight();
@@ -3607,16 +3707,24 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                     let links_len = host.ctx().wb.links.len();
                     if links_len > 0 {
                         ui.add_space(8.0);
+                        let xl_txt = if crate::i18n::is_en() {
+                            format!("Links {links_len}")
+                        } else {
+                            format!("外部链接 {links_len}")
+                        };
                         if ui
                             .add(
                                 egui::Label::new(
-                                    egui::RichText::new(format!("外部链接 {}", links_len))
+                                    egui::RichText::new(xl_txt)
                                         .size(11.0)
                                         .color(status_pal.text),
                                 )
                                 .sense(Sense::click()),
                             )
-                            .on_hover_text("点击管理外部工作簿链接（更新 / 更改源 / 断开）")
+                            .on_hover_text(crate::i18n::pick(
+                                "点击管理外部工作簿链接（更新 / 更改源 / 断开）",
+                                "Click to manage external workbook links (Update / Change Source / Break)",
+                            ))
                             .clicked()
                         {
                             host.ctx_mut().dialogs.formula.xlink_dlg = true;
@@ -3723,8 +3831,12 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                             )
                             .truncate(),
                         );
-                        resp.clone()
-                            .on_hover_text(format!("{stat}\n右键选择统计项或复制结果"));
+                        let stat_tip = if crate::i18n::is_en() {
+                            format!("{stat}\nRight-click to choose stats or copy")
+                        } else {
+                            format!("{stat}\n右键选择统计项或复制结果")
+                        };
+                        resp.clone().on_hover_text(stat_tip);
                         resp.context_menu(|ui| {
                             stats_mask_menu(ui, &mut stat_mask, &stat);
                         });
@@ -3751,9 +3863,13 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                         // UIA 名称；模式文字本身也是统计菜单的右键入口。
                         let (mode, status_hover) = {
                             let rd = host.ctx();
-                            let mode = if rd.editing.is_some() { "输入" } else { "就绪" };
-                            let hov = if rd.status.is_empty() {
-                                "就绪".to_string()
+                            let mode = if rd.editing.is_some() {
+                                crate::i18n::pick("输入", "Enter")
+                            } else {
+                                crate::i18n::pick("就绪", "Ready")
+                            };
+                            let hov = if rd.status.is_empty() || rd.status == "就绪" {
+                                crate::i18n::pick("就绪", "Ready").to_string()
                             } else {
                                 rd.status.to_string()
                             };
@@ -3773,7 +3889,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                         if show_updating {
                             ui.add_space(8.0);
                             ui.label(
-                                egui::RichText::new("正在更新公式")
+                                egui::RichText::new(crate::i18n::pick("正在更新公式", "Calculating…"))
                                     .size(11.0)
                                     .color(status_pal.text),
                             );
@@ -3856,9 +3972,9 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                             ui.add_space(10.0);
                             let pending = host.ctx().wb.calc_pending;
                             let txt = if pending {
-                                "手动计算 · 待计算（F9 重算）"
+                                crate::i18n::pick("手动计算 · 待计算（F9 重算）", "Manual Calc · Stale (F9)")
                             } else {
-                                "手动计算"
+                                crate::i18n::pick("手动计算", "Manual Calc")
                             };
                             let color = if pending {
                                 status_pal.warn_fg
@@ -3872,7 +3988,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                                     )
                                     .frame(false),
                                 )
-                                .on_hover_text("点击按 F9 重算全部公式")
+                                .on_hover_text(crate::i18n::pick("点击按 F9 重算全部公式", "Click to recalculate all formulas (F9)"))
                                 .clicked()
                             {
                                 host.recalc_all_async();
@@ -3885,7 +4001,13 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                                 .then(|| (rd.caches.cycles[0], rd.caches.cycles.len()))
                         };
                         if let Some((c0, count)) = cycle_info {
-                            let txt = if count > 1 {
+                            let txt = if crate::i18n::is_en() {
+                                if count > 1 {
+                                    format!("Circular Ref: {} (+{} more)", cell_name(c0.0, c0.1), count - 1)
+                                } else {
+                                    format!("Circular Ref: {}", cell_name(c0.0, c0.1))
+                                }
+                            } else if count > 1 {
                                 format!("循环引用: {} 等 {} 格", cell_name(c0.0, c0.1), count)
                             } else {
                                 format!("循环引用: {}", cell_name(c0.0, c0.1))
@@ -3924,7 +4046,10 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                                     .inner
                                 })
                                 .inner
-                                .on_hover_text("点击跳到参与循环的单元格")
+                                .on_hover_text(crate::i18n::pick(
+                                    "点击跳到参与循环的单元格",
+                                    "Click to jump to the circular reference cell",
+                                ))
                                 .clicked();
                             if cyc_clicked {
                                 {
@@ -3989,9 +4114,14 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                                 .corner_radius(egui::CornerRadius::same(4))
                                 .inner_margin(egui::Margin::symmetric(5, 1))
                                 .show(ui, |ui| {
+                                    let hist_lbl = if crate::i18n::is_en() {
+                                        format!("Log {history_len}")
+                                    } else {
+                                        format!("消息 {history_len}")
+                                    };
                                     ui.add(
                                         egui::Label::new(
-                                            egui::RichText::new(format!("消息 {history_len}"))
+                                            egui::RichText::new(hist_lbl)
                                                 .size(10.5)
                                                 .color(pill_fg),
                                         )
@@ -3999,7 +4129,10 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                                     )
                                 })
                                 .inner
-                                .on_hover_text("点击查看最近状态消息历史");
+                                .on_hover_text(crate::i18n::pick(
+                                    "点击查看最近状态消息历史",
+                                    "Click to view recent status message history",
+                                ));
                             if hist_resp.hovered() {
                                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
@@ -4036,7 +4169,12 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                             }
                             let max_width = (left_rect.right() - ui.cursor().left()).max(1.0);
                             if let Some(txt) = status_text {
-                                let msg_resp = ui
+                                    let msg_tip = if crate::i18n::is_en() {
+                                        format!("{txt}\nClick to view message history")
+                                    } else {
+                                        format!("{txt}\n点击查看消息历史")
+                                    };
+                                    let msg_resp = ui
                                     .add_sized(
                                         [max_width, 18.0],
                                         egui::Label::new(
@@ -4046,7 +4184,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                                         .halign(egui::Align::Min)
                                         .sense(Sense::click()),
                                     )
-                                    .on_hover_text(format!("{txt}\n点击查看消息历史"));
+                                    .on_hover_text(msg_tip);
                                 if msg_resp.hovered() {
                                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                                 }

@@ -61,21 +61,30 @@ pub(super) fn field_placement_menu(
     current: Option<PivotZone>,
 ) -> Option<PivotZone> {
     let mut result = None;
-    for (zone, name) in [
-        (PivotZone::Filter, "筛选器"),
-        (PivotZone::Col, "列"),
-        (PivotZone::Row, "行"),
-        (PivotZone::Value, "值"),
+    for (zone, zh, en) in [
+        (PivotZone::Filter, "筛选器", "Filters"),
+        (PivotZone::Col, "列", "Columns"),
+        (PivotZone::Row, "行", "Rows"),
+        (PivotZone::Value, "值", "Values"),
     ] {
         if current == Some(zone) {
             continue;
         }
-        let verb = if current.is_some() {
-            "移动到"
+        let label = if crate::i18n::is_en() {
+            if current.is_some() {
+                format!("Move to {en}")
+            } else {
+                format!("Add to {en}")
+            }
         } else {
-            "添加到"
+            let verb = if current.is_some() {
+                "移动到"
+            } else {
+                "添加到"
+            };
+            format!("{verb}「{zh}」")
         };
-        if ui.button(format!("{verb}「{name}」")).clicked() {
+        if ui.button(label).clicked() {
             result = Some(zone);
             ui.close_menu();
         }
@@ -93,9 +102,9 @@ fn draw_zone_chip_menu(
 ) {
     if ui
         .button(if zone == PivotZone::Value {
-            "值字段设置…"
+            crate::i18n::pick("值字段设置…", "Value Field Settings…")
         } else {
-            "字段设置…"
+            crate::i18n::pick("字段设置…", "Field Settings…")
         })
         .clicked()
     {
@@ -108,20 +117,26 @@ fn draw_zone_chip_menu(
     }
     if count > 1 {
         ui.separator();
-        for (title, at, enabled) in [
-            ("上移", index.saturating_sub(1), index > 0),
-            ("下移", index + 2, index + 1 < count),
-            ("移至开头", 0, index > 0),
-            ("移至末尾", count, index + 1 < count),
+        for (zh, en, at, enabled) in [
+            ("上移", "Move Up", index.saturating_sub(1), index > 0),
+            ("下移", "Move Down", index + 2, index + 1 < count),
+            ("移至开头", "Move to Beginning", 0, index > 0),
+            ("移至末尾", "Move to End", count, index + 1 < count),
         ] {
-            if ui.add_enabled(enabled, egui::Button::new(title)).clicked() {
+            if ui
+                .add_enabled(enabled, egui::Button::new(crate::i18n::pick(zh, en)))
+                .clicked()
+            {
                 *placement = Some((payload(), zone, Some(at)));
                 ui.close_menu();
             }
         }
     }
     ui.separator();
-    if ui.button("移除字段").clicked() {
+    if ui
+        .button(crate::i18n::pick("移除字段", "Remove Field"))
+        .clicked()
+    {
         *action = ChipAct::Remove;
         ui.close_menu();
     }
@@ -228,16 +243,22 @@ pub(super) fn draw_zone_chip(
                         egui::Button::new(egui::RichText::new("×").size(11.0).color(pal.text_weak))
                             .frame(false),
                     )
-                    .on_hover_text("移除字段")
+                    .on_hover_text(crate::i18n::pick("移除字段", "Remove Field"))
                     .clicked()
                 {
                     action = ChipAct::Remove;
                 }
                 let menu_id = ui.make_persistent_id(("pivot_chip_menu", zone as u8, index, col));
                 let tip = if zone == PivotZone::Value {
-                    "值字段菜单（设置 / 移动 / 移除）"
+                    crate::i18n::pick(
+                        "值字段菜单（设置 / 移动 / 移除）",
+                        "Value field menu (Settings / Move / Remove)",
+                    )
                 } else {
-                    "字段菜单（设置 / 移动 / 移除）"
+                    crate::i18n::pick(
+                        "字段菜单（设置 / 移动 / 移除）",
+                        "Field menu (Settings / Move / Remove)",
+                    )
                 };
                 let drop_btn = chip_caret_button(ui, pal.text_weak, tip);
                 if drop_btn.clicked() {
@@ -309,24 +330,32 @@ pub(super) fn draw_values_virtual_chip(
         label: text.to_owned(),
     };
     let draw_menu = |ui: &mut egui::Ui, placement: &mut Option<Placement>| {
-        let other = if zone == PivotZone::Row {
-            (PivotZone::Col, "列")
+        let (other_zone, other_zh, other_en) = if zone == PivotZone::Row {
+            (PivotZone::Col, "列", "Columns")
         } else {
-            (PivotZone::Row, "行")
+            (PivotZone::Row, "行", "Rows")
         };
-        if ui.button(format!("移动到「{}」", other.1)).clicked() {
-            *placement = Some((payload(), other.0, None));
+        let mv_lbl = if crate::i18n::is_en() {
+            format!("Move to {other_en}")
+        } else {
+            format!("移动到「{other_zh}」")
+        };
+        if ui.button(mv_lbl).clicked() {
+            *placement = Some((payload(), other_zone, None));
             ui.close_menu();
         }
         if visual_count > 1 {
             ui.separator();
-            for (title, at, enabled) in [
-                ("上移", visual_index.saturating_sub(1), visual_index > 0),
-                ("下移", visual_index + 2, visual_index + 1 < visual_count),
-                ("移至开头", 0, visual_index > 0),
-                ("移至末尾", visual_count, visual_index + 1 < visual_count),
+            for (zh, en, at, enabled) in [
+                ("上移", "Move Up", visual_index.saturating_sub(1), visual_index > 0),
+                ("下移", "Move Down", visual_index + 2, visual_index + 1 < visual_count),
+                ("移至开头", "Move to Beginning", 0, visual_index > 0),
+                ("移至末尾", "Move to End", visual_count, visual_index + 1 < visual_count),
             ] {
-                if ui.add_enabled(enabled, egui::Button::new(title)).clicked() {
+                if ui
+                    .add_enabled(enabled, egui::Button::new(crate::i18n::pick(zh, en)))
+                    .clicked()
+                {
                     *placement = Some((payload(), zone, Some(at)));
                     ui.close_menu();
                 }
@@ -343,7 +372,14 @@ pub(super) fn draw_values_virtual_chip(
             let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
             ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let menu_id = ui.make_persistent_id(("pivot_val_virtual_menu", zone as u8, visual_index));
-                let drop_btn = chip_caret_button(ui, pal.accent, "移动 Σ 值位置（行 / 列 / 排序）");
+                let drop_btn = chip_caret_button(
+                    ui,
+                    pal.accent,
+                    crate::i18n::pick(
+                        "移动 Σ 值位置（行 / 列 / 排序）",
+                        "Move Σ Values (Rows / Columns / Reorder)",
+                    ),
+                );
                 if drop_btn.clicked() {
                     let was_open = ui.memory(|m| m.is_popup_open(menu_id));
                     ui.memory_mut(|m| m.toggle_popup(menu_id));

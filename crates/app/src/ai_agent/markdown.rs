@@ -1221,9 +1221,23 @@ fn render_code_block(
             let hdr_w = ui.available_width();
             let (hdr_r, hdr_resp) =
                 ui.allocate_exact_size(Vec2::new(hdr_w, 24.0), Sense::hover());
-            let lang_lbl = if lang.is_empty() { "代码 / 公式" } else { lang };
-            let copy_lbl = if show_copied { "✓ 已复制" } else { "复制" };
-            let copy_w = if show_copied { 52.0 } else { 36.0 };
+            let lang_lbl = if lang.is_empty() {
+                crate::i18n::pick("代码 / 公式", "Code / Formula")
+            } else {
+                lang
+            };
+            let copy_lbl = if show_copied {
+                crate::i18n::pick("✓ 已复制", "✓ Copied")
+            } else {
+                crate::i18n::pick("复制", "Copy")
+            };
+            let copy_w = if show_copied {
+                if crate::i18n::is_en() { 58.0 } else { 52.0 }
+            } else if crate::i18n::is_en() {
+                42.0
+            } else {
+                36.0
+            };
             let max_lang_w = (hdr_w - copy_w - 22.0).max(24.0);
             let mut lang_job = LayoutJob::simple_singleline(
                 lang_lbl.to_owned(),
@@ -1426,15 +1440,24 @@ fn render_table(
                 },
                 pal.surface_subtle(),
             );
+            let table_meta = if crate::i18n::is_en() {
+                format!("Table · {} rows × {} cols", rows.len(), ncols)
+            } else {
+                format!("表格 · {} 行 × {} 列", rows.len(), ncols)
+            };
             ui.painter().text(
                 egui::pos2(bar_r.left() + 8.0, bar_r.center().y),
                 Align2::LEFT_CENTER,
-                format!("表格 · {} 行 × {} 列", rows.len(), ncols),
+                table_meta,
                 FontId::proportional(11.0),
                 pal.text_muted,
             );
-            let copy_lbl = if show_copied { "✓ 已复制" } else { "复制 TSV" };
-            let copy_w = 54.0_f32;
+            let copy_lbl = if show_copied {
+                crate::i18n::pick("✓ 已复制", "✓ Copied")
+            } else {
+                crate::i18n::pick("复制 TSV", "Copy TSV")
+            };
+            let copy_w = if crate::i18n::is_en() { 64.0_f32 } else { 54.0_f32 };
             let copy_rect = Rect::from_min_size(
                 egui::pos2(bar_r.right() - copy_w - 4.0, bar_r.top() + 2.0),
                 Vec2::new(copy_w, 16.0),
@@ -1476,7 +1499,10 @@ fn render_table(
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             if copy_resp
-                .on_hover_text("以制表符分隔格式复制整张表，可直接粘贴进 CELLAN 单元格")
+                .on_hover_text(crate::i18n::pick(
+                    "以制表符分隔格式复制整张表，可直接粘贴进 CELLAN 单元格",
+                    "Copy table as TSV to paste directly into CELLAN cells",
+                ))
                 .clicked()
             {
                 ui.ctx().copy_text(table_to_tsv(headers, rows));

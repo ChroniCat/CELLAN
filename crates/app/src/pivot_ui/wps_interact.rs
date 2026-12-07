@@ -428,16 +428,16 @@ impl SheetApp {
         let model = &self.wb.pivots[pidx];
         let ctx = self.pivot_cell_context_at(pidx, self.sel.0, self.sel.1);
         let field_list_label = if self.pivot_ui.sidebar_open {
-            "隐藏字段列表"
+            crate::i18n::pick("隐藏字段列表", "Hide Field List")
         } else {
-            "显示字段列表"
+            crate::i18n::pick("显示字段列表", "Show Field List")
         };
 
         let all_show_as_rows = |cur_sa: Option<ShowAs>| -> Vec<CtxRow> {
             ShowAs::ALL
                 .iter()
                 .map(|&sa| {
-                    CtxRow::item(sa.label(), None, "", CtxAct::PivotShowAs(sa))
+                    CtxRow::item(crate::i18n::tr(sa.label()), None, "", CtxAct::PivotShowAs(sa))
                         .with_checked(cur_sa == Some(sa))
                 })
                 .collect()
@@ -446,11 +446,14 @@ impl SheetApp {
             Agg::NATIVE
                 .iter()
                 .map(|&agg| {
-                    CtxRow::item(agg.label(), None, "", CtxAct::PivotAgg(agg))
+                    CtxRow::item(crate::i18n::tr(agg.label()), None, "", CtxAct::PivotAgg(agg))
                         .with_checked(cur_agg == Some(agg))
                 })
                 .collect()
         };
+        let en = crate::i18n::is_en();
+        let tr = crate::i18n::pick;
+        let dbl = tr("双击", "Dbl-click");
 
         match ctx {
             PivotCellContext::ValueCell { val_idx } => {
@@ -458,32 +461,32 @@ impl SheetApp {
                 let cur_agg = vf.map(|v| v.agg);
                 let cur_sa = vf.map(|v| v.show_as);
                 vec![
-                    CtxRow::item("复制", Some(Icon::Copy), "Ctrl+C", CtxAct::Copy),
-                    CtxRow::item("设置单元格格式…", Some(Icon::FontColor), "Ctrl+1", CtxAct::FormatCells),
-                    CtxRow::item("数字格式…", Some(Icon::Percent), "", CtxAct::PivotNumberFormat),
+                    CtxRow::item(tr("复制", "Copy"), Some(Icon::Copy), "Ctrl+C", CtxAct::Copy),
+                    CtxRow::item(tr("设置单元格格式…", "Format Cells…"), Some(Icon::FontColor), "Ctrl+1", CtxAct::FormatCells),
+                    CtxRow::item(tr("数字格式…", "Number Format…"), Some(Icon::Percent), "", CtxAct::PivotNumberFormat),
                     CtxRow::sep(),
-                    CtxRow::item("刷新透视表", Some(Icon::PivotRefresh), "Alt+F5", CtxAct::PivotRefresh),
-                    CtxRow::item("更改数据源…", Some(Icon::Table), "", CtxAct::PivotChangeSource),
+                    CtxRow::item(tr("刷新透视表", "Refresh PivotTable"), Some(Icon::PivotRefresh), "Alt+F5", CtxAct::PivotRefresh),
+                    CtxRow::item(tr("更改数据源…", "Change Data Source…"), Some(Icon::Table), "", CtxAct::PivotChangeSource),
                     CtxRow::sep(),
                     CtxRow::parent(
-                        "排序",
+                        tr("排序", "Sort"),
                         Some(Icon::SortDesc),
                         vec![
-                            CtxRow::item("升序（低→高）", Some(Icon::SortAsc), "", CtxAct::PivotSortValAsc),
-                            CtxRow::item("降序（高→低）", Some(Icon::SortDesc), "", CtxAct::PivotSortValDesc),
+                            CtxRow::item(tr("升序（低→高）", "Sort Smallest to Largest"), Some(Icon::SortAsc), "", CtxAct::PivotSortValAsc),
+                            CtxRow::item(tr("降序（高→低）", "Sort Largest to Smallest"), Some(Icon::SortDesc), "", CtxAct::PivotSortValDesc),
                             CtxRow::sep(),
-                            CtxRow::item("其他排序选项…", Some(Icon::SortDialog), "", CtxAct::PivotMoreSortOptions),
+                            CtxRow::item(tr("其他排序选项…", "More Sort Options…"), Some(Icon::SortDialog), "", CtxAct::PivotMoreSortOptions),
                         ],
                     ),
-                    CtxRow::parent("值汇总方式", Some(Icon::Sum), all_agg_rows(cur_agg)),
-                    CtxRow::parent("值显示方式", Some(Icon::Percent), all_show_as_rows(cur_sa)),
+                    CtxRow::parent(tr("值汇总方式", "Summarize Values By"), Some(Icon::Sum), all_agg_rows(cur_agg)),
+                    CtxRow::parent(tr("值显示方式", "Show Values As"), Some(Icon::Percent), all_show_as_rows(cur_sa)),
                     CtxRow::sep(),
-                    CtxRow::item("查看明细（下钻）", Some(Icon::Find), "双击", CtxAct::PivotDrillDown),
-                    CtxRow::item("值字段设置…", Some(Icon::PivotOptions), "", CtxAct::PivotFieldSettings),
-                    CtxRow::item("插入切片器…", Some(Icon::Filter), "", CtxAct::PivotInsertSlicer),
-                    CtxRow::item("透视表选项…", Some(Icon::PivotOptions), "", CtxAct::PivotOptions),
+                    CtxRow::item(tr("查看明细（下钻）", "Show Details (Drill Down)"), Some(Icon::Find), dbl, CtxAct::PivotDrillDown),
+                    CtxRow::item(tr("值字段设置…", "Value Field Settings…"), Some(Icon::PivotOptions), "", CtxAct::PivotFieldSettings),
+                    CtxRow::item(tr("插入切片器…", "Insert Slicer…"), Some(Icon::Filter), "", CtxAct::PivotInsertSlicer),
+                    CtxRow::item(tr("透视表选项…", "PivotTable Options…"), Some(Icon::PivotOptions), "", CtxAct::PivotOptions),
                     CtxRow::item(field_list_label, Some(Icon::ViewPane), "", CtxAct::PivotToggleFieldList),
-                    CtxRow::item("删除透视表", Some(Icon::Eraser), "", CtxAct::PivotDelete),
+                    CtxRow::item(tr("删除透视表", "Delete PivotTable"), Some(Icon::Eraser), "", CtxAct::PivotDelete),
                 ]
             }
             PivotCellContext::AxisLabel {
@@ -516,14 +519,14 @@ impl SheetApp {
                             .cloned()
                             .unwrap_or_else(|| member_caption(k).into_owned())
                     })
-                    .unwrap_or_else(|| "当前项".into());
+                    .unwrap_or_else(|| tr("当前项", "Item").into());
                 let short_item: String = item_disp.chars().take(12).collect();
                 let mut expand_kids = Vec::new();
                 if collapsible {
                     expand_kids.push(CtxRow::item(
-                        if collapsed { "展开" } else { "折叠" },
+                        if collapsed { tr("展开", "Expand") } else { tr("折叠", "Collapse") },
                         Some(if collapsed { Icon::ShowDetail } else { Icon::HideDetail }),
-                        "双击",
+                        dbl,
                         if collapsed {
                             CtxAct::PivotExpandItem
                         } else {
@@ -532,83 +535,83 @@ impl SheetApp {
                     ));
                     expand_kids.push(CtxRow::sep());
                 }
-                expand_kids.push(CtxRow::item("展开整个字段", Some(Icon::ShowDetail), "", CtxAct::PivotExpandEntireField));
-                expand_kids.push(CtxRow::item("折叠整个字段", Some(Icon::HideDetail), "", CtxAct::PivotCollapseEntireField));
+                expand_kids.push(CtxRow::item(tr("展开整个字段", "Expand Entire Field"), Some(Icon::ShowDetail), "", CtxAct::PivotExpandEntireField));
+                expand_kids.push(CtxRow::item(tr("折叠整个字段", "Collapse Entire Field"), Some(Icon::HideDetail), "", CtxAct::PivotCollapseEntireField));
                 expand_kids.push(CtxRow::sep());
-                expand_kids.push(CtxRow::item("展开全部字段", Some(Icon::ShowDetail), "", CtxAct::PivotExpandAll));
-                expand_kids.push(CtxRow::item("折叠全部字段", Some(Icon::HideDetail), "", CtxAct::PivotCollapseAll));
+                expand_kids.push(CtxRow::item(tr("展开全部字段", "Expand All Fields"), Some(Icon::ShowDetail), "", CtxAct::PivotExpandAll));
+                expand_kids.push(CtxRow::item(tr("折叠全部字段", "Collapse All Fields"), Some(Icon::HideDetail), "", CtxAct::PivotCollapseAll));
 
                 let mut rows = vec![
-                    CtxRow::item("复制", Some(Icon::Copy), "Ctrl+C", CtxAct::Copy),
-                    CtxRow::item("设置单元格格式…", Some(Icon::FontColor), "Ctrl+1", CtxAct::FormatCells),
+                    CtxRow::item(tr("复制", "Copy"), Some(Icon::Copy), "Ctrl+C", CtxAct::Copy),
+                    CtxRow::item(tr("设置单元格格式…", "Format Cells…"), Some(Icon::FontColor), "Ctrl+1", CtxAct::FormatCells),
                     CtxRow::sep(),
-                    CtxRow::item("刷新透视表", Some(Icon::PivotRefresh), "Alt+F5", CtxAct::PivotRefresh),
-                    CtxRow::item("更改数据源…", Some(Icon::Table), "", CtxAct::PivotChangeSource),
+                    CtxRow::item(tr("刷新透视表", "Refresh PivotTable"), Some(Icon::PivotRefresh), "Alt+F5", CtxAct::PivotRefresh),
+                    CtxRow::item(tr("更改数据源…", "Change Data Source…"), Some(Icon::Table), "", CtxAct::PivotChangeSource),
                     CtxRow::sep(),
                     CtxRow::parent(
-                        "排序",
+                        tr("排序", "Sort"),
                         Some(Icon::SortAsc),
                         vec![
-                            CtxRow::item("升序 (A→Z)", Some(Icon::SortAsc), "", CtxAct::PivotSortLabelAsc),
-                            CtxRow::item("降序 (Z→A)", Some(Icon::SortDesc), "", CtxAct::PivotSortLabelDesc),
-                            CtxRow::item("按汇总值降序", Some(Icon::SortDesc), "", CtxAct::PivotSortValDesc),
-                            CtxRow::item("按汇总值升序", Some(Icon::SortAsc), "", CtxAct::PivotSortValAsc),
+                            CtxRow::item(tr("升序 (A→Z)", "Sort A to Z"), Some(Icon::SortAsc), "", CtxAct::PivotSortLabelAsc),
+                            CtxRow::item(tr("降序 (Z→A)", "Sort Z to A"), Some(Icon::SortDesc), "", CtxAct::PivotSortLabelDesc),
+                            CtxRow::item(tr("按汇总值降序", "Sort by Values (High→Low)"), Some(Icon::SortDesc), "", CtxAct::PivotSortValDesc),
+                            CtxRow::item(tr("按汇总值升序", "Sort by Values (Low→High)"), Some(Icon::SortAsc), "", CtxAct::PivotSortValAsc),
                             CtxRow::sep(),
-                            CtxRow::item("其他排序选项…", Some(Icon::SortDialog), "", CtxAct::PivotMoreSortOptions),
+                            CtxRow::item(tr("其他排序选项…", "More Sort Options…"), Some(Icon::SortDialog), "", CtxAct::PivotMoreSortOptions),
                         ],
                     ),
                     CtxRow::parent(
-                        "筛选",
+                        tr("筛选", "Filter"),
                         Some(Icon::Filter),
                         vec![
-                            CtxRow::item("仅保留所选项目", Some(Icon::Filter), "", CtxAct::PivotFilterKeepOnly)
+                            CtxRow::item(tr("仅保留所选项目", "Keep Only Selected Items"), Some(Icon::Filter), "", CtxAct::PivotFilterKeepOnly)
                                 .with_enabled(item_key.is_some()),
-                            CtxRow::item("隐藏所选项目", Some(Icon::HideDetail), "", CtxAct::PivotFilterHideSelected)
+                            CtxRow::item(tr("隐藏所选项目", "Hide Selected Items"), Some(Icon::HideDetail), "", CtxAct::PivotFilterHideSelected)
                                 .with_enabled(item_key.is_some()),
                             CtxRow::sep(),
                             CtxRow::item(
-                                format!("从“{fname}”中清除筛选"),
+                                if en { format!("Clear Filter from \"{fname}\"") } else { format!("从“{fname}”中清除筛选") },
                                 Some(Icon::Eraser),
                                 "",
                                 CtxAct::PivotFilterClearField,
                             )
                             .with_enabled(is_filtered),
-                            CtxRow::item("标签 / 值筛选…", Some(Icon::Filter), "", CtxAct::PivotFilterOpenPopup(0)),
-                            CtxRow::item("前 10 项…", Some(Icon::Filter), "", CtxAct::PivotFilterOpenPopup(1)),
+                            CtxRow::item(tr("标签 / 值筛选…", "Label / Value Filters…"), Some(Icon::Filter), "", CtxAct::PivotFilterOpenPopup(0)),
+                            CtxRow::item(tr("前 10 项…", "Top 10…"), Some(Icon::Filter), "", CtxAct::PivotFilterOpenPopup(1)),
                         ],
                     ),
                     CtxRow::parent(
-                        "移动",
+                        tr("移动", "Move"),
                         Some(Icon::SortDialog),
                         vec![
-                            CtxRow::item(format!("将“{short_item}”移至开头"), None, "", CtxAct::PivotMoveItem(-2))
+                            CtxRow::item(if en { format!("Move \"{short_item}\" to Beginning") } else { format!("将“{short_item}”移至开头") }, None, "", CtxAct::PivotMoveItem(-2))
                                 .with_enabled(item_key.is_some()),
-                            CtxRow::item(format!("上移“{short_item}”"), None, "", CtxAct::PivotMoveItem(-1))
+                            CtxRow::item(if en { format!("Move \"{short_item}\" Up") } else { format!("上移“{short_item}”") }, None, "", CtxAct::PivotMoveItem(-1))
                                 .with_enabled(item_key.is_some()),
-                            CtxRow::item(format!("下移“{short_item}”"), None, "", CtxAct::PivotMoveItem(1))
+                            CtxRow::item(if en { format!("Move \"{short_item}\" Down") } else { format!("下移“{short_item}”") }, None, "", CtxAct::PivotMoveItem(1))
                                 .with_enabled(item_key.is_some()),
-                            CtxRow::item(format!("将“{short_item}”移至末尾"), None, "", CtxAct::PivotMoveItem(2))
+                            CtxRow::item(if en { format!("Move \"{short_item}\" to End") } else { format!("将“{short_item}”移至末尾") }, None, "", CtxAct::PivotMoveItem(2))
                                 .with_enabled(item_key.is_some()),
                         ],
                     ),
                     CtxRow::sep(),
                     CtxRow::item(
-                        format!("分类汇总“{fname}”"),
+                        if en { format!("Subtotal \"{fname}\"") } else { format!("分类汇总“{fname}”") },
                         Some(Icon::Sum),
                         "",
                         CtxAct::PivotToggleSubtotalField,
                     )
                     .with_checked(sub_on),
-                    CtxRow::parent("展开/折叠", Some(Icon::ShowDetail), expand_kids),
-                    CtxRow::item("创建组…", Some(Icon::GroupRows), "Shift+Alt+→", CtxAct::PivotGroupSelection),
-                    CtxRow::item("取消组合", Some(Icon::UngroupRows), "Shift+Alt+←", CtxAct::PivotUngroup)
+                    CtxRow::parent(tr("展开/折叠", "Expand/Collapse"), Some(Icon::ShowDetail), expand_kids),
+                    CtxRow::item(tr("创建组…", "Group…"), Some(Icon::GroupRows), "Shift+Alt+→", CtxAct::PivotGroupSelection),
+                    CtxRow::item(tr("取消组合", "Ungroup"), Some(Icon::UngroupRows), "Shift+Alt+←", CtxAct::PivotUngroup)
                         .with_enabled(is_grouped),
                     CtxRow::sep(),
-                    CtxRow::item(format!("删除“{fname}”"), Some(Icon::Eraser), "", CtxAct::PivotRemoveField),
-                    CtxRow::item("字段设置…", Some(Icon::PivotOptions), "", CtxAct::PivotFieldSettings),
-                    CtxRow::item("透视表选项…", Some(Icon::PivotOptions), "", CtxAct::PivotOptions),
+                    CtxRow::item(if en { format!("Remove \"{fname}\"") } else { format!("删除“{fname}”") }, Some(Icon::Eraser), "", CtxAct::PivotRemoveField),
+                    CtxRow::item(tr("字段设置…", "Field Settings…"), Some(Icon::PivotOptions), "", CtxAct::PivotFieldSettings),
+                    CtxRow::item(tr("透视表选项…", "PivotTable Options…"), Some(Icon::PivotOptions), "", CtxAct::PivotOptions),
                     CtxRow::item(field_list_label, Some(Icon::ViewPane), "", CtxAct::PivotToggleFieldList),
-                    CtxRow::item("删除透视表", Some(Icon::Eraser), "", CtxAct::PivotDelete),
+                    CtxRow::item(tr("删除透视表", "Delete PivotTable"), Some(Icon::Eraser), "", CtxAct::PivotDelete),
                 ];
                 if !is_row {
                     // 列标签上同时提供下钻（仅当实际落点允许时，此处保持菜单精简）
@@ -618,25 +621,25 @@ impl SheetApp {
             }
             PivotCellContext::GrandTotal { val_idx, .. } => {
                 let mut rows = vec![
-                    CtxRow::item("复制", Some(Icon::Copy), "Ctrl+C", CtxAct::Copy),
-                    CtxRow::item("设置单元格格式…", Some(Icon::FontColor), "Ctrl+1", CtxAct::FormatCells),
-                    CtxRow::item("数字格式…", Some(Icon::Percent), "", CtxAct::PivotNumberFormat),
+                    CtxRow::item(tr("复制", "Copy"), Some(Icon::Copy), "Ctrl+C", CtxAct::Copy),
+                    CtxRow::item(tr("设置单元格格式…", "Format Cells…"), Some(Icon::FontColor), "Ctrl+1", CtxAct::FormatCells),
+                    CtxRow::item(tr("数字格式…", "Number Format…"), Some(Icon::Percent), "", CtxAct::PivotNumberFormat),
                     CtxRow::sep(),
-                    CtxRow::item("刷新透视表", Some(Icon::PivotRefresh), "Alt+F5", CtxAct::PivotRefresh),
-                    CtxRow::item("更改数据源…", Some(Icon::Table), "", CtxAct::PivotChangeSource),
-                    CtxRow::item("查看明细（下钻）", Some(Icon::Find), "双击", CtxAct::PivotDrillDown)
+                    CtxRow::item(tr("刷新透视表", "Refresh PivotTable"), Some(Icon::PivotRefresh), "Alt+F5", CtxAct::PivotRefresh),
+                    CtxRow::item(tr("更改数据源…", "Change Data Source…"), Some(Icon::Table), "", CtxAct::PivotChangeSource),
+                    CtxRow::item(tr("查看明细（下钻）", "Show Details (Drill Down)"), Some(Icon::Find), dbl, CtxAct::PivotDrillDown)
                         .with_enabled(val_idx.is_some()),
                 ];
                 if let Some(vi) = val_idx {
                     let vf = model.spec.values.get(vi);
-                    rows.push(CtxRow::parent("值汇总方式", Some(Icon::Sum), all_agg_rows(vf.map(|v| v.agg))));
-                    rows.push(CtxRow::parent("值显示方式", Some(Icon::Percent), all_show_as_rows(vf.map(|v| v.show_as))));
+                    rows.push(CtxRow::parent(tr("值汇总方式", "Summarize Values By"), Some(Icon::Sum), all_agg_rows(vf.map(|v| v.agg))));
+                    rows.push(CtxRow::parent(tr("值显示方式", "Show Values As"), Some(Icon::Percent), all_show_as_rows(vf.map(|v| v.show_as))));
                 }
                 rows.push(CtxRow::sep());
-                rows.push(CtxRow::item("删除总计", Some(Icon::Eraser), "", CtxAct::PivotRemoveGrandTotal));
-                rows.push(CtxRow::item("透视表选项…", Some(Icon::PivotOptions), "", CtxAct::PivotOptions));
+                rows.push(CtxRow::item(tr("删除总计", "Remove Grand Total"), Some(Icon::Eraser), "", CtxAct::PivotRemoveGrandTotal));
+                rows.push(CtxRow::item(tr("透视表选项…", "PivotTable Options…"), Some(Icon::PivotOptions), "", CtxAct::PivotOptions));
                 rows.push(CtxRow::item(field_list_label, Some(Icon::ViewPane), "", CtxAct::PivotToggleFieldList));
-                rows.push(CtxRow::item("删除透视表", Some(Icon::Eraser), "", CtxAct::PivotDelete));
+                rows.push(CtxRow::item(tr("删除透视表", "Delete PivotTable"), Some(Icon::Eraser), "", CtxAct::PivotDelete));
                 rows
             }
             PivotCellContext::Header {
@@ -646,43 +649,43 @@ impl SheetApp {
                 ..
             } => {
                 let mut rows = vec![
-                    CtxRow::item("复制", Some(Icon::Copy), "Ctrl+C", CtxAct::Copy),
-                    CtxRow::item("设置单元格格式…", Some(Icon::FontColor), "Ctrl+1", CtxAct::FormatCells),
+                    CtxRow::item(tr("复制", "Copy"), Some(Icon::Copy), "Ctrl+C", CtxAct::Copy),
+                    CtxRow::item(tr("设置单元格格式…", "Format Cells…"), Some(Icon::FontColor), "Ctrl+1", CtxAct::FormatCells),
                     CtxRow::sep(),
-                    CtxRow::item("刷新透视表", Some(Icon::PivotRefresh), "Alt+F5", CtxAct::PivotRefresh),
-                    CtxRow::item("更改数据源…", Some(Icon::Table), "", CtxAct::PivotChangeSource),
+                    CtxRow::item(tr("刷新透视表", "Refresh PivotTable"), Some(Icon::PivotRefresh), "Alt+F5", CtxAct::PivotRefresh),
+                    CtxRow::item(tr("更改数据源…", "Change Data Source…"), Some(Icon::Table), "", CtxAct::PivotChangeSource),
                 ];
                 if let Some(vi) = val_idx {
                     let vf = model.spec.values.get(vi);
                     rows.push(CtxRow::sep());
-                    rows.push(CtxRow::parent("值汇总方式", Some(Icon::Sum), all_agg_rows(vf.map(|v| v.agg))));
-                    rows.push(CtxRow::parent("值显示方式", Some(Icon::Percent), all_show_as_rows(vf.map(|v| v.show_as))));
-                    rows.push(CtxRow::item("值字段设置…", Some(Icon::PivotOptions), "", CtxAct::PivotFieldSettings));
+                    rows.push(CtxRow::parent(tr("值汇总方式", "Summarize Values By"), Some(Icon::Sum), all_agg_rows(vf.map(|v| v.agg))));
+                    rows.push(CtxRow::parent(tr("值显示方式", "Show Values As"), Some(Icon::Percent), all_show_as_rows(vf.map(|v| v.show_as))));
+                    rows.push(CtxRow::item(tr("值字段设置…", "Value Field Settings…"), Some(Icon::PivotOptions), "", CtxAct::PivotFieldSettings));
                 } else if let (Some(ir), Some(fi)) = (is_row, field_idx) {
                     let fname = self.pivot_axis_field_display_name(model, ir, fi);
                     rows.push(CtxRow::sep());
-                    rows.push(CtxRow::item("字段设置…", Some(Icon::PivotOptions), "", CtxAct::PivotFieldSettings));
-                    rows.push(CtxRow::item(format!("删除“{fname}”"), Some(Icon::Eraser), "", CtxAct::PivotRemoveField));
+                    rows.push(CtxRow::item(tr("字段设置…", "Field Settings…"), Some(Icon::PivotOptions), "", CtxAct::PivotFieldSettings));
+                    rows.push(CtxRow::item(if en { format!("Remove \"{fname}\"") } else { format!("删除“{fname}”") }, Some(Icon::Eraser), "", CtxAct::PivotRemoveField));
                 }
                 rows.push(CtxRow::sep());
-                rows.push(CtxRow::item("插入切片器…", Some(Icon::Filter), "", CtxAct::PivotInsertSlicer));
-                rows.push(CtxRow::item("透视表选项…", Some(Icon::PivotOptions), "", CtxAct::PivotOptions));
+                rows.push(CtxRow::item(tr("插入切片器…", "Insert Slicer…"), Some(Icon::Filter), "", CtxAct::PivotInsertSlicer));
+                rows.push(CtxRow::item(tr("透视表选项…", "PivotTable Options…"), Some(Icon::PivotOptions), "", CtxAct::PivotOptions));
                 rows.push(CtxRow::item(field_list_label, Some(Icon::ViewPane), "", CtxAct::PivotToggleFieldList));
-                rows.push(CtxRow::item("删除透视表", Some(Icon::Eraser), "", CtxAct::PivotDelete));
+                rows.push(CtxRow::item(tr("删除透视表", "Delete PivotTable"), Some(Icon::Eraser), "", CtxAct::PivotDelete));
                 rows
             }
             PivotCellContext::PageFilter { .. } | PivotCellContext::EmptyPlaceholder => {
                 vec![
-                    CtxRow::item("复制", Some(Icon::Copy), "Ctrl+C", CtxAct::Copy),
+                    CtxRow::item(tr("复制", "Copy"), Some(Icon::Copy), "Ctrl+C", CtxAct::Copy),
                     CtxRow::sep(),
-                    CtxRow::item("刷新透视表", Some(Icon::PivotRefresh), "Alt+F5", CtxAct::PivotRefresh),
-                    CtxRow::item("更改数据源…", Some(Icon::Table), "", CtxAct::PivotChangeSource),
-                    CtxRow::item("查看明细（下钻）", Some(Icon::Find), "双击", CtxAct::PivotDrillDown)
+                    CtxRow::item(tr("刷新透视表", "Refresh PivotTable"), Some(Icon::PivotRefresh), "Alt+F5", CtxAct::PivotRefresh),
+                    CtxRow::item(tr("更改数据源…", "Change Data Source…"), Some(Icon::Table), "", CtxAct::PivotChangeSource),
+                    CtxRow::item(tr("查看明细（下钻）", "Show Details (Drill Down)"), Some(Icon::Find), dbl, CtxAct::PivotDrillDown)
                         .with_enabled(false),
-                    CtxRow::item("插入切片器…", Some(Icon::Filter), "", CtxAct::PivotInsertSlicer),
-                    CtxRow::item("透视表选项…", Some(Icon::PivotOptions), "", CtxAct::PivotOptions),
+                    CtxRow::item(tr("插入切片器…", "Insert Slicer…"), Some(Icon::Filter), "", CtxAct::PivotInsertSlicer),
+                    CtxRow::item(tr("透视表选项…", "PivotTable Options…"), Some(Icon::PivotOptions), "", CtxAct::PivotOptions),
                     CtxRow::item(field_list_label, Some(Icon::ViewPane), "", CtxAct::PivotToggleFieldList),
-                    CtxRow::item("删除透视表", Some(Icon::Eraser), "", CtxAct::PivotDelete),
+                    CtxRow::item(tr("删除透视表", "Delete PivotTable"), Some(Icon::Eraser), "", CtxAct::PivotDelete),
                 ]
             }
         }

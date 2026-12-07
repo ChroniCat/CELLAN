@@ -1955,11 +1955,19 @@ impl SheetApp {
             self.sel_end = (nr, nc);
             self.doc.view.extra_sel.clear();
         }
-        self.status = format!(
-            "透视表「{name}」已更新：{} 行 × {} 列",
-            new_rect.2 - new_rect.0 + 1,
-            new_rect.3 - new_rect.1 + 1
-        );
+        self.status = if crate::i18n::is_en() {
+            format!(
+                "PivotTable \"{name}\" updated: {} rows × {} cols",
+                new_rect.2 - new_rect.0 + 1,
+                new_rect.3 - new_rect.1 + 1
+            )
+        } else {
+            format!(
+                "透视表「{name}」已更新：{} 行 × {} 列",
+                new_rect.2 - new_rect.0 + 1,
+                new_rect.3 - new_rect.1 + 1
+            )
+        };
         true
     }
 
@@ -3980,10 +3988,15 @@ impl SheetApp {
                     pal.accent_tint,
                     pal.accent_border(),
                     pal.brand_ink(),
-                    "透视表字段",
+                    crate::i18n::pick("透视表字段", "PivotTable Fields"),
                     None,
                     |ui| {
-                        if ui_kit::close_icon_button(ui, "关闭字段列表").clicked() {
+                        if ui_kit::close_icon_button(
+                            ui,
+                            crate::i18n::pick("关闭字段列表", "Close Field List"),
+                        )
+                        .clicked()
+                        {
                             close_clicked = true;
                         }
                         // 矢量齿轮布局菜单按钮
@@ -4013,7 +4026,10 @@ impl SheetApp {
                             ui_kit::lerp_color(pal.text_weak, pal.text, ghov),
                         );
                         if gresp
-                            .on_hover_text("切换字段列表 5 种布局、排序方式与透视表选项")
+                            .on_hover_text(crate::i18n::pick(
+                                "切换字段列表 5 种布局、排序方式与透视表选项",
+                                "Switch field list layout, sort order, and PivotTable options",
+                            ))
                             .clicked()
                         {
                             ui.memory_mut(|m| m.toggle_popup(layout_menu_id));
@@ -4043,13 +4059,23 @@ impl SheetApp {
                             crate::ui_icons::Icon::Refresh,
                             ui_kit::lerp_color(pal.text_weak, pal.text, rhov),
                         );
-                        if rresp.on_hover_text("立即刷新数据透视表").clicked() {
+                        if rresp
+                            .on_hover_text(crate::i18n::pick(
+                                "立即刷新数据透视表",
+                                "Refresh PivotTable now",
+                            ))
+                            .clicked()
+                        {
                             manual_refresh = true;
                         }
 
                         // 固定侧边栏切换胶囊
                         let pinned = self.pivot_ui.sidebar_pinned;
-                        let pin_lbl = if pinned { "已固定" } else { "固定" };
+                        let pin_lbl = if pinned {
+                            crate::i18n::pick("已固定", "Pinned")
+                        } else {
+                            crate::i18n::pick("固定", "Pin")
+                        };
                         let pfont = if pinned {
                             ui_kit::medium_in(ui.ctx(), 11.0)
                         } else {
@@ -4091,7 +4117,10 @@ impl SheetApp {
                             .min;
                         ui.painter().galley_with_override_text_color(ppos, pg, pink);
                         if presp
-                            .on_hover_text("固定侧边栏（点选透视表外时不自动收起）")
+                            .on_hover_text(crate::i18n::pick(
+                                "固定侧边栏（点选透视表外时不自动收起）",
+                                "Pin sidebar (keep open when clicking outside the PivotTable)",
+                            ))
                             .clicked()
                         {
                             self.pivot_ui.sidebar_pinned = !self.pivot_ui.sidebar_pinned;
@@ -4104,7 +4133,8 @@ impl SheetApp {
                     && let Some(anchor) = gear_anchor
                 {
                     let screen = ui.ctx().screen_rect();
-                    let pop_w = 204.0_f32.min((screen.width() - 16.0).max(160.0));
+                    let pop_w = (if crate::i18n::is_en() { 236.0_f32 } else { 204.0_f32 })
+                        .min((screen.width() - 16.0).max(160.0));
                     let pos_x = anchor.left().clamp(
                         screen.left() + 4.0,
                         (screen.right() - pop_w - 4.0).max(screen.left() + 4.0),
@@ -4120,20 +4150,27 @@ impl SheetApp {
                             ui_kit::popup_frame(ui.style()).show(ui, |ui| {
                                 ui.set_min_width((pop_w - 12.0).max(150.0));
                                 ui.label(
-                                    egui::RichText::new("字段列表布局")
-                                        .strong()
-                                        .size(11.0)
-                                        .color(pal.text_weak),
+                                    egui::RichText::new(crate::i18n::pick(
+                                        "字段列表布局",
+                                        "Field List Layout",
+                                    ))
+                                    .strong()
+                                    .size(11.0)
+                                    .color(pal.text_weak),
                                 );
-                                for &(idx, lbl) in &[
-                                    (0u8, "字段和区域上下堆叠"),
-                                    (1u8, "字段和区域并排 (2合1)"),
-                                    (2u8, "仅字段部分"),
-                                    (3u8, "仅区域部分 (2×2)"),
-                                    (4u8, "仅区域部分 (1×4)"),
+                                for &(idx, zh, en) in &[
+                                    (0u8, "字段和区域上下堆叠", "Fields & Areas Stacked"),
+                                    (1u8, "字段和区域并排 (2合1)", "Fields & Areas Side-by-Side"),
+                                    (2u8, "仅字段部分", "Fields Section Only"),
+                                    (3u8, "仅区域部分 (2×2)", "Areas Section Only (2×2)"),
+                                    (4u8, "仅区域部分 (1×4)", "Areas Section Only (1×4)"),
                                 ] {
                                     if ui
-                                        .radio_value(&mut self.pivot_ui.sidebar_layout, idx, lbl)
+                                        .radio_value(
+                                            &mut self.pivot_ui.sidebar_layout,
+                                            idx,
+                                            crate::i18n::pick(zh, en),
+                                        )
                                         .clicked()
                                     {
                                         close_menu = true;
@@ -4141,7 +4178,7 @@ impl SheetApp {
                                 }
                                 ui.separator();
                                 ui.label(
-                                    egui::RichText::new("字段排序")
+                                    egui::RichText::new(crate::i18n::pick("字段排序", "Sort Fields"))
                                         .strong()
                                         .size(11.0)
                                         .color(pal.text_weak),
@@ -4150,7 +4187,10 @@ impl SheetApp {
                                     .radio_value(
                                         &mut edit_model.options.field_list_sort_az,
                                         false,
-                                        "按数据源顺序排序",
+                                        crate::i18n::pick(
+                                            "按数据源顺序排序",
+                                            "Sort in Data Source Order",
+                                        ),
                                     )
                                     .changed()
                                 {
@@ -4161,7 +4201,7 @@ impl SheetApp {
                                     .radio_value(
                                         &mut edit_model.options.field_list_sort_az,
                                         true,
-                                        "按 A 到 Z 排序",
+                                        crate::i18n::pick("按 A 到 Z 排序", "Sort A to Z"),
                                     )
                                     .changed()
                                 {
@@ -4169,11 +4209,20 @@ impl SheetApp {
                                     close_menu = true;
                                 }
                                 ui.separator();
-                                if ui.button("计算字段…").clicked() {
+                                if ui
+                                    .button(crate::i18n::pick("计算字段…", "Calculated Field…"))
+                                    .clicked()
+                                {
                                     open_calc_field = true;
                                     close_menu = true;
                                 }
-                                if ui.button("数据透视表选项…").clicked() {
+                                if ui
+                                    .button(crate::i18n::pick(
+                                        "数据透视表选项…",
+                                        "PivotTable Options…",
+                                    ))
+                                    .clicked()
+                                {
                                     open_options = true;
                                     close_menu = true;
                                 }
@@ -4209,21 +4258,35 @@ impl SheetApp {
                     .inner_margin(egui::Margin::symmetric(10, 8))
                     .show(&mut body_ui, |ui| {
                         ui.set_width(inner_w);
-                        let subtitle = format!(
-                            "{} · 源 {}!{}:{}（{} 条匹配）",
-                            edit_model.name,
-                            edit_model.source_sheet,
-                            cell_name(edit_model.spec.source.0, edit_model.spec.source.1),
-                            cell_name(edit_model.spec.source.2, edit_model.spec.source.3),
-                            edit_model.last_meta.matched_row_count
-                        );
+                        let subtitle = if crate::i18n::is_en() {
+                            format!(
+                                "{} · Source {}!{}:{} ({} rows)",
+                                edit_model.name,
+                                edit_model.source_sheet,
+                                cell_name(edit_model.spec.source.0, edit_model.spec.source.1),
+                                cell_name(edit_model.spec.source.2, edit_model.spec.source.3),
+                                edit_model.last_meta.matched_row_count
+                            )
+                        } else {
+                            format!(
+                                "{} · 源 {}!{}:{}（{} 条匹配）",
+                                edit_model.name,
+                                edit_model.source_sheet,
+                                cell_name(edit_model.spec.source.0, edit_model.spec.source.1),
+                                cell_name(edit_model.spec.source.2, edit_model.spec.source.3),
+                                edit_model.last_meta.matched_row_count
+                            )
+                        };
                         ui.horizontal(|ui| {
                             ui.set_width(inner_w);
                             ui.spacing_mut().item_spacing.x = 4.0;
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui
-                                    .small_button("改源")
-                                    .on_hover_text("更改数据透视表的数据源区域或工作表")
+                                    .small_button(crate::i18n::pick("改源", "Source"))
+                                    .on_hover_text(crate::i18n::pick(
+                                        "更改数据透视表的数据源区域或工作表",
+                                        "Change the PivotTable data source range or worksheet",
+                                    ))
                                     .clicked()
                                 {
                                     open_change_source = true;
@@ -4266,7 +4329,10 @@ impl SheetApp {
                             .values_pos
                             .unwrap_or(edit_model.spec.rows.len())
                             .min(edit_model.spec.rows.len());
-                        let virtual_label = format!("Σ {}", edit_model.options.data_caption);
+                        let virtual_label = format!(
+                            "Σ {}",
+                            crate::i18n::tr_dyn(&edit_model.options.data_caption)
+                        );
 
                         // ---- 字段搜索框（仅在显示字段部分时展示）----
                         if show_fields_pane {
@@ -4281,7 +4347,10 @@ impl SheetApp {
                                         [edit_w, 24.0],
                                         egui::TextEdit::singleline(&mut self.pivot_ui.field_search)
                                             .desired_width(edit_w)
-                                            .hint_text("搜索字段（勾选或拖入下方区域）…"),
+                                            .hint_text(crate::i18n::pick(
+                                                "搜索字段（勾选或拖入下方区域）…",
+                                                "Search fields (check or drag below)…",
+                                            )),
                                     );
                                 });
                             });
@@ -4357,9 +4426,12 @@ impl SheetApp {
                                     ui.add_space(6.0);
                                     ui.add(
                                         egui::Label::new(
-                                            egui::RichText::new("将字段拖到以下区域")
-                                                .size(11.0)
-                                                .color(pal.text_weak),
+                                            egui::RichText::new(crate::i18n::pick(
+                                                "将字段拖到以下区域",
+                                                "Drag fields between areas below",
+                                            ))
+                                            .size(11.0)
+                                            .color(pal.text_weak),
                                         )
                                         .wrap(),
                                     );
@@ -4495,20 +4567,39 @@ impl SheetApp {
                         ui.add_space(4.0);
 
                         ui.horizontal_wrapped(|ui| {
-                            if ui.checkbox(&mut edit_model.options.defer_layout_update, "延迟布局更新")
-                                .on_hover_text("点「更新」一次应用字段布局的所有改动").changed() {
+                            if ui
+                                .checkbox(
+                                    &mut edit_model.options.defer_layout_update,
+                                    crate::i18n::pick("延迟布局更新", "Defer Layout Update"),
+                                )
+                                .on_hover_text(crate::i18n::pick(
+                                    "点「更新」一次应用字段布局的所有改动",
+                                    "Click Update to apply all field layout changes at once",
+                                ))
+                                .changed()
+                            {
                                 defer_toggled = Some(edit_model.options.defer_layout_update);
                             }
                             let has_draft = self.pivot_ui.deferred_field_layouts.contains_key(&pid)
                                 || changed_label.is_some();
-                            if ui.add_enabled(edit_model.options.defer_layout_update && has_draft, egui::Button::new("更新")).clicked() {
+                            if ui
+                                .add_enabled(
+                                    edit_model.options.defer_layout_update && has_draft,
+                                    egui::Button::new(crate::i18n::pick("更新", "Update")),
+                                )
+                                .clicked()
+                            {
                                 manual_refresh = true;
                             }
-                            ui.menu_button("更多", |ui| {
-                                ui.set_width(208.0);
+                            ui.menu_button(crate::i18n::pick("更多", "More"), |ui| {
+                                ui.set_width(if crate::i18n::is_en() { 236.0 } else { 208.0 });
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
-                                    ui.label(egui::RichText::new("配色").size(11.0).color(pal.text_weak));
+                                    ui.label(
+                                        egui::RichText::new(crate::i18n::pick("配色", "Theme"))
+                                            .size(11.0)
+                                            .color(pal.text_weak),
+                                    );
                                     for th in PivotStyleTheme::ALL {
                                         let p = th.palette();
                                         let col = Color32::from_rgb(p.header_bg[0], p.header_bg[1], p.header_bg[2]);
@@ -4524,7 +4615,7 @@ impl SheetApp {
                                             ),
                                             egui::StrokeKind::Inside,
                                         );
-                                        if resp.on_hover_text(th.label()).clicked() {
+                                        if resp.on_hover_text(crate::i18n::tr(th.label())).clicked() {
                                             edit_model.options.style_theme = *th;
                                             edit_model.options.style_name = None;
                                             changed_label = Some(format!("切换主题：{}", th.label()));
@@ -4534,13 +4625,13 @@ impl SheetApp {
                                 ui.add_space(4.0);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                                    if ui.small_button("切片器…").clicked() {
+                                    if ui.small_button(crate::i18n::pick("切片器…", "Slicer…")).clicked() {
                                         open_slicers = true;
                                     }
-                                    if ui.small_button("透视图").clicked() {
+                                    if ui.small_button(crate::i18n::pick("透视图", "PivotChart")).clicked() {
                                         create_chart = true;
                                     }
-                                    if ui.small_button("日程表").clicked() {
+                                    if ui.small_button(crate::i18n::pick("日程表", "Timeline")).clicked() {
                                         open_timeline = true;
                                     }
                                 });
@@ -4548,26 +4639,47 @@ impl SheetApp {
                                 ui.add_space(4.0);
                                 ui.horizontal_wrapped(|ui| {
                                     if ui
-                                        .checkbox(&mut edit_model.options.show_data_bars, "数据条")
-                                        .on_hover_text("在数值列中绘制直观占比条")
+                                        .checkbox(
+                                            &mut edit_model.options.show_data_bars,
+                                            crate::i18n::pick("数据条", "Data Bars"),
+                                        )
+                                        .on_hover_text(crate::i18n::pick(
+                                            "在数值列中绘制直观占比条",
+                                            "Draw inline proportional bars in value columns",
+                                        ))
                                         .changed()
                                     {
                                         changed_label = Some("切换内置数据条".into());
                                     }
                                     if ui
-                                        .checkbox(&mut edit_model.options.row_grand_totals, "行总计")
+                                        .checkbox(
+                                            &mut edit_model.options.row_grand_totals,
+                                            crate::i18n::pick("行总计", "Row Totals"),
+                                        )
                                         .changed()
                                     {
                                         changed_label = Some("切换行总计".into());
                                     }
                                     if ui
-                                        .checkbox(&mut edit_model.options.col_grand_totals, "列总计")
+                                        .checkbox(
+                                            &mut edit_model.options.col_grand_totals,
+                                            crate::i18n::pick("列总计", "Col Totals"),
+                                        )
                                         .changed()
                                     {
                                         changed_label = Some("切换列总计".into());
                                     }
                                 });
-                                if ui.checkbox(&mut edit_model.options.auto_refresh, "源数据更改时自动刷新").changed() {
+                                if ui
+                                    .checkbox(
+                                        &mut edit_model.options.auto_refresh,
+                                        crate::i18n::pick(
+                                            "源数据更改时自动刷新",
+                                            "Auto-refresh on source change",
+                                        ),
+                                    )
+                                    .changed()
+                                {
                                     auto_refresh_toggled = Some(edit_model.options.auto_refresh);
                                 }
                             });
@@ -4680,7 +4792,7 @@ impl SheetApp {
                                     egui::Label::new(
                                         egui::RichText::new(format!(
                                             "[{}] {}",
-                                            prof.kind.badge(),
+                                            crate::i18n::tr(prof.kind.badge()),
                                             prof.name
                                         ))
                                         .size(12.0)
@@ -4704,7 +4816,11 @@ impl SheetApp {
                                     if let Some(zone) = field_placement_menu(ui, None) {
                                         *placement = Some((payload.clone(), zone, None));
                                     }
-                                    if checked && ui.button("移除字段").clicked() {
+                                    if checked
+                                        && ui
+                                            .button(crate::i18n::pick("移除字段", "Remove Field"))
+                                            .clicked()
+                                    {
                                         checked = false;
                                         toggle = true;
                                         ui.close_menu();
@@ -4733,43 +4849,66 @@ impl SheetApp {
                                     }
                                 }
                                 drag_lbl.on_hover_ui(|ui| {
+                                    let badge = crate::i18n::tr(prof.kind.badge());
                                     ui.label(
-                                        egui::RichText::new(format!(
-                                            "{}（{}）",
-                                            prof.name,
-                                            prof.kind.badge()
-                                        ))
+                                        egui::RichText::new(if crate::i18n::is_en() {
+                                            format!("{} ({})", prof.name, badge)
+                                        } else {
+                                            format!("{}（{}）", prof.name, badge)
+                                        })
                                         .strong()
                                         .color(badge_col),
                                     );
-                                    ui.label(format!(
-                                        "非空：{}/{} · 唯一值：{}{}",
-                                        prof.non_empty,
-                                        prof.total_rows,
-                                        prof.unique_count,
-                                        if prof.unique_count >= 1000 { "+" } else { "" }
-                                    ));
+                                    ui.label(if crate::i18n::is_en() {
+                                        format!(
+                                            "Non-empty: {}/{} · Unique: {}{}",
+                                            prof.non_empty,
+                                            prof.total_rows,
+                                            prof.unique_count,
+                                            if prof.unique_count >= 1000 { "+" } else { "" }
+                                        )
+                                    } else {
+                                        format!(
+                                            "非空：{}/{} · 唯一值：{}{}",
+                                            prof.non_empty,
+                                            prof.total_rows,
+                                            prof.unique_count,
+                                            if prof.unique_count >= 1000 { "+" } else { "" }
+                                        )
+                                    });
                                     if let (Some(lo), Some(hi)) = (prof.min_num, prof.max_num) {
-                                        ui.label(format!(
-                                            "范围：{} ~ {}",
-                                            sheetcore::model::format_number(lo),
-                                            sheetcore::model::format_number(hi)
-                                        ));
+                                        ui.label(if crate::i18n::is_en() {
+                                            format!(
+                                                "Range: {} – {}",
+                                                sheetcore::model::format_number(lo),
+                                                sheetcore::model::format_number(hi)
+                                            )
+                                        } else {
+                                            format!(
+                                                "范围：{} ~ {}",
+                                                sheetcore::model::format_number(lo),
+                                                sheetcore::model::format_number(hi)
+                                            )
+                                        });
                                     }
                                     if !prof.samples.is_empty() {
                                         ui.label(
-                                            egui::RichText::new(format!(
-                                                "示例：{}",
-                                                prof.samples.join("、")
-                                            ))
+                                            egui::RichText::new(if crate::i18n::is_en() {
+                                                format!("Samples: {}", prof.samples.join(", "))
+                                            } else {
+                                                format!("示例：{}", prof.samples.join("、"))
+                                            })
                                             .weak()
                                             .size(11.0),
                                         );
                                     }
                                     ui.label(
-                                        egui::RichText::new("拖动可放入下方 筛选 / 列 / 行 / 值")
-                                            .weak()
-                                            .size(11.0),
+                                        egui::RichText::new(crate::i18n::pick(
+                                            "拖动可放入下方 筛选 / 列 / 行 / 值",
+                                            "Drag into Filters / Columns / Rows / Values below",
+                                        ))
+                                        .weak()
+                                        .size(11.0),
                                     );
                                 });
                             });
@@ -4797,16 +4936,32 @@ impl SheetApp {
                                         .selectable(false)
                                         .sense(Sense::click()),
                                     )
-                                    .on_hover_text(format!("计算字段公式：{cformula}（点击打开计算字段管理器）"));
+                                    .on_hover_text(if crate::i18n::is_en() {
+                                        format!("Calculated field formula: {cformula} (click to edit)")
+                                    } else {
+                                        format!("计算字段公式：{cformula}（点击打开计算字段管理器）")
+                                    });
                                 if lbl.clicked() {
                                     *open_calc_field = true;
                                 }
                                 lbl.context_menu(|ui| {
-                                    if ui.button("编辑计算字段…").clicked() {
+                                    if ui
+                                        .button(crate::i18n::pick(
+                                            "编辑计算字段…",
+                                            "Edit Calculated Field…",
+                                        ))
+                                        .clicked()
+                                    {
                                         *open_calc_field = true;
                                         ui.close_menu();
                                     }
-                                    if ui.button("删除计算字段").clicked() {
+                                    if ui
+                                        .button(crate::i18n::pick(
+                                            "删除计算字段",
+                                            "Delete Calculated Field",
+                                        ))
+                                        .clicked()
+                                    {
                                         remove_cf = Some(ci);
                                         ui.close_menu();
                                     }
@@ -4858,7 +5013,7 @@ impl SheetApp {
         };
 
         let draw_filter = |this: &mut SheetApp, ui: &mut egui::Ui, edit_model: &mut PivotTableModel, chip_mids: &mut Vec<f32>, placement: &mut Option<_>, changed_label: &mut Option<String>, open_settings_req: &mut Option<FieldSettingsPopup>| {
-            Self::draw_drop_zone_card(ui, "筛选", PivotZone::Filter, card_w, card_h, is_dragging, pointer_pos, |ui| {
+            Self::draw_drop_zone_card(ui, crate::i18n::pick("筛选", "Filters"), PivotZone::Filter, card_w, card_h, is_dragging, pointer_pos, |ui| {
                 let n = edit_model.spec.filters.len();
                 for i in 0..n {
                     let col = edit_model.spec.filters[i].col;
@@ -4905,7 +5060,7 @@ impl SheetApp {
         };
 
         let draw_col = |this: &mut SheetApp, ui: &mut egui::Ui, edit_model: &mut PivotTableModel, chip_mids: &mut Vec<f32>, placement: &mut Option<_>, changed_label: &mut Option<String>, open_settings_req: &mut Option<FieldSettingsPopup>| {
-            Self::draw_drop_zone_card(ui, "列", PivotZone::Col, card_w, card_h, is_dragging, pointer_pos, |ui| {
+            Self::draw_drop_zone_card(ui, crate::i18n::pick("列", "Columns"), PivotZone::Col, card_w, card_h, is_dragging, pointer_pos, |ui| {
                 let n = edit_model.spec.cols.len();
                 let vis_n = n + usize::from(show_val_in_col);
                 for slot in 0..=n {
@@ -4933,7 +5088,7 @@ impl SheetApp {
                     let chip_txt = if grp == GroupBy::None {
                         fname.clone()
                     } else {
-                        format!("{fname} ({})", grp.label())
+                        format!("{fname} ({})", crate::i18n::tr_dyn(&grp.label()))
                     };
                     let (act, mid_y) = draw_zone_chip(
                         ui,
@@ -4988,7 +5143,7 @@ impl SheetApp {
         };
 
         let draw_row = |this: &mut SheetApp, ui: &mut egui::Ui, edit_model: &mut PivotTableModel, chip_mids: &mut Vec<f32>, placement: &mut Option<_>, changed_label: &mut Option<String>, open_settings_req: &mut Option<FieldSettingsPopup>| {
-            Self::draw_drop_zone_card(ui, "行", PivotZone::Row, card_w, card_h, is_dragging, pointer_pos, |ui| {
+            Self::draw_drop_zone_card(ui, crate::i18n::pick("行", "Rows"), PivotZone::Row, card_w, card_h, is_dragging, pointer_pos, |ui| {
                 let n = edit_model.spec.rows.len();
                 let vis_n = n + usize::from(show_val_in_row);
                 for slot in 0..=n {
@@ -5016,7 +5171,7 @@ impl SheetApp {
                     let chip_txt = if grp == GroupBy::None {
                         fname.clone()
                     } else {
-                        format!("{fname} ({})", grp.label())
+                        format!("{fname} ({})", crate::i18n::tr_dyn(&grp.label()))
                     };
                     let (act, mid_y) = draw_zone_chip(
                         ui,
@@ -5071,7 +5226,7 @@ impl SheetApp {
         };
 
         let draw_val = |this: &mut SheetApp, ui: &mut egui::Ui, edit_model: &mut PivotTableModel, chip_mids: &mut Vec<f32>, placement: &mut Option<_>, changed_label: &mut Option<String>, open_settings_req: &mut Option<FieldSettingsPopup>| {
-            Self::draw_drop_zone_card(ui, "值", PivotZone::Value, card_w, card_h, is_dragging, pointer_pos, |ui| {
+            Self::draw_drop_zone_card(ui, crate::i18n::pick("值", "Values"), PivotZone::Value, card_w, card_h, is_dragging, pointer_pos, |ui| {
                 let n = edit_model.spec.values.len();
                 for i in 0..n {
                     let vf = &edit_model.spec.values[i];
@@ -5084,7 +5239,7 @@ impl SheetApp {
                         .get(i)
                         .is_some_and(|e| e.data_bar);
                     let chip_txt = if vf.show_as != ShowAs::Normal {
-                        format!("{caption} [{}]", vf.show_as.label())
+                        format!("{caption} [{}]", crate::i18n::tr(vf.show_as.label()))
                     } else {
                         caption
                     };

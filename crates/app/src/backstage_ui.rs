@@ -11,6 +11,7 @@ use eframe::egui::{self, Align2, FontId, Key, Rect, Sense, Stroke, Vec2};
 
 use crate::error_opts::ErrorCheckOptions;
 use crate::home_page::paint_template_card;
+use crate::i18n::{self, pick};
 use crate::ui_icons::{self, Icon};
 use crate::{
     HomeRecentEntry, dlg_section, paint_fitted_label, session_lock, templates, theme, ui_kit,
@@ -119,19 +120,19 @@ pub(crate) fn show_backstage(
                 [egui::pos2(bc.x - 4.0, bc.y), egui::pos2(bc.x + 5.0, bc.y + 5.0)],
                 st,
             );
-            if bresp.on_hover_text("返回（Esc）").clicked() {
+            if bresp.on_hover_text(pick("返回（Esc）", "Back (Esc)")).clicked() {
                 close = true;
             }
             let items: [(&str, u8, Icon); 9] = [
-                ("开始主页", 7, Icon::Home),
-                ("信息", 0, Icon::About),
-                ("新建", 1, Icon::NewFile),
-                ("打开", 2, Icon::Open),
-                ("打印", 3, Icon::Print),
-                ("导出", 4, Icon::PdfExport),
-                ("共享", 5, Icon::Share),
-                ("选项", 8, Icon::PivotOptions),
-                ("关闭", 6, Icon::Close),
+                (pick("开始主页", "Home"), 7, Icon::Home),
+                (pick("信息", "Info"), 0, Icon::About),
+                (pick("新建", "New"), 1, Icon::NewFile),
+                (pick("打开", "Open"), 2, Icon::Open),
+                (pick("打印", "Print"), 3, Icon::Print),
+                (pick("导出", "Export"), 4, Icon::PdfExport),
+                (pick("共享", "Share"), 5, Icon::Share),
+                (pick("选项", "Options"), 8, Icon::PivotOptions),
+                (pick("关闭", "Close"), 6, Icon::Close),
             ];
             let mut y = nav.top() + 56.0;
             let (selected_fill, selected_ink) = ui_kit::active_tab_colors(bs_pal);
@@ -223,11 +224,11 @@ pub(crate) fn show_backstage(
                         .as_ref()
                         .and_then(|p| p.file_name())
                         .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "未命名.xlsx".into());
+                        .unwrap_or_else(|| pick("未命名.xlsx", "Untitled.xlsx").into());
                     match bs.page {
                         0 => {
                             ui.label(
-                                egui::RichText::new("文档信息")
+                                egui::RichText::new(pick("文档信息", "Workbook Info"))
                                     .font(ui_kit::ui_bold_in(ctx, 20.0))
                                     .color(bs_pal.text),
                             );
@@ -241,30 +242,42 @@ pub(crate) fn show_backstage(
                                 .wb_path
                                 .as_ref()
                                 .map(|p| p.display().to_string())
-                                .unwrap_or_else(|| "未保存".into());
+                                .unwrap_or_else(|| pick("未保存", "Unsaved").into());
                             ui.label(egui::RichText::new(path).size(12.0).color(bs_pal.text_weak));
                             ui.add_space(8.0);
                             ui.separator();
                             ui.add_space(4.0);
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "工作表：{} 张    单元格：{} 个    外部链接：{}",
-                                    bs.sheet_count, bs.cell_count, bs.link_count
-                                ))
+                                egui::RichText::new(if i18n::is_en() {
+                                    format!(
+                                        "Sheets: {}    Cells: {}    External Links: {}",
+                                        bs.sheet_count, bs.cell_count, bs.link_count
+                                    )
+                                } else {
+                                    format!(
+                                        "工作表：{} 张    单元格：{} 个    外部链接：{}",
+                                        bs.sheet_count, bs.cell_count, bs.link_count
+                                    )
+                                })
                                 .size(12.0),
                             );
                             if let Some(size_txt) = bs.file_size_txt.as_deref() {
                                 ui.label(
-                                    egui::RichText::new(format!("文件大小：{size_txt}")).size(12.0),
+                                    egui::RichText::new(if i18n::is_en() {
+                                        format!("File Size: {size_txt}")
+                                    } else {
+                                        format!("文件大小：{size_txt}")
+                                    })
+                                    .size(12.0),
                                 );
                             }
                             ui.add_space(8.0);
                             ui.separator();
-                            dlg_section(ui, "版本与文档管理");
+                            dlg_section(ui, pick("版本与文档管理", "Versions & Document Management"));
                             ui.horizontal_wrapped(|ui| {
                                 if ui
                                     .add_enabled_ui(bs.wb_path.is_some(), |ui| {
-                                        ui_kit::secondary_button(ui, "本地版本历史…")
+                                        ui_kit::secondary_button(ui, pick("本地版本历史…", "Version History…"))
                                     })
                                     .inner
                                     .clicked()
@@ -273,40 +286,46 @@ pub(crate) fn show_backstage(
                                     actions.push(BackstageAction::OpenVersionHistory);
                                     close = true;
                                 }
-                                if ui_kit::secondary_button(ui, "文档恢复…").clicked() {
+                                if ui_kit::secondary_button(ui, pick("文档恢复…", "AutoRecover…")).clicked() {
                                     actions.push(BackstageAction::OpenRecovery);
                                     close = true;
                                 }
-                                if ui_kit::secondary_button(ui, "另存为…").clicked() {
+                                if ui_kit::secondary_button(ui, pick("另存为…", "Save As…")).clicked() {
                                     actions.push(BackstageAction::SaveAs);
                                     close = true;
                                 }
-                                if ui_kit::secondary_button(ui, "导出 PDF…").clicked() {
+                                if ui_kit::secondary_button(ui, pick("导出 PDF…", "Export PDF…")).clicked() {
                                     actions.push(BackstageAction::ExportPdf);
                                     close = true;
                                 }
                             });
                             ui.label(
-                                egui::RichText::new("本地版本历史：按保存时间恢复整份文件，与下方单元格级编辑审计相互独立。")
-                                    .size(11.0)
-                                    .color(bs_pal.text_weak),
+                                egui::RichText::new(pick(
+                                    "本地版本历史：按保存时间恢复整份文件，与下方单元格级编辑审计相互独立。",
+                                    "Local Version History restores full file snapshots by save time, separate from cell-level edit auditing below.",
+                                ))
+                                .size(11.0)
+                                .color(bs_pal.text_weak),
                             );
-                            dlg_section(ui, "权限与密码保护");
+                            dlg_section(ui, pick("权限与密码保护", "Permissions & Encryption"));
                             ui.horizontal_wrapped(|ui| {
-                                if ui_kit::secondary_button(ui, "保护工作表…").clicked() {
+                                if ui_kit::secondary_button(ui, pick("保护工作表…", "Protect Sheet…")).clicked() {
                                     actions.push(BackstageAction::ProtectSheet);
                                     close = true;
                                 }
                                 if bs.has_encryption {
-                                    if ui_kit::secondary_button(ui, "取消打开密码").clicked() {
+                                    if ui_kit::secondary_button(ui, pick("取消打开密码", "Remove Password")).clicked() {
                                         actions.push(BackstageAction::ClearOpenPassword);
                                     }
                                     ui.label(
-                                        egui::RichText::new("已设置打开密码（保存后为加密文件）")
-                                            .size(12.0)
-                                            .color(bs_pal.accent),
+                                        egui::RichText::new(pick(
+                                            "已设置打开密码（保存后为加密文件）",
+                                            "Open password set (encrypted on save)",
+                                        ))
+                                        .size(12.0)
+                                        .color(bs_pal.accent),
                                     );
-                                } else if ui_kit::secondary_button(ui, "用密码加密…").clicked() {
+                                } else if ui_kit::secondary_button(ui, pick("用密码加密…", "Encrypt with Password…")).clicked() {
                                     actions.push(BackstageAction::OpenEncryptDialog);
                                 }
                             });
@@ -317,7 +336,7 @@ pub(crate) fn show_backstage(
                         }
                         1 => {
                             ui.label(
-                                egui::RichText::new("新建工作簿")
+                                egui::RichText::new(pick("新建工作簿", "New Workbook"))
                                     .font(ui_kit::ui_bold_in(ctx, 20.0))
                                     .color(bs_pal.text),
                             );
@@ -350,18 +369,18 @@ pub(crate) fn show_backstage(
                         }
                         2 => {
                             ui.label(
-                                egui::RichText::new("打开")
+                                egui::RichText::new(pick("打开", "Open"))
                                     .font(ui_kit::ui_bold_in(ctx, 20.0))
                                     .color(bs_pal.text),
                             );
                             ui.add_space(6.0);
-                            if ui_kit::primary_button(ui, "浏览…").clicked() {
+                            if ui_kit::primary_button(ui, pick("浏览…", "Browse…")).clicked() {
                                 actions.push(BackstageAction::BrowseOpen);
                                 close = true;
                             }
                             ui.add_space(12.0);
                             ui.label(
-                                egui::RichText::new("最近使用的工作簿")
+                                egui::RichText::new(pick("最近使用的工作簿", "Recent Workbooks"))
                                     .font(ui_kit::medium_in(ctx, 13.0))
                                     .color(bs_pal.text),
                             );
@@ -404,30 +423,33 @@ pub(crate) fn show_backstage(
                         }
                         3 => {
                             ui.label(
-                                egui::RichText::new("打印")
+                                egui::RichText::new(pick("打印", "Print"))
                                     .font(ui_kit::ui_bold_in(ctx, 20.0))
                                     .color(bs_pal.text),
                             );
                             ui.add_space(10.0);
-                            if ui_kit::primary_button(ui, "打印预览").clicked() {
+                            if ui_kit::primary_button(ui, pick("打印预览", "Print Preview")).clicked() {
                                 actions.push(BackstageAction::PrintPreview);
                                 close = true;
                             }
                         }
                         4 => {
                             ui.label(
-                                egui::RichText::new("导出")
+                                egui::RichText::new(pick("导出", "Export"))
                                     .font(ui_kit::ui_bold_in(ctx, 20.0))
                                     .color(bs_pal.text),
                             );
                             ui.add_space(10.0);
                             ui.horizontal_wrapped(|ui| {
-                                if ui_kit::primary_button(ui, "创建 PDF").clicked() {
+                                if ui_kit::primary_button(ui, pick("创建 PDF", "Create PDF")).clicked() {
                                     actions.push(BackstageAction::ExportPdf);
                                     close = true;
                                 }
-                                if ui_kit::secondary_button(ui, "导出对外干净副本 (.xlsx)…")
-                                    .clicked()
+                                if ui_kit::secondary_button(
+                                    ui,
+                                    pick("导出对外干净副本 (.xlsx)…", "Export Clean Copy (.xlsx)…"),
+                                )
+                                .clicked()
                                 {
                                     actions.push(BackstageAction::ExportCleanCopy);
                                     close = true;
@@ -435,51 +457,67 @@ pub(crate) fn show_backstage(
                             });
                             ui.add_space(6.0);
                             ui.label(
-                                egui::RichText::new("对外干净副本会剥离所有内嵌编辑审计记录与历史痕迹，适合发给外部客户、甲方或供应商。")
-                                    .size(12.0)
-                                    .color(bs_pal.text_weak),
+                                egui::RichText::new(pick(
+                                    "对外干净副本会剥离所有内嵌编辑审计记录与历史痕迹，适合发给外部客户、甲方或供应商。",
+                                    "A clean copy strips all embedded edit audit logs and revision metadata—ideal for sending externally.",
+                                ))
+                                .size(12.0)
+                                .color(bs_pal.text_weak),
                             );
                         }
                         5 => {
                             ui.label(
-                                egui::RichText::new("共享当前表格（局域网）")
+                                egui::RichText::new(pick("共享当前表格（局域网）", "Share This Workbook (LAN)"))
                                     .font(ui_kit::ui_bold_in(ctx, 20.0))
                                     .color(bs_pal.text),
                             );
                             ui.add_space(6.0);
                             ui.label(
-                                egui::RichText::new("仅共享当前这一个打开的表格，不共享所在文件夹，同目录其他文件对其他用户不可见；关闭标签页或停止共享即结束。")
-                                    .size(12.0)
-                                    .color(bs_pal.text_weak),
+                                egui::RichText::new(pick(
+                                    "仅共享当前这一个打开的表格，不共享所在文件夹，同目录其他文件对其他用户不可见；关闭标签页或停止共享即结束。",
+                                    "Shares only this open workbook—not its parent folder. Sharing ends automatically when you stop or close the tab.",
+                                ))
+                                .size(12.0)
+                                .color(bs_pal.text_weak),
                             );
                             ui.add_space(10.0);
                             if let Some(share) = &bs.share {
                                 ui.label(
-                                    egui::RichText::new(format!(
-                                        "{} · 在线 {} 人",
-                                        if share.hosting {
-                                            "正在共享当前文件"
-                                        } else {
-                                            "已加入协作"
-                                        },
-                                        share.peer_count.max(1)
-                                    ))
+                                    egui::RichText::new(if i18n::is_en() {
+                                        format!(
+                                            "{} · {} online",
+                                            if share.hosting { "Hosting Live Session" } else { "Connected" },
+                                            share.peer_count.max(1)
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} · 在线 {} 人",
+                                            if share.hosting { "正在共享当前文件" } else { "已加入协作" },
+                                            share.peer_count.max(1)
+                                        )
+                                    })
                                     .size(14.0)
                                     .color(bs_pal.accent),
                                 );
                                 if share.secret.is_empty() {
-                                    ui.label("请打开并解锁共享目录中的原文件加入协作。");
+                                    ui.label(pick(
+                                        "请打开并解锁共享目录中的原文件加入协作。",
+                                        "Open and unlock the original file in the shared folder to join.",
+                                    ));
                                 } else if let Some(addr) = share.addr.as_deref() {
                                     let link = session_lock::format_share_link(addr, &share.secret);
                                     ui.add_space(4.0);
                                     ui.horizontal(|ui| {
                                         ui.label(
-                                            egui::RichText::new(format!("共享链接：{link}"))
-                                                .monospace()
-                                                .size(12.0)
-                                                .color(bs_pal.text),
+                                            egui::RichText::new(format!(
+                                                "{}{link}",
+                                                pick("共享链接：", "Share Link: ")
+                                            ))
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(bs_pal.text),
                                         );
-                                        if ui_kit::secondary_button(ui, "复制邀请").clicked() {
+                                        if ui_kit::secondary_button(ui, pick("复制邀请", "Copy Invite")).clicked() {
                                             let msg = session_lock::format_share_invite_message(
                                                 &share.doc_name,
                                                 addr,
@@ -487,20 +525,28 @@ pub(crate) fn show_backstage(
                                             );
                                             ctx.copy_text(msg);
                                             actions.push(BackstageAction::CopyShareInvite(
-                                                "已复制邀请消息，其他用户粘贴即可加入".into(),
+                                                pick(
+                                                    "已复制邀请消息，其他用户粘贴即可加入",
+                                                    "Invite copied—teammates can paste it on Home to join",
+                                                )
+                                                .into(),
                                             ));
                                         }
                                     });
                                 }
                                 ui.add_space(8.0);
                                 ui.horizontal(|ui| {
-                                    if ui_kit::primary_button(ui, "打开协作面板").clicked() {
+                                    if ui_kit::primary_button(ui, pick("打开协作面板", "Open Collaboration Panel")).clicked() {
                                         actions.push(BackstageAction::OpenMembers);
                                         close = true;
                                     }
                                     if ui_kit::secondary_button(
                                         ui,
-                                        if share.hosting { "停止共享" } else { "断开协作" },
+                                        if share.hosting {
+                                            pick("停止共享", "Stop Sharing")
+                                        } else {
+                                            pick("断开协作", "Disconnect")
+                                        },
                                     )
                                     .clicked()
                                     {
@@ -509,12 +555,15 @@ pub(crate) fn show_backstage(
                                 });
                             } else {
                                 ui.horizontal(|ui| {
-                                    if ui_kit::primary_button(ui, "共享当前文件").clicked() {
+                                    if ui_kit::primary_button(ui, pick("共享当前文件", "Share This Workbook")).clicked() {
                                         actions.push(BackstageAction::StartHost);
                                         close = true;
                                     }
-                                    if ui_kit::secondary_button(ui, "加入其他用户共享的表格…")
-                                        .clicked()
+                                    if ui_kit::secondary_button(
+                                        ui,
+                                        pick("加入其他用户共享的表格…", "Join a Shared Workbook…"),
+                                    )
+                                    .clicked()
                                     {
                                         actions.push(BackstageAction::OpenMembers);
                                         close = true;
@@ -522,26 +571,29 @@ pub(crate) fn show_backstage(
                                 });
                             }
                             ui.add_space(10.0);
-                            if ui_kit::secondary_button(ui, "放行防火墙").clicked() {
+                            if ui_kit::secondary_button(ui, pick("放行防火墙", "Allow in Firewall")).clicked() {
                                 actions.push(BackstageAction::OpenFirewall);
                             }
                         }
                         _ => {
                             ui.label(
-                                egui::RichText::new("关闭")
+                                egui::RichText::new(pick("关闭", "Close"))
                                     .font(ui_kit::ui_bold_in(ctx, 20.0))
                                     .color(bs_pal.text),
                             );
                             ui.add_space(10.0);
-                            if ui_kit::primary_button(ui, "关闭当前工作簿").clicked() {
+                            if ui_kit::primary_button(ui, pick("关闭当前工作簿", "Close Current Workbook")).clicked() {
                                 actions.push(BackstageAction::CloseCurrentTab);
                                 close = true;
                             }
                             ui.add_space(6.0);
                             ui.label(
-                                egui::RichText::new("有未保存的改动时会先提示保存。")
-                                    .size(12.0)
-                                    .color(bs_pal.text_weak),
+                                egui::RichText::new(pick(
+                                    "有未保存的改动时会先提示保存。",
+                                    "You will be prompted to save if there are unsaved changes.",
+                                ))
+                                .size(12.0)
+                                .color(bs_pal.text_weak),
                             );
                         }
                     }
@@ -607,20 +659,23 @@ pub(crate) fn show_options_dialog(
     let mut do_open_history = false;
     let mut do_open_profile = false;
 
-    ui_kit::window(ctx, "CELLAN 选项", 560.0)
+    ui_kit::window(ctx, pick("CELLAN 选项", "CELLAN Options"), 560.0)
+        .id_salt("cellan_options_dialog")
         .open(&mut open)
         .resizable(false)
         .show(ctx, |ui| {
             let pal = theme::palette();
-            ui_kit::dialog_tabs(
-                ui,
-                opts.tab,
-                &["常规与主题", "保存与恢复", "公式与检查", "更新与协作"],
-            );
+            let tab_labels = [
+                pick("常规与主题", "General & Theme"),
+                pick("保存与恢复", "Save & Recovery"),
+                pick("公式与检查", "Formulas & Errors"),
+                pick("更新与协作", "Updates & Collab"),
+            ];
+            ui_kit::dialog_tabs(ui, opts.tab, &tab_labels);
             ui.add_space(6.0);
             match *opts.tab {
                 0 => {
-                    dlg_section(ui, "界面主题");
+                    dlg_section(ui, pick("界面主题", "Theme"));
                     let gap = 8.0;
                     let cols = if ui.available_width() >= 450.0 { 5 } else { 2 };
                     let width =
@@ -750,16 +805,90 @@ pub(crate) fn show_options_dialog(
                     if opts.prefs.theme == theme::AppTheme::System as u8 {
                         ui.add_space(4.0);
                         ui.label(
-                            egui::RichText::new(format!(
-                                "当前已跟随系统主题：{}（Windows 切换深色或高对比度时自动同步）",
-                                theme::AppTheme::System.resolve().label()
-                            ))
+                            egui::RichText::new(if i18n::is_en() {
+                                format!(
+                                    "Following system theme: {} (updates automatically with Windows Dark/High Contrast)",
+                                    theme::AppTheme::System.resolve().label()
+                                )
+                            } else {
+                                format!(
+                                    "当前已跟随系统主题：{}（Windows 切换深色或高对比度时自动同步）",
+                                    theme::AppTheme::System.resolve().label()
+                                )
+                            })
                             .size(11.0)
                             .color(pal.text_weak),
                         );
                     }
                     ui.add_space(8.0);
-                    dlg_section(ui, "界面缩放");
+                    dlg_section(ui, pick("界面语言 / Language", "Interface Language"));
+                    let cur_lang = i18n::AppLang::from_u8(opts.prefs.lang);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for lang in i18n::AppLang::CHOICES {
+                            let selected = cur_lang == lang;
+                            let lbl = lang.choice_label();
+                            let w = if lang == i18n::AppLang::Auto { 118.0 } else { 96.0 };
+                            let (btn_rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+                            let fill = if selected {
+                                pal.accent_tint
+                            } else if resp.hovered() {
+                                pal.hover
+                            } else {
+                                pal.card_bg
+                            };
+                            ui.painter().rect(
+                                btn_rect,
+                                5.0,
+                                fill,
+                                Stroke::new(
+                                    if selected { 1.5_f32 } else { 1.0_f32 },
+                                    if selected { pal.accent } else { pal.card_border },
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.painter().text(
+                                btn_rect.center(),
+                                Align2::CENTER_CENTER,
+                                lbl,
+                                ui_kit::medium_in(ctx, 12.0),
+                                pal.text,
+                            );
+                            ui_kit::a11y_name(
+                                &resp,
+                                &format!("界面语言 {}", lang.key()),
+                                true,
+                                Some(selected),
+                            );
+                            ui_kit::focus_ring(ui, &resp, btn_rect, 5.0);
+                            if resp.clicked() && !selected {
+                                opts.prefs.lang = lang as u8;
+                                i18n::set_current_lang(lang);
+                                prefs_dirty = true;
+                            }
+                        }
+                    });
+                    if cur_lang == i18n::AppLang::Auto {
+                        ui.add_space(2.0);
+                        ui.label(
+                            egui::RichText::new(if i18n::is_en() {
+                                format!(
+                                    "Following Windows UI language: {} (changes take effect immediately)",
+                                    cur_lang.resolved_label()
+                                )
+                            } else {
+                                format!(
+                                    "当前已跟随系统语言：{}（切换后即时生效，无需重启）",
+                                    cur_lang.resolved_label()
+                                )
+                            })
+                            .size(11.0)
+                            .color(pal.text_weak),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    dlg_section(ui, pick("界面缩放", "Interface Scale"));
                     let cur_scale = ui_prefs::clamp_ui_scale_pct(opts.prefs.ui_scale_pct);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
@@ -794,7 +923,7 @@ pub(crate) fn show_options_dialog(
                             );
                             ui_kit::a11y_name(
                                 &resp,
-                                &format!("界面缩放 {pct}%"),
+                                &format!("{} {pct}%", pick("界面缩放", "Interface Scale")),
                                 true,
                                 Some(selected),
                             );
@@ -806,53 +935,77 @@ pub(crate) fn show_options_dialog(
                         }
                         if !ui_prefs::UI_SCALE_PRESETS.contains(&cur_scale) {
                             ui.label(
-                                egui::RichText::new(format!("当前：{cur_scale}%"))
-                                    .size(11.0)
-                                    .color(pal.text_weak),
+                                egui::RichText::new(format!(
+                                    "{}{cur_scale}%",
+                                    pick("当前：", "Current: ")
+                                ))
+                                .size(11.0)
+                                .color(pal.text_weak),
                             );
                         }
                     });
                     ui.add_space(4.0);
                     ui.label(
-                        egui::RichText::new(
+                        egui::RichText::new(pick(
                             "按比例缩放功能区、菜单与面板字体（叠加在系统 DPI 之上，独立于工作表缩放）。",
-                        )
+                            "Scales ribbon, menus, and panel typography on top of OS DPI, independent of worksheet zoom.",
+                        ))
                         .size(11.0)
                         .color(pal.text_weak),
                     );
                     ui.add_space(8.0);
-                    dlg_section(ui, "编辑与浏览");
+                    dlg_section(ui, pick("编辑与浏览", "Editing & Navigation"));
                     if ui
-                        .checkbox(&mut opts.prefs.autocomplete, "输入时自动补全本列已有内容")
+                        .checkbox(
+                            &mut opts.prefs.autocomplete,
+                            pick("输入时自动补全本列已有内容", "Enable AutoComplete for cell values"),
+                        )
                         .changed()
                     {
                         prefs_dirty = true;
                     }
                     if ui
-                        .checkbox(&mut opts.prefs.smooth_scroll, "使用平滑滚动")
+                        .checkbox(
+                            &mut opts.prefs.smooth_scroll,
+                            pick("使用平滑滚动", "Enable smooth scrolling"),
+                        )
                         .changed()
                     {
                         prefs_dirty = true;
                     }
                     ui.label(
-                        egui::RichText::new(format!(
-                            "Windows 滚轮设置：{}",
-                            if opts.wheel_scroll_lines == u32::MAX {
-                                "每次滚动一屏".to_string()
-                            } else {
-                                format!("每次滚动 {} 行", opts.wheel_scroll_lines)
-                            }
-                        ))
+                        egui::RichText::new(if i18n::is_en() {
+                            format!(
+                                "Windows wheel setting: {}",
+                                if opts.wheel_scroll_lines == u32::MAX {
+                                    "1 screen per notch".to_string()
+                                } else {
+                                    format!("{} lines per notch", opts.wheel_scroll_lines)
+                                }
+                            )
+                        } else {
+                            format!(
+                                "Windows 滚轮设置：{}",
+                                if opts.wheel_scroll_lines == u32::MAX {
+                                    "每次滚动一屏".to_string()
+                                } else {
+                                    format!("每次滚动 {} 行", opts.wheel_scroll_lines)
+                                }
+                            )
+                        })
                         .size(11.0)
                         .color(pal.text_weak),
                     );
                 }
                 1 => {
-                    dlg_section(ui, "保存与恢复");
+                    dlg_section(ui, pick("保存与恢复", "Save & Recovery"));
                     if ui
                         .checkbox(
                             &mut opts.prefs.autorecover,
-                            "自动保存恢复草稿（含未命名工作簿）",
+                            pick(
+                                "自动保存恢复草稿（含未命名工作簿）",
+                                "Save AutoRecover drafts automatically (including untitled workbooks)",
+                            ),
                         )
                         .changed()
                     {
@@ -860,18 +1013,24 @@ pub(crate) fn show_options_dialog(
                     }
                     ui.add_enabled_ui(opts.prefs.autorecover, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label("恢复草稿保存间隔");
+                            ui.label(pick("恢复草稿保存间隔", "AutoRecover save interval"));
                             let mut secs = opts.prefs.autorecover_secs as f64;
                             if ui_kit::spin(ui, &mut secs, 10.0, 600.0, 10.0, 72.0) {
                                 opts.prefs.autorecover_secs = secs as u32;
                                 prefs_dirty = true;
                             }
-                            ui.label("秒");
+                            ui.label(pick("秒", "sec"));
                         })
                     });
                     ui.add_space(4.0);
                     if ui
-                        .checkbox(opts.autosave, "自动将修改写回已保存的工作簿")
+                        .checkbox(
+                            opts.autosave,
+                            pick(
+                                "自动将修改写回已保存的工作簿",
+                                "AutoSave changes back to saved workbooks",
+                            ),
+                        )
                         .changed()
                     {
                         opts.prefs.autosave = *opts.autosave;
@@ -879,33 +1038,45 @@ pub(crate) fn show_options_dialog(
                     }
                     ui.add_space(6.0);
                     ui.label(
-                        egui::RichText::new("恢复草稿单独保存。关闭有修改的工作簿时会询问是否保存。")
-                            .size(11.0)
-                            .color(pal.text_weak),
+                        egui::RichText::new(pick(
+                            "恢复草稿单独保存。关闭有修改的工作簿时会询问是否保存。",
+                            "Recovery drafts are stored separately. You will still be asked before closing modified workbooks.",
+                        ))
+                        .size(11.0)
+                        .color(pal.text_weak),
                     );
-                    if ui_kit::secondary_button(ui, "查看恢复草稿…").clicked() {
+                    if ui_kit::secondary_button(ui, pick("查看恢复草稿…", "View AutoRecover Drafts…")).clicked() {
                         do_open_recovery = true;
                     }
                     ui.separator();
                     if ui
-                        .checkbox(&mut opts.prefs.local_history, "保存本地版本历史")
+                        .checkbox(
+                            &mut opts.prefs.local_history,
+                            pick("保存本地版本历史", "Keep local version history"),
+                        )
                         .changed()
                     {
                         prefs_dirty = true;
                     }
                     if ui
-                        .add_enabled(opts.has_wb_path, egui::Button::new("查看当前工作簿版本历史…"))
+                        .add_enabled(
+                            opts.has_wb_path,
+                            egui::Button::new(pick(
+                                "查看当前工作簿版本历史…",
+                                "View Version History for Current Workbook…",
+                            )),
+                        )
                         .clicked()
                     {
                         do_open_history = true;
                     }
                 }
                 2 => {
-                    dlg_section(ui, "公式计算模式");
+                    dlg_section(ui, pick("公式计算模式", "Formula Calculation Mode"));
                     ui.horizontal(|ui| {
                         let mut manual = *opts.manual_calc;
-                        ui.radio_value(&mut manual, false, "自动重算");
-                        ui.radio_value(&mut manual, true, "手动重算");
+                        ui.radio_value(&mut manual, false, pick("自动重算", "Automatic"));
+                        ui.radio_value(&mut manual, true, pick("手动重算", "Manual"));
                         if *opts.manual_calc != manual {
                             *opts.manual_calc = manual;
                             *opts.wb_calc_manual = manual;
@@ -914,14 +1085,14 @@ pub(crate) fn show_options_dialog(
                                 do_recalc = true;
                             }
                         }
-                        if ui_kit::secondary_button(ui, "立即重算（F9）").clicked() {
+                        if ui_kit::secondary_button(ui, pick("立即重算（F9）", "Calculate Now (F9)")).clicked() {
                             do_recalc = true;
                         }
                     });
                     ui.add_space(8.0);
-                    dlg_section(ui, "迭代计算");
+                    dlg_section(ui, pick("迭代计算", "Iterative Calculation"));
                     if ui
-                        .checkbox(opts.calc_iterate, "启用迭代计算")
+                        .checkbox(opts.calc_iterate, pick("启用迭代计算", "Enable iterative calculation"))
                         .changed()
                     {
                         calc_dirty = true;
@@ -931,7 +1102,7 @@ pub(crate) fn show_options_dialog(
                     }
                     ui.add_enabled_ui(*opts.calc_iterate, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label("最多迭代次数");
+                            ui.label(pick("最多迭代次数", "Maximum Iterations"));
                             let mut max_iter = (*opts.calc_max_iterations).clamp(1, 32_767) as f64;
                             if ui_kit::spin(ui, &mut max_iter, 1.0, 32_767.0, 10.0, 88.0) {
                                 let clamped = (max_iter.round() as u32).clamp(1, 32_767);
@@ -944,7 +1115,7 @@ pub(crate) fn show_options_dialog(
                                 }
                             }
                             ui.add_space(12.0);
-                            ui.label("最大误差");
+                            ui.label(pick("最大误差", "Maximum Change"));
                             let mut max_change = if opts.calc_max_change.is_finite()
                                 && *opts.calc_max_change > 0.0
                             {
@@ -968,16 +1139,20 @@ pub(crate) fn show_options_dialog(
                         });
                     });
                     ui.label(
-                        egui::RichText::new(
+                        egui::RichText::new(pick(
                             "用于现金清扫、平均余额利息等循环引用模型，设置随当前工作簿保存。",
-                        )
+                            "For circular financial models (cash sweep, interest); saved per workbook.",
+                        ))
                         .size(11.0)
                         .color(pal.text_weak),
                     );
                     ui.add_space(8.0);
-                    dlg_section(ui, "错误检查");
+                    dlg_section(ui, pick("错误检查", "Error Checking"));
                     if ui
-                        .checkbox(&mut opts.ec.background, "启用后台错误检查")
+                        .checkbox(
+                            &mut opts.ec.background,
+                            pick("启用后台错误检查", "Enable background error checking"),
+                        )
                         .changed()
                     {
                         ec_dirty = true;
@@ -985,37 +1160,48 @@ pub(crate) fn show_options_dialog(
                     if ui
                         .checkbox(
                             &mut opts.ec.check_errors,
-                            "检查公式错误值（#DIV/0!、#REF! 等）",
+                            pick(
+                                "检查公式错误值（#DIV/0!、#REF! 等）",
+                                "Flag formula errors (#DIV/0!, #REF!, etc.)",
+                            ),
                         )
                         .changed()
                     {
                         ec_dirty = true;
                     }
                     if ui
-                        .checkbox(&mut opts.ec.check_text, "检查以文本形式存储的数字")
+                        .checkbox(
+                            &mut opts.ec.check_text,
+                            pick("检查以文本形式存储的数字", "Flag numbers formatted as text"),
+                        )
                         .changed()
                     {
                         ec_dirty = true;
                     }
                 }
                 _ => {
-                    dlg_section(ui, "协作显示名");
+                    dlg_section(ui, pick("协作显示名", "Collaboration Display Name"));
                     ui.horizontal(|ui| {
                         let name = egui::RichText::new(opts.my_name).color(pal.text);
-                        if ui_kit::secondary_button(ui, "修改显示名…").clicked() {
+                        if ui_kit::secondary_button(ui, pick("修改显示名…", "Change Name…")).clicked() {
                             do_open_profile = true;
                         }
                         ui.add(egui::Label::new(name).truncate())
                             .on_hover_text(opts.my_name);
                     });
                     ui.add_space(8.0);
-                    dlg_section(ui, "版本更新与默认应用");
+                    dlg_section(ui, pick("版本更新与默认应用", "Updates & File Associations"));
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(format!("当前版本：{} v{}", update::APP_NAME, update::VERSION));
-                        if ui_kit::secondary_button(ui, "立即检查更新").clicked() {
+                        ui.label(format!(
+                            "{}{} v{}",
+                            pick("当前版本：", "Version: "),
+                            update::APP_NAME,
+                            update::VERSION
+                        ));
+                        if ui_kit::secondary_button(ui, pick("立即检查更新", "Check for Updates")).clicked() {
                             do_check_update = true;
                         }
-                        if ui_kit::secondary_button(ui, "设为默认应用").clicked() {
+                        if ui_kit::secondary_button(ui, pick("设为默认应用", "Set as Default App")).clicked() {
                             do_register_file_assoc = true;
                         }
                     });
@@ -1023,13 +1209,14 @@ pub(crate) fn show_options_dialog(
                         ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "已暂缓提醒版本 v{}",
+                                    "{}v{}",
+                                    pick("已暂缓提醒版本 ", "Snoozed update reminder for "),
                                     opts.prefs.update_snoozed_version
                                 ))
                                 .size(11.0)
                                 .color(pal.text_weak),
                             );
-                            if ui.small_button("恢复提醒").clicked() {
+                            if ui.small_button(pick("恢复提醒", "Resume Reminders")).clicked() {
                                 opts.prefs.update_snoozed_version.clear();
                                 opts.prefs.update_snoozed_until = 0;
                                 prefs_dirty = true;
@@ -1040,7 +1227,7 @@ pub(crate) fn show_options_dialog(
             }
             ui.add_space(8.0);
             ui_kit::footer(ui, |ui| {
-                if ui_kit::primary_button(ui, "完成").clicked() {
+                if ui_kit::primary_button(ui, pick("完成", "Done")).clicked() {
                     open = false;
                 }
             });
@@ -1554,5 +1741,103 @@ mod tests {
         assert!(calc_iterate, "clicking 启用迭代计算 must enable calc_iterate");
         assert!(actions.iter().any(|a| matches!(a, OptionsAction::CalcSettingsChanged)));
         assert!(actions.iter().any(|a| matches!(a, OptionsAction::RecalcAll)));
+    }
+
+    #[test]
+    fn options_general_tab_switches_interface_language_live() {
+        use egui::accesskit::{Role, Toggled};
+
+        i18n::set_current_lang(i18n::AppLang::ZhCn);
+        let egui_ctx = egui::Context::default();
+        egui_ctx.enable_accesskit();
+        let mut prefs = ui_prefs::UiPrefs::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1024.0, 720.0));
+
+        let run = |events: Vec<egui::Event>, prefs: &mut ui_prefs::UiPrefs| {
+            let mut open = true;
+            let mut tab = 0u8;
+            let mut autosave = false;
+            let mut ec = ErrorCheckOptions::default();
+            let mut manual = false;
+            let mut wb_manual = false;
+            let mut calc_iterate = false;
+            let mut calc_max_iterations = 100u32;
+            let mut calc_max_change = 0.001f64;
+            let mut actions = Vec::new();
+            let out = egui_ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let mut octx = OptionsCtx {
+                        open: &mut open,
+                        tab: &mut tab,
+                        prefs,
+                        autosave: &mut autosave,
+                        ec: &mut ec,
+                        manual_calc: &mut manual,
+                        wb_calc_manual: &mut wb_manual,
+                        calc_iterate: &mut calc_iterate,
+                        calc_max_iterations: &mut calc_max_iterations,
+                        calc_max_change: &mut calc_max_change,
+                        my_name: "Alice",
+                        wheel_scroll_lines: 3,
+                        has_wb_path: false,
+                    };
+                    actions = show_options_dialog(ctx, &mut octx);
+                },
+            );
+            (out, actions)
+        };
+
+        let _ = run(Vec::new(), &mut prefs);
+        let (out, _) = run(Vec::new(), &mut prefs);
+        let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+        let find_btn = |label: &str| {
+            let node = tree
+                .nodes
+                .iter()
+                .map(|(_, n)| n)
+                .find(|n| n.role() == Role::Button && n.label() == Some(label))
+                .unwrap_or_else(|| panic!("missing language button `{label}`"));
+            let b = node.bounds().expect("button should have bounds");
+            (
+                egui::pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32),
+                node.toggled(),
+            )
+        };
+        assert_eq!(find_btn("界面语言 auto").1, Some(Toggled::True));
+        let (en_pos, en_toggled) = find_btn("界面语言 en-US");
+        assert_eq!(en_toggled, Some(Toggled::False));
+
+        let click = vec![
+            egui::Event::PointerMoved(en_pos),
+            egui::Event::PointerButton {
+                pos: en_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: en_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let (_, acts) = run(click, &mut prefs);
+        assert_eq!(prefs.lang, i18n::AppLang::EnUs as u8);
+        assert!(i18n::is_en());
+        assert!(acts.iter().any(|a| matches!(a, OptionsAction::SavePrefs)));
+
+        // Re-render in English and verify visible English copy immediately updates
+        let (en_out, _) = run(Vec::new(), &mut prefs);
+        let en_texts = collect_painted_texts(&egui_ctx, &en_out).join("\n");
+        assert!(en_texts.contains("Interface Language"), "{en_texts}");
+        assert!(en_texts.contains("Theme"), "{en_texts}");
+
+        i18n::set_current_lang(i18n::AppLang::ZhCn);
     }
 }

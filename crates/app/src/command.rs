@@ -67,7 +67,7 @@ impl Command {
 
     /// 带快捷键的 tooltip 首行，例如 "保存 (Ctrl+S)"
     pub fn tip(&self) -> String {
-        format!("{} ({})", self.label, self.shortcut())
+        format!("{} ({})", crate::i18n::tr(self.label), self.shortcut())
     }
 }
 
@@ -275,16 +275,16 @@ impl SheetApp {
         }
         match action {
             "FileSaveAs" if self.tasks.saving.is_some() => {
-                Some("正在保存，完成后再试")
+                Some(crate::i18n::pick("正在保存，完成后再试", "Saving in progress; please wait"))
             }
             "FileSave" | "FileSaveAs" if self.tasks.open_rx.is_some() => {
-                Some("正在加载，完成后再试")
+                Some(crate::i18n::pick("正在加载，完成后再试", "Loading workbook; please wait"))
             }
             "FileSave" | "FileSaveAs" | "CloseTab" | "PrintPreview" if self.workspace.show_start => {
-                Some("先打开一个工作簿")
+                Some(crate::i18n::pick("先打开一个工作簿", "Open a workbook first"))
             }
-            "Undo" => Some("没有可撤销的操作"),
-            "Redo" => Some("没有可重做的操作"),
+            "Undo" => Some(crate::i18n::pick("没有可撤销的操作", "Nothing to undo")),
+            "Redo" => Some(crate::i18n::pick("没有可重做的操作", "Nothing to redo")),
             _ => None,
         }
     }

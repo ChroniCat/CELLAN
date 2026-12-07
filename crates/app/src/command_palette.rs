@@ -146,8 +146,11 @@ pub(crate) fn show_with_usage(
                             .font(FontId::proportional(13.0))
                             .text_color(pal.text)
                             .hint_text(
-                                egui::RichText::new("搜索命令名称或功能区路径")
-                                    .color(pal.text_weak),
+                                egui::RichText::new(crate::i18n::pick(
+                                    "搜索命令名称或功能区路径",
+                                    "Search commands or ribbon path",
+                                ))
+                                .color(pal.text_weak),
                             )
                             .desired_width(edit_rect.width()),
                     );
@@ -178,16 +181,24 @@ pub(crate) fn show_with_usage(
                     }
                     ui.add_space(3.0);
                     ui.horizontal(|ui| {
+                        let cnt_lbl = if crate::i18n::is_en() {
+                            format!("{} commands", hits.len())
+                        } else {
+                            format!("{} 项命令", hits.len())
+                        };
                         ui.label(
-                            egui::RichText::new(format!("{} 项命令", hits.len()))
+                            egui::RichText::new(cnt_lbl)
                                 .size(11.0)
                                 .color(pal.text_weak),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
-                                egui::RichText::new("↑↓ 选择　Enter 执行　Esc 关闭")
-                                    .size(11.0)
-                                    .color(pal.text_weak),
+                                egui::RichText::new(crate::i18n::pick(
+                                    "↑↓ 选择　Enter 执行　Esc 关闭",
+                                    "↑↓ Select   Enter Run   Esc Close",
+                                ))
+                                .size(11.0)
+                                .color(pal.text_weak),
                             );
                         });
                     });
@@ -196,7 +207,11 @@ pub(crate) fn show_with_usage(
                         ui.add_space(14.0);
                         ui.vertical_centered(|ui| {
                             ui.label(
-                                egui::RichText::new("没有找到匹配的命令").color(pal.text_weak),
+                                egui::RichText::new(crate::i18n::pick(
+                                    "没有找到匹配的命令",
+                                    "No matching commands",
+                                ))
+                                .color(pal.text_weak),
                             );
                         });
                         ui.add_space(14.0);

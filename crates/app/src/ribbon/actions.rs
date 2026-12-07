@@ -1206,6 +1206,10 @@ impl SheetApp {
                 self.doc_gen = self.doc_gen.wrapping_add(1);
                 self.status = "计算选项：手动（按 F9 或“开始计算”重算）".into();
             }
+            "OpenOptions" => {
+                self.dialogs.collab_chart_app.options_dlg_tab = 0;
+                self.dialogs.collab_chart_app.options_dlg_open = true;
+            }
             "CalcIterationSettings" => {
                 self.dialogs.collab_chart_app.options_dlg_tab = 2;
                 self.dialogs.collab_chart_app.options_dlg_open = true;
@@ -1974,7 +1978,11 @@ impl SheetApp {
             _ => {
                 // UI-30：未命中的命令必须留痕并让用户看见，不能只写环境变量日志。
                 self.app.unhandled_action = Some(action.to_string());
-                self.status = "该功能暂未支持".into();
+                self.status = crate::i18n::pick(
+                    "该功能暂未支持",
+                    "This feature is not yet supported",
+                )
+                .into();
                 if crate::debug_flags::ribbon_log() {
                     eprintln!("[ribbon] 未实现的命令：{action}");
                 }

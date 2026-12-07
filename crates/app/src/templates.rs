@@ -9,6 +9,24 @@ pub struct Template {
     pub build: fn() -> Workbook,
 }
 
+impl Template {
+    pub fn display_name(&self) -> &'static str {
+        if !crate::i18n::is_en() {
+            return self.name;
+        }
+        match self.name {
+            "空白工作簿" => "Blank Workbook",
+            "项目进度计划表" => "Project Schedule",
+            "销售业绩统计表" => "Sales Summary",
+            "月度收支预算表" => "Monthly Budget",
+            "费用报销单" => "Expense Report",
+            "库存进销存台账" => "Inventory Ledger",
+            "员工考勤统计表" => "Attendance Tracker",
+            other => other,
+        }
+    }
+}
+
 pub const ALL: [Template; 7] = [
     Template { name: "空白工作簿", build: blank },
     Template { name: "项目进度计划表", build: project_schedule },

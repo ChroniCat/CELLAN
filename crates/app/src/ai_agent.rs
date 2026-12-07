@@ -197,25 +197,28 @@ fn sanitize_diff_preview_cell(raw: &str, max_chars: usize) -> String {
     out
 }
 
-const fn ai_mode_ui_label(mode: AiExecutionMode) -> &'static str {
+fn ai_mode_ui_label(mode: AiExecutionMode) -> &'static str {
     match mode {
-        AiExecutionMode::Confirm => "手动",
-        AiExecutionMode::Auto => "自动",
-        AiExecutionMode::Turbo => "极速",
+        AiExecutionMode::Confirm => crate::i18n::pick("手动", "Manual"),
+        AiExecutionMode::Auto => crate::i18n::pick("自动", "Auto"),
+        AiExecutionMode::Turbo => crate::i18n::pick("极速", "Turbo"),
     }
 }
 
-const fn ai_mode_ui_tip(mode: AiExecutionMode) -> &'static str {
+fn ai_mode_ui_tip(mode: AiExecutionMode) -> &'static str {
     match mode {
-        AiExecutionMode::Confirm => {
-            "手动模式：覆盖已有内容、修改格式/结构或执行 Python 脚本前逐项确认"
-        }
-        AiExecutionMode::Auto => {
-            "自动模式：常规表内写入、排版与不写外盘的 Python 脚本自动执行（均支持一键撤销）；批量覆盖已有数据（≥50 格）、清空/删除/去重或导出至外盘前确认"
-        }
-        AiExecutionMode::Turbo => {
-            "高风险 · 极速模式（仅本次会话）：删除行列、清空内容、去重及导出文件等高风险操作都将跳过确认直接执行（仍受只读挂载、导出仅新建与一键撤销限制；重启后自动恢复安全模式）"
-        }
+        AiExecutionMode::Confirm => crate::i18n::pick(
+            "手动模式：覆盖已有内容、修改格式/结构或执行 Python 脚本前逐项确认",
+            "Manual mode: confirm each edit, formatting/structure change, or Python script before running",
+        ),
+        AiExecutionMode::Auto => crate::i18n::pick(
+            "自动模式：常规表内写入、排版与不写外盘的 Python 脚本自动执行（均支持一键撤销）；批量覆盖已有数据（≥50 格）、清空/删除/去重或导出至外盘前确认",
+            "Auto mode: routine sheet edits and sandbox scripts run automatically (one-click undo); bulk overwrites (≥50 cells), clears/deletes, or file exports still ask first",
+        ),
+        AiExecutionMode::Turbo => crate::i18n::pick(
+            "高风险 · 极速模式（仅本次会话）：删除行列、清空内容、去重及导出文件等高风险操作都将跳过确认直接执行（仍受只读挂载、导出仅新建与一键撤销限制；重启后自动恢复安全模式）",
+            "High risk · Turbo mode (this session only): skips confirmation for destructive edits and exports (read-only mounts, no-overwrite exports, and one-click undo still apply; resets on restart)",
+        ),
     }
 }
 
@@ -347,6 +350,55 @@ fn ai_demo_enabled() -> bool {
 }
 
 fn demo_ai_messages() -> Vec<AiMessage> {
+    if crate::i18n::is_en()
+        || crate::i18n::AppLang::Auto.resolve() == crate::i18n::AppLang::EnUs
+    {
+        return vec![
+            AiMessage {
+                role: AiRole::User,
+                content: "Summarize Q1 revenue and gross margin by region using live formulas, and highlight any region below 25% margin."
+                    .into(),
+                reasoning: String::new(),
+                reasoning_open: false,
+                tool_logs: Vec::new(),
+                error: None,
+                undo_ids: Vec::new(),
+                exported_files: Vec::new(),
+            },
+            AiMessage {
+                role: AiRole::Assistant,
+                content: "\
+## Q1 Regional Revenue & Gross Margin Summary
+
+- Total revenue `=SUM(C2:C4)` is **$10.33M**, led by *East Region*
+- `Northwest` gross margin (**21.8%**) is below the 25% threshold and has been highlighted in red
+
+```excel
+=IF(C2=0, 0, (C2-D2)/C2)
+```
+
+| Region | Q1 Revenue | Gross Margin | Status |
+| :--- | ---: | ---: | :---: |
+| East | $4.82M | 36.2% | On Target |
+| South | $3.97M | 33.8% | On Target |
+| Northwest | $1.54M | **21.8%** | Review |
+
+> Live formulas written to the sheet. All edits support one-click undo."
+                    .into(),
+                reasoning: "Inspected workbook structure and Sheet1!A1:E12; confirmed Revenue in column C and COGS in column D.\nApplied =IF(C2=0,0,(C2-D2)/C2) for safe margin calculation, =SUM(C2:C4) for totals, and red alert fill for margins < 25%."
+                    .into(),
+                reasoning_open: false,
+                tool_logs: vec![
+                    "Read workbook overview and Sheet1!A1:E12".into(),
+                    "Fill formulas Sheet1!E2:E5 (=IF(C2=0,0,(C2-D2)/C2))".into(),
+                    "Highlight Sheet1!A4:E4 (Gross Margin < 25%)".into(),
+                ],
+                error: None,
+                undo_ids: vec![1],
+                exported_files: Vec::new(),
+            },
+        ];
+    }
     vec![
         AiMessage {
             role: AiRole::User,
@@ -2021,10 +2073,13 @@ impl SheetApp {
                 }
 
                 // 1. 悬浮卡片顶部标题栏（复用 ui_kit::side_panel_header，与其它右侧边栏完全同构）
-                let round_pill = self
-                    .ai
-                    .busy
-                    .then(|| format!("第 {} 轮", self.ai.round.max(1)));
+                let round_pill = self.ai.busy.then(|| {
+                    if crate::i18n::is_en() {
+                        format!("Turn {}", self.ai.round.max(1))
+                    } else {
+                        format!("第 {} 轮", self.ai.round.max(1))
+                    }
+                });
                 let pill_badge = round_pill
                     .as_deref()
                     .map(|txt| (txt, pal.accent_tint, pal.accent_border(), pal.accent));
@@ -2034,21 +2089,29 @@ impl SheetApp {
                     pal.accent_tint,
                     pal.accent_border(),
                     pal.brand_ink(),
-                    "AI 助手",
+                    crate::i18n::pick("AI 助手", "AI Assistant"),
                     pill_badge,
                     |ui| {
-                        if ui_kit::close_icon_button(ui, "关闭 AI 助手").clicked() {
+                        if ui_kit::close_icon_button(
+                            ui,
+                            crate::i18n::pick("关闭 AI 助手", "Close AI Assistant"),
+                        )
+                        .clicked()
+                        {
                             close_panel = true;
                         }
                         let settings_enabled = !self.ai.busy;
                         let settings_tip = if settings_enabled {
-                            "配置模型接口与密钥"
+                            crate::i18n::pick("配置模型接口与密钥", "Configure model endpoint and API key")
                         } else {
-                            "AI 正在运行中，请等待完成或点击「停止」后再修改设置"
+                            crate::i18n::pick(
+                                "AI 正在运行中，请等待完成或点击「停止」后再修改设置",
+                                "AI is running; wait or click Stop before changing settings",
+                            )
                         };
                         if ai_header_ghost_btn(
                             ui,
-                            "设置",
+                            crate::i18n::pick("设置", "Settings"),
                             self.ai.settings_open,
                             settings_enabled,
                             settings_tip,
@@ -2079,13 +2142,19 @@ impl SheetApp {
                         if has_session {
                             let new_enabled = !self.ai.busy;
                             let new_tip = if new_enabled {
-                                "清空当前对话并重置上下文与临时挂载目录"
+                                crate::i18n::pick(
+                                    "清空当前对话并重置上下文与临时挂载目录",
+                                    "Clear conversation, context, and temporary mounts",
+                                )
                             } else {
-                                "AI 正在运行中，请等待完成或点击「停止」后再开启新对话"
+                                crate::i18n::pick(
+                                    "AI 正在运行中，请等待完成或点击「停止」后再开启新对话",
+                                    "AI is running; wait or click Stop before starting a new chat",
+                                )
                             };
                             if ai_header_ghost_btn(
                                 ui,
-                                "新对话",
+                                crate::i18n::pick("新对话", "New Chat"),
                                 self.ai.confirm_new_chat,
                                 new_enabled,
                                 new_tip,
@@ -2123,9 +2192,15 @@ impl SheetApp {
                 if self.ai.confirm_new_chat && !self.ai.busy && !self.ai.messages.is_empty() {
                     let has_ai_edits = self.ai.messages.iter().any(|m| !m.undo_ids.is_empty());
                     let prompt_msg = if has_ai_edits {
-                        "开始新对话？当前对话记录与“撤销本轮表格编辑”按钮将被清空（仍可通过 Ctrl+Z 撤销表格修改）"
+                        crate::i18n::pick(
+                            "开始新对话？当前对话记录与“撤销本轮表格编辑”按钮将被清空（仍可通过 Ctrl+Z 撤销表格修改）",
+                            "Start a new chat? Conversation history and turn undo buttons will be cleared (Ctrl+Z still works).",
+                        )
                     } else {
-                        "开始新对话？当前对话记录与已附带的临时文件将被清空（表格修改保留，仍可通过 Ctrl+Z 撤销）"
+                        crate::i18n::pick(
+                            "开始新对话？当前对话记录与已附带的临时文件将被清空（表格修改保留，仍可通过 Ctrl+Z 撤销）",
+                            "Start a new chat? Conversation history and attached files will be cleared (sheet edits remain).",
+                        )
                     };
                     egui::Frame::NONE
                         .inner_margin(egui::Margin {
@@ -2160,11 +2235,11 @@ impl SheetApp {
                                     ui.push_id("ai_new_chat_confirm", |ui| {
                                         ui.horizontal_wrapped(|ui| {
                                             ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                                            if ui_kit::primary_button(ui, "确认清空").clicked() {
+                                            if ui_kit::primary_button(ui, crate::i18n::pick("确认清空", "Confirm Clear")).clicked() {
                                                 clear_chat = true;
                                                 self.ai.confirm_new_chat = false;
                                             }
-                                            if ui_kit::secondary_button(ui, "取消").clicked() {
+                                            if ui_kit::secondary_button(ui, crate::i18n::pick("取消", "Cancel")).clicked() {
                                                 self.ai.confirm_new_chat = false;
                                             }
                                         });
@@ -2235,7 +2310,7 @@ impl SheetApp {
                                                     ui.painter(),
                                                     egui::pos2(st_r.left(), st_r.center().y),
                                                     Align2::LEFT_CENTER,
-                                                    "模型服务配置",
+                                                    crate::i18n::pick("模型服务配置", "Model Configuration"),
                                                     13.0,
                                                     pal.text,
                                                 );
@@ -2244,10 +2319,10 @@ impl SheetApp {
                                                     |ui| {
                                                         if ai_header_ghost_btn(
                                                             ui,
-                                                            "收起",
+                                                            crate::i18n::pick("收起", "Close"),
                                                             false,
                                                             true,
-                                                            "关闭设置卡片",
+                                                            crate::i18n::pick("关闭设置卡片", "Close settings"),
                                                         )
                                                         .clicked()
                                                         {
@@ -2277,32 +2352,33 @@ impl SheetApp {
                                                 ui_kit::state_banner(
                                                     ui,
                                                     ui_kit::StateKind::Error,
-                                                    "配置校验未通过",
+                                                    crate::i18n::pick("配置校验未通过", "Invalid Configuration"),
                                                     err,
                                                 );
                                             }
                                             ui.label(
-                                                egui::RichText::new("显示名称")
+                                                egui::RichText::new(crate::i18n::pick("显示名称", "Display Name"))
                                                     .size(11.0)
                                                     .color(pal.text_weak),
                                             );
                                             ui_kit::text_input(
                                                 ui,
                                                 &mut self.ai.draft_cfg.display_name,
-                                                "AI 助手",
+                                                crate::i18n::pick("AI 助手", "AI Assistant"),
                                             );
                                             ui.label(
-                                                egui::RichText::new("接口地址")
+                                                egui::RichText::new(crate::i18n::pick("接口地址", "Base URL"))
                                                     .size(11.0)
                                                     .color(pal.text_weak),
                                             )
-                                            .on_hover_text(
+                                            .on_hover_text(crate::i18n::pick(
                                                 "填写兼容 OpenAI 接口规范的模型服务地址，例如 https://.../v1",
-                                            );
+                                                "OpenAI-compatible endpoint URL, e.g. https://.../v1",
+                                            ));
                                             ui.horizontal(|ui| {
                                                 for (name, endpoint) in [
-                                                    ("本机 Ollama", "http://127.0.0.1:11434/v1"),
-                                                    ("本机 vLLM", "http://127.0.0.1:8000/v1"),
+                                                    (crate::i18n::pick("本机 Ollama", "Local Ollama"), "http://127.0.0.1:11434/v1"),
+                                                    (crate::i18n::pick("本机 vLLM", "Local vLLM"), "http://127.0.0.1:8000/v1"),
                                                 ] {
                                                     if ui_kit::secondary_button(ui, name).clicked()
                                                     {
@@ -2382,14 +2458,17 @@ impl SheetApp {
                                                 }
                                             }
                                             ui.label(
-                                                egui::RichText::new("模型名称 / ID")
+                                                egui::RichText::new(crate::i18n::pick("模型名称 / ID", "Model Name / ID"))
                                                     .size(11.0)
                                                     .color(pal.text_weak),
                                             );
                                             if ui_kit::text_input(
                                                 ui,
                                                 &mut self.ai.draft_cfg.model,
-                                                "填写模型服务中已安装的模型名称或 ID",
+                                                crate::i18n::pick(
+                                                    "填写模型服务中已安装的模型名称或 ID",
+                                                    "Model name or ID available on the server",
+                                                ),
                                             )
                                             .changed()
                                             {
@@ -2398,7 +2477,7 @@ impl SheetApp {
                                             ui.horizontal_wrapped(|ui| {
                                                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
                                                 ui.label(
-                                                    egui::RichText::new("执行模式")
+                                                    egui::RichText::new(crate::i18n::pick("执行模式", "Execution Mode"))
                                                         .size(11.0)
                                                         .color(pal.text_weak),
                                                 );
@@ -2457,16 +2536,20 @@ impl SheetApp {
                                                 |ui| {
                                                     ui.checkbox(
                                                         &mut self.ai.draft_cfg.confirm_blank_writes,
-                                                        "手动模式下填入空白单元格前也确认",
+                                                        crate::i18n::pick(
+                                                            "手动模式下填入空白单元格前也确认",
+                                                            "Also confirm before filling blank cells in Manual mode",
+                                                        ),
                                                     )
-                                                    .on_hover_text(
+                                                    .on_hover_text(crate::i18n::pick(
                                                         "仅在「手动」模式生效；「自动 / 极速」模式会自动执行表内常规写入。",
-                                                    );
+                                                        "Applies only in Manual mode; Auto and Turbo run routine writes automatically.",
+                                                    ));
                                                 },
                                             );
                                             ui.horizontal(|ui| {
                                                 ui.label(
-                                                    egui::RichText::new("访问密钥 (API Key)")
+                                                    egui::RichText::new(crate::i18n::pick("访问密钥 (API Key)", "API Key"))
                                                         .size(11.0)
                                                         .color(pal.text_weak),
                                                 );
@@ -2482,9 +2565,9 @@ impl SheetApp {
                                                                             .trusted_lan_endpoint
                                                                             == draft_url)
                                                             }) {
-                                                                "（可留空）"
+                                                                crate::i18n::pick("（可留空）", "(Optional)")
                                                             } else {
-                                                                "（请填写个人密钥）"
+                                                                crate::i18n::pick("（请填写个人密钥）", "(Required)")
                                                             },
                                                         )
                                                         .size(11.0)
@@ -2499,10 +2582,10 @@ impl SheetApp {
                                                         |ui| {
                                                             if ai_header_ghost_btn(
                                                                 ui,
-                                                                "清空",
+                                                                crate::i18n::pick("清空", "Clear"),
                                                                 false,
                                                                 true,
-                                                                "清空已输入的访问密钥",
+                                                                crate::i18n::pick("清空已输入的访问密钥", "Clear API key"),
                                                             )
                                                             .clicked()
                                                             {
@@ -2517,7 +2600,7 @@ impl SheetApp {
                                                 ui,
                                                 "ai_api_key_pw",
                                                 &mut self.ai.draft_cfg.api_key,
-                                                "输入访问密钥",
+                                                crate::i18n::pick("输入访问密钥", "Enter API key"),
                                             )
                                             .changed()
                                             {
@@ -2550,7 +2633,7 @@ impl SheetApp {
                                             ui.painter().text(
                                                 egui::pos2(adv_r.left() + 16.0, adv_r.center().y),
                                                 Align2::LEFT_CENTER,
-                                                "高级连接设置",
+                                                crate::i18n::pick("高级连接设置", "Advanced Settings"),
                                                 FontId::proportional(12.0),
                                                 pal.text_weak,
                                             );
@@ -2558,9 +2641,9 @@ impl SheetApp {
                                                 egui::pos2(adv_r.right() - 4.0, adv_r.center().y),
                                                 Align2::RIGHT_CENTER,
                                                 if self.ai.advanced_settings_open {
-                                                    "收起"
+                                                    crate::i18n::pick("收起", "Hide")
                                                 } else {
-                                                    "一般无需修改"
+                                                    crate::i18n::pick("一般无需修改", "Optional")
                                                 },
                                                 FontId::proportional(11.0),
                                                 pal.text_muted,
@@ -2630,7 +2713,11 @@ impl SheetApp {
                                             ui.add_space(2.0);
                                             ui.horizontal(|ui| {
                                                 ui.spacing_mut().item_spacing.x = 8.0;
-                                                if ui_kit::primary_button(ui, "保存设置").clicked()
+                                                if ui_kit::primary_button(
+                                                    ui,
+                                                    crate::i18n::pick("保存设置", "Save Settings"),
+                                                )
+                                                .clicked()
                                                 {
                                                     let next = self.ai.draft_cfg.clone();
                                                     match next.endpoint() {
@@ -2694,10 +2781,14 @@ impl SheetApp {
                                                         }
                                                     }
                                                 }
-                                                if ui_kit::secondary_button(ui, "恢复默认")
-                                                    .on_hover_text(
+                                                if ui_kit::secondary_button(
+                                                    ui,
+                                                    crate::i18n::pick("恢复默认", "Reset Defaults"),
+                                                )
+                                                    .on_hover_text(crate::i18n::pick(
                                                         "将当前表单重置为默认配置草稿，点击「保存设置」后生效",
-                                                    )
+                                                        "Reset form to default draft; click Save Settings to apply",
+                                                    ))
                                                     .clicked()
                                                 {
                                                     self.ai.draft_cfg = AiConfig::default();
@@ -2726,7 +2817,7 @@ impl SheetApp {
                                 pal.err_fg,
                                 pal.err_fg,
                                 pal.on_err(),
-                                "高风险",
+                                crate::i18n::pick("高风险", "High Risk"),
                             )
                         } else {
                             (
@@ -2735,7 +2826,7 @@ impl SheetApp {
                                 pal.warn_fg,
                                 pal.card_bg,
                                 pal.warn_fg,
-                                "需确认",
+                                crate::i18n::pick("需确认", "Confirm"),
                             )
                         };
                     egui::Frame::NONE
@@ -2779,9 +2870,9 @@ impl SheetApp {
                                     );
                                     ui_icons::draw(ui.painter(), ir, hdr_icon, accent_fg);
                                     let title_txt = if is_python_confirm {
-                                        "确认执行 Python 脚本"
+                                        crate::i18n::pick("确认执行 Python 脚本", "Confirm Python Script")
                                     } else {
-                                        "确认修改工作表"
+                                        crate::i18n::pick("确认修改工作表", "Confirm Sheet Changes")
                                     };
                                     ui_kit::paint_medium(
                                         ui.painter(),
@@ -3084,7 +3175,12 @@ impl SheetApp {
                                         self.pending_confirmation_allows_auto() && !is_high_risk;
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                                        if ui_kit::primary_button(ui, "执行此操作").clicked() {
+                                        if ui_kit::primary_button(
+                                            ui,
+                                            crate::i18n::pick("执行此操作", "Run Action"),
+                                        )
+                                        .clicked()
+                                        {
                                             tool_approval = Some(true);
                                         }
                                         if !is_python_confirm
@@ -3093,23 +3189,41 @@ impl SheetApp {
                                                 .pending_preview
                                                 .as_ref()
                                                 .is_some_and(|p| !p.rects.is_empty())
-                                            && ui_kit::secondary_button(ui, "定位预览")
-                                                .on_hover_text("在表格中高亮并定位到即将修改的单元格区域")
-                                                .clicked()
+                                            && ui_kit::secondary_button(
+                                                ui,
+                                                crate::i18n::pick("定位预览", "Preview"),
+                                            )
+                                            .on_hover_text(crate::i18n::pick(
+                                                "在表格中高亮并定位到即将修改的单元格区域",
+                                                "Highlight and jump to the target cell range",
+                                            ))
+                                            .clicked()
                                         {
                                             jump_preview = true;
                                         }
-                                        if ui_kit::secondary_button(ui, "取消").clicked() {
+                                        if ui_kit::secondary_button(
+                                            ui,
+                                            crate::i18n::pick("取消", "Cancel"),
+                                        )
+                                        .clicked()
+                                        {
                                             tool_approval = Some(false);
                                         }
                                     });
                                     if allow_quick_auto {
                                         ui.horizontal(|ui| {
-                                            if ui_kit::secondary_button(ui, "本次会话切至自动继续")
-                                                .on_hover_text(
-                                                    "仅在本次会话切换为自动模式并立即执行常规表内操作（不改写已保存配置；高风险操作与批量覆盖 ≥50 格仍会确认，均支持一键撤销）",
-                                                )
-                                                .clicked()
+                                            if ui_kit::secondary_button(
+                                                ui,
+                                                crate::i18n::pick(
+                                                    "本次会话切至自动继续",
+                                                    "Switch to Auto for Session",
+                                                ),
+                                            )
+                                            .on_hover_text(crate::i18n::pick(
+                                                "仅在本次会话切换为自动模式并立即执行常规表内操作（不改写已保存配置；高风险操作与批量覆盖 ≥50 格仍会确认，均支持一键撤销）",
+                                                "Switch to Auto mode for this session and run standard edits (saved config unchanged; high-risk edits and ≥50-cell overwrites still ask, all undoable)",
+                                            ))
+                                            .clicked()
                                             {
                                                 next_exec_mode = Some((AiExecutionMode::Auto, false));
                                             }
@@ -3367,9 +3481,10 @@ impl SheetApp {
                                                 .desired_rows(2)
                                                 .desired_width(ui.available_width())
                                                 .hint_text(
-                                                    egui::RichText::new(
+                                                    egui::RichText::new(crate::i18n::pick(
                                                         "输入需求，可拖入文件或粘贴路径…（Enter 发送）",
-                                                    )
+                                                        "Ask AI, drop files, or paste a path… (Enter to send)",
+                                                    ))
                                                     .size(12.0)
                                                     .color(pal.text_muted),
                                                 ),
@@ -3420,7 +3535,12 @@ impl SheetApp {
                                         FontId::proportional(11.0),
                                         pal.text,
                                     );
-                                    chip_resp.on_hover_text(format!("当前选区上下文：{ctx_lbl}"));
+                                    let ctx_tip = if crate::i18n::is_en() {
+                                        format!("Active selection context: {ctx_lbl}")
+                                    } else {
+                                        format!("当前选区上下文：{ctx_lbl}")
+                                    };
+                                    chip_resp.on_hover_text(ctx_tip);
 
                                     if !self.ai.status_hint.is_empty() {
                                         ui.with_layout(
@@ -3459,7 +3579,10 @@ impl SheetApp {
                                         egui::Id::new("ai_attach_plus_btn"),
                                         self.ai.attach_menu_open,
                                         !self.ai.busy,
-                                        "添加只读文件/文件夹或自定义导出目录（也可直接拖入或粘贴路径）",
+                                        crate::i18n::pick(
+                                            "添加只读文件/文件夹或自定义导出目录（也可直接拖入或粘贴路径）",
+                                            "Attach read-only files/folders or set export directory (or drop/paste paths)",
+                                        ),
                                     );
                                     attach_btn_rect = Some(plus_resp.rect);
                                     if plus_resp.clicked() && !self.ai.busy {
@@ -3612,7 +3735,7 @@ impl SheetApp {
                                                         ui.painter(),
                                                         egui::pos2(hr.left(), hr.center().y),
                                                         Align2::LEFT_CENTER,
-                                                        "AI 助手",
+                                                        crate::i18n::pick("AI 助手", "AI Assistant"),
                                                         15.0,
                                                         pal.text,
                                                     );
@@ -3622,7 +3745,10 @@ impl SheetApp {
                                                     );
                                                     let (sub_fit, _) = elide_to_width(
                                                         ui.painter(),
-                                                        "表格分析 · 公式编写 · 排版整理",
+                                                        crate::i18n::pick(
+                                                            "表格分析 · 公式编写 · 排版整理",
+                                                            "Data Analysis · Formulas · Formatting",
+                                                        ),
                                                         FontId::proportional(11.0),
                                                         title_col_w,
                                                     );
@@ -3638,9 +3764,10 @@ impl SheetApp {
 
                                             ui.add(
                                                 egui::Label::new(
-                                                    egui::RichText::new(
+                                                    egui::RichText::new(crate::i18n::pick(
                                                         "可分析表格数据、编写公式与整理排版，支持拖入文件并可随时撤销修改。",
-                                                    )
+                                                        "Analyze tables, write live formulas, and format sheets. Drop files anytime — every edit is undoable.",
+                                                    ))
                                                     .size(12.0)
                                                     .color(pal.text_weak),
                                                 )
@@ -3656,7 +3783,7 @@ impl SheetApp {
                                         ui.painter(),
                                         egui::pos2(kicker_r.left() + 2.0, kicker_r.center().y),
                                         Align2::LEFT_CENTER,
-                                        "快捷开始",
+                                        crate::i18n::pick("快捷开始", "Quick Start"),
                                         12.0,
                                         pal.text_weak,
                                     );
@@ -3666,32 +3793,56 @@ impl SheetApp {
                                         for (si, (icon, sample, desc, tile_bg, tile_border, tile_fg)) in [
                                             (
                                                 Icon::Chart,
-                                                "总结当前工作表的数据结构与关键指标",
-                                                "提炼字段分布、核心指标与异常数据概览",
+                                                crate::i18n::pick(
+                                                    "总结当前工作表的数据结构与关键指标",
+                                                    "Summarize this sheet's structure and key metrics",
+                                                ),
+                                                crate::i18n::pick(
+                                                    "提炼字段分布、核心指标与异常数据概览",
+                                                    "Extract column profiles, KPIs, and anomalies",
+                                                ),
                                                 pal.info_bg,
                                                 pal.info_border(),
                                                 pal.brand_ink(),
                                             ),
                                             (
                                                 Icon::Fx,
-                                                "为当前选区编写公式并自动填充计算",
-                                                "生成动态公式并自动填充至目标单元格区域",
+                                                crate::i18n::pick(
+                                                    "为当前选区编写公式并自动填充计算",
+                                                    "Write formulas and auto-fill the selection",
+                                                ),
+                                                crate::i18n::pick(
+                                                    "生成动态公式并自动填充至目标单元格区域",
+                                                    "Generate live formulas across the target range",
+                                                ),
                                                 pal.accent_tint,
                                                 pal.accent_border(),
                                                 pal.accent,
                                             ),
                                             (
                                                 Icon::Pivot,
-                                                "按当前表数据新建一张分类汇总表",
-                                                "按维度分组聚合统计并生成整洁汇总报表",
+                                                crate::i18n::pick(
+                                                    "按当前表数据新建一张分类汇总表",
+                                                    "Create a grouped summary sheet from this data",
+                                                ),
+                                                crate::i18n::pick(
+                                                    "按维度分组聚合统计并生成整洁汇总报表",
+                                                    "Aggregate by category into a clean report",
+                                                ),
                                                 pal.info_bg,
                                                 pal.info_border(),
                                                 pal.brand_ink(),
                                             ),
                                             (
                                                 Icon::ErrorCheck,
-                                                "排查并修复当前工作表中的公式错误",
-                                                "定位 #REF! / #DIV/0! / #VALUE! 并一键修复",
+                                                crate::i18n::pick(
+                                                    "排查并修复当前工作表中的公式错误",
+                                                    "Find and fix formula errors on this sheet",
+                                                ),
+                                                crate::i18n::pick(
+                                                    "定位 #REF! / #DIV/0! / #VALUE! 并一键修复",
+                                                    "Locate #REF!, #DIV/0!, #VALUE! and fix cleanly",
+                                                ),
                                                 pal.warn_bg,
                                                 pal.warn_border(),
                                                 pal.warn_fg,
@@ -3981,7 +4132,7 @@ impl SheetApp {
                                                             true,
                                                         );
                                                         ui.label(
-                                                            egui::RichText::new("AI 助手")
+                                                            egui::RichText::new(crate::i18n::pick("AI 助手", "AI Assistant"))
                                                                 .font(ui_kit::medium_in(
                                                                     ui.ctx(),
                                                                     12.0,
@@ -3995,9 +4146,9 @@ impl SheetApp {
                                                                 ),
                                                                 |ui| {
                                                                     let r_lbl = if reason_open {
-                                                                        "思考过程 · 收起"
+                                                                        crate::i18n::pick("思考过程 · 收起", "Reasoning · Hide")
                                                                     } else {
-                                                                        "已深度思考 · 展开"
+                                                                        crate::i18n::pick("已深度思考 · 展开", "Reasoning · Show")
                                                                     };
                                                                     let r_font =
                                                                         FontId::proportional(11.0);
@@ -4233,7 +4384,33 @@ impl SheetApp {
                                                                         pal.accent,
                                                                     );
                                                                 }
-                                                                let hdr_lbl = if tools_running {
+                                                                let hdr_lbl = if crate::i18n::is_en() {
+                                                                    if tools_running {
+                                                                        if any_err {
+                                                                            format!(
+                                                                                "Running sheet actions ({} done, {} failed)",
+                                                                                msg.tool_logs.len(),
+                                                                                err_count
+                                                                            )
+                                                                        } else {
+                                                                            format!(
+                                                                                "Running sheet actions ({} done)",
+                                                                                msg.tool_logs.len()
+                                                                            )
+                                                                        }
+                                                                    } else if any_err {
+                                                                        format!(
+                                                                            "Ran {} sheet actions ({} failed)",
+                                                                            msg.tool_logs.len(),
+                                                                            err_count
+                                                                        )
+                                                                    } else {
+                                                                        format!(
+                                                                            "Completed {} sheet actions",
+                                                                            msg.tool_logs.len()
+                                                                        )
+                                                                    }
+                                                                } else if tools_running {
                                                                     if any_err {
                                                                         format!(
                                                                             "正在执行表格操作（已完成 {} 项，{} 项失败）",
@@ -4429,7 +4606,7 @@ impl SheetApp {
                                                             {
                                                                 live_status
                                                             } else {
-                                                                "正在推理与生成答复…"
+                                                                crate::i18n::pick("正在推理与生成答复…", "Thinking and generating…")
                                                             };
                                                             egui::Frame::NONE
                                                                 .fill(pal.surface_subtle())
@@ -4499,9 +4676,10 @@ impl SheetApp {
                                                                     anim_t,
                                                                 );
                                                                 ui.label(
-                                                                    egui::RichText::new(
+                                                                    egui::RichText::new(crate::i18n::pick(
                                                                         "AI 正在生成…",
-                                                                    )
+                                                                        "Generating…",
+                                                                    ))
                                                                     .size(11.0)
                                                                     .color(pal.text_weak),
                                                                 );
@@ -4936,12 +5114,12 @@ impl SheetApp {
                                                                 )),
                                                                 Icon::Copy,
                                                                 if copied {
-                                                                    "已复制"
+                                                                    crate::i18n::pick("已复制", "Copied")
                                                                 } else {
-                                                                    "复制"
+                                                                    crate::i18n::pick("复制", "Copy")
                                                                 },
                                                                 copied,
-                                                                "复制本条完整答复",
+                                                                crate::i18n::pick("复制本条完整答复", "Copy full reply"),
                                                             )
                                                             .clicked()
                                                             {
@@ -4964,9 +5142,12 @@ impl SheetApp {
                                                                     idx,
                                                                 )),
                                                                 Icon::Refresh,
-                                                                "重试",
+                                                                crate::i18n::pick("重试", "Retry"),
                                                                 true,
-                                                                "从失败的模型回合继续，保留已执行的编辑",
+                                                                crate::i18n::pick(
+                                                                    "从失败的模型回合继续，保留已执行的编辑",
+                                                                    "Retry from the failed turn while keeping completed edits",
+                                                                ),
                                                             )
                                                             .clicked()
                                                         {
@@ -4980,18 +5161,22 @@ impl SheetApp {
                                                                     idx,
                                                                 )),
                                                                 Icon::Undo,
-                                                                "撤销本轮表格编辑",
+                                                                crate::i18n::pick("撤销本轮表格编辑", "Undo AI Edits"),
                                                                 false,
-                                                                "撤销本轮在历史中记录的编辑，保留后续独立修改",
+                                                                crate::i18n::pick(
+                                                                    "撤销本轮在历史中记录的编辑，保留后续独立修改",
+                                                                    "Undo the sheet edits recorded in this turn",
+                                                                ),
                                                             )
                                                             .clicked()
                                                         {
                                                             undo_requested_idx = Some(idx);
                                                         } else if has_prior_edits {
                                                             ui.label(
-                                                                egui::RichText::new(
+                                                                egui::RichText::new(crate::i18n::pick(
                                                                     "已修改表格（可用 Ctrl+Z 撤销）",
-                                                                )
+                                                                    "Sheet modified (Ctrl+Z to undo)",
+                                                                ))
                                                                 .size(11.0)
                                                                 .color(pal.text_muted),
                                                             );
@@ -5135,8 +5320,11 @@ impl SheetApp {
                                 ui,
                                 egui::Id::new("ai_menu_pick_files"),
                                 Icon::DocLink,
-                                "选择文件…",
-                                "附带本地表格、图片或文本文件（只读，不修改原文件）",
+                                crate::i18n::pick("选择文件…", "Select Files…"),
+                                crate::i18n::pick(
+                                    "附带本地表格、图片或文本文件（只读，不修改原文件）",
+                                    "Attach local spreadsheets, images, or text files (read-only)",
+                                ),
                             )
                             .clicked()
                             {
@@ -5147,8 +5335,11 @@ impl SheetApp {
                                 ui,
                                 egui::Id::new("ai_menu_pick_folder"),
                                 Icon::FolderPlus,
-                                "选择文件夹…",
-                                "附带本地文件夹供 AI 只读扫描与批量处理",
+                                crate::i18n::pick("选择文件夹…", "Select Folder…"),
+                                crate::i18n::pick(
+                                    "附带本地文件夹供 AI 只读扫描与批量处理",
+                                    "Attach a local folder for read-only AI scanning and batch analysis",
+                                ),
                             )
                             .clicked()
                             {
@@ -5170,7 +5361,7 @@ impl SheetApp {
                                 ui,
                                 egui::Id::new("ai_menu_pick_out"),
                                 Icon::SaveAs,
-                                "自定义导出目录…",
+                                crate::i18n::pick("自定义导出目录…", "Custom Export Folder…"),
                                 &out_tip,
                             )
                             .clicked()
@@ -5183,8 +5374,11 @@ impl SheetApp {
                                     ui,
                                     egui::Id::new("ai_menu_reset_out"),
                                     Icon::Undo,
-                                    "恢复默认导出目录",
-                                    "恢复为工作簿同级 CELLAN_导出（首次导出自动创建）",
+                                    crate::i18n::pick("恢复默认导出目录", "Reset Export Folder"),
+                                    crate::i18n::pick(
+                                        "恢复为工作簿同级 CELLAN_导出（首次导出自动创建）",
+                                        "Reset to the default sibling CELLAN_导出 folder",
+                                    ),
                                 )
                                 .clicked()
                             {
@@ -5193,9 +5387,12 @@ impl SheetApp {
                             }
                             ui.add_space(2.0);
                             ui.label(
-                                egui::RichText::new("也可直接拖入文件，或在输入框粘贴路径")
-                                    .size(11.0)
-                                    .color(pal.text_muted),
+                                egui::RichText::new(crate::i18n::pick(
+                                    "也可直接拖入文件，或在输入框粘贴路径",
+                                    "Or drag files directly or paste paths into the input",
+                                ))
+                                .size(11.0)
+                                .color(pal.text_muted),
                             );
                         });
                 });
@@ -5506,17 +5703,27 @@ fn render_turbo_confirm_banner(
                 let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
                 ui_icons::draw(ui.painter(), ir, Icon::InvalidCircle, pal.err_fg);
                 ui.label(
-                    egui::RichText::new("确认开启「极速」模式？")
-                        .font(ui_kit::medium_in(ui.ctx(), 12.0))
-                        .color(pal.err_fg),
+                    egui::RichText::new(crate::i18n::pick(
+                        "确认开启「极速」模式？",
+                        "Enable Turbo Mode?",
+                    ))
+                    .font(ui_kit::medium_in(ui.ctx(), 12.0))
+                    .color(pal.err_fg),
                 );
             });
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new(format!(
-                        "开启后，删除行列、清空数据、去重、批量覆盖、删除图表/透视表/批注及导出文件等高风险操作都将直接执行，不再逐项确认。\n该模式仅在本次会话生效，重启软件后会自动恢复为已保存的「{}」模式。",
-                        persisted_mode.label()
-                    ))
+                    egui::RichText::new(if crate::i18n::is_en() {
+                        format!(
+                            "High-risk operations (deleting rows/cols, clearing data, deduplication, bulk overwrites, deleting charts/pivots/comments, and exporting files) will run without confirmation.\nApplies to this session only and reverts to \"{}\" on restart.",
+                            ai_mode_ui_label(persisted_mode)
+                        )
+                    } else {
+                        format!(
+                            "开启后，删除行列、清空数据、去重、批量覆盖、删除图表/透视表/批注及导出文件等高风险操作都将直接执行，不再逐项确认。\n该模式仅在本次会话生效，重启软件后会自动恢复为已保存的「{}」模式。",
+                            persisted_mode.label()
+                        )
+                    })
                     .size(11.0)
                     .color(pal.text),
                 )
@@ -5525,10 +5732,15 @@ fn render_turbo_confirm_banner(
             ui.push_id(id_salt, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                    if ui_kit::primary_button(ui, "确认开启极速模式").clicked() {
+                    if ui_kit::primary_button(
+                        ui,
+                        crate::i18n::pick("确认开启极速模式", "Enable Turbo Mode"),
+                    )
+                    .clicked()
+                    {
                         decision = Some(true);
                     }
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
+                    if ui_kit::secondary_button(ui, crate::i18n::pick("取消", "Cancel")).clicked() {
                         decision = Some(false);
                     }
                 });
@@ -5736,7 +5948,11 @@ fn ai_header_ghost_btn(
 
 fn ai_send_stop_btn(ui: &mut egui::Ui, busy: bool, enabled: bool) -> egui::Response {
     let pal = crate::theme::palette();
-    let label = if busy { "停止" } else { "发送" };
+    let label = if busy {
+        crate::i18n::pick("停止", "Stop")
+    } else {
+        crate::i18n::pick("发送", "Send")
+    };
     let font = ui_kit::medium_in(ui.ctx(), 12.0);
     let size = Vec2::new(56.0, 26.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());

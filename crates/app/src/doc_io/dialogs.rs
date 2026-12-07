@@ -615,18 +615,24 @@ pub(crate) fn csv_dlg_ui(host: &mut impl DocIoHost, ctx: &egui::Context) {
     let mut close = false;
     let mut import = false;
     let mut changed = false;
-    ui_kit::window(ctx, "导入 CSV 文本向导", 600.0)
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
+    ui_kit::window(ctx, tr("导入 CSV 文本向导", "Import CSV Text Wizard"), 600.0)
         .open(&mut win_open)
         .collapsible(false)
         .resizable(true)
         .default_width(600.0)
         .show(ctx, |ui| {
-            ui.label(format!("文件：{}", dlg.path.display()));
+            ui.label(if en {
+                format!("File: {}", dlg.path.display())
+            } else {
+                format!("文件：{}", dlg.path.display())
+            });
             if loading {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(
-                        egui::RichText::new("正在读取 CSV…")
+                        egui::RichText::new(tr("正在读取 CSV…", "Reading CSV…"))
                             .size(12.0)
                             .color(theme::palette().text_weak),
                     );
@@ -634,15 +640,15 @@ pub(crate) fn csv_dlg_ui(host: &mut impl DocIoHost, ctx: &egui::Context) {
             }
             ui.add_enabled_ui(!loading, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("编码");
+                    ui.label(tr("编码", "Encoding"));
                     let label = match dlg.enc {
-                        None => "自动".to_string(),
+                        None => tr("自动", "Auto").to_string(),
                         Some(e) => e.id().to_string(),
                     };
                     ui_kit::combo_box_custom(ui, "csv_enc", &label, 148.0, |ui, close| {
                         if ui_kit::combo_option_row(
                             ui,
-                            "自动（BOM/UTF-8/GB18030）",
+                            tr("自动（BOM/UTF-8/GB18030）", "Auto (BOM/UTF-8/GB18030)"),
                             dlg.enc.is_none(),
                             184.0,
                         )
@@ -667,7 +673,7 @@ pub(crate) fn csv_dlg_ui(host: &mut impl DocIoHost, ctx: &egui::Context) {
                         }
                     });
                     ui.separator();
-                    ui.label("引号");
+                    ui.label(tr("引号", "Quote"));
                     let mut q = dlg.quote.to_string();
                     if ui
                         .add(egui::TextEdit::singleline(&mut q).desired_width(28.0))
@@ -679,10 +685,13 @@ pub(crate) fn csv_dlg_ui(host: &mut impl DocIoHost, ctx: &egui::Context) {
                         }
                     }
                     ui.separator();
-                    ui.checkbox(&mut dlg.header, "首行是表头");
+                    ui.checkbox(&mut dlg.header, tr("首行是表头", "First row is header"));
                 })
             });
-            ui.label("勾选下面的列按文本导入（保留 00123、18 位账号这类前导零）：");
+            ui.label(tr(
+                "勾选下面的列按文本导入（保留 00123、18 位账号这类前导零）：",
+                "Check columns to import as text (preserves leading zeros like 00123 or 18-digit IDs):",
+            ));
             egui::ScrollArea::both()
                 .max_height(260.0)
                 .auto_shrink([false, true])
@@ -691,7 +700,12 @@ pub(crate) fn csv_dlg_ui(host: &mut impl DocIoHost, ctx: &egui::Context) {
                         let cols = dlg.cols;
                         for c in 0..cols {
                             let mut on = dlg.text_cols.contains(&(c as u32));
-                            if ui.checkbox(&mut on, format!("第 {} 列", c + 1)).changed() {
+                            let col_lbl = if en {
+                                format!("Col {}", c + 1)
+                            } else {
+                                format!("第 {} 列", c + 1)
+                            };
+                            if ui.checkbox(&mut on, col_lbl).changed() {
                                 if on {
                                     dlg.text_cols.insert(c as u32);
                                 } else {
@@ -712,7 +726,12 @@ pub(crate) fn csv_dlg_ui(host: &mut impl DocIoHost, ctx: &egui::Context) {
                 ui.colored_label(theme::palette().err_fg, e);
             }
             let can_import = !loading && !changed && dlg.err.is_none();
-            let (ok, cancel) = ui_kit::footer_ok_cancel(ui, "导入", can_import, "取消");
+            let (ok, cancel) = ui_kit::footer_ok_cancel(
+                ui,
+                tr("导入", "Import"),
+                can_import,
+                tr("取消", "Cancel"),
+            );
             if ok {
                 import = true;
             }

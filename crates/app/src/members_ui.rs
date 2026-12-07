@@ -205,15 +205,18 @@ fn render_protocol_upgrade_card(
             if is_rejection {
                 ui.add_space(3.0);
                 ui.label(
-                    egui::RichText::new(
+                    egui::RichText::new(crate::i18n::pick(
                         "本地未保存编辑与离线暂存数据已完整保留，可继续单机编辑、保存或检查内网更新。",
-                    )
+                        "Your local unsaved edits are preserved. Continue editing locally, save, or check for updates.",
+                    ))
                     .size(11.0)
                     .color(pal.text_weak),
                 );
             }
             ui.add_space(6.0);
-            if ui_kit::secondary_button(ui, "检查更新").clicked() {
+            if ui_kit::secondary_button(ui, crate::i18n::pick("检查更新", "Check for Updates"))
+                .clicked()
+            {
                 *do_check_update = true;
             }
         });
@@ -343,10 +346,12 @@ pub(crate) fn show(
         false
     };
 
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let win_title = if state.show_home_join_card {
-        "加入局域网协作"
+        tr("加入局域网协作", "Join LAN Collaboration")
     } else {
-        "共享与局域网协作"
+        tr("共享与局域网协作", "Share & LAN Collaboration")
     };
 
     ui_kit::window(ctx, win_title, 436.0)
@@ -376,7 +381,7 @@ pub(crate) fn show(
                         let mut cancel_name = false;
                         ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new("显示名")
+                                egui::RichText::new(tr("显示名", "Name"))
                                     .size(11.5)
                                     .color(pal.text_weak),
                             );
@@ -385,7 +390,11 @@ pub(crate) fn show(
                                 Vec2::new(input_w, 28.0),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
-                                    let r = ui_kit::text_input(ui, &mut draft, "输入协作显示名");
+                                    let r = ui_kit::text_input(
+                                        ui,
+                                        &mut draft,
+                                        tr("输入协作显示名", "Enter display name"),
+                                    );
                                     ui_kit::autofocus(ui, &r);
                                     if r.changed() {
                                         err.clear();
@@ -395,10 +404,10 @@ pub(crate) fn show(
                                     }
                                 },
                             );
-                            if ui.small_button("保存").clicked() {
+                            if ui.small_button(tr("保存", "Save")).clicked() {
                                 commit_name = true;
                             }
-                            if ui.small_button("取消").clicked()
+                            if ui.small_button(tr("取消", "Cancel")).clicked()
                                 || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
                             {
                                 cancel_name = true;
@@ -407,7 +416,7 @@ pub(crate) fn show(
                         if commit_name {
                             let clean = crate::clean_user_name(&draft);
                             if clean.is_empty() {
-                                err = "显示名称不能为空".into();
+                                err = tr("显示名称不能为空", "Display name cannot be empty").into();
                             } else {
                                 update_display_name = Some(clean);
                                 editing_name = false;
@@ -428,7 +437,7 @@ pub(crate) fn show(
                     } else {
                         ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new("当前显示名：")
+                                egui::RichText::new(tr("当前显示名：", "Display Name:"))
                                     .size(11.5)
                                     .color(pal.text_weak),
                             );
@@ -446,13 +455,16 @@ pub(crate) fn show(
                                 let edit_btn = ui
                                     .add(
                                         egui::Button::new(
-                                            egui::RichText::new("修改")
+                                            egui::RichText::new(tr("修改", "Edit"))
                                                 .size(11.5)
                                                 .color(pal.info_fg),
                                         )
                                         .frame(false),
                                     )
-                                    .on_hover_text("就地修改你在协作会话与批注中的显示名称");
+                                    .on_hover_text(tr(
+                                        "就地修改你在协作会话与批注中的显示名称",
+                                        "Edit your display name for collaboration and comments",
+                                    ));
                                 if edit_btn.hovered() {
                                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                                 }
@@ -484,18 +496,22 @@ pub(crate) fn show(
                             ui.painter().circle_filled(drect.center(), 4.2, pal.accent);
                             ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new("加入其他用户共享的表格")
-                                        .font(ui_kit::medium_in(ctx, 13.0))
-                                        .color(pal.text),
+                                    egui::RichText::new(tr(
+                                        "加入其他用户共享的表格",
+                                        "Join a Shared Workbook",
+                                    ))
+                                    .font(ui_kit::medium_in(ctx, 13.0))
+                                    .color(pal.text),
                                 )
                                 .truncate(),
                             );
                         });
                         ui.add_space(5.0);
                         ui.label(
-                            egui::RichText::new(
+                            egui::RichText::new(tr(
                                 "直接粘贴同事发来的共享链接或邀请消息即可加入协作会话（也支持 IP:端口）。",
-                            )
+                                "Paste a share link or invite message from a teammate to join (IP:port is also supported).",
+                            ))
                             .size(12.0)
                             .color(pal.text_weak),
                         );
@@ -509,7 +525,10 @@ pub(crate) fn show(
                                     let r = ui_kit::text_input(
                                         ui,
                                         state.join_addr,
-                                        "粘贴共享链接或邀请消息（也可输入 IP:端口）",
+                                        tr(
+                                            "粘贴共享链接或邀请消息（也可输入 IP:端口）",
+                                            "Paste share link or invite message (or IP:port)",
+                                        ),
                                     );
                                     if r.changed() {
                                         clear_join_err = true;
@@ -525,24 +544,34 @@ pub(crate) fn show(
                             ui.horizontal(|ui| {
                                 ui.spinner();
                                 ui.label(
-                                    egui::RichText::new("正在连接并验证口令…")
-                                        .size(12.0)
-                                        .color(pal.accent),
+                                    egui::RichText::new(tr(
+                                        "正在连接并验证口令…",
+                                        "Connecting and verifying code…",
+                                    ))
+                                    .size(12.0)
+                                    .color(pal.accent),
                                 );
-                                if ui_kit::secondary_button(ui, "取消").clicked() {
+                                if ui_kit::secondary_button(ui, tr("取消", "Cancel")).clicked() {
                                     do_cancel_home_join = true;
                                 }
                             });
                         } else {
                             ui.horizontal(|ui| {
-                                if ui_kit::primary_button(ui, "粘贴并加入").clicked() {
+                                if ui_kit::primary_button(ui, tr("粘贴并加入", "Paste & Join"))
+                                    .clicked()
+                                {
                                     do_paste_join = true;
                                 }
                                 let can_join = !state.join_addr.trim().is_empty();
                                 let join_resp = ui
-                                    .add_enabled_ui(can_join, |ui| ui_kit::secondary_button(ui, "加入"))
+                                    .add_enabled_ui(can_join, |ui| {
+                                        ui_kit::secondary_button(ui, tr("加入", "Join"))
+                                    })
                                     .inner
-                                    .on_disabled_hover_text("请先输入有效的共享链接或地址");
+                                    .on_disabled_hover_text(tr(
+                                        "请先输入有效的共享链接或地址",
+                                        "Enter a valid share link or address first",
+                                    ));
                                 if join_resp.clicked() {
                                     do_join = true;
                                 }
@@ -554,7 +583,10 @@ pub(crate) fn show(
                                 render_protocol_upgrade_card(
                                     ui,
                                     &pal,
-                                    "协作协议代际不兼容（需要升级）",
+                                    tr(
+                                        "协作协议代际不兼容（需要升级）",
+                                        "Protocol Version Incompatible (Upgrade Required)",
+                                    ),
                                     &state.join_err,
                                     true,
                                     &mut do_check_update,
@@ -566,13 +598,14 @@ pub(crate) fn show(
                     });
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new(
+                    egui::RichText::new(tr(
                         "如需共享本机表格，请先打开对应文件，再点击右上角「共享」。",
-                    )
+                        "To share a local workbook, open it first and click Share in the top-right.",
+                    ))
                     .size(11.0)
                     .color(pal.text_weak),
                 );
-                if ui_kit::footer_close(ui, "关闭") {
+                if ui_kit::footer_close(ui, tr("关闭", "Close")) {
                     do_close = true;
                 }
             } else if !state.connected {
@@ -605,9 +638,12 @@ pub(crate) fn show(
                                     ui.painter().circle_filled(drect.center(), 4.2, pal.accent);
                                     ui.add(
                                         egui::Label::new(
-                                            egui::RichText::new("共享当前表格（仅此文件）")
-                                                .font(ui_kit::medium_in(ctx, 13.0))
-                                                .color(pal.text),
+                                            egui::RichText::new(tr(
+                                                "共享当前表格（仅此文件）",
+                                                "Share Current Workbook (This File Only)",
+                                            ))
+                                            .font(ui_kit::medium_in(ctx, 13.0))
+                                            .color(pal.text),
                                         )
                                         .truncate(),
                                     );
@@ -635,16 +671,17 @@ pub(crate) fn show(
                         });
                         ui.add_space(5.0);
                         ui.label(
-                            egui::RichText::new(
+                            egui::RichText::new(tr(
                                 "文件留在你本机原位置，不共享文件夹，同目录其他文件对其他用户不可见；关闭标签页或停止共享即结束。",
-                            )
+                                "The file stays on your PC. Other files in the folder remain private. Closing the tab or stopping sharing ends the session.",
+                            ))
                             .size(12.0)
                             .color(pal.text_weak),
                         );
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new("口令")
+                                egui::RichText::new(tr("口令", "Passcode"))
                                     .size(12.0)
                                     .color(pal.text_weak),
                             );
@@ -656,19 +693,33 @@ pub(crate) fn show(
                                     ui_kit::text_input(
                                         ui,
                                         state.room_password,
-                                        "留空自动生成随机口令（推荐）",
+                                        tr(
+                                            "留空自动生成随机口令（推荐）",
+                                            "Leave blank for random passcode (recommended)",
+                                        ),
                                     );
                                 },
                             );
                         });
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            if ui_kit::primary_button(ui, "共享当前文件").clicked() {
+                            if ui_kit::primary_button(
+                                ui,
+                                tr("共享当前文件", "Share This Workbook"),
+                            )
+                            .clicked()
+                            {
                                 do_host = true;
                             }
-                            if ui_kit::secondary_button(ui, "放行防火墙")
-                                .on_hover_text("若同事无法连接，点此自动配置本机局域网防火墙（协作端口 7878-7898）")
-                                .clicked()
+                            if ui_kit::secondary_button(
+                                ui,
+                                tr("放行防火墙", "Allow Firewall"),
+                            )
+                            .on_hover_text(tr(
+                                "若同事无法连接，点此自动配置本机局域网防火墙（协作端口 7878-7898）",
+                                "Configure Windows Firewall for LAN collaboration ports (7878–7898)",
+                            ))
+                            .clicked()
                             {
                                 do_fw = true;
                             }
@@ -678,11 +729,14 @@ pub(crate) fn show(
                 ui.add_space(10.0);
 
                 // 2. 加入其他用户共享的表格（支持粘贴整段邀请消息或共享链接）
-                dlg_section(ui, "加入其他用户共享的表格");
+                dlg_section(ui, tr("加入其他用户共享的表格", "Join a Shared Workbook"));
                 ui.label(
-                    egui::RichText::new("直接粘贴同事发来的共享链接或邀请消息，将在新标签页加入协作会话（也支持 IP:端口）")
-                        .size(11.0)
-                        .color(pal.text_weak),
+                    egui::RichText::new(tr(
+                        "直接粘贴同事发来的共享链接或邀请消息，将在新标签页加入协作会话（也支持 IP:端口）",
+                        "Paste a share link or invite message to join in a new tab (IP:port is also supported)",
+                    ))
+                    .size(11.0)
+                    .color(pal.text_weak),
                 );
                 ui.add_space(5.0);
                 let w = ui.available_width().max(200.0);
@@ -693,7 +747,10 @@ pub(crate) fn show(
                         let r = ui_kit::text_input(
                             ui,
                             state.join_addr,
-                            "粘贴共享链接或邀请消息（也可输入 IP:端口）",
+                            tr(
+                                "粘贴共享链接或邀请消息（也可输入 IP:端口）",
+                                "Paste share link or invite message (or IP:port)",
+                            ),
                         );
                         if r.changed() {
                             clear_join_err = true;
@@ -705,17 +762,25 @@ pub(crate) fn show(
                 );
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui_kit::secondary_button(ui, "粘贴并加入")
-                        .on_hover_text("从剪贴板自动识别共享链接或邀请消息并直接加入协作会话")
+                    if ui_kit::secondary_button(ui, tr("粘贴并加入", "Paste & Join"))
+                        .on_hover_text(tr(
+                            "从剪贴板自动识别共享链接或邀请消息并直接加入协作会话",
+                            "Detect a share link or invite message from the clipboard and join immediately",
+                        ))
                         .clicked()
                     {
                         do_paste_join = true;
                     }
                     let can_join = !state.join_addr.trim().is_empty();
                     let join_resp = ui
-                        .add_enabled_ui(can_join, |ui| ui_kit::secondary_button(ui, "加入"))
+                        .add_enabled_ui(can_join, |ui| {
+                            ui_kit::secondary_button(ui, tr("加入", "Join"))
+                        })
                         .inner
-                        .on_disabled_hover_text("请先输入有效的共享链接或地址");
+                        .on_disabled_hover_text(tr(
+                            "请先输入有效的共享链接或地址",
+                            "Enter a valid share link or address first",
+                        ));
                     if join_resp.clicked() {
                         do_join = true;
                     }
@@ -726,7 +791,10 @@ pub(crate) fn show(
                         render_protocol_upgrade_card(
                             ui,
                             &pal,
-                            "协作协议代际不兼容（已保护本地编辑）",
+                            tr(
+                                "协作协议代际不兼容（已保护本地编辑）",
+                                "Protocol Version Incompatible (Local Edits Safe)",
+                            ),
                             &state.join_err,
                             true,
                             &mut do_check_update,
@@ -747,9 +815,10 @@ pub(crate) fn show(
                                 ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
                             ui.painter().circle_filled(drect.center(), 3.2, pal.accent);
                             ui.label(
-                                egui::RichText::new(
+                                egui::RichText::new(tr(
                                     "所在目录已识别为共享/同步目录（多人打开同文件自动协作）",
-                                )
+                                    "Detected as a shared/synced folder (auto-collaborates when teammates open the same file)",
+                                ))
                                 .size(11.0)
                                 .color(pal.text_weak),
                             );
@@ -758,14 +827,22 @@ pub(crate) fn show(
                         ui.horizontal(|ui| {
                             ui.checkbox(
                                 state.auto_share,
-                                egui::RichText::new("打开共享文件时自动协作").size(12.0),
+                                egui::RichText::new(tr(
+                                    "打开共享文件时自动协作",
+                                    "Auto-collaborate on shared files",
+                                ))
+                                .size(12.0),
                             );
                             if state.marked {
                                 let mut flag = true;
                                 if ui
                                     .checkbox(
                                         &mut flag,
-                                        egui::RichText::new("保持协作目录标记").size(12.0),
+                                        egui::RichText::new(tr(
+                                            "保持协作目录标记",
+                                            "Keep folder marked for collaboration",
+                                        ))
+                                        .size(12.0),
                                     )
                                     .changed()
                                 {
@@ -778,7 +855,10 @@ pub(crate) fn show(
                         ui_kit::disclosure_header(
                             ui,
                             &mut folder_opts_open,
-                            "共享盘 / 同步盘目录设置（仅多人共用文件夹时使用）",
+                            tr(
+                                "共享盘 / 同步盘目录设置（仅多人共用文件夹时使用）",
+                                "Shared / Synced Folder Settings (For Shared Drives)",
+                            ),
                         );
                         if folder_opts_open != prev_open {
                             ctx.data_mut(|d| d.insert_temp(folder_opts_id, folder_opts_open));
@@ -786,9 +866,10 @@ pub(crate) fn show(
                         if folder_opts_open {
                             ui.add_space(4.0);
                             ui.label(
-                                egui::RichText::new(
+                                egui::RichText::new(tr(
                                     "普通本地文件只共享单表请点上方「共享当前文件」；仅当整个文件夹已通过局域网共享或同步盘共用、且未自动识别时才需勾选。",
-                                )
+                                    "For single local workbooks, use Share This Workbook above. Only check below for SMB/NAS or synced folders shared across teammates.",
+                                ))
                                 .size(11.0)
                                 .color(pal.text_weak),
                             );
@@ -797,7 +878,11 @@ pub(crate) fn show(
                             if ui
                                 .checkbox(
                                     &mut flag,
-                                    egui::RichText::new("将所在文件夹标记为协作目录").size(12.0),
+                                    egui::RichText::new(tr(
+                                        "将所在文件夹标记为协作目录",
+                                        "Mark parent folder for collaboration",
+                                    ))
+                                    .size(12.0),
                                 )
                                 .changed()
                             {
@@ -805,12 +890,16 @@ pub(crate) fn show(
                             }
                             ui.checkbox(
                                 state.auto_share,
-                                egui::RichText::new("打开共享文件时自动协作").size(12.0),
+                                egui::RichText::new(tr(
+                                    "打开共享文件时自动协作",
+                                    "Auto-collaborate on shared files",
+                                ))
+                                .size(12.0),
                             );
                         }
                     }
                 }
-                if ui_kit::footer_close(ui, "关闭") {
+                if ui_kit::footer_close(ui, tr("关闭", "Close")) {
                     do_close = true;
                 }
             } else {
@@ -820,29 +909,54 @@ pub(crate) fn show(
                         pal.accent_tint,
                         pal.accent.gamma_multiply(0.45),
                         pal.accent,
-                        format!(
-                            "正在共享「{}」 · 在线 {} 人",
-                            state.current_doc_name,
-                            state.peers.len().max(1)
-                        ),
-                        "仅共享此单个表格，本机其他文件不可见 · 关闭标签或停止共享即结束"
-                            .to_string(),
+                        if en {
+                            format!(
+                                "Sharing \"{}\" · {} online",
+                                state.current_doc_name,
+                                state.peers.len().max(1)
+                            )
+                        } else {
+                            format!(
+                                "正在共享「{}」 · 在线 {} 人",
+                                state.current_doc_name,
+                                state.peers.len().max(1)
+                            )
+                        },
+                        tr(
+                            "仅共享此单个表格，本机其他文件不可见 · 关闭标签或停止共享即结束",
+                            "Only this workbook is shared · Closing the tab or stopping ends the session",
+                        )
+                        .to_string(),
                     )
                 } else {
                     let sub = if !state.has_file_path {
-                        "你的修改实时同步至主持人原文件 · 仅访问此单个表格（Ctrl+S 可另存本地副本）"
+                        tr(
+                            "你的修改实时同步至主持人原文件 · 仅访问此单个表格（Ctrl+S 可另存本地副本）",
+                            "Edits sync live to the host's workbook · Press Ctrl+S to save a local copy",
+                        )
                     } else {
-                        "已接入共享文件实时协作，改动实时同步"
+                        tr(
+                            "已接入共享文件实时协作，改动实时同步",
+                            "Connected to shared workbook — edits sync in real time",
+                        )
                     };
                     (
                         pal.info_bg,
                         pal.info_fg.gamma_multiply(0.45),
                         pal.info_fg,
-                        format!(
-                            "已加入「{}」 · 在线 {} 人",
-                            state.remote_doc_name,
-                            state.peers.len().max(1)
-                        ),
+                        if en {
+                            format!(
+                                "Joined \"{}\" · {} online",
+                                state.remote_doc_name,
+                                state.peers.len().max(1)
+                            )
+                        } else {
+                            format!(
+                                "已加入「{}」 · 在线 {} 人",
+                                state.remote_doc_name,
+                                state.peers.len().max(1)
+                            )
+                        },
                         sub.to_string(),
                     )
                 };
@@ -870,7 +984,10 @@ pub(crate) fn show(
                         ui.add_space(4.0);
                         ui.label(egui::RichText::new(subtitle).size(11.0).color(pal.text_weak));
                         if state.share_secret.is_empty() {
-                            ui.label("请打开并解锁共享目录中的原文件加入协作。");
+                            ui.label(tr(
+                                "请打开并解锁共享目录中的原文件加入协作。",
+                                "Open and unlock the original file in the shared folder to join.",
+                            ));
                         } else if let Some(addr) = &state.host_addr {
                             let display_code =
                                 session_lock::format_share_link(addr, &state.share_secret);
@@ -900,7 +1017,8 @@ pub(crate) fn show(
                                 } else {
                                     state.remote_doc_name.as_str()
                                 };
-                                if ui_kit::primary_button(ui, "复制邀请").clicked() {
+                                if ui_kit::primary_button(ui, tr("复制邀请", "Copy Invite")).clicked()
+                                {
                                     let msg = session_lock::format_share_invite_message(
                                         doc_for_msg,
                                         addr,
@@ -909,8 +1027,11 @@ pub(crate) fn show(
                                     ctx.copy_text(msg);
                                     ctx.data_mut(|d| d.insert_temp(copied_id, now));
                                     copied_status = Some(
-                                        "已复制邀请消息，其他用户点击「粘贴并加入」即可实时协作"
-                                            .into(),
+                                        tr(
+                                            "已复制邀请消息，其他用户点击「粘贴并加入」即可实时协作",
+                                            "Invite copied. Teammates can click Paste & Join to collaborate live.",
+                                        )
+                                        .into(),
                                     );
                                 }
                                 if copied_recently {
@@ -933,7 +1054,7 @@ pub(crate) fn show(
                                                     pal.accent,
                                                 );
                                                 ui.label(
-                                                    egui::RichText::new("已复制")
+                                                    egui::RichText::new(tr("已复制", "Copied"))
                                                         .font(ui_kit::medium_in(ctx, 12.0))
                                                         .color(pal.accent),
                                                 );
@@ -949,7 +1070,10 @@ pub(crate) fn show(
                     render_protocol_upgrade_card(
                         ui,
                         &pal,
-                        "相邻代际兼容互通中（建议升级）",
+                        tr(
+                            "相邻代际兼容互通中（建议升级）",
+                            "Compatible Across Adjacent Versions (Upgrade Recommended)",
+                        ),
                         notice,
                         false,
                         &mut do_check_update,
@@ -957,7 +1081,10 @@ pub(crate) fn show(
                 }
 
                 ui.add_space(8.0);
-                dlg_section(ui, "在线协作成员与锁定状态");
+                dlg_section(
+                    ui,
+                    tr("在线协作成员与锁定状态", "Online Peers & Cell Locks"),
+                );
                 egui::ScrollArea::vertical()
                     .max_height(210.0)
                     .auto_shrink([false, true])
@@ -996,7 +1123,11 @@ pub(crate) fn show(
                                 Color32::WHITE,
                             );
                             let disp_name = if peer.is_me {
-                                format!("{}（我）", peer.name)
+                                if en {
+                                    format!("{} (You)", peer.name)
+                                } else {
+                                    format!("{}（我）", peer.name)
+                                }
                             } else {
                                 peer.name.clone()
                             };
@@ -1004,7 +1135,11 @@ pub(crate) fn show(
                             let mut name_right_limit = row_rect.right() - 10.0;
                             if let Some((sh, ref sh_name, r, cc)) = peer.target {
                                 let loc_txt = if peer.locked {
-                                    format!("编辑中 {}!{}", sh_name, cell_name(r, cc))
+                                    if en {
+                                        format!("Editing {}!{}", sh_name, cell_name(r, cc))
+                                    } else {
+                                        format!("编辑中 {}!{}", sh_name, cell_name(r, cc))
+                                    }
                                 } else {
                                     format!("{}!{}", sh_name, cell_name(r, cc))
                                 };
@@ -1091,12 +1226,15 @@ pub(crate) fn show(
                                     ui.painter().text(
                                         jrect.center(),
                                         Align2::CENTER_CENTER,
-                                        "定位",
+                                        tr("定位", "Go"),
                                         FontId::proportional(11.0),
                                         pal.info_fg,
                                     );
                                     if jresp
-                                        .on_hover_text("跳转到该用户当前所在工作表与单元格")
+                                        .on_hover_text(tr(
+                                            "跳转到该用户当前所在工作表与单元格",
+                                            "Jump to this collaborator's active worksheet and cell",
+                                        ))
                                         .clicked()
                                     {
                                         jump = Some((sh, r, cc));
@@ -1134,35 +1272,46 @@ pub(crate) fn show(
                 ui_kit::footer(ui, |ui| {
                     if state.hosting {
                         if confirm_stop {
-                            if ui_kit::secondary_button(ui, "取消").clicked() {
+                            if ui_kit::secondary_button(ui, tr("取消", "Cancel")).clicked() {
                                 ctx.data_mut(|d| d.insert_temp(confirm_stop_id, false));
                             }
-                            if danger_button(ui, "确认停止共享", true).clicked() {
+                            if danger_button(ui, tr("确认停止共享", "Confirm Stop"), true).clicked()
+                            {
                                 ctx.data_mut(|d| d.insert_temp(confirm_stop_id, false));
                                 do_leave = true;
                             }
                             ui.label(
-                                egui::RichText::new("将断开所有成员")
-                                    .size(11.0)
-                                    .color(pal.err_fg),
+                                egui::RichText::new(tr(
+                                    "将断开所有成员",
+                                    "Disconnects all peers",
+                                ))
+                                .size(11.0)
+                                .color(pal.err_fg),
                             );
                         } else {
-                            if danger_button(ui, "停止共享", false).clicked() {
+                            if danger_button(ui, tr("停止共享", "Stop Sharing"), false).clicked() {
                                 ctx.data_mut(|d| d.insert_temp(confirm_stop_id, true));
                             }
-                            if ui_kit::secondary_button(ui, "放行防火墙")
-                                .on_hover_text("若同事无法连接，点此自动配置本机局域网防火墙（协作端口 7878-7898）")
+                            if ui_kit::secondary_button(ui, tr("放行防火墙", "Allow Firewall"))
+                                .on_hover_text(tr(
+                                    "若同事无法连接，点此自动配置本机局域网防火墙（协作端口 7878-7898）",
+                                    "Configure Windows Firewall for LAN collaboration ports (7878–7898)",
+                                ))
                                 .clicked()
                             {
                                 do_fw = true;
                             }
                         }
                     } else {
-                        if ui_kit::secondary_button(ui, "断开协作").clicked() {
+                        if ui_kit::secondary_button(ui, tr("断开协作", "Leave Session")).clicked()
+                        {
                             do_leave = true;
                         }
-                        if ui_kit::secondary_button(ui, "放行防火墙")
-                            .on_hover_text("若同事无法连接，点此自动配置本机局域网防火墙（协作端口 7878-7898）")
+                        if ui_kit::secondary_button(ui, tr("放行防火墙", "Allow Firewall"))
+                            .on_hover_text(tr(
+                                "若同事无法连接，点此自动配置本机局域网防火墙（协作端口 7878-7898）",
+                                "Configure Windows Firewall for LAN collaboration ports (7878–7898)",
+                            ))
                             .clicked()
                         {
                             do_fw = true;

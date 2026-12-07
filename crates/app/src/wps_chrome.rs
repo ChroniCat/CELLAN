@@ -80,7 +80,7 @@ pub(crate) fn palette_reset(ui: &mut egui::Ui, lbl: &str, selected: bool) -> egu
         ui.painter().rect_filled(r, 4.0, pal.hover);
     }
     let sw = Rect::from_min_size(egui::pos2(r.left() + 6.0, r.center().y - 7.0), Vec2::splat(14.0));
-    let is_none = lbl.contains("无");
+    let is_none = lbl.contains("无") || lbl.contains("No ");
     ui.painter().rect(
         sw,
         2.0,
@@ -121,7 +121,7 @@ pub(crate) fn paint_wps_color_palette(
     picked: &mut Option<[u8; 3]>,
 ) {
     if let Some(label) = none_label {
-        let selected_reset = label.contains("无") && selected.is_none();
+        let selected_reset = (label.contains("无") || label.contains("No ")) && selected.is_none();
         if palette_reset(ui, label, selected_reset).clicked() {
             *clear_clicked = true;
         }
@@ -162,17 +162,29 @@ pub(crate) fn paint_wps_color_palette(
                 }
             });
         };
-        ui.label(egui::RichText::new("主题颜色").size(ui_kit::T_SMALL).color(pal.text_weak));
+        ui.label(
+            egui::RichText::new(crate::i18n::pick("主题颜色", "Theme Colors"))
+                .size(ui_kit::T_SMALL)
+                .color(pal.text_weak),
+        );
         for (i, row) in wps_theme_matrix().iter().enumerate() {
             if i == 1 { ui.add_space(3.0); }
             color_row(ui, row);
         }
         ui.add_space(5.0);
-        ui.label(egui::RichText::new("标准色").size(ui_kit::T_SMALL).color(pal.text_weak));
+        ui.label(
+            egui::RichText::new(crate::i18n::pick("标准色", "Standard Colors"))
+                .size(ui_kit::T_SMALL)
+                .color(pal.text_weak),
+        );
         color_row(ui, &WPS_STANDARD_COLORS);
         if !recent.is_empty() {
             ui.add_space(5.0);
-            ui.label(egui::RichText::new("最近使用").size(ui_kit::T_SMALL).color(pal.text_weak));
+            ui.label(
+                egui::RichText::new(crate::i18n::pick("最近使用", "Recent Colors"))
+                    .size(ui_kit::T_SMALL)
+                    .color(pal.text_weak),
+            );
             color_row(ui, recent);
         }
     });
@@ -933,11 +945,11 @@ impl SheetApp {
                             }
                         };
 
-                        let r0 = row(ui, Icon::NewFile, "新建空白工作簿", "Ctrl+N", false, false);
+                        let r0 = row(ui, Icon::NewFile, crate::i18n::pick("新建空白工作簿", "New Blank Workbook"), "Ctrl+N", false, false);
                         emit(&r0, 0, FileMenuAction::NewBlank);
-                        let r1 = row(ui, Icon::Open, "打开…", "Ctrl+O", false, false);
+                        let r1 = row(ui, Icon::Open, crate::i18n::pick("打开…", "Open…"), "Ctrl+O", false, false);
                         emit(&r1, 1, FileMenuAction::Open);
-                        let rec_r = row(ui, Icon::FolderPlus, "最近打开", "", true, active_sub == 2);
+                        let rec_r = row(ui, Icon::FolderPlus, crate::i18n::pick("最近打开", "Open Recent"), "", true, active_sub == 2);
                         sub_anchor_y = rec_r.rect.top().max(ui.clip_rect().top());
                         if rec_r.hovered() || rec_r.clicked() || (k_enter && kb_cell.get() == Some(2)) {
                             active_sub = 2;
@@ -947,69 +959,69 @@ impl SheetApp {
                         menu_sep_line(ui);
 
                         let mut cur_i = 3usize;
-                        let r_save = row(ui, Icon::Save, "保存", "Ctrl+S", false, false);
+                        let r_save = row(ui, Icon::Save, crate::i18n::pick("保存", "Save"), "Ctrl+S", false, false);
                         emit(&r_save, cur_i, FileMenuAction::Save);
                         cur_i += 1;
                         if has_resign {
-                            let r_rs = row(ui, Icon::Save, "保存并重新签名…", "", false, false);
+                            let r_rs = row(ui, Icon::Save, crate::i18n::pick("保存并重新签名…", "Save & Re-sign…"), "", false, false);
                             emit(&r_rs, cur_i, FileMenuAction::Save);
                             cur_i += 1;
                         }
-                        let r_sa = row(ui, Icon::SaveAs, "另存为…", "F12", false, false);
+                        let r_sa = row(ui, Icon::SaveAs, crate::i18n::pick("另存为…", "Save As…"), "F12", false, false);
                         emit(&r_sa, cur_i, FileMenuAction::SaveAs);
                         cur_i += 1;
 
                         menu_sep_line(ui);
 
-                        let r_pr = row(ui, Icon::Print, "打印 / 打印预览", "Ctrl+P", false, false);
+                        let r_pr = row(ui, Icon::Print, crate::i18n::pick("打印 / 打印预览", "Print / Preview"), "Ctrl+P", false, false);
                         emit(&r_pr, cur_i, FileMenuAction::PrintPreview);
                         cur_i += 1;
-                        let r_pdf = row(ui, Icon::PdfExport, "导出为 PDF…", "", false, false);
+                        let r_pdf = row(ui, Icon::PdfExport, crate::i18n::pick("导出为 PDF…", "Export as PDF…"), "", false, false);
                         emit(&r_pdf, cur_i, FileMenuAction::ExportPdf);
                         cur_i += 1;
-                        let r_cl = row(ui, Icon::SaveAs, "导出对外干净副本 (.xlsx)…", "", false, false);
+                        let r_cl = row(ui, Icon::SaveAs, crate::i18n::pick("导出对外干净副本 (.xlsx)…", "Export Clean Copy (.xlsx)…"), "", false, false);
                         emit(&r_cl, cur_i, FileMenuAction::ExportCleanCopy);
                         cur_i += 1;
 
                         menu_sep_line(ui);
 
-                        let r_au = row(ui, Icon::Revision, "编辑审计记录…", "", false, false);
+                        let r_au = row(ui, Icon::Revision, crate::i18n::pick("编辑审计记录…", "Edit Audit Log…"), "", false, false);
                         emit(&r_au, cur_i, FileMenuAction::AuditLog);
                         cur_i += 1;
-                        let r_en = row(ui, Icon::Lock, "加密文档", "", false, false);
+                        let r_en = row(ui, Icon::Lock, crate::i18n::pick("加密文档", "Encrypt Workbook"), "", false, false);
                         emit(&r_en, cur_i, FileMenuAction::Encrypt);
                         cur_i += 1;
-                        let r_pt = row(ui, Icon::Lock, "保护工作表", "", false, false);
+                        let r_pt = row(ui, Icon::Lock, crate::i18n::pick("保护工作表", "Protect Sheet"), "", false, false);
                         emit(&r_pt, cur_i, FileMenuAction::Protect);
                         cur_i += 1;
-                        let r_sh = row(ui, Icon::Share, "共享 / 局域网协作", "", false, false);
+                        let r_sh = row(ui, Icon::Share, crate::i18n::pick("共享 / 局域网协作", "Share / LAN Collaborate"), "", false, false);
                         emit(&r_sh, cur_i, FileMenuAction::Share);
                         cur_i += 1;
 
                         menu_sep_line(ui);
 
-                        let r_in = row(ui, Icon::About, "文档信息与属性…", "", false, false);
+                        let r_in = row(ui, Icon::About, crate::i18n::pick("文档信息与属性…", "Workbook Info & Properties…"), "", false, false);
                         emit(&r_in, cur_i, FileMenuAction::BackstageInfo);
                         cur_i += 1;
-                        let r_hm = row(ui, Icon::Home, "返回开始主页", "", false, false);
+                        let r_hm = row(ui, Icon::Home, crate::i18n::pick("返回开始主页", "Return to Home"), "", false, false);
                         emit(&r_hm, cur_i, FileMenuAction::GoHome);
                         cur_i += 1;
-                        let r_cd = row(ui, Icon::Close, "关闭当前文档", "Ctrl+W", false, false);
+                        let r_cd = row(ui, Icon::Close, crate::i18n::pick("关闭当前文档", "Close Workbook"), "Ctrl+W", false, false);
                         emit(&r_cd, cur_i, FileMenuAction::CloseDoc);
                         cur_i += 1;
 
                         menu_sep_line(ui);
 
-                        let r_up = row(ui, Icon::UpdateCheck, "检查更新", "", false, false);
+                        let r_up = row(ui, Icon::UpdateCheck, crate::i18n::pick("检查更新", "Check for Updates"), "", false, false);
                         emit(&r_up, cur_i, FileMenuAction::CheckUpdate);
                         cur_i += 1;
-                        let r_op = row(ui, Icon::PivotOptions, "选项…", "", false, false);
+                        let r_op = row(ui, Icon::PivotOptions, crate::i18n::pick("选项…", "Options…"), "", false, false);
                         emit(&r_op, cur_i, FileMenuAction::Options);
                         cur_i += 1;
-                        let r_df = row(ui, Icon::AppDefault, "设为默认电子表格应用", "", false, false);
+                        let r_df = row(ui, Icon::AppDefault, crate::i18n::pick("设为默认电子表格应用", "Set as Default Spreadsheet App"), "", false, false);
                         emit(&r_df, cur_i, FileMenuAction::DefaultApp);
                         cur_i += 1;
-                        let r_ex = row(ui, Icon::Close, "退出", "Alt+F4", false, false);
+                        let r_ex = row(ui, Icon::Close, crate::i18n::pick("退出", "Exit"), "Alt+F4", false, false);
                         emit(&r_ex, cur_i, FileMenuAction::Exit);
                     });
             });
@@ -1038,7 +1050,11 @@ impl SheetApp {
                 .show(ctx, |ui| {
                     scrollable_file_menu(ui, sub_w, sub_avail_h, |ui| {
                             if rec_entries.is_empty() {
-                                ui.label(egui::RichText::new("暂无最近打开的文件").size(12.0).color(pal.text_weak));
+                                ui.label(
+                                    egui::RichText::new(crate::i18n::pick("暂无最近打开的文件", "No recent files"))
+                                        .size(12.0)
+                                        .color(pal.text_weak),
+                                );
                             } else {
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 for (idx, ent) in rec_entries.into_iter().take(12).enumerate() {
@@ -1094,7 +1110,11 @@ impl SheetApp {
                                         act = Some(FileMenuAction::OpenPath(ent.path.clone()));
                                     }
 
-                                    let pin_tip = if ent.pinned { "取消固定" } else { "固定到顶部" };
+                                    let pin_tip = if ent.pinned {
+                                        crate::i18n::pick("取消固定", "Unpin")
+                                    } else {
+                                        crate::i18n::pick("固定到顶部", "Pin to top")
+                                    };
                                     let pin_hov = ui_kit::anim_hover(ui.ctx(), pin_resp.id.with("pin_hov"), pin_resp.hovered());
                                     let pin_bg = ui_kit::lerp_color(Color32::TRANSPARENT, pal.pressed, pin_hov);
                                     if pin_bg != Color32::TRANSPARENT {
@@ -1123,14 +1143,22 @@ impl SheetApp {
                                         Icon::Close,
                                         ui_kit::lerp_color(pal.text_weak, pal.err_fg, rm_hov),
                                     );
+                                    let rm_tip = crate::i18n::pick("从最近列表移除", "Remove from recent");
                                     ui_kit::focus_ring(ui, &rm_resp, rm_btn, 4.0);
-                                    ui_kit::a11y_name(&rm_resp, "从最近列表移除", true, None);
-                                    if rm_resp.on_hover_text("从最近列表移除").clicked() {
+                                    ui_kit::a11y_name(&rm_resp, rm_tip, true, None);
+                                    if rm_resp.on_hover_text(rm_tip).clicked() {
                                         act = Some(FileMenuAction::RemoveRecent(ent.path.clone()));
                                     }
                                 }
                                 menu_sep_line(ui);
-                                if ui_kit::popup_item(ui, "清理已删除的本地文件记录", true, ui.available_width()).clicked() {
+                                if ui_kit::popup_item(
+                                    ui,
+                                    crate::i18n::pick("清理已删除的本地文件记录", "Clean missing local entries"),
+                                    true,
+                                    ui.available_width(),
+                                )
+                                .clicked()
+                                {
                                     act = Some(FileMenuAction::PruneRecent);
                                 }
                             }
@@ -1296,7 +1324,11 @@ impl SheetApp {
                             ui,
                             cur_rgb,
                             &recent,
-                            Some(if for_font { "自动颜色" } else { "无填充颜色" }),
+                            Some(if for_font {
+                                crate::i18n::pick("自动颜色", "Automatic")
+                            } else {
+                                crate::i18n::pick("无填充颜色", "No Fill")
+                            }),
                             &mut clear_clicked,
                             &mut picked,
                         );
@@ -1304,7 +1336,11 @@ impl SheetApp {
                         menu_sep_line(ui);
                         if ui_kit::popup_item(
                             ui,
-                            if show_custom { "- 收起自定义颜色" } else { "+ 更多自定义颜色…" },
+                            if show_custom {
+                                crate::i18n::pick("- 收起自定义颜色", "- Hide Custom Color")
+                            } else {
+                                crate::i18n::pick("+ 更多自定义颜色…", "+ More Custom Colors…")
+                            },
                             true,
                             ui.available_width(),
                         )
@@ -1321,12 +1357,12 @@ impl SheetApp {
                             });
                             let mut c32 = Color32::from_rgb(cur[0], cur[1], cur[2]);
                             ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("自选：").size(12.0));
+                                ui.label(egui::RichText::new(crate::i18n::pick("自选：", "Custom:")).size(12.0));
                                 if ui.color_edit_button_srgba(&mut c32).changed() {
                                     cur = [c32.r(), c32.g(), c32.b()];
                                     ctx.data_mut(|d| d.insert_temp::<[u8; 3]>(rgb_state_id, cur));
                                 }
-                                if ui_kit::secondary_button(ui, "应用").clicked() {
+                                if ui_kit::secondary_button(ui, crate::i18n::pick("应用", "Apply")).clicked() {
                                     picked = Some(cur);
                                 }
                             });
@@ -1392,7 +1428,7 @@ impl SheetApp {
                 let uid = self.tab_uid(i).unwrap_or(i as u64);
                 let mut title = self.tab_title(i);
                 if i == self.workspace.active_tab && self.interaction.selected_sheets.len() > 1 {
-                    title.push_str(" [工作组]");
+                    title.push_str(crate::i18n::pick(" [工作组]", " [Group]"));
                 }
                 let dirty = match &self.workspace.tabs[i] {
                     TabSlot::Active => self.wb.dirty || self.tasks.saving.is_some() || self.editing.is_some(),
@@ -1441,19 +1477,21 @@ impl SheetApp {
                 let mut left_end = rect.left() + 48.0;
                 if self.workspace.has_open_workbook {
                     let home_active = self.workspace.show_start;
+                    let home_lbl = crate::i18n::pick("主页", "Home");
+                    let home_w = if crate::i18n::is_en() { 70.0 } else { 62.0 };
                     let hb = if home_active {
                         Rect::from_min_size(
                             egui::pos2(rect.left() + 38.0, rect.top() + 5.0),
-                            Vec2::new(62.0, rect.height() - 5.0),
+                            Vec2::new(home_w, rect.height() - 5.0),
                         )
                     } else {
                         Rect::from_min_size(
                             egui::pos2(rect.left() + 38.0, rect.center().y - 13.0),
-                            Vec2::new(62.0, 26.0),
+                            Vec2::new(home_w, 26.0),
                         )
                     };
                     let hresp = ui.interact(hb, egui::Id::new("title_home_btn"), Sense::click());
-                    ui_kit::a11y_role(&hresp, "主页", egui::accesskit::Role::Tab, Some(home_active));
+                    ui_kit::a11y_role(&hresp, home_lbl, egui::accesskit::Role::Tab, Some(home_active));
                     let home_hov = ui_kit::anim_hover(ctx, hresp.id.with("hov"), !home_active && hresp.hovered());
                     if home_active {
                         ui_kit::paint_chrome_tab_lifted(&painter, hb, 8.0, 8.0, 0.0, pal.page_bg, chrome_tab_stroke);
@@ -1479,12 +1517,15 @@ impl SheetApp {
                         Icon::Home,
                         hic,
                     );
-                    ui_kit::paint_medium(&painter, egui::pos2(hb.left() + 27.0, hcy), Align2::LEFT_CENTER, "主页", ui_kit::T_BODY, hic);
+                    ui_kit::paint_medium(&painter, egui::pos2(hb.left() + 27.0, hcy), Align2::LEFT_CENTER, home_lbl, ui_kit::T_BODY, hic);
                     ui_kit::focus_ring(ui, &hresp, hb, 7.0);
                     let tip = if home_active {
-                        "返回当前已打开的工作簿"
+                        crate::i18n::pick("返回当前已打开的工作簿", "Return to active workbook")
                     } else {
-                        "查看开始主页（当前文档保持打开，可随时点右侧文档标签返回）"
+                        crate::i18n::pick(
+                            "查看开始主页（当前文档保持打开，可随时点右侧文档标签返回）",
+                            "Open Home page (your workbooks stay open in the tabs on the right)",
+                        )
                     };
                     if hresp.on_hover_text(tip).clicked() {
                         if home_active {
@@ -1808,18 +1849,31 @@ impl SheetApp {
                         painter.line_segment([egui::pos2(cc0.x - 3.2, cc0.y - 3.2), egui::pos2(cc0.x + 3.2, cc0.y + 3.2)], Stroke::new(1.1_f32, cc));
                         painter.line_segment([egui::pos2(cc0.x + 3.2, cc0.y - 3.2), egui::pos2(cc0.x - 3.2, cc0.y + 3.2)], Stroke::new(1.1_f32, cc));
                         let tab_tip = if item.dirty {
-                            format!("{}（有未保存的修改）", item.title)
+                            if crate::i18n::is_en() {
+                                format!("{} (unsaved changes)", item.title)
+                            } else {
+                                format!("{}（有未保存的修改）", item.title)
+                            }
                         } else {
                             item.title.clone()
                         };
                         ui_kit::a11y_role(tr, &tab_tip, egui::accesskit::Role::Tab, Some(item.active));
                         if ui_kit::is_accesskit_active(ctx) {
-                            ui_kit::a11y_name(cr, &format!("关闭 {}", item.title), true, None);
+                            let close_a11y = if crate::i18n::is_en() {
+                                format!("Close {}", item.title)
+                            } else {
+                                format!("关闭 {}", item.title)
+                            };
+                            ui_kit::a11y_name(cr, &close_a11y, true, None);
                         }
                         ui_kit::focus_ring(ui, tr, if item.active { tab_hit } else { inactive_pill }, 7.0);
                         ui_kit::focus_ring(ui, cr, close, 9.0);
                         if !is_dragging_any && !was_dragging {
-                            if cr.clone().on_hover_text("关闭此文档 (Ctrl+W)").clicked() {
+                            if cr
+                                .clone()
+                                .on_hover_text(crate::i18n::pick("关闭此文档 (Ctrl+W)", "Close workbook (Ctrl+W)"))
+                                .clicked()
+                            {
                                 do_close = Some(item.slot_idx);
                             } else if tr.clone().on_hover_text(tab_tip).clicked() {
                                 do_switch = Some(item.slot_idx);
@@ -1852,8 +1906,9 @@ impl SheetApp {
                     let switcher_pass = switcher_id.with("pass");
                     if overflow {
                         let button = Rect::from_center_size(egui::pos2(cur_x + 12.0, rect.center().y), Vec2::splat(24.0));
-                        let resp = ui.interact(button, switcher_id.with("button"), Sense::click()).on_hover_text("切换工作簿");
-                        ui_kit::a11y_name(&resp, "切换工作簿", true, None);
+                        let sw_lbl = crate::i18n::pick("切换工作簿", "Switch workbook");
+                        let resp = ui.interact(button, switcher_id.with("button"), Sense::click()).on_hover_text(sw_lbl);
+                        ui_kit::a11y_name(&resp, sw_lbl, true, None);
                         if resp.clicked() {
                             ui.memory_mut(|m| m.toggle_popup(switcher_id));
                             clear_popup_pass(ctx, switcher_pass);
@@ -1892,7 +1947,15 @@ impl SheetApp {
                                             .auto_shrink([false, true])
                                             .show(ui, |ui| {
                                                 for (i, (_uid, title, dirty, active)) in tab_metas.iter().enumerate() {
-                                                    let text = if *dirty { format!("{title}（未保存）") } else { title.clone() };
+                                                    let text = if *dirty {
+                                                        if crate::i18n::is_en() {
+                                                            format!("{title} (unsaved)")
+                                                        } else {
+                                                            format!("{title}（未保存）")
+                                                        }
+                                                    } else {
+                                                        title.clone()
+                                                    };
                                                     if ui_kit::combo_option_row(ui, &text, *active, pop_w - 20.0).clicked() {
                                                         do_switch = Some(i);
                                                         picked_tab = true;
@@ -1916,7 +1979,7 @@ impl SheetApp {
                     let plus = Rect::from_min_size(egui::pos2(cur_x + 4.0, rect.center().y - 12.0), Vec2::splat(24.0));
                     if plus.right() <= right_limit {
                         let pr = ui.interact(plus, egui::Id::new("wps_tab_plus"), Sense::click());
-                        ui_kit::a11y_name(&pr, "新建空白工作簿", true, None);
+                        ui_kit::a11y_name(&pr, crate::i18n::pick("新建空白工作簿", "New blank workbook"), true, None);
                         let plus_hov = ui_kit::anim_hover(ctx, pr.id.with("hov"), pr.hovered());
                         let plus_bg = if pr.is_pointer_button_down_on() {
                             pal.pressed
@@ -1931,7 +1994,10 @@ impl SheetApp {
                         painter.line_segment([egui::pos2(pc.x - 4.5, pc.y), egui::pos2(pc.x + 4.5, pc.y)], Stroke::new(1.3_f32, plus_col));
                         painter.line_segment([egui::pos2(pc.x, pc.y - 4.5), egui::pos2(pc.x, pc.y + 4.5)], Stroke::new(1.3_f32, plus_col));
                         ui_kit::focus_ring(ui, &pr, plus, 12.0);
-                        if pr.on_hover_text("新建空白标签页 (Ctrl+N)").clicked() {
+                        if pr
+                            .on_hover_text(crate::i18n::pick("新建空白标签页 (Ctrl+N)", "New blank tab (Ctrl+N)"))
+                            .clicked()
+                        {
                             new_tab = true;
                         }
                         cur_x = plus.right() + 6.0;
@@ -1970,7 +2036,7 @@ impl SheetApp {
                             pal.text_weak,
                         );
                         painter.text(sr.left_center() + Vec2::new(28.0, 0.0), Align2::LEFT_CENTER,
-                            "搜索命令", FontId::proportional(ui_kit::T_BODY), fg);
+                            crate::i18n::pick("搜索命令", "Search commands"), FontId::proportional(ui_kit::T_BODY), fg);
                         painter.text(sr.right_center() - Vec2::new(9.0, 0.0), Align2::RIGHT_CENTER,
                             "Ctrl+Q", FontId::proportional(ui_kit::T_SMALL), pal.text_weak);
                     } else {
@@ -1984,10 +2050,10 @@ impl SheetApp {
                             ui_kit::lerp_color(pal.text_weak, fg, search_hov),
                         );
                     }
-                    ui_kit::a11y_name(&search, "搜索命令", true, None);
+                    ui_kit::a11y_name(&search, crate::i18n::pick("搜索命令", "Search commands"), true, None);
                     ui_kit::focus_ring(ui, &search, sr, 6.0);
                     let search = if compact_search {
-                        search.on_hover_text("搜索命令 (Ctrl+Q)")
+                        search.on_hover_text(crate::i18n::pick("搜索命令 (Ctrl+Q)", "Search commands (Ctrl+Q)"))
                     } else {
                         search
                     };
@@ -2023,10 +2089,15 @@ impl SheetApp {
                     name_galley, fg,
                 );
                 ui_kit::focus_ring(ui, &aresp, acc, 4.0);
+                let acc_tip = if crate::i18n::is_en() {
+                    format!("Profile: {user}")
+                } else {
+                    format!("账户：{user}")
+                };
                 if ui_kit::is_accesskit_active(ctx) {
-                    ui_kit::a11y_name(&aresp, &format!("账户：{user}"), true, None);
+                    ui_kit::a11y_name(&aresp, &acc_tip, true, None);
                 }
-                if aresp.on_hover_text(format!("账户：{user}")).clicked() {
+                if aresp.on_hover_text(acc_tip).clicked() {
                     self.dialogs.collab_chart_app.profile_draft = self.app.my_name.clone();
                     self.dialogs.collab_chart_app.profile_msg.clear();
                     self.dialogs.collab_chart_app.profile_open = true;
@@ -2107,10 +2178,10 @@ impl SheetApp {
                         }
                     }
                     let label = match name {
-                        "close" => "关闭窗口",
-                        "min" => "最小化",
-                        _ if maximized => "还原窗口",
-                        _ => "最大化",
+                        "close" => crate::i18n::pick("关闭窗口", "Close"),
+                        "min" => crate::i18n::pick("最小化", "Minimize"),
+                        _ if maximized => crate::i18n::pick("还原窗口", "Restore"),
+                        _ => crate::i18n::pick("最大化", "Maximize"),
                     };
                     ui_kit::a11y_name(&resp, label, true, None);
                     ui_kit::focus_ring(ui, &resp, br.shrink(3.0), 3.0);
@@ -2600,7 +2671,13 @@ impl SheetApp {
                 ctx.data_mut(|d| d.insert_temp(sheet_anim_id, sheet_anim));
 
                 if overflow {
-                    for (i, (d, label)) in [(-1.0, "工作表标签左移"), (1.0, "工作表标签右移")].into_iter().enumerate() {
+                    for (i, (d, label)) in [
+                        (-1.0, crate::i18n::pick("工作表标签左移", "Scroll sheet tabs left")),
+                        (1.0, crate::i18n::pick("工作表标签右移", "Scroll sheet tabs right")),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
                         let b = Rect::from_min_size(egui::pos2(content_left + i as f32 * 24.0, left_rect.top() + 1.0), Vec2::new(24.0, 30.0));
                         let can = if d < 0.0 { self.doc.view.tab_scroll > 0.5 } else { self.doc.view.tab_scroll + 0.5 < max_tab_scroll };
                         let sense = if can { Sense::click() } else { Sense::hover() };
@@ -2639,7 +2716,7 @@ impl SheetApp {
                     }
                     let list = Rect::from_min_size(egui::pos2(content_left + 48.0, left_rect.top() + 1.0), Vec2::new(24.0, 30.0));
                     let resp = ui.interact(list, egui::Id::new("sheet_list_button"), Sense::click());
-                    ui_kit::a11y_name(&resp, "工作表列表", true, None);
+                    ui_kit::a11y_name(&resp, crate::i18n::pick("工作表列表", "Worksheet list"), true, None);
                     let list_hov = ui_kit::anim_hover(ctx, resp.id.with("hov"), resp.hovered());
                     let list_bg = ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover_on_page, list_hov);
                     if list_bg != Color32::TRANSPARENT {
@@ -2649,7 +2726,10 @@ impl SheetApp {
                         ui.painter().circle_filled(list.center() + Vec2::new(dx, 0.0), 1.3, pal.text);
                     }
                     ui_kit::focus_ring(ui, &resp, list.shrink(2.0), 4.0);
-                    if resp.on_hover_text("打开工作表列表，可搜索表名").clicked() {
+                    if resp
+                        .on_hover_text(crate::i18n::pick("打开工作表列表，可搜索表名", "Open worksheet list to search sheets"))
+                        .clicked()
+                    {
                         self.dialogs.cell_sheet.sheet_list_query.clear();
                         self.dialogs.cell_sheet.sheet_list_open = true;
                     }
@@ -2659,7 +2739,7 @@ impl SheetApp {
                 let nb = Rect::from_min_size(egui::pos2(plus_x, left_rect.top() + 1.0), Vec2::new(28.0, 30.0));
                 let can_add = structure_unavailable.is_none();
                 let nresp = ui.interact(nb, egui::Id::new("newsheet"), if can_add { Sense::click() } else { Sense::hover() });
-                ui_kit::a11y_name(&nresp, "新建工作表", can_add, None);
+                ui_kit::a11y_name(&nresp, crate::i18n::pick("新建工作表", "New worksheet"), can_add, None);
                 ui_kit::focus_ring(ui, &nresp, nb.shrink(3.0), 3.0);
                 let add_hov = ui_kit::anim_hover(ctx, nresp.id.with("hov"), nresp.hovered() && can_add);
                 let add_bg = if nresp.is_pointer_button_down_on() && can_add {
@@ -2681,7 +2761,11 @@ impl SheetApp {
                 );
                 ui.painter().line_segment([egui::pos2(c.x - 4.5, c.y), egui::pos2(c.x + 4.5, c.y)], st);
                 ui.painter().line_segment([egui::pos2(c.x, c.y - 4.5), egui::pos2(c.x, c.y + 4.5)], st);
-                if nresp.on_hover_text(structure_unavailable.unwrap_or("新建工作表")).clicked() && can_add {
+                if nresp
+                    .on_hover_text(structure_unavailable.unwrap_or_else(|| crate::i18n::pick("新建工作表", "New worksheet")))
+                    .clicked()
+                    && can_add
+                {
                     self.add_sheet();
                 }
 

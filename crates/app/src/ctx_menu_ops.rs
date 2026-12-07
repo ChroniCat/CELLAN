@@ -287,27 +287,29 @@ pub(crate) const CTX_STRIP_H: f32 = 50.0;
 
 /// 「清除内容 | >」子菜单（对齐 WPS 实用完整档，单元格与行号/列标右键共用）
 pub(crate) fn ctx_clear_children() -> Vec<CtxRow> {
+    let p = crate::i18n::pick;
     vec![
-        CtxRow::item("清除全部", Some(Icon::Eraser), "", CtxAct::ClearAll),
-        CtxRow::item("清除格式", Some(Icon::ClearFmt), "", CtxAct::ClearFormats),
-        CtxRow::item("清除内容", Some(Icon::Eraser), "", CtxAct::ClearContents),
+        CtxRow::item(p("清除全部", "Clear All"), Some(Icon::Eraser), "", CtxAct::ClearAll),
+        CtxRow::item(p("清除格式", "Clear Formats"), Some(Icon::ClearFmt), "", CtxAct::ClearFormats),
+        CtxRow::item(p("清除内容", "Clear Contents"), Some(Icon::Eraser), "", CtxAct::ClearContents),
         CtxRow::sep(),
-        CtxRow::item("清除数据(保留公式)", Some(Icon::Grid), "", CtxAct::ClearDataKeepFormulas),
-        CtxRow::item("清除公式(仅保留值)", Some(Icon::Fx), "", CtxAct::ClearFormulasKeepValues),
-        CtxRow::item("清除重复值…", Some(Icon::RemoveDup), "", CtxAct::ClearDuplicates),
-        CtxRow::item("清除错误值", Some(Icon::ErrorCheck), "", CtxAct::ClearErrors),
+        CtxRow::item(p("清除数据(保留公式)", "Clear Values (Keep Formulas)"), Some(Icon::Grid), "", CtxAct::ClearDataKeepFormulas),
+        CtxRow::item(p("清除公式(仅保留值)", "Clear Formulas (Keep Values)"), Some(Icon::Fx), "", CtxAct::ClearFormulasKeepValues),
+        CtxRow::item(p("清除重复值…", "Remove Duplicates…"), Some(Icon::RemoveDup), "", CtxAct::ClearDuplicates),
+        CtxRow::item(p("清除错误值", "Clear Error Values"), Some(Icon::ErrorCheck), "", CtxAct::ClearErrors),
         CtxRow::sep(),
-        CtxRow::item("清除数据验证", Some(Icon::Validation), "", CtxAct::ClearValidation),
-        CtxRow::item("清除批注", Some(Icon::Comment), "", CtxAct::ClearComments),
-        CtxRow::item("清除超链接", Some(Icon::Link), "", CtxAct::ClearHyperlinks),
-        CtxRow::item("删除图片及文本框", Some(Icon::Image), "", CtxAct::DeletePicturesAndTextBoxes),
+        CtxRow::item(p("清除数据验证", "Clear Data Validation"), Some(Icon::Validation), "", CtxAct::ClearValidation),
+        CtxRow::item(p("清除批注", "Clear Comments"), Some(Icon::Comment), "", CtxAct::ClearComments),
+        CtxRow::item(p("清除超链接", "Remove Hyperlinks"), Some(Icon::Link), "", CtxAct::ClearHyperlinks),
+        CtxRow::item(p("删除图片及文本框", "Delete Pictures & Text Boxes"), Some(Icon::Image), "", CtxAct::DeletePicturesAndTextBoxes),
     ]
 }
 
 /// 行号 / 列标菜单（Excel 365 / WPS 行头与列头菜单，条目一致，只是「行高/列宽」互换）
 pub(crate) fn ctx_head_rows(is_col: bool) -> Vec<CtxRow> {
-    let size_label = if is_col { "列宽…" } else { "行高…" };
-    let fit_label = if is_col { "最适合的列宽" } else { "最适合的行高" };
+    let p = crate::i18n::pick;
+    let size_label = if is_col { p("列宽…", "Column Width…") } else { p("行高…", "Row Height…") };
+    let fit_label = if is_col { p("最适合的列宽", "AutoFit Column Width") } else { p("最适合的行高", "AutoFit Row Height") };
     let size_act = if is_col { CtxAct::SetColWidth } else { CtxAct::SetRowHeight };
     let fit_act = if is_col { CtxAct::AutofitCols } else { CtxAct::AutofitRows };
     let hide_act = if is_col { CtxAct::HideCols } else { CtxAct::HideRows };
@@ -315,17 +317,17 @@ pub(crate) fn ctx_head_rows(is_col: bool) -> Vec<CtxRow> {
     let ins = if is_col { CtxAct::InsertCols } else { CtxAct::InsertRows };
     let del = if is_col { CtxAct::DeleteCols } else { CtxAct::DeleteRows };
     vec![
-        CtxRow::item("剪切", Some(Icon::Cut), "Ctrl+X", CtxAct::Cut),
-        CtxRow::item("复制", Some(Icon::Copy), "Ctrl+C", CtxAct::Copy),
-        CtxRow::item("粘贴", Some(Icon::Paste), "Ctrl+V", CtxAct::Paste),
+        CtxRow::item(p("剪切", "Cut"), Some(Icon::Cut), "Ctrl+X", CtxAct::Cut),
+        CtxRow::item(p("复制", "Copy"), Some(Icon::Copy), "Ctrl+C", CtxAct::Copy),
+        CtxRow::item(p("粘贴", "Paste"), Some(Icon::Paste), "Ctrl+V", CtxAct::Paste),
         CtxRow::paste_strip(),
         CtxRow::sep(),
-        CtxRow::item("选择性粘贴…", None, "Ctrl+Alt+V", CtxAct::PasteSpecial),
+        CtxRow::item(p("选择性粘贴…", "Paste Special…"), None, "Ctrl+Alt+V", CtxAct::PasteSpecial),
         CtxRow::sep(),
-        CtxRow::item("插入", Some(Icon::Plus), "", ins),
-        CtxRow::item("删除", Some(Icon::DeleteCell), "", del),
+        CtxRow::item(p("插入", "Insert"), Some(Icon::Plus), "", ins),
+        CtxRow::item(p("删除", "Delete"), Some(Icon::DeleteCell), "", del),
         CtxRow::split(
-            "清除内容",
+            p("清除内容", "Clear Contents"),
             Some(Icon::Eraser),
             "Delete",
             CtxAct::ClearContents,
@@ -334,70 +336,72 @@ pub(crate) fn ctx_head_rows(is_col: bool) -> Vec<CtxRow> {
         CtxRow::sep(),
         CtxRow::item(size_label, None, "", size_act),
         CtxRow::item(fit_label, None, "", fit_act),
-        CtxRow::item("隐藏", None, "", hide_act),
-        CtxRow::item("取消隐藏", None, "", unhide_act),
+        CtxRow::item(p("隐藏", "Hide"), None, "", hide_act),
+        CtxRow::item(p("取消隐藏", "Unhide"), None, "", unhide_act),
         CtxRow::sep(),
-        CtxRow::item("设置单元格格式…", Some(Icon::FontColor), "Ctrl+1", CtxAct::FormatCells),
+        CtxRow::item(p("设置单元格格式…", "Format Cells…"), Some(Icon::FontColor), "Ctrl+1", CtxAct::FormatCells),
     ]
 }
 
 /// 工作表标签菜单
 pub(crate) fn ctx_tab_rows() -> Vec<CtxRow> {
-    let mut colors = vec![CtxRow::item("无颜色", None, "", CtxAct::TabColor(None))];
+    let p = crate::i18n::pick;
+    let mut colors = vec![CtxRow::item(p("无颜色", "No Color"), None, "", CtxAct::TabColor(None))];
     for (name, rgb) in TAB_COLORS.iter() {
-        let mut r = CtxRow::item(*name, None, "", CtxAct::TabColor(Some(*rgb)));
+        let mut r = CtxRow::item(crate::i18n::tr(name), None, "", CtxAct::TabColor(Some(*rgb)));
         r.swatch = Some(*rgb);
         colors.push(r);
     }
     vec![
-        CtxRow::item("插入…", Some(Icon::Plus), "", CtxAct::InsertSheet),
-        CtxRow::item("删除", Some(Icon::Eraser), "", CtxAct::DeleteSheet),
-        CtxRow::item("重命名", None, "", CtxAct::RenameSheet),
-        CtxRow::item("复制", None, "", CtxAct::CopySheet),
-        CtxRow::item("移动或复制…", None, "", CtxAct::MoveSheet),
-        CtxRow::item("隐藏工作表", None, "", CtxAct::HideSheet),
-        CtxRow::item("取消隐藏…", None, "", CtxAct::UnhideSheet),
+        CtxRow::item(p("插入…", "Insert…"), Some(Icon::Plus), "", CtxAct::InsertSheet),
+        CtxRow::item(p("删除", "Delete"), Some(Icon::Eraser), "", CtxAct::DeleteSheet),
+        CtxRow::item(p("重命名", "Rename"), None, "", CtxAct::RenameSheet),
+        CtxRow::item(p("复制", "Duplicate"), None, "", CtxAct::CopySheet),
+        CtxRow::item(p("移动或复制…", "Move or Copy…"), None, "", CtxAct::MoveSheet),
+        CtxRow::item(p("隐藏工作表", "Hide Sheet"), None, "", CtxAct::HideSheet),
+        CtxRow::item(p("取消隐藏…", "Unhide…"), None, "", CtxAct::UnhideSheet),
         CtxRow::sep(),
-        CtxRow::item("工作表列表…", None, "", CtxAct::SheetList),
+        CtxRow::item(p("工作表列表…", "All Sheets…"), None, "", CtxAct::SheetList),
         CtxRow::sep(),
-        CtxRow::parent("工作表标签颜色", None, colors),
+        CtxRow::parent(p("工作表标签颜色", "Tab Color"), None, colors),
         CtxRow::sep(),
-        CtxRow::item("保护工作表…", Some(Icon::Lock), "", CtxAct::ProtectSheet),
+        CtxRow::item(p("保护工作表…", "Protect Sheet…"), Some(Icon::Lock), "", CtxAct::ProtectSheet),
     ]
 }
 
 /// 单元格右键菜单的条目（照本机 Excel 365 的单元格菜单排；仅工作簿开启编辑审计或已有审计记录时展示修改记录入口）
 pub(crate) fn ctx_menu_rows(has_filter: bool, audit_active: bool) -> Vec<CtxRow> {
+    let p = crate::i18n::pick;
     let mut rows = vec![
-        CtxRow::item("剪切", Some(Icon::Cut), "Ctrl+X", CtxAct::Cut),
-        CtxRow::item("复制", Some(Icon::Copy), "Ctrl+C", CtxAct::Copy),
-        CtxRow::item("粘贴", Some(Icon::Paste), "Ctrl+V", CtxAct::Paste),
+        CtxRow::item(p("剪切", "Cut"), Some(Icon::Cut), "Ctrl+X", CtxAct::Cut),
+        CtxRow::item(p("复制", "Copy"), Some(Icon::Copy), "Ctrl+C", CtxAct::Copy),
+        CtxRow::item(p("粘贴", "Paste"), Some(Icon::Paste), "Ctrl+V", CtxAct::Paste),
         CtxRow::paste_strip(),
         CtxRow::sep(),
-        CtxRow::item("选择性粘贴…", None, "Ctrl+Alt+V", CtxAct::PasteSpecial),
+        CtxRow::item(p("选择性粘贴…", "Paste Special…"), None, "Ctrl+Alt+V", CtxAct::PasteSpecial),
         CtxRow::sep(),
         CtxRow::parent(
-            "插入",
+            p("插入", "Insert"),
             Some(Icon::Plus),
             vec![
-                CtxRow::item("单元格…", None, "", CtxAct::InsertCells),
-                CtxRow::item("工作表行", None, "", CtxAct::InsertRows),
-                CtxRow::item("工作表列", None, "", CtxAct::InsertCols),
+                CtxRow::item(p("单元格…", "Cells…"), None, "", CtxAct::InsertCells),
+                CtxRow::item(p("工作表行", "Sheet Rows"), None, "", CtxAct::InsertRows),
+                CtxRow::item(p("工作表列", "Sheet Columns"), None, "", CtxAct::InsertCols),
             ],
         ),
         CtxRow::parent(
-            "删除",
+            p("删除", "Delete"),
             Some(Icon::DeleteCell),
             vec![
-                CtxRow::item("右侧单元格左移", Some(Icon::DeleteCell), "", CtxAct::DeleteShiftLeft),
-                CtxRow::item("下方单元格上移", Some(Icon::DeleteCell), "", CtxAct::DeleteShiftUp),
-                CtxRow::item("整行", Some(Icon::DeleteCell), "", CtxAct::DeleteRows),
-                CtxRow::item("整列", Some(Icon::DeleteCell), "", CtxAct::DeleteCols),
-                CtxRow::item("删除空行", Some(Icon::Eraser), "", CtxAct::DeleteEmptyRows),
+                CtxRow::item(p("右侧单元格左移", "Shift Cells Left"), Some(Icon::DeleteCell), "", CtxAct::DeleteShiftLeft),
+                CtxRow::item(p("下方单元格上移", "Shift Cells Up"), Some(Icon::DeleteCell), "", CtxAct::DeleteShiftUp),
+                CtxRow::item(p("整行", "Entire Row"), Some(Icon::DeleteCell), "", CtxAct::DeleteRows),
+                CtxRow::item(p("整列", "Entire Column"), Some(Icon::DeleteCell), "", CtxAct::DeleteCols),
+                CtxRow::item(p("删除空行", "Delete Blank Rows"), Some(Icon::Eraser), "", CtxAct::DeleteEmptyRows),
             ],
         ),
         CtxRow::split(
-            "清除内容",
+            p("清除内容", "Clear Contents"),
             Some(Icon::Eraser),
             "Delete",
             CtxAct::ClearContents,
@@ -405,48 +409,48 @@ pub(crate) fn ctx_menu_rows(has_filter: bool, audit_active: bool) -> Vec<CtxRow>
         ),
         CtxRow::sep(),
         CtxRow::parent(
-            "筛选",
+            p("筛选", "Filter"),
             Some(Icon::Filter),
             if has_filter {
                 vec![
-                    CtxRow::item("按所选单元格的值筛选", None, "", CtxAct::FilterByCellValue),
-                    CtxRow::item("按所选单元格的颜色筛选", None, "", CtxAct::FilterByCellFillColor),
-                    CtxRow::item("按所选单元格的字体颜色筛选", None, "", CtxAct::FilterByCellFontColor),
-                    CtxRow::item("清除筛选条件", None, "", CtxAct::ClearFilter),
-                    CtxRow::item("重新应用", None, "", CtxAct::ReapplyFilter),
-                    CtxRow::item("关闭筛选", None, "", CtxAct::DisableFilter),
+                    CtxRow::item(p("按所选单元格的值筛选", "Filter by Selected Cell's Value"), None, "", CtxAct::FilterByCellValue),
+                    CtxRow::item(p("按所选单元格的颜色筛选", "Filter by Selected Cell's Color"), None, "", CtxAct::FilterByCellFillColor),
+                    CtxRow::item(p("按所选单元格的字体颜色筛选", "Filter by Selected Cell's Font Color"), None, "", CtxAct::FilterByCellFontColor),
+                    CtxRow::item(p("清除筛选条件", "Clear Filter"), None, "", CtxAct::ClearFilter),
+                    CtxRow::item(p("重新应用", "Reapply"), None, "", CtxAct::ReapplyFilter),
+                    CtxRow::item(p("关闭筛选", "Turn Off Filter"), None, "", CtxAct::DisableFilter),
                 ]
             } else {
                 vec![
-                    CtxRow::item("按所选单元格的值筛选", None, "", CtxAct::FilterByCellValue),
-                    CtxRow::item("按所选单元格的颜色筛选", None, "", CtxAct::FilterByCellFillColor),
-                    CtxRow::item("按所选单元格的字体颜色筛选", None, "", CtxAct::FilterByCellFontColor),
-                    CtxRow::item("筛选", None, "Ctrl+Shift+L", CtxAct::ToggleFilter),
+                    CtxRow::item(p("按所选单元格的值筛选", "Filter by Selected Cell's Value"), None, "", CtxAct::FilterByCellValue),
+                    CtxRow::item(p("按所选单元格的颜色筛选", "Filter by Selected Cell's Color"), None, "", CtxAct::FilterByCellFillColor),
+                    CtxRow::item(p("按所选单元格的字体颜色筛选", "Filter by Selected Cell's Font Color"), None, "", CtxAct::FilterByCellFontColor),
+                    CtxRow::item(p("筛选", "Filter"), None, "Ctrl+Shift+L", CtxAct::ToggleFilter),
                 ]
             },
         ),
         CtxRow::parent(
-            "排序",
+            p("排序", "Sort"),
             Some(Icon::SortAsc),
             vec![
-                CtxRow::item("升序", None, "", CtxAct::SortAsc),
-                CtxRow::item("降序", None, "", CtxAct::SortDesc),
-                CtxRow::item("自定义排序…", None, "", CtxAct::SortCustom),
+                CtxRow::item(p("升序", "Sort A to Z"), None, "", CtxAct::SortAsc),
+                CtxRow::item(p("降序", "Sort Z to A"), None, "", CtxAct::SortDesc),
+                CtxRow::item(p("自定义排序…", "Custom Sort…"), None, "", CtxAct::SortCustom),
             ],
         ),
         CtxRow::sep(),
-        CtxRow::item("合并单元格", Some(Icon::Merge), "", CtxAct::MergeCells),
-        CtxRow::item("取消合并", None, "", CtxAct::UnmergeCells),
-        CtxRow::item("插入/编辑批注", Some(Icon::Comment), "Shift+F2", CtxAct::EditComment),
-        CtxRow::item("删除批注", None, "", CtxAct::DeleteComment),
+        CtxRow::item(p("合并单元格", "Merge Cells"), Some(Icon::Merge), "", CtxAct::MergeCells),
+        CtxRow::item(p("取消合并", "Unmerge Cells"), None, "", CtxAct::UnmergeCells),
+        CtxRow::item(p("插入/编辑批注", "Insert / Edit Comment"), Some(Icon::Comment), "Shift+F2", CtxAct::EditComment),
+        CtxRow::item(p("删除批注", "Delete Comment"), None, "", CtxAct::DeleteComment),
         CtxRow::sep(),
-        CtxRow::item("设置单元格格式…", Some(Icon::FontColor), "Ctrl+1", CtxAct::FormatCells),
-        CtxRow::item("超链接…", Some(Icon::Link), "Ctrl+K", CtxAct::Hyperlink),
+        CtxRow::item(p("设置单元格格式…", "Format Cells…"), Some(Icon::FontColor), "Ctrl+1", CtxAct::FormatCells),
+        CtxRow::item(p("超链接…", "Link…"), Some(Icon::Link), "Ctrl+K", CtxAct::Hyperlink),
     ];
     if audit_active {
         rows.push(CtxRow::sep());
         rows.push(CtxRow::item(
-            "查看此格修改记录…",
+            p("查看此格修改记录…", "View Cell Edit History…"),
             Some(Icon::Lock),
             "",
             CtxAct::CellAuditBlame,
@@ -605,20 +609,21 @@ pub(crate) fn build_cell_ctx_menu_rows(
         ctx_menu_rows(input.has_filter, input.audit_active)
     };
     if !input.is_native_pivot && input.is_ext_pivot {
+        let p = crate::i18n::pick;
         let mut pivot_rows = vec![
-            CtxRow::item("刷新透视表", Some(Icon::PivotRefresh), "", CtxAct::PivotRefresh),
-            CtxRow::item("查看明细（下钻）", Some(Icon::Find), "双击", CtxAct::PivotDrillDown),
+            CtxRow::item(p("刷新透视表", "Refresh PivotTable"), Some(Icon::PivotRefresh), "", CtxAct::PivotRefresh),
+            CtxRow::item(p("查看明细（下钻）", "Show Details (Drill Down)"), Some(Icon::Find), p("双击", "Dbl-click"), CtxAct::PivotDrillDown),
             CtxRow::item(
                 if input.pivot_sidebar_open {
-                    "隐藏字段列表"
+                    p("隐藏字段列表", "Hide Field List")
                 } else {
-                    "显示字段列表"
+                    p("显示字段列表", "Show Field List")
                 },
                 Some(Icon::ViewPane),
                 "",
                 CtxAct::PivotToggleFieldList,
             ),
-            CtxRow::item("删除透视表", Some(Icon::Eraser), "", CtxAct::PivotDelete),
+            CtxRow::item(p("删除透视表", "Delete PivotTable"), Some(Icon::Eraser), "", CtxAct::PivotDelete),
             CtxRow::sep(),
         ];
         pivot_rows.extend(rows);

@@ -29,11 +29,14 @@ pub struct Popup {
 /// 第 2 排「文件 ▾」绿色下拉胶囊按钮（独立渲染以接入自动保存与快速访问栏）。
 pub fn tab_file(app: &mut SheetApp, ui: &mut egui::Ui) {
     let Some(t) = app.chrome.ribbon.tabs.first() else { return };
+    let disp = crate::i18n::tr_ribbon_label(&t.id, &t.label, false);
     let owned_label;
-    let label: &str = if t.label == "文件" {
+    let label: &str = if disp == "文件" {
         "文件   "
+    } else if disp == "File" {
+        "File   "
     } else {
-        owned_label = format!("{}   ", t.label);
+        owned_label = format!("{disp}   ");
         &owned_label
     };
     let keytip_ch = if app.chrome.keytips && app.chrome.keytip_tab.is_none() {
@@ -43,7 +46,7 @@ pub fn tab_file(app: &mut SheetApp, ui: &mut egui::Ui) {
     };
     let layout = ui_kit::layout_tab(ui, label, true);
     let resp = ui_kit::tab_ex(ui, layout, false, true);
-    ui_kit::a11y_name(&resp, t.label.trim(), true, Some(app.chrome.file_menu_open));
+    ui_kit::a11y_name(&resp, disp.trim(), true, Some(app.chrome.file_menu_open));
     ui_kit::focus_ring(ui, &resp, resp.rect, 4.0);
     ui_kit::caret(
         ui,
@@ -136,7 +139,10 @@ pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
     }
 
     let layouts: Vec<_> = tabs.iter()
-        .map(|(index, tab)| ui_kit::layout_tab(ui, &tab.label, *index == app.chrome.ribbon_tab))
+        .map(|(index, tab)| {
+            let lbl = crate::i18n::tr_ribbon_label(&tab.id, &tab.label, false);
+            ui_kit::layout_tab(ui, lbl, *index == app.chrome.ribbon_tab)
+        })
         .collect();
     let available = ui.available_width();
     let overflow = layouts.iter().map(|(_, width)| width).sum::<f32>() > available;
@@ -161,7 +167,8 @@ pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
                 None => resp.rect,
             });
         }
-        ui_kit::a11y_role(&resp, &tab.label, egui::accesskit::Role::Tab, Some(active));
+        let tab_disp = crate::i18n::tr_ribbon_label(&tab.id, &tab.label, false);
+        ui_kit::a11y_role(&resp, tab_disp, egui::accesskit::Role::Tab, Some(active));
         ui_kit::tab_focus_ring(ui, &resp, resp.rect.shrink2(Vec2::new(2.0, 3.0)), 5.0, active);
         if app.chrome.keytips && app.chrome.keytip_tab.is_none() {
             if let Some(ch) = tab.keytip.chars().next() {
@@ -222,8 +229,17 @@ pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
     let resp = ui.interact(rect, menu_id.with("button"), Sense::click());
     let pal = crate::theme::palette();
     let active_hidden = hidden.iter().find(|(i, _)| *i == app.chrome.ribbon_tab);
-    let title = active_hidden.map(|(_, tab)| format!("更多选项卡，当前页为{}", tab.label));
-    let title = title.as_deref().unwrap_or("更多选项卡");
+    let title = active_hidden.map(|(_, tab)| {
+        let lbl = crate::i18n::tr_ribbon_label(&tab.id, &tab.label, false);
+        if crate::i18n::is_en() {
+            format!("More tabs, current: {lbl}")
+        } else {
+            format!("更多选项卡，当前页为{lbl}")
+        }
+    });
+    let title = title
+        .as_deref()
+        .unwrap_or_else(|| crate::i18n::pick("更多选项卡", "More tabs"));
     let resp = resp.on_hover_text(title);
     ui_kit::a11y_name(&resp, title, true, None);
     if resp.clicked() {
@@ -252,7 +268,8 @@ pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
         ui.visuals_mut().selection.stroke.color = popup_ink;
         for (i, tab) in hidden {
             let active = i == app.chrome.ribbon_tab;
-            let mut label = egui::RichText::new(&tab.label);
+            let disp = crate::i18n::tr_ribbon_label(&tab.id, &tab.label, false);
+            let mut label = egui::RichText::new(disp);
             if active {
                 label = label.font(ui_kit::medium_in(ui.ctx(), 12.0)).color(popup_ink);
             }
@@ -430,10 +447,11 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
             if avail - used >= 92.0 {
                 let x0 = ui.cursor().min.x;
                 let g_icon = first_group_icon(&g.children);
+                let g_disp = crate::i18n::tr_ribbon_label(&g.id, &g.label, false);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.add_space(6.0);
-                    menu_chevron(ui, &g.label, g_icon, |ui| {
+                    menu_chevron(ui, g_disp, g_icon, |ui| {
                         nodes(app, ui, rc, &g.children);
                     });
                 });
@@ -444,9 +462,10 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
             // 连「组名 ▾」都放不下：剩下的组统一进「更多」。
             // 极端窄（首组就超宽）时把「更多」钉在裁切区右侧，别让它画到窗口外。
             let mut more = |ui: &mut egui::Ui| {
-                menu_chevron(ui, "更多", Icon::PivotOptions, |ui| {
+                menu_chevron(ui, crate::i18n::pick("更多", "More"), Icon::PivotOptions, |ui| {
                     for h in &tab.groups[i..] {
-                        ui.menu_button(&h.label, |ui| {
+                        let h_disp = crate::i18n::tr_ribbon_label(&h.id, &h.label, false);
+                        ui.menu_button(h_disp, |ui| {
                             nodes(app, ui, rc, &h.children);
                         });
                     }
@@ -482,13 +501,14 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
 
 fn group(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, g: &Group, dbg: bool) {
     let before = if dbg { ui.min_rect() } else { Rect::NOTHING };
+    let g_label = crate::i18n::tr_ribbon_label(&g.id, &g.label, false);
     if g.id == "GroupPivotStyles" {
-        ui_kit::group(ui, &g.label, |ui| draw_pivot_style_gallery_group(app, ui));
+        ui_kit::group(ui, g_label, |ui| draw_pivot_style_gallery_group(app, ui));
     } else {
         match &g.launcher {
             Some(l) => {
-                let tip = l.screentip.as_deref().unwrap_or("");
-                let hit = ui_kit::group_l_tip(ui, &g.label, &g.id, tip, |ui| {
+                let tip = crate::i18n::tr_ribbon_tip(l.screentip.as_deref().unwrap_or(""));
+                let hit = ui_kit::group_l_tip(ui, g_label, &g.id, tip, |ui| {
                     nodes_auto(app, ui, rc, &g.children)
                 });
                 if hit {
@@ -497,7 +517,7 @@ fn group(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, g: &Grou
                 }
             }
             None => {
-                ui_kit::group(ui, &g.label, |ui| nodes_auto(app, ui, rc, &g.children));
+                ui_kit::group(ui, g_label, |ui| nodes_auto(app, ui, rc, &g.children));
             }
         }
     }
@@ -564,7 +584,12 @@ fn draw_pivot_style_swatch(
         egui::Stroke::new(1.0_f32, pal.card_border)
     };
     painter.rect_stroke(rect, 3.0, stroke, egui::StrokeKind::Inside);
-    resp.on_hover_text(format!("{label} ({ooxml_name})"))
+    let hover_txt = if crate::i18n::is_en() {
+        ooxml_name.to_string()
+    } else {
+        format!("{label} ({ooxml_name})")
+    };
+    resp.on_hover_text(hover_txt)
 }
 
 fn draw_pivot_style_gallery_group(app: &mut SheetApp, ui: &mut egui::Ui) {
@@ -626,10 +651,18 @@ fn draw_pivot_style_gallery_group(app: &mut SheetApp, ui: &mut egui::Ui) {
             egui::StrokeKind::Inside,
         );
         ui_kit::caret(ui, btn_r.center(), pal.text_weak);
-        ui_kit::a11y_name(&btn_resp, "更多透视表样式", true, Some(is_open));
+        ui_kit::a11y_name(
+            &btn_resp,
+            crate::i18n::pick("更多透视表样式", "More PivotTable Styles"),
+            true,
+            Some(is_open),
+        );
         ui_kit::focus_ring(ui, &btn_resp, btn_r, 4.0);
         if btn_resp
-            .on_hover_text("展开全部 21 套数据透视表内置样式（浅色 / 中等深浅 / 深色）")
+            .on_hover_text(crate::i18n::pick(
+                "展开全部 21 套数据透视表内置样式（浅色 / 中等深浅 / 深色）",
+                "Show all 21 built-in PivotTable styles (Light / Medium / Dark)",
+            ))
             .clicked()
         {
             ui.memory_mut(|m| m.toggle_popup(pop_id));
@@ -647,7 +680,12 @@ fn draw_pivot_style_gallery_group(app: &mut SheetApp, ui: &mut egui::Ui) {
                 .show(ui.ctx(), |ui| {
                     ui_kit::popup_frame(ui.style()).show(ui, |ui| {
                         ui.set_width(pop_w - 12.0);
-                        for &(cat_id, cat_title) in &[(0u8, "浅色（Light）"), (1u8, "中等深浅（Medium）"), (2u8, "深色（Dark）")] {
+                        let cats = [
+                            (0u8, crate::i18n::pick("浅色（Light）", "Light")),
+                            (1u8, crate::i18n::pick("中等深浅（Medium）", "Medium")),
+                            (2u8, crate::i18n::pick("深色（Dark）", "Dark")),
+                        ];
+                        for (cat_id, cat_title) in cats {
                             ui.label(
                                 egui::RichText::new(cat_title)
                                     .font(ui_kit::medium_in(ui.ctx(), 12.0))
@@ -667,7 +705,12 @@ fn draw_pivot_style_gallery_group(app: &mut SheetApp, ui: &mut egui::Ui) {
                             ui.add_space(6.0);
                         }
                         ui.separator();
-                        if ui_kit::secondary_button(ui, "清除样式（无底纹极简线）").clicked() {
+                        if ui_kit::secondary_button(
+                            ui,
+                            crate::i18n::pick("清除样式（无底纹极简线）", "Clear Style (Minimal)"),
+                        )
+                        .clicked()
+                        {
                             clear_style = true;
                             close_now = true;
                         }
@@ -854,18 +897,19 @@ fn group_compact(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, 
             },
         );
     };
+    let g_label = crate::i18n::tr_ribbon_label(&g.id, &g.label, false);
     match &g.launcher {
         Some(l) => {
             // 紧凑组也要保留右下角的对话框启动器，否则“格式单元格”会丢。
-            let tip = l.screentip.as_deref().unwrap_or("");
-            let hit = ui_kit::group_l_tip(ui, &g.label, &g.id, tip, |ui| body(app, ui));
+            let tip = crate::i18n::tr_ribbon_tip(l.screentip.as_deref().unwrap_or(""));
+            let hit = ui_kit::group_l_tip(ui, g_label, &g.id, tip, |ui| body(app, ui));
             if hit {
                 let action = l.action().to_string();
                 app.ribbon_action(&action, ui.ctx());
             }
         }
         None => {
-            let _ = ui_kit::group(ui, &g.label, |ui| body(app, ui));
+            let _ = ui_kit::group(ui, g_label, |ui| body(app, ui));
         }
     }
     if crate::debug_flags::panel_log() {
@@ -1026,10 +1070,12 @@ fn on_enabled(c: &Ctl, st: &super::CtlState) -> bool {
 }
 
 fn tip_of(c: &Ctl) -> String {
-    let mut s = match (&c.screentip, &c.supertip) {
+    let a = c.screentip.as_deref().map(crate::i18n::tr_ribbon_tip);
+    let b = c.supertip.as_deref().map(crate::i18n::tr_ribbon_tip);
+    let mut s = match (a, b) {
         (Some(a), Some(b)) => format!("{a}\n{b}"),
-        (Some(a), None) => a.clone(),
-        (None, Some(b)) => b.clone(),
+        (Some(a), None) => a.to_owned(),
+        (None, Some(b)) => b.to_owned(),
         (None, None) => String::new(),
     };
     // 命令表里登记的快捷键直接写进 tooltip，避免帮助文字与实际按键不符
@@ -1041,6 +1087,41 @@ fn tip_of(c: &Ctl) -> String {
         };
     }
     s
+}
+
+#[inline]
+fn ctl_label<'a>(c: &'a Ctl, st: &'a super::CtlState, mid: bool) -> std::borrow::Cow<'a, str> {
+    if let Some(l) = st.label.as_deref() {
+        if crate::i18n::is_en() {
+            std::borrow::Cow::Owned(crate::i18n::tr_dynamic_label(l))
+        } else {
+            std::borrow::Cow::Borrowed(l)
+        }
+    } else if let Some(l) = c.label.as_deref() {
+        std::borrow::Cow::Borrowed(crate::i18n::tr_ribbon_label(&c.id, l, mid))
+    } else {
+        std::borrow::Cow::Borrowed("")
+    }
+}
+
+#[inline]
+fn layout_big_text(ui: &egui::Ui, text: &str) -> std::sync::Arc<egui::Galley> {
+    if !text.contains('\n') {
+        return layout_text(ui, text, 12.0);
+    }
+    let col = if ui.is_enabled() {
+        ui_kit::text_color(ui.visuals())
+    } else {
+        ui_kit::disabled_color(crate::theme::palette())
+    };
+    let mut job = egui::text::LayoutJob::simple(
+        text.to_owned(),
+        FontId::proportional(11.0),
+        col,
+        f32::INFINITY,
+    );
+    job.halign = egui::Align::Center;
+    ui.fonts(|f| f.layout_job(job))
 }
 
 #[inline]
@@ -1100,7 +1181,9 @@ fn draw_keytip(ui: &egui::Ui, key: &str, rect: Rect) {
 #[inline]
 fn attach_lazy_tip(resp: egui::Response, st_tip: Option<&str>, c: &Ctl) -> egui::Response {
     if resp.hovered() || resp.contains_pointer() {
-        let tip = st_tip.map(str::to_owned).unwrap_or_else(|| tip_of(c));
+        let tip = st_tip
+            .map(crate::i18n::tr_dynamic_label)
+            .unwrap_or_else(|| tip_of(c));
         if !tip.is_empty() {
             return resp.on_hover_text(tip);
         }
@@ -1124,7 +1207,8 @@ fn button_a11y(
     if !st.visible {
         return;
     }
-    let label: &str = st.label.as_deref().or(c.label.as_deref()).unwrap_or("");
+    let label_cow = ctl_label(c, &st, rc.mid);
+    let label: &str = label_cow.as_ref();
     let icon = c.image.as_deref().and_then(icon_of);
     let on = toggle && st.checked;
     let enabled = on_enabled(c, &st);
@@ -1160,7 +1244,7 @@ fn button_a11y(
         }
         match c.size {
             Size::Large => {
-                let galley = (!label.is_empty()).then(|| layout_text(ui, label, 12.0));
+                let galley = (!label.is_empty()).then(|| layout_big_text(ui, label));
                 let tw = galley.as_ref().map(|g| g.size().x).unwrap_or(0.0);
                 let w = c.width.unwrap_or(44.0).max(tw + 14.0);
                 let ic = icon.unwrap_or(Icon::Grid);
@@ -1192,8 +1276,15 @@ fn button_a11y(
     });
     // UI-24.2：功能区按钮在 UIA 里要有名字/角色/禁用状态（未启用 AccessKit 时零分配跳过）
     if rc.a11y {
-        let tip = st.tip.as_deref().map(str::to_owned).unwrap_or_else(|| tip_of(c));
-        let name = a11y_full.or_else(|| (!label.is_empty()).then_some(label)).unwrap_or(&tip);
+        let tip = st
+            .tip
+            .as_deref()
+            .map(crate::i18n::tr_dynamic_label)
+            .unwrap_or_else(|| tip_of(c));
+        let a11y_full_tr = a11y_full.map(|f| crate::i18n::tr_ribbon_label(&c.id, f, false));
+        let name = a11y_full_tr
+            .or_else(|| (!label.is_empty()).then_some(label))
+            .unwrap_or(&tip);
         ui_kit::a11y_name(
             &resp.inner,
             name,
@@ -1242,7 +1333,9 @@ fn split_a11y(
     if !st.visible {
         return;
     }
-    let label: &str = st.label.as_deref().or(ctl.label.as_deref()).unwrap_or("");
+    let label_cow = ctl_label(ctl, &st, rc.mid);
+    let label: &str = label_cow.as_ref();
+    let a11y_full_tr = a11y_full.map(|f| crate::i18n::tr_ribbon_label(&ctl.id, f, false));
     let icon = ctl.image.as_deref().and_then(icon_of).unwrap_or(Icon::Grid);
     let on = st.checked;
     let enabled = on_enabled(ctl, &st);
@@ -1253,7 +1346,7 @@ fn split_a11y(
 
     match ctl.size {
         Size::Large => {
-            let galley = (!label.is_empty()).then(|| layout_text(ui, label, 12.0));
+            let galley = (!label.is_empty()).then(|| layout_big_text(ui, label));
             let tw = galley.as_ref().map(|g| g.size().x).unwrap_or(0.0);
             let w = ctl.width.unwrap_or(44.0).max(tw + 14.0);
             let (r, ar) = ui.add_enabled_ui(enabled, |ui| {
@@ -1261,13 +1354,18 @@ fn split_a11y(
             }).inner;
             // UI-24.2：大号拆分按钮的主体和箭头是两个点击区，各自要有名字
             if rc.a11y {
-                let a11y_lbl = a11y_full.unwrap_or(label);
+                let a11y_lbl = a11y_full_tr.unwrap_or(label);
                 if !a11y_lbl.is_empty() {
                     let mut main = r.rect;
                     main.max.y = main.max.y.min(ar.rect.top());
                     ui_kit::a11y_name_rect(&r, a11y_lbl, enabled, main, ui.ctx());
                 }
-                ui_kit::a11y_name(&ar, &format!("{a11y_lbl} 选项"), enabled, None);
+                let opt_lbl = if crate::i18n::is_en() {
+                    format!("{a11y_lbl} options")
+                } else {
+                    format!("{a11y_lbl} 选项")
+                };
+                ui_kit::a11y_name(&ar, &opt_lbl, enabled, None);
             }
             keytip_rect = r.rect;
             main_clicked = enabled && r.clicked();
@@ -1343,10 +1441,15 @@ fn split_a11y(
                 .inner;
             keytip_rect = mr.rect;
             if rc.a11y || ar.hovered() {
-                let name = a11y_full.filter(|s| !s.is_empty())
+                let name = a11y_full_tr.filter(|s| !s.is_empty())
                     .or_else(|| (!label.is_empty()).then_some(label))
-                    .or(ctl.screentip.as_deref()).unwrap_or(ctl.action());
-                let options = format!("{name} 选项");
+                    .or_else(|| ctl.screentip.as_deref().map(crate::i18n::tr_ribbon_tip))
+                    .unwrap_or(ctl.action());
+                let options = if crate::i18n::is_en() {
+                    format!("{name} options")
+                } else {
+                    format!("{name} 选项")
+                };
                 if rc.a11y {
                     ui_kit::a11y_name(&mr, name, enabled, (ctl.id == "Underline").then_some(on));
                     ui_kit::a11y_name(&ar, &options, enabled, None);
@@ -1407,11 +1510,13 @@ fn menu_a11y(
     if !st.visible {
         return;
     }
-    let label: &str = st.label.as_deref().or(ctl.label.as_deref()).unwrap_or("");
+    let label_cow = ctl_label(ctl, &st, rc.mid);
+    let label: &str = label_cow.as_ref();
+    let a11y_full_tr = a11y_full.map(|f| crate::i18n::tr_ribbon_label(&ctl.id, f, false));
     let enabled = on_enabled(ctl, &st);
     let icon = ctl.image.as_deref().and_then(icon_of);
     if ctl.size == Size::Large {
-        let galley = (!label.is_empty()).then(|| layout_text(ui, label, 12.0));
+        let galley = (!label.is_empty()).then(|| layout_big_text(ui, label));
         let tw = galley.as_ref().map(|g| g.size().x).unwrap_or(0.0);
         let min_large = if a11y_full.is_some() { 46.0 } else { 58.0 };
         let w = ctl.width.unwrap_or(min_large).max(tw + 14.0);
@@ -1457,7 +1562,7 @@ fn menu_a11y(
             attach_lazy_tip(resp, st.tip.as_deref(), ctl)
         }).inner;
         if rc.a11y {
-            let a11y_lbl = a11y_full.unwrap_or(label);
+            let a11y_lbl = a11y_full_tr.unwrap_or(label);
             ui_kit::a11y_name(&r, a11y_lbl, enabled, None);
         }
         if app.chrome.keytips && app.chrome.keytip_tab.is_some() && enabled {
@@ -1524,8 +1629,9 @@ fn menu_a11y(
         attach_lazy_tip(r, st.tip.as_deref(), ctl)
     });
     if rc.a11y {
-        let name = a11y_full.or_else(|| (!label.is_empty()).then_some(label))
-            .or(ctl.screentip.as_deref()).unwrap_or(ctl.action());
+        let name = a11y_full_tr.or_else(|| (!label.is_empty()).then_some(label))
+            .or_else(|| ctl.screentip.as_deref().map(crate::i18n::tr_ribbon_tip))
+            .unwrap_or(ctl.action());
         ui_kit::a11y_name(&clicked.inner, name, enabled, None);
     }
     ui_kit::focus_ring(ui, &clicked.inner, clicked.inner.rect, 4.0);
@@ -1583,27 +1689,34 @@ fn dropdown(
     if !st.visible {
         return;
     }
-    let text: &str = st
-        .text
+    let text_owned: Option<String> = st.text.as_deref().map(crate::i18n::tr_dynamic_label);
+    let text: &str = text_owned
         .as_deref()
-        .or(c.label.as_deref())
-        .or_else(|| items.first().map(|i| i.label.as_str()))
+        .or_else(|| c.label.as_deref().map(|l| crate::i18n::tr_ribbon_label(&c.id, l, rc.mid)))
+        .or_else(|| items.first().map(|i| crate::i18n::tr_ribbon_label(&i.id, &i.label, false)))
         .unwrap_or("");
     let enabled = on_enabled(c, &st);
     let clicked = ui.add_enabled_ui(enabled, |ui| {
         let galley = layout_text(ui, text, 12.0);
-        let width = c
+        let mut width = c
             .width
             .unwrap_or_else(|| 96.0_f32.max(galley.size().x + 30.0));
+        if crate::i18n::is_en() {
+            width = width.max((galley.size().x + 26.0).min(156.0));
+        }
         let (rect, r) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
         let enabled = ui.is_enabled();
         let pal = crate::theme::palette();
         paint_value_selector(ui, &r, app.chrome.ribbon_popup.as_ref());
+        let text_clip = Rect::from_min_max(
+            egui::pos2(rect.left() + 6.0, rect.top() + 1.0),
+            egui::pos2((rect.right() - 16.0).max(rect.left() + 6.0), rect.bottom() - 1.0),
+        );
         let pos = Align2::LEFT_CENTER
             .anchor_size(egui::pos2(rect.left() + 7.0, rect.center().y), galley.size())
             .min;
         let dis = ui_kit::disabled_color(pal);
-        ui.painter().galley(
+        ui.painter_at(text_clip).galley(
             pos,
             galley,
             if enabled { pal.text } else { dis },
@@ -1620,7 +1733,9 @@ fn dropdown(
     if rc.a11y {
         let tip = tip_of(c);
         let name = if tip.is_empty() {
-            format!("{text}（下拉）")
+            if crate::i18n::is_en() { format!("{text} (dropdown)") } else { format!("{text}（下拉）") }
+        } else if crate::i18n::is_en() {
+            format!("{text}, {tip}")
         } else {
             format!("{text}，{tip}")
         };
@@ -1661,10 +1776,10 @@ fn combo(
     if !st.visible {
         return;
     }
-    let cur: &str = st
-        .text
+    let cur_owned: Option<String> = st.text.as_deref().map(crate::i18n::tr_dynamic_label);
+    let cur: &str = cur_owned
         .as_deref()
-        .or_else(|| items.first().map(|i| i.label.as_str()))
+        .or_else(|| items.first().map(|i| crate::i18n::tr_ribbon_label(&i.id, &i.label, false)))
         .unwrap_or("");
     let enabled = on_enabled(c, &st);
     let clicked = ui.add_enabled_ui(enabled, |ui| {
@@ -1673,7 +1788,11 @@ fn combo(
         let pal = crate::theme::palette();
         paint_value_selector(ui, &r, app.chrome.ribbon_popup.as_ref());
         let dis = ui_kit::disabled_color(pal);
-        ui.painter().text(
+        let text_clip = Rect::from_min_max(
+            egui::pos2(rect.left() + 6.0, rect.top() + 1.0),
+            egui::pos2((rect.right() - 16.0).max(rect.left() + 6.0), rect.bottom() - 1.0),
+        );
+        ui.painter_at(text_clip).text(
             egui::pos2(rect.left() + 7.0, rect.center().y),
             Align2::LEFT_CENTER,
             cur,
@@ -1691,7 +1810,9 @@ fn combo(
     if rc.a11y {
         let tip = tip_of(c);
         let name = if tip.is_empty() {
-            format!("{cur}（下拉）")
+            if crate::i18n::is_en() { format!("{cur} (dropdown)") } else { format!("{cur}（下拉）") }
+        } else if crate::i18n::is_en() {
+            format!("{cur}, {tip}")
         } else {
             format!("{cur}，{tip}")
         };
@@ -1736,7 +1857,7 @@ fn edit(
         };
         let resp = ui.add(
             egui::TextEdit::singleline(buf)
-                .hint_text(hint)
+                .hint_text(crate::i18n::tr_ribbon_tip(hint))
                 .desired_width(width)
                 .password(password),
         );
@@ -1749,7 +1870,11 @@ fn label(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, l: &Labe
     if !st.visible {
         return;
     }
-    let text: &str = st.text.as_deref().or(l.label.as_deref()).unwrap_or("");
+    let text_owned: Option<String> = st.text.as_deref().map(crate::i18n::tr_dynamic_label);
+    let text: &str = text_owned
+        .as_deref()
+        .or_else(|| l.label.as_deref().map(|lbl| crate::i18n::tr_ribbon_label(&l.id, lbl, false)))
+        .unwrap_or("");
     let weak = l.style.as_deref() == Some("weak");
     let mono = l.style.as_deref() == Some("mono");
 
@@ -1793,7 +1918,7 @@ fn label(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, l: &Labe
         ui.painter().text(
             egui::pos2(cr.center().x, cr.top() + 13.0),
             Align2::CENTER_CENTER,
-            "当前区域",
+            crate::i18n::pick("当前区域", "Range"),
             FontId::proportional(10.0),
             pal.text_weak,
         );
@@ -1809,6 +1934,11 @@ fn label(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, l: &Labe
 
     if let Some(w) = l.width {
         // 页面布局那三行「宽度:/高度:/缩放:」是定宽标签 + 定宽下拉（统一 24px 行高）
+        let w = if crate::i18n::is_en() {
+            w.max(measure(ui, text, l.size) + 6.0)
+        } else {
+            w
+        };
         ui.add_sized(
             [w, 24.0],
             egui::Label::new(egui::RichText::new(text).size(l.size)),
@@ -1902,25 +2032,30 @@ fn measure_menu_width(app: &SheetApp, ui: &egui::Ui, m: &Menu, min_w: f32) -> f3
                 if !st.visible {
                     continue;
                 }
-                let label = st.label.clone().or_else(|| c.label.clone()).unwrap_or_default();
+                let label = ctl_label(c, &st, false);
                 let sc = menu_shortcut(c.action());
                 let sc_w = if sc.is_empty() {
                     0.0
                 } else {
                     measure(ui, sc, 11.0) + 18.0
                 };
-                max_w = max_w.max(left_pad + measure(ui, &label, 12.0) + sc_w + 14.0);
+                max_w = max_w.max(left_pad + measure(ui, label.as_ref(), 12.0) + sc_w + 14.0);
             }
             MenuNode::Toggle(c) => {
                 let st = app.ctl_state(&c.id);
                 if !st.visible {
                     continue;
                 }
-                let label = st.label.clone().or_else(|| c.label.clone()).unwrap_or_default();
-                max_w = max_w.max(28.0 + measure(ui, &label, 12.0) + 16.0);
+                let label = ctl_label(c, &st, false);
+                max_w = max_w.max(28.0 + measure(ui, label.as_ref(), 12.0) + 16.0);
             }
             MenuNode::Menu(sub) => {
-                let label = sub.ctl.label.as_deref().unwrap_or("");
+                let label = sub
+                    .ctl
+                    .label
+                    .as_deref()
+                    .map(|l| crate::i18n::tr_ribbon_label(&sub.ctl.id, l, false))
+                    .unwrap_or("");
                 max_w = max_w.max(left_pad + measure(ui, label, 12.0) + 26.0);
             }
         }
@@ -1932,10 +2067,11 @@ fn measure_items_width(ui: &egui::Ui, items: &[Item]) -> f32 {
     let is_styles = items.first().is_some_and(|i| i.id.starts_with("Style"));
     let mut max_w: f32 = 188.0;
     for it in items {
+        let lbl = crate::i18n::tr_ribbon_label(&it.id, &it.label, false);
         let w = if is_styles {
-            40.0 + measure(ui, &it.label, 12.0) + 18.0
+            40.0 + measure(ui, lbl, 12.0) + 18.0
         } else {
-            24.0 + measure(ui, &it.label, 12.0)
+            24.0 + measure(ui, lbl, 12.0)
         };
         max_w = max_w.max(w);
     }
@@ -1987,7 +2123,7 @@ fn popup_menu_row(
                 egui::pos2(rect.left() + 15.0, rect.center().y),
                 Vec2::new(13.0, 13.0),
             );
-            let is_none = label == "无颜色" || rgb == Color32::TRANSPARENT;
+            let is_none = label == "无颜色" || label == "No Color" || rgb == Color32::TRANSPARENT;
             ui.painter().rect_filled(sw, 2.5, if is_none { pal.card_bg } else { rgb });
             ui.painter().rect_stroke(
                 sw,
@@ -2043,28 +2179,47 @@ fn paste_visual_grid(
     ui.horizontal(|ui| {
         ui.add_space(6.0);
         ui.label(
-            egui::RichText::new("粘贴选项")
+            egui::RichText::new(crate::i18n::pick("粘贴选项", "Paste Options"))
                 .size(11.0)
                 .color(crate::theme::palette().text_weak),
         );
     });
     ui.add_space(3.0);
-    let rows: [[(Icon, &str, &str); 5]; 2] = [
+    let rows: [[(Icon, &str, &str); 5]; 2] = if crate::i18n::is_en() {
         [
-            (Icon::Paste, "Paste", "粘贴 (Ctrl+V)"),
-            (Icon::PasteValues123, "PasteValues", "粘贴为数值 (Ctrl+Shift+V)"),
-            (Icon::Fx, "PasteFormulas", "仅粘贴公式"),
-            (Icon::Transpose, "PasteTranspose", "转置粘贴 (行列互换)"),
-            (Icon::Brush, "PasteFormats", "仅粘贴格式"),
-        ],
+            [
+                (Icon::Paste, "Paste", "Paste (Ctrl+V)"),
+                (Icon::PasteValues123, "PasteValues", "Paste Values (Ctrl+Shift+V)"),
+                (Icon::Fx, "PasteFormulas", "Formulas Only"),
+                (Icon::Transpose, "PasteTranspose", "Transpose (Swap Rows/Columns)"),
+                (Icon::Brush, "PasteFormats", "Formatting Only"),
+            ],
+            [
+                (Icon::Percent, "PasteValuesNumFmt", "Values & Number Formatting"),
+                (Icon::CellStyle, "PasteValuesSourceFmt", "Values & Source Formatting"),
+                (Icon::NoBorder, "PasteNoBorders", "No Borders"),
+                (Icon::ColWidth, "PasteColWidths", "Keep Source Column Widths"),
+                (Icon::PasteLink, "PasteLink", "Paste Link"),
+            ],
+        ]
+    } else {
         [
-            (Icon::Percent, "PasteValuesNumFmt", "值和数字格式"),
-            (Icon::CellStyle, "PasteValuesSourceFmt", "值和源格式"),
-            (Icon::NoBorder, "PasteNoBorders", "无边框粘贴"),
-            (Icon::ColWidth, "PasteColWidths", "保留源列宽"),
-            (Icon::PasteLink, "PasteLink", "粘贴链接"),
-        ],
-    ];
+            [
+                (Icon::Paste, "Paste", "粘贴 (Ctrl+V)"),
+                (Icon::PasteValues123, "PasteValues", "粘贴为数值 (Ctrl+Shift+V)"),
+                (Icon::Fx, "PasteFormulas", "仅粘贴公式"),
+                (Icon::Transpose, "PasteTranspose", "转置粘贴 (行列互换)"),
+                (Icon::Brush, "PasteFormats", "仅粘贴格式"),
+            ],
+            [
+                (Icon::Percent, "PasteValuesNumFmt", "值和数字格式"),
+                (Icon::CellStyle, "PasteValuesSourceFmt", "值和源格式"),
+                (Icon::NoBorder, "PasteNoBorders", "无边框粘贴"),
+                (Icon::ColWidth, "PasteColWidths", "保留源列宽"),
+                (Icon::PasteLink, "PasteLink", "粘贴链接"),
+            ],
+        ]
+    };
     for row in rows {
         ui.horizontal(|ui| {
             ui.add_space(4.0);
@@ -2096,7 +2251,12 @@ fn paste_visual_grid(
                     if paste_on { pal.text } else { ui_kit::disabled_color(pal) },
                     paste_on,
                 );
-                ui_kit::a11y_name(&resp, &format!("快捷：{tip}"), paste_on, None);
+                let a11y_txt = if crate::i18n::is_en() {
+                    format!("Quick: {tip}")
+                } else {
+                    format!("快捷：{tip}")
+                };
+                ui_kit::a11y_name(&resp, &a11y_txt, paste_on, None);
                 if resp.on_hover_text(tip).clicked() && paste_on {
                     *fire = Some(act.to_string());
                     *close = true;
@@ -2160,7 +2320,7 @@ fn draw_menu_nodes(
         let mut auto = false;
         let mut picked = None;
         crate::wps_chrome::paint_wps_color_palette(ui, Some(app.clipboard.last_border_color), &app.clipboard.recent_colors,
-            Some("自动"), &mut auto, &mut picked);
+            Some(crate::i18n::pick("自动", "Automatic")), &mut auto, &mut picked);
         if let Some(color) = picked.or_else(|| auto.then_some([0; 3])) {
             app.clipboard.last_border_color = color;
             if !auto { app.push_recent_color(color); }
@@ -2173,7 +2333,7 @@ fn draw_menu_nodes(
         let pal = crate::theme::palette();
         let color = Color32::from_rgb(app.clipboard.last_border_color[0], app.clipboard.last_border_color[1], app.clipboard.last_border_color[2]);
         for &(id, label) in crate::border_lines::STYLES {
-            let row = popup_menu_row(ui, label, None, None, "", false, id == app.clipboard.border_brush_style, true, min_w, false);
+            let row = popup_menu_row(ui, crate::i18n::tr(label), None, None, "", false, id == app.clipboard.border_brush_style, true, min_w, false);
             let end = egui::pos2(row.rect.right() - 13.0, row.rect.center().y);
             let start = end - Vec2::new(62.0, 0.0);
             let preview = Rect::from_two_pos(start, end).expand2(Vec2::new(4.0, 6.0));
@@ -2192,7 +2352,7 @@ fn draw_menu_nodes(
         }
         return;
     }
-    if menu_id == "BordersMenu" { ui.strong("边框"); }
+    if menu_id == "BordersMenu" { ui.strong(crate::i18n::pick("边框", "Borders")); }
     if menu_id == "RecentFnMenu" {
         for name in crate::fnrecent::menu_items() {
             let r = popup_menu_row(ui, &name, None, None, "", false, false, true, min_w, icon_gutter);
@@ -2221,12 +2381,14 @@ fn draw_menu_nodes(
                 ui.add_space(2.0);
             }
             MenuNode::Button(c) => {
-                if menu_id == "BordersMenu" && c.id == "BorderDraw" { ui.strong("绘制边框"); }
+                if menu_id == "BordersMenu" && c.id == "BorderDraw" {
+                    ui.strong(crate::i18n::pick("绘制边框", "Draw Borders"));
+                }
                 let st = app.ctl_state(&c.id);
                 if !st.visible {
                     continue;
                 }
-                let label = st.label.clone().or_else(|| c.label.clone()).unwrap_or_default();
+                let label = ctl_label(c, &st, false);
                 let icon = c.image.as_deref().and_then(icon_of);
                 let sw = menu_swatch(c.action());
                 let sc = menu_shortcut(c.action());
@@ -2235,7 +2397,7 @@ fn draw_menu_nodes(
                     | ("BorderDrawGrid", Some(crate::BorderBrush::Grid))
                     | ("BorderErase", Some(crate::BorderBrush::Erase)));
                 let enabled = on_enabled(c, &st);
-                let r = popup_menu_row(ui, &label, icon, sw, sc, false, checked, enabled, min_w, icon_gutter);
+                let r = popup_menu_row(ui, label.as_ref(), icon, sw, sc, false, checked, enabled, min_w, icon_gutter);
                 if menu_id == "BordersMenu" && c.image.is_none() {
                     border_preset_icon(ui, r.rect, c.action());
                 }
@@ -2252,9 +2414,9 @@ fn draw_menu_nodes(
                 if !st.visible {
                     continue;
                 }
-                let label = st.label.clone().or_else(|| c.label.clone()).unwrap_or_default();
+                let label = ctl_label(c, &st, false);
                 let enabled = on_enabled(c, &st);
-                let r = ui_kit::check_row(ui, &label, st.checked, enabled, min_w);
+                let r = ui_kit::check_row(ui, label.as_ref(), st.checked, enabled, min_w);
                 if r.hovered() {
                     *hover_non_sub = true;
                 }
@@ -2268,11 +2430,11 @@ fn draw_menu_nodes(
                 if !st.visible {
                     continue;
                 }
-                let label = st.label.as_deref().or(sub.ctl.label.as_deref()).unwrap_or("");
+                let label = ctl_label(&sub.ctl, &st, false);
                 let icon = sub.ctl.image.as_deref().and_then(icon_of);
                 let is_open = active_sub_id == Some(sub.ctl.id.as_str());
                 let enabled = on_enabled(&sub.ctl, &st);
-                let r = popup_menu_row(ui, label, icon, None, "", true, is_open, enabled, min_w, icon_gutter);
+                let r = popup_menu_row(ui, label.as_ref(), icon, None, "", true, is_open, enabled, min_w, icon_gutter);
                 if enabled && (r.hovered() || r.clicked()) {
                     *want_sub = Some((
                         menu_id.to_string(),
@@ -2393,20 +2555,22 @@ fn popup(app: &mut SheetApp, ui: &mut egui::Ui) {
                                         },
                                         fg,
                                     );
+                                    let item_lbl = crate::i18n::tr_ribbon_label(&it.id, &it.label, false);
                                     ui.painter().text(
                                         egui::pos2(rect.left() + 40.0, rect.center().y),
                                         Align2::LEFT_CENTER,
-                                        &it.label,
+                                        item_lbl,
                                         FontId::proportional(12.0),
                                         ui.visuals().text_color(),
                                     );
-                                    ui_kit::a11y_name(&r, &it.label, true, None);
+                                    ui_kit::a11y_name(&r, item_lbl, true, None);
                                     if r.clicked() {
                                         fire = Some(it.id.clone());
                                         close = true;
                                     }
                                 } else {
-                                    let r = ui_kit::popup_item(ui, &it.label, true, inner_w);
+                                    let item_lbl = crate::i18n::tr_ribbon_label(&it.id, &it.label, false);
+                                    let r = ui_kit::popup_item(ui, item_lbl, true, inner_w);
                                     if r.clicked() {
                                         fire = Some(it.id.clone());
                                         close = true;
@@ -2513,8 +2677,9 @@ fn font_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
     ui.spacing_mut().interact_size.y = 21.0;
     let fid = egui::Id::new("font_edit");
     // UI-24.2：框里要显示真实的字体名（默认字体时以前是空串，读屏读不到）
+    let default_font_disp = crate::i18n::pick("思源黑体", "Source Han Sans");
     let shown_font: &str = if cur.font.is_empty() {
-        "思源黑体"
+        default_font_disp
     } else {
         cur.font.as_str()
     };
@@ -2571,13 +2736,16 @@ fn font_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
                 .hint_text(""),
         );
         if fr.hovered() || fr.contains_pointer() {
-            fr = fr.on_hover_text("字体名，回车应用");
+            fr = fr.on_hover_text(crate::i18n::pick(
+                "字体名，回车应用",
+                "Font name, press Enter to apply",
+            ));
         }
         if !focused && app.chrome.font_buf.is_empty() {
             ui.painter().text(
                 egui::pos2(text_rect.left(), text_rect.center().y),
                 egui::Align2::LEFT_CENTER,
-                "思源黑体",
+                default_font_disp,
                 egui::FontId::proportional(12.0),
                 crate::theme::palette().text,
             );
@@ -2586,12 +2754,12 @@ fn font_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
         // UI-24.2：输入框在 UIA 里要有名字，否则读屏只念「编辑 思源黑体」
         if rc.a11y {
             let _ = ui.ctx().accesskit_node_builder(fid, |node| {
-                node.set_label("字体".to_string());
+                node.set_label(crate::i18n::pick("字体", "Font").to_string());
             });
         }
         let ar = ui.interact(arrow_rect, egui::Id::new("font_arrow"), Sense::click());
         if rc.a11y {
-            ui_kit::a11y_name(&ar, "字体 下拉", true, None);
+            ui_kit::a11y_name(&ar, crate::i18n::pick("字体 下拉", "Font dropdown"), true, None);
         }
         arrow_pos = egui::pos2(crect.left(), crect.bottom());
         let c = arrow_rect.center();
@@ -2626,7 +2794,11 @@ fn font_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             for name in sheetcore::style::FONT_CHOICES {
-                                let label = if name.is_empty() { "默认（思源黑体）" } else { *name };
+                                let label = if name.is_empty() {
+                                    crate::i18n::pick("默认（思源黑体）", "Default (Source Han Sans)")
+                                } else {
+                                    *name
+                                };
                                 let preview = egui::RichText::new(label);
                                 let preview = match sheetcore::style::font_class(name) {
                                     sheetcore::style::FontClass::Serif => preview
@@ -2717,17 +2889,20 @@ fn size_combo(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, wid
                 .frame(false),
         );
         if sr.hovered() || sr.contains_pointer() {
-            sr = sr.on_hover_text("字号（磅），回车应用");
+            sr = sr.on_hover_text(crate::i18n::pick(
+                "字号（磅），回车应用",
+                "Font size (pt), press Enter to apply",
+            ));
         }
         lost = sr.lost_focus();
         if rc.a11y {
             let _ = ui.ctx().accesskit_node_builder(sid, |node| {
-                node.set_label("字号".to_string());
+                node.set_label(crate::i18n::pick("字号", "Font Size").to_string());
             });
         }
         let ar = ui.interact(arrow_rect, egui::Id::new("size_arrow"), Sense::click());
         if rc.a11y {
-            ui_kit::a11y_name(&ar, "字号 下拉", true, None);
+            ui_kit::a11y_name(&ar, crate::i18n::pick("字号 下拉", "Font size dropdown"), true, None);
         }
         arrow_pos = egui::pos2(crect.left(), crect.bottom());
         let c = arrow_rect.center();
@@ -2817,7 +2992,7 @@ fn slider(
                 ("ribbon_slider", &c.id),
                 &mut z,
                 c.width.unwrap_or(104.0),
-                "视图缩放百分比",
+                crate::i18n::pick("视图缩放百分比", "Zoom percentage"),
             )
         })
         .inner;
@@ -2851,9 +3026,10 @@ fn gallery(
             egui::pos2(area.left() + i as f32 * tw + 1.0, area.top() + 1.0),
             Vec2::new(tw - 2.0, 63.0),
         );
+        let it_lbl = crate::i18n::tr_ribbon_label(&it.id, &it.label, false);
         let resp = ui.interact(r, ui.id().with(("gal", &c.id, i)), Sense::click());
         if rc.a11y {
-            ui_kit::a11y_name(&resp, &it.label, enabled, None);
+            ui_kit::a11y_name(&resp, it_lbl, enabled, None);
         }
         let pal = crate::theme::palette();
         let (bg, fg, bold) = style_preview(&it.id);
@@ -2895,7 +3071,7 @@ fn gallery(
         ui.painter().text(
             cap_rect.center(),
             Align2::CENTER_CENTER,
-            &it.label,
+            it_lbl,
             FontId::proportional(11.0),
             pal.text,
         );
@@ -2908,14 +3084,19 @@ fn gallery(
     if rc.a11y {
         let tip_buf;
         let base: &str = if let Some(l) = c.label.as_deref().filter(|s| !s.is_empty()) {
-            l
+            crate::i18n::tr_ribbon_label(&c.id, l, false)
         } else if let Some(t) = st.tip.as_deref().filter(|s| !s.is_empty()) {
-            t
+            crate::i18n::tr_ribbon_tip(t)
         } else {
             tip_buf = tip_of(c);
             if tip_buf.is_empty() { &c.id } else { &tip_buf }
         };
-        ui_kit::a11y_name(&ar, &format!("{base} 展开"), enabled, None);
+        let expand_lbl = if crate::i18n::is_en() {
+            format!("{base} expand")
+        } else {
+            format!("{base} 展开")
+        };
+        ui_kit::a11y_name(&ar, &expand_lbl, enabled, None);
     }
     if ar.hovered() {
         ui.painter().rect_filled(arrow_rect, 2.0, ui.visuals().widgets.hovered.weak_bg_fill);
@@ -3017,19 +3198,20 @@ fn gallery_compact(
     if !st.visible {
         return;
     }
-    let full_label: &str = c
+    let raw_label: &str = c
         .label
         .as_deref()
         .or(st.label.as_deref())
         .filter(|l| !l.is_empty())
         .unwrap_or("单元格样式");
-    let vis_label: &str = full_label;
+    let full_label = crate::i18n::tr_ribbon_label(&c.id, raw_label, false);
+    let vis_label = crate::i18n::tr_ribbon_label(&c.id, raw_label, rc.mid);
     let enabled = on_enabled(c, &st);
     let ic = c.image.as_deref().and_then(icon_of).unwrap_or(Icon::CellStyle);
     let r = ui
         .add_enabled_ui(enabled, |ui| {
-            let galley = layout_text(ui, vis_label, 12.0);
-            let w = (galley.size().x + 14.0).max(62.0);
+            let galley = layout_big_text(ui, vis_label);
+            let w = (galley.size().x + 14.0).max(58.0);
             let resp = ui_kit::big_sized_menu_galley(ui, ic, Some(galley), Vec2::new(w, 76.0));
             attach_lazy_tip(resp, st.tip.as_deref(), c)
         })

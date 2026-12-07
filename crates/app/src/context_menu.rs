@@ -89,20 +89,20 @@ fn paste_strip(ui: &mut egui::Ui, rect: Rect, enabled: bool) -> Option<CtxAct> {
     use ui_icons::Icon;
     let pal = theme::palette();
     let tools = [
-        (CtxAct::Paste, Icon::Paste, "全部粘贴"),
+        (CtxAct::Paste, Icon::Paste, crate::i18n::pick("全部粘贴", "Paste")),
         (
             CtxAct::PasteValues,
             Icon::PasteValues123,
-            "仅粘贴数值 (123)",
+            crate::i18n::pick("仅粘贴数值 (123)", "Paste Values (123)"),
         ),
-        (CtxAct::PasteFormulas, Icon::Fx, "仅粘贴公式"),
+        (CtxAct::PasteFormulas, Icon::Fx, crate::i18n::pick("仅粘贴公式", "Formulas Only")),
         (
             CtxAct::PasteTranspose,
             Icon::Transpose,
-            "转置粘贴 (行列互换)",
+            crate::i18n::pick("转置粘贴 (行列互换)", "Transpose"),
         ),
-        (CtxAct::PasteFormats, Icon::Brush, "仅粘贴格式"),
-        (CtxAct::PasteAsPicture, Icon::PastePic, "粘贴为图片"),
+        (CtxAct::PasteFormats, Icon::Brush, crate::i18n::pick("仅粘贴格式", "Formatting Only")),
+        (CtxAct::PasteAsPicture, Icon::PastePic, crate::i18n::pick("粘贴为图片", "Paste as Picture")),
     ];
     let header_color = if enabled {
         pal.text_weak
@@ -112,7 +112,7 @@ fn paste_strip(ui: &mut egui::Ui, rect: Rect, enabled: bool) -> Option<CtxAct> {
     ui.painter().text(
         Pos2::new(rect.left() + 10.0, rect.top() + 9.0),
         Align2::LEFT_CENTER,
-        "粘贴选项",
+        crate::i18n::pick("粘贴选项", "Paste Options"),
         FontId::proportional(11.0),
         header_color,
     );
@@ -402,7 +402,12 @@ impl MenuPanel<'_> {
                     });
                     let _ = ui.ctx().accesskit_node_builder(arrow_resp.id, |node| {
                         node.set_role(egui::accesskit::Role::MenuItem);
-                        node.set_label(format!("{} 选项", row.label));
+                        let opt_lbl = if crate::i18n::is_en() {
+                            format!("{} options", row.label)
+                        } else {
+                            format!("{} 选项", row.label)
+                        };
+                        node.set_label(opt_lbl);
                         node.set_has_popup(egui::accesskit::HasPopup::Menu);
                         if !row.enabled {
                             node.set_disabled();

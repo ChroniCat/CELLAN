@@ -2483,34 +2483,39 @@ impl SheetApp {
     pub(crate) fn draw_audit_status_pill(&mut self, ui: &mut egui::Ui) {
         let pal = crate::theme::palette();
         let pending_upgrade = self.doc.audit.audit_state.pending_upgrade_strict;
+        let en = crate::i18n::is_en();
         let (label, fg, bg, normal, show_warn_icon, tip) =
             if let Some(ver) = self.doc.audit.audit_state.verification.as_ref() {
                 match ver.severity {
                     AuditSeverity::Verified => {
                         let lbl = if pending_upgrade {
-                            format!("待升严格 #{}", ver.head_seq)
+                            if en { format!("Pending Strict #{}", ver.head_seq) } else { format!("待升严格 #{}", ver.head_seq) }
                         } else if ver.strict_tamper_alert {
-                            format!("严格防篡改 #{}", ver.head_seq)
+                            if en { format!("Strict Audit #{}", ver.head_seq) } else { format!("严格防篡改 #{}", ver.head_seq) }
+                        } else if en {
+                            format!("Audit #{}", ver.head_seq)
                         } else {
                             format!("审计记录 #{}", ver.head_seq)
                         };
                         let mode_desc = if ver.strict_tamper_alert {
-                            "严格防篡改审计链完整"
+                            crate::i18n::pick("严格防篡改审计链完整", "Strict tamper-evident audit chain verified")
                         } else {
-                            "编辑审计记录完整（兼容 WPS/Excel）"
+                            crate::i18n::pick("编辑审计记录完整（兼容 WPS/Excel）", "Edit audit chain verified (WPS/Excel compatible)")
                         };
-                        (
-                            lbl,
-                            pal.accent,
-                            pal.accent_tint,
-                            true,
-                            false,
+                        let tip = if en {
+                            format!(
+                                "{mode_desc} ({} rev, {:.1} KB) · Click to inspect",
+                                ver.head_seq,
+                                ver.embedded_bytes as f64 / 1024.0
+                            )
+                        } else {
                             format!(
                                 "{mode_desc}（共 {} 版，{:.1} KB）· 点击查看记录",
                                 ver.head_seq,
                                 ver.embedded_bytes as f64 / 1024.0
-                            ),
-                        )
+                            )
+                        };
+                        (lbl, pal.accent, pal.accent_tint, true, false, tip)
                     }
                     AuditSeverity::Warning if ver.is_external_or_info_only() => {
                         let is_stripped = ver
@@ -2519,83 +2524,111 @@ impl SheetApp {
                             .any(|i| i.kind == AuditIssueKind::AuditStripped);
                         if ver.has_external_gap() {
                             (
-                                format!("外部已改 #{}", ver.head_seq),
+                                if en { format!("External Edit #{}", ver.head_seq) } else { format!("外部已改 #{}", ver.head_seq) },
                                 pal.text_weak,
                                 pal.hover,
                                 true,
                                 false,
-                                "检测到 WPS/Excel 等外部软件修改过文件（普通审计模式不触发红警）；在 CELLAN 保存后将自动衔接记录 · 点击查看".to_string(),
+                                crate::i18n::pick(
+                                    "检测到 WPS/Excel 等外部软件修改过文件（普通审计模式不触发红警）；在 CELLAN 保存后将自动衔接记录 · 点击查看",
+                                    "Modified externally in WPS/Excel (standard audit mode). Saving in CELLAN will continue the chain · Click to inspect",
+                                )
+                                .to_string(),
                             )
                         } else if is_stripped {
                             (
-                                "审计已清除".to_string(),
+                                crate::i18n::pick("审计已清除", "Audit Cleared").to_string(),
                                 pal.text_weak,
                                 pal.hover,
                                 true,
                                 false,
-                                "外部软件另存时清理了内嵌审计数据 · 点击查看或重新开启".to_string(),
+                                crate::i18n::pick(
+                                    "外部软件另存时清理了内嵌审计数据 · 点击查看或重新开启",
+                                    "Embedded audit log was removed by external software · Click to inspect or re-enable",
+                                )
+                                .to_string(),
                             )
                         } else {
                             let lbl = if pending_upgrade {
-                                format!("待升严格 #{}", ver.head_seq)
+                                if en { format!("Pending Strict #{}", ver.head_seq) } else { format!("待升严格 #{}", ver.head_seq) }
                             } else if ver.strict_tamper_alert {
-                                format!("严格防篡改 #{}", ver.head_seq)
+                                if en { format!("Strict Audit #{}", ver.head_seq) } else { format!("严格防篡改 #{}", ver.head_seq) }
+                            } else if en {
+                                format!("Audit #{}", ver.head_seq)
                             } else {
                                 format!("审计记录 #{}", ver.head_seq)
                             };
-                            (
-                                lbl,
-                                pal.accent,
-                                pal.accent_tint,
-                                true,
-                                false,
+                            let tip = if en {
+                                format!(
+                                    "Audit chain continued ({} rev, {} notes) · Click to inspect",
+                                    ver.head_seq,
+                                    ver.issues.len()
+                                )
+                            } else {
                                 format!(
                                     "审计记录已衔接（共 {} 版，含 {} 项说明）· 点击查看",
                                     ver.head_seq,
                                     ver.issues.len()
-                                ),
-                            )
+                                )
+                            };
+                            (lbl, pal.accent, pal.accent_tint, true, false, tip)
                         }
                     }
                     AuditSeverity::Warning => (
-                        format!("身份变更 #{}", ver.head_seq),
+                        if en { format!("Key Changed #{}", ver.head_seq) } else { format!("身份变更 #{}", ver.head_seq) },
                         pal.warn_fg,
                         pal.warn_bg,
                         false,
                         true,
-                        "检测到作者签名公钥指纹发生变化（请核实是否更换设备）· 点击查看"
-                            .to_string(),
+                        crate::i18n::pick(
+                            "检测到作者签名公钥指纹发生变化（请核实是否更换设备）· 点击查看",
+                            "Author signing key fingerprint changed (verify device change) · Click to inspect",
+                        )
+                        .to_string(),
                     ),
                     AuditSeverity::Tampered => (
-                        "防篡改异常".to_string(),
+                        crate::i18n::pick("防篡改异常", "Tamper Alert").to_string(),
                         pal.err_fg,
                         pal.err_bg,
                         false,
                         true,
-                        format!(
-                            "检测到 {} 项防篡改高危异常 · 立即点击查看",
-                            ver.issues.len()
-                        ),
+                        if en {
+                            format!(
+                                "{} critical tamper alert(s) detected · Click to inspect",
+                                ver.issues.len()
+                            )
+                        } else {
+                            format!(
+                                "检测到 {} 项防篡改高危异常 · 立即点击查看",
+                                ver.issues.len()
+                            )
+                        },
                     ),
                 }
             } else if self.doc.audit.audit_state.auto_enable_active(&self.wb) {
                 let strict = self.doc.audit.audit_state.pending_strict_tamper_alert;
                 (
                     if strict {
-                        "严格审计待保存".to_string()
+                        crate::i18n::pick("严格审计待保存", "Strict Audit Pending").to_string()
                     } else {
-                        "审计待保存".to_string()
+                        crate::i18n::pick("审计待保存", "Audit Pending").to_string()
                     },
                     pal.accent,
                     pal.accent_tint,
                     true,
                     false,
                     if strict {
-                        "已开启严格防篡改审计：按 Ctrl+S 保存 .xlsx 后生成签名链 · 点击查看"
-                            .to_string()
+                        crate::i18n::pick(
+                            "已开启严格防篡改审计：按 Ctrl+S 保存 .xlsx 后生成签名链 · 点击查看",
+                            "Strict tamper-evident audit enabled: press Ctrl+S to sign .xlsx chain · Click to inspect",
+                        )
+                        .to_string()
                     } else {
-                        "已开启编辑审计记录（兼容 WPS/Excel）：按 Ctrl+S 保存 .xlsx 后生成签名链 · 点击查看"
-                            .to_string()
+                        crate::i18n::pick(
+                            "已开启编辑审计记录（兼容 WPS/Excel）：按 Ctrl+S 保存 .xlsx 后生成签名链 · 点击查看",
+                            "Edit audit enabled (WPS/Excel compatible): press Ctrl+S to sign .xlsx chain · Click to inspect",
+                        )
+                        .to_string()
                     },
                 )
             } else {
