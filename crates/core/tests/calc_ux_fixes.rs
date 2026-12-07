@@ -253,6 +253,20 @@ fn hidden_defined_names_and_solver_names_roundtrip_fresh_and_patched() {
     assert!(moved.is_name_hidden("InternalFlag", Some(0)));
     assert!(!moved.is_name_hidden("InternalFlag", Some(1)));
 
+    // Deleting sheet 1 and undoing deletion must restore non-solver local hidden_names
+    let mut del_wb = sheetcore::xlsx::load(&path).unwrap();
+    let mut undo = sheetcore::undo::UndoStack::default();
+    assert!(undo.delete_sheet(&mut del_wb, 1, (0, 0, 0)));
+    assert!(!del_wb.is_name_hidden("InternalFlag", Some(1)));
+    assert!(undo.undo_workbook(&mut del_wb, |_, _, _, _| true).is_some());
+    assert!(
+        del_wb.is_name_hidden("InternalFlag", Some(1)),
+        "undoing sheet deletion must restore local hidden_names"
+    );
+    sheetcore::xlsx::save(&path, &del_wb).unwrap();
+    let xml3 = read_zip_part(&path, "xl/workbook.xml");
+    assert!(xml3.contains(r#"name="InternalFlag" localSheetId="1" hidden="1""#), "{xml3}");
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -275,6 +289,18 @@ fn consolidate_parses_external_refs_and_combines_cross_workbook_sheets() {
     assert_eq!(rel.file, Some(PathBuf::from("Feb.xlsx")));
     assert_eq!(rel.sheet.as_deref(), Some("Sheet1"));
     assert_eq!(rel.range, "A1:B5");
+
+    // Parent directory containing brackets must still split the final [book.xlsx] segment
+    let bracketed_dir =
+        parse_source_ref(r"'F:\[2026财年]\Archive\[Q1.xlsx]Sheet1'!A1:B10").unwrap();
+    assert_eq!(
+        bracketed_dir,
+        ParsedSourceRef {
+            file: Some(PathBuf::from(r"F:\[2026财年]\Archive\Q1.xlsx")),
+            sheet: Some("Sheet1".into()),
+            range: "A1:B10".into(),
+        }
+    );
 
     let local = parse_source_ref("'一月 销量'!A1:C4").unwrap();
     assert_eq!(local.file, None);

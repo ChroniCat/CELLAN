@@ -1038,7 +1038,7 @@ impl DocumentTasks {
             snapshot.calc_pending = true;
         }
         let structure = self.structural_recalc.as_ref()
-            .filter(|s| recalc && !self.checking_open_formulas && self.needs_full && Some(s.generation) == generation).cloned();
+            .filter(|s| recalc && !self.checking_open_formulas && self.needs_full && !path_changed_with_env && Some(s.generation) == generation).cloned();
         let incremental = deps.filter(|_| recalc && use_graph && !snapshot.precision_as_displayed)
             .map(|graph| (graph, self.dirty_recalc_seeds.iter().copied().collect::<Vec<_>>()));
         let audit_ctx = self.next_audit_ctx.take();
@@ -2308,6 +2308,38 @@ mod partial_calc_tests {
             reloaded2.sheets[0].value(0, 0).display().ends_with("[budget_v2.xlsx]预算"),
             "saved v2 cache got {}",
             reloaded2.sheets[0].value(0, 0).display()
+        );
+
+        // Save As while a pending structural_recalc exists must bypass structural fast-path
+        // and still refresh CELL("filename") against the new target path.
+        let third = env.path("budget_v3.xlsx");
+        tasks.needs_full = true;
+        tasks.structural_recalc = Some(StructuralCalculation {
+            generation: 7,
+            sheet: 0,
+            op: sheetcore::structural::Structural::InsertRows { at: 5, n: 1 },
+            complex: false,
+            graph: std::sync::Arc::default(),
+        });
+        tasks.start_save_checked(&mut wb, third.clone(), None, Some(7), None, |_| None);
+        let (saved_path3, applied3) = loop {
+            if let Some(res) = tasks.poll_save(&mut wb) {
+                break res.unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(saved_path3, third);
+        assert!(applied3);
+        assert!(
+            wb.sheets[0].value(0, 0).display().ends_with("[budget_v3.xlsx]预算"),
+            "Save As with pending structural_recalc got {}",
+            wb.sheets[0].value(0, 0).display()
+        );
+        let reloaded3 = sheetcore::xlsx::load(&third).unwrap();
+        assert!(
+            reloaded3.sheets[0].value(0, 0).display().ends_with("[budget_v3.xlsx]预算"),
+            "saved v3 cache got {}",
+            reloaded3.sheets[0].value(0, 0).display()
         );
     }
 }

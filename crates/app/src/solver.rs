@@ -1266,9 +1266,7 @@ impl SheetApp {
             if let Some(sol) = d.preview.take() {
                 match self.apply_solver_answer(&sol, d.revision, &d.source_revisions) {
                     Ok(()) => {
-                        if self.net.is_some() {
-                            self.save_solver_model(self.sheet_idx, &d.model);
-                        }
+                        self.save_solver_model(self.sheet_idx, &d.model);
                         if d.answer_report {
                             match self.create_solver_answer_report(&sol) {
                                 Ok(report_name) => {
@@ -1291,9 +1289,6 @@ impl SheetApp {
             if !self.finish_pending_edit() {
                 d.message = "请先完成当前单元格编辑".into();
             } else {
-                if self.net.is_none() {
-                    self.save_solver_model(self.sheet_idx, &d.model);
-                }
                 d.revision = (self.doc_uid, self.doc_gen, self.wb.sheet(self.sheet_idx).identity);
                 d.source_revisions = sheet_revisions(&self.wb);
                 let wb = self.wb.clone();
@@ -1452,7 +1447,7 @@ mod tests {
 
     #[test]
     fn solver_answer_report_generates_structured_sheet_with_slack_and_undo() {
-        let _env = crate::test_env::TestEnv::new("solver-answer-report");
+        let env = crate::test_env::TestEnv::new("solver-answer-report");
         let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
         app.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(1.0), formula: None });
         app.wb.sheet_mut(0).set(0, 1, Cell { value: Value::Number(1.0), formula: None });
@@ -1461,6 +1456,10 @@ mod tests {
         app.wb.sheet_mut(0).set(0, 2, Cell { value: Value::Empty, formula: Some("=SUMPRODUCT(A1:B1,A2:B2)".into()) });
         app.wb.sheet_mut(0).set(1, 2, Cell { value: Value::Empty, formula: Some("=SUM(A1:B1)".into()) });
         sheetcore::formula::recalc_all(&mut app.wb);
+        // Save once so appending Answer Report exercises existing-workbook (non-fresh) layout patching
+        let base_path = env.path("existing_solver.xlsx");
+        sheetcore::xlsx::save(&base_path, &app.wb).unwrap();
+        app.wb = sheetcore::xlsx::load(&base_path).unwrap();
 
         let m = Model {
             target: "C1".into(),
@@ -1482,6 +1481,7 @@ mod tests {
         assert_eq!(report_name, "答案报告 1");
         assert_eq!(app.wb.sheets.len(), 2);
         let rsh = &app.wb.sheets[1];
+        assert!(rsh.layout_dirty, "Answer Report sheet must mark layout_dirty for non-fresh save");
         assert_eq!(rsh.value(0, 0).display(), "规划求解答案报告");
         assert_eq!(rsh.value(4, 0).display(), "C1");
         assert_eq!(rsh.value(4, 2).display(), "7");
@@ -1497,6 +1497,16 @@ mod tests {
         assert_eq!(rsh.value(14, 3).display(), "紧约束");
         assert_eq!(rsh.value(15, 3).display(), "非紧约束");
         assert_eq!(rsh.value(15, 4).display(), "7");
+
+        // Saving over existing workbook must preserve Answer Report custom column widths
+        sheetcore::xlsx::save(&base_path, &app.wb).unwrap();
+        let reloaded = sheetcore::xlsx::load(&base_path).unwrap();
+        assert_eq!(reloaded.sheets.len(), 2);
+        assert!(
+            (reloaded.sheets[1].cols.size(2) - 170.0).abs() < 2.0,
+            "expected col 2 width ~170px, got {}",
+            reloaded.sheets[1].cols.size(2)
+        );
 
         // Undo removes the generated report sheet cleanly
         assert!(app.apply_undo(false));

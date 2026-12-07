@@ -104,28 +104,30 @@ pub fn parse_source_ref(line: &str) -> Result<ParsedSourceRef, String> {
     } else {
         lhs.to_string()
     };
-    if let (Some(open), Some(close)) = (unquoted.find('['), unquoted.rfind(']'))
-        && open < close
+    if let Some(close) = unquoted.rfind(']')
+        && let Some(open) = unquoted[..close].rfind('[')
     {
         let dir = &unquoted[..open];
         let book = &unquoted[open + 1..close];
         let sheet = unquoted[close + 1..].trim();
-        if book.is_empty() {
-            return Err(format!("引用「{trimmed}」缺少外部工作簿文件名"));
+        if !book.contains(['\\', '/']) {
+            if book.is_empty() {
+                return Err(format!("引用「{trimmed}」缺少外部工作簿文件名"));
+            }
+            if sheet.is_empty() {
+                return Err(format!("引用「{trimmed}」缺少外部工作表名称"));
+            }
+            let file = if dir.is_empty() {
+                PathBuf::from(book)
+            } else {
+                Path::new(dir).join(book)
+            };
+            return Ok(ParsedSourceRef {
+                file: Some(file),
+                sheet: Some(sheet.to_string()),
+                range,
+            });
         }
-        if sheet.is_empty() {
-            return Err(format!("引用「{trimmed}」缺少外部工作表名称"));
-        }
-        let file = if dir.is_empty() {
-            PathBuf::from(book)
-        } else {
-            Path::new(dir).join(book)
-        };
-        return Ok(ParsedSourceRef {
-            file: Some(file),
-            sheet: Some(sheet.to_string()),
-            range,
-        });
     }
     if unquoted.is_empty() {
         return Err(format!("引用「{trimmed}」缺少工作表名称"));

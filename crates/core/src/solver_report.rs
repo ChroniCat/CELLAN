@@ -160,5 +160,6 @@ pub fn build_answer_report_sheet(
     for (c, w) in [(0u32, 120.0_f32), (1, 130.0), (2, 170.0), (3, 130.0), (4, 100.0)] {
         sh.cols.set(c, w);
     }
+    sh.layout_dirty = true;
     sh
 }
