@@ -64,24 +64,25 @@ pub(crate) enum SpecialTarget {
 
 impl SpecialTarget {
     pub(crate) fn label(self) -> &'static str {
+        let tr = crate::i18n::pick;
         match self {
-            SpecialTarget::Formulas => "公式",
-            SpecialTarget::Constants => "常量",
-            SpecialTarget::Blanks => "空值",
-            SpecialTarget::Errors => "错误值",
-            SpecialTarget::MergedCells => "合并单元格",
-            SpecialTarget::Comments => "批注",
-            SpecialTarget::CondFormats => "条件格式",
-            SpecialTarget::DataValidation => "数据验证",
-            SpecialTarget::VisibleCells => "可见单元格",
-            SpecialTarget::CurrentRegion => "当前区域",
-            SpecialTarget::RowDifferences => "行内容差异单元格",
-            SpecialTarget::ColDifferences => "列内容差异单元格",
-            SpecialTarget::Precedents => "引用单元格",
-            SpecialTarget::Dependents => "从属单元格",
-            SpecialTarget::LastCell => "最后一个单元格",
-            SpecialTarget::CurrentArray => "当前数组",
-            SpecialTarget::Objects => "对象",
+            SpecialTarget::Formulas => tr("公式", "Formulas"),
+            SpecialTarget::Constants => tr("常量", "Constants"),
+            SpecialTarget::Blanks => tr("空值", "Blanks"),
+            SpecialTarget::Errors => tr("错误值", "Errors"),
+            SpecialTarget::MergedCells => tr("合并单元格", "Merged cells"),
+            SpecialTarget::Comments => tr("批注", "Comments"),
+            SpecialTarget::CondFormats => tr("条件格式", "Conditional formats"),
+            SpecialTarget::DataValidation => tr("数据验证", "Data validation"),
+            SpecialTarget::VisibleCells => tr("可见单元格", "Visible cells only"),
+            SpecialTarget::CurrentRegion => tr("当前区域", "Current region"),
+            SpecialTarget::RowDifferences => tr("行内容差异单元格", "Row differences"),
+            SpecialTarget::ColDifferences => tr("列内容差异单元格", "Column differences"),
+            SpecialTarget::Precedents => tr("引用单元格", "Precedents"),
+            SpecialTarget::Dependents => tr("从属单元格", "Dependents"),
+            SpecialTarget::LastCell => tr("最后一个单元格", "Last cell"),
+            SpecialTarget::CurrentArray => tr("当前数组", "Current array"),
+            SpecialTarget::Objects => tr("对象", "Objects"),
         }
     }
 }
@@ -204,34 +205,35 @@ impl CfRuleOp {
         CfRuleOp::IconSet,
     ];
     pub(crate) fn title(self) -> &'static str {
+        let tr = crate::i18n::pick;
         match self {
-            CfRuleOp::Greater => "大于",
-            CfRuleOp::Less => "小于",
-            CfRuleOp::GreaterEq => "大于等于",
-            CfRuleOp::LessEq => "小于等于",
-            CfRuleOp::Between => "介于",
-            CfRuleOp::NotBetween => "不介于",
-            CfRuleOp::Equal => "等于",
-            CfRuleOp::NotEqual => "不等于",
-            CfRuleOp::TextContains => "文本包含",
-            CfRuleOp::TextNotContains => "文本不包含",
-            CfRuleOp::TextBeginsWith => "文本开头为",
-            CfRuleOp::TextEndsWith => "文本结尾为",
-            CfRuleOp::TimePeriod => "发生日期",
-            CfRuleOp::TopN => "前 N 项 / 前 N%",
-            CfRuleOp::BottomN => "后 N 项 / 后 N%",
-            CfRuleOp::AboveAvg => "高于平均值",
-            CfRuleOp::BelowAvg => "低于平均值",
-            CfRuleOp::Duplicate => "重复值",
-            CfRuleOp::Unique => "唯一值",
-            CfRuleOp::Blanks => "空值",
-            CfRuleOp::NoBlanks => "非空值",
-            CfRuleOp::Errors => "错误值",
-            CfRuleOp::NoErrors => "无错误",
-            CfRuleOp::Formula => "自定义公式",
-            CfRuleOp::DataBar => "数据条（支持负值）",
-            CfRuleOp::ColorScale => "色阶",
-            CfRuleOp::IconSet => "图标集",
+            CfRuleOp::Greater => tr("大于", "Greater Than"),
+            CfRuleOp::Less => tr("小于", "Less Than"),
+            CfRuleOp::GreaterEq => tr("大于等于", "Greater Than or Equal To"),
+            CfRuleOp::LessEq => tr("小于等于", "Less Than or Equal To"),
+            CfRuleOp::Between => tr("介于", "Between"),
+            CfRuleOp::NotBetween => tr("不介于", "Not Between"),
+            CfRuleOp::Equal => tr("等于", "Equal To"),
+            CfRuleOp::NotEqual => tr("不等于", "Not Equal To"),
+            CfRuleOp::TextContains => tr("文本包含", "Text Contains"),
+            CfRuleOp::TextNotContains => tr("文本不包含", "Text Does Not Contain"),
+            CfRuleOp::TextBeginsWith => tr("文本开头为", "Text Begins With"),
+            CfRuleOp::TextEndsWith => tr("文本结尾为", "Text Ends With"),
+            CfRuleOp::TimePeriod => tr("发生日期", "Date Occurring"),
+            CfRuleOp::TopN => tr("前 N 项 / 前 N%", "Top N / Top N%"),
+            CfRuleOp::BottomN => tr("后 N 项 / 后 N%", "Bottom N / Bottom N%"),
+            CfRuleOp::AboveAvg => tr("高于平均值", "Above Average"),
+            CfRuleOp::BelowAvg => tr("低于平均值", "Below Average"),
+            CfRuleOp::Duplicate => tr("重复值", "Duplicate Values"),
+            CfRuleOp::Unique => tr("唯一值", "Unique Values"),
+            CfRuleOp::Blanks => tr("空值", "Blanks"),
+            CfRuleOp::NoBlanks => tr("非空值", "No Blanks"),
+            CfRuleOp::Errors => tr("错误值", "Errors"),
+            CfRuleOp::NoErrors => tr("无错误", "No Errors"),
+            CfRuleOp::Formula => tr("自定义公式", "Custom Formula"),
+            CfRuleOp::DataBar => tr("数据条（支持负值）", "Data Bar (Negative Values)"),
+            CfRuleOp::ColorScale => tr("色阶", "Color Scale"),
+            CfRuleOp::IconSet => tr("图标集", "Icon Set"),
         }
     }
     fn uses_dxf(self) -> bool {
@@ -883,30 +885,50 @@ fn render_sheet_rect_to_rgba(wb: &Workbook, si: usize, rect: (u32, u32, u32, u32
     (px_w, px_h, buf)
 }
 
-/// 将 OOXML 条件格式图标集内部标识映射为用户可读中文名称。
+/// 将 OOXML 条件格式图标集内部标识映射为用户可读名称。
 pub(crate) fn cf_icon_set_label(id: &str) -> &str {
+    let tr = crate::i18n::pick;
     match id {
-        "3TrafficLights1" => "三色交通灯（无边框）",
-        "3TrafficLights2" => "三色交通灯（带边框）",
-        "3Arrows" => "三向彩色箭头",
-        "3ArrowsGray" => "三向灰色箭头",
-        "4Arrows" => "四向彩色箭头",
-        "4ArrowsGray" => "四向灰色箭头",
-        "5Arrows" => "五向彩色箭头",
-        "5ArrowsGray" => "五向灰色箭头",
-        "3Flags" => "三色旗帜",
-        "3Symbols" => "三色圆圈符号",
-        "3Symbols2" => "三色简洁符号",
-        "3Signs" => "三色交通标志",
-        "3Triangles" => "三色三角",
-        "3Stars" => "三星评级",
-        "4Rating" => "四格信号强度",
-        "5Rating" => "五格信号强度",
-        "4RedToBlack" => "四色红到黑圆点",
-        "4TrafficLights" => "四色交通灯",
-        "5Quarters" => "五级饼图进度",
-        "5Boxes" => "五格方块进度",
+        "3TrafficLights1" => tr("三色交通灯（无边框）", "3 Traffic Lights (Unrimmed)"),
+        "3TrafficLights2" => tr("三色交通灯（带边框）", "3 Traffic Lights (Rimmed)"),
+        "3Arrows" => tr("三向彩色箭头", "3 Arrows (Colored)"),
+        "3ArrowsGray" => tr("三向灰色箭头", "3 Arrows (Gray)"),
+        "4Arrows" => tr("四向彩色箭头", "4 Arrows (Colored)"),
+        "4ArrowsGray" => tr("四向灰色箭头", "4 Arrows (Gray)"),
+        "5Arrows" => tr("五向彩色箭头", "5 Arrows (Colored)"),
+        "5ArrowsGray" => tr("五向灰色箭头", "5 Arrows (Gray)"),
+        "3Flags" => tr("三色旗帜", "3 Flags"),
+        "3Symbols" => tr("三色圆圈符号", "3 Symbols (Circled)"),
+        "3Symbols2" => tr("三色简洁符号", "3 Symbols (Uncircled)"),
+        "3Signs" => tr("三色交通标志", "3 Signs"),
+        "3Triangles" => tr("三色三角", "3 Triangles"),
+        "3Stars" => tr("三星评级", "3 Stars"),
+        "4Rating" => tr("四格信号强度", "4 Ratings"),
+        "5Rating" => tr("五格信号强度", "5 Ratings"),
+        "4RedToBlack" => tr("四色红到黑圆点", "4 Red to Black"),
+        "4TrafficLights" => tr("四色交通灯", "4 Traffic Lights"),
+        "5Quarters" => tr("五级饼图进度", "5 Quarters"),
+        "5Boxes" => tr("五格方块进度", "5 Boxes"),
         other => other,
+    }
+}
+
+fn cf_time_period_label(p: sheetcore::cf::TimePeriod) -> &'static str {
+    if !crate::i18n::is_en() {
+        return p.label();
+    }
+    use sheetcore::cf::TimePeriod;
+    match p {
+        TimePeriod::Today => "Today",
+        TimePeriod::Yesterday => "Yesterday",
+        TimePeriod::Tomorrow => "Tomorrow",
+        TimePeriod::Last7Days => "In the Last 7 Days",
+        TimePeriod::ThisWeek => "This Week",
+        TimePeriod::LastWeek => "Last Week",
+        TimePeriod::NextWeek => "Next Week",
+        TimePeriod::ThisMonth => "This Month",
+        TimePeriod::LastMonth => "Last Month",
+        TimePeriod::NextMonth => "Next Month",
     }
 }
 
@@ -948,7 +970,7 @@ impl SheetApp {
         let rect = self.sel_rect();
         let (w, h, rgba) = self.render_range_to_rgba(self.sheet_idx, rect);
         let png = encode_rgba_png(w, h, &rgba);
-        self.set_picture_clipboard(w, h, rgba, png, "选区");
+        self.set_picture_clipboard(w, h, rgba, png, crate::i18n::pick("选区", "selection"));
     }
 
     pub(crate) fn copy_chart_as_picture(&mut self, i: usize) {
@@ -961,8 +983,20 @@ impl SheetApp {
         sheetcore::print::draw_chart_in_bounds(ch, (0., 0., w, h), false, &mut ops);
         match crate::native_print::render_out_to_png_bytes(w, h, 144, &ops)
             .and_then(|png| Ok((image::load_from_memory(&png)?.to_rgba8(), png))) {
-            Ok((img, png)) => self.set_picture_clipboard(img.width(), img.height(), img.into_raw(), png, "图表"),
-            Err(err) => self.status = format!("复制图表图片失败：{err}"),
+            Ok((img, png)) => self.set_picture_clipboard(
+                img.width(),
+                img.height(),
+                img.into_raw(),
+                png,
+                crate::i18n::pick("图表", "chart"),
+            ),
+            Err(err) => {
+                self.status = if crate::i18n::is_en() {
+                    format!("Failed to copy chart as picture: {err}")
+                } else {
+                    format!("复制图表图片失败：{err}")
+                };
+            }
         }
     }
 
@@ -987,13 +1021,21 @@ impl SheetApp {
                 let _ = cb.set_image(img);
             }
         }
-        self.status = format!("已将{label}复制为图片（{w}×{h} px，可直接粘贴到本表或聊天软件）");
+        self.status = if crate::i18n::is_en() {
+            format!("Copied {label} as picture ({w}×{h} px)")
+        } else {
+            format!("已将{label}复制为图片（{w}×{h} px，可直接粘贴到本表或聊天软件）")
+        };
     }
 
     pub(crate) fn copy_values_text_only(&mut self, ctx: &egui::Context) {
         let (r1, c1, r2, c2) = self.sel_rect();
         if (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64 > 200_000 {
-            self.status = "选区太大（超过 20 万格），不复制".into();
+            self.status = crate::i18n::pick(
+                "选区太大（超过 20 万格），不复制",
+                "Selection is too large (over 200,000 cells) to copy",
+            )
+            .into();
             return;
         }
         let sh = self.wb.sheet(self.sheet_idx);
@@ -1044,19 +1086,25 @@ impl SheetApp {
             merges: Vec::new(),
             cut: false,
         });
-        self.status = "已仅复制数值（纯文本）".into();
+        self.status = crate::i18n::pick("已仅复制数值（纯文本）", "Copied values only (plain text)").into();
     }
 
     pub(crate) fn paste_as_picture(&mut self, _ctx: &egui::Context) {
         if self.edit_blocked() {
             return;
         }
+        let en = crate::i18n::is_en();
+        let tr = crate::i18n::pick;
         let mut decoded: Option<(u32, u32, Vec<u8>)> = None;
         if let Some((w, h, png)) = self.clipboard.clip_pic.clone() {
             decoded = Some((w, h, png));
         } else if let Some(clip) = self.internal_clip_for(self.system_paste_text().as_deref(), true) {
             if crate::office_clipboard::delayed::is_full_columns(clip.rect) {
-                self.status = "请先选中要粘贴为图片的数据区域".into();
+                self.status = tr(
+                    "请先选中要粘贴为图片的数据区域",
+                    "Select a data range before pasting as a picture",
+                )
+                .into();
                 return;
             }
             let (w, h, rgba) = self.render_clip_cells_to_rgba(clip);
@@ -1086,11 +1134,15 @@ impl SheetApp {
             }
         }
         let Some((w, h, png)) = decoded else {
-            self.status = "剪贴板里没有可粘贴为图片的内容".into();
+            self.status = tr(
+                "剪贴板里没有可粘贴为图片的内容",
+                "Nothing on the clipboard can be pasted as a picture",
+            )
+            .into();
             return;
         };
         if png.is_empty() || w == 0 || h == 0 {
-            self.status = "图片生成失败".into();
+            self.status = tr("图片生成失败", "Failed to generate picture").into();
             return;
         }
         // 渲染用 2x 缩放，实际锚点按逻辑像素换算成网格跨越行列
@@ -1100,7 +1152,11 @@ impl SheetApp {
         let rows = ((logical_h + 18) / 19).max(2);
         let (r, c) = self.sel;
         let before = self.wb.sheet(self.sheet_idx).pictures.clone();
-        let name = format!("粘贴图片 {}", before.len() + 1);
+        let name = if en {
+            format!("Pasted Picture {}", before.len() + 1)
+        } else {
+            format!("粘贴图片 {}", before.len() + 1)
+        };
         let part = sheetcore::pic_write::memory_part(&png, "png");
         self.wb.sheet_mut(self.sheet_idx).pictures.push(sheetcore::pic::Picture {
             rect: (r, c, r + rows, c + cols),
@@ -1111,9 +1167,13 @@ impl SheetApp {
             name,
             ..Default::default()
         });
-        self.pic_commit("粘贴为图片", before);
+        self.pic_commit(tr("粘贴为图片", "Paste as Picture"), before);
         self.editor.last_paste = None;
-        self.status = format!("已粘贴为图片（{w}×{h} px，可用 Delete 删除或 Ctrl+Z 撤销）");
+        self.status = if en {
+            format!("Pasted as picture ({w}×{h} px; press Delete to remove or Ctrl+Z to undo)")
+        } else {
+            format!("已粘贴为图片（{w}×{h} px，可用 Delete 删除或 Ctrl+Z 撤销）")
+        };
     }
 
     // ========================================================================
@@ -1536,16 +1596,18 @@ impl SheetApp {
             sh.cols.set_many(width_deltas.iter().filter_map(|&(c, _, new)| new.map(|w| (c, w))));
             sh.layout_dirty = true;
         }
+        let en = crate::i18n::is_en();
+        let tr = crate::i18n::pick;
         let label = match mode {
-            PasteMode::Values => "粘贴为数值",
-            PasteMode::ValuesNumFmt => "粘贴值和数字格式",
-            PasteMode::ValuesSourceFmt => "粘贴值和源格式",
-            PasteMode::Formulas => "仅粘贴公式",
-            PasteMode::FormulasNumFmt => "粘贴公式和数字格式",
-            PasteMode::Formats => "仅粘贴格式",
-            PasteMode::NoBorders => "无边框粘贴",
-            PasteMode::ColWidths => "保留源列宽粘贴",
-            _ => "粘贴",
+            PasteMode::Values => tr("粘贴为数值", "Paste Values"),
+            PasteMode::ValuesNumFmt => tr("粘贴值和数字格式", "Paste Values & Number Formatting"),
+            PasteMode::ValuesSourceFmt => tr("粘贴值和源格式", "Paste Values & Source Formatting"),
+            PasteMode::Formulas => tr("仅粘贴公式", "Paste Formulas"),
+            PasteMode::FormulasNumFmt => tr("粘贴公式和数字格式", "Paste Formulas & Number Formatting"),
+            PasteMode::Formats => tr("仅粘贴格式", "Paste Formatting"),
+            PasteMode::NoBorders => tr("无边框粘贴", "Paste Without Borders"),
+            PasteMode::ColWidths => tr("保留源列宽粘贴", "Paste Keeping Source Column Widths"),
+            _ => tr("粘贴", "Paste"),
         };
         if carry_cf {
             self.clipboard.clip_cf.paste(self.wb.sheet_mut(si),c0,tile,size,|i|dst_rows.at(i),false,None);
@@ -1612,19 +1674,29 @@ impl SheetApp {
         }
         self.editor.last_paste = badge;
         self.sel_end = (last_row, c0 + cols - 1);
-        self.status = format!("已{label} {rows} 行 × {cols} 列");
+        self.status = if en {
+            format!("{label}: {rows} rows × {cols} cols")
+        } else {
+            format!("已{label} {rows} 行 × {cols} 列")
+        };
     }
 
     pub(crate) fn paste_link(&mut self) {
         if self.edit_blocked() {
             return;
         }
+        let en = crate::i18n::is_en();
+        let tr = crate::i18n::pick;
         let Some(clip) = self.internal_clip_for(self.system_paste_text().as_deref(), true).cloned() else {
-            self.status = "请先在工作簿内复制单元格区域，再使用「粘贴链接」".into();
+            self.status = tr(
+                "请先在工作簿内复制单元格区域，再使用「粘贴链接」",
+                "Copy a cell range in this workbook before using Paste Link",
+            )
+            .into();
             return;
         };
         let Some(source_sheet) = clip.live_sheet_index(&self.wb) else {
-            self.status = "源工作表已不存在".into();
+            self.status = tr("源工作表已不存在", "Source worksheet no longer exists").into();
             return;
         };
         let (_, sc1, _, sc2) = clip.rect;
@@ -1729,69 +1801,93 @@ impl SheetApp {
             self.recalc_and_broadcast(&touched);
         }
         self.sel_end = (dst_rows.at(total_rows - 1), c0 + total_cols - 1);
-        self.status = format!("已粘贴链接 {total_rows} 行 × {total_cols} 列");
+        self.status = if en {
+            format!("Pasted link: {total_rows} rows × {total_cols} cols")
+        } else {
+            format!("已粘贴链接 {total_rows} 行 × {total_cols} 列")
+        };
     }
 
     pub(crate) fn draw_paste_special_wps(&mut self, ctx: &egui::Context) {
         if !self.dialogs.cell_sheet.paste_special {
             return;
         }
+        let en = crate::i18n::is_en();
+        let tr = crate::i18n::pick;
         let mut open = true;
         let mut apply = false;
         let mut link = false;
         let mut close = false;
-        ui_kit::window(ctx, "选择性粘贴", 420.0).open(&mut open).show(ctx, |ui| {
+        ui_kit::window(
+            ctx,
+            tr("选择性粘贴", "Paste Special"),
+            if en { 470.0_f32 } else { 420.0_f32 },
+        )
+        .open(&mut open)
+        .show(ctx, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new("粘贴").font(ui_kit::bold(ui_kit::T_BODY)));
+            ui.label(RichText::new(tr("粘贴", "Paste")).font(ui_kit::bold(ui_kit::T_BODY)));
             ui.add_space(2.0);
             ui.columns(2, |cols| {
                 for &(v, lbl) in &[
-                    (0u8, "全部"),
-                    (1, "数值"),
-                    (2, "公式"),
-                    (3, "格式"),
-                    (8, "批注"),
+                    (0u8, tr("全部", "All")),
+                    (1, tr("数值", "Values")),
+                    (2, tr("公式", "Formulas")),
+                    (3, tr("格式", "Formats")),
+                    (8, tr("批注", "Comments")),
                 ] {
                     cols[0].radio_value(&mut self.dialogs.cell_sheet.ps_kind, v, lbl);
                 }
                 for &(v, lbl) in &[
-                    (9u8, "数据验证"),
-                    (4, "除边框外全部"),
-                    (5, "列宽"),
-                    (6, "值和数字格式"),
-                    (7, "公式和数字格式"),
+                    (9u8, tr("数据验证", "Validation")),
+                    (4, tr("除边框外全部", "All except borders")),
+                    (5, tr("列宽", "Column widths")),
+                    (6, tr("值和数字格式", "Values and number formats")),
+                    (7, tr("公式和数字格式", "Formulas and number formats")),
                 ] {
                     cols[1].radio_value(&mut self.dialogs.cell_sheet.ps_kind, v, lbl);
                 }
             });
 
             ui.separator();
-            ui.label(RichText::new("运算").font(ui_kit::bold(ui_kit::T_BODY)));
+            ui.label(RichText::new(tr("运算", "Operation")).font(ui_kit::bold(ui_kit::T_BODY)));
             ui.horizontal_wrapped(|ui| {
-                for &(v, lbl) in &[(0u8, "无"), (1, "加"), (2, "减"), (3, "乘"), (4, "除")] {
+                for &(v, lbl) in &[
+                    (0u8, tr("无", "None")),
+                    (1, tr("加", "Add")),
+                    (2, tr("减", "Subtract")),
+                    (3, tr("乘", "Multiply")),
+                    (4, tr("除", "Divide")),
+                ] {
                     ui.radio_value(&mut self.dialogs.cell_sheet.ps_op, v, lbl);
                 }
             });
 
             ui.separator();
             ui.horizontal(|ui| {
-                ui.checkbox(&mut self.dialogs.cell_sheet.ps_skip_blanks, "跳过空单元格");
+                ui.checkbox(
+                    &mut self.dialogs.cell_sheet.ps_skip_blanks,
+                    tr("跳过空单元格", "Skip blanks"),
+                );
                 ui.add_space(16.0);
-                ui.checkbox(&mut self.dialogs.cell_sheet.ps_transpose, "转置（行列互换）");
+                ui.checkbox(
+                    &mut self.dialogs.cell_sheet.ps_transpose,
+                    tr("转置（行列互换）", "Transpose"),
+                );
             });
 
             ui_kit::footer_split(
                 ui,
                 |ui| {
-                    if ui_kit::secondary_button(ui, "粘贴链接").clicked() {
+                    if ui_kit::secondary_button(ui, tr("粘贴链接", "Paste Link")).clicked() {
                         link = true;
                     }
                 },
                 |ui| {
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
+                    if ui_kit::secondary_button(ui, tr("取消", "Cancel")).clicked() {
                         close = true;
                     }
-                    if ui_kit::primary_button(ui, "确定").clicked() {
+                    if ui_kit::primary_button(ui, tr("确定", "OK")).clicked() {
                         apply = true;
                     }
                 },
@@ -2352,7 +2448,11 @@ impl SheetApp {
                 step: "1".into(),
                 stop: String::new(),
             });
-            self.status = "当前仅选中一格：请输入终止值或先框选要填充的区域".into();
+            self.status = crate::i18n::pick(
+                "当前仅选中一格：请输入终止值或先框选要填充的区域",
+                "Only one cell is selected: enter a Stop value or select the target range first",
+            )
+            .into();
             return;
         }
         let by_row = c2 - c1 > r2 - r1;
@@ -2518,11 +2618,19 @@ impl SheetApp {
         }
         let area = (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64;
         if area > 200_000 {
-            self.status = "序列填充区域超过 20 万格，请缩小选区或指定终止值".into();
+            self.status = crate::i18n::pick(
+                "序列填充区域超过 20 万格，请缩小选区或指定终止值",
+                "Fill Series range exceeds 200,000 cells; shrink selection or set a Stop value",
+            )
+            .into();
             return;
         }
         if self.rect_overlaps_any_pivot(self.sheet_idx, (r1, c1, r2, c2)) {
-            self.status = "不能在数据透视表区域内填充序列".into();
+            self.status = crate::i18n::pick(
+                "不能在数据透视表区域内填充序列",
+                "Cannot fill a series inside a PivotTable range",
+            )
+            .into();
             return;
         }
 
@@ -2680,7 +2788,11 @@ impl SheetApp {
             }
             std::thread::spawn(move || drop(before_sheet));
             self.sel_end = (r2, c2);
-            self.status = format!("已完成序列填充（{written} 格）");
+            self.status = if crate::i18n::is_en() {
+                format!("Filled series ({written} cells)")
+            } else {
+                format!("已完成序列填充（{written} 格）")
+            };
             return;
         }
 
@@ -2781,50 +2893,71 @@ impl SheetApp {
         self.sel_end = (r2, c2);
         self.wb.dirty = true;
         self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.status = format!("已完成序列填充（{} 格）", touched.len());
+        self.status = if crate::i18n::is_en() {
+            format!("Filled series ({} cells)", touched.len())
+        } else {
+            format!("已完成序列填充（{} 格）", touched.len())
+        };
     }
 
     pub(crate) fn draw_fill_series_dlg(&mut self, ctx: &egui::Context) {
         let Some(mut st) = self.dialogs.cell_sheet.fill_series_dlg.take() else { return };
+        let en = crate::i18n::is_en();
+        let tr = crate::i18n::pick;
         let mut open = true;
         let mut apply = false;
         let mut close = false;
-        ui_kit::window(ctx, "序列", 370.0).open(&mut open).show(ctx, |ui| {
+        ui_kit::window(
+            ctx,
+            tr("序列", "Series"),
+            if en { 420.0_f32 } else { 370.0_f32 },
+        )
+        .open(&mut open)
+        .show(ctx, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("序列产生在").font(ui_kit::bold(ui_kit::T_BODY)));
-                    ui.radio_value(&mut st.by_row, true, "行 (R)");
-                    ui.radio_value(&mut st.by_row, false, "列 (C)");
+                    ui.label(RichText::new(tr("序列产生在", "Series in")).font(ui_kit::bold(ui_kit::T_BODY)));
+                    ui.radio_value(&mut st.by_row, true, tr("行 (R)", "Rows"));
+                    ui.radio_value(&mut st.by_row, false, tr("列 (C)", "Columns"));
                 });
                 ui.add_space(18.0);
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("类型").font(ui_kit::bold(ui_kit::T_BODY)));
-                    ui.radio_value(&mut st.kind, 0, "等差序列");
-                    ui.radio_value(&mut st.kind, 1, "等比序列");
-                    ui.radio_value(&mut st.kind, 2, "日期");
+                    ui.label(RichText::new(tr("类型", "Type")).font(ui_kit::bold(ui_kit::T_BODY)));
+                    ui.radio_value(&mut st.kind, 0, tr("等差序列", "Linear"));
+                    ui.radio_value(&mut st.kind, 1, tr("等比序列", "Growth"));
+                    ui.radio_value(&mut st.kind, 2, tr("日期", "Date"));
                 });
                 ui.add_space(18.0);
                 ui.add_enabled_ui(st.kind == 2, |ui| {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("日期单位").font(ui_kit::bold(ui_kit::T_BODY)));
-                        ui.radio_value(&mut st.date_unit, 0, "日");
-                        ui.radio_value(&mut st.date_unit, 1, "工作日");
-                        ui.radio_value(&mut st.date_unit, 2, "月");
-                        ui.radio_value(&mut st.date_unit, 3, "年");
+                        ui.label(RichText::new(tr("日期单位", "Date unit")).font(ui_kit::bold(ui_kit::T_BODY)));
+                        ui.radio_value(&mut st.date_unit, 0, tr("日", "Day"));
+                        ui.radio_value(&mut st.date_unit, 1, tr("工作日", "Weekday"));
+                        ui.radio_value(&mut st.date_unit, 2, tr("月", "Month"));
+                        ui.radio_value(&mut st.date_unit, 3, tr("年", "Year"));
                     });
                 });
             });
             ui.separator();
             ui.horizontal(|ui| {
-                ui.label("步长值:");
+                ui.label(tr("步长值:", "Step value:"));
                 let step_resp = ui.add(egui::TextEdit::singleline(&mut st.step).desired_width(80.0));
                 ui_kit::autofocus(ui, &step_resp);
                 ui.add_space(12.0);
-                ui.label("终止值:");
-                ui.add(egui::TextEdit::singleline(&mut st.stop).desired_width(90.0).hint_text("可选"));
+                ui.label(tr("终止值:", "Stop value:"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut st.stop)
+                        .desired_width(90.0)
+                        .hint_text(tr("可选", "Optional")),
+                );
             });
-            let (ok, canc) = ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+            let (ok, canc) = ui_kit::footer_ok_cancel(
+                ui,
+                tr("确定", "OK"),
+                true,
+                tr("取消", "Cancel"),
+            );
             if ok {
                 apply = true;
             }
@@ -2924,6 +3057,8 @@ impl SheetApp {
     ) {
         self.commit_edit(None);
         self.interaction.nav_rect = None;
+        let en = crate::i18n::is_en();
+        let tr = crate::i18n::pick;
         let si = self.sheet_idx;
         // 特殊快捷目标：直接求目标区域/对象，无需逐格扫描
         match target {
@@ -2934,7 +3069,11 @@ impl SheetApp {
                 self.sel_end = (r2, c2);
                 self.doc.view.extra_sel.clear();
                 self.ensure_visible();
-                self.status = format!("已选中当前区域 {}:{}", cell_name(r1, c1), cell_name(r2, c2));
+                self.status = if en {
+                    format!("Selected current region {}:{}", cell_name(r1, c1), cell_name(r2, c2))
+                } else {
+                    format!("已选中当前区域 {}:{}", cell_name(r1, c1), cell_name(r2, c2))
+                };
                 return;
             }
             SpecialTarget::LastCell => {
@@ -2953,7 +3092,11 @@ impl SheetApp {
                 self.sel_end = (mr, mc);
                 self.doc.view.extra_sel.clear();
                 self.ensure_visible();
-                self.status = format!("已定位到最后一个单元格 {}", cell_name(mr, mc));
+                self.status = if en {
+                    format!("Moved to last cell {}", cell_name(mr, mc))
+                } else {
+                    format!("已定位到最后一个单元格 {}", cell_name(mr, mc))
+                };
                 return;
             }
             SpecialTarget::CurrentArray => {
@@ -2979,9 +3122,17 @@ impl SheetApp {
                     self.sel_end = (r2, c2);
                     self.doc.view.extra_sel.clear();
                     self.ensure_visible();
-                    self.status = format!("已选中当前数组 {}:{}", cell_name(r1, c1), cell_name(r2, c2));
+                    self.status = if en {
+                        format!("Selected current array {}:{}", cell_name(r1, c1), cell_name(r2, c2))
+                    } else {
+                        format!("已选中当前数组 {}:{}", cell_name(r1, c1), cell_name(r2, c2))
+                    };
                 } else {
-                    self.status = "当前单元格不属于任何数组或溢出区域".into();
+                    self.status = tr(
+                        "当前单元格不属于任何数组或溢出区域",
+                        "Active cell is not part of an array or spill range",
+                    )
+                    .into();
                 }
                 return;
             }
@@ -2992,7 +3143,7 @@ impl SheetApp {
                 };
                 let total = np + nt + nc;
                 if total == 0 {
-                    self.status = "当前工作表未找到任何对象".into();
+                    self.status = tr("当前工作表未找到任何对象", "No objects found on this worksheet").into();
                     return;
                 }
                 self.interaction.pic_sel = None;
@@ -3000,17 +3151,23 @@ impl SheetApp {
                 self.interaction.chart_sel = None;
                 let picked = if np > 0 {
                     self.interaction.pic_sel = Some(0);
-                    "图片"
+                    tr("图片", "picture")
                 } else if nt > 0 {
                     self.interaction.tb_sel = Some(0);
-                    "文本框"
+                    tr("文本框", "text box")
                 } else {
                     self.interaction.chart_sel = Some(0);
-                    "图表"
+                    tr("图表", "chart")
                 };
-                self.status = format!(
-                    "已选中{picked}对象（本表共 {total} 个对象：图片 {np}、文本框 {nt}、图表 {nc}）"
-                );
+                self.status = if en {
+                    format!(
+                        "Selected {picked} ({total} object(s) on sheet: {np} picture(s), {nt} text box(es), {nc} chart(s))"
+                    )
+                } else {
+                    format!(
+                        "已选中{picked}对象（本表共 {total} 个对象：图片 {np}、文本框 {nt}、图表 {nc}）"
+                    )
+                };
                 return;
             }
             SpecialTarget::Precedents => {
@@ -3030,7 +3187,11 @@ impl SheetApp {
             && !opts.bools
             && !opts.errors
         {
-            self.status = format!("定位「{}」时请至少勾选一个子类型", target.label());
+            self.status = if en {
+                format!("Select at least one subtype for \"{}\"", target.label())
+            } else {
+                format!("定位「{}」时请至少勾选一个子类型", target.label())
+            };
             return;
         }
 
@@ -3107,7 +3268,11 @@ impl SheetApp {
                 | SpecialTarget::DataValidation
         );
         if !supports_sparse && total_area > 500_000 {
-            self.status = "搜索范围超过 50 万格，请先框选需要定位的区域".into();
+            self.status = tr(
+                "搜索范围超过 50 万格，请先框选需要定位的区域",
+                "Search range exceeds 500,000 cells; please select a smaller range first",
+            )
+            .into();
             return;
         }
         let in_search = |r: u32, c: u32| -> bool {
@@ -3156,7 +3321,7 @@ impl SheetApp {
             rects.sort_unstable();
             rects.dedup();
             if rects.is_empty() {
-                self.status = "未找到任何「合并单元格」".into();
+                self.status = tr("未找到任何「合并单元格」", "No merged cells found").into();
                 return;
             }
             let merge_cnt = rects.len();
@@ -3166,7 +3331,11 @@ impl SheetApp {
             self.sel_end = (first.2, first.3);
             self.doc.view.extra_sel = rects;
             self.ensure_visible();
-            self.status = format!("已选中 {merge_cnt} 个「合并单元格」区域");
+            self.status = if en {
+                format!("Selected {merge_cnt} merged cell area(s)")
+            } else {
+                format!("已选中 {merge_cnt} 个「合并单元格」区域")
+            };
             return;
         } else if target == SpecialTarget::VisibleCells {
             let hidden_rows = sheetcore::layout::HiddenIndices::from_intervals(
@@ -3254,7 +3423,11 @@ impl SheetApp {
                         })
                         .collect();
                     if active_blocks.is_empty() {
-                        self.status = "当前单元格没有条件格式".into();
+                        self.status = tr(
+                            "当前单元格没有条件格式",
+                            "Active cell has no conditional formatting",
+                        )
+                        .into();
                         return;
                     }
                     sh.cf
@@ -3272,7 +3445,11 @@ impl SheetApp {
                 }
             } else if opts.same_only {
                 let Some(active_dv) = sheetcore::dv::find(&sh.dv, active_r, active_c) else {
-                    self.status = "当前单元格没有数据验证".into();
+                    self.status = tr(
+                        "当前单元格没有数据验证",
+                        "Active cell has no data validation",
+                    )
+                    .into();
                     return;
                 };
                 sh.dv
@@ -3398,7 +3575,11 @@ impl SheetApp {
         }
 
         if rects.is_empty() {
-            self.status = format!("未找到任何「{}」单元格", target.label());
+            self.status = if en {
+                format!("No \"{}\" cells found", target.label())
+            } else {
+                format!("未找到任何「{}」单元格", target.label())
+            };
             return;
         }
         // 按同列区段垂直合并相邻矩形，大幅减少多选区碎片；再按行列顺序排好使活动格落在最左上命中处
@@ -3420,11 +3601,17 @@ impl SheetApp {
         self.sel_end = (first.2, first.3);
         self.doc.view.extra_sel = merged;
         self.ensure_visible();
-        self.status = format!("已选中 {count} 个「{}」单元格", target.label());
+        self.status = if en {
+            format!("Selected {count} \"{}\" cell(s)", target.label())
+        } else {
+            format!("已选中 {count} 个「{}」单元格", target.label())
+        };
     }
 
     pub(crate) fn draw_goto_dlg(&mut self, ctx: &egui::Context) {
         let Some(mut st) = self.dialogs.cell_sheet.goto_dlg.take() else { return };
+        let en = crate::i18n::is_en();
+        let tr = crate::i18n::pick;
         let mut open = true;
         let mut close = false;
         let mut exec_ref = false;
@@ -3449,40 +3636,67 @@ impl SheetApp {
         for &(hsi, hr, hc) in self.doc.analysis.goto_history.iter().rev().take(8) {
             if let Some(rtxt) = self.format_goto_history_ref(hsi, hr, hc) {
                 if !quick_items.iter().any(|(v, _)| v == &rtxt) {
-                    quick_items.push((rtxt.clone(), format!("[历史] {rtxt}")));
+                    let lbl = if en {
+                        format!("[History] {rtxt}")
+                    } else {
+                        format!("[历史] {rtxt}")
+                    };
+                    quick_items.push((rtxt.clone(), lbl));
                 }
             }
         }
         for (name, _, refers) in &self.wb.names {
-            quick_items.push((name.clone(), format!("[名称] {name}  ({refers})")));
+            let lbl = if en {
+                format!("[Name] {name}  ({refers})")
+            } else {
+                format!("[名称] {name}  ({refers})")
+            };
+            quick_items.push((name.clone(), lbl));
         }
         for sh in &self.wb.sheets {
             for tb in &sh.tables {
-                quick_items.push((
-                    tb.name.clone(),
+                let lbl = if en {
+                    format!(
+                        "[Table] {}  ({}!{}:{})",
+                        tb.name,
+                        sh.name,
+                        cell_name(tb.range.0, tb.range.1),
+                        cell_name(tb.range.2, tb.range.3)
+                    )
+                } else {
                     format!(
                         "[表格] {}  ({}!{}:{})",
                         tb.name,
                         sh.name,
                         cell_name(tb.range.0, tb.range.1),
                         cell_name(tb.range.2, tb.range.3)
-                    ),
-                ));
+                    )
+                };
+                quick_items.push((tb.name.clone(), lbl));
             }
         }
 
         let pal = crate::theme::palette();
-        ui_kit::window(ctx, "定位", 460.0).open(&mut open).show(ctx, |ui| {
+        ui_kit::window(
+            ctx,
+            tr("定位", "Go To"),
+            if en { 520.0_f32 } else { 460.0_f32 },
+        )
+        .open(&mut open)
+        .show(ctx, |ui| {
             ui.set_width(ui.available_width());
 
             // 1) 引用位置输入区（首帧自动聚焦并全选，打字即覆盖，回车直接跳转）
             ui.horizontal(|ui| {
-                ui.label(RichText::new("引用位置:").size(ui_kit::T_BODY).strong());
+                ui.label(RichText::new(tr("引用位置:", "Reference:")).size(ui_kit::T_BODY).strong());
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut st.target_ref)
                         .id(ref_id)
                         .desired_width(ui.available_width().max(140.0))
-                        .hint_text("如 B12、A1:D20,F1:F20、Sheet2!A1、R5C3 或名称/表名"),
+                        .hint_text(tr(
+                            "如 B12、A1:D20,F1:F20、Sheet2!A1、R5C3 或名称/表名",
+                            "e.g. B12, A1:D20,F1:F20, Sheet2!A1, R5C3, or name/table",
+                        )),
                 );
                 if st.focus_ref {
                     resp.request_focus();
@@ -3507,9 +3721,12 @@ impl SheetApp {
             if !quick_items.is_empty() {
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("定位历史 / 名称 / 表格（单击填入，双击直接跳转）:")
-                        .size(ui_kit::T_SMALL)
-                        .color(pal.text_weak),
+                    RichText::new(tr(
+                        "定位历史 / 名称 / 表格（单击填入，双击直接跳转）:",
+                        "History / Names / Tables (click to fill, double-click to go):",
+                    ))
+                    .size(ui_kit::T_SMALL)
+                    .color(pal.text_weak),
                 );
                 egui::ScrollArea::vertical()
                     .id_salt("goto_quick_list")
@@ -3539,11 +3756,22 @@ impl SheetApp {
 
             // 2) WPS 风格同屏「定位条件」：无需切页签，单击选中、双击直接定位
             ui.horizontal(|ui| {
-                ui.label(RichText::new("定位条件").size(ui_kit::T_BODY).strong());
+                ui.label(RichText::new(tr("定位条件", "Go To Special")).size(ui_kit::T_BODY).strong());
                 let hint = if st.tab == 1 {
-                    format!("当前回车将定位「{}」（双击条件可直接定位）", st.special.label())
+                    if en {
+                        format!(
+                            "Enter selects \"{}\" (double-click to go directly)",
+                            st.special.label()
+                        )
+                    } else {
+                        format!("当前回车将定位「{}」（双击条件可直接定位）", st.special.label())
+                    }
                 } else {
-                    "单击条件立即切换，双击直接定位".into()
+                    tr(
+                        "单击条件立即切换，双击直接定位",
+                        "Click to select, double-click to go directly",
+                    )
+                    .into()
                 };
                 ui.label(RichText::new(hint).size(11.0).color(pal.text_weak));
             });
@@ -3568,27 +3796,27 @@ impl SheetApp {
 
             ui.columns(2, |cols| {
                 for (t, txt) in [
-                    (SpecialTarget::Blanks, "空值"),
-                    (SpecialTarget::Constants, "常量"),
-                    (SpecialTarget::Formulas, "公式"),
-                    (SpecialTarget::Errors, "错误值"),
-                    (SpecialTarget::MergedCells, "合并单元格"),
-                    (SpecialTarget::VisibleCells, "可见单元格 (Alt+;)"),
-                    (SpecialTarget::Comments, "批注"),
-                    (SpecialTarget::LastCell, "最后一个单元格"),
-                    (SpecialTarget::CurrentRegion, "当前区域"),
+                    (SpecialTarget::Blanks, tr("空值", "Blanks")),
+                    (SpecialTarget::Constants, tr("常量", "Constants")),
+                    (SpecialTarget::Formulas, tr("公式", "Formulas")),
+                    (SpecialTarget::Errors, tr("错误值", "Errors")),
+                    (SpecialTarget::MergedCells, tr("合并单元格", "Merged cells")),
+                    (SpecialTarget::VisibleCells, tr("可见单元格 (Alt+;)", "Visible cells only (Alt+;)")),
+                    (SpecialTarget::Comments, tr("批注", "Comments")),
+                    (SpecialTarget::LastCell, tr("最后一个单元格", "Last cell")),
+                    (SpecialTarget::CurrentRegion, tr("当前区域", "Current region")),
                 ] {
                     draw_radio(&mut cols[0], t, txt);
                 }
                 for (t, txt) in [
-                    (SpecialTarget::CurrentArray, "当前数组"),
-                    (SpecialTarget::Objects, "对象"),
-                    (SpecialTarget::RowDifferences, "行内容差异单元格"),
-                    (SpecialTarget::ColDifferences, "列内容差异单元格"),
-                    (SpecialTarget::Precedents, "引用单元格"),
-                    (SpecialTarget::Dependents, "从属单元格"),
-                    (SpecialTarget::CondFormats, "条件格式"),
-                    (SpecialTarget::DataValidation, "数据验证"),
+                    (SpecialTarget::CurrentArray, tr("当前数组", "Current array")),
+                    (SpecialTarget::Objects, tr("对象", "Objects")),
+                    (SpecialTarget::RowDifferences, tr("行内容差异单元格", "Row differences")),
+                    (SpecialTarget::ColDifferences, tr("列内容差异单元格", "Column differences")),
+                    (SpecialTarget::Precedents, tr("引用单元格", "Precedents")),
+                    (SpecialTarget::Dependents, tr("从属单元格", "Dependents")),
+                    (SpecialTarget::CondFormats, tr("条件格式", "Conditional formats")),
+                    (SpecialTarget::DataValidation, tr("数据验证", "Data validation")),
                 ] {
                     draw_radio(&mut cols[1], t, txt);
                 }
@@ -3599,18 +3827,18 @@ impl SheetApp {
                 if matches!(st.special, SpecialTarget::Formulas | SpecialTarget::Constants) {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("子类型:").size(12.0).color(pal.text_weak));
-                        ui.checkbox(&mut st.sub_numbers, "数字");
-                        ui.checkbox(&mut st.sub_text, "文本");
-                        ui.checkbox(&mut st.sub_bools, "逻辑值");
-                        ui.checkbox(&mut st.sub_errors, "错误值");
+                        ui.label(RichText::new(tr("子类型:", "Subtypes:")).size(12.0).color(pal.text_weak));
+                        ui.checkbox(&mut st.sub_numbers, tr("数字", "Numbers"));
+                        ui.checkbox(&mut st.sub_text, tr("文本", "Text"));
+                        ui.checkbox(&mut st.sub_bools, tr("逻辑值", "Logicals"));
+                        ui.checkbox(&mut st.sub_errors, tr("错误值", "Errors"));
                     });
                 } else if matches!(st.special, SpecialTarget::Precedents | SpecialTarget::Dependents) {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("追踪级别:").size(12.0).color(pal.text_weak));
-                        ui.radio_value(&mut st.all_levels, false, "仅直接");
-                        ui.radio_value(&mut st.all_levels, true, "所有级别");
+                        ui.label(RichText::new(tr("追踪级别:", "Levels:")).size(12.0).color(pal.text_weak));
+                        ui.radio_value(&mut st.all_levels, false, tr("仅直接", "Direct only"));
+                        ui.radio_value(&mut st.all_levels, true, tr("所有级别", "All levels"));
                     });
                 } else if matches!(
                     st.special,
@@ -3618,9 +3846,9 @@ impl SheetApp {
                 ) {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("匹配范围:").size(12.0).color(pal.text_weak));
-                        ui.radio_value(&mut st.same_only, false, "全部");
-                        ui.radio_value(&mut st.same_only, true, "与当前单元格相同");
+                        ui.label(RichText::new(tr("匹配范围:", "Scope:")).size(12.0).color(pal.text_weak));
+                        ui.radio_value(&mut st.same_only, false, tr("全部", "All"));
+                        ui.radio_value(&mut st.same_only, true, tr("与当前单元格相同", "Same as active cell"));
                     });
                 }
             }
@@ -3634,7 +3862,12 @@ impl SheetApp {
                 );
             }
 
-            let (ok, canc) = ui_kit::footer_ok_cancel(ui, "定位", true, "取消");
+            let (ok, canc) = ui_kit::footer_ok_cancel(
+                ui,
+                tr("定位", "Go To"),
+                true,
+                tr("取消", "Cancel"),
+            );
             if ok {
                 if st.tab == 0 {
                     exec_ref = true;
@@ -3881,201 +4114,257 @@ impl SheetApp {
 
     pub(crate) fn draw_cf_rule_dlg(&mut self, ctx: &egui::Context) {
         let Some(mut st) = self.dialogs.cell_sheet.cf_rule_dlg.take() else { return };
+        let en = crate::i18n::is_en();
+        let tr = crate::i18n::pick;
         let mut open = true;
         let mut apply = false;
         let mut close = false;
         let title = if st.edit_target.is_some() {
-            format!("编辑条件格式规则：{}", st.op.title())
+            if en {
+                format!("Edit Formatting Rule: {}", st.op.title())
+            } else {
+                format!("编辑条件格式规则：{}", st.op.title())
+            }
+        } else if en {
+            format!("New Formatting Rule: {}", st.op.title())
         } else {
             format!("新建条件格式规则：{}", st.op.title())
         };
 
-        ui_kit::window(ctx, &title, 440.0).open(&mut open).show(ctx, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label("规则类型:");
-                let _ = ui_kit::combo_box_custom(ui, "cf_rule_op_combo", st.op.title(), 240.0, |ui, close| {
-                    for op in CfRuleOp::ALL {
-                        if ui_kit::combo_option_row(ui, op.title(), st.op == op, 228.0).clicked() {
-                            st.op = op;
-                            *close = true;
-                        }
-                    }
-                });
-            });
-            ui.horizontal(|ui| {
-                ui.label("应用区域:");
-                ui.add(egui::TextEdit::singleline(&mut st.sqref).desired_width(240.0));
-            });
-            ui.separator();
-
-            match st.op {
-                CfRuleOp::Greater
-                | CfRuleOp::Less
-                | CfRuleOp::GreaterEq
-                | CfRuleOp::LessEq
-                | CfRuleOp::Equal
-                | CfRuleOp::NotEqual => {
-                    ui.horizontal(|ui| {
-                        ui.label("条件值/引用:");
-                        let r = ui.add(egui::TextEdit::singleline(&mut st.v1).desired_width(180.0));
-                        ui_kit::autofocus(ui, &r);
-                    });
-                    ui.label(RichText::new("支持数字、带引号文本或单元格引用（如 =$B$1）").weak().small());
-                }
-                CfRuleOp::Between | CfRuleOp::NotBetween => {
-                    ui.horizontal(|ui| {
-                        ui.label("下限:");
-                        let r = ui.add(egui::TextEdit::singleline(&mut st.v1).desired_width(110.0));
-                        ui_kit::autofocus(ui, &r);
-                        ui.label("上限:");
-                        ui.add(egui::TextEdit::singleline(&mut st.v2).desired_width(110.0));
-                    });
-                }
-                CfRuleOp::TextContains
-                | CfRuleOp::TextNotContains
-                | CfRuleOp::TextBeginsWith
-                | CfRuleOp::TextEndsWith => {
-                    ui.horizontal(|ui| {
-                        ui.label("匹配文本:");
-                        let r = ui.add(egui::TextEdit::singleline(&mut st.v1).desired_width(220.0));
-                        ui_kit::autofocus(ui, &r);
-                    });
-                }
-                CfRuleOp::TimePeriod => {
-                    ui.horizontal(|ui| {
-                        ui.label("发生日期:");
-                        let _ = ui_kit::combo_box_custom(ui, "cf_time_period_combo", st.period.label(), 168.0, |ui, close| {
-                            for p in sheetcore::cf::TimePeriod::ALL {
-                                if ui_kit::combo_option_row(ui, p.label(), st.period == p, 156.0).clicked() {
-                                    st.period = p;
-                                    *close = true;
-                                }
+        ui_kit::window(ctx, &title, if en { 500.0_f32 } else { 440.0_f32 })
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(tr("规则类型:", "Rule Type:"));
+                    let op_w = if en { 276.0_f32 } else { 240.0_f32 };
+                    let op_row_w = if en { 264.0_f32 } else { 228.0_f32 };
+                    let _ = ui_kit::combo_box_custom(ui, "cf_rule_op_combo", st.op.title(), op_w, |ui, close| {
+                        for op in CfRuleOp::ALL {
+                            if ui_kit::combo_option_row(ui, op.title(), st.op == op, op_row_w).clicked() {
+                                st.op = op;
+                                *close = true;
                             }
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.label(tr("应用区域:", "Applies to:"));
+                    ui.add(egui::TextEdit::singleline(&mut st.sqref).desired_width(240.0));
+                });
+                ui.separator();
+
+                match st.op {
+                    CfRuleOp::Greater
+                    | CfRuleOp::Less
+                    | CfRuleOp::GreaterEq
+                    | CfRuleOp::LessEq
+                    | CfRuleOp::Equal
+                    | CfRuleOp::NotEqual => {
+                        ui.horizontal(|ui| {
+                            ui.label(tr("条件值/引用:", "Value / Ref:"));
+                            let r = ui.add(egui::TextEdit::singleline(&mut st.v1).desired_width(180.0));
+                            ui_kit::autofocus(ui, &r);
                         });
-                    });
-                }
-                CfRuleOp::TopN | CfRuleOp::BottomN => {
-                    ui.horizontal(|ui| {
-                        ui.label("排名数量 N:");
-                        ui.add(egui::DragValue::new(&mut st.top_n).range(1..=1000));
-                        ui.checkbox(&mut st.top_percent, "按百分比 (%)");
-                    });
-                }
-                CfRuleOp::Formula => {
-                    ui.horizontal(|ui| {
-                        ui.label("公式:");
-                        let r = ui.add(egui::TextEdit::singleline(&mut st.v1).desired_width(280.0));
-                        ui_kit::autofocus(ui, &r);
-                    });
-                    ui.label(
-                        RichText::new("相对区域左上角书写，返回 TRUE 时命中（例如 =$B2>1000 或 =MOD(ROW(),2)=0）")
+                        ui.label(
+                            RichText::new(tr(
+                                "支持数字、带引号文本或单元格引用（如 =$B$1）",
+                                "Supports numbers, quoted text, or cell references (e.g. =$B$1).",
+                            ))
                             .weak()
                             .small(),
-                    );
-                }
-                CfRuleOp::DataBar => {
-                    ui.horizontal(|ui| {
-                        ui.label("正值色:");
-                        for (lbl, rgb) in [
-                            ("蓝", [99u8, 142, 198]),
-                            ("绿", [99, 190, 123]),
-                            ("橙", [255, 166, 76]),
-                            ("紫", [147, 112, 219]),
-                        ] {
-                            if ui.selectable_label(st.bar_color == rgb, lbl).clicked() {
-                                st.bar_color = rgb;
-                            }
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("负值色:");
-                        for (lbl, rgb) in [
-                            ("深红", [220u8, 53, 69]),
-                            ("珊瑚红", [248, 105, 107]),
-                            ("琥珀", [217, 119, 6]),
-                        ] {
-                            if ui.selectable_label(st.bar_neg_color == rgb, lbl).clicked() {
-                                st.bar_neg_color = rgb;
-                            }
-                        }
-                    });
-                    let mut hide_val = !st.bar_show_value;
-                    if ui.checkbox(&mut hide_val, "仅显示数据条（隐藏单元格数值）").changed() {
-                        st.bar_show_value = !hide_val;
+                        );
                     }
-                }
-                CfRuleOp::ColorScale => {
-                    for (idx, lbl) in [
-                        (0u8, "绿-黄-红（高值绿）"),
-                        (1, "红-黄-绿（低值绿）"),
-                        (2, "蓝-白-红"),
-                        (3, "红-白-蓝"),
-                        (4, "绿-白 2 色阶"),
-                        (5, "白-绿 2 色阶"),
-                    ] {
-                        ui.radio_value(&mut st.scale_preset, idx, lbl);
+                    CfRuleOp::Between | CfRuleOp::NotBetween => {
+                        ui.horizontal(|ui| {
+                            ui.label(tr("下限:", "Minimum:"));
+                            let r = ui.add(egui::TextEdit::singleline(&mut st.v1).desired_width(110.0));
+                            ui_kit::autofocus(ui, &r);
+                            ui.label(tr("上限:", "Maximum:"));
+                            ui.add(egui::TextEdit::singleline(&mut st.v2).desired_width(110.0));
+                        });
                     }
-                }
-                CfRuleOp::IconSet => {
-                    ui.horizontal(|ui| {
-                        ui.label("图标样式:");
-                        let cur_icon_label = cf_icon_set_label(&st.icon_set).to_string();
-                        let _ = ui_kit::combo_box_custom(ui, "cf_icon_set_combo", &cur_icon_label, 196.0, |ui, close| {
-                            for s in [
-                                "3TrafficLights1",
-                                "3Arrows",
-                                "5Arrows",
-                                "3Flags",
-                                "3Symbols",
-                                "4Rating",
-                                "5Rating",
-                                "5Quarters",
+                    CfRuleOp::TextContains
+                    | CfRuleOp::TextNotContains
+                    | CfRuleOp::TextBeginsWith
+                    | CfRuleOp::TextEndsWith => {
+                        ui.horizontal(|ui| {
+                            ui.label(tr("匹配文本:", "Text:"));
+                            let r = ui.add(egui::TextEdit::singleline(&mut st.v1).desired_width(220.0));
+                            ui_kit::autofocus(ui, &r);
+                        });
+                    }
+                    CfRuleOp::TimePeriod => {
+                        ui.horizontal(|ui| {
+                            ui.label(tr("发生日期:", "Date Occurring:"));
+                            let tp_w = if en { 188.0_f32 } else { 168.0_f32 };
+                            let tp_row_w = if en { 176.0_f32 } else { 156.0_f32 };
+                            let _ = ui_kit::combo_box_custom(
+                                ui,
+                                "cf_time_period_combo",
+                                cf_time_period_label(st.period),
+                                tp_w,
+                                |ui, close| {
+                                    for p in sheetcore::cf::TimePeriod::ALL {
+                                        if ui_kit::combo_option_row(
+                                            ui,
+                                            cf_time_period_label(p),
+                                            st.period == p,
+                                            tp_row_w,
+                                        )
+                                        .clicked()
+                                        {
+                                            st.period = p;
+                                            *close = true;
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                    }
+                    CfRuleOp::TopN | CfRuleOp::BottomN => {
+                        ui.horizontal(|ui| {
+                            ui.label(tr("排名数量 N:", "Rank N:"));
+                            ui.add(egui::DragValue::new(&mut st.top_n).range(1..=1000));
+                            ui.checkbox(&mut st.top_percent, tr("按百分比 (%)", "% of the selected range"));
+                        });
+                    }
+                    CfRuleOp::Formula => {
+                        ui.horizontal(|ui| {
+                            ui.label(tr("公式:", "Formula:"));
+                            let r = ui.add(egui::TextEdit::singleline(&mut st.v1).desired_width(280.0));
+                            ui_kit::autofocus(ui, &r);
+                        });
+                        ui.label(
+                            RichText::new(tr(
+                                "相对区域左上角书写，返回 TRUE 时命中（例如 =$B2>1000 或 =MOD(ROW(),2)=0）",
+                                "Written relative to the top-left cell; applies when TRUE (e.g. =$B2>1000 or =MOD(ROW(),2)=0).",
+                            ))
+                            .weak()
+                            .small(),
+                        );
+                    }
+                    CfRuleOp::DataBar => {
+                        ui.horizontal(|ui| {
+                            ui.label(tr("正值色:", "Positive:"));
+                            for (lbl, rgb) in [
+                                (tr("蓝", "Blue"), [99u8, 142, 198]),
+                                (tr("绿", "Green"), [99, 190, 123]),
+                                (tr("橙", "Orange"), [255, 166, 76]),
+                                (tr("紫", "Purple"), [147, 112, 219]),
                             ] {
-                                if ui_kit::combo_option_row(ui, cf_icon_set_label(s), st.icon_set == s, 184.0).clicked() {
-                                    st.icon_set = s.to_string();
-                                    *close = true;
+                                if ui.selectable_label(st.bar_color == rgb, lbl).clicked() {
+                                    st.bar_color = rgb;
                                 }
                             }
                         });
-                    });
-                    ui.checkbox(&mut st.icon_reverse, "反转图标次序");
-                    let mut hide_val = !st.icon_show_value;
-                    if ui.checkbox(&mut hide_val, "仅显示图标（隐藏单元格数值）").changed() {
-                        st.icon_show_value = !hide_val;
+                        ui.horizontal(|ui| {
+                            ui.label(tr("负值色:", "Negative:"));
+                            for (lbl, rgb) in [
+                                (tr("深红", "Crimson"), [220u8, 53, 69]),
+                                (tr("珊瑚红", "Coral"), [248, 105, 107]),
+                                (tr("琥珀", "Amber"), [217, 119, 6]),
+                            ] {
+                                if ui.selectable_label(st.bar_neg_color == rgb, lbl).clicked() {
+                                    st.bar_neg_color = rgb;
+                                }
+                            }
+                        });
+                        let mut hide_val = !st.bar_show_value;
+                        if ui
+                            .checkbox(
+                                &mut hide_val,
+                                tr("仅显示数据条（隐藏单元格数值）", "Show Bar Only (hide cell values)"),
+                            )
+                            .changed()
+                        {
+                            st.bar_show_value = !hide_val;
+                        }
                     }
+                    CfRuleOp::ColorScale => {
+                        for (idx, lbl) in [
+                            (0u8, tr("绿-黄-红（高值绿）", "Green - Yellow - Red (High = Green)")),
+                            (1, tr("红-黄-绿（低值绿）", "Red - Yellow - Green (Low = Green)")),
+                            (2, tr("蓝-白-红", "Blue - White - Red")),
+                            (3, tr("红-白-蓝", "Red - White - Blue")),
+                            (4, tr("绿-白 2 色阶", "Green - White (2-Color)")),
+                            (5, tr("白-绿 2 色阶", "White - Green (2-Color)")),
+                        ] {
+                            ui.radio_value(&mut st.scale_preset, idx, lbl);
+                        }
+                    }
+                    CfRuleOp::IconSet => {
+                        ui.horizontal(|ui| {
+                            ui.label(tr("图标样式:", "Icon Style:"));
+                            let cur_icon_label = cf_icon_set_label(&st.icon_set).to_string();
+                            let ic_w = if en { 240.0_f32 } else { 196.0_f32 };
+                            let ic_row_w = if en { 228.0_f32 } else { 184.0_f32 };
+                            let _ = ui_kit::combo_box_custom(ui, "cf_icon_set_combo", &cur_icon_label, ic_w, |ui, close| {
+                                for s in [
+                                    "3TrafficLights1",
+                                    "3Arrows",
+                                    "5Arrows",
+                                    "3Flags",
+                                    "3Symbols",
+                                    "4Rating",
+                                    "5Rating",
+                                    "5Quarters",
+                                ] {
+                                    if ui_kit::combo_option_row(ui, cf_icon_set_label(s), st.icon_set == s, ic_row_w).clicked() {
+                                        st.icon_set = s.to_string();
+                                        *close = true;
+                                    }
+                                }
+                            });
+                        });
+                        ui.checkbox(&mut st.icon_reverse, tr("反转图标次序", "Reverse Icon Order"));
+                        let mut hide_val = !st.icon_show_value;
+                        if ui
+                            .checkbox(
+                                &mut hide_val,
+                                tr("仅显示图标（隐藏单元格数值）", "Show Icon Only (hide cell values)"),
+                            )
+                            .changed()
+                        {
+                            st.icon_show_value = !hide_val;
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            }
 
-            if st.op.uses_dxf() {
-                ui.add_space(6.0);
-                ui.label(RichText::new("突出显示格式:").font(ui_kit::bold(ui_kit::T_BODY)));
-                for (idx, lbl) in [
-                    (0u8, "浅红填充色深红色文本"),
-                    (1, "黄填充色深黄色文本"),
-                    (2, "绿填充色深绿色文本"),
-                    (3, "仅浅红填充"),
-                    (4, "仅红色文本"),
-                    (5, "浅蓝填充色深蓝色文本"),
-                ] {
-                    ui.radio_value(&mut st.style_idx, idx, lbl);
+                if st.op.uses_dxf() {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(tr("突出显示格式:", "Format with:")).font(ui_kit::bold(ui_kit::T_BODY)));
+                    for (idx, lbl) in [
+                        (0u8, tr("浅红填充色深红色文本", "Light Red Fill with Dark Red Text")),
+                        (1, tr("黄填充色深黄色文本", "Yellow Fill with Dark Yellow Text")),
+                        (2, tr("绿填充色深绿色文本", "Green Fill with Dark Green Text")),
+                        (3, tr("仅浅红填充", "Light Red Fill")),
+                        (4, tr("仅红色文本", "Red Text")),
+                        (5, tr("浅蓝填充色深蓝色文本", "Light Blue Fill with Dark Blue Text")),
+                    ] {
+                        ui.radio_value(&mut st.style_idx, idx, lbl);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut st.bold, tr("加粗", "Bold"));
+                        ui.checkbox(&mut st.italic, tr("斜体", "Italic"));
+                    });
                 }
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut st.bold, "加粗");
-                    ui.checkbox(&mut st.italic, "斜体");
-                });
-            }
-            ui.checkbox(&mut st.stop, "命中此规则后停止后续规则");
+                ui.checkbox(&mut st.stop, tr("命中此规则后停止后续规则", "Stop If True"));
 
-            let (ok, canc) = ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
-            if ok {
-                apply = true;
-            }
-            if canc {
-                close = true;
-            }
-        });
+                let (ok, canc) = ui_kit::footer_ok_cancel(
+                    ui,
+                    tr("确定", "OK"),
+                    true,
+                    tr("取消", "Cancel"),
+                );
+                if ok {
+                    apply = true;
+                }
+                if canc {
+                    close = true;
+                }
+            });
 
         if apply {
             let parsed_ranges = {
@@ -4146,7 +4435,7 @@ impl SheetApp {
             };
             if let Some((bi, ri)) = st.edit_target {
                 let stop_v = st.stop;
-                if self.mutate_cf("编辑条件格式规则", |cf| {
+                if self.mutate_cf(tr("编辑条件格式规则", "Edit Conditional Formatting Rule"), |cf| {
                     if cf
                         .blocks
                         .get(bi)
@@ -4167,7 +4456,11 @@ impl SheetApp {
                     true
                 }) && self.net.is_none()
                 {
-                    self.status = "已更新条件格式规则".into();
+                    self.status = tr(
+                        "已更新条件格式规则",
+                        "Updated conditional formatting rule",
+                    )
+                    .into();
                 }
             } else if let Some(want) = dxf_spec {
                 self.add_cf_with_dxf_opts(parsed_ranges, want, kind, st.stop);
@@ -4196,7 +4489,7 @@ impl SheetApp {
         if ranges.is_empty() {
             return;
         }
-        if self.mutate_cf("添加条件格式", |cf| {
+        if self.mutate_cf(crate::i18n::pick("添加条件格式", "Add Conditional Formatting"), |cf| {
             let idx = ensure_cf_dxf(cf, want);
             kind.remap_dxf(&[idx]);
             let next = cf
@@ -4218,7 +4511,7 @@ impl SheetApp {
             true
         }) && self.net.is_none()
         {
-            self.status = "已添加条件格式".into();
+            self.status = crate::i18n::pick("已添加条件格式", "Added conditional formatting").into();
         }
     }
 
@@ -4268,20 +4561,31 @@ impl SheetApp {
             "CfClearSel" => self.clear_cf(),
             "CfClearSheet" => {
                 let mut ran = false;
-                if self.mutate_cf("清除整表条件格式", |cf| {
-                    ran = true;
-                    if cf.blocks.is_empty() {
-                        false
-                    } else {
-                        cf.blocks.clear();
-                        true
-                    }
-                }) {
+                if self.mutate_cf(
+                    crate::i18n::pick("清除整表条件格式", "Clear Conditional Formatting from Sheet"),
+                    |cf| {
+                        ran = true;
+                        if cf.blocks.is_empty() {
+                            false
+                        } else {
+                            cf.blocks.clear();
+                            true
+                        }
+                    },
+                ) {
                     if self.net.is_none() {
-                        self.status = "已清除当前工作表的全部条件格式".into();
+                        self.status = crate::i18n::pick(
+                            "已清除当前工作表的全部条件格式",
+                            "Cleared all conditional formatting on this worksheet",
+                        )
+                        .into();
                     }
                 } else if ran && self.wb.sheet(self.sheet_idx).cf.blocks.is_empty() {
-                    self.status = "当前工作表没有条件格式".into();
+                    self.status = crate::i18n::pick(
+                        "当前工作表没有条件格式",
+                        "No conditional formatting on this worksheet",
+                    )
+                    .into();
                 }
             }
             _ => {}
@@ -4346,12 +4650,12 @@ impl SheetApp {
         };
         let (r1, c1, r2, c2) = t.range;
         let (style_name, style_label) = match theme {
-            "TableThemeGreen" => ("TableStyleMedium7", "中度清新绿"),
-            "TableThemeOrange" => ("TableStyleMedium3", "中度活力橙"),
-            "TableThemeGray" => ("TableStyleMedium1", "中度经典灰"),
-            "TableThemeNavy" => ("TableStyleMedium9", "中度深海蓝"),
-            "TableThemeForest" => ("TableStyleDark4", "深色森林绿"),
-            _ => ("TableStyleMedium2", "中度商务蓝"),
+            "TableThemeGreen" => ("TableStyleMedium7", crate::i18n::pick("中度清新绿", "Medium Green")),
+            "TableThemeOrange" => ("TableStyleMedium3", crate::i18n::pick("中度活力橙", "Medium Orange")),
+            "TableThemeGray" => ("TableStyleMedium1", crate::i18n::pick("中度经典灰", "Medium Gray")),
+            "TableThemeNavy" => ("TableStyleMedium9", crate::i18n::pick("中度深海蓝", "Medium Navy")),
+            "TableThemeForest" => ("TableStyleDark4", crate::i18n::pick("深色森林绿", "Dark Forest Green")),
+            _ => ("TableStyleMedium2", crate::i18n::pick("中度商务蓝", "Medium Blue")),
         };
         let (hdr_fill, hdr_fg, stripe_even, stripe_odd, border_col) =
             sheetcore::table::table_style_palette(style_name);
@@ -4405,7 +4709,11 @@ impl SheetApp {
         });
         self.sel = prev_sel.0;
         self.sel_end = prev_sel.1;
-        self.status = format!("已套用表格样式（{style_label}）");
+        self.status = if crate::i18n::is_en() {
+            format!("Applied table style ({style_label})")
+        } else {
+            format!("已套用表格样式（{style_label}）")
+        };
     }
 
     pub(crate) fn apply_wps_cell_style(&mut self, id: &str) {

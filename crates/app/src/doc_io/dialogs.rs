@@ -35,8 +35,10 @@ pub(crate) fn load_diag_ui<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
     let mut open_win = was_open;
     let mut close = false;
     let mut do_save_as = false;
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let fatal = diag.problems.iter().filter(|p| p.fatal).count();
-    ui_kit::window(ctx, "工作簿加载诊断", 560.0)
+    ui_kit::window(ctx, tr("工作簿加载诊断", "Workbook Load Diagnostics"), 560.0)
         .open(&mut open_win)
         .resizable(true)
         .default_width(560.0)
@@ -46,35 +48,68 @@ pub(crate) fn load_diag_ui<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                 ui_kit::state_banner(
                     ui,
                     ui_kit::StateKind::Info,
-                    "原文件已保留，部分编辑需另存为",
-                    "打开时保持外部引用和加载项离线。如果缺少计算所需的来源值，公式显示上次保存的结果。部分对象或定义名称仅保留在原文件中。符合原记录布局的数值、布尔值和文本可直接保存，其他改动请另存为副本。",
+                    tr(
+                        "原文件已保留，部分编辑需另存为",
+                        "Original file preserved; some edits require Save As",
+                    ),
+                    tr(
+                        "打开时保持外部引用和加载项离线。如果缺少计算所需的来源值，公式显示上次保存的结果。部分对象或定义名称仅保留在原文件中。符合原记录布局的数值、布尔值和文本可直接保存，其他改动请另存为副本。",
+                        "External links and add-ins stay offline on open. Formulas display cached values when sources are unavailable. Standard value/boolean/text edits can be saved in place; use Save As for structural changes.",
+                    ),
                 );
             } else if fatal > 0 && compat_inplace {
+                let msg = if en {
+                    format!(
+                        "{} diagnostic(s) ({fatal} native write restriction(s)); original file preserved with limited in-place save. Use Save As to export an XLSX copy for structural edits.",
+                        diag.problems.len()
+                    )
+                } else {
+                    format!(
+                        "{} 处诊断（其中 {fatal} 处原生写入受限）；已保留原文件并支持受限原位保存，复杂编辑或结构修改请用「另存为」导出 XLSX 副本",
+                        diag.problems.len()
+                    )
+                };
                 ui_kit::state_banner(
                     ui,
                     ui_kit::StateKind::Warn,
-                    "工作簿以原格式受限兼容模式打开",
-                    &format!(
-                        "{} 处诊断（其中 {fatal} 处原生写入受限）；已保留原文件并支持受限原位保存，复杂编辑或结构修改请用「另存为」导出 XLSX 副本",
-                        diag.problems.len()
+                    tr(
+                        "工作簿以原格式受限兼容模式打开",
+                        "Opened in limited compatibility mode",
                     ),
+                    &msg,
                 );
             } else if fatal > 0 {
+                let msg = if en {
+                    format!(
+                        "{} issue(s), including {fatal} data-loss risk(s). Overwrite save is blocked; use Save Rescue Copy to keep current contents.",
+                        diag.problems.len()
+                    )
+                } else {
+                    format!(
+                        "{} 处问题，其中 {fatal} 处会丢数据；已禁止覆盖保存，需要保留当前内容请用「另存抢救副本」",
+                        diag.problems.len()
+                    )
+                };
                 ui_kit::state_banner(
                     ui,
                     ui_kit::StateKind::Error,
-                    "这个工作簿没有完整读入",
-                    &format!(
-                        "{} 处问题，其中 {fatal} 处会丢数据；已禁止覆盖保存，需要保留当前内容请用「另存抢救副本」",
-                        diag.problems.len()
-                    ),
+                    tr("这个工作簿没有完整读入", "This workbook was not loaded completely"),
+                    &msg,
                 );
             } else {
+                let msg = if en {
+                    format!("{} item(s)", diag.problems.len())
+                } else {
+                    format!("{} 处", diag.problems.len())
+                };
                 ui_kit::state_banner(
                     ui,
                     ui_kit::StateKind::Warn,
-                    "打开时有读取问题（不影响保存）",
-                    &format!("{} 处", diag.problems.len()),
+                    tr(
+                        "打开时有读取问题（不影响保存）",
+                        "Minor load warnings (saving is unaffected)",
+                    ),
+                    &msg,
                 );
             }
             ui.separator();
@@ -84,8 +119,8 @@ pub(crate) fn load_diag_ui<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                 .show(ui, |ui| {
                     for p in &diag.problems {
                         let qualifier = match (p.fatal, preserved_refs || compat_inplace) {
-                            (true, true) => "（原格式保存限制）",
-                            (true, false) => "（致命）",
+                            (true, true) => tr("（原格式保存限制）", " (in-place save limit)"),
+                            (true, false) => tr("（致命）", " (fatal)"),
                             _ => "",
                         };
                         let head = format!(
@@ -95,15 +130,23 @@ pub(crate) fn load_diag_ui<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                             qualifier
                         );
                         ui.label(egui::RichText::new(head).strong());
-                        ui.label(format!("部件：{}", p.part));
-                        ui.label(format!("详情：{}", p.detail));
+                        ui.label(if en {
+                            format!("Part: {}", p.part)
+                        } else {
+                            format!("部件：{}", p.part)
+                        });
+                        ui.label(if en {
+                            format!("Detail: {}", p.detail)
+                        } else {
+                            format!("详情：{}", p.detail)
+                        });
                         ui.add_space(6.0);
                     }
                 });
             let save_label = if preserved_refs || compat_inplace {
-                "另存为副本…"
+                tr("另存为副本…", "Save As Copy…")
             } else {
-                "另存抢救副本…"
+                tr("另存抢救副本…", "Save Rescue Copy…")
             };
             let mut close_left = false;
             ui_kit::footer_split(
@@ -115,7 +158,7 @@ pub(crate) fn load_diag_ui<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                     }
                 },
                 |ui| {
-                    if ui_kit::primary_button(ui, "关闭").clicked() {
+                    if ui_kit::primary_button(ui, tr("关闭", "Close")).clicked() {
                         close = true;
                     }
                 },
@@ -152,25 +195,32 @@ pub(crate) fn password_prompt_ui<H: DocIoHost>(host: &mut H, ctx: &egui::Context
         let mut copy = false;
         let mut cancel = false;
         let mut open_win = true;
+        let tr = crate::i18n::pick;
         if let Some((_, password, wrong)) = host.security_dialogs_mut().0 {
-            ui_kit::window(ctx, "输入工作簿修改密码", 380.0)
+            ui_kit::window(ctx, tr("输入工作簿修改密码", "Enter Modify Password"), 380.0)
                 .open(&mut open_win)
                 .show(ctx, |ui| {
-                    ui.label("原文件设置了修改密码。也可以将改动另存为副本。");
+                    ui.label(tr(
+                        "原文件设置了修改密码。也可以将改动另存为副本。",
+                        "This file requires a modify password. You can also save your changes as a copy.",
+                    ));
                     ui.add_space(6.0);
                     let field = ui_kit::password_input(
                         ui,
                         "modify_pw_input",
                         password,
-                        "请输入修改密码",
+                        tr("请输入修改密码", "Enter modify password"),
                     );
                     if *wrong {
                         ui.add_space(6.0);
                         ui_kit::state_banner(
                             ui,
                             ui_kit::StateKind::Error,
-                            "修改密码不正确",
-                            "请重新输入，或选择「另存为副本」。",
+                            tr("修改密码不正确", "Incorrect modify password"),
+                            tr(
+                                "请重新输入，或选择「另存为副本」。",
+                                "Try again, or choose Save As Copy.",
+                            ),
                         );
                     }
                     if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -179,15 +229,19 @@ pub(crate) fn password_prompt_ui<H: DocIoHost>(host: &mut H, ctx: &egui::Context
                     ui_kit::footer_split(
                         ui,
                         |ui| {
-                            if ui_kit::secondary_button(ui, "另存为副本").clicked() {
+                            if ui_kit::secondary_button(ui, tr("另存为副本", "Save As Copy"))
+                                .clicked()
+                            {
                                 copy = true;
                             }
                         },
                         |ui| {
-                            if ui_kit::secondary_button(ui, "取消").clicked() {
+                            if ui_kit::secondary_button(ui, tr("取消", "Cancel")).clicked() {
                                 cancel = true;
                             }
-                            if ui_kit::primary_button(ui, "验证并保存").clicked() {
+                            if ui_kit::primary_button(ui, tr("验证并保存", "Verify & Save"))
+                                .clicked()
+                            {
                                 submit = true;
                             }
                         },
@@ -242,13 +296,24 @@ pub(crate) fn password_prompt_ui<H: DocIoHost>(host: &mut H, ctx: &egui::Context
             .unwrap_or_default();
         (path_name, err)
     };
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     if let Some((_, pw_buf, _)) = host.security_dialogs_mut().1 {
-        ui_kit::window(ctx, "需要打开密码", 360.0)
+        ui_kit::window(ctx, tr("需要打开密码", "Password Required"), 360.0)
             .open(&mut open_win)
             .show(ctx, |ui| {
-                ui.label(format!("{path_name} 设置了打开密码。"));
+                ui.label(if en {
+                    format!("{path_name} is password-protected.")
+                } else {
+                    format!("{path_name} 设置了打开密码。")
+                });
                 ui.add_space(6.0);
-                let r = ui_kit::password_input(ui, "open_pw_input", pw_buf, "请输入打开密码");
+                let r = ui_kit::password_input(
+                    ui,
+                    "open_pw_input",
+                    pw_buf,
+                    tr("请输入打开密码", "Enter password"),
+                );
                 if !err.is_empty() {
                     ui.add_space(4.0);
                     ui.label(
@@ -260,7 +325,8 @@ pub(crate) fn password_prompt_ui<H: DocIoHost>(host: &mut H, ctx: &egui::Context
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     go = true;
                 }
-                let (ok, cancel) = ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                let (ok, cancel) =
+                    ui_kit::footer_ok_cancel(ui, tr("确定", "OK"), true, tr("取消", "Cancel"));
                 if ok {
                     go = true;
                 }
@@ -297,21 +363,30 @@ pub(crate) fn encrypt_dialog_ui(host: &mut impl DocIoHost, ctx: &egui::Context) 
         .as_ref()
         .map(|v| v.2.clone())
         .unwrap_or_default();
+    let tr = crate::i18n::pick;
     if let Some((pw_buf, confirm_buf, _)) = host.security_dialogs_mut().2 {
-        ui_kit::window(ctx, "用密码加密", 380.0)
+        ui_kit::window(ctx, tr("用密码加密", "Encrypt with Password"), 380.0)
             .open(&mut open_win)
             .show(ctx, |ui| {
-                ui.label("打开这个工作簿时需要输入密码；保存时写成 Office 加密文件。");
+                ui.label(tr(
+                    "打开这个工作簿时需要输入密码；保存时写成 Office 加密文件。",
+                    "A password will be required to open this workbook. Saved using standard Office encryption.",
+                ));
                 ui.add_space(6.0);
-                ui.label("密码");
-                ui_kit::password_input(ui, "enc_pw_input", pw_buf, "请输入密码");
+                ui.label(tr("密码", "Password"));
+                ui_kit::password_input(
+                    ui,
+                    "enc_pw_input",
+                    pw_buf,
+                    tr("请输入密码", "Enter password"),
+                );
                 ui.add_space(4.0);
-                ui.label("确认密码");
+                ui.label(tr("确认密码", "Confirm password"));
                 let r = ui_kit::password_input(
                     ui,
                     "enc_pw_confirm",
                     confirm_buf,
-                    "请再次输入密码",
+                    tr("请再次输入密码", "Re-enter password"),
                 );
                 if !err.is_empty() {
                     ui.add_space(4.0);
@@ -324,7 +399,8 @@ pub(crate) fn encrypt_dialog_ui(host: &mut impl DocIoHost, ctx: &egui::Context) 
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     apply = true;
                 }
-                let (ok, cancel) = ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                let (ok, cancel) =
+                    ui_kit::footer_ok_cancel(ui, tr("确定", "OK"), true, tr("取消", "Cancel"));
                 if ok {
                     apply = true;
                 }
@@ -337,11 +413,11 @@ pub(crate) fn encrypt_dialog_ui(host: &mut impl DocIoHost, ctx: &egui::Context) 
         let (pw, confirm, _) = host.security_dialogs_mut().2.clone().unwrap();
         if pw.is_empty() {
             if let Some(v) = host.security_dialogs_mut().2.as_mut() {
-                v.2 = "密码不能为空".into();
+                v.2 = tr("密码不能为空", "Password cannot be empty").into();
             }
         } else if pw != confirm {
             if let Some(v) = host.security_dialogs_mut().2.as_mut() {
-                v.2 = "两次输入的密码不一致".into();
+                v.2 = tr("两次输入的密码不一致", "Passwords do not match").into();
             }
         } else {
             host.set_workbook_open_password(pw);
@@ -390,33 +466,57 @@ pub(crate) fn tab_close_confirm_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::C
     {
         action = 1;
     }
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let default_detail = if has_saveable_path {
-        "点击「保存」将写回原文件；点击「不保存」将放弃未保存修改并关闭。"
+        tr(
+            "点击「保存」将写回原文件；点击「不保存」将放弃未保存修改并关闭。",
+            "Click Save to update the file, or Don't Save to discard unsaved changes and close.",
+        )
     } else {
-        "请选择此工作簿的保存位置，或点击「不保存」直接关闭。"
+        tr(
+            "请选择此工作簿的保存位置，或点击「不保存」直接关闭。",
+            "Choose where to save this workbook, or click Don't Save to close without saving.",
+        )
     };
-    ui_kit::window(ctx, "保存更改", 460.0)
+    ui_kit::window(ctx, tr("保存更改", "Save Changes"), 460.0)
         .open(&mut open_win)
         .resizable(false)
         .show(ctx, |ui| {
+            let prompt_title = if en {
+                format!("Save changes to \"{title}\"?")
+            } else {
+                format!("是否保存对「{title}」的更改？")
+            };
             ui_kit::state_banner(
                 ui,
                 ui_kit::StateKind::Warn,
-                &format!("是否保存对「{title}」的更改？"),
+                &prompt_title,
                 close_save_error.as_deref().unwrap_or(default_detail),
             );
             ui.add_space(12.0);
             ui_kit::footer(ui, |ui| {
-                if ui_kit::secondary_button(ui, "取消").clicked() {
+                if ui_kit::secondary_button(ui, tr("取消", "Cancel")).clicked() {
                     action = 3;
                 }
-                if ui_kit::secondary_button(ui, "不保存").clicked() {
+                if ui_kit::secondary_button(ui, tr("不保存", "Don't Save")).clicked() {
                     action = 2;
                 }
-                if (retry || has_saveable_path) && ui_kit::secondary_button(ui, "另存为").clicked() {
+                if (retry || has_saveable_path)
+                    && ui_kit::secondary_button(ui, tr("另存为", "Save As")).clicked()
+                {
                     action = 4;
                 }
-                if ui_kit::primary_button(ui, if retry { "重试" } else { "保存" }).clicked() {
+                if ui_kit::primary_button(
+                    ui,
+                    if retry {
+                        tr("重试", "Retry")
+                    } else {
+                        tr("保存", "Save")
+                    },
+                )
+                .clicked()
+                {
                     action = 1;
                 }
             });
@@ -471,42 +571,49 @@ pub(crate) fn csv_export_dialog(host: &mut impl DocIoHost, ctx: &egui::Context) 
     let mut open_win = true;
     let mut do_export = false;
     let mut cancel_export = false;
-    ui_kit::window(ctx, "导出 CSV / 文本", 380.0)
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
+    ui_kit::window(ctx, tr("导出 CSV / 文本", "Export CSV / Text"), 380.0)
         .open(&mut open_win)
         .resizable(false)
         .show(ctx, |ui| {
-            crate::dlg_section(ui, "文件编码");
+            crate::dlg_section(ui, tr("文件编码", "File Encoding"));
             ui.horizontal_wrapped(|ui| {
-                for (code, label) in [
-                    (0u8, "UTF-8 (带 BOM，Excel 默认)"),
-                    (1, "UTF-8 (无 BOM)"),
-                    (2, "GB18030 / GBK"),
-                    (3, "UTF-16 LE"),
+                for (code, zh, en_lbl) in [
+                    (0u8, "UTF-8 (带 BOM，Excel 默认)", "UTF-8 (with BOM, Excel default)"),
+                    (1, "UTF-8 (无 BOM)", "UTF-8 (no BOM)"),
+                    (2, "GB18030 / GBK", "GB18030 / GBK"),
+                    (3, "UTF-16 LE", "UTF-16 LE"),
                 ] {
-                    ui.radio_value(&mut d.encoding, code, label);
+                    ui.radio_value(&mut d.encoding, code, tr(zh, en_lbl));
                 }
             });
-            crate::dlg_section(ui, "字段分隔符");
+            crate::dlg_section(ui, tr("字段分隔符", "Delimiter"));
             ui.horizontal_wrapped(|ui| {
-                for (code, label) in [
-                    (0u8, "逗号 (,)"),
-                    (1, "分号 (;)"),
-                    (2, "制表符 (Tab)"),
-                    (3, "竖线 (|)"),
-                    (4, "自定义"),
+                for (code, zh, en_lbl) in [
+                    (0u8, "逗号 (,)", "Comma (,)"),
+                    (1, "分号 (;)", "Semicolon (;)"),
+                    (2, "制表符 (Tab)", "Tab"),
+                    (3, "竖线 (|)", "Pipe (|)"),
+                    (4, "自定义", "Custom"),
                 ] {
-                    ui.radio_value(&mut d.delim, code, label);
+                    ui.radio_value(&mut d.delim, code, tr(zh, en_lbl));
                 }
             });
             if d.delim == 4 {
-                ui_kit::field(ui, "分隔字符", |ui| {
+                ui_kit::field(ui, tr("分隔字符", "Character"), |ui| {
                     ui.add(egui::TextEdit::singleline(&mut d.custom_delim).desired_width(60.0));
                 });
             }
             if !d.msg.is_empty() {
                 ui.colored_label(theme::palette().err_fg, &d.msg);
             }
-            let (ok, cancel) = ui_kit::footer_ok_cancel(ui, "导出…", true, "取消");
+            let (ok, cancel) = ui_kit::footer_ok_cancel(
+                ui,
+                tr("导出…", "Export…"),
+                true,
+                tr("取消", "Cancel"),
+            );
             if ok {
                 do_export = true;
             }
@@ -584,11 +691,19 @@ pub(crate) fn csv_export_dialog(host: &mut impl DocIoHost, ctx: &egui::Context) 
                 bom,
             ) {
                 Ok(()) => {
-                    *c.status = format!("已导出 CSV：{}", path.display());
+                    *c.status = if en {
+                        format!("Exported CSV: {}", path.display())
+                    } else {
+                        format!("已导出 CSV：{}", path.display())
+                    };
                     open_win = false;
                 }
                 Err(e) => {
-                    d.msg = format!("导出失败：{e}");
+                    d.msg = if en {
+                        format!("Export failed: {e}")
+                    } else {
+                        format!("导出失败：{e}")
+                    };
                 }
             }
         }
@@ -776,33 +891,49 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
     let mut do_background = false;
     let mut do_snooze: Option<String> = None;
 
-    ui_kit::window(ctx, "软件更新", 456.0)
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
+    ui_kit::window(ctx, tr("软件更新", "Software Update"), 456.0)
         .open(&mut open_win)
         .block_background(!downloading)
         .resizable(false)
         .show(ctx, |ui| {
             let pal = theme::palette();
             if let Some(ready_ver) = ready_version.as_deref() {
+                let ready_title = if en {
+                    format!("{} v{ready_ver} is ready to install", update::APP_NAME)
+                } else {
+                    format!("{} v{ready_ver} 已安装就绪", update::APP_NAME)
+                };
                 ui_kit::state_banner(
                     ui,
                     ui_kit::StateKind::Info,
-                    &format!("{} v{ready_ver} 已安装就绪", update::APP_NAME),
-                    "完成编辑并保存所有工作簿后，即可点击「立即重启生效」（重启后自动恢复所有已打开的标签页）。",
+                    &ready_title,
+                    tr(
+                        "完成编辑并保存所有工作簿后，即可点击「立即重启生效」（重启后自动恢复所有已打开的标签页）。",
+                        "Save all open workbooks, then click Restart Now to apply the update (open tabs will be restored).",
+                    ),
                 );
                 if let Some(err) = error.as_deref() {
                     ui.add_space(8.0);
-                    ui_kit::state_banner(ui, ui_kit::StateKind::Error, "重启提示", err);
+                    ui_kit::state_banner(
+                        ui,
+                        ui_kit::StateKind::Error,
+                        tr("重启提示", "Restart Notice"),
+                        err,
+                    );
                 }
                 ui_kit::footer(ui, |ui| {
-                    if ui_kit::secondary_button(ui, "稍后手动重启").clicked() {
+                    if ui_kit::secondary_button(ui, tr("稍后手动重启", "Restart Later")).clicked() {
                         do_dismiss = true;
                     }
                     let restart_btn = ui.add_enabled_ui(can_restart, |ui| {
-                        ui_kit::primary_button(ui, "立即重启生效")
+                        ui_kit::primary_button(ui, tr("立即重启生效", "Restart Now"))
                     });
-                    restart_btn
-                        .response
-                        .on_disabled_hover_text("请先保存所有已修改的工作簿后再重启应用");
+                    restart_btn.response.on_disabled_hover_text(tr(
+                        "请先保存所有已修改的工作簿后再重启应用",
+                        "Save all modified workbooks before restarting",
+                    ));
                     if restart_btn.inner.clicked() {
                         do_restart = true;
                     }
@@ -815,23 +946,32 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                 return;
             };
 
-            let detail = format!(
-                "当前版本：v{}   →   最新版本：v{}\n更新来源：{}\n安全状态：已通过官方公钥数字签名校验",
-                update::VERSION,
-                avail.manifest.version,
-                avail.source_label()
-            );
-            ui_kit::state_banner(
-                ui,
-                ui_kit::StateKind::Info,
-                &format!("发现新版本 v{}", avail.manifest.version),
-                &detail,
-            );
+            let detail = if en {
+                format!(
+                    "Current version: v{}   →   Latest version: v{}\nSource: {}\nSecurity: Verified with official ECDSA P-256 signature",
+                    update::VERSION,
+                    avail.manifest.version,
+                    avail.source_label()
+                )
+            } else {
+                format!(
+                    "当前版本：v{}   →   最新版本：v{}\n更新来源：{}\n安全状态：已通过官方公钥数字签名校验",
+                    update::VERSION,
+                    avail.manifest.version,
+                    avail.source_label()
+                )
+            };
+            let found_title = if en {
+                format!("Update Available: v{}", avail.manifest.version)
+            } else {
+                format!("发现新版本 v{}", avail.manifest.version)
+            };
+            ui_kit::state_banner(ui, ui_kit::StateKind::Info, &found_title, &detail);
 
             if !avail.manifest.notes.is_empty() {
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new("更新内容")
+                    egui::RichText::new(tr("更新内容", "Release Notes"))
                         .font(ui_kit::medium_in(ctx, 13.0))
                         .color(pal.text),
                 );
@@ -867,30 +1007,45 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                 let frac = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
                 let mb_done = done as f64 / (1024.0 * 1024.0);
                 let mb_total = total as f64 / (1024.0 * 1024.0);
+                let prog_txt = if en {
+                    format!(
+                        "Downloading & verifying… {:.0}% ({:.1} / {:.1} MB)",
+                        frac * 100.0,
+                        mb_done,
+                        mb_total
+                    )
+                } else {
+                    format!(
+                        "正在下载并校验… {:.0}%（{:.1} / {:.1} MB）",
+                        frac * 100.0,
+                        mb_done,
+                        mb_total
+                    )
+                };
                 ui.add(
                     egui::ProgressBar::new(frac)
                         .fill(pal.accent)
-                        .text(format!(
-                            "正在下载并校验… {:.0}%（{:.1} / {:.1} MB）",
-                            frac * 100.0,
-                            mb_done,
-                            mb_total
-                        ))
+                        .text(prog_txt)
                         .animate(true),
                 );
             }
 
             if let Some(err) = error.as_deref() {
                 ui.add_space(8.0);
-                ui_kit::state_banner(ui, ui_kit::StateKind::Error, "更新遇到问题", err);
+                ui_kit::state_banner(
+                    ui,
+                    ui_kit::StateKind::Error,
+                    tr("更新遇到问题", "Update Error"),
+                    err,
+                );
             }
 
             if !downloading {
                 let (ok, snooze) = ui_kit::footer_ok_cancel(
                     ui,
-                    "立即更新",
+                    tr("立即更新", "Update Now"),
                     avail.can_auto_install(),
-                    "稍后提醒",
+                    tr("稍后提醒", "Remind Later"),
                 );
                 if ok {
                     do_install = true;
@@ -905,15 +1060,20 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                     |ui| {
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new("可转入后台下载，继续编辑当前表格")
-                                    .size(11.0)
-                                    .color(pal.text_weak),
+                                egui::RichText::new(tr(
+                                    "可转入后台下载，继续编辑当前表格",
+                                    "Continue editing while downloading in the background",
+                                ))
+                                .size(11.0)
+                                .color(pal.text_weak),
                             )
                             .truncate(),
                         );
                     },
                     |ui| {
-                        if ui_kit::secondary_button(ui, "转入后台下载").clicked() {
+                        if ui_kit::secondary_button(ui, tr("转入后台下载", "Background"))
+                            .clicked()
+                        {
                             do_background = true;
                         }
                     },
@@ -954,14 +1114,26 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                 .as_ref()
                 .map(|av| format!(" v{}", av.manifest.version))
                 .unwrap_or_default();
-            *c.status = format!("正在后台下载更新{ver_hint}…");
+            *c.status = if en {
+                format!("Downloading update{ver_hint} in background…")
+            } else {
+                format!("正在后台下载更新{ver_hint}…")
+            };
             ver_hint
         };
         host.set_notice(NoticeBanner {
             level: NoticeLevel::Info,
-            title: format!("正在后台下载更新{ver_hint}…"),
-            detail: "下载并校验完成后将提醒应用更新，期间可正常编辑和保存当前表格。".into(),
-            actions: vec![("查看进度".into(), NoticeAction::CheckUpdate)],
+            title: if en {
+                format!("Downloading update{ver_hint} in background…")
+            } else {
+                format!("正在后台下载更新{ver_hint}…")
+            },
+            detail: tr(
+                "下载并校验完成后将提醒应用更新，期间可正常编辑和保存当前表格。",
+                "You will be notified once verified. You can keep editing and saving normally.",
+            )
+            .into(),
+            actions: vec![(tr("查看进度", "View Progress").into(), NoticeAction::CheckUpdate)],
             tag: Some("update_downloading"),
             target_doc_uid: None,
         });

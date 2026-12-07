@@ -48,7 +48,7 @@ impl SheetApp {
 
     pub(super) fn cancel_page_setup(&mut self) {
         self.dialogs.page_setup.page_setup_open = false;
-        self.status = "已取消页面设置".into();
+        self.status = crate::i18n::pick("已取消页面设置", "Page Setup canceled").into();
     }
 
     /// 系统打印机列表：使用 Win32 `winspool.drv` 原生接口在后台异步快速枚举，不阻塞界面线程，不拉起 PowerShell。
@@ -98,7 +98,13 @@ impl SheetApp {
         let mut do_print = false;
         let mut do_export = false;
 
-        ui_kit::window(ctx, "页面设置", 560.0)
+        let en = crate::i18n::is_en();
+        let tr = crate::i18n::pick;
+        ui_kit::window(
+            ctx,
+            tr("页面设置", "Page Setup"),
+            if en { 600.0_f32 } else { 560.0_f32 },
+        )
             .open(&mut open)
             .resizable(false)
             .show(ctx, |ui| {
@@ -108,7 +114,7 @@ impl SheetApp {
                     .max_height(560.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                    dlg_section(ui, "纸张与方向");
+                    dlg_section(ui, tr("纸张与方向", "Paper & Orientation"));
                     ui.horizontal(|ui| {
                         let paper = draft.paper_label().to_string();
                         let _ = ui_kit::combo_box_custom(ui, "page_paper", &paper, 196.0, |ui, close| {
@@ -119,11 +125,11 @@ impl SheetApp {
                                 }
                             }
                         });
-                        ui.selectable_value(&mut draft.landscape, false, "纵向");
-                        ui.selectable_value(&mut draft.landscape, true, "横向");
+                        ui.selectable_value(&mut draft.landscape, false, tr("纵向", "Portrait"));
+                        ui.selectable_value(&mut draft.landscape, true, tr("横向", "Landscape"));
                     });
 
-                    dlg_section(ui, "页边距（毫米）");
+                    dlg_section(ui, tr("页边距（毫米）", "Margins (mm)"));
                     let mut mm = [
                         draft.margins[0] * 25.4,
                         draft.margins[1] * 25.4,
@@ -133,184 +139,247 @@ impl SheetApp {
                         draft.margins[5] * 25.4,
                     ];
                     egui::Grid::new("page_margins").num_columns(2).show(ui, |ui| {
-                        ui.label("左");
+                        ui.label(tr("左", "Left"));
                         ui.add(egui::Slider::new(&mut mm[0], 0.0..=50.0).suffix(" mm"));
                         ui.end_row();
-                        ui.label("右");
+                        ui.label(tr("右", "Right"));
                         ui.add(egui::Slider::new(&mut mm[1], 0.0..=50.0).suffix(" mm"));
                         ui.end_row();
-                        ui.label("上");
+                        ui.label(tr("上", "Top"));
                         ui.add(egui::Slider::new(&mut mm[2], 0.0..=50.0).suffix(" mm"));
                         ui.end_row();
-                        ui.label("下");
+                        ui.label(tr("下", "Bottom"));
                         ui.add(egui::Slider::new(&mut mm[3], 0.0..=50.0).suffix(" mm"));
                         ui.end_row();
-                        ui.label("页眉");
+                        ui.label(tr("页眉", "Header"));
                         ui.add(egui::Slider::new(&mut mm[4], 0.0..=30.0).suffix(" mm"));
                         ui.end_row();
-                        ui.label("页脚");
+                        ui.label(tr("页脚", "Footer"));
                         ui.add(egui::Slider::new(&mut mm[5], 0.0..=30.0).suffix(" mm"));
                         ui.end_row();
                     });
                     for i in 0..6 {
                         draft.margins[i] = mm[i] / 25.4;
                     }
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut draft.center_h, "水平居中");
-                        ui.checkbox(&mut draft.center_v, "垂直居中");
-                        ui.checkbox(&mut draft.gridlines, "打印网格线");
-                        ui.checkbox(&mut draft.headings, "打印行号列标");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut draft.center_h, tr("水平居中", "Center horizontally"));
+                        ui.checkbox(&mut draft.center_v, tr("垂直居中", "Center vertically"));
+                        ui.checkbox(&mut draft.gridlines, tr("打印网格线", "Gridlines"));
+                        ui.checkbox(&mut draft.headings, tr("打印行号列标", "Row & col headings"));
                     });
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut draft.black_and_white, "黑白单色");
-                        ui.checkbox(&mut draft.draft, "草稿模式");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut draft.black_and_white, tr("黑白单色", "Black and white"));
+                        ui.checkbox(&mut draft.draft, tr("草稿模式", "Draft quality"));
                         ui.separator();
-                        ui.label("页序：");
-                        ui.selectable_value(&mut draft.page_order_over_then_down, false, "先列后行");
-                        ui.selectable_value(&mut draft.page_order_over_then_down, true, "先行后列");
+                        ui.label(tr("页序：", "Page order:"));
+                        ui.selectable_value(
+                            &mut draft.page_order_over_then_down,
+                            false,
+                            tr("先列后行", "Down, then over"),
+                        );
+                        ui.selectable_value(
+                            &mut draft.page_order_over_then_down,
+                            true,
+                            tr("先行后列", "Over, then down"),
+                        );
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("批注：");
-                        ui.selectable_value(&mut draft.print_comments, 0, "无");
-                        ui.selectable_value(&mut draft.print_comments, 1, "末尾汇总");
-                        ui.selectable_value(&mut draft.print_comments, 2, "原位角标");
-                        ui.separator();
-                        ui.label("错误值：");
-                        ui.selectable_value(&mut draft.print_errors, 0, "显示");
-                        ui.selectable_value(&mut draft.print_errors, 1, "空白");
-                        ui.selectable_value(&mut draft.print_errors, 2, "--");
-                        ui.selectable_value(&mut draft.print_errors, 3, "#N/A");
-                    });
+                    if en {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Comments:");
+                            ui.selectable_value(&mut draft.print_comments, 0, "None");
+                            ui.selectable_value(&mut draft.print_comments, 1, "At end of sheet");
+                            ui.selectable_value(&mut draft.print_comments, 2, "As displayed");
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Cell errors:");
+                            ui.selectable_value(&mut draft.print_errors, 0, "Displayed");
+                            ui.selectable_value(&mut draft.print_errors, 1, "<blank>");
+                            ui.selectable_value(&mut draft.print_errors, 2, "--");
+                            ui.selectable_value(&mut draft.print_errors, 3, "#N/A");
+                        });
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("批注：");
+                            ui.selectable_value(&mut draft.print_comments, 0, "无");
+                            ui.selectable_value(&mut draft.print_comments, 1, "末尾汇总");
+                            ui.selectable_value(&mut draft.print_comments, 2, "原位角标");
+                            ui.separator();
+                            ui.label("错误值：");
+                            ui.selectable_value(&mut draft.print_errors, 0, "显示");
+                            ui.selectable_value(&mut draft.print_errors, 1, "空白");
+                            ui.selectable_value(&mut draft.print_errors, 2, "--");
+                            ui.selectable_value(&mut draft.print_errors, 3, "#N/A");
+                        });
+                    }
 
-                    dlg_section(ui, "缩放");
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut draft.fit_to_page, false, "缩放");
+                    dlg_section(ui, tr("缩放", "Scaling"));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut draft.fit_to_page, false, tr("缩放", "Adjust to"));
                         ui.add_enabled(
                             !draft.fit_to_page,
                             egui::Slider::new(&mut draft.scale, 10..=400).suffix("%"),
                         );
-                        ui.selectable_value(&mut draft.fit_to_page, true, "调整为");
+                        ui.selectable_value(&mut draft.fit_to_page, true, tr("调整为", "Fit to"));
                         ui.add_enabled(
                             draft.fit_to_page,
-                            egui::Slider::new(&mut draft.fit_width, 0..=10).text("页宽"),
+                            egui::Slider::new(&mut draft.fit_width, 0..=10).text(tr("页宽", "wide")),
                         );
                         ui.label("×");
                         ui.add_enabled(
                             draft.fit_to_page,
-                            egui::Slider::new(&mut draft.fit_height, 0..=10).text("页高"),
+                            egui::Slider::new(&mut draft.fit_height, 0..=10).text(tr("页高", "tall")),
                         );
-                        ui.label("（0=自动）");
+                        ui.label(tr("（0=自动）", "(0 = Auto)"));
                     });
 
-                    dlg_section(ui, "打印区域与重复标题");
-                    ui.horizontal(|ui| {
+                    dlg_section(ui, tr("打印区域与重复标题", "Print Area & Print Titles"));
+                    ui.horizontal_wrapped(|ui| {
                         let area = match draft.print_area {
                             Some((r1, c1, r2, c2)) => format!(
                                 "{}:{}",
                                 sheetcore::model::cell_name(r1, c1),
                                 sheetcore::model::cell_name(r2, c2)
                             ),
-                            None => "未设置（打印整个已用区域）".into(),
+                            None => tr("未设置（打印整个已用区域）", "Not set (entire used range)").into(),
                         };
-                        ui.label(format!("打印区域：{area}"));
-                        if ui.button("用当前选区").clicked() {
+                        ui.label(if en {
+                            format!("Print area: {area}")
+                        } else {
+                            format!("打印区域：{area}")
+                        });
+                        if ui.button(tr("用当前选区", "Use Selection")).clicked() {
                             draft.print_area = Some(sel_rect);
                         }
-                        if ui.button("清除").clicked() {
+                        if ui.button(tr("清除", "Clear")).clicked() {
                             draft.print_area = None;
                         }
                     });
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let rows = draft
                             .title_rows
-                            .map(|(a, b)| format!("第 {}–{} 行", a + 1, b + 1))
-                            .unwrap_or_else(|| "无".into());
-                        ui.label(format!("顶端标题行：{rows}"));
-                        if ui.button("用选区行").clicked() {
+                            .map(|(a, b)| {
+                                if en {
+                                    format!("Rows {}–{}", a + 1, b + 1)
+                                } else {
+                                    format!("第 {}–{} 行", a + 1, b + 1)
+                                }
+                            })
+                            .unwrap_or_else(|| tr("无", "None").into());
+                        ui.label(if en {
+                            format!("Rows to repeat at top: {rows}")
+                        } else {
+                            format!("顶端标题行：{rows}")
+                        });
+                        if ui.button(tr("用选区行", "Use Selected Rows")).clicked() {
                             draft.title_rows = Some((sel_rect.0, sel_rect.2));
                         }
-                        if ui.button("用当前行").clicked() {
+                        if ui.button(tr("用当前行", "Use Current Row")).clicked() {
                             draft.title_rows = Some((sel.0, sel.0));
                         }
-                        if ui.button("清除").clicked() {
+                        if ui.button(tr("清除", "Clear")).clicked() {
                             draft.title_rows = None;
                         }
                     });
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let cols = draft
                             .title_cols
-                            .map(|(a, b)| format!("第 {}–{} 列", a + 1, b + 1))
-                            .unwrap_or_else(|| "无".into());
-                        ui.label(format!("左侧标题列：{cols}"));
-                        if ui.button("用选区列").clicked() {
+                            .map(|(a, b)| {
+                                if en {
+                                    format!("Cols {}–{}", a + 1, b + 1)
+                                } else {
+                                    format!("第 {}–{} 列", a + 1, b + 1)
+                                }
+                            })
+                            .unwrap_or_else(|| tr("无", "None").into());
+                        ui.label(if en {
+                            format!("Columns to repeat at left: {cols}")
+                        } else {
+                            format!("左侧标题列：{cols}")
+                        });
+                        if ui.button(tr("用选区列", "Use Selected Cols")).clicked() {
                             draft.title_cols = Some((sel_rect.1, sel_rect.3));
                         }
-                        if ui.button("用当前列").clicked() {
+                        if ui.button(tr("用当前列", "Use Current Col")).clicked() {
                             draft.title_cols = Some((sel.1, sel.1));
                         }
-                        if ui.button("清除").clicked() {
+                        if ui.button(tr("清除", "Clear")).clicked() {
                             draft.title_cols = None;
                         }
                     });
 
-                    dlg_section(ui, "页眉和页脚");
+                    dlg_section(ui, tr("页眉和页脚", "Header & Footer"));
                     ui.add(
                         egui::TextEdit::singleline(&mut draft.header)
                             .desired_width(f32::INFINITY)
-                            .hint_text("页眉，例如 &L左&C中&R右"),
+                            .hint_text(tr(
+                                "页眉，例如 &L左&C中&R右",
+                                "Header, e.g. &LLeft&CCenter&RRight",
+                            )),
                     );
                     ui.add(
                         egui::TextEdit::singleline(&mut draft.footer)
                             .desired_width(f32::INFINITY)
-                            .hint_text("页脚，例如 第 &P 页，共 &N 页"),
+                            .hint_text(tr(
+                                "页脚，例如 第 &P 页，共 &N 页",
+                                "Footer, e.g. Page &P of &N",
+                            )),
                     );
 
-                    dlg_section(ui, "分页符");
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(sel.0 > 0, egui::Button::new(format!("在第 {} 行前插入水平分页", sel.0 + 1)))
-                            .clicked()
-                        {
+                    dlg_section(ui, tr("分页符", "Page Breaks"));
+                    ui.horizontal_wrapped(|ui| {
+                        let ins_h = if en {
+                            format!("Insert horizontal break before row {}", sel.0 + 1)
+                        } else {
+                            format!("在第 {} 行前插入水平分页", sel.0 + 1)
+                        };
+                        if ui.add_enabled(sel.0 > 0, egui::Button::new(ins_h)).clicked() {
                             draft.row_breaks.push(sel.0);
                             draft.row_breaks.sort_unstable();
                             draft.row_breaks.dedup();
                         }
+                        let clr_h = if en {
+                            format!("Clear horizontal breaks ({})", draft.row_breaks.len())
+                        } else {
+                            format!("清除水平分页（{}）", draft.row_breaks.len())
+                        };
                         if ui
-                            .add_enabled(
-                                !draft.row_breaks.is_empty(),
-                                egui::Button::new(format!("清除水平分页（{}）", draft.row_breaks.len())),
-                            )
+                            .add_enabled(!draft.row_breaks.is_empty(), egui::Button::new(clr_h))
                             .clicked()
                         {
                             draft.row_breaks.clear();
                         }
                     });
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(sel.1 > 0, egui::Button::new(format!("在第 {} 列前插入垂直分页", sel.1 + 1)))
-                            .clicked()
-                        {
+                    ui.horizontal_wrapped(|ui| {
+                        let ins_v = if en {
+                            format!("Insert vertical break before col {}", sel.1 + 1)
+                        } else {
+                            format!("在第 {} 列前插入垂直分页", sel.1 + 1)
+                        };
+                        if ui.add_enabled(sel.1 > 0, egui::Button::new(ins_v)).clicked() {
                             draft.col_breaks.push(sel.1);
                             draft.col_breaks.sort_unstable();
                             draft.col_breaks.dedup();
                         }
+                        let clr_v = if en {
+                            format!("Clear vertical breaks ({})", draft.col_breaks.len())
+                        } else {
+                            format!("清除垂直分页（{}）", draft.col_breaks.len())
+                        };
                         if ui
-                            .add_enabled(
-                                !draft.col_breaks.is_empty(),
-                                egui::Button::new(format!("清除垂直分页（{}）", draft.col_breaks.len())),
-                            )
+                            .add_enabled(!draft.col_breaks.is_empty(), egui::Button::new(clr_v))
                             .clicked()
                         {
                             draft.col_breaks.clear();
                         }
                     });
 
-                    dlg_section(ui, "打印");
+                    dlg_section(ui, tr("打印", "Print"));
                     ui.horizontal(|ui| {
-                        ui.label("打印机");
-                        let text = if printer.is_empty() { "系统默认".to_string() } else { printer.clone() };
+                        ui.label(tr("打印机", "Printer"));
+                        let sys_def = tr("系统默认", "System Default");
+                        let text = if printer.is_empty() { sys_def.to_string() } else { printer.clone() };
                         let _ = ui_kit::combo_box_custom(ui, "page_printer", &text, 300.0, |ui, close| {
-                            if ui_kit::combo_option_row(ui, "系统默认", printer.is_empty(), 288.0).clicked() {
+                            if ui_kit::combo_option_row(ui, sys_def, printer.is_empty(), 288.0).clicked() {
                                 printer.clear();
                                 *close = true;
                             }
@@ -321,43 +390,47 @@ impl SheetApp {
                                 }
                             }
                         });
-                        if ui.button("刷新").clicked() {
+                        if ui.button(tr("刷新", "Refresh")).clicked() {
                             self.dialogs.page_setup.page_setup_printers.clear();
                             self.refresh_printers();
                         }
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("份数");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(tr("份数", "Copies"));
                         ui.add(egui::Slider::new(&mut copies, 1..=99));
-                        ui.label("页码");
-                        ui.selectable_value(&mut range, 0, "全部");
-                        ui.selectable_value(&mut range, 1, "当前页");
-                        ui.selectable_value(&mut range, 2, "自定义");
+                        ui.label(tr("页码", "Pages"));
+                        ui.selectable_value(&mut range, 0, tr("全部", "All"));
+                        ui.selectable_value(&mut range, 1, tr("当前页", "Current"));
+                        ui.selectable_value(&mut range, 2, tr("自定义", "Custom"));
                         if range == 2 {
-                            ui.add(egui::Slider::new(&mut from, 1..=total_pages.max(1)).text("从"));
-                            ui.add(egui::Slider::new(&mut to, 1..=total_pages.max(1)).text("到"));
+                            ui.add(egui::Slider::new(&mut from, 1..=total_pages.max(1)).text(tr("从", "From")));
+                            ui.add(egui::Slider::new(&mut to, 1..=total_pages.max(1)).text(tr("到", "To")));
                         }
                     });
-                    ui.label(format!("当前分页：共 {total_pages} 页"));
+                    ui.label(if en {
+                        format!("Pagination: {total_pages} page(s)")
+                    } else {
+                        format!("当前分页：共 {total_pages} 页")
+                    });
                 });
                 let mut ok_left = false;
                 ui_kit::footer_split(
                     ui,
                     |ui| {
-                        if ui_kit::secondary_button(ui, "打印…").clicked() {
+                        if ui_kit::secondary_button(ui, tr("打印…", "Print…")).clicked() {
                             do_print = true;
                             ok_left = true;
                         }
-                        if ui_kit::secondary_button(ui, "导出 PDF…").clicked() {
+                        if ui_kit::secondary_button(ui, tr("导出 PDF…", "Export PDF…")).clicked() {
                             do_export = true;
                             ok_left = true;
                         }
                     },
                     |ui| {
-                        if ui_kit::secondary_button(ui, "取消").clicked() {
+                        if ui_kit::secondary_button(ui, tr("取消", "Cancel")).clicked() {
                             cancel = true;
                         }
-                        if ui_kit::primary_button(ui, "确定").clicked() {
+                        if ui_kit::primary_button(ui, tr("确定", "OK")).clicked() {
                             ok = true;
                         }
                     },
@@ -374,7 +447,7 @@ impl SheetApp {
         if ok {
             self.apply_page_setup_draft();
             self.dialogs.page_setup.page_setup_open = false;
-            self.status = "页面设置已应用".into();
+            self.status = tr("页面设置已应用", "Page Setup applied").into();
             if do_export {
                 self.export_pdf_dialog();
             }

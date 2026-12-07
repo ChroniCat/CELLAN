@@ -703,44 +703,53 @@ impl SheetApp {
         };
         let mut crop = pic_snapshot.crop;
         let mut rot = pic_snapshot.rot_deg;
+        let en = crate::i18n::is_en();
         let mut open = true;
         let mut apply = false;
         let mut reset = false;
-        ui_kit::window(ctx, "图片裁剪与旋转", 340.0)
-            .open(&mut open)
-            .resizable(false)
-            .show(ctx, |ui| {
-                dlg_section(ui, "旋转角度");
-                ui.horizontal(|ui| {
-                    ui.add(egui::Slider::new(&mut rot, 0.0..=359.0).suffix("°").fixed_decimals(0));
-                    if ui_kit::secondary_button(ui, "+90°").clicked() {
-                        rot = (rot + 90.0).rem_euclid(360.0);
-                    }
-                });
-                dlg_section(ui, "四边裁剪比例");
-                let [ref mut cl, ref mut ct, ref mut cr, ref mut cb] = crop;
-                for (label, val) in [
-                    ("左裁剪", cl),
-                    ("上裁剪", ct),
-                    ("右裁剪", cr),
-                    ("下裁剪", cb),
-                ] {
-                    let mut pct = *val * 100.0;
-                    ui_kit::field(ui, label, |ui| {
-                        if ui.add(egui::Slider::new(&mut pct, 0.0..=45.0).suffix("%").fixed_decimals(0)).changed() {
-                            *val = pct / 100.0;
-                        }
-                    });
+        ui_kit::window(
+            ctx,
+            if en { "Crop & Rotate Picture" } else { "图片裁剪与旋转" },
+            340.0,
+        )
+        .open(&mut open)
+        .resizable(false)
+        .show(ctx, |ui| {
+            dlg_section(ui, if en { "Rotation" } else { "旋转角度" });
+            ui.horizontal(|ui| {
+                ui.add(egui::Slider::new(&mut rot, 0.0..=359.0).suffix("°").fixed_decimals(0));
+                if ui_kit::secondary_button(ui, "+90°").clicked() {
+                    rot = (rot + 90.0).rem_euclid(360.0);
                 }
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::secondary_button(ui, "还原").clicked() {
-                        reset = true;
-                    }
-                    if ui_kit::primary_button(ui, "应用").clicked() {
-                        apply = true;
+            });
+            dlg_section(ui, if en { "Crop Margins" } else { "四边裁剪比例" });
+            let [ref mut cl, ref mut ct, ref mut cr, ref mut cb] = crop;
+            let crop_rows = [
+                (if en { "Left" } else { "左裁剪" }, cl),
+                (if en { "Top" } else { "上裁剪" }, ct),
+                (if en { "Right" } else { "右裁剪" }, cr),
+                (if en { "Bottom" } else { "下裁剪" }, cb),
+            ];
+            for (label, val) in crop_rows {
+                let mut pct = *val * 100.0;
+                ui_kit::field(ui, label, |ui| {
+                    if ui
+                        .add(egui::Slider::new(&mut pct, 0.0..=45.0).suffix("%").fixed_decimals(0))
+                        .changed()
+                    {
+                        *val = pct / 100.0;
                     }
                 });
+            }
+            ui_kit::footer(ui, |ui| {
+                if ui_kit::secondary_button(ui, if en { "Reset" } else { "还原" }).clicked() {
+                    reset = true;
+                }
+                if ui_kit::primary_button(ui, if en { "Apply" } else { "应用" }).clicked() {
+                    apply = true;
+                }
             });
+        });
         if reset {
             if self.object_edit_allowed("还原图片变换") {
                 let before = self.wb.sheet(self.sheet_idx).pictures.clone();
@@ -1146,115 +1155,151 @@ impl SheetApp {
         let Some((idx, mut d)) = self.dialogs.collab_chart_app.tb_dlg.clone() else {
             return;
         };
+        let en = crate::i18n::is_en();
         let mut open = true;
         let mut ok = false;
         let mut del = false;
-        ui_kit::window(ctx, "设置形状与文本框", 440.0)
-            .open(&mut open)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui_kit::field(ui, "形状", |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        for k in sheetcore::textbox::ShapeKind::ALL {
-                            if ui.selectable_label(d.kind == k, k.label()).clicked() {
-                                d.kind = k;
+        ui_kit::window(
+            ctx,
+            if en {
+                "Format Shape & Text Box"
+            } else {
+                "设置形状与文本框"
+            },
+            if en { 460.0_f32 } else { 440.0_f32 },
+        )
+        .open(&mut open)
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui_kit::field(ui, if en { "Shape" } else { "形状" }, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for k in sheetcore::textbox::ShapeKind::ALL {
+                        let k_label = if en {
+                            match k {
+                                sheetcore::textbox::ShapeKind::TextBox => "Text Box",
+                                sheetcore::textbox::ShapeKind::Rect => "Rectangle",
+                                sheetcore::textbox::ShapeKind::RoundedRect => "Rounded Rect",
+                                sheetcore::textbox::ShapeKind::RightArrow => "Right Arrow",
+                                sheetcore::textbox::ShapeKind::Line => "Line",
+                                sheetcore::textbox::ShapeKind::Ellipse => "Oval",
+                                sheetcore::textbox::ShapeKind::Diamond => "Diamond",
+                                sheetcore::textbox::ShapeKind::Callout => "Callout",
                             }
+                        } else {
+                            k.label()
+                        };
+                        if ui.selectable_label(d.kind == k, k_label).clicked() {
+                            d.kind = k;
                         }
-                    });
-                });
-                ui_kit::field(ui, "文字", |ui| {
-                    ui.add(
-                        egui::TextEdit::multiline(&mut d.text)
-                            .desired_rows(3)
-                            .desired_width(300.0)
-                            .hint_text("可以分多行"),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui_kit::field(ui, "字号", |ui| {
-                        let mut v = d.size as f64;
-                        if ui_kit::spin(ui, &mut v, 6.0, 72.0, 1.0, 64.0) {
-                            d.size = v as f32;
-                        }
-                    });
-                    ui.checkbox(&mut d.bold, "粗体");
-                    ui.checkbox(&mut d.italic, "斜体");
-                    ui.checkbox(&mut d.wrap, "自动换行");
-                });
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("对齐").size(12.0).weak());
-                    for (v, name) in [(0u8, "左"), (1, "中"), (2, "右")] {
-                        if ui.radio(d.align == v, name).clicked() {
-                            d.align = v;
-                        }
-                    }
-                });
-                ui.add_space(2.0);
-                let swatch_row = |ui: &mut egui::Ui, title: &str, cur: &mut Option<[u8; 3]>| {
-                    ui.horizontal(|ui| {
-                        ui.allocate_ui_with_layout(
-                            egui::Vec2::new(64.0, 20.0),
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                ui.label(egui::RichText::new(title).size(12.0).weak());
-                            },
-                        );
-                        if ui.radio(cur.is_none(), "无").clicked() {
-                            *cur = None;
-                        }
-                        for c in [
-                            [0x00, 0x00, 0x00],
-                            [0xFF, 0xFF, 0xFF],
-                            [0xFF, 0xF2, 0xCC],
-                            [0xDE, 0xEB, 0xF7],
-                            [0x00, 0xB0, 0x50],
-                            [0xFF, 0x00, 0x00],
-                        ] {
-                            let (r, resp) = ui
-                                .allocate_exact_size(egui::Vec2::splat(18.0), egui::Sense::click());
-                            ui.painter().rect_filled(
-                                r.shrink(1.0),
-                                2.0,
-                                egui::Color32::from_rgb(c[0], c[1], c[2]),
-                            );
-                            ui.painter().rect_stroke(
-                                r,
-                                2.0,
-                                egui::Stroke::new(1.0_f32, theme::palette().card_border),
-                                egui::StrokeKind::Inside,
-                            );
-                            if *cur == Some(c) {
-                                ui.painter().rect_stroke(
-                                    r.expand(1.0),
-                                    2.0,
-                                    egui::Stroke::new(2.0_f32, theme::palette().accent),
-                                    egui::StrokeKind::Inside,
-                                );
-                            }
-                            if resp.clicked() {
-                                *cur = Some(c);
-                            }
-                        }
-                    });
-                };
-                let mut fill = d.fill;
-                swatch_row(ui, "填充", &mut fill);
-                d.fill = fill;
-                let mut line = d.line;
-                swatch_row(ui, "边框", &mut line);
-                d.line = line;
-                ui_kit::footer(ui, |ui| {
-                    if ui_kit::secondary_button(ui, "删除").clicked() {
-                        del = true;
-                    }
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
-                        open = false;
-                    }
-                    if ui_kit::primary_button(ui, "确定").clicked() {
-                        ok = true;
                     }
                 });
             });
+            ui_kit::field(ui, if en { "Text" } else { "文字" }, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut d.text)
+                        .desired_rows(3)
+                        .desired_width(300.0)
+                        .hint_text(if en {
+                            "Multiple lines supported"
+                        } else {
+                            "可以分多行"
+                        }),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui_kit::field(ui, if en { "Size" } else { "字号" }, |ui| {
+                    let mut v = d.size as f64;
+                    if ui_kit::spin(ui, &mut v, 6.0, 72.0, 1.0, 64.0) {
+                        d.size = v as f32;
+                    }
+                });
+                ui.checkbox(&mut d.bold, if en { "Bold" } else { "粗体" });
+                ui.checkbox(&mut d.italic, if en { "Italic" } else { "斜体" });
+                ui.checkbox(&mut d.wrap, if en { "Wrap Text" } else { "自动换行" });
+            });
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(if en { "Align" } else { "对齐" })
+                        .size(12.0)
+                        .weak(),
+                );
+                let aligns = if en {
+                    [(0u8, "Left"), (1, "Center"), (2, "Right")]
+                } else {
+                    [(0u8, "左"), (1, "中"), (2, "右")]
+                };
+                for (v, name) in aligns {
+                    if ui.radio(d.align == v, name).clicked() {
+                        d.align = v;
+                    }
+                }
+            });
+            ui.add_space(2.0);
+            let swatch_row = |ui: &mut egui::Ui, title: &str, cur: &mut Option<[u8; 3]>| {
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::Vec2::new(if en { 84.0_f32 } else { 64.0_f32 }, 20.0),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.label(egui::RichText::new(title).size(12.0).weak());
+                        },
+                    );
+                    if ui.radio(cur.is_none(), if en { "None" } else { "无" }).clicked() {
+                        *cur = None;
+                    }
+                    for c in [
+                        [0x00, 0x00, 0x00],
+                        [0xFF, 0xFF, 0xFF],
+                        [0xFF, 0xF2, 0xCC],
+                        [0xDE, 0xEB, 0xF7],
+                        [0x00, 0xB0, 0x50],
+                        [0xFF, 0x00, 0x00],
+                    ] {
+                        let (r, resp) = ui
+                            .allocate_exact_size(egui::Vec2::splat(18.0), egui::Sense::click());
+                        ui.painter().rect_filled(
+                            r.shrink(1.0),
+                            2.0,
+                            egui::Color32::from_rgb(c[0], c[1], c[2]),
+                        );
+                        ui.painter().rect_stroke(
+                            r,
+                            2.0,
+                            egui::Stroke::new(1.0_f32, theme::palette().card_border),
+                            egui::StrokeKind::Inside,
+                        );
+                        if *cur == Some(c) {
+                            ui.painter().rect_stroke(
+                                r.expand(1.0),
+                                2.0,
+                                egui::Stroke::new(2.0_f32, theme::palette().accent),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        if resp.clicked() {
+                            *cur = Some(c);
+                        }
+                    }
+                });
+            };
+            let mut fill = d.fill;
+            swatch_row(ui, if en { "Fill" } else { "填充" }, &mut fill);
+            d.fill = fill;
+            let mut line = d.line;
+            swatch_row(ui, if en { "Border" } else { "边框" }, &mut line);
+            d.line = line;
+            ui_kit::footer(ui, |ui| {
+                if ui_kit::secondary_button(ui, if en { "Delete" } else { "删除" }).clicked() {
+                    del = true;
+                }
+                if ui_kit::secondary_button(ui, if en { "Cancel" } else { "取消" }).clicked() {
+                    open = false;
+                }
+                if ui_kit::primary_button(ui, if en { "OK" } else { "确定" }).clicked() {
+                    ok = true;
+                }
+            });
+        });
         if del {
             self.tb_delete(idx);
             self.dialogs.collab_chart_app.tb_dlg = None;

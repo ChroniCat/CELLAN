@@ -121,14 +121,24 @@ pub(crate) fn goal_seek_run<H: WhatIfFormulaHost>(
     vr: u32,
     vc: u32,
 ) -> Result<f64, String> {
+    let en = crate::i18n::is_en();
+    let t = crate::i18n::pick;
     let si = *host.ctx_mut().sheet_idx;
     if host.cell_in_any_pivot(si, vr, vc) {
-        return Err("可变单元格位于数据透视表内，不能修改".into());
+        return Err(t(
+            "可变单元格位于数据透视表内，不能修改",
+            "Changing cell is inside a PivotTable and cannot be modified",
+        )
+        .into());
     }
     let ctx = host.ctx_mut();
     let si = *ctx.sheet_idx;
     let Some(orig) = cell_num(ctx.wb, si, vr, vc) else {
-        return Err("可变单元格里必须是一个数字".into());
+        return Err(t(
+            "可变单元格里必须是一个数字",
+            "Changing cell must contain a number",
+        )
+        .into());
     };
     let trial_deps = if ctx.calc.deps_built {
         Arc::new(ctx.calc.deps.fork_isolated())
@@ -155,7 +165,11 @@ pub(crate) fn goal_seek_run<H: WhatIfFormulaHost>(
     let mut x0 = orig;
     let Some(mut f0) = f(ctx.wb, x0) else {
         poke_cell(ctx.wb, si, &trial_deps, vr, vc, orig);
-        return Err("目标单元格不是数字（公式可能出错）".into());
+        return Err(t(
+            "目标单元格不是数字（公式可能出错）",
+            "Set cell is not a number (formula may contain an error)",
+        )
+        .into());
     };
     if f0.abs() < 1e-9 {
         return commit_solution(&mut ctx, x0);
@@ -164,7 +178,7 @@ pub(crate) fn goal_seek_run<H: WhatIfFormulaHost>(
     let mut x1 = x0 + step;
     let Some(mut f1) = f(ctx.wb, x1) else {
         poke_cell(ctx.wb, si, &trial_deps, vr, vc, orig);
-        return Err("目标单元格不是数字".into());
+        return Err(t("目标单元格不是数字", "Set cell is not a number").into());
     };
     let mut lo = f64::NAN;
     let mut hi = f64::NAN;
@@ -200,7 +214,7 @@ pub(crate) fn goal_seek_run<H: WhatIfFormulaHost>(
         x1 = next;
         let Some(val) = f(ctx.wb, x1) else {
             poke_cell(ctx.wb, si, &trial_deps, vr, vc, orig);
-            return Err("目标单元格不是数字".into());
+            return Err(t("目标单元格不是数字", "Set cell is not a number").into());
         };
         f1 = val;
         if (x1 - x0).abs() < 1e-12 * (1.0 + x1.abs()) {
@@ -211,11 +225,17 @@ pub(crate) fn goal_seek_run<H: WhatIfFormulaHost>(
         commit_solution(&mut ctx, x1)
     } else {
         poke_cell(ctx.wb, si, &trial_deps, vr, vc, orig);
-        Err(format!("没有找到解（最后一次偏差 {:.6}）", f1))
+        Err(if en {
+            format!("No solution found (last residual {:.6})", f1)
+        } else {
+            format!("没有找到解（最后一次偏差 {:.6}）", f1)
+        })
     }
 }
 
 pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::Context) {
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let (open, solve, accept_preview, revert_preview) = {
         let ctx = host.ctx_mut();
         if !ctx.what_if.goal_dlg {
@@ -226,53 +246,70 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
         let mut accept_preview = false;
         let mut revert_preview = false;
         let has_preview = ctx.what_if.goal_preview.is_some();
-        ui_kit::window(egui_ctx, "单变量求解", 430.0)
-            .open(&mut open)
-            .show(egui_ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add_sized([84.0, 20.0], egui::Label::new("目标单元格:"));
-                    let r = ui.add(
-                        egui::TextEdit::singleline(&mut ctx.what_if.goal_target)
-                            .desired_width(150.0),
-                    );
-                    ui_kit::autofocus(ui, &r);
-                });
-                ui.horizontal(|ui| {
-                    ui.add_sized([84.0, 20.0], egui::Label::new("目标值:"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut ctx.what_if.goal_goal).desired_width(150.0),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.add_sized([84.0, 20.0], egui::Label::new("可变单元格:"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut ctx.what_if.goal_input)
-                            .desired_width(150.0),
-                    );
-                });
-                if !ctx.what_if.goal_msg.is_empty() {
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new(&ctx.what_if.goal_msg).size(11.0));
-                }
-                if has_preview {
-                    let (ok_c, cancel_c) =
-                        ui_kit::footer_ok_cancel(ui, "接受结果", true, "还原原值");
-                    if ok_c {
-                        accept_preview = true;
-                    }
-                    if cancel_c {
-                        revert_preview = true;
-                    }
-                } else {
-                    let (ok_c, cancel_c) = ui_kit::footer_ok_cancel(ui, "求解", true, "取消");
-                    if ok_c {
-                        solve = true;
-                    }
-                    if cancel_c {
-                        ctx.what_if.goal_dlg = false;
-                    }
-                }
+        let lbl_w = if en { 118.0_f32 } else { 84.0_f32 };
+        ui_kit::window(
+            egui_ctx,
+            tr("单变量求解", "Goal Seek"),
+            if en { 460.0_f32 } else { 430.0_f32 },
+        )
+        .open(&mut open)
+        .show(egui_ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [lbl_w, 20.0_f32],
+                    egui::Label::new(tr("目标单元格:", "Set cell:")),
+                );
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut ctx.what_if.goal_target).desired_width(150.0),
+                );
+                ui_kit::autofocus(ui, &r);
             });
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [lbl_w, 20.0_f32],
+                    egui::Label::new(tr("目标值:", "To value:")),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut ctx.what_if.goal_goal).desired_width(150.0),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [lbl_w, 20.0_f32],
+                    egui::Label::new(tr("可变单元格:", "By changing cell:")),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut ctx.what_if.goal_input).desired_width(150.0),
+                );
+            });
+            if !ctx.what_if.goal_msg.is_empty() {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(&ctx.what_if.goal_msg).size(11.0));
+            }
+            if has_preview {
+                let (ok_c, cancel_c) = ui_kit::footer_ok_cancel(
+                    ui,
+                    tr("接受结果", "Accept"),
+                    true,
+                    tr("还原原值", "Revert"),
+                );
+                if ok_c {
+                    accept_preview = true;
+                }
+                if cancel_c {
+                    revert_preview = true;
+                }
+            } else {
+                let (ok_c, cancel_c) =
+                    ui_kit::footer_ok_cancel(ui, tr("求解", "Solve"), true, tr("取消", "Cancel"));
+                if ok_c {
+                    solve = true;
+                }
+                if cancel_c {
+                    ctx.what_if.goal_dlg = false;
+                }
+            }
+        });
         (open, solve, accept_preview, revert_preview)
     };
     if accept_preview {
@@ -300,11 +337,15 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
             })
         };
         if let Some((vr, vc, found_x, delta)) = pending {
-            host.record_deltas("单变量求解", vec![delta]);
+            host.record_deltas(tr("单变量求解", "Goal Seek"), vec![delta]);
             let ctx = host.ctx_mut();
             ctx.wb.dirty = true;
             *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-            *ctx.status = format!("已接受单变量求解：{} = {:.6}", cell_name(vr, vc), found_x);
+            *ctx.status = if en {
+                format!("Goal Seek accepted: {} = {:.6}", cell_name(vr, vc), found_x)
+            } else {
+                format!("已接受单变量求解：{} = {:.6}", cell_name(vr, vc), found_x)
+            };
             ctx.what_if.goal_dlg = false;
         }
         return;
@@ -330,8 +371,16 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
             host.recalc_all_and_deps_adaptive();
             let ctx = host.ctx_mut();
             *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-            ctx.what_if.goal_msg = "已还原可变单元格原值".into();
-            *ctx.status = "单变量求解已取消并还原原值".into();
+            ctx.what_if.goal_msg = tr(
+                "已还原可变单元格原值",
+                "Restored original value of changing cell",
+            )
+            .into();
+            *ctx.status = tr(
+                "单变量求解已取消并还原原值",
+                "Goal Seek canceled and original value restored",
+            )
+            .into();
         }
         if !open {
             host.ctx_mut().what_if.goal_dlg = false;
@@ -349,12 +398,16 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
             (t, v, goal, big_wb)
         };
         match (t, v, goal) {
-            (Some((tr, tc)), Some((vr, vc)), Ok(g)) => {
+            (Some((tr_row, tc)), Some((vr, vc)), Ok(g)) => {
                 if big_wb {
                     let ctx = host.ctx_mut();
                     let si = *ctx.sheet_idx;
                     let Some(orig) = cell_num(ctx.wb, si, vr, vc) else {
-                        ctx.what_if.goal_msg = "可变单元格里必须是一个数字".into();
+                        ctx.what_if.goal_msg = tr(
+                            "可变单元格里必须是一个数字",
+                            "Changing cell must contain a number",
+                        )
+                        .into();
                         return;
                     };
                     let uid = ctx.doc_uid;
@@ -366,8 +419,13 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
                     };
                     let (tx, rx) = std::sync::mpsc::channel();
                     ctx.calc.bg_goal_seek_rx = Some(rx);
-                    ctx.what_if.goal_msg = "正在后台迭代求解…".into();
-                    *ctx.status = "正在后台执行单变量求解…".into();
+                    ctx.what_if.goal_msg =
+                        tr("正在后台迭代求解…", "Solving in background...").into();
+                    *ctx.status = tr(
+                        "正在后台执行单变量求解…",
+                        "Running Goal Seek in background...",
+                    )
+                    .into();
                     let wake = egui_ctx.clone();
                     std::thread::spawn(move || {
                         let eval = |wb: &mut Workbook, x: f64| -> Option<f64> {
@@ -380,22 +438,34 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
                                 },
                             );
                             sheetcore::formula::recalc_dirty(wb, &deps_bg, &[(si, vr, vc)]);
-                            match wb.sheet(si).value(tr, tc) {
+                            match wb.sheet(si).value(tr_row, tc) {
                                 Value::Number(v) => Some(v - g),
                                 _ => None,
                             }
                         };
                         let res = (|| -> Result<f64, String> {
                             let mut x0 = orig;
-                            let mut f0 = eval(&mut wb_bg, x0)
-                                .ok_or_else(|| "目标单元格不是数字（公式可能出错）".to_string())?;
+                            let mut f0 = eval(&mut wb_bg, x0).ok_or_else(|| {
+                                if en {
+                                    "Set cell is not a number (formula may contain an error)"
+                                } else {
+                                    "目标单元格不是数字（公式可能出错）"
+                                }
+                                .to_string()
+                            })?;
                             if f0.abs() < 1e-9 {
                                 return Ok(x0);
                             }
                             let step = if x0.abs() > 1e-9 { x0.abs() * 0.1 } else { 1.0 };
                             let mut x1 = x0 + step;
-                            let mut f1 = eval(&mut wb_bg, x1)
-                                .ok_or_else(|| "目标单元格不是数字".to_string())?;
+                            let mut f1 = eval(&mut wb_bg, x1).ok_or_else(|| {
+                                if en {
+                                    "Set cell is not a number"
+                                } else {
+                                    "目标单元格不是数字"
+                                }
+                                .to_string()
+                            })?;
                             let mut lo = f64::NAN;
                             let mut hi = f64::NAN;
                             for _ in 0..60 {
@@ -429,19 +499,27 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
                                 x0 = x1;
                                 f0 = f1;
                                 x1 = next;
-                                f1 = eval(&mut wb_bg, x1)
-                                    .ok_or_else(|| "目标单元格不是数字".to_string())?;
+                                f1 = eval(&mut wb_bg, x1).ok_or_else(|| {
+                                    if en {
+                                        "Set cell is not a number"
+                                    } else {
+                                        "目标单元格不是数字"
+                                    }
+                                    .to_string()
+                                })?;
                                 if (x1 - x0).abs() < 1e-12 * (1.0 + x1.abs()) {
                                     break;
                                 }
                             }
                             if f1.abs() < 1e-6 {
                                 Ok(x1)
+                            } else if en {
+                                Err(format!("No solution found (last residual {f1:.6})"))
                             } else {
                                 Err(format!("没有找到解（最后一次偏差 {f1:.6}）"))
                             }
                         })();
-                        let _ = tx.send((uid, si, tr, tc, vr, vc, res));
+                        let _ = tx.send((uid, si, tr_row, tc, vr, vc, res));
                         wake.request_repaint();
                     });
                 } else {
@@ -450,29 +528,49 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
                         let si = *ctx.sheet_idx;
                         (si, ctx.wb.sheet(si).get(vr, vc).map(|c| c.into_owned()))
                     };
-                    match goal_seek_run(host, tr, tc, g, vr, vc) {
+                    match goal_seek_run(host, tr_row, tc, g, vr, vc) {
                         Ok(x) => {
                             let ctx = host.ctx_mut();
-                            let achieved = match ctx.wb.sheet(si).value(tr, tc) {
+                            let achieved = match ctx.wb.sheet(si).value(tr_row, tc) {
                                 Value::Number(v) => v,
                                 _ => g,
                             };
                             ctx.what_if.goal_preview = Some((si, vr, vc, orig_cell, x, achieved));
-                            ctx.what_if.goal_msg = format!(
-                                "求解预览：{} = {:.6}（目标值 {:.6}，当前值 {:.6}）。请点击「接受结果」或「还原原值」。",
-                                cell_name(vr, vc),
-                                x,
-                                g,
-                                achieved
-                            );
+                            ctx.what_if.goal_msg = if en {
+                                format!(
+                                    "Preview: {} = {:.6} (target {:.6}, current {:.6}). Click Accept or Revert.",
+                                    cell_name(vr, vc),
+                                    x,
+                                    g,
+                                    achieved
+                                )
+                            } else {
+                                format!(
+                                    "求解预览：{} = {:.6}（目标值 {:.6}，当前值 {:.6}）。请点击「接受结果」或「还原原值」。",
+                                    cell_name(vr, vc),
+                                    x,
+                                    g,
+                                    achieved
+                                )
+                            };
                             *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-                            *ctx.status = format!("单变量求解预览：{} = {:.6}", cell_name(vr, vc), x);
+                            *ctx.status = if en {
+                                format!("Goal Seek preview: {} = {:.6}", cell_name(vr, vc), x)
+                            } else {
+                                format!("单变量求解预览：{} = {:.6}", cell_name(vr, vc), x)
+                            };
                         }
                         Err(e) => host.ctx_mut().what_if.goal_msg = e,
                     }
                 }
             }
-            _ => host.ctx_mut().what_if.goal_msg = "单元格地址或目标值写错了".into(),
+            _ => {
+                host.ctx_mut().what_if.goal_msg = tr(
+                    "单元格地址或目标值写错了",
+                    "Invalid cell reference or target value",
+                )
+                .into()
+            }
         }
     }
     if !open {
@@ -484,8 +582,26 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
 // 2. 方案管理器与方案摘要
 // ============================================================================
 
+fn translate_scenario_capture_err(msg: String) -> String {
+    if !crate::i18n::is_en() {
+        return msg;
+    }
+    if msg == "可变单元格地址无效" {
+        return "Invalid changing cells reference".to_string();
+    }
+    if let Some(rest) = msg
+        .strip_prefix("每个方案最多可以使用 32 个可变单元格，当前选中了 ")
+        .and_then(|s| s.strip_suffix(" 个"))
+    {
+        return format!("A scenario can have at most 32 changing cells (selected {rest})");
+    }
+    msg
+}
+
 /// 方案管理器：保存/显示/删除/摘要。
 pub(crate) fn scenario_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::Context) {
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let (open, do_add, do_show, do_del, do_summary) = {
         let ctx = host.ctx_mut();
         if !ctx.what_if.scen_dlg {
@@ -498,120 +614,150 @@ pub(crate) fn scenario_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egu
         let mut do_summary = false;
         let list = &ctx.wb.sheet(*ctx.sheet_idx).scenarios;
         let mut sel = ctx.what_if.scen_sel;
-        ui_kit::window(egui_ctx, "方案管理器", 580.0)
-            .open(&mut open)
-            .show(egui_ctx, |ui| {
+        let lbl_w = if en { 104.0_f32 } else { 76.0_f32 };
+        ui_kit::window(
+            egui_ctx,
+            tr("方案管理器", "Scenario Manager"),
+            if en { 640.0_f32 } else { 580.0_f32 },
+        )
+        .open(&mut open)
+        .show(egui_ctx, |ui| {
+            ui.label(
+                egui::RichText::new(tr(
+                    "这张表里保存的方案（点一条可以装载到下面的名称/备注）",
+                    "Scenarios saved on this sheet (click one to load its name/comment below)",
+                ))
+                .size(11.0)
+                .color(theme::palette().text_weak),
+            );
+            ui.add_space(3.0);
+            egui::ScrollArea::vertical()
+                .max_height(150.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    if list.is_empty() {
+                        ui.label(
+                            egui::RichText::new(tr("还没有方案", "No scenarios defined"))
+                                .size(11.0),
+                        );
+                    }
+                    for (i, sc) in list.iter().enumerate() {
+                        let mut label = if en {
+                            let unit = if sc.cells.len() == 1 { "cell" } else { "cells" };
+                            format!("{} ({} {unit})", sc.name, sc.cells.len())
+                        } else {
+                            format!("{}（{} 个单元格）", sc.name, sc.cells.len())
+                        };
+                        if !sc.comment.is_empty() {
+                            label.push_str(&format!(" — {}", sc.comment));
+                        }
+                        if ui.selectable_label(sel == Some(i), label).clicked() {
+                            sel = Some(i);
+                            ctx.what_if.scen_name = sc.name.clone();
+                            ctx.what_if.scen_comment = sc.comment.clone();
+                        }
+                    }
+                });
+            ui.add_space(4.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.add_sized([lbl_w, 20.0_f32], egui::Label::new(tr("名称:", "Name:")));
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut ctx.what_if.scen_name).desired_width(240.0),
+                );
+                ui_kit::autofocus(ui, &r);
+            });
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [lbl_w, 20.0_f32],
+                    egui::Label::new(tr("备注:", "Comment:")),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut ctx.what_if.scen_comment).desired_width(240.0),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [lbl_w, 20.0_f32],
+                    egui::Label::new(tr("可变单元格:", "Changing cells:")),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut ctx.what_if.scen_range).desired_width(120.0),
+                );
                 ui.label(
-                    egui::RichText::new("这张表里保存的方案（点一条可以装载到下面的名称/备注）")
+                    egui::RichText::new(tr("例如 A1:C3", "e.g. A1:C3"))
                         .size(11.0)
                         .color(theme::palette().text_weak),
                 );
-                ui.add_space(3.0);
-                egui::ScrollArea::vertical()
-                    .max_height(150.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        if list.is_empty() {
-                            ui.label(egui::RichText::new("还没有方案").size(11.0));
-                        }
-                        for (i, sc) in list.iter().enumerate() {
-                            let mut label = format!("{}（{} 个单元格）", sc.name, sc.cells.len());
-                            if !sc.comment.is_empty() {
-                                label.push_str(&format!(" — {}", sc.comment));
-                            }
-                            if ui.selectable_label(sel == Some(i), label).clicked() {
-                                sel = Some(i);
-                                ctx.what_if.scen_name = sc.name.clone();
-                                ctx.what_if.scen_comment = sc.comment.clone();
-                            }
-                        }
-                    });
-                ui.add_space(4.0);
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.add_sized([76.0, 20.0], egui::Label::new("名称:"));
-                    let r = ui.add(
-                        egui::TextEdit::singleline(&mut ctx.what_if.scen_name).desired_width(240.0),
-                    );
-                    ui_kit::autofocus(ui, &r);
-                });
-                ui.horizontal(|ui| {
-                    ui.add_sized([76.0, 20.0], egui::Label::new("备注:"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut ctx.what_if.scen_comment)
-                            .desired_width(240.0),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.add_sized([76.0, 20.0], egui::Label::new("可变单元格:"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut ctx.what_if.scen_range)
-                            .desired_width(120.0),
-                    );
-                    ui.label(
-                        egui::RichText::new("例如 A1:C3")
-                            .size(11.0)
-                            .color(theme::palette().text_weak),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.add_sized([76.0, 20.0], egui::Label::new("结果单元格:"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut ctx.what_if.scen_result)
-                            .desired_width(120.0),
-                    );
-                    ui.label(
-                        egui::RichText::new("可选；摘要里额外列出这些格子在每个方案下的值")
-                            .size(11.0)
-                            .color(theme::palette().text_weak),
-                    );
-                });
-                if !ctx.what_if.scen_msg.is_empty() {
-                    ui.add_space(3.0);
-                    ui.label(egui::RichText::new(&ctx.what_if.scen_msg).size(11.0));
-                }
-                ui_kit::footer_split(
-                    ui,
-                    |ui| {
-                        let pal = theme::palette();
-                        let act_btn = |ui: &mut egui::Ui, label: &str, enabled: bool| -> bool {
-                            ui.add_enabled(
-                                enabled,
-                                egui::Button::new(
-                                    egui::RichText::new(label)
-                                        .size(12.0)
-                                        .color(if enabled { pal.text } else { pal.text_weak }),
-                                )
-                                .corner_radius(6.0)
-                                .min_size(egui::vec2(56.0, 32.0)),
-                            )
-                            .clicked()
-                        };
-                        if act_btn(ui, "添加/修改", true) {
-                            do_add = true;
-                        }
-                        if act_btn(ui, "显示", sel.is_some()) {
-                            do_show = true;
-                        }
-                        if act_btn(ui, "删除", sel.is_some()) {
-                            do_del = true;
-                        }
-                        if act_btn(ui, "摘要", true) {
-                            do_summary = true;
-                        }
-                    },
-                    |ui| {
-                        if ui_kit::secondary_button(ui, "关闭").clicked() {
-                            ctx.what_if.scen_dlg = false;
-                        }
-                    },
+            });
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [lbl_w, 20.0_f32],
+                    egui::Label::new(tr("结果单元格:", "Result cells:")),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut ctx.what_if.scen_result).desired_width(120.0),
+                );
+                ui.label(
+                    egui::RichText::new(tr(
+                        "可选；摘要里额外列出这些格子在每个方案下的值",
+                        "Optional: include these cells' values for each scenario in Summary",
+                    ))
+                    .size(11.0)
+                    .color(theme::palette().text_weak),
                 );
             });
+            if !ctx.what_if.scen_msg.is_empty() {
+                ui.add_space(3.0);
+                ui.label(egui::RichText::new(&ctx.what_if.scen_msg).size(11.0));
+            }
+            ui_kit::footer_split(
+                ui,
+                |ui| {
+                    let pal = theme::palette();
+                    let min_btn_w = if en { 64.0_f32 } else { 56.0_f32 };
+                    let act_btn = |ui: &mut egui::Ui, label: &str, enabled: bool| -> bool {
+                        ui.add_enabled(
+                            enabled,
+                            egui::Button::new(
+                                egui::RichText::new(label)
+                                    .size(12.0)
+                                    .color(if enabled { pal.text } else { pal.text_weak }),
+                            )
+                            .corner_radius(6.0)
+                            .min_size(egui::vec2(min_btn_w, 32.0_f32)),
+                        )
+                        .clicked()
+                    };
+                    if act_btn(ui, tr("添加/修改", "Add / Edit"), true) {
+                        do_add = true;
+                    }
+                    if act_btn(ui, tr("显示", "Show"), sel.is_some()) {
+                        do_show = true;
+                    }
+                    if act_btn(ui, tr("删除", "Delete"), sel.is_some()) {
+                        do_del = true;
+                    }
+                    if act_btn(ui, tr("摘要", "Summary"), true) {
+                        do_summary = true;
+                    }
+                },
+                |ui| {
+                    if ui_kit::secondary_button(ui, tr("关闭", "Close")).clicked() {
+                        ctx.what_if.scen_dlg = false;
+                    }
+                },
+            );
+        });
         ctx.what_if.scen_sel = sel;
         (open, do_add, do_show, do_del, do_summary)
     };
     if (do_add || do_del)
-        && !host.write_preflight_op(&[], "编辑方案", sheetcore::protection::ProtOp::EditScenarios)
+        && !host.write_preflight_op(
+            &[],
+            tr("编辑方案", "Edit scenarios"),
+            sheetcore::protection::ProtOp::EditScenarios,
+        )
     {
         let ctx = host.ctx_mut();
         ctx.what_if.scen_msg = ctx.status.clone();
@@ -632,7 +778,7 @@ pub(crate) fn scenario_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egu
                 ) {
                     Ok(sc) => sc,
                     Err(err) => {
-                        ctx.what_if.scen_msg = err.to_string();
+                        ctx.what_if.scen_msg = translate_scenario_capture_err(err.to_string());
                         return;
                     }
                 };
@@ -651,13 +797,27 @@ pub(crate) fn scenario_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egu
                         ctx.wb.dirty = true;
                     }
                 }
-                ctx.what_if.scen_msg = format!("已保存方案「{name}」（{n} 个单元格）");
-                *ctx.status = format!("方案「{name}」已保存");
+                ctx.what_if.scen_msg = if en {
+                    format!("Saved scenario \"{name}\" ({n} cells)")
+                } else {
+                    format!("已保存方案「{name}」（{n} 个单元格）")
+                };
+                *ctx.status = if en {
+                    format!("Scenario \"{name}\" saved")
+                } else {
+                    format!("方案「{name}」已保存")
+                };
             }
             (None, _) => {
-                ctx.what_if.scen_msg = "可变单元格地址写错了（例如 A1:C3）".into();
+                ctx.what_if.scen_msg = tr(
+                    "可变单元格地址写错了（例如 A1:C3）",
+                    "Invalid changing cells reference (e.g. A1:C3)",
+                )
+                .into();
             }
-            (_, true) => ctx.what_if.scen_msg = "名称不能为空".into(),
+            (_, true) => {
+                ctx.what_if.scen_msg = tr("名称不能为空", "Scenario name cannot be empty").into()
+            }
         }
     }
     if do_show {
@@ -682,7 +842,11 @@ pub(crate) fn scenario_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egu
             if let Some(n) = removed {
                 ctx.wb.dirty = true;
                 ctx.what_if.scen_sel = None;
-                ctx.what_if.scen_msg = format!("已删除方案「{n}」");
+                ctx.what_if.scen_msg = if en {
+                    format!("Deleted scenario \"{n}\"")
+                } else {
+                    format!("已删除方案「{n}」")
+                };
             }
         }
     }
@@ -691,8 +855,16 @@ pub(crate) fn scenario_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egu
         match build_scenario_summary(host, &res) {
             Ok(name) => {
                 let ctx = host.ctx_mut();
-                ctx.what_if.scen_msg = format!("已在「{name}」里生成摘要");
-                *ctx.status = format!("方案摘要已生成：{name}");
+                ctx.what_if.scen_msg = if en {
+                    format!("Generated summary in \"{name}\"")
+                } else {
+                    format!("已在「{name}」里生成摘要")
+                };
+                *ctx.status = if en {
+                    format!("Scenario summary created: {name}")
+                } else {
+                    format!("方案摘要已生成：{name}")
+                };
             }
             Err(e) => host.ctx_mut().what_if.scen_msg = e,
         }
@@ -703,6 +875,8 @@ pub(crate) fn scenario_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egu
 }
 
 pub(crate) fn show_scenario<H: WhatIfFormulaHost>(host: &mut H, index: usize) {
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let (sheet_index, sc, keys) = {
         let ctx = host.ctx_mut();
         let sheet_index = *ctx.sheet_idx;
@@ -714,7 +888,7 @@ pub(crate) fn show_scenario<H: WhatIfFormulaHost>(host: &mut H, index: usize) {
         keys.dedup();
         (sheet_index, sc, keys)
     };
-    if !host.write_preflight(&keys, "显示方案") {
+    if !host.write_preflight(&keys, tr("显示方案", "Show scenario")) {
         let ctx = host.ctx_mut();
         ctx.what_if.scen_msg = ctx.status.clone();
         return;
@@ -741,7 +915,7 @@ pub(crate) fn show_scenario<H: WhatIfFormulaHost>(host: &mut H, index: usize) {
     };
     if !deltas.is_empty() {
         let changed: Vec<_> = deltas.iter().map(|d| (sheet_index, d.row, d.col)).collect();
-        host.record_deltas("显示方案", deltas);
+        host.record_deltas(tr("显示方案", "Show scenario"), deltas);
         {
             let ctx = host.ctx_mut();
             *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
@@ -750,7 +924,11 @@ pub(crate) fn show_scenario<H: WhatIfFormulaHost>(host: &mut H, index: usize) {
         host.recalc_and_broadcast(&changed);
     }
     let ctx = host.ctx_mut();
-    ctx.what_if.scen_msg = format!("已显示方案「{}」", sc.name);
+    ctx.what_if.scen_msg = if en {
+        format!("Showing scenario \"{}\"", sc.name)
+    } else {
+        format!("已显示方案「{}」", sc.name)
+    };
     *ctx.status = ctx.what_if.scen_msg.clone();
 }
 
@@ -760,12 +938,14 @@ pub(crate) fn build_scenario_summary<H: WhatIfFormulaHost>(
     host: &mut H,
     results: &str,
 ) -> Result<String, String> {
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let (idx, base) = {
         let ctx = host.ctx_mut();
         let si = *ctx.sheet_idx;
         let list = &ctx.wb.sheet(si).scenarios;
         if list.is_empty() {
-            return Err("还没有方案，先保存一个".into());
+            return Err(tr("还没有方案，先保存一个", "No scenarios yet. Add a scenario first.").into());
         }
         let mut keys: Vec<_> = list
             .iter()
@@ -775,15 +955,24 @@ pub(crate) fn build_scenario_summary<H: WhatIfFormulaHost>(
         keys.dedup();
         let mut result_cells = Vec::new();
         for range in results.split_whitespace() {
-            let (r1, c1, r2, c2) =
-                parse_rect(range).ok_or_else(|| format!("结果单元格地址无效：{range}"))?;
+            let (r1, c1, r2, c2) = parse_rect(range).ok_or_else(|| {
+                if en {
+                    format!("Invalid result cell reference: {range}")
+                } else {
+                    format!("结果单元格地址无效：{range}")
+                }
+            })?;
             for r in r1..=r2 {
                 for c in c1..=c2 {
                     if !result_cells.contains(&(r, c)) {
                         result_cells.push((r, c));
                     }
                     if result_cells.len() > 32 {
-                        return Err("每个方案摘要最多可指定 32 个结果单元格".into());
+                        return Err(tr(
+                            "每个方案摘要最多可指定 32 个结果单元格",
+                            "At most 32 result cells can be included in a Scenario Summary",
+                        )
+                        .into());
                     }
                 }
             }
@@ -791,7 +980,11 @@ pub(crate) fn build_scenario_summary<H: WhatIfFormulaHost>(
         if keys.len() + result_cells.len() + 1 > sheetcore::sync::MAX_COLS as usize
             || list.len() + 2 > sheetcore::sync::MAX_ROWS as usize
         {
-            return Err("方案摘要超过工作表的行列上限".into());
+            return Err(tr(
+                "方案摘要超过工作表的行列上限",
+                "Scenario summary exceeds worksheet row/column limits",
+            )
+            .into());
         }
         let mut rows = Vec::new();
         if !result_cells.is_empty() {
@@ -818,11 +1011,16 @@ pub(crate) fn build_scenario_summary<H: WhatIfFormulaHost>(
                 rows.push(values);
             }
         }
-        let mut base = "方案摘要".to_string();
+        let summary_title = tr("方案摘要", "Scenario Summary");
+        let mut base = summary_title.to_string();
         let mut n = 1;
         while ctx.wb.sheets.iter().any(|s| s.name == base) {
             n += 1;
-            base = format!("方案摘要{n}");
+            base = if en {
+                format!("Scenario Summary {n}")
+            } else {
+                format!("方案摘要{n}")
+            };
         }
         let mut sh = sheetcore::model::Sheet::new(&base);
         let put = |sh: &mut sheetcore::model::Sheet, r: u32, c: u32, v: Value| {
@@ -835,7 +1033,7 @@ pub(crate) fn build_scenario_summary<H: WhatIfFormulaHost>(
                 },
             );
         };
-        put(&mut sh, 0, 0, Value::Text("方案摘要".into()));
+        put(&mut sh, 0, 0, Value::Text(summary_title.into()));
         for (i, (r, c)) in keys.iter().enumerate() {
             put(&mut sh, 1, i as u32 + 1, Value::Text(cell_name(*r, *c).into()));
         }
@@ -862,7 +1060,7 @@ pub(crate) fn build_scenario_summary<H: WhatIfFormulaHost>(
         }
         let idx = ctx.wb.sheets.len();
         if !sheetcore::sheet_ops::insert_sheet(ctx.wb, idx, sh) {
-            return Err("新建摘要表失败".into());
+            return Err(tr("新建摘要表失败", "Failed to create summary sheet").into());
         }
         (idx, base)
     };
@@ -889,13 +1087,18 @@ pub(crate) fn data_table_run<H: WhatIfFormulaHost>(
     row_in: Option<(u32, u32)>,
     col_in: Option<(u32, u32)>,
 ) -> Result<(String, usize), String> {
+    let tr = crate::i18n::pick;
     let (r1, c1, r2, c2) = host.sel_rect();
     let (mode, out_rect, si, out_keys, table_formula) = {
         let ctx = host.ctx_mut();
         let si = *ctx.sheet_idx;
         let sh = ctx.wb.sheet(si);
         if c1 == c2 || r1 == r2 {
-            return Err("请选中输入值、公式及结果区域".into());
+            return Err(tr(
+                "请选中输入值、公式及结果区域",
+                "Select the input values, formula, and result range",
+            )
+            .into());
         }
         let (mode, out_rect) = match (row_in, col_in) {
             (Some(_), Some(_)) if sh.formula_of(r1, c1).is_some() => ("two", (r1 + 1, c1 + 1, r2, c2)),
@@ -910,17 +1113,28 @@ pub(crate) fn data_table_run<H: WhatIfFormulaHost>(
             (None, Some(_)) if r1 > 0 && (c1 + 1..=c2).all(|c| sh.formula_of(r1 - 1, c).is_some()) => {
                 ("col", (r1, c1 + 1, r2, c2))
             }
-            (None, None) => return Err("请指定行输入或列输入单元格".into()),
+            (None, None) => {
+                return Err(tr(
+                    "请指定行输入或列输入单元格",
+                    "Specify a row input cell and/or column input cell",
+                )
+                .into());
+            }
             _ => {
-                return Err(
-                    "请检查公式位置：双变量公式位于左上角，单变量公式位于输入列右上方或输入行左下方"
-                        .into(),
-                );
+                return Err(tr(
+                    "请检查公式位置：双变量公式位于左上角，单变量公式位于输入列右上方或输入行左下方",
+                    "Check formula position: top-left corner for a two-variable table, top of result columns for a column-input table, or left of result rows for a row-input table",
+                )
+                .into());
             }
         };
         let (top, left, bottom, right) = out_rect;
         if u64::from(bottom - top + 1) * u64::from(right - left + 1) > 5000 {
-            return Err("模拟运算表输出区域超过 5000 个单元格上限，请缩小选区范围".into());
+            return Err(tr(
+                "模拟运算表输出区域超过 5000 个单元格上限，请缩小选区范围",
+                "Data table output exceeds the 5,000-cell limit. Please select a smaller range.",
+            )
+            .into());
         }
         if row_in.is_some() && row_in == col_in
             || [row_in, col_in]
@@ -928,7 +1142,11 @@ pub(crate) fn data_table_run<H: WhatIfFormulaHost>(
                 .flatten()
                 .any(|(r, c)| r >= r1 && r <= r2 && c >= c1 && c <= c2)
         {
-            return Err("行、列输入应为选区外的不同单元格".into());
+            return Err(tr(
+                "行、列输入应为选区外的不同单元格",
+                "Row and column input cells must be distinct cells outside the selection",
+            )
+            .into());
         }
         let a1 = |pos: Option<(u32, u32)>| pos.map(|(r, c)| cell_name(r, c)).unwrap_or_default();
         let table_formula = format!("=TABLE({},{})", a1(row_in), a1(col_in));
@@ -936,7 +1154,7 @@ pub(crate) fn data_table_run<H: WhatIfFormulaHost>(
         let out_keys = sheetcore::undo::rect_keys(or1, oc1, or2, oc2);
         (mode, out_rect, si, out_keys, table_formula)
     };
-    if !host.write_preflight(&out_keys, "创建模拟运算表") {
+    if !host.write_preflight(&out_keys, tr("创建模拟运算表", "Create Data Table")) {
         return Err(host.ctx_mut().status.clone());
     }
     let (done, new_deps, should_broadcast) = {
@@ -1002,14 +1220,16 @@ pub(crate) fn data_table_run<H: WhatIfFormulaHost>(
         host.broadcast_cells(&broadcast_keys);
     }
     let label = match mode {
-        "two" => "双变量动态模拟运算表",
-        "col" => "单变量（列）动态模拟运算表",
-        _ => "单变量（行）动态模拟运算表",
+        "two" => tr("双变量动态模拟运算表", "Two-variable dynamic data table"),
+        "col" => tr("单变量（列）动态模拟运算表", "One-variable (column) dynamic data table"),
+        _ => tr("单变量（行）动态模拟运算表", "One-variable (row) dynamic data table"),
     };
     Ok((label.to_string(), done))
 }
 
 pub(crate) fn dtable_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::Context) {
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let (open, run) = {
         let ctx = host.ctx_mut();
         if !ctx.what_if.dtable_dlg {
@@ -1017,46 +1237,63 @@ pub(crate) fn dtable_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui:
         }
         let mut open = true;
         let mut run = false;
-        ui_kit::window(egui_ctx, "模拟运算表", 480.0)
-            .open(&mut open)
-            .show(egui_ctx, |ui| {
-                ui.label(
-                    egui::RichText::new(concat!(
+        let lbl_w = if en { 130.0_f32 } else { 110.0_f32 };
+        ui_kit::window(
+            egui_ctx,
+            tr("模拟运算表", "Data Table"),
+            if en { 520.0_f32 } else { 480.0_f32 },
+        )
+        .open(&mut open)
+        .show(egui_ctx, |ui| {
+            ui.label(
+                egui::RichText::new(tr(
+                    concat!(
                         "双变量：公式在选区左上角，首行是行输入值、首列是列输入值。\n",
                         "单变量（列）：公式在结果列上方，第一列是输入值。\n",
                         "单变量（行）：公式在结果行左侧，第一行是输入值。"
-                    ))
-                    .size(11.0)
-                    .color(theme::palette().text_weak),
+                    ),
+                    concat!(
+                        "Two-variable: formula in top-left corner; first row holds row inputs, first column holds column inputs.\n",
+                        "One-variable (column): formulas above result columns; first column holds inputs.\n",
+                        "One-variable (row): formulas left of result rows; first row holds inputs."
+                    ),
+                ))
+                .size(11.0)
+                .color(theme::palette().text_weak),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [lbl_w, 20.0_f32],
+                    egui::Label::new(tr("行输入单元格:", "Row input cell:")),
                 );
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.add_sized([110.0, 20.0], egui::Label::new("行输入单元格:"));
-                    let r = ui.add(
-                        egui::TextEdit::singleline(&mut ctx.what_if.dtable_row)
-                            .desired_width(120.0),
-                    );
-                    ui_kit::autofocus(ui, &r);
-                });
-                ui.horizontal(|ui| {
-                    ui.add_sized([110.0, 20.0], egui::Label::new("列输入单元格:"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut ctx.what_if.dtable_col)
-                            .desired_width(120.0),
-                    );
-                });
-                if !ctx.what_if.dtable_msg.is_empty() {
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new(&ctx.what_if.dtable_msg).size(11.0));
-                }
-                let (ok_c, cancel_c) = ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
-                if ok_c {
-                    run = true;
-                }
-                if cancel_c {
-                    ctx.what_if.dtable_dlg = false;
-                }
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut ctx.what_if.dtable_row).desired_width(120.0),
+                );
+                ui_kit::autofocus(ui, &r);
             });
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [lbl_w, 20.0_f32],
+                    egui::Label::new(tr("列输入单元格:", "Column input cell:")),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut ctx.what_if.dtable_col).desired_width(120.0),
+                );
+            });
+            if !ctx.what_if.dtable_msg.is_empty() {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(&ctx.what_if.dtable_msg).size(11.0));
+            }
+            let (ok_c, cancel_c) =
+                ui_kit::footer_ok_cancel(ui, tr("确定", "OK"), true, tr("取消", "Cancel"));
+            if ok_c {
+                run = true;
+            }
+            if cancel_c {
+                ctx.what_if.dtable_dlg = false;
+            }
+        });
         (open, run)
     };
     if run {
@@ -1077,10 +1314,18 @@ pub(crate) fn dtable_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui:
         match data_table_run(host, rin, cin) {
             Ok((label, n)) => {
                 let ctx = host.ctx_mut();
-                ctx.what_if.dtable_msg = format!("{label}：已填 {n} 个结果");
+                ctx.what_if.dtable_msg = if en {
+                    format!("{label}: populated {n} cells")
+                } else {
+                    format!("{label}：已填 {n} 个结果")
+                };
                 ctx.wb.dirty = true;
                 *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-                *ctx.status = format!("模拟运算表（{label}）：已填 {n} 个结果");
+                *ctx.status = if en {
+                    format!("Data Table ({label}): populated {n} cells")
+                } else {
+                    format!("模拟运算表（{label}）：已填 {n} 个结果")
+                };
             }
             Err(e) => host.ctx_mut().what_if.dtable_msg = e,
         }
@@ -1096,6 +1341,7 @@ pub(crate) fn dtable_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui:
 
 /// 打开「公式求值」分步求值对话框。
 pub(crate) fn open_evaluate_formula<H: WhatIfFormulaHost>(host: &mut H) {
+    let tr = crate::i18n::pick;
     host.commit_edit();
     let ctx = host.ctx_mut();
     let (r, c) = *ctx.sel;
@@ -1103,7 +1349,11 @@ pub(crate) fn open_evaluate_formula<H: WhatIfFormulaHost>(host: &mut H) {
     {
         let sh = ctx.wb.sheet(si);
         if sh.protection.is_some() && ctx.wb.styles.get(sh.style_of(r, c)).hidden {
-            *ctx.status = "该单元格已设置为隐藏公式，工作表受保护时无法求值".into();
+            *ctx.status = tr(
+                "该单元格已设置为隐藏公式，工作表受保护时无法求值",
+                "This cell has a hidden formula and cannot be evaluated while the sheet is protected",
+            )
+            .into();
             return;
         }
     }
@@ -1113,7 +1363,11 @@ pub(crate) fn open_evaluate_formula<H: WhatIfFormulaHost>(host: &mut H) {
         .get(r, c)
         .and_then(|cell| cell.formula.clone())
     else {
-        *ctx.status = "当前单元格不含公式，无法公式求值".into();
+        *ctx.status = tr(
+            "当前单元格不含公式，无法公式求值",
+            "The active cell does not contain a formula",
+        )
+        .into();
         return;
     };
     let evaluator = sheetcore::formula::eval_steps::FormulaEvaluator::new(ctx.wb, si, r, c, &f);
@@ -1131,6 +1385,8 @@ pub(crate) fn draw_cross_trace_popup<H: WhatIfFormulaHost>(
     host: &mut H,
     egui_ctx: &egui::Context,
 ) {
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let (open, jump) = {
         let ctx = host.ctx_mut();
         let Some((origin_rc, targets)) = ctx.analysis.cross_trace_popup.clone() else {
@@ -1138,44 +1394,55 @@ pub(crate) fn draw_cross_trace_popup<H: WhatIfFormulaHost>(
         };
         let mut open = true;
         let mut jump: Option<(usize, u32, u32, u32, u32)> = None;
-        ui_kit::window(egui_ctx, "定位跨表追踪", 360.0)
-            .open(&mut open)
-            .show(egui_ctx, |ui| {
-                ui.label(
-                    egui::RichText::new(format!(
+        ui_kit::window(
+            egui_ctx,
+            tr("定位跨表追踪", "Go To Cross-Sheet Reference"),
+            360.0,
+        )
+        .open(&mut open)
+        .show(egui_ctx, |ui| {
+            ui.label(
+                egui::RichText::new(if en {
+                    format!(
+                        "Cross-sheet references for {} (click to jump):",
+                        cell_name(origin_rc.0, origin_rc.1)
+                    )
+                } else {
+                    format!(
                         "单元格 {} 的跨表关联引用（点击跳转）：",
                         cell_name(origin_rc.0, origin_rc.1)
-                    ))
-                    .size(11.0)
-                    .color(theme::palette().text_weak),
-                );
-                ui.add_space(4.0);
-                egui::ScrollArea::vertical()
-                    .max_height(220.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        for &(si, r1, c1, r2, c2) in &targets {
-                            let sname = ctx
-                                .wb
-                                .sheets
-                                .get(si)
-                                .map(|s| s.name.as_str())
-                                .unwrap_or("Sheet");
-                            let addr = if r1 == r2 && c1 == c2 {
-                                format!("{sname}!{}", cell_name(r1, c1))
-                            } else {
-                                format!("{sname}!{}:{}", cell_name(r1, c1), cell_name(r2, c2))
-                            };
-                            let item_w = ui.available_width().max(120.0);
-                            if ui_kit::popup_item(ui, &addr, true, item_w).clicked() {
-                                jump = Some((si, r1, c1, r2, c2));
-                            }
+                    )
+                })
+                .size(11.0)
+                .color(theme::palette().text_weak),
+            );
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical()
+                .max_height(220.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for &(si, r1, c1, r2, c2) in &targets {
+                        let sname = ctx
+                            .wb
+                            .sheets
+                            .get(si)
+                            .map(|s| s.name.as_str())
+                            .unwrap_or("Sheet");
+                        let addr = if r1 == r2 && c1 == c2 {
+                            format!("{sname}!{}", cell_name(r1, c1))
+                        } else {
+                            format!("{sname}!{}:{}", cell_name(r1, c1), cell_name(r2, c2))
+                        };
+                        let item_w = ui.available_width().max(120.0);
+                        if ui_kit::popup_item(ui, &addr, true, item_w).clicked() {
+                            jump = Some((si, r1, c1, r2, c2));
                         }
-                    });
-                if ui_kit::footer_close(ui, "关闭") {
-                    open = false;
-                }
-            });
+                    }
+                });
+            if ui_kit::footer_close(ui, tr("关闭", "Close")) {
+                open = false;
+            }
+        });
         (open, jump)
     };
     if let Some((si, r1, c1, r2, c2)) = jump {
@@ -1204,8 +1471,29 @@ pub(crate) fn draw_cross_trace_popup<H: WhatIfFormulaHost>(
     }
 }
 
+fn tx_error_msg(err: sheetcore::tx::TxError) -> &'static str {
+    if !crate::i18n::is_en() {
+        return err.message();
+    }
+    use sheetcore::tx::TxError;
+    match err {
+        TxError::Conflict(_) => "Cell shift conflict",
+        TxError::InvalidSheet => "Target worksheet is invalid",
+        TxError::InvalidSheetName => "Invalid or duplicate worksheet name",
+        TxError::CannotDeleteLastSheet => "At least one worksheet must remain",
+        TxError::InvalidDefinedName => "Invalid defined name or index out of bounds",
+        TxError::DuplicateDefinedName => "Name already exists",
+        TxError::InvalidCellCoord => "Target cell coordinates out of bounds",
+        TxError::CollabRejected => "Collaboration conflict or target cell is locked by another user",
+        TxError::WriteBlocked => "Worksheet is protected or currently read-only",
+        TxError::NoOp => "No changes made",
+    }
+}
+
 /// 名称管理器：列出/新建/修改/删除定义名称。
 pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::Context) {
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let (del, submit) = {
         let ctx = host.ctx_mut();
         if !ctx.formula_dlg.name_mgr {
@@ -1226,97 +1514,112 @@ pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: 
                 let scope = sheet
                     .and_then(|s| ctx.wb.sheets.get(s))
                     .map(|x| x.name.clone())
-                    .unwrap_or_else(|| "工作簿".into());
-                (orig_idx, name.clone(), format!("{refers}  （{scope}）"))
+                    .unwrap_or_else(|| tr("工作簿", "Workbook").into());
+                let refers_disp = if en {
+                    format!("{refers}  ({scope})")
+                } else {
+                    format!("{refers}  （{scope}）")
+                };
+                (orig_idx, name.clone(), refers_disp)
             })
             .collect();
-        ui_kit::window(egui_ctx, "名称管理器", 520.0)
-            .open(&mut open)
-            .resizable(true)
-            .show(egui_ctx, |ui| {
-                let pal = theme::palette();
-                let hdr = |ui: &mut egui::Ui, text: &str| {
-                    ui.label(
-                        egui::RichText::new(text)
-                            .font(ui_kit::medium_in(egui_ctx, 12.0))
-                            .color(pal.text),
-                    );
-                };
-                egui::ScrollArea::vertical()
-                    .max_height(220.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        egui::Grid::new("nm_grid")
-                            .striped(true)
-                            .num_columns(3)
-                            .show(ui, |ui| {
-                                hdr(ui, "名称");
-                                hdr(ui, "引用位置");
-                                hdr(ui, "");
+        ui_kit::window(
+            egui_ctx,
+            tr("名称管理器", "Name Manager"),
+            if en { 560.0_f32 } else { 520.0_f32 },
+        )
+        .open(&mut open)
+        .resizable(true)
+        .show(egui_ctx, |ui| {
+            let pal = theme::palette();
+            let hdr = |ui: &mut egui::Ui, text: &str| {
+                ui.label(
+                    egui::RichText::new(text)
+                        .font(ui_kit::medium_in(egui_ctx, 12.0))
+                        .color(pal.text),
+                );
+            };
+            egui::ScrollArea::vertical()
+                .max_height(220.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    egui::Grid::new("nm_grid")
+                        .striped(true)
+                        .num_columns(3)
+                        .show(ui, |ui| {
+                            hdr(ui, tr("名称", "Name"));
+                            hdr(ui, tr("引用位置", "Refers To"));
+                            hdr(ui, "");
+                            ui.end_row();
+                            for (orig_idx, name, refers) in &rows {
+                                ui.label(name);
+                                ui.label(refers);
+                                ui.horizontal(|ui| {
+                                    if ui.small_button(tr("编辑", "Edit")).clicked() {
+                                        start_edit = Some(*orig_idx);
+                                    }
+                                    if ui.small_button(tr("删除", "Delete")).clicked() {
+                                        del = Some(*orig_idx);
+                                    }
+                                });
                                 ui.end_row();
-                                for (orig_idx, name, refers) in &rows {
-                                    ui.label(name);
-                                    ui.label(refers);
-                                    ui.horizontal(|ui| {
-                                        if ui.small_button("编辑").clicked() {
-                                            start_edit = Some(*orig_idx);
-                                        }
-                                        if ui.small_button("删除").clicked() {
-                                            del = Some(*orig_idx);
-                                        }
-                                    });
-                                    ui.end_row();
-                                }
-                            });
-                    });
-                ui.separator();
-                let avail_w = ui.available_width();
-                let gap = ui.spacing().item_spacing.x;
-                let name_w = (avail_w * 0.30).clamp(96.0, 150.0);
-                let ref_w = (avail_w - name_w - 68.0 - gap * 3.0).max(110.0);
-                ui.horizontal(|ui| {
-                    ui.label("名称");
-                    let name_resp = ui.add(
-                        egui::TextEdit::singleline(&mut ctx.formula_dlg.name_new)
-                            .desired_width(name_w),
-                    );
-                    ui_kit::autofocus(ui, &name_resp);
-                    ui.label("引用");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut ctx.formula_dlg.name_refers)
-                            .desired_width(ref_w),
-                    );
+                            }
+                        });
                 });
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut ctx.formula_dlg.name_scope_local, "仅当前工作表");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ctx.formula_dlg.name_edit_idx.is_some()
-                            && ui_kit::secondary_button(ui, "取消编辑").clicked()
-                        {
-                            ctx.formula_dlg.name_edit_idx = None;
-                            ctx.formula_dlg.name_new.clear();
-                            ctx.formula_dlg.name_refers.clear();
-                            ctx.formula_dlg.name_err.clear();
-                        }
-                        let save_lbl = if ctx.formula_dlg.name_edit_idx.is_some() {
-                            "保存"
-                        } else {
-                            "新建"
-                        };
-                        if ui_kit::primary_button(ui, save_lbl).clicked() {
-                            submit = true;
-                        }
-                    });
-                });
-                if !ctx.formula_dlg.name_err.is_empty() {
-                    ui.colored_label(pal.err_fg, &ctx.formula_dlg.name_err);
-                }
-                ui.weak("引用写法：Sheet1!$A$1:$B$3，或常量 ={\"甲\";\"乙\"}");
-                if ui_kit::footer_close(ui, "关闭") {
-                    close = true;
-                }
+            ui.separator();
+            let avail_w = ui.available_width();
+            let gap = ui.spacing().item_spacing.x;
+            let name_w = (avail_w * 0.30_f32).clamp(96.0_f32, 150.0_f32);
+            let label_overhead = if en { 104.0_f32 } else { 68.0_f32 };
+            let ref_w = (avail_w - name_w - label_overhead - gap * 3.0_f32).max(110.0_f32);
+            ui.horizontal(|ui| {
+                ui.label(tr("名称", "Name"));
+                let name_resp = ui.add(
+                    egui::TextEdit::singleline(&mut ctx.formula_dlg.name_new).desired_width(name_w),
+                );
+                ui_kit::autofocus(ui, &name_resp);
+                ui.label(tr("引用", "Refers to"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut ctx.formula_dlg.name_refers)
+                        .desired_width(ref_w),
+                );
             });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.checkbox(
+                    &mut ctx.formula_dlg.name_scope_local,
+                    tr("仅当前工作表", "Current sheet only"),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ctx.formula_dlg.name_edit_idx.is_some()
+                        && ui_kit::secondary_button(ui, tr("取消编辑", "Cancel Edit")).clicked()
+                    {
+                        ctx.formula_dlg.name_edit_idx = None;
+                        ctx.formula_dlg.name_new.clear();
+                        ctx.formula_dlg.name_refers.clear();
+                        ctx.formula_dlg.name_err.clear();
+                    }
+                    let save_lbl = if ctx.formula_dlg.name_edit_idx.is_some() {
+                        tr("保存", "Save")
+                    } else {
+                        tr("新建", "New")
+                    };
+                    if ui_kit::primary_button(ui, save_lbl).clicked() {
+                        submit = true;
+                    }
+                });
+            });
+            if !ctx.formula_dlg.name_err.is_empty() {
+                ui.colored_label(pal.err_fg, &ctx.formula_dlg.name_err);
+            }
+            ui.weak(tr(
+                "引用写法：Sheet1!$A$1:$B$3，或常量 ={\"甲\";\"乙\"}",
+                "Syntax: Sheet1!$A$1:$B$3, or constant ={\"A\";\"B\"}",
+            ));
+            if ui_kit::footer_close(ui, tr("关闭", "Close")) {
+                close = true;
+            }
+        });
         ctx.formula_dlg.name_mgr = open && !close;
         if let Some(i) = start_edit {
             let item = ctx.wb.names.get(i).cloned();
@@ -1336,12 +1639,12 @@ pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: 
         };
         let intent = sheetcore::tx::DefinedNameIntent::Remove { index: i };
         if host
-            .submit_defined_name_intent(intent, "删除名称", focus)
+            .submit_defined_name_intent(intent, tr("删除名称", "Delete name"), focus)
             .is_ok_and(|changed| changed)
         {
             let ctx = host.ctx_mut();
             if !ctx.has_net {
-                *ctx.status = "已删除名称".into();
+                *ctx.status = tr("已删除名称", "Defined name deleted").into();
             }
         }
     }
@@ -1355,9 +1658,11 @@ pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: 
         };
         let valid = host.valid_defined_name_and_refers(&name, &refers);
         if !valid {
-            host.ctx_mut().formula_dlg.name_err =
-                "名称要以字母/下划线开头且不能是 A1/R1C1；引用要写成 Sheet1!$A$1:$B$3、={...} 或 =SUM(...)"
-                    .into();
+            host.ctx_mut().formula_dlg.name_err = tr(
+                "名称要以字母/下划线开头且不能是 A1/R1C1；引用要写成 Sheet1!$A$1:$B$3、={...} 或 =SUM(...)",
+                "Name must start with a letter or underscore and not look like A1/R1C1; reference must be Sheet1!$A$1:$B$3, ={...}, or =SUM(...)",
+            )
+            .into();
         } else {
             let (intent, focus) = {
                 let ctx = host.ctx_mut();
@@ -1386,7 +1691,7 @@ pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: 
                 };
                 (intent, (si, ctx.sel.0, ctx.sel.1))
             };
-            match host.submit_defined_name_intent(intent, "编辑名称", focus) {
+            match host.submit_defined_name_intent(intent, tr("编辑名称", "Edit name"), focus) {
                 Ok(changed) => {
                     let ctx = host.ctx_mut();
                     if changed || !ctx.has_net {
@@ -1395,17 +1700,18 @@ pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: 
                         ctx.formula_dlg.name_new.clear();
                         ctx.formula_dlg.name_refers.clear();
                         if !ctx.has_net {
-                            *ctx.status = "名称已保存".into();
+                            *ctx.status = tr("名称已保存", "Defined name saved").into();
                         }
                     } else {
                         ctx.formula_dlg.name_err = ctx.status.clone();
                     }
                 }
                 Err(sheetcore::tx::TxError::DuplicateDefinedName) => {
-                    host.ctx_mut().formula_dlg.name_err = "名称已存在".into();
+                    host.ctx_mut().formula_dlg.name_err =
+                        tr("名称已存在", "Name already exists").into();
                 }
                 Err(err) => {
-                    host.ctx_mut().formula_dlg.name_err = err.message().into();
+                    host.ctx_mut().formula_dlg.name_err = tx_error_msg(err).into();
                 }
             }
         }
@@ -1414,6 +1720,7 @@ pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: 
 
 /// 监视窗口：列出当前表的公式单元格。
 pub(crate) fn watch_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::Context) {
+    let tr = crate::i18n::pick;
     let (open, jump) = {
         let ctx = host.ctx_mut();
         if !ctx.formula_dlg.watch_open {
@@ -1450,14 +1757,17 @@ pub(crate) fn watch_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::
             }
             out
         };
-        ui_kit::window(egui_ctx, "监视窗口", 560.0)
+        ui_kit::window(egui_ctx, tr("监视窗口", "Watch Window"), 560.0)
             .block_background(false)
             .open(&mut open)
             .resizable(true)
             .default_size([560.0, 320.0])
             .show(egui_ctx, |ui| {
                 if rows.is_empty() {
-                    ui.label("当前表没有公式单元格。");
+                    ui.label(tr(
+                        "当前表没有公式单元格。",
+                        "No formula cells on the current sheet.",
+                    ));
                 }
                 egui::ScrollArea::vertical()
                     .max_height(280.0)
@@ -1467,9 +1777,15 @@ pub(crate) fn watch_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::
                             .num_columns(3)
                             .spacing([12.0, 4.0])
                             .show(ui, |ui| {
-                                ui.label(egui::RichText::new("单元格").size(11.0).weak());
-                                ui.label(egui::RichText::new("公式").size(11.0).weak());
-                                ui.label(egui::RichText::new("值").size(11.0).weak());
+                                ui.label(
+                                    egui::RichText::new(tr("单元格", "Cell")).size(11.0).weak(),
+                                );
+                                ui.label(
+                                    egui::RichText::new(tr("公式", "Formula")).size(11.0).weak(),
+                                );
+                                ui.label(
+                                    egui::RichText::new(tr("值", "Value")).size(11.0).weak(),
+                                );
                                 ui.end_row();
                                 for (r, c, f, v) in &rows {
                                     if ui.link(cell_name(*r, *c)).clicked() {
@@ -1509,23 +1825,27 @@ pub(crate) enum LinkDialogOutcome {
 
 /// 从另一张表取数弹窗纯 UI 渲染（调用方负责预检 `target.valid(...)` 与执行 `start_sheet_link`）。
 pub(crate) fn draw_link_dialog(ctx: &egui::Context, text: &mut String) -> LinkDialogOutcome {
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let mut open = true;
     let mut apply = false;
     let mut cancel = false;
-    ui_kit::window(ctx, "从另一张表取数", 320.0)
+    let w = if en { 340.0_f32 } else { 320.0_f32 };
+    ui_kit::window(ctx, tr("从另一张表取数", "Link from Another Sheet"), w)
         .collapsible(false)
         .resizable(false)
-        .default_width(320.0)
+        .default_width(w)
         .open(&mut open)
         .show(ctx, |ui| {
-            ui.label("格式：表名!A1:C10");
+            ui.label(tr("格式：表名!A1:C10", "Format: SheetName!A1:C10"));
             let r = ui.add(
                 egui::TextEdit::singleline(text)
                     .desired_width(f32::INFINITY)
-                    .hint_text("销售!A1:C100"),
+                    .hint_text(tr("销售!A1:C100", "Sales!A1:C100")),
             );
             ui_kit::autofocus(ui, &r);
-            let (ok_c, cancel_c) = ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+            let (ok_c, cancel_c) =
+                ui_kit::footer_ok_cancel(ui, tr("确定", "OK"), true, tr("取消", "Cancel"));
             if ok_c {
                 apply = true;
             }
@@ -1559,59 +1879,71 @@ pub(crate) fn macro_run_dialog_with_dirty(
     has_unsaved: bool,
 ) -> Option<String> {
     let mut text = macro_run_dlg.take()?;
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let mut open = true;
     let mut apply = false;
-    ui_kit::window(ctx, "用本机 Excel 执行宏", 400.0)
-        .collapsible(false)
-        .resizable(false)
-        .default_width(380.0)
-        .open(&mut open)
-        .show(ctx, |ui| {
-            let pal = theme::palette();
+    ui_kit::window(
+        ctx,
+        tr("用本机 Excel 执行宏", "Run Macro in Local Excel"),
+        if en { 440.0_f32 } else { 400.0_f32 },
+    )
+    .collapsible(false)
+    .resizable(false)
+    .default_width(if en { 420.0_f32 } else { 380.0_f32 })
+    .open(&mut open)
+    .show(ctx, |ui| {
+        let pal = theme::palette();
+        ui.label(
+            egui::RichText::new(tr(
+                "安全提示：VBA 宏可访问本机文件与系统接口，请仅运行来自可信来源的工作簿宏。",
+                "Security notice: VBA macros can access local files and system APIs. Only run macros from trusted workbooks.",
+            ))
+            .size(11.0)
+            .color(pal.warn_fg),
+        );
+        ui.label(
+            egui::RichText::new(tr(
+                "本应用不内置宏引擎，只把宏名转交本机 Excel 在隔离副本中后台执行（60 秒超时保护），执行完成后可在新标签页打开结果副本查看。",
+                "This app does not include a built-in VBA engine. It delegates execution to local Excel on an isolated copy (60s timeout) so you can inspect the result in a new tab.",
+            ))
+            .size(11.0)
+            .weak(),
+        );
+        if has_unsaved {
+            ui.add_space(4.0);
             ui.label(
-                egui::RichText::new(
-                    "安全提示：VBA 宏可访问本机文件与系统接口，请仅运行来自可信来源的工作簿宏。",
-                )
-                .size(11.0)
-                .color(pal.warn_fg),
+                egui::RichText::new(tr(
+                    "当前有未保存修改，请先按 Ctrl+S 保存后再用 Excel 运行宏，以免在旧磁盘版本上执行。",
+                    "There are unsaved changes. Press Ctrl+S to save before running the macro in Excel so it does not run on an older copy on disk.",
+                ))
+                .size(11.5)
+                .color(pal.err_fg),
             );
-            ui.label(
-                egui::RichText::new(
-                    "本应用不内置宏引擎，只把宏名转交本机 Excel 在隔离副本中后台执行（60 秒超时保护），执行完成后可在新标签页打开结果副本查看。",
-                )
-                .size(11.0)
-                .weak(),
-            );
-            if has_unsaved {
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(
-                        "当前有未保存修改，请先按 Ctrl+S 保存后再用 Excel 运行宏，以免在旧磁盘版本上执行。",
-                    )
-                    .size(11.5)
-                    .color(pal.err_fg),
-                );
-            }
-            ui.label("填宏名，例如 Module1.MyMacro");
-            let edit_resp = ui.add(
-                egui::TextEdit::singleline(&mut text)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("Module1.MyMacro"),
-            );
-            ui_kit::autofocus(ui, &edit_resp);
-            let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
-                ui,
-                "运行",
-                !has_unsaved && !text.trim().is_empty(),
-                "取消",
-            );
-            if ok_clicked {
-                apply = true;
-            }
-            if cancel_clicked {
-                open = false;
-            }
-        });
+        }
+        ui.label(tr(
+            "填宏名，例如 Module1.MyMacro",
+            "Macro name, e.g. Module1.MyMacro",
+        ));
+        let edit_resp = ui.add(
+            egui::TextEdit::singleline(&mut text)
+                .desired_width(f32::INFINITY)
+                .hint_text("Module1.MyMacro"),
+        );
+        ui_kit::autofocus(ui, &edit_resp);
+        let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
+            ui,
+            tr("运行", "Run"),
+            !has_unsaved && !text.trim().is_empty(),
+            tr("取消", "Cancel"),
+        );
+        if ok_clicked {
+            apply = true;
+        }
+        if cancel_clicked {
+            open = false;
+        }
+    });
     if apply {
         return Some(text);
     }
@@ -1636,46 +1968,58 @@ pub(crate) fn macro_result_dialog(
     let Some((msg, path)) = macro_result_dlg.take() else {
         return None;
     };
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let mut open = true;
     let mut action = None;
-    ui_kit::window(ctx, "宏执行结果（隔离副本）", 440.0)
-        .collapsible(false)
-        .resizable(false)
-        .open(&mut open)
-        .show(ctx, |ui| {
-            let pal = theme::palette();
-            ui.label(egui::RichText::new(&msg).size(12.0).color(pal.text));
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new(
-                    "说明：宏仅在隔离临时副本上运行，当前工作簿原文件未改动；如需查看或另存结果，可在新标签页打开该副本。",
+    ui_kit::window(
+        ctx,
+        tr("宏执行结果（隔离副本）", "Macro Result (Isolated Copy)"),
+        if en { 500.0_f32 } else { 440.0_f32 },
+    )
+    .collapsible(false)
+    .resizable(false)
+    .open(&mut open)
+    .show(ctx, |ui| {
+        let pal = theme::palette();
+        ui.label(egui::RichText::new(&msg).size(12.0).color(pal.text));
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(tr(
+                "说明：宏仅在隔离临时副本上运行，当前工作簿原文件未改动；如需查看或另存结果，可在新标签页打开该副本。",
+                "Note: The macro ran on an isolated temporary copy; the original workbook was not modified. Open the copy in a new tab to inspect or save the result.",
+            ))
+            .size(11.0)
+            .color(pal.text_weak),
+        );
+        ui.add_space(6.0);
+        let mut close_clicked = false;
+        ui_kit::footer_split(
+            ui,
+            |ui| {
+                if ui_kit::primary_button(
+                    ui,
+                    tr("在新标签页打开结果副本", "Open Result in New Tab"),
                 )
-                .size(11.0)
-                .color(pal.text_weak),
-            );
-            ui.add_space(6.0);
-            let mut close_clicked = false;
-            ui_kit::footer_split(
-                ui,
-                |ui| {
-                    if ui_kit::primary_button(ui, "在新标签页打开结果副本").clicked() {
-                        action = Some(MacroResultAction::OpenInNewTab(path.clone()));
-                        open = false;
-                    }
-                    if ui_kit::secondary_button(ui, "定位副本文件").clicked() {
-                        action = Some(MacroResultAction::RevealFile(path.clone()));
-                    }
-                },
-                |ui| {
-                    if ui_kit::secondary_button(ui, "关闭").clicked() {
-                        close_clicked = true;
-                    }
-                },
-            );
-            if close_clicked {
-                open = false;
-            }
-        });
+                .clicked()
+                {
+                    action = Some(MacroResultAction::OpenInNewTab(path.clone()));
+                    open = false;
+                }
+                if ui_kit::secondary_button(ui, tr("定位副本文件", "Reveal File")).clicked() {
+                    action = Some(MacroResultAction::RevealFile(path.clone()));
+                }
+            },
+            |ui| {
+                if ui_kit::secondary_button(ui, tr("关闭", "Close")).clicked() {
+                    close_clicked = true;
+                }
+            },
+        );
+        if close_clicked {
+            open = false;
+        }
+    });
     if open {
         *macro_result_dlg = Some((msg, path));
     }
@@ -1688,20 +2032,32 @@ pub(crate) fn open_macro_view(
     macro_win: &mut Option<(Vec<sheetcore::vba_src::VbaModule>, usize)>,
     status: &mut String,
 ) {
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let Some(path) = wb_path else {
-        *status = "先保存文件".into();
+        *status = tr("先保存文件", "Save the workbook first").into();
         return;
     };
     let Some(bytes) = sheetcore::vba::read_vba(path) else {
-        *status = "这个文件里没有 VBA 宏".into();
+        *status = tr("这个文件里没有 VBA 宏", "This file contains no VBA macros").into();
         return;
     };
     match sheetcore::vba_src::read_modules(&bytes) {
         Ok(mods) => {
-            *status = format!("读到 {} 个宏模块（只读）", mods.len());
+            *status = if en {
+                format!("Loaded {} macro module(s) (read-only)", mods.len())
+            } else {
+                format!("读到 {} 个宏模块（只读）", mods.len())
+            };
             *macro_win = Some((mods, 0));
         }
-        Err(e) => *status = format!("解析宏失败：{e:#}"),
+        Err(e) => {
+            *status = if en {
+                format!("Failed to parse macros: {e:#}")
+            } else {
+                format!("解析宏失败：{e:#}")
+            };
+        }
     }
 }
 
@@ -1714,17 +2070,21 @@ pub(crate) fn macro_window(
     let Some((mods, mut sel)) = macro_win.take() else {
         return;
     };
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let mut open = true;
-    ui_kit::window(ctx, "宏代码（只读）", 420.0)
+    ui_kit::window(ctx, tr("宏代码（只读）", "Macro Code (Read-Only)"), 420.0)
         .open(&mut open)
         .default_size([720.0, 480.0])
         .show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (i, m) in mods.iter().enumerate() {
-                    if ui
-                        .selectable_label(sel == i, format!("{}（{} 行）", m.name, m.lines))
-                        .clicked()
-                    {
+                    let mod_lbl = if en {
+                        format!("{} ({} lines)", m.name, m.lines)
+                    } else {
+                        format!("{}（{} 行）", m.name, m.lines)
+                    };
+                    if ui.selectable_label(sel == i, mod_lbl).clicked() {
                         sel = i;
                     }
                 }
@@ -1732,8 +2092,20 @@ pub(crate) fn macro_window(
             ui.separator();
             let mut copy_mod: Option<(String, String)> = None;
             if let Some(m) = mods.get(sel) {
+                let kind_disp = if en {
+                    match m.kind.as_str() {
+                        "模块" => "Module",
+                        "类模块" => "Class Module",
+                        "工作表/工作簿" => "Worksheet / Workbook",
+                        "类" => "Class",
+                        "窗体" => "UserForm",
+                        other => other,
+                    }
+                } else {
+                    m.kind.as_str()
+                };
                 ui.label(
-                    egui::RichText::new(format!("{} · {}", m.name, m.kind))
+                    egui::RichText::new(format!("{} · {}", m.name, kind_disp))
                         .font(ui_kit::medium_in(ctx, 12.0)),
                 );
                 egui::ScrollArea::both()
@@ -1749,20 +2121,26 @@ pub(crate) fn macro_window(
                     });
                 copy_mod = Some((m.name.clone(), m.source.clone()));
             } else {
-                ui.label("没有可显示的模块");
+                ui.label(tr("没有可显示的模块", "No modules to display"));
             }
             ui_kit::footer_split(
                 ui,
                 |ui| {
                     if let Some((name, source)) = copy_mod {
-                        if ui_kit::secondary_button(ui, "复制当前模块").clicked() {
+                        if ui_kit::secondary_button(ui, tr("复制当前模块", "Copy Module"))
+                            .clicked()
+                        {
                             ctx.copy_text(source);
-                            *status = format!("已复制 {name}");
+                            *status = if en {
+                                format!("Copied {name}")
+                            } else {
+                                format!("已复制 {name}")
+                            };
                         }
                     }
                 },
                 |ui| {
-                    if ui_kit::secondary_button(ui, "关闭").clicked() {
+                    if ui_kit::secondary_button(ui, tr("关闭", "Close")).clicked() {
                         open = false;
                     }
                 },

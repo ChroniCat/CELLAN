@@ -114,16 +114,22 @@ pub(crate) fn cf_quick_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::C
     if !host.ctx_mut().cell_sheet.cf_quick {
         return;
     }
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let mut open = true;
-    ui_kit::window(egui_ctx, "条件格式快捷规则", 460.0)
-        .open(&mut open)
-        .default_width(420.0)
-        .show(egui_ctx, |ui| {
-            toolbar_cf_items(host, ui);
-            if ui_kit::footer_close(ui, "关闭") {
-                open = false;
-            }
-        });
+    ui_kit::window(
+        egui_ctx,
+        tr("条件格式快捷规则", "Conditional Formatting Quick Rules"),
+        if en { 480.0_f32 } else { 460.0_f32 },
+    )
+    .open(&mut open)
+    .default_width(if en { 440.0_f32 } else { 420.0_f32 })
+    .show(egui_ctx, |ui| {
+        toolbar_cf_items(host, ui);
+        if ui_kit::footer_close(ui, tr("关闭", "Close")) {
+            open = false;
+        }
+    });
     host.ctx_mut().cell_sheet.cf_quick = open;
 }
 
@@ -132,13 +138,14 @@ pub(crate) fn dv_quick_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::C
     if !host.ctx_mut().data_dlg.dv_quick {
         return;
     }
+    let tr = crate::i18n::pick;
     let mut open = true;
-    ui_kit::window(egui_ctx, "数据验证", 400.0)
+    ui_kit::window(egui_ctx, tr("数据验证", "Data Validation"), 400.0)
         .open(&mut open)
         .default_width(360.0)
         .show(egui_ctx, |ui| {
             toolbar_dv_items(host, ui);
-            if ui_kit::footer_close(ui, "关闭") {
+            if ui_kit::footer_close(ui, tr("关闭", "Close")) {
                 open = false;
             }
         });
@@ -167,18 +174,20 @@ enum PendingCfCmd {
 }
 
 pub(crate) fn toolbar_cf_items<H: CellSheetHost>(host: &mut H, ui: &mut egui::Ui) {
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let mut cmd: Option<PendingCfCmd> = None;
     {
         let ctx = host.ctx_mut();
         let rule_count = ctx.wb.sheet(*ctx.sheet_idx).cf.blocks.len();
-        ui.set_min_width(260.0);
-        ui.menu_button("突出显示单元格规则", |ui| {
+        ui.set_min_width(if en { 300.0_f32 } else { 260.0_f32 });
+        ui.menu_button(tr("突出显示单元格规则", "Highlight Cells Rules"), |ui| {
             ui.horizontal(|ui| {
-                ui.label("大于");
+                ui.label(tr("大于", "Greater Than"));
                 ui.add(
                     egui::TextEdit::singleline(&mut ctx.cell_sheet.cf_v1).desired_width(60.0),
                 );
-                if ui.button("应用").clicked() {
+                if ui.button(tr("应用", "Apply")).clicked() {
                     cmd = Some(PendingCfCmd::CellIs {
                         op: sheetcore::cf::CfOp::Greater,
                         a: ctx.cell_sheet.cf_v1.clone(),
@@ -188,11 +197,11 @@ pub(crate) fn toolbar_cf_items<H: CellSheetHost>(host: &mut H, ui: &mut egui::Ui
                 }
             });
             ui.horizontal(|ui| {
-                ui.label("小于");
+                ui.label(tr("小于", "Less Than"));
                 ui.add(
                     egui::TextEdit::singleline(&mut ctx.cell_sheet.cf_v1).desired_width(60.0),
                 );
-                if ui.button("应用").clicked() {
+                if ui.button(tr("应用", "Apply")).clicked() {
                     cmd = Some(PendingCfCmd::CellIs {
                         op: sheetcore::cf::CfOp::Less,
                         a: ctx.cell_sheet.cf_v1.clone(),
@@ -202,11 +211,11 @@ pub(crate) fn toolbar_cf_items<H: CellSheetHost>(host: &mut H, ui: &mut egui::Ui
                 }
             });
             ui.horizontal(|ui| {
-                ui.label("等于");
+                ui.label(tr("等于", "Equal To"));
                 ui.add(
                     egui::TextEdit::singleline(&mut ctx.cell_sheet.cf_v1).desired_width(60.0),
                 );
-                if ui.button("应用").clicked() {
+                if ui.button(tr("应用", "Apply")).clicked() {
                     cmd = Some(PendingCfCmd::CellIs {
                         op: sheetcore::cf::CfOp::Equal,
                         a: ctx.cell_sheet.cf_v1.clone(),
@@ -216,15 +225,15 @@ pub(crate) fn toolbar_cf_items<H: CellSheetHost>(host: &mut H, ui: &mut egui::Ui
                 }
             });
             ui.horizontal(|ui| {
-                ui.label("介于");
+                ui.label(tr("介于", "Between"));
                 ui.add(
                     egui::TextEdit::singleline(&mut ctx.cell_sheet.cf_v1).desired_width(50.0),
                 );
-                ui.label("与");
+                ui.label(tr("与", "and"));
                 ui.add(
                     egui::TextEdit::singleline(&mut ctx.cell_sheet.cf_v2).desired_width(50.0),
                 );
-                if ui.button("应用").clicked() {
+                if ui.button(tr("应用", "Apply")).clicked() {
                     cmd = Some(PendingCfCmd::CellIs {
                         op: sheetcore::cf::CfOp::Between,
                         a: ctx.cell_sheet.cf_v1.clone(),
@@ -234,56 +243,56 @@ pub(crate) fn toolbar_cf_items<H: CellSheetHost>(host: &mut H, ui: &mut egui::Ui
                 }
             });
         });
-        ui.menu_button("项目选取规则", |ui| {
-            if ui.button("前 10 项").clicked() {
+        ui.menu_button(tr("项目选取规则", "Top/Bottom Rules"), |ui| {
+            if ui.button(tr("前 10 项", "Top 10 Items")).clicked() {
                 cmd = Some(PendingCfCmd::Top { top: true, n: 10 });
                 ui.close_menu();
             }
-            if ui.button("后 10 项").clicked() {
+            if ui.button(tr("后 10 项", "Bottom 10 Items")).clicked() {
                 cmd = Some(PendingCfCmd::Top { top: false, n: 10 });
                 ui.close_menu();
             }
-            if ui.button("高于平均值").clicked() {
+            if ui.button(tr("高于平均值", "Above Average")).clicked() {
                 cmd = Some(PendingCfCmd::Avg { above: true });
                 ui.close_menu();
             }
-            if ui.button("低于平均值").clicked() {
+            if ui.button(tr("低于平均值", "Below Average")).clicked() {
                 cmd = Some(PendingCfCmd::Avg { above: false });
                 ui.close_menu();
             }
         });
-        ui.menu_button("数据条", |ui| {
-            for (label, rgb) in [
-                ("蓝色", [99u8, 142u8, 198u8]),
-                ("绿色", [99, 190, 123]),
-                ("红色", [248, 105, 107]),
-                ("橙色", [255, 166, 76]),
+        ui.menu_button(tr("数据条", "Data Bars"), |ui| {
+            for (zh, en_lbl, rgb) in [
+                ("蓝色", "Blue", [99u8, 142u8, 198u8]),
+                ("绿色", "Green", [99, 190, 123]),
+                ("红色", "Red", [248, 105, 107]),
+                ("橙色", "Orange", [255, 166, 76]),
             ] {
-                if ui.button(label).clicked() {
+                if ui.button(tr(zh, en_lbl)).clicked() {
                     cmd = Some(PendingCfCmd::Bar(rgb));
                     ui.close_menu();
                 }
             }
         });
-        ui.menu_button("图标集", |ui| {
-            for (label, set) in [
-                ("三色交通灯", "3TrafficLights1"),
-                ("三色箭头", "3Arrows"),
-                ("五色箭头", "5Arrows"),
-                ("四色等级", "4Rating"),
-                ("五色等级", "5Rating"),
-                ("三色旗帜", "3Flags"),
-                ("三色符号", "3Symbols"),
-                ("四分之一圆", "5Quarters"),
+        ui.menu_button(tr("图标集", "Icon Sets"), |ui| {
+            for (zh, en_lbl, set) in [
+                ("三色交通灯", "3 Traffic Lights", "3TrafficLights1"),
+                ("三色箭头", "3 Arrows", "3Arrows"),
+                ("五色箭头", "5 Arrows", "5Arrows"),
+                ("四色等级", "4 Ratings", "4Rating"),
+                ("五色等级", "5 Ratings", "5Rating"),
+                ("三色旗帜", "3 Flags", "3Flags"),
+                ("三色符号", "3 Symbols", "3Symbols"),
+                ("四分之一圆", "5 Quarters", "5Quarters"),
             ] {
-                if ui.button(label).clicked() {
+                if ui.button(tr(zh, en_lbl)).clicked() {
                     cmd = Some(PendingCfCmd::IconSet(set));
                     ui.close_menu();
                 }
             }
         });
-        ui.menu_button("色阶", |ui| {
-            if ui.button("绿-黄-红").clicked() {
+        ui.menu_button(tr("色阶", "Color Scales"), |ui| {
+            if ui.button(tr("绿-黄-红", "Green - Yellow - Red")).clicked() {
                 cmd = Some(PendingCfCmd::Scale(vec![
                     (sheetcore::cf::Cfvo::min(), [99, 190, 123]),
                     (
@@ -294,7 +303,7 @@ pub(crate) fn toolbar_cf_items<H: CellSheetHost>(host: &mut H, ui: &mut egui::Ui
                 ]));
                 ui.close_menu();
             }
-            if ui.button("红-黄-绿").clicked() {
+            if ui.button(tr("红-黄-绿", "Red - Yellow - Green")).clicked() {
                 cmd = Some(PendingCfCmd::Scale(vec![
                     (sheetcore::cf::Cfvo::min(), [248, 105, 107]),
                     (
@@ -305,7 +314,7 @@ pub(crate) fn toolbar_cf_items<H: CellSheetHost>(host: &mut H, ui: &mut egui::Ui
                 ]));
                 ui.close_menu();
             }
-            if ui.button("蓝-白-红").clicked() {
+            if ui.button(tr("蓝-白-红", "Blue - White - Red")).clicked() {
                 cmd = Some(PendingCfCmd::Scale(vec![
                     (sheetcore::cf::Cfvo::min(), [93, 135, 202]),
                     (
@@ -319,22 +328,39 @@ pub(crate) fn toolbar_cf_items<H: CellSheetHost>(host: &mut H, ui: &mut egui::Ui
         });
         ui.separator();
         if ui
-            .button("新建自定义规则（公式 / 日期 / 自定义前N项）...")
+            .button(tr(
+                "新建自定义规则（公式 / 日期 / 自定义前N项）...",
+                "New Custom Rule (Formula / Date / Top N)...",
+            ))
             .clicked()
         {
             cmd = Some(PendingCfCmd::NewCustom);
             ui.close_menu();
         }
-        if ui.button("管理规则...").clicked() {
+        if ui.button(tr("管理规则...", "Manage Rules...")).clicked() {
             cmd = Some(PendingCfCmd::Manage);
             ui.close_menu();
         }
-        if ui.button("清除所选范围的条件格式").clicked() {
+        if ui
+            .button(tr(
+                "清除所选范围的条件格式",
+                "Clear Rules from Selected Cells",
+            ))
+            .clicked()
+        {
             cmd = Some(PendingCfCmd::ClearSel);
             ui.close_menu();
         }
         ui.separator();
-        ui.label(format!("当前工作表有 {rule_count} 条规则"));
+        ui.label(if en {
+            if rule_count == 1 {
+                "1 rule on current sheet".to_string()
+            } else {
+                format!("{rule_count} rules on current sheet")
+            }
+        } else {
+            format!("当前工作表有 {rule_count} 条规则")
+        });
     }
     let Some(cmd) = cmd else { return };
     match cmd {
@@ -425,35 +451,57 @@ pub(crate) fn toolbar_cf_items<H: CellSheetHost>(host: &mut H, ui: &mut egui::Ui
 }
 
 pub(crate) fn toolbar_dv_items<H: CellSheetHost>(host: &mut H, ui: &mut egui::Ui) {
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let mut act: u8 = 0;
     {
         let ctx = host.ctx_mut();
         let n = ctx.wb.sheet(*ctx.sheet_idx).dv.len();
-        if ui.button("圈释无效数据").clicked() {
+        if ui.button(tr("圈释无效数据", "Circle Invalid Data")).clicked() {
             act = 1;
             ui.close_menu();
         }
-        if ui.button("清除圈释").clicked() {
+        if ui
+            .button(tr("清除圈释", "Clear Validation Circles"))
+            .clicked()
+        {
             ctx.analysis.circle_invalid = false;
             ctx.caches.invalid_cells.clear();
             ui.close_menu();
         }
         ui.separator();
-        ui.set_min_width(200.0);
-        if ui.button("设置…").clicked() {
+        ui.set_min_width(if en { 280.0_f32 } else { 200.0_f32 });
+        if ui.button(tr("设置…", "Settings...")).clicked() {
             act = 2;
             ui.close_menu();
         }
-        if ui.button("导出免加载项 Excel 多选副本…").clicked() {
+        if ui
+            .button(tr(
+                "导出免加载项 Excel 多选副本…",
+                "Export Add-in-Free Excel Multi-Select Copy...",
+            ))
+            .clicked()
+        {
             act = 3;
             ui.close_menu();
         }
-        if ui.button("清除所选范围的验证").clicked() {
+        if ui
+            .button(tr("清除所选范围的验证", "Clear Validation in Selection"))
+            .clicked()
+        {
             act = 4;
             ui.close_menu();
         }
         ui.separator();
-        ui.label(format!("当前工作表 {n} 条验证"));
+        ui.label(if en {
+            if n == 1 {
+                "1 validation rule on current sheet".to_string()
+            } else {
+                format!("{n} validation rules on current sheet")
+            }
+        } else {
+            format!("当前工作表 {n} 条验证")
+        });
     }
     match act {
         1 => host.show_invalid(ui.ctx()),
@@ -664,8 +712,56 @@ pub(crate) fn open_dv_dialog<H: CellSheetHost>(host: &mut H) {
     ctx.data_dlg.dv_edit = Some(draft);
 }
 
+fn dv_kind_label(k: &sheetcore::dv::DvKind) -> &'static str {
+    if !crate::i18n::is_en() {
+        return k.label();
+    }
+    use sheetcore::dv::DvKind;
+    match k {
+        DvKind::Any => "Any value",
+        DvKind::Whole => "Whole number",
+        DvKind::Decimal => "Decimal",
+        DvKind::List => "List",
+        DvKind::Date => "Date",
+        DvKind::Time => "Time",
+        DvKind::TextLength => "Text length",
+        DvKind::Custom => "Custom",
+    }
+}
+
+fn dv_op_label(op: &sheetcore::dv::DvOp) -> &'static str {
+    if !crate::i18n::is_en() {
+        return op.label();
+    }
+    use sheetcore::dv::DvOp;
+    match op {
+        DvOp::Between => "between",
+        DvOp::NotBetween => "not between",
+        DvOp::Equal => "equal to",
+        DvOp::NotEqual => "not equal to",
+        DvOp::Greater => "greater than",
+        DvOp::Less => "less than",
+        DvOp::GreaterEq => "greater than or equal to",
+        DvOp::LessEq => "less than or equal to",
+    }
+}
+
+fn dv_style_label(s: &sheetcore::dv::DvStyle) -> &'static str {
+    if !crate::i18n::is_en() {
+        return s.label();
+    }
+    use sheetcore::dv::DvStyle;
+    match s {
+        DvStyle::Stop => "Stop",
+        DvStyle::Warning => "Warning",
+        DvStyle::Information => "Information",
+    }
+}
+
 /// 数据验证对话框。
 pub(crate) fn dv_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context) {
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let tab_id = egui::Id::new("data_validation_tab");
     let (mut draft, open, mut apply, cancel, export_copy, reset_all) = {
         let ctx = host.ctx_mut();
@@ -677,187 +773,262 @@ pub(crate) fn dv_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context
         let mut apply = false;
         let mut cancel = false;
         let mut reset_all = false;
-        ui_kit::window(egui_ctx, "数据验证", 420.0)
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .show(egui_ctx, |ui| {
-                let mut tab = egui_ctx
-                    .data(|d| d.get_temp::<u8>(tab_id))
-                    .unwrap_or_default();
-                ui_kit::dialog_tabs(ui, &mut tab, &["设置", "输入提示", "出错警告"]);
-                egui_ctx.data_mut(|d| d.insert_temp(tab_id, tab));
-                ui.vertical(|ui| {
-                    ui.set_min_height(176.0);
-                    match tab {
-                        0 => {
-                            use sheetcore::dv::{DvKind, DvOp};
-                            if ctx.data_dlg.dv_edit_meta.extend_notice {
-                                ui.colored_label(
-                                    theme::palette().accent,
+        ui_kit::window(
+            egui_ctx,
+            tr("数据验证", "Data Validation"),
+            if en { 460.0_f32 } else { 420.0_f32 },
+        )
+        .collapsible(false)
+        .resizable(false)
+        .open(&mut open)
+        .show(egui_ctx, |ui| {
+            let mut tab = egui_ctx
+                .data(|d| d.get_temp::<u8>(tab_id))
+                .unwrap_or_default();
+            ui_kit::dialog_tabs(
+                ui,
+                &mut tab,
+                &[
+                    tr("设置", "Settings"),
+                    tr("输入提示", "Input Message"),
+                    tr("出错警告", "Error Alert"),
+                ],
+            );
+            egui_ctx.data_mut(|d| d.insert_temp(tab_id, tab));
+            ui.vertical(|ui| {
+                ui.set_min_height(176.0);
+                match tab {
+                    0 => {
+                        use sheetcore::dv::{DvKind, DvOp};
+                        if ctx.data_dlg.dv_edit_meta.extend_notice {
+                            ui.colored_label(
+                                theme::palette().accent,
+                                tr(
                                     "选区包含已有验证规则，点击「确定」将扩展到整个选区",
-                                );
-                            }
-                            dv_choice(
-                                ui,
-                                "允许",
-                                &mut draft.kind,
-                                &[
-                                    DvKind::Any,
-                                    DvKind::Whole,
-                                    DvKind::Decimal,
-                                    DvKind::List,
-                                    DvKind::Date,
-                                    DvKind::Time,
-                                    DvKind::TextLength,
-                                    DvKind::Custom,
-                                ],
-                                DvKind::label,
+                                    "Selection contains existing validation. Click OK to extend it to the entire selection.",
+                                ),
                             );
-                            ui.push_id(("dv_tab_0", draft.kind as u8, draft.op as u8), |ui| {
-                                match draft.kind {
-                                    DvKind::Whole
-                                    | DvKind::Decimal
-                                    | DvKind::Date
-                                    | DvKind::Time
-                                    | DvKind::TextLength => {
-                                        dv_choice(
-                                            ui,
-                                            "数据",
-                                            &mut draft.op,
-                                            &[
-                                                DvOp::Between,
-                                                DvOp::NotBetween,
-                                                DvOp::Equal,
-                                                DvOp::NotEqual,
-                                                DvOp::Greater,
-                                                DvOp::Less,
-                                                DvOp::GreaterEq,
-                                                DvOp::LessEq,
-                                            ],
-                                            DvOp::label,
-                                        );
-                                        let paired = draft.op.needs_pair();
-                                        ui.push_id("dv_f1", |ui| {
-                                            dv_text(
-                                                ui,
-                                                if paired { "最小值" } else { "值" },
-                                                &mut draft.f1,
-                                                "",
-                                            );
-                                        });
-                                        ui.push_id("dv_f2", |ui| {
-                                            ui.add_enabled_ui(paired, |ui| {
-                                                dv_text(
-                                                    ui,
-                                                    "最大值",
-                                                    &mut draft.f2,
-                                                    if paired { "" } else { "仅介于/不介于时使用" },
-                                                );
-                                            });
-                                        });
-                                    }
-                                    DvKind::List => {
-                                        ui.push_id("dv_list_src", |ui| {
-                                            dv_text(ui, "来源", &mut draft.f1, "甲,乙,丙 或 $A$1:$A$5");
-                                        });
-                                        ui.checkbox(&mut draft.show_dropdown, "显示下拉箭头");
-                                        ui.checkbox(&mut draft.multi_select, "允许多选");
-                                        if draft.multi_select {
-                                            export_copy = ui
-                                                .button("确定并导出免加载项 Excel 副本…")
-                                                .on_hover_text(
-                                                    "在副本的下拉框中选择下一步的完整结果，追加或移除一项",
-                                                )
-                                                .clicked();
-                                        }
-                                        if draft.multi_select
-                                            && ui
-                                                .button("导出 Windows Excel 多选加载项…")
-                                                .on_hover_text(
-                                                    "安装后，在桌面 Excel 下拉中再次选取即可追加或移除一项",
-                                                )
-                                                .clicked()
-                                        {
-                                            match excel_multiselect_addin::export() {
-                                                Ok(Some(dir)) => {
-                                                    *ctx.status = format!(
-                                                        "已导出 Excel 多选加载项：{}",
-                                                        dir.display()
-                                                    );
-                                                }
-                                                Ok(None) => {}
-                                                Err(e) => *ctx.status = e.to_string(),
-                                            }
-                                        }
-                                    }
-                                    DvKind::Custom => {
-                                        ui.push_id("dv_custom_formula", |ui| {
-                                            dv_text(ui, "公式", &mut draft.f1, "例如 MOD(A1,2)=0");
-                                        });
-                                    }
-                                    DvKind::Any => {}
-                                }
-                            });
-                            ui.add_enabled(
-                                draft.kind != DvKind::Any,
-                                egui::Checkbox::new(&mut draft.allow_blank, "忽略空值"),
-                            );
-                            if ctx.data_dlg.dv_edit_meta.has_other_same {
-                                ui.checkbox(
-                                    &mut ctx.data_dlg.dv_edit_meta.apply_to_same,
-                                    "对有同样设置的其它所有单元格应用这些更改",
-                                );
-                            }
                         }
-                        1 => {
-                            ui.push_id("dv_tab_1", |ui| {
-                                ui.checkbox(&mut draft.show_prompt, "显示输入提示");
-                                ui.add_enabled_ui(draft.show_prompt, |ui| {
-                                    ui.push_id("dv_prompt_title", |ui| {
-                                        dv_text(ui, "提示标题", &mut draft.prompt_title, "");
-                                    });
-                                    ui.push_id("dv_prompt_msg", |ui| {
-                                        dv_text(ui, "提示内容", &mut draft.prompt_msg, "");
-                                    });
-                                });
-                            });
-                        }
-                        _ => {
-                            use sheetcore::dv::DvStyle;
-                            ui.push_id("dv_tab_2", |ui| {
-                                ui.checkbox(&mut draft.show_error, "显示错误警告");
-                                ui.add_enabled_ui(draft.show_error, |ui| {
+                        dv_choice(
+                            ui,
+                            tr("允许", "Allow"),
+                            &mut draft.kind,
+                            &[
+                                DvKind::Any,
+                                DvKind::Whole,
+                                DvKind::Decimal,
+                                DvKind::List,
+                                DvKind::Date,
+                                DvKind::Time,
+                                DvKind::TextLength,
+                                DvKind::Custom,
+                            ],
+                            dv_kind_label,
+                        );
+                        ui.push_id(("dv_tab_0", draft.kind as u8, draft.op as u8), |ui| {
+                            match draft.kind {
+                                DvKind::Whole
+                                | DvKind::Decimal
+                                | DvKind::Date
+                                | DvKind::Time
+                                | DvKind::TextLength => {
                                     dv_choice(
                                         ui,
-                                        "样式",
-                                        &mut draft.error_style,
-                                        &[DvStyle::Stop, DvStyle::Warning, DvStyle::Information],
-                                        DvStyle::label,
+                                        tr("数据", "Data"),
+                                        &mut draft.op,
+                                        &[
+                                            DvOp::Between,
+                                            DvOp::NotBetween,
+                                            DvOp::Equal,
+                                            DvOp::NotEqual,
+                                            DvOp::Greater,
+                                            DvOp::Less,
+                                            DvOp::GreaterEq,
+                                            DvOp::LessEq,
+                                        ],
+                                        dv_op_label,
                                     );
-                                    ui.push_id("dv_err_title", |ui| {
-                                        dv_text(ui, "出错标题", &mut draft.error_title, "");
+                                    let paired = draft.op.needs_pair();
+                                    ui.push_id("dv_f1", |ui| {
+                                        dv_text(
+                                            ui,
+                                            if paired {
+                                                tr("最小值", "Minimum")
+                                            } else {
+                                                tr("值", "Value")
+                                            },
+                                            &mut draft.f1,
+                                            "",
+                                        );
                                     });
-                                    ui.push_id("dv_err_msg", |ui| {
-                                        dv_text(ui, "出错说明", &mut draft.error_msg, "");
+                                    ui.push_id("dv_f2", |ui| {
+                                        ui.add_enabled_ui(paired, |ui| {
+                                            dv_text(
+                                                ui,
+                                                tr("最大值", "Maximum"),
+                                                &mut draft.f2,
+                                                if paired {
+                                                    ""
+                                                } else {
+                                                    tr(
+                                                        "仅介于/不介于时使用",
+                                                        "Only used for between / not between",
+                                                    )
+                                                },
+                                            );
+                                        });
                                     });
-                                });
-                            });
+                                }
+                                DvKind::List => {
+                                    ui.push_id("dv_list_src", |ui| {
+                                        dv_text(
+                                            ui,
+                                            tr("来源", "Source"),
+                                            &mut draft.f1,
+                                            tr(
+                                                "甲,乙,丙 或 $A$1:$A$5",
+                                                "Yes,No,Maybe or $A$1:$A$5",
+                                            ),
+                                        );
+                                    });
+                                    ui.checkbox(
+                                        &mut draft.show_dropdown,
+                                        tr("显示下拉箭头", "In-cell dropdown"),
+                                    );
+                                    ui.checkbox(
+                                        &mut draft.multi_select,
+                                        tr("允许多选", "Allow multiple selections"),
+                                    );
+                                    if draft.multi_select {
+                                        export_copy = ui
+                                            .button(tr(
+                                                "确定并导出免加载项 Excel 副本…",
+                                                "OK & Export Add-in-Free Excel Copy...",
+                                            ))
+                                            .on_hover_text(tr(
+                                                "在副本的下拉框中选择下一步的完整结果，追加或移除一项",
+                                                "Pick the next combined value from the copy's dropdown to add or remove an item",
+                                            ))
+                                            .clicked();
+                                    }
+                                    if draft.multi_select
+                                        && ui
+                                            .button(tr(
+                                                "导出 Windows Excel 多选加载项…",
+                                                "Export Windows Excel Multi-Select Add-in...",
+                                            ))
+                                            .on_hover_text(tr(
+                                                "安装后，在桌面 Excel 下拉中再次选取即可追加或移除一项",
+                                                "Once installed, selecting an item again in desktop Excel's dropdown toggles it",
+                                            ))
+                                            .clicked()
+                                    {
+                                        match excel_multiselect_addin::export() {
+                                            Ok(Some(dir)) => {
+                                                *ctx.status = if en {
+                                                    format!(
+                                                        "Exported Excel multi-select add-in: {}",
+                                                        dir.display()
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "已导出 Excel 多选加载项：{}",
+                                                        dir.display()
+                                                    )
+                                                };
+                                            }
+                                            Ok(None) => {}
+                                            Err(e) => *ctx.status = e.to_string(),
+                                        }
+                                    }
+                                }
+                                DvKind::Custom => {
+                                    ui.push_id("dv_custom_formula", |ui| {
+                                        dv_text(
+                                            ui,
+                                            tr("公式", "Formula"),
+                                            &mut draft.f1,
+                                            tr("例如 MOD(A1,2)=0", "e.g. =MOD(A1,2)=0"),
+                                        );
+                                    });
+                                }
+                                DvKind::Any => {}
+                            }
+                        });
+                        ui.add_enabled(
+                            draft.kind != DvKind::Any,
+                            egui::Checkbox::new(
+                                &mut draft.allow_blank,
+                                tr("忽略空值", "Ignore blank"),
+                            ),
+                        );
+                        if ctx.data_dlg.dv_edit_meta.has_other_same {
+                            ui.checkbox(
+                                &mut ctx.data_dlg.dv_edit_meta.apply_to_same,
+                                tr(
+                                    "对有同样设置的其它所有单元格应用这些更改",
+                                    "Apply these changes to all other cells with the same settings",
+                                ),
+                            );
                         }
                     }
-                });
-                ui_kit::footer_split(
-                    ui,
-                    |ui| {
-                        reset_all = ui_kit::secondary_button(ui, "全部清除").clicked();
-                    },
-                    |ui| {
-                        // right_to_left: 先放「取消」（最右），再放「确定」（位于其左侧）=> [确定] [取消]
-                        cancel = ui_kit::secondary_button(ui, "取消").clicked();
-                        apply = ui_kit::primary_button(ui, "确定").clicked();
-                    },
-                );
+                    1 => {
+                        ui.push_id("dv_tab_1", |ui| {
+                            ui.checkbox(
+                                &mut draft.show_prompt,
+                                tr("显示输入提示", "Show input message when cell is selected"),
+                            );
+                            ui.add_enabled_ui(draft.show_prompt, |ui| {
+                                ui.push_id("dv_prompt_title", |ui| {
+                                    dv_text(ui, tr("提示标题", "Title"), &mut draft.prompt_title, "");
+                                });
+                                ui.push_id("dv_prompt_msg", |ui| {
+                                    dv_text(ui, tr("提示内容", "Message"), &mut draft.prompt_msg, "");
+                                });
+                            });
+                        });
+                    }
+                    _ => {
+                        use sheetcore::dv::DvStyle;
+                        ui.push_id("dv_tab_2", |ui| {
+                            ui.checkbox(
+                                &mut draft.show_error,
+                                tr(
+                                    "显示错误警告",
+                                    "Show error alert after invalid data is entered",
+                                ),
+                            );
+                            ui.add_enabled_ui(draft.show_error, |ui| {
+                                dv_choice(
+                                    ui,
+                                    tr("样式", "Style"),
+                                    &mut draft.error_style,
+                                    &[DvStyle::Stop, DvStyle::Warning, DvStyle::Information],
+                                    dv_style_label,
+                                );
+                                ui.push_id("dv_err_title", |ui| {
+                                    dv_text(ui, tr("出错标题", "Title"), &mut draft.error_title, "");
+                                });
+                                ui.push_id("dv_err_msg", |ui| {
+                                    dv_text(ui, tr("出错说明", "Message"), &mut draft.error_msg, "");
+                                });
+                            });
+                        });
+                    }
+                }
             });
+            ui_kit::footer_split(
+                ui,
+                |ui| {
+                    reset_all = ui_kit::secondary_button(ui, tr("全部清除", "Clear All")).clicked();
+                },
+                |ui| {
+                    // right_to_left: 先放「取消」（最右），再放「确定」（位于其左侧）=> [确定] [取消]
+                    cancel = ui_kit::secondary_button(ui, tr("取消", "Cancel")).clicked();
+                    apply = ui_kit::primary_button(ui, tr("确定", "OK")).clicked();
+                },
+            );
+        });
         (draft, open, apply, cancel, export_copy, reset_all)
     };
     if reset_all {
@@ -901,9 +1072,9 @@ pub(crate) fn dv_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context
                 let ctx = host.ctx_mut();
                 if ctx.net.is_none() {
                     *ctx.status = if clearing {
-                        "已清除数据验证".into()
+                        tr("已清除数据验证", "Data validation cleared").into()
                     } else {
-                        "已设置数据验证".into()
+                        tr("已设置数据验证", "Data validation applied").into()
                     };
                 }
             }
@@ -924,6 +1095,8 @@ pub(crate) fn dv_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context
 
 /// 分级显示设置：明细位置（上/下、左/右）+ 是否显示分级符号。
 pub(crate) fn outline_settings_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context) {
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let (open, changed, below, right, symbols, do_auto, do_clear) = {
         let ctx = host.ctx_mut();
         if !ctx.formula_dlg.outline_set_dlg {
@@ -941,29 +1114,54 @@ pub(crate) fn outline_settings_window<H: CellSheetHost>(host: &mut H, egui_ctx: 
         };
         let mut do_auto = false;
         let mut do_clear = false;
-        ui_kit::window(egui_ctx, "设置分级显示", 420.0)
+        ui_kit::window(egui_ctx, tr("设置分级显示", "Outline Settings"), 420.0)
             .open(&mut open)
             .show(egui_ctx, |ui| {
-                dlg_section(ui, "明细数据的表示方式");
-                changed |= ui.radio_value(&mut below, true, "明细数据在下方").changed();
-                changed |= ui.radio_value(&mut below, false, "明细数据在上方").changed();
+                dlg_section(ui, tr("明细数据的表示方式", "Direction"));
+                changed |= ui
+                    .radio_value(&mut below, true, tr("明细数据在下方", "Summary rows below detail"))
+                    .changed();
+                changed |= ui
+                    .radio_value(&mut below, false, tr("明细数据在上方", "Summary rows above detail"))
+                    .changed();
                 ui.add_space(4.0);
-                changed |= ui.radio_value(&mut right, true, "明细数据在右侧").changed();
-                changed |= ui.radio_value(&mut right, false, "明细数据在左侧").changed();
+                changed |= ui
+                    .radio_value(
+                        &mut right,
+                        true,
+                        tr("明细数据在右侧", "Summary columns to right of detail"),
+                    )
+                    .changed();
+                changed |= ui
+                    .radio_value(
+                        &mut right,
+                        false,
+                        tr("明细数据在左侧", "Summary columns to left of detail"),
+                    )
+                    .changed();
                 ui.add_space(6.0);
-                changed |= ui.checkbox(&mut symbols, "显示分级符号（+ / -）").changed();
+                changed |= ui
+                    .checkbox(
+                        &mut symbols,
+                        tr("显示分级符号（+ / -）", "Show outline symbols (+ / -)"),
+                    )
+                    .changed();
                 ui.add_space(6.0);
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
-                    if ui_kit::secondary_button(ui, "自动建立分级显示").clicked() {
+                    if ui_kit::secondary_button(ui, tr("自动建立分级显示", "Auto Outline"))
+                        .clicked()
+                    {
                         do_auto = true;
                     }
-                    if ui_kit::secondary_button(ui, "清除全部分级显示").clicked() {
+                    if ui_kit::secondary_button(ui, tr("清除全部分级显示", "Clear Outline"))
+                        .clicked()
+                    {
                         do_clear = true;
                     }
                 });
                 ui_kit::footer(ui, |ui| {
-                    if ui_kit::primary_button(ui, "确定").clicked() {
+                    if ui_kit::primary_button(ui, tr("确定", "OK")).clicked() {
                         ctx.formula_dlg.outline_set_dlg = false;
                     }
                 });
@@ -987,12 +1185,21 @@ pub(crate) fn outline_settings_window<H: CellSheetHost>(host: &mut H, egui_ctx: 
         }
         ctx.wb.dirty = true;
         *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-        *ctx.status = format!(
-            "分级显示：明细{}方 / 明细{}侧 / 符号{}",
-            if below { "下" } else { "上" },
-            if right { "右" } else { "左" },
-            if symbols { "显示" } else { "隐藏" }
-        );
+        *ctx.status = if en {
+            format!(
+                "Outline: summary {} / {} / symbols {}",
+                if below { "below" } else { "above" },
+                if right { "right" } else { "left" },
+                if symbols { "shown" } else { "hidden" }
+            )
+        } else {
+            format!(
+                "分级显示：明细{}方 / 明细{}侧 / 符号{}",
+                if below { "下" } else { "上" },
+                if right { "右" } else { "左" },
+                if symbols { "显示" } else { "隐藏" }
+            )
+        };
     }
     if !open {
         host.ctx_mut().formula_dlg.outline_set_dlg = false;
@@ -1004,168 +1211,184 @@ pub(crate) fn rich_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
     let Some(mut d) = host.ctx_mut().cell_sheet.rich_dlg.take() else {
         return;
     };
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let mut open = true;
     let mut apply = false;
-    ui_kit::window(egui_ctx, "富文本", 480.0)
-        .open(&mut open)
-        .show(egui_ctx, |ui| {
-            ui.label("先选中文字，再点下面的按钮；不选表示整格");
-            let text = sheetcore::richtext::runs_text(&d.runs);
-            let mut buf = text;
-            let rich = std::cell::RefCell::new(Some(std::mem::take(&mut d.runs)));
-            let mut editor = rich_edit::RunBuffer::new(&mut buf, &rich);
-            let out = egui::TextEdit::multiline(&mut editor)
-                .desired_rows(4)
-                .desired_width(ui.available_width())
-                .show(ui);
-            ui_kit::autofocus(ui, &out.response);
-            if let Some(range) = out.cursor_range {
-                let a = range.primary.ccursor.index;
-                let b = range.secondary.ccursor.index;
-                d.sel = if a <= b { (a, b) } else { (b, a) };
+    ui_kit::window(
+        egui_ctx,
+        tr("富文本", "Rich Text"),
+        if en { 520.0_f32 } else { 480.0_f32 },
+    )
+    .open(&mut open)
+    .show(egui_ctx, |ui| {
+        ui.label(tr(
+            "先选中文字，再点下面的按钮；不选表示整格",
+            "Select text first, then click a formatting button (no selection applies to the entire cell)",
+        ));
+        let text = sheetcore::richtext::runs_text(&d.runs);
+        let mut buf = text;
+        let rich = std::cell::RefCell::new(Some(std::mem::take(&mut d.runs)));
+        let mut editor = rich_edit::RunBuffer::new(&mut buf, &rich);
+        let out = egui::TextEdit::multiline(&mut editor)
+            .desired_rows(4)
+            .desired_width(ui.available_width())
+            .show(ui);
+        ui_kit::autofocus(ui, &out.response);
+        if let Some(range) = out.cursor_range {
+            let a = range.primary.ccursor.index;
+            let b = range.secondary.ccursor.index;
+            d.sel = if a <= b { (a, b) } else { (b, a) };
+        }
+        d.runs = rich.into_inner().unwrap_or_default();
+        let (start, end) = if d.sel.0 == d.sel.1 {
+            (0, d.runs.iter().map(|r| r.text.chars().count()).sum())
+        } else {
+            d.sel
+        };
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(tr("加粗", "Bold")).clicked() {
+                sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
+                    r.bold = !r.bold
+                });
             }
-            d.runs = rich.into_inner().unwrap_or_default();
-            let (start, end) = if d.sel.0 == d.sel.1 {
-                (0, d.runs.iter().map(|r| r.text.chars().count()).sum())
-            } else {
-                d.sel
-            };
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("加粗").clicked() {
-                    sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
-                        r.bold = !r.bold
-                    });
-                }
-                if ui.button("斜体").clicked() {
-                    sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
-                        r.italic = !r.italic
-                    });
-                }
-                if ui.button("下划线").clicked() {
-                    sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
-                        r.underline = !r.underline
-                    });
-                }
-                if ui.button("删除线").clicked() {
-                    sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
-                        r.strikethrough = !r.strikethrough
-                    });
-                }
-                if ui.button("上标").clicked() {
-                    sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
-                        r.vert_align = if r.vert_align == 1 { 0 } else { 1 };
-                    });
-                }
-                if ui.button("下标").clicked() {
-                    sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
-                        r.vert_align = if r.vert_align == 2 { 0 } else { 2 };
-                    });
-                }
-                if ui
-                    .color_edit_button_srgb(&mut d.color)
-                    .on_hover_text("选中文字颜色")
-                    .changed()
-                {
-                    sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
-                        r.color = Some(d.color)
-                    });
-                }
-                if ui.button("恢复默认").clicked() {
-                    sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
-                        r.bold = false;
-                        r.italic = false;
-                        r.underline = false;
-                        r.strikethrough = false;
-                        r.vert_align = 0;
-                        r.color = None;
-                        r.size = None;
-                        r.font = None;
-                    });
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label("字号");
-                let mut sz = d.size.max(11.0) as f64;
-                if ui_kit::spin(ui, &mut sz, 6.0, 72.0, 1.0, 54.0) {
-                    d.size = sz as f32;
-                }
-                if ui.button("应用到选中").clicked() {
-                    let sz = d.size.max(6.0);
-                    sheetcore::richtext::apply_range(&mut d.runs, start, end, &move |r| {
-                        r.size = Some(sz)
-                    });
-                }
-            });
-            // 实时分段样式预览
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                let mut job = egui::text::LayoutJob::default();
-                let def_col = ui.visuals().text_color();
-                for run in &d.runs {
-                    let base_sz = run.size.unwrap_or(11.0) * 4.0 / 3.0;
-                    let eff_sz = if run.vert_align != 0 {
-                        (base_sz * 0.70).max(7.0)
-                    } else {
-                        base_sz
-                    };
-                    let rname = run.font.as_deref().unwrap_or("");
-                    let (fam, fsz, _) = if run.bold {
-                        bold_font(rname, eff_sz)
-                    } else {
-                        (cell_family(rname), eff_sz, false)
-                    };
-                    let col = run
-                        .color
-                        .map(|c| Color32::from_rgb(c[0], c[1], c[2]))
-                        .unwrap_or(def_col);
-                    job.append(
-                        &run.text,
-                        0.0,
-                        egui::TextFormat {
-                            font_id: FontId::new(fsz, fam),
-                            color: col,
-                            italics: run.italic,
-                            underline: if run.underline {
-                                Stroke::new(1.0_f32, col)
-                            } else {
-                                Stroke::NONE
-                            },
-                            strikethrough: if run.strikethrough {
-                                Stroke::new(1.0_f32, col)
-                            } else {
-                                Stroke::NONE
-                            },
-                            valign: match run.vert_align {
-                                1 => egui::Align::TOP,
-                                2 => egui::Align::BOTTOM,
-                                _ => egui::Align::Center,
-                            },
-                            ..Default::default()
-                        },
-                    );
-                }
-                ui.label(job);
-            });
-            let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
-            if ok_clicked {
-                apply = true;
+            if ui.button(tr("斜体", "Italic")).clicked() {
+                sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
+                    r.italic = !r.italic
+                });
             }
-            if cancel_clicked {
-                open = false;
+            if ui.button(tr("下划线", "Underline")).clicked() {
+                sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
+                    r.underline = !r.underline
+                });
+            }
+            if ui.button(tr("删除线", "Strikethrough")).clicked() {
+                sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
+                    r.strikethrough = !r.strikethrough
+                });
+            }
+            if ui.button(tr("上标", "Superscript")).clicked() {
+                sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
+                    r.vert_align = if r.vert_align == 1 { 0 } else { 1 };
+                });
+            }
+            if ui.button(tr("下标", "Subscript")).clicked() {
+                sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
+                    r.vert_align = if r.vert_align == 2 { 0 } else { 2 };
+                });
+            }
+            if ui
+                .color_edit_button_srgb(&mut d.color)
+                .on_hover_text(tr("选中文字颜色", "Selected text color"))
+                .changed()
+            {
+                sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
+                    r.color = Some(d.color)
+                });
+            }
+            if ui.button(tr("恢复默认", "Reset")).clicked() {
+                sheetcore::richtext::apply_range(&mut d.runs, start, end, &|r| {
+                    r.bold = false;
+                    r.italic = false;
+                    r.underline = false;
+                    r.strikethrough = false;
+                    r.vert_align = 0;
+                    r.color = None;
+                    r.size = None;
+                    r.font = None;
+                });
             }
         });
+        ui.horizontal(|ui| {
+            ui.label(tr("字号", "Font size"));
+            let mut sz = d.size.max(11.0) as f64;
+            if ui_kit::spin(ui, &mut sz, 6.0, 72.0, 1.0, 54.0) {
+                d.size = sz as f32;
+            }
+            if ui.button(tr("应用到选中", "Apply to selection")).clicked() {
+                let sz = d.size.max(6.0);
+                sheetcore::richtext::apply_range(&mut d.runs, start, end, &move |r| {
+                    r.size = Some(sz)
+                });
+            }
+        });
+        // 实时分段样式预览
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let mut job = egui::text::LayoutJob::default();
+            let def_col = ui.visuals().text_color();
+            for run in &d.runs {
+                let base_sz = run.size.unwrap_or(11.0) * 4.0 / 3.0;
+                let eff_sz = if run.vert_align != 0 {
+                    (base_sz * 0.70).max(7.0)
+                } else {
+                    base_sz
+                };
+                let rname = run.font.as_deref().unwrap_or("");
+                let (fam, fsz, _) = if run.bold {
+                    bold_font(rname, eff_sz)
+                } else {
+                    (cell_family(rname), eff_sz, false)
+                };
+                let col = run
+                    .color
+                    .map(|c| Color32::from_rgb(c[0], c[1], c[2]))
+                    .unwrap_or(def_col);
+                job.append(
+                    &run.text,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: FontId::new(fsz, fam),
+                        color: col,
+                        italics: run.italic,
+                        underline: if run.underline {
+                            Stroke::new(1.0_f32, col)
+                        } else {
+                            Stroke::NONE
+                        },
+                        strikethrough: if run.strikethrough {
+                            Stroke::new(1.0_f32, col)
+                        } else {
+                            Stroke::NONE
+                        },
+                        valign: match run.vert_align {
+                            1 => egui::Align::TOP,
+                            2 => egui::Align::BOTTOM,
+                            _ => egui::Align::Center,
+                        },
+                        ..Default::default()
+                    },
+                );
+            }
+            ui.label(job);
+        });
+        let (ok_clicked, cancel_clicked) =
+            ui_kit::footer_ok_cancel(ui, tr("确定", "OK"), true, tr("取消", "Cancel"));
+        if ok_clicked {
+            apply = true;
+        }
+        if cancel_clicked {
+            open = false;
+        }
+    });
     if apply {
         let scope_ok = {
             let ctx = host.ctx_mut();
             d.doc_uid == ctx.doc_uid && d.sheet_id == ctx.wb.sheet(*ctx.sheet_idx).identity
         };
         if !scope_ok {
-            *host.ctx_mut().status = "编辑目标已切换，请在原工作表重新打开富文本编辑".into();
+            *host.ctx_mut().status = tr(
+                "编辑目标已切换，请在原工作表重新打开富文本编辑",
+                "Target changed. Please reopen Rich Text on the original sheet.",
+            )
+            .into();
             return;
         }
-        if host.prot_denied(sheetcore::protection::ProtOp::FormatCells, "设置文字格式")
-            || host.edit_blocked()
-            || !host.write_preflight(&[(d.r, d.c)], "富文本")
+        if host.prot_denied(
+            sheetcore::protection::ProtOp::FormatCells,
+            tr("设置文字格式", "Format text"),
+        ) || host.edit_blocked()
+            || !host.write_preflight(&[(d.r, d.c)], tr("富文本", "Rich text"))
         {
             return;
         }
@@ -1214,7 +1437,7 @@ pub(crate) fn rich_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
             return;
         }
         host.commit_meta_tx(
-            "富文本",
+            tr("富文本", "Rich text"),
             (si, d.r, d.c),
             sheetcore::undo::MetaEdit {
                 sheet: si,
@@ -1226,7 +1449,11 @@ pub(crate) fn rich_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
             Vec::new(),
         );
         host.recalc_and_broadcast(&[(si, d.r, d.c)]);
-        *host.ctx_mut().status = "富文本已应用（支持 Ctrl+Z 撤销，保存后 Excel 完整显示）".into();
+        *host.ctx_mut().status = tr(
+            "富文本已应用（支持 Ctrl+Z 撤销，保存后 Excel 完整显示）",
+            "Rich text applied (Ctrl+Z to undo; saved with full Excel compatibility)",
+        )
+        .into();
         open = false;
     }
     if open {
@@ -1361,11 +1588,16 @@ pub(crate) fn open_hyperlink<H: CellSheetHost>(
             .unwrap_or(cell_part)
             .replace('$', "");
         if let Some((r, c)) = parse_a1_ref(&first_cell) {
+            let en = crate::i18n::is_en();
             {
                 let ctx = host.ctx_mut();
                 *ctx.sel = (r, c);
                 *ctx.sel_end = (r, c);
-                *ctx.status = format!("已跳转到 {}", cell_name(r, c));
+                *ctx.status = if en {
+                    format!("Jumped to {}", cell_name(r, c))
+                } else {
+                    format!("已跳转到 {}", cell_name(r, c))
+                };
             }
             host.ensure_visible();
         }
@@ -1377,11 +1609,38 @@ pub(crate) fn open_hyperlink<H: CellSheetHost>(
     let _ = std::process::Command::new("rundll32")
         .args(["url.dll,FileProtocolHandler", &link.target])
         .spawn();
-    *host.ctx_mut().status = format!("已打开 {}", link.target);
+    *host.ctx_mut().status = if crate::i18n::is_en() {
+        format!("Opened {}", link.target)
+    } else {
+        format!("已打开 {}", link.target)
+    };
+}
+
+fn hyperlink_field(ui: &mut egui::Ui, en: bool, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+    if !en {
+        ui_kit::field(ui, label, add);
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            egui::Vec2::new(96.0_f32, 22.0_f32),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.label(
+                    egui::RichText::new(label)
+                        .size(12.0_f32)
+                        .color(theme::palette().text_weak),
+                );
+            },
+        );
+        add(ui);
+    });
 }
 
 /// 插入/编辑超链接对话框（支持编辑预填、悬停提示 ScreenTip 与移除链接）。
 pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context) {
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let (mut url, text, tooltip, open, apply, remove, close) = {
         let ctx = host.ctx_mut();
         let Some((mut url, mut text, mut tooltip)) = ctx.cell_sheet.hyper_dlg.take() else {
@@ -1395,31 +1654,37 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
         ui_kit::window(
             egui_ctx,
             if has_existing {
-                "编辑超链接"
+                tr("编辑超链接", "Edit Hyperlink")
             } else {
-                "插入超链接"
+                tr("插入超链接", "Insert Hyperlink")
             },
-            400.0,
+            if en { 440.0_f32 } else { 400.0_f32 },
         )
         .open(&mut open)
         .show(egui_ctx, |ui| {
-            dlg_section(ui, "链接");
-            ui_kit::field(ui, "地址", |ui| {
+            dlg_section(ui, tr("链接", "Link"));
+            hyperlink_field(ui, en, tr("地址", "Address"), |ui| {
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut url)
                         .desired_width(ui.available_width())
-                        .hint_text("https://... 或 #Sheet2!A1 或 #A10"),
+                        .hint_text(tr(
+                            "https://... 或 #Sheet2!A1 或 #A10",
+                            "https://... or #Sheet2!A1 or #A10",
+                        )),
                 );
                 ui_kit::autofocus(ui, &r);
             });
-            ui_kit::field(ui, "显示文字", |ui| {
+            hyperlink_field(ui, en, tr("显示文字", "Text to display"), |ui| {
                 ui.add(egui::TextEdit::singleline(&mut text).desired_width(ui.available_width()));
             });
-            ui_kit::field(ui, "屏幕提示", |ui| {
+            hyperlink_field(ui, en, tr("屏幕提示", "ScreenTip"), |ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut tooltip)
                         .desired_width(ui.available_width())
-                        .hint_text("可选：悬停时显示的提示文字"),
+                        .hint_text(tr(
+                            "可选：悬停时显示的提示文字",
+                            "Optional: text shown on hover",
+                        )),
                 );
             });
             if !ctx.formula_dlg.link_err.is_empty() {
@@ -1428,16 +1693,18 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
             ui_kit::footer_split(
                 ui,
                 |ui| {
-                    if has_existing && ui_kit::secondary_button(ui, "移除链接").clicked() {
+                    if has_existing
+                        && ui_kit::secondary_button(ui, tr("移除链接", "Remove Link")).clicked()
+                    {
                         remove = true;
                     }
                 },
                 |ui| {
                     // right_to_left: 先放「取消」（最右），再放「确定」（位于其左侧）=> [确定] [取消]
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
+                    if ui_kit::secondary_button(ui, tr("取消", "Cancel")).clicked() {
                         close = true;
                     }
-                    if ui_kit::primary_button(ui, "确定").clicked() {
+                    if ui_kit::primary_button(ui, tr("确定", "OK")).clicked() {
                         apply = true;
                     }
                 },
@@ -1450,7 +1717,7 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
             let ctx = host.ctx_mut();
             (ctx.sel.0, ctx.sel.1, *ctx.sheet_idx)
         };
-        if host.write_preflight(&[(r, c)], "移除超链接") {
+        if host.write_preflight(&[(r, c)], tr("移除超链接", "Remove hyperlink")) {
             let old_link = {
                 let ctx = host.ctx_mut();
                 let removed = ctx.wb.sheet_mut(si).hyperlinks.remove(&(r, c));
@@ -1461,7 +1728,7 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
             };
             if let Some(old_link) = old_link {
                 host.commit_meta_tx(
-                    "移除超链接",
+                    tr("移除超链接", "Remove hyperlink"),
                     (si, r, c),
                     sheetcore::undo::MetaEdit {
                         sheet: si,
@@ -1480,7 +1747,11 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
                         },
                     )],
                 );
-                *host.ctx_mut().status = format!("已移除 {} 的超链接", cell_name(r, c));
+                *host.ctx_mut().status = if en {
+                    format!("Removed hyperlink from {}", cell_name(r, c))
+                } else {
+                    format!("已移除 {} 的超链接", cell_name(r, c))
+                };
             }
         }
         let ctx = host.ctx_mut();
@@ -1491,7 +1762,8 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
     if apply {
         let url_trimmed = url.trim().to_string();
         if url_trimmed.is_empty() {
-            host.ctx_mut().formula_dlg.link_err = "地址不能为空".into();
+            host.ctx_mut().formula_dlg.link_err =
+                tr("地址不能为空", "Address cannot be empty").into();
         } else {
             let (r, c, si) = {
                 let ctx = host.ctx_mut();
@@ -1503,7 +1775,7 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
                 text.trim().to_string()
             };
             let tip = tooltip.trim().to_string();
-            if !host.write_preflight(&[(r, c)], "插入超链接") {
+            if !host.write_preflight(&[(r, c)], tr("插入超链接", "Insert hyperlink")) {
                 let ctx = host.ctx_mut();
                 ctx.cell_sheet.hyper_dlg = None;
                 ctx.formula_dlg.link_err.clear();
@@ -1547,9 +1819,9 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
                 sh.hyperlinks.insert((r, c), new_link.clone());
                 sh.hyperlinks_dirty = true;
             }
-            host.txn_end("插入超链接文本", txn);
+            host.txn_end(tr("插入超链接文本", "Insert hyperlink text"), txn);
             host.commit_meta_tx(
-                "插入超链接",
+                tr("插入超链接", "Insert hyperlink"),
                 (si, r, c),
                 sheetcore::undo::MetaEdit {
                     sheet: si,
@@ -1570,7 +1842,11 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
             );
             host.recalc_and_broadcast(&[(si, r, c)]);
             let ctx = host.ctx_mut();
-            *ctx.status = format!("已插入超链接 {}", url_trimmed);
+            *ctx.status = if en {
+                format!("Inserted hyperlink {}", url_trimmed)
+            } else {
+                format!("已插入超链接 {}", url_trimmed)
+            };
             ctx.cell_sheet.hyper_dlg = None;
             ctx.formula_dlg.link_err.clear();
             return;
@@ -1595,15 +1871,31 @@ pub(crate) fn shift_cells_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui
     let Some(mut dlg) = host.ctx_mut().cell_sheet.shift_cells_dlg.clone() else {
         return;
     };
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let mut open = true;
     let mut apply = false;
-    let title = if dlg.insert { "插入" } else { "删除" };
-    let labels = if dlg.insert {
-        ["活动单元格右移", "活动单元格下移", "整行", "整列"]
+    let title = if dlg.insert {
+        tr("插入", "Insert")
     } else {
-        ["活动单元格左移", "活动单元格上移", "整行", "整列"]
+        tr("删除", "Delete")
     };
-    ui_kit::window(egui_ctx, title, 260.0)
+    let labels = if dlg.insert {
+        [
+            tr("活动单元格右移", "Shift cells right"),
+            tr("活动单元格下移", "Shift cells down"),
+            tr("整行", "Entire row"),
+            tr("整列", "Entire column"),
+        ]
+    } else {
+        [
+            tr("活动单元格左移", "Shift cells left"),
+            tr("活动单元格上移", "Shift cells up"),
+            tr("整行", "Entire row"),
+            tr("整列", "Entire column"),
+        ]
+    };
+    ui_kit::window(egui_ctx, title, if en { 280.0_f32 } else { 260.0_f32 })
         .open(&mut open)
         .show(egui_ctx, |ui| {
             ui.add_space(4.0);
@@ -1614,7 +1906,8 @@ pub(crate) fn shift_cells_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui
             if ui.input(|i| i.key_pressed(Key::Enter)) {
                 apply = true;
             }
-            let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+            let (ok_clicked, cancel_clicked) =
+                ui_kit::footer_ok_cancel(ui, tr("确定", "OK"), true, tr("取消", "Cancel"));
             if ok_clicked {
                 apply = true;
             }
@@ -1655,114 +1948,144 @@ pub(crate) fn symbol_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Con
     if !host.ctx_mut().cell_sheet.symbol_dlg {
         return;
     }
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let mut open = true;
     let mut insert: Option<char> = None;
-    ui_kit::window(egui_ctx, "符号", 430.0)
+    ui_kit::window(egui_ctx, tr("符号", "Symbol"), 430.0)
         .open(&mut open)
         .show(egui_ctx, |ui| {
             ui.label(
-                egui::RichText::new("点一个符号就插到当前单元格")
-                    .size(11.0)
-                    .color(theme::palette().text_weak),
+                egui::RichText::new(tr(
+                    "点一个符号就插到当前单元格",
+                    "Click a symbol to insert it into the active cell",
+                ))
+                .size(11.0)
+                .color(theme::palette().text_weak),
             );
             ui.add_space(4.0);
-            let cats: [(&str, &[(&str, &str)]); 7] = [
+            let cats: [(&str, &str, &[(&str, &str, &str)]); 7] = [
                 (
                     "常用",
+                    "Common",
                     &[
-                        ("×", "乘号"), ("÷", "除号"), ("±", "正负号"), ("≈", "约等于"),
-                        ("≠", "不等于"), ("≤", "小于等于"), ("≥", "大于等于"), ("∞", "无穷大"),
-                        ("√", "对勾 / 根号"), ("∑", "求和"), ("∏", "连乘"), ("∫", "积分"),
-                        ("°", "度"), ("′", "分"), ("″", "秒"), ("℃", "摄氏度"),
-                        ("¥", "人民币 / 日元"), ("$", "美元"), ("€", "欧元"), ("£", "英镑"),
-                        ("‰", "千分号"), ("§", "章节号"), ("¶", "段落号"), ("※", "参考标记"),
+                        ("×", "乘号", "Multiplication sign"),
+                        ("÷", "除号", "Division sign"),
+                        ("±", "正负号", "Plus-minus sign"),
+                        ("≈", "约等于", "Approximately equal"),
+                        ("≠", "不等于", "Not equal to"),
+                        ("≤", "小于等于", "Less than or equal to"),
+                        ("≥", "大于等于", "Greater than or equal to"),
+                        ("∞", "无穷大", "Infinity"),
+                        ("√", "对勾 / 根号", "Square root / check"),
+                        ("∑", "求和", "Summation"),
+                        ("∏", "连乘", "N-ary product"),
+                        ("∫", "积分", "Integral"),
+                        ("°", "度", "Degree sign"),
+                        ("′", "分", "Prime / minutes"),
+                        ("″", "秒", "Double prime / seconds"),
+                        ("℃", "摄氏度", "Degree Celsius"),
+                        ("¥", "人民币 / 日元", "Yuan / Yen"),
+                        ("$", "美元", "Dollar sign"),
+                        ("€", "欧元", "Euro sign"),
+                        ("£", "英镑", "Pound sign"),
+                        ("‰", "千分号", "Per mille sign"),
+                        ("§", "章节号", "Section sign"),
+                        ("¶", "段落号", "Pilcrow / paragraph sign"),
+                        ("※", "参考标记", "Reference mark"),
                     ],
                 ),
                 (
                     "货币",
+                    "Currency",
                     &[
-                        ("¥", "人民币 / 日元 (CNY / JPY)"),
-                        ("￥", "全角人民币符号 (CNY)"),
-                        ("$", "美元 / 通用元符号 (USD)"),
-                        ("€", "欧元 (EUR)"),
-                        ("£", "英镑 (GBP)"),
-                        ("₩", "韩元 (KRW)"),
-                        ("₹", "印度卢比 (INR)"),
-                        ("₽", "俄罗斯卢布 (RUB)"),
-                        ("฿", "泰铢 (THB)"),
-                        ("₫", "越南盾 (VND)"),
-                        ("₱", "菲律宾比索 (PHP)"),
-                        ("₺", "土耳其里拉 (TRY)"),
-                        ("₪", "以色列新谢克尔 (ILS)"),
-                        ("₴", "乌克兰格里夫纳 (UAH)"),
-                        ("₦", "尼日利亚奈拉 (NGN)"),
-                        ("৳", "孟加拉塔卡 (BDT)"),
-                        ("₵", "加纳塞地 (GHS)"),
-                        ("₡", "哥斯达黎加科朗 (CRC)"),
-                        ("₲", "巴拉圭瓜拉尼 (PYG)"),
-                        ("₸", "哈萨克斯坦坚戈 (KZT)"),
-                        ("₼", "阿塞拜疆马纳特 (AZN)"),
-                        ("₾", "格鲁吉亚拉里 (GEL)"),
-                        ("₮", "蒙古图格里克 (MNT)"),
-                        ("₭", "老挝基普 (LAK)"),
-                        ("៛", "柬埔寨瑞尔 (KHR)"),
-                        ("֏", "亚美尼亚德拉姆 (AMD)"),
-                        ("ƒ", "弗罗林 / 盾"),
-                        ("¢", "美分"),
-                        ("¤", "通用货币占位符"),
-                        ("₿", "比特币符号"),
+                        ("¥", "人民币 / 日元 (CNY / JPY)", "Yuan / Yen (CNY / JPY)"),
+                        ("￥", "全角人民币符号 (CNY)", "Fullwidth Yuan / Yen (CNY)"),
+                        ("$", "美元 / 通用元符号 (USD)", "Dollar sign (USD)"),
+                        ("€", "欧元 (EUR)", "Euro (EUR)"),
+                        ("£", "英镑 (GBP)", "Pound Sterling (GBP)"),
+                        ("₩", "韩元 (KRW)", "South Korean Won (KRW)"),
+                        ("₹", "印度卢比 (INR)", "Indian Rupee (INR)"),
+                        ("₽", "俄罗斯卢布 (RUB)", "Russian Ruble (RUB)"),
+                        ("฿", "泰铢 (THB)", "Thai Baht (THB)"),
+                        ("₫", "越南盾 (VND)", "Vietnamese Dong (VND)"),
+                        ("₱", "菲律宾比索 (PHP)", "Philippine Peso (PHP)"),
+                        ("₺", "土耳其里拉 (TRY)", "Turkish Lira (TRY)"),
+                        ("₪", "以色列新谢克尔 (ILS)", "Israeli New Shekel (ILS)"),
+                        ("₴", "乌克兰格里夫纳 (UAH)", "Ukrainian Hryvnia (UAH)"),
+                        ("₦", "尼日利亚奈拉 (NGN)", "Nigerian Naira (NGN)"),
+                        ("৳", "孟加拉塔卡 (BDT)", "Bangladeshi Taka (BDT)"),
+                        ("₵", "加纳塞地 (GHS)", "Ghanaian Cedi (GHS)"),
+                        ("₡", "哥斯达黎加科朗 (CRC)", "Costa Rican Colon (CRC)"),
+                        ("₲", "巴拉圭瓜拉尼 (PYG)", "Paraguayan Guarani (PYG)"),
+                        ("₸", "哈萨克斯坦坚戈 (KZT)", "Kazakhstani Tenge (KZT)"),
+                        ("₼", "阿塞拜疆马纳特 (AZN)", "Azerbaijani Manat (AZN)"),
+                        ("₾", "格鲁吉亚拉里 (GEL)", "Georgian Lari (GEL)"),
+                        ("₮", "蒙古图格里克 (MNT)", "Mongolian Tugrik (MNT)"),
+                        ("₭", "老挝基普 (LAK)", "Lao Kip (LAK)"),
+                        ("៛", "柬埔寨瑞尔 (KHR)", "Cambodian Riel (KHR)"),
+                        ("֏", "亚美尼亚德拉姆 (AMD)", "Armenian Dram (AMD)"),
+                        ("ƒ", "弗罗林 / 盾", "Florin / Guilder"),
+                        ("¢", "美分", "Cent sign"),
+                        ("¤", "通用货币占位符", "Generic currency sign"),
+                        ("₿", "比特币符号", "Bitcoin sign"),
                     ],
                 ),
                 (
                     "箭头",
+                    "Arrows",
                     &[
-                        ("←", "←"), ("↑", "↑"), ("→", "→"), ("↓", "↓"),
-                        ("↔", "↔"), ("↕", "↕"), ("⇐", "⇐"), ("⇒", "⇒"),
-                        ("⇔", "⇔"), ("▲", "▲"), ("▼", "▼"), ("◀", "◀"),
-                        ("▶", "▶"), ("△", "△"), ("▽", "▽"),
+                        ("←", "←", "←"), ("↑", "↑", "↑"), ("→", "→", "→"), ("↓", "↓", "↓"),
+                        ("↔", "↔", "↔"), ("↕", "↕", "↕"), ("⇐", "⇐", "⇐"), ("⇒", "⇒", "⇒"),
+                        ("⇔", "⇔", "⇔"), ("▲", "▲", "▲"), ("▼", "▼", "▼"), ("◀", "◀", "◀"),
+                        ("▶", "▶", "▶"), ("△", "△", "△"), ("▽", "▽", "▽"),
                     ],
                 ),
                 (
                     "数学",
+                    "Math",
                     &[
-                        ("∀", "∀"), ("∂", "∂"), ("∃", "∃"), ("∅", "∅"),
-                        ("∇", "∇"), ("∈", "∈"), ("∉", "∉"), ("∋", "∋"),
-                        ("∝", "∝"), ("∠", "∠"), ("⊥", "⊥"), ("∥", "∥"),
-                        ("∩", "∩"), ("∪", "∪"), ("⊂", "⊂"), ("⊃", "⊃"),
-                        ("⊆", "⊆"), ("⊇", "⊇"), ("⊕", "⊕"), ("⊗", "⊗"),
+                        ("∀", "∀", "∀"), ("∂", "∂", "∂"), ("∃", "∃", "∃"), ("∅", "∅", "∅"),
+                        ("∇", "∇", "∇"), ("∈", "∈", "∈"), ("∉", "∉", "∉"), ("∋", "∋", "∋"),
+                        ("∝", "∝", "∝"), ("∠", "∠", "∠"), ("⊥", "⊥", "⊥"), ("∥", "∥", "∥"),
+                        ("∩", "∩", "∩"), ("∪", "∪", "∪"), ("⊂", "⊂", "⊂"), ("⊃", "⊃", "⊃"),
+                        ("⊆", "⊆", "⊆"), ("⊇", "⊇", "⊇"), ("⊕", "⊕", "⊕"), ("⊗", "⊗", "⊗"),
                     ],
                 ),
                 (
                     "希腊",
+                    "Greek",
                     &[
-                        ("α", "α"), ("β", "β"), ("γ", "γ"), ("δ", "δ"),
-                        ("ε", "ε"), ("ζ", "ζ"), ("η", "η"), ("θ", "θ"),
-                        ("ι", "ι"), ("κ", "κ"), ("λ", "λ"), ("μ", "μ"),
-                        ("ν", "ν"), ("ξ", "ξ"), ("π", "π"), ("ρ", "ρ"),
-                        ("σ", "σ"), ("τ", "τ"), ("υ", "υ"), ("φ", "φ"),
-                        ("χ", "χ"), ("ψ", "ψ"), ("ω", "ω"), ("Δ", "Δ"),
-                        ("Ω", "Ω"), ("Σ", "Σ"), ("Π", "Π"), ("Λ", "Λ"),
-                        ("Θ", "Θ"), ("Φ", "Φ"),
+                        ("α", "α", "α"), ("β", "β", "β"), ("γ", "γ", "γ"), ("δ", "δ", "δ"),
+                        ("ε", "ε", "ε"), ("ζ", "ζ", "ζ"), ("η", "η", "η"), ("θ", "θ", "θ"),
+                        ("ι", "ι", "ι"), ("κ", "κ", "κ"), ("λ", "λ", "λ"), ("μ", "μ", "μ"),
+                        ("ν", "ν", "ν"), ("ξ", "ξ", "ξ"), ("π", "π", "π"), ("ρ", "ρ", "ρ"),
+                        ("σ", "σ", "σ"), ("τ", "τ", "τ"), ("υ", "υ", "υ"), ("φ", "φ", "φ"),
+                        ("χ", "χ", "χ"), ("ψ", "ψ", "ψ"), ("ω", "ω", "ω"), ("Δ", "Δ", "Δ"),
+                        ("Ω", "Ω", "Ω"), ("Σ", "Σ", "Σ"), ("Π", "Π", "Π"), ("Λ", "Λ", "Λ"),
+                        ("Θ", "Θ", "Θ"), ("Φ", "Φ", "Φ"),
                     ],
                 ),
                 (
                     "图形",
+                    "Shapes",
                     &[
-                        ("●", "●"), ("○", "○"), ("◆", "◆"), ("◇", "◇"),
-                        ("■", "■"), ("□", "□"), ("★", "★"), ("☆", "☆"),
-                        ("♀", "♀"), ("♂", "♂"), ("♪", "♪"), ("♫", "♫"),
-                        ("♠", "♠"), ("♣", "♣"), ("♥", "♥"), ("♦", "♦"),
-                        ("✓", "✓"), ("✗", "✗"),
+                        ("●", "●", "●"), ("○", "○", "○"), ("◆", "◆", "◆"), ("◇", "◇", "◇"),
+                        ("■", "■", "■"), ("□", "□", "□"), ("★", "★", "★"), ("☆", "☆", "☆"),
+                        ("♀", "♀", "♀"), ("♂", "♂", "♂"), ("♪", "♪", "♪"), ("♫", "♫", "♫"),
+                        ("♠", "♠", "♠"), ("♣", "♣", "♣"), ("♥", "♥", "♥"), ("♦", "♦", "♦"),
+                        ("✓", "✓", "✓"), ("✗", "✗", "✗"),
                     ],
                 ),
                 (
                     "编号",
+                    "Numbered",
                     &[
-                        ("①", "①"), ("②", "②"), ("③", "③"), ("④", "④"),
-                        ("⑤", "⑤"), ("⑥", "⑥"), ("⑦", "⑦"), ("⑧", "⑧"),
-                        ("⑨", "⑨"), ("⑩", "⑩"), ("Ⅰ", "Ⅰ"), ("Ⅱ", "Ⅱ"),
-                        ("Ⅲ", "Ⅲ"), ("Ⅳ", "Ⅳ"), ("Ⅴ", "Ⅴ"), ("½", "½"),
-                        ("¼", "¼"), ("¾", "¾"),
+                        ("①", "①", "①"), ("②", "②", "②"), ("③", "③", "③"), ("④", "④", "④"),
+                        ("⑤", "⑤", "⑤"), ("⑥", "⑥", "⑥"), ("⑦", "⑦", "⑦"), ("⑧", "⑧", "⑧"),
+                        ("⑨", "⑨", "⑨"), ("⑩", "⑩", "⑩"), ("Ⅰ", "Ⅰ", "Ⅰ"), ("Ⅱ", "Ⅱ", "Ⅱ"),
+                        ("Ⅲ", "Ⅲ", "Ⅲ"), ("Ⅳ", "Ⅳ", "Ⅳ"), ("Ⅴ", "Ⅴ", "Ⅴ"), ("½", "½", "½"),
+                        ("¼", "¼", "¼"), ("¾", "¾", "¾"),
                     ],
                 ),
             ];
@@ -1770,17 +2093,17 @@ pub(crate) fn symbol_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Con
                 .max_height(320.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    for (name, list) in cats {
-                        dlg_section(ui, name);
+                    for (zh_name, en_name, list) in cats {
+                        dlg_section(ui, if en { en_name } else { zh_name });
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
-                            for &(sy, tip) in list {
+                            for &(sy, zh_tip, en_tip) in list {
                                 if ui
                                     .add_sized(
                                         [26.0, 26.0],
                                         egui::Button::new(egui::RichText::new(sy).size(14.0)),
                                     )
-                                    .on_hover_text(tip)
+                                    .on_hover_text(if en { en_tip } else { zh_tip })
                                     .clicked()
                                 {
                                     insert = sy.chars().next();
@@ -1790,13 +2113,17 @@ pub(crate) fn symbol_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Con
                         ui.add_space(6.0);
                     }
                 });
-            if ui_kit::footer_close(ui, "关闭") {
+            if ui_kit::footer_close(ui, tr("关闭", "Close")) {
                 open = false;
             }
         });
     if let Some(ch) = insert {
         host.insert_symbol(ch);
-        *host.ctx_mut().status = format!("已插入 {ch}");
+        *host.ctx_mut().status = if en {
+            format!("Inserted {ch}")
+        } else {
+            format!("已插入 {ch}")
+        };
     }
     if !open {
         host.ctx_mut().cell_sheet.symbol_dlg = false;
@@ -1853,37 +2180,50 @@ pub(crate) fn view_apply<H: CellSheetHost>(host: &mut H, idx: usize) {
         *ctx.sel = v.sel;
         *ctx.sel_end = v.sel;
         ctx.analysis.view_active = Some(idx);
-        *ctx.status = format!("已切换到工作表视图「{}」", v.name);
+        *ctx.status = if crate::i18n::is_en() {
+            format!("Switched to sheet view \"{}\"", v.name)
+        } else {
+            format!("已切换到工作表视图「{}」", v.name)
+        };
     }
     host.ensure_visible();
 }
 
 pub(crate) fn view_new_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context) {
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let ctx = host.ctx_mut();
     let Some(mut name) = ctx.cell_sheet.view_new.clone() else {
         return;
     };
     let mut open = true;
     let mut ok = false;
-    ui_kit::window(egui_ctx, "新建工作表视图", 360.0)
+    ui_kit::window(egui_ctx, tr("新建工作表视图", "New Sheet View"), 360.0)
         .open(&mut open)
         .resizable(false)
         .show(egui_ctx, |ui| {
-            ui_kit::field(ui, "名称", |ui| {
+            ui_kit::field(ui, tr("名称", "Name"), |ui| {
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut name)
                         .desired_width(ui.available_width())
-                        .hint_text("例如：看一季度"),
+                        .hint_text(tr("例如：看一季度", "e.g. Q1 Review")),
                 );
                 ui_kit::autofocus(ui, &r);
             });
             ui.label(
-                egui::RichText::new("保存当前缩放、冻结窗格和选区；视图存在本机（不进 xlsx）")
-                    .size(11.0)
-                    .weak(),
+                egui::RichText::new(tr(
+                    "保存当前缩放、冻结窗格和选区；视图存在本机（不进 xlsx）",
+                    "Saves current zoom, frozen panes, and selection locally (not stored in .xlsx)",
+                ))
+                .size(11.0)
+                .weak(),
             );
-            let (ok_clicked, cancel_clicked) =
-                ui_kit::footer_ok_cancel(ui, "确定", !name.trim().is_empty(), "取消");
+            let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
+                ui,
+                tr("确定", "OK"),
+                !name.trim().is_empty(),
+                tr("取消", "Cancel"),
+            );
             if ok_clicked {
                 ok = true;
             }
@@ -1903,7 +2243,11 @@ pub(crate) fn view_new_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::C
         }
         let key = views_key(ctx.wb);
         ui_prefs::save_views(&key, &ctx.analysis.views);
-        *ctx.status = format!("已保存工作表视图「{}」", name.trim());
+        *ctx.status = if en {
+            format!("Saved sheet view \"{}\"", name.trim())
+        } else {
+            format!("已保存工作表视图「{}」", name.trim())
+        };
         ctx.cell_sheet.view_new = None;
         return;
     }
@@ -1911,6 +2255,8 @@ pub(crate) fn view_new_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::C
 }
 
 pub(crate) fn views_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context) {
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let (open, pick, del) = {
         let ctx = host.ctx_mut();
         if !ctx.cell_sheet.views_open {
@@ -1921,50 +2267,65 @@ pub(crate) fn views_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Cont
         let mut del: Option<usize> = None;
         let views = ctx.analysis.views.clone();
         let active = ctx.analysis.view_active;
-        ui_kit::window(egui_ctx, "工作表视图", 420.0)
-            .open(&mut open)
-            .resizable(false)
-            .show(egui_ctx, |ui| {
-                if views.is_empty() {
-                    ui.label("还没有保存的视图：用「视图 → 新建」把当前缩放/冻结/选区存下来。");
-                } else {
-                    egui::ScrollArea::vertical()
-                        .id_salt("views_list_scroll")
-                        .max_height(240.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            for (i, v) in views.iter().enumerate() {
-                                ui.horizontal(|ui| {
-                                    let mark = if active == Some(i) { "● " } else { "　" };
-                                    if ui
-                                        .selectable_label(active == Some(i), format!("{mark}{}", v.name))
-                                        .clicked()
-                                    {
-                                        pick = Some(i);
-                                    }
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "{} 表 · {:.0}% · {}",
-                                            v.sheet + 1,
-                                            v.zoom * 100.0,
-                                            v.freeze
-                                                .map(|(r, c)| format!("冻结 {r} 行 {c} 列"))
-                                                .unwrap_or_else(|| "无冻结".into())
-                                        ))
-                                        .size(11.0)
-                                        .weak(),
-                                    );
-                                    if ui.small_button("删除").clicked() {
-                                        del = Some(i);
-                                    }
-                                });
-                            }
-                        });
-                }
-                if ui_kit::footer_close(ui, "关闭") {
-                    open = false;
-                }
-            });
+        ui_kit::window(
+            egui_ctx,
+            tr("工作表视图", "Sheet Views"),
+            if en { 460.0_f32 } else { 420.0_f32 },
+        )
+        .open(&mut open)
+        .resizable(false)
+        .show(egui_ctx, |ui| {
+            if views.is_empty() {
+                ui.label(tr(
+                    "还没有保存的视图：用「视图 → 新建」把当前缩放/冻结/选区存下来。",
+                    "No saved views yet. Use View → New to save the current zoom, freeze panes, and selection.",
+                ));
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("views_list_scroll")
+                    .max_height(240.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for (i, v) in views.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                let mark = if active == Some(i) { "● " } else { "　" };
+                                if ui
+                                    .selectable_label(active == Some(i), format!("{mark}{}", v.name))
+                                    .clicked()
+                                {
+                                    pick = Some(i);
+                                }
+                                let detail = if en {
+                                    format!(
+                                        "Sheet {} · {:.0}% · {}",
+                                        v.sheet + 1,
+                                        v.zoom * 100.0,
+                                        v.freeze
+                                            .map(|(r, c)| format!("Freeze {r}R {c}C"))
+                                            .unwrap_or_else(|| "Unfrozen".into())
+                                    )
+                                } else {
+                                    format!(
+                                        "{} 表 · {:.0}% · {}",
+                                        v.sheet + 1,
+                                        v.zoom * 100.0,
+                                        v.freeze
+                                            .map(|(r, c)| format!("冻结 {r} 行 {c} 列"))
+                                            .unwrap_or_else(|| "无冻结".into())
+                                    )
+                                };
+                                ui.label(egui::RichText::new(detail).size(11.0).weak());
+                                if ui.small_button(tr("删除", "Delete")).clicked() {
+                                    del = Some(i);
+                                }
+                            });
+                        }
+                    });
+            }
+            if ui_kit::footer_close(ui, tr("关闭", "Close")) {
+                open = false;
+            }
+        });
         (open, pick, del)
     };
     if let Some(i) = pick {
@@ -1976,13 +2337,15 @@ pub(crate) fn views_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Cont
         ctx.analysis.view_active = None;
         let key = views_key(ctx.wb);
         ui_prefs::save_views(&key, &ctx.analysis.views);
-        *ctx.status = "已删除视图".into();
+        *ctx.status = tr("已删除视图", "Sheet view deleted").into();
     }
     ctx.cell_sheet.views_open = open;
 }
 
 /// 取消隐藏：列出所有隐藏的表。
 pub(crate) fn unhide_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context) {
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let ctx = host.ctx_mut();
     if !ctx.cell_sheet.unhide_open {
         return;
@@ -1997,34 +2360,44 @@ pub(crate) fn unhide_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Con
         .filter(|(_, s)| s.hidden && !s.very_hidden)
         .map(|(i, s)| (i, s.name.clone()))
         .collect();
-    ui_kit::window(egui_ctx, "取消隐藏", 340.0)
-        .open(&mut open)
-        .resizable(false)
-        .show(egui_ctx, |ui| {
-            if hidden.is_empty() {
-                ui.label("当前工作簿没有可取消隐藏的工作表。");
-            } else {
-                egui::ScrollArea::vertical()
-                    .id_salt("unhide_list_scroll")
-                    .max_height(240.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        for (i, name) in &hidden {
-                            if ui.selectable_label(false, name).clicked() {
-                                show_idx = Some(*i);
-                            }
+    ui_kit::window(
+        egui_ctx,
+        tr("取消隐藏", "Unhide"),
+        if en { 360.0_f32 } else { 340.0_f32 },
+    )
+    .open(&mut open)
+    .resizable(false)
+    .show(egui_ctx, |ui| {
+        if hidden.is_empty() {
+            ui.label(tr(
+                "当前工作簿没有可取消隐藏的工作表。",
+                "There are no hidden sheets to unhide in this workbook.",
+            ));
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("unhide_list_scroll")
+                .max_height(240.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for (i, name) in &hidden {
+                        if ui.selectable_label(false, name).clicked() {
+                            show_idx = Some(*i);
                         }
-                    });
-            }
-            ui.label(
-                egui::RichText::new("选中一张表即可恢复显示（深度隐藏表需在保护/属性中解除）")
-                    .size(11.0)
-                    .weak(),
-            );
-            if ui_kit::footer_close(ui, "关闭") {
-                open = false;
-            }
-        });
+                    }
+                });
+        }
+        ui.label(
+            egui::RichText::new(tr(
+                "选中一张表即可恢复显示（深度隐藏表需在保护/属性中解除）",
+                "Click a sheet to unhide it (very hidden sheets must be unhidden in Properties)",
+            ))
+            .size(11.0)
+            .weak(),
+        );
+        if ui_kit::footer_close(ui, tr("关闭", "Close")) {
+            open = false;
+        }
+    });
     if let Some(i) = show_idx {
         let is_guest = ctx.net.is_some_and(|n| !n.hosting);
         if let Some(reason) = crate::structural_ops::sheet_visibility_unavailable_reason(
@@ -2043,7 +2416,11 @@ pub(crate) fn unhide_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Con
         ctx.wb.dirty = true;
         *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
         let broadcast = ctx.net.is_some();
-        *ctx.status = format!("已取消隐藏「{name}」");
+        *ctx.status = if en {
+            format!("Unhid sheet \"{name}\"")
+        } else {
+            format!("已取消隐藏「{name}」")
+        };
         ctx.cell_sheet.unhide_open = false;
         if broadcast {
             host.send_ordered_sheet_meta(
@@ -2064,6 +2441,8 @@ pub(crate) fn unhide_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Con
 
 /// UI-16：移动或复制工作表的对话框（支持当前工作簿、其他已打开工作簿及新工作簿）。
 pub(crate) fn sheet_move_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context) {
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let (mut d, open, apply) = {
         let ctx = host.ctx_mut();
         let Some(mut d) = ctx.cell_sheet.sheet_move_dlg else {
@@ -2077,8 +2456,12 @@ pub(crate) fn sheet_move_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui:
             .map(|s| s.name.clone())
             .unwrap_or_default();
         let names: Vec<String> = ctx.wb.sheets.iter().map(|s| s.name.clone()).collect();
-        let mut doc_choices: Vec<(Option<usize>, String)> =
-            vec![(None, format!("当前工作簿 ({})", ctx.wb.title()))];
+        let cur_wb_entry = if en {
+            format!("Current workbook ({})", ctx.wb.title())
+        } else {
+            format!("当前工作簿 ({})", ctx.wb.title())
+        };
+        let mut doc_choices: Vec<(Option<usize>, String)> = vec![(None, cur_wb_entry)];
         for (ti, slot) in ctx.tabs.iter().enumerate() {
             if ti != ctx.active_tab {
                 if let TabSlot::Parked(p) = slot {
@@ -2086,85 +2469,104 @@ pub(crate) fn sheet_move_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui:
                 }
             }
         }
-        doc_choices.push((Some(usize::MAX), "(新工作簿)".to_string()));
+        doc_choices.push((Some(usize::MAX), tr("(新工作簿)", "(new book)").to_string()));
         let mut open = true;
         let mut apply = false;
-        ui_kit::window(egui_ctx, "移动或复制工作表", 420.0)
-            .open(&mut open)
-            .resizable(false)
-            .show(egui_ctx, |ui| {
-                ui.label(format!("源工作表：{}", src_name));
-                ui.checkbox(&mut d.copy, "建立副本");
-                ui_kit::field(ui, "工作簿", |ui| {
-                    let cur_doc_label = doc_choices
-                        .iter()
-                        .find(|(k, _)| *k == d.target_doc)
-                        .map(|(_, l)| l.clone())
-                        .unwrap_or_else(|| "当前工作簿".into());
+        let opt_w = if en { 220.0_f32 } else { 180.0_f32 };
+        ui_kit::window(
+            egui_ctx,
+            tr("移动或复制工作表", "Move or Copy"),
+            if en { 440.0_f32 } else { 420.0_f32 },
+        )
+        .open(&mut open)
+        .resizable(false)
+        .show(egui_ctx, |ui| {
+            ui.label(if en {
+                format!("Selected sheet: {}", src_name)
+            } else {
+                format!("源工作表：{}", src_name)
+            });
+            ui.checkbox(&mut d.copy, tr("建立副本", "Create a copy"));
+            ui_kit::field(ui, tr("工作簿", "To book"), |ui| {
+                let cur_doc_label = doc_choices
+                    .iter()
+                    .find(|(k, _)| *k == d.target_doc)
+                    .map(|(_, l)| l.clone())
+                    .unwrap_or_else(|| tr("当前工作簿", "Current workbook").into());
+                let w = ui.available_width();
+                ui_kit::combo_box_custom(
+                    ui,
+                    "sheet_move_target_doc",
+                    &cur_doc_label,
+                    w,
+                    |ui, close| {
+                        for (k, label) in &doc_choices {
+                            if ui_kit::combo_option_row(ui, label, d.target_doc == *k, opt_w)
+                                .clicked()
+                            {
+                                d.target_doc = *k;
+                                *close = true;
+                            }
+                        }
+                    },
+                );
+            });
+            if d.target_doc.is_none() {
+                ui_kit::field(ui, tr("位置", "Position"), |ui| {
+                    let selected = if d.target >= len {
+                        tr("移到末尾", "(move to end)").to_string()
+                    } else if en {
+                        format!(
+                            "Before \"{}\"",
+                            names.get(d.target).cloned().unwrap_or_default()
+                        )
+                    } else {
+                        format!(
+                            "移到「{}」之前",
+                            names.get(d.target).cloned().unwrap_or_default()
+                        )
+                    };
                     let w = ui.available_width();
                     ui_kit::combo_box_custom(
                         ui,
-                        "sheet_move_target_doc",
-                        &cur_doc_label,
+                        "sheet_move_target",
+                        &selected,
                         w,
                         |ui, close| {
-                            for (k, label) in &doc_choices {
-                                if ui_kit::combo_option_row(ui, label, d.target_doc == *k, 180.0)
+                            for i in 0..=len {
+                                let label = if i == len {
+                                    tr("移到末尾", "(move to end)").to_string()
+                                } else if en {
+                                    format!(
+                                        "Before \"{}\"",
+                                        names.get(i).cloned().unwrap_or_default()
+                                    )
+                                } else {
+                                    format!(
+                                        "移到「{}」之前",
+                                        names.get(i).cloned().unwrap_or_default()
+                                    )
+                                };
+                                if ui_kit::combo_option_row(ui, &label, d.target == i, opt_w)
                                     .clicked()
                                 {
-                                    d.target_doc = *k;
+                                    d.target = i;
                                     *close = true;
                                 }
                             }
                         },
                     );
                 });
-                if d.target_doc.is_none() {
-                    ui_kit::field(ui, "位置", |ui| {
-                        let selected = if d.target >= len {
-                            "移到末尾".to_string()
-                        } else {
-                            format!(
-                                "移到「{}」之前",
-                                names.get(d.target).cloned().unwrap_or_default()
-                            )
-                        };
-                        let w = ui.available_width();
-                        ui_kit::combo_box_custom(
-                            ui,
-                            "sheet_move_target",
-                            &selected,
-                            w,
-                            |ui, close| {
-                                for i in 0..=len {
-                                    let label = if i == len {
-                                        "移到末尾".to_string()
-                                    } else {
-                                        format!(
-                                            "移到「{}」之前",
-                                            names.get(i).cloned().unwrap_or_default()
-                                        )
-                                    };
-                                    if ui_kit::combo_option_row(ui, &label, d.target == i, 180.0)
-                                        .clicked()
-                                    {
-                                        d.target = i;
-                                        *close = true;
-                                    }
-                                }
-                            },
-                        );
-                    });
-                }
-                let (ok_clicked, cancel_clicked) =
-                    ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
-                if ok_clicked {
-                    apply = true;
-                }
-                if cancel_clicked {
-                    open = false;
-                }
-            });
+            }
+            let (ok_clicked, cancel_clicked) =
+                ui_kit::footer_ok_cancel(ui, tr("确定", "OK"), true, tr("取消", "Cancel"));
+            if ok_clicked {
+                apply = true;
+            }
+            if cancel_clicked {
+                open = false;
+            }
+        });
         (d, open, apply)
     };
     if apply {
@@ -2187,6 +2589,8 @@ pub(crate) use crate::structural_ops::sheet_list_matches;
 
 /// UI-16：工作表列表，带搜索定位；大量工作表时不用横向找标签。
 pub(crate) fn sheet_list_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context) {
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let (mut open, pick) = {
         let ctx = host.ctx_mut();
         if !ctx.cell_sheet.sheet_list_open {
@@ -2195,16 +2599,16 @@ pub(crate) fn sheet_list_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui:
         let mut open = true;
         let mut query = ctx.cell_sheet.sheet_list_query.clone();
         let mut pick: Option<usize> = None;
-        ui_kit::window(egui_ctx, "工作表列表", 360.0)
+        ui_kit::window(egui_ctx, tr("工作表列表", "Sheet List"), 360.0)
             .open(&mut open)
             .resizable(false)
             .show(egui_ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("搜索");
+                    ui.label(tr("搜索", "Search"));
                     let search = ui.add(
                         egui::TextEdit::singleline(&mut query)
                             .desired_width(ui.available_width())
-                            .hint_text("输入表名"),
+                            .hint_text(tr("输入表名", "Filter by sheet name")),
                     );
                     ui_kit::autofocus(ui, &search);
                 });
@@ -2215,7 +2619,7 @@ pub(crate) fn sheet_list_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui:
                     .show(ui, |ui| {
                         let matches = sheet_list_matches(ctx.wb, &query);
                         if matches.is_empty() {
-                            ui.weak("没有匹配的工作表");
+                            ui.weak(tr("没有匹配的工作表", "No matching sheets"));
                             return;
                         }
                         ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
@@ -2239,7 +2643,7 @@ pub(crate) fn sheet_list_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui:
                             }
                         });
                     });
-                if ui_kit::footer_close(ui, "关闭") {
+                if ui_kit::footer_close(ui, tr("关闭", "Close")) {
                     open = false;
                 }
             });
@@ -2250,7 +2654,11 @@ pub(crate) fn sheet_list_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui:
         if host.activate_sheet_tab(i) {
             let ctx = host.ctx_mut();
             if !ctx.editing_active {
-                *ctx.status = format!("当前工作表：{}", ctx.wb.sheet(i).name);
+                *ctx.status = if en {
+                    format!("Active sheet: {}", ctx.wb.sheet(i).name)
+                } else {
+                    format!("当前工作表：{}", ctx.wb.sheet(i).name)
+                };
             }
             open = false;
         }
@@ -2267,19 +2675,21 @@ pub(crate) fn zoom_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
     let Some(mut z) = host.ctx_mut().cell_sheet.zoom_dlg else {
         return;
     };
+    let tr = crate::i18n::pick;
     let mut open = true;
     let mut ok = false;
-    ui_kit::window(egui_ctx, "缩放", 240.0)
+    ui_kit::window(egui_ctx, tr("缩放", "Zoom"), 240.0)
         .open(&mut open)
         .resizable(false)
         .show(egui_ctx, |ui| {
-            ui_kit::field(ui, "百分比", |ui| {
+            ui_kit::field(ui, tr("百分比", "Percent"), |ui| {
                 let mut v = (z * 100.0).round() as f64;
                 if ui_kit::spin(ui, &mut v, 10.0, 400.0, 5.0, 80.0) {
                     z = v as f32 / 100.0;
                 }
             });
-            let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+            let (ok_clicked, cancel_clicked) =
+                ui_kit::footer_ok_cancel(ui, tr("确定", "OK"), true, tr("取消", "Cancel"));
             if ok_clicked {
                 ok = true;
             }
@@ -2302,21 +2712,28 @@ pub(crate) fn size_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
     let Some((is_col, mut value)) = host.ctx_mut().cell_sheet.size_dlg else {
         return;
     };
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let mut open = true;
     let mut apply = false;
-    let title = if is_col { "列宽" } else { "行高" };
+    let title = if is_col {
+        tr("列宽", "Column Width")
+    } else {
+        tr("行高", "Row Height")
+    };
     ui_kit::window(egui_ctx, title, 260.0)
         .open(&mut open)
         .show(egui_ctx, |ui| {
             ui.add_space(4.0);
-            ui_kit::field(ui, "像素", |ui| {
+            ui_kit::field(ui, tr("像素", "Pixels"), |ui| {
                 let (lo, hi) = if is_col { (0.0, 1500.0) } else { (0.0, 409.0) };
                 let mut vv = value as f64;
                 if ui_kit::spin(ui, &mut vv, lo, hi, 1.0, 72.0) {
                     value = vv as f32;
                 }
             });
-            let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+            let (ok_clicked, cancel_clicked) =
+                ui_kit::footer_ok_cancel(ui, tr("确定", "OK"), true, tr("取消", "Cancel"));
             if ok_clicked {
                 apply = true;
             }
@@ -2342,9 +2759,15 @@ pub(crate) fn size_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
             return;
         }
         let (prot_op, prot_label) = if is_col {
-            (sheetcore::protection::ProtOp::FormatColumns, "调整列宽")
+            (
+                sheetcore::protection::ProtOp::FormatColumns,
+                tr("调整列宽", "Resize columns"),
+            )
         } else {
-            (sheetcore::protection::ProtOp::FormatRows, "调整行高")
+            (
+                sheetcore::protection::ProtOp::FormatRows,
+                tr("调整行高", "Resize rows"),
+            )
         };
         if host.prot_denied(prot_op, prot_label) {
             host.ctx_mut().cell_sheet.size_dlg = None;
@@ -2399,7 +2822,11 @@ pub(crate) fn size_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
                 *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
                 None
             };
-            *ctx.status = format!("列宽 {:.0} 像素", value);
+            *ctx.status = if en {
+                format!("Column width {:.0} px", value)
+            } else {
+                format!("列宽 {:.0} 像素", value)
+            };
             (*ctx.sel, meta_opt)
         } else {
             const MAX_COLLAB_ROW_META: usize = 100_000;
@@ -2415,7 +2842,11 @@ pub(crate) fn size_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
                             let old = sh.rows.size(r);
                             if (old - value).abs() > 0.01 {
                                 if diffs.len() >= MAX_COLLAB_ROW_META {
-                                    *ctx.status = "协作模式下单次最多调整 100,000 行行高，请缩小选区后分批操作".into();
+                                    *ctx.status = tr(
+                                        "协作模式下单次最多调整 100,000 行行高，请缩小选区后分批操作",
+                                        "In collaboration mode, up to 100,000 rows can be resized at once. Please narrow your selection.",
+                                    )
+                                    .into();
                                     ctx.cell_sheet.size_dlg = None;
                                     aborted = true;
                                     break 'outer;
@@ -2424,7 +2855,11 @@ pub(crate) fn size_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
                             }
                             if sh.hidden_rows_user.contains(&r) {
                                 if unhide_rows.len() >= MAX_COLLAB_ROW_META {
-                                    *ctx.status = "协作模式下单次最多取消隐藏 100,000 行，请缩小选区后分批操作".into();
+                                    *ctx.status = tr(
+                                        "协作模式下单次最多取消隐藏 100,000 行，请缩小选区后分批操作",
+                                        "In collaboration mode, up to 100,000 rows can be unhidden at once. Please narrow your selection.",
+                                    )
+                                    .into();
                                     ctx.cell_sheet.size_dlg = None;
                                     aborted = true;
                                     break 'outer;
@@ -2475,7 +2910,11 @@ pub(crate) fn size_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
                         *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
                         None
                     };
-                    *ctx.status = format!("行高 {:.0} 像素", value);
+                    *ctx.status = if en {
+                        format!("Row height {:.0} px", value)
+                    } else {
+                        format!("行高 {:.0} 像素", value)
+                    };
                     Some((*ctx.sel, meta_opt))
                 }
             };
@@ -2535,22 +2974,27 @@ pub(crate) fn rename_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Con
     let Some((idx, mut name)) = host.ctx_mut().cell_sheet.rename_sheet.take() else {
         return;
     };
+    let tr = crate::i18n::pick;
     let mut open = true;
     let mut ok = false;
-    ui_kit::window(egui_ctx, "重命名工作表", 420.0)
+    ui_kit::window(egui_ctx, tr("重命名工作表", "Rename Sheet"), 420.0)
         .collapsible(false)
         .resizable(false)
         .open(&mut open)
         .show(egui_ctx, |ui| {
-            ui_kit::field(ui, "名称", |ui| {
-                let r = ui_kit::text_input(ui, &mut name, "输入工作表名称");
+            ui_kit::field(ui, tr("名称", "Name"), |ui| {
+                let r = ui_kit::text_input(ui, &mut name, tr("输入工作表名称", "Enter sheet name"));
                 ui_kit::autofocus(ui, &r);
                 if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     ok = true;
                 }
             });
-            let (ok_clicked, cancel_clicked) =
-                ui_kit::footer_ok_cancel(ui, "确定", !name.trim().is_empty(), "取消");
+            let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
+                ui,
+                tr("确定", "OK"),
+                !name.trim().is_empty(),
+                tr("取消", "Cancel"),
+            );
             if ok_clicked {
                 ok = true;
             }

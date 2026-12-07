@@ -45,14 +45,35 @@ impl SheetApp {
             self.status = "工作表已变化，请重新选择需要插删的行列".into();
             return;
         }
+        let en = crate::i18n::is_en();
         let mut open = true;
         let mut proceed = false;
         let mut cancel = false;
-        ui_kit::window(ctx, "此文件包含原样保留的部件", 480.0).open(&mut open).show(ctx, |ui| {
-            ui.label("插删行列时，工作表公式和名称会随位置调整。厂商附件或 VBA 代码中写死的单元格地址会保留原值。");
+        ui_kit::window(
+            ctx,
+            if en {
+                "Workbook Contains Preserved Native Parts"
+            } else {
+                "此文件包含原样保留的部件"
+            },
+            480.0,
+        )
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.label(if en {
+                "Worksheet formulas and defined names will adjust when inserting or deleting rows/columns. Hard-coded cell addresses inside vendor attachments or VBA macros remain unchanged."
+            } else {
+                "插删行列时，工作表公式和名称会随位置调整。厂商附件或 VBA 代码中写死的单元格地址会保留原值。"
+            });
             ui.horizontal(|ui| {
-                cancel = ui.button("取消").clicked();
-                proceed = ui.button("保留部件并继续编辑").clicked();
+                cancel = ui.button(if en { "Cancel" } else { "取消" }).clicked();
+                proceed = ui
+                    .button(if en {
+                        "Keep Parts & Continue"
+                    } else {
+                        "保留部件并继续编辑"
+                    })
+                    .clicked();
             });
         });
         if proceed {

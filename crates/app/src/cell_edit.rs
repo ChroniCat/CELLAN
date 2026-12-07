@@ -186,6 +186,7 @@ impl SheetApp {
         } else {
             None
         };
+        let en = crate::i18n::is_en();
         let mut win_open = true;
         ui_kit::window(ctx, a.title.clone(), 420.0)
             .open(&mut win_open)
@@ -202,7 +203,13 @@ impl SheetApp {
                     },
                     &a.msg,
                     if a.info_only {
-                        "点击「确定」接受此输入值，或点击「取消」放弃写入。"
+                        if en {
+                            "Click OK to accept this value, or Cancel to discard."
+                        } else {
+                            "点击「确定」接受此输入值，或点击「取消」放弃写入。"
+                        }
+                    } else if en {
+                        "Click Yes to accept this value, No to continue editing, or Cancel to discard."
                     } else {
                         "点击「是」接受此输入值，「否」返回继续修改，「取消」放弃写入。"
                     },
@@ -210,20 +217,24 @@ impl SheetApp {
                 ui.add_space(10.0);
                 ui_kit::footer(ui, |ui| {
                     if a.info_only {
-                        if ui_kit::secondary_button(ui, "取消").clicked() {
+                        if ui_kit::secondary_button(ui, if en { "Cancel" } else { "取消" })
+                            .clicked()
+                        {
                             choice = Some(DvAlertChoice::Cancel);
                         }
-                        if ui_kit::primary_button(ui, "确定").clicked() {
+                        if ui_kit::primary_button(ui, if en { "OK" } else { "确定" }).clicked() {
                             choice = Some(DvAlertChoice::Primary);
                         }
                     } else {
-                        if ui_kit::secondary_button(ui, "取消").clicked() {
+                        if ui_kit::secondary_button(ui, if en { "Cancel" } else { "取消" })
+                            .clicked()
+                        {
                             choice = Some(DvAlertChoice::Cancel);
                         }
-                        if ui_kit::secondary_button(ui, "否").clicked() {
+                        if ui_kit::secondary_button(ui, if en { "No" } else { "否" }).clicked() {
                             choice = Some(DvAlertChoice::Secondary);
                         }
-                        if ui_kit::primary_button(ui, "是").clicked() {
+                        if ui_kit::primary_button(ui, if en { "Yes" } else { "是" }).clicked() {
                             choice = Some(DvAlertChoice::Primary);
                         }
                     }

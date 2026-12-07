@@ -1,4 +1,5 @@
 use super::*;
+use crate::i18n::{is_en, pick};
 use std::collections::HashSet;
 
 #[derive(Clone)]
@@ -52,20 +53,32 @@ impl SheetApp {
             return Err(reason.to_owned());
         }
         if self.is_edit_blocked() {
-            return Err("当前工作簿不可编辑，无法生成报表筛选页".into());
+            return Err(pick(
+                "当前工作簿不可编辑，无法生成报表筛选页",
+                "Workbook is read-only; cannot generate report filter pages",
+            )
+            .into());
         }
         if self.pivot_ui.bg_rx.is_some() {
-            return Err("请在透视表刷新完成后生成筛选页".into());
+            return Err(pick(
+                "请在透视表刷新完成后生成筛选页",
+                "Wait for PivotTable refresh to finish before generating filter pages",
+            )
+            .into());
         }
         let p = self
             .wb
             .pivots
             .iter()
             .find(|p| p.id == id)
-            .ok_or("请选择数据透视表")?;
+            .ok_or_else(|| pick("请选择数据透视表", "Select a PivotTable first"))?;
         self.check_pivot_write(p.target_sheet, p.rect)?;
         if p.spec.filters.is_empty() {
-            return Err("请先将一个字段拖入“筛选器”区域".into());
+            return Err(pick(
+                "请先将一个字段拖入“筛选器”区域",
+                "Drag a field into the Filters area first",
+            )
+            .into());
         }
         Ok(p)
     }
@@ -95,18 +108,26 @@ impl SheetApp {
         let Some(p) = self.wb.pivots.iter().find(|p| p.id == dialog.id) else {
             return;
         };
+        let en = is_en();
         let mut open = true;
         let mut apply = false;
         let mut cancel = false;
-        ui_kit::window(ctx, "显示报表筛选页", 340.0)
+        ui_kit::window(
+            ctx,
+            pick("显示报表筛选页", "Show Report Filter Pages"),
+            if en { 380.0_f32 } else { 340.0_f32 },
+        )
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.label(
-                    egui::RichText::new("选择要为其创建工作表的报表筛选字段：")
-                        .size(12.0)
-                        .color(theme::palette().text_weak),
+                    egui::RichText::new(pick(
+                        "选择要为其创建工作表的报表筛选字段：",
+                        "Show all report filter pages of:",
+                    ))
+                    .size(12.0)
+                    .color(theme::palette().text_weak),
                 );
                 ui.add_space(6.0);
                 ui_kit::scroll_list_frame(ui, "pivot_show_filter_pages_list", 220.0, |ui| {
@@ -131,7 +152,7 @@ impl SheetApp {
                     ui.colored_label(theme::palette().err_fg, error);
                 }
                 let (ok_clicked, cancel_clicked) =
-                    ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                    ui_kit::footer_ok_cancel(ui, pick("确定", "OK"), true, pick("取消", "Cancel"));
                 apply = ok_clicked;
                 cancel = cancel_clicked;
             });
@@ -149,7 +170,7 @@ impl SheetApp {
     pub(crate) fn show_pivot_filter_pages(&mut self, id: u64, col: u32) -> Result<usize, String> {
         self.filter_pages_guard(id)?;
         if !self.finish_pending_edit() {
-            return Err("请先完成当前单元格编辑".into());
+            return Err(pick("请先完成当前单元格编辑", "Finish editing the current cell first").into());
         }
         let original = self.filter_pages_guard(id)?.clone();
         let page_idx = original
@@ -157,10 +178,20 @@ impl SheetApp {
             .filters
             .iter()
             .position(|f| f.col == col)
-            .ok_or("所选字段已不在筛选器中")?;
+            .ok_or_else(|| {
+                pick(
+                    "所选字段已不在筛选器中",
+                    "The selected field is no longer in the Filters area",
+                )
+            })?;
         let src = self
             .source_sheet_index_of(&original)
-            .ok_or("找不到透视表的源工作表")?;
+            .ok_or_else(|| {
+                pick(
+                    "找不到透视表的源工作表",
+                    "Cannot find the PivotTable source worksheet",
+                )
+            })?;
         let mut items = self.distinct_items_for_col(&original, col, &GroupBy::None);
         let keep: HashSet<&str> = original.spec.filters[page_idx]
             .keep
@@ -182,7 +213,11 @@ impl SheetApp {
             items.retain(|i| member_is_selected(&i.key, &keep) != current);
         }
         if items.is_empty() {
-            return Err("当前筛选字段没有需要另建工作表的项目".into());
+            return Err(pick(
+                "当前筛选字段没有需要另建工作表的项目",
+                "No additional items to create worksheets for in this filter field",
+            )
+            .into());
         }
         let first = original.target_sheet;
         let count = items.len();
@@ -241,7 +276,11 @@ impl SheetApp {
             });
             let rect = pivot_output_rect(&page, &computed);
             if rect.2 >= sheetcore::sync::MAX_ROWS || rect.3 >= sheetcore::sync::MAX_COLS {
-                return Err(format!("筛选页「{sheet_name}」超出了工作表边界"));
+                return Err(if is_en() {
+                    format!("Report filter page \"{sheet_name}\" exceeds worksheet boundaries")
+                } else {
+                    format!("筛选页「{sheet_name}」超出了工作表边界")
+                });
             }
             let mut sheet = Sheet::new(sheet_name);
             page.rect = Self::write_pivot_report(&mut sheet, &mut styles, &page, &computed);
@@ -262,7 +301,11 @@ impl SheetApp {
             .map(|(i, sh)| (first + i, sh))
             .collect();
         if !sheetcore::sheet_ops::insert_sheets(&mut self.wb, first, sheets) {
-            return Err("无法插入报表筛选页，工作表名称或位置已发生变化".into());
+            return Err(pick(
+                "无法插入报表筛选页，工作表名称或位置已发生变化",
+                "Could not insert report filter pages; worksheet names or positions changed",
+            )
+            .into());
         }
         self.wb.styles = styles;
         let origin = self.wb.pivots.iter_mut().find(|p| p.id == id).unwrap();
@@ -290,7 +333,11 @@ impl SheetApp {
         self.doc.view.extra_sel.clear();
         self.pivot_ui.active_pivot_id = Some(first_id);
         self.ensure_visible();
-        self.status = format!("已创建 {count} 个报表筛选页");
+        self.status = if is_en() {
+            format!("Created {count} report filter page(s)")
+        } else {
+            format!("已创建 {count} 个报表筛选页")
+        };
         Ok(count)
     }
 }

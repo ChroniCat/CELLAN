@@ -12,6 +12,23 @@ const NAMES: [&str; 8] = [
     "上斜线",
     "下斜线",
 ];
+const NAMES_EN: [&str; 8] = [
+    "Left Border",
+    "Right Border",
+    "Top Border",
+    "Bottom Border",
+    "Inside Horizontal",
+    "Inside Vertical",
+    "Diagonal Up",
+    "Diagonal Down",
+];
+fn border_name(i: usize) -> &'static str {
+    if crate::i18n::is_en() {
+        NAMES_EN[i]
+    } else {
+        NAMES[i]
+    }
+}
 fn endpoints(r: Rect, i: usize) -> [egui::Pos2; 2] {
     let p = r.center();
     match i {
@@ -144,12 +161,21 @@ impl SheetApp {
     }
     fn edge_button(&mut self, ui: &mut egui::Ui, i: usize, enabled: bool) {
         ui.add_enabled_ui(enabled, |ui| {
-            if icon(ui, &[i], 22., NAMES[i], Some(self.dialogs.format.fmt_lines[i].style != 0)).clicked() {
+            if icon(
+                ui,
+                &[i],
+                22.,
+                border_name(i),
+                Some(self.dialogs.format.fmt_lines[i].style != 0),
+            )
+            .clicked()
+            {
                 self.toggle_line(i);
             }
         });
     }
     pub(crate) fn format_borders_tab(&mut self, ui: &mut egui::Ui) {
+        let en = crate::i18n::is_en();
         let pal = crate::theme::palette();
         let [red, green, blue] = self.dialogs.format.fmt_border_color;
         let pen = Color32::from_rgb(red, green, blue);
@@ -159,18 +185,23 @@ impl SheetApp {
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(132.);
-                crate::dlg_section(ui, "线条");
-                ui.label("样式");
+                crate::dlg_section(ui, if en { "Line" } else { "线条" });
+                ui.label(if en { "Style" } else { "样式" });
                 egui::Grid::new("fmt_line_styles")
                     .spacing([2., 1.])
                     .show(ui, |ui| {
                         for row in 0..7 {
                             for col in 0..2 {
                                 let index = row + col * 7;
-                                let (style, name) = if index == 0 {
+                                let (style, raw_name) = if index == 0 {
                                     (0, "无")
                                 } else {
                                     crate::border_lines::STYLES[index - 1]
+                                };
+                                let name = if style == 0 {
+                                    if en { "None" } else { "无" }
+                                } else {
+                                    crate::i18n::tr(raw_name)
                                 };
                                 let (r, response) =
                                     ui.allocate_exact_size(Vec2::new(61., 19.), Sense::click());
@@ -186,7 +217,7 @@ impl SheetApp {
                                     ui.painter().text(
                                         r.center(),
                                         egui::Align2::CENTER_CENTER,
-                                        "无",
+                                        name,
                                         egui::FontId::proportional(12.),
                                         pal.text,
                                     );
@@ -214,11 +245,11 @@ impl SheetApp {
                         }
                     });
                 ui.add_space(5.);
-                ui.label("颜色");
+                ui.label(if en { "Color" } else { "颜色" });
                 let rgb = self.dialogs.format.fmt_border_color;
                 ui.menu_button(
                     if rgb == [0, 0, 0] {
-                        "自动 ▼".to_owned()
+                        if en { "Automatic ▼" } else { "自动 ▼" }.to_owned()
                     } else {
                         format!("#{:02X}{:02X}{:02X} ▼", rgb[0], rgb[1], rgb[2])
                     },
@@ -229,7 +260,7 @@ impl SheetApp {
                             ui,
                             Some(rgb),
                             &self.clipboard.recent_colors,
-                            Some("自动（黑色）"),
+                            Some(if en { "Automatic (Black)" } else { "自动（黑色）" }),
                             &mut automatic,
                             &mut picked,
                         );
@@ -242,7 +273,7 @@ impl SheetApp {
                             ui.close_menu();
                         }
                         ui.horizontal(|ui| {
-                            ui.label("自定义");
+                            ui.label(if en { "Custom" } else { "自定义" });
                             ui.color_edit_button_srgb(&mut self.dialogs.format.fmt_border_color);
                         });
                     },
@@ -250,16 +281,16 @@ impl SheetApp {
             });
             ui.add_space(8.);
             ui.vertical(|ui| {
-                crate::dlg_section(ui, "预置");
+                crate::dlg_section(ui, if en { "Presets" } else { "预置" });
                 ui.horizontal(|ui| {
-                    for (name, edges) in [
-                        ("无", &[][..]),
-                        ("外边框", &[0, 1, 2, 3][..]),
-                        ("内部", &[4, 5][..]),
+                    for (is_inside, name, edges) in [
+                        (false, if en { "None" } else { "无" }, &[][..]),
+                        (false, if en { "Outline" } else { "外边框" }, &[0, 1, 2, 3][..]),
+                        (true, if en { "Inside" } else { "内部" }, &[4, 5][..]),
                     ] {
-                        ui.add_enabled_ui(!matches!(name, "内部") || h || v, |ui| {
+                        ui.add_enabled_ui(!is_inside || h || v, |ui| {
                             ui.vertical(|ui| {
-                                ui.set_width(55.);
+                                ui.set_width(if en { 62.0_f32 } else { 55.0_f32 });
                                 let clicked = icon(ui, edges, 32., name, None).clicked();
                                 if ui
                                     .add(egui::Label::new(name).sense(Sense::click()))
@@ -283,7 +314,7 @@ impl SheetApp {
                         });
                     }
                 });
-                crate::dlg_section(ui, "边框");
+                crate::dlg_section(ui, if en { "Border" } else { "边框" });
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         self.edge_button(ui, 2, true);
@@ -315,7 +346,7 @@ impl SheetApp {
                             ui.painter().text(
                                 tile.center(),
                                 egui::Align2::CENTER_CENTER,
-                                "文本",
+                                if en { "Text" } else { "文本" },
                                 egui::FontId::proportional(13.),
                                 Color32::BLACK,
                             );
@@ -415,7 +446,11 @@ impl SheetApp {
             });
         });
         ui.add_space(8.);
-        ui.label("选择线型和颜色，然后单击预览或边框按钮。");
+        ui.label(if en {
+            "Select a line style and color, then click the preview or border buttons."
+        } else {
+            "选择线型和颜色，然后单击预览或边框按钮。"
+        });
     }
 }
 

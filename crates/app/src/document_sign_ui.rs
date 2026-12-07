@@ -89,10 +89,17 @@ impl SheetApp {
             dialog.refresh();
         }
         dialog.poll(ctx);
+        let en = crate::i18n::is_en();
         let mut open = true;
         let mut cancel = false;
         let mut confirm = false;
-        ui_kit::window(ctx, "保存并重新签名", 520.0).open(&mut open).show(ctx, |ui| {
+        ui_kit::window(
+            ctx,
+            if en { "Save and Re-sign" } else { "保存并重新签名" },
+            520.0,
+        )
+        .open(&mut open)
+        .show(ctx, |ui| {
             let pal = crate::theme::palette();
             let path_text = dialog.path.display().to_string();
             egui::Frame::NONE
@@ -115,17 +122,34 @@ impl SheetApp {
             ui.add_space(6.0);
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new("保存本次修改后，原有整簿签名将由所选证书的签名替换。")
-                        .size(12.0)
-                        .color(pal.text),
+                    egui::RichText::new(if en {
+                        "After saving these changes, the existing workbook signature will be replaced with a signature from the selected certificate."
+                    } else {
+                        "保存本次修改后，原有整簿签名将由所选证书的签名替换。"
+                    })
+                    .size(12.0)
+                    .color(pal.text),
                 )
                 .wrap(),
             );
             if dialog.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("et") || e.eq_ignore_ascii_case("ett")) {
                 ui.add_space(6.0);
-                ui.checkbox(&mut dialog.use_wps_results, "仅按 WPS 当前结果签署");
+                ui.checkbox(
+                    &mut dialog.use_wps_results,
+                    if en {
+                        "Sign using current WPS calculation results only"
+                    } else {
+                        "仅按 WPS 当前结果签署"
+                    },
+                );
                 let note = if dialog.use_wps_results {
-                    "将保留当前公式结果和计算设置。Excel 若在打开时自动重算，可能提示签名无效。"
+                    if en {
+                        "Keeps current formula results and calculation settings. Excel may report an invalid signature if it recalculates on open."
+                    } else {
+                        "将保留当前公式结果和计算设置。Excel 若在打开时自动重算，可能提示签名无效。"
+                    }
+                } else if en {
+                    "Cross-checks recalculated results when Excel is installed. Signature status may change if another Excel version recalculates again."
                 } else {
                     "已安装 Excel 时会核对两者的重算结果。其他版本的 Excel 若再次重算，签名状态可能变化。"
                 };
@@ -145,19 +169,32 @@ impl SheetApp {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(
-                        egui::RichText::new("正在读取当前用户的签名证书…")
-                            .size(12.0)
-                            .color(pal.text_weak),
+                        egui::RichText::new(if en {
+                            "Loading signing certificates for the current user..."
+                        } else {
+                            "正在读取当前用户的签名证书…"
+                        })
+                        .size(12.0)
+                        .color(pal.text_weak),
                     );
                 });
             } else if let Some(error) = &dialog.error {
-                ui_kit::state_banner(ui, ui_kit::StateKind::Error, "证书读取失败", error);
+                ui_kit::state_banner(
+                    ui,
+                    ui_kit::StateKind::Error,
+                    if en { "Failed to load certificates" } else { "证书读取失败" },
+                    error,
+                );
             } else if dialog.certificates.is_empty() {
                 ui_kit::state_banner(
                     ui,
                     ui_kit::StateKind::Warn,
-                    "未找到可用签名证书",
-                    "请确认 Windows 当前用户的「个人」证书库中有有效 RSA 文档签名证书及其私钥，然后点击刷新。",
+                    if en { "No signing certificates found" } else { "未找到可用签名证书" },
+                    if en {
+                        "Ensure a valid RSA document-signing certificate with a private key exists in the current Windows user's Personal certificate store, then click Refresh."
+                    } else {
+                        "请确认 Windows 当前用户的「个人」证书库中有有效 RSA 文档签名证书及其私钥，然后点击刷新。"
+                    },
                 );
             } else {
                 egui::ScrollArea::vertical()
@@ -183,10 +220,17 @@ impl SheetApp {
                             } else {
                                 egui::Stroke::new(1.0_f32, pal.card_border)
                             };
-                            let meta = format!(
-                                "有效期至 {}  ·  指纹 {}",
-                                cert.expires, cert.thumbprint
-                            );
+                            let meta = if en {
+                                format!(
+                                    "Valid until {}  ·  Thumbprint {}",
+                                    cert.expires, cert.thumbprint
+                                )
+                            } else {
+                                format!(
+                                    "有效期至 {}  ·  指纹 {}",
+                                    cert.expires, cert.thumbprint
+                                )
+                            };
                             let card_resp = egui::Frame::NONE
                                 .fill(fill)
                                 .stroke(stroke)
@@ -245,10 +289,17 @@ impl SheetApp {
                                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
                             ui_kit::focus_ring(ui, &hit, card_resp.rect, 6.0);
-                            let tip = format!(
-                                "{}\n有效期至 {}\n指纹 {}",
-                                cert.subject, cert.expires, cert.thumbprint
-                            );
+                            let tip = if en {
+                                format!(
+                                    "{}\nValid until {}\nThumbprint {}",
+                                    cert.subject, cert.expires, cert.thumbprint
+                                )
+                            } else {
+                                format!(
+                                    "{}\n有效期至 {}\n指纹 {}",
+                                    cert.subject, cert.expires, cert.thumbprint
+                                )
+                            };
                             if hit.on_hover_text(tip).clicked() {
                                 dialog.selected = Some(index);
                             }
@@ -262,21 +313,31 @@ impl SheetApp {
                 ui,
                 |ui| {
                     ui.add_enabled_ui(can_refresh, |ui| {
-                        if ui_kit::secondary_button(ui, "刷新证书").clicked() {
+                        if ui_kit::secondary_button(
+                            ui,
+                            if en { "Refresh" } else { "刷新证书" },
+                        )
+                        .clicked()
+                        {
                             do_refresh = true;
                         }
                     });
                 },
                 |ui| {
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
+                    if ui_kit::secondary_button(ui, if en { "Cancel" } else { "取消" }).clicked() {
                         cancel = true;
                     }
                     let ok_resp = ui.add_enabled_ui(can_confirm, |ui| {
-                        ui_kit::primary_button(ui, "确认签名并保存")
+                        ui_kit::primary_button(
+                            ui,
+                            if en { "Sign & Save" } else { "确认签名并保存" },
+                        )
                     });
-                    ok_resp
-                        .response
-                        .on_disabled_hover_text("请先选择用于重新签名的证书");
+                    ok_resp.response.on_disabled_hover_text(if en {
+                        "Select a certificate to re-sign with first"
+                    } else {
+                        "请先选择用于重新签名的证书"
+                    });
                     if ok_resp.inner.clicked() {
                         confirm = true;
                     }

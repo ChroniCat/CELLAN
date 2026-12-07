@@ -342,4 +342,6 @@ pub(super) const UI_TEXT_EN: &[(&str, &str)] = &[
     ("重新打开", "Reopen"),
     ("防篡改审计记录", "Tamper-Evident Audit Log"),
     ("导出干净副本", "Export Clean Copy"),
+    ("断开外部链接", "Break External Link"),
+    ("模拟运算表", "Data Table"),
 ];

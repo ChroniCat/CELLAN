@@ -5,6 +5,7 @@
 //! - 图表右键/悬浮条快捷操作（主题切换/行列互换/数据标签/趋势线/设计器/高清矢量 SVG 导出/克隆/删除）
 //! - 图表双击标题快速重命名弹窗与全内存可撤销图表管理器
 
+use crate::i18n::{is_en, pick};
 use crate::{cell_name, chart_view, ui_kit, SheetApp};
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use sheetcore::chart_engine::{
@@ -182,10 +183,218 @@ fn rgb(c: [u8; 3]) -> Color32 {
     Color32::from_rgb(c[0], c[1], c[2])
 }
 
+pub(crate) fn chart_kind_label(kind: ChartKind) -> &'static str {
+    if !is_en() {
+        return kind.label();
+    }
+    match kind {
+        ChartKind::Column => "Column",
+        ChartKind::ColumnStacked => "Stacked Column",
+        ChartKind::ColumnStacked100 => "100% Stacked Column",
+        ChartKind::Bar => "Bar",
+        ChartKind::BarStacked => "Stacked Bar",
+        ChartKind::BarStacked100 => "100% Stacked Bar",
+        ChartKind::Line => "Line",
+        ChartKind::LineStacked => "Stacked Line",
+        ChartKind::Area => "Area",
+        ChartKind::AreaStacked => "Stacked Area",
+        ChartKind::AreaStacked100 => "100% Stacked Area",
+        ChartKind::Pie => "Pie",
+        ChartKind::Doughnut => "Doughnut",
+        ChartKind::Scatter => "Scatter",
+        ChartKind::Bubble => "Bubble",
+        ChartKind::Radar => "Radar",
+        ChartKind::Combo => "Combo",
+        ChartKind::Waterfall => "Waterfall",
+        ChartKind::Funnel => "Funnel",
+        ChartKind::Treemap => "Treemap",
+        ChartKind::Histogram => "Histogram",
+        ChartKind::BoxWhisker => "Box & Whisker",
+        ChartKind::Unknown => "Advanced / Unknown",
+    }
+}
+
+fn chart_theme_label(tid: ChartThemeId) -> &'static str {
+    if !is_en() {
+        return tid.label();
+    }
+    match tid {
+        ChartThemeId::CellanModern => "Modern",
+        ChartThemeId::Financial => "Financial",
+        ChartThemeId::Executive => "Executive",
+        ChartThemeId::Morandi => "Morandi",
+        ChartThemeId::ColorblindSafe => "Colorblind Safe",
+        ChartThemeId::DarkBi => "Dark BI",
+        ChartThemeId::Monochrome => "Monochrome",
+        ChartThemeId::OfficeClassic => "Office Classic",
+    }
+}
+
+fn trendline_kind_label(kind: TrendlineKind) -> &'static str {
+    if !is_en() {
+        return kind.label();
+    }
+    match kind {
+        TrendlineKind::Linear => "Linear",
+        TrendlineKind::Polynomial(_) => "Polynomial",
+        TrendlineKind::Exponential => "Exponential",
+        TrendlineKind::Logarithmic => "Logarithmic",
+        TrendlineKind::Power => "Power",
+        TrendlineKind::MovingAverage(_) => "Moving Average",
+    }
+}
+
+fn ref_line_mode_label(mode: &RefLineMode) -> &'static str {
+    if !is_en() {
+        return mode.label();
+    }
+    match mode {
+        RefLineMode::Fixed(_) => "Constant Line",
+        RefLineMode::Mean => "Mean Line",
+        RefLineMode::Median => "Median Line",
+        RefLineMode::Min => "Min Line",
+        RefLineMode::Max => "Max Line",
+        RefLineMode::Percentile(_) => "Percentile Line",
+        RefLineMode::Band { .. } => "Target Band",
+        RefLineMode::StdDevBand => "Mean ±1σ Band",
+    }
+}
+
+fn chart_category_label(zh: &'static str) -> &'static str {
+    if !is_en() {
+        return zh;
+    }
+    match zh {
+        "柱形/条形" => "Column / Bar",
+        "折线/面积" => "Line / Area",
+        "组合/瀑布" => "Combo / Waterfall",
+        "占比/层级" => "Pie / Hierarchy",
+        "统计/相关" => "Stats / Scatter",
+        _ => zh,
+    }
+}
+
+fn axis_num_fmt_label(zh: &'static str) -> &'static str {
+    if !is_en() {
+        return zh;
+    }
+    match zh {
+        "自动" => "Auto",
+        "整数" => "Integer",
+        "两位小数" => "2 Decimals",
+        "人民币" => "CNY (¥)",
+        "百分比" => "Percent",
+        "千位" => "Thousands",
+        "科学计数" => "Scientific",
+        _ => zh,
+    }
+}
+
+fn rec_badge_label(zh: &'static str) -> &'static str {
+    if !is_en() {
+        return zh;
+    }
+    match zh {
+        "分布推荐" => "Distribution",
+        "统计异常" => "Outliers",
+        "增减拆解" => "Variance",
+        "智能双轴" => "Dual Axis",
+        "时间趋势" => "Time Trend",
+        "结构演进" => "Composition",
+        "相关分析" => "Correlation",
+        "三维洞察" => "3D Insight",
+        "转化漏斗" => "Funnel",
+        "结构占比" => "Proportions",
+        "体量对比" => "Size Compare",
+        "经典对比" => "Comparison",
+        "构成堆积" => "Stacked",
+        _ => zh,
+    }
+}
+
+fn rec_title_text(title: &str) -> String {
+    if !is_en() {
+        return title.to_string();
+    }
+    match title {
+        "数据分布直方图" => "Distribution Histogram",
+        "箱线图分析" => "Box & Whisker Analysis",
+        "增减瀑布图" => "Waterfall Chart",
+        "双轴组合对比图" => "Dual-Axis Combo Chart",
+        "趋势折线图" => "Trend Line Chart",
+        "堆积面积趋势图" => "Stacked Area Trend",
+        "XY 相关性散点图" => "XY Scatter Correlation",
+        "三维气泡图" => "3D Bubble Chart",
+        "阶段转化漏斗图" => "Conversion Funnel",
+        "占比圆环 KPI 图" => "Doughnut KPI Chart",
+        "矩形树图" => "Treemap",
+        "横向对比条形图" => "Horizontal Bar Comparison",
+        "簇状对比柱状图" => "Clustered Column Comparison",
+        "堆积柱状图" => "Stacked Column Chart",
+        _ => title,
+    }
+    .to_string()
+}
+
+fn rec_reason_text(rec: &ChartRecommendation, profile: &SelectionProfile) -> String {
+    if !is_en() {
+        return rec.reason.clone();
+    }
+    match rec.reason.as_str() {
+        "直观呈现四分位数、中位数、均值及异常离群点" => {
+            "Displays quartiles, median, mean, and statistical outliers".into()
+        }
+        "检测到正负变动或总计项，瀑布桥图可清晰拆解增减贡献" => {
+            "Positive/negative variance or totals detected; ideal for bridge breakdown".into()
+        }
+        "首列为时间/周期维度，折线图最直观展示走势与拐点" => {
+            "First column looks temporal; line chart clearly shows trends and inflections".into()
+        }
+        "同时呈现总体规模演进与各分项结构贡献" => {
+            "Shows total volume evolution alongside each component's contribution".into()
+        }
+        "两列均为连续数值，适合分析相关性与叠加回归趋势线" => {
+            "Both columns are numeric; ideal for correlation and regression trendlines".into()
+        }
+        "三列数值可同时表达 X/Y 坐标与气泡体量三维关系" => {
+            "Three numeric columns encode X, Y, and bubble size simultaneously".into()
+        }
+        "数据逐级递减，漏斗图自动计算每步转化率与总留存" => {
+            "Values decrease step by step; shows stage conversion and overall retention".into()
+        }
+        "全正数占比结构，圆环中心可直出总额 KPI 与牵引线百分比" => {
+            "All-positive shares with center total KPI and percentage callouts".into()
+        }
+        "按面积精确对比各分类体量，比饼图更易区分接近占比" => {
+            "Compares proportions by area; easier than pie charts for similar values".into()
+        }
+        "分类较多，横向条形图标签不拥挤且便于排名阅读" => {
+            "Many categories; horizontal bars keep labels legible and easy to rank".into()
+        }
+        "多维度直观对比各项数值高低，最通用的商业图表" => {
+            "Clear side-by-side comparison across categories".into()
+        }
+        "清晰展示各期总额与内部构成比例" => {
+            "Compares period totals and internal part-to-whole composition".into()
+        }
+        _ => match rec.kind {
+            ChartKind::Histogram => format!(
+                "Single numeric column ({} rows); auto-binned frequency distribution & Pareto curve",
+                profile.rows.saturating_sub(u32::from(profile.has_header_row)).max(1)
+            ),
+            ChartKind::Combo => format!(
+                "Series scales differ by {:.1}×; smaller series plotted on secondary line axis",
+                profile.scale_ratio
+            ),
+            _ => rec.reason.clone(),
+        },
+    }
+}
+
 /// 纯矢量双向箭头 +「行列互换」按钮（替代易缺字豆腐块的 Unicode `⇄`）。
 fn swap_row_col_button(ui: &mut egui::Ui, compact: bool) -> egui::Response {
     let pal = crate::theme::palette();
-    let label = "行列互换";
+    let label = pick("行列互换", "Switch Row/Col");
     let font = FontId::proportional(if compact { ui_kit::T_SMALL } else { ui_kit::T_BODY });
     let text_w = ui
         .painter()
@@ -654,7 +863,11 @@ impl SheetApp {
             (r, String::new())
         };
         if rect.2 <= rect.0 && rect.3 <= rect.1 {
-            self.status = "请先选中包含数据的区域（或点击数据表内任意单元格）再插入图表".into();
+            self.status = pick(
+                "请先选中包含数据的区域（或点击数据表内任意单元格）再插入图表",
+                "Select a data range (or any cell inside a data table) before inserting a chart",
+            )
+            .into();
             return;
         }
         let sh = self.wb.sheet(self.sheet_idx);
@@ -666,9 +879,9 @@ impl SheetApp {
         let default_title = recs
             .iter()
             .find(|r| r.kind == chosen_kind)
-            .map(|r| r.title.clone())
+            .map(|r| rec_title_text(&r.title))
             .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| chosen_kind.label().to_string());
+            .unwrap_or_else(|| chart_kind_label(chosen_kind).to_string());
         let mut preview = build_smart_chart(
             sh,
             &sheet_name,
@@ -733,7 +946,7 @@ impl SheetApp {
             if !self.wb.sheet(self.sheet_idx).charts.is_empty() {
                 self.interaction.chart_sel = Some(0);
             } else {
-                self.status = "当前工作表没有可设计的图表".into();
+                self.status = pick("当前工作表没有可设计的图表", "No charts to edit on this worksheet").into();
                 return;
             }
         }
@@ -743,7 +956,11 @@ impl SheetApp {
 
     pub(super) fn object_edit_allowed(&mut self, action: &str) -> bool {
         if self.doc.collab.room_lost {
-            self.set_status_warn(format!("协作连接中断，重连后再{action}"));
+            self.set_status_warn(if is_en() {
+                format!("Collaboration disconnected. Reconnect before {action}")
+            } else {
+                format!("协作连接中断，重连后再{action}")
+            });
             return false;
         }
         !self.waiting_for_shared_snapshot()
@@ -803,6 +1020,7 @@ impl SheetApp {
         let charts_before = self.wb.sheets[sh_idx].charts.clone();
         let deleted_before = self.wb.sheets[sh_idx].deleted_charts.clone();
         let kind_label = ch.kind.label();
+        let kind_disp = chart_kind_label(ch.kind);
         let series_cnt = ch.series.len();
 
         let sh = self.wb.sheet_mut(sh_idx);
@@ -830,11 +1048,21 @@ impl SheetApp {
         self.chart_studio.sidebar_open = true;
         self.chart_studio.selected_series = 0;
         if self.net.is_some() {
-            self.set_status_info(format!(
-                "已插入{kind_label}（{series_cnt} 个系列，协作期间不支持结构撤销）"
-            ));
+            self.set_status_info(if is_en() {
+                format!(
+                    "Inserted {kind_disp} ({series_cnt} series; structural undo unavailable during collaboration)"
+                )
+            } else {
+                format!(
+                    "已插入{kind_label}（{series_cnt} 个系列，协作期间不支持结构撤销）"
+                )
+            });
         } else {
-            self.set_status_info(format!("已插入{kind_label}（{series_cnt} 个系列，Ctrl+Z 可撤销）"));
+            self.set_status_info(if is_en() {
+                format!("Inserted {kind_disp} ({series_cnt} series, Ctrl+Z to undo)")
+            } else {
+                format!("已插入{kind_label}（{series_cnt} 个系列，Ctrl+Z 可撤销）")
+            });
         }
         Some(new_idx)
     }
@@ -842,9 +1070,15 @@ impl SheetApp {
     fn chart_content_readonly_reason(&self, idx: usize) -> Option<&'static str> {
         let ch = self.wb.sheets.get(self.sheet_idx)?.charts.get(idx)?;
         if ch.is_chartex {
-            Some("该图表为 Excel 2016 扩展图表（cx:*），CELLAN 以只读方式无损保留原 XML，避免保存时丢失；请点击「复制为可编辑图表」后再修改")
+            Some(pick(
+                "该图表为 Excel 2016 扩展图表（cx:*），CELLAN 以只读方式无损保留原 XML，避免保存时丢失；请点击「复制为可编辑图表」后再修改",
+                "This is an Excel 2016 extended chart (cx:*). CELLAN preserves the original XML read-only to prevent data loss; click \"Duplicate as Editable Chart\" to edit.",
+            ))
         } else if matches!(ch.kind, ChartKind::Unknown) {
-            Some("该图表为外部高级/3D 部件，CELLAN 已无损保留原 XML 与样式，不可在此修改内容")
+            Some(pick(
+                "该图表为外部高级/3D 部件，CELLAN 已无损保留原 XML 与样式，不可在此修改内容",
+                "This is an external advanced/3D chart part. CELLAN preserves the original XML and styling read-only.",
+            ))
         } else {
             None
         }
@@ -1022,14 +1256,22 @@ impl SheetApp {
             self.interaction.chart_sel = Some(sel - 1);
         }
         let name = if removed.title.is_empty() {
-            removed.kind.label()
+            chart_kind_label(removed.kind)
         } else {
             removed.title.as_str()
         };
         if self.net.is_some() {
-            self.set_status_info(format!("已删除图表「{name}」（协作期间不支持结构撤销）"));
+            self.set_status_info(if is_en() {
+                format!("Deleted chart \"{name}\" (structural undo unavailable during collaboration)")
+            } else {
+                format!("已删除图表「{name}」（协作期间不支持结构撤销）")
+            });
         } else {
-            self.set_status_info(format!("已删除图表「{name}」（Ctrl+Z 可恢复）"));
+            self.set_status_info(if is_en() {
+                format!("Deleted chart \"{name}\" (Ctrl+Z to restore)")
+            } else {
+                format!("已删除图表「{name}」（Ctrl+Z 可恢复）")
+            });
         }
     }
 
@@ -1056,9 +1298,15 @@ impl SheetApp {
             copy.anchor.3 + 1,
         );
         if !copy.title.is_empty() {
-            copy.title = format!("{} (副本)", copy.title);
+            copy.title = if is_en() {
+                format!("{} (Copy)", copy.title)
+            } else {
+                format!("{} (副本)", copy.title)
+            };
         }
-        if self.insert_chart_in_memory(copy).is_some() { self.status = "已复制图表副本".into(); }
+        if self.insert_chart_in_memory(copy).is_some() {
+            self.status = pick("已复制图表副本", "Chart duplicated").into();
+        }
     }
 
     /// 一键行列互换（Switch Row / Column）
@@ -1081,7 +1329,11 @@ impl SheetApp {
             self.wb.date_system,
         );
         if !ok {
-            self.status = "无法识别该图表的连续源数据区域，请在「数据」页手动指定数据区域".into();
+            self.status = pick(
+                "无法识别该图表的连续源数据区域，请在「数据」页手动指定数据区域",
+                "Could not detect a contiguous source range. Specify the data range on the Data tab.",
+            )
+            .into();
             return;
         }
         let sw = draft.style.switch_row_col;
@@ -1090,11 +1342,19 @@ impl SheetApp {
             *ch = draft;
             true
         });
-        self.status = format!(
-            "已切换为{}（{} 个系列）",
-            if sw { "按行作系列" } else { "按列作系列" },
-            n_ser
-        );
+        self.status = if is_en() {
+            format!(
+                "Switched to {} ({} series)",
+                if sw { "series in rows" } else { "series in columns" },
+                n_ser
+            )
+        } else {
+            format!(
+                "已切换为{}（{} 个系列）",
+                if sw { "按行作系列" } else { "按列作系列" },
+                n_ser
+            )
+        };
     }
 
     /// 轮换 8 套出版级配色主题
@@ -1105,11 +1365,15 @@ impl SheetApp {
             let pos = all.iter().position(|&t| t == ch.style.theme).unwrap_or(0);
             let next = all[(pos + 1) % all.len()];
             ch.style.theme = next;
-            next_name = next.label();
+            next_name = chart_theme_label(next);
             true
         });
         if ok {
-            self.status = format!("图表主题已切换为「{next_name}」");
+            self.status = if is_en() {
+                format!("Chart theme switched to \"{next_name}\"")
+            } else {
+                format!("图表主题已切换为「{next_name}」")
+            };
         }
     }
 
@@ -1123,9 +1387,9 @@ impl SheetApp {
         });
         if ok {
             self.status = if now_on {
-                "已显示图表数据标签".into()
+                pick("已显示图表数据标签", "Chart data labels shown").into()
             } else {
-                "已隐藏图表数据标签".into()
+                pick("已隐藏图表数据标签", "Chart data labels hidden").into()
             };
         }
     }
@@ -1153,9 +1417,13 @@ impl SheetApp {
         });
         if ok {
             self.status = if added {
-                "已添加线性回归趋势线（显示公式与 R²）".into()
+                pick(
+                    "已添加线性回归趋势线（显示公式与 R²）",
+                    "Added linear trendline (with equation and R²)",
+                )
+                .into()
             } else {
-                "已移除趋势线".into()
+                pick("已移除趋势线", "Trendline removed").into()
             };
         }
     }
@@ -1179,7 +1447,7 @@ impl SheetApp {
             format!("{clean}.svg")
         };
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("矢量图 SVG", &["svg"])
+            .add_filter(pick("矢量图 SVG", "SVG Vector Image"), &["svg"])
             .set_file_name(&default_name)
             .save_file()
         else {
@@ -1189,10 +1457,18 @@ impl SheetApp {
         let svg = sheetcore::chart_svg::render_chart_svg(&ch, 960.0, 560.0, self.wb.date_system);
         match target.write_export(|stage| Ok(std::fs::write(stage, svg)?)) {
             Ok(()) => {
-                self.status = format!("已导出高清矢量图：{}", path.display());
+                self.status = if is_en() {
+                    format!("Exported vector SVG: {}", path.display())
+                } else {
+                    format!("已导出高清矢量图：{}", path.display())
+                };
             }
             Err(e) => {
-                self.status = format!("导出 SVG 失败：{e}");
+                self.status = if is_en() {
+                    format!("Failed to export SVG: {e}")
+                } else {
+                    format!("导出 SVG 失败：{e}")
+                };
             }
         }
     }
@@ -1355,22 +1631,24 @@ impl SheetApp {
         let mut cancel = false;
         let mut needs_rebuild = false;
         let mut reanalyze_range = false;
+        let en = is_en();
+        let wiz_w = if en { 900.0_f32 } else { 860.0_f32 };
 
-        ui_kit::window(ctx, "新建智能图表", 860.0)
+        ui_kit::window(ctx, pick("新建智能图表", "Smart Chart Studio"), wiz_w)
             .collapsible(false)
             .resizable(true)
-            .default_size([860.0, 560.0])
+            .default_size([wiz_w, if en { 640.0_f32 } else { 560.0_f32 }])
             .open(&mut open)
             .show(ctx, |ui| {
                 // 顶部数据区域 + 智能数据画像条
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("数据区域").strong());
+                    ui.label(egui::RichText::new(pick("数据区域", "Data Range")).strong());
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut w.source_text)
                             .desired_width(170.0)
-                            .hint_text("例如 A1:D12"),
+                            .hint_text(pick("例如 A1:D12", "e.g. A1:D12")),
                     );
-                    if ui_kit::secondary_button(ui, "重新分析").clicked()
+                    if ui_kit::secondary_button(ui, pick("重新分析", "Analyze")).clicked()
                         || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                     {
                         reanalyze_range = true;
@@ -1392,24 +1670,32 @@ impl SheetApp {
                     };
                     badge(
                         ui,
-                        &format!("{} 行 × {} 列", w.profile.rows, w.profile.cols),
+                        &if en {
+                            format!("{} rows × {} cols", w.profile.rows, w.profile.cols)
+                        } else {
+                            format!("{} 行 × {} 列", w.profile.rows, w.profile.cols)
+                        },
                         pal.info_fg,
                     );
                     if w.profile.cat_looks_temporal {
-                        badge(ui, "时间序列", pal.accent);
+                        badge(ui, pick("时间序列", "Time Series"), pal.accent);
                     }
                     if w.profile.scale_ratio >= 5.0 {
                         badge(
                             ui,
-                            &format!("量级差 {:.0}× · 宜双轴", w.profile.scale_ratio),
+                            &if en {
+                                format!("{:.0}× scale gap · Dual Axis", w.profile.scale_ratio)
+                            } else {
+                                format!("量级差 {:.0}× · 宜双轴", w.profile.scale_ratio)
+                            },
                             pal.warn_fg,
                         );
                     }
                     if w.profile.has_negative {
-                        badge(ui, "含正负变动", pal.err_fg);
+                        badge(ui, pick("含正负变动", "Pos/Neg Variance"), pal.err_fg);
                     }
                     if w.profile.monotonic_decreasing {
-                        badge(ui, "逐级递减 · 宜漏斗", pal.brand_ink());
+                        badge(ui, pick("逐级递减 · 宜漏斗", "Decreasing · Funnel"), pal.brand_ink());
                     }
                 });
                 ui.add_space(6.0);
@@ -1420,7 +1706,7 @@ impl SheetApp {
                 ui.columns(2, |cols| {
                     // 左侧：智能推荐 + 22 种分类图型库
                     cols[0].vertical(|ui| {
-                        ui.label(egui::RichText::new("智能推荐").strong().size(14.0));
+                        ui.label(egui::RichText::new(pick("智能推荐", "Recommended Charts")).strong().size(14.0));
                         ui.add_space(4.0);
                         egui::ScrollArea::vertical()
                             .id_salt("chart_wiz_left")
@@ -1448,7 +1734,7 @@ impl SheetApp {
                                             ui.set_width(ui.available_width());
                                             ui.horizontal(|ui| {
                                                 ui.label(
-                                                    egui::RichText::new(rec.kind.label())
+                                                    egui::RichText::new(chart_kind_label(rec.kind))
                                                         .strong()
                                                         .size(12.0),
                                                 );
@@ -1458,14 +1744,14 @@ impl SheetApp {
                                                     .inner_margin(egui::Margin::symmetric(5, 1))
                                                     .show(ui, |ui| {
                                                         ui.label(
-                                                            egui::RichText::new(rec.badge)
+                                                            egui::RichText::new(rec_badge_label(rec.badge))
                                                                 .size(11.0)
                                                                 .color(pal.info_fg),
                                                         );
                                                     });
                                             });
                                             ui.label(
-                                                egui::RichText::new(&rec.reason)
+                                                egui::RichText::new(rec_reason_text(rec, &w.profile))
                                                     .size(11.0)
                                                     .color(pal.text_weak),
                                             );
@@ -1483,25 +1769,26 @@ impl SheetApp {
                                 ui.add_space(6.0);
                                 ui.separator();
                                 ui.add_space(6.0);
-                                ui.label(egui::RichText::new("全部 22 种专业图型").strong().size(14.0));
+                                ui.label(egui::RichText::new(pick("全部 22 种专业图型", "All 22 Chart Types")).strong().size(14.0));
                                 ui.add_space(4.0);
                                 ui.horizontal_wrapped(|ui| {
                                     for (ci, (cat_name, _)) in CHART_CATEGORIES.iter().enumerate() {
-                                        if ui.selectable_label(w.gallery_cat == ci, *cat_name).clicked() {
+                                        if ui.selectable_label(w.gallery_cat == ci, chart_category_label(cat_name)).clicked() {
                                             w.gallery_cat = ci;
                                         }
                                     }
                                 });
                                 ui.add_space(4.0);
                                 let kinds = CHART_CATEGORIES[w.gallery_cat].1;
+                                let kind_btn_w = if en { 130.0_f32 } else { 112.0_f32 };
                                 ui.horizontal_wrapped(|ui| {
                                     for &k in kinds {
                                         let active = w.selected_kind == k;
                                         let btn = egui::Button::new(
-                                            egui::RichText::new(k.label()).size(12.0),
+                                            egui::RichText::new(chart_kind_label(k)).size(12.0),
                                         )
                                         .selected(active)
-                                        .min_size(Vec2::new(112.0, 26.0));
+                                        .min_size(Vec2::new(kind_btn_w, 26.0));
                                         if ui.add(btn).clicked() {
                                             w.selected_kind = k;
                                             needs_rebuild = true;
@@ -1514,8 +1801,10 @@ impl SheetApp {
                     // 右侧：大尺寸实时交互预览 + 主题色板 + 标题/增强选项
                     cols[1].vertical(|ui| {
                         let avail_w = ui.available_width().max(320.0);
-                        let (prev_rect, prev_resp) =
-                            ui.allocate_exact_size(Vec2::new(avail_w, 260.0), Sense::hover());
+                        let (prev_rect, prev_resp) = ui.allocate_exact_size(
+                            Vec2::new(avail_w, if en { 236.0_f32 } else { 260.0_f32 }),
+                            Sense::hover(),
+                        );
                         let painter = ui.painter_at(prev_rect);
                         let shapes = chart_view::build_chart_shapes_in(
                             &painter,
@@ -1537,14 +1826,15 @@ impl SheetApp {
                         );
 
                         ui.add_space(8.0);
-                        ui.label(egui::RichText::new("出版配色主题").strong().size(12.0));
+                        ui.label(egui::RichText::new(pick("出版配色主题", "Chart Themes")).strong().size(12.0));
                         ui.add_space(3.0);
+                        let swatch_w = if en { 126.0_f32 } else { 100.0_f32 };
                         ui.horizontal_wrapped(|ui| {
                             for &tid in ChartThemeId::all() {
                                 let spec = theme_spec(tid);
                                 let sel = w.theme == tid;
                                 let (r, resp) =
-                                    ui.allocate_exact_size(Vec2::new(100.0, 24.0), Sense::click());
+                                    ui.allocate_exact_size(Vec2::new(swatch_w, 24.0), Sense::click());
                                 let p = ui.painter();
                                 p.rect_filled(r, 4.0, rgb(spec.bg));
                                 p.rect_stroke(
@@ -1567,7 +1857,7 @@ impl SheetApp {
                                 p.text(
                                     Pos2::new(r.min.x + 32.0, r.center().y),
                                     egui::Align2::LEFT_CENTER,
-                                    tid.label(),
+                                    chart_theme_label(tid),
                                     FontId::proportional(11.0),
                                     rgb(spec.title_fg),
                                 );
@@ -1583,7 +1873,7 @@ impl SheetApp {
                             .num_columns(2)
                             .spacing([8.0, 5.0])
                             .show(ui, |ui| {
-                                ui.label("图表标题");
+                                ui.label(pick("图表标题", "Chart Title"));
                                 if ui
                                     .add(
                                         egui::TextEdit::singleline(&mut w.title)
@@ -1594,12 +1884,15 @@ impl SheetApp {
                                     needs_rebuild = true;
                                 }
                                 ui.end_row();
-                                ui.label("副标题");
+                                ui.label(pick("副标题", "Subtitle"));
                                 if ui
                                     .add(
                                         egui::TextEdit::singleline(&mut w.subtitle)
                                             .desired_width(240.0)
-                                            .hint_text("可选：单位、时间口径或结论摘要"),
+                                            .hint_text(pick(
+                                                "可选：单位、时间口径或结论摘要",
+                                                "Optional: units, time period, or key takeaway",
+                                            )),
                                     )
                                     .changed()
                                 {
@@ -1609,16 +1902,16 @@ impl SheetApp {
                             });
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
-                            if ui.checkbox(&mut w.switch_row_col, "行列互换").changed() {
+                            if ui.checkbox(&mut w.switch_row_col, pick("行列互换", "Switch Row/Col")).changed() {
                                 needs_rebuild = true;
                             }
-                            if ui.checkbox(&mut w.highlight_extrema, "高亮极值").changed() {
+                            if ui.checkbox(&mut w.highlight_extrema, pick("高亮极值", "Highlight Extrema")).changed() {
                                 needs_rebuild = true;
                             }
-                            if ui.checkbox(&mut w.show_growth_badge, "增幅徽章").changed() {
+                            if ui.checkbox(&mut w.show_growth_badge, pick("增幅徽章", "Growth Badge")).changed() {
                                 needs_rebuild = true;
                             }
-                            if ui.checkbox(&mut w.show_summary_bar, "底部统计条").changed() {
+                            if ui.checkbox(&mut w.show_summary_bar, pick("底部统计条", "Summary Bar")).changed() {
                                 needs_rebuild = true;
                             }
                         });
@@ -1629,20 +1922,28 @@ impl SheetApp {
                     ui,
                     |ui| {
                         ui.label(
-                            egui::RichText::new(format!(
-                                "当前预览：{} · {} 个系列（插入后可在右侧「图表设计」实时精调）",
-                                w.preview_chart.kind.label(),
-                                w.preview_chart.series.len()
-                            ))
+                            egui::RichText::new(if en {
+                                format!(
+                                    "Preview: {} · {} series (fine-tune anytime in Chart Studio)",
+                                    chart_kind_label(w.preview_chart.kind),
+                                    w.preview_chart.series.len()
+                                )
+                            } else {
+                                format!(
+                                    "当前预览：{} · {} 个系列（插入后可在右侧「图表设计」实时精调）",
+                                    w.preview_chart.kind.label(),
+                                    w.preview_chart.series.len()
+                                )
+                            })
                             .size(11.0)
                             .color(pal.text_weak),
                         );
                     },
                     |ui| {
-                        if ui_kit::secondary_button(ui, "取消").clicked() {
+                        if ui_kit::secondary_button(ui, pick("取消", "Cancel")).clicked() {
                             cancel = true;
                         }
-                        if ui_kit::primary_button(ui, "插入图表").clicked() {
+                        if ui_kit::primary_button(ui, pick("插入图表", "Insert Chart")).clicked() {
                             commit = true;
                         }
                     },
@@ -1660,7 +1961,11 @@ impl SheetApp {
                 }
                 needs_rebuild = true;
             } else {
-                self.status = "数据区域格式不对，请输入例如 A1:D12".into();
+                self.status = pick(
+                    "数据区域格式不对，请输入例如 A1:D12",
+                    "Invalid range format. Enter a range such as A1:D12.",
+                )
+                .into();
             }
         }
         if needs_rebuild {
@@ -1722,8 +2027,14 @@ impl SheetApp {
         }
 
         let pal = crate::theme::palette();
-        let series_pill = format!("{} · {} 系列", chart_snapshot.kind.label(), chart_snapshot.series.len());
-        ui_kit::side_panel_card("chart_studio_panel", 332.0, 286.0..=440.0)
+        let en = is_en();
+        let series_pill = if en {
+            format!("{} · {} series", chart_kind_label(chart_snapshot.kind), chart_snapshot.series.len())
+        } else {
+            format!("{} · {} 系列", chart_snapshot.kind.label(), chart_snapshot.series.len())
+        };
+        let panel_w = if en { 356.0_f32 } else { 332.0_f32 };
+        ui_kit::side_panel_card("chart_studio_panel", panel_w, 286.0..=440.0)
             .outer_margin(egui::Margin {
                 left: 6,
                 right: 8,
@@ -1744,10 +2055,10 @@ impl SheetApp {
                     pal.info_bg,
                     pal.info_border(),
                     pal.brand_ink(),
-                    "图表设计",
+                    pick("图表设计", "Chart Studio"),
                     Some((&series_pill, pal.surface_subtle(), pal.chrome_separator(), pal.text_weak)),
                     |ui| {
-                        if ui_kit::close_icon_button(ui, "关闭设计器").clicked() {
+                        if ui_kit::close_icon_button(ui, pick("关闭设计器", "Close Chart Studio")).clicked() {
                             close_panel = true;
                         }
                     },
@@ -1781,9 +2092,15 @@ impl SheetApp {
                                     ui.set_width((ui.available_width() - 2.0).max(80.0));
                                     ui.spacing_mut().item_spacing.y = 8.0;
                                     let msg = if chart_snapshot.is_chartex {
-                                        "该图表为 Excel 2016 扩展图表（瀑布/漏斗/树状/箱线/直方图等），CELLAN 以只读方式无损保留原始 XML 以防止保存时丢失内容。如需编辑，请先复制为可编辑副本。"
+                                        pick(
+                                            "该图表为 Excel 2016 扩展图表（瀑布/漏斗/树状/箱线/直方图等），CELLAN 以只读方式无损保留原始 XML 以防止保存时丢失内容。如需编辑，请先复制为可编辑副本。",
+                                            "This is an Excel 2016 extended chart (Waterfall, Funnel, Treemap, Box & Whisker, Histogram, etc.). CELLAN preserves the original XML read-only to prevent data loss. Duplicate it to create an editable copy.",
+                                        )
                                     } else {
-                                        "该图表为外部高级/3D 部件，CELLAN 已无损保留原 XML 与样式，不可在此覆盖结构。"
+                                        pick(
+                                            "该图表为外部高级/3D 部件，CELLAN 已无损保留原 XML 与样式，不可在此覆盖结构。",
+                                            "This is an external advanced/3D chart part. CELLAN preserves the original XML and styling read-only.",
+                                        )
                                     };
                                     ui.add(
                                         egui::Label::new(
@@ -1794,11 +2111,15 @@ impl SheetApp {
                                         .wrap(),
                                     );
                                     if chart_snapshot.is_chartex
-                                        && ui_kit::primary_button(ui, "复制为可编辑图表").clicked()
+                                        && ui_kit::primary_button(
+                                            ui,
+                                            pick("复制为可编辑图表", "Duplicate as Editable Chart"),
+                                        )
+                                        .clicked()
                                     {
                                         trigger_duplicate = true;
                                     }
-                                    if ui_kit::secondary_button(ui, "删除图表").clicked() {
+                                    if ui_kit::secondary_button(ui, pick("删除图表", "Delete Chart")).clicked() {
                                         trigger_delete = true;
                                     }
                                 });
@@ -1826,11 +2147,11 @@ impl SheetApp {
                             egui::StrokeKind::Inside,
                         );
                         let tabs = [
-                            (ChartStudioTab::Style, "外观"),
-                            (ChartStudioTab::Data, "数据"),
-                            (ChartStudioTab::Axes, "坐标轴"),
-                            (ChartStudioTab::Labels, "标签"),
-                            (ChartStudioTab::Analytics, "分析"),
+                            (ChartStudioTab::Style, pick("外观", "Style")),
+                            (ChartStudioTab::Data, pick("数据", "Data")),
+                            (ChartStudioTab::Axes, pick("坐标轴", "Axes")),
+                            (ChartStudioTab::Labels, pick("标签", "Labels")),
+                            (ChartStudioTab::Analytics, pick("分析", "Analytics")),
                         ];
                         let pad = 3.0_f32;
                         let seg_w = ((bar_r.width() - pad * 2.0) / tabs.len() as f32).max(24.0);
@@ -1986,12 +2307,24 @@ impl SheetApp {
                         ch.source_range = rebuilt.source_range;
                         true
                     });
-                    self.status = format!("已重新绑定数据区域 {txt}");
+                    self.status = if en {
+                        format!("Rebound data range to {txt}")
+                    } else {
+                        format!("已重新绑定数据区域 {txt}")
+                    };
                 } else {
-                    self.status = "该区域未解析出有效数值系列".into();
+                    self.status = pick(
+                        "该区域未解析出有效数值系列",
+                        "No valid numeric series found in this range",
+                    )
+                    .into();
                 }
             } else {
-                self.status = "区域格式无效，请输入如 A1:D10 或 Sheet1!A1:D10".into();
+                self.status = pick(
+                    "区域格式无效，请输入如 A1:D10 或 Sheet1!A1:D10",
+                    "Invalid range format. Enter e.g. A1:D10 or Sheet1!A1:D10.",
+                )
+                .into();
             }
         }
         if trigger_refresh_refs {
@@ -2011,9 +2344,13 @@ impl SheetApp {
                     *ch = ch_copy;
                     true
                 });
-                self.status = "已按引用刷新所有系列数据".into();
+                self.status = pick(
+                    "已按引用刷新所有系列数据",
+                    "Refreshed all series from cell references",
+                )
+                .into();
             } else {
-                self.status = "系列数据已是最新".into();
+                self.status = pick("系列数据已是最新", "Series data is already up to date").into();
             }
         }
         if trigger_export_svg {
@@ -2056,12 +2393,13 @@ impl SheetApp {
         snap: &Chart,
         trigger_switch_rc: &mut bool,
     ) {
-        ui.label(egui::RichText::new("标题与副标题").strong().size(12.0));
+        let en = is_en();
+        ui.label(egui::RichText::new(pick("标题与副标题", "Title & Subtitle")).strong().size(12.0));
         let mut title = snap.title.clone();
         let r_title = ui.add(
             egui::TextEdit::singleline(&mut title)
                 .desired_width(ui.available_width())
-                .hint_text("主标题"),
+                .hint_text(pick("主标题", "Chart Title")),
         );
         if r_title.changed() {
             self.live_edit_chart(ci, "修改图表标题", |ch| ch.title = title);
@@ -2074,7 +2412,10 @@ impl SheetApp {
         let r_sub = ui.add(
             egui::TextEdit::singleline(&mut subtitle)
                 .desired_width(ui.available_width())
-                .hint_text("副标题（单位 / 口径 / 结论摘要）"),
+                .hint_text(pick(
+                    "副标题（单位 / 口径 / 结论摘要）",
+                    "Subtitle (units, scope, or takeaway)",
+                )),
         );
         if r_sub.changed() {
             self.live_edit_chart(ci, "修改图表副标题", |ch| ch.subtitle = subtitle);
@@ -2085,7 +2426,7 @@ impl SheetApp {
 
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("图型切换（22 种）").strong().size(12.0));
+            ui.label(egui::RichText::new(pick("图型切换（22 种）", "Chart Type (22)")).strong().size(12.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if swap_row_col_button(ui, true).clicked() {
                     *trigger_switch_rc = true;
@@ -2096,7 +2437,7 @@ impl SheetApp {
         ui.add_space(3.0);
         for (cat_name, kinds) in CHART_CATEGORIES {
             ui.label(
-                egui::RichText::new(*cat_name)
+                egui::RichText::new(chart_category_label(cat_name))
                     .size(11.0)
                     .color(pal.text_weak),
             );
@@ -2105,7 +2446,7 @@ impl SheetApp {
                     let active = snap.kind == k;
                     if ui
                         .add(
-                            egui::Button::new(egui::RichText::new(k.label()).size(11.0))
+                            egui::Button::new(egui::RichText::new(chart_kind_label(k)).size(11.0))
                                 .selected(active),
                         )
                         .clicked()
@@ -2130,13 +2471,14 @@ impl SheetApp {
         ui.add_space(6.0);
         ui.separator();
         ui.add_space(6.0);
-        ui.label(egui::RichText::new("出版配色主题").strong().size(12.0));
+        ui.label(egui::RichText::new(pick("出版配色主题", "Chart Themes")).strong().size(12.0));
         ui.add_space(4.0);
+        let swatch_w = if en { 142.0_f32 } else { 132.0_f32 };
         ui.horizontal_wrapped(|ui| {
             for &tid in ChartThemeId::all() {
                 let spec = theme_spec(tid);
                 let sel = snap.style.theme == tid;
-                let (r, resp) = ui.allocate_exact_size(Vec2::new(132.0, 26.0), Sense::click());
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(swatch_w, 26.0), Sense::click());
                 let p = ui.painter();
                 p.rect_filled(r, 5.0, rgb(spec.bg));
                 p.rect_stroke(
@@ -2159,7 +2501,7 @@ impl SheetApp {
                 p.text(
                     Pos2::new(r.min.x + 48.0, r.center().y),
                     egui::Align2::LEFT_CENTER,
-                    tid.label(),
+                    chart_theme_label(tid),
                     FontId::proportional(11.0),
                     rgb(spec.title_fg),
                 );
@@ -2175,23 +2517,23 @@ impl SheetApp {
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(6.0);
-        ui.label(egui::RichText::new("版面与几何精调").strong().size(12.0));
+        ui.label(egui::RichText::new(pick("版面与几何精调", "Layout & Geometry")).strong().size(12.0));
         let mut rounded = snap.style.rounded_bars;
-        if ui.checkbox(&mut rounded, "柱体微圆角").changed() {
+        if ui.checkbox(&mut rounded, pick("柱体微圆角", "Rounded bar corners")).changed() {
             self.mutate_chart_at(ci, "切换柱体圆角", |ch| {
                 ch.style.rounded_bars = rounded;
                 true
             });
         }
         let mut shadow = snap.style.show_card_shadow;
-        if ui.checkbox(&mut shadow, "卡片柔和投影").changed() {
+        if ui.checkbox(&mut shadow, pick("卡片柔和投影", "Soft card shadow")).changed() {
             self.mutate_chart_at(ci, "切换卡片投影", |ch| {
                 ch.style.show_card_shadow = shadow;
                 true
             });
         }
         let mut trans = snap.style.transparent_bg;
-        if ui.checkbox(&mut trans, "透明卡片背景").changed() {
+        if ui.checkbox(&mut trans, pick("透明卡片背景", "Transparent background")).changed() {
             self.mutate_chart_at(ci, "切换透明背景", |ch| {
                 ch.style.transparent_bg = trans;
                 true
@@ -2199,7 +2541,10 @@ impl SheetApp {
         }
         let mut vis_only = snap.style.plot_vis_only;
         if ui
-            .checkbox(&mut vis_only, "仅绘制可见单元格（跟随筛选隐藏）")
+            .checkbox(
+                &mut vis_only,
+                pick("仅绘制可见单元格（跟随筛选隐藏）", "Plot visible cells only"),
+            )
             .changed()
         {
             self.mutate_chart_at(ci, "切换可见单元格策略", |ch| {
@@ -2210,18 +2555,18 @@ impl SheetApp {
         }
 
         ui.horizontal(|ui| {
-            ui.label("空值处理");
+            ui.label(pick("空值处理", "Empty Cells"));
             let mut bp = snap.style.blank_policy;
             if ui_kit::combo_box(
                 ui,
                 "chart_blank_policy",
                 &mut bp,
                 &[
-                    (BlankPolicy::Gap, "空距断开"),
-                    (BlankPolicy::Zero, "按 0 绘制"),
-                    (BlankPolicy::Span, "直线连接"),
+                    (BlankPolicy::Gap, pick("空距断开", "Gaps")),
+                    (BlankPolicy::Zero, pick("按 0 绘制", "Zero")),
+                    (BlankPolicy::Span, pick("直线连接", "Connect with line")),
                 ],
-                120.0,
+                if en { 140.0_f32 } else { 120.0_f32 },
             ) {
                 self.mutate_chart_at(ci, "修改空值处理", |ch| {
                     ch.style.blank_policy = bp;
@@ -2244,7 +2589,7 @@ impl SheetApp {
             let mut gap = snap.style.gap_width as f32;
             let resp = ui.add(
                 egui::Slider::new(&mut gap, 20.0..=300.0)
-                    .text("分类间距 %")
+                    .text(pick("分类间距 %", "Gap Width %"))
                     .integer(),
             );
             if resp.changed() {
@@ -2261,7 +2606,7 @@ impl SheetApp {
             let mut ang = snap.style.first_slice_ang as f32;
             let r1 = ui.add(
                 egui::Slider::new(&mut ang, 0.0..=360.0)
-                    .text("起始角°")
+                    .text(pick("起始角°", "First Slice °"))
                     .integer(),
             );
             if r1.changed() {
@@ -2275,7 +2620,7 @@ impl SheetApp {
             let mut exp = snap.style.pie_explosion as f32;
             let r2 = ui.add(
                 egui::Slider::new(&mut exp, 0.0..=35.0)
-                    .text("扇区分离 %")
+                    .text(pick("扇区分离 %", "Explosion %"))
                     .integer(),
             );
             if r2.changed() {
@@ -2292,7 +2637,7 @@ impl SheetApp {
             let mut hole = snap.style.hole_size as f32;
             let rh = ui.add(
                 egui::Slider::new(&mut hole, 20.0..=80.0)
-                    .text("圆环内径 %")
+                    .text(pick("圆环内径 %", "Hole Size %"))
                     .integer(),
             );
             if rh.changed() {
@@ -2304,7 +2649,7 @@ impl SheetApp {
                 self.flush_chart_pending_undo();
             }
             let mut kpi = snap.analytics.show_center_kpi;
-            if ui.checkbox(&mut kpi, "显示中心总计 KPI").changed() {
+            if ui.checkbox(&mut kpi, pick("显示中心总计 KPI", "Show center total KPI")).changed() {
                 self.mutate_chart_at(ci, "切换中心 KPI", |ch| {
                     ch.analytics.show_center_kpi = kpi;
                     true
@@ -2315,7 +2660,7 @@ impl SheetApp {
                 let rk = ui.add(
                     egui::TextEdit::singleline(&mut ktitle)
                         .desired_width(ui.available_width())
-                        .hint_text("中心 KPI 标签（默认：总计）"),
+                        .hint_text(pick("中心 KPI 标签（默认：总计）", "Center KPI label (default: Total)")),
                 );
                 if rk.changed() {
                     self.live_edit_chart(ci, "修改中心 KPI 标题", |ch| {
@@ -2330,7 +2675,7 @@ impl SheetApp {
 
         if snap.kind == ChartKind::Radar {
             ui.horizontal(|ui| {
-                ui.label("雷达样式");
+                ui.label(pick("雷达样式", "Radar Style"));
                 let mut rs = match snap.radar_style.as_str() {
                     "standard" => "standard",
                     "filled" => "filled",
@@ -2341,9 +2686,9 @@ impl SheetApp {
                     "studio_radar_style",
                     &mut rs,
                     &[
-                        ("standard", "标准折线"),
-                        ("marker", "带数据标记"),
-                        ("filled", "半透明填充"),
+                        ("standard", pick("标准折线", "Standard")),
+                        ("marker", pick("带数据标记", "With Markers")),
+                        ("filled", pick("半透明填充", "Filled")),
                     ],
                     120.0,
                 ) {
@@ -2365,12 +2710,13 @@ impl SheetApp {
         trigger_apply_source: &mut bool,
         trigger_refresh_refs: &mut bool,
     ) {
-        ui.label(egui::RichText::new("源数据区域").strong().size(12.0));
+        let en = is_en();
+        ui.label(egui::RichText::new(pick("源数据区域", "Source Data Range")).strong().size(12.0));
         ui.horizontal(|ui| {
             let r_src = ui.add(
                 egui::TextEdit::singleline(&mut self.chart_studio.source_edit_buf)
                     .desired_width(156.0)
-                    .hint_text("例如 A1:D12"),
+                    .hint_text(pick("例如 A1:D12", "e.g. A1:D12")),
             );
             if r_src.changed() {
                 self.chart_studio.source_edit_dirty = true;
@@ -2384,11 +2730,11 @@ impl SheetApp {
                     self.chart_studio.source_edit_dirty = false;
                 }
             }
-            if ui.small_button("应用").clicked() {
+            if ui.small_button(pick("应用", "Apply")).clicked() {
                 *trigger_apply_source = true;
                 self.chart_studio.source_edit_dirty = false;
             }
-            if ui.small_button("刷新").clicked() {
+            if ui.small_button(pick("刷新", "Refresh")).clicked() {
                 *trigger_refresh_refs = true;
                 self.chart_studio.source_edit_dirty = false;
             }
@@ -2398,7 +2744,7 @@ impl SheetApp {
             if swap_row_col_button(ui, false).clicked() {
                 *trigger_switch_rc = true;
             }
-            if ui_kit::secondary_button(ui, "+ 新增系列").clicked() {
+            if ui_kit::secondary_button(ui, pick("+ 新增系列", "+ Add Series")).clicked() {
                 let n = snap.series.len() + 1;
                 let base_cats = snap
                     .series
@@ -2410,9 +2756,14 @@ impl SheetApp {
                     .first()
                     .map(|s| s.cat_ref.clone())
                     .unwrap_or_default();
+                let default_series_name = if en {
+                    format!("Series {n}")
+                } else {
+                    format!("系列 {n}")
+                };
                 self.mutate_chart_at(ci, "新增图表系列", |ch| {
                     ch.series.push(Series {
-                        name: format!("系列 {n}"),
+                        name: default_series_name,
                         cats: base_cats,
                         vals: vec![0.0; ch.series.first().map(|s| s.vals.len()).unwrap_or(3)],
                         cat_ref: base_cat_ref,
@@ -2428,12 +2779,16 @@ impl SheetApp {
         ui.separator();
         ui.add_space(4.0);
         ui.label(
-            egui::RichText::new(format!("数据系列 ({})", snap.series.len()))
-                .strong()
-                .size(12.0),
+            egui::RichText::new(if en {
+                format!("Data Series ({})", snap.series.len())
+            } else {
+                format!("数据系列 ({})", snap.series.len())
+            })
+            .strong()
+            .size(12.0),
         );
         if snap.series.is_empty() {
-            ui.label("暂无系列");
+            ui.label(pick("暂无系列", "No series"));
             return;
         }
         if self.chart_studio.selected_series >= snap.series.len() {
@@ -2447,7 +2802,11 @@ impl SheetApp {
             let sc = rgb(series_rgb(snap, si));
             ui.horizontal(|ui| {
                 let mut vis = !s.hidden;
-                if ui.checkbox(&mut vis, "").on_hover_text("显示/隐藏该系列").changed() {
+                if ui
+                    .checkbox(&mut vis, "")
+                    .on_hover_text(pick("显示/隐藏该系列", "Show/hide series"))
+                    .changed()
+                {
                     self.mutate_chart_at(ci, "切换系列显隐", |ch| {
                         if let Some(t) = ch.series.get_mut(si) {
                             t.hidden = !vis;
@@ -2474,7 +2833,11 @@ impl SheetApp {
                 ui.painter()
                     .circle_stroke(dot_r.center(), 4.5, Stroke::new(0.75_f32, pal.card_border));
                 let label = if s.name.is_empty() {
-                    format!("系列 {}", si + 1)
+                    if en {
+                        format!("Series {}", si + 1)
+                    } else {
+                        format!("系列 {}", si + 1)
+                    }
                 } else {
                     s.name.clone()
                 };
@@ -2491,7 +2854,10 @@ impl SheetApp {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if snap.series.len() > 1
-                        && ui.small_button("删除").on_hover_text("删除系列").clicked()
+                        && ui
+                            .small_button(pick("删除", "Delete"))
+                            .on_hover_text(pick("删除系列", "Delete series"))
+                            .clicked()
                     {
                         self.mutate_chart_at(ci, "删除图表系列", |ch| {
                             if si < ch.series.len() {
@@ -2528,13 +2894,17 @@ impl SheetApp {
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
                 ui.label(
-                    egui::RichText::new(format!("系列 #{} 精调", si + 1))
-                        .strong()
-                        .size(12.0),
+                    egui::RichText::new(if en {
+                        format!("Series #{} Settings", si + 1)
+                    } else {
+                        format!("系列 #{} 精调", si + 1)
+                    })
+                    .strong()
+                    .size(12.0),
                 );
                 let mut sname = s.name.clone();
                 ui.horizontal(|ui| {
-                    ui.label("名称");
+                    ui.label(pick("名称", "Name"));
                     let r = ui.add(egui::TextEdit::singleline(&mut sname).desired_width(180.0));
                     if r.changed() {
                         self.live_edit_chart(ci, "修改系列名称", |ch| {
@@ -2549,20 +2919,20 @@ impl SheetApp {
                 });
 
                 ui.horizontal(|ui| {
-                    ui.label("图型");
+                    ui.label(pick("图型", "Type"));
                     let mut sk = s.kind;
                     if ui_kit::combo_box(
                         ui,
                         "studio_ser_kind",
                         &mut sk,
                         &[
-                            (None, "跟随图表"),
-                            (Some(ChartKind::Column), ChartKind::Column.label()),
-                            (Some(ChartKind::Line), ChartKind::Line.label()),
-                            (Some(ChartKind::Area), ChartKind::Area.label()),
-                            (Some(ChartKind::Scatter), ChartKind::Scatter.label()),
+                            (None, pick("跟随图表", "Chart Default")),
+                            (Some(ChartKind::Column), chart_kind_label(ChartKind::Column)),
+                            (Some(ChartKind::Line), chart_kind_label(ChartKind::Line)),
+                            (Some(ChartKind::Area), chart_kind_label(ChartKind::Area)),
+                            (Some(ChartKind::Scatter), chart_kind_label(ChartKind::Scatter)),
                         ],
-                        108.0,
+                        if en { 114.0_f32 } else { 108.0_f32 },
                     ) {
                         self.mutate_chart_at(ci, "修改系列图型", |ch| {
                             if let Some(t) = ch.series.get_mut(si) {
@@ -2576,7 +2946,7 @@ impl SheetApp {
                         });
                     }
                     let mut sec = s.secondary;
-                    if ui.checkbox(&mut sec, "次纵轴").changed() {
+                    if ui.checkbox(&mut sec, pick("次纵轴", "Secondary Axis")).changed() {
                         self.mutate_chart_at(ci, "切换次坐标轴", |ch| {
                             if let Some(t) = ch.series.get_mut(si) {
                                 t.secondary = sec;
@@ -2589,7 +2959,7 @@ impl SheetApp {
 
                 ui.horizontal(|ui| {
                     let mut smooth = s.smooth;
-                    if ui.checkbox(&mut smooth, "平滑曲线").changed() {
+                    if ui.checkbox(&mut smooth, pick("平滑曲线", "Smooth line")).changed() {
                         self.mutate_chart_at(ci, "切换平滑曲线", |ch| {
                             if let Some(t) = ch.series.get_mut(si) {
                                 t.smooth = smooth;
@@ -2602,7 +2972,7 @@ impl SheetApp {
                         });
                     }
                     let mut stepped = s.stepped;
-                    if ui.checkbox(&mut stepped, "阶梯线").changed() {
+                    if ui.checkbox(&mut stepped, pick("阶梯线", "Stepped line")).changed() {
                         self.mutate_chart_at(ci, "切换阶梯折线", |ch| {
                             if let Some(t) = ch.series.get_mut(si) {
                                 t.stepped = stepped;
@@ -2617,21 +2987,21 @@ impl SheetApp {
                 });
 
                 ui.horizontal(|ui| {
-                    ui.label("标记");
+                    ui.label(pick("标记", "Marker"));
                     let mut mk = s.marker;
                     if ui_kit::combo_box(
                         ui,
                         "studio_ser_marker",
                         &mut mk,
                         &[
-                            (MarkerStyle::Auto, "自动"),
-                            (MarkerStyle::None, "无"),
-                            (MarkerStyle::Circle, "圆形"),
-                            (MarkerStyle::Square, "方形"),
-                            (MarkerStyle::Diamond, "菱形"),
-                            (MarkerStyle::Triangle, "三角"),
+                            (MarkerStyle::Auto, pick("自动", "Auto")),
+                            (MarkerStyle::None, pick("无", "None")),
+                            (MarkerStyle::Circle, pick("圆形", "Circle")),
+                            (MarkerStyle::Square, pick("方形", "Square")),
+                            (MarkerStyle::Diamond, pick("菱形", "Diamond")),
+                            (MarkerStyle::Triangle, pick("三角", "Triangle")),
                         ],
-                        74.0,
+                        if en { 82.0_f32 } else { 74.0_f32 },
                     ) {
                         self.mutate_chart_at(ci, "修改数据标记", |ch| {
                             if let Some(t) = ch.series.get_mut(si) {
@@ -2641,19 +3011,19 @@ impl SheetApp {
                             false
                         });
                     }
-                    ui.label("线型");
+                    ui.label(pick("线型", "Dash"));
                     let mut ds = s.dash;
                     if ui_kit::combo_box(
                         ui,
                         "studio_ser_dash",
                         &mut ds,
                         &[
-                            (LineDash::Solid, "实线"),
-                            (LineDash::Dash, "虚线"),
-                            (LineDash::Dot, "点线"),
-                            (LineDash::DashDot, "点划线"),
+                            (LineDash::Solid, pick("实线", "Solid")),
+                            (LineDash::Dash, pick("虚线", "Dash")),
+                            (LineDash::Dot, pick("点线", "Dot")),
+                            (LineDash::DashDot, pick("点划线", "Dash-Dot")),
                         ],
-                        76.0,
+                        if en { 86.0_f32 } else { 76.0_f32 },
                     ) {
                         self.mutate_chart_at(ci, "修改线型", |ch| {
                             if let Some(t) = ch.series.get_mut(si) {
@@ -2666,7 +3036,7 @@ impl SheetApp {
                 });
 
                 let mut lw = if s.line_width > 0.0 { s.line_width } else { 2.2 };
-                let rlw = ui.add(egui::Slider::new(&mut lw, 1.0..=5.0).text("线宽 pt"));
+                let rlw = ui.add(egui::Slider::new(&mut lw, 1.0..=5.0).text(pick("线宽 pt", "Width pt")));
                 if rlw.changed() {
                     self.live_edit_chart(ci, "调整系列线宽", |ch| {
                         if let Some(t) = ch.series.get_mut(si) {
@@ -2687,7 +3057,7 @@ impl SheetApp {
                     .num_columns(2)
                     .spacing([6.0, 3.0])
                     .show(ui, |ui| {
-                        ui.label("名称引用");
+                        ui.label(pick("名称引用", "Name Ref"));
                         let r1 = ui.add(egui::TextEdit::singleline(&mut nref).desired_width(172.0));
                         if r1.changed() {
                             self.live_edit_chart(ci, "修改系列引用", |ch| {
@@ -2701,7 +3071,7 @@ impl SheetApp {
                         }
                         ui.end_row();
 
-                        ui.label("分类引用");
+                        ui.label(pick("分类引用", "Category Ref"));
                         let r2 = ui.add(egui::TextEdit::singleline(&mut cref).desired_width(172.0));
                         if r2.changed() {
                             self.live_edit_chart(ci, "修改系列引用", |ch| {
@@ -2715,7 +3085,7 @@ impl SheetApp {
                         }
                         ui.end_row();
 
-                        ui.label("数值引用");
+                        ui.label(pick("数值引用", "Values Ref"));
                         let r3 = ui.add(egui::TextEdit::singleline(&mut vref).desired_width(172.0));
                         if r3.changed() {
                             self.live_edit_chart(ci, "修改系列引用", |ch| {
@@ -2730,7 +3100,7 @@ impl SheetApp {
                         ui.end_row();
 
                         if snap.kind == ChartKind::Bubble {
-                            ui.label("气泡大小");
+                            ui.label(pick("气泡大小", "Bubble Size"));
                             let r4 = ui.add(egui::TextEdit::singleline(&mut zref).desired_width(172.0));
                             if r4.changed() {
                                 self.live_edit_chart(ci, "修改气泡引用", |ch| {
@@ -2745,7 +3115,7 @@ impl SheetApp {
                             ui.end_row();
                         }
                     });
-                if ui.small_button("按引用立即重读数据").clicked() {
+                if ui.small_button(pick("按引用立即重读数据", "Reload Data from References")).clicked() {
                     *trigger_refresh_refs = true;
                 }
             });
@@ -2754,9 +3124,9 @@ impl SheetApp {
     fn draw_studio_tab_axes(&mut self, ui: &mut egui::Ui, ci: usize, snap: &Chart) {
         ui.horizontal(|ui| {
             for (tab, lbl) in [
-                (ChartAxisTab::YPrimary, "主 Y 轴"),
-                (ChartAxisTab::YSecondary, "次 Y 轴"),
-                (ChartAxisTab::X, "X 分类/值轴"),
+                (ChartAxisTab::YPrimary, pick("主 Y 轴", "Primary Y")),
+                (ChartAxisTab::YSecondary, pick("次 Y 轴", "Secondary Y")),
+                (ChartAxisTab::X, pick("X 分类/值轴", "X Axis")),
             ] {
                 if ui
                     .selectable_label(self.chart_studio.axis_tab == tab, lbl)
@@ -2789,11 +3159,11 @@ impl SheetApp {
         };
 
         let mut title = ax.title.clone();
-        ui.label("坐标轴标题");
+        ui.label(pick("坐标轴标题", "Axis Title"));
         let rt = ui.add(
             egui::TextEdit::singleline(&mut title)
                 .desired_width(ui.available_width())
-                .hint_text("可选轴标题"),
+                .hint_text(pick("可选轴标题", "Optional axis title")),
         );
         if rt.changed() {
             let mut next = ax.clone();
@@ -2806,7 +3176,7 @@ impl SheetApp {
 
         ui.add_space(6.0);
         let mut hidden = ax.hidden;
-        if ui.checkbox(&mut hidden, "隐藏该坐标轴").changed() {
+        if ui.checkbox(&mut hidden, pick("隐藏该坐标轴", "Hide axis")).changed() {
             let mut next = ax.clone();
             next.hidden = hidden;
             self.mutate_chart_at(ci, "切换坐标轴显示", |ch| {
@@ -2815,7 +3185,7 @@ impl SheetApp {
             });
         }
         let mut maj = ax.show_major_grid;
-        if ui.checkbox(&mut maj, "显示主网格线").changed() {
+        if ui.checkbox(&mut maj, pick("显示主网格线", "Show major gridlines")).changed() {
             let mut next = ax.clone();
             next.show_major_grid = maj;
             self.mutate_chart_at(ci, "切换主网格线", |ch| {
@@ -2824,7 +3194,7 @@ impl SheetApp {
             });
         }
         let mut min_g = ax.show_minor_grid;
-        if ui.checkbox(&mut min_g, "显示次网格线").changed() {
+        if ui.checkbox(&mut min_g, pick("显示次网格线", "Show minor gridlines")).changed() {
             let mut next = ax.clone();
             next.show_minor_grid = min_g;
             self.mutate_chart_at(ci, "切换次网格线", |ch| {
@@ -2833,7 +3203,7 @@ impl SheetApp {
             });
         }
         let mut rev = ax.reverse;
-        if ui.checkbox(&mut rev, "逆序刻度（反转方向）").changed() {
+        if ui.checkbox(&mut rev, pick("逆序刻度（反转方向）", "Values in reverse order")).changed() {
             let mut next = ax.clone();
             next.reverse = rev;
             self.mutate_chart_at(ci, "切换坐标轴逆序", |ch| {
@@ -2842,7 +3212,7 @@ impl SheetApp {
             });
         }
         let mut is_log = ax.log_base.is_some();
-        if ui.checkbox(&mut is_log, "对数刻度（Base 10）").changed() {
+        if ui.checkbox(&mut is_log, pick("对数刻度（Base 10）", "Logarithmic scale (Base 10)")).changed() {
             let mut next = ax.clone();
             next.log_base = is_log.then_some(10.0);
             self.mutate_chart_at(ci, "切换对数刻度", |ch| {
@@ -2854,9 +3224,9 @@ impl SheetApp {
         ui.add_space(6.0);
         ui.separator();
         ui.add_space(6.0);
-        ui.label(egui::RichText::new("刻度范围与步长").strong().size(12.0));
+        ui.label(egui::RichText::new(pick("刻度范围与步长", "Bounds & Units")).strong().size(12.0));
         let mut auto_bounds = ax.min.is_none() && ax.max.is_none();
-        if ui.checkbox(&mut auto_bounds, "自动计算最小/最大值").changed() {
+        if ui.checkbox(&mut auto_bounds, pick("自动计算最小/最大值", "Auto min / max bounds")).changed() {
             self.chart_studio.axis_bounds_warn = false;
             let mut next = ax.clone();
             if auto_bounds {
@@ -2877,9 +3247,9 @@ impl SheetApp {
             let mut hi = ax.max.unwrap_or(100.0);
             let step_min = ax.major_unit.filter(|u| *u > 0.0).unwrap_or(1.0).min(1.0);
             ui.horizontal(|ui| {
-                ui.label("下限");
+                ui.label(pick("下限", "Min"));
                 let c1 = ui_kit::spin(ui, &mut lo, -1e12, 1e12, 1.0, 82.0);
-                ui.label("上限");
+                ui.label(pick("上限", "Max"));
                 let c2 = ui_kit::spin(ui, &mut hi, -1e12, 1e12, 1.0, 82.0);
                 if c1 || c2 {
                     if lo >= hi {
@@ -2900,15 +3270,18 @@ impl SheetApp {
             });
             if lo >= hi || self.chart_studio.axis_bounds_warn {
                 ui.label(
-                    egui::RichText::new("下限须小于上限，已自动保持有效范围")
-                        .size(11.0)
-                        .color(pal.err_fg),
+                    egui::RichText::new(pick(
+                        "下限须小于上限，已自动保持有效范围",
+                        "Min must be less than Max; valid range restored",
+                    ))
+                    .size(11.0)
+                    .color(pal.err_fg),
                 );
             }
         }
         let mut auto_step = ax.major_unit.is_none();
         ui.horizontal(|ui| {
-            if ui.checkbox(&mut auto_step, "自动步长").changed() {
+            if ui.checkbox(&mut auto_step, pick("自动步长", "Auto major unit")).changed() {
                 let mut next = ax.clone();
                 next.major_unit = if auto_step { None } else { Some(20.0) };
                 self.mutate_chart_at(ci, "切换坐标轴步长", |ch| {
@@ -2929,10 +3302,10 @@ impl SheetApp {
         ui.add_space(6.0);
         ui.separator();
         ui.add_space(6.0);
-        ui.label(egui::RichText::new("数字格式").strong().size(12.0));
+        ui.label(egui::RichText::new(pick("数字格式", "Number Format")).strong().size(12.0));
         ui.horizontal_wrapped(|ui| {
             for &(lbl, code) in AXIS_NUM_FMT_PRESETS {
-                if ui.selectable_label(ax.num_fmt == code, lbl).clicked() {
+                if ui.selectable_label(ax.num_fmt == code, axis_num_fmt_label(lbl)).clicked() {
                     let mut next = ax.clone();
                     next.num_fmt = code.to_string();
                     self.mutate_chart_at(ci, "修改坐标轴格式", |ch| {
@@ -2946,7 +3319,7 @@ impl SheetApp {
         let rf = ui.add(
             egui::TextEdit::singleline(&mut fmt)
                 .desired_width(ui.available_width())
-                .hint_text("自定义数字格式，如 ¥#,##0.0"),
+                .hint_text(pick("自定义数字格式，如 ¥#,##0.0", "Custom format code, e.g. $#,##0.0")),
         );
         if rf.changed() {
             let mut next = ax.clone();
@@ -2960,14 +3333,18 @@ impl SheetApp {
 
     fn draw_studio_tab_labels(&mut self, ui: &mut egui::Ui, ci: usize, snap: &Chart) {
         let pal = crate::theme::palette();
-        ui.label(egui::RichText::new("图例设置").strong().size(12.0));
+        let en = is_en();
+        ui.label(egui::RichText::new(pick("图例设置", "Legend")).strong().size(12.0));
         ui.label(
-            egui::RichText::new("提示：画布上单击图例项可显隐该系列，双击可单独聚焦")
-                .size(11.0)
-                .color(pal.text_weak),
+            egui::RichText::new(pick(
+                "提示：画布上单击图例项可显隐该系列，双击可单独聚焦",
+                "Tip: Click a legend item to toggle visibility, or double-click to isolate.",
+            ))
+            .size(11.0)
+            .color(pal.text_weak),
         );
         let mut show_leg = snap.legend;
-        if ui.checkbox(&mut show_leg, "显示图例").changed() {
+        if ui.checkbox(&mut show_leg, pick("显示图例", "Show Legend")).changed() {
             self.mutate_chart_at(ci, "切换图例显示", |ch| {
                 ch.legend = show_leg;
                 if show_leg && ch.legend_pos.is_empty() {
@@ -2978,7 +3355,12 @@ impl SheetApp {
         }
         if show_leg {
             ui.horizontal(|ui| {
-                for (code, lbl) in [("t", "顶部"), ("b", "底部"), ("l", "左侧"), ("r", "右侧")] {
+                for (code, lbl) in [
+                    ("t", pick("顶部", "Top")),
+                    ("b", pick("底部", "Bottom")),
+                    ("l", pick("左侧", "Left")),
+                    ("r", pick("右侧", "Right")),
+                ] {
                     if ui.selectable_label(snap.legend_pos == code, lbl).clicked() {
                         self.mutate_chart_at(ci, "修改图例位置", |ch| {
                             ch.legend_pos = code.to_string();
@@ -2993,44 +3375,50 @@ impl SheetApp {
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(6.0);
-        ui.label(egui::RichText::new("数据标签").strong().size(12.0));
+        ui.label(egui::RichText::new(pick("数据标签", "Data Labels")).strong().size(12.0));
         let mut show_val = snap.show_labels;
-        if ui.checkbox(&mut show_val, "显示数值标签").changed() {
+        if ui.checkbox(&mut show_val, pick("显示数值标签", "Value")).changed() {
             self.mutate_chart_at(ci, "切换数值标签", |ch| {
                 ch.show_labels = show_val;
                 true
             });
         }
         let mut show_cat = snap.label_opts.show_cat;
-        if ui.checkbox(&mut show_cat, "显示类别名称").changed() {
+        if ui.checkbox(&mut show_cat, pick("显示类别名称", "Category Name")).changed() {
             self.mutate_chart_at(ci, "切换类别标签", |ch| {
                 ch.label_opts.show_cat = show_cat;
                 true
             });
         }
         let mut show_ser = snap.label_opts.show_ser;
-        if ui.checkbox(&mut show_ser, "显示系列名称").changed() {
+        if ui.checkbox(&mut show_ser, pick("显示系列名称", "Series Name")).changed() {
             self.mutate_chart_at(ci, "切换系列标签", |ch| {
                 ch.label_opts.show_ser = show_ser;
                 true
             });
         }
         let mut show_pct = snap.label_opts.show_pct;
-        if ui.checkbox(&mut show_pct, "显示占比百分比（饼/环/漏斗/树图）").changed() {
+        if ui
+            .checkbox(
+                &mut show_pct,
+                pick("显示占比百分比（饼/环/漏斗/树图）", "Percentage (Pie / Doughnut / Funnel / Treemap)"),
+            )
+            .changed()
+        {
             self.mutate_chart_at(ci, "切换百分比标签", |ch| {
                 ch.label_opts.show_pct = show_pct;
                 true
             });
         }
         let mut leader = snap.label_opts.leader_lines;
-        if ui.checkbox(&mut leader, "显示防撞引导线").changed() {
+        if ui.checkbox(&mut leader, pick("显示防撞引导线", "Show leader lines")).changed() {
             self.mutate_chart_at(ci, "切换标签引导线", |ch| {
                 ch.label_opts.leader_lines = leader;
                 true
             });
         }
         ui.horizontal(|ui| {
-            ui.label("标签位置");
+            ui.label(pick("标签位置", "Label Position"));
             let mut lp = match snap.label_opts.position.as_str() {
                 "outEnd" => "outEnd",
                 "ctr" => "ctr",
@@ -3043,13 +3431,13 @@ impl SheetApp {
                 "studio_lbl_pos",
                 &mut lp,
                 &[
-                    ("", "自动"),
-                    ("outEnd", "外侧顶端"),
-                    ("ctr", "居中"),
-                    ("inEnd", "内侧顶端"),
-                    ("inBase", "内侧底端"),
+                    ("", pick("自动", "Auto")),
+                    ("outEnd", pick("外侧顶端", "Outside End")),
+                    ("ctr", pick("居中", "Center")),
+                    ("inEnd", pick("内侧顶端", "Inside End")),
+                    ("inBase", pick("内侧底端", "Inside Base")),
                 ],
-                120.0,
+                if en { 132.0_f32 } else { 120.0_f32 },
             ) {
                 self.mutate_chart_at(ci, "修改标签位置", |ch| {
                     ch.label_opts.position = lp.to_string();
@@ -3068,24 +3456,48 @@ impl SheetApp {
         trigger_duplicate: &mut bool,
         trigger_delete: &mut bool,
     ) {
+        let en = is_en();
+        if en && self.chart_studio.new_ref_label == "目标线" {
+            self.chart_studio.new_ref_label = "Target".into();
+        } else if !en && self.chart_studio.new_ref_label == "Target" {
+            self.chart_studio.new_ref_label = "目标线".into();
+        }
         // 1. 智能商业洞察开关（超越 Excel）
-        ui.label(egui::RichText::new("智能洞察标注").strong().size(12.0));
+        ui.label(egui::RichText::new(pick("智能洞察标注", "Smart Insights")).strong().size(12.0));
         let mut hi_ext = snap.analytics.highlight_extrema;
-        if ui.checkbox(&mut hi_ext, "自动高亮极值点 (Max / Min)").changed() {
+        if ui
+            .checkbox(
+                &mut hi_ext,
+                pick("自动高亮极值点 (Max / Min)", "Highlight extrema (Max / Min)"),
+            )
+            .changed()
+        {
             self.mutate_chart_at(ci, "切换极值高亮", |ch| {
                 ch.analytics.highlight_extrema = hi_ext;
                 true
             });
         }
         let mut growth = snap.analytics.show_growth_badge;
-        if ui.checkbox(&mut growth, "右上角首末增幅徽章 (▲/▼%)").changed() {
+        if ui
+            .checkbox(
+                &mut growth,
+                pick("右上角首末增幅徽章 (▲/▼%)", "Growth badge (▲/▼%)"),
+            )
+            .changed()
+        {
             self.mutate_chart_at(ci, "切换增幅徽章", |ch| {
                 ch.analytics.show_growth_badge = growth;
                 true
             });
         }
         let mut sum_bar = snap.analytics.show_summary_bar;
-        if ui.checkbox(&mut sum_bar, "底部实时统计摘要条").changed() {
+        if ui
+            .checkbox(
+                &mut sum_bar,
+                pick("底部实时统计摘要条", "Live summary bar"),
+            )
+            .changed()
+        {
             self.mutate_chart_at(ci, "切换统计摘要条", |ch| {
                 ch.analytics.show_summary_bar = sum_bar;
                 true
@@ -3095,7 +3507,13 @@ impl SheetApp {
         // 直方图专属设置
         if snap.kind == ChartKind::Histogram {
             let mut pareto = snap.analytics.show_pareto_line;
-            if ui.checkbox(&mut pareto, "叠加帕累托累积百分比折线").changed() {
+            if ui
+                .checkbox(
+                    &mut pareto,
+                    pick("叠加帕累托累积百分比折线", "Overlay Pareto cumulative line"),
+                )
+                .changed()
+            {
                 self.mutate_chart_at(ci, "切换帕累托线", |ch| {
                     ch.analytics.show_pareto_line = pareto;
                     true
@@ -3103,7 +3521,7 @@ impl SheetApp {
             }
             ui.horizontal(|ui| {
                 let mut auto_bins = snap.analytics.hist_bins.is_none();
-                if ui.checkbox(&mut auto_bins, "自动分箱").changed() {
+                if ui.checkbox(&mut auto_bins, pick("自动分箱", "Auto bins")).changed() {
                     self.mutate_chart_at(ci, "切换直方图分箱", |ch| {
                         ch.analytics.hist_bins = if auto_bins { None } else { Some(8) };
                         true
@@ -3125,7 +3543,13 @@ impl SheetApp {
             && let Some(s0) = snap.series.first()
         {
             ui.add_space(4.0);
-            ui.label(egui::RichText::new("瀑布图小计/总计柱（点击切换）").size(11.0));
+            ui.label(
+                egui::RichText::new(pick(
+                    "瀑布图小计/总计柱（点击切换）",
+                    "Waterfall Subtotal / Total Bars (click to toggle)",
+                ))
+                .size(11.0),
+            );
             ui.horizontal_wrapped(|ui| {
                 for i in 0..s0.vals.len().min(20) {
                     let lbl = s0
@@ -3155,13 +3579,17 @@ impl SheetApp {
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(6.0);
-        ui.label(egui::RichText::new("趋势线与数学回归").strong().size(12.0));
+        ui.label(egui::RichText::new(pick("趋势线与数学回归", "Trendlines & Regression")).strong().size(12.0));
         if !snap.series.is_empty() {
             let si = self.chart_studio.selected_series.min(snap.series.len() - 1);
             ui.horizontal(|ui| {
-                ui.label("目标系列");
+                ui.label(pick("目标系列", "Target Series"));
                 let cur_ser_lbl = if snap.series[si].name.is_empty() {
-                    format!("系列 {}", si + 1)
+                    if en {
+                        format!("Series {}", si + 1)
+                    } else {
+                        format!("系列 {}", si + 1)
+                    }
                 } else {
                     snap.series[si].name.clone()
                 };
@@ -3169,7 +3597,11 @@ impl SheetApp {
                 ui_kit::combo_box_custom(ui, "studio_tl_ser", &cur_ser_lbl, 132.0, |ui, close| {
                     for (i, s) in snap.series.iter().enumerate() {
                         let lbl = if s.name.is_empty() {
-                            format!("系列 {}", i + 1)
+                            if en {
+                                format!("Series {}", i + 1)
+                            } else {
+                                format!("系列 {}", i + 1)
+                            }
                         } else {
                             s.name.clone()
                         };
@@ -3190,14 +3622,14 @@ impl SheetApp {
                     "studio_tl_kind",
                     &mut tl_k,
                     &[
-                        (0usize, "线性 OLS"),
-                        (1, "多项式回归"),
-                        (2, "指数拟合"),
-                        (3, "对数拟合"),
-                        (4, "幂函数"),
-                        (5, "移动平均"),
+                        (0usize, pick("线性 OLS", "Linear")),
+                        (1, pick("多项式回归", "Polynomial")),
+                        (2, pick("指数拟合", "Exponential")),
+                        (3, pick("对数拟合", "Logarithmic")),
+                        (4, pick("幂函数", "Power")),
+                        (5, pick("移动平均", "Moving Average")),
                     ],
-                    110.0,
+                    if en { 126.0_f32 } else { 110.0_f32 },
                 ) {
                     self.chart_studio.new_tl_kind = tl_k;
                 }
@@ -3206,15 +3638,15 @@ impl SheetApp {
                     if ui_kit::spin(ui, &mut ord, 2.0, 4.0, 1.0, 44.0) {
                         self.chart_studio.new_tl_poly_order = ord.round() as u8;
                     }
-                    ui.label("阶");
+                    ui.label(pick("阶", "Ord"));
                 } else if self.chart_studio.new_tl_kind == 5 {
                     let mut per = self.chart_studio.new_tl_ma_period as f64;
                     if ui_kit::spin(ui, &mut per, 2.0, 12.0, 1.0, 44.0) {
                         self.chart_studio.new_tl_ma_period = per.round() as u8;
                     }
-                    ui.label("期");
+                    ui.label(pick("期", "Per"));
                 }
-                if ui.small_button("+ 添加").clicked() {
+                if ui.small_button(pick("+ 添加", "+ Add")).clicked() {
                     let kind = match self.chart_studio.new_tl_kind {
                         1 => TrendlineKind::Polynomial(self.chart_studio.new_tl_poly_order),
                         2 => TrendlineKind::Exponential,
@@ -3254,12 +3686,12 @@ impl SheetApp {
                 }
             });
             ui.horizontal(|ui| {
-                ui.label("前推预测期");
+                ui.label(pick("前推预测期", "Forecast Fwd"));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.chart_studio.new_tl_forward)
                         .desired_width(40.0),
                 );
-                ui.label("后推");
+                ui.label(pick("后推", "Bwd"));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.chart_studio.new_tl_backward)
                         .desired_width(40.0),
@@ -3269,9 +3701,9 @@ impl SheetApp {
             // 已添加趋势线列表
             for (ti, tl) in snap.series[si].trendlines.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(tl.kind.label()).size(11.0));
+                    ui.label(egui::RichText::new(trendline_kind_label(tl.kind)).size(11.0));
                     let mut eq = tl.show_equation;
-                    if ui.checkbox(&mut eq, "公式").changed() {
+                    if ui.checkbox(&mut eq, pick("公式", "Equation")).changed() {
                         self.mutate_chart_at(ci, "切换趋势线公式", |ch| {
                             if let Some(t) = ch.series.get_mut(si).and_then(|s| s.trendlines.get_mut(ti))
                             {
@@ -3292,7 +3724,7 @@ impl SheetApp {
                             false
                         });
                     }
-                    if ui.small_button("删除").clicked() {
+                    if ui.small_button(pick("删除", "Delete")).clicked() {
                         self.mutate_chart_at(ci, "删除趋势线", |ch| {
                             if let Some(s) = ch.series.get_mut(si)
                                 && ti < s.trendlines.len()
@@ -3310,10 +3742,10 @@ impl SheetApp {
             ui.add_space(6.0);
             ui.separator();
             ui.add_space(6.0);
-            ui.label(egui::RichText::new("误差线（当前系列）").strong().size(12.0));
+            ui.label(egui::RichText::new(pick("误差线（当前系列）", "Error Bars (Current Series)")).strong().size(12.0));
             let has_eb = snap.series[si].error_bars.is_some();
             let mut eb_on = has_eb;
-            if ui.checkbox(&mut eb_on, "启用误差线").changed() {
+            if ui.checkbox(&mut eb_on, pick("启用误差线", "Enable Error Bars")).changed() {
                 self.mutate_chart_at(ci, "切换误差线", |ch| {
                     if let Some(s) = ch.series.get_mut(si) {
                         s.error_bars = if eb_on {
@@ -3343,12 +3775,12 @@ impl SheetApp {
                         "studio_eb_kind",
                         &mut eb_tag,
                         &[
-                            (0u8, "百分比"),
-                            (1, "固定值"),
-                            (2, "标准差"),
-                            (3, "标准误"),
+                            (0u8, pick("百分比", "Percentage")),
+                            (1, pick("固定值", "Fixed Value")),
+                            (2, pick("标准差", "Std Dev")),
+                            (3, pick("标准误", "Std Error")),
                         ],
-                        86.0,
+                        if en { 104.0_f32 } else { 86.0_f32 },
                     ) {
                         let new_kind = match eb_tag {
                             0 => ErrorBarKind::Percent(10.0),
@@ -3367,9 +3799,9 @@ impl SheetApp {
                         });
                     }
                     for (d, dlbl) in [
-                        (ErrorBarDir::Both, "双向"),
-                        (ErrorBarDir::Plus, "正向"),
-                        (ErrorBarDir::Minus, "负向"),
+                        (ErrorBarDir::Both, pick("双向", "Both")),
+                        (ErrorBarDir::Plus, pick("正向", "Plus")),
+                        (ErrorBarDir::Minus, pick("负向", "Minus")),
                     ] {
                         if ui.selectable_label(eb.dir == d, dlbl).clicked() {
                             self.mutate_chart_at(ci, "修改误差线方向", |ch| {
@@ -3387,7 +3819,7 @@ impl SheetApp {
                 match eb.kind {
                     ErrorBarKind::Percent(mut pct) => {
                         ui.horizontal(|ui| {
-                            ui.label("百分比");
+                            ui.label(pick("百分比", "Percent"));
                             if ui_kit::spin(ui, &mut pct, 0.5, 200.0, 1.0, 82.0) {
                                 self.live_edit_chart(ci, "调整误差线数值", |ch| {
                                     if let Some(e) =
@@ -3402,7 +3834,7 @@ impl SheetApp {
                     }
                     ErrorBarKind::Fixed(mut val) => {
                         ui.horizontal(|ui| {
-                            ui.label("固定值");
+                            ui.label(pick("固定值", "Value"));
                             if ui_kit::spin(ui, &mut val, 0.0, 1e12, 1.0, 96.0) {
                                 self.live_edit_chart(ci, "调整误差线数值", |ch| {
                                     if let Some(e) =
@@ -3416,7 +3848,7 @@ impl SheetApp {
                     }
                     ErrorBarKind::StdDev(mut mult) => {
                         ui.horizontal(|ui| {
-                            ui.label("倍数");
+                            ui.label(pick("倍数", "Multiple"));
                             if ui_kit::spin(ui, &mut mult, 0.1, 10.0, 0.5, 82.0) {
                                 self.live_edit_chart(ci, "调整误差线数值", |ch| {
                                     if let Some(e) =
@@ -3438,13 +3870,13 @@ impl SheetApp {
         ui.add_space(6.0);
         ui.separator();
         ui.add_space(6.0);
-        ui.label(egui::RichText::new("参考线与目标警示带").strong().size(12.0));
+        ui.label(egui::RichText::new(pick("参考线与目标警示带", "Reference Lines & Target Bands")).strong().size(12.0));
         ui.horizontal_wrapped(|ui| {
             for (lbl, mode, col) in [
-                ("+ 均值线", RefLineMode::Mean, [220, 76, 62]),
-                ("+ 中位数", RefLineMode::Median, [14, 165, 233]),
-                ("+ ±1σ 波动带", RefLineMode::StdDevBand, [59, 130, 246]),
-                ("+ 最大值线", RefLineMode::Max, [16, 185, 129]),
+                (pick("+ 均值线", "+ Mean"), RefLineMode::Mean, [220, 76, 62]),
+                (pick("+ 中位数", "+ Median"), RefLineMode::Median, [14, 165, 233]),
+                (pick("+ ±1σ 波动带", "+ ±1σ Band"), RefLineMode::StdDevBand, [59, 130, 246]),
+                (pick("+ 最大值线", "+ Max"), RefLineMode::Max, [16, 185, 129]),
             ] {
                 if ui.small_button(lbl).clicked() {
                     let clean_lbl = lbl.trim_start_matches("+ ").to_string();
@@ -3465,15 +3897,15 @@ impl SheetApp {
             ui.add(
                 egui::TextEdit::singleline(&mut self.chart_studio.new_ref_label)
                     .desired_width(68.0)
-                    .hint_text("名称"),
+                    .hint_text(pick("名称", "Label")),
             );
             ui.add(
                 egui::TextEdit::singleline(&mut self.chart_studio.new_ref_val)
                     .desired_width(58.0)
-                    .hint_text("目标值"),
+                    .hint_text(pick("目标值", "Value")),
             );
             ui.color_edit_button_srgb(&mut self.chart_studio.new_ref_color);
-            if ui.small_button("+ 常量线").clicked()
+            if ui.small_button(pick("+ 常量线", "+ Constant")).clicked()
                 && let Ok(v) = self.chart_studio.new_ref_val.trim().parse::<f64>()
                 && v.is_finite()
             {
@@ -3492,7 +3924,7 @@ impl SheetApp {
             }
         });
         ui.horizontal(|ui| {
-            ui.label("区间");
+            ui.label(pick("区间", "Range"));
             ui.add(
                 egui::TextEdit::singleline(&mut self.chart_studio.new_ref_low).desired_width(48.0),
             );
@@ -3500,14 +3932,14 @@ impl SheetApp {
             ui.add(
                 egui::TextEdit::singleline(&mut self.chart_studio.new_ref_high).desired_width(48.0),
             );
-            if ui.small_button("+ 警示带").clicked()
+            if ui.small_button(pick("+ 警示带", "+ Band")).clicked()
                 && let (Ok(lo), Ok(hi)) = (
                     self.chart_studio.new_ref_low.trim().parse::<f64>(),
                     self.chart_studio.new_ref_high.trim().parse::<f64>(),
                 )
             {
                 let lbl = if self.chart_studio.new_ref_label.is_empty() {
-                    "目标带".into()
+                    pick("目标带", "Target Band").into()
                 } else {
                     self.chart_studio.new_ref_label.clone()
                 };
@@ -3532,10 +3964,11 @@ impl SheetApp {
                 let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                 ui.painter().circle_filled(dot_r.center(), 4.0, rgb(rl.color));
                 ui.label(
-                    egui::RichText::new(format!("{} ({})", rl.label, rl.mode.label())).size(11.0),
+                    egui::RichText::new(format!("{} ({})", rl.label, ref_line_mode_label(&rl.mode)))
+                        .size(11.0),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("删除").clicked() {
+                    if ui.small_button(pick("删除", "Delete")).clicked() {
                         self.mutate_chart_at(ci, "删除参考线", |ch| {
                             if ri < ch.ref_lines.len() {
                                 ch.ref_lines.remove(ri);
@@ -3552,15 +3985,15 @@ impl SheetApp {
         ui.add_space(10.0);
         ui.separator();
         ui.add_space(6.0);
-        ui.label(egui::RichText::new("导出与管理").strong().size(12.0));
+        ui.label(egui::RichText::new(pick("导出与管理", "Export & Manage")).strong().size(12.0));
         ui.horizontal_wrapped(|ui| {
-            if ui_kit::primary_button(ui, "导出高清 SVG…").clicked() {
+            if ui_kit::primary_button(ui, pick("导出高清 SVG…", "Export SVG…")).clicked() {
                 *trigger_export_svg = true;
             }
-            if ui_kit::secondary_button(ui, "复制图表").clicked() {
+            if ui_kit::secondary_button(ui, pick("复制图表", "Duplicate Chart")).clicked() {
                 *trigger_duplicate = true;
             }
-            if ui_kit::secondary_button(ui, "删除图表").clicked() {
+            if ui_kit::secondary_button(ui, pick("删除图表", "Delete Chart")).clicked() {
                 *trigger_delete = true;
             }
         });
@@ -3573,10 +4006,15 @@ impl SheetApp {
         let Some((ci, mut title, mut subtitle)) = self.chart_studio.inline_title_modal.take() else {
             return;
         };
+        let en = is_en();
         let mut open = true;
         let mut save = false;
         let mut cancel = false;
-        ui_kit::window(ctx, "编辑图表标题", 360.0)
+        ui_kit::window(
+            ctx,
+            pick("编辑图表标题", "Edit Chart Title"),
+            if en { 380.0_f32 } else { 360.0_f32 },
+        )
             .collapsible(false)
             .open(&mut open)
             .show(ctx, |ui| {
@@ -3584,7 +4022,7 @@ impl SheetApp {
                     .num_columns(2)
                     .spacing([8.0, 6.0])
                     .show(ui, |ui| {
-                        ui.label("主标题");
+                        ui.label(pick("主标题", "Chart Title"));
                         let r1 = ui.add(
                             egui::TextEdit::singleline(&mut title).desired_width(240.0),
                         );
@@ -3592,7 +4030,7 @@ impl SheetApp {
                             save = true;
                         }
                         ui.end_row();
-                        ui.label("副标题");
+                        ui.label(pick("副标题", "Subtitle"));
                         let r2 = ui.add(
                             egui::TextEdit::singleline(&mut subtitle).desired_width(240.0),
                         );
@@ -3602,7 +4040,7 @@ impl SheetApp {
                         ui.end_row();
                     });
                 let (ok_clicked, cancel_clicked) =
-                    ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                    ui_kit::footer_ok_cancel(ui, pick("确定", "OK"), true, pick("取消", "Cancel"));
                 if ok_clicked {
                     save = true;
                 }
@@ -3628,6 +4066,7 @@ impl SheetApp {
         if !self.dialogs.collab_chart_app.chart_mgr {
             return;
         }
+        let en = is_en();
         let mut open = true;
         let mut del: Option<usize> = None;
         let mut dup: Option<usize> = None;
@@ -3635,15 +4074,20 @@ impl SheetApp {
         let mut open_studio: Option<usize> = None;
         let mut retype: Option<(usize, ChartKind)> = None;
         let charts = self.wb.sheet(self.sheet_idx).charts.clone();
-        ui_kit::window(ctx, "图表管理", 560.0)
+        let mgr_w = if en { 640.0_f32 } else { 560.0_f32 };
+        ui_kit::window(ctx, pick("图表管理", "Chart Manager"), mgr_w)
             .collapsible(false)
-            .default_width(560.0)
+            .default_width(mgr_w)
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(format!("当前工作表共有 {} 张图表", charts.len()));
+                    ui.label(if en {
+                        format!("{} chart(s) on this worksheet", charts.len())
+                    } else {
+                        format!("当前工作表共有 {} 张图表", charts.len())
+                    });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui_kit::primary_button(ui, "+ 新建智能图表").clicked() {
+                        if ui_kit::primary_button(ui, pick("+ 新建智能图表", "+ Smart Chart")).clicked() {
                             self.open_chart_create_wizard(None);
                         }
                     });
@@ -3651,7 +4095,10 @@ impl SheetApp {
                 ui.separator();
                 if charts.is_empty() {
                     ui.add_space(8.0);
-                    ui.label("这张表还没有图表，点击右上角「+ 新建智能图表」即可基于当前选区快速生成。");
+                    ui.label(pick(
+                        "这张表还没有图表，点击右上角「+ 新建智能图表」即可基于当前选区快速生成。",
+                        "No charts on this worksheet yet. Click \"+ Smart Chart\" above to create one from your selection.",
+                    ));
                 }
                 let pal = crate::theme::palette();
                 egui::ScrollArea::vertical()
@@ -3662,7 +4109,7 @@ impl SheetApp {
                         for (i, ch) in charts.iter().enumerate() {
                             ui.horizontal(|ui| {
                                 let title = if ch.title.is_empty() {
-                                    ch.kind.label()
+                                    chart_kind_label(ch.kind)
                                 } else {
                                     ch.title.as_str()
                                 };
@@ -3670,43 +4117,54 @@ impl SheetApp {
                                     egui::RichText::new(format!("{}. {title}", i + 1)).strong(),
                                 );
                                 ui.label(
-                                    egui::RichText::new(format!(
-                                        "{}系列 · {}-{}",
-                                        ch.series.len(),
-                                        cell_name(ch.anchor.0, ch.anchor.1),
-                                        cell_name(ch.anchor.2, ch.anchor.3)
-                                    ))
+                                    egui::RichText::new(if en {
+                                        format!(
+                                            "{} series · {}-{}",
+                                            ch.series.len(),
+                                            cell_name(ch.anchor.0, ch.anchor.1),
+                                            cell_name(ch.anchor.2, ch.anchor.3)
+                                        )
+                                    } else {
+                                        format!(
+                                            "{}系列 · {}-{}",
+                                            ch.series.len(),
+                                            cell_name(ch.anchor.0, ch.anchor.1),
+                                            cell_name(ch.anchor.2, ch.anchor.3)
+                                        )
+                                    })
                                     .size(11.0)
                                     .color(pal.text_weak),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui.small_button("删除").clicked() {
+                                        if ui.small_button(pick("删除", "Delete")).clicked() {
                                             del = Some(i);
                                         }
                                         if !matches!(ch.kind, ChartKind::Unknown) && !ch.is_chartex {
-                                            if ui.small_button("复制").clicked() {
+                                            if ui.small_button(pick("复制", "Duplicate")).clicked() {
                                                 dup = Some(i);
                                             }
                                             if ui.small_button("SVG").clicked() {
                                                 svg = Some(i);
                                             }
-                                            if ui.small_button("设计器").clicked() {
+                                            if ui.small_button(pick("设计器", "Design")).clicked() {
                                                 open_studio = Some(i);
                                             }
+                                            let combo_w = if en { 146.0_f32 } else { 116.0_f32 };
+                                            let opt_w = if en { 138.0_f32 } else { 108.0_f32 };
                                             ui_kit::combo_box_custom(
                                                 ui,
                                                 ("mgr_ret", i),
-                                                ch.kind.label(),
-                                                116.0,
+                                                chart_kind_label(ch.kind),
+                                                combo_w,
                                                 |ui, close| {
                                                     for &k in ChartKind::all_creatable() {
                                                         if ui_kit::combo_option_row(
                                                             ui,
-                                                            k.label(),
+                                                            chart_kind_label(k),
                                                             ch.kind == k,
-                                                            108.0,
+                                                            opt_w,
                                                         )
                                                         .clicked()
                                                         {
@@ -3717,15 +4175,18 @@ impl SheetApp {
                                                 },
                                             );
                                         } else if ch.is_chartex {
-                                            if ui.small_button("复制为可编辑").clicked() {
+                                            if ui
+                                                .small_button(pick("复制为可编辑", "Duplicate Editable"))
+                                                .clicked()
+                                            {
                                                 dup = Some(i);
                                             }
                                             if ui.small_button("SVG").clicked() {
                                                 svg = Some(i);
                                             }
-                                            ui.label("只读扩展图");
+                                            ui.label(pick("只读扩展图", "Read-only ChartEx"));
                                         } else {
-                                            ui.label("保留原图");
+                                            ui.label(pick("保留原图", "Preserved"));
                                         }
                                     },
                                 );
@@ -3739,7 +4200,11 @@ impl SheetApp {
                 true
             })
         {
-            self.status = format!("已切换为{}", k.label());
+            self.status = if en {
+                format!("Changed chart type to {}", chart_kind_label(k))
+            } else {
+                format!("已切换为{}", k.label())
+            };
         }
         if let Some(i) = open_studio {
             self.interaction.chart_sel = Some(i);

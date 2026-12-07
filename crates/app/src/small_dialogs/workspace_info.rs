@@ -37,6 +37,7 @@ pub(crate) fn draw_undo_history_popup(
         *popup = None;
         return None;
     }
+    let en = crate::i18n::is_en();
     let mut pick: Option<usize> = None;
     let mut hover_idx: Option<usize> = None;
     let area = egui::Area::new(egui::Id::new("qat_undo_history"))
@@ -44,7 +45,7 @@ pub(crate) fn draw_undo_history_popup(
         .fixed_pos(pos)
         .show(ctx, |ui| {
             ui_kit::popup_frame(ui.style()).show(ui, |ui| {
-                ui.set_width(210.0);
+                ui.set_width(if en { 230.0_f32 } else { 210.0_f32 });
                 let pal = theme::palette();
                 let cur_hover: Option<usize> =
                     ui.data(|d| d.get_temp(egui::Id::new("undo_hist_hover")));
@@ -67,7 +68,7 @@ pub(crate) fn draw_undo_history_popup(
                             ui.painter().text(
                                 egui::pos2(r.left() + 8.0, r.center().y),
                                 Align2::LEFT_CENTER,
-                                lbl,
+                                crate::i18n::tr_dyn(lbl),
                                 FontId::proportional(11.0),
                                 pal.text,
                             );
@@ -79,9 +80,16 @@ pub(crate) fn draw_undo_history_popup(
                 ui.data_mut(|d| d.insert_temp(egui::Id::new("undo_hist_hover"), hover_idx));
                 ui.separator();
                 let n = hover_idx.map(|h| h + 1).unwrap_or(1);
-                let verb = if is_undo { "撤销" } else { "重做" };
+                let summary = if en {
+                    let verb = if is_undo { "Undo" } else { "Redo" };
+                    let unit = if n == 1 { "Action" } else { "Actions" };
+                    format!("{verb} {n} {unit}")
+                } else {
+                    let verb = if is_undo { "撤销" } else { "重做" };
+                    format!("{verb} {n} 项操作")
+                };
                 ui.label(
-                    egui::RichText::new(format!("{verb} {n} 项操作"))
+                    egui::RichText::new(summary)
                         .size(11.0)
                         .color(theme::palette().text_weak),
                 );
@@ -119,9 +127,10 @@ pub(crate) struct DisplayNameCtx<'a> {
 /// 名字同时用于协作光标、编辑占用卡、修订记录和本机 UI；改名后立即广播给
 /// 在线参与者，下一次启动从 ui.ini 恢复。空名字不覆盖当前值。
 pub(crate) fn apply_display_name(ctx: &mut DisplayNameCtx<'_>, raw: &str) -> bool {
+    let en = crate::i18n::is_en();
     let name = clean_user_name(raw);
     if name.is_empty() {
-        *ctx.profile_msg = "显示名称不能为空".into();
+        *ctx.profile_msg = crate::i18n::pick("显示名称不能为空", "Display name cannot be empty").into();
         return false;
     }
     if name == *ctx.my_name {
@@ -131,7 +140,7 @@ pub(crate) fn apply_display_name(ctx: &mut DisplayNameCtx<'_>, raw: &str) -> boo
             ctx.prefs.save();
         }
         ctx.profile_msg.clear();
-        *ctx.status = "显示名称未改变".into();
+        *ctx.status = crate::i18n::pick("显示名称未改变", "Display name unchanged").into();
         return true;
     }
     *ctx.my_name = name.clone();
@@ -179,7 +188,11 @@ pub(crate) fn apply_display_name(ctx: &mut DisplayNameCtx<'_>, raw: &str) -> boo
         }
     }
     ctx.profile_msg.clear();
-    *ctx.status = format!("显示名称已改为「{name}」");
+    *ctx.status = if en {
+        format!("Display name changed to \"{name}\"")
+    } else {
+        format!("显示名称已改为「{name}」")
+    };
     true
 }
 
@@ -197,6 +210,8 @@ pub(crate) fn account_window(
     if !*profile_open {
         return None;
     }
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let mut open = true;
     let mut save = false;
     let mut about = false;
@@ -206,7 +221,7 @@ pub(crate) fn account_window(
         .unwrap_or('U')
         .to_uppercase()
         .to_string();
-    ui_kit::window(ctx, "账户与本机身份", 440.0)
+    ui_kit::window(ctx, tr("账户与本机身份", "Account & Display Name"), 440.0)
         .open(&mut open)
         .show(ctx, |ui| {
             let pal = theme::palette();
@@ -249,11 +264,15 @@ pub(crate) fn account_window(
                 ui.painter(),
                 egui::pos2(lbl_r.left(), lbl_r.center().y),
                 egui::Align2::LEFT_CENTER,
-                "显示名称",
+                tr("显示名称", "Display Name"),
                 12.0,
                 pal.text,
             );
-            let resp = ui_kit::text_input(ui, profile_draft, "输入显示名称");
+            let resp = ui_kit::text_input(
+                ui,
+                profile_draft,
+                tr("输入显示名称", "Enter display name"),
+            );
             ui_kit::autofocus(ui, &resp);
             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 save = true;
@@ -267,7 +286,11 @@ pub(crate) fn account_window(
             ui_kit::footer_split(
                 ui,
                 |ui| {
-                    let ab_txt = format!("关于 {} {}", update::APP_NAME, about_version_pill_text());
+                    let ab_txt = if en {
+                        format!("About {} {}", update::APP_NAME, about_version_pill_text())
+                    } else {
+                        format!("关于 {} {}", update::APP_NAME, about_version_pill_text())
+                    };
                     let ab_font = ui_kit::medium_in(ui.ctx(), 12.0);
                     let tw = ui
                         .painter()
@@ -300,10 +323,10 @@ pub(crate) fn account_window(
                 },
                 |ui| {
                     // right_to_left: 先放「取消」（最右），再放「保存」（位于其左侧）=> [保存] [取消]
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
+                    if ui_kit::secondary_button(ui, tr("取消", "Cancel")).clicked() {
                         open = false;
                     }
-                    if ui_kit::primary_button(ui, "保存").clicked() {
+                    if ui_kit::primary_button(ui, tr("保存", "Save")).clicked() {
                         save = true;
                     }
                 },
@@ -381,8 +404,10 @@ pub(crate) fn draw_status_history_popup(
     if !*open {
         return None;
     }
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let screen = ctx.screen_rect();
-    let popup_w = 396.0_f32.min((screen.width() - 16.0).max(240.0));
+    let popup_w = (if en { 420.0_f32 } else { 396.0_f32 }).min((screen.width() - 16.0).max(240.0));
     let est_h = if entries.is_empty() {
         104.0
     } else {
@@ -406,15 +431,19 @@ pub(crate) fn draw_status_history_popup(
                 let pal = theme::palette();
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("消息历史")
+                        egui::RichText::new(tr("消息历史", "Message History"))
                             .font(ui_kit::medium_in(ctx, 13.0))
                             .color(pal.text),
                     );
                     if !entries.is_empty() {
                         ui.label(
-                            egui::RichText::new(format!("（最近 {} 条）", entries.len()))
-                                .size(11.0)
-                                .color(pal.text_weak),
+                            egui::RichText::new(if en {
+                                format!("(Last {})", entries.len())
+                            } else {
+                                format!("（最近 {} 条）", entries.len())
+                            })
+                            .size(11.0)
+                            .color(pal.text_weak),
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -425,7 +454,7 @@ pub(crate) fn draw_status_history_popup(
                                 )
                                 .frame(false),
                             )
-                            .on_hover_text("关闭")
+                            .on_hover_text(tr("关闭", "Close"))
                             .clicked()
                         {
                             close_now = true;
@@ -434,11 +463,13 @@ pub(crate) fn draw_status_history_popup(
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        egui::RichText::new("清空").size(11.0).color(pal.text_weak),
+                                        egui::RichText::new(tr("清空", "Clear"))
+                                            .size(11.0)
+                                            .color(pal.text_weak),
                                     )
                                     .frame(false),
                                 )
-                                .on_hover_text("清空全部历史消息")
+                                .on_hover_text(tr("清空全部历史消息", "Clear all message history"))
                                 .clicked()
                             {
                                 action = Some(StatusHistoryPopupAction::Clear);
@@ -446,11 +477,16 @@ pub(crate) fn draw_status_history_popup(
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        egui::RichText::new("复制全部").size(11.0).color(pal.info_fg),
+                                        egui::RichText::new(tr("复制全部", "Copy All"))
+                                            .size(11.0)
+                                            .color(pal.info_fg),
                                     )
                                     .frame(false),
                                 )
-                                .on_hover_text("复制所有历史消息到剪贴板")
+                                .on_hover_text(tr(
+                                    "复制所有历史消息到剪贴板",
+                                    "Copy all messages to clipboard",
+                                ))
                                 .clicked()
                             {
                                 action = Some(StatusHistoryPopupAction::CopyAll);
@@ -463,7 +499,7 @@ pub(crate) fn draw_status_history_popup(
                     ui.add_space(10.0);
                     ui.centered_and_justified(|ui| {
                         ui.label(
-                            egui::RichText::new("暂无状态消息记录")
+                            egui::RichText::new(tr("暂无状态消息记录", "No status messages yet"))
                                 .size(12.0)
                                 .color(pal.text_weak),
                         );
@@ -502,8 +538,17 @@ pub(crate) fn draw_status_history_popup(
                                                 Sense::hover(),
                                             );
                                             draw_status_level_icon(ui.painter(), ir, entry.level, fg);
+                                            let level_lbl = if en {
+                                                match entry.level {
+                                                    StatusLevel::Info => "Info",
+                                                    StatusLevel::Warn => "Warning",
+                                                    StatusLevel::Error => "Error",
+                                                }
+                                            } else {
+                                                entry.level.label()
+                                            };
                                             ui.label(
-                                                egui::RichText::new(entry.level.label())
+                                                egui::RichText::new(level_lbl)
                                                     .font(ui_kit::medium_in(ctx, 11.0))
                                                     .color(fg),
                                             );
@@ -521,9 +566,11 @@ pub(crate) fn draw_status_history_popup(
                                                         .push_id(copy_id, |ui| {
                                                             ui.add(
                                                                 egui::Button::new(
-                                                                    egui::RichText::new("复制")
-                                                                        .size(11.0)
-                                                                        .color(pal.info_fg),
+                                                                    egui::RichText::new(tr(
+                                                                        "复制", "Copy",
+                                                                    ))
+                                                                    .size(11.0)
+                                                                    .color(pal.info_fg),
                                                                 )
                                                                 .frame(false),
                                                             )
@@ -595,18 +642,26 @@ pub(crate) fn merge_confirm_window(
     anchor_display: &str,
     loss: usize,
 ) -> Option<MergeConfirmChoice> {
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let mut open = true;
     let mut choice: Option<MergeConfirmChoice> = None;
     let across = kind == crate::MergeKind::Across;
     let join_only = kind == crate::MergeKind::JoinText;
     let title = if join_only {
-        "确认拼接显示文本"
+        tr("确认拼接显示文本", "Confirm Join Displayed Text")
     } else if across {
-        "确认跨越合并"
+        tr("确认跨越合并", "Confirm Merge Across")
     } else {
-        "确认合并单元格"
+        tr("确认合并单元格", "Confirm Merge Cells")
     };
-    let width = if across { 440.0 } else { 476.0 };
+    let width = if across {
+        if en { 460.0_f32 } else { 440.0_f32 }
+    } else if en {
+        520.0_f32
+    } else {
+        476.0_f32
+    };
     ui_kit::window(ctx, title, width)
         .open(&mut open)
         .show(ctx, |ui| {
@@ -623,10 +678,26 @@ pub(crate) fn merge_confirm_window(
                         ui_icons::draw_warn_vector(ui.painter(), ir, pal.warn_fg);
                         ui.vertical(|ui| {
                             let lead = if join_only {
-                                "所有单元格的显示文本将以空格分隔，合并到左上角。".to_string()
+                                tr(
+                                    "所有单元格的显示文本将以空格分隔，合并到左上角。",
+                                    "Displayed text from all cells will be joined with spaces into the upper-left cell.",
+                                )
+                                .to_string()
                             } else if across {
+                                if en {
+                                    let cells = if loss == 1 { "cell" } else { "cells" };
+                                    format!(
+                                        "Merge Across keeps only the leftmost cell in each row. Values in {loss} other non-empty {cells} will be cleared."
+                                    )
+                                } else {
+                                    format!(
+                                        "跨越合并每行仅保留最左侧单元格的内容，其余 {loss} 个非空单元格的内容将被清除。"
+                                    )
+                                }
+                            } else if en {
+                                let cells = if loss == 1 { "cell" } else { "cells" };
                                 format!(
-                                    "跨越合并每行仅保留最左侧单元格的内容，其余 {loss} 个非空单元格的内容将被清除。"
+                                    "Merging cells keeps only the upper-left value and discards values in {loss} other non-empty {cells}."
                                 )
                             } else {
                                 format!(
@@ -654,9 +725,19 @@ pub(crate) fn merge_confirm_window(
                     ui.set_width(ui.available_width());
                     let shown = super::elide_middle(anchor_display, 36);
                     let keep_lbl = if join_only {
-                        format!("当前左上角显示：「{shown}」")
+                        if en {
+                            format!("Current upper-left display: \"{shown}\"")
+                        } else {
+                            format!("当前左上角显示：「{shown}」")
+                        }
                     } else if across {
-                        format!("首行最左侧保留内容：「{shown}」")
+                        if en {
+                            format!("Leftmost value kept in first row: \"{shown}\"")
+                        } else {
+                            format!("首行最左侧保留内容：「{shown}」")
+                        }
+                    } else if en {
+                        format!("Upper-left value to keep: \"{shown}\"")
                     } else {
                         format!("将保留的左上角内容：「{shown}」")
                     };
@@ -668,37 +749,64 @@ pub(crate) fn merge_confirm_window(
                     ui.add_space(3.0);
                     ui.label(
                         egui::RichText::new(if join_only {
-                            format!("左上角以外参与拼接的非空单元格共 {loss} 个")
+                            if en {
+                                let cells = if loss == 1 { "cell" } else { "cells" };
+                                format!("{loss} additional non-empty {cells} will be joined")
+                            } else {
+                                format!("左上角以外参与拼接的非空单元格共 {loss} 个")
+                            }
+                        } else if en {
+                            let cells = if loss == 1 { "cell" } else { "cells" };
+                            format!("Non-empty {cells} to be cleared: {loss}")
                         } else {
                             format!("将被清除的非空单元格：{loss} 个")
                         })
-                            .size(12.0)
-                            .color(pal.warn_fg),
+                        .size(12.0)
+                        .color(pal.warn_fg),
                     );
                 });
             ui.add_space(6.0);
             if !across {
-                ui.label(egui::RichText::new(
-                    "拼接只保留当前显示的文本和精度。公式将不再计算，数值和带格式的文本也会转为静态文本。"
-                ).color(pal.warn_fg));
+                ui.label(
+                    egui::RichText::new(tr(
+                        "拼接只保留当前显示的文本和精度。公式将不再计算，数值和带格式的文本也会转为静态文本。",
+                        "Joining preserves only the currently displayed text and precision. Formulas will no longer calculate, and numbers or formatted values become static text.",
+                    ))
+                    .color(pal.warn_fg),
+                );
             }
             ui.label(
-                egui::RichText::new("批注保留在原单元格。合并后可使用 Ctrl+Z 撤销。")
-                    .size(11.0)
-                    .color(pal.text_weak),
+                egui::RichText::new(tr(
+                    "批注保留在原单元格。合并后可使用 Ctrl+Z 撤销。",
+                    "Comments remain in their original cells. Press Ctrl+Z to undo after merging.",
+                ))
+                .size(11.0)
+                .color(pal.text_weak),
             );
             if ui.input(|i| i.key_pressed(Key::Escape)) {
                 choice = Some(MergeConfirmChoice::Cancel);
             }
             ui_kit::footer(ui, |ui| {
                 // right_to_left：最右「取消」，左侧「拼接显示文本并合并」，最左「确认合并（清除其余内容）」
-                if ui_kit::secondary_button(ui, "取消").clicked() {
+                if ui_kit::secondary_button(ui, tr("取消", "Cancel")).clicked() {
                     choice = Some(MergeConfirmChoice::Cancel);
                 }
-                if !across && ui_kit::secondary_button(ui, "拼接显示文本并合并").clicked() {
+                if !across
+                    && ui_kit::secondary_button(
+                        ui,
+                        tr("拼接显示文本并合并", "Join Text & Merge"),
+                    )
+                    .clicked()
+                {
                     choice = Some(MergeConfirmChoice::JoinText);
                 }
-                if !join_only && ui_kit::primary_button(ui, "确认合并（清除其余内容）").clicked() {
+                if !join_only
+                    && ui_kit::primary_button(
+                        ui,
+                        tr("确认合并（清除其余内容）", "Merge (Discard Others)"),
+                    )
+                    .clicked()
+                {
                     choice = Some(MergeConfirmChoice::ConfirmDiscard);
                 }
             });
@@ -721,9 +829,15 @@ pub(crate) fn delete_sheet_confirm_window(
     ctx: &egui::Context,
     dlg: &DeleteSheetConfirm,
 ) -> Option<DeleteSheetConfirmChoice> {
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let mut open = true;
     let mut choice: Option<DeleteSheetConfirmChoice> = None;
-    let title = format!("确认删除工作表「{}」？", dlg.sheet_name);
+    let title = if en {
+        format!("Delete Sheet \"{}\"?", dlg.sheet_name)
+    } else {
+        format!("确认删除工作表「{}」？", dlg.sheet_name)
+    };
     ui_kit::window(ctx, &title, 436.0)
         .open(&mut open)
         .show(ctx, |ui| {
@@ -741,23 +855,68 @@ pub(crate) fn delete_sheet_confirm_window(
                         ui.vertical(|ui| {
                             ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new(format!(
-                                        "确认删除工作表「{}」？",
-                                        dlg.sheet_name
-                                    ))
+                                    egui::RichText::new(if en {
+                                        format!("Delete worksheet \"{}\"?", dlg.sheet_name)
+                                    } else {
+                                        format!("确认删除工作表「{}」？", dlg.sheet_name)
+                                    })
                                     .font(ui_kit::medium_in(ctx, 13.0))
                                     .color(pal.text),
                                 )
                                 .wrap(),
                             );
-                            let summary = dlg.content_summary();
+                            let summary = if en {
+                                let mut parts = Vec::new();
+                                if dlg.has_cells {
+                                    parts.push("cell data".to_string());
+                                }
+                                if dlg.chart_count > 0 {
+                                    let u = if dlg.chart_count == 1 { "chart" } else { "charts" };
+                                    parts.push(format!("{} {u}", dlg.chart_count));
+                                }
+                                if dlg.pivot_count > 0 {
+                                    let u = if dlg.pivot_count == 1 {
+                                        "PivotTable"
+                                    } else {
+                                        "PivotTables"
+                                    };
+                                    parts.push(format!("{} {u}", dlg.pivot_count));
+                                }
+                                if dlg.comment_count > 0 {
+                                    let u = if dlg.comment_count == 1 {
+                                        "comment"
+                                    } else {
+                                        "comments"
+                                    };
+                                    parts.push(format!("{} {u}", dlg.comment_count));
+                                }
+                                if dlg.image_count > 0 {
+                                    let u = if dlg.image_count == 1 { "image" } else { "images" };
+                                    parts.push(format!("{} {u}", dlg.image_count));
+                                }
+                                if dlg.textbox_count > 0 {
+                                    let u = if dlg.textbox_count == 1 {
+                                        "text box"
+                                    } else {
+                                        "text boxes"
+                                    };
+                                    parts.push(format!("{} {u}", dlg.textbox_count));
+                                }
+                                parts.join(", ")
+                            } else {
+                                dlg.content_summary()
+                            };
                             if !summary.is_empty() {
                                 ui.add_space(3.0);
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(format!("该工作表包含：{summary}。"))
-                                            .size(12.0)
-                                            .color(pal.err_fg),
+                                        egui::RichText::new(if en {
+                                            format!("This sheet contains: {summary}.")
+                                        } else {
+                                            format!("该工作表包含：{summary}。")
+                                        })
+                                        .size(12.0)
+                                        .color(pal.err_fg),
                                     )
                                     .wrap(),
                                 );
@@ -768,9 +927,10 @@ pub(crate) fn delete_sheet_confirm_window(
             ui.add_space(8.0);
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new(
+                    egui::RichText::new(tr(
                         "删除后引用此工作表的公式将显示 #REF!。单机模式下支持按 Ctrl+Z 撤销恢复。",
-                    )
+                        "Formulas referencing this sheet will show #REF!. Press Ctrl+Z to undo in single-user mode.",
+                    ))
                     .size(12.0)
                     .color(pal.text_weak),
                 )
@@ -780,7 +940,7 @@ pub(crate) fn delete_sheet_confirm_window(
                 choice = Some(DeleteSheetConfirmChoice::Cancel);
             }
             ui_kit::footer(ui, |ui| {
-                if ui_kit::secondary_button(ui, "取消").clicked() {
+                if ui_kit::secondary_button(ui, tr("取消", "Cancel")).clicked() {
                     choice = Some(DeleteSheetConfirmChoice::Cancel);
                 }
                 let del_resp = ui
@@ -801,12 +961,12 @@ pub(crate) fn delete_sheet_confirm_window(
                         w.active.bg_stroke = Stroke::NONE;
                         ui.add(
                             egui::Button::new(
-                                egui::RichText::new("确认删除")
+                                egui::RichText::new(tr("确认删除", "Delete Sheet"))
                                     .font(ui_kit::medium_in(ctx, 12.0))
                                     .color(pal.on_err()),
                             )
                             .corner_radius(6.0)
-                            .min_size(Vec2::new(92.0, 32.0)),
+                            .min_size(Vec2::new(if en { 104.0_f32 } else { 92.0_f32 }, 32.0)),
                         )
                     })
                     .inner;
@@ -839,17 +999,19 @@ pub(crate) fn name_onboarding_window(
     current_default: &str,
     dlg: &mut NameOnboardingDialog,
 ) -> Option<NameOnboardingChoice> {
+    let tr = crate::i18n::pick;
     let mut open = true;
     let mut choice: Option<NameOnboardingChoice> = None;
-    ui_kit::window(ctx, "设置协作显示名", 436.0)
+    ui_kit::window(ctx, tr("设置协作显示名", "Set Display Name"), 436.0)
         .open(&mut open)
         .show(ctx, |ui| {
             let pal = theme::palette();
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new(
+                    egui::RichText::new(tr(
                         "在协作会话与单元格批注中，同事会看到你的显示名。建议设为真实姓名或常用昵称，随时可在右上角账户或共享面板修改。",
-                    )
+                        "Colleagues will see your display name in live collaboration and cell comments. Use your real name or preferred nickname — you can change it anytime from Account or Share.",
+                    ))
                     .size(12.0)
                     .color(pal.text_weak),
                 )
@@ -865,7 +1027,7 @@ pub(crate) fn name_onboarding_window(
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new("当前默认名：")
+                            egui::RichText::new(tr("当前默认名：", "Current default:"))
                                 .size(12.0)
                                 .color(pal.text_weak),
                         );
@@ -880,12 +1042,19 @@ pub(crate) fn name_onboarding_window(
                 });
             ui.add_space(8.0);
             ui.label(
-                egui::RichText::new("你的显示名")
+                egui::RichText::new(tr("你的显示名", "Your Display Name"))
                     .font(ui_kit::medium_in(ctx, 12.0))
                     .color(pal.text),
             );
             ui.add_space(3.0);
-            let resp = ui_kit::text_input(ui, &mut dlg.draft, "输入姓名或昵称（例如：王敏、李明）");
+            let resp = ui_kit::text_input(
+                ui,
+                &mut dlg.draft,
+                tr(
+                    "输入姓名或昵称（例如：王敏、李明）",
+                    "Enter your name or nickname (e.g., Alex, Jordan)",
+                ),
+            );
             ui_kit::autofocus(ui, &resp);
             if resp.changed() {
                 dlg.error.clear();
@@ -901,10 +1070,10 @@ pub(crate) fn name_onboarding_window(
                 choice = Some(NameOnboardingChoice::Cancel);
             }
             ui_kit::footer(ui, |ui| {
-                if ui_kit::secondary_button(ui, "暂用默认名").clicked() {
+                if ui_kit::secondary_button(ui, tr("暂用默认名", "Use Default")).clicked() {
                     choice = Some(NameOnboardingChoice::UseDefault);
                 }
-                if ui_kit::primary_button(ui, "保存并继续").clicked() {
+                if ui_kit::primary_button(ui, tr("保存并继续", "Save & Continue")).clicked() {
                     choice = Some(NameOnboardingChoice::SaveAndContinue(dlg.draft.clone()));
                 }
             });
@@ -938,10 +1107,17 @@ pub(crate) fn about_window_with_rollback(
     if !*about_open {
         return false;
     }
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let mut open = true;
     let mut close = false;
     let mut trigger_rollback = false;
-    ui_kit::window(ctx, &format!("关于 {}", update::APP_NAME), 536.0)
+    let title = if en {
+        format!("About {}", update::APP_NAME)
+    } else {
+        format!("关于 {}", update::APP_NAME)
+    };
+    ui_kit::window(ctx, &title, if en { 560.0_f32 } else { 536.0_f32 })
         .open(&mut open)
         .show(ctx, |ui| {
             let pal = theme::palette();
@@ -1004,11 +1180,15 @@ pub(crate) fn about_window_with_rollback(
                 pill_font.clone(),
                 pal.info_fg,
             );
-            let subtitle = about_version_detail_text();
+            let subtitle = if en {
+                about_version_detail_text().replace("版本 ", "Version ")
+            } else {
+                about_version_detail_text()
+            };
             {
                 let popup = ui.id().with("about_build_revision");
                 let badge = ui.interact(vpill, popup.with("badge"), Sense::click());
-                ui_kit::a11y_name(&badge, "显示构建信息", true, None);
+                ui_kit::a11y_name(&badge, tr("显示构建信息", "Show build information"), true, None);
                 ui_kit::focus_ring(ui, &badge, vpill, 10.0);
                 if badge.clicked() {
                     ui.memory_mut(|m| m.toggle_popup(popup));
@@ -1050,19 +1230,28 @@ pub(crate) fn about_window_with_rollback(
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "版本回滚备份：v{}（官方签名已校验）",
-                                    prev.version
-                                ))
+                                egui::RichText::new(if en {
+                                    format!(
+                                        "Rollback backup: v{} (verified signature)",
+                                        prev.version
+                                    )
+                                } else {
+                                    format!("版本回滚备份：v{}（官方签名已校验）", prev.version)
+                                })
                                 .size(12.0)
                                 .color(pal.text),
                             );
                             if !*rb.confirm_open {
-                                let btn_label = format!("回滚到上一版本 (v{})", prev.version);
+                                let btn_label = if en {
+                                    format!("Roll Back to Previous Version (v{})", prev.version)
+                                } else {
+                                    format!("回滚到上一版本 (v{})", prev.version)
+                                };
                                 if ui_kit::secondary_button(ui, &btn_label)
-                                    .on_hover_text(
+                                    .on_hover_text(tr(
                                         "若当前版本存在异常，可原子回滚至上一已签名版本并自动重启",
-                                    )
+                                        "If the current version has issues, atomically roll back to the previous signed version and restart",
+                                    ))
                                     .clicked()
                                 {
                                     *rb.confirm_open = true;
@@ -1074,19 +1263,28 @@ pub(crate) fn about_window_with_rollback(
                             ui.add_space(4.0);
                             if rb.can_restart {
                                 ui.label(
-                                    egui::RichText::new(format!(
-                                        "确认回滚到 {} v{} 并立即重启？",
-                                        update::APP_NAME,
-                                        prev.version
-                                    ))
+                                    egui::RichText::new(if en {
+                                        format!(
+                                            "Roll back to {} v{} and restart now?",
+                                            update::APP_NAME,
+                                            prev.version
+                                        )
+                                    } else {
+                                        format!(
+                                            "确认回滚到 {} v{} 并立即重启？",
+                                            update::APP_NAME,
+                                            prev.version
+                                        )
+                                    })
                                     .size(11.5)
                                     .color(pal.warn_fg),
                                 );
                             } else {
                                 ui.label(
-                                    egui::RichText::new(
+                                    egui::RichText::new(tr(
                                         "当前存在未保存修改或进行中的任务，请先保存后再回滚。",
-                                    )
+                                        "There are unsaved changes or active tasks. Please save before rolling back.",
+                                    ))
                                     .size(11.5)
                                     .color(pal.err_fg),
                                 );
@@ -1094,12 +1292,17 @@ pub(crate) fn about_window_with_rollback(
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 ui.add_enabled_ui(rb.can_restart, |ui| {
-                                    if ui_kit::primary_button(ui, "确认回滚并重启").clicked() {
+                                    if ui_kit::primary_button(
+                                        ui,
+                                        tr("确认回滚并重启", "Roll Back & Restart"),
+                                    )
+                                    .clicked()
+                                    {
                                         *rb.confirm_open = false;
                                         trigger_rollback = true;
                                     }
                                 });
-                                if ui_kit::secondary_button(ui, "取消").clicked() {
+                                if ui_kit::secondary_button(ui, tr("取消", "Cancel")).clicked() {
                                     *rb.confirm_open = false;
                                 }
                             });
@@ -1117,20 +1320,20 @@ pub(crate) fn about_window_with_rollback(
                 ui.painter(),
                 egui::pos2(sec_r.left(), sec_r.center().y),
                 egui::Align2::LEFT_CENTER,
-                "常用快捷键",
+                tr("常用快捷键", "Keyboard Shortcuts"),
                 12.0,
                 pal.text,
             );
             ui.add_space(4.0);
             let pairs = [
-                ("保存 / 另存为", "Ctrl+S / F12"),
-                ("复制 / 粘贴", "Ctrl+C / Ctrl+V"),
-                ("撤销 / 重做", "Ctrl+Z / Ctrl+Y"),
-                ("加粗 / 斜体", "Ctrl+B / Ctrl+I"),
-                ("单元格格式", "Ctrl+1"),
-                ("查找与替换", "Ctrl+F"),
-                ("功能区提示", "Alt"),
-                ("视图缩放", "Ctrl+滚轮"),
+                (tr("保存 / 另存为", "Save / Save As"), "Ctrl+S / F12"),
+                (tr("复制 / 粘贴", "Copy / Paste"), "Ctrl+C / Ctrl+V"),
+                (tr("撤销 / 重做", "Undo / Redo"), "Ctrl+Z / Ctrl+Y"),
+                (tr("加粗 / 斜体", "Bold / Italic"), "Ctrl+B / Ctrl+I"),
+                (tr("单元格格式", "Format Cells"), "Ctrl+1"),
+                (tr("查找与替换", "Find & Replace"), "Ctrl+F"),
+                (tr("功能区提示", "Ribbon KeyTips"), "Alt"),
+                (tr("视图缩放", "Zoom"), tr("Ctrl+滚轮", "Ctrl+Wheel")),
             ];
             let cols = if w >= 440.0 { 2 } else { 1 };
             let row_count = pairs.len().div_ceil(cols);
@@ -1217,16 +1420,17 @@ pub(crate) fn about_window_with_rollback(
             }
             ui.add_space(6.0);
             ui.label(
-                egui::RichText::new(
+                egui::RichText::new(tr(
                     "内嵌字体遵循 SIL OFL 1.1；第三方开源组件许可详见随包 THIRD_PARTY_NOTICES.txt。",
-                )
+                    "Embedded fonts are licensed under SIL OFL 1.1. See THIRD_PARTY_NOTICES.txt for third-party open-source notices.",
+                ))
                 .size(11.0)
                 .color(pal.text_weak),
             );
             if ui.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter)) {
                 close = true;
             }
-            if ui_kit::footer_close(ui, "关闭") {
+            if ui_kit::footer_close(ui, tr("关闭", "Close")) {
                 close = true;
             }
         });
@@ -1245,47 +1449,91 @@ pub(crate) fn help_window(ctx: &egui::Context, help_open: &mut bool, about_open:
     if !*help_open {
         return;
     }
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let mut open = true;
     let mut close = false;
     let mut open_about = false;
-    ui_kit::window(ctx, &format!("{} 使用帮助与快捷键", update::APP_NAME), 580.0)
+    let title = if en {
+        format!("{} Help & Keyboard Shortcuts", update::APP_NAME)
+    } else {
+        format!("{} 使用帮助与快捷键", update::APP_NAME)
+    };
+    ui_kit::window(ctx, &title, if en { 620.0_f32 } else { 580.0_f32 })
         .open(&mut open)
         .show(ctx, |ui| {
             let pal = theme::palette();
-            let sections: &[(&str, &[(&str, &str)])] = &[
-                (
-                    "编辑与录入",
-                    &[
-                        ("编辑单元格 / 切换输入与编辑模式", "F2"),
-                        ("新建 / 编辑批注", "Shift+F2"),
-                        ("填满当前所有选中区域", "Ctrl+Enter"),
-                        ("登记旧式数组公式 (CSE)", "Ctrl+Shift+Enter"),
-                        ("单元格内换行", "Alt+Enter"),
-                        ("列出本列已有值", "Alt+↓"),
-                        ("向下 / 向右填充（支持单格）", "Ctrl+D / Ctrl+R"),
-                        ("重复上一步操作", "F4 / Ctrl+Y"),
-                    ],
-                ),
-                (
-                    "格式与行列操作",
-                    &[
-                        ("加粗 / 斜体 / 下划线 / 删除线", "Ctrl+B / I / U / 5"),
-                        ("货币 / 百分比 / 日期 / 常规格式", "Ctrl+Shift+4 / 5 / 3 / ~"),
-                        ("插入 / 删除单元格或行列", "Ctrl+Shift+= / Ctrl+-"),
-                        ("隐藏行 / 隐藏列", "Ctrl+9 / Ctrl+0"),
-                        ("创建组 / 取消组合", "Shift+Alt+→ / ←"),
-                    ],
-                ),
-                (
-                    "公式、定位与协作",
-                    &[
-                        ("定位条件 / 仅选可见单元格", "Ctrl+G (F5) / Alt+;"),
-                        ("跳转到引用单元格 / 被引用单元格", "Ctrl+[ / Ctrl+]"),
-                        ("成组编辑多张工作表", "Ctrl+点击 / Shift+点击表标签"),
-                        ("自动保存与主题设置", "文件 → 选项"),
-                    ],
-                ),
-            ];
+            let sections: &[(&str, &[(&str, &str)])] = if en {
+                &[
+                    (
+                        "Editing & Entry",
+                        &[
+                            ("Edit active cell / toggle Enter and Edit modes", "F2"),
+                            ("New / Edit comment", "Shift+F2"),
+                            ("Fill all selected cells with current entry", "Ctrl+Enter"),
+                            ("Enter legacy array formula (CSE)", "Ctrl+Shift+Enter"),
+                            ("Insert line break in cell", "Alt+Enter"),
+                            ("Pick from drop-down list in column", "Alt+↓"),
+                            ("Fill Down / Fill Right (incl. single cell)", "Ctrl+D / Ctrl+R"),
+                            ("Repeat last action", "F4 / Ctrl+Y"),
+                        ],
+                    ),
+                    (
+                        "Formatting, Rows & Columns",
+                        &[
+                            ("Bold / Italic / Underline / Strikethrough", "Ctrl+B / I / U / 5"),
+                            ("Currency / Percent / Date / General format", "Ctrl+Shift+4 / 5 / 3 / ~"),
+                            ("Insert / Delete cells, rows, or columns", "Ctrl+Shift+= / Ctrl+-"),
+                            ("Hide rows / Hide columns", "Ctrl+9 / Ctrl+0"),
+                            ("Group / Ungroup rows or columns", "Shift+Alt+→ / ←"),
+                        ],
+                    ),
+                    (
+                        "Formulas, Navigation & Collaboration",
+                        &[
+                            ("Go To Special / Select visible cells only", "Ctrl+G (F5) / Alt+;"),
+                            ("Select precedents / Select dependents", "Ctrl+[ / Ctrl+]"),
+                            ("Group multiple worksheets for editing", "Ctrl+Click / Shift+Click tab"),
+                            ("AutoSave & Theme settings", "File → Options"),
+                        ],
+                    ),
+                ]
+            } else {
+                &[
+                    (
+                        "编辑与录入",
+                        &[
+                            ("编辑单元格 / 切换输入与编辑模式", "F2"),
+                            ("新建 / 编辑批注", "Shift+F2"),
+                            ("填满当前所有选中区域", "Ctrl+Enter"),
+                            ("登记旧式数组公式 (CSE)", "Ctrl+Shift+Enter"),
+                            ("单元格内换行", "Alt+Enter"),
+                            ("列出本列已有值", "Alt+↓"),
+                            ("向下 / 向右填充（支持单格）", "Ctrl+D / Ctrl+R"),
+                            ("重复上一步操作", "F4 / Ctrl+Y"),
+                        ],
+                    ),
+                    (
+                        "格式与行列操作",
+                        &[
+                            ("加粗 / 斜体 / 下划线 / 删除线", "Ctrl+B / I / U / 5"),
+                            ("货币 / 百分比 / 日期 / 常规格式", "Ctrl+Shift+4 / 5 / 3 / ~"),
+                            ("插入 / 删除单元格或行列", "Ctrl+Shift+= / Ctrl+-"),
+                            ("隐藏行 / 隐藏列", "Ctrl+9 / Ctrl+0"),
+                            ("创建组 / 取消组合", "Shift+Alt+→ / ←"),
+                        ],
+                    ),
+                    (
+                        "公式、定位与协作",
+                        &[
+                            ("定位条件 / 仅选可见单元格", "Ctrl+G (F5) / Alt+;"),
+                            ("跳转到引用单元格 / 被引用单元格", "Ctrl+[ / Ctrl+]"),
+                            ("成组编辑多张工作表", "Ctrl+点击 / Shift+点击表标签"),
+                            ("自动保存与主题设置", "文件 → 选项"),
+                        ],
+                    ),
+                ]
+            };
             egui::ScrollArea::vertical()
                 .max_height(390.0)
                 .auto_shrink([false, true])
@@ -1344,12 +1592,17 @@ pub(crate) fn help_window(ctx: &egui::Context, help_open: &mut bool, about_open:
             ui_kit::footer_split(
                 ui,
                 |ui| {
-                    if ui_kit::secondary_button(ui, "关于本软件").clicked() {
+                    let about_lbl = if en {
+                        format!("About {}", update::APP_NAME)
+                    } else {
+                        "关于本软件".to_string()
+                    };
+                    if ui_kit::secondary_button(ui, &about_lbl).clicked() {
                         open_about = true;
                     }
                 },
                 |ui| {
-                    if ui_kit::secondary_button(ui, "关闭").clicked() {
+                    if ui_kit::secondary_button(ui, tr("关闭", "Close")).clicked() {
                         close = true;
                     }
                 },
@@ -1466,19 +1719,24 @@ pub(crate) fn draw_compare_pane<H: CompareWindowHost>(
 
 /// 独立窗口里的比较视图。
 pub(crate) fn show_compare_window<H: CompareWindowHost>(host: &mut H, ctx: &egui::Context) {
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let title = {
         let c = host.compare_ctx_mut();
         if c.compare.compare.is_none() || !c.compare.compare_window {
             return;
         }
-        format!(
-            "比较 - {}",
-            c.compare
-                .compare
-                .as_ref()
-                .map(|cmp| cmp.0.title())
-                .unwrap_or_default()
-        )
+        let doc_title = c
+            .compare
+            .compare
+            .as_ref()
+            .map(|cmp| cmp.0.title())
+            .unwrap_or_default();
+        if en {
+            format!("Compare - {doc_title}")
+        } else {
+            format!("比较 - {doc_title}")
+        }
     };
     let vp = egui::ViewportId::from_hash_of("sheet_compare");
     let builder = egui::ViewportBuilder::default()
@@ -1493,7 +1751,7 @@ pub(crate) fn show_compare_window<H: CompareWindowHost>(host: &mut H, ctx: &egui
         egui::TopBottomPanel::top("cmp_bar").show(ctx, |ui| {
             let c = host.compare_ctx_mut();
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("只读视图").small());
+                ui.label(egui::RichText::new(tr("只读视图", "Read-Only View")).small());
                 if c.compare
                     .compare
                     .as_ref()
@@ -1521,7 +1779,10 @@ pub(crate) fn show_compare_window<H: CompareWindowHost>(host: &mut H, ctx: &egui
                     }
                 }
                 let mut sync = c.compare.compare_sync;
-                if ui.checkbox(&mut sync, "同步纵向滚动").changed() {
+                if ui
+                    .checkbox(&mut sync, tr("同步纵向滚动", "Synchronous Vertical Scrolling"))
+                    .changed()
+                {
                     c.compare.compare_sync = sync;
                 }
             });
@@ -1538,7 +1799,7 @@ pub(crate) fn show_compare_window<H: CompareWindowHost>(host: &mut H, ctx: &egui
         c.compare.compare_window = false;
         c.compare.compare = None;
         c.caches.normal_page_breaks.reset_compare_cache();
-        *c.status = "已关闭比较窗口".into();
+        *c.status = tr("已关闭比较窗口", "Compare window closed").into();
     }
 }
 
@@ -1548,9 +1809,14 @@ pub(crate) fn open_compare(
     caches: &mut RenderCacheState,
     status: &mut String,
 ) {
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
     let picked = rfd::FileDialog::new()
-        .add_filter("Excel 文件", &["xlsx", "xlsm", "xls"])
-        .set_title("选择要并排比较的文件")
+        .add_filter(tr("Excel 文件", "Excel Files"), &["xlsx", "xlsm", "xls"])
+        .set_title(tr(
+            "选择要并排比较的文件",
+            "Select File to Compare Side by Side",
+        ))
         .pick_file();
     let Some(path) = picked else { return };
     match sheetcore::xlsx::load(&path) {
@@ -1558,9 +1824,23 @@ pub(crate) fn open_compare(
             let n = wb.sheets.len();
             compare.compare = Some((wb, 0, Vec2::ZERO));
             caches.normal_page_breaks.reset_compare_cache();
-            *status = format!("并排比较：{}（{n} 张表，只读）", path.display());
+            *status = if en {
+                let unit = if n == 1 { "sheet" } else { "sheets" };
+                format!(
+                    "Comparing side by side: {} ({n} {unit}, read-only)",
+                    path.display()
+                )
+            } else {
+                format!("并排比较：{}（{n} 张表，只读）", path.display())
+            };
         }
-        Err(e) => *status = format!("打开失败：{e}"),
+        Err(e) => {
+            *status = if en {
+                format!("Open failed: {e}")
+            } else {
+                format!("打开失败：{e}")
+            };
+        }
     }
 }
 

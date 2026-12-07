@@ -377,11 +377,21 @@ impl SheetApp {
         if d.document != self.doc_uid {
             return;
         }
-        let title = match d.action.as_str() {
-            "MergeTables" => "合并多表",
-            "SplitTable" => "按列拆分",
-            "ReconcileTables" => "两表核对",
-            _ => "批量工作表管理",
+        let en = crate::i18n::is_en();
+        let title = if en {
+            match d.action.as_str() {
+                "MergeTables" => "Merge Worksheets",
+                "SplitTable" => "Split by Column",
+                "ReconcileTables" => "Reconcile Two Sheets",
+                _ => "Batch Worksheet Manager",
+            }
+        } else {
+            match d.action.as_str() {
+                "MergeTables" => "合并多表",
+                "SplitTable" => "按列拆分",
+                "ReconcileTables" => "两表核对",
+                _ => "批量工作表管理",
+            }
         };
         let visible: Vec<_> = self
             .wb
@@ -392,7 +402,7 @@ impl SheetApp {
             .collect();
         let mut open = true;
         let mut apply = false;
-        crate::ui_kit::window(ctx, title, 440.)
+        crate::ui_kit::window(ctx, title, if en { 460.0_f32 } else { 440.0_f32 })
             .open(&mut open)
             .show(ctx, |ui| {
                 if matches!(d.action.as_str(), "MergeTables" | "ManageWorksheets") {
@@ -415,8 +425,15 @@ impl SheetApp {
                         });
                 }
                 if d.action == "MergeTables" {
-                    ui.label("按首行字段名合并数据值，附来源工作簿和表名。");
-                    if ui.button("添加其他工作簿…").clicked() {
+                    ui.label(if en {
+                        "Merge data by header row column names, including source workbook and sheet name."
+                    } else {
+                        "按首行字段名合并数据值，附来源工作簿和表名。"
+                    });
+                    if ui
+                        .button(if en { "Add Workbooks..." } else { "添加其他工作簿…" })
+                        .clicked()
+                    {
                         if let Some(paths) = rfd::FileDialog::new()
                             .add_filter("Excel", &["xlsx", "xlsm", "xls"])
                             .pick_files()
@@ -439,7 +456,7 @@ impl SheetApp {
                                 for (i, p) in d.files.iter().enumerate() {
                                     ui.horizontal(|ui| {
                                         ui.label(p.file_name().unwrap_or_default().to_string_lossy());
-                                        if ui.small_button("移除").clicked() {
+                                        if ui.small_button(if en { "Remove" } else { "移除" }).clicked() {
                                             remove = Some(i)
                                         }
                                     });
@@ -450,17 +467,27 @@ impl SheetApp {
                         d.files.remove(i);
                     }
                 } else if d.action == "ManageWorksheets" {
-                    ui.horizontal(|ui| {
-                        for (i, name) in ["加前缀", "加后缀", "编号命名", "复制工作表"]
-                            .iter()
-                            .enumerate()
-                        {
+                    let modes = if en {
+                        ["Add Prefix", "Add Suffix", "Numbered", "Duplicate Sheets"]
+                    } else {
+                        ["加前缀", "加后缀", "编号命名", "复制工作表"]
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        for (i, name) in modes.iter().enumerate() {
                             ui.radio_value(&mut d.management, i as u8, *name);
                         }
                     });
                     if d.management != 3 {
-                        ui.label("名称");
-                        let resp = crate::ui_kit::text_input(ui, &mut d.prefix, "输入工作表名称前缀/后缀");
+                        ui.label(if en { "Name" } else { "名称" });
+                        let resp = crate::ui_kit::text_input(
+                            ui,
+                            &mut d.prefix,
+                            if en {
+                                "Enter sheet name prefix / suffix"
+                            } else {
+                                "输入工作表名称前缀/后缀"
+                            },
+                        );
                         crate::ui_kit::autofocus(ui, &resp);
                     }
                 } else {
@@ -504,7 +531,11 @@ impl SheetApp {
                                     };
                                     let cur_cap = caption(*col);
                                     ui.horizontal(|ui| {
-                                        ui.label(format!("{label}列"));
+                                        ui.label(if en {
+                                            format!("{label} Column")
+                                        } else {
+                                            format!("{label}列")
+                                        });
                                         let _ = crate::ui_kit::combo_box_custom(
                                             ui,
                                             ("wps_dt_col", label),
@@ -534,7 +565,9 @@ impl SheetApp {
                     select(
                         ui,
                         if d.action == "SplitTable" {
-                            "源表"
+                            if en { "Source Sheet" } else { "源表" }
+                        } else if en {
+                            "Left Sheet"
                         } else {
                             "左表"
                         },
@@ -542,11 +575,40 @@ impl SheetApp {
                         &mut d.key,
                     );
                     if d.action == "ReconcileTables" {
-                        select(ui, "右表", &mut d.right, &mut d.other_key);
+                        select(
+                            ui,
+                            if en { "Right Sheet" } else { "右表" },
+                            &mut d.right,
+                            &mut d.other_key,
+                        );
                     } else {
-                        ui.radio_value(&mut d.split_files, false, "拆分到本工作簿的多个工作表");
-                        ui.radio_value(&mut d.split_files, true, "拆分成多个 XLSX 文件");
-                        if d.split_files && ui.button("选择输出目录…").clicked() {
+                        ui.radio_value(
+                            &mut d.split_files,
+                            false,
+                            if en {
+                                "Split into worksheets in this workbook"
+                            } else {
+                                "拆分到本工作簿的多个工作表"
+                            },
+                        );
+                        ui.radio_value(
+                            &mut d.split_files,
+                            true,
+                            if en {
+                                "Split into separate XLSX files"
+                            } else {
+                                "拆分成多个 XLSX 文件"
+                            },
+                        );
+                        if d.split_files
+                            && ui
+                                .button(if en {
+                                    "Choose Output Folder..."
+                                } else {
+                                    "选择输出目录…"
+                                })
+                                .clicked()
+                        {
                             d.folder = rfd::FileDialog::new().pick_folder();
                         }
                         if let Some(p) = &d.folder {
@@ -557,7 +619,12 @@ impl SheetApp {
                 if !d.error.is_empty() {
                     ui.colored_label(crate::theme::palette().err_fg, &d.error);
                 }
-                let (ok, cancel) = crate::ui_kit::footer_ok_cancel(ui, "执行", true, "取消");
+                let (ok, cancel) = crate::ui_kit::footer_ok_cancel(
+                    ui,
+                    if en { "Run" } else { "执行" },
+                    true,
+                    if en { "Cancel" } else { "取消" },
+                );
                 apply = ok;
                 if cancel {
                     open = false;

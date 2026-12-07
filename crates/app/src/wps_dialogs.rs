@@ -168,19 +168,56 @@ fn fmt_checked_pill(ui: &mut egui::Ui, checked: bool, label: &str, tip: &str) ->
 }
 
 fn format_category_desc(cat: u8) -> &'static str {
+    let tr = crate::i18n::pick;
     match cat {
-        0 => "常规单元格格式不包含任何特定的数字格式，按输入内容原样显示。",
-        1 => "用于一般数字显示，可自定义小数位数、千分位分隔符及负数样式。",
-        2 => "用于表示一般货币数值，支持 160+ 种全球 ISO 4217 币种与负数格式。",
-        3 => "对一列数值的货币符号和小数点自动垂直对齐，适合金额明细与统计报表。",
-        4 => "将日期序列值显示为指定的年、月、日日期文本。",
-        5 => "将小数时间序列值显示为时、分、秒时间文本。",
-        6 => "将单元格数值乘以 100 并附加百分号 (%) 显示。",
-        7 => "将小数按指定分母位数近似显示为分数形式。",
-        8 => "以科学计数指数形式（如 1.23E+05）显示极大或极小数值。",
-        9 => "在文本单元格格式中，数字也将严格作为纯文本原样保存与显示（@）。",
-        10 => "内置中文特色数字格式，支持人民币大写及中文大小写数字。",
-        _ => "按自定义数字格式代码规则分别定制正数、负数、零值与文本的显示方式。",
+        0 => tr(
+            "常规单元格格式不包含任何特定的数字格式，按输入内容原样显示。",
+            "General format cells have no specific number format and display values as entered.",
+        ),
+        1 => tr(
+            "用于一般数字显示，可自定义小数位数、千分位分隔符及负数样式。",
+            "Used for general display of numbers with custom decimals, thousands separator, and negative formats.",
+        ),
+        2 => tr(
+            "用于表示一般货币数值，支持 160+ 种全球 ISO 4217 币种与负数格式。",
+            "Used for general monetary values, supporting 160+ ISO 4217 currencies and negative formats.",
+        ),
+        3 => tr(
+            "对一列数值的货币符号和小数点自动垂直对齐，适合金额明细与统计报表。",
+            "Lines up currency symbols and decimal points in a column for financial statements and reports.",
+        ),
+        4 => tr(
+            "将日期序列值显示为指定的年、月、日日期文本。",
+            "Displays date serial numbers as formatted date text.",
+        ),
+        5 => tr(
+            "将小数时间序列值显示为时、分、秒时间文本。",
+            "Displays time serial numbers as formatted time text.",
+        ),
+        6 => tr(
+            "将单元格数值乘以 100 并附加百分号 (%) 显示。",
+            "Multiplies the cell value by 100 and displays the result with a percent symbol (%).",
+        ),
+        7 => tr(
+            "将小数按指定分母位数近似显示为分数形式。",
+            "Displays decimals as fractions with the selected denominator precision.",
+        ),
+        8 => tr(
+            "以科学计数指数形式（如 1.23E+05）显示极大或极小数值。",
+            "Displays very large or very small numbers in scientific notation (e.g. 1.23E+05).",
+        ),
+        9 => tr(
+            "在文本单元格格式中，数字也将严格作为纯文本原样保存与显示（@）。",
+            "Text format cells treat even numbers strictly as text, displayed exactly as entered (@).",
+        ),
+        10 => tr(
+            "内置中文特色数字格式，支持人民币大写及中文大小写数字。",
+            "Built-in special formats for Chinese financial uppercase RMB and Chinese numerals.",
+        ),
+        _ => tr(
+            "按自定义数字格式代码规则分别定制正数、负数、零值与文本的显示方式。",
+            "Customize positive, negative, zero, and text display using custom number format codes.",
+        ),
     }
 }
 
@@ -219,7 +256,24 @@ pub(crate) fn draw_currency_picker(
         Stroke::new(if was_open || btn_resp.has_focus() { 1.5 } else { 1.0_f32 }, border),
         egui::StrokeKind::Inside,
     );
-    let label_text = cur_spec.short_label(mode);
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
+    let label_text = if en {
+        if cur_spec.is_none() {
+            "None".to_string()
+        } else {
+            match mode {
+                sheetcore::currency::CurrencyDisplayMode::Symbol => {
+                    format!("{}  {} ({})", cur_spec.symbol, cur_spec.en_name, cur_spec.code)
+                }
+                sheetcore::currency::CurrencyDisplayMode::IsoCode => {
+                    format!("{}  {}", cur_spec.code, cur_spec.en_name)
+                }
+            }
+        }
+    } else {
+        cur_spec.short_label(mode)
+    };
     ui.painter()
         .with_clip_rect(Rect::from_min_max(
             egui::pos2(btn_rect.left() + 8.0, btn_rect.top()),
@@ -286,12 +340,20 @@ pub(crate) fn draw_currency_picker(
                             let search_resp = ui.add(
                                 egui::TextEdit::singleline(search)
                                     .desired_width((inner_w - clear_w - 4.0).max(140.0))
-                                    .hint_text("搜索：符号 / ISO代码 / 中文 / 英文（如 港币、HKD、£）"),
+                                    .hint_text(tr(
+                                        "搜索：符号 / ISO代码 / 中文 / 英文（如 港币、HKD、£）",
+                                        "Search symbol, ISO code, or name (e.g. USD, EUR, £)",
+                                    )),
                             );
                             if just_opened {
                                 search_resp.request_focus();
                             }
-                            if !search.is_empty() && ui.small_button("×").on_hover_text("清空搜索").clicked() {
+                            if !search.is_empty()
+                                && ui
+                                    .small_button("×")
+                                    .on_hover_text(tr("清空搜索", "Clear search"))
+                                    .clicked()
+                            {
                                 search.clear();
                                 search_resp.request_focus();
                             }
@@ -300,7 +362,13 @@ pub(crate) fn draw_currency_picker(
                         let hits = sheetcore::currency::search_indices(search);
                         let total_iso = sheetcore::currency::CURRENCIES.len().saturating_sub(1);
                         let sub_hint = if search.trim().is_empty() {
-                            format!("内置 {total_iso} 种全球货币（ISO 4217）· 支持符号与三字码")
+                            if en {
+                                format!("{total_iso} world currencies (ISO 4217) · symbols & codes")
+                            } else {
+                                format!("内置 {total_iso} 种全球货币（ISO 4217）· 支持符号与三字码")
+                            }
+                        } else if en {
+                            format!("{} match(es)", hits.len())
                         } else {
                             format!("匹配 {} 项", hits.len())
                         };
@@ -331,7 +399,7 @@ pub(crate) fn draw_currency_picker(
                                 ui.painter().text(
                                     egui::pos2(r.left() + 8.0, r.center().y),
                                     Align2::LEFT_CENTER,
-                                    "无（不显示货币符号）",
+                                    tr("无（不显示货币符号）", "None (no currency symbol)"),
                                     FontId::proportional(ui_kit::T_BODY),
                                     ink,
                                 );
@@ -352,11 +420,16 @@ pub(crate) fn draw_currency_picker(
                                         FontId::monospace(12.0),
                                         ink,
                                     );
-                                let main_lbl = format!("{} ({})", spec.zh_name, spec.code);
+                                let main_lbl = if en {
+                                    spec.en_name.to_string()
+                                } else {
+                                    format!("{} ({})", spec.zh_name, spec.code)
+                                };
+                                let right_col_w = if en { 48.0 } else { 88.0 };
                                 ui.painter()
                                     .with_clip_rect(Rect::from_min_max(
                                         egui::pos2(r.left() + 58.0, r.top()),
-                                        egui::pos2(r.right() - 88.0, r.bottom()),
+                                        egui::pos2(r.right() - right_col_w, r.bottom()),
                                     ))
                                     .text(
                                         egui::pos2(r.left() + 58.0, r.center().y),
@@ -367,13 +440,13 @@ pub(crate) fn draw_currency_picker(
                                     );
                                 ui.painter()
                                     .with_clip_rect(Rect::from_min_max(
-                                        egui::pos2(r.right() - 86.0, r.top()),
+                                        egui::pos2(r.right() - right_col_w + 2.0, r.top()),
                                         egui::pos2(r.right() - 6.0, r.bottom()),
                                     ))
                                     .text(
                                         egui::pos2(r.right() - 6.0, r.center().y),
                                         Align2::RIGHT_CENTER,
-                                        spec.region_zh,
+                                        if en { spec.code } else { spec.region_zh },
                                         FontId::proportional(ui_kit::T_SMALL),
                                         weak_ink,
                                     );
@@ -397,7 +470,7 @@ pub(crate) fn draw_currency_picker(
                                     }
                                     ui.add_space(2.0);
                                     ui.label(
-                                        egui::RichText::new("常用币种")
+                                        egui::RichText::new(tr("常用币种", "Common Currencies"))
                                             .size(ui_kit::T_SMALL)
                                             .strong()
                                             .color(pal.text_weak),
@@ -410,10 +483,13 @@ pub(crate) fn draw_currency_picker(
                                     ui.add_space(4.0);
                                     ui.separator();
                                     ui.label(
-                                        egui::RichText::new("全部全球币种 (ISO 4217)")
-                                            .size(ui_kit::T_SMALL)
-                                            .strong()
-                                            .color(pal.text_weak),
+                                        egui::RichText::new(tr(
+                                            "全部全球币种 (ISO 4217)",
+                                            "All World Currencies (ISO 4217)",
+                                        ))
+                                        .size(ui_kit::T_SMALL)
+                                        .strong()
+                                        .color(pal.text_weak),
                                     );
                                     for (idx, spec) in sheetcore::currency::CURRENCIES.iter().enumerate().skip(1) {
                                         if !spec.common && draw_row(ui, idx) {
@@ -423,9 +499,12 @@ pub(crate) fn draw_currency_picker(
                                 } else if hits.is_empty() {
                                     ui.add_space(12.0);
                                     ui.label(
-                                        egui::RichText::new("未找到匹配币种，可切换到「自定义」输入任意格式代码")
-                                            .size(ui_kit::T_BODY)
-                                            .color(pal.text_weak),
+                                        egui::RichText::new(tr(
+                                            "未找到匹配币种，可切换到「自定义」输入任意格式代码",
+                                            "No matching currency found. Switch to Custom to enter any format code.",
+                                        ))
+                                        .size(ui_kit::T_BODY)
+                                        .color(pal.text_weak),
                                     );
                                 } else {
                                     for idx in hits {
@@ -493,6 +572,7 @@ impl SheetApp {
         let mut apply_fill_direct = false;
         let mut apply_font_direct = false;
 
+        let tr = crate::i18n::pick;
         let pal = crate::theme::palette();
         let mini_id = egui::Id::new("wps_mini_toolbar");
         let mini_enter = ui_kit::anim_enter(ctx, mini_id.with(session));
@@ -509,7 +589,11 @@ impl SheetApp {
                         // Row 1: 字体(74) + 字号(40) + A+(21) + A-(21) + B(22) + I(22) + U(22) = 222 + 12 = 234
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
-                            let flabel = if cur.font.is_empty() { "思源黑体" } else { cur.font.as_str() };
+                            let flabel = if cur.font.is_empty() {
+                                tr("思源黑体", "Source Han")
+                            } else {
+                                cur.font.as_str()
+                            };
                             let (fr, fresp) = ui.allocate_exact_size(Vec2::new(74.0, 22.0), Sense::click());
                             let f_hov = ui_kit::anim_hover(ui.ctx(), fresp.id.with("hov"), fresp.hovered() || pop_mode == 1);
                             ui.painter().rect(
@@ -531,7 +615,7 @@ impl SheetApp {
                                 pal.text,
                             );
                             ui_kit::caret(ui, egui::pos2(fr.right() - 7.0, fr.center().y), pal.text_muted);
-                            if fresp.on_hover_text("字体").clicked() {
+                            if fresp.on_hover_text(tr("字体", "Font")).clicked() {
                                 pop_mode = if pop_mode == 1 { 0 } else { 1 };
                             }
 
@@ -552,23 +636,23 @@ impl SheetApp {
                                 pal.text,
                             );
                             ui_kit::caret(ui, egui::pos2(sr.right() - 6.0, sr.center().y), pal.text_muted);
-                            if sresp.on_hover_text("字号").clicked() {
+                            if sresp.on_hover_text(tr("字号", "Font Size")).clicked() {
                                 pop_mode = if pop_mode == 2 { 0 } else { 2 };
                             }
 
-                            if ui_kit::small_on(ui, Icon::FontGrow, false, "增大字号").clicked() {
+                            if ui_kit::small_on(ui, Icon::FontGrow, false, tr("增大字号", "Increase Font Size")).clicked() {
                                 act = Some("GrowFont".into());
                             }
-                            if ui_kit::small_on(ui, Icon::FontShrink, false, "减小字号").clicked() {
+                            if ui_kit::small_on(ui, Icon::FontShrink, false, tr("减小字号", "Decrease Font Size")).clicked() {
                                 act = Some("ShrinkFont".into());
                             }
-                            if ui_kit::text_toggle(ui, "B", cur.bold, "加粗", true, false, false).clicked() {
+                            if ui_kit::text_toggle(ui, "B", cur.bold, tr("加粗", "Bold"), true, false, false).clicked() {
                                 act = Some("Bold".into());
                             }
-                            if ui_kit::text_toggle(ui, "I", cur.italic, "倾斜", false, true, false).clicked() {
+                            if ui_kit::text_toggle(ui, "I", cur.italic, tr("倾斜", "Italic"), false, true, false).clicked() {
                                 act = Some("Italic".into());
                             }
-                            if ui_kit::text_toggle(ui, "U", cur.underline, "下划线", false, false, true).clicked() {
+                            if ui_kit::text_toggle(ui, "U", cur.underline, tr("下划线", "Underline"), false, false, true).clicked() {
                                 act = Some("Underline".into());
                             }
                         });
@@ -578,7 +662,7 @@ impl SheetApp {
                             ui.spacing_mut().item_spacing.x = 1.5;
                             // Fill color split
                             let fill_c = Color32::from_rgb(self.clipboard.last_fill_color[0], self.clipboard.last_fill_color[1], self.clipboard.last_fill_color[2]);
-                            let fc_r = ui_kit::color_button(ui, Icon::Fill, fill_c, "填充颜色");
+                            let fc_r = ui_kit::color_button(ui, Icon::Fill, fill_c, tr("填充颜色", "Fill Color"));
                             if fc_r.clicked() {
                                 apply_fill_direct = true;
                             }
@@ -589,7 +673,7 @@ impl SheetApp {
 
                             // Font color split
                             let font_c = Color32::from_rgb(self.clipboard.last_font_color[0], self.clipboard.last_font_color[1], self.clipboard.last_font_color[2]);
-                            let fcr = ui_kit::color_button(ui, Icon::FontColor, font_c, "字体颜色");
+                            let fcr = ui_kit::color_button(ui, Icon::FontColor, font_c, tr("字体颜色", "Font Color"));
                             if fcr.clicked() {
                                 apply_font_direct = true;
                             }
@@ -598,26 +682,26 @@ impl SheetApp {
                                 open_color = Some((true, far.rect.left_bottom()));
                             }
 
-                            if ui_kit::small_on(ui, Icon::Border, false, "应用边框").clicked() {
+                            if ui_kit::small_on(ui, Icon::Border, false, tr("应用边框", "Borders")).clicked() {
                                 act = Some("BordersDefault".into());
                             }
-                            if ui_kit::small_on(ui, Icon::AlignL, cur.halign == 1, "左对齐").clicked() {
+                            if ui_kit::small_on(ui, Icon::AlignL, cur.halign == 1, tr("左对齐", "Align Left")).clicked() {
                                 act = Some("AlignLeft".into());
                             }
-                            if ui_kit::small_on(ui, Icon::AlignC, cur.halign == 2, "居中").clicked() {
+                            if ui_kit::small_on(ui, Icon::AlignC, cur.halign == 2, tr("居中", "Center")).clicked() {
                                 act = Some("AlignCenter".into());
                             }
-                            if ui_kit::small_on(ui, Icon::AlignR, cur.halign == 3, "右对齐").clicked() {
+                            if ui_kit::small_on(ui, Icon::AlignR, cur.halign == 3, tr("右对齐", "Align Right")).clicked() {
                                 act = Some("AlignRight".into());
                             }
                             let merge_checked = self.ctl_state("MergeCenter").checked;
-                            if ui_kit::small_on(ui, Icon::Merge, merge_checked, "合并居中").clicked() {
+                            if ui_kit::small_on(ui, Icon::Merge, merge_checked, tr("合并居中", "Merge & Center")).clicked() {
                                 act = Some("MergeCenter".into());
                             }
-                            if ui_kit::small_on(ui, Icon::Percent, cur.format.contains('%'), "百分比").clicked() {
+                            if ui_kit::small_on(ui, Icon::Percent, cur.format.contains('%'), tr("百分比", "Percent Style")).clicked() {
                                 act = Some("PercentStyle".into());
                             }
-                            if ui_kit::small_on(ui, Icon::Comma, cur.format.contains("#,##0"), "千分位").clicked() {
+                            if ui_kit::small_on(ui, Icon::Comma, cur.format.contains("#,##0"), tr("千分位", "Comma Style")).clicked() {
                                 act = Some("CommaStyle".into());
                             }
                         });
@@ -647,7 +731,11 @@ impl SheetApp {
                                 .show(ui, |ui| {
                                 if pop_mode == 1 {
                                     for name in sheetcore::style::FONT_CHOICES {
-                                        let lbl = if name.is_empty() { "默认（思源黑体）" } else { *name };
+                                        let lbl = if name.is_empty() {
+                                            tr("默认（思源黑体）", "Default (Source Han)")
+                                        } else {
+                                            *name
+                                        };
                                         if ui_kit::popup_item(ui, lbl, true, pop_w - 8.0).clicked() {
                                             set_font = Some((*name).to_string());
                                             pop_mode = 0;
@@ -711,11 +799,14 @@ impl SheetApp {
         let mut dismiss = false;
         let pal = crate::theme::palette();
 
+        let en = crate::i18n::is_en();
+        let tr = crate::i18n::pick;
+        let badge_w = if en { 84.0 } else { 72.0 };
         let badge_area = egui::Area::new(egui::Id::new("wps_fill_badge"))
             .order(egui::Order::Foreground)
             .fixed_pos(btn_pos)
             .show(ctx, |ui| {
-                let (r, resp) = ui.allocate_exact_size(Vec2::new(72.0, 22.0), Sense::click());
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(badge_w, 22.0), Sense::click());
                 if resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
@@ -730,7 +821,7 @@ impl SheetApp {
                 ui.painter().text(
                     egui::pos2(r.left() + 8.0, r.center().y),
                     Align2::LEFT_CENTER,
-                    "填充选项",
+                    tr("填充选项", "Auto Fill"),
                     FontId::proportional(11.0),
                     pal.text,
                 );
@@ -739,7 +830,13 @@ impl SheetApp {
                 } else {
                     ui_kit::caret(ui, egui::pos2(r.right() - 9.0, r.center().y), pal.text_weak);
                 }
-                if resp.on_hover_text("切换填充方式（复制 / 填充序列 / 仅格式 / 不带格式）").clicked() {
+                if resp
+                    .on_hover_text(tr(
+                        "切换填充方式（复制 / 填充序列 / 仅格式 / 不带格式）",
+                        "Auto Fill Options (Copy / Series / Formats / Values)",
+                    ))
+                    .clicked()
+                {
                     toggle_pop = true;
                 }
             });
@@ -748,7 +845,7 @@ impl SheetApp {
         let pass_id = fpop_id.with("pass");
 
         if is_open {
-            let pop_w = 166.0f32;
+            let pop_w = if en { 188.0f32 } else { 166.0f32 };
             let est_h = ctx
                 .data(|d| d.get_temp::<f32>(fpop_id.with("h")))
                 .unwrap_or(292.0)
@@ -770,21 +867,22 @@ impl SheetApp {
                     ui_kit::popup_frame(ui.style())
                         .inner_margin(egui::Margin::same(6))
                         .show(ui, |ui| {
-                            ui.set_width(154.0);
+                            let inner_w = pop_w - 12.0;
+                            ui.set_width(inner_w);
                             ui.spacing_mut().item_spacing.y = 2.0;
-                            for (lbl, mode) in [
-                                ("智能填充（默认）", FillMode::Smart),
-                                ("复制单元格", FillMode::CopyCells),
-                                ("填充序列", FillMode::FillSeries),
-                                ("仅填充格式", FillMode::FormatsOnly),
-                                ("不带格式填充", FillMode::ValuesOnly),
-                                ("按工作日填充", FillMode::Weekdays),
-                                ("按月填充", FillMode::Months),
-                                ("按年填充", FillMode::Years),
-                                ("线性趋势", FillMode::LinearTrend),
-                                ("增长趋势", FillMode::GrowthTrend),
+                            for (zh, en_lbl, mode) in [
+                                ("智能填充（默认）", "Smart Fill (Default)", FillMode::Smart),
+                                ("复制单元格", "Copy Cells", FillMode::CopyCells),
+                                ("填充序列", "Fill Series", FillMode::FillSeries),
+                                ("仅填充格式", "Fill Formatting Only", FillMode::FormatsOnly),
+                                ("不带格式填充", "Fill Without Formatting", FillMode::ValuesOnly),
+                                ("按工作日填充", "Fill Weekdays", FillMode::Weekdays),
+                                ("按月填充", "Fill Months", FillMode::Months),
+                                ("按年填充", "Fill Years", FillMode::Years),
+                                ("线性趋势", "Linear Trend", FillMode::LinearTrend),
+                                ("增长趋势", "Growth Trend", FillMode::GrowthTrend),
                             ] {
-                                if ui_kit::combo_option_row(ui, lbl, cur_mode == mode, 152.0).clicked() {
+                                if ui_kit::combo_option_row(ui, tr(zh, en_lbl), cur_mode == mode, inner_w - 2.0).clicked() {
                                     pick_mode = Some(mode);
                                 }
                             }
@@ -835,11 +933,14 @@ impl SheetApp {
         let mut dismiss = false;
         let pal = crate::theme::palette();
 
+        let en = crate::i18n::is_en();
+        let tr = crate::i18n::pick;
+        let badge_w = if en { 96.0 } else { 72.0 };
         let badge_area = egui::Area::new(egui::Id::new("wps_paste_badge"))
             .order(egui::Order::Foreground)
             .fixed_pos(btn_pos)
             .show(ctx, |ui| {
-                let (r, resp) = ui.allocate_exact_size(Vec2::new(72.0, 22.0), Sense::click());
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(badge_w, 22.0), Sense::click());
                 if resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
@@ -854,7 +955,7 @@ impl SheetApp {
                 ui.painter().text(
                     egui::pos2(r.left() + 8.0, r.center().y),
                     Align2::LEFT_CENTER,
-                    "粘贴选项",
+                    tr("粘贴选项", "Paste Options"),
                     FontId::proportional(11.0),
                     pal.text,
                 );
@@ -863,7 +964,13 @@ impl SheetApp {
                 } else {
                     ui_kit::caret(ui, egui::pos2(r.right() - 9.0, r.center().y), pal.text_weak);
                 }
-                if resp.on_hover_text("切换粘贴方式（保留格式 / 值 / 数字格式 / 公式 / 格式 / 无边框 / 转置 / 仅数据验证）").clicked() {
+                if resp
+                    .on_hover_text(tr(
+                        "切换粘贴方式（保留格式 / 值 / 数字格式 / 公式 / 格式 / 无边框 / 转置 / 仅数据验证）",
+                        "Switch Paste Options (Keep Source / Values / Formulas / Formatting / Transpose)",
+                    ))
+                    .clicked()
+                {
                     toggle_pop = true;
                 }
             });
@@ -872,7 +979,7 @@ impl SheetApp {
         let pass_id = ppop_id.with("pass");
 
         if is_open {
-            let pop_w = 172.0f32;
+            let pop_w = if en { 206.0f32 } else { 172.0f32 };
             let est_h = ctx
                 .data(|d| d.get_temp::<f32>(ppop_id.with("h")))
                 .unwrap_or(280.0)
@@ -894,26 +1001,27 @@ impl SheetApp {
                     ui_kit::popup_frame(ui.style())
                         .inner_margin(egui::Margin::same(6))
                         .show(ui, |ui| {
-                            ui.set_width(160.0);
+                            let inner_w = pop_w - 12.0;
+                            ui.set_width(inner_w);
                             ui.spacing_mut().item_spacing.y = 2.0;
                             let mut items: Vec<(&str, u8)> = vec![
-                                ("保留源格式", 0u8),
-                                ("仅粘贴数值 (123)", 1),
-                                ("值和数字格式", 5),
-                                ("值和源格式", 6),
-                                ("仅粘贴公式 (fx)", 2),
-                                ("仅粘贴格式", 3),
-                                ("无边框粘贴", 7),
-                                ("转置 (行列互换)", 4),
+                                (tr("保留源格式", "Keep Source Formatting"), 0u8),
+                                (tr("仅粘贴数值 (123)", "Values Only (123)"), 1),
+                                (tr("值和数字格式", "Values & Number Formatting"), 5),
+                                (tr("值和源格式", "Values & Source Formatting"), 6),
+                                (tr("仅粘贴公式 (fx)", "Formulas Only (fx)"), 2),
+                                (tr("仅粘贴格式", "Formatting Only"), 3),
+                                (tr("无边框粘贴", "No Borders"), 7),
+                                (tr("转置 (行列互换)", "Transpose"), 4),
                             ];
                             if cur_mode == 8 {
-                                items.push(("保留源列宽", 8));
+                                items.push((tr("保留源列宽", "Keep Source Column Widths"), 8));
                             }
                             if has_dv {
-                                items.push(("仅数据验证", 9));
+                                items.push((tr("仅数据验证", "Validation Only"), 9));
                             }
                             for (lbl, mode) in items {
-                                if ui_kit::combo_option_row(ui, lbl, cur_mode == mode, 158.0).clicked() {
+                                if ui_kit::combo_option_row(ui, lbl, cur_mode == mode, inner_w - 2.0).clicked() {
                                     pick_mode = Some(mode);
                                 }
                             }
@@ -966,14 +1074,24 @@ impl SheetApp {
         let locked_mixed = mixed.locked && !self.dialogs.format.fmt_touched.locked && self.dialogs.format.fmt_state.locked == orig.locked;
         let hidden_mixed = mixed.hidden && !self.dialogs.format.fmt_touched.hidden && self.dialogs.format.fmt_state.hidden == orig.hidden;
 
-        ui_kit::window(ctx, "设置单元格格式", 560.0)
+        let en = crate::i18n::is_en();
+        let tr = crate::i18n::pick;
+        ui_kit::window(ctx, tr("设置单元格格式", "Format Cells"), 560.0)
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, -16.0])
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                ui_kit::dialog_tabs(ui, &mut self.dialogs.format.fmt_tab, &["数字", "对齐", "字体", "边框", "填充", "保护"]);
+                let fmt_tabs = [
+                    tr("数字", "Number"),
+                    tr("对齐", "Alignment"),
+                    tr("字体", "Font"),
+                    tr("边框", "Border"),
+                    tr("填充", "Fill"),
+                    tr("保护", "Protection"),
+                ];
+                ui_kit::dialog_tabs(ui, &mut self.dialogs.format.fmt_tab, &fmt_tabs);
                 ui.add_space(4.0);
 
                 ui.vertical(|ui| {
@@ -997,8 +1115,18 @@ impl SheetApp {
                                         ui.visuals_mut().selection.bg_fill = fill;
                                         ui.visuals_mut().selection.stroke.color = ink;
                                         let cats = [
-                                            "常规", "数值", "货币", "会计专用", "日期", "时间",
-                                            "百分比", "分数", "科学记数", "文本", "特殊", "自定义",
+                                            tr("常规", "General"),
+                                            tr("数值", "Number"),
+                                            tr("货币", "Currency"),
+                                            tr("会计专用", "Accounting"),
+                                            tr("日期", "Date"),
+                                            tr("时间", "Time"),
+                                            tr("百分比", "Percentage"),
+                                            tr("分数", "Fraction"),
+                                            tr("科学记数", "Scientific"),
+                                            tr("文本", "Text"),
+                                            tr("特殊", "Special"),
+                                            tr("自定义", "Custom"),
                                         ];
                                         for (idx, name) in cats.iter().enumerate() {
                                             let sel = !format_mixed && self.dialogs.format.fmt_num_cat == idx as u8;
@@ -1036,13 +1164,13 @@ impl SheetApp {
                                         .inner_margin(egui::Margin::symmetric(10, 8))
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
-                                            ui.label(egui::RichText::new("示例").size(ui_kit::T_SMALL).color(pal.text_weak));
+                                            ui.label(egui::RichText::new(tr("示例", "Sample")).size(ui_kit::T_SMALL).color(pal.text_weak));
                                             ui.add(egui::Label::new(egui::RichText::new(preview).size(ui_kit::T_H2).color(pal.text)).truncate())
                                                 .on_hover_text(preview);
                                         });
                                 };
                                 let preview = if format_mixed {
-                                    "（选区包含混合数字格式）".to_string()
+                                    tr("（选区包含混合数字格式）", "(Selection contains mixed number formats)").to_string()
                                 } else {
                                     self.format_dialog_preview()
                                 };
@@ -1052,30 +1180,53 @@ impl SheetApp {
                                 let mut regen = false;
                                 match self.dialogs.format.fmt_num_cat {
                                     0 => {
-                                        ui.label(egui::RichText::new("常规单元格格式不包含任何特定的数字格式。").size(ui_kit::T_BODY).color(pal.text_weak));
+                                        ui.label(
+                                            egui::RichText::new(tr(
+                                                "常规单元格格式不包含任何特定的数字格式。",
+                                                "General format cells have no specific number format.",
+                                            ))
+                                            .size(ui_kit::T_BODY)
+                                            .color(pal.text_weak),
+                                        );
                                     }
                                     1 | 2 | 3 | 6 | 8 => {
-                                        ui.horizontal(|ui| {
-                                            ui.label("小数位数：");
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(tr("小数位数：", "Decimal places:"));
                                             let mut dec = self.dialogs.format.fmt_num_dec as f64;
                                             if ui_kit::spin(ui, &mut dec, 0.0, 10.0, 1.0, 62.0) {
                                                 self.dialogs.format.fmt_num_dec = dec as u8;
                                                 regen = true;
                                             }
-                                            if self.dialogs.format.fmt_num_cat == 1 && ui.checkbox(&mut self.dialogs.format.fmt_num_sep, "使用千分位分隔符 (,)").changed() {
+                                            if self.dialogs.format.fmt_num_cat == 1
+                                                && ui
+                                                    .checkbox(
+                                                        &mut self.dialogs.format.fmt_num_sep,
+                                                        tr("使用千分位分隔符 (,)", "Use 1000 Separator (,)"),
+                                                    )
+                                                    .changed()
+                                            {
                                                 regen = true;
                                             }
                                             if self.dialogs.format.fmt_num_cat == 2 || self.dialogs.format.fmt_num_cat == 3 {
                                                 let spec = sheetcore::currency::get(self.dialogs.format.fmt_num_sym);
                                                 if !spec.is_none() && spec.default_decimals != self.dialogs.format.fmt_num_dec {
-                                                    if ui
-                                                        .small_button(format!("设为标准 {} 位", spec.default_decimals))
-                                                        .on_hover_text(format!(
+                                                    let btn_txt = if en {
+                                                        format!("Standard ({})", spec.default_decimals)
+                                                    } else {
+                                                        format!("设为标准 {} 位", spec.default_decimals)
+                                                    };
+                                                    let tip_txt = if en {
+                                                        format!(
+                                                            "ISO 4217 standard for {} ({}) is {} decimal(s)",
+                                                            spec.en_name, spec.code, spec.default_decimals
+                                                        )
+                                                    } else {
+                                                        format!(
                                                             "{} ({}) 的 ISO 4217 标准小数位为 {} 位",
                                                             spec.zh_name, spec.code, spec.default_decimals
-                                                        ))
-                                                        .clicked()
-                                                    {
+                                                        )
+                                                    };
+                                                    if ui.small_button(btn_txt).on_hover_text(tip_txt).clicked() {
                                                         self.dialogs.format.fmt_num_dec = spec.default_decimals;
                                                         regen = true;
                                                     }
@@ -1084,7 +1235,7 @@ impl SheetApp {
                                         });
                                         if self.dialogs.format.fmt_num_cat == 2 || self.dialogs.format.fmt_num_cat == 3 {
                                             ui.horizontal(|ui| {
-                                                ui.label("货币符号：");
+                                                ui.label(tr("货币符号：", "Symbol:"));
                                                 let picker_w = (ui.available_width() - 4.0).clamp(180.0, 290.0);
                                                 if draw_currency_picker(
                                                     ui,
@@ -1100,12 +1251,22 @@ impl SheetApp {
                                             let spec = sheetcore::currency::get(self.dialogs.format.fmt_num_sym);
                                             if !spec.is_none() {
                                                 ui.horizontal(|ui| {
-                                                    ui.label(egui::RichText::new("显示形式：").size(ui_kit::T_SMALL).color(pal.text_weak));
+                                                    ui.label(egui::RichText::new(tr("显示形式：", "Display:")).size(ui_kit::T_SMALL).color(pal.text_weak));
+                                                    let sym_lbl = if en {
+                                                        format!("Symbol ({})", spec.symbol)
+                                                    } else {
+                                                        format!("符号 ({})", spec.symbol)
+                                                    };
+                                                    let iso_lbl = if en {
+                                                        format!("ISO Code ({})", spec.code)
+                                                    } else {
+                                                        format!("ISO 代码 ({})", spec.code)
+                                                    };
                                                     if ui
                                                         .selectable_value(
                                                             &mut self.dialogs.format.fmt_num_cur_mode,
                                                             sheetcore::currency::CurrencyDisplayMode::Symbol,
-                                                            format!("符号 ({})", spec.symbol),
+                                                            sym_lbl,
                                                         )
                                                         .clicked()
                                                     {
@@ -1115,7 +1276,7 @@ impl SheetApp {
                                                         .selectable_value(
                                                             &mut self.dialogs.format.fmt_num_cur_mode,
                                                             sheetcore::currency::CurrencyDisplayMode::IsoCode,
-                                                            format!("ISO 代码 ({})", spec.code),
+                                                            iso_lbl,
                                                         )
                                                         .clicked()
                                                     {
@@ -1125,21 +1286,21 @@ impl SheetApp {
                                             }
                                             ui.horizontal_wrapped(|ui| {
                                                 ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
-                                                ui.label(egui::RichText::new("常用：").size(ui_kit::T_SMALL).color(pal.text_weak));
-                                                for &(code, chip) in &[
-                                                    ("CNY", "¥ 人民币"),
-                                                    ("USD", "$ 美元"),
-                                                    ("EUR", "€ 欧元"),
-                                                    ("GBP", "£ 英镑"),
-                                                    ("HKD", "HK$ 港币"),
-                                                    ("JPY", "¥ 日元"),
-                                                    ("TWD", "NT$ 台币"),
-                                                    ("KRW", "₩ 韩元"),
-                                                    ("SGD", "S$ 新元"),
-                                                    ("CHF", "CHF"),
+                                                ui.label(egui::RichText::new(tr("常用：", "Quick:")).size(ui_kit::T_SMALL).color(pal.text_weak));
+                                                for &(code, zh_chip, en_chip) in &[
+                                                    ("CNY", "¥ 人民币", "¥ CNY"),
+                                                    ("USD", "$ 美元", "$ USD"),
+                                                    ("EUR", "€ 欧元", "€ EUR"),
+                                                    ("GBP", "£ 英镑", "£ GBP"),
+                                                    ("HKD", "HK$ 港币", "HK$ HKD"),
+                                                    ("JPY", "¥ 日元", "¥ JPY"),
+                                                    ("TWD", "NT$ 台币", "NT$ TWD"),
+                                                    ("KRW", "₩ 韩元", "₩ KRW"),
+                                                    ("SGD", "S$ 新元", "S$ SGD"),
+                                                    ("CHF", "CHF", "CHF"),
                                                 ] {
                                                     if let Some(cidx) = sheetcore::currency::find_by_code(code) {
-                                                        if ui.selectable_label(self.dialogs.format.fmt_num_sym == cidx, chip).clicked() {
+                                                        if ui.selectable_label(self.dialogs.format.fmt_num_sym == cidx, tr(zh_chip, en_chip)).clicked() {
                                                             self.dialogs.format.fmt_num_sym = cidx;
                                                             regen = true;
                                                         }
@@ -1148,7 +1309,7 @@ impl SheetApp {
                                             });
                                         }
                                         if self.dialogs.format.fmt_num_cat == 1 || self.dialogs.format.fmt_num_cat == 2 {
-                                            ui.label(egui::RichText::new("负数显示方式：").size(ui_kit::T_BODY).color(pal.text_weak));
+                                            ui.label(egui::RichText::new(tr("负数显示方式：", "Negative numbers:")).size(ui_kit::T_BODY).color(pal.text_weak));
                                             let sample_v = sheetcore::model::Value::Number(-1234.1);
                                             for idx in 0..=3u8 {
                                                 let sample_code = category_code_sample(
@@ -1199,33 +1360,64 @@ impl SheetApp {
                                         }
                                     }
                                     7 => {
-                                        for (lbl, code) in [("分母为一位数 (1/4)", "# ?/?"), ("分母为两位数 (21/25)", "# ??/??")] {
-                                            if ui.selectable_label(self.dialogs.format.fmt_state.format == code, lbl).clicked() {
+                                        for (zh, en_lbl, code) in [
+                                            ("分母为一位数 (1/4)", "Up to one digit (1/4)", "# ?/?"),
+                                            ("分母为两位数 (21/25)", "Up to two digits (21/25)", "# ??/??"),
+                                        ] {
+                                            if ui.selectable_label(self.dialogs.format.fmt_state.format == code, tr(zh, en_lbl)).clicked() {
                                                 self.dialogs.format.fmt_state.format = code.to_string();
                                                 self.dialogs.format.fmt_touched.format = true;
                                             }
                                         }
                                     }
                                     9 => {
-                                        ui.label(egui::RichText::new("在文本单元格格式中，数字作为文本处理（@）。").size(ui_kit::T_BODY).color(pal.text_weak));
+                                        ui.label(
+                                            egui::RichText::new(tr(
+                                                "在文本单元格格式中，数字作为文本处理（@）。",
+                                                "Text format cells treat numbers as text (@).",
+                                            ))
+                                            .size(ui_kit::T_BODY)
+                                            .color(pal.text_weak),
+                                        );
                                     }
                                     10 => {
-                                        ui.label(egui::RichText::new("中文特色数字格式：").size(ui_kit::T_BODY).color(pal.text_weak));
-                                        for (lbl, code) in [
-                                            ("人民币大写（壹万贰仟叁佰元整）", "[DBNum2][$¥-804]#,##0.00"),
-                                            ("中文大写数字（壹万贰仟叁佰）", "[DBNum2]G/通用格式"),
-                                            ("中文小写数字（一万二千三百）", "[DBNum1]G/通用格式"),
+                                        ui.label(
+                                            egui::RichText::new(tr(
+                                                "中文特色数字格式：",
+                                                "Special Chinese numeral formats:",
+                                            ))
+                                            .size(ui_kit::T_BODY)
+                                            .color(pal.text_weak),
+                                        );
+                                        for (zh, en_lbl, code) in [
+                                            ("人民币大写（壹万贰仟叁佰元整）", "Chinese Financial RMB Uppercase (壹万贰仟叁佰元整)", "[DBNum2][$¥-804]#,##0.00"),
+                                            ("中文大写数字（壹万贰仟叁佰）", "Chinese Uppercase Numerals (壹万贰仟叁佰)", "[DBNum2]G/通用格式"),
+                                            ("中文小写数字（一万二千三百）", "Chinese Lowercase Numerals (一万二千三百)", "[DBNum1]G/通用格式"),
                                         ] {
-                                            if ui.selectable_label(self.dialogs.format.fmt_state.format == code, lbl).clicked() {
+                                            if ui.selectable_label(self.dialogs.format.fmt_state.format == code, tr(zh, en_lbl)).clicked() {
                                                 self.dialogs.format.fmt_state.format = code.to_string();
                                                 self.dialogs.format.fmt_touched.format = true;
                                             }
                                         }
                                     }
                                     _ => {
-                                        ui.label(egui::RichText::new("自定义格式代码：").size(ui_kit::T_BODY).color(pal.text_weak));
+                                        ui.label(
+                                            egui::RichText::new(tr("自定义格式代码：", "Custom format code:"))
+                                                .size(ui_kit::T_BODY)
+                                                .color(pal.text_weak),
+                                        );
                                         let mut custom = self.dialogs.format.fmt_state.format.clone();
-                                        if ui.add(egui::TextEdit::singleline(&mut custom).desired_width(ui.available_width()).hint_text("例如 #,##0.00;[Red]-#,##0.00")).changed() {
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut custom)
+                                                    .desired_width(ui.available_width())
+                                                    .hint_text(tr(
+                                                        "例如 #,##0.00;[Red]-#,##0.00",
+                                                        "e.g. #,##0.00;[Red]-#,##0.00",
+                                                    )),
+                                            )
+                                            .changed()
+                                        {
                                             self.dialogs.format.fmt_state.format = custom;
                                             self.dialogs.format.fmt_touched.format = true;
                                         }
@@ -1251,7 +1443,7 @@ impl SheetApp {
                                     .inner_margin(egui::Margin::symmetric(10, 8))
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
-                                        ui.label(egui::RichText::new("格式说明").size(ui_kit::T_SMALL).strong().color(pal.text_weak));
+                                        ui.label(egui::RichText::new(tr("格式说明", "Description")).size(ui_kit::T_SMALL).strong().color(pal.text_weak));
                                         ui.label(
                                             egui::RichText::new(format_category_desc(self.dialogs.format.fmt_num_cat))
                                                 .size(ui_kit::T_SMALL)
@@ -1262,12 +1454,26 @@ impl SheetApp {
                         });
                     }
                     1 => {
-                        crate::dlg_section(ui, "文本对齐方式");
+                        crate::dlg_section(ui, tr("文本对齐方式", "Text Alignment"));
                         egui::Grid::new("wps_fmt_align").num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
-                            crate::dlg_cell_label(ui, if halign_mixed { "水平对齐（混合）" } else { "水平对齐" });
+                            crate::dlg_cell_label(
+                                ui,
+                                if halign_mixed {
+                                    tr("水平对齐（混合）", "Horizontal (Mixed)")
+                                } else {
+                                    tr("水平对齐", "Horizontal")
+                                },
+                            );
                             ui.horizontal_wrapped(|ui| {
-                                for (lbl, v) in [("常规", 0u8), ("靠左", 1), ("居中", 2), ("靠右", 3), ("跨列居中", 4), ("分散对齐", 5)] {
-                                    if ui.selectable_label(!halign_mixed && self.dialogs.format.fmt_state.halign == v, lbl).clicked() {
+                                for (zh, en_lbl, v) in [
+                                    ("常规", "General", 0u8),
+                                    ("靠左", "Left", 1),
+                                    ("居中", "Center", 2),
+                                    ("靠右", "Right", 3),
+                                    ("跨列居中", "Center Across", 4),
+                                    ("分散对齐", "Distributed", 5),
+                                ] {
+                                    if ui.selectable_label(!halign_mixed && self.dialogs.format.fmt_state.halign == v, tr(zh, en_lbl)).clicked() {
                                         self.dialogs.format.fmt_state.halign = v;
                                         self.dialogs.format.fmt_touched.halign = true;
                                     }
@@ -1275,16 +1481,28 @@ impl SheetApp {
                             });
                             ui.end_row();
 
-                            crate::dlg_cell_label(ui, if valign_mixed { "垂直对齐（混合）" } else { "垂直对齐" });
+                            crate::dlg_cell_label(
+                                ui,
+                                if valign_mixed {
+                                    tr("垂直对齐（混合）", "Vertical (Mixed)")
+                                } else {
+                                    tr("垂直对齐", "Vertical")
+                                },
+                            );
                             ui.horizontal(|ui| {
-                                for (lbl, v) in [("常规", 0u8), ("顶端", 1), ("居中", 2), ("底端", 3)] {
-                                    if ui.selectable_label(!valign_mixed && self.dialogs.format.fmt_state.valign == v, lbl).clicked() {
+                                for (zh, en_lbl, v) in [
+                                    ("常规", "General", 0u8),
+                                    ("顶端", "Top", 1),
+                                    ("居中", "Center", 2),
+                                    ("底端", "Bottom", 3),
+                                ] {
+                                    if ui.selectable_label(!valign_mixed && self.dialogs.format.fmt_state.valign == v, tr(zh, en_lbl)).clicked() {
                                         self.dialogs.format.fmt_state.valign = v;
                                         self.dialogs.format.fmt_touched.valign = true;
                                     }
                                 }
                                 ui.add_space(12.0);
-                                ui.label(egui::RichText::new("缩进").size(ui_kit::T_BODY).color(pal.text_weak));
+                                ui.label(egui::RichText::new(tr("缩进", "Indent")).size(ui_kit::T_BODY).color(pal.text_weak));
                                 let mut ind = self.dialogs.format.fmt_state.indent as f64;
                                 if ui_kit::spin(ui, &mut ind, 0.0, 15.0, 1.0, 50.0) {
                                     self.dialogs.format.fmt_state.indent = ind as u8;
@@ -1293,28 +1511,35 @@ impl SheetApp {
                             });
                             ui.end_row();
 
-                            crate::dlg_cell_label(ui, "文本控制");
+                            crate::dlg_cell_label(ui, tr("文本控制", "Text Control"));
                             ui.horizontal_wrapped(|ui| {
-                                format_checkbox(ui, "自动换行", &mut self.dialogs.format.fmt_state.wrap, wrap_mixed, &mut self.dialogs.format.fmt_touched.wrap);
-                                format_checkbox(ui, "缩小字体填充", &mut self.dialogs.format.fmt_state.shrink_to_fit, shrink_mixed, &mut self.dialogs.format.fmt_touched.shrink_to_fit);
-                                format_checkbox(ui, "竖排文字", &mut self.dialogs.format.fmt_state.vertical_text, mixed.vertical_text, &mut self.dialogs.format.fmt_touched.vertical_text);
+                                format_checkbox(ui, tr("自动换行", "Wrap text"), &mut self.dialogs.format.fmt_state.wrap, wrap_mixed, &mut self.dialogs.format.fmt_touched.wrap);
+                                format_checkbox(ui, tr("缩小字体填充", "Shrink to fit"), &mut self.dialogs.format.fmt_state.shrink_to_fit, shrink_mixed, &mut self.dialogs.format.fmt_touched.shrink_to_fit);
+                                format_checkbox(ui, tr("竖排文字", "Vertical text"), &mut self.dialogs.format.fmt_state.vertical_text, mixed.vertical_text, &mut self.dialogs.format.fmt_touched.vertical_text);
                             });
                             ui.end_row();
 
-                            crate::dlg_cell_label(ui, "方向 / 合并");
-                            ui.horizontal(|ui| {
+                            crate::dlg_cell_label(ui, tr("方向 / 合并", "Orientation / Merge"));
+                            ui.horizontal_wrapped(|ui| {
                                 let rotation_mixed = mixed.rotation && !self.dialogs.format.fmt_touched.rotation;
-                                let rotations = [("横排（0°）", 0i16), ("斜排（45°）", 45), ("竖排（90°）", 90), ("竖排（-90°）", -90), ("斜排（-45°）", -45)];
+                                let rotations = [
+                                    (tr("横排（0°）", "Horizontal (0°)"), 0i16),
+                                    (tr("斜排（45°）", "Angle +45°"), 45),
+                                    (tr("竖排（90°）", "Rotate Up (90°)"), 90),
+                                    (tr("竖排（-90°）", "Rotate Down (-90°)"), -90),
+                                    (tr("斜排（-45°）", "Angle -45°"), -45),
+                                ];
                                 let angle = self.dialogs.format.fmt_state.rotation;
                                 let rotation_label = if rotation_mixed {
-                                    "混合".to_owned()
+                                    tr("混合", "Mixed").to_owned()
                                 } else {
                                     rotations.iter().find(|(_, v)| *v == angle)
                                         .map_or_else(|| format!("{angle}°"), |(text, _)| (*text).to_owned())
                                 };
-                                let _ = ui_kit::combo_box_custom(ui, "wps_fmt_rot", &rotation_label, 128.0, |ui, close| {
+                                let rot_w = if en { 148.0 } else { 128.0 };
+                                let _ = ui_kit::combo_box_custom(ui, "wps_fmt_rot", &rotation_label, rot_w, |ui, close| {
                                     for (lbl, v) in rotations {
-                                        if ui_kit::combo_option_row(ui, lbl, !rotation_mixed && angle == v, 116.0).clicked() {
+                                        if ui_kit::combo_option_row(ui, lbl, !rotation_mixed && angle == v, rot_w - 12.0).clicked() {
                                             self.dialogs.format.fmt_state.rotation = v;
                                             self.dialogs.format.fmt_touched.rotation = true;
                                             *close = true;
@@ -1330,8 +1555,12 @@ impl SheetApp {
                                     if fmt_checked_pill(
                                         ui,
                                         merge_on,
-                                        if merge_on { "将合并单元格" } else { "合并单元格" },
-                                        "点确定后合并所选区域",
+                                        if merge_on {
+                                            tr("将合并单元格", "Will Merge Cells")
+                                        } else {
+                                            tr("合并单元格", "Merge Cells")
+                                        },
+                                        tr("点确定后合并所选区域", "Merge selected cells on OK"),
                                     )
                                     .clicked()
                                     {
@@ -1342,8 +1571,12 @@ impl SheetApp {
                                     if fmt_checked_pill(
                                         ui,
                                         unmerge_on,
-                                        if unmerge_on { "将取消合并" } else { "取消合并" },
-                                        "点确定后拆分合并区域",
+                                        if unmerge_on {
+                                            tr("将取消合并", "Will Unmerge")
+                                        } else {
+                                            tr("取消合并", "Unmerge")
+                                        },
+                                        tr("点确定后拆分合并区域", "Unmerge selected cells on OK"),
                                     )
                                     .clicked()
                                     {
@@ -1355,20 +1588,27 @@ impl SheetApp {
                         });
                     }
                     2 => {
-                        crate::dlg_section(ui, "字体设置");
+                        crate::dlg_section(ui, tr("字体设置", "Font Settings"));
                         egui::Grid::new("wps_fmt_font").num_columns(2).spacing([12.0, 9.0]).show(ui, |ui| {
-                            crate::dlg_cell_label(ui, if font_mixed { "字体（混合）" } else { "字体" });
+                            crate::dlg_cell_label(
+                                ui,
+                                if font_mixed {
+                                    tr("字体（混合）", "Font (Mixed)")
+                                } else {
+                                    tr("字体", "Font")
+                                },
+                            );
                             ui.horizontal(|ui| {
                                 let font_label = if font_mixed {
-                                    "混合".to_string()
+                                    tr("混合", "Mixed").to_string()
                                 } else if self.dialogs.format.fmt_state.font.is_empty() {
-                                    "默认".to_string()
+                                    tr("默认", "Default").to_string()
                                 } else {
                                     self.dialogs.format.fmt_state.font.clone()
                                 };
                                 let _ = ui_kit::combo_box_custom(ui, "wps_fmt_dlg_font", &font_label, 164.0, |ui, close| {
                                     for name in sheetcore::style::FONT_CHOICES {
-                                        let label = if name.is_empty() { "默认" } else { *name };
+                                        let label = if name.is_empty() { tr("默认", "Default") } else { *name };
                                         if ui_kit::combo_option_row(ui, label, !font_mixed && self.dialogs.format.fmt_state.font == *name, 152.0).clicked() {
                                             self.dialogs.format.fmt_state.font = name.to_string();
                                             self.dialogs.format.fmt_touched.font = true;
@@ -1377,7 +1617,15 @@ impl SheetApp {
                                     }
                                 });
                                 ui.add_space(8.0);
-                                ui.label(egui::RichText::new(if size_mixed { "字号（混合）" } else { "字号" }).size(ui_kit::T_BODY).color(pal.text_weak));
+                                ui.label(
+                                    egui::RichText::new(if size_mixed {
+                                        tr("字号（混合）", "Size (Mixed)")
+                                    } else {
+                                        tr("字号", "Size")
+                                    })
+                                    .size(ui_kit::T_BODY)
+                                    .color(pal.text_weak),
+                                );
                                 let mut szv = self.dialogs.format.fmt_state.size as f64;
                                 if ui_kit::spin(ui, &mut szv, 6.0, 72.0, 1.0, 56.0) {
                                     self.dialogs.format.fmt_state.size = szv as f32;
@@ -1386,28 +1634,30 @@ impl SheetApp {
                             });
                             ui.end_row();
 
-                            crate::dlg_cell_label(ui, "字形与效果");
+                            crate::dlg_cell_label(ui, tr("字形与效果", "Style & Effects"));
                             ui.horizontal_wrapped(|ui| {
-                                format_checkbox(ui, "加粗", &mut self.dialogs.format.fmt_state.bold, mixed.bold, &mut self.dialogs.format.fmt_touched.bold);
-                                format_checkbox(ui, "倾斜", &mut self.dialogs.format.fmt_state.italic, mixed.italic, &mut self.dialogs.format.fmt_touched.italic);
-                                format_checkbox(ui, "删除线", &mut self.dialogs.format.fmt_state.strikethrough, mixed.strikethrough, &mut self.dialogs.format.fmt_touched.strikethrough);
+                                format_checkbox(ui, tr("加粗", "Bold"), &mut self.dialogs.format.fmt_state.bold, mixed.bold, &mut self.dialogs.format.fmt_touched.bold);
+                                format_checkbox(ui, tr("倾斜", "Italic"), &mut self.dialogs.format.fmt_state.italic, mixed.italic, &mut self.dialogs.format.fmt_touched.italic);
+                                format_checkbox(ui, tr("删除线", "Strikethrough"), &mut self.dialogs.format.fmt_state.strikethrough, mixed.strikethrough, &mut self.dialogs.format.fmt_touched.strikethrough);
                             });
                             ui.end_row();
 
-                            crate::dlg_cell_label(ui, "下划线");
+                            crate::dlg_cell_label(ui, tr("下划线", "Underline"));
                             let underline_mixed = (mixed.underline && !self.dialogs.format.fmt_touched.underline)
                                 || (mixed.double_underline && !self.dialogs.format.fmt_touched.double_underline)
                                 || (mixed.accounting_underline && !self.dialogs.format.fmt_touched.accounting_underline);
                             ui.horizontal_wrapped(|ui| {
-                                for (label, single, double, accounting) in [
-                                    ("无", false, false, false), ("单下划线", true, false, false),
-                                    ("双下划线", true, true, false), ("会计单下划线", true, false, true),
-                                    ("会计双下划线", true, true, true),
+                                for (zh, en_lbl, single, double, accounting) in [
+                                    ("无", "None", false, false, false),
+                                    ("单下划线", "Single", true, false, false),
+                                    ("双下划线", "Double", true, true, false),
+                                    ("会计单下划线", "Single Accounting", true, false, true),
+                                    ("会计双下划线", "Double Accounting", true, true, true),
                                 ] {
                                     let selected = !underline_mixed && self.dialogs.format.fmt_state.double_underline == double
                                         && self.dialogs.format.fmt_state.underline == single
                                         && self.dialogs.format.fmt_state.accounting_underline == accounting;
-                                    if ui.radio(selected, label).clicked() {
+                                    if ui.radio(selected, tr(zh, en_lbl)).clicked() {
                                         self.dialogs.format.fmt_state.underline = single;
                                         self.dialogs.format.fmt_state.double_underline = double;
                                         self.dialogs.format.fmt_state.accounting_underline = accounting;
@@ -1419,16 +1669,26 @@ impl SheetApp {
                             });
                             ui.end_row();
 
-                            crate::dlg_cell_label(ui, if color_mixed { "颜色（混合）" } else { "文字颜色" });
+                            crate::dlg_cell_label(
+                                ui,
+                                if color_mixed {
+                                    tr("颜色（混合）", "Color (Mixed)")
+                                } else {
+                                    tr("文字颜色", "Font Color")
+                                },
+                            );
                             ui.horizontal(|ui| {
                                 if ui.color_edit_button_srgb(&mut self.dialogs.format.fmt_state.color).changed() {
                                     self.dialogs.format.fmt_touched.color = true;
                                 }
-                                for (label, rgb) in [
-                                    ("黑色", [0, 0, 0]), ("橙色", [216, 59, 1]),
-                                    ("红色", [192, 0, 0]), ("绿色", [16, 124, 65]),
-                                    ("蓝色", [68, 114, 196]),
+                                for (zh, en_lbl, rgb) in [
+                                    ("黑色", "Black", [0, 0, 0]),
+                                    ("橙色", "Orange", [216, 59, 1]),
+                                    ("红色", "Red", [192, 0, 0]),
+                                    ("绿色", "Green", [16, 124, 65]),
+                                    ("蓝色", "Blue", [68, 114, 196]),
                                 ] {
+                                    let label = tr(zh, en_lbl);
                                     let (r, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
                                     let selected = !color_mixed && self.dialogs.format.fmt_state.color == rgb;
                                     let border = if selected || resp.has_focus() { pal.accent }
@@ -1455,7 +1715,7 @@ impl SheetApp {
                             Color32::from_rgb(st.color[0], st.color[1], st.color[2])
                         };
                         let sample_size = st.size.clamp(11.0, 22.0);
-                        let mut sample_rt = egui::RichText::new("AaBbCc 1234 中文示例")
+                        let mut sample_rt = egui::RichText::new(tr("AaBbCc 1234 中文示例", "AaBbCcYyZz 1234.56"))
                             .size(sample_size)
                             .color(sample_fg);
                         if st.bold {
@@ -1471,14 +1731,14 @@ impl SheetApp {
                             sample_rt = sample_rt.strikethrough();
                         }
                         let font_name_disp = if font_mixed {
-                            "混合字体"
+                            tr("混合字体", "Mixed Fonts")
                         } else if st.font.is_empty() {
-                            "默认字体"
+                            tr("默认字体", "Default Font")
                         } else {
                             st.font.as_str()
                         };
                         let size_disp = if size_mixed {
-                            "混合字号".to_string()
+                            tr("混合字号", "Mixed Sizes").to_string()
                         } else {
                             format!("{} pt", st.size as i32)
                         };
@@ -1490,7 +1750,7 @@ impl SheetApp {
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new("字体预览").size(ui_kit::T_SMALL).strong().color(pal.text_weak));
+                                    ui.label(egui::RichText::new(tr("字体预览", "Preview")).size(ui_kit::T_SMALL).strong().color(pal.text_weak));
                                     ui.label(egui::RichText::new(format!("· {font_name_disp} · {size_disp}")).size(ui_kit::T_SMALL).color(pal.text_weak));
                                 });
                                 ui.add_space(4.0);
@@ -1499,8 +1759,20 @@ impl SheetApp {
                     }
                     3 => self.format_borders_tab(ui),
                     4 => {
-                        crate::dlg_section(ui, if fill_mixed { "单元格背景填充（混合）" } else { "单元格背景填充" });
-                        let mut clear = wps_chrome::palette_reset(ui, "无背景色", !fill_mixed && self.dialogs.format.fmt_state.fill.is_none()).clicked();
+                        crate::dlg_section(
+                            ui,
+                            if fill_mixed {
+                                tr("单元格背景填充（混合）", "Cell Background Fill (Mixed)")
+                            } else {
+                                tr("单元格背景填充", "Cell Background Fill")
+                            },
+                        );
+                        let mut clear = wps_chrome::palette_reset(
+                            ui,
+                            tr("无背景色", "No Color"),
+                            !fill_mixed && self.dialogs.format.fmt_state.fill.is_none(),
+                        )
+                        .clicked();
                         ui.add_space(4.0);
                         let mut picked = None;
                         let recent = self.clipboard.recent_colors.clone();
@@ -1516,7 +1788,7 @@ impl SheetApp {
                         }
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            ui.label("自定义颜色：");
+                            ui.label(tr("自定义颜色：", "Custom color:"));
                             let mut col = self.dialogs.format.fmt_state.fill.unwrap_or([255, 255, 255]);
                             if ui.color_edit_button_srgb(&mut col).changed() {
                                 self.dialogs.format.fmt_state.fill = Some(col);
@@ -1525,15 +1797,27 @@ impl SheetApp {
                         });
                     }
                     _ => {
-                        crate::dlg_section(ui, "工作表保护选项");
-                        format_checkbox(ui, "锁定", &mut self.dialogs.format.fmt_state.locked, locked_mixed, &mut self.dialogs.format.fmt_touched.locked);
-                        format_checkbox(ui, "隐藏公式", &mut self.dialogs.format.fmt_state.hidden, hidden_mixed, &mut self.dialogs.format.fmt_touched.hidden);
-                        ui.label(egui::RichText::new("需在「审阅 → 保护工作表」启用后生效。").size(ui_kit::T_BODY).color(pal.text_weak));
+                        crate::dlg_section(ui, tr("工作表保护选项", "Sheet Protection"));
+                        format_checkbox(ui, tr("锁定", "Locked"), &mut self.dialogs.format.fmt_state.locked, locked_mixed, &mut self.dialogs.format.fmt_touched.locked);
+                        format_checkbox(ui, tr("隐藏公式", "Hidden"), &mut self.dialogs.format.fmt_state.hidden, hidden_mixed, &mut self.dialogs.format.fmt_touched.hidden);
+                        ui.label(
+                            egui::RichText::new(tr(
+                                "需在「审阅 → 保护工作表」启用后生效。",
+                                "Locking cells or hiding formulas has no effect until you protect the worksheet (Review → Protect Sheet).",
+                            ))
+                            .size(ui_kit::T_BODY)
+                            .color(pal.text_weak),
+                        );
                     }
                     }
                 });
 
-                let (ok, canc) = ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                let (ok, canc) = ui_kit::footer_ok_cancel(
+                    ui,
+                    tr("确定", "OK"),
+                    true,
+                    tr("取消", "Cancel"),
+                );
                 apply = ok;
                 cancel = canc;
             });

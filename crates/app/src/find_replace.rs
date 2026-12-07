@@ -824,16 +824,26 @@ pub(crate) fn show_find_dialog(
     let mut switch_to_sheet_scope = false;
     let mut request_refresh = false;
 
-    ui_kit::window(ctx, "查找与替换", 520.0)
-        .min_width(480.0)
+    let en = crate::i18n::is_en();
+    ui_kit::window(
+        ctx,
+        if en { "Find & Replace" } else { "查找与替换" },
+        if en { 560.0_f32 } else { 520.0_f32 },
+    )
+        .min_width(if en { 520.0_f32 } else { 480.0_f32 })
         .block_background(false)
         .open(&mut open)
         .resizable(true)
         .show(ctx, |ui| {
-            ui_kit::dialog_tabs(ui, &mut ui_ctx.find.tab, &["查找", "替换"]);
+            let tabs = if en {
+                ["Find", "Replace"]
+            } else {
+                ["查找", "替换"]
+            };
+            ui_kit::dialog_tabs(ui, &mut ui_ctx.find.tab, &tabs);
             ui.add_space(4.0);
             let mut text_changed = false;
-            ui_kit::field(ui, "查找内容", |ui| {
+            ui_kit::field(ui, if en { "Find what" } else { "查找内容" }, |ui| {
                 let pal = theme::palette();
                 let has_find_text = !ui_ctx.find.find.is_empty();
                 let clear_w = if has_find_text { 26.0 } else { 0.0 };
@@ -849,7 +859,11 @@ pub(crate) fn show_find_dialog(
                             let r = ui_kit::text_input(
                                 ui,
                                 &mut ui_ctx.find.find,
-                                "输入要查找的文本或数值…",
+                                if en {
+                                    "Enter text or value to find..."
+                                } else {
+                                    "输入要查找的文本或数值…"
+                                },
                             );
                             ui_kit::autofocus(ui, &r);
                             r
@@ -909,8 +923,9 @@ pub(crate) fn show_find_dialog(
                         if cresp.hovered() { pal.text } else { pal.text_weak },
                     );
                     ui_kit::focus_ring(ui, &cresp, crect, 5.0);
-                    ui_kit::a11y_name(&cresp, "清空查找内容", true, None);
-                    if cresp.on_hover_text("清空查找内容").clicked() {
+                    let clear_tip = if en { "Clear search text" } else { "清空查找内容" };
+                    ui_kit::a11y_name(&cresp, clear_tip, true, None);
+                    if cresp.on_hover_text(clear_tip).clicked() {
                         ui_ctx.find.find.clear();
                         text_changed = true;
                         ui_ctx.find.dialog_kb_active = true;
@@ -961,9 +976,20 @@ pub(crate) fn show_find_dialog(
                 } else {
                     ui_kit::caret(ui, hrect.center(), caret_col);
                 }
-                ui_kit::a11y_name(&hresp, "最近搜索记录", hist_enabled, Some(hist_open));
+                ui_kit::a11y_name(
+                    &hresp,
+                    if en { "Recent searches" } else { "最近搜索记录" },
+                    hist_enabled,
+                    Some(hist_open),
+                );
                 let hist_btn = hresp.on_hover_text(if hist_enabled {
-                    "最近搜索记录（点击快速复用）"
+                    if en {
+                        "Recent searches (click to reuse)"
+                    } else {
+                        "最近搜索记录（点击快速复用）"
+                    }
+                } else if en {
+                    "No recent searches"
                 } else {
                     "暂无搜索记录"
                 });
@@ -1029,7 +1055,13 @@ pub(crate) fn show_find_dialog(
                                     });
                                 if !ui_ctx.find.history.is_empty() {
                                     ui.separator();
-                                    if ui_kit::popup_item(ui, "清空搜索历史", true, inner_w).clicked()
+                                    if ui_kit::popup_item(
+                                        ui,
+                                        if en { "Clear Search History" } else { "清空搜索历史" },
+                                        true,
+                                        inner_w,
+                                    )
+                                    .clicked()
                                     {
                                         clear_hist = true;
                                     }
@@ -1082,9 +1114,16 @@ pub(crate) fn show_find_dialog(
                 }
             }
             if ui_ctx.find.tab == 1 {
-                ui_kit::field(ui, "替换为", |ui| {
-                    let r =
-                        ui_kit::text_input(ui, &mut ui_ctx.find.replace, "输入替换后的新内容…");
+                ui_kit::field(ui, if en { "Replace with" } else { "替换为" }, |ui| {
+                    let r = ui_kit::text_input(
+                        ui,
+                        &mut ui_ctx.find.replace,
+                        if en {
+                            "Enter replacement text..."
+                        } else {
+                            "输入替换后的新内容…"
+                        },
+                    );
                     if r.has_focus() || r.clicked() {
                         ui_ctx.find.dialog_kb_active = true;
                     }
@@ -1107,12 +1146,19 @@ pub(crate) fn show_find_dialog(
             let has_query_before_opts = ui_ctx.find.has_query();
             if ui_ctx.find.tab == 1 {
                 ui.horizontal(|ui| {
-                    ui.add_space(64.0);
+                    ui.add_space(if en { 84.0_f32 } else { 64.0_f32 });
                     ui.add_enabled_ui(has_text_query, |ui| {
-                        if ui_kit::secondary_button(ui, "替换").clicked() {
+                        if ui_kit::secondary_button(ui, if en { "Replace" } else { "替换" })
+                            .clicked()
+                        {
                             do_repl = true;
                         }
-                        if ui_kit::secondary_button(ui, "全部替换").clicked() {
+                        if ui_kit::secondary_button(
+                            ui,
+                            if en { "Replace All" } else { "全部替换" },
+                        )
+                        .clicked()
+                        {
                             do_all = true;
                         }
                     });
@@ -1128,44 +1174,67 @@ pub(crate) fn show_find_dialog(
                 (f, f || !sh.hidden_rows_user.is_empty())
             };
             ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new("范围").color(pal.text_weak));
+                ui.label(egui::RichText::new(if en { "Within" } else { "范围" }).color(pal.text_weak));
+                let scope_opts = if en {
+                    [(0u8, "Current Sheet"), (1, "Workbook"), (2, "Selection")]
+                } else {
+                    [(0u8, "当前工作表"), (1, "整个工作簿"), (2, "当前选区")]
+                };
                 ui_kit::combo_box(
                     ui,
                     "find_scope",
                     &mut ui_ctx.find.scope,
-                    &[(0u8, "当前工作表"), (1, "整个工作簿"), (2, "当前选区")],
-                    104.0,
+                    &scope_opts,
+                    if en { 118.0_f32 } else { 104.0_f32 },
                 );
                 if ui_ctx.find.scope == 2 {
                     let rects = ui_ctx.find.active_rects(ui_ctx.sel_rect, ui_ctx.extra_sel);
                     let desc = format_find_scope_rects(&rects);
-                    let tip = format!("当前仅在「{desc}」中查找，点击切换为当前工作表");
+                    let tip = if en {
+                        format!("Searching only within \"{desc}\". Click to switch to Current Sheet")
+                    } else {
+                        format!("当前仅在「{desc}」中查找，点击切换为当前工作表")
+                    };
                     if find_scope_chip(ui, &desc, &tip).clicked() {
                         clear_selection_scope = true;
                     }
                 }
-                ui.label(egui::RichText::new("对象").color(pal.text_weak));
+                ui.label(egui::RichText::new(if en { "Look in" } else { "对象" }).color(pal.text_weak));
+                let mode_opts = if en {
+                    [(false, "Values"), (true, "Formulas")]
+                } else {
+                    [(false, "值"), (true, "公式")]
+                };
                 ui_kit::combo_box(
                     ui,
                     "find_mode",
                     &mut ui_ctx.find.in_formula,
-                    &[(false, "值"), (true, "公式")],
-                    72.0,
+                    &mode_opts,
+                    if en { 90.0_f32 } else { 72.0_f32 },
                 );
-                ui.label(egui::RichText::new("顺序").color(pal.text_weak));
+                ui.label(egui::RichText::new(if en { "Search" } else { "顺序" }).color(pal.text_weak));
+                let order_opts = if en {
+                    [(false, "By Rows"), (true, "By Columns")]
+                } else {
+                    [(false, "按行"), (true, "按列")]
+                };
                 ui_kit::combo_box(
                     ui,
                     "find_order",
                     &mut ui_ctx.find.order_column,
-                    &[(false, "按行"), (true, "按列")],
-                    72.0,
+                    &order_opts,
+                    if en { 102.0_f32 } else { 72.0_f32 },
                 );
                 if sheet_has_any_hidden && ui_ctx.find.skip_hidden {
                     if find_status_badge(
                         ui,
-                        "已跳过隐藏行",
+                        if en { "Hidden rows skipped" } else { "已跳过隐藏行" },
                         true,
-                        "已启用「仅可见单元格」，查找和全部替换不会修改被筛选或隐藏的行；点击可切换",
+                        if en {
+                            "Visible cells only is enabled: Find and Replace All will skip filtered or hidden rows. Click to toggle"
+                        } else {
+                            "已启用「仅可见单元格」，查找和全部替换不会修改被筛选或隐藏的行；点击可切换"
+                        },
                     )
                     .clicked()
                     {
@@ -1176,9 +1245,13 @@ pub(crate) fn show_find_dialog(
                 } else if sheet_has_filtered_hidden && !ui_ctx.find.skip_hidden {
                     if find_status_badge(
                         ui,
-                        "含隐藏行",
+                        if en { "Includes hidden rows" } else { "含隐藏行" },
                         false,
-                        "当前工作表存在筛选隐藏行，查找/替换会包含隐藏行；点击可切回「仅可见单元格」",
+                        if en {
+                            "This sheet has filtered hidden rows, and Find/Replace will include them. Click to switch back to Visible cells only"
+                        } else {
+                            "当前工作表存在筛选隐藏行，查找/替换会包含隐藏行；点击可切回「仅可见单元格」"
+                        },
                     )
                     .clicked()
                     {
@@ -1223,17 +1296,17 @@ pub(crate) fn show_find_dialog(
                 ui_ctx.find.match_font_color,
             );
             let active_options = [
-                (ui_ctx.find.skip_hidden, "仅可见单元格"),
-                (ui_ctx.find.match_case, "区分大小写"),
-                (ui_ctx.find.whole_cell, "单元格完全匹配"),
-                (ui_ctx.find.use_wildcards, "使用通配符"),
-                (ui_ctx.find.in_comments, "搜索批注"),
-                (ui_ctx.find.match_bold, "仅加粗格式"),
-                (ui_ctx.find.match_fill.is_some(), "按底色"),
-                (ui_ctx.find.match_font_color.is_some(), "按字色"),
+                (ui_ctx.find.skip_hidden, if en { "Visible cells only" } else { "仅可见单元格" }),
+                (ui_ctx.find.match_case, if en { "Match case" } else { "区分大小写" }),
+                (ui_ctx.find.whole_cell, if en { "Match entire cell" } else { "单元格完全匹配" }),
+                (ui_ctx.find.use_wildcards, if en { "Wildcards" } else { "使用通配符" }),
+                (ui_ctx.find.in_comments, if en { "Search comments" } else { "搜索批注" }),
+                (ui_ctx.find.match_bold, if en { "Bold only" } else { "仅加粗格式" }),
+                (ui_ctx.find.match_fill.is_some(), if en { "By fill color" } else { "按底色" }),
+                (ui_ctx.find.match_font_color.is_some(), if en { "By font color" } else { "按字色" }),
                 (
                     ui_ctx.find.tab == 1 && ui_ctx.find.replace_formula_results,
-                    "替换公式结果",
+                    if en { "Replace formula results" } else { "替换公式结果" },
                 ),
             ];
             let mut enabled = active_options
@@ -1241,9 +1314,21 @@ pub(crate) fn show_find_dialog(
                 .filter_map(|&(on, name)| on.then_some(name));
             let first = enabled.next();
             let options_title = match (first, enabled.count()) {
-                (None, _) => "查找选项".to_owned(),
-                (Some(name), 0) => format!("查找选项 · {name}"),
-                (_, others) => format!("查找选项 · 已启用 {} 项", others + 1),
+                (None, _) => if en { "Search Options" } else { "查找选项" }.to_owned(),
+                (Some(name), 0) => {
+                    if en {
+                        format!("Search Options · {name}")
+                    } else {
+                        format!("查找选项 · {name}")
+                    }
+                }
+                (_, others) => {
+                    if en {
+                        format!("Search Options · {} active", others + 1)
+                    } else {
+                        format!("查找选项 · 已启用 {} 项", others + 1)
+                    }
+                }
             };
             let opts_open_id = egui::Id::new("find_match_options_open");
             let mut options_open = ctx
@@ -1254,38 +1339,74 @@ pub(crate) fn show_find_dialog(
             if options_open {
                 ui.indent("find_match_options", |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(&mut ui_ctx.find.match_case, "区分大小写");
-                        ui.checkbox(&mut ui_ctx.find.whole_cell, "单元格完全匹配");
-                        ui.checkbox(&mut ui_ctx.find.use_wildcards, "使用通配符")
-                            .on_hover_text("* 匹配多个字符，? 匹配一个字符，~ 用于转义。");
+                        ui.checkbox(
+                            &mut ui_ctx.find.match_case,
+                            if en { "Match case" } else { "区分大小写" },
+                        );
+                        ui.checkbox(
+                            &mut ui_ctx.find.whole_cell,
+                            if en { "Match entire cell" } else { "单元格完全匹配" },
+                        );
+                        ui.checkbox(
+                            &mut ui_ctx.find.use_wildcards,
+                            if en { "Use wildcards" } else { "使用通配符" },
+                        )
+                        .on_hover_text(if en {
+                            "* matches any sequence, ? matches a single character, ~ escapes."
+                        } else {
+                            "* 匹配多个字符，? 匹配一个字符，~ 用于转义。"
+                        });
                     });
                     ui.horizontal_wrapped(|ui| {
                         if ui
-                            .checkbox(&mut ui_ctx.find.skip_hidden, "仅可见单元格")
-                            .on_hover_text(
-                                "跳过被自动筛选或手动隐藏的行，避免查找和「全部替换」误改隐藏行数据。",
+                            .checkbox(
+                                &mut ui_ctx.find.skip_hidden,
+                                if en { "Visible cells only" } else { "仅可见单元格" },
                             )
+                            .on_hover_text(if en {
+                                "Skip rows hidden by AutoFilter or manually to avoid accidentally changing hidden data."
+                            } else {
+                                "跳过被自动筛选或手动隐藏的行，避免查找和「全部替换」误改隐藏行数据。"
+                            })
                             .changed()
                         {
                             ui_ctx.find.skip_hidden_user_override = true;
                         }
-                        ui.checkbox(&mut ui_ctx.find.in_comments, "搜索批注")
-                            .on_hover_text("搜索批注正文及作者，可替换批注正文。");
-                        ui.checkbox(&mut ui_ctx.find.match_bold, "仅加粗格式");
+                        ui.checkbox(
+                            &mut ui_ctx.find.in_comments,
+                            if en { "Search comments" } else { "搜索批注" },
+                        )
+                        .on_hover_text(if en {
+                            "Search comment text and authors; supports replacing comment text."
+                        } else {
+                            "搜索批注正文及作者，可替换批注正文。"
+                        });
+                        ui.checkbox(
+                            &mut ui_ctx.find.match_bold,
+                            if en { "Bold only" } else { "仅加粗格式" },
+                        );
                         if ui_ctx.find.tab == 1 {
                             ui.checkbox(
                                 &mut ui_ctx.find.replace_formula_results,
-                                "替换公式结果",
+                                if en { "Replace formula results" } else { "替换公式结果" },
                             )
-                            .on_hover_text("在值模式下，允许将命中的公式替换为常量。");
+                            .on_hover_text(if en {
+                                "In Values mode, allow replacing matched formulas with constant values."
+                            } else {
+                                "在值模式下，允许将命中的公式替换为常量。"
+                            });
                         }
                     });
                     ui.horizontal_wrapped(|ui| {
                         if find_action_button(
                             ui,
-                            "吸取当前格底色",
+                            if en { "Pick Cell Fill" } else { "吸取当前格底色" },
                             ui_ctx.find.match_fill.is_some(),
-                            "从当前选中单元格吸取填充底色（可不输入文字直接按底色查找）",
+                            if en {
+                                "Sample fill color from active cell (can search by fill color without text)"
+                            } else {
+                                "从当前选中单元格吸取填充底色（可不输入文字直接按底色查找）"
+                            },
                         )
                         .clicked()
                         {
@@ -1299,9 +1420,13 @@ pub(crate) fn show_find_dialog(
                         }
                         if find_action_button(
                             ui,
-                            "无填充",
+                            if en { "No Fill" } else { "无填充" },
                             ui_ctx.find.match_fill == Some(None),
-                            "仅匹配没有背景填充色的单元格",
+                            if en {
+                                "Match only cells with no background fill color"
+                            } else {
+                                "仅匹配没有背景填充色的单元格"
+                            },
                         )
                         .clicked()
                         {
@@ -1314,9 +1439,13 @@ pub(crate) fn show_find_dialog(
                         }
                         if find_action_button(
                             ui,
-                            "吸取当前格字色",
+                            if en { "Pick Font Color" } else { "吸取当前格字色" },
                             ui_ctx.find.match_font_color.is_some(),
-                            "从当前选中单元格吸取字体颜色（如查找红字提醒，可不输入文字直接查找）",
+                            if en {
+                                "Sample font color from active cell (e.g. find red warning text without typing)"
+                            } else {
+                                "从当前选中单元格吸取字体颜色（如查找红字提醒，可不输入文字直接查找）"
+                            },
                         )
                         .clicked()
                         {
@@ -1336,17 +1465,39 @@ pub(crate) fn show_find_dialog(
                 ui.horizontal_wrapped(|ui| {
                     if let Some(fill_opt) = ui_ctx.find.match_fill {
                         let label = match fill_opt {
-                            Some([r, g, b]) => format!("底色 #{r:02X}{g:02X}{b:02X}"),
-                            None => "无填充".to_owned(),
+                            Some([r, g, b]) => {
+                                if en {
+                                    format!("Fill #{r:02X}{g:02X}{b:02X}")
+                                } else {
+                                    format!("底色 #{r:02X}{g:02X}{b:02X}")
+                                }
+                            }
+                            None => if en { "No Fill" } else { "无填充" }.to_owned(),
                         };
-                        if find_color_chip(ui, fill_opt, &label, "点击清除底色筛选条件").clicked()
+                        if find_color_chip(
+                            ui,
+                            fill_opt,
+                            &label,
+                            if en { "Click to clear fill color filter" } else { "点击清除底色筛选条件" },
+                        )
+                        .clicked()
                         {
                             ui_ctx.find.match_fill = None;
                         }
                     }
                     if let Some(rgb) = ui_ctx.find.match_font_color {
-                        let label = format!("字色 #{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
-                        if find_color_chip(ui, Some(rgb), &label, "点击清除字色筛选条件").clicked()
+                        let label = if en {
+                            format!("Font #{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
+                        } else {
+                            format!("字色 #{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
+                        };
+                        if find_color_chip(
+                            ui,
+                            Some(rgb),
+                            &label,
+                            if en { "Click to clear font color filter" } else { "点击清除字色筛选条件" },
+                        )
+                        .clicked()
                         {
                             ui_ctx.find.match_font_color = None;
                         }
@@ -1396,14 +1547,20 @@ pub(crate) fn show_find_dialog(
 
             if ui_ctx.find_jobs.find_scan.is_some() || ui_ctx.indexing_summary {
                 let message = if ui_ctx.find_jobs.find_scan.is_some() {
-                    "正在查找可替换的单元格…"
+                    if en {
+                        "Finding replaceable cells..."
+                    } else {
+                        "正在查找可替换的单元格…"
+                    }
+                } else if en {
+                    "Counting matches..."
                 } else {
                     "正在统计查找结果…"
                 };
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(message);
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
+                    if ui_kit::secondary_button(ui, if en { "Cancel" } else { "取消" }).clicked() {
                         cancel_scan = true;
                     }
                 });
@@ -1425,15 +1582,25 @@ pub(crate) fn show_find_dialog(
                 ui.add_enabled_ui(has_query, |ui| {
                     if find_action_button(
                         ui,
-                        "查找全部",
+                        if en { "Find All" } else { "查找全部" },
                         has_query && !ui_ctx.find.results_collapsed,
-                        "在下方列出范围内全部匹配行，点击任意行直接定位",
+                        if en {
+                            "List all matches in scope below; click any row to jump directly"
+                        } else {
+                            "在下方列出范围内全部匹配行，点击任意行直接定位"
+                        },
                     )
                     .clicked()
                     {
                         do_list = true;
                     }
-                    if find_action_button(ui, "统计数量", false, "统计当前范围的匹配数").clicked()
+                    if find_action_button(
+                        ui,
+                        if en { "Count" } else { "统计数量" },
+                        false,
+                        if en { "Count matches in current scope" } else { "统计当前范围的匹配数" },
+                    )
+                    .clicked()
                     {
                         do_count = true;
                     }
@@ -1441,9 +1608,13 @@ pub(crate) fn show_find_dialog(
                 ui.add_enabled_ui(has_hits_now, |ui| {
                     if find_action_button(
                         ui,
-                        "全选命中",
+                        if en { "Select All" } else { "全选命中" },
                         false,
-                        "选中当前工作表的全部命中单元格（上限 2000 格），便于批量标色、加粗或复制",
+                        if en {
+                            "Select all matched cells in current sheet (up to 2,000 cells) for batch highlighting, bolding, or copying"
+                        } else {
+                            "选中当前工作表的全部命中单元格（上限 2000 格），便于批量标色、加粗或复制"
+                        },
                     )
                     .clicked()
                     {
@@ -1455,7 +1626,11 @@ pub(crate) fn show_find_dialog(
                         if find_collapse_toggle(
                             ui,
                             ui_ctx.find.results_collapsed,
-                            "展开或收起下方匹配结果列表",
+                            if en {
+                                "Expand or collapse the match results list below"
+                            } else {
+                                "展开或收起下方匹配结果列表"
+                            },
                         )
                         .clicked()
                         {
@@ -1472,13 +1647,23 @@ pub(crate) fn show_find_dialog(
                                 col: ui_ctx.sel.1,
                             };
                             let count_text = if hits.is_empty() {
-                                "命中 0 处".to_owned()
+                                if en { "0 matches" } else { "命中 0 处" }.to_owned()
                             } else if let Some(idx) = sheetcore::search::position(
                                 hits,
                                 cur_hit,
                                 ui_ctx.find.search_order(),
                             ) {
-                                format!("第 {} / {} 处", idx + 1, hits.len())
+                                if en {
+                                    format!("{} of {}", idx + 1, hits.len())
+                                } else {
+                                    format!("第 {} / {} 处", idx + 1, hits.len())
+                                }
+                            } else if en {
+                                if hits.len() == 1 {
+                                    "1 match".to_owned()
+                                } else {
+                                    format!("{} matches", hits.len())
+                                }
                             } else {
                                 format!("命中 {} 处", hits.len())
                             };
@@ -1493,7 +1678,7 @@ pub(crate) fn show_find_dialog(
                             );
                         } else if indexing {
                             ui.label(
-                                egui::RichText::new("正在查找…")
+                                egui::RichText::new(if en { "Searching..." } else { "正在查找…" })
                                     .size(ui_kit::T_SMALL)
                                     .color(pal.text_weak),
                             );
@@ -1536,9 +1721,13 @@ pub(crate) fn show_find_dialog(
                             ui.horizontal(|ui| {
                                 ui.spinner();
                                 ui.label(
-                                    egui::RichText::new("正在检索匹配结果…")
-                                        .size(12.0)
-                                        .color(pal.text_weak),
+                                    egui::RichText::new(if en {
+                                        "Searching for matches..."
+                                    } else {
+                                        "正在检索匹配结果…"
+                                    })
+                                    .size(12.0)
+                                    .color(pal.text_weak),
                                 );
                             });
                         });
@@ -1546,14 +1735,18 @@ pub(crate) fn show_find_dialog(
             }
 
             ui_kit::footer(ui, |ui| {
-                if ui_kit::secondary_button(ui, "关闭").clicked() {
+                if ui_kit::secondary_button(ui, if en { "Close" } else { "关闭" }).clicked() {
                     close = true;
                 }
                 ui.add_enabled_ui(has_query, |ui| {
-                    if ui_kit::primary_button(ui, "查找下一个").clicked() {
+                    if ui_kit::primary_button(ui, if en { "Find Next" } else { "查找下一个" })
+                        .clicked()
+                    {
                         do_find = true;
                     }
-                    if ui_kit::secondary_button(ui, "上一个").clicked() {
+                    if ui_kit::secondary_button(ui, if en { "Previous" } else { "上一个" })
+                        .clicked()
+                    {
                         do_prev = true;
                     }
                 });
@@ -1679,8 +1872,9 @@ pub(crate) fn show_find_all_window(
     }
     let mut open = true;
     let mut picked: Option<(Hit, usize, usize)> = None;
+    let en = crate::i18n::is_en();
     let all = Arc::clone(&ui_ctx.find.find_all);
-    ui_kit::window(ctx, "查找全部结果", 480.0)
+    ui_kit::window(ctx, if en { "Find All Results" } else { "查找全部结果" }, 480.0)
         .min_width(420.0)
         .block_background(false)
         .open(&mut open)
@@ -1690,7 +1884,16 @@ pub(crate) fn show_find_all_window(
             if !all.is_empty() {
                 let pal = theme::palette();
                 ui.label(
-                    egui::RichText::new(format!("找到 {} 处", all.len())).color(pal.text_weak),
+                    egui::RichText::new(if en {
+                        if all.len() == 1 {
+                            "1 match found".to_owned()
+                        } else {
+                            format!("{} matches found", all.len())
+                        }
+                    } else {
+                        format!("找到 {} 处", all.len())
+                    })
+                    .color(pal.text_weak),
                 );
             }
             if let FindResultsAction::Pick(h, idx, total) = render_find_results_list(
@@ -1738,6 +1941,7 @@ fn render_find_results_list(
     max_height: f32,
     inline: bool,
 ) -> FindResultsAction {
+    let en = crate::i18n::is_en();
     let pal = theme::palette();
     if all.is_empty() {
         if !inline {
@@ -1745,8 +1949,12 @@ fn render_find_results_list(
                 ui,
                 ui_kit::StateKind::Empty,
                 ui_icons::Icon::Find,
-                "没有找到匹配内容",
-                "换个关键字，或检查「区分大小写 / 单元格匹配」",
+                if en { "No matches found" } else { "没有找到匹配内容" },
+                if en {
+                    "Try a different keyword or check Match case / Match entire cell"
+                } else {
+                    "换个关键字，或检查「区分大小写 / 单元格匹配」"
+                },
             );
             return FindResultsAction::None;
         }
@@ -1762,15 +1970,23 @@ fn render_find_results_list(
                     let desc = format_find_scope_rects(&find.active_rects(sel_rect, extra_sel));
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            egui::RichText::new(format!("在「{desc}」中未找到匹配内容"))
-                                .size(12.0)
-                                .color(pal.text_weak),
+                            egui::RichText::new(if en {
+                                format!("No matches found in \"{desc}\"")
+                            } else {
+                                format!("在「{desc}」中未找到匹配内容")
+                            })
+                            .size(12.0)
+                            .color(pal.text_weak),
                         );
                         if find_action_button(
                             ui,
-                            "在当前工作表中查找",
+                            if en { "Search Current Sheet" } else { "在当前工作表中查找" },
                             false,
-                            "解除选区限制，在整张工作表中查找",
+                            if en {
+                                "Clear selection limit and search the entire sheet"
+                            } else {
+                                "解除选区限制，在整张工作表中查找"
+                            },
                         )
                         .clicked()
                         {
@@ -1779,14 +1995,22 @@ fn render_find_results_list(
                     });
                 } else {
                     ui.label(
-                        egui::RichText::new("没有找到匹配内容")
-                            .size(12.0)
-                            .color(pal.text_weak),
+                        egui::RichText::new(if en {
+                            "No matches found"
+                        } else {
+                            "没有找到匹配内容"
+                        })
+                        .size(12.0)
+                        .color(pal.text_weak),
                     );
                     ui.label(
-                        egui::RichText::new("可调整关键字，或检查「区分大小写 / 单元格完全匹配」")
-                            .size(11.0)
-                            .color(pal.text_muted),
+                        egui::RichText::new(if en {
+                            "Try another keyword, or check Match case / Match entire cell"
+                        } else {
+                            "可调整关键字，或检查「区分大小写 / 单元格完全匹配」"
+                        })
+                        .size(11.0)
+                        .color(pal.text_muted),
                     );
                 }
             });
@@ -1876,7 +2100,12 @@ fn render_find_results_list(
         };
         ui.painter().rect_filled(header, header_radius, pal.header_bg);
         if show_sheet_col {
-            for (rect, title) in columns_3(header).into_iter().zip(["工作表", "单元格", "内容"]) {
+            let hdrs = if en {
+                ["Sheet", "Cell", "Value"]
+            } else {
+                ["工作表", "单元格", "内容"]
+            };
+            for (rect, title) in columns_3(header).into_iter().zip(hdrs) {
                 paint_fitted_label(
                     ui.painter(),
                     rect,
@@ -1886,7 +2115,12 @@ fn render_find_results_list(
                 );
             }
         } else {
-            for (rect, title) in columns_2(header).into_iter().zip(["单元格", "内容"]) {
+            let hdrs = if en {
+                ["Cell", "Value"]
+            } else {
+                ["单元格", "内容"]
+            };
+            for (rect, title) in columns_2(header).into_iter().zip(hdrs) {
                 paint_fitted_label(
                     ui.painter(),
                     rect,
@@ -1925,11 +2159,13 @@ fn render_find_results_list(
                         let ckey = sheetcore::model::CellRef::new(h.row, h.col);
                         let thread = s.threads.get(&ckey);
                         let note = s.notes.get(&ckey);
+                        let thread_tag = if en { "[Thread]" } else { "[线程]" };
+                        let note_tag = if en { "[Note]" } else { "[批注]" };
                         let (main, extra) = if in_comments {
                             if let Some(tc) = thread {
-                                (format!("[线程] {}", tc.summary_text()), None)
+                                (format!("{thread_tag} {}", tc.summary_text()), None)
                             } else if let Some(n) = note {
-                                (format!("[批注] {}", n.text), None)
+                                (format!("{note_tag} {}", n.text), None)
                             } else {
                                 (val, None)
                             }
@@ -1944,10 +2180,10 @@ fn render_find_results_list(
                             match (fml, thread, note) {
                                 (Some(f), _, _) => (val, Some(format!("  ({f})"))),
                                 (None, Some(tc), _) if val.is_empty() => {
-                                    (format!("[线程] {}", tc.summary_text()), None)
+                                    (format!("{thread_tag} {}", tc.summary_text()), None)
                                 }
                                 (None, None, Some(n)) if val.is_empty() => {
-                                    (format!("[批注] {}", n.text), None)
+                                    (format!("{note_tag} {}", n.text), None)
                                 }
                                 _ => (val, None),
                             }
@@ -1959,7 +2195,7 @@ fn render_find_results_list(
                 let mut suffix_clean = suffix_text.map(|s| s.replace(['\r', '\n'], " "));
                 let (col_header, col_a_ctx) = find_hit_row_context(wb, h.sheet, h.row, h.col);
                 if primary_clean.is_empty() && has_format_filter && suffix_clean.is_none() {
-                    suffix_clean = Some("(空单元格)".to_owned());
+                    suffix_clean = Some(if en { "(Empty cell)" } else { "(空单元格)" }.to_owned());
                 }
                 if let Some(ref a_val) = col_a_ctx
                     && !primary_clean.contains(a_val.as_str())
@@ -2062,14 +2298,22 @@ fn render_find_results_list(
                     None => primary_clean,
                 };
                 let full_label = format!("{sheet}!{address}  {full_preview}");
-                let mut tip_head = format!("{sheet}!{address}（第 {} 行", h.row + 1);
+                let mut tip_head = if en {
+                    format!("{sheet}!{address} (Row {}", h.row + 1)
+                } else {
+                    format!("{sheet}!{address}（第 {} 行", h.row + 1)
+                };
                 if let Some(ref hdr) = col_header {
                     tip_head.push_str(&format!(" · {hdr}"));
                 }
                 if let Some(ref a_val) = col_a_ctx {
-                    tip_head.push_str(&format!(" | A列: {a_val}"));
+                    if en {
+                        tip_head.push_str(&format!(" | Col A: {a_val}"));
+                    } else {
+                        tip_head.push_str(&format!(" | A列: {a_val}"));
+                    }
                 }
-                tip_head.push('）');
+                tip_head.push(if en { ')' } else { '）' });
                 let tooltip = if full_preview.chars().count() > 240 {
                     let clipped: String = full_preview.chars().take(240).collect();
                     format!("{tip_head}\n{clipped}…")
@@ -2100,20 +2344,37 @@ pub(crate) fn format_find_scope_rect(rect: (u32, u32, u32, u32)) -> String {
         rect.0.max(rect.2),
         rect.1.max(rect.3),
     );
+    let en = crate::i18n::is_en();
     if r1 == 0 && r2 == MAX_ROWS - 1 {
         if c1 == 0 && c2 == MAX_COLS - 1 {
-            return "整张工作表".into();
+            return if en { "Entire Sheet" } else { "整张工作表" }.into();
         }
         if c1 == c2 {
-            return format!("{} 列", col_label(c1));
+            return if en {
+                format!("Col {}", col_label(c1))
+            } else {
+                format!("{} 列", col_label(c1))
+            };
         }
-        return format!("{}:{} 列", col_label(c1), col_label(c2));
+        return if en {
+            format!("Cols {}:{}", col_label(c1), col_label(c2))
+        } else {
+            format!("{}:{} 列", col_label(c1), col_label(c2))
+        };
     }
     if c1 == 0 && c2 == MAX_COLS - 1 {
         if r1 == r2 {
-            return format!("第 {} 行", r1 + 1);
+            return if en {
+                format!("Row {}", r1 + 1)
+            } else {
+                format!("第 {} 行", r1 + 1)
+            };
         }
-        return format!("第 {}:{} 行", r1 + 1, r2 + 1);
+        return if en {
+            format!("Rows {}:{}", r1 + 1, r2 + 1)
+        } else {
+            format!("第 {}:{} 行", r1 + 1, r2 + 1)
+        };
     }
     if r1 == r2 && c1 == c2 {
         return cell_name(r1, c1);
@@ -2122,19 +2383,28 @@ pub(crate) fn format_find_scope_rect(rect: (u32, u32, u32, u32)) -> String {
 }
 
 pub(crate) fn format_find_scope_rects(rects: &[(u32, u32, u32, u32)]) -> String {
+    let en = crate::i18n::is_en();
     match rects {
-        [] => "当前选区".into(),
+        [] => if en { "Selection" } else { "当前选区" }.into(),
         [only] => format_find_scope_rect(*only),
         [a, b] => {
             let sa = format_find_scope_rect(*a);
             let sb = format_find_scope_rect(*b);
             if sa.chars().count() + sb.chars().count() <= 16 {
                 format!("{sa}, {sb}")
+            } else if en {
+                format!("{sa} (+1 more)")
             } else {
                 format!("{sa} 等 2 处")
             }
         }
-        [first, ..] => format!("{} 等 {} 处", format_find_scope_rect(*first), rects.len()),
+        [first, ..] => {
+            if en {
+                format!("{} ({} ranges)", format_find_scope_rect(*first), rects.len())
+            } else {
+                format!("{} 等 {} 处", format_find_scope_rect(*first), rects.len())
+            }
+        }
     }
 }
 
@@ -2175,8 +2445,15 @@ fn find_action_button(ui: &mut egui::Ui, label: &str, active: bool, tip: &str) -
 
 /// 展开/收起匹配列表的矢量箭头按钮（替代易变豆腐块的 `▾`/`▴` 字符）。
 fn find_collapse_toggle(ui: &mut egui::Ui, collapsed: bool, tip: &str) -> egui::Response {
+    let en = crate::i18n::is_en();
     let pal = theme::palette();
-    let label = if collapsed { "展开列表" } else { "收起" };
+    let label = if collapsed {
+        if en { "Show list" } else { "展开列表" }
+    } else if en {
+        "Hide"
+    } else {
+        "收起"
+    };
     let font = FontId::proportional(ui_kit::T_BODY);
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, pal.text);
     let size = Vec2::new(

@@ -5,6 +5,7 @@
 //! - 列出公式（生成新工作表列出全部计算字段与计算项，支持 Undo）
 
 use super::{PivotTableModel, pivot_has_fields};
+use crate::i18n::{is_en, pick};
 use crate::{SheetApp, theme, ui_kit};
 use eframe::egui::{self, Color32, Stroke};
 use sheetcore::model::{Cell, Sheet, Value};
@@ -48,7 +49,11 @@ impl SheetApp {
         let next_n = self.wb.pivots[pidx].options.calc_fields.len() + 1;
         self.pivot_ui.calc_field_dialog = Some(PivotCalcFieldDialog {
             pivot_id: pid,
-            name: format!("字段{next_n}"),
+            name: if is_en() {
+                format!("Field{next_n}")
+            } else {
+                format!("字段{next_n}")
+            },
             formula: "= 0".into(),
             selected_field_idx: 0,
             error_msg: None,
@@ -63,7 +68,11 @@ impl SheetApp {
         self.pivot_ui.calc_item_dialog = Some(PivotCalcItemDialog {
             pivot_id: pid,
             axis_field_idx: 0,
-            name: format!("公式{next_n}"),
+            name: if is_en() {
+                format!("Formula{next_n}")
+            } else {
+                format!("公式{next_n}")
+            },
             formula: "= 0".into(),
             selected_item_idx: 0,
             error_msg: None,
@@ -107,15 +116,20 @@ impl SheetApp {
             return;
         }
         let Some(pidx) = self.active_pivot_index() else {
-            self.status = "请先选中一个数据透视表".into();
+            self.status = pick("请先选中一个数据透视表", "Select a PivotTable first").into();
             return;
         };
         let model = self.wb.pivots[pidx].clone();
         if model.options.calc_fields.is_empty() && model.options.calc_items.is_empty() {
-            self.status = "当前数据透视表尚未定义任何计算字段或计算项".into();
+            self.status = pick(
+                "当前数据透视表尚未定义任何计算字段或计算项",
+                "No calculated fields or calculated items are defined in this PivotTable",
+            )
+            .into();
             return;
         }
-        let sh_name = self.next_unique_pivot_name("透视公式");
+        let en = is_en();
+        let sh_name = self.next_unique_pivot_name(pick("透视公式", "PivotFormulas"));
         let pivots_before = self.wb.pivots.clone();
         let removed_before = self.wb.pivots_removed_parts.clone();
         let insert_idx = self.wb.sheets.len();
@@ -141,7 +155,12 @@ impl SheetApp {
         sheet.set(r, 0, Cell { value: Value::text("计算字段"), formula: None });
         sheet.set_style(r, 0, sec_st);
         r += 1;
-        for (c, title) in ["求解次序", "字段", "公式"].into_iter().enumerate() {
+        let cf_headers = if en {
+            ["Solve Order", "Field", "Formula"]
+        } else {
+            ["求解次序", "字段", "公式"]
+        };
+        for (c, title) in cf_headers.into_iter().enumerate() {
             sheet.set(r, c as u32, Cell { value: Value::text(title), formula: None });
             sheet.set_style(r, c as u32, hdr_st);
         }
@@ -163,7 +182,12 @@ impl SheetApp {
         sheet.set(r, 0, Cell { value: Value::text("计算项"), formula: None });
         sheet.set_style(r, 0, sec_st);
         r += 1;
-        for (c, title) in ["求解次序", "项目", "公式"].into_iter().enumerate() {
+        let ci_headers = if en {
+            ["Solve Order", "Item", "Formula"]
+        } else {
+            ["求解次序", "项目", "公式"]
+        };
+        for (c, title) in ci_headers.into_iter().enumerate() {
             sheet.set(r, c as u32, Cell { value: Value::text(title), formula: None });
             sheet.set_style(r, c as u32, hdr_st);
         }
@@ -218,7 +242,11 @@ impl SheetApp {
                 removed_after: self.wb.pivots_removed_parts.clone(),
             },
         );
-        self.status = format!("已在工作表「{sh_name}」中列出数据透视表公式");
+        self.status = if en {
+            format!("Listed PivotTable formulas on worksheet \"{sh_name}\"")
+        } else {
+            format!("已在工作表「{sh_name}」中列出数据透视表公式")
+        };
     }
 
     pub(crate) fn draw_pivot_calc_field_dialog(&mut self, ctx: &egui::Context) {
@@ -245,6 +273,7 @@ impl SheetApp {
             .min(all_insertable.len().saturating_sub(1));
 
         let pal = theme::palette();
+        let en = is_en();
         let mut open = true;
         let mut close_now = false;
         let mut action_add_or_modify = false;
@@ -255,7 +284,11 @@ impl SheetApp {
             .iter()
             .position(|(n, _)| n.eq_ignore_ascii_case(&trimmed_name));
 
-        ui_kit::window(ctx, "插入计算字段", 470.0)
+        ui_kit::window(
+            ctx,
+            pick("插入计算字段", "Insert Calculated Field"),
+            if en { 520.0_f32 } else { 470.0_f32 },
+        )
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
@@ -264,7 +297,7 @@ impl SheetApp {
                     .num_columns(2)
                     .spacing([10.0, 6.0])
                     .show(ui, |ui| {
-                        ui.label("名称(N)：");
+                        ui.label(pick("名称(N)：", "Name:"));
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::TextEdit::singleline(&mut dlg.name)
@@ -275,8 +308,8 @@ impl SheetApp {
                                 ui_kit::combo_box_custom(
                                     ui,
                                     "pcf_existing_pick",
-                                    "已有字段",
-                                    108.0,
+                                    pick("已有字段", "Existing"),
+                                    if en { 114.0_f32 } else { 108.0_f32 },
                                     |ui, close| {
                                         for (cn, cf) in &existing_calcs {
                                             let selected =
@@ -303,12 +336,15 @@ impl SheetApp {
                         });
                         ui.end_row();
 
-                        ui.label("公式(F)：");
+                        ui.label(pick("公式(F)：", "Formula:"));
                         if ui
                             .add(
                                 egui::TextEdit::singleline(&mut dlg.formula)
-                                    .desired_width(330.0)
-                                    .hint_text("如 =IF(销售额>1000, 销售额*0.1, 0) 或 =收入-成本"),
+                                    .desired_width(if en { 350.0_f32 } else { 330.0_f32 })
+                                    .hint_text(pick(
+                                        "如 =IF(销售额>1000, 销售额*0.1, 0) 或 =收入-成本",
+                                        "e.g. =IF(Sales>1000, Sales*0.1, 0) or =Revenue-Cost",
+                                    )),
                             )
                             .changed()
                         {
@@ -318,19 +354,22 @@ impl SheetApp {
                     });
 
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("字段(D)：").strong().size(12.0));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(pick("字段(D)：", "Fields:")).strong().size(12.0));
                     ui.label(
-                        egui::RichText::new("（双击字段或点右侧「插入字段」，支持 IF / ROUND / ABS 等公式）")
-                            .size(11.0)
-                            .color(pal.text_weak),
+                        egui::RichText::new(pick(
+                            "（双击字段或点右侧「插入字段」，支持 IF / ROUND / ABS 等公式）",
+                            "(Double-click a field or click Insert Field; supports IF, ROUND, ABS, etc.)",
+                        ))
+                        .size(11.0)
+                        .color(pal.text_weak),
                     );
                 });
                 ui.add_space(2.0);
 
                 ui.horizontal(|ui| {
                     ui_kit::scroll_list_frame(ui, "pcf_fields_list", 150.0, |ui| {
-                        ui.set_min_width(310.0);
+                        ui.set_min_width(if en { 340.0_f32 } else { 310.0_f32 });
                         for (i, fname) in all_insertable.iter().enumerate() {
                             let selected = dlg.selected_field_idx == i;
                             let resp = ui.selectable_label(selected, fname);
@@ -345,7 +384,7 @@ impl SheetApp {
                         }
                     });
                     ui.vertical(|ui| {
-                        if ui_kit::secondary_button(ui, "插入字段(I)").clicked()
+                        if ui_kit::secondary_button(ui, pick("插入字段(I)", "Insert Field")).clicked()
                             && let Some(fname) = all_insertable.get(dlg.selected_field_idx)
                         {
                             append_formula_token(&mut dlg.formula, fname);
@@ -353,9 +392,9 @@ impl SheetApp {
                         }
                         ui.add_space(6.0);
                         let add_lbl = if existing_pos.is_some() {
-                            "修改(M)"
+                            pick("修改(M)", "Modify")
                         } else {
-                            "添加(A)"
+                            pick("添加(A)", "Add")
                         };
                         if ui_kit::primary_button(ui, add_lbl).clicked() {
                             action_add_or_modify = true;
@@ -364,7 +403,8 @@ impl SheetApp {
                         if ui
                             .add_enabled(
                                 existing_pos.is_some(),
-                                egui::Button::new("删除(L)").min_size(egui::vec2(88.0, 26.0)),
+                                egui::Button::new(pick("删除(L)", "Delete"))
+                                    .min_size(egui::vec2(if en { 96.0_f32 } else { 88.0_f32 }, 26.0)),
                             )
                             .clicked()
                         {
@@ -379,7 +419,7 @@ impl SheetApp {
                 }
 
                 let (ok_clicked, close_clicked) =
-                    ui_kit::footer_ok_cancel(ui, "确定", true, "关闭");
+                    ui_kit::footer_ok_cancel(ui, pick("确定", "OK"), true, pick("关闭", "Close"));
                 if ok_clicked {
                     action_add_or_modify = true;
                     close_now = true;
@@ -396,20 +436,33 @@ impl SheetApp {
             self.capture_pivot_undo_before();
             let removed = self.wb.pivots[pidx].options.calc_fields.remove(pos).0;
             self.recompute_pivot_by_id(dlg.pivot_id, &format!("删除计算字段「{removed}」"), true);
-            dlg.name = format!("字段{}", self.wb.pivots[pidx].options.calc_fields.len() + 1);
+            let next_n = self.wb.pivots[pidx].options.calc_fields.len() + 1;
+            dlg.name = if en {
+                format!("Field{next_n}")
+            } else {
+                format!("字段{next_n}")
+            };
             dlg.formula = "= 0".into();
             dlg.error_msg = None;
         } else if action_add_or_modify && !self.edit_blocked() {
             let cname = dlg.name.trim().to_string();
             let raw_f = dlg.formula.trim().trim_start_matches('=').trim().to_string();
             if cname.is_empty() {
-                dlg.error_msg = Some("计算字段名称不能为空".into());
+                dlg.error_msg = Some(
+                    pick("计算字段名称不能为空", "Calculated field name cannot be empty").into(),
+                );
                 close_now = false;
             } else if raw_f.is_empty() {
-                dlg.error_msg = Some("计算字段公式不能为空".into());
+                dlg.error_msg = Some(
+                    pick("计算字段公式不能为空", "Calculated field formula cannot be empty").into(),
+                );
                 close_now = false;
             } else if src_names.iter().any(|s| s.eq_ignore_ascii_case(&cname)) {
-                dlg.error_msg = Some(format!("字段名「{cname}」与数据源现有列名重复"));
+                dlg.error_msg = Some(if en {
+                    format!("Field name \"{cname}\" conflicts with an existing source column")
+                } else {
+                    format!("字段名「{cname}」与数据源现有列名重复")
+                });
                 close_now = false;
             } else {
                 let prev_names: Vec<String> = self.wb.pivots[pidx]
@@ -420,7 +473,13 @@ impl SheetApp {
                     .map(|(n, _)| n.clone())
                     .collect();
                 if !is_valid_calc_formula_with_calcs(&raw_f, &src_names, &prev_names) {
-                    dlg.error_msg = Some("公式语法无效或引用了不存在的字段".into());
+                    dlg.error_msg = Some(
+                        pick(
+                            "公式语法无效或引用了不存在的字段",
+                            "Invalid formula syntax or unknown field reference",
+                        )
+                        .into(),
+                    );
                     close_now = false;
                 } else {
                     self.capture_pivot_undo_before();
@@ -442,10 +501,12 @@ impl SheetApp {
                     }
                     dlg.error_msg = None;
                     if !close_now {
-                        dlg.name = format!(
-                            "字段{}",
-                            self.wb.pivots[pidx].options.calc_fields.len() + 1
-                        );
+                        let next_n = self.wb.pivots[pidx].options.calc_fields.len() + 1;
+                        dlg.name = if en {
+                            format!("Field{next_n}")
+                        } else {
+                            format!("字段{next_n}")
+                        };
                         dlg.formula = "= 0".into();
                     }
                 }
@@ -495,17 +556,25 @@ impl SheetApp {
             .position(|(n, _)| n.eq_ignore_ascii_case(&trimmed_name));
 
         let pal = theme::palette();
+        let en = is_en();
         let mut open = true;
         let mut close_now = false;
         let mut action_add_or_modify = false;
         let mut action_delete = false;
 
-        let title = axis_fields
-            .get(dlg.axis_field_idx)
-            .map(|(n, _, _)| format!("在「{n}」中插入计算项"))
-            .unwrap_or_else(|| "插入计算项".into());
+        let title = if en {
+            axis_fields
+                .get(dlg.axis_field_idx)
+                .map(|(n, _, _)| format!("Insert Calculated Item in \"{n}\""))
+                .unwrap_or_else(|| "Insert Calculated Item".into())
+        } else {
+            axis_fields
+                .get(dlg.axis_field_idx)
+                .map(|(n, _, _)| format!("在「{n}」中插入计算项"))
+                .unwrap_or_else(|| "插入计算项".into())
+        };
 
-        ui_kit::window(ctx, &title, 520.0)
+        ui_kit::window(ctx, &title, if en { 560.0_f32 } else { 520.0_f32 })
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
@@ -514,7 +583,7 @@ impl SheetApp {
                     .num_columns(2)
                     .spacing([10.0, 6.0])
                     .show(ui, |ui| {
-                        ui.label("名称(N)：");
+                        ui.label(pick("名称(N)：", "Name:"));
                         ui.horizontal(|ui| {
                             ui.add(egui::TextEdit::singleline(&mut dlg.name).desired_width(240.0));
                             if !existing_items.is_empty() {
@@ -522,8 +591,8 @@ impl SheetApp {
                                 ui_kit::combo_box_custom(
                                     ui,
                                     "pci_existing_pick",
-                                    "已有项",
-                                    108.0,
+                                    pick("已有项", "Existing"),
+                                    if en { 114.0_f32 } else { 108.0_f32 },
                                     |ui, close| {
                                         for (cn, ce) in &existing_items {
                                             let selected =
@@ -550,12 +619,15 @@ impl SheetApp {
                         });
                         ui.end_row();
 
-                        ui.label("公式(F)：");
+                        ui.label(pick("公式(F)：", "Formula:"));
                         if ui
                             .add(
                                 egui::TextEdit::singleline(&mut dlg.formula)
-                                    .desired_width(360.0)
-                                    .hint_text("如 =华东 + 华北 或 =('一月'+'二月')/2"),
+                                    .desired_width(if en { 380.0_f32 } else { 360.0_f32 })
+                                    .hint_text(pick(
+                                        "如 =华东 + 华北 或 =('一月'+'二月')/2",
+                                        "e.g. =East + North or =('Jan'+'Feb')/2",
+                                    )),
                             )
                             .changed()
                         {
@@ -567,11 +639,17 @@ impl SheetApp {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("字段(D)：").strong().size(12.0));
+                        ui.label(egui::RichText::new(pick("字段(D)：", "Fields:")).strong().size(12.0));
                         ui_kit::scroll_list_frame(ui, "pci_fields_list", 145.0, |ui| {
-                            ui.set_min_width(160.0);
+                            ui.set_min_width(if en { 172.0_f32 } else { 160.0_f32 });
                             if axis_fields.is_empty() {
-                                ui.label(egui::RichText::new("（请先添加行/列字段）").weak());
+                                ui.label(
+                                    egui::RichText::new(pick(
+                                        "（请先添加行/列字段）",
+                                        "(Add a Row or Column field first)",
+                                    ))
+                                    .weak(),
+                                );
                             }
                             for (i, (fname, _, _)) in axis_fields.iter().enumerate() {
                                 if ui.selectable_label(dlg.axis_field_idx == i, fname).clicked() {
@@ -582,9 +660,9 @@ impl SheetApp {
                         });
                     });
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("项目(T)：").strong().size(12.0));
+                        ui.label(egui::RichText::new(pick("项目(T)：", "Items:")).strong().size(12.0));
                         ui_kit::scroll_list_frame(ui, "pci_items_list", 145.0, |ui| {
-                            ui.set_min_width(190.0);
+                            ui.set_min_width(if en { 200.0_f32 } else { 190.0_f32 });
                             for (i, it_lbl) in field_items.iter().enumerate() {
                                 let resp = ui.selectable_label(dlg.selected_item_idx == i, it_lbl);
                                 if resp.clicked() {
@@ -600,7 +678,7 @@ impl SheetApp {
                     });
                     ui.vertical(|ui| {
                         ui.add_space(18.0);
-                        if ui_kit::secondary_button(ui, "插入项(I)").clicked()
+                        if ui_kit::secondary_button(ui, pick("插入项(I)", "Insert Item")).clicked()
                             && let Some(it) = field_items.get(dlg.selected_item_idx)
                         {
                             append_formula_token(&mut dlg.formula, it);
@@ -608,9 +686,9 @@ impl SheetApp {
                         }
                         ui.add_space(6.0);
                         let add_lbl = if existing_pos.is_some() {
-                            "修改(M)"
+                            pick("修改(M)", "Modify")
                         } else {
-                            "添加(A)"
+                            pick("添加(A)", "Add")
                         };
                         if ui_kit::primary_button(ui, add_lbl).clicked() {
                             action_add_or_modify = true;
@@ -619,7 +697,8 @@ impl SheetApp {
                         if ui
                             .add_enabled(
                                 existing_pos.is_some(),
-                                egui::Button::new("删除(L)").min_size(egui::vec2(88.0, 26.0)),
+                                egui::Button::new(pick("删除(L)", "Delete"))
+                                    .min_size(egui::vec2(if en { 96.0_f32 } else { 88.0_f32 }, 26.0)),
                             )
                             .clicked()
                         {
@@ -634,7 +713,7 @@ impl SheetApp {
                 }
 
                 let (ok_clicked, close_clicked) =
-                    ui_kit::footer_ok_cancel(ui, "确定", true, "关闭");
+                    ui_kit::footer_ok_cancel(ui, pick("确定", "OK"), true, pick("关闭", "Close"));
                 if ok_clicked {
                     action_add_or_modify = true;
                     close_now = true;
@@ -655,17 +734,26 @@ impl SheetApp {
                 .solve_order
                 .retain(|(n, _)| !n.eq_ignore_ascii_case(&removed));
             self.recompute_pivot_by_id(dlg.pivot_id, &format!("删除计算项「{removed}」"), true);
-            dlg.name = format!("公式{}", self.wb.pivots[pidx].options.calc_items.len() + 1);
+            let next_n = self.wb.pivots[pidx].options.calc_items.len() + 1;
+            dlg.name = if en {
+                format!("Formula{next_n}")
+            } else {
+                format!("公式{next_n}")
+            };
             dlg.formula = "= 0".into();
             dlg.error_msg = None;
         } else if action_add_or_modify && !self.edit_blocked() {
             let cname = dlg.name.trim().to_string();
             let raw_f = dlg.formula.trim().trim_start_matches('=').trim().to_string();
             if cname.is_empty() {
-                dlg.error_msg = Some("计算项名称不能为空".into());
+                dlg.error_msg = Some(
+                    pick("计算项名称不能为空", "Calculated item name cannot be empty").into(),
+                );
                 close_now = false;
             } else if raw_f.is_empty() {
-                dlg.error_msg = Some("计算项公式不能为空".into());
+                dlg.error_msg = Some(
+                    pick("计算项公式不能为空", "Calculated item formula cannot be empty").into(),
+                );
                 close_now = false;
             } else {
                 self.capture_pivot_undo_before();
@@ -687,10 +775,12 @@ impl SheetApp {
                 }
                 dlg.error_msg = None;
                 if !close_now {
-                    dlg.name = format!(
-                        "公式{}",
-                        self.wb.pivots[pidx].options.calc_items.len() + 1
-                    );
+                    let next_n = self.wb.pivots[pidx].options.calc_items.len() + 1;
+                    dlg.name = if en {
+                        format!("Formula{next_n}")
+                    } else {
+                        format!("公式{next_n}")
+                    };
                     dlg.formula = "= 0".into();
                 }
             }
@@ -710,25 +800,40 @@ impl SheetApp {
         };
         dlg.selected = dlg.selected.min(dlg.entries.len().saturating_sub(1));
 
+        let en = is_en();
         let mut open = true;
         let mut close_now = false;
         let mut changed = false;
 
-        ui_kit::window(ctx, "计算项求解次序", 440.0)
+        ui_kit::window(
+            ctx,
+            pick("计算项求解次序", "Calculated Item Solve Order"),
+            if en { 480.0_f32 } else { 440.0_f32 },
+        )
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.label(
-                    egui::RichText::new("求解次序（从上到下依次计算，后项可引用前项结果）：")
-                        .size(12.0),
+                    egui::RichText::new(pick(
+                        "求解次序（从上到下依次计算，后项可引用前项结果）：",
+                        "Solve Order (evaluated top to bottom; later items can reference earlier ones):",
+                    ))
+                    .size(12.0),
                 );
                 ui.add_space(4.0);
+                let btn_w = if en { 100.0_f32 } else { 84.0_f32 };
                 ui.horizontal(|ui| {
                     ui_kit::scroll_list_frame(ui, "pso_list", 180.0, |ui| {
-                        ui.set_min_width(310.0);
+                        ui.set_min_width(if en { 330.0_f32 } else { 310.0_f32 });
                         if dlg.entries.is_empty() {
-                            ui.label(egui::RichText::new("（当前没有计算项）").weak());
+                            ui.label(
+                                egui::RichText::new(pick(
+                                    "（当前没有计算项）",
+                                    "(No calculated items)",
+                                ))
+                                .weak(),
+                            );
                         }
                         for (i, (nm, expr)) in dlg.entries.iter().enumerate() {
                             let lbl = format!("{}. {} = {}", i + 1, nm, expr);
@@ -741,7 +846,8 @@ impl SheetApp {
                         if ui
                             .add_enabled(
                                 dlg.selected > 0 && !dlg.entries.is_empty(),
-                                egui::Button::new("上移(U)").min_size(egui::vec2(84.0, 26.0)),
+                                egui::Button::new(pick("上移(U)", "Move Up"))
+                                    .min_size(egui::vec2(btn_w, 26.0)),
                             )
                             .clicked()
                         {
@@ -753,7 +859,8 @@ impl SheetApp {
                         if ui
                             .add_enabled(
                                 dlg.selected + 1 < dlg.entries.len(),
-                                egui::Button::new("下移(D)").min_size(egui::vec2(84.0, 26.0)),
+                                egui::Button::new(pick("下移(D)", "Move Down"))
+                                    .min_size(egui::vec2(btn_w, 26.0)),
                             )
                             .clicked()
                         {
@@ -765,7 +872,8 @@ impl SheetApp {
                         if ui
                             .add_enabled(
                                 !dlg.entries.is_empty(),
-                                egui::Button::new("删除(L)").min_size(egui::vec2(84.0, 26.0)),
+                                egui::Button::new(pick("删除(L)", "Delete"))
+                                    .min_size(egui::vec2(btn_w, 26.0)),
                             )
                             .clicked()
                         {
@@ -775,7 +883,7 @@ impl SheetApp {
                         }
                     });
                 });
-                if ui_kit::footer_close(ui, "关闭") {
+                if ui_kit::footer_close(ui, pick("关闭", "Close")) {
                     close_now = true;
                 }
             });

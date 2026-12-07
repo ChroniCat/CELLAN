@@ -388,25 +388,36 @@ impl SheetApp {
     /// 「创建/编辑迷你图」对话框
     pub(super) fn spark_dialog(&mut self, ctx: &egui::Context) {
         let Some(d0) = self.dialogs.cell_sheet.spark_dlg.clone() else { return };
+        let en = crate::i18n::is_en();
         let mut d = d0;
         let mut open = true;
         let mut ok = false;
         let editing = !d.edit.is_empty();
-        let title = if editing { "编辑迷你图" } else { "创建迷你图" };
+        let title = if editing {
+            if en { "Edit Sparklines" } else { "编辑迷你图" }
+        } else if en {
+            "Create Sparklines"
+        } else {
+            "创建迷你图"
+        };
         let pal = crate::theme::palette();
-        ui_kit::window(ctx, title, 460.0)
+        ui_kit::window(ctx, title, if en { 490.0_f32 } else { 460.0_f32 })
             .open(&mut open)
             .resizable(false)
             .show(ctx, |ui| {
-                ui_kit::field(ui, "数据范围", |ui| {
+                ui_kit::field(ui, if en { "Data Range" } else { "数据范围" }, |ui| {
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut d.source)
                             .desired_width(300.0)
-                            .hint_text("A1:E1（可带表名：Sheet2!A1:E1）"),
+                            .hint_text(if en {
+                                "A1:E1 (or with sheet name: Sheet2!A1:E1)"
+                            } else {
+                                "A1:E1（可带表名：Sheet2!A1:E1）"
+                            }),
                     );
                     ui_kit::autofocus(ui, &resp);
                 });
-                ui_kit::field(ui, "位置范围", |ui| {
+                ui_kit::field(ui, if en { "Location Range" } else { "位置范围" }, |ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut d.location)
                             .desired_width(300.0)
@@ -414,14 +425,23 @@ impl SheetApp {
                     );
                 });
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new("类型").size(12.0).weak());
+                ui.label(egui::RichText::new(if en { "Type" } else { "类型" }).size(12.0).weak());
                 ui.horizontal(|ui| {
                     for k in [
                         sheetcore::sparkline::SparkKind::Line,
                         sheetcore::sparkline::SparkKind::Column,
                         sheetcore::sparkline::SparkKind::WinLoss,
                     ] {
-                        if ui.radio(d.kind == k, k.label()).clicked() {
+                        let k_label = if en {
+                            match k {
+                                sheetcore::sparkline::SparkKind::Line => "Line",
+                                sheetcore::sparkline::SparkKind::Column => "Column",
+                                sheetcore::sparkline::SparkKind::WinLoss => "Win/Loss",
+                            }
+                        } else {
+                            k.label()
+                        };
+                        if ui.radio(d.kind == k, k_label).clicked() {
                             d.kind = k;
                         }
                     }
@@ -453,7 +473,7 @@ impl SheetApp {
                     crate::spark_view::preview(&ui.painter().clone(), rect.shrink(3.0), &prev);
                 });
                 ui.add_space(2.0);
-                ui.label(egui::RichText::new("颜色").size(12.0).weak());
+                ui.label(egui::RichText::new(if en { "Color" } else { "颜色" }).size(12.0).weak());
                 ui.horizontal(|ui| {
                     let palette: [[u8; 3]; 8] = [
                         [0x37, 0x60, 0x92],
@@ -488,36 +508,41 @@ impl SheetApp {
                     }
                 });
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new("显示").size(12.0).weak());
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut d.markers, "标记");
-                    ui.checkbox(&mut d.high, "高点");
-                    ui.checkbox(&mut d.low, "低点");
-                    ui.checkbox(&mut d.first, "首点");
-                    ui.checkbox(&mut d.last, "末点");
-                    ui.checkbox(&mut d.negative, "负点");
-                    ui.checkbox(&mut d.axis, "坐标轴");
+                ui.label(egui::RichText::new(if en { "Show" } else { "显示" }).size(12.0).weak());
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut d.markers, if en { "Markers" } else { "标记" });
+                    ui.checkbox(&mut d.high, if en { "High Point" } else { "高点" });
+                    ui.checkbox(&mut d.low, if en { "Low Point" } else { "低点" });
+                    ui.checkbox(&mut d.first, if en { "First Point" } else { "首点" });
+                    ui.checkbox(&mut d.last, if en { "Last Point" } else { "末点" });
+                    ui.checkbox(&mut d.negative, if en { "Negative Points" } else { "负点" });
+                    ui.checkbox(&mut d.axis, if en { "Axis" } else { "坐标轴" });
                 });
-                ui_kit::field(ui, "空单元格", |ui| {
+                ui_kit::field(ui, if en { "Empty Cells" } else { "空单元格" }, |ui| {
+                    let empty_opts = [
+                        (
+                            sheetcore::sparkline::EmptyAs::Gap,
+                            if en { "Gaps" } else { sheetcore::sparkline::EmptyAs::Gap.label() },
+                        ),
+                        (
+                            sheetcore::sparkline::EmptyAs::Zero,
+                            if en { "Zero" } else { sheetcore::sparkline::EmptyAs::Zero.label() },
+                        ),
+                        (
+                            sheetcore::sparkline::EmptyAs::Connect,
+                            if en {
+                                "Connect data points with line"
+                            } else {
+                                sheetcore::sparkline::EmptyAs::Connect.label()
+                            },
+                        ),
+                    ];
                     let _ = ui_kit::combo_box(
                         ui,
                         "spark_empty",
                         &mut d.empty,
-                        &[
-                            (
-                                sheetcore::sparkline::EmptyAs::Gap,
-                                sheetcore::sparkline::EmptyAs::Gap.label(),
-                            ),
-                            (
-                                sheetcore::sparkline::EmptyAs::Zero,
-                                sheetcore::sparkline::EmptyAs::Zero.label(),
-                            ),
-                            (
-                                sheetcore::sparkline::EmptyAs::Connect,
-                                sheetcore::sparkline::EmptyAs::Connect.label(),
-                            ),
-                        ],
-                        220.0,
+                        &empty_opts,
+                        240.0,
                     );
                 });
                 if !d.msg.is_empty() {
@@ -528,7 +553,12 @@ impl SheetApp {
                             .color(pal.err_fg),
                     );
                 }
-                let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
+                    ui,
+                    if en { "OK" } else { "确定" },
+                    true,
+                    if en { "Cancel" } else { "取消" },
+                );
                 if ok_clicked {
                     ok = true;
                 }

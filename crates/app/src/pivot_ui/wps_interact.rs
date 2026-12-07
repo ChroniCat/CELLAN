@@ -1230,7 +1230,11 @@ impl SheetApp {
             return;
         }
         let Some((pidx, is_row, field_idx)) = self.active_axis_field_target() else {
-            self.status = "请先选中透视表中的一个行或列字段".into();
+            self.status = crate::i18n::pick(
+                "请先选中透视表中的一个行或列字段",
+                "Select a Row or Column field in the PivotTable first",
+            )
+            .into();
             return;
         };
         let model = &self.wb.pivots[pidx];
@@ -1272,20 +1276,45 @@ impl SheetApp {
         let Some(mut dlg) = self.pivot_ui.more_sort.clone() else {
             return;
         };
+        let en = crate::i18n::is_en();
         let mut open = true;
         let mut apply = false;
         let mut cancel = false;
-        ui_kit::window(ctx, format!("排序（{}）", dlg.field_name), 340.0)
+        let win_title = if en {
+            format!("Sort ({})", dlg.field_name)
+        } else {
+            format!("排序（{}）", dlg.field_name)
+        };
+        ui_kit::window(ctx, win_title, if en { 400.0_f32 } else { 340.0_f32 })
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.label(egui::RichText::new("排序选项").strong().size(12.0));
+                ui.label(
+                    egui::RichText::new(crate::i18n::pick("排序选项", "Sort Options"))
+                        .strong()
+                        .size(12.0),
+                );
                 ui.add_space(4.0);
-                ui.radio_value(&mut dlg.direction, 0, "手动（可拖拽或右键上下移动项目）");
-                ui.radio_value(&mut dlg.direction, 1, "升序 (A→Z) 排序依据：");
-                ui.radio_value(&mut dlg.direction, 2, "降序 (Z→A) 排序依据：");
+                ui.radio_value(
+                    &mut dlg.direction,
+                    0,
+                    crate::i18n::pick(
+                        "手动（可拖拽或右键上下移动项目）",
+                        "Manual (you can drag or move items manually)",
+                    ),
+                );
+                ui.radio_value(
+                    &mut dlg.direction,
+                    1,
+                    crate::i18n::pick("升序 (A→Z) 排序依据：", "Ascending (A to Z) by:"),
+                );
+                ui.radio_value(
+                    &mut dlg.direction,
+                    2,
+                    crate::i18n::pick("降序 (Z→A) 排序依据：", "Descending (Z to A) by:"),
+                );
                 ui.add_space(4.0);
                 ui.add_enabled_ui(dlg.direction != 0, |ui| {
                     let cur_label = match dlg.sort_by_value {
@@ -1294,20 +1323,27 @@ impl SheetApp {
                             .value_captions
                             .get(vi)
                             .cloned()
-                            .unwrap_or_else(|| format!("值字段 {}", vi + 1)),
+                            .unwrap_or_else(|| {
+                                if en {
+                                    format!("Value Field {}", vi + 1)
+                                } else {
+                                    format!("值字段 {}", vi + 1)
+                                }
+                            }),
                     };
                     let mut picked: Option<Option<usize>> = None;
+                    let combo_w = if en { 340.0_f32 } else { 280.0_f32 };
                     ui_kit::combo_box_custom(
                         ui,
                         "pivot_more_sort_key",
                         &cur_label,
-                        280.0,
+                        combo_w,
                         |ui, close| {
                             if ui_kit::combo_option_row(
                                 ui,
                                 &dlg.field_name,
                                 dlg.sort_by_value.is_none(),
-                                268.0,
+                                combo_w - 12.0_f32,
                             )
                             .clicked()
                             {
@@ -1319,7 +1355,7 @@ impl SheetApp {
                                     ui,
                                     cap,
                                     dlg.sort_by_value == Some(vi),
-                                    268.0,
+                                    combo_w - 12.0_f32,
                                 )
                                 .clicked()
                                 {
@@ -1333,8 +1369,12 @@ impl SheetApp {
                         dlg.sort_by_value = p;
                     }
                 });
-                let (ok_clicked, cancel_clicked) =
-                    ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
+                    ui,
+                    crate::i18n::pick("确定", "OK"),
+                    true,
+                    crate::i18n::pick("取消", "Cancel"),
+                );
                 apply = ok_clicked;
                 cancel = cancel_clicked;
             });
@@ -1362,7 +1402,11 @@ impl SheetApp {
                 if let Some(ext) = ext {
                     ext.sort = mode;
                 }
-                self.recompute_pivot_by_id(dlg.pivot_id, "应用透视排序选项", true);
+                self.recompute_pivot_by_id(
+                    dlg.pivot_id,
+                    crate::i18n::pick("应用透视排序选项", "Apply PivotTable Sort Options"),
+                    true,
+                );
             }
             return;
         }
@@ -1437,7 +1481,11 @@ impl SheetApp {
             return;
         }
         let Some((pidx, is_row, fi)) = self.active_axis_field_target() else {
-            self.status = "请先选中透视表中的行或列字段".into();
+            self.status = crate::i18n::pick(
+                "请先选中透视表中的行或列字段",
+                "Select a Row or Column field in the PivotTable first",
+            )
+            .into();
             return;
         };
         let model = &self.wb.pivots[pidx];
@@ -1569,7 +1617,11 @@ impl SheetApp {
                 });
             }
             FieldKind::Text => {
-                self.status = "文本字段请按住 Ctrl 或拖拽选中 2 个及以上项目后点击「组合选择」".into();
+                self.status = crate::i18n::pick(
+                    "文本字段请按住 Ctrl 或拖拽选中 2 个及以上项目后点击「组合选择」",
+                    "For text fields, hold Ctrl or drag to select 2 or more items, then click \"Group Selection\"",
+                )
+                .into();
             }
         }
     }
@@ -1653,14 +1705,19 @@ impl SheetApp {
         let Some(mut dlg) = self.pivot_ui.group_dialog.clone() else {
             return;
         };
+        let en = crate::i18n::is_en();
         let mut open = true;
         let mut apply = false;
         let mut cancel = false;
         let title = match dlg {
-            PivotGroupDialog::Date { .. } => "组合（日期 / 时间）",
-            PivotGroupDialog::Numeric { .. } => "组合（数值区间）",
+            PivotGroupDialog::Date { .. } => {
+                crate::i18n::pick("组合（日期 / 时间）", "Grouping (Date / Time)")
+            }
+            PivotGroupDialog::Numeric { .. } => {
+                crate::i18n::pick("组合（数值区间）", "Grouping (Numeric)")
+            }
         };
-        ui_kit::window(ctx, title, 360.0)
+        ui_kit::window(ctx, title, if en { 440.0_f32 } else { 360.0_f32 })
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -1683,18 +1740,22 @@ impl SheetApp {
                         error_msg,
                         ..
                     } => {
-                        ui.label(egui::RichText::new("自动范围").strong().size(12.0));
+                        ui.label(
+                            egui::RichText::new(crate::i18n::pick("自动范围", "Auto Range"))
+                                .strong()
+                                .size(12.0),
+                        );
                         egui::Grid::new("pivot_grp_date_range")
                             .num_columns(3)
                             .spacing([8.0, 6.0])
                             .show(ui, |ui| {
-                                ui.checkbox(auto_start, "起始于：");
+                                ui.checkbox(auto_start, crate::i18n::pick("起始于：", "Starting at:"));
                                 ui.add_enabled(
                                     !*auto_start,
                                     egui::TextEdit::singleline(start_text).desired_width(140.0),
                                 );
                                 ui.end_row();
-                                ui.checkbox(auto_end, "终止于：");
+                                ui.checkbox(auto_end, crate::i18n::pick("终止于：", "Ending at:"));
                                 ui.add_enabled(
                                     !*auto_end,
                                     egui::TextEdit::singleline(end_text).desired_width(140.0),
@@ -1702,19 +1763,26 @@ impl SheetApp {
                                 ui.end_row();
                             });
                         ui.add_space(6.0);
-                        ui.label(egui::RichText::new("步长（可多选构建多级分组）").strong().size(12.0));
+                        ui.label(
+                            egui::RichText::new(crate::i18n::pick(
+                                "步长（可多选构建多级分组）",
+                                "By (select one or more levels)",
+                            ))
+                            .strong()
+                            .size(12.0),
+                        );
                         egui::Grid::new("pivot_grp_date_levels")
                             .num_columns(4)
                             .spacing([12.0, 4.0])
                             .show(ui, |ui| {
-                                ui.checkbox(years, "年");
-                                ui.checkbox(quarters, "季度");
-                                ui.checkbox(months, "月");
-                                ui.checkbox(days, "日");
+                                ui.checkbox(years, crate::i18n::pick("年", "Years"));
+                                ui.checkbox(quarters, crate::i18n::pick("季度", "Quarters"));
+                                ui.checkbox(months, crate::i18n::pick("月", "Months"));
+                                ui.checkbox(days, crate::i18n::pick("日", "Days"));
                                 ui.end_row();
-                                ui.checkbox(hours, "小时");
-                                ui.checkbox(minutes, "分");
-                                ui.checkbox(seconds, "秒");
+                                ui.checkbox(hours, crate::i18n::pick("小时", "Hours"));
+                                ui.checkbox(minutes, crate::i18n::pick("分", "Minutes"));
+                                ui.checkbox(seconds, crate::i18n::pick("秒", "Seconds"));
                                 ui.end_row();
                             });
                         let only_days = *days
@@ -1722,14 +1790,17 @@ impl SheetApp {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.add_enabled_ui(only_days, |ui| {
-                                ui.label("天数：");
+                                ui.label(crate::i18n::pick("天数：", "Number of days:"));
                                 ui.add(
                                     egui::DragValue::new(day_step)
                                         .range(1..=365)
                                         .speed(1),
                                 );
                                 ui.label(
-                                    egui::RichText::new("（仅勾选「日」时生效）")
+                                    egui::RichText::new(crate::i18n::pick(
+                                        "（仅勾选「日」时生效）",
+                                        "(Available when only Days is selected)",
+                                    ))
                                         .size(11.0)
                                         .color(crate::theme::palette().text_weak),
                                 );
@@ -1753,19 +1824,19 @@ impl SheetApp {
                             .num_columns(2)
                             .spacing([8.0, 6.0])
                             .show(ui, |ui| {
-                                ui.checkbox(auto_start, "起始于：");
+                                ui.checkbox(auto_start, crate::i18n::pick("起始于：", "Starting at:"));
                                 ui.add_enabled(
                                     !*auto_start,
                                     egui::TextEdit::singleline(start_text).desired_width(150.0),
                                 );
                                 ui.end_row();
-                                ui.checkbox(auto_end, "终止于：");
+                                ui.checkbox(auto_end, crate::i18n::pick("终止于：", "Ending at:"));
                                 ui.add_enabled(
                                     !*auto_end,
                                     egui::TextEdit::singleline(end_text).desired_width(150.0),
                                 );
                                 ui.end_row();
-                                ui.label("步长：");
+                                ui.label(crate::i18n::pick("步长：", "By:"));
                                 ui.add(egui::TextEdit::singleline(step_text).desired_width(150.0));
                                 ui.end_row();
                             });
@@ -1775,8 +1846,12 @@ impl SheetApp {
                         }
                     }
                 }
-                let (ok_clicked, cancel_clicked) =
-                    ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
+                    ui,
+                    crate::i18n::pick("确定", "OK"),
+                    true,
+                    crate::i18n::pick("取消", "Cancel"),
+                );
                 apply = ok_clicked;
                 cancel = cancel_clicked;
             });
@@ -1820,7 +1895,13 @@ impl SheetApp {
                                 self.wb.date_system,
                                 start_text,
                             ) else {
-                                *error_msg = Some("起始日期格式无效（示例：2025-01-01）".into());
+                                *error_msg = Some(
+                                    crate::i18n::pick(
+                                        "起始日期格式无效（示例：2025-01-01）",
+                                        "Invalid start date format (e.g. 2025-01-01)",
+                                    )
+                                    .into(),
+                                );
                                 self.pivot_ui.group_dialog = Some(dlg);
                                 return;
                             };
@@ -1837,7 +1918,13 @@ impl SheetApp {
                                 self.wb.date_system,
                                 end_text,
                             ) else {
-                                *error_msg = Some("终止日期格式无效（示例：2025-12-31）".into());
+                                *error_msg = Some(
+                                    crate::i18n::pick(
+                                        "终止日期格式无效（示例：2025-12-31）",
+                                        "Invalid end date format (e.g. 2025-12-31)",
+                                    )
+                                    .into(),
+                                );
                                 self.pivot_ui.group_dialog = Some(dlg);
                                 return;
                             };
@@ -1882,7 +1969,13 @@ impl SheetApp {
                         }
                     }
                     if chosen.is_empty() {
-                        *error_msg = Some("请至少勾选一个分组粒度".into());
+                        *error_msg = Some(
+                            crate::i18n::pick(
+                                "请至少勾选一个分组粒度",
+                                "Select at least one grouping level",
+                            )
+                            .into(),
+                        );
                         self.pivot_ui.group_dialog = Some(dlg);
                         return;
                     }
@@ -1928,7 +2021,11 @@ impl SheetApp {
                         } else {
                             self.wb.pivots[pidx].options.collapsed_cols.clear();
                         }
-                        self.recompute_pivot_by_id(pid, "应用日期/时间分组", true);
+                        self.recompute_pivot_by_id(
+                            pid,
+                            crate::i18n::pick("应用日期/时间分组", "Apply Date/Time Grouping"),
+                            true,
+                        );
                     }
                     return;
                 }
@@ -1945,19 +2042,37 @@ impl SheetApp {
                     ..
                 } => {
                     let Ok(step) = step_text.trim().parse::<f64>() else {
-                        *error_msg = Some("步长必须是有效正数".into());
+                        *error_msg = Some(
+                            crate::i18n::pick(
+                                "步长必须是有效正数",
+                                "Interval must be a valid positive number",
+                            )
+                            .into(),
+                        );
                         self.pivot_ui.group_dialog = Some(dlg);
                         return;
                     };
                     if !step.is_finite() || step <= 0.0 {
-                        *error_msg = Some("步长必须大于 0".into());
+                        *error_msg = Some(
+                            crate::i18n::pick(
+                                "步长必须大于 0",
+                                "Interval must be greater than 0",
+                            )
+                            .into(),
+                        );
                         self.pivot_ui.group_dialog = Some(dlg);
                         return;
                     }
                     let start = start_text.trim().parse::<f64>().unwrap_or(0.0);
                     let end = end_text.trim().parse::<f64>().unwrap_or(start + step);
                     if !*auto_start && !*auto_end && end < start {
-                        *error_msg = Some("终止值不能小于起始值".into());
+                        *error_msg = Some(
+                            crate::i18n::pick(
+                                "终止值不能小于起始值",
+                                "Ending value cannot be less than starting value",
+                            )
+                            .into(),
+                        );
                         self.pivot_ui.group_dialog = Some(dlg);
                         return;
                     }
@@ -1990,7 +2105,11 @@ impl SheetApp {
                                 e.hidden_items.clear();
                             }
                         }
-                        self.recompute_pivot_by_id(pid, "应用数值区间分组", true);
+                        self.recompute_pivot_by_id(
+                            pid,
+                            crate::i18n::pick("应用数值区间分组", "Apply Numeric Grouping"),
+                            true,
+                        );
                     }
                     return;
                 }

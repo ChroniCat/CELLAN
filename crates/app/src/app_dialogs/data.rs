@@ -4,6 +4,127 @@ use crate::*;
 use crate::selection_edit::SelectionEdit;
 use crate::sheet_edit_target::SheetEditTarget;
 
+fn dlg_field(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+    if !crate::i18n::is_en() {
+        ui_kit::field(ui, label, add);
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            egui::Vec2::new(112.0, 22.0),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.label(
+                    egui::RichText::new(label)
+                        .size(12.0)
+                        .color(theme::palette().text_weak),
+                );
+            },
+        );
+        add(ui);
+    });
+}
+
+fn selection_edit_title(edit: SelectionEdit) -> &'static str {
+    if !crate::i18n::is_en() {
+        return edit.label();
+    }
+    match edit {
+        SelectionEdit::Uppercase => "Convert to Uppercase",
+        SelectionEdit::Lowercase => "Convert to Lowercase",
+        SelectionEdit::Multiply(_) => "Batch Multiply",
+        SelectionEdit::Divide(_) => "Batch Divide",
+        SelectionEdit::NumberFormat { .. } => "Number Format",
+    }
+}
+
+fn sub_fn_label(f: sheetcore::subtotal::SubFn) -> &'static str {
+    if !crate::i18n::is_en() {
+        return f.label();
+    }
+    match f {
+        sheetcore::subtotal::SubFn::Sum => "Sum",
+        sheetcore::subtotal::SubFn::Average => "Average",
+        sheetcore::subtotal::SubFn::Count => "Count",
+        sheetcore::subtotal::SubFn::Max => "Max",
+        sheetcore::subtotal::SubFn::Min => "Min",
+    }
+}
+
+fn cons_fn_label(f: sheetcore::consolidate::ConsFn) -> &'static str {
+    if !crate::i18n::is_en() {
+        return f.label();
+    }
+    match f {
+        sheetcore::consolidate::ConsFn::Sum => "Sum",
+        sheetcore::consolidate::ConsFn::Count => "Count",
+        sheetcore::consolidate::ConsFn::Average => "Average",
+        sheetcore::consolidate::ConsFn::Max => "Max",
+        sheetcore::consolidate::ConsFn::Min => "Min",
+    }
+}
+
+fn cmp_op_label(op: sheetcore::sort_filter::CmpOp) -> &'static str {
+    if !crate::i18n::is_en() {
+        return op.label();
+    }
+    use sheetcore::sort_filter::CmpOp;
+    match op {
+        CmpOp::Eq => "Equals",
+        CmpOp::Ne => "Does Not Equal",
+        CmpOp::Gt => "Greater Than",
+        CmpOp::Ge => "Greater Than or Equal To",
+        CmpOp::Lt => "Less Than",
+        CmpOp::Le => "Less Than or Equal To",
+        CmpOp::Between => "Between",
+        CmpOp::Contains => "Contains",
+        CmpOp::NotContains => "Does Not Contain",
+        CmpOp::Begins => "Begins With",
+        CmpOp::Ends => "Ends With",
+    }
+}
+
+fn dyn_filter_label(df: sheetcore::sort_filter::DynamicFilter) -> &'static str {
+    if !crate::i18n::is_en() {
+        return df.label();
+    }
+    use sheetcore::sort_filter::DynamicFilter;
+    match df {
+        DynamicFilter::AboveAverage => "Above Average",
+        DynamicFilter::BelowAverage => "Below Average",
+        DynamicFilter::Today => "Today",
+        DynamicFilter::Yesterday => "Yesterday",
+        DynamicFilter::Tomorrow => "Tomorrow",
+        DynamicFilter::ThisWeek => "This Week",
+        DynamicFilter::LastWeek => "Last Week",
+        DynamicFilter::NextWeek => "Next Week",
+        DynamicFilter::ThisMonth => "This Month",
+        DynamicFilter::LastMonth => "Last Month",
+        DynamicFilter::NextMonth => "Next Month",
+        DynamicFilter::ThisYear => "This Year",
+        DynamicFilter::LastYear => "Last Year",
+        DynamicFilter::NextYear => "Next Year",
+    }
+}
+
+fn en_month_name(month: u32) -> &'static str {
+    match month {
+        1 => "January",
+        2 => "February",
+        3 => "March",
+        4 => "April",
+        5 => "May",
+        6 => "June",
+        7 => "July",
+        8 => "August",
+        9 => "September",
+        10 => "October",
+        11 => "November",
+        12 => "December",
+        _ => "",
+    }
+}
+
 #[derive(Clone)]
 struct SelectionEditDialog {
     edit: SelectionEdit,
@@ -21,12 +142,24 @@ impl SelectionEditDialog {
     }
 
     fn parse(&self) -> Result<SelectionEdit, &'static str> {
+        let tr = crate::i18n::pick;
         let input = self.input.trim();
         match self.edit {
-            SelectionEdit::Multiply(_) => input.parse().map(SelectionEdit::Multiply).map_err(|_| "请输入乘数"),
-            SelectionEdit::Divide(_) => input.parse().map(SelectionEdit::Divide).map_err(|_| "请输入除数"),
+            SelectionEdit::Multiply(_) => input
+                .parse()
+                .map(SelectionEdit::Multiply)
+                .map_err(|_| tr("请输入乘数", "Please enter a multiplier")),
+            SelectionEdit::Divide(_) => input
+                .parse()
+                .map(SelectionEdit::Divide)
+                .map_err(|_| tr("请输入除数", "Please enter a divisor")),
             SelectionEdit::NumberFormat { .. } => Ok(SelectionEdit::NumberFormat {
-                decimals: input.parse().map_err(|_| "小数位数应为 0 到 15 之间的整数")?,
+                decimals: input.parse().map_err(|_| {
+                    tr(
+                        "小数位数应为 0 到 15 之间的整数",
+                        "Decimal places must be an integer from 0 to 15",
+                    )
+                })?,
                 thousands: self.thousands,
             }),
             edit => Ok(edit),
@@ -71,7 +204,11 @@ impl SheetApp {
             || self.editing.is_some() || self.editor.dv_alert.is_some()
         {
             ctx.data_mut(|data| data.remove::<SelectionEditDialog>(id));
-            self.status = "工作表或选区已变更，请重新选择操作".into();
+            self.status = crate::i18n::pick(
+                "工作表或选区已变更，请重新选择操作",
+                "Worksheet or selection changed; please choose the command again",
+            )
+            .into();
             return None;
         }
         Some(draft)
@@ -105,10 +242,14 @@ impl SheetApp {
 
     pub(crate) fn selection_edit_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.selection_edit_draft(ctx) else { return; };
+        let en = crate::i18n::is_en();
+        let tr = crate::i18n::pick;
         let (field, hint) = match draft.edit {
-            SelectionEdit::Multiply(_) => ("乘数", "例如 1.05"),
-            SelectionEdit::Divide(_) => ("除数", "例如 10000"),
-            SelectionEdit::NumberFormat { .. } => ("小数位数", "0 到 15"),
+            SelectionEdit::Multiply(_) => (tr("乘数", "Multiplier"), tr("例如 1.05", "e.g. 1.05")),
+            SelectionEdit::Divide(_) => (tr("除数", "Divisor"), tr("例如 10000", "e.g. 10000")),
+            SelectionEdit::NumberFormat { .. } => {
+                (tr("小数位数", "Decimal Places"), tr("0 到 15", "0 to 15"))
+            }
             _ => return,
         };
         let is_format = matches!(draft.edit, SelectionEdit::NumberFormat { .. });
@@ -116,14 +257,25 @@ impl SheetApp {
         let mut submitted = false;
         let focused = ctx.memory(|m| m.focused());
         let mut enter = false;
-        ui_kit::window(ctx, draft.edit.label(), 368.0).open(&mut open).show(ctx, |ui| {
+        let win_w = if en { 416.0_f32 } else { 368.0_f32 };
+        ui_kit::window(ctx, selection_edit_title(draft.edit), win_w).open(&mut open).show(ctx, |ui| {
             let target = match draft.rects.as_ref() {
                 &[(r, c, rr, cc)] if (r, c) == (rr, cc) => cell_name(r, c),
                 &[(r, c, rr, cc)] => range_label((r, c), (rr, cc)),
-                ranges => format!("{} 个选区", ranges.len()),
+                ranges => {
+                    if en {
+                        format!("{} selections", ranges.len())
+                    } else {
+                        format!("{} 个选区", ranges.len())
+                    }
+                }
             };
-            ui.label(format!("应用到 {target}"));
-            ui_kit::field(ui, field, |ui| {
+            ui.label(if en {
+                format!("Apply to {target}")
+            } else {
+                format!("应用到 {target}")
+            });
+            dlg_field(ui, field, |ui| {
                 let response = ui_kit::text_input(ui, &mut draft.input, hint);
                 // Keep Tab → Enter on Cancel or the checkbox local to that control.
                 enter = focused == Some(response.id)
@@ -142,19 +294,25 @@ impl SheetApp {
                 if response.changed() { draft.error.clear(); }
             });
             if is_format {
-                ui.checkbox(&mut draft.thousands, "使用千分位分隔符");
-                ui.weak("可设置 0 到 15 位小数，仅改变显示方式。");
+                ui.checkbox(&mut draft.thousands, tr("使用千分位分隔符", "Use 1000 Separator (,)"));
+                ui.weak(tr(
+                    "可设置 0 到 15 位小数，仅改变显示方式。",
+                    "Set 0 to 15 decimal places; changes display format only.",
+                ));
             } else {
-                ui.weak("仅处理直接输入的数值，跳过公式、文本和筛选隐藏行。");
+                ui.weak(tr(
+                    "仅处理直接输入的数值，跳过公式、文本和筛选隐藏行。",
+                    "Applies only to numeric constants; skips formulas, text, and filtered rows.",
+                ));
             }
             if !draft.error.is_empty() {
                 ui.colored_label(crate::theme::palette().err_fg, &draft.error);
             }
             ui_kit::footer(ui, |ui| {
-                if ui_kit::secondary_button(ui, "取消").clicked() {
+                if ui_kit::secondary_button(ui, tr("取消", "Cancel")).clicked() {
                     open = false;
                 }
-                if (ui_kit::primary_button(ui, "确定").clicked() || enter) && open
+                if (ui_kit::primary_button(ui, tr("确定", "OK")).clicked() || enter) && open
                     && !ui.input(|i| i.key_pressed(egui::Key::Escape))
                 {
                     submitted = true;
@@ -246,16 +404,22 @@ impl SheetApp {
                 dup = Some(count);
             }
         }
+        let en = crate::i18n::is_en();
+        let tr = crate::i18n::pick;
         let mut open = true;
         let mut run = false;
-        ui_kit::window(ctx, "删除重复", 360.0)
+        ui_kit::window(
+            ctx,
+            tr("删除重复", "Remove Duplicates"),
+            if en { 400.0_f32 } else { 360.0_f32 },
+        )
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
             .show(ctx, |ui| {
-                ui.checkbox(&mut dlg.header, "数据包含标题");
+                ui.checkbox(&mut dlg.header, tr("数据包含标题", "My data has headers"));
                 ui.separator();
-                ui.label("用于判断重复的列：");
+                ui.label(tr("用于判断重复的列：", "Columns to check for duplicates:"));
                 let row_height = ui.spacing().interact_size.y;
                 let columns = dlg.cols.len();
                 egui::ScrollArea::vertical()
@@ -269,7 +433,13 @@ impl SheetApp {
                                     let col = c1 + i as u32;
                                     let name = self.wb.display_cell(self.sheet_idx, dlg.rect.0, col);
                                     let label = if dlg.header && !name.is_empty() {
-                                        format!("{} 列（{}）", col_label(col), name)
+                                        if en {
+                                            format!("Column {} ({})", col_label(col), name)
+                                        } else {
+                                            format!("{} 列（{}）", col_label(col), name)
+                                        }
+                                    } else if en {
+                                        format!("Column {}", col_label(col))
                                     } else {
                                         format!("{} 列", col_label(col))
                                     };
@@ -281,16 +451,26 @@ impl SheetApp {
                 );
                 ui.separator();
                 ui.label(if chosen.is_empty() {
-                    "至少要选一列".to_string()
+                    tr("至少要选一列", "Select at least one column").to_string()
                 } else {
                     match dup {
-                        Some(0) => "没有重复行".to_string(),
-                        Some(count) => format!("预览：将删除 {count} 行重复"),
-                        None => "正在计算重复行数…".to_string(),
+                        Some(0) => tr("没有重复行", "No duplicate rows found").to_string(),
+                        Some(count) => {
+                            if en {
+                                format!("Preview: {count} duplicate row(s) will be removed")
+                            } else {
+                                format!("预览：将删除 {count} 行重复")
+                            }
+                        }
+                        None => tr("正在计算重复行数…", "Counting duplicate rows…").to_string(),
                     }
                 });
-                let (ok_clicked, cancel_clicked) =
-                    ui_kit::footer_ok_cancel(ui, "执行", !chosen.is_empty(), "取消");
+                let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
+                    ui,
+                    tr("执行", "OK"),
+                    !chosen.is_empty(),
+                    tr("取消", "Cancel"),
+                );
                 if ok_clicked {
                     run = true;
                 }
@@ -311,34 +491,50 @@ impl SheetApp {
     /// 预测工作表对话框
     pub(crate) fn forecast_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.dialogs.data.fc_dlg.clone() else { return };
+        let en = crate::i18n::is_en();
+        let tr = crate::i18n::pick;
         let mut open = true;
         let mut ok = false;
-        ui_kit::window(ctx, "ETS 预测工作表", 450.0)
+        ui_kit::window(
+            ctx,
+            tr("ETS 预测工作表", "Create Forecast Worksheet"),
+            if en { 510.0_f32 } else { 450.0_f32 },
+        )
             .open(&mut open)
             .resizable(false)
             .show(ctx, |ui| {
-                ui_kit::field(ui, "数据区域", |ui| {
+                dlg_field(ui, tr("数据区域", "Data Range"), |ui| {
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut d.range)
                             .desired_width(ui.available_width())
-                            .hint_text("A1:B13（时间列+数值列）或 A1:A13"),
+                            .hint_text(tr(
+                                "A1:B13（时间列+数值列）或 A1:A13",
+                                "A1:B13 (Timeline + Values) or A1:A13",
+                            )),
                     );
                     ui_kit::autofocus(ui, &r);
                 });
-                ui_kit::field(ui, "预测期数", |ui| {
+                dlg_field(ui, tr("预测期数", "Forecast Periods"), |ui| {
                     let mut v = d.periods as f64;
                     if ui_kit::spin(ui, &mut v, 1.0, 120.0, 1.0, 70.0) {
                         d.periods = v as u32;
                     }
                 });
-                ui_kit::field(ui, "季节周期", |ui| {
+                dlg_field(ui, tr("季节周期", "Seasonality"), |ui| {
                     let mut sv = d.season_len as f64;
                     if ui_kit::spin(ui, &mut sv, 0.0, 52.0, 1.0, 70.0) {
                         d.season_len = sv as usize;
                     }
-                    ui.label(egui::RichText::new("0 = 自动检测周期（如 4 季度 / 12 月）").size(11.0).weak());
+                    ui.label(
+                        egui::RichText::new(tr(
+                            "0 = 自动检测周期（如 4 季度 / 12 月）",
+                            "0 = Auto-detect (e.g. 4 quarters / 12 months)",
+                        ))
+                        .size(11.0)
+                        .weak(),
+                    );
                 });
-                ui_kit::field(ui, "置信区间", |ui| {
+                dlg_field(ui, tr("置信区间", "Confidence Interval"), |ui| {
                     let mut cv = d.confidence as f64;
                     if ui_kit::spin(ui, &mut cv, 50.0, 99.0, 1.0, 70.0) {
                         d.confidence = cv as u8;
@@ -346,9 +542,12 @@ impl SheetApp {
                     ui.label("%");
                 });
                 ui.label(
-                    egui::RichText::new("采用 Holt-Winters 指数平滑（ETS）模型，自动估计水平/趋势/季节性并输出置信上下界与模型评估指标。")
-                        .size(11.0)
-                        .weak(),
+                    egui::RichText::new(tr(
+                        "采用 Holt-Winters 指数平滑（ETS）模型，自动估计水平/趋势/季节性并输出置信上下界与模型评估指标。",
+                        "Uses Holt-Winters Exponential Triple Smoothing (ETS) to estimate level, trend, and seasonality, outputting confidence bounds and model accuracy metrics.",
+                    ))
+                    .size(11.0)
+                    .weak(),
                 );
                 if !d.msg.is_empty() {
                     ui.label(
@@ -357,8 +556,12 @@ impl SheetApp {
                             .color(theme::palette().err_fg),
                     );
                 }
-                let (ok_clicked, cancel_clicked) =
-                    ui_kit::footer_ok_cancel(ui, "创建", true, "取消");
+                let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
+                    ui,
+                    tr("创建", "Create"),
+                    true,
+                    tr("取消", "Cancel"),
+                );
                 if ok_clicked {
                     ok = true;
                 }
@@ -382,29 +585,35 @@ impl SheetApp {
     /// 分类汇总对话框
     pub(crate) fn subtotal_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.dialogs.data.st_dlg.clone() else { return };
+        let en = crate::i18n::is_en();
+        let tr = crate::i18n::pick;
         let mut open = true;
         let mut ok = false;
-        ui_kit::window(ctx, "分类汇总", 450.0)
+        ui_kit::window(
+            ctx,
+            tr("分类汇总", "Subtotal"),
+            if en { 510.0_f32 } else { 450.0_f32 },
+        )
             .open(&mut open)
             .resizable(false)
             .show(ctx, |ui| {
-                ui_kit::field(ui, "区域", |ui| {
+                dlg_field(ui, tr("区域", "Range"), |ui| {
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut d.range)
                             .desired_width(ui.available_width())
-                            .hint_text("A1:C20（含表头）"),
+                            .hint_text(tr("A1:C20（含表头）", "A1:C20 (with headers)")),
                     );
                     ui_kit::autofocus(ui, &r);
                 });
-                ui_kit::field(ui, "分组列", |ui| {
+                dlg_field(ui, tr("分组列", "Group Column"), |ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut d.key_col)
                             .desired_width(80.0)
                             .hint_text("A"),
                     );
                 });
-                ui_kit::field(ui, "汇总方式", |ui| {
-                    ui_kit::combo_box_custom(ui, "sub_fn", d.funcs.label(), 132.0, |ui, close| {
+                dlg_field(ui, tr("汇总方式", "Use Function"), |ui| {
+                    ui_kit::combo_box_custom(ui, "sub_fn", sub_fn_label(d.funcs), 132.0, |ui, close| {
                         for f in [
                             sheetcore::subtotal::SubFn::Sum,
                             sheetcore::subtotal::SubFn::Average,
@@ -412,26 +621,41 @@ impl SheetApp {
                             sheetcore::subtotal::SubFn::Max,
                             sheetcore::subtotal::SubFn::Min,
                         ] {
-                            if ui_kit::combo_option_row(ui, f.label(), d.funcs == f, 120.0).clicked() {
+                            if ui_kit::combo_option_row(ui, sub_fn_label(f), d.funcs == f, 120.0).clicked() {
                                 d.funcs = f;
                                 *close = true;
                             }
                         }
                     });
                 });
-                ui_kit::field(ui, "汇总列", |ui| {
+                dlg_field(ui, tr("汇总列", "Subtotal Columns"), |ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut d.value_cols)
                             .desired_width(160.0)
                             .hint_text("B,C"),
                     );
                 });
-                ui.checkbox(&mut d.replace_existing, "替换当前分类汇总（取消勾选以支持多级嵌套汇总）");
-                ui.checkbox(&mut d.page_break_between_groups, "每组数据分页（自动在组间插入打印分页符）");
+                ui.checkbox(
+                    &mut d.replace_existing,
+                    tr(
+                        "替换当前分类汇总（取消勾选以支持多级嵌套汇总）",
+                        "Replace current subtotals (uncheck for nested subtotals)",
+                    ),
+                );
+                ui.checkbox(
+                    &mut d.page_break_between_groups,
+                    tr(
+                        "每组数据分页（自动在组间插入打印分页符）",
+                        "Page break between groups",
+                    ),
+                );
                 ui.label(
-                    egui::RichText::new("同值必须相邻（先按分组列排序）；汇总标签写入分组列，明细自动分级")
-                        .size(11.0)
-                        .weak(),
+                    egui::RichText::new(tr(
+                        "同值必须相邻（先按分组列排序）；汇总标签写入分组列，明细自动分级",
+                        "Matching values must be adjacent (sort by the group column first); summary labels are written to the group column with automatic outline levels.",
+                    ))
+                    .size(11.0)
+                    .weak(),
                 );
                 if !d.msg.is_empty() {
                     ui.label(
@@ -440,8 +664,12 @@ impl SheetApp {
                             .color(theme::palette().err_fg),
                     );
                 }
-                let (ok_clicked, cancel_clicked) =
-                    ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
+                    ui,
+                    tr("确定", "OK"),
+                    true,
+                    tr("取消", "Cancel"),
+                );
                 if ok_clicked {
                     ok = true;
                 }
@@ -470,6 +698,8 @@ impl SheetApp {
     /// 快速填充对话框
     pub(crate) fn flashfill_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.dialogs.data.ff_dlg.clone() else { return };
+        let en = crate::i18n::is_en();
+        let tr = crate::i18n::pick;
         let mut open = true;
         let mut ok = false;
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
@@ -479,12 +709,16 @@ impl SheetApp {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
             ok = true;
         }
-        ui_kit::window(ctx, "智能快速填充", 430.0)
+        ui_kit::window(
+            ctx,
+            tr("智能快速填充", "Flash Fill"),
+            if en { 510.0_f32 } else { 430.0_f32 },
+        )
             .open(&mut open)
             .resizable(false)
             .show(ctx, |ui| {
                 let pal = theme::palette();
-                ui_kit::field(ui, "区域", |ui| {
+                dlg_field(ui, tr("区域", "Range"), |ui| {
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut d.range)
                             .desired_width(ui.available_width())
@@ -494,36 +728,53 @@ impl SheetApp {
                 });
                 let avail_w = ui.available_width();
                 let gap = ui.spacing().item_spacing.x;
-                let col_input_w = ((avail_w - 64.0 - 44.0 - 44.0 - gap * 5.0 - 16.0) / 3.0)
+                let lead_w = if en { 112.0_f32 } else { 64.0_f32 };
+                let mid_lbl_w = if en { 128.0_f32 } else { 88.0_f32 };
+                let col_input_w = ((avail_w - lead_w - mid_lbl_w - gap * 5.0 - 16.0) / 3.0)
                     .clamp(40.0, 62.0);
                 ui.horizontal(|ui| {
                     ui.allocate_ui_with_layout(
-                        egui::vec2(64.0, 22.0),
+                        egui::vec2(lead_w, 22.0),
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| {
-                            ui.label(egui::RichText::new("源列").size(12.0).color(pal.text_weak));
+                            ui.label(
+                                egui::RichText::new(tr("源列", "Source Col"))
+                                    .size(12.0)
+                                    .color(pal.text_weak),
+                            );
                         },
                     );
                     ui.add(
                         egui::TextEdit::singleline(&mut d.src_col).desired_width(col_input_w),
                     );
                     ui.add_space(4.0);
-                    ui.label(egui::RichText::new("目标列").size(12.0).color(pal.text_weak));
+                    ui.label(
+                        egui::RichText::new(tr("目标列", "Target Col"))
+                            .size(12.0)
+                            .color(pal.text_weak),
+                    );
                     ui.add(
                         egui::TextEdit::singleline(&mut d.dst_col).desired_width(col_input_w),
                     );
                     ui.add_space(4.0);
-                    ui.label(egui::RichText::new("辅助列").size(12.0).color(pal.text_weak));
+                    ui.label(
+                        egui::RichText::new(tr("辅助列", "Aux Col"))
+                            .size(12.0)
+                            .color(pal.text_weak),
+                    );
                     ui.add(
                         egui::TextEdit::singleline(&mut d.aux_col)
                             .desired_width(col_input_w)
-                            .hint_text("可空"),
+                            .hint_text(tr("可空", "Optional")),
                     );
                 });
                 ui.label(
-                    egui::RichText::new("支持提取、拆分、脱敏、日期重组与多列拼接；相邻列可直接按 Ctrl+E 一键填充")
-                        .size(11.0)
-                        .weak(),
+                    egui::RichText::new(tr(
+                        "支持提取、拆分、脱敏、日期重组与多列拼接；相邻列可直接按 Ctrl+E 一键填充",
+                        "Supports extraction, splitting, masking, date reformatting, and combining columns. Press Ctrl+E in an adjacent column for instant Flash Fill.",
+                    ))
+                    .size(11.0)
+                    .weak(),
                 );
                 if !d.msg.is_empty() {
                     ui.label(
@@ -532,8 +783,12 @@ impl SheetApp {
                             .color(pal.err_fg),
                     );
                 }
-                let (ok_clicked, cancel_clicked) =
-                    ui_kit::footer_ok_cancel(ui, "填充", true, "取消");
+                let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
+                    ui,
+                    tr("填充", "Fill"),
+                    true,
+                    tr("取消", "Cancel"),
+                );
                 if ok_clicked {
                     ok = true;
                 }
@@ -557,14 +812,20 @@ impl SheetApp {
     /// 合并计算对话框
     pub(crate) fn consolidate_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.dialogs.data.cs_dlg.clone() else { return };
+        let en = crate::i18n::is_en();
+        let tr = crate::i18n::pick;
         let mut open = true;
         let mut ok = false;
-        ui_kit::window(ctx, "合并计算", 460.0)
+        ui_kit::window(
+            ctx,
+            tr("合并计算", "Consolidate"),
+            if en { 520.0_f32 } else { 460.0_f32 },
+        )
             .open(&mut open)
             .resizable(false)
             .show(ctx, |ui| {
-                ui_kit::field(ui, "函数", |ui| {
-                    ui_kit::combo_box_custom(ui, "cons_fn", d.funcs.label(), 132.0, |ui, close| {
+                dlg_field(ui, tr("函数", "Function"), |ui| {
+                    ui_kit::combo_box_custom(ui, "cons_fn", cons_fn_label(d.funcs), 132.0, |ui, close| {
                         for f in [
                             sheetcore::consolidate::ConsFn::Sum,
                             sheetcore::consolidate::ConsFn::Count,
@@ -572,7 +833,7 @@ impl SheetApp {
                             sheetcore::consolidate::ConsFn::Max,
                             sheetcore::consolidate::ConsFn::Min,
                         ] {
-                            if ui_kit::combo_option_row(ui, f.label(), d.funcs == f, 120.0).clicked() {
+                            if ui_kit::combo_option_row(ui, cons_fn_label(f), d.funcs == f, 120.0).clicked() {
                                 d.funcs = f;
                                 *close = true;
                             }
@@ -580,11 +841,26 @@ impl SheetApp {
                     });
                 });
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("引用位置（每行一个，支持外部工作簿）").size(12.0).weak());
+                    ui.label(
+                        egui::RichText::new(tr(
+                            "引用位置（每行一个，支持外部工作簿）",
+                            "References (one per line; external workbooks supported)",
+                        ))
+                        .size(12.0)
+                        .weak(),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui_kit::secondary_button(ui, "添加外部工作簿…").clicked() {
+                        if ui_kit::secondary_button(
+                            ui,
+                            tr("添加外部工作簿…", "Add External Workbook…"),
+                        )
+                        .clicked()
+                        {
                             if let Some(path) = rfd::FileDialog::new()
-                                .add_filter("Excel 工作簿", &["xlsx", "xlsm", "xls", "xlsb"])
+                                .add_filter(
+                                    tr("Excel 工作簿", "Excel Workbooks"),
+                                    &["xlsx", "xlsm", "xls", "xlsb"],
+                                )
                                 .pick_file()
                             {
                                 match sheetcore::xlsx::load(&path) {
@@ -619,7 +895,11 @@ impl SheetApp {
                                         d.msg.clear();
                                     }
                                     Err(e) => {
-                                        d.msg = format!("无法读取外部工作簿：{e}");
+                                        d.msg = if en {
+                                            format!("Unable to read external workbook: {e}")
+                                        } else {
+                                            format!("无法读取外部工作簿：{e}")
+                                        };
                                     }
                                 }
                             }
@@ -630,17 +910,24 @@ impl SheetApp {
                     egui::TextEdit::multiline(&mut d.sources)
                         .desired_rows(4)
                         .desired_width(f32::INFINITY)
-                        .hint_text("一月!A1:B10\n'C:\\path\\[外部.xlsx]Sheet1'!A1:B10"),
+                        .hint_text(tr(
+                            "一月!A1:B10\n'C:\\path\\[外部.xlsx]Sheet1'!A1:B10",
+                            "Jan!A1:B10\n'C:\\path\\[External.xlsx]Sheet1'!A1:B10",
+                        )),
                 );
                 ui_kit::autofocus(ui, &src_resp);
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut d.row_labels, "首行（列标签）");
-                    ui.checkbox(&mut d.col_labels, "最左列（行标签）");
+                    ui.checkbox(&mut d.row_labels, tr("首行（列标签）", "Top row (column labels)"));
+                    ui.checkbox(&mut d.col_labels, tr("最左列（行标签）", "Left column (row labels)"));
                 });
                 ui.label(
-                    egui::RichText::new(format!("结果写在当前选中格 {}", cell_name(self.sel.0, self.sel.1)))
-                        .size(11.0)
-                        .weak(),
+                    egui::RichText::new(if en {
+                        format!("Output will be written starting at {}", cell_name(self.sel.0, self.sel.1))
+                    } else {
+                        format!("结果写在当前选中格 {}", cell_name(self.sel.0, self.sel.1))
+                    })
+                    .size(11.0)
+                    .weak(),
                 );
                 if !d.msg.is_empty() {
                     ui.label(
@@ -649,8 +936,12 @@ impl SheetApp {
                             .color(theme::palette().err_fg),
                     );
                 }
-                let (ok_clicked, cancel_clicked) =
-                    ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
+                    ui,
+                    tr("确定", "OK"),
+                    true,
+                    tr("取消", "Cancel"),
+                );
                 if ok_clicked {
                     ok = true;
                 }
@@ -698,46 +989,66 @@ impl SheetApp {
     /// 高级筛选对话框（支持条件区域 AND/OR/通配符、原地筛选或复制到其他位置、选择不重复记录）
     pub(crate) fn adv_filter_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.dialogs.data.adv_filter_dlg.clone() else { return };
+        let en = crate::i18n::is_en();
+        let tr = crate::i18n::pick;
         let mut open = true;
         let mut ok = false;
-        ui_kit::window(ctx, "高级筛选", 460.0)
+        ui_kit::window(
+            ctx,
+            tr("高级筛选", "Advanced Filter"),
+            if en { 520.0_f32 } else { 460.0_f32 },
+        )
             .open(&mut open)
             .resizable(false)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.radio_value(&mut d.in_place, true, "在原有区域显示筛选结果");
-                    ui.radio_value(&mut d.in_place, false, "将筛选结果复制到其他位置");
+                    ui.radio_value(
+                        &mut d.in_place,
+                        true,
+                        tr("在原有区域显示筛选结果", "Filter the list, in-place"),
+                    );
+                    ui.radio_value(
+                        &mut d.in_place,
+                        false,
+                        tr("将筛选结果复制到其他位置", "Copy to another location"),
+                    );
                 });
                 ui.add_space(4.0);
-                ui_kit::field(ui, "列表区域", |ui| {
+                dlg_field(ui, tr("列表区域", "List Range"), |ui| {
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut d.list_range)
                             .desired_width(ui.available_width())
-                            .hint_text("如 A1:D20（含表头）"),
+                            .hint_text(tr("如 A1:D20（含表头）", "e.g. A1:D20 (with headers)")),
                     );
                     ui_kit::autofocus(ui, &r);
                 });
-                ui_kit::field(ui, "条件区域", |ui| {
+                dlg_field(ui, tr("条件区域", "Criteria Range"), |ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut d.criteria_range)
                             .desired_width(ui.available_width())
-                            .hint_text("可留空（仅去重）或填如 F1:G3（同行AND，多行OR）"),
+                            .hint_text(tr(
+                                "可留空（仅去重）或填如 F1:G3（同行AND，多行OR）",
+                                "Optional (unique only) or e.g. F1:G3 (same row = AND, rows = OR)",
+                            )),
                     );
                 });
                 if !d.in_place {
-                    ui_kit::field(ui, "复制到", |ui| {
+                    dlg_field(ui, tr("复制到", "Copy To"), |ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut d.copy_to)
                                 .desired_width(140.0)
-                                .hint_text("目标起点，如 I1"),
+                                .hint_text(tr("目标起点，如 I1", "Top-left cell, e.g. I1")),
                         );
                     });
                 }
-                ui.checkbox(&mut d.unique_only, "选择不重复的记录");
+                ui.checkbox(&mut d.unique_only, tr("选择不重复的记录", "Unique records only"));
                 ui.label(
-                    egui::RichText::new("条件区域支持 >、>=、<、<=、<>、= 以及 * / ? 通配符；同行条件为「且」，多行条件为「或」。")
-                        .size(11.0)
-                        .weak(),
+                    egui::RichText::new(tr(
+                        "条件区域支持 >、>=、<、<=、<>、= 以及 * / ? 通配符；同行条件为「且」，多行条件为「或」。",
+                        "Criteria support >, >=, <, <=, <>, =, and * / ? wildcards. Same-row conditions are AND; separate rows are OR.",
+                    ))
+                    .size(11.0)
+                    .weak(),
                 );
                 if !d.msg.is_empty() {
                     ui.label(
@@ -746,8 +1057,12 @@ impl SheetApp {
                             .color(theme::palette().err_fg),
                     );
                 }
-                let (ok_clicked, cancel_clicked) =
-                    ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
+                    ui,
+                    tr("确定", "OK"),
+                    true,
+                    tr("取消", "Cancel"),
+                );
                 if ok_clicked {
                     ok = true;
                 }
@@ -773,23 +1088,36 @@ impl SheetApp {
     }
 
     pub(crate) fn apply_adv_filter_dlg(&mut self, d: &AdvFilterDlg) -> Result<String, String> {
-        let list_rect = Self::parse_rect(&d.list_range)
-            .ok_or_else(|| format!("列表区域「{}」格式无效", d.list_range))?;
+        let en = crate::i18n::is_en();
+        let tr = crate::i18n::pick;
+        let list_rect = Self::parse_rect(&d.list_range).ok_or_else(|| {
+            if en {
+                format!("Invalid list range \"{}\"", d.list_range)
+            } else {
+                format!("列表区域「{}」格式无效", d.list_range)
+            }
+        })?;
         let crit_rect = if d.criteria_range.trim().is_empty() {
             None
         } else {
-            Some(
-                Self::parse_rect(&d.criteria_range)
-                    .ok_or_else(|| format!("条件区域「{}」格式无效", d.criteria_range))?,
-            )
+            Some(Self::parse_rect(&d.criteria_range).ok_or_else(|| {
+                if en {
+                    format!("Invalid criteria range \"{}\"", d.criteria_range)
+                } else {
+                    format!("条件区域「{}」格式无效", d.criteria_range)
+                }
+            })?)
         };
         let copy_to = if d.in_place {
             None
         } else {
-            Some(
-                Self::parse_addr(d.copy_to.trim())
-                    .ok_or_else(|| format!("目标位置「{}」格式无效，请写成如 I1", d.copy_to))?,
-            )
+            Some(Self::parse_addr(d.copy_to.trim()).ok_or_else(|| {
+                if en {
+                    format!("Invalid Copy To cell \"{}\", e.g. I1", d.copy_to)
+                } else {
+                    format!("目标位置「{}」格式无效，请写成如 I1", d.copy_to)
+                }
+            })?)
         };
         let si = self.sheet_idx;
         if let Some((dr, dc)) = copy_to {
@@ -801,7 +1129,7 @@ impl SheetApp {
                 (dr + h - 1).min(1_048_575),
                 (dc + w - 1).min(16_383),
             );
-            if !self.write_preflight(&keys, "高级筛选") {
+            if !self.write_preflight(&keys, tr("高级筛选", "Advanced Filter")) {
                 return Err(self.status.clone());
             }
             let txn = self.txn_begin(&keys);
@@ -812,7 +1140,10 @@ impl SheetApp {
                 Some((dr, dc)),
                 d.unique_only,
             )?;
-            self.txn_end("高级筛选（复制到新位置）", txn);
+            self.txn_end(
+                tr("高级筛选（复制到新位置）", "Advanced Filter (Copy to Location)"),
+                txn,
+            );
             if let Some((cr1, cc1, cr2, cc2)) = rep.copied_range {
                 let copied_keys: Vec<(usize, u32, u32)> =
                     sheetcore::undo::rect_keys(cr1, cc1, cr2, cc2)
@@ -823,15 +1154,24 @@ impl SheetApp {
             }
             self.wb.dirty = true;
             self.doc_gen = self.doc_gen.wrapping_add(1);
-            Ok(format!(
-                "高级筛选完成：匹配 {} / {} 条记录，已复制到 {}",
-                rep.matched,
-                rep.total,
-                cell_name(dr, dc)
-            ))
+            Ok(if en {
+                format!(
+                    "Advanced Filter: matched {} / {} records, copied to {}",
+                    rep.matched,
+                    rep.total,
+                    cell_name(dr, dc)
+                )
+            } else {
+                format!(
+                    "高级筛选完成：匹配 {} / {} 条记录，已复制到 {}",
+                    rep.matched,
+                    rep.total,
+                    cell_name(dr, dc)
+                )
+            })
         } else {
             // 高级筛选只写入当前工作表的隐藏行，不能作为表格列条件同步。
-            if self.block_unsynced_guest_edit("高级筛选") {
+            if self.block_unsynced_guest_edit(tr("高级筛选", "Advanced Filter")) {
                 return Err(self.status.clone());
             }
             let before_filter = self.wb.sheet(si).filter.clone();
@@ -854,14 +1194,21 @@ impl SheetApp {
                 }
             }
             let visibility_changed = self.wb.sheet(si).hidden_rows != before_hidden;
-            self.record_filter_undo("高级筛选", before_filter, before_hidden);
+            self.record_filter_undo(tr("高级筛选", "Advanced Filter"), before_filter, before_hidden);
             if visibility_changed {
                 self.recalc_after_filter_visibility_change(si);
             }
-            Ok(format!(
-                "高级筛选完成：已筛选，找到 {} / {} 条记录",
-                rep.matched, rep.total
-            ))
+            Ok(if en {
+                format!(
+                    "Advanced Filter: found {} / {} records",
+                    rep.matched, rep.total
+                )
+            } else {
+                format!(
+                    "高级筛选完成：已筛选，找到 {} / {} 条记录",
+                    rep.matched, rep.total
+                )
+            })
         }
     }
 
@@ -894,18 +1241,20 @@ impl SheetApp {
         let Some(mut st) = self.dialogs.data.filter_popup.take() else {
             return;
         };
+        let en = crate::i18n::is_en();
+        let tr = crate::i18n::pick;
         let bounds = ctx.screen_rect().shrink(4.0);
         let pal = theme::palette();
         let max_w = (bounds.width() - 2.0).max(1.0);
         let min_w = 220.0_f32.min(max_w);
-        let default_w = 280.0_f32;
+        let default_w = if en { 300.0_f32 } else { 280.0_f32 };
         let raw_w = if st.list.popup_width > 0.0 {
             st.list.popup_width
         } else {
             default_w
         };
         let width = raw_w.clamp(min_w, max_w.min(640.0).max(min_w));
-        let sub_width = 156.0_f32.min(bounds.width());
+        let sub_width = (if en { 204.0_f32 } else { 156.0_f32 }).min(bounds.width());
         let parent_right = (st.anchor.x.max(bounds.left()) + width + 2.0).min(bounds.right());
         let opens_right = parent_right + 2.0 + sub_width <= bounds.right();
         let col = st.col;
@@ -954,7 +1303,11 @@ impl SheetApp {
                     st.loading = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.status = "筛选值读取失败，请重新打开筛选".into();
+                    self.status = tr(
+                        "筛选值读取失败，请重新打开筛选",
+                        "Failed to load filter values; please reopen the filter",
+                    )
+                    .into();
                     return;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -962,7 +1315,10 @@ impl SheetApp {
                         .fixed_pos(st.anchor).constrain_to(bounds).order(egui::Order::Foreground).show(ctx, |ui| {
                             ui_kit::popup_frame(ui.style()).show(ui, |ui| {
                                 ui.set_width((width - 12.0).max(1.0));
-                                ui.horizontal(|ui| { ui.spinner(); ui.label("正在读取筛选值…"); });
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(tr("正在读取筛选值…", "Loading filter values…"));
+                                });
                             });
                         });
                     if !ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !panel.response.clicked_elsewhere() {
@@ -1066,16 +1422,43 @@ impl SheetApp {
                             pal.card_border,
                         );
                     };
-                    if menu_row(ui, "升序", true, Some(Icon::SortAsc), None, false).clicked() {
+                    let sort_asc_lbl = if en {
+                        if has_dates && st.date_mode {
+                            "Sort Oldest to Newest"
+                        } else if numeric {
+                            "Sort Smallest to Largest"
+                        } else {
+                            "Sort A to Z"
+                        }
+                    } else {
+                        "升序"
+                    };
+                    let sort_desc_lbl = if en {
+                        if has_dates && st.date_mode {
+                            "Sort Newest to Oldest"
+                        } else if numeric {
+                            "Sort Largest to Smallest"
+                        } else {
+                            "Sort Z to A"
+                        }
+                    } else {
+                        "降序"
+                    };
+                    if menu_row(ui, sort_asc_lbl, true, Some(Icon::SortAsc), None, false).clicked() {
                         sort_req = Some(true);
                     }
-                    if menu_row(ui, "降序", true, Some(Icon::SortDesc), None, false).clicked() {
+                    if menu_row(ui, sort_desc_lbl, true, Some(Icon::SortDesc), None, false).clicked() {
                         sort_req = Some(false);
                     }
                     sep_row(ui);
+                    let clear_col_lbl = if en {
+                        format!("Clear Filter From \"{col_name}\"")
+                    } else {
+                        format!("从“{col_name}”中清除筛选器")
+                    };
                     if menu_row(
                         ui,
-                        &format!("从“{col_name}”中清除筛选器"),
+                        &clear_col_lbl,
                         has_crit || has_allows || has_date_grp || has_color_flt || has_top_flt || has_dyn_flt,
                         Some(Icon::Eraser), None, false,
                     ).clicked() {
@@ -1084,7 +1467,9 @@ impl SheetApp {
                     // 按颜色筛选（支持多色叠加 OR 筛选；单点即生效，再次点击同一色块取消）
                     if has_colors {
                         let color_label = if cur_colors.is_empty() {
-                            "按颜色筛选".to_string()
+                            tr("按颜色筛选", "Filter by Color").to_string()
+                        } else if en {
+                            format!("Filter by Color ({} selected)", cur_colors.len())
                         } else {
                             format!("按颜色筛选 (已选 {} 种)", cur_colors.len())
                         };
@@ -1157,13 +1542,28 @@ impl SheetApp {
                                             .get(idx)
                                             .copied()
                                             .filter(|&c| c > 0)
-                                            .map(|c| format!("（共 {} 个）", ui_kit::format_count(u64::from(c))))
+                                            .map(|c| {
+                                                if en {
+                                                    format!(" ({})", ui_kit::format_count(u64::from(c)))
+                                                } else {
+                                                    format!("（共 {} 个）", ui_kit::format_count(u64::from(c)))
+                                                }
+                                            })
                                             .unwrap_or_default();
-                                        let tip = match (fill, active) {
-                                            (Some([r, g, b]), true) => format!("取消填充色 #{r:02X}{g:02X}{b:02X}{cnt_suffix}（支持多选）"),
-                                            (Some([r, g, b]), false) => format!("按填充色 #{r:02X}{g:02X}{b:02X} 筛选{cnt_suffix}（可叠加多选）"),
-                                            (None, true) => format!("取消无填充筛选{cnt_suffix}（支持多选）"),
-                                            (None, false) => format!("按无填充筛选{cnt_suffix}（可叠加多选）"),
+                                        let tip = if en {
+                                            match (fill, active) {
+                                                (Some([r, g, b]), true) => format!("Remove fill color #{r:02X}{g:02X}{b:02X}{cnt_suffix} (multi-select)"),
+                                                (Some([r, g, b]), false) => format!("Filter by fill color #{r:02X}{g:02X}{b:02X}{cnt_suffix} (multi-select)"),
+                                                (None, true) => format!("Remove No Fill filter{cnt_suffix} (multi-select)"),
+                                                (None, false) => format!("Filter by No Fill{cnt_suffix} (multi-select)"),
+                                            }
+                                        } else {
+                                            match (fill, active) {
+                                                (Some([r, g, b]), true) => format!("取消填充色 #{r:02X}{g:02X}{b:02X}{cnt_suffix}（支持多选）"),
+                                                (Some([r, g, b]), false) => format!("按填充色 #{r:02X}{g:02X}{b:02X} 筛选{cnt_suffix}（可叠加多选）"),
+                                                (None, true) => format!("取消无填充筛选{cnt_suffix}（支持多选）"),
+                                                (None, false) => format!("按无填充筛选{cnt_suffix}（可叠加多选）"),
+                                            }
                                         };
                                         ui_kit::a11y_name(&sw_resp, &tip, true, Some(active));
                                         if sw_resp.on_hover_text(tip).clicked() {
@@ -1224,9 +1624,21 @@ impl SheetApp {
                                                 .get(idx)
                                                 .copied()
                                                 .filter(|&c| c > 0)
-                                                .map(|c| format!("（共 {} 个）", ui_kit::format_count(u64::from(c))))
+                                                .map(|c| {
+                                                    if en {
+                                                        format!(" ({})", ui_kit::format_count(u64::from(c)))
+                                                    } else {
+                                                        format!("（共 {} 个）", ui_kit::format_count(u64::from(c)))
+                                                    }
+                                                })
                                                 .unwrap_or_default();
-                                            let tip = if active {
+                                            let tip = if en {
+                                                if active {
+                                                    format!("Remove font color #{:02X}{:02X}{:02X}{cnt_suffix} (multi-select)", fc[0], fc[1], fc[2])
+                                                } else {
+                                                    format!("Filter by font color #{:02X}{:02X}{:02X}{cnt_suffix} (multi-select)", fc[0], fc[1], fc[2])
+                                                }
+                                            } else if active {
                                                 format!("取消字体色 #{:02X}{:02X}{:02X}{cnt_suffix}（支持多选）", fc[0], fc[1], fc[2])
                                             } else {
                                                 format!("按字体色 #{:02X}{:02X}{:02X} 筛选{cnt_suffix}（可叠加多选）", fc[0], fc[1], fc[2])
@@ -1238,7 +1650,7 @@ impl SheetApp {
                                         }
                                     }
                                     if !cur_colors.is_empty()
-                                        && ui.small_button("清除").clicked()
+                                        && ui.small_button(tr("清除", "Clear")).clicked()
                                     {
                                         color_req = Some(Vec::new());
                                     }
@@ -1249,11 +1661,11 @@ impl SheetApp {
                     }
                     // 文本筛选 / 数字筛选：点开是二级面板
                     let condition_label = if has_dates && st.date_mode {
-                        "日期筛选"
+                        tr("日期筛选", "Date Filters")
                     } else if numeric {
-                        "数字筛选"
+                        tr("数字筛选", "Number Filters")
                     } else {
-                        "文本筛选"
+                        tr("文本筛选", "Text Filters")
                     };
                     let condition = menu_row(ui, condition_label, true, Some(Icon::Filter),
                         Some(if opens_right { egui::Direction::LeftToRight } else { egui::Direction::RightToLeft }), st.ops_open);
@@ -1269,7 +1681,10 @@ impl SheetApp {
                             ui.add_space(6.0);
                             ui.visuals_mut().selection.bg_fill = pal.accent_tint;
                             ui.visuals_mut().selection.stroke.color = pal.text;
-                            for (mode, label) in [(true, "按年/月日期"), (false, "按原始值")] {
+                            for (mode, label) in [
+                                (true, tr("按年/月日期", "By Date Hierarchy")),
+                                (false, tr("按原始值", "By Raw Values")),
+                            ] {
                                 let selected = mode == st.date_mode;
                                 let button = ui.selectable_label(selected, egui::RichText::new(label)
                                     .color(if selected { pal.text } else { pal.text_weak }));
@@ -1286,10 +1701,11 @@ impl SheetApp {
                     ui.horizontal(|ui| {
                         ui.add_space(6.0);
                         let field = ui.allocate_ui_with_layout(egui::vec2(w, 34.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                            ui_kit::text_input(ui, &mut st.search, "搜索")
+                            ui_kit::text_input(ui, &mut st.search, tr("搜索", "Search"))
                         });
                         let te = field.inner;
-                        let _ = te.ctx.accesskit_node_builder(te.id, |node| node.set_label("搜索筛选值"));
+                        let search_a11y = tr("搜索筛选值", "Search filter values");
+                        let _ = te.ctx.accesskit_node_builder(te.id, |node| node.set_label(search_a11y));
                         if (te.lost_focus() || te.has_focus())
                             && st.crit_dlg.is_none()
                             && st.top_dlg.is_none()
@@ -1411,7 +1827,7 @@ impl SheetApp {
                                         .then(|| ui_kit::format_count(vis_rows));
                                     if ui_kit::checklist_row_with_count(
                                         ui,
-                                        "(全选搜索结果)",
+                                        tr("(全选搜索结果)", "(Select All Search Results)"),
                                         vis_cnt_str.as_deref(),
                                         all_checked,
                                         all_mixed,
@@ -1442,7 +1858,7 @@ impl SheetApp {
                                         .then(|| ui_kit::format_count(total_date_rows));
                                     if ui_kit::checklist_row_with_count(
                                         ui,
-                                        "(全选日期)",
+                                        tr("(全选日期)", "(Select All Dates)"),
                                         total_cnt_str.as_deref(),
                                         all_checked,
                                         all_mixed,
@@ -1486,7 +1902,11 @@ impl SheetApp {
                                         continue;
                                     }
                                     any_rendered = true;
-                                    let y_str = format!("{year}年");
+                                    let y_str = if en {
+                                        year.to_string()
+                                    } else {
+                                        format!("{year}年")
+                                    };
                                     let expanded = searching || self.dialogs.data.filter_expanded_years.contains(&year);
                                     let y_rows: u64 = y_days
                                         .iter()
@@ -1599,9 +2019,19 @@ impl SheetApp {
                                                         }
                                                     }
                                                 }
+                                                let m_lbl = if en {
+                                                    let name = en_month_name(month);
+                                                    if name.is_empty() {
+                                                        month.to_string()
+                                                    } else {
+                                                        name.to_string()
+                                                    }
+                                                } else {
+                                                    format!("{month}月")
+                                                };
                                                 if ui_kit::checklist_row_with_count(
                                                     ui,
-                                                    &format!("{month}月"),
+                                                    &m_lbl,
                                                     m_cnt.as_deref(),
                                                     m_on,
                                                     m_mixed,
@@ -1640,9 +2070,14 @@ impl SheetApp {
                                                     });
                                                     ui.horizontal(|ui| {
                                                         ui.add_space(36.0);
+                                                        let d_lbl = if en {
+                                                            day.to_string()
+                                                        } else {
+                                                            format!("{day}日")
+                                                        };
                                                         if ui_kit::checklist_row_with_count(
                                                             ui,
-                                                            &format!("{day}日"),
+                                                            &d_lbl,
                                                             d_cnt.as_deref(),
                                                             d_on,
                                                             false,
@@ -1677,7 +2112,7 @@ impl SheetApp {
                                     let b_cnt = (blank_rows > 0).then(|| ui_kit::format_count(blank_rows));
                                     if ui_kit::checklist_row_with_count(
                                         ui,
-                                        "(空白)",
+                                        tr("(空白)", "(Blanks)"),
                                         b_cnt.as_deref(),
                                         b_on,
                                         false,
@@ -1693,7 +2128,11 @@ impl SheetApp {
                                 if searching && !any_rendered {
                                     ui.horizontal(|ui| {
                                         ui.add_space(8.0);
-                                        ui.label(egui::RichText::new("无匹配项").size(12.0).weak());
+                                        ui.label(
+                                            egui::RichText::new(tr("无匹配项", "No matches"))
+                                                .size(12.0)
+                                                .weak(),
+                                        );
                                     });
                                 }
                             });
@@ -1706,7 +2145,7 @@ impl SheetApp {
                             ui.add_space(6.0);
                             ui.checkbox(
                                 &mut st.list.add_search_to_selection,
-                                "将当前所选内容添加到筛选器",
+                                tr("将当前所选内容添加到筛选器", "Add current selection to filter"),
                             );
                         });
                     }
@@ -1761,18 +2200,36 @@ impl SheetApp {
                                 if blank_vis && !st.list.date_search_blank_unchecked {
                                     sel_vis_r += blank_r;
                                 }
-                                let txt = format!(
-                                    "匹配 {} 项 · {} 行",
-                                    ui_kit::format_count(matched_slots as u64),
-                                    ui_kit::format_count(sel_vis_r),
-                                );
-                                let tip = format!(
-                                    "搜索匹配 {} 项，已选 {} 项（约 {} / {} 行）",
-                                    ui_kit::format_count(matched_slots as u64),
-                                    ui_kit::format_count(sel_vis_slots as u64),
-                                    ui_kit::format_count(sel_vis_r),
-                                    ui_kit::format_count(total_r),
-                                );
+                                let txt = if en {
+                                    format!(
+                                        "{} match · {} rows",
+                                        ui_kit::format_count(matched_slots as u64),
+                                        ui_kit::format_count(sel_vis_r),
+                                    )
+                                } else {
+                                    format!(
+                                        "匹配 {} 项 · {} 行",
+                                        ui_kit::format_count(matched_slots as u64),
+                                        ui_kit::format_count(sel_vis_r),
+                                    )
+                                };
+                                let tip = if en {
+                                    format!(
+                                        "{} matched, {} selected (~{} / {} rows)",
+                                        ui_kit::format_count(matched_slots as u64),
+                                        ui_kit::format_count(sel_vis_slots as u64),
+                                        ui_kit::format_count(sel_vis_r),
+                                        ui_kit::format_count(total_r),
+                                    )
+                                } else {
+                                    format!(
+                                        "搜索匹配 {} 项，已选 {} 项（约 {} / {} 行）",
+                                        ui_kit::format_count(matched_slots as u64),
+                                        ui_kit::format_count(sel_vis_slots as u64),
+                                        ui_kit::format_count(sel_vis_r),
+                                        ui_kit::format_count(total_r),
+                                    )
+                                };
                                 (txt, tip)
                             } else {
                                 let sel_r: u64 = st
@@ -1791,7 +2248,17 @@ impl SheetApp {
                                         0
                                     };
                                 let txt = if sel_r == total_r {
-                                    format!("共 {} 行", ui_kit::format_count(total_r))
+                                    if en {
+                                        format!("{} rows", ui_kit::format_count(total_r))
+                                    } else {
+                                        format!("共 {} 行", ui_kit::format_count(total_r))
+                                    }
+                                } else if en {
+                                    format!(
+                                        "{}/{} rows",
+                                        ui_kit::format_count(sel_r),
+                                        ui_kit::format_count(total_r)
+                                    )
                                 } else {
                                     format!(
                                         "已选 {}/{}",
@@ -1799,13 +2266,23 @@ impl SheetApp {
                                         ui_kit::format_count(total_r)
                                     )
                                 };
-                                let tip = format!(
-                                    "已选 {}/{} 个日期，本列共 {}/{} 行",
-                                    ui_kit::format_count(st.date_selected.len() as u64),
-                                    ui_kit::format_count(total_days as u64),
-                                    ui_kit::format_count(sel_r),
-                                    ui_kit::format_count(total_r),
-                                );
+                                let tip = if en {
+                                    format!(
+                                        "{}/{} dates selected, {}/{} rows",
+                                        ui_kit::format_count(st.date_selected.len() as u64),
+                                        ui_kit::format_count(total_days as u64),
+                                        ui_kit::format_count(sel_r),
+                                        ui_kit::format_count(total_r),
+                                    )
+                                } else {
+                                    format!(
+                                        "已选 {}/{} 个日期，本列共 {}/{} 行",
+                                        ui_kit::format_count(st.date_selected.len() as u64),
+                                        ui_kit::format_count(total_days as u64),
+                                        ui_kit::format_count(sel_r),
+                                        ui_kit::format_count(total_r),
+                                    )
+                                };
                                 (txt, tip)
                             }
                         } else if st.list.is_search_active() {
@@ -1815,9 +2292,23 @@ impl SheetApp {
                             let eff_items = st.list.preview_apply_count();
                             let eff_r = st.list.preview_apply_rows();
                             let txt = if st.list.add_search_to_selection {
+                                if en {
+                                    format!(
+                                        "{} total · {} rows",
+                                        ui_kit::format_count(eff_items as u64),
+                                        ui_kit::format_count(eff_r),
+                                    )
+                                } else {
+                                    format!(
+                                        "合计 {} 项 · {} 行",
+                                        ui_kit::format_count(eff_items as u64),
+                                        ui_kit::format_count(eff_r),
+                                    )
+                                }
+                            } else if en {
                                 format!(
-                                    "合计 {} 项 · {} 行",
-                                    ui_kit::format_count(eff_items as u64),
+                                    "{} match · {} rows",
+                                    ui_kit::format_count(matched as u64),
                                     ui_kit::format_count(eff_r),
                                 )
                             } else {
@@ -1827,14 +2318,25 @@ impl SheetApp {
                                     ui_kit::format_count(eff_r),
                                 )
                             };
-                            let tip = format!(
-                                "搜索匹配 {} 项，已选 {} 项；确定后保留 {} 个唯一项，共 {}/{} 行",
-                                ui_kit::format_count(matched as u64),
-                                ui_kit::format_count(sel_in as u64),
-                                ui_kit::format_count(eff_items as u64),
-                                ui_kit::format_count(eff_r),
-                                ui_kit::format_count(total_r),
-                            );
+                            let tip = if en {
+                                format!(
+                                    "{} matched, {} selected; keeps {} distinct item(s), {}/{} rows",
+                                    ui_kit::format_count(matched as u64),
+                                    ui_kit::format_count(sel_in as u64),
+                                    ui_kit::format_count(eff_items as u64),
+                                    ui_kit::format_count(eff_r),
+                                    ui_kit::format_count(total_r),
+                                )
+                            } else {
+                                format!(
+                                    "搜索匹配 {} 项，已选 {} 项；确定后保留 {} 个唯一项，共 {}/{} 行",
+                                    ui_kit::format_count(matched as u64),
+                                    ui_kit::format_count(sel_in as u64),
+                                    ui_kit::format_count(eff_items as u64),
+                                    ui_kit::format_count(eff_r),
+                                    ui_kit::format_count(total_r),
+                                )
+                            };
                             (txt, tip)
                         } else {
                             let total_r = st.list.total_rows;
@@ -1842,7 +2344,17 @@ impl SheetApp {
                             let distinct = st.list.items.len();
                             let sel_distinct = st.list.checked_total;
                             let txt = if sel_r == total_r {
-                                format!("共 {} 行", ui_kit::format_count(total_r))
+                                if en {
+                                    format!("{} rows", ui_kit::format_count(total_r))
+                                } else {
+                                    format!("共 {} 行", ui_kit::format_count(total_r))
+                                }
+                            } else if en {
+                                format!(
+                                    "{}/{} rows",
+                                    ui_kit::format_count(sel_r),
+                                    ui_kit::format_count(total_r)
+                                )
                             } else {
                                 format!(
                                     "已选 {}/{}",
@@ -1850,19 +2362,29 @@ impl SheetApp {
                                     ui_kit::format_count(total_r)
                                 )
                             };
-                            let tip = format!(
-                                "已选 {}/{} 个唯一项，本列共 {}/{} 行",
-                                ui_kit::format_count(sel_distinct as u64),
-                                ui_kit::format_count(distinct as u64),
-                                ui_kit::format_count(sel_r),
-                                ui_kit::format_count(total_r),
-                            );
+                            let tip = if en {
+                                format!(
+                                    "{}/{} distinct items selected, {}/{} rows",
+                                    ui_kit::format_count(sel_distinct as u64),
+                                    ui_kit::format_count(distinct as u64),
+                                    ui_kit::format_count(sel_r),
+                                    ui_kit::format_count(total_r),
+                                )
+                            } else {
+                                format!(
+                                    "已选 {}/{} 个唯一项，本列共 {}/{} 行",
+                                    ui_kit::format_count(sel_distinct as u64),
+                                    ui_kit::format_count(distinct as u64),
+                                    ui_kit::format_count(sel_r),
+                                    ui_kit::format_count(total_r),
+                                )
+                            };
                             (txt, tip)
                         };
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add_space(6.0);
-                            if ui_kit::secondary_button(ui, "取消").clicked() { cancel = true; }
-                            if ui_kit::primary_button(ui, "确定").clicked() { apply = true; }
+                            if ui_kit::secondary_button(ui, tr("取消", "Cancel")).clicked() { cancel = true; }
+                            if ui_kit::primary_button(ui, tr("确定", "OK")).clicked() { apply = true; }
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 ui.add(
                                     egui::Label::new(
@@ -1998,17 +2520,17 @@ impl SheetApp {
                             .max_height((bounds.height() - 8.0).max(1.0)).auto_shrink([false, true]).show(ui, |ui| {
                             let action_row = |ui: &mut egui::Ui, label: &str| menu_row(ui, label, true, None, None, false).clicked();
                             for op in ops {
-                                if action_row(ui, &format!("{}…", op.label())) { open_crit = Some(*op); }
+                                if action_row(ui, &format!("{}…", cmp_op_label(*op))) { open_crit = Some(*op); }
                             }
                             if numeric {
                                 ui.separator();
-                                if action_row(ui, "前 10 项…") {
+                                if action_row(ui, tr("前 10 项…", "Top 10…")) {
                                     open_top = true;
                                 }
-                                if action_row(ui, "高于平均值") {
+                                if action_row(ui, tr("高于平均值", "Above Average")) {
                                     dyn_req = Some(sheetcore::sort_filter::DynamicFilter::AboveAverage);
                                 }
-                                if action_row(ui, "低于平均值") {
+                                if action_row(ui, tr("低于平均值", "Below Average")) {
                                     dyn_req = Some(sheetcore::sort_filter::DynamicFilter::BelowAverage);
                                 }
                             }
@@ -2028,7 +2550,7 @@ impl SheetApp {
                                     sheetcore::sort_filter::DynamicFilter::LastYear,
                                     sheetcore::sort_filter::DynamicFilter::NextYear,
                                 ] {
-                                    if action_row(ui, df.label()) {
+                                    if action_row(ui, dyn_filter_label(df)) {
                                         dyn_req = Some(df);
                                     }
                                 }
@@ -2082,7 +2604,11 @@ impl SheetApp {
             let mut top_open = true;
             let mut top_ok = false;
             let mut top_cancel = false;
-            ui_kit::window(ctx, "自动筛选前 10 个", 340.0)
+            ui_kit::window(
+                ctx,
+                tr("自动筛选前 10 个", "Top 10 AutoFilter"),
+                if en { 360.0_f32 } else { 340.0_f32 },
+            )
                 .open(&mut top_open)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
@@ -2090,8 +2616,8 @@ impl SheetApp {
                             ui,
                             "top_dir",
                             &mut is_top,
-                            &[(true, "最大"), (false, "最小")],
-                            88.0,
+                            &[(true, tr("最大", "Top")), (false, tr("最小", "Bottom"))],
+                            if en { 96.0_f32 } else { 88.0_f32 },
                         );
                         let mut n = count_v as f64;
                         if ui_kit::spin(ui, &mut n, 1.0, 500.0, 1.0, 68.0) {
@@ -2101,12 +2627,16 @@ impl SheetApp {
                             ui,
                             "top_unit",
                             &mut is_pct,
-                            &[(false, "项"), (true, "百分比")],
-                            92.0,
+                            &[(false, tr("项", "Items")), (true, tr("百分比", "Percent"))],
+                            if en { 104.0_f32 } else { 92.0_f32 },
                         );
                     });
-                    let (ok_clicked, cancel_clicked) =
-                        ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                    let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
+                        ui,
+                        tr("确定", "OK"),
+                        true,
+                        tr("取消", "Cancel"),
+                    );
                     if ok_clicked {
                         top_ok = true;
                     }
@@ -2162,23 +2692,34 @@ impl SheetApp {
             let mut a = v1.clone();
             let mut b = v2.clone();
             let mut ok = false;
-            ui_kit::window(ctx, "自定义自动筛选方式", 400.0).open(&mut crit_open).show(ctx, |ui| {
+            ui_kit::window(
+                ctx,
+                tr("自定义自动筛选方式", "Custom AutoFilter"),
+                if en { 460.0_f32 } else { 400.0_f32 },
+            )
+            .open(&mut crit_open)
+            .show(ctx, |ui| {
                 ui.label(
-                    egui::RichText::new(format!("显示行：{}", op.label()))
-                        .size(12.0),
+                    egui::RichText::new(if en {
+                        format!("Show rows where: {}", cmp_op_label(op))
+                    } else {
+                        format!("显示行：{}", op.label())
+                    })
+                    .size(12.0),
                 );
                 let avail_w = ui.available_width();
                 ui.horizontal(|ui| {
                     let gap = ui.spacing().item_spacing.x;
                     if op == sheetcore::sort_filter::CmpOp::Between {
-                        let half_w = ((avail_w - 24.0 - gap * 2.0) * 0.5).max(100.0);
+                        let sep_w = if en { 32.0_f32 } else { 24.0_f32 };
+                        let half_w = ((avail_w - sep_w - gap * 2.0) * 0.5).max(100.0);
                         let a_resp = ui.add(
                             egui::TextEdit::singleline(&mut a)
                                 .desired_width(half_w)
                                 .font(egui::FontId::proportional(12.0)),
                         );
                         ui_kit::autofocus(ui, &a_resp);
-                        ui.label("与");
+                        ui.label(tr("与", "and"));
                         ui.add(
                             egui::TextEdit::singleline(&mut b)
                                 .desired_width(half_w)
@@ -2196,18 +2737,20 @@ impl SheetApp {
                 if op != sheetcore::sort_filter::CmpOp::Between {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.radio_value(&mut st.crit_and, true, "与 (AND)");
-                        ui.radio_value(&mut st.crit_and, false, "或 (OR)");
+                        ui.radio_value(&mut st.crit_and, true, tr("与 (AND)", "And"));
+                        ui.radio_value(&mut st.crit_and, false, tr("或 (OR)", "Or"));
                     });
                     ui.horizontal(|ui| {
-                        let combo_w = 132.0;
-                        let cur_op2 = st.crit_op2.map(|o| o.label()).unwrap_or("（无第二条件）");
+                        let combo_w = if en { 188.0_f32 } else { 132.0_f32 };
+                        let row_w = if en { 176.0_f32 } else { 120.0_f32 };
+                        let none_lbl = tr("（无第二条件）", "(No second condition)");
+                        let cur_op2 = st.crit_op2.map(cmp_op_label).unwrap_or(none_lbl);
                         ui_kit::combo_box_custom(ui, "crit_op2", cur_op2, combo_w, |ui, close| {
                             if ui_kit::combo_option_row(
                                 ui,
-                                "（无第二条件）",
+                                none_lbl,
                                 st.crit_op2.is_none(),
-                                120.0,
+                                row_w,
                             )
                             .clicked()
                             {
@@ -2228,9 +2771,9 @@ impl SheetApp {
                             ] {
                                 if ui_kit::combo_option_row(
                                     ui,
-                                    cand.label(),
+                                    cmp_op_label(cand),
                                     st.crit_op2 == Some(cand),
-                                    120.0,
+                                    row_w,
                                 )
                                 .clicked()
                                 {
@@ -2250,12 +2793,19 @@ impl SheetApp {
                     });
                 }
                 ui.label(
-                    egui::RichText::new("提示：使用 ? 代表单个字符，* 代表任意字符序列，~* 匹配字面星号。")
-                        .size(11.0)
-                        .weak(),
+                    egui::RichText::new(tr(
+                        "提示：使用 ? 代表单个字符，* 代表任意字符序列，~* 匹配字面星号。",
+                        "Tip: Use ? to represent any single character, * for any series of characters, and ~* for a literal asterisk.",
+                    ))
+                    .size(11.0)
+                    .weak(),
                 );
-                let (ok_clicked, cancel_clicked) =
-                    ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
+                    ui,
+                    tr("确定", "OK"),
+                    true,
+                    tr("取消", "Cancel"),
+                );
                 if ok_clicked {
                     ok = true;
                 }
@@ -2285,7 +2835,7 @@ impl SheetApp {
         }
         if (clear_req || top_req.is_some() || dyn_req.is_some() || color_req.is_some()
             || crit_req.is_some() || apply)
-            && self.block_unsynced_filter_edit(range, "筛选")
+            && self.block_unsynced_filter_edit(range, tr("筛选", "Filter"))
         {
             return;
         }
@@ -2299,11 +2849,24 @@ impl SheetApp {
                 }
             }
             self.recalc_filter_hidden();
-            if !self.record_filter_undo_for_range("清除列筛选", before_filter, before_hidden, range) { return; }
+            if !self.record_filter_undo_for_range(
+                tr("清除列筛选", "Clear Column Filter"),
+                before_filter,
+                before_hidden,
+                range,
+            ) {
+                return;
+            }
             self.wb.dirty = true;
             self.status = self
                 .filter_match_summary_for_range(range)
-                .unwrap_or_else(|| format!("已清除 {} 列的筛选", cell_name(0, col)));
+                .unwrap_or_else(|| {
+                    if en {
+                        format!("Cleared filter on column {}", col_label(col))
+                    } else {
+                        format!("已清除 {} 列的筛选", cell_name(0, col))
+                    }
+                });
             self.dialogs.data.filter_popup = None;
             return;
         }
@@ -2318,11 +2881,29 @@ impl SheetApp {
                 f.dynamic_filters.remove(&col);
             }
             self.recalc_filter_hidden();
-            if !self.record_filter_undo_for_range("前N项筛选", before_filter, before_hidden, range) { return; }
+            if !self.record_filter_undo_for_range(
+                tr("前N项筛选", "Top N Filter"),
+                before_filter,
+                before_hidden,
+                range,
+            ) {
+                return;
+            }
             self.wb.dirty = true;
             self.status = self
                 .filter_match_summary_for_range(range)
-                .unwrap_or_else(|| format!("{} 列已按前/后 {} 筛选", cell_name(0, col), tf.count));
+                .unwrap_or_else(|| {
+                    if en {
+                        format!(
+                            "Filtered column {} by {} {}",
+                            col_label(col),
+                            if tf.top { "Top" } else { "Bottom" },
+                            tf.count
+                        )
+                    } else {
+                        format!("{} 列已按前/后 {} 筛选", cell_name(0, col), tf.count)
+                    }
+                });
             self.dialogs.data.filter_popup = None;
             return;
         }
@@ -2337,11 +2918,28 @@ impl SheetApp {
                 f.top_filters.remove(&col);
             }
             self.recalc_filter_hidden();
-            if !self.record_filter_undo_for_range("动态筛选", before_filter, before_hidden, range) { return; }
+            if !self.record_filter_undo_for_range(
+                tr("动态筛选", "Dynamic Filter"),
+                before_filter,
+                before_hidden,
+                range,
+            ) {
+                return;
+            }
             self.wb.dirty = true;
             self.status = self
                 .filter_match_summary_for_range(range)
-                .unwrap_or_else(|| format!("{} 列已按「{}」筛选", cell_name(0, col), df.label()));
+                .unwrap_or_else(|| {
+                    if en {
+                        format!(
+                            "Filtered column {} by \"{}\"",
+                            col_label(col),
+                            dyn_filter_label(df)
+                        )
+                    } else {
+                        format!("{} 列已按「{}」筛选", cell_name(0, col), df.label())
+                    }
+                });
             self.dialogs.data.filter_popup = None;
             return;
         }
@@ -2356,11 +2954,24 @@ impl SheetApp {
                 }
             }
             self.recalc_filter_hidden();
-            if !self.record_filter_undo_for_range("按颜色筛选", before_filter, before_hidden, range) { return; }
+            if !self.record_filter_undo_for_range(
+                tr("按颜色筛选", "Filter by Color"),
+                before_filter,
+                before_hidden,
+                range,
+            ) {
+                return;
+            }
             self.wb.dirty = true;
             self.status = self.filter_match_summary_for_range(range).unwrap_or_else(|| {
                 if color_count > 0 {
-                    format!("{} 列已按 {} 种颜色筛选", cell_name(0, col), color_count)
+                    if en {
+                        format!("Filtered column {} by {} color(s)", col_label(col), color_count)
+                    } else {
+                        format!("{} 列已按 {} 种颜色筛选", cell_name(0, col), color_count)
+                    }
+                } else if en {
+                    format!("Cleared color filter on column {}", col_label(col))
                 } else {
                     format!("{} 列已清除颜色筛选", cell_name(0, col))
                 }
@@ -2390,11 +3001,24 @@ impl SheetApp {
                 }
             }
             self.recalc_filter_hidden();
-            if !self.record_filter_undo_for_range("自定义筛选", before_filter, before_hidden, range) { return; }
+            if !self.record_filter_undo_for_range(
+                tr("自定义筛选", "Custom Filter"),
+                before_filter,
+                before_hidden,
+                range,
+            ) {
+                return;
+            }
             self.wb.dirty = true;
             self.status = self
                 .filter_match_summary_for_range(range)
-                .unwrap_or_else(|| format!("{} 列已按条件筛选", cell_name(0, col)));
+                .unwrap_or_else(|| {
+                    if en {
+                        format!("Applied custom filter to column {}", col_label(col))
+                    } else {
+                        format!("{} 列已按条件筛选", cell_name(0, col))
+                    }
+                });
             self.dialogs.data.filter_popup = None;
             return;
         }
@@ -2506,18 +3130,47 @@ impl SheetApp {
                 }
                 if changed {
                     self.recalc_filter_hidden();
-                    if !self.record_filter_undo_for_range("日期筛选", before_filter, before_hidden, range) { return; }
+                    if !self.record_filter_undo_for_range(
+                        tr("日期筛选", "Date Filter"),
+                        before_filter,
+                        before_hidden,
+                        range,
+                    ) {
+                        return;
+                    }
                     self.wb.dirty = true;
                 }
                 self.status = self.filter_match_summary_for_range(range).unwrap_or_else(|| {
                     if all_on {
-                        format!("{} 列已取消日期筛选", cell_name(0, col))
+                        if en {
+                            format!("Cleared date filter on column {}", col_label(col))
+                        } else {
+                            format!("{} 列已取消日期筛选", cell_name(0, col))
+                        }
                     } else if final_dates.is_empty() && final_include_blanks {
-                        format!("{} 列已筛选（仅空白）", cell_name(0, col))
+                        if en {
+                            format!("Filtered column {} (blanks only)", col_label(col))
+                        } else {
+                            format!("{} 列已筛选（仅空白）", cell_name(0, col))
+                        }
                     } else if final_include_blanks {
+                        if en {
+                            format!(
+                                "Filtered column {} by date ({} date(s) and blanks)",
+                                col_label(col),
+                                final_dates.len()
+                            )
+                        } else {
+                            format!(
+                                "{} 列已按日期筛选（保留 {} 个日期及空白）",
+                                cell_name(0, col),
+                                final_dates.len()
+                            )
+                        }
+                    } else if en {
                         format!(
-                            "{} 列已按日期筛选（保留 {} 个日期及空白）",
-                            cell_name(0, col),
+                            "Filtered column {} by date ({} date(s))",
+                            col_label(col),
                             final_dates.len()
                         )
                     } else {
@@ -2547,12 +3200,25 @@ impl SheetApp {
             }
             if changed {
                 self.recalc_filter_hidden();
-                if !self.record_filter_undo_for_range("自动筛选", before_filter, before_hidden, range) { return; }
+                if !self.record_filter_undo_for_range(
+                    tr("自动筛选", "AutoFilter"),
+                    before_filter,
+                    before_hidden,
+                    range,
+                ) {
+                    return;
+                }
                 self.wb.dirty = true;
             }
             self.status = self.filter_match_summary_for_range(range).unwrap_or_else(|| {
                 if all_on {
-                    format!("{} 列已取消筛选", cell_name(0, col))
+                    if en {
+                        format!("Cleared filter on column {}", col_label(col))
+                    } else {
+                        format!("{} 列已取消筛选", cell_name(0, col))
+                    }
+                } else if en {
+                    format!("Filtered column {} ({} value(s) kept)", col_label(col), count)
                 } else {
                     format!("{} 列已筛选（保留 {} 个值）", cell_name(0, col), count)
                 }

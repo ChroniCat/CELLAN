@@ -33,6 +33,16 @@ pub(crate) struct NoteWindowLayout {
     pub(crate) default_pos: Pos2,
 }
 
+/// 英文模式内置高频审阅常用语（与 `comments_panel::BUILTIN_COMMENT_PHRASES` 对应）
+const BUILTIN_COMMENT_PHRASES_EN: &[&str] = &[
+    "Verified",
+    "Needs verification",
+    "Needs details",
+    "Discrepancy — please check",
+    "Definition TBD",
+    "Done",
+];
+
 /// 根据批注文本长度、展开/查找/常用语/线程状态与锚点计算不撑爆视口的初始窗口布局。
 pub(crate) fn compute_note_window_layout(
     screen: Rect,
@@ -43,6 +53,7 @@ pub(crate) fn compute_note_window_layout(
     has_thread: bool,
     anchor: Option<Pos2>,
 ) -> NoteWindowLayout {
+    let en = crate::i18n::is_en();
     let line_count = if text.is_empty() {
         0
     } else {
@@ -52,14 +63,19 @@ pub(crate) fn compute_note_window_layout(
     let is_long_note = line_count > 8 || char_count > 260;
     let max_w = (screen.width() - 24.0).max(320.0);
     let max_h = (screen.height() - 48.0).max(260.0);
-    let init_w = if expanded {
-        520.0f32.min(max_w - 28.0)
-    } else if is_long_note {
-        440.0f32.min(max_w - 28.0)
+    let (base_exp, base_long, base_short, base_min) = if en {
+        (540.0_f32, 470.0_f32, 420.0_f32, 400.0_f32)
     } else {
-        380.0f32.min(max_w - 28.0)
+        (520.0_f32, 440.0_f32, 380.0_f32, 360.0_f32)
+    };
+    let init_w = if expanded {
+        base_exp.min(max_w - 28.0)
+    } else if is_long_note {
+        base_long.min(max_w - 28.0)
+    } else {
+        base_short.min(max_w - 28.0)
     }
-    .max(360.0f32.min(max_w));
+    .max(base_min.min(max_w));
     let show_meta_bar = line_count > 1 || find_open || is_long_note;
     let chrome_overhead = 64.0
         + 26.0
@@ -114,9 +130,11 @@ pub(crate) fn compute_note_window_layout(
         )
     };
     let min_w = if expanded {
-        init_w.min(500.0).max(360.0f32.min(max_w))
+        init_w
+            .min(if en { 520.0_f32 } else { 500.0_f32 })
+            .max(base_min.min(max_w))
     } else {
-        360.0f32.min(max_w)
+        base_min.min(max_w)
     };
     NoteWindowLayout {
         line_count,
@@ -234,7 +252,13 @@ pub(crate) fn show_note_dialog(
     let mut inserted_snippet = false;
     let want_focus = *ui_ctx.note_focus_requested;
 
-    let title = format!("批注 {}  ·  {}", cell_name(r, c), ui_ctx.existing_author);
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
+    let title = if en {
+        format!("Comment {}  ·  {}", cell_name(r, c), ui_ctx.existing_author)
+    } else {
+        format!("批注 {}  ·  {}", cell_name(r, c), ui_ctx.existing_author)
+    };
     let te_id = egui::Id::new("note_dialog_text");
     let reply_id = egui::Id::new("note_dialog_reply");
     let find_id = egui::Id::new("note_dialog_find");
@@ -349,25 +373,35 @@ pub(crate) fn show_note_dialog(
                     if ui
                         .add(
                             egui::Button::new(
-                                egui::RichText::new("面板")
+                                egui::RichText::new(tr("面板", "Panel"))
                                     .size(ui_kit::T_SMALL)
                                     .color(pal.text),
                             )
                             .frame(false),
                         )
-                        .on_hover_text("打开右侧批注管理面板")
+                        .on_hover_text(tr("打开右侧批注管理面板", "Open Comments sidebar"))
                         .clicked()
                     {
                         open_sidebar = true;
                     }
                     if ui_ctx.has_nav {
-                        if note_nav_btn(ui, "下一条", false, "保存并跳到下一条批注 (Alt+↓)")
-                            .clicked()
+                        if note_nav_btn(
+                            ui,
+                            tr("下一条", "Next"),
+                            false,
+                            tr("保存并跳到下一条批注 (Alt+↓)", "Save and go to next comment (Alt+↓)"),
+                        )
+                        .clicked()
                         {
                             step_dir = Some(true);
                         }
-                        if note_nav_btn(ui, "上一条", true, "保存并跳到上一条批注 (Alt+↑)")
-                            .clicked()
+                        if note_nav_btn(
+                            ui,
+                            tr("上一条", "Prev"),
+                            true,
+                            tr("保存并跳到上一条批注 (Alt+↑)", "Save and go to previous comment (Alt+↑)"),
+                        )
+                        .clicked()
                         {
                             step_dir = Some(false);
                         }
@@ -375,13 +409,19 @@ pub(crate) fn show_note_dialog(
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new("Ctrl+Enter 保存 · Ctrl+; 时间戳 · Ctrl+F 查找")
-                                    .size(ui_kit::T_SMALL)
-                                    .color(pal.text_weak),
+                                egui::RichText::new(tr(
+                                    "Ctrl+Enter 保存 · Ctrl+; 时间戳 · Ctrl+F 查找",
+                                    "Ctrl+Enter Save · Ctrl+; Timestamp · Ctrl+F Find",
+                                ))
+                                .size(ui_kit::T_SMALL)
+                                .color(pal.text_weak),
                             )
                             .truncate(),
                         )
-                        .on_hover_text("Ctrl+Enter 保存 · Ctrl+; 插入时间戳 · Ctrl+F 批注内查找");
+                        .on_hover_text(tr(
+                            "Ctrl+Enter 保存 · Ctrl+; 插入时间戳 · Ctrl+F 批注内查找",
+                            "Ctrl+Enter Save · Ctrl+; Insert timestamp · Ctrl+F Find in comment",
+                        ));
                     });
                 });
             });
@@ -392,19 +432,25 @@ pub(crate) fn show_note_dialog(
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(
-                        egui::RichText::new(format!(
-                            "共 {} 行 · {} 字",
-                            layout.line_count, layout.char_count
-                        ))
+                        egui::RichText::new(if en {
+                            let l_unit = if layout.line_count == 1 { "line" } else { "lines" };
+                            let c_unit = if layout.char_count == 1 { "char" } else { "chars" };
+                            format!(
+                                "{} {l_unit} · {} {c_unit}",
+                                layout.line_count, layout.char_count
+                            )
+                        } else {
+                            format!("共 {} 行 · {} 字", layout.line_count, layout.char_count)
+                        })
                         .size(ui_kit::T_SMALL)
                         .color(pal.warn_fg),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let exp_lbl = if ui_ctx.note_editor_ui.expanded {
-                            "还原"
+                            tr("还原", "Restore")
                         } else {
-                            "大窗"
+                            tr("大窗", "Expand")
                         };
                         if (layout.editor_needs_scroll
                             || layout.is_long_note
@@ -418,7 +464,10 @@ pub(crate) fn show_note_dialog(
                                     )
                                     .frame(false),
                                 )
-                                .on_hover_text("切换大窗口查看更多批注行")
+                                .on_hover_text(tr(
+                                    "切换大窗口查看更多批注行",
+                                    "Toggle larger window to view more lines",
+                                ))
                                 .clicked()
                         {
                             ui_ctx.note_editor_ui.expanded = !ui_ctx.note_editor_ui.expanded;
@@ -427,16 +476,19 @@ pub(crate) fn show_note_dialog(
                             .add(
                                 egui::Button::new(
                                     egui::RichText::new(if ui_ctx.note_editor_ui.find_open {
-                                        "收起查找"
+                                        tr("收起查找", "Hide Find")
                                     } else {
-                                        "查找"
+                                        tr("查找", "Find")
                                     })
                                     .size(ui_kit::T_SMALL)
                                     .color(pal.text),
                                 )
                                 .frame(false),
                             )
-                            .on_hover_text("在当前批注内快速查找定位 (Ctrl+F)")
+                            .on_hover_text(tr(
+                                "在当前批注内快速查找定位 (Ctrl+F)",
+                                "Find text in this comment (Ctrl+F)",
+                            ))
                             .clicked()
                         {
                             ui_ctx.note_editor_ui.find_open = !ui_ctx.note_editor_ui.find_open;
@@ -451,13 +503,16 @@ pub(crate) fn show_note_dialog(
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        egui::RichText::new("底部")
+                                        egui::RichText::new(tr("底部", "Bottom"))
                                             .size(ui_kit::T_SMALL)
                                             .color(pal.text),
                                     )
                                     .frame(false),
                                 )
-                                .on_hover_text("滚动到批注末尾查看最新记录")
+                                .on_hover_text(tr(
+                                    "滚动到批注末尾查看最新记录",
+                                    "Scroll to bottom of comment",
+                                ))
                                 .clicked()
                             {
                                 scroll_cmd = Some(comments_panel::NoteScrollCmd::Bottom);
@@ -465,13 +520,13 @@ pub(crate) fn show_note_dialog(
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        egui::RichText::new("顶部")
+                                        egui::RichText::new(tr("顶部", "Top"))
                                             .size(ui_kit::T_SMALL)
                                             .color(pal.text),
                                     )
                                     .frame(false),
                                 )
-                                .on_hover_text("滚动回批注开头")
+                                .on_hover_text(tr("滚动回批注开头", "Scroll to top of comment"))
                                 .clicked()
                             {
                                 scroll_cmd = Some(comments_panel::NoteScrollCmd::Top);
@@ -499,21 +554,30 @@ pub(crate) fn show_note_dialog(
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .small_button("×")
-                            .on_hover_text("关闭查找 (Esc)")
+                            .on_hover_text(tr("关闭查找 (Esc)", "Close Find (Esc)"))
                             .clicked()
                         {
                             close_find = true;
                         }
                         if ui
-                            .add_enabled(!matches.is_empty(), egui::Button::new("下一处").small())
-                            .on_hover_text("跳转到下一处匹配 (Enter)")
+                            .add_enabled(
+                                !matches.is_empty(),
+                                egui::Button::new(tr("下一处", "Next")).small(),
+                            )
+                            .on_hover_text(tr("跳转到下一处匹配 (Enter)", "Go to next match (Enter)"))
                             .clicked()
                         {
                             step_find = Some(1);
                         }
                         if ui
-                            .add_enabled(!matches.is_empty(), egui::Button::new("上一处").small())
-                            .on_hover_text("跳转到上一处匹配 (Shift+Enter)")
+                            .add_enabled(
+                                !matches.is_empty(),
+                                egui::Button::new(tr("上一处", "Prev")).small(),
+                            )
+                            .on_hover_text(tr(
+                                "跳转到上一处匹配 (Shift+Enter)",
+                                "Go to previous match (Shift+Enter)",
+                            ))
                             .clicked()
                         {
                             step_find = Some(-1);
@@ -530,7 +594,10 @@ pub(crate) fn show_note_dialog(
                             egui::TextEdit::singleline(&mut ui_ctx.note_editor_ui.find_query)
                                 .id(find_id)
                                 .desired_width(f32::INFINITY)
-                                .hint_text("在当前批注内查找关键词（如单号、日期）…"),
+                                .hint_text(tr(
+                                    "在当前批注内查找关键词（如单号、日期）…",
+                                    "Find in this comment (e.g., ID, date)…",
+                                )),
                         );
                         if ui_ctx.note_editor_ui.find_focus_requested {
                             f_resp.request_focus();
@@ -623,7 +690,8 @@ pub(crate) fn show_note_dialog(
                                 .desired_width(f32::INFINITY)
                                 .text_color(pal.text)
                                 .hint_text(
-                                    egui::RichText::new("输入批注内容…").color(pal.text_weak),
+                                    egui::RichText::new(tr("输入批注内容…", "Enter comment…"))
+                                        .color(pal.text_weak),
                                 )
                                 .show(ui);
 
@@ -715,8 +783,11 @@ pub(crate) fn show_note_dialog(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
                 if ui
-                    .small_button("时间戳")
-                    .on_hover_text("插入当前日期时间与用户名 (Ctrl+;)")
+                    .small_button(tr("时间戳", "Timestamp"))
+                    .on_hover_text(tr(
+                        "插入当前日期时间与用户名 (Ctrl+;)",
+                        "Insert current date, time, and author (Ctrl+;)",
+                    ))
                     .clicked()
                 {
                     let stamp =
@@ -724,7 +795,12 @@ pub(crate) fn show_note_dialog(
                     comments_panel::append_comment_snippet(ui_ctx.text, &stamp);
                     inserted_snippet = true;
                 }
-                for &phrase in comments_panel::BUILTIN_COMMENT_PHRASES {
+                let builtin_phrases = if en {
+                    BUILTIN_COMMENT_PHRASES_EN
+                } else {
+                    comments_panel::BUILTIN_COMMENT_PHRASES
+                };
+                for &phrase in builtin_phrases {
                     if ui.small_button(phrase).clicked() {
                         comments_panel::append_comment_snippet(ui_ctx.text, phrase);
                         inserted_snippet = true;
@@ -738,9 +814,9 @@ pub(crate) fn show_note_dialog(
                     }
                 }
                 let mgr_lbl = if ui_ctx.comments_panel.phrases_manage_open {
-                    "收起常用语"
+                    tr("收起常用语", "Hide Quick Phrases")
                 } else {
-                    "自定义…"
+                    tr("自定义…", "Quick Phrases…")
                 };
                 if ui
                     .add(
@@ -758,20 +834,23 @@ pub(crate) fn show_note_dialog(
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if !ui_ctx.text.trim().is_empty()
                             && ui
-                                .small_button("存当前")
-                                .on_hover_text("把当前批注正文存为自定义常用语")
+                                .small_button(tr("存当前", "Save Current"))
+                                .on_hover_text(tr(
+                                    "把当前批注正文存为自定义常用语",
+                                    "Save current comment text as a quick phrase",
+                                ))
                                 .clicked()
                         {
                             let _ = ui_ctx.comments_panel.add_custom_phrase(ui_ctx.text.trim());
                         }
-                        if ui.small_button("添加").clicked() {
+                        if ui.small_button(tr("添加", "Add")).clicked() {
                             let val = std::mem::take(&mut ui_ctx.comments_panel.new_phrase_buf);
                             let _ = ui_ctx.comments_panel.add_custom_phrase(&val);
                         }
                         ui.add(
                             egui::TextEdit::singleline(&mut ui_ctx.comments_panel.new_phrase_buf)
                                 .desired_width(f32::INFINITY)
-                                .hint_text("添加自定义常用语…"),
+                                .hint_text(tr("添加自定义常用语…", "Add custom quick phrase…")),
                         );
                     });
                 });
@@ -782,7 +861,10 @@ pub(crate) fn show_note_dialog(
                         for (pi, p) in ui_ctx.comments_panel.custom_phrases.iter().enumerate() {
                             if ui
                                 .small_button(format!("{p} ×"))
-                                .on_hover_text("点击移除此自定义常用语")
+                                .on_hover_text(tr(
+                                    "点击移除此自定义常用语",
+                                    "Click to remove this custom quick phrase",
+                                ))
                                 .clicked()
                             {
                                 del_idx = Some(pi);
@@ -813,19 +895,27 @@ pub(crate) fn show_note_dialog(
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new(format!(
-                            "讨论线程（{} 条）{}",
-                            tc.entries.len(),
-                            if tc.resolved { " · 已解决" } else { "" }
-                        ))
+                        egui::RichText::new(if en {
+                            format!(
+                                "Thread ({}){}",
+                                tc.entries.len(),
+                                if tc.resolved { " · Resolved" } else { "" }
+                            )
+                        } else {
+                            format!(
+                                "讨论线程（{} 条）{}",
+                                tc.entries.len(),
+                                if tc.resolved { " · 已解决" } else { "" }
+                            )
+                        })
                         .size(11.0)
                         .strong(),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let lbl = if tc.resolved {
-                            "重新打开"
+                            tr("重新打开", "Reopen")
                         } else {
-                            "标记已解决"
+                            tr("标记已解决", "Resolve")
                         };
                         if ui_kit::secondary_button(ui, lbl).clicked() {
                             toggle_resolved = true;
@@ -863,12 +953,15 @@ pub(crate) fn show_note_dialog(
                 Vec2::new(ui.available_width(), 32.0),
                 egui::Layout::right_to_left(egui::Align::Center),
                 |ui| {
-                    let reply_clicked = ui_kit::secondary_button(ui, "回复").clicked();
+                    let reply_clicked = ui_kit::secondary_button(ui, tr("回复", "Reply")).clicked();
                     let r_resp = ui.add(
                         egui::TextEdit::singleline(ui_ctx.note_reply_buf)
                             .id(reply_id)
                             .desired_width(f32::INFINITY)
-                            .hint_text("添加线程回复（Enter 发送）…"),
+                            .hint_text(tr(
+                                "添加线程回复（Enter 发送）…",
+                                "Add a reply (Enter to send)…",
+                            )),
                     );
                     let enter_in_reply = r_resp.lost_focus()
                         && ui.input(|i| {
@@ -884,47 +977,64 @@ pub(crate) fn show_note_dialog(
             );
             ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(ui_ctx.show_all_comments, "显示全部批注");
-                ui.checkbox(ui_ctx.auto_show_selected_comment, "选中自动展开")
-                    .on_hover_text("关闭后仅鼠标悬停或固定时显示批注卡片，方向键扫表不遮挡");
+                ui.checkbox(
+                    ui_ctx.show_all_comments,
+                    tr("显示全部批注", "Show All Comments"),
+                );
+                ui.checkbox(
+                    ui_ctx.auto_show_selected_comment,
+                    tr("选中自动展开", "Auto-Show on Select"),
+                )
+                .on_hover_text(tr(
+                    "关闭后仅鼠标悬停或固定时显示批注卡片，方向键扫表不遮挡",
+                    "When off, comment cards only appear on hover or when pinned so arrow navigation stays unobstructed",
+                ));
             });
             ui_kit::footer_split(
                 ui,
                 |ui| {
                     if ui_ctx.has_existing {
                         let del_btn = egui::Button::new(
-                            egui::RichText::new("删除")
+                            egui::RichText::new(tr("删除", "Delete"))
                                 .size(ui_kit::T_BODY)
                                 .color(pal.err_fg),
                         )
                         .fill(pal.err_bg)
                         .stroke(Stroke::new(1.0_f32, pal.err_border()))
                         .corner_radius(6.0)
-                        .min_size(Vec2::new(52.0, 32.0));
-                        if ui.add(del_btn).on_hover_text("删除当前批注").clicked() {
+                        .min_size(Vec2::new(if en { 64.0_f32 } else { 52.0_f32 }, 32.0));
+                        if ui
+                            .add(del_btn)
+                            .on_hover_text(tr("删除当前批注", "Delete this comment"))
+                            .clicked()
+                        {
                             delete_now = true;
                         }
                     }
                     if !ui_ctx.text.trim().is_empty() {
                         let copy_btn = egui::Button::new(
-                            egui::RichText::new("复制")
+                            egui::RichText::new(tr("复制", "Copy"))
                                 .size(ui_kit::T_BODY)
                                 .color(pal.text),
                         )
                         .fill(pal.card_bg)
                         .stroke(Stroke::new(1.0_f32, pal.card_border))
                         .corner_radius(6.0)
-                        .min_size(Vec2::new(52.0, 32.0));
-                        if ui.add(copy_btn).on_hover_text("复制批注内容").clicked() {
+                        .min_size(Vec2::new(if en { 56.0_f32 } else { 52.0_f32 }, 32.0));
+                        if ui
+                            .add(copy_btn)
+                            .on_hover_text(tr("复制批注内容", "Copy comment text"))
+                            .clicked()
+                        {
                             copy_now = true;
                         }
                     }
                 },
                 |ui| {
-                    if ui_kit::secondary_button(ui, "取消").clicked() {
+                    if ui_kit::secondary_button(ui, tr("取消", "Cancel")).clicked() {
                         cancel = true;
                     }
-                    if ui_kit::primary_button(ui, "确定").clicked() {
+                    if ui_kit::primary_button(ui, tr("确定", "OK")).clicked() {
                         apply = true;
                     }
                 },
@@ -961,7 +1071,11 @@ pub(crate) fn show_note_dialog(
             .unwrap_or_else(|| ui_ctx.text.clone());
         actions.push(NoteDialogAction::CopyToClipboard {
             text: copy_txt,
-            status: format!("已复制 {} 的批注", cell_name(r, c)),
+            status: if en {
+                format!("Copied comment from {}", cell_name(r, c))
+            } else {
+                format!("已复制 {} 的批注", cell_name(r, c))
+            },
         });
     }
     if open_sidebar {
@@ -1156,6 +1270,8 @@ pub(crate) fn apply_note_dialog_actions(
     let r = target.row;
     let c = target.col;
     let key = CellRef::new(r, c);
+    let en = crate::i18n::is_en();
+    let tr = crate::i18n::pick;
 
     for action in actions {
         match action {
@@ -1187,7 +1303,12 @@ pub(crate) fn apply_note_dialog_actions(
                 return;
             }
             NoteDialogAction::SendReply { mut text, reply_text } => {
-                if !reply_text.is_empty() && host.write_preflight_on(target_sheet, &[(r, c)], "回复批注")
+                if !reply_text.is_empty()
+                    && host.write_preflight_on(
+                        target_sheet,
+                        &[(r, c)],
+                        tr("回复批注", "Reply to Comment"),
+                    )
                 {
                     let (old_note, old_thread, default_author) = {
                         let ctx = host.ctx_mut();
@@ -1291,11 +1412,19 @@ pub(crate) fn apply_note_dialog_actions(
                                 }
                             }
                             sh.bump_display_style_revision();
-                            *ctx.status = format!(
-                                "{} 的线程回复未能同步（可能已达 {} 条上限或连接已断开），已撤回本地修改",
-                                cell_name(r, c),
-                                sheetcore::sync::MAX_THREAD_ENTRIES
-                            );
+                            *ctx.status = if en {
+                                format!(
+                                    "Could not sync thread reply for {} (limit of {} entries reached or disconnected); local change reverted",
+                                    cell_name(r, c),
+                                    sheetcore::sync::MAX_THREAD_ENTRIES
+                                )
+                            } else {
+                                format!(
+                                    "{} 的线程回复未能同步（可能已达 {} 条上限或连接已断开），已撤回本地修改",
+                                    cell_name(r, c),
+                                    sheetcore::sync::MAX_THREAD_ENTRIES
+                                )
+                            };
                         } else {
                             if text.trim().is_empty() {
                                 if let Some(first) = new_tc.entries.first() {
@@ -1303,7 +1432,7 @@ pub(crate) fn apply_note_dialog_actions(
                                 }
                             }
                             host.commit_meta_tx(
-                                "回复批注线程",
+                                tr("回复批注线程", "Reply to Comment"),
                                 (target_sheet, r, c),
                                 sheetcore::undo::MetaEdit {
                                     sheet: target_sheet,
@@ -1315,8 +1444,11 @@ pub(crate) fn apply_note_dialog_actions(
                                 false,
                                 Vec::new(),
                             );
-                            *host.ctx_mut().status =
-                                format!("已在 {} 添加线程回复", cell_name(r, c));
+                            *host.ctx_mut().status = if en {
+                                format!("Added reply to {}", cell_name(r, c))
+                            } else {
+                                format!("已在 {} 添加线程回复", cell_name(r, c))
+                            };
                         }
                     }
                 }
@@ -1336,7 +1468,11 @@ pub(crate) fn apply_note_dialog_actions(
                     ctx.wb.sheet(target_sheet).threads.contains_key(&key)
                 };
                 if host.thread_change_allowed(has_thread)
-                    && host.write_preflight_on(target_sheet, &[(r, c)], "删除批注")
+                    && host.write_preflight_on(
+                        target_sheet,
+                        &[(r, c)],
+                        tr("删除批注", "Delete Comment"),
+                    )
                 {
                     let deleted = {
                         let ctx = host.ctx_mut();
@@ -1368,7 +1504,7 @@ pub(crate) fn apply_note_dialog_actions(
                             .unwrap_or_default();
                         host.broadcast_comment_diffs(target_sheet, &note_diffs, &thread_diffs);
                         host.commit_meta_tx(
-                            "删除批注",
+                            tr("删除批注", "Delete Comment"),
                             (target_sheet, r, c),
                             sheetcore::undo::MetaEdit {
                                 sheet: target_sheet,
@@ -1380,7 +1516,11 @@ pub(crate) fn apply_note_dialog_actions(
                             false,
                             Vec::new(),
                         );
-                        *host.ctx_mut().status = format!("已删除 {} 的批注", cell_name(r, c));
+                        *host.ctx_mut().status = if en {
+                            format!("Deleted comment in {}", cell_name(r, c))
+                        } else {
+                            format!("已删除 {} 的批注", cell_name(r, c))
+                        };
                     }
                 }
                 if let Some(ctx) = egui_ctx {
@@ -1400,7 +1540,11 @@ pub(crate) fn apply_note_dialog_actions(
                     ctx.wb.sheet(target_sheet).threads.contains_key(&key)
                 };
                 if host.thread_change_allowed(has_thread)
-                    && host.write_preflight_on(target_sheet, &[(r, c)], "编辑批注")
+                    && host.write_preflight_on(
+                        target_sheet,
+                        &[(r, c)],
+                        tr("编辑批注", "Edit Comment"),
+                    )
                 {
                     let (old_note, old_thread, default_author) = {
                         let ctx = host.ctx_mut();
@@ -1432,7 +1576,11 @@ pub(crate) fn apply_note_dialog_actions(
                                 Some(rm_thread)
                             } else {
                                 if apply {
-                                    *ctx.status = "批注内容为空，未新增批注".into();
+                                    *ctx.status = tr(
+                                        "批注内容为空，未新增批注",
+                                        "Comment is empty; nothing added",
+                                    )
+                                    .into();
                                 }
                                 None
                             }
@@ -1452,7 +1600,7 @@ pub(crate) fn apply_note_dialog_actions(
                                 host.broadcast_note_meta(target_sheet, r, c, None);
                             }
                             host.commit_meta_tx(
-                                "删除批注",
+                                tr("删除批注", "Delete Comment"),
                                 (target_sheet, r, c),
                                 sheetcore::undo::MetaEdit {
                                     sheet: target_sheet,
@@ -1468,7 +1616,11 @@ pub(crate) fn apply_note_dialog_actions(
                                 false,
                                 Vec::new(),
                             );
-                            *host.ctx_mut().status = format!("已删除 {} 的批注", cell_name(r, c));
+                            *host.ctx_mut().status = if en {
+                                format!("Deleted comment in {}", cell_name(r, c))
+                            } else {
+                                format!("已删除 {} 的批注", cell_name(r, c))
+                            };
                         }
                     } else {
                         let author = old_note
@@ -1527,9 +1679,9 @@ pub(crate) fn apply_note_dialog_actions(
                             }
                             host.commit_meta_tx(
                                 if old_note.is_some() || old_thread.is_some() {
-                                    "编辑批注"
+                                    tr("编辑批注", "Edit Comment")
                                 } else {
-                                    "新建批注"
+                                    tr("新建批注", "New Comment")
                                 },
                                 (target_sheet, r, c),
                                 sheetcore::undo::MetaEdit {
@@ -1546,7 +1698,11 @@ pub(crate) fn apply_note_dialog_actions(
                                 false,
                                 Vec::new(),
                             );
-                            *host.ctx_mut().status = format!("已保存 {} 的批注", cell_name(r, c));
+                            *host.ctx_mut().status = if en {
+                                format!("Saved comment in {}", cell_name(r, c))
+                            } else {
+                                format!("已保存 {} 的批注", cell_name(r, c))
+                            };
                         }
                     }
                 }

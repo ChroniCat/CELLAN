@@ -799,11 +799,11 @@ fn parse_col_modes(s: &str) -> Option<Vec<sheetcore::data_tools::ColMode>> {
     use sheetcore::data_tools::ColMode;
     let mut out = Vec::new();
     for part in s.split([',', '，']).map(|x| x.trim()).filter(|x| !x.is_empty()) {
-        out.push(match part {
-            "常规" | "常规格式" => ColMode::General,
-            "文本" => ColMode::Text,
-            "日期" => ColMode::Date,
-            "跳过" | "不导入" => ColMode::Skip,
+        out.push(match part.to_ascii_lowercase().as_str() {
+            "常规" | "常规格式" | "general" => ColMode::General,
+            "文本" | "text" => ColMode::Text,
+            "日期" | "date" => ColMode::Date,
+            "跳过" | "不导入" | "skip" => ColMode::Skip,
             _ => return None,
         });
     }

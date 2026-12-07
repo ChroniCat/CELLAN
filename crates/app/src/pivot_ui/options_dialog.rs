@@ -10,6 +10,7 @@ use super::{
     PivotOptionsDraft, ReportLayout, SubtotalPos, parse_pivot_source_text, pivot_source_name,
     prepare_pivot_source_change,
 };
+use crate::i18n::{is_en, pick};
 use crate::{SheetApp, theme, ui_kit};
 use eframe::egui::{self, Color32, Stroke};
 
@@ -21,6 +22,37 @@ const OPTIONS_TABS: [&str; 6] = [
     "数据",
     "可选文字",
 ];
+
+const OPTIONS_TABS_EN: [&str; 6] = [
+    "Layout & Format",
+    "Totals & Filters",
+    "Display",
+    "Printing",
+    "Data",
+    "Alt Text",
+];
+
+fn report_layout_label(layout: ReportLayout) -> &'static str {
+    if !is_en() {
+        return layout.label();
+    }
+    match layout {
+        ReportLayout::Compact => "Compact Form",
+        ReportLayout::Outline => "Outline Form",
+        ReportLayout::Tabular => "Tabular Form",
+    }
+}
+
+fn subtotal_pos_label(pos: SubtotalPos) -> &'static str {
+    if !is_en() {
+        return pos.label();
+    }
+    match pos {
+        SubtotalPos::Bottom => "At Bottom of Group",
+        SubtotalPos::Top => "At Top of Group",
+        SubtotalPos::Off => "Do Not Show",
+    }
+}
 
 impl SheetApp {
     pub(crate) fn draw_pivot_options_dialog(&mut self, ctx: &egui::Context) {
@@ -74,15 +106,20 @@ impl SheetApp {
         let mut close_now = false;
         let mut jump_pick_source = false;
         let pal = theme::palette();
+        let en = is_en();
 
-        ui_kit::window(ctx, "数据透视表选项", 560.0)
+        ui_kit::window(
+            ctx,
+            pick("数据透视表选项", "PivotTable Options"),
+            if en { 680.0_f32 } else { 560.0_f32 },
+        )
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
             .show(ctx, |ui| {
                 // 顶部通用信息：透视表名称
                 ui.horizontal(|ui| {
-                    ui.label("数据透视表名称：");
+                    ui.label(pick("数据透视表名称：", "PivotTable Name:"));
                     ui.add(
                         egui::TextEdit::singleline(&mut draft.model.name)
                             .desired_width(240.0),
@@ -92,7 +129,11 @@ impl SheetApp {
 
                 // 6 页签切换条（统一走 ui_kit::dialog_tabs）
                 let mut tab_u8 = draft.tab as u8;
-                ui_kit::dialog_tabs(ui, &mut tab_u8, &OPTIONS_TABS);
+                ui_kit::dialog_tabs(
+                    ui,
+                    &mut tab_u8,
+                    if en { &OPTIONS_TABS_EN } else { &OPTIONS_TABS },
+                );
                 draft.tab = tab_u8 as usize;
 
                 egui::Frame::NONE
@@ -103,176 +144,270 @@ impl SheetApp {
                             // 0. 布局和格式
                             0 => {
                                 let opts = &mut draft.model.options;
-                                ui.label(egui::RichText::new("布局").strong().size(12.0));
+                                ui.label(egui::RichText::new(pick("布局", "Layout")).strong().size(12.0));
                                 ui.add_space(2.0);
-                                ui.checkbox(&mut opts.merge_labels, "合并且居中排列带标签的单元格");
+                                ui.checkbox(
+                                    &mut opts.merge_labels,
+                                    pick("合并且居中排列带标签的单元格", "Merge and center cells with labels"),
+                                );
                                 ui.horizontal(|ui| {
-                                    ui.label("以压缩形式显示行标签时，缩进：");
+                                    ui.label(pick(
+                                        "以压缩形式显示行标签时，缩进：",
+                                        "When in compact form, indent row labels:",
+                                    ));
                                     let mut ind = opts.compact_indent as u32;
                                     if ui.add(egui::DragValue::new(&mut ind).range(0..=15)).changed() {
                                         opts.compact_indent = ind as u8;
                                     }
-                                    ui.label("个字符");
+                                    ui.label(pick("个字符", "character(s)"));
                                 });
                                 ui.horizontal(|ui| {
-                                    ui.label("“报表筛选”区域中的字段显示方式：");
+                                    ui.label(pick(
+                                        "“报表筛选”区域中的字段显示方式：",
+                                        "Display fields in report filter area:",
+                                    ));
                                     ui_kit::combo_box(
                                         ui,
                                         "po_page_order",
                                         &mut opts.page_over_then_down,
-                                        &[(false, "先列后行"), (true, "先行后列")],
-                                        116.0,
+                                        &[
+                                            (false, pick("先列后行", "Down, Then Over")),
+                                            (true, pick("先行后列", "Over, Then Down")),
+                                        ],
+                                        if en { 148.0_f32 } else { 116.0_f32 },
                                     );
                                 });
                                 ui.horizontal(|ui| {
                                     ui.label(if opts.page_over_then_down {
-                                        "每行的报表筛选字段数（0=不换行）："
+                                        pick(
+                                            "每行的报表筛选字段数（0=不换行）：",
+                                            "Report filter fields per row (0 = no wrap):",
+                                        )
                                     } else {
-                                        "每列的报表筛选字段数（0=不换列）："
+                                        pick(
+                                            "每列的报表筛选字段数（0=不换列）：",
+                                            "Report filter fields per column (0 = no wrap):",
+                                        )
                                     });
                                     ui.add(egui::DragValue::new(&mut opts.page_wrap).range(0..=50));
                                 });
 
                                 ui.add_space(6.0);
                                 ui.separator();
-                                ui.label(egui::RichText::new("格式").strong().size(12.0));
+                                ui.label(egui::RichText::new(pick("格式", "Format")).strong().size(12.0));
                                 ui.add_space(2.0);
                                 egui::Grid::new("po_fmt_grid")
                                     .num_columns(2)
                                     .spacing([10.0, 6.0])
                                     .show(ui, |ui| {
-                                        ui.checkbox(&mut draft.err_enabled, "对于错误值，显示：");
+                                        ui.checkbox(
+                                            &mut draft.err_enabled,
+                                            pick("对于错误值，显示：", "For error values show:"),
+                                        );
                                         ui.add_enabled(
                                             draft.err_enabled,
                                             egui::TextEdit::singleline(&mut draft.err_txt)
                                                 .desired_width(140.0)
-                                                .hint_text("如 - 或 N/A"),
+                                                .hint_text(pick("如 - 或 N/A", "e.g. - or N/A")),
                                         );
                                         ui.end_row();
 
-                                        ui.label("对于空单元格，显示：");
+                                        ui.label(pick("对于空单元格，显示：", "For empty cells show:"));
                                         ui.add(
                                             egui::TextEdit::singleline(&mut opts.empty_cell_text)
                                                 .desired_width(140.0)
-                                                .hint_text("留空或填 0 / -"),
+                                                .hint_text(pick("留空或填 0 / -", "Blank, 0, or -")),
                                         );
                                         ui.end_row();
                                     });
                                 ui.add_space(4.0);
-                                ui.checkbox(&mut opts.autofit_cols, "更新时自动调整列宽");
-                                ui.checkbox(&mut opts.preserve_formatting, "更新时保留单元格格式");
+                                ui.checkbox(
+                                    &mut opts.autofit_cols,
+                                    pick("更新时自动调整列宽", "Autofit column widths on update"),
+                                );
+                                ui.checkbox(
+                                    &mut opts.preserve_formatting,
+                                    pick("更新时保留单元格格式", "Preserve cell formatting on update"),
+                                );
                             }
                             // 1. 汇总和筛选
                             1 => {
                                 let opts = &mut draft.model.options;
-                                ui.label(egui::RichText::new("总计").strong().size(12.0));
-                                ui.checkbox(&mut opts.row_grand_totals, "显示行总计");
-                                ui.checkbox(&mut opts.col_grand_totals, "显示列总计");
-                                ui.add_space(6.0);
-                                ui.separator();
-                                ui.label(egui::RichText::new("筛选").strong().size(12.0));
-                                ui.checkbox(&mut opts.multiple_field_filters, "允许每个字段有多个筛选");
+                                ui.label(egui::RichText::new(pick("总计", "Grand Totals")).strong().size(12.0));
                                 ui.checkbox(
-                                    &mut opts.subtotal_hidden_items,
-                                    "在分类汇总中包含隐藏项目",
+                                    &mut opts.row_grand_totals,
+                                    pick("显示行总计", "Show grand totals for rows"),
+                                );
+                                ui.checkbox(
+                                    &mut opts.col_grand_totals,
+                                    pick("显示列总计", "Show grand totals for columns"),
                                 );
                                 ui.add_space(6.0);
                                 ui.separator();
-                                ui.label(egui::RichText::new("排序与布局默认").strong().size(12.0));
-                                ui.checkbox(&mut opts.use_custom_lists, "排序时使用自定义序列（月份/星期/季度）");
+                                ui.label(egui::RichText::new(pick("筛选", "Filters")).strong().size(12.0));
+                                ui.checkbox(
+                                    &mut opts.multiple_field_filters,
+                                    pick("允许每个字段有多个筛选", "Allow multiple filters per field"),
+                                );
+                                ui.checkbox(
+                                    &mut opts.subtotal_hidden_items,
+                                    pick("在分类汇总中包含隐藏项目", "Include filtered items in totals"),
+                                );
+                                ui.add_space(6.0);
+                                ui.separator();
+                                ui.label(
+                                    egui::RichText::new(pick("排序与布局默认", "Sorting & Layout Defaults"))
+                                        .strong()
+                                        .size(12.0),
+                                );
+                                ui.checkbox(
+                                    &mut opts.use_custom_lists,
+                                    pick(
+                                        "排序时使用自定义序列（月份/星期/季度）",
+                                        "Use Custom Lists when sorting (months/days/quarters)",
+                                    ),
+                                );
                                 ui.add_space(4.0);
                                 ui.horizontal(|ui| {
-                                    ui.label("报表布局：");
+                                    ui.label(pick("报表布局：", "Report Layout:"));
                                     for l in [
                                         ReportLayout::Compact,
                                         ReportLayout::Outline,
                                         ReportLayout::Tabular,
                                     ] {
-                                        ui.radio_value(&mut opts.report_layout, l, l.label());
+                                        ui.radio_value(&mut opts.report_layout, l, report_layout_label(l));
                                     }
                                 });
                                 ui.horizontal(|ui| {
-                                    ui.label("分类汇总位置：");
+                                    ui.label(pick("分类汇总位置：", "Subtotals:"));
                                     for s in [SubtotalPos::Bottom, SubtotalPos::Top, SubtotalPos::Off] {
-                                        ui.radio_value(&mut opts.subtotal_pos, s, s.label());
+                                        ui.radio_value(&mut opts.subtotal_pos, s, subtotal_pos_label(s));
                                     }
                                 });
                             }
                             // 2. 显示
                             2 => {
                                 let opts = &mut draft.model.options;
-                                ui.label(egui::RichText::new("显示元素").strong().size(12.0));
-                                ui.checkbox(&mut opts.show_drill, "显示展开/折叠按钮 (+/-)");
-                                ui.checkbox(&mut opts.show_tooltips, "显示上下文工具提示");
-                                ui.checkbox(&mut opts.show_headers, "显示字段标题和筛选下拉列表");
+                                ui.label(egui::RichText::new(pick("显示元素", "Display")).strong().size(12.0));
+                                ui.checkbox(
+                                    &mut opts.show_drill,
+                                    pick("显示展开/折叠按钮 (+/-)", "Show expand/collapse buttons (+/-)"),
+                                );
+                                ui.checkbox(
+                                    &mut opts.show_tooltips,
+                                    pick("显示上下文工具提示", "Show contextual tooltips"),
+                                );
+                                ui.checkbox(
+                                    &mut opts.show_headers,
+                                    pick(
+                                        "显示字段标题和筛选下拉列表",
+                                        "Display field captions and filter drop downs",
+                                    ),
+                                );
                                 if ui
                                     .checkbox(
                                         &mut opts.classic_layout,
-                                        "经典数据透视表布局（允许在网格中拖放字段）",
+                                        pick(
+                                            "经典数据透视表布局（允许在网格中拖放字段）",
+                                            "Classic PivotTable layout (enables dragging of fields in the grid)",
+                                        ),
                                     )
                                     .changed()
                                     && opts.classic_layout
                                 {
                                     opts.report_layout = ReportLayout::Tabular;
                                 }
-                                ui.checkbox(&mut opts.show_empty_rows, "在行中显示无数据的项目");
-                                ui.checkbox(&mut opts.show_empty_cols, "在列中显示无数据的项目");
+                                ui.checkbox(
+                                    &mut opts.show_empty_rows,
+                                    pick("在行中显示无数据的项目", "Show items with no data on rows"),
+                                );
+                                ui.checkbox(
+                                    &mut opts.show_empty_cols,
+                                    pick("在列中显示无数据的项目", "Show items with no data on columns"),
+                                );
                                 ui.add_space(6.0);
                                 ui.separator();
-                                ui.label(egui::RichText::new("字段列表").strong().size(12.0));
+                                ui.label(egui::RichText::new(pick("字段列表", "Field List")).strong().size(12.0));
                                 ui.horizontal(|ui| {
-                                    ui.radio_value(&mut opts.field_list_sort_az, false, "按数据源顺序排序");
-                                    ui.radio_value(&mut opts.field_list_sort_az, true, "按 A 到 Z 排序");
+                                    ui.radio_value(
+                                        &mut opts.field_list_sort_az,
+                                        false,
+                                        pick("按数据源顺序排序", "Sort in data source order"),
+                                    );
+                                    ui.radio_value(
+                                        &mut opts.field_list_sort_az,
+                                        true,
+                                        pick("按 A 到 Z 排序", "Sort A to Z"),
+                                    );
                                 });
                                 ui.add_space(6.0);
                                 ui.separator();
-                                ui.label(egui::RichText::new("样式与视觉增强").strong().size(12.0));
+                                ui.label(
+                                    egui::RichText::new(pick("样式与视觉增强", "Style & Visual Enhancements"))
+                                        .strong()
+                                        .size(12.0),
+                                );
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.checkbox(&mut opts.show_row_headers, "行标题");
-                                    ui.checkbox(&mut opts.show_col_headers, "列标题");
-                                    ui.checkbox(&mut opts.banded_rows, "镶边行");
-                                    ui.checkbox(&mut opts.banded_cols, "镶边列");
-                                    if ui.checkbox(&mut opts.repeat_labels, "重复项目标签").changed() {
+                                    ui.checkbox(&mut opts.show_row_headers, pick("行标题", "Row Headers"));
+                                    ui.checkbox(&mut opts.show_col_headers, pick("列标题", "Column Headers"));
+                                    ui.checkbox(&mut opts.banded_rows, pick("镶边行", "Banded Rows"));
+                                    ui.checkbox(&mut opts.banded_cols, pick("镶边列", "Banded Columns"));
+                                    if ui
+                                        .checkbox(&mut opts.repeat_labels, pick("重复项目标签", "Repeat Item Labels"))
+                                        .changed()
+                                    {
                                         let enabled = opts.repeat_labels;
                                         for f in opts.row_ext.iter_mut().chain(&mut opts.col_ext) {
                                             f.repeat_labels = enabled;
                                         }
                                     }
-                                    ui.checkbox(&mut opts.show_data_bars, "格内数据条");
-                                    ui.checkbox(&mut opts.highlight_outliers, "Top10%/负值高亮");
+                                    ui.checkbox(&mut opts.show_data_bars, pick("格内数据条", "In-Cell Data Bars"));
+                                    ui.checkbox(
+                                        &mut opts.highlight_outliers,
+                                        pick("Top10%/负值高亮", "Top 10% / Negative Highlight"),
+                                    );
                                 });
                             }
                             // 3. 打印
                             3 => {
                                 let opts = &mut draft.model.options;
-                                ui.label(egui::RichText::new("打印设置").strong().size(12.0));
+                                ui.label(egui::RichText::new(pick("打印设置", "Print")).strong().size(12.0));
                                 ui.add_space(4.0);
                                 ui.checkbox(
                                     &mut opts.print_drill,
-                                    "在数据透视表上显示展开/折叠按钮时，将其打印出来",
+                                    pick(
+                                        "在数据透视表上显示展开/折叠按钮时，将其打印出来",
+                                        "Print expand/collapse buttons when displayed on PivotTable",
+                                    ),
                                 );
                                 ui.checkbox(
                                     &mut opts.item_print_titles,
-                                    "在每个打印页上重复行标签",
+                                    pick("在每个打印页上重复行标签", "Repeat row labels on each printed page"),
                                 );
                                 ui.checkbox(
                                     &mut opts.field_print_titles,
-                                    "设置打印标题（分页打印时自动重复透视表字段标题行）",
+                                    pick(
+                                        "设置打印标题（分页打印时自动重复透视表字段标题行）",
+                                        "Set print titles (repeat PivotTable header rows on each printed page)",
+                                    ),
                                 );
                                 ui.add_space(8.0);
                                 ui.label(
-                                    egui::RichText::new("提示：勾选「设置打印标题」后，若工作表未手工指定打印标题行，打印预览与导出 PDF 时将自动把本透视表字段标题行设为每页重复标题。")
-                                        .size(11.0)
-                                        .color(pal.text_weak),
+                                    egui::RichText::new(pick(
+                                        "提示：勾选「设置打印标题」后，若工作表未手工指定打印标题行，打印预览与导出 PDF 时将自动把本透视表字段标题行设为每页重复标题。",
+                                        "Tip: When checked, if no worksheet print title rows are manually specified, Print Preview and PDF export automatically repeat this PivotTable's header rows on every page.",
+                                    ))
+                                    .size(11.0)
+                                    .color(pal.text_weak),
                                 );
                             }
                             // 4. 数据
                             4 => {
                                 let opts = &mut draft.model.options;
-                                ui.label(egui::RichText::new("数据透视表数据").strong().size(12.0));
+                                ui.label(egui::RichText::new(pick("数据透视表数据", "PivotTable Data")).strong().size(12.0));
                                 ui.add_space(2.0);
                                 ui.horizontal(|ui| {
-                                    ui.label("数据源区域：");
+                                    ui.label(pick("数据源区域：", "Data Source:"));
                                     let cur_src_name = sheet_names
                                         .get(draft.source_sheet_idx)
                                         .cloned()
@@ -306,30 +441,61 @@ impl SheetApp {
                                     let resp = ui.add(
                                         egui::TextEdit::singleline(&mut self.pivot_ui.source_range_edit)
                                             .desired_width(150.0)
-                                            .hint_text("如 A1:H19"),
+                                            .hint_text(pick("如 A1:H19", "e.g. A1:H19")),
                                     );
                                     if resp.changed() {
                                         draft.error_msg = None;
                                     }
                                     if ui
-                                        .small_button("拾取…")
-                                        .on_hover_text("在工作表中直接拖选新数据源区域")
+                                        .small_button(pick("拾取…", "Select…"))
+                                        .on_hover_text(pick(
+                                            "在工作表中直接拖选新数据源区域",
+                                            "Drag to select a new data source range on the worksheet",
+                                        ))
                                         .clicked()
                                     {
                                         jump_pick_source = true;
                                     }
                                 });
                                 ui.add_space(6.0);
-                                ui.checkbox(&mut opts.save_data, "将源数据与文件一起保存");
-                                ui.checkbox(&mut opts.enable_drill, "启用“显示明细数据”（允许双击数据格下钻）");
-                                ui.checkbox(&mut opts.refresh_on_load, "打开文件时刷新数据");
-                                ui.checkbox(&mut opts.auto_refresh, "源数据变动时自动刷新透视表");
-                                ui.checkbox(&mut opts.auto_expand_source, "自动扩展底部新增源数据行");
+                                ui.checkbox(
+                                    &mut opts.save_data,
+                                    pick("将源数据与文件一起保存", "Save source data with file"),
+                                );
+                                ui.checkbox(
+                                    &mut opts.enable_drill,
+                                    pick(
+                                        "启用“显示明细数据”（允许双击数据格下钻）",
+                                        "Enable show details (double-click data cells to drill down)",
+                                    ),
+                                );
+                                ui.checkbox(
+                                    &mut opts.refresh_on_load,
+                                    pick("打开文件时刷新数据", "Refresh data when opening the file"),
+                                );
+                                ui.checkbox(
+                                    &mut opts.auto_refresh,
+                                    pick("源数据变动时自动刷新透视表", "Auto-refresh when source data changes"),
+                                );
+                                ui.checkbox(
+                                    &mut opts.auto_expand_source,
+                                    pick("自动扩展底部新增源数据行", "Auto-expand new source rows at bottom"),
+                                );
                                 ui.add_space(6.0);
                                 ui.separator();
-                                ui.label(egui::RichText::new("保留从数据源删除的项目").strong().size(12.0));
+                                ui.label(
+                                    egui::RichText::new(pick(
+                                        "保留从数据源删除的项目",
+                                        "Retain items deleted from the data source",
+                                    ))
+                                    .strong()
+                                    .size(12.0),
+                                );
                                 ui.horizontal(|ui| {
-                                    ui.label("每个字段保留的项目数：");
+                                    ui.label(pick(
+                                        "每个字段保留的项目数：",
+                                        "Number of items to retain per field:",
+                                    ));
                                     let mut lim_kind: u8 = match opts.missing_items_limit {
                                         None => 0,
                                         Some(0) => 1,
@@ -339,8 +505,12 @@ impl SheetApp {
                                         ui,
                                         "po_missing_limit",
                                         &mut lim_kind,
-                                        &[(0, "自动"), (1, "无"), (2, "最大")],
-                                        104.0,
+                                        &[
+                                            (0, pick("自动", "Automatic")),
+                                            (1, pick("无", "None")),
+                                            (2, pick("最大", "Max")),
+                                        ],
+                                        if en { 116.0_f32 } else { 104.0_f32 },
                                     ) {
                                         opts.missing_items_limit = match lim_kind {
                                             0 => None,
@@ -353,21 +523,34 @@ impl SheetApp {
                             // 5. 可选文字
                             _ => {
                                 let opts = &mut draft.model.options;
-                                ui.label(egui::RichText::new("可选文字（辅助功能描述）").strong().size(12.0));
+                                ui.label(
+                                    egui::RichText::new(pick(
+                                        "可选文字（辅助功能描述）",
+                                        "Alternative Text (Accessibility)",
+                                    ))
+                                    .strong()
+                                    .size(12.0),
+                                );
                                 ui.add_space(4.0);
-                                ui.label("标题：");
+                                ui.label(pick("标题：", "Title:"));
                                 ui.add(
                                     egui::TextEdit::singleline(&mut opts.alt_title)
                                         .desired_width(ui.available_width() - 8.0)
-                                        .hint_text("输入数据透视表简要标题…"),
+                                        .hint_text(pick(
+                                            "输入数据透视表简要标题…",
+                                            "Enter a brief title for the PivotTable…",
+                                        )),
                                 );
                                 ui.add_space(6.0);
-                                ui.label("说明：");
+                                ui.label(pick("说明：", "Description:"));
                                 ui.add(
                                     egui::TextEdit::multiline(&mut opts.alt_desc)
                                         .desired_width(ui.available_width() - 8.0)
                                         .desired_rows(6)
-                                        .hint_text("输入供屏幕阅读器或文档审计使用的详细说明…"),
+                                        .hint_text(pick(
+                                            "输入供屏幕阅读器或文档审计使用的详细说明…",
+                                            "Enter a detailed description for screen readers or auditing…",
+                                        )),
                                 );
                             }
                         }
@@ -401,7 +584,7 @@ impl SheetApp {
                 }
 
                 let (ok_clicked, cancel_clicked) =
-                    ui_kit::footer_ok_cancel(ui, "确定", true, "取消");
+                    ui_kit::footer_ok_cancel(ui, pick("确定", "OK"), true, pick("取消", "Cancel"));
                 if ok_clicked {
                     apply = true;
                 }
@@ -435,7 +618,9 @@ impl SheetApp {
             }
             let trimmed_name = draft.model.name.trim().to_string();
             if trimmed_name.is_empty() {
-                draft.error_msg = Some("透视表名称不能为空".into());
+                draft.error_msg = Some(
+                    pick("透视表名称不能为空", "PivotTable name cannot be empty").into(),
+                );
                 self.pivot_ui.options_draft = Some(draft);
                 return;
             }
@@ -450,7 +635,11 @@ impl SheetApp {
                     .iter()
                     .any(|p| p.name.eq_ignore_ascii_case(&trimmed_name))
             {
-                draft.error_msg = Some(format!("当前工作簿已存在名为「{trimmed_name}」的透视表"));
+                draft.error_msg = Some(if en {
+                    format!("A PivotTable named \"{trimmed_name}\" already exists in this workbook")
+                } else {
+                    format!("当前工作簿已存在名为「{trimmed_name}」的透视表")
+                });
                 self.pivot_ui.options_draft = Some(draft);
                 return;
             }

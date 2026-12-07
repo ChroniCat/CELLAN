@@ -30,11 +30,20 @@ enum Method {
 }
 impl Method {
     fn title(self) -> &'static str {
-        match self {
-            Self::Auto => "自动",
-            Self::Linear => "线性 / 混合整数",
-            Self::Nonlinear => "连续非线性（COBYLA）",
-            Self::Evolutionary => "进化搜索（支持整数）",
+        if crate::i18n::is_en() {
+            match self {
+                Self::Auto => "Automatic",
+                Self::Linear => "Linear / Mixed-Integer",
+                Self::Nonlinear => "Continuous Nonlinear (COBYLA)",
+                Self::Evolutionary => "Evolutionary (Integer Supported)",
+            }
+        } else {
+            match self {
+                Self::Auto => "自动",
+                Self::Linear => "线性 / 混合整数",
+                Self::Nonlinear => "连续非线性（COBYLA）",
+                Self::Evolutionary => "进化搜索（支持整数）",
+            }
         }
     }
     fn excel_engine_code(self) -> u8 {
@@ -1134,11 +1143,12 @@ impl SheetApp {
                 _ => ctx.request_repaint_after(std::time::Duration::from_millis(80)),
             }
         }
+        let en = crate::i18n::is_en();
         let mut open = true;
         let mut want_solve = false;
         let mut want_apply = false;
         let pal = crate::theme::palette();
-        crate::ui_kit::window(ctx, "规划求解", 460.0)
+        crate::ui_kit::window(ctx, if en { "Solver" } else { "规划求解" }, if en { 480.0_f32 } else { 460.0_f32 })
             .min_width(420.0)
             .block_background(false)
             .resizable(true)
@@ -1147,7 +1157,7 @@ impl SheetApp {
                 let before = d.model.clone();
                 ui.add_enabled_ui(d.pending.is_none(), |ui| {
                     ui.horizontal(|ui| {
-                        ui.label("求解方法");
+                        ui.label(if en { "Solving Method" } else { "求解方法" });
                         let _ = crate::ui_kit::combo_box(
                             ui,
                             "solver_method",
@@ -1158,33 +1168,41 @@ impl SheetApp {
                                 (Method::Nonlinear, Method::Nonlinear.title()),
                                 (Method::Evolutionary, Method::Evolutionary.title()),
                             ],
-                            220.0,
+                            if en { 248.0_f32 } else { 220.0_f32 },
                         );
                     });
-                    ui.label("目标单元格");
+                    ui.label(if en { "Set Objective" } else { "目标单元格" });
                     let target_resp = ui.add(
                         egui::TextEdit::singleline(&mut d.model.target)
                             .desired_width(ui.available_width()),
                     );
                     crate::ui_kit::autofocus(ui, &target_resp);
                     ui.horizontal(|ui| {
-                        ui.selectable_value(&mut d.model.mode, Mode::Max, "最大值");
-                        ui.selectable_value(&mut d.model.mode, Mode::Min, "最小值");
-                        ui.selectable_value(&mut d.model.mode, Mode::Target, "指定值");
+                        ui.selectable_value(&mut d.model.mode, Mode::Max, if en { "Max" } else { "最大值" });
+                        ui.selectable_value(&mut d.model.mode, Mode::Min, if en { "Min" } else { "最小值" });
+                        ui.selectable_value(&mut d.model.mode, Mode::Target, if en { "Value Of" } else { "指定值" });
                     });
                     if d.model.mode == Mode::Target {
                         ui.add(
                             egui::TextEdit::singleline(&mut d.model.goal)
                                 .desired_width(ui.available_width())
-                                .hint_text("输入目标数值"),
+                                .hint_text(if en { "Enter target value" } else { "输入目标数值" }),
                         );
                     }
-                    ui.label("可变单元格（如 A1:B2,D4）");
+                    ui.label(if en {
+                        "By Changing Variable Cells (e.g. A1:B2,D4)"
+                    } else {
+                        "可变单元格（如 A1:B2,D4）"
+                    });
                     ui.add(
                         egui::TextEdit::singleline(&mut d.model.variables)
                             .desired_width(ui.available_width()),
                     );
-                    ui.label("每行一个约束，如 B5 <= 100、C4 = D4、A1 = int（32 位整数）或 A2 = bin（0/1）");
+                    ui.label(if en {
+                        "One constraint per line, e.g. B5 <= 100, C4 = D4, A1 = int (32-bit integer), or A2 = bin (0/1)"
+                    } else {
+                        "每行一个约束，如 B5 <= 100、C4 = D4、A1 = int（32 位整数）或 A2 = bin（0/1）"
+                    });
                     crate::ui_kit::style_list_scrollbar(ui);
                     egui::ScrollArea::vertical()
                         .id_salt("solver_constraints_scroll")
@@ -1197,8 +1215,18 @@ impl SheetApp {
                                     .desired_width(f32::INFINITY),
                             );
                         });
-                    ui.checkbox(&mut d.model.nonnegative, "可变单元格非负");
-                    ui.checkbox(&mut d.answer_report, "生成答案报告");
+                    ui.checkbox(
+                        &mut d.model.nonnegative,
+                        if en {
+                            "Make Unconstrained Variables Non-Negative"
+                        } else {
+                            "可变单元格非负"
+                        },
+                    );
+                    ui.checkbox(
+                        &mut d.answer_report,
+                        if en { "Create Answer Report" } else { "生成答案报告" },
+                    );
                 });
                 if before != d.model {
                     d.preview = None;
@@ -1207,7 +1235,10 @@ impl SheetApp {
                 if d.pending.is_some() {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(egui::RichText::new("正在求解…").color(pal.text_weak));
+                        ui.label(
+                            egui::RichText::new(if en { "Solving..." } else { "正在求解…" })
+                                .color(pal.text_weak),
+                        );
                     });
                 }
                 if let Some(sol) = &d.preview {
@@ -1219,19 +1250,31 @@ impl SheetApp {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "{} · {}目标值 {}，{} 个可变单元格",
-                                    sol.method.title(),
-                                    if sol.optimal { "最优" } else { "可行" },
-                                    sol.target,
-                                    sol.values.len()
-                                ))
+                                egui::RichText::new(if en {
+                                    format!(
+                                        "{} · {} objective {}, {} variable(s)",
+                                        sol.method.title(),
+                                        if sol.optimal { "Optimal" } else { "Feasible" },
+                                        sol.target,
+                                        sol.values.len()
+                                    )
+                                } else {
+                                    format!(
+                                        "{} · {}目标值 {}，{} 个可变单元格",
+                                        sol.method.title(),
+                                        if sol.optimal { "最优" } else { "可行" },
+                                        sol.target,
+                                        sol.values.len()
+                                    )
+                                })
                                 .color(pal.text),
                             );
                         });
                 }
                 if !d.message.is_empty() {
-                    let msg_col = if d.message.starts_with("已采用结果") {
+                    let msg_col = if d.message.starts_with("已采用结果")
+                        || d.message.starts_with("Solution applied")
+                    {
                         pal.accent
                     } else {
                         pal.err_fg
@@ -1241,21 +1284,35 @@ impl SheetApp {
                 let has_preview = d.preview.is_some();
                 let idle = d.pending.is_none();
                 crate::ui_kit::footer(ui, |ui| {
-                    if crate::ui_kit::secondary_button(ui, "关闭").clicked() {
+                    if crate::ui_kit::secondary_button(ui, if en { "Close" } else { "关闭" })
+                        .clicked()
+                    {
                         open = false;
                     }
                     if has_preview {
                         ui.add_enabled_ui(idle, |ui| {
-                            if crate::ui_kit::secondary_button(ui, "重新求解").clicked() {
+                            if crate::ui_kit::secondary_button(
+                                ui,
+                                if en { "Re-solve" } else { "重新求解" },
+                            )
+                            .clicked()
+                            {
                                 want_solve = true;
                             }
                         });
-                        if crate::ui_kit::primary_button(ui, "采用结果").clicked() {
+                        if crate::ui_kit::primary_button(
+                            ui,
+                            if en { "Apply Solution" } else { "采用结果" },
+                        )
+                        .clicked()
+                        {
                             want_apply = true;
                         }
                     } else {
                         ui.add_enabled_ui(idle, |ui| {
-                            if crate::ui_kit::primary_button(ui, "求解").clicked() {
+                            if crate::ui_kit::primary_button(ui, if en { "Solve" } else { "求解" })
+                                .clicked()
+                            {
                                 want_solve = true;
                             }
                         });
@@ -1270,14 +1327,27 @@ impl SheetApp {
                         if d.answer_report {
                             match self.create_solver_answer_report(&sol) {
                                 Ok(report_name) => {
-                                    d.message = format!("已采用结果，并生成「{report_name}」");
+                                    d.message = if en {
+                                        format!("Solution applied and \"{report_name}\" created")
+                                    } else {
+                                        format!("已采用结果，并生成「{report_name}」")
+                                    };
                                 }
                                 Err(err) => {
-                                    d.message = format!("已采用结果（答案报告未生成：{err}）");
+                                    d.message = if en {
+                                        format!("Solution applied (Answer Report failed: {err})")
+                                    } else {
+                                        format!("已采用结果（答案报告未生成：{err}）")
+                                    };
                                 }
                             }
                         } else {
-                            d.message = "已采用结果".into();
+                            d.message = if en {
+                                "Solution applied"
+                            } else {
+                                "已采用结果"
+                            }
+                            .into();
                         }
                     }
                     Err(reason) => {
@@ -1287,7 +1357,12 @@ impl SheetApp {
             }
         } else if want_solve {
             if !self.finish_pending_edit() {
-                d.message = "请先完成当前单元格编辑".into();
+                d.message = if en {
+                    "Finish editing the current cell first"
+                } else {
+                    "请先完成当前单元格编辑"
+                }
+                .into();
             } else {
                 d.revision = (self.doc_uid, self.doc_gen, self.wb.sheet(self.sheet_idx).identity);
                 d.source_revisions = sheet_revisions(&self.wb);

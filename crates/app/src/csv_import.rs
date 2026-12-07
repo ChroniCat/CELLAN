@@ -1085,19 +1085,32 @@ impl SheetApp {
         if self.app.csv_job.is_none() {
             return;
         }
+        let en = crate::i18n::is_en();
         let mut open = true;
         let mut cancel = false;
-        crate::ui_kit::window(ctx, "导入或刷新外部数据", 320.0)
-            .open(&mut open)
-            .resizable(false)
-            .collapsible(false)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("正在准备外部数据…");
+        crate::ui_kit::window(
+            ctx,
+            if en {
+                "Import or Refresh External Data"
+            } else {
+                "导入或刷新外部数据"
+            },
+            320.0,
+        )
+        .open(&mut open)
+        .resizable(false)
+        .collapsible(false)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(if en {
+                    "Preparing external data..."
+                } else {
+                    "正在准备外部数据…"
                 });
-                cancel = crate::ui_kit::footer_close(ui, "取消");
             });
+            cancel = crate::ui_kit::footer_close(ui, if en { "Cancel" } else { "取消" });
+        });
         if !open || cancel {
             self.cancel_csv_job();
             return;

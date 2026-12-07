@@ -3659,6 +3659,7 @@ impl SheetApp {
     /// 渲染单元格最后修改溯源（Blame）弹窗
     pub(crate) fn draw_audit_dialogs(&mut self, ctx: &egui::Context) {
         if let Some((sheet_name, row, col)) = self.dialogs.review.audit_blame_popup.clone() {
+            let en = crate::i18n::is_en();
             let mut open = true;
             let mut do_close = false;
             let mut open_full_audit = false;
@@ -3671,16 +3672,29 @@ impl SheetApp {
                 .find(|s| s.name == sheet_name)
                 .and_then(|s| s.get_view(row, col))
                 .map(|v| AuditSnap::from_cell_view(Some(v)).summary())
-                .unwrap_or_else(|| "(空)".into());
+                .unwrap_or_else(|| if en { "(Empty)" } else { "(空)" }.into());
             let my_pk = self.my_audit_pubkey().map(|s| s.to_string());
 
-            ui_kit::window(ctx, format!("单元格修改溯源 — {cell_coord}"), 480.0)
+            let win_title = if en {
+                format!("Cell Edit History — {cell_coord}")
+            } else {
+                format!("单元格修改溯源 — {cell_coord}")
+            };
+            ui_kit::window(ctx, win_title, if en { 500.0_f32 } else { 480.0_f32 })
                 .open(&mut open)
                 .collapsible(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, -20.0])
                 .show(ctx, |ui| {
                     let pal = crate::theme::palette();
-                    ui.label(RichText::new(format!("当前内容：{cur_summary}")).strong().size(13.0));
+                    ui.label(
+                        RichText::new(if en {
+                            format!("Current value: {cur_summary}")
+                        } else {
+                            format!("当前内容：{cur_summary}")
+                        })
+                        .strong()
+                        .size(13.0),
+                    );
                     ui.add_space(6.0);
                     if let Some(log) = self.wb.audit.log.as_ref() {
                         let live_sheet = self.wb.sheets.iter().find(|s| s.name == sheet_name);
@@ -3704,13 +3718,38 @@ impl SheetApp {
                         if let Some(blame) = blame_opt {
                             let badge = audit_store::trust_badge_for_author(&blame.author, my_pk.as_deref());
                             let (bt, bc, key_changed) = match badge {
-                                AuthorTrustBadge::SelfDevice => ("本机签名", pal.accent, false),
-                                AuthorTrustBadge::KnownTrusted => ("已信任设备", pal.accent, false),
-                                AuthorTrustBadge::FirstSeen => ("首次见设备", pal.text_weak, false),
-                                AuthorTrustBadge::KeyChanged => ("身份指纹变化", pal.err_fg, true),
+                                AuthorTrustBadge::SelfDevice => (
+                                    if en { "Signed on this device" } else { "本机签名" },
+                                    pal.accent,
+                                    false,
+                                ),
+                                AuthorTrustBadge::KnownTrusted => (
+                                    if en { "Trusted device" } else { "已信任设备" },
+                                    pal.accent,
+                                    false,
+                                ),
+                                AuthorTrustBadge::FirstSeen => (
+                                    if en { "First-seen device" } else { "首次见设备" },
+                                    pal.text_weak,
+                                    false,
+                                ),
+                                AuthorTrustBadge::KeyChanged => (
+                                    if en { "Identity key changed" } else { "身份指纹变化" },
+                                    pal.err_fg,
+                                    true,
+                                ),
                             };
                             let (role_title, who_prefix) = if blame.is_baseline {
-                                ("基线登记人（开启审计时已存在，尚未发生审计后修改）", "登记人")
+                                if en {
+                                    (
+                                        "Baseline Registrar (existed when audit was enabled; no post-audit edits yet)",
+                                        "Registered by",
+                                    )
+                                } else {
+                                    ("基线登记人（开启审计时已存在，尚未发生审计后修改）", "登记人")
+                                }
+                            } else if en {
+                                ("Last Modified By (Persistent Blame)", "Author")
                             } else {
                                 ("最后修改人（持久 Blame 溯源）", "作者")
                             };
@@ -3722,17 +3761,37 @@ impl SheetApp {
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.label(RichText::new(role_title).strong().size(12.0));
-                                    ui.label(format!(
-                                        "{who_prefix}：{}（Windows 账户：{} · 设备：{}）",
-                                        blame.author.display_name,
-                                        if blame.author.os_user.is_empty() { "-" } else { &blame.author.os_user },
-                                        if blame.author.machine.is_empty() { "-" } else { &blame.author.machine },
-                                    ));
-                                    ui.horizontal(|ui| {
-                                        ui.label(format!("提交版本：#{} · 时间：{}", blame.seq, sheetcore::audit::format_local_ms(blame.ts_ms)));
+                                    let os_u = if blame.author.os_user.is_empty() { "-" } else { &blame.author.os_user };
+                                    let mach = if blame.author.machine.is_empty() { "-" } else { &blame.author.machine };
+                                    ui.label(if en {
+                                        format!(
+                                            "{who_prefix}: {} (Windows user: {os_u} · Device: {mach})",
+                                            blame.author.display_name,
+                                        )
+                                    } else {
+                                        format!(
+                                            "{who_prefix}：{}（Windows 账户：{os_u} · 设备：{mach}）",
+                                            blame.author.display_name,
+                                        )
                                     });
                                     ui.horizontal(|ui| {
-                                        ui.label(RichText::new(format!("公钥指纹：{}", blame.author.fingerprint())).size(11.0).weak());
+                                        let ts = sheetcore::audit::format_local_ms(blame.ts_ms);
+                                        ui.label(if en {
+                                            format!("Revision: #{} · Time: {ts}", blame.seq)
+                                        } else {
+                                            format!("提交版本：#{} · 时间：{ts}", blame.seq)
+                                        });
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(if en {
+                                                format!("Public Key Fingerprint: {}", blame.author.fingerprint())
+                                            } else {
+                                                format!("公钥指纹：{}", blame.author.fingerprint())
+                                            })
+                                            .size(11.0)
+                                            .weak(),
+                                        );
                                         if key_changed {
                                             let (irect, _) = ui.allocate_exact_size(
                                                 egui::Vec2::splat(12.0),
@@ -3744,7 +3803,14 @@ impl SheetApp {
                                     });
                                 });
                         } else {
-                            ui.label(RichText::new("该单元格尚无已落盘的审计记录（可能为本次未保存新建或空单元格）。").weak());
+                            ui.label(
+                                RichText::new(if en {
+                                    "No saved audit record for this cell yet (may be an unsaved new entry or empty cell)."
+                                } else {
+                                    "该单元格尚无已落盘的审计记录（可能为本次未保存新建或空单元格）。"
+                                })
+                                .weak(),
+                            );
                         }
 
                         ui.add_space(8.0);
@@ -3755,10 +3821,26 @@ impl SheetApp {
                             (None, _) => log.cell_history(&sheet_name, row, col),
                             _ => Vec::new(),
                         };
-                        ui.label(RichText::new(format!("近期详细修改记录（{} 条）", history.len())).strong().size(12.0));
+                        ui.label(
+                            RichText::new(if en {
+                                format!("Recent Detailed Changes ({})", history.len())
+                            } else {
+                                format!("近期详细修改记录（{} 条）", history.len())
+                            })
+                            .strong()
+                            .size(12.0),
+                        );
                         ui.separator();
                         if history.is_empty() {
-                            ui.label(RichText::new("当前详细窗口内无逐格变动明细（早期修改已归档折叠，但上方 Blame 仍保留最后修改人）。").size(11.0).weak());
+                            ui.label(
+                                RichText::new(if en {
+                                    "No cell-level change details in the recent window (older changes are archived, while Blame above preserves the last editor)."
+                                } else {
+                                    "当前详细窗口内无逐格变动明细（早期修改已归档折叠，但上方 Blame 仍保留最后修改人）。"
+                                })
+                                .size(11.0)
+                                .weak(),
+                            );
                         } else {
                             egui::ScrollArea::vertical()
                                 .id_salt("audit_blame_history_scroll")
@@ -3842,9 +3924,9 @@ impl SheetApp {
                         }
                         let (ok, cancel) = ui_kit::footer_ok_cancel(
                             ui,
-                            "查看全部编辑审计记录",
+                            if en { "View Full Edit Audit Log" } else { "查看全部编辑审计记录" },
                             true,
-                            "关闭",
+                            if en { "Close" } else { "关闭" },
                         );
                         if ok {
                             open_full_audit = true;
@@ -3853,12 +3935,16 @@ impl SheetApp {
                             do_close = true;
                         }
                     } else if self.doc.audit.audit_state.auto_enable_active(&self.wb) {
-                        ui.label("已开启编辑审计记录。按 Ctrl+S 保存为 .xlsx 后，将自动生成签名审计链并可查看该单元格的修改人与历史记录。");
+                        ui.label(if en {
+                            "Edit audit logging is enabled. Press Ctrl+S to save as .xlsx to generate a signed audit chain and view cell authors and edit history."
+                        } else {
+                            "已开启编辑审计记录。按 Ctrl+S 保存为 .xlsx 后，将自动生成签名审计链并可查看该单元格的修改人与历史记录。"
+                        });
                         let (ok, cancel) = ui_kit::footer_ok_cancel(
                             ui,
-                            "查看编辑审计记录",
+                            if en { "View Edit Audit Log" } else { "查看编辑审计记录" },
                             true,
-                            "关闭",
+                            if en { "Close" } else { "关闭" },
                         );
                         if ok {
                             open_full_audit = true;
@@ -3869,9 +3955,17 @@ impl SheetApp {
                     } else if self.doc.audit.audit_state.can_opt_in(&self.wb)
                         && !self.net.as_ref().is_some_and(|n| !n.hosting)
                     {
-                        ui.label("当前工作簿尚未开启编辑审计（默认关闭以便与 WPS / Excel 交替编辑）。如需记录单元格修改人与历史溯源，可点击下方按钮开启并保存为 .xlsx。");
-                        let (ok, cancel) =
-                            ui_kit::footer_ok_cancel(ui, "开启编辑审计", true, "关闭");
+                        ui.label(if en {
+                            "Edit audit is not yet enabled for this workbook (disabled by default for compatibility with WPS / Excel). Click below to enable and save as .xlsx to track cell authors and edit history."
+                        } else {
+                            "当前工作簿尚未开启编辑审计（默认关闭以便与 WPS / Excel 交替编辑）。如需记录单元格修改人与历史溯源，可点击下方按钮开启并保存为 .xlsx。"
+                        });
+                        let (ok, cancel) = ui_kit::footer_ok_cancel(
+                            ui,
+                            if en { "Enable Edit Audit" } else { "开启编辑审计" },
+                            true,
+                            if en { "Close" } else { "关闭" },
+                        );
                         if ok {
                             do_opt_in_from_blame = true;
                         }
@@ -3879,9 +3973,17 @@ impl SheetApp {
                             do_close = true;
                         }
                     } else {
-                        ui.label("当前文档格式不支持内嵌审计或存在审计异常，暂无可用的已签名单元格溯源记录。");
-                        let (ok, cancel) =
-                            ui_kit::footer_ok_cancel(ui, "查看编辑记录", true, "关闭");
+                        ui.label(if en {
+                            "This file format does not support embedded audit logs or an audit error occurred. No signed cell history is available."
+                        } else {
+                            "当前文档格式不支持内嵌审计或存在审计异常，暂无可用的已签名单元格溯源记录。"
+                        });
+                        let (ok, cancel) = ui_kit::footer_ok_cancel(
+                            ui,
+                            if en { "View Edit History" } else { "查看编辑记录" },
+                            true,
+                            if en { "Close" } else { "关闭" },
+                        );
                         if ok {
                             open_full_audit = true;
                         }

@@ -1460,7 +1460,11 @@ pub fn launcher_at_tip(ui: &mut egui::Ui, group_rect: Rect, id: &str, tip: &str)
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let a11y_lbl = if tip.is_empty() { "打开分组设置" } else { tip };
+    let a11y_lbl = if tip.is_empty() {
+        crate::i18n::pick("打开分组设置", "Open Group Settings")
+    } else {
+        tip
+    };
     a11y_name(&resp, a11y_lbl, true, None);
     let pal = crate::theme::palette();
     let hov_t = anim_hover(ui.ctx(), resp.id.with("hov"), resp.hovered());
@@ -2732,7 +2736,11 @@ pub fn password_input(
         if eye_resp.hovered() { pal.text } else { pal.text_weak },
     );
     if eye_resp
-        .on_hover_text(if visible { "隐藏密码" } else { "显示密码" })
+        .on_hover_text(if visible {
+            crate::i18n::pick("隐藏密码", "Hide password")
+        } else {
+            crate::i18n::pick("显示密码", "Show password")
+        })
         .clicked()
     {
         visible = !visible;
@@ -2881,7 +2889,11 @@ pub fn vector_zoom_slider(
         Stroke::new(1.5_f32, if resp.dragged() { pal.accent_hover } else { pal.accent }),
     );
     focus_ring(ui, &resp, rect, 4.0);
-    let _ = resp.on_hover_text(format!("{a11y_label} {pct:.0}%（中点为 100%）"));
+    let _ = resp.on_hover_text(if crate::i18n::is_en() {
+        format!("{a11y_label} {pct:.0}% (midpoint 100%)")
+    } else {
+        format!("{a11y_label} {pct:.0}%（中点为 100%）")
+    });
     changed
 }
 
@@ -3213,7 +3225,9 @@ pub fn loading_overlay_cancellable(
                         .layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)),
                 );
                 child.horizontal_centered(|ui| {
-                    if secondary_button(ui, "取消 (Esc)").clicked() {
+                    if secondary_button(ui, crate::i18n::pick("取消 (Esc)", "Cancel (Esc)"))
+                        .clicked()
+                    {
                         cancelled = true;
                     }
                 });
@@ -3472,7 +3486,16 @@ fn paint_close_button(ui: &egui::Ui, rect: Rect, resp: Response, tip: &str) -> R
         lerp_color(pal.text_weak, pal.text, hov_t)
     };
     ui_icons::draw_mono(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(20.0)), Icon::Close, col);
-    a11y_name(&resp, if tip.is_empty() { "关闭" } else { tip }, resp.enabled(), None);
+    a11y_name(
+        &resp,
+        if tip.is_empty() {
+            crate::i18n::pick("关闭", "Close")
+        } else {
+            tip
+        },
+        resp.enabled(),
+        None,
+    );
     if !tip.is_empty() {
         resp.on_hover_text(tip)
     } else {
@@ -3945,7 +3968,12 @@ impl Dlg {
                             id.with("close"),
                             egui::Sense::click(),
                         );
-                        let cresp = paint_close_button(ui, crect, cresp, "关闭");
+                        let cresp = paint_close_button(
+                            ui,
+                            crect,
+                            cresp,
+                            crate::i18n::pick("关闭", "Close"),
+                        );
                         if cresp.clicked() {
                             closed = true;
                         }
@@ -4415,9 +4443,19 @@ pub fn dialog_tabs(ui: &mut egui::Ui, sel: &mut u8, tabs: &[&str]) {
 
 /// 表单的一行：定宽字段名 + 内容
 pub fn field(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+    let label_w = if crate::i18n::is_en() {
+        let galley = ui.painter().layout_no_wrap(
+            label.to_owned(),
+            FontId::proportional(12.0),
+            crate::theme::palette().text_weak,
+        );
+        (galley.size().x.ceil() + 2.0_f32).max(84.0_f32)
+    } else {
+        64.0_f32
+    };
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(
-            egui::Vec2::new(64.0, 22.0),
+            egui::Vec2::new(label_w, 22.0),
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
                 ui.label(RichText::new(label).size(12.0).color(crate::theme::palette().text_weak));
@@ -5092,7 +5130,12 @@ pub fn checklist_row_with_count(
     }
     if clipped {
         if let Some(cnt) = count_clean {
-            resp.on_hover_text(format!("{label}（本列共 {cnt} 个）")).clicked()
+            let tip = if crate::i18n::is_en() {
+                format!("{label} ({cnt} in column)")
+            } else {
+                format!("{label}（本列共 {cnt} 个）")
+            };
+            resp.on_hover_text(tip).clicked()
         } else {
             resp.on_hover_text(label).clicked()
         }
@@ -5213,8 +5256,11 @@ pub fn filter_list_box<T, S: std::hash::Hash>(
                     );
                     if !search.trim().is_empty() && !matched.is_empty() {
                         if ui
-                            .small_button("仅选结果")
-                            .on_hover_text("仅勾选当前搜索匹配到的项目，取消勾选其余项目")
+                            .small_button(crate::i18n::pick("仅选结果", "Matches Only"))
+                            .on_hover_text(crate::i18n::pick(
+                                "仅勾选当前搜索匹配到的项目，取消勾选其余项目",
+                                "Check only items matching the current search and uncheck all others",
+                            ))
                             .clicked()
                         {
                             selected.clear();
@@ -5226,9 +5272,9 @@ pub fn filter_list_box<T, S: std::hash::Hash>(
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         let all_lbl = if search.trim().is_empty() {
-                            "(全选)"
+                            crate::i18n::pick("(全选)", "(Select All)")
                         } else {
-                            "(全选搜索结果)"
+                            crate::i18n::pick("(全选搜索结果)", "(Select All Search Results)")
                         };
                         if checklist_row(ui, all_lbl, all_matched_on, mixed_matched, cfg.row_height)
                         {
