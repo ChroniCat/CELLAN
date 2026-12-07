@@ -556,6 +556,10 @@ pub(crate) struct EditState {
     selection_override: Option<(usize, usize)>,
     /// 按 Esc 收起函数候选弹窗时记住当时的 `(buf, caret)`；内容或光标变化后自动解除。
     help_dismissed_at: Option<(String, usize)>,
+    /// 用户点击公式提示卡片右上角 `×` 手动关闭后，本次编辑期间保持隐藏。
+    help_closed: bool,
+    /// 用户自由拖动公式提示卡片后的固定左上角屏幕坐标（本次编辑内保持）。
+    help_pos: Option<egui::Pos2>,
     /// 仅在进入编辑 / 切换编辑栏 / 选引用回焦时主动夺回键盘焦点，避免每帧抢走侧栏 AI 输入框焦点
     focus_requested: bool,
     /// 编辑子模式（输入 / 编辑 / 点选引用）
@@ -613,6 +617,8 @@ impl EditState {
             caret_override: None,
             selection_override: None,
             help_dismissed_at: None,
+            help_closed: false,
+            help_pos: None,
             focus_requested: true,
             mode: EditMode::Edit,
             autocomplete_suffix: None,
@@ -697,13 +703,19 @@ impl EditState {
     }
 
     fn is_help_dismissed(&self) -> bool {
-        self.help_dismissed_at
-            .as_ref()
-            .is_some_and(|(b, c)| *c == self.caret && b == &self.buf)
+        self.help_closed
+            || self
+                .help_dismissed_at
+                .as_ref()
+                .is_some_and(|(b, c)| *c == self.caret && b == &self.buf)
     }
 
     fn dismiss_help(&mut self) {
         self.help_dismissed_at = Some((self.buf.clone(), self.caret));
+    }
+
+    fn close_help(&mut self) {
+        self.help_closed = true;
     }
 
     fn sync_help_dismissed(&mut self) {
