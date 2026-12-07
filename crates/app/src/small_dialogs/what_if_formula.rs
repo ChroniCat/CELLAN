@@ -1216,16 +1216,18 @@ pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: 
         let mut del: Option<usize> = None;
         let mut start_edit: Option<usize> = None;
         let mut submit = false;
-        let rows: Vec<(String, String)> = ctx
+        let rows: Vec<(usize, String, String)> = ctx
             .wb
             .names
             .iter()
-            .map(|(name, sheet, refers)| {
+            .enumerate()
+            .filter(|(_, (name, sheet, _))| !ctx.wb.is_name_hidden(name, *sheet))
+            .map(|(orig_idx, (name, sheet, refers))| {
                 let scope = sheet
                     .and_then(|s| ctx.wb.sheets.get(s))
                     .map(|x| x.name.clone())
                     .unwrap_or_else(|| "工作簿".into());
-                (name.clone(), format!("{refers}  （{scope}）"))
+                (orig_idx, name.clone(), format!("{refers}  （{scope}）"))
             })
             .collect();
         ui_kit::window(egui_ctx, "名称管理器", 520.0)
@@ -1252,15 +1254,15 @@ pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: 
                                 hdr(ui, "引用位置");
                                 hdr(ui, "");
                                 ui.end_row();
-                                for (i, (name, refers)) in rows.iter().enumerate() {
+                                for (orig_idx, name, refers) in &rows {
                                     ui.label(name);
                                     ui.label(refers);
                                     ui.horizontal(|ui| {
                                         if ui.small_button("编辑").clicked() {
-                                            start_edit = Some(i);
+                                            start_edit = Some(*orig_idx);
                                         }
                                         if ui.small_button("删除").clicked() {
-                                            del = Some(i);
+                                            del = Some(*orig_idx);
                                         }
                                     });
                                     ui.end_row();

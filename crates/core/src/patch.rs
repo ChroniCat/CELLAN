@@ -3357,11 +3357,21 @@ fn insert_defined_names_xml(xml: &str, defs: &str) -> String {
 }
 
 pub(crate) fn defined_names_xml(xml: &str) -> Vec<(String, Option<usize>, String)> {
+    defined_names_with_hidden_xml(xml).0
+}
+
+pub(crate) fn defined_names_with_hidden_xml(
+    xml: &str,
+) -> (
+    Vec<(String, Option<usize>, String)>,
+    std::collections::BTreeSet<(String, Option<usize>)>,
+) {
     let Ok(doc) = roxmltree::Document::parse(xml) else {
-        return Vec::new();
+        return (Vec::new(), std::collections::BTreeSet::new());
     };
     let main_ns = doc.root_element().tag_name().namespace();
     let mut out = Vec::new();
+    let mut hidden_set = std::collections::BTreeSet::new();
     for node in doc.descendants().filter(|n| {
         n.is_element()
             && n.tag_name().namespace() == main_ns
@@ -3376,10 +3386,13 @@ pub(crate) fn defined_names_xml(xml: &str) -> Vec<(String, Option<usize>, String
         let local = node
             .attribute("localSheetId")
             .and_then(|s| s.parse::<usize>().ok());
+        if matches!(node.attribute("hidden"), Some("1" | "true")) {
+            hidden_set.insert((name.to_ascii_lowercase(), local));
+        }
         let text: String = node.children().filter_map(|c| c.text()).collect();
         out.push((name.to_string(), local, text));
     }
-    out
+    (out, hidden_set)
 }
 
 /// 覆盖写全部自定义名称，保留 _xlnm.* 内置打印/筛选名称。
@@ -3390,6 +3403,20 @@ pub fn write_user_names(path: &Path, names: &[(String, Option<usize>, String)]) 
 pub(crate) fn write_user_names_with_tables(
     path: &Path,
     names: &[(String, Option<usize>, String)],
+    formula_names: &crate::FormulaNames,
+) -> Result<()> {
+    write_user_names_with_tables_and_hidden(
+        path,
+        names,
+        &std::collections::BTreeSet::new(),
+        formula_names,
+    )
+}
+
+pub(crate) fn write_user_names_with_tables_and_hidden(
+    path: &Path,
+    names: &[(String, Option<usize>, String)],
+    hidden_names: &std::collections::BTreeSet<(String, Option<usize>)>,
     formula_names: &crate::FormulaNames,
 ) -> Result<()> {
     let previous = read_defined_names(path);
@@ -3406,14 +3433,17 @@ pub(crate) fn write_user_names_with_tables(
         for (name, local, text) in names {
             // OOXML 的 definedName 正文不带前导 '='；带了 Excel 会拒绝打开
             let body = crate::add_fn_prefixes_with_names(text.trim_start_matches('='), formula_names);
+            let is_hidden = crate::model::Workbook::is_solver_hidden_name(name, *local)
+                || hidden_names.contains(&(name.to_ascii_lowercase(), *local));
+            let hidden_attr = if is_hidden { " hidden=\"1\"" } else { "" };
             match local {
                 Some(i) => defs.push_str(&format!(
-                    "<{pfx}definedName name=\"{}\" localSheetId=\"{i}\">{}</{pfx}definedName>",
+                    "<{pfx}definedName name=\"{}\" localSheetId=\"{i}\"{hidden_attr}>{}</{pfx}definedName>",
                     esc(name),
                     esc(&body)
                 )),
                 None => defs.push_str(&format!(
-                    "<{pfx}definedName name=\"{}\">{}</{pfx}definedName>",
+                    "<{pfx}definedName name=\"{}\"{hidden_attr}>{}</{pfx}definedName>",
                     esc(name),
                     esc(&body)
                 )),
@@ -4845,7 +4875,8 @@ fn freeze_on_sheet_without_sheet_views_creates_them() {
     assert!(cleared.contains("<sheetViews>"), "{cleared}");
 }
 
-/// 读取 workbook.xml 的迭代计算设置：`calcPr/@iterate`、`@maxIterations`、`@maxChange`。
+/// 读取 workbook.xml 的迭代计算设置：`calcPr/@iterate`、`@iterateCount`、`@iterateDelta`
+/// （同时兼容旧版 CELLAN 写出的 `@maxIterations`、`@maxChange`）。
 /// 没有 calcPr 或没有 iterate 属性时返回 None（Excel 默认关闭迭代）。
 pub fn read_calc_iteration(path: &Path) -> Option<(bool, u32, f64)> {
     calc_iteration_xml(&workbook_xml(path)?)
@@ -4857,25 +4888,39 @@ pub(crate) fn calc_iteration_xml(xml: &str) -> Option<(bool, u32, f64)> {
         match r.read_event() {
             Ok(Event::Empty(e)) | Ok(Event::Start(e)) if e.local_name().as_ref() == "calcPr" => {
                 let mut iterate: Option<bool> = None;
-                let mut max_iter = 100u32;
-                let mut max_change = 0.001f64;
+                let mut std_iter: Option<u32> = None;
+                let mut legacy_iter: Option<u32> = None;
+                let mut std_change: Option<f64> = None;
+                let mut legacy_change: Option<f64> = None;
                 for a in e.attributes().flatten() {
                     let v = a.value;
                     match a.key.local_name().as_ref() {
                         "iterate" => iterate = Some(v == "1" || v.eq_ignore_ascii_case("true")),
+                        "iterateCount" => {
+                            if let Ok(n) = v.parse::<u32>() {
+                                std_iter = Some(n.max(1));
+                            }
+                        }
                         "maxIterations" => {
                             if let Ok(n) = v.parse::<u32>() {
-                                max_iter = n.max(1);
+                                legacy_iter = Some(n.max(1));
+                            }
+                        }
+                        "iterateDelta" => {
+                            if let Ok(n) = v.parse::<f64>() && n.is_finite() {
+                                std_change = Some(n.max(0.0));
                             }
                         }
                         "maxChange" => {
-                            if let Ok(n) = v.parse::<f64>() {
-                                max_change = n.max(0.0);
+                            if let Ok(n) = v.parse::<f64>() && n.is_finite() {
+                                legacy_change = Some(n.max(0.0));
                             }
                         }
                         _ => {}
                     }
                 }
+                let max_iter = std_iter.or(legacy_iter).unwrap_or(100);
+                let max_change = std_change.or(legacy_change).unwrap_or(0.001);
                 return iterate.map(|i| (i, max_iter, max_change));
             }
             Ok(Event::Eof) | Err(_) => return None,
@@ -4884,9 +4929,75 @@ pub(crate) fn calc_iteration_xml(xml: &str) -> Option<(bool, u32, f64)> {
     }
 }
 
-/// 写 calcPr 的迭代计算三属性；`iterate=false` 时删掉这三个属性（Excel 默认关闭）。
+/// 按 XML 属性边界剥离起始标签（不含结尾 `>` / `/>`）中的指定属性，避免 `iterate` 误匹配 `iterateCount` 等前缀冲突。
+fn strip_open_tag_attrs(tag: &str, remove: &[&str]) -> String {
+    let bytes = tag.as_bytes();
+    let len = bytes.len();
+    // 跳过 `<tagName`
+    let mut i = 0usize;
+    while i < len && !bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let mut out = String::with_capacity(len);
+    out.push_str(&tag[..i]);
+    while i < len {
+        let ws_start = i;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let name_start = i;
+        while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let attr_name = &tag[name_start..i];
+        let local_name = attr_name.rsplit_once(':').map_or(attr_name, |(_, l)| l);
+        let mut j = i;
+        while j < len && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j < len && bytes[j] == b'=' {
+            j += 1;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < len && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                let quote = bytes[j];
+                j += 1;
+                while j < len && bytes[j] != quote {
+                    j += 1;
+                }
+                if j < len {
+                    j += 1;
+                }
+            } else {
+                while j < len && !bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+            }
+            if !remove.contains(&local_name) {
+                out.push_str(&tag[ws_start..j]);
+            }
+            i = j;
+        } else {
+            out.push_str(&tag[ws_start..i]);
+        }
+    }
+    out
+}
+
+/// 写 calcPr 的 ECMA-376 标准迭代计算三属性（`iterate` / `iterateCount` / `iterateDelta`），
+/// 同时清理可能残留的旧版 `maxIterations` / `maxChange`；`iterate=false` 时全部移除。
 /// 前缀感知，保留 calcPr 里其它属性（calcMode/calcId/fullCalcOnLoad 等）。
 pub fn set_calc_iteration(xml: &str, iterate: bool, max_iterations: u32, max_change: f64) -> String {
+    let clamped_iter = max_iterations.clamp(1, 32_767);
+    let clamped_change = if max_change.is_finite() && max_change >= 0.0 {
+        max_change
+    } else {
+        0.001
+    };
     let Some(calc) = find_element(xml, "calcPr") else {
         if !iterate {
             return xml.to_string();
@@ -4896,9 +5007,9 @@ pub fn set_calc_iteration(xml: &str, iterate: bool, max_iterations: u32, max_cha
         };
         let prefix = root.qname.split_once(':').map(|(p, _)| format!("{p}:")).unwrap_or_default();
         let tag = format!(
-            "<{prefix}calcPr calcId=\"191029\" iterate=\"1\" maxIterations=\"{}\" maxChange=\"{}\"/>",
-            max_iterations.max(1),
-            fmt_change(max_change)
+            "<{prefix}calcPr calcId=\"191029\" iterate=\"1\" iterateCount=\"{}\" iterateDelta=\"{}\"/>",
+            clamped_iter,
+            fmt_change(clamped_change)
         );
         let close = format!("</{}>", root.qname);
         return match xml.rfind(&close) {
@@ -4907,43 +5018,20 @@ pub fn set_calc_iteration(xml: &str, iterate: bool, max_iterations: u32, max_cha
         };
     };
     let raw = &xml[calc.start..calc.end];
-    let mut tag = if calc.self_closing {
-        raw.trim_end().trim_end_matches('/').trim_end().to_string()
+    let head = if calc.self_closing {
+        raw.trim_end().trim_end_matches('/').trim_end()
     } else {
-        raw.trim_end().trim_end_matches('>').trim_end().to_string()
+        raw.trim_end().trim_end_matches('>').trim_end()
     };
-    for key in ["iterate", "maxIterations", "maxChange"] {
-        while let Some(k) = tag.find(key) {
-            let after = &tag[k + key.len()..];
-            let Some(eq_rel) = after.find('=') else { break };
-            if !after[..eq_rel].trim().is_empty() {
-                break;
-            }
-            let attr_start = tag[..k].rfind(char::is_whitespace).unwrap_or(k);
-            let mut end = k + key.len() + eq_rel + 1;
-            let bytes = tag.as_bytes();
-            let mut quote = None;
-            for (i, b) in bytes.iter().enumerate().skip(end) {
-                if *b == b'"' || *b == b'\'' {
-                    if quote.is_none() {
-                        quote = Some(*b);
-                    } else if Some(*b) == quote {
-                        end = i + 1;
-                        break;
-                    }
-                }
-            }
-            tag.replace_range(attr_start..end.min(tag.len()), "");
-            if !tag.trim_end().ends_with('/') && tag.trim_end().ends_with('>') {
-                tag = tag.trim_end().trim_end_matches('>').trim_end().to_string();
-            }
-        }
-    }
+    let mut tag = strip_open_tag_attrs(
+        head,
+        &["iterate", "iterateCount", "iterateDelta", "maxIterations", "maxChange"],
+    );
     if iterate {
         tag.push_str(&format!(
-            " iterate=\"1\" maxIterations=\"{}\" maxChange=\"{}\"",
-            max_iterations.max(1),
-            fmt_change(max_change)
+            " iterate=\"1\" iterateCount=\"{}\" iterateDelta=\"{}\"",
+            clamped_iter,
+            fmt_change(clamped_change)
         ));
     }
     tag.push_str(if calc.self_closing { "/>" } else { ">" });
@@ -4952,7 +5040,19 @@ pub fn set_calc_iteration(xml: &str, iterate: bool, max_iterations: u32, max_cha
 
 fn fmt_change(v: f64) -> String {
     let s = format!("{v}");
-    if s.contains('e') || s.contains('E') { format!("{v:.10}").trim_end_matches('0').trim_end_matches('.').to_string() } else { s }
+    if s.contains('e') || s.contains('E') {
+        let trimmed = format!("{v:.12}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string();
+        if trimmed.is_empty() || trimmed == "-0" {
+            "0".to_string()
+        } else {
+            trimmed
+        }
+    } else {
+        s
+    }
 }
 
 #[cfg(test)]

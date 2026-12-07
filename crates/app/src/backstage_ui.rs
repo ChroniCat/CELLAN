@@ -568,6 +568,9 @@ pub(crate) struct OptionsCtx<'a> {
     pub(crate) ec: &'a mut ErrorCheckOptions,
     pub(crate) manual_calc: &'a mut bool,
     pub(crate) wb_calc_manual: &'a mut bool,
+    pub(crate) calc_iterate: &'a mut bool,
+    pub(crate) calc_max_iterations: &'a mut u32,
+    pub(crate) calc_max_change: &'a mut f64,
     pub(crate) my_name: &'a str,
     pub(crate) wheel_scroll_lines: u32,
     pub(crate) has_wb_path: bool,
@@ -576,6 +579,7 @@ pub(crate) struct OptionsCtx<'a> {
 pub(crate) enum OptionsAction {
     SavePrefs,
     SaveErrorCheck,
+    CalcSettingsChanged,
     RecalcAll,
     CheckUpdate,
     RegisterFileAssoc,
@@ -595,6 +599,7 @@ pub(crate) fn show_options_dialog(
     let mut open = true;
     let mut prefs_dirty = false;
     let mut ec_dirty = false;
+    let mut calc_dirty = false;
     let mut do_recalc = false;
     let mut do_check_update = false;
     let mut do_register_file_assoc = false;
@@ -904,6 +909,7 @@ pub(crate) fn show_options_dialog(
                         if *opts.manual_calc != manual {
                             *opts.manual_calc = manual;
                             *opts.wb_calc_manual = manual;
+                            calc_dirty = true;
                             if !manual {
                                 do_recalc = true;
                             }
@@ -912,6 +918,62 @@ pub(crate) fn show_options_dialog(
                             do_recalc = true;
                         }
                     });
+                    ui.add_space(8.0);
+                    dlg_section(ui, "迭代计算");
+                    if ui
+                        .checkbox(opts.calc_iterate, "启用迭代计算")
+                        .changed()
+                    {
+                        calc_dirty = true;
+                        if !*opts.manual_calc {
+                            do_recalc = true;
+                        }
+                    }
+                    ui.add_enabled_ui(*opts.calc_iterate, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("最多迭代次数");
+                            let mut max_iter = (*opts.calc_max_iterations).clamp(1, 32_767) as f64;
+                            if ui_kit::spin(ui, &mut max_iter, 1.0, 32_767.0, 10.0, 88.0) {
+                                let clamped = (max_iter.round() as u32).clamp(1, 32_767);
+                                if *opts.calc_max_iterations != clamped {
+                                    *opts.calc_max_iterations = clamped;
+                                    calc_dirty = true;
+                                    if !*opts.manual_calc {
+                                        do_recalc = true;
+                                    }
+                                }
+                            }
+                            ui.add_space(12.0);
+                            ui.label("最大误差");
+                            let mut max_change = if opts.calc_max_change.is_finite()
+                                && *opts.calc_max_change > 0.0
+                            {
+                                *opts.calc_max_change
+                            } else {
+                                0.001
+                            };
+                            let resp = ui.add(
+                                egui::DragValue::new(&mut max_change)
+                                    .range(1e-10..=1e6)
+                                    .speed(0.0001)
+                                    .max_decimals(10),
+                            );
+                            if resp.changed() && max_change.is_finite() && max_change > 0.0 {
+                                *opts.calc_max_change = max_change;
+                                calc_dirty = true;
+                                if !*opts.manual_calc {
+                                    do_recalc = true;
+                                }
+                            }
+                        });
+                    });
+                    ui.label(
+                        egui::RichText::new(
+                            "用于现金清扫、平均余额利息等循环引用模型，设置随当前工作簿保存。",
+                        )
+                        .size(11.0)
+                        .color(pal.text_weak),
+                    );
                     ui.add_space(8.0);
                     dlg_section(ui, "错误检查");
                     if ui
@@ -991,6 +1053,9 @@ pub(crate) fn show_options_dialog(
     if ec_dirty {
         actions.push(OptionsAction::SaveErrorCheck);
     }
+    if calc_dirty {
+        actions.push(OptionsAction::CalcSettingsChanged);
+    }
     if do_recalc {
         actions.push(OptionsAction::RecalcAll);
     }
@@ -1067,6 +1132,9 @@ mod tests {
         let mut ec = ErrorCheckOptions::default();
         let mut manual = false;
         let mut wb_manual = false;
+        let mut calc_iterate = false;
+        let mut calc_max_iterations = 100u32;
+        let mut calc_max_change = 0.001f64;
         let _ = egui_ctx.run(egui::RawInput::default(), |ctx| {
             let mut octx = OptionsCtx {
                 open: &mut open,
@@ -1076,6 +1144,9 @@ mod tests {
                 ec: &mut ec,
                 manual_calc: &mut manual,
                 wb_calc_manual: &mut wb_manual,
+                calc_iterate: &mut calc_iterate,
+                calc_max_iterations: &mut calc_max_iterations,
+                calc_max_change: &mut calc_max_change,
                 my_name: "Alice",
                 wheel_scroll_lines: 3,
                 has_wb_path: false,
@@ -1098,6 +1169,9 @@ mod tests {
                     ec: &mut ec,
                     manual_calc: &mut manual,
                     wb_calc_manual: &mut wb_manual,
+                    calc_iterate: &mut calc_iterate,
+                    calc_max_iterations: &mut calc_max_iterations,
+                    calc_max_change: &mut calc_max_change,
                     my_name: "Alice",
                     wheel_scroll_lines: 3,
                     has_wb_path: false,
@@ -1171,6 +1245,9 @@ mod tests {
         let mut ec = ErrorCheckOptions::default();
         let mut manual = false;
         let mut wb_manual = false;
+        let mut calc_iterate = false;
+        let mut calc_max_iterations = 100u32;
+        let mut calc_max_change = 0.001f64;
         let mut opt_out = egui::FullOutput::default();
         for _ in 0..2 {
             opt_out = egui_ctx.run(
@@ -1187,6 +1264,9 @@ mod tests {
                         ec: &mut ec,
                         manual_calc: &mut manual,
                         wb_calc_manual: &mut wb_manual,
+                        calc_iterate: &mut calc_iterate,
+                        calc_max_iterations: &mut calc_max_iterations,
+                        calc_max_change: &mut calc_max_change,
                         my_name: "Alice",
                         wheel_scroll_lines: 3,
                         has_wb_path: false,
@@ -1238,6 +1318,9 @@ mod tests {
                         ec: &mut ec,
                         manual_calc: &mut manual,
                         wb_calc_manual: &mut wb_manual,
+                        calc_iterate: &mut calc_iterate,
+                        calc_max_iterations: &mut calc_max_iterations,
+                        calc_max_change: &mut calc_max_change,
                         my_name: "Alice",
                         wheel_scroll_lines: 3,
                         has_wb_path: false,
@@ -1268,6 +1351,9 @@ mod tests {
         let mut ec = ErrorCheckOptions::default();
         let mut manual = false;
         let mut wb_manual = false;
+        let mut calc_iterate = false;
+        let mut calc_max_iterations = 100u32;
+        let mut calc_max_change = 0.001f64;
         let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1024.0, 720.0));
         let mut run = |events: Vec<egui::Event>, prefs: &mut ui_prefs::UiPrefs| {
             let mut actions = Vec::new();
@@ -1286,6 +1372,9 @@ mod tests {
                         ec: &mut ec,
                         manual_calc: &mut manual,
                         wb_calc_manual: &mut wb_manual,
+                        calc_iterate: &mut calc_iterate,
+                        calc_max_iterations: &mut calc_max_iterations,
+                        calc_max_change: &mut calc_max_change,
                         my_name: "Alice",
                         wheel_scroll_lines: 3,
                         has_wb_path: false,
@@ -1360,5 +1449,110 @@ mod tests {
         let (_, acts2) = run(click(scale_pos), &mut prefs);
         assert_eq!(prefs.ui_scale_pct, 125);
         assert!(acts2.iter().any(|a| matches!(a, OptionsAction::SavePrefs)));
+    }
+
+    #[test]
+    fn options_formula_tab_toggles_iterative_calculation_and_requests_recalc() {
+        let egui_ctx = egui::Context::default();
+        let mut open = true;
+        let mut tab = 2u8;
+        let mut prefs = ui_prefs::UiPrefs::default();
+        let mut autosave = false;
+        let mut ec = ErrorCheckOptions::default();
+        let mut manual = false;
+        let mut wb_manual = false;
+        let mut calc_iterate = false;
+        let mut calc_max_iterations = 100u32;
+        let mut calc_max_change = 0.001f64;
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1024.0, 720.0));
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            out = egui_ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let mut octx = OptionsCtx {
+                        open: &mut open,
+                        tab: &mut tab,
+                        prefs: &mut prefs,
+                        autosave: &mut autosave,
+                        ec: &mut ec,
+                        manual_calc: &mut manual,
+                        wb_calc_manual: &mut wb_manual,
+                        calc_iterate: &mut calc_iterate,
+                        calc_max_iterations: &mut calc_max_iterations,
+                        calc_max_change: &mut calc_max_change,
+                        my_name: "Alice",
+                        wheel_scroll_lines: 3,
+                        has_wb_path: false,
+                    };
+                    let _ = show_options_dialog(ctx, &mut octx);
+                },
+            );
+        }
+        let texts = collect_painted_texts(&egui_ctx, &out).join("\n");
+        assert!(texts.contains("启用迭代计算"), "{texts}");
+        assert!(texts.contains("最多迭代次数"), "{texts}");
+        assert!(texts.contains("最大误差"), "{texts}");
+
+        let mut chk_pos = None;
+        fn find_pos(shape: &egui::epaint::Shape, needle: &str, found: &mut Option<egui::Pos2>) {
+            match shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == needle => {
+                    *found = Some(t.pos + t.galley.size() * 0.5);
+                }
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        find_pos(s, needle, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &out.shapes {
+            find_pos(&clipped.shape, "启用迭代计算", &mut chk_pos);
+        }
+        let pos = chk_pos.expect("missing 启用迭代计算 checkbox");
+        let mut actions = Vec::new();
+        for pressed in [true, false] {
+            let _ = egui_ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    let mut octx = OptionsCtx {
+                        open: &mut open,
+                        tab: &mut tab,
+                        prefs: &mut prefs,
+                        autosave: &mut autosave,
+                        ec: &mut ec,
+                        manual_calc: &mut manual,
+                        wb_calc_manual: &mut wb_manual,
+                        calc_iterate: &mut calc_iterate,
+                        calc_max_iterations: &mut calc_max_iterations,
+                        calc_max_change: &mut calc_max_change,
+                        my_name: "Alice",
+                        wheel_scroll_lines: 3,
+                        has_wb_path: false,
+                    };
+                    actions.extend(show_options_dialog(ctx, &mut octx));
+                },
+            );
+        }
+        assert!(calc_iterate, "clicking 启用迭代计算 must enable calc_iterate");
+        assert!(actions.iter().any(|a| matches!(a, OptionsAction::CalcSettingsChanged)));
+        assert!(actions.iter().any(|a| matches!(a, OptionsAction::RecalcAll)));
     }
 }

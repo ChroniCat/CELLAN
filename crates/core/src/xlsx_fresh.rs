@@ -715,11 +715,16 @@ fn build_fresh_package_xmls(
                 continue;
             }
             let body = crate::add_fn_prefixes_with_names_cow(text.trim_start_matches('='), &formula_names);
+            let hidden_attr = if wb.is_name_hidden(name, *local) {
+                " hidden=\"1\""
+            } else {
+                ""
+            };
             match local {
                 Some(i) => {
                     let _ = write!(
                         defs,
-                        "<definedName name=\"{}\" localSheetId=\"{i}\">{}</definedName>",
+                        "<definedName name=\"{}\" localSheetId=\"{i}\"{hidden_attr}>{}</definedName>",
                         encode_xml_attr(name),
                         encode_xml_attr(&body)
                     );
@@ -727,7 +732,7 @@ fn build_fresh_package_xmls(
                 None => {
                     let _ = write!(
                         defs,
-                        "<definedName name=\"{}\">{}</definedName>",
+                        "<definedName name=\"{}\"{hidden_attr}>{}</definedName>",
                         encode_xml_attr(name),
                         encode_xml_attr(&body)
                     );

@@ -44,7 +44,8 @@ fn p0_01_calc_iteration_patch_produces_well_formed_xml() {
     let out = sheetcore::patch::set_calc_iteration(xml, true, 50, 0.001);
     assert!(!out.contains("/> >") && !out.contains("/>>"), "stray > in: {out}");
     assert!(out.contains("iterate=\"1\""), "missing iterate=1: {out}");
-    assert!(out.contains("maxIterations=\"50\""), "missing maxIterations=50: {out}");
+    assert!(out.contains("iterateCount=\"50\""), "missing iterateCount=50: {out}");
+    assert!(out.contains("iterateDelta=\"0.001\""), "missing iterateDelta=0.001: {out}");
     assert!(out.ends_with("</workbook>"), "malformed closing tag: {out}");
     // Second consecutive save must also stay well-formed without accumulating '>'
     let out2 = sheetcore::patch::set_calc_iteration(&out, true, 50, 0.001);

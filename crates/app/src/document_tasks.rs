@@ -958,6 +958,21 @@ impl DocumentTasks {
     pub fn recalc_pending(&self) -> bool {
         self.checking_open_formulas || self.needs_full || !self.dirty_recalc_seeds.is_empty()
     }
+}
+
+pub(crate) fn workbook_has_env_formula(wb: &Workbook) -> bool {
+    let mentions_env = |f: &str| {
+        let up = f.to_ascii_uppercase();
+        up.contains("CELL(") || up.contains("INFO(")
+    };
+    wb.names.iter().any(|(_, _, f)| mentions_env(f))
+        || wb.sheets.iter().any(|sh| {
+            sh.formula_cells()
+                .any(|(_, c)| c.formula.as_deref().is_some_and(mentions_env))
+        })
+}
+
+impl DocumentTasks {
 
     pub fn start_save(&mut self, wb: &mut Workbook, target: PathBuf) {
         self.start_save_checked(wb, target, None, None, None, |_| None);
@@ -989,7 +1004,12 @@ impl DocumentTasks {
         debug_assert!(self.saving.is_none());
         let mut snapshot = wb.clone();
         let (tx, rx) = mpsc::channel();
-        let use_graph = !self.checking_open_formulas && !self.needs_full && !snapshot.calc_iterate;
+        let path_changed_with_env =
+            wb.path.as_deref() != Some(target.as_path()) && workbook_has_env_formula(wb);
+        let use_graph = !self.checking_open_formulas
+            && !self.needs_full
+            && !snapshot.calc_iterate
+            && !path_changed_with_env;
         let used_dirty_graph = deps.is_some() && use_graph;
         let started = Instant::now();
         self.saving = Some(PendingSave {
@@ -1003,6 +1023,7 @@ impl DocumentTasks {
         wb.dirty = false;
         self.autosave_dirty_since = None;
         let pending_recalc = self.recalc_pending() || (snapshot.precision_as_displayed && snapshot.needs_full_calc_on_load());
+        let pending_recalc = pending_recalc || path_changed_with_env;
         let recalc = pending_recalc && !snapshot.calc_manual;
         self.save_recalculating = recalc;
         self.save_tracked_revs = if recalc {
@@ -1017,7 +1038,7 @@ impl DocumentTasks {
             snapshot.calc_pending = true;
         }
         let structure = self.structural_recalc.as_ref()
-            .filter(|s| recalc && !self.checking_open_formulas && self.needs_full && Some(s.generation) == generation).cloned();
+            .filter(|s| recalc && !self.checking_open_formulas && self.needs_full && !path_changed_with_env && Some(s.generation) == generation).cloned();
         let incremental = deps.filter(|_| recalc && use_graph && !snapshot.precision_as_displayed)
             .map(|graph| (graph, self.dirty_recalc_seeds.iter().copied().collect::<Vec<_>>()));
         let audit_ctx = self.next_audit_ctx.take();
@@ -1044,17 +1065,22 @@ impl DocumentTasks {
                 Err(e) => { let _ = tx.send(Err(format!("{e:#}"))); return; }
             };
             // A missing original has no package to inherit on Save As.
-            snapshot.path = snapshot.path.take().filter(|p| p.exists());
+            let template_path = snapshot.path.take().filter(|p| p.exists());
+            snapshot.path = template_path.clone();
             // Saving or closing can beat the editor's debounce. Finish the
             // captured generation before serializing its formula caches.
             if snapshot.calc_manual { sheetcore::formula::normalize_displayed_inputs(&mut snapshot); }
             let revisions = recalc.then(|| {
                 let revisions = snapshot.sheets.iter().map(|sh| sh.cell_revision()).collect();
+                // Evaluate CELL("filename") / INFO("directory") against the save target path
+                // while keeping template_path intact for OOXML package inheritance below.
+                snapshot.path = Some(target.clone());
                 if let Some((graph, seeds)) = incremental {
                     sheetcore::formula::recalc_dirty(&mut snapshot, &graph, &seeds);
                 } else if !structure.is_some_and(|s| s.apply(&mut snapshot,&false.into()).is_some()) {
                     sheetcore::formula::recalc_all(&mut snapshot);
                 }
+                snapshot.path = template_path;
                 snapshot.calc_pending = false;
                 snapshot.calc_pending_sheets.clear();
                 snapshot.mark_recalc_synced();
@@ -2207,5 +2233,113 @@ mod partial_calc_tests {
         );
         assert!(detail.contains("占用"), "实际：{detail}");
         assert!(!detail.starts_with("保存失败"), "实际：{detail}");
+    }
+
+    #[test]
+    fn first_save_and_save_as_refresh_cell_filename_in_live_and_saved_cache() {
+        let env = crate::test_env::TestEnv::new("save-as-cell-filename");
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "预算".into();
+        wb.sheets[0].set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Empty,
+                formula: Some(r#"=CELL("filename",A1)"#.into()),
+            },
+        );
+        wb.sheets[0].set(
+            0,
+            1,
+            sheetcore::Cell {
+                value: sheetcore::Value::Empty,
+                formula: Some(r#"=MID(CELL("filename",A1),FIND("]",CELL("filename",A1))+1,255)"#.into()),
+            },
+        );
+        sheetcore::formula::recalc_all(&mut wb);
+        assert_eq!(wb.sheets[0].value(0, 0), sheetcore::Value::Text("".into()));
+
+        let first = env.path("budget_v1.xlsx");
+        let mut tasks = DocumentTasks::default();
+        tasks.start_save(&mut wb, first.clone());
+        let (saved_path, applied) = loop {
+            if let Some(res) = tasks.poll_save(&mut wb) {
+                break res.unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(saved_path, first);
+        assert!(applied, "first save should adopt refreshed CELL(\"filename\") values");
+        assert!(!wb.dirty, "save adoption must not leave workbook dirty");
+        assert!(
+            wb.sheets[0].value(0, 0).display().ends_with("[budget_v1.xlsx]预算"),
+            "got {}",
+            wb.sheets[0].value(0, 0).display()
+        );
+        assert_eq!(wb.sheets[0].value(0, 1).display(), "预算");
+
+        let reloaded1 = sheetcore::xlsx::load(&first).unwrap();
+        assert!(
+            reloaded1.sheets[0].value(0, 0).display().ends_with("[budget_v1.xlsx]预算"),
+            "saved cache got {}",
+            reloaded1.sheets[0].value(0, 0).display()
+        );
+        assert_eq!(reloaded1.sheets[0].value(0, 1).display(), "预算");
+
+        // Save As to a new path must immediately refresh both live doc and new file cache
+        let second = env.path("budget_v2.xlsx");
+        tasks.start_save(&mut wb, second.clone());
+        let (saved_path2, applied2) = loop {
+            if let Some(res) = tasks.poll_save(&mut wb) {
+                break res.unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(saved_path2, second);
+        assert!(applied2);
+        assert!(!wb.dirty);
+        assert!(
+            wb.sheets[0].value(0, 0).display().ends_with("[budget_v2.xlsx]预算"),
+            "got {}",
+            wb.sheets[0].value(0, 0).display()
+        );
+        let reloaded2 = sheetcore::xlsx::load(&second).unwrap();
+        assert!(
+            reloaded2.sheets[0].value(0, 0).display().ends_with("[budget_v2.xlsx]预算"),
+            "saved v2 cache got {}",
+            reloaded2.sheets[0].value(0, 0).display()
+        );
+
+        // Save As while a pending structural_recalc exists must bypass structural fast-path
+        // and still refresh CELL("filename") against the new target path.
+        let third = env.path("budget_v3.xlsx");
+        tasks.needs_full = true;
+        tasks.structural_recalc = Some(StructuralCalculation {
+            generation: 7,
+            sheet: 0,
+            op: sheetcore::structural::Structural::InsertRows { at: 5, n: 1 },
+            complex: false,
+            graph: std::sync::Arc::default(),
+        });
+        tasks.start_save_checked(&mut wb, third.clone(), None, Some(7), None, |_| None);
+        let (saved_path3, applied3) = loop {
+            if let Some(res) = tasks.poll_save(&mut wb) {
+                break res.unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(saved_path3, third);
+        assert!(applied3);
+        assert!(
+            wb.sheets[0].value(0, 0).display().ends_with("[budget_v3.xlsx]预算"),
+            "Save As with pending structural_recalc got {}",
+            wb.sheets[0].value(0, 0).display()
+        );
+        let reloaded3 = sheetcore::xlsx::load(&third).unwrap();
+        assert!(
+            reloaded3.sheets[0].value(0, 0).display().ends_with("[budget_v3.xlsx]预算"),
+            "saved v3 cache got {}",
+            reloaded3.sheets[0].value(0, 0).display()
+        );
     }
 }

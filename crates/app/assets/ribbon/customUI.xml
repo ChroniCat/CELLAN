@@ -832,6 +832,8 @@
             <menu id="CalcOptionsMenu" label="计算选项" imageMso="Calc" sizeString="94" keytip="X">
               <button id="CalcAuto" label="自动" onAction="CalcAuto"/>
               <button id="CalcManual" label="手动" onAction="CalcManual"/>
+              <menuSeparator id="CalcOptionsSep"/>
+              <button id="CalcIterationSettings" label="迭代计算设置…" onAction="CalcIterationSettings"/>
             </menu>
             <button id="CalculateSheet" label="计算工作表" imageMso="CalcSheet" onAction="CalculateSheet" sizeString="96" keytip="J"/>
           </box>

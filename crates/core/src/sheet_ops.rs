@@ -52,6 +52,12 @@ fn shift_inserted_sheet_indices(wb: &mut Workbook, idx: usize, count: usize) {
             wb.names_dirty = true;
         }
     }
+    if !wb.hidden_names.is_empty() {
+        wb.hidden_names = std::mem::take(&mut wb.hidden_names)
+            .into_iter()
+            .map(|(n, local)| (n, local.map(|i| if i >= idx { i + count } else { i })))
+            .collect();
+    }
     for (i, ..) in &mut wb.pivot_calc_fields {
         if *i >= idx { *i += count; }
     }
@@ -105,6 +111,7 @@ pub fn delete_sheet(wb: &mut Workbook, idx: usize) -> bool {
 #[derive(Clone, Default)]
 pub struct DeletedSheetPivots {
     pub(crate) local_name_positions: Vec<usize>,
+    pub(crate) local_hidden_names: Vec<String>,
     pub(crate) pivots: Vec<(usize, crate::pivot_engine::PivotTableModel)>,
     pub(crate) pivot_shifts: Vec<(usize, (String, u8, u32, u32, bool))>,
     pub(crate) pivot_calc_fields: Vec<(usize, (usize, String, String))>,
@@ -151,6 +158,20 @@ pub(crate) fn delete_with_history(wb: &mut Workbook, idx: usize) -> Option<Delet
         if let Some(i) = local.as_mut() {
             if *i > idx { *i -= 1; wb.names_dirty = true; }
         }
+    }
+    let mut local_hidden_names = Vec::new();
+    if !wb.hidden_names.is_empty() {
+        wb.hidden_names = std::mem::take(&mut wb.hidden_names)
+            .into_iter()
+            .filter_map(|(n, local)| match local {
+                Some(i) if i == idx => {
+                    local_hidden_names.push(n);
+                    None
+                }
+                Some(i) if i > idx => Some((n, Some(i - 1))),
+                other => Some((n, other)),
+            })
+            .collect();
     }
     let mut references = RenameReferences::default();
     rewrite_qualifiers(wb, &old, None, Some(&order), Some(&mut references));
@@ -214,6 +235,7 @@ pub(crate) fn delete_with_history(wb: &mut Workbook, idx: usize) -> Option<Delet
         references,
         pivots: DeletedSheetPivots {
             local_name_positions,
+            local_hidden_names,
             pivots: deleted_pivots,
             pivot_shifts: deleted_shifts,
             pivot_calc_fields: deleted_calc_fields,
@@ -273,6 +295,10 @@ pub(crate) fn restore_deleted_sheet(
         } else {
             wb.names.push(item);
         }
+        wb.names_dirty = true;
+    }
+    for hidden_key in &deleted_pivots.local_hidden_names {
+        wb.hidden_names.insert((hidden_key.clone(), Some(idx)));
         wb.names_dirty = true;
     }
 
@@ -340,6 +366,12 @@ pub fn move_sheet(wb: &mut Workbook, from: usize, to: usize) -> bool {
             wb.names_dirty |= *i != mapped;
             *i = mapped;
         }
+    }
+    if !wb.hidden_names.is_empty() {
+        wb.hidden_names = std::mem::take(&mut wb.hidden_names)
+            .into_iter()
+            .map(|(n, local)| (n, local.map(remap)))
+            .collect();
     }
     for p in &mut wb.pivots { p.target_sheet = remap(p.target_sheet); }
     for (si, ..) in &mut wb.pivot_calc_fields { *si = remap(*si); }

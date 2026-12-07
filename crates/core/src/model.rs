@@ -3037,6 +3037,8 @@ pub struct Workbook {
     pub has_vba: bool,
     /// 自定义名称（名称管理器里的东西）：(名字, 作用表, 公式文本)
     pub names: Vec<(String, Option<usize>, String)>,
+    /// 带有 OOXML `hidden="1"` 标记的自定义名称键 `(name_lowercase, local_sheet_id)`
+    pub hidden_names: std::collections::BTreeSet<(String, Option<usize>)>,
     /// 外部数据源（导入的 CSV、跨表取数），刷新用
     pub sources: Vec<crate::external::Source>,
     /// 跨工作簿引用（xl/externalLinks）；`[N]` 里的 N 就是这里的 index - 1
@@ -3122,6 +3124,7 @@ impl Workbook {
             load_incomplete: false,
             has_vba: false,
             names: Vec::new(),
+            hidden_names: std::collections::BTreeSet::new(),
             sources: Vec::new(),
             links: Vec::new(),
             links_removed: false,
@@ -3169,6 +3172,28 @@ impl Workbook {
     #[inline]
     pub fn coord_epoch(&self) -> u64 {
         self.coord_epoch
+    }
+
+    /// Excel 规划求解（Solver）保存在工作表作用域下的隐藏定义名称（`solver_*`）。
+    #[inline]
+    pub fn is_solver_hidden_name(name: &str, scope: Option<usize>) -> bool {
+        scope.is_some()
+            && name
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("solver_"))
+    }
+
+    /// 判断定义名称是否应以 `hidden="1"` 写出并在名称管理器中隐藏。
+    #[inline]
+    pub fn is_name_hidden(&self, name: &str, scope: Option<usize>) -> bool {
+        Self::is_solver_hidden_name(name, scope)
+            || self.hidden_names.contains(&(name.to_ascii_lowercase(), scope))
+    }
+
+    /// 显式标记一个定义名称为 `hidden="1"`。
+    #[inline]
+    pub fn mark_name_hidden(&mut self, name: &str, scope: Option<usize>) {
+        self.hidden_names.insert((name.to_ascii_lowercase(), scope));
     }
 
     /// Advance the monotonic coordinate/sheet-layout epoch.

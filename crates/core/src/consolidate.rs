@@ -1,4 +1,4 @@
-//! 合并计算：把多张表（或多个区域）按行/列标签汇总到一张表里。
+//! 合并计算：把多张表（或多个区域，含外部只读工作簿）按行/列标签汇总到一张表里。
 //!
 //! 口径照 Excel 的「合并计算」：
 //! - 勾了「首行」：每个源区域的第一行是列标签，按标签对齐列
@@ -6,7 +6,8 @@
 //! - 都不勾：按位置（各源左上角对齐）直接相加
 //! - 函数支持 求和 / 计数 / 平均值 / 最大值 / 最小值
 
-use crate::model::{Cell, Value, Workbook};
+use crate::model::{Cell, Sheet, Value, Workbook};
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ConsFn {
@@ -42,10 +43,17 @@ impl ConsFn {
     }
 }
 
-/// 一个来源区域
+/// 当前工作簿内的一个来源区域
 #[derive(Clone, Debug)]
 pub struct Source {
     pub sheet: String,
+    pub rect: (u32, u32, u32, u32),
+}
+
+/// 指向任意工作表（当前簿或只读外部工作簿）的一个来源区域
+pub struct SheetSource<'a> {
+    pub label: String,
+    pub sheet: &'a Sheet,
     pub rect: (u32, u32, u32, u32),
 }
 
@@ -55,16 +63,116 @@ pub struct ConsReport {
     pub cols: usize,
 }
 
-/// 把 `sources` 汇总到 `target_sheet` 的 `at` 位置。
-pub fn consolidate(
-    wb: &mut Workbook,
-    target_sheet: usize,
+/// 合并计算的写入计划（便于事务式写回、撤销与协作广播）
+#[derive(Clone, Debug, Default)]
+pub struct ConsPlan {
+    pub report: ConsReport,
+    pub writes: Vec<((u32, u32), Cell)>,
+}
+
+/// 解析后的单行来源引用（支持本簿 `一月!A1:B10` 与外部簿 `'C:\path\[Book.xlsx]Sheet1'!A1:B10`）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedSourceRef {
+    pub file: Option<PathBuf>,
+    pub sheet: Option<String>,
+    pub range: String,
+}
+
+/// 解析合并计算中的一行引用位置，兼容：
+/// - `A1:B10`（当前工作表）
+/// - `一月!A1:B10` / `'一月 销量'!A1:B10`（当前工作簿其他表）
+/// - `'C:\path\[Book.xlsx]Sheet1'!A1:B10` / `[Book.xlsx]Sheet1!A1:B10`（外部工作簿只读引用）
+pub fn parse_source_ref(line: &str) -> Result<ParsedSourceRef, String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Err("引用位置不能为空".into());
+    }
+    let Some((lhs_raw, rng_raw)) = trimmed.rsplit_once('!') else {
+        return Ok(ParsedSourceRef {
+            file: None,
+            sheet: None,
+            range: trimmed.to_string(),
+        });
+    };
+    let range = rng_raw.trim().to_string();
+    if range.is_empty() {
+        return Err(format!("引用「{trimmed}」缺少单元格区域"));
+    }
+    let lhs = lhs_raw.trim();
+    let unquoted = if lhs.starts_with('\'') && lhs.ends_with('\'') && lhs.len() >= 2 {
+        lhs[1..lhs.len() - 1].replace("''", "'")
+    } else {
+        lhs.to_string()
+    };
+    if let Some(close) = unquoted.rfind(']')
+        && let Some(open) = unquoted[..close].rfind('[')
+    {
+        let dir = &unquoted[..open];
+        let book = &unquoted[open + 1..close];
+        let sheet = unquoted[close + 1..].trim();
+        if !book.contains(['\\', '/']) {
+            if book.is_empty() {
+                return Err(format!("引用「{trimmed}」缺少外部工作簿文件名"));
+            }
+            if sheet.is_empty() {
+                return Err(format!("引用「{trimmed}」缺少外部工作表名称"));
+            }
+            let file = if dir.is_empty() {
+                PathBuf::from(book)
+            } else {
+                Path::new(dir).join(book)
+            };
+            return Ok(ParsedSourceRef {
+                file: Some(file),
+                sheet: Some(sheet.to_string()),
+                range,
+            });
+        }
+    }
+    if unquoted.is_empty() {
+        return Err(format!("引用「{trimmed}」缺少工作表名称"));
+    }
+    Ok(ParsedSourceRef {
+        file: None,
+        sheet: Some(unquoted),
+        range,
+    })
+}
+
+/// 将外部工作簿路径、工作表名与区域格式化为 Excel 标准引用串 `'C:\path\[Book.xlsx]Sheet1'!A1:B10`。
+pub fn format_external_ref(path: &Path, sheet: &str, range: &str) -> String {
+    let file_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let dir = path
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let prefix = if dir.is_empty() {
+        String::new()
+    } else if dir.ends_with('\\') || dir.ends_with('/') {
+        dir
+    } else {
+        let sep = if dir.contains('/') && !dir.contains('\\') {
+            '/'
+        } else {
+            '\\'
+        };
+        format!("{dir}{sep}")
+    };
+    let inner = format!("{prefix}[{file_name}]{sheet}").replace('\'', "''");
+    format!("'{inner}'!{range}")
+}
+
+/// 对任意来源工作表集合规划合并计算输出（不直接修改目标工作簿，支持跨工作簿来源）。
+pub fn plan_consolidate_sheets(
     at: (u32, u32),
-    sources: &[Source],
+    sources: &[SheetSource<'_>],
     f: ConsFn,
     row_labels: bool,
     col_labels: bool,
-) -> Result<ConsReport, String> {
+) -> Result<ConsPlan, String> {
     if sources.is_empty() {
         return Err("至少给一个引用位置".into());
     }
@@ -78,13 +186,11 @@ pub fn consolidate(
     }
     let mut grids: Vec<Grid> = Vec::new();
     for s in sources {
-        let Some(sh) = wb.sheets.iter().find(|x| x.name == s.sheet) else {
-            return Err(format!("没有工作表「{}」", s.sheet));
-        };
+        let sh = s.sheet;
         let (r1, c1, mut r2, mut c2) = s.rect;
         if (r2.saturating_sub(r1) as u64 + 1) * (c2.saturating_sub(c1) as u64 + 1) > 200_000 {
             let Some((_, _, ur2, uc2)) = sh.used_bounds() else {
-                return Err(format!("区域 {} 没有有效数据", s.sheet));
+                return Err(format!("区域 {} 没有有效数据", s.label));
             };
             r2 = r2.min(ur2);
             c2 = c2.min(uc2);
@@ -98,11 +204,14 @@ pub fn consolidate(
         if rows == 0 || cols == 0 {
             return Err(format!(
                 "区域 {} 太小（勾了标签时至少要有标签行/列）",
-                s.sheet
+                s.label
             ));
         }
         if (rows as u64) * (cols as u64) > 500_000 {
-            return Err(format!("区域 {} 过大（超过 50 万单元格），请缩小选区范围", s.sheet));
+            return Err(format!(
+                "区域 {} 过大（超过 50 万单元格），请缩小选区范围",
+                s.label
+            ));
         }
         let mut g = Grid {
             row_map: std::collections::HashMap::with_capacity(rows as usize),
@@ -132,8 +241,14 @@ pub fn consolidate(
         for i in 0..rows {
             for j in 0..cols {
                 if let Value::Number(n) = sh.value(dr + i, dc + j) {
-                    let ri = *g.row_map.get(&g.row_labels[i as usize]).unwrap_or(&(i as usize));
-                    let cj = *g.col_map.get(&g.col_labels[j as usize]).unwrap_or(&(j as usize));
+                    let ri = *g
+                        .row_map
+                        .get(&g.row_labels[i as usize])
+                        .unwrap_or(&(i as usize));
+                    let cj = *g
+                        .col_map
+                        .get(&g.col_labels[j as usize])
+                        .unwrap_or(&(j as usize));
                     g.vals[ri][cj].push(n);
                 }
             }
@@ -165,38 +280,35 @@ pub fn consolidate(
     // - `row_labels`: 首行作为列标签
     // - `col_labels`: 最左列作为行标签
     let (ar, ac) = at;
-    let out = wb.sheet_mut(target_sheet);
+    let mut writes: Vec<((u32, u32), Cell)> = Vec::new();
     if row_labels {
-        out.set(
-            ar,
-            ac,
+        writes.push((
+            (ar, ac),
             Cell {
                 value: Value::Text(if col_labels { "汇总" } else { "" }.into()),
                 formula: None,
             },
-        );
+        ));
         for (j, c) in cols.iter().enumerate() {
-            out.set(
-                ar,
-                ac + 1 + j as u32,
+            writes.push((
+                (ar, ac + 1 + j as u32),
                 Cell {
                     value: Value::Text(c.clone().into()),
                     formula: None,
                 },
-            );
+            ));
         }
     }
     for (i, r) in rows.iter().enumerate() {
         let rr = ar + 1 + i as u32;
         if col_labels {
-            out.set(
-                rr,
-                ac,
+            writes.push((
+                (rr, ac),
                 Cell {
                     value: Value::Text(r.clone().into()),
                     formula: None,
                 },
-            );
+            ));
         }
         for (j, c) in cols.iter().enumerate() {
             let mut vals: Vec<f64> = Vec::new();
@@ -210,26 +322,75 @@ pub fn consolidate(
                 vals.extend(g.vals[ri][cj].iter().copied());
             }
             let v = f.fold(&vals);
-            out.set(
-                rr,
-                ac + 1 + j as u32,
+            writes.push((
+                (rr, ac + 1 + j as u32),
                 Cell {
                     value: Value::Number(v),
                     formula: None,
                 },
-            );
+            ));
         }
     }
-    Ok(ConsReport {
-        rows: rows.len(),
-        cols: cols.len(),
+    Ok(ConsPlan {
+        report: ConsReport {
+            rows: rows.len(),
+            cols: cols.len(),
+        },
+        writes,
     })
+}
+
+/// 将 [`ConsPlan`] 写入目标工作表并返回汇总报告。
+pub fn apply_plan(wb: &mut Workbook, target_sheet: usize, plan: ConsPlan) -> ConsReport {
+    let out = wb.sheet_mut(target_sheet);
+    for ((r, c), cell) in plan.writes {
+        out.set(r, c, cell);
+    }
+    plan.report
+}
+
+/// 把任意来源工作表（支持外部工作簿只读来源）汇总到 `target_sheet` 的 `at` 位置。
+pub fn consolidate_sheets(
+    wb: &mut Workbook,
+    target_sheet: usize,
+    at: (u32, u32),
+    sources: &[SheetSource<'_>],
+    f: ConsFn,
+    row_labels: bool,
+    col_labels: bool,
+) -> Result<ConsReport, String> {
+    let plan = plan_consolidate_sheets(at, sources, f, row_labels, col_labels)?;
+    Ok(apply_plan(wb, target_sheet, plan))
+}
+
+/// 把当前工作簿内的 `sources` 汇总到 `target_sheet` 的 `at` 位置。
+pub fn consolidate(
+    wb: &mut Workbook,
+    target_sheet: usize,
+    at: (u32, u32),
+    sources: &[Source],
+    f: ConsFn,
+    row_labels: bool,
+    col_labels: bool,
+) -> Result<ConsReport, String> {
+    let mut sheet_sources: Vec<SheetSource<'_>> = Vec::with_capacity(sources.len());
+    for s in sources {
+        let Some(sh) = wb.sheets.iter().find(|x| x.name == s.sheet) else {
+            return Err(format!("没有工作表「{}」", s.sheet));
+        };
+        sheet_sources.push(SheetSource {
+            label: s.sheet.clone(),
+            sheet: sh,
+            rect: s.rect,
+        });
+    }
+    let plan = plan_consolidate_sheets(at, &sheet_sources, f, row_labels, col_labels)?;
+    Ok(apply_plan(wb, target_sheet, plan))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Sheet;
 
     fn wb_two_sheets() -> Workbook {
         let mut wb = Workbook::new_blank();

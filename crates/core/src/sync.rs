@@ -3051,6 +3051,7 @@ pub fn iter_sheet_rect(
 pub fn calc_snapshot_workbook(wb: &crate::model::Workbook) -> crate::model::Workbook {
     let mut out = crate::model::Workbook::new_blank();
     out.names = wb.names.clone();
+    out.hidden_names = wb.hidden_names.clone();
     out.cell_images = wb.cell_images.clone();
     out.cell_image_catalog = wb.cell_image_catalog.clone();
     out.links = wb.links.clone();
