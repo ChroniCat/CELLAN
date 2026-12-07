@@ -10040,7 +10040,7 @@ impl SheetApp {
         }
     }
 
-    /// 合并计算
+    /// 合并计算（支持本工作簿及外部只读工作簿引用，并经由事务写回支持撤销与协作同步）
     fn consolidate_run(
         &mut self,
         sources: &str,
@@ -10048,39 +10048,141 @@ impl SheetApp {
         row_labels: bool,
         col_labels: bool,
     ) -> Result<String, String> {
-        let mut list: Vec<sheetcore::consolidate::Source> = Vec::new();
+        enum SourceTarget {
+            Local {
+                label: String,
+                sheet: String,
+                rect: (u32, u32, u32, u32),
+            },
+            External {
+                label: String,
+                path: PathBuf,
+                sheet: String,
+                rect: (u32, u32, u32, u32),
+            },
+        }
+        let cur_sheet_name = self.wb.sheet(self.sheet_idx).name.clone();
+        let base_dir = self
+            .wb
+            .path
+            .as_deref()
+            .and_then(|p| p.parent())
+            .map(std::path::Path::to_path_buf);
+        let mut parsed_targets: Vec<SourceTarget> = Vec::new();
+        let mut ext_books: std::collections::HashMap<PathBuf, Workbook> =
+            std::collections::HashMap::new();
         for line in sources.lines() {
             let line = line.trim();
             if line.is_empty() {
                 continue;
             }
-            let (sheet, rng) = match line.rsplit_once('!') {
-                Some((s, r)) => {
-                    let s = s.trim().trim_matches('\'').replace("''", "'");
-                    (s, r.to_string())
-                }
-                None => (self.wb.sheet(self.sheet_idx).name.clone(), line.to_string()),
-            };
-            let Some(rect) = Self::parse_rect(&rng) else {
+            let parsed = sheetcore::consolidate::parse_source_ref(line)?;
+            let Some(rect) = Self::parse_rect(&parsed.range) else {
                 return Err(format!("引用「{line}」的区域看不懂"));
             };
-            list.push(sheetcore::consolidate::Source { sheet, rect });
+            if let Some(raw_file) = parsed.file {
+                let resolved = if raw_file.is_relative() {
+                    if let Some(dir) = &base_dir {
+                        let candidate = dir.join(&raw_file);
+                        if candidate.exists() {
+                            candidate
+                        } else {
+                            raw_file
+                        }
+                    } else {
+                        raw_file
+                    }
+                } else {
+                    raw_file
+                };
+                if !ext_books.contains_key(&resolved) {
+                    let loaded = sheetcore::xlsx::load(&resolved)
+                        .map_err(|e| format!("无法读取外部工作簿「{}」：{e}", resolved.display()))?;
+                    ext_books.insert(resolved.clone(), loaded);
+                }
+                let sheet = parsed.sheet.unwrap_or_else(|| "Sheet1".to_string());
+                parsed_targets.push(SourceTarget::External {
+                    label: line.to_string(),
+                    path: resolved,
+                    sheet,
+                    rect,
+                });
+            } else {
+                let sheet = parsed.sheet.unwrap_or_else(|| cur_sheet_name.clone());
+                parsed_targets.push(SourceTarget::Local {
+                    label: sheet.clone(),
+                    sheet,
+                    rect,
+                });
+            }
         }
-        if list.is_empty() {
+        if parsed_targets.is_empty() {
             return Err("至少填一行引用位置，例如 一月!A1:B10".into());
         }
         let at = self.sel;
-        let rep = sheetcore::consolidate::consolidate(
-            &mut self.wb,
-            self.sheet_idx,
-            at,
-            &list,
-            f,
-            row_labels,
-            col_labels,
-        )?;
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
+        let plan = {
+            let mut sheet_sources: Vec<sheetcore::consolidate::SheetSource<'_>> =
+                Vec::with_capacity(parsed_targets.len());
+            for item in &parsed_targets {
+                match item {
+                    SourceTarget::Local { label, sheet, rect } => {
+                        let Some(sh) = self.wb.sheets.iter().find(|x| x.name == *sheet) else {
+                            return Err(format!("没有工作表「{sheet}」"));
+                        };
+                        sheet_sources.push(sheetcore::consolidate::SheetSource {
+                            label: label.clone(),
+                            sheet: sh,
+                            rect: *rect,
+                        });
+                    }
+                    SourceTarget::External {
+                        label,
+                        path,
+                        sheet,
+                        rect,
+                    } => {
+                        let ext = ext_books.get(path).expect("external workbook loaded above");
+                        let Some(sh) = ext
+                            .sheets
+                            .iter()
+                            .find(|x| x.name == *sheet || x.name.eq_ignore_ascii_case(sheet))
+                        else {
+                            return Err(format!(
+                                "外部工作簿「{}」中没有工作表「{sheet}」",
+                                path.display()
+                            ));
+                        };
+                        sheet_sources.push(sheetcore::consolidate::SheetSource {
+                            label: label.clone(),
+                            sheet: sh,
+                            rect: *rect,
+                        });
+                    }
+                }
+            }
+            sheetcore::consolidate::plan_consolidate_sheets(
+                at,
+                &sheet_sources,
+                f,
+                row_labels,
+                col_labels,
+            )?
+        };
+        let keys: Vec<(u32, u32)> = plan.writes.iter().map(|(pos, _)| *pos).collect();
+        if !self.write_preflight(&keys, "合并计算") {
+            return Err(self.status.clone());
+        }
+        let rep = plan.report;
+        let writes: Vec<sheetcore::tx::CellWrite> = plan
+            .writes
+            .into_iter()
+            .map(|((row, col), cell)| sheetcore::tx::CellWrite::cell(row, col, cell))
+            .collect();
+        let intent = sheetcore::tx::TxIntent::from_cell_batch(self.sheet_idx, writes);
+        match self.execute_local_tx(intent, Some("合并计算".into()), (self.sheet_idx, at.0, at.1)) {
+            Ok(_) | Err(sheetcore::tx::TxError::NoOp) => {}
+            Err(err) => return Err(format!("合并计算写入失败：{err:?}")),
+        }
         self.status = format!(
             "合并计算（{}）：{} 行 × {} 列，写在 {}",
             f.label(),
@@ -10266,6 +10368,9 @@ impl SheetApp {
                 ec: &mut self.app.ec,
                 manual_calc: &mut self.doc.calc.manual_calc,
                 wb_calc_manual: &mut self.wb.calc_manual,
+                calc_iterate: &mut self.wb.calc_iterate,
+                calc_max_iterations: &mut self.wb.calc_max_iterations,
+                calc_max_change: &mut self.wb.calc_max_change,
                 my_name: &self.app.my_name,
                 wheel_scroll_lines: self.app.wheel_scroll_lines,
                 has_wb_path: self.wb.path.is_some(),
@@ -10278,6 +10383,15 @@ impl SheetApp {
                 backstage_ui::OptionsAction::SaveErrorCheck => {
                     self.app.ec.save();
                     self.doc_gen = self.doc_gen.wrapping_add(1);
+                }
+                backstage_ui::OptionsAction::CalcSettingsChanged => {
+                    self.finish_post_mutation_effects(
+                        &sheetcore::tx::RecalcScope::None,
+                        true,
+                        false,
+                        false,
+                        None,
+                    );
                 }
                 backstage_ui::OptionsAction::RecalcAll => self.recalc_all_async(),
                 backstage_ui::OptionsAction::CheckUpdate => self.check_update(),

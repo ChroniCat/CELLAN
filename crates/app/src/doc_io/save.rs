@@ -629,6 +629,13 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                         // copy must never acknowledge a write to the old path.
                         leave_source = previous_host_path;
                         *a.recent_cache = None;
+                        if !applied
+                            && !c.wb.calc_manual
+                            && !c.doc.calc.manual_calc
+                            && crate::document_tasks::workbook_has_env_formula(c.wb)
+                        {
+                            c.tasks.needs_full = true;
+                        }
                     }
                     // 另存成功后新文件是按当前已知内容完整写出的；诊断清掉，
                     // 后续对这份新文件的覆盖保存不再被旧文件的缺口挡住。

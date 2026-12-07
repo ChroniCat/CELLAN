@@ -6,13 +6,35 @@ fn writes_iteration_attrs_and_removes_them_again() {
     let xml = r#"<?xml version="1.0"?><workbook><sheets/></workbook>"#;
     let on = set_calc_iteration(xml, true, 250, 0.0005);
     assert!(on.contains(r#"iterate="1""#), "{on}");
-    assert!(on.contains(r#"maxIterations="250""#), "{on}");
-    assert!(on.contains(r#"maxChange="0.0005""#), "{on}");
+    assert!(on.contains(r#"iterateCount="250""#), "{on}");
+    assert!(on.contains(r#"iterateDelta="0.0005""#), "{on}");
+    assert!(!on.contains("maxIterations"), "must emit standard ECMA-376 iterateCount: {on}");
+    assert!(!on.contains("maxChange"), "must emit standard ECMA-376 iterateDelta: {on}");
     // 再关掉：三个属性都要消失
     let off = set_calc_iteration(&on, false, 250, 0.0005);
     assert!(!off.contains("iterate"), "{off}");
+    assert!(!off.contains("iterateCount"), "{off}");
+    assert!(!off.contains("iterateDelta"), "{off}");
     assert!(!off.contains("maxIterations"), "{off}");
     assert!(!off.contains("maxChange"), "{off}");
+}
+
+#[test]
+fn strips_excel_attr_order_and_legacy_attrs_cleanly() {
+    // Excel-authored attribute order where iterateCount precedes iterate must never collide
+    let excel_xml = r#"<workbook><calcPr calcId="191029" iterateCount="50" iterateDelta="0.0001" iterate="1" calcMode="manual"/></workbook>"#;
+    let off = set_calc_iteration(excel_xml, false, 100, 0.001);
+    assert!(!off.contains("iterate"), "all iterate* attrs must be stripped: {off}");
+    assert!(off.contains(r#"calcId="191029""#), "{off}");
+    assert!(off.contains(r#"calcMode="manual""#), "{off}");
+
+    // Legacy CELLAN attributes (maxIterations/maxChange) must be cleaned and upgraded
+    let legacy_xml = r#"<workbook><calcPr calcId="191029" iterate="1" maxIterations="75" maxChange="0.002"/></workbook>"#;
+    let upgraded = set_calc_iteration(legacy_xml, true, 75, 0.002);
+    assert!(upgraded.contains(r#"iterateCount="75""#), "{upgraded}");
+    assert!(upgraded.contains(r#"iterateDelta="0.002""#), "{upgraded}");
+    assert!(!upgraded.contains("maxIterations"), "{upgraded}");
+    assert!(!upgraded.contains("maxChange"), "{upgraded}");
 }
 
 #[test]

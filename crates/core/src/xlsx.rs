@@ -1056,10 +1056,12 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
         None => reader.as_ref().unwrap().sheet_names(),
     };
 
-    let mut defined_names = crate::patch::defined_names_xml(&workbook_xml);
+    let (mut defined_names, mut hidden_names) =
+        crate::patch::defined_names_with_hidden_xml(&workbook_xml);
     let multi_select_names = crate::excel_multiselect::markers(&workbook_xml);
     let manual_hidden = crate::patch::manual_hidden_intervals_from_names(&defined_names);
     defined_names.retain(|(name, _, _)| name != crate::patch::MANUAL_HIDDEN_NAME);
+    hidden_names.retain(|(name, _)| !name.eq_ignore_ascii_case(crate::patch::MANUAL_HIDDEN_NAME));
     let has_source_names = defined_names.iter().any(|(n, _, _)| n.starts_with("_sc_src_"))
         || workbook_xml.contains("_sc_src_");
     let (calc_iterate, calc_max_iterations, calc_max_change) =
@@ -1070,6 +1072,7 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
         retired_cell_images: Default::default(),
         load_incomplete: false,
         names: defined_names,
+        hidden_names,
         // 数据源存在 `docProps/custom.xml` 或旧版 `_sc_src_*` 名称里，按需读出来重建
         sources: if is_ooxml && (zip_has_custom_props || has_source_names) {
             crate::external::read_sources(path)
@@ -4278,10 +4281,12 @@ fn try_load_ooxml_from_memory(
 
     set_load_kind(LOAD_KIND_OOXML);
     let mut diag = LoadDiag::default();
-    let mut defined_names = crate::patch::defined_names_xml(&workbook_xml);
+    let (mut defined_names, mut hidden_names) =
+        crate::patch::defined_names_with_hidden_xml(&workbook_xml);
     let multi_select_names = crate::excel_multiselect::markers(&workbook_xml);
     let manual_hidden = crate::patch::manual_hidden_intervals_from_names(&defined_names);
     defined_names.retain(|(name, _, _)| name != crate::patch::MANUAL_HIDDEN_NAME);
+    hidden_names.retain(|(name, _)| !name.eq_ignore_ascii_case(crate::patch::MANUAL_HIDDEN_NAME));
     let (calc_iterate, calc_max_iterations, calc_max_change) =
         crate::patch::calc_iteration_xml(&workbook_xml).unwrap_or((false, 100, 0.001));
     let mut wb = Workbook {
@@ -4290,6 +4295,7 @@ fn try_load_ooxml_from_memory(
         retired_cell_images: Default::default(),
         load_incomplete: false,
         names: defined_names,
+        hidden_names,
         sources: Vec::new(),
         links: Vec::new(),
         links_removed: false,
@@ -5496,8 +5502,13 @@ fn save_plain_at(
     // 自定义名称（新建簿绕过 write_direct 时骨架不含 definedNames，需同步写出）
     let formula_names = crate::collect_formula_names(wb);
     if wb.names_dirty || (fresh_base && !wb.names.is_empty()) {
-        crate::patch::write_user_names_with_tables(path, &wb.names, &formula_names)
-            .context("名称回写失败")?;
+        crate::patch::write_user_names_with_tables_and_hidden(
+            path,
+            &wb.names,
+            &wb.hidden_names,
+            &formula_names,
+        )
+        .context("名称回写失败")?;
     }
 
     // 图表删除、内容改写、锚点移动与引用改写

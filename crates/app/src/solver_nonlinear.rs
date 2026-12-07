@@ -224,6 +224,7 @@ pub(super) fn optimize(
         values: positions.iter().copied().zip(best.variables).collect(),
         target: best.target,
         optimal: false,
+        report: ReportData::default(),
     })
 }
 

@@ -13,14 +13,14 @@ type Pos = (u32, u32);
 type Key = (usize, u32, u32);
 type R<T> = Result<T, String>;
 
-#[derive(Clone, Copy, PartialEq, Default)]
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
 enum Mode {
     #[default]
     Max,
     Min,
     Target,
 }
-#[derive(Clone, Copy, PartialEq, Default)]
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
 enum Method {
     #[default]
     Auto,
@@ -37,8 +37,24 @@ impl Method {
             Self::Evolutionary => "进化搜索（支持整数）",
         }
     }
+    fn excel_engine_code(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::Nonlinear => 1,
+            Self::Linear => 2,
+            Self::Evolutionary => 3,
+        }
+    }
+    fn from_excel_engine_code(code: u8) -> Self {
+        match code {
+            1 => Self::Nonlinear,
+            2 => Self::Linear,
+            3 => Self::Evolutionary,
+            _ => Self::Auto,
+        }
+    }
 }
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq, Debug)]
 struct Model {
     target: String,
     variables: String,
@@ -48,11 +64,39 @@ struct Model {
     goal: String,
     nonnegative: bool,
 }
+#[derive(Clone, Debug)]
+struct VarReport {
+    pos: Pos,
+    orig: f64,
+    final_val: f64,
+    domain: Option<bool>,
+}
+#[derive(Clone, Debug)]
+struct ConstraintReport {
+    lhs_label: String,
+    formula_text: String,
+    final_lhs: f64,
+    binding: bool,
+    slack: f64,
+}
+#[derive(Clone, Default)]
+struct ReportData {
+    sheet_name: String,
+    target_pos: Pos,
+    target_orig: f64,
+    mode: Mode,
+    goal: Option<f64>,
+    nonnegative: bool,
+    vars: Vec<VarReport>,
+    user_checks: Vec<(Bound, ComparisonOp, Bound)>,
+    constraints: Vec<ConstraintReport>,
+}
 struct Answer {
     method: Method,
     values: Vec<(Pos, f64)>,
     target: f64,
     optimal: bool,
+    report: ReportData,
 }
 #[derive(Default)]
 pub(super) struct Dialog {
@@ -62,6 +106,7 @@ pub(super) struct Dialog {
     pending: Option<mpsc::Receiver<R<Answer>>>,
     revision: (u64, u64, u64),
     source_revisions: Vec<(u64, u64, u64)>,
+    answer_report: bool,
 }
 impl Dialog {
     pub fn new(target: String) -> Self {
@@ -74,6 +119,242 @@ impl Dialog {
             ..Default::default()
         }
     }
+
+    pub fn for_sheet(wb: &Workbook, si: usize, fallback_target: String) -> Self {
+        if let Some(model) = load_model_from_workbook(wb, si) {
+            Self {
+                model,
+                ..Default::default()
+            }
+        } else {
+            Self::new(fallback_target)
+        }
+    }
+}
+
+fn quote_sheet_for_ref(sheet: &str) -> String {
+    let simple = !sheet.is_empty()
+        && sheet
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        && !sheet.chars().next().is_some_and(|ch| ch.is_ascii_digit());
+    if simple {
+        sheet.to_string()
+    } else {
+        format!("'{}'", sheet.replace('\'', "''"))
+    }
+}
+
+fn format_abs_cell(sheet_prefix: &str, (r, c): Pos) -> String {
+    format!(
+        "{sheet_prefix}!${}${}",
+        sheetcore::model::col_label(c),
+        r + 1
+    )
+}
+
+fn format_abs_range(sheet_prefix: &str, text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    for piece in trimmed
+        .split([',', '，', ';', '；'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some((a, b)) = piece.split_once(':') {
+            if let (Ok(p1), Ok(p2)) = (address(a), address(b)) {
+                parts.push(format!(
+                    "{sheet_prefix}!${}${}:${}${}",
+                    sheetcore::model::col_label(p1.1),
+                    p1.0 + 1,
+                    sheetcore::model::col_label(p2.1),
+                    p2.0 + 1
+                ));
+                continue;
+            }
+        } else if let Ok(p) = address(piece) {
+            parts.push(format_abs_cell(sheet_prefix, p));
+            continue;
+        }
+        parts.push(piece.to_string());
+    }
+    parts.join(",")
+}
+
+fn strip_sheet_and_dollars(raw: &str) -> String {
+    let s = raw.trim().trim_start_matches('=').trim();
+    let mut pieces = Vec::new();
+    for part in s.split(',') {
+        let p = part.trim();
+        let after_bang = match p.rsplit_once('!') {
+            Some((_, rest)) => rest,
+            None => p,
+        };
+        pieces.push(after_bang.replace('$', "").trim().to_string());
+    }
+    pieces.join(",")
+}
+
+/// Encode `Model` into Excel-compatible sheet-scoped hidden `solver_*` defined names.
+fn encode_model_names(sheet_name: &str, si: usize, model: &Model) -> Vec<(String, Option<usize>, String)> {
+    let prefix = quote_sheet_for_ref(sheet_name);
+    let mut out: Vec<(String, Option<usize>, String)> = Vec::new();
+    if !model.target.trim().is_empty() {
+        out.push((
+            "solver_opt".into(),
+            Some(si),
+            format_abs_range(&prefix, &model.target),
+        ));
+    }
+    if !model.variables.trim().is_empty() {
+        out.push((
+            "solver_adj".into(),
+            Some(si),
+            format_abs_range(&prefix, &model.variables),
+        ));
+    }
+    let typ = match model.mode {
+        Mode::Max => "1",
+        Mode::Min => "2",
+        Mode::Target => "3",
+    };
+    out.push(("solver_typ".into(), Some(si), typ.into()));
+    if model.mode == Mode::Target && !model.goal.trim().is_empty() {
+        out.push(("solver_val".into(), Some(si), model.goal.trim().to_string()));
+    }
+    out.push((
+        "solver_neg".into(),
+        Some(si),
+        if model.nonnegative { "1" } else { "2" }.into(),
+    ));
+    out.push((
+        "solver_eng".into(),
+        Some(si),
+        model.method.excel_engine_code().to_string(),
+    ));
+
+    let mut parsed_constraints: Vec<(String, u8, Option<String>)> = Vec::new();
+    for line in model
+        .constraints
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let Some((lhs_raw, op_str, rhs_raw)) = ["<=", ">=", "="]
+            .into_iter()
+            .find_map(|s| line.split_once(s).map(|(a, b)| (a.trim(), s, b.trim())))
+        else {
+            continue;
+        };
+        let lhs = format_abs_range(&prefix, lhs_raw);
+        if op_str == "=" && rhs_raw.eq_ignore_ascii_case("int") {
+            parsed_constraints.push((lhs, 4, None));
+        } else if op_str == "=" && rhs_raw.eq_ignore_ascii_case("bin") {
+            parsed_constraints.push((lhs, 5, None));
+        } else {
+            let rel = match op_str {
+                "<=" => 1,
+                "=" => 2,
+                ">=" => 3,
+                _ => continue,
+            };
+            let rhs = match rhs_raw.parse::<f64>() {
+                Ok(n) if n.is_finite() => rhs_raw.to_string(),
+                _ => format_abs_range(&prefix, rhs_raw),
+            };
+            parsed_constraints.push((lhs, rel, Some(rhs)));
+        }
+    }
+    out.push((
+        "solver_num".into(),
+        Some(si),
+        parsed_constraints.len().to_string(),
+    ));
+    for (idx, (lhs, rel, rhs)) in parsed_constraints.into_iter().enumerate() {
+        let k = idx + 1;
+        out.push((format!("solver_lhs{k}"), Some(si), lhs));
+        out.push((format!("solver_rel{k}"), Some(si), rel.to_string()));
+        if let Some(r) = rhs {
+            out.push((format!("solver_rhs{k}"), Some(si), r));
+        }
+    }
+    out
+}
+
+/// Restore a sheet's Solver `Model` from Excel-compatible hidden `solver_*` defined names.
+fn load_model_from_workbook(wb: &Workbook, si: usize) -> Option<Model> {
+    let mut map: HashMap<String, String> = HashMap::new();
+    for (name, scope, formula) in &wb.names {
+        if *scope == Some(si) && Workbook::is_solver_hidden_name(name, *scope) {
+            map.insert(name.to_ascii_lowercase(), formula.trim().to_string());
+        }
+    }
+    if map.is_empty() {
+        return None;
+    }
+    let get = |k: &str| map.get(k).map(String::as_str);
+    let target = get("solver_opt").map(strip_sheet_and_dollars).unwrap_or_default();
+    let variables = get("solver_adj").map(strip_sheet_and_dollars).unwrap_or_default();
+    let mode = match get("solver_typ").map(|s| s.trim().trim_start_matches('=')) {
+        Some("2") => Mode::Min,
+        Some("3") => Mode::Target,
+        _ => Mode::Max,
+    };
+    let goal = get("solver_val")
+        .map(|s| s.trim().trim_start_matches('=').to_string())
+        .unwrap_or_default();
+    let nonnegative = match get("solver_neg").map(|s| s.trim().trim_start_matches('=')) {
+        Some(v) if v == "2" || v == "0" || v.eq_ignore_ascii_case("false") => false,
+        _ => true,
+    };
+    let method = get("solver_eng")
+        .and_then(|s| s.trim().trim_start_matches('=').parse::<u8>().ok())
+        .map(Method::from_excel_engine_code)
+        .unwrap_or(Method::Auto);
+    let num = get("solver_num")
+        .and_then(|s| s.trim().trim_start_matches('=').parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut lines = Vec::new();
+    for k in 1..=num {
+        let Some(lhs_raw) = get(&format!("solver_lhs{k}")) else {
+            continue;
+        };
+        let Some(rel_raw) = get(&format!("solver_rel{k}")) else {
+            continue;
+        };
+        let lhs = strip_sheet_and_dollars(lhs_raw);
+        let rel = rel_raw.trim().trim_start_matches('=');
+        match rel {
+            "4" => lines.push(format!("{lhs} = int")),
+            "5" => lines.push(format!("{lhs} = bin")),
+            "1" | "2" | "3" => {
+                let op = match rel {
+                    "1" => "<=",
+                    "2" => "=",
+                    _ => ">=",
+                };
+                let rhs = get(&format!("solver_rhs{k}"))
+                    .map(strip_sheet_and_dollars)
+                    .unwrap_or_default();
+                if !rhs.is_empty() {
+                    lines.push(format!("{lhs} {op} {rhs}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(Model {
+        target,
+        variables,
+        constraints: lines.join("\n"),
+        mode,
+        method,
+        goal,
+        nonnegative,
+    })
 }
 
 #[derive(Default, Clone)]
@@ -328,8 +609,45 @@ fn sheet_revisions(wb: &Workbook) -> Vec<(u64, u64, u64)> {
         .collect()
 }
 
+fn bound_label(b: Bound) -> String {
+    match b {
+        Bound::Cell((r, c)) => sheetcore::model::cell_name(r, c),
+        Bound::Number(n) => format!("{n}"),
+    }
+}
+
+fn cmp_op_str(op: ComparisonOp) -> &'static str {
+    match op {
+        ComparisonOp::Le => "<=",
+        ComparisonOp::Ge => ">=",
+        ComparisonOp::Eq => "=",
+    }
+}
+
+fn eval_initial_cell_num(wb: &Workbook, si: usize, (r, c): Pos) -> f64 {
+    match wb.sheet(si).value(r, c) {
+        Value::Number(n) if n.is_finite() => n,
+        _ => {
+            if wb
+                .sheet(si)
+                .get(r, c)
+                .is_some_and(|cell| cell.formula.is_some())
+            {
+                let mut calc = formula::Calc::new(wb);
+                match calc.cell_value(si, r, c) {
+                    formula::FValue::Number(n) if n.is_finite() => n,
+                    _ => 0.0,
+                }
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
 fn solve(mut wb: Workbook, si: usize, m: Model) -> R<Answer> {
-    let target = Bound::Cell(address(&m.target)?);
+    let target_pos = address(&m.target)?;
+    let target = Bound::Cell(target_pos);
     let mut positions = Vec::new();
     let mut unique = HashSet::new();
     for piece in m
@@ -362,6 +680,8 @@ fn solve(mut wb: Workbook, si: usize, m: Model) -> R<Answer> {
     }
     let mut domains = HashMap::new();
     let mut checks = Vec::new();
+    let mut user_checks = Vec::new();
+    let mut parsed_goal = None;
     if m.mode == Mode::Target {
         let goal = m
             .goal
@@ -370,6 +690,7 @@ fn solve(mut wb: Workbook, si: usize, m: Model) -> R<Answer> {
             .ok()
             .filter(|n| n.is_finite())
             .ok_or("请输入有限的目标值")?;
+        parsed_goal = Some(goal);
         checks.push((target, ComparisonOp::Eq, Bound::Number(goal)))
     }
     for line in m
@@ -402,9 +723,36 @@ fn solve(mut wb: Workbook, si: usize, m: Model) -> R<Answer> {
                 return Err(format!("{a} 的变量类型重复指定"));
             }
         } else {
-            checks.push((Bound::parse(a)?, op, Bound::parse(b)?));
+            let check = (Bound::parse(a)?, op, Bound::parse(b)?);
+            checks.push(check);
+            user_checks.push(check);
         }
     }
+    let orig_target = eval_initial_cell_num(&wb, si, target_pos);
+    let orig_vars: Vec<(Pos, f64, Option<bool>)> = positions
+        .iter()
+        .map(|&pos| (pos, eval_initial_cell_num(&wb, si, pos), domains.get(&pos).copied()))
+        .collect();
+    let sheet_name = wb.sheet(si).name.clone();
+    let report_seed = ReportData {
+        sheet_name,
+        target_pos,
+        target_orig: orig_target,
+        mode: m.mode,
+        goal: parsed_goal,
+        nonnegative: m.nonnegative,
+        vars: orig_vars
+            .into_iter()
+            .map(|(pos, orig, domain)| VarReport {
+                pos,
+                orig,
+                final_val: orig,
+                domain,
+            })
+            .collect(),
+        user_checks,
+        constraints: Vec::new(),
+    };
     let mut compiler = Compiler {
         wb: &wb,
         variables: positions
@@ -434,7 +782,7 @@ fn solve(mut wb: Workbook, si: usize, m: Model) -> R<Answer> {
     };
     if use_nonlinear {
         let result = nonlinear::optimize(&mut wb, si, &m, target, &positions, &checks, &domains)?;
-        return verify(wb, si, &checks, target, result);
+        return verify(wb, si, &checks, target, Answer { report: report_seed, ..result });
     }
     let obj = objective?;
     let mut p = Problem::new(if m.mode == Mode::Max {
@@ -515,6 +863,7 @@ fn solve(mut wb: Workbook, si: usize, m: Model) -> R<Answer> {
             values,
             target: expected,
             optimal,
+            report: report_seed,
         },
     )
 }
@@ -531,6 +880,7 @@ fn verify(
         values,
         target: expected,
         optimal,
+        mut report,
     } = answer;
     for &((r, c), n) in &values {
         wb.sheet_mut(si).set(
@@ -578,14 +928,144 @@ fn verify(
     if (actual - expected).abs() > 1e-7 + 1e-10 * actual.abs() {
         return Err("工作簿重算的目标值与模型不一致".into());
     }
+    for (vr, &(_, v)) in report.vars.iter_mut().zip(&values) {
+        vr.final_val = v;
+    }
+    report.constraints.clear();
+    let user_checks = report.user_checks.clone();
+    for (lhs, op, rhs) in user_checks {
+        let (a, b) = (lhs.value(&wb, si)?, rhs.value(&wb, si)?);
+        let tol = 1e-6 * (1.0 + a.abs().max(b.abs()));
+        let slack = match op {
+            ComparisonOp::Le => (b - a).max(0.0),
+            ComparisonOp::Ge => (a - b).max(0.0),
+            ComparisonOp::Eq => (a - b).abs(),
+        };
+        let binding = slack <= tol;
+        let lhs_label = bound_label(lhs);
+        let rhs_label = bound_label(rhs);
+        report.constraints.push(ConstraintReport {
+            lhs_label: lhs_label.clone(),
+            formula_text: format!("{lhs_label} {} {rhs_label}", cmp_op_str(op)),
+            final_lhs: a,
+            binding,
+            slack: if binding { 0.0 } else { slack },
+        });
+    }
     Ok(Answer {
         method,
         values,
         target: actual,
         optimal,
+        report,
     })
 }
 impl SheetApp {
+    fn save_solver_model(&mut self, sheet_idx: usize, model: &Model) {
+        if sheet_idx >= self.wb.sheets.len() {
+            return;
+        }
+        let sheet_name = self.wb.sheet(sheet_idx).name.clone();
+        let encoded = encode_model_names(&sheet_name, sheet_idx, model);
+        let mut next_names: Vec<(String, Option<usize>, String)> = self
+            .wb
+            .names
+            .iter()
+            .filter(|(n, scope, _)| {
+                !(*scope == Some(sheet_idx) && Workbook::is_solver_hidden_name(n, *scope))
+            })
+            .cloned()
+            .collect();
+        next_names.extend(encoded);
+        if next_names == self.wb.names {
+            return;
+        }
+        let focus = (self.sheet_idx, self.sel.0, self.sel.1);
+        let _ = self.submit_defined_name_intent(
+            sheetcore::tx::DefinedNameIntent::ReplaceAll { names: next_names },
+            "保存规划求解模型",
+            focus,
+        );
+    }
+
+    fn create_solver_answer_report(&mut self, answer: &Answer) -> R<String> {
+        if self.net.is_some() {
+            return Err("协作会话中暂不支持新建答案报告工作表".into());
+        }
+        let mut n = 1usize;
+        let name = loop {
+            let candidate = format!("答案报告 {n}");
+            if !self
+                .wb
+                .sheets
+                .iter()
+                .any(|s| s.name.eq_ignore_ascii_case(&candidate))
+            {
+                break candidate;
+            }
+            n += 1;
+        };
+        let rpt = &answer.report;
+        let mode_label = match rpt.mode {
+            Mode::Max => "最大值".to_string(),
+            Mode::Min => "最小值".to_string(),
+            Mode::Target => match rpt.goal {
+                Some(g) => format!("指定值 ({g})"),
+                None => "指定值".to_string(),
+            },
+        };
+        let spec = sheetcore::solver_report::SolverAnswerReport {
+            source_sheet: rpt.sheet_name.clone(),
+            method_title: answer.method.title().to_string(),
+            optimal: answer.optimal,
+            target_row: rpt.target_pos.0,
+            target_col: rpt.target_pos.1,
+            mode_label,
+            target_orig: rpt.target_orig,
+            target_final: answer.target,
+            nonnegative: rpt.nonnegative,
+            vars: rpt
+                .vars
+                .iter()
+                .map(|v| sheetcore::solver_report::SolverVarRow {
+                    row: v.pos.0,
+                    col: v.pos.1,
+                    orig: v.orig,
+                    final_val: v.final_val,
+                    kind_label: match v.domain {
+                        Some(true) => "二进制 (0/1)",
+                        Some(false) => "整数",
+                        None if rpt.nonnegative => "连续（非负）",
+                        None => "连续",
+                    },
+                })
+                .collect(),
+            constraints: rpt
+                .constraints
+                .iter()
+                .map(|c| sheetcore::solver_report::SolverConstraintRow {
+                    lhs_label: c.lhs_label.clone(),
+                    final_lhs: c.final_lhs,
+                    formula_text: c.formula_text.clone(),
+                    binding: c.binding,
+                    slack: c.slack,
+                })
+                .collect(),
+        };
+        let sh = sheetcore::solver_report::build_answer_report_sheet(
+            &mut self.wb.styles,
+            name.clone(),
+            &spec,
+        );
+        let focus = (self.sheet_idx, self.sel.0, self.sel.1);
+        let intent = sheetcore::tx::TxIntent::from_sheet_tab(
+            sheetcore::tx::SheetTabIntent::Append { sheet: sh },
+        );
+        self.execute_local_tx(intent, Some("生成规划求解答案报告".into()), focus)
+            .map_err(|_| "无法创建答案报告工作表".to_string())?;
+        Ok(name)
+    }
+
     fn apply_solver_answer(
         &mut self,
         result: &Answer,
@@ -718,6 +1198,7 @@ impl SheetApp {
                             );
                         });
                     ui.checkbox(&mut d.model.nonnegative, "可变单元格非负");
+                    ui.checkbox(&mut d.answer_report, "生成答案报告");
                 });
                 if before != d.model {
                     d.preview = None;
@@ -750,7 +1231,7 @@ impl SheetApp {
                         });
                 }
                 if !d.message.is_empty() {
-                    let msg_col = if d.message == "已采用结果" {
+                    let msg_col = if d.message.starts_with("已采用结果") {
                         pal.accent
                     } else {
                         pal.err_fg
@@ -785,7 +1266,21 @@ impl SheetApp {
             if let Some(sol) = d.preview.take() {
                 match self.apply_solver_answer(&sol, d.revision, &d.source_revisions) {
                     Ok(()) => {
-                        d.message = "已采用结果".into();
+                        if self.net.is_some() {
+                            self.save_solver_model(self.sheet_idx, &d.model);
+                        }
+                        if d.answer_report {
+                            match self.create_solver_answer_report(&sol) {
+                                Ok(report_name) => {
+                                    d.message = format!("已采用结果，并生成「{report_name}」");
+                                }
+                                Err(err) => {
+                                    d.message = format!("已采用结果（答案报告未生成：{err}）");
+                                }
+                            }
+                        } else {
+                            d.message = "已采用结果".into();
+                        }
                     }
                     Err(reason) => {
                         d.message = reason;
@@ -796,6 +1291,9 @@ impl SheetApp {
             if !self.finish_pending_edit() {
                 d.message = "请先完成当前单元格编辑".into();
             } else {
+                if self.net.is_none() {
+                    self.save_solver_model(self.sheet_idx, &d.model);
+                }
                 d.revision = (self.doc_uid, self.doc_gen, self.wb.sheet(self.sheet_idx).identity);
                 d.source_revisions = sheet_revisions(&self.wb);
                 let wb = self.wb.clone();
@@ -919,5 +1417,132 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn solver_model_persists_in_workbook_hidden_names_and_restores_on_reopen() {
+        let env = crate::test_env::TestEnv::new("solver-persist");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        let m = Model {
+            target: "C1".into(),
+            variables: "A1:B1".into(),
+            constraints: "C2 <= 8\nA1 <= 5\nB1 = int".into(),
+            mode: Mode::Max,
+            method: Method::Linear,
+            goal: String::new(),
+            nonnegative: true,
+        };
+        app.save_solver_model(0, &m);
+        assert!(app.wb.names.iter().any(|(n, s, _)| n == "solver_opt" && *s == Some(0)));
+        assert!(app.wb.names.iter().all(|(n, s, _)| app.wb.is_name_hidden(n, *s)));
+
+        let path = env.path("solver_model.xlsx");
+        sheetcore::xlsx::save(&path, &app.wb).unwrap();
+        let reloaded = sheetcore::xlsx::load(&path).unwrap();
+        assert!(reloaded.is_name_hidden("solver_opt", Some(0)));
+
+        let dlg = Dialog::for_sheet(&reloaded, 0, "Z9".into());
+        assert_eq!(dlg.model.target, "C1");
+        assert_eq!(dlg.model.variables, "A1:B1");
+        assert_eq!(dlg.model.constraints, "C2 <= 8\nA1 <= 5\nB1 = int");
+        assert_eq!(dlg.model.mode, Mode::Max);
+        assert_eq!(dlg.model.method, Method::Linear);
+        assert!(dlg.model.nonnegative);
+    }
+
+    #[test]
+    fn solver_answer_report_generates_structured_sheet_with_slack_and_undo() {
+        let _env = crate::test_env::TestEnv::new("solver-answer-report");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        app.wb.sheet_mut(0).set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        app.wb.sheet_mut(0).set(0, 1, Cell { value: Value::Number(1.0), formula: None });
+        app.wb.sheet_mut(0).set(1, 0, Cell { value: Value::Number(4.0), formula: None });
+        app.wb.sheet_mut(0).set(1, 1, Cell { value: Value::Number(3.0), formula: None });
+        app.wb.sheet_mut(0).set(0, 2, Cell { value: Value::Empty, formula: Some("=SUMPRODUCT(A1:B1,A2:B2)".into()) });
+        app.wb.sheet_mut(0).set(1, 2, Cell { value: Value::Empty, formula: Some("=SUM(A1:B1)".into()) });
+        sheetcore::formula::recalc_all(&mut app.wb);
+
+        let m = Model {
+            target: "C1".into(),
+            variables: "A1:B1".into(),
+            constraints: "C2 <= 8\nA1 <= 5\nB1 <= 10".into(),
+            mode: Mode::Max,
+            method: Method::Linear,
+            goal: String::new(),
+            nonnegative: true,
+        };
+        let snapshot = (app.doc_uid, app.doc_gen, app.wb.sheet(0).identity);
+        let revs = sheet_revisions(&app.wb);
+        let answer = solve(app.wb.clone(), 0, m).unwrap();
+        assert_eq!(answer.report.target_orig, 7.0);
+        assert_eq!(answer.target, 29.0);
+
+        app.apply_solver_answer(&answer, snapshot, &revs).unwrap();
+        let report_name = app.create_solver_answer_report(&answer).unwrap();
+        assert_eq!(report_name, "答案报告 1");
+        assert_eq!(app.wb.sheets.len(), 2);
+        let rsh = &app.wb.sheets[1];
+        assert_eq!(rsh.value(0, 0).display(), "规划求解答案报告");
+        assert_eq!(rsh.value(4, 0).display(), "C1");
+        assert_eq!(rsh.value(4, 2).display(), "7");
+        assert_eq!(rsh.value(4, 3).display(), "29");
+        // Variables A1: orig 1 -> final 5; B1: orig 1 -> final 3
+        assert_eq!(rsh.value(8, 0).display(), "A1");
+        assert_eq!(rsh.value(8, 1).display(), "1");
+        assert_eq!(rsh.value(8, 2).display(), "5");
+        assert_eq!(rsh.value(9, 0).display(), "B1");
+        assert_eq!(rsh.value(9, 2).display(), "3");
+        // Constraints: C2<=8 binding (slack 0), A1<=5 binding (slack 0), B1<=10 non-binding (slack 7)
+        assert_eq!(rsh.value(13, 3).display(), "紧约束");
+        assert_eq!(rsh.value(14, 3).display(), "紧约束");
+        assert_eq!(rsh.value(15, 3).display(), "非紧约束");
+        assert_eq!(rsh.value(15, 4).display(), "7");
+
+        // Undo removes the generated report sheet cleanly
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.sheets.len(), 1);
+    }
+
+    #[test]
+    fn consolidate_cross_workbook_and_undo_works() {
+        let env = crate::test_env::TestEnv::new("consolidate-ext-undo");
+        let ext_path = env.path("branch_feb.xlsx");
+        let mut ext_wb = Workbook::new_blank();
+        ext_wb.sheets[0].name = "二月".into();
+        ext_wb.sheets[0].set(0, 0, Cell { value: Value::Text("地区".into()), formula: None });
+        ext_wb.sheets[0].set(0, 1, Cell { value: Value::Text("销售额".into()), formula: None });
+        ext_wb.sheets[0].set(1, 0, Cell { value: Value::Text("上海".into()), formula: None });
+        ext_wb.sheets[0].set(1, 1, Cell { value: Value::Number(75.0), formula: None });
+        ext_wb.sheets[0].set(2, 0, Cell { value: Value::Text("深圳".into()), formula: None });
+        ext_wb.sheets[0].set(2, 1, Cell { value: Value::Number(40.0), formula: None });
+        sheetcore::xlsx::save(&ext_path, &ext_wb).unwrap();
+
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        app.wb.sheets[0].name = "一月".into();
+        app.wb.sheets[0].set(0, 0, Cell { value: Value::Text("地区".into()), formula: None });
+        app.wb.sheets[0].set(0, 1, Cell { value: Value::Text("销售额".into()), formula: None });
+        app.wb.sheets[0].set(1, 0, Cell { value: Value::Text("北京".into()), formula: None });
+        app.wb.sheets[0].set(1, 1, Cell { value: Value::Number(100.0), formula: None });
+        app.wb.sheets[0].set(2, 0, Cell { value: Value::Text("上海".into()), formula: None });
+        app.wb.sheets[0].set(2, 1, Cell { value: Value::Number(50.0), formula: None });
+        app.wb.sheets.push(sheetcore::Sheet::new("汇总"));
+        app.sheet_idx = 1;
+        app.sel = (0, 0);
+
+        let ext_ref = sheetcore::consolidate::format_external_ref(&ext_path, "二月", "A1:B3");
+        let sources = format!("一月!A1:B3\n{ext_ref}");
+        app.consolidate_run(&sources, sheetcore::consolidate::ConsFn::Sum, true, true)
+            .unwrap();
+        assert_eq!(app.wb.sheet(1).value(1, 0).display(), "北京");
+        assert_eq!(app.wb.sheet(1).value(1, 1).display(), "100");
+        assert_eq!(app.wb.sheet(1).value(2, 0).display(), "上海");
+        assert_eq!(app.wb.sheet(1).value(2, 1).display(), "125");
+        assert_eq!(app.wb.sheet(1).value(3, 0).display(), "深圳");
+        assert_eq!(app.wb.sheet(1).value(3, 1).display(), "40");
+
+        // Consolidate is now transactionally undoable
+        assert!(app.apply_undo(false));
+        assert_eq!(app.wb.sheet(1).value(1, 1), Value::Empty);
+        assert_eq!(app.wb.sheet(1).value(2, 1), Value::Empty);
     }
 }

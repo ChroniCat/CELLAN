@@ -1174,6 +1174,10 @@ impl SheetApp {
                 self.doc_gen = self.doc_gen.wrapping_add(1);
                 self.status = "计算选项：手动（按 F9 或“开始计算”重算）".into();
             }
+            "CalcIterationSettings" => {
+                self.dialogs.collab_chart_app.options_dlg_tab = 2;
+                self.dialogs.collab_chart_app.options_dlg_open = true;
+            }
             "WatchWindow" => self.dialogs.formula.watch_open = true,
             // UI-30：旧「数据验证」菜单里的圈释/清除等，从功能区打开同一套窗口
             "DvQuick" => self.dialogs.data.dv_quick = true,
@@ -1261,7 +1265,9 @@ impl SheetApp {
             // ---------------------------------------------------- 数据
             "Solver" => {
                 if self.finish_pending_edit() {
-                    self.dialogs.what_if.solver = Some(crate::solver::Dialog::new(cell_name(self.sel.0, self.sel.1)));
+                    let fallback = cell_name(self.sel.0, self.sel.1);
+                    self.dialogs.what_if.solver =
+                        Some(crate::solver::Dialog::for_sheet(&self.wb, self.sheet_idx, fallback));
                 }
             }
             "GoalSeek" => {

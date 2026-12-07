@@ -1,8 +1,8 @@
-//! 预测工作表：对一列时间序列做最小二乘线性回归，往后外推 N 期。
+//! 预测工作表核心算法：提供 Holt-Winters 加法 ETS（指数平滑 + 趋势 + 自动/指定季节周期 + 置信区间）
+//! 以及最小二乘线性回归（[`linear`]，供趋势基线与季节性探测去趋势复用）。
 //!
-//! Excel 365 的「预测工作表」用的是 ETS（指数平滑 + 季节），本机没有那套模型，
-//! 这里给的是**线性回归**：y = a + b·x（x 用期序号 1..n），这是产品口径里写明的做法。
-//! 同时对残差算标准差，给出 ±1.96σ 的近似 95% 区间，方便用户判断可靠性。
+//! 桌面端「预测工作表」功能直接调用 [`ets`]（见 `crates/app/src/main.rs::forecast_run_opts`），
+//! 与 `FORECAST.ETS` / `FORECAST.ETS.CONFINT` / `FORECAST.ETS.SEASONALITY` / `FORECAST.ETS.STAT` 公式保持一致。
 
 #[derive(Clone, Debug, Default)]
 pub struct Forecast {

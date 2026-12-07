@@ -1299,6 +1299,52 @@ pub fn take_cycle_cells() -> HashSet<(usize, u32, u32)> {
     CYCLE_CELLS.with(|c| std::mem::take(&mut *c.borrow_mut()))
 }
 
+fn normalize_excel_path_str(path: &std::path::Path) -> std::borrow::Cow<'_, str> {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        std::borrow::Cow::Owned(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        std::borrow::Cow::Owned(rest.to_string())
+    } else {
+        raw
+    }
+}
+
+fn format_excel_directory(path: &std::path::Path) -> String {
+    let clean = normalize_excel_path_str(path);
+    let clean_path = std::path::Path::new(clean.as_ref());
+    let Some(parent) = clean_path.parent() else {
+        return String::new();
+    };
+    let dir = parent.to_string_lossy();
+    if dir.is_empty() {
+        return String::new();
+    }
+    if dir.ends_with('\\') || dir.ends_with('/') {
+        dir.into_owned()
+    } else {
+        let sep = if dir.contains('/') && !dir.contains('\\') {
+            '/'
+        } else {
+            '\\'
+        };
+        format!("{dir}{sep}")
+    }
+}
+
+fn format_excel_cell_filename(path: &std::path::Path, sheet_name: &str) -> String {
+    let clean = normalize_excel_path_str(path);
+    let clean_path = std::path::Path::new(clean.as_ref());
+    let Some(file_name) = clean_path.file_name().map(|s| s.to_string_lossy()) else {
+        return String::new();
+    };
+    if file_name.is_empty() {
+        return String::new();
+    }
+    let dir = format_excel_directory(clean_path);
+    format!("{dir}[{file_name}]{sheet_name}")
+}
+
 type RangeKey = (usize, i64, i64, i64, i64);
 
 /// Zero-allocation resolved range reference (coordinates already shifted by `Calc.ref_offset`).
@@ -5478,7 +5524,12 @@ impl<'a> Calc<'a> {
                     }
                     "parentheses" => FValue::number(0.0),
                     "color" => FValue::number(0.0),
-                    "filename" => FValue::Text("".into()),
+                    "filename" => match self.wb.path.as_deref() {
+                        Some(path) => FValue::Text(
+                            format_excel_cell_filename(path, &self.wb.sheets[idx].name).into(),
+                        ),
+                        None => FValue::Text("".into()),
+                    },
                     _ => FValue::Error(ErrKind::Value),
                 }
             }
@@ -5505,7 +5556,11 @@ impl<'a> Calc<'a> {
                     "system" => FValue::Text("pcdos".into()),
                     "osversion" => FValue::Text("Windows (32-bit) NT 10.00".into()),
                     "recalc" => FValue::Text("Automatic".into()),
-                    "directory" | "memavail" | "memused" | "totmem" => FValue::Text("".into()),
+                    "directory" => match self.wb.path.as_deref() {
+                        Some(path) => FValue::Text(format_excel_directory(path).into()),
+                        None => FValue::Text("".into()),
+                    },
+                    "memavail" | "memused" | "totmem" => FValue::Text("".into()),
                     _ => FValue::Error(ErrKind::Value),
                 }
             }

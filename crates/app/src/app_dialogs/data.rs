@@ -579,12 +579,58 @@ impl SheetApp {
                         }
                     });
                 });
-                ui.label(egui::RichText::new("引用位置（每行一个）").size(12.0).weak());
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("引用位置（每行一个，支持外部工作簿）").size(12.0).weak());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui_kit::secondary_button(ui, "添加外部工作簿…").clicked() {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("Excel 工作簿", &["xlsx", "xlsm", "xls", "xlsb"])
+                                .pick_file()
+                            {
+                                match sheetcore::xlsx::load(&path) {
+                                    Ok(ext_wb) => {
+                                        let sh_name = ext_wb
+                                            .sheets
+                                            .first()
+                                            .map(|s| s.name.as_str())
+                                            .unwrap_or("Sheet1");
+                                        let rng = ext_wb
+                                            .sheets
+                                            .first()
+                                            .and_then(|s| s.used_bounds())
+                                            .map(|(r1, c1, r2, c2)| {
+                                                format!(
+                                                    "{}:{}",
+                                                    cell_name(r1, c1),
+                                                    cell_name(r2, c2)
+                                                )
+                                            })
+                                            .unwrap_or_else(|| "A1:B10".to_string());
+                                        let entry = sheetcore::consolidate::format_external_ref(
+                                            &path,
+                                            sh_name,
+                                            &rng,
+                                        );
+                                        if !d.sources.trim().is_empty() && !d.sources.ends_with('\n')
+                                        {
+                                            d.sources.push('\n');
+                                        }
+                                        d.sources.push_str(&entry);
+                                        d.msg.clear();
+                                    }
+                                    Err(e) => {
+                                        d.msg = format!("无法读取外部工作簿：{e}");
+                                    }
+                                }
+                            }
+                        }
+                    });
+                });
                 let src_resp = ui.add(
                     egui::TextEdit::multiline(&mut d.sources)
                         .desired_rows(4)
                         .desired_width(f32::INFINITY)
-                        .hint_text("一月!A1:B10\n二月!A1:B10"),
+                        .hint_text("一月!A1:B10\n'C:\\path\\[外部.xlsx]Sheet1'!A1:B10"),
                 );
                 ui_kit::autofocus(ui, &src_resp);
                 ui.horizontal(|ui| {

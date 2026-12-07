@@ -321,6 +321,7 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
 
         // ---- CoordBound: coordinate-bearing workbook registries & sheets ----
         names,
+        hidden_names,
         sources,
         pivot_shifts,
         pivots,
@@ -375,6 +376,8 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
     // CoordBound (every workbook-level coordinate-bound field bound to its CoordParticipant)
     assert_field_policy(names, FieldCoordPolicy::CoordBound);
     assert_field_participant(names, CoordParticipant::DefinedNames);
+    assert_field_policy(hidden_names, FieldCoordPolicy::CoordBound);
+    assert_field_participant(hidden_names, CoordParticipant::DefinedNames);
     assert_field_policy(sources, FieldCoordPolicy::CoordBound);
     assert_field_participant(sources, CoordParticipant::ExternalSources);
     assert_field_policy(pivot_shifts, FieldCoordPolicy::CoordBound);
