@@ -2,7 +2,10 @@
   <img src="assets/logo.svg" width="88" height="88" alt="CELLAN Logo" />
   <h1>CELLAN</h1>
   <p><strong>Concurrent Engine for Local-first, Lock-free Async Networks</strong></p>
-  <p>纯 Rust 编写的 Windows 原生单文件电子表格 · 局域网零配置实时协同 · 内置 AI 表格助手</p>
+  <p>Pure Rust native Excel-compatible spreadsheet for Windows · Zero-config real-time LAN collaboration · Built-in local AI assistant</p>
+  <p>
+    <strong>English</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a>
+  </p>
   <p>
     <a href="https://github.com/ChroniCat/CELLAN/releases/latest"><img src="https://img.shields.io/badge/version-v2.1-107C41?style=flat-square" alt="Version v2.1" /></a>
     <img src="https://img.shields.io/badge/Rust-Edition%202024-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2024" />
@@ -10,113 +13,119 @@
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563EB?style=flat-square" alt="MIT License" /></a>
   </p>
   <p>
-    <a href="https://github.com/ChroniCat/CELLAN/releases/latest"><strong>⬇ 下载最新 Windows 单文件版（GitHub Releases）</strong></a>
+    <a href="https://github.com/ChroniCat/CELLAN/releases/latest"><strong>⬇ Download Latest Windows Single-EXE (GitHub Releases)</strong></a>
   </p>
 </div>
 
 ---
 
-## 界面预览 | Preview
+## Preview
 
 <p align="center">
-  <img src="assets/screenshots/light-pivot.png" alt="CELLAN 浅色主题 · 数据透视表、切片器与日程表" width="100%" />
+  <img src="assets/screenshots/light-pivot.png" alt="CELLAN Light Theme — PivotTable, Slicer & Timeline" width="100%" />
 </p>
-<p align="center"><sub>浅色主题：Chrome 风格标签页、DirectWrite ClearType 原生文字渲染、完整「透视表分析」功能区、数据条/负值高亮、交互式切片器与可视化日程表</sub></p>
+<p align="center"><sub>Light theme: Chrome-style tabs, DirectWrite ClearType native text rendering, full PivotTable Analyze ribbon, in-cell data bars & negative highlights, interactive Slicer, and visual Timeline</sub></p>
 
 <br />
 
 <p align="center">
-  <img src="assets/screenshots/dark-ai-charts.png" alt="CELLAN 深色主题 · 深色自适应图表与内置 AI 助手" width="100%" />
+  <img src="assets/screenshots/dark-ai-charts.png" alt="CELLAN Dark Theme — Dark-Adaptive Charts & Built-in AI Assistant" width="100%" />
 </p>
-<p align="center"><sub>深色主题：深色自适应嵌入式图表与内置 AI 助手（支持流式思考链、工具调用折叠、表格 TSV 复制、沙箱附件挂载、三档执行模式与一键撤销）</sub></p>
+<p align="center"><sub>Dark theme: dark-adaptive embedded charts and built-in AI assistant with streaming reasoning, collapsible tool calls, TSV table copy, read-only sandbox mounts, 3 execution safety modes, and one-click undo</sub></p>
 
 ---
 
-## 简介 | Overview
+## Overview
 
-**CELLAN**（*Concurrent Engine for Local-first, Lock-free Async Networks*）是一款纯 Rust 编写的 Windows 原生单文件电子表格桌面应用。它面向企业内网、财务核算、部门共享盘（SMB/NAS）与离线局域网场景设计：**无需部署中心服务器、无需云端账号、不依赖 Office 或运行库**，单个 `CELLAN.exe` 双击即可运行高性能电子表格、局域网实时协作与本地/内网 AI 表格助手。
+**CELLAN** (*Concurrent Engine for Local-first, Lock-free Async Networks*) is a native Windows desktop spreadsheet written in pure Rust. It is built as a fast, offline-first Excel alternative for corporate intranets, finance teams, SMB/NAS shared folders, and air-gapped local networks: **no central server, no Docker, no cloud account, and no Microsoft Office or runtime dependencies**—just a single portable `CELLAN.exe` delivering high-compatibility spreadsheet editing, real-time peer-to-peer LAN collaboration, and a private local/intranet AI assistant.
 
----
+### Why CELLAN? (Typical Use Cases)
 
-## 下载与使用 | Download
-
-前往 [**GitHub Releases**](https://github.com/ChroniCat/CELLAN/releases/latest) 下载最新版 **`CELLAN.exe`**（或便携压缩包），**单文件免安装，双击即可运行**。
-
-- **系统要求**：Windows 10 / 11 x64（需支持 AVX2 指令集的 CPU，约 2013 年及以后主流处理器），无需安装 Office、WebView2、.NET 或 VC++ 运行库。
-- **首次运行提示**：独立开源构建未附带商业 EV 代码签名证书，首次启动时 Windows SmartScreen 可能弹出「Windows 已保护你的电脑」；核对 Release 页面附带的 SHA-256 校验值后，点击「更多信息」→「仍要运行」即可。
+- **Multi-user `.xlsx` editing on SMB / NAS shared drives without read-only locks**: Instead of Microsoft Excel locking a shared workbook as read-only when a second colleague opens it, CELLAN automatically discovers peer sessions on shared folders—or lets you share any local workbook over LAN with a one-click invite link.
+- **Zero-infrastructure alternative to cloud sheets & self-hosted suites**: Collaborate in real time on offline or air-gapped networks without uploading sensitive spreadsheets to cloud services and without deploying Docker, Nextcloud, or ONLYOFFICE servers.
+- **Single-EXE portable desktop deployment**: Statically linked CRT (`+crt-static`) with embedded SIL OFL font subsets—double-click `CELLAN.exe` with no WebView2, .NET, Office, or VC++ Redistributable required.
+- **Tamper-evident auditability & private local AI**: Built-in hash-chained edit history for financial/compliance traceability, paired with an OpenAI-compatible AI assistant that talks directly to your local or intranet LLMs (vLLM, Ollama, DeepSeek, etc.).
 
 ---
 
-## 核心特性 | Key Highlights
+## Download & Requirements
 
-### 1. Local-First 零配置局域网协同与防篡改审计
-- **单文件一键共享 & 共享盘自动发现**：本地打开的任意表格均可一键发起局域网共享并复制邀请链接，同事在首页粘贴即可加入；也支持在共享目录内自动发现同文件协作会话，实时同步选区光标、单元格编辑、批注线程与结构变更。
-- **去中心化防篡改审计日志**：默认开启哈希链式操作审计，记录修改人、时间与前后值，支持在统一审计面板按成员动态筛选与完整溯源。
-- **内网签名自更新与 P2P 供种**：采用 ECDSA P-256 数字签名校验与尾部 `CLNUPD01` 自包含封装，支持局域网静默热更新与协同节点接力分发。
+Download the latest portable **`CELLAN.exe`** from [**GitHub Releases**](https://github.com/ChroniCat/CELLAN/releases/latest)—no installer required.
 
-- **文件恢复与本地历史**。新建表和已命名文档均支持后台恢复草稿。崩溃后可从侧栏接续编辑，已保存文件可从“文件 → 信息”打开本地版本历史并导出副本。
-
-### 2. 高兼容度原生电子表格核心（`sheetcore`）
-- **双向格式保真**：原生流式读写 `.xlsx` / `.xlsm` / `.xls` / `.csv`，保留未知 OOXML 扩展部件、VBA 宏工程二进制、加密工作簿（Agile / Standard Encryption）、批注线程、图片与文本框。
-- **高性能计算与数据分析**：
-  - 多核依赖图驱动的增量/后台异步公式重算、动态数组溢出与列式紧凑存储；
-  - 完整 **数据透视表**（多维行列值汇总、计算字段/项、切片器、可视化日程表、联动数据透视图与 OOXML 往返）；
-  - **Chart Studio 图表引擎**（22 种专业图表类型、趋势线/分析辅助线、SVG 导出）与迷你图（Sparklines）；
-  - 条件格式（色阶 / 数据条 / 图标集）、数据验证、结构化表格（Table）、分类汇总、单变量求解；
-  - 统一矢量排版打印与 PDF 导出引擎（Windows GDI 原生打印通道）。
-
-### 3. 原生桌面渲染与现代交互体验（`app`）
-- **单文件免安装**：静态链接 CRT（`+crt-static`）并内嵌 SIL OFL 字体子集，不依赖 WebView2、.NET 或 VC++ 运行库。
-- **GPU 硬件加速与 ClearType 文字锐度**：自适应 `wgpu`（DX12 / Vulkan）与 OpenGL 3.3（`glow`）双后端，支持硬件双源混合（Dual-Source Blending）DirectWrite ClearType 亚像素渲染、150%+ 高分屏无彩边中性灰度对齐及像素对齐矢量图标。
-- **四套完整主题与全局缩放**：内置浅色（Light）、护眼（EyeCare）、深色（Dark）、高对比（HighContrast）四套符合 WCAG 对比度标准的主题，支持跟随 Windows 系统主题与 90%–150% 全局界面缩放，提供 Chrome 风格文档标签、百万行虚拟滚动、命令面板（`Ctrl+Q`）模糊检索与 Windows UI Automation（UIA）无障碍树。
-
-### 4. 内置 AI 表格助手（OpenAI 兼容微内核 Harness）
-- **对接任意内网 / 本地推理服务**：预设 OpenAI 兼容流式 SSE 协议（原生 Tool Calling 与纯文本 `<tool_call>` 网关自动兼容），API Key 经 Windows DPAPI 加密存储。
-- **无固定轮数上限的长程推理**：移除固定轮数硬截断，内置三层智能熔断（连续解析失败 / 连续工具报错 / 精准与乒乓死循环两阶段纠偏）以及主动微压缩 + HTTP 超窗自动折叠自愈。
-- **安全可控与沙箱扩展**：所有写操作统一接入工作簿事务与单步撤销栈，提供手动 / 自动 / 极速三档执行模式、大范围覆写确认、工作表保护校验、只读文件/目录挂载与 Python 隔离沙箱，绝不把单元格文本当作控制指令。
+- **System Requirements**: Windows 10 / 11 x64 (CPU with AVX2 support, ~2013 or newer). No Office, WebView2, .NET, or VC++ runtime needed.
+- **First-Launch SmartScreen Notice**: As an independent open-source build without a commercial EV code-signing certificate, Windows SmartScreen may prompt on first run. Verify the SHA-256 checksum published on the Release page, then click **More info → Run anyway**.
 
 ---
 
-## 仓库结构 | Workspace Layout
+## Key Highlights
 
-| 目录 | 说明 |
+### 1. Local-First Zero-Config LAN Collaboration & Tamper-Evident Audit
+- **One-Click LAN Share & Shared-Folder Auto-Discovery**: Share any open local workbook over LAN with a copyable invite link (teammates paste it on the Home page to join), or automatically discover collaborative sessions for workbooks opened from SMB/NAS shared directories. Real-time sync covers peer selection cursors, cell edits, cell-level edit leases, threaded comments, and structural changes.
+- **Decentralized Tamper-Evident Audit Log**: Hash-chained edit audit logging records author, timestamp, and before/after values inside the workbook, with member filtering and full traceability in the unified audit panel.
+- **Signed Intranet Self-Update & P2P Seeding**: ECDSA P-256 signature verification and self-contained `CLNUPD01` trailer packaging enable silent LAN updates and peer-to-peer relay seeding between collaborating clients.
+- **Crash Recovery & Local Version History**: Automatic background recovery drafts for both untitled and saved workbooks, plus local version history under **File → Info** with copy export.
+
+### 2. High-Compatibility Native Spreadsheet Engine (`sheetcore`)
+- **Two-Way Format Fidelity**: Native streaming read/write for `.xlsx`, `.xlsm`, `.xls` (BIFF8), and `.csv`, preserving unknown OOXML extension parts, VBA macro binaries, encrypted workbooks (Agile / Standard Encryption), threaded comments, images, and textboxes.
+- **Calculation & Data Analysis**:
+  - Multi-core dependency-graph incremental and background async formula recalculation, dynamic array spills, and compact columnar sparse storage;
+  - Full **PivotTables** (multi-dimensional rows/columns/values, calculated fields & items, interactive Slicers, visual Timelines, linked PivotCharts, and OOXML round-trip);
+  - **Chart Studio** (22 chart types, trendlines & reference lines, dark-theme adaptation, SVG export) and Sparklines;
+  - Conditional Formatting (color scales, data bars, icon sets), Data Validation, structured Tables, Subtotals, and Goal Seek;
+  - Unified vector page layout, native Windows GDI printing, and PDF export.
+
+### 3. Native GPU Desktop Rendering & Modern UX (`app`)
+- **Zero External Dependencies**: Statically linked CRT (`+crt-static`) with embedded SIL OFL font subsets in a single `CELLAN.exe`.
+- **GPU Acceleration & ClearType Text Sharpness**: Adaptive `wgpu` (DX12 / Vulkan) and OpenGL 3.3 (`glow`) dual backends with hardware dual-source-blended DirectWrite ClearType subpixel rendering, crisp 150%+ high-DPI scaling, and pixel-aligned vector icons.
+- **Four WCAG Themes & Global UI Scale**: Built-in Light, EyeCare, Dark, and HighContrast themes with automatic Windows system-theme following and 90%–150% global UI scaling, plus Chrome-style document tabs, million-row virtual scrolling, fuzzy Command Palette (`Ctrl+Q`), and Windows UI Automation (UIA) accessibility support.
+
+### 4. Built-in AI Spreadsheet Assistant (OpenAI-Compatible Micro-Harness)
+- **Connect Any Local or Intranet LLM**: OpenAI-compatible streaming SSE client supporting both native Tool Calling and plain-text `<tool_call>` gateways, with API keys encrypted via Windows DPAPI.
+- **Long-Horizon Reasoning**: No hard turn cap, protected by a 3-tier circuit breaker (parse failures, repeated tool errors, exact & ping-pong loop recovery) plus proactive context micro-compaction and overflow self-healing.
+- **Transactional Safety & Isolated Python Sandbox**: Every write routes through workbook transactions with single-step undo, three execution safety modes (**Confirm / Auto / Turbo**), bulk-overwrite confirmation, sheet-protection checks, read-only file/folder mounts, and an isolated Python sandbox—never treating cell text as control instructions.
+
+---
+
+## Workspace Layout
+
+| Directory | Description |
 | --- | --- |
-| `crates/core` (`sheetcore`) | 表格核心引擎：列式稀疏存储、依赖图公式计算、原生流式 OOXML/BIFF8 读写、加解密、透视表、图表数据、审计链与协同协议 |
-| `crates/app` (`app`) | Windows 原生桌面客户端：GPU 界面与主题系统、功能区、图表/透视表/打印视图、局域网协作、签名自更新与内置 AI 助手 |
-| `vendor/` | 自托管的 `epaint` / `egui-wgpu` / `egui_glow` 补丁（DirectWrite ClearType 3×1 亚像素与硬件双源混合管线） |
-| `assets/` | 矢量品牌标志（`logo.svg`）、多尺寸图标（`app.ico`）、实机截图与 SIL OFL 内嵌字体子集 |
-| `scripts/` | 一键签名发版脚本（`publish.ps1`）、PGO 采集与回归验收脚本 |
-| `packaging/` | 发行版构建指南、用户使用说明与第三方开源组件许可声明 |
+| `crates/core` (`sheetcore`) | Core spreadsheet engine: columnar sparse storage, dependency-graph formula evaluator, streaming OOXML/BIFF8 I/O, encryption, PivotTables, charts, tamper-evident audit chain, and LAN sync protocol |
+| `crates/app` (`app`) | Native Windows desktop client: GPU UI & theme system, ribbon, Chart Studio, PivotTable/Print views, LAN collaboration, signed self-updater, and built-in AI assistant |
+| `vendor/` | Self-hosted `epaint` / `egui-wgpu` / `egui_glow` patches (DirectWrite ClearType 3×1 subpixel & hardware dual-source blending pipeline) |
+| `assets/` | Vector brand logo (`logo.svg`), multi-size app icon (`app.ico`), live screenshots, and SIL OFL embedded font subsets |
+| `scripts/` | One-click signed release packager (`publish.ps1`), Windows admission gate (`verify-main.ps1`), and PGO / regression scripts |
+| `packaging/` | Static distribution build guide, user manual, and third-party open-source license notices |
 
 ---
 
-## 构建与测试 | Build & Test
+## Build & Test
 
-需要 Rust 工具链（Edition 2024）及 Windows MSVC 构建工具（含 Windows SDK `rc.exe` 用于嵌入图标与版本资源）。已有完整本地依赖缓存时可追加 `--offline`。
+Requires the Rust toolchain (Edition 2024) and Windows MSVC Build Tools (including Windows SDK `rc.exe` for embedding icons and version resources). Append `--offline` if you already have a complete local dependency cache.
 
 ```powershell
-# 开发构建（wgpu DX12/Vulkan + OpenGL 双后端）
+# Development build (wgpu DX12/Vulkan + OpenGL dual backend)
 cargo build -p app --features wgpu,glow
 
-# 核心引擎单元测试与往返集成测试
+# Core engine unit & format round-trip tests
 cargo test -p sheetcore
 
-# 桌面端单元测试与回归套件（TestEnv 隔离 TEMP / LOCALAPPDATA，不污染本机配置）
+# Desktop unit & regression test suite (TestEnv isolates TEMP / LOCALAPPDATA)
 cargo test -p app --no-default-features --features glow --bin app
 
-# 生成公开发布单文件静态签名包（不嵌入本机内网 IP，不启动后台服务）
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish.ps1 2.1 "版本更新说明" -NoServe
+# Public single-EXE static signed release package (no LAN IP embedded, no daemon)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish.ps1 2.1 "Release notes" -NoServe
 
-# 正式内网单文件静态签名发版（+crt-static、ECDSA 签名与本机内网热更新服务）
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish.ps1 2.1 "版本更新说明"
+# Intranet single-EXE static signed release (+crt-static, ECDSA signature & local update daemon)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish.ps1 2.1 "Release notes"
 ```
 
-更多打包细节见 [packaging/README.md](packaging/README.md)，开发与发版协作规范见 [AGENTS.md](AGENTS.md)。
+See [packaging/README.md](packaging/README.md) for packaging details and [AGENTS.md](AGENTS.md) for development and release guidelines.
 
 ---
 
-## 许可证与第三方声明 | License & Notices
+## License & Notices
 
-本项目基于 [MIT License](LICENSE) 开源。
+Released under the [MIT License](LICENSE).
 
-内嵌字体子集遵循 SIL Open Font License 1.1；第三方开源依赖许可全文见 [packaging/THIRD_PARTY_NOTICES.txt](packaging/THIRD_PARTY_NOTICES.txt)。
+Embedded font subsets are licensed under the SIL Open Font License 1.1. Full third-party dependency licenses are listed in [packaging/THIRD_PARTY_NOTICES.txt](packaging/THIRD_PARTY_NOTICES.txt).
