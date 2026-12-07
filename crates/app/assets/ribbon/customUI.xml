@@ -93,7 +93,7 @@
 
         <group id="GroupFont" label="字体">
           <dialogBoxLauncher>
-            <button id="FontLauncher" screentip="设置单元格格式（Ctrl+1）" onAction="FormatDialogLauncher"/>
+            <button id="FontLauncher" screentip="设置字体格式（Ctrl+1）" onAction="FormatFontDialog"/>
           </dialogBoxLauncher>
           <box boxStyle="vertical" paddingTop="10" gap="8">
             <box boxStyle="horizontal">
@@ -162,7 +162,7 @@
 
         <group id="GroupAlign" label="对齐方式">
           <dialogBoxLauncher>
-            <button id="AlignLauncher" screentip="设置单元格格式（Ctrl+1）" onAction="FormatDialogLauncher"/>
+            <button id="AlignLauncher" screentip="设置对齐方式（Ctrl+1）" onAction="FormatAlignDialog"/>
           </dialogBoxLauncher>
           <box boxStyle="vertical" paddingTop="10" gap="8">
             <box boxStyle="horizontal">
@@ -177,7 +177,7 @@
                 <button id="TextRotateUp" label="逆时针旋转文字" onAction="TextRotateUp"/>
                 <button id="TextRotateDown" label="顺时针旋转文字" onAction="TextRotateDown"/>
                 <menuSeparator id="TextDirSep"/>
-                <button id="TextAlignDialog" label="设置单元格对齐方式…" onAction="FormatCellsDialog"/>
+                <button id="TextAlignDialog" label="设置单元格对齐方式…" onAction="FormatAlignDialog"/>
               </menu>
               <spacer sizeString="18"/>
               <toggleButton id="WrapText" label="自动换行" imageMso="Wrap" sizeString="81" screentip="自动换行" onAction="WrapText" keytip="W"/>
@@ -214,7 +214,7 @@
 
         <group id="GroupNumber" label="数字">
           <dialogBoxLauncher>
-            <button id="NumberLauncher" screentip="设置单元格格式（Ctrl+1）" onAction="FormatDialogLauncher"/>
+            <button id="NumberLauncher" screentip="设置数字格式（Ctrl+1）" onAction="FormatNumberDialog"/>
           </dialogBoxLauncher>
           <box boxStyle="vertical" paddingTop="10" gap="8">
             <dropDown id="NumberFormat" sizeString="146" onAction="NumberFormatApply">
@@ -291,7 +291,7 @@
 
         <group id="GroupStyles" label="样式">
           <dialogBoxLauncher>
-            <button id="StylesLauncher" screentip="设置单元格格式（Ctrl+1）" onAction="FormatDialogLauncher"/>
+            <button id="StylesLauncher" screentip="设置填充与单元格样式（Ctrl+1）" onAction="FormatFillDialog"/>
           </dialogBoxLauncher>
           <menu id="ConditionalFormatting" label="条件格式" size="large" sizeString="53" imageMso="Cf" keytip="L">
             <menu id="CfHighlightMenu" label="突出显示单元格规则" imageMso="HighlightDup">
@@ -659,10 +659,10 @@
       <!-- ======================================================== 页面布局 -->
       <tab id="TabPageLayout" label="页面布局" keytip="P">
         <group id="GroupPageSetup" label="页面设置">
-          <button id="PageOrientation" label="纸张方向" size="large" imageMso="Orientation" onAction="PageOrientation" keytip="O"/>
+          <button id="PageOrientation" label="纸张方向" size="large" imageMso="Orientation" screentip="打开页面设置调整纸张方向" onAction="PageOrientation" keytip="O"/>
           <box boxStyle="vertical" paddingTop="10" gap="6">
-            <button id="PaperSize" label="纸张：A4" imageMso="PaperSize" screentip="切换纸张大小" onAction="PaperSize" sizeString="110"/>
-            <button id="PageMargins" label="页边距：常规" imageMso="PageLayout" screentip="在常规 / 窄 / 宽之间切换" onAction="PageMargins" sizeString="110"/>
+            <button id="PaperSize" label="纸张：A4" imageMso="PaperSize" screentip="打开页面设置选择纸张大小" onAction="PaperSize" sizeString="110"/>
+            <button id="PageMargins" label="页边距：常规" imageMso="PageLayout" screentip="打开页面设置调整页边距" onAction="PageMargins" sizeString="110"/>
           </box>
           <box boxStyle="vertical" paddingTop="10" gap="6">
             <menu id="PrintAreaMenu" label="打印区域" imageMso="PrintArea" sizeString="92" screentip="设置或取消打印区域" keytip="R">
@@ -966,7 +966,7 @@
       <!-- ======================================================== 审阅 -->
       <tab id="TabReview" label="审阅" keytip="R">
         <group id="GroupProofing" label="校对">
-          <button id="Spelling" label="拼写检查" size="large" imageMso="Spelling" screentip="查重复空格、全角字母数字、重复标点等排版问题" onAction="Spelling"/>
+          <button id="Spelling" label="排版校对" size="large" imageMso="Spelling" screentip="查重复空格、全角字母数字、重复标点等排版问题（F7）" onAction="Spelling"/>
         </group>
         <group id="GroupZh" label="中文简繁转换">
           <box boxStyle="vertical">
@@ -1016,7 +1016,7 @@
         <group id="GroupMacro" label="宏">
           <button id="MacroView" label="查看宏" size="large" imageMso="VisualBasicEditor" screentip="只读查看 VBA 源码（不执行）" onAction="MacroView"/>
           <box boxStyle="vertical">
-            <button id="MacroRun" label="运行宏…" imageMso="MacroRun" screentip="通过本机 Microsoft Excel 在临时副本上执行指定宏" onAction="MacroRun" sizeString="92"/>
+            <button id="MacroRun" label="用 Excel 运行宏…" imageMso="MacroRun" screentip="通过本机 Microsoft Excel 在临时副本上执行指定宏" onAction="MacroRun" sizeString="126"/>
             <button id="MacroExport" label="导出宏部件…" imageMso="MacroExport" screentip="将 vbaProject.bin 宏工程文件导出另存" onAction="MacroExport" sizeString="112"/>
           </box>
         </group>

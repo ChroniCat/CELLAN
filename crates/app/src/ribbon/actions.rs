@@ -254,13 +254,41 @@ impl SheetApp {
             "PaperSize" => {
                 let page = &self.wb.sheet(self.sheet_idx).page;
                 st.label = Some(format!("纸张：{}", page.paper_label()));
+                st.tip = Some(format!("当前纸张 {}，点击打开页面设置选择纸张大小", page.paper_label()));
+            }
+            "PageMargins" => {
+                let m = self.wb.sheet(self.sheet_idx).page.margins;
+                let approx = |a: f32, b: f32| (a - b).abs() < 0.02;
+                let kind = if approx(m[0], 0.7)
+                    && approx(m[1], 0.7)
+                    && approx(m[2], 0.75)
+                    && approx(m[3], 0.75)
+                {
+                    "常规"
+                } else if approx(m[0], 0.25)
+                    && approx(m[1], 0.25)
+                    && approx(m[2], 0.75)
+                    && approx(m[3], 0.75)
+                {
+                    "窄"
+                } else if approx(m[0], 1.0)
+                    && approx(m[1], 1.0)
+                    && approx(m[2], 1.0)
+                    && approx(m[3], 1.0)
+                {
+                    "宽"
+                } else {
+                    "自定义"
+                };
+                st.label = Some(format!("页边距：{kind}"));
+                st.tip = Some(format!("当前{kind}页边距，点击打开页面设置调整"));
             }
             "PageOrientation" => {
                 let page = &self.wb.sheet(self.sheet_idx).page;
                 st.tip = Some(if page.landscape {
-                    "当前横向，点击改纵向".into()
+                    "当前横向，点击打开页面设置调整方向".into()
                 } else {
-                    "当前纵向，点击改横向".into()
+                    "当前纵向，点击打开页面设置调整方向".into()
                 });
             }
             "FitToWidth" => {
@@ -945,7 +973,10 @@ impl SheetApp {
             "ConditionalFormatting" => self.dialogs.cell_sheet.cf_mgr = true,
             "FormatAsTable" => self.make_table(),
             "CellStyles" => self.open_format_dialog(),
-            "FormatDialogLauncher" => self.dialogs.format.fmt_pending = true,
+            "FormatDialogLauncher" | "FormatNumberDialog" => self.open_format_dialog_on_tab(0),
+            "FormatAlignDialog" => self.open_format_dialog_on_tab(1),
+            "FormatFontDialog" => self.open_format_dialog_on_tab(2),
+            "FormatFillDialog" => self.open_format_dialog_on_tab(4),
             "FormatCellsDialog" => self.open_format_dialog(),
             "InsertRow" => {
                 let (r1, _c1, r2, _c2) = self.sel_rect();

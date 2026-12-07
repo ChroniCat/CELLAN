@@ -145,14 +145,19 @@ pub(crate) trait CellStyleHost {
 // 1. 单元格格式对话框（打开、混合采样、预览、取消、提交）
 // ============================================================================
 
-/// 打开单元格格式对话框，先读选区左上角的样式。
+/// 打开单元格格式对话框，先读选区左上角的样式（默认「数字」页签）。
 pub(crate) fn open_format_dialog(host: &mut impl CellStyleHost) {
+    open_format_dialog_on_tab(host, 0);
+}
+
+/// 打开单元格格式对话框并定位到指定页签（0=数字，1=对齐，2=字体，3=边框，4=填充，5=保护）。
+pub(crate) fn open_format_dialog_on_tab(host: &mut impl CellStyleHost, tab: u8) {
     {
         let ctx = host.ctx_mut();
         let (r, c) = *ctx.sel;
         let id = ctx.wb.sheet(ctx.sheet_idx).style_of(r, c);
         let st = ctx.wb.styles.get(id).clone();
-        ctx.format_dlg.fmt_tab = 0;
+        ctx.format_dlg.fmt_tab = tab.min(5);
         ctx.format_dlg.fmt_state = FmtState {
             font: st.font.clone(),
             bold: st.bold,
@@ -2663,7 +2668,6 @@ mod tests {
                 painter_double: false,
                 format_dlg: FormatDialogState {
                     fmt_dlg: false,
-                    fmt_pending: false,
                     fmt_merge_pending: None,
                     fmt_state: FmtState::default(),
                     fmt_orig: FmtState::default(),

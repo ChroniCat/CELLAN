@@ -211,7 +211,7 @@ const fn ai_mode_ui_tip(mode: AiExecutionMode) -> &'static str {
             "手动模式：覆盖已有内容、修改格式/结构或执行 Python 脚本前逐项确认"
         }
         AiExecutionMode::Auto => {
-            "自动模式：表内常规写入、排版与不写外盘的 Python 脚本自动执行（均支持一键撤销）；仅清空/删除/去重或导出至外盘前确认"
+            "自动模式：常规表内写入、排版与不写外盘的 Python 脚本自动执行（均支持一键撤销）；批量覆盖已有数据（≥50 格）、清空/删除/去重或导出至外盘前确认"
         }
         AiExecutionMode::Turbo => {
             "高风险 · 极速模式（仅本次会话）：删除行列、清空内容、去重及导出文件等高风险操作都将跳过确认直接执行（仍受只读挂载、导出仅新建与一键撤销限制；重启后自动恢复安全模式）"
@@ -289,6 +289,8 @@ pub struct AiState {
     pub(crate) confirm_new_chat: bool,
     pub(crate) pending_turbo_confirm: Option<PendingTurboConfirm>,
     pub(crate) last_quick_action_wire: Option<(String, String)>,
+    pub(crate) persisted_exec_mode: AiExecutionMode,
+    pub(crate) draft_mode_explicitly_set: bool,
     pub cfg: AiConfig,
     pub draft_cfg: AiConfig,
     pub draft: String,
@@ -406,6 +408,8 @@ impl Default for AiState {
             confirm_new_chat: false,
             pending_turbo_confirm: None,
             last_quick_action_wire: None,
+            persisted_exec_mode: cfg.execution_mode.persisted_mode(),
+            draft_mode_explicitly_set: false,
             draft_cfg: cfg.clone(),
             cfg,
             draft: String::new(),
@@ -1232,6 +1236,13 @@ impl SheetApp {
     }
 
     pub(crate) fn undo_last_ai_change(&mut self) {
+        let Some(msg_idx) = self.ai.messages.iter().rposition(|m| !m.undo_ids.is_empty()) else {
+            return;
+        };
+        self.undo_ai_message(msg_idx);
+    }
+
+    pub(crate) fn undo_ai_message(&mut self, msg_idx: usize) {
         if self.ai.busy || self.ai.bound_doc_uid != Some(self.doc_uid) {
             self.ai.status_hint = "请回到原工作簿并等待 AI 操作完成".into();
             return;
@@ -1240,12 +1251,22 @@ impl SheetApp {
             self.ai.status_hint = self.status.clone();
             return;
         }
-        let Some(last) = self.ai.messages.last() else { return };
-        if !self.undo.prepare_group_undo(&last.undo_ids) {
+        let Some(ids) = self.ai.messages.get(msg_idx).map(|m| m.undo_ids.clone()) else {
+            return;
+        };
+        if ids.is_empty() {
+            return;
+        }
+        if !self.undo.prepare_group_undo(&ids) {
             self.ai.status_hint = "无法单独撤销本轮修改：历史已变更，或后续编辑与其重叠".into();
             return;
         }
-        while let Some(id) = self.ai.messages.last().and_then(|m| m.undo_ids.last().copied()) {
+        while let Some(id) = self
+            .ai
+            .messages
+            .get(msg_idx)
+            .and_then(|m| m.undo_ids.last().copied())
+        {
             if self.undo.next_undo_id() != Some(id) {
                 self.ai.status_hint = "撤销历史已变更".into();
                 return;
@@ -1255,7 +1276,7 @@ impl SheetApp {
                 self.ai.status_hint = self.status.clone();
                 return;
             }
-            self.ai.messages.last_mut().unwrap().undo_ids.pop();
+            self.ai.messages[msg_idx].undo_ids.pop();
             if !complete {
                 self.ai.status_hint = self.status.clone();
                 return;
@@ -1934,7 +1955,7 @@ impl SheetApp {
         let mut retry_requested = false;
         let mut tool_approval = None;
         let mut jump_preview = false;
-        let mut undo_requested = false;
+        let mut undo_requested_idx: Option<usize> = None;
         let mut clear_chat = false;
         let mut pick_ro_files = false;
         let mut pick_ro_mount = false;
@@ -1943,7 +1964,7 @@ impl SheetApp {
         let mut clear_output_dir = false;
         let mut open_exported_file: Option<std::path::PathBuf> = None;
         let mut reveal_exported_file: Option<std::path::PathBuf> = None;
-        let mut next_exec_mode: Option<AiExecutionMode> = None;
+        let mut next_exec_mode: Option<(AiExecutionMode, bool)> = None;
         let mut attach_btn_rect: Option<Rect> = None;
         let mut toggled_attach_this_frame = false;
         if self.ai.busy {
@@ -2038,14 +2059,18 @@ impl SheetApp {
                             self.ai.settings_open = !self.ai.settings_open;
                             if self.ai.settings_open {
                                 self.ai.draft_cfg = self.ai.cfg.clone();
+                                self.ai.draft_mode_explicitly_set = false;
                                 self.ai.show_key = false;
                                 self.ai.settings_error = None;
                                 self.ai.advanced_settings_open = false;
                                 self.ai.confirm_new_chat = false;
-                            } else if self.ai.pending_turbo_confirm
-                                == Some(PendingTurboConfirm::Settings)
-                            {
-                                self.ai.pending_turbo_confirm = None;
+                            } else {
+                                self.ai.draft_mode_explicitly_set = false;
+                                if self.ai.pending_turbo_confirm
+                                    == Some(PendingTurboConfirm::Settings)
+                                {
+                                    self.ai.pending_turbo_confirm = None;
+                                }
                             }
                         }
                         let has_session = !self.ai.messages.is_empty()
@@ -2227,6 +2252,8 @@ impl SheetApp {
                                                         .clicked()
                                                         {
                                                             self.ai.settings_open = false;
+                                                            self.ai.draft_mode_explicitly_set =
+                                                                false;
                                                             self.ai.settings_error = None;
                                                             if self.ai.pending_turbo_confirm
                                                                 == Some(PendingTurboConfirm::Settings)
@@ -2385,6 +2412,7 @@ impl SheetApp {
                                                             Some(PendingTurboConfirm::Settings);
                                                     } else {
                                                         self.ai.draft_cfg.execution_mode = picked;
+                                                        self.ai.draft_mode_explicitly_set = true;
                                                         if self.ai.pending_turbo_confirm
                                                             == Some(PendingTurboConfirm::Settings)
                                                         {
@@ -2400,6 +2428,7 @@ impl SheetApp {
                                                     ui,
                                                     pal,
                                                     "ai_settings_turbo_confirm",
+                                                    self.ai.persisted_exec_mode,
                                                 ) {
                                                     self.ai.pending_turbo_confirm = None;
                                                     if confirmed {
@@ -2412,9 +2441,10 @@ impl SheetApp {
                                             {
                                                 ui.add(
                                                     egui::Label::new(
-                                                        egui::RichText::new(
-                                                            "提示：极速模式仅在本次会话生效，重启软件后将自动恢复为「自动」模式。",
-                                                        )
+                                                        egui::RichText::new(format!(
+                                                            "提示：极速模式仅在本次会话生效，重启软件后将自动恢复为已保存的「{}」模式。",
+                                                            self.ai.persisted_exec_mode.label()
+                                                        ))
                                                         .size(11.0)
                                                         .color(pal.warn_fg),
                                                     )
@@ -2619,8 +2649,33 @@ impl SheetApp {
                                                             }
                                                             self.ai
                                                                 .update_retry_tool_protocol(&next);
+                                                            let mode_to_persist = if next
+                                                                .execution_mode
+                                                                == AiExecutionMode::Turbo
+                                                            {
+                                                                self.ai.persisted_exec_mode
+                                                            } else if self
+                                                                .ai
+                                                                .draft_mode_explicitly_set
+                                                            {
+                                                                let m = next
+                                                                    .execution_mode
+                                                                    .persisted_mode();
+                                                                self.ai.persisted_exec_mode = m;
+                                                                m
+                                                            } else {
+                                                                self.ai.persisted_exec_mode
+                                                            };
                                                             self.ai.cfg = next;
-                                                            match self.ai.cfg.try_save() {
+                                                            self.ai.draft_mode_explicitly_set =
+                                                                false;
+                                                            match self
+                                                                .ai
+                                                                .cfg
+                                                                .try_save_with_persisted_mode(
+                                                                    mode_to_persist,
+                                                                )
+                                                            {
                                                                 Ok(()) => {
                                                                     self.ai.settings_open = false;
                                                                     self.ai.show_key = false;
@@ -2646,6 +2701,7 @@ impl SheetApp {
                                                     .clicked()
                                                 {
                                                     self.ai.draft_cfg = AiConfig::default();
+                                                    self.ai.draft_mode_explicitly_set = true;
                                                     self.ai.show_key = false;
                                                     self.ai.settings_error = None;
                                                     self.ai.status_hint =
@@ -3026,19 +3082,10 @@ impl SheetApp {
                                     ui.painter().rect_filled(cdiv, 0.0, card_border);
                                     let allow_quick_auto =
                                         self.pending_confirmation_allows_auto() && !is_high_risk;
-                                    ui.horizontal_wrapped(|ui| {
+                                    ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                                         if ui_kit::primary_button(ui, "执行此操作").clicked() {
                                             tool_approval = Some(true);
-                                        }
-                                        if allow_quick_auto
-                                            && ui_kit::secondary_button(ui, "切至自动继续")
-                                                .on_hover_text(
-                                                    "切换为自动模式并立即执行当前及后续表内常规操作（高风险操作仍会确认，均支持一键撤销）",
-                                                )
-                                                .clicked()
-                                        {
-                                            next_exec_mode = Some(AiExecutionMode::Auto);
                                         }
                                         if !is_python_confirm
                                             && self
@@ -3056,6 +3103,18 @@ impl SheetApp {
                                             tool_approval = Some(false);
                                         }
                                     });
+                                    if allow_quick_auto {
+                                        ui.horizontal(|ui| {
+                                            if ui_kit::secondary_button(ui, "本次会话切至自动继续")
+                                                .on_hover_text(
+                                                    "仅在本次会话切换为自动模式并立即执行常规表内操作（不改写已保存配置；高风险操作与批量覆盖 ≥50 格仍会确认，均支持一键撤销）",
+                                                )
+                                                .clicked()
+                                            {
+                                                next_exec_mode = Some((AiExecutionMode::Auto, false));
+                                            }
+                                        });
+                                    }
                                 });
                             let r = banner.response.rect;
                             ui.painter().rect_filled(
@@ -3194,10 +3253,11 @@ impl SheetApp {
                                 ui,
                                 pal,
                                 "ai_composer_turbo_confirm",
+                                self.ai.persisted_exec_mode,
                             ) {
                                 self.ai.pending_turbo_confirm = None;
                                 if confirmed {
-                                    next_exec_mode = Some(AiExecutionMode::Turbo);
+                                    next_exec_mode = Some((AiExecutionMode::Turbo, false));
                                 }
                             }
                         }
@@ -3417,7 +3477,7 @@ impl SheetApp {
                                                 Some(PendingTurboConfirm::Composer);
                                         } else {
                                             self.ai.pending_turbo_confirm = None;
-                                            next_exec_mode = Some(picked);
+                                            next_exec_mode = Some((picked, true));
                                         }
                                         composer_control_clicked = true;
                                     }
@@ -3662,6 +3722,12 @@ impl SheetApp {
 
                                 // 4b. 卡片式对话消息流
                                 let last_can_retry = self.can_retry_ai_round_ui();
+                                let last_edited_idx = self
+                                    .ai
+                                    .messages
+                                    .iter()
+                                    .rposition(|m| !m.undo_ids.is_empty());
+                                let undo_stack_empty = self.undo.next_undo_id().is_none();
                                 let msg_len = self.ai.messages.len();
                                 for idx in 0..msg_len {
                                     let is_last = idx + 1 == msg_len;
@@ -3795,9 +3861,17 @@ impl SheetApp {
                                             });
                                             let can_retry = is_last && last_can_retry;
                                             let usteps = self.ai.messages[idx].undo_ids.len();
-                                            let can_undo =
-                                                usteps > 0 && !self.ai.busy && is_last;
-                                            let has_prior_edits = usteps > 0 && !is_last;
+                                            let group_undoable = usteps > 0
+                                                && self.ai.bound_doc_uid == Some(self.doc_uid)
+                                                && self
+                                                    .undo
+                                                    .can_group_undo(&self.ai.messages[idx].undo_ids);
+                                            let can_undo = usteps > 0
+                                                && !self.ai.busy
+                                                && (group_undoable
+                                                    || (last_edited_idx == Some(idx)
+                                                        && undo_stack_empty));
+                                            let has_prior_edits = usteps > 0 && !can_undo;
                                             let sig = {
                                                 use std::hash::{Hash, Hasher};
                                                 let msg = &self.ai.messages[idx];
@@ -4912,7 +4986,7 @@ impl SheetApp {
                                                             )
                                                             .clicked()
                                                         {
-                                                            undo_requested = true;
+                                                            undo_requested_idx = Some(idx);
                                                         } else if has_prior_edits {
                                                             ui.label(
                                                                 egui::RichText::new(
@@ -5189,8 +5263,8 @@ impl SheetApp {
         if let Some(path) = reveal_exported_file {
             reveal_file_in_explorer(&path);
         }
-        if undo_requested {
-            self.undo_last_ai_change();
+        if let Some(idx) = undo_requested_idx {
+            self.undo_ai_message(idx);
         }
         if jump_preview {
             if let Some(prev) = self.ai.pending_preview.clone() {
@@ -5205,8 +5279,8 @@ impl SheetApp {
                 }
             }
         }
-        if let Some(mode) = next_exec_mode {
-            self.set_ai_execution_mode(mode, ctx);
+        if let Some((mode, persist)) = next_exec_mode {
+            self.set_ai_execution_mode_with_persist(mode, persist, ctx);
         } else if let Some(approved) = tool_approval {
             self.answer_ai_confirmation(approved, ctx);
         }
@@ -5410,6 +5484,7 @@ fn render_turbo_confirm_banner(
     ui: &mut egui::Ui,
     pal: crate::theme::ThemePalette,
     id_salt: &str,
+    persisted_mode: AiExecutionMode,
 ) -> Option<bool> {
     let mut decision = None;
     let banner = egui::Frame::NONE
@@ -5438,9 +5513,10 @@ fn render_turbo_confirm_banner(
             });
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new(
-                        "开启后，删除行列、清空数据、去重、删除图表/透视表/批注及导出文件等高风险操作都将直接执行，不再逐项确认。\n该模式仅在本次会话生效，重启软件后会自动恢复为「自动」模式。",
-                    )
+                    egui::RichText::new(format!(
+                        "开启后，删除行列、清空数据、去重、批量覆盖、删除图表/透视表/批注及导出文件等高风险操作都将直接执行，不再逐项确认。\n该模式仅在本次会话生效，重启软件后会自动恢复为已保存的「{}」模式。",
+                        persisted_mode.label()
+                    ))
                     .size(11.0)
                     .color(pal.text),
                 )
@@ -5815,7 +5891,7 @@ fn format_byte_size_short(bytes: usize) -> String {
     }
 }
 
-fn reveal_file_in_explorer(path: &std::path::Path) {
+pub(crate) fn reveal_file_in_explorer(path: &std::path::Path) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -8095,5 +8171,255 @@ mod grouped_undo_tests {
         let ajoined = atexts.join("\n");
         assert!(ajoined.contains("启用原生工具调用"), "{ajoined}");
         assert!(ajoined.contains("兼容旧版流式网关"), "{ajoined}");
+    }
+
+    #[test]
+    fn ai_auto_mode_confirms_bulk_overwrites_and_allows_small_writes() {
+        let _env = crate::test_env::TestEnv::new("ai_auto_bulk_overwrite");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.ai.cfg.execution_mode = AiExecutionMode::Auto;
+
+        // Populate 55 existing non-blank cells in A1:A55
+        for r in 0..55u32 {
+            app.wb.sheet_mut(0).set(
+                r,
+                0,
+                Cell {
+                    value: Value::Number((r + 1) as f64),
+                    formula: None,
+                },
+            );
+        }
+
+        // 1) Small overwrite (5 cells) in Auto mode does NOT require confirmation
+        let small_edits: Vec<_> = (1..=5)
+            .map(|r| json!({"cell": format!("A{r}"), "value": r * 10}))
+            .collect();
+        let mut small_call = ToolCallSpec {
+            name: "set_cells".into(),
+            arguments: json!({"sheet": "Sheet1", "edits": small_edits}),
+        };
+        assert!(!app.ai_call_requires_confirmation_in_mode(&small_call, AiExecutionMode::Auto));
+        assert!(app.stage_ai_confirmation(&mut small_call).unwrap().is_none());
+
+        // 2) Bulk overwrite (>= 50 existing cells) via set_cells MUST confirm in Auto mode
+        let bulk_edits: Vec<_> = (1..=50)
+            .map(|r| json!({"cell": format!("A{r}"), "value": r * 100}))
+            .collect();
+        let mut bulk_call = ToolCallSpec {
+            name: "set_cells".into(),
+            arguments: json!({"sheet": "Sheet1", "edits": bulk_edits}),
+        };
+        assert!(app.ai_call_requires_confirmation_in_mode(&bulk_call, AiExecutionMode::Auto));
+        assert!(!app.ai_call_requires_confirmation_in_mode(&bulk_call, AiExecutionMode::Turbo));
+        let staged = app.stage_ai_confirmation(&mut bulk_call).unwrap();
+        assert!(
+            staged.as_deref().is_some_and(|s| s.contains("50 个单元格")),
+            "bulk overwrite in Auto should stage confirmation: {staged:?}"
+        );
+
+        // 3) Bulk overwrite via fill_formula_range over A1:A50 confirms in Auto; blank B1:B60 does not
+        let mut bulk_fill = ToolCallSpec {
+            name: "fill_formula_range".into(),
+            arguments: json!({"sheet": "Sheet1", "range": "A1:A50", "formula": "=1+1"}),
+        };
+        assert!(app.ai_call_requires_confirmation_in_mode(&bulk_fill, AiExecutionMode::Auto));
+        assert!(app.stage_ai_confirmation(&mut bulk_fill).unwrap().is_some());
+
+        let mut blank_fill = ToolCallSpec {
+            name: "fill_formula_range".into(),
+            arguments: json!({"sheet": "Sheet1", "range": "B1:B60", "formula": "=1+1"}),
+        };
+        assert!(!app.ai_call_requires_confirmation_in_mode(&blank_fill, AiExecutionMode::Auto));
+        assert!(app.stage_ai_confirmation(&mut blank_fill).unwrap().is_none());
+    }
+
+    #[test]
+    fn ai_turbo_save_settings_and_session_auto_preserve_saved_confirm_mode() {
+        fn find_text_center(
+            shapes: &[egui::epaint::Shape],
+            needle: &str,
+            out: &mut Option<egui::Pos2>,
+        ) {
+            for s in shapes {
+                match s {
+                    egui::epaint::Shape::Text(ts) => {
+                        if ts.galley.job.text == needle && out.is_none() {
+                            *out = Some(ts.visual_bounding_rect().center());
+                        }
+                    }
+                    egui::epaint::Shape::Vec(inner) => find_text_center(inner, needle, out),
+                    _ => {}
+                }
+            }
+        }
+
+        let _env = crate::test_env::TestEnv::new("ai_turbo_session_persist_guard");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.ai.open = true;
+        app.ai.cfg.api_key = "test-api-key".into();
+        app.ai.cfg.execution_mode = AiExecutionMode::Confirm;
+        app.ai.persisted_exec_mode = AiExecutionMode::Confirm;
+        app.ai.cfg.try_save().unwrap();
+
+        // 1) Session-only "本次会话切至自动继续" switches active mode to Auto without overwriting Confirm on disk
+        app.set_ai_execution_mode_with_persist(AiExecutionMode::Auto, false, &ctx);
+        assert_eq!(app.ai.cfg.execution_mode, AiExecutionMode::Auto);
+        assert_eq!(app.ai.persisted_exec_mode, AiExecutionMode::Confirm);
+        assert_eq!(AiConfig::load().execution_mode, AiExecutionMode::Confirm);
+
+        // 2) Enable session-only Turbo, open Settings, edit model name, click 「保存设置」
+        //    -> saved disk preference must remain Confirm (NOT leak into Auto)!
+        app.set_ai_execution_mode(AiExecutionMode::Turbo, &ctx);
+        assert_eq!(app.ai.cfg.execution_mode, AiExecutionMode::Turbo);
+        app.ai.settings_open = true;
+        app.ai.draft_cfg = app.ai.cfg.clone();
+        app.ai.draft_cfg.model = "custom-model-v2".into();
+        app.ai.draft_mode_explicitly_set = false;
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = None;
+        for _ in 0..3 {
+            out = Some(ctx.run(raw.clone(), |ctx| app.draw_ai_panel(ctx)));
+        }
+        let mut save_pos = None;
+        for cs in &out.unwrap().shapes {
+            find_text_center(std::slice::from_ref(&cs.shape), "保存设置", &mut save_pos);
+        }
+        let save_pos = save_pos.expect("保存设置 button should render");
+        for pressed in [true, false] {
+            let mut click = raw.clone();
+            click.events = vec![
+                egui::Event::PointerMoved(save_pos),
+                egui::Event::PointerButton {
+                    pos: save_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            let _ = ctx.run(click, |ctx| app.draw_ai_panel(ctx));
+        }
+
+        assert_eq!(app.ai.cfg.model, "custom-model-v2");
+        assert_eq!(app.ai.cfg.execution_mode, AiExecutionMode::Turbo);
+        let on_disk = AiConfig::load();
+        assert_eq!(on_disk.model, "custom-model-v2");
+        assert_eq!(
+            on_disk.execution_mode,
+            AiExecutionMode::Confirm,
+            "saving Settings while in session-only Turbo must NOT upgrade Confirm -> Auto on disk"
+        );
+
+        // 3) Explicit persisted Auto after session-only Auto MUST flush `auto` to `ai.ini`
+        app.set_ai_execution_mode_with_persist(AiExecutionMode::Auto, false, &ctx);
+        assert_eq!(AiConfig::load().execution_mode, AiExecutionMode::Confirm);
+        app.set_ai_execution_mode(AiExecutionMode::Auto, &ctx);
+        assert_eq!(app.ai.persisted_exec_mode, AiExecutionMode::Auto);
+        assert_eq!(
+            AiConfig::load().execution_mode,
+            AiExecutionMode::Auto,
+            "explicitly choosing persistent Auto after session-only Auto must save to ai.ini"
+        );
+    }
+
+    #[test]
+    fn ai_multi_turn_undo_works_after_readonly_qa_and_on_non_overlapping_earlier_turn() {
+        fn collect_texts(shapes: &[egui::epaint::Shape], out: &mut Vec<String>) {
+            for s in shapes {
+                match s {
+                    egui::epaint::Shape::Text(ts) => out.push(ts.galley.job.text.clone()),
+                    egui::epaint::Shape::Vec(inner) => collect_texts(inner, out),
+                    _ => {}
+                }
+            }
+        }
+
+        let _env = crate::test_env::TestEnv::new("ai_multi_turn_undo");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.ai.open = true;
+        app.ai.bound_doc_uid = Some(app.doc_uid);
+
+        // Turn 1: AI edits A1 = 100
+        app.ai.messages.push(AiMessage {
+            role: AiRole::Assistant,
+            content: "第一轮修改 A1".into(),
+            reasoning: String::new(),
+            reasoning_open: false,
+            tool_logs: Vec::new(),
+            error: None,
+            undo_ids: Vec::new(),
+            exported_files: Vec::new(),
+        });
+        let tc1 = ToolCallSpec {
+            name: "set_cells".into(),
+            arguments: json!({"sheet": "Sheet1", "edits": [{"cell": "A1", "value": 100}]}),
+        };
+        app.apply_ai_write_tool_for_test(&tc1, false).unwrap();
+
+        // Turn 2: AI edits B1 = 200 (non-overlapping)
+        app.ai.messages.push(AiMessage {
+            role: AiRole::Assistant,
+            content: "第二轮修改 B1".into(),
+            reasoning: String::new(),
+            reasoning_open: false,
+            tool_logs: Vec::new(),
+            error: None,
+            undo_ids: Vec::new(),
+            exported_files: Vec::new(),
+        });
+        let tc2 = ToolCallSpec {
+            name: "set_cells".into(),
+            arguments: json!({"sheet": "Sheet1", "edits": [{"cell": "B1", "value": 200}]}),
+        };
+        app.apply_ai_write_tool_for_test(&tc2, false).unwrap();
+
+        // Turn 3: Follow-up read-only Q&A (no edits, shifts `is_last`)
+        app.ai.messages.push(AiMessage {
+            role: AiRole::Assistant,
+            content: "这是只读解释，没有改表。".into(),
+            reasoning: String::new(),
+            reasoning_open: false,
+            tool_logs: Vec::new(),
+            error: None,
+            undo_ids: Vec::new(),
+            exported_files: Vec::new(),
+        });
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run(raw, |ctx| app.draw_ai_panel(ctx));
+        let mut texts = Vec::new();
+        for cs in &out.shapes {
+            collect_texts(std::slice::from_ref(&cs.shape), &mut texts);
+        }
+        let undo_btn_count = texts.iter().filter(|t| t.as_str() == "撤销本轮表格编辑").count();
+        assert_eq!(
+            undo_btn_count, 2,
+            "both Turn 1 and Turn 2 should offer one-click undo even after a read-only Q&A turn"
+        );
+
+        // Selectively undo Turn 1 (msg index 0) -> A1 reverts while B1 stays 200
+        app.undo_ai_message(0);
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+        assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(200.0));
+
+        // `undo_last_ai_change` finds the latest edited turn (Turn 2, despite Turn 3 being last)
+        app.undo_last_ai_change();
+        assert_eq!(app.wb.sheet(0).value(0, 1), Value::Empty);
     }
 }

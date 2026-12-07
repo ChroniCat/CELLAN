@@ -220,6 +220,7 @@ pub fn shortcut_for_action(action: &str) -> Option<String> {
         "ShowFormulas" => "Ctrl+`",
         "CalculateNow" => "F9",
         "CalculateSheet" => "Shift+F9",
+        "Spelling" => "F7",
         "GroupSelection" | "PivotGroupSelection" => "Shift+Alt+→",
         "UngroupSelection" | "PivotUngroup" => "Shift+Alt+←",
         _ => return None,

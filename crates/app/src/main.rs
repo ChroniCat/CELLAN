@@ -2743,7 +2743,6 @@ impl SheetApp {
             dialogs: DialogsState {
                 format: FormatDialogState {
                     fmt_dlg: false,
-                    fmt_pending: false,
                     fmt_merge_pending: None,
                     fmt_state: FmtState::default(),
                     fmt_orig: FmtState::default(),
@@ -2910,7 +2909,12 @@ impl SheetApp {
                     pic_crop_dlg: None,
                     macro_win: None,
                     macro_run_dlg: None,
+                    macro_result_dlg: None,
                     about_open: false,
+                    about_rollback_checked: false,
+                    about_rollback_backup: None,
+                    about_rollback_confirm: false,
+                    about_rollback_error: None,
                     help_open: false,
                     profile_open: false,
                     profile_draft: String::new(),
@@ -6036,6 +6040,11 @@ impl SheetApp {
         cell_edit_ops::open_format_dialog(self);
     }
 
+    /// 打开单元格格式对话框并切到指定页签（0=数字，1=对齐，2=字体，3=边框，4=填充，5=保护）
+    pub(crate) fn open_format_dialog_on_tab(&mut self, tab: u8) {
+        cell_edit_ops::open_format_dialog_on_tab(self, tab);
+    }
+
     /// 打开单元格格式对话框并直接切到指定的数字分类（如 `2`=货币、`3`=会计专用）。
     pub(crate) fn open_format_dialog_on_cat(&mut self, cat: u8) {
         cell_edit_ops::open_format_dialog_on_cat(self, cat);
@@ -7228,6 +7237,10 @@ impl SheetApp {
             }
             PreModalAction::RecalcAll => {
                 self.recalc_all_async();
+                return;
+            }
+            PreModalAction::OpenProof => {
+                self.open_proof();
                 return;
             }
             PreModalAction::OpenNoteEditor => {
@@ -8948,7 +8961,34 @@ impl SheetApp {
     }
 
     fn about_window(&mut self, ctx: &egui::Context) {
-        small_dialogs::workspace_info::about_window(ctx, &mut self.dialogs.collab_chart_app.about_open);
+        if !self.dialogs.collab_chart_app.about_open {
+            self.dialogs.collab_chart_app.about_rollback_checked = false;
+            self.dialogs.collab_chart_app.about_rollback_confirm = false;
+            self.dialogs.collab_chart_app.about_rollback_error = None;
+            return;
+        }
+        if !self.dialogs.collab_chart_app.about_rollback_checked {
+            self.dialogs.collab_chart_app.about_rollback_checked = true;
+            self.dialogs.collab_chart_app.about_rollback_backup = update::inspect_rollback_backup();
+        }
+        let can_restart = doc_io::tabs::can_manual_restart_after_update(self);
+        let backup = self.dialogs.collab_chart_app.about_rollback_backup.clone();
+        let trigger_rollback = small_dialogs::workspace_info::about_window_with_rollback(
+            ctx,
+            &mut self.dialogs.collab_chart_app.about_open,
+            Some(small_dialogs::workspace_info::AboutRollbackState {
+                backup: backup.as_ref(),
+                can_restart,
+                confirm_open: &mut self.dialogs.collab_chart_app.about_rollback_confirm,
+                error: &mut self.dialogs.collab_chart_app.about_rollback_error,
+            }),
+        );
+        if trigger_rollback {
+            if let Err(err) = doc_io::tabs::rollback_to_prev_now(self, ctx) {
+                self.dialogs.collab_chart_app.about_rollback_error = Some(err.clone());
+                self.status = err;
+            }
+        }
     }
 
     /// 使用帮助与快捷键指南窗口（独立于「关于」对话框）
@@ -10762,10 +10802,15 @@ impl SheetApp {
     /// 用本机 Excel 跑宏。
     ///
     /// 我们不做 VBA 解释器（那是一个编译器的工程量），但用户的宏本来就在 Excel 里
-    /// 能跑：这里把文件交给本机 Excel 的 COM 接口执行，跑完把结果存回同一个文件。
+    /// 能跑：这里把已保存文件复制到隔离临时副本交给本机 Excel 的 COM 接口执行，
+    /// 跑完保留副本并提示用户可在新标签页打开结果副本（原文件不改动）。
     fn run_macro_via_excel(&mut self, macro_name: &str) {
         if self.app.macro_run_rx.is_some() {
             self.status = "上一个宏仍在后台执行中，请稍候…".into();
+            return;
+        }
+        if self.wb.dirty {
+            self.status = "当前有未保存修改，请先保存后再用 Excel 运行宏，以免在旧磁盘版本上执行".into();
             return;
         }
         let Some(path) = self.wb.path.clone() else {
@@ -10802,7 +10847,7 @@ impl SheetApp {
         self.app.macro_run_rx = Some(rx);
         self.status = format!("正在后台隔离副本中执行宏 {macro_trimmed}（最长等待 60 秒）…");
         std::thread::spawn(move || {
-            let msg = match hidden_console_cmd("powershell")
+            let result: Result<(String, PathBuf), String> = match hidden_console_cmd("powershell")
                 .args(["-NoProfile", "-NonInteractive", "-InputFormat", "None", "-Command", &ps])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
@@ -10826,17 +10871,20 @@ impl SheetApp {
                         }
                     };
                     if timed_out {
-                        format!(
+                        Err(format!(
                             "宏 {macro_trimmed} 执行超过 60 秒已强制中止（原文件未改动，隔离副本位于 {}）",
                             copy.display()
-                        )
+                        ))
                     } else if let Ok(out) = child.wait_with_output() {
                         let text = String::from_utf8_lossy(&out.stdout).to_string();
                         if text.contains("OK") {
-                            format!(
-                                "宏 {macro_trimmed} 已在隔离副本上执行完毕，原文件未改动：{}",
-                                copy.display()
-                            )
+                            Ok((
+                                format!(
+                                    "宏 {macro_trimmed} 已在隔离副本上执行完毕，原文件未改动：{}",
+                                    copy.display()
+                                ),
+                                copy,
+                            ))
                         } else {
                             let err = String::from_utf8_lossy(&out.stderr).to_string();
                             let low = err.to_lowercase();
@@ -10845,28 +10893,42 @@ impl SheetApp {
                                 || err.contains("无法创建")
                                 || err.contains("ActiveX");
                             if no_excel {
-                                "本机未安装 Microsoft Excel，无法直接运行宏（可导出宏代码至安装 Excel 的设备上执行）".into()
+                                Err("本机未安装 Microsoft Excel，无法直接运行宏（可导出宏代码至安装 Excel 的设备上执行）".into())
                             } else {
-                                format!("宏执行失败：{}", err.lines().next().unwrap_or("未知错误"))
+                                Err(format!("宏执行失败：{}", err.lines().next().unwrap_or("未知错误")))
                             }
                         }
                     } else {
-                        "读取宏执行输出失败".into()
+                        Err("读取宏执行输出失败".into())
                     }
                 }
-                Err(e) => format!("无法启动 PowerShell：{e}"),
+                Err(e) => Err(format!("无法启动 PowerShell：{e}")),
             };
-            let _ = tx.send(msg);
+            let _ = tx.send(result);
         });
     }
 
     /// 运行宏的输入框
     fn macro_run_dialog(&mut self, ctx: &egui::Context) {
-        if let Some(name) = small_dialogs::what_if_formula::macro_run_dialog(
+        if let Some(name) = small_dialogs::what_if_formula::macro_run_dialog_with_dirty(
             ctx,
             &mut self.dialogs.collab_chart_app.macro_run_dlg,
+            self.wb.dirty,
         ) {
             self.run_macro_via_excel(&name);
+        }
+        if let Some(action) = small_dialogs::what_if_formula::macro_result_dialog(
+            ctx,
+            &mut self.dialogs.collab_chart_app.macro_result_dlg,
+        ) {
+            match action {
+                small_dialogs::what_if_formula::MacroResultAction::OpenInNewTab(path) => {
+                    self.open_in_new_tab(path);
+                }
+                small_dialogs::what_if_formula::MacroResultAction::RevealFile(path) => {
+                    ai_agent::reveal_file_in_explorer(&path);
+                }
+            }
         }
     }
 
@@ -12739,6 +12801,7 @@ impl SheetApp {
             || self.dialogs.data.csv_export_dlg.is_some()
             || self.dialogs.collab_chart_app.pic_crop_dlg.is_some()
             || self.dialogs.collab_chart_app.macro_run_dlg.is_some()
+            || self.dialogs.collab_chart_app.macro_result_dlg.is_some()
             || self.dialogs.collab_chart_app.macro_win.is_some()
             || self.dialogs.cell_sheet.rename_sheet.is_some()
             || self.dialogs.cell_sheet.fill_series_dlg.is_some()
@@ -12882,7 +12945,8 @@ impl SheetApp {
             | ((self.editor.merge_pending.is_some() as u64) << 53)
             | ((self.dialogs.collab_chart_app.delete_sheet_confirm.is_some() as u64) << 54)
             | ((self.dialogs.collab_chart_app.name_onboarding.is_some() as u64) << 55)
-            | ((self.app.status_history_open as u64) << 56);
+            | ((self.app.status_history_open as u64) << 56)
+            | ((self.dialogs.collab_chart_app.macro_result_dlg.is_some() as u64) << 57);
         mix(bits2);
         mix(self.find.tab as u64);
         mix(self.app.backstage_page as u64);
@@ -15132,6 +15196,7 @@ impl doc_io::DocIoHost for SheetApp {
                 xlink_bg_rx: &mut self.app.xlink_bg_rx,
                 xlinks_trusted_docs: &mut self.app.xlinks_trusted_docs,
                 macro_run_rx: &mut self.app.macro_run_rx,
+                macro_result_dlg: &mut self.dialogs.collab_chart_app.macro_result_dlg,
                 has_csv_job: self.app.csv_job.is_some(),
             },
         )
@@ -15590,6 +15655,8 @@ fn main() -> eframe::Result<()> {
     let mut serve_updates_dir: Option<PathBuf> = None;
     let mut serve_updates_port: u16 = update::DEFAULT_UPDATE_PORT;
     let mut after_update_pid: Option<u32> = None;
+    let mut no_promote_prev = false;
+    let mut do_rollback = false;
     let mut i = 0usize;
     while i < raw_args.len() {
         let a = &raw_args[i];
@@ -15614,6 +15681,10 @@ fn main() -> eframe::Result<()> {
             }
         } else if let Some(pid_s) = a.strip_prefix("--after-update=") {
             after_update_pid = pid_s.trim().parse::<u32>().ok();
+        } else if a == "--no-promote-prev" {
+            no_promote_prev = true;
+        } else if a == "--rollback" {
+            do_rollback = true;
         } else if !a.starts_with("--") {
             let p = single_instance::normalize_forward_path(PathBuf::from(a));
             if !initial_paths.iter().any(|existing| single_instance::same_file_path(existing, &p)) {
@@ -15622,12 +15693,30 @@ fn main() -> eframe::Result<()> {
         }
         i += 1;
     }
+    if do_rollback {
+        match update::rollback_in_place() {
+            Ok(manifest) => {
+                println!("已回滚至 {} v{}，正在重启…", update::APP_NAME, manifest.version);
+                if let Err(e) = update::spawn_restarted_after_rollback(
+                    initial_paths.first().map(|p| p.as_path()),
+                ) {
+                    eprintln!("自动重启回滚后的版本失败：{e}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("回滚失败：{e}");
+                std::process::exit(1);
+            }
+        }
+    }
     if let Some(dir) = serve_updates_dir {
         let _ = update::serve_updates_blocking(&dir, serve_updates_port);
         return Ok(());
     }
     if after_update_pid.is_some() {
-        update::wait_for_old_process_and_cleanup(after_update_pid);
+        update::wait_for_old_process_and_cleanup_opts(after_update_pid, !no_promote_prev);
     }
     // 命令行注册关联：打包脚本/安装器可以直接调用
     if std::env::args().any(|a| a == "--register-assoc") {

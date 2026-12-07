@@ -477,11 +477,6 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
         used += w;
         i += 1;
     }
-    // 原 group_l 的语义：点分组右下角斜箭头 → 打开单元格格式
-    if app.dialogs.format.fmt_pending {
-        app.dialogs.format.fmt_pending = false;
-        app.open_format_dialog();
-    }
     popup(app, ui);
 }
 
@@ -492,7 +487,10 @@ fn group(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, g: &Grou
     } else {
         match &g.launcher {
             Some(l) => {
-                let hit = ui_kit::group_l(ui, &g.label, &g.id, |ui| nodes_auto(app, ui, rc, &g.children));
+                let tip = l.screentip.as_deref().unwrap_or("");
+                let hit = ui_kit::group_l_tip(ui, &g.label, &g.id, tip, |ui| {
+                    nodes_auto(app, ui, rc, &g.children)
+                });
                 if hit {
                     let action = l.action().to_string();
                     app.ribbon_action(&action, ui.ctx());
@@ -859,7 +857,8 @@ fn group_compact(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, 
     match &g.launcher {
         Some(l) => {
             // 紧凑组也要保留右下角的对话框启动器，否则“格式单元格”会丢。
-            let hit = ui_kit::group_l(ui, &g.label, &g.id, |ui| body(app, ui));
+            let tip = l.screentip.as_deref().unwrap_or("");
+            let hit = ui_kit::group_l_tip(ui, &g.label, &g.id, tip, |ui| body(app, ui));
             if hit {
                 let action = l.action().to_string();
                 app.ribbon_action(&action, ui.ctx());

@@ -1540,18 +1540,29 @@ pub(crate) fn draw_link_dialog(ctx: &egui::Context, text: &mut String) -> LinkDi
     }
 }
 
-/// 运行宏的输入框：若点击「运行」返回 `Some(macro_name)`。
+/// 运行宏的输入框：若点击「运行」返回 `Some(macro_name)`（向后兼容无脏状态检查的调用/测试）。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn macro_run_dialog(
     ctx: &egui::Context,
     macro_run_dlg: &mut Option<String>,
 ) -> Option<String> {
+    macro_run_dialog_with_dirty(ctx, macro_run_dlg, false)
+}
+
+/// 运行宏的输入框：当工作簿存在未保存修改（`has_unsaved == true`）时给出明确提醒并拦截运行，
+/// 避免本机 Excel 仅针对磁盘旧版本执行宏。
+pub(crate) fn macro_run_dialog_with_dirty(
+    ctx: &egui::Context,
+    macro_run_dlg: &mut Option<String>,
+    has_unsaved: bool,
+) -> Option<String> {
     let mut text = macro_run_dlg.take()?;
     let mut open = true;
     let mut apply = false;
-    ui_kit::window(ctx, "用本机 Excel 执行宏", 380.0)
+    ui_kit::window(ctx, "用本机 Excel 执行宏", 400.0)
         .collapsible(false)
         .resizable(false)
-        .default_width(360.0)
+        .default_width(380.0)
         .open(&mut open)
         .show(ctx, |ui| {
             let pal = theme::palette();
@@ -1564,11 +1575,21 @@ pub(crate) fn macro_run_dialog(
             );
             ui.label(
                 egui::RichText::new(
-                    "本应用不内置宏引擎，只把宏名转交本机 Excel 在隔离副本中后台执行（60 秒超时保护）。",
+                    "本应用不内置宏引擎，只把宏名转交本机 Excel 在隔离副本中后台执行（60 秒超时保护），执行完成后可在新标签页打开结果副本查看。",
                 )
                 .size(11.0)
                 .weak(),
             );
+            if has_unsaved {
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "当前有未保存修改，请先按 Ctrl+S 保存后再用 Excel 运行宏，以免在旧磁盘版本上执行。",
+                    )
+                    .size(11.5)
+                    .color(pal.err_fg),
+                );
+            }
             ui.label("填宏名，例如 Module1.MyMacro");
             let edit_resp = ui.add(
                 egui::TextEdit::singleline(&mut text)
@@ -1576,8 +1597,12 @@ pub(crate) fn macro_run_dialog(
                     .hint_text("Module1.MyMacro"),
             );
             ui_kit::autofocus(ui, &edit_resp);
-            let (ok_clicked, cancel_clicked) =
-                ui_kit::footer_ok_cancel(ui, "运行", !text.trim().is_empty(), "取消");
+            let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
+                ui,
+                "运行",
+                !has_unsaved && !text.trim().is_empty(),
+                "取消",
+            );
             if ok_clicked {
                 apply = true;
             }
@@ -1592,6 +1617,67 @@ pub(crate) fn macro_run_dialog(
         *macro_run_dlg = Some(text);
     }
     None
+}
+
+/// 宏执行完成后的结果副本交互动作。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MacroResultAction {
+    OpenInNewTab(std::path::PathBuf),
+    RevealFile(std::path::PathBuf),
+}
+
+/// 宏在隔离副本执行完成后的非破坏性结果弹窗：支持在新标签页直接查看结果副本或在资源管理器定位。
+pub(crate) fn macro_result_dialog(
+    ctx: &egui::Context,
+    macro_result_dlg: &mut Option<(String, std::path::PathBuf)>,
+) -> Option<MacroResultAction> {
+    let Some((msg, path)) = macro_result_dlg.take() else {
+        return None;
+    };
+    let mut open = true;
+    let mut action = None;
+    ui_kit::window(ctx, "宏执行结果（隔离副本）", 440.0)
+        .collapsible(false)
+        .resizable(false)
+        .open(&mut open)
+        .show(ctx, |ui| {
+            let pal = theme::palette();
+            ui.label(egui::RichText::new(&msg).size(12.0).color(pal.text));
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(
+                    "说明：宏仅在隔离临时副本上运行，当前工作簿原文件未改动；如需查看或另存结果，可在新标签页打开该副本。",
+                )
+                .size(11.0)
+                .color(pal.text_weak),
+            );
+            ui.add_space(6.0);
+            let mut close_clicked = false;
+            ui_kit::footer_split(
+                ui,
+                |ui| {
+                    if ui_kit::primary_button(ui, "在新标签页打开结果副本").clicked() {
+                        action = Some(MacroResultAction::OpenInNewTab(path.clone()));
+                        open = false;
+                    }
+                    if ui_kit::secondary_button(ui, "定位副本文件").clicked() {
+                        action = Some(MacroResultAction::RevealFile(path.clone()));
+                    }
+                },
+                |ui| {
+                    if ui_kit::secondary_button(ui, "关闭").clicked() {
+                        close_clicked = true;
+                    }
+                },
+            );
+            if close_clicked {
+                open = false;
+            }
+        });
+    if open {
+        *macro_result_dlg = Some((msg, path));
+    }
+    action
 }
 
 /// 读宏代码并打开只读查看窗口。
@@ -1894,5 +1980,57 @@ mod tests {
             assert!(macro_run_dialog(ctx, &mut macro_run).is_none());
             macro_window(ctx, &mut macro_win, &mut status);
         });
+    }
+
+    #[test]
+    fn macro_run_dialog_warns_when_dirty_and_result_dialog_offers_actions() {
+        fn collect_texts(shapes: &[egui::epaint::Shape], out: &mut Vec<String>) {
+            for s in shapes {
+                match s {
+                    egui::epaint::Shape::Text(ts) => out.push(ts.galley.job.text.clone()),
+                    egui::epaint::Shape::Vec(inner) => collect_texts(inner, out),
+                    _ => {}
+                }
+            }
+        }
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024.0, 768.0),
+            )),
+            ..Default::default()
+        };
+        let mut macro_run = Some("Module1.Test".to_string());
+        let mut out = None;
+        for _ in 0..3 {
+            out = Some(ctx.run(raw.clone(), |ctx| {
+                assert!(macro_run_dialog_with_dirty(ctx, &mut macro_run, true).is_none());
+            }));
+        }
+        let mut texts = Vec::new();
+        for cs in &out.unwrap().shapes {
+            collect_texts(std::slice::from_ref(&cs.shape), &mut texts);
+        }
+        let joined = texts.join("\n");
+        assert!(joined.contains("当前有未保存修改"), "{joined}");
+
+        let mut res_dlg = Some((
+            "宏 Module1.Test 已在隔离副本上执行完毕".to_string(),
+            std::path::PathBuf::from("C:\\temp\\sc_macro_run_1.xlsm"),
+        ));
+        let mut out2 = None;
+        for _ in 0..3 {
+            out2 = Some(ctx.run(raw.clone(), |ctx| {
+                assert!(macro_result_dialog(ctx, &mut res_dlg).is_none());
+            }));
+        }
+        let mut texts2 = Vec::new();
+        for cs in &out2.unwrap().shapes {
+            collect_texts(std::slice::from_ref(&cs.shape), &mut texts2);
+        }
+        let joined2 = texts2.join("\n");
+        assert!(joined2.contains("在新标签页打开结果副本"), "{joined2}");
+        assert!(joined2.contains("定位副本文件"), "{joined2}");
     }
 }

@@ -915,13 +915,32 @@ pub(crate) fn name_onboarding_window(
     choice
 }
 
-/// 关于软件对话框。
+/// 关于软件对话框中的上一版本回滚交互状态。
+pub(crate) struct AboutRollbackState<'a> {
+    pub(crate) backup: Option<&'a update::SignedManifest>,
+    pub(crate) can_restart: bool,
+    pub(crate) confirm_open: &'a mut bool,
+    pub(crate) error: &'a mut Option<String>,
+}
+
+/// 关于软件对话框（向后兼容无回滚状态的调用/测试）。
 pub(crate) fn about_window(ctx: &egui::Context, about_open: &mut bool) {
+    let _ = about_window_with_rollback(ctx, about_open, None);
+}
+
+/// 关于软件对话框（支持展示已验签的上一版本备份与确认回滚按钮）。
+/// 返回 `true` 表示用户已确认触发回滚到上一版本。
+pub(crate) fn about_window_with_rollback(
+    ctx: &egui::Context,
+    about_open: &mut bool,
+    mut rollback: Option<AboutRollbackState<'_>>,
+) -> bool {
     if !*about_open {
-        return;
+        return false;
     }
     let mut open = true;
     let mut close = false;
+    let mut trigger_rollback = false;
     ui_kit::window(ctx, &format!("关于 {}", update::APP_NAME), 536.0)
         .open(&mut open)
         .show(ctx, |ui| {
@@ -1016,6 +1035,81 @@ pub(crate) fn about_window(ctx: &egui::Context, about_open: &mut bool) {
                 FontId::proportional(11.0),
                 pal.text_weak,
             );
+
+            if let Some(rb) = rollback.as_mut()
+                && let Some(prev) = rb.backup
+            {
+                ui.add_space(8.0);
+                egui::Frame::NONE
+                    .fill(pal.surface_subtle())
+                    .stroke(Stroke::new(1.0_f32, pal.card_border))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_width((ui.available_width() - 2.0).max(120.0));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "版本回滚备份：v{}（官方签名已校验）",
+                                    prev.version
+                                ))
+                                .size(12.0)
+                                .color(pal.text),
+                            );
+                            if !*rb.confirm_open {
+                                let btn_label = format!("回滚到上一版本 (v{})", prev.version);
+                                if ui_kit::secondary_button(ui, &btn_label)
+                                    .on_hover_text(
+                                        "若当前版本存在异常，可原子回滚至上一已签名版本并自动重启",
+                                    )
+                                    .clicked()
+                                {
+                                    *rb.confirm_open = true;
+                                    *rb.error = None;
+                                }
+                            }
+                        });
+                        if *rb.confirm_open {
+                            ui.add_space(4.0);
+                            if rb.can_restart {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "确认回滚到 {} v{} 并立即重启？",
+                                        update::APP_NAME,
+                                        prev.version
+                                    ))
+                                    .size(11.5)
+                                    .color(pal.warn_fg),
+                                );
+                            } else {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "当前存在未保存修改或进行中的任务，请先保存后再回滚。",
+                                    )
+                                    .size(11.5)
+                                    .color(pal.err_fg),
+                                );
+                            }
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.add_enabled_ui(rb.can_restart, |ui| {
+                                    if ui_kit::primary_button(ui, "确认回滚并重启").clicked() {
+                                        *rb.confirm_open = false;
+                                        trigger_rollback = true;
+                                    }
+                                });
+                                if ui_kit::secondary_button(ui, "取消").clicked() {
+                                    *rb.confirm_open = false;
+                                }
+                            });
+                        }
+                        if let Some(err) = rb.error.as_deref() {
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new(err).size(11.0).color(pal.err_fg));
+                        }
+                    });
+            }
 
             ui.add_space(8.0);
             let (sec_r, _) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::hover());
@@ -1138,7 +1232,12 @@ pub(crate) fn about_window(ctx: &egui::Context, about_open: &mut bool) {
         });
     if !open || close {
         *about_open = false;
+        if let Some(rb) = rollback {
+            *rb.confirm_open = false;
+            *rb.error = None;
+        }
     }
+    trigger_rollback
 }
 
 /// 使用帮助与快捷键指南窗口（独立于「关于」对话框）。
@@ -1846,5 +1945,187 @@ mod tests {
             ob_choice = name_onboarding_window(ctx, "Administrator@WORKPC", &mut ob_dlg);
         });
         assert_eq!(ob_choice, Some(NameOnboardingChoice::Cancel));
+    }
+
+    #[test]
+    fn about_window_with_rollback_displays_backup_and_confirm_flow() {
+        fn collect_texts(shapes: &[egui::epaint::Shape], out: &mut Vec<String>) {
+            for s in shapes {
+                match s {
+                    egui::epaint::Shape::Text(ts) => out.push(ts.galley.job.text.clone()),
+                    egui::epaint::Shape::Vec(inner) => collect_texts(inner, out),
+                    _ => {}
+                }
+            }
+        }
+        fn find_text_center(
+            shapes: &[egui::epaint::Shape],
+            needle: &str,
+            out: &mut Option<egui::Pos2>,
+        ) {
+            for s in shapes {
+                match s {
+                    egui::epaint::Shape::Text(ts) => {
+                        if ts.galley.job.text == needle && out.is_none() {
+                            *out = Some(ts.visual_bounding_rect().center());
+                        }
+                    }
+                    egui::epaint::Shape::Vec(inner) => find_text_center(inner, needle, out),
+                    _ => {}
+                }
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1024.0, 768.0))),
+            ..Default::default()
+        };
+        let prev = update::SignedManifest {
+            version: "1.99".into(),
+            exe: "CELLAN.exe".into(),
+            size: 1234,
+            sha256: "a".repeat(64),
+            sig: "b".repeat(128),
+            notes: "prev".into(),
+        };
+        let mut about_open = true;
+        let mut confirm_open = false;
+        let mut error = None;
+
+        let mut out = None;
+        for _ in 0..3 {
+            out = Some(ctx.run(raw.clone(), |ctx| {
+                let triggered = about_window_with_rollback(
+                    ctx,
+                    &mut about_open,
+                    Some(AboutRollbackState {
+                        backup: Some(&prev),
+                        can_restart: false,
+                        confirm_open: &mut confirm_open,
+                        error: &mut error,
+                    }),
+                );
+                assert!(!triggered);
+            }));
+        }
+        let mut texts = Vec::new();
+        let mut btn_pos = None;
+        for cs in &out.unwrap().shapes {
+            collect_texts(std::slice::from_ref(&cs.shape), &mut texts);
+            find_text_center(
+                std::slice::from_ref(&cs.shape),
+                "回滚到上一版本 (v1.99)",
+                &mut btn_pos,
+            );
+        }
+        let joined = texts.join("\n");
+        assert!(joined.contains("回滚到上一版本 (v1.99)"), "{joined}");
+        let btn_pos = btn_pos.expect("rollback button should render");
+
+        // Clicking opens inline confirmation; when `can_restart == false` warns about unsaved work
+        for pressed in [true, false] {
+            let mut click = raw.clone();
+            click.events = vec![
+                egui::Event::PointerMoved(btn_pos),
+                egui::Event::PointerButton {
+                    pos: btn_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            let _ = ctx.run(click, |ctx| {
+                let triggered = about_window_with_rollback(
+                    ctx,
+                    &mut about_open,
+                    Some(AboutRollbackState {
+                        backup: Some(&prev),
+                        can_restart: false,
+                        confirm_open: &mut confirm_open,
+                        error: &mut error,
+                    }),
+                );
+                assert!(!triggered);
+            });
+        }
+        assert!(confirm_open);
+
+        // Render with `can_restart == false` -> shows unsaved warning
+        let warn_out = ctx.run(raw.clone(), |ctx| {
+            let _ = about_window_with_rollback(
+                ctx,
+                &mut about_open,
+                Some(AboutRollbackState {
+                    backup: Some(&prev),
+                    can_restart: false,
+                    confirm_open: &mut confirm_open,
+                    error: &mut error,
+                }),
+            );
+        });
+        let mut warn_texts = Vec::new();
+        for cs in &warn_out.shapes {
+            collect_texts(std::slice::from_ref(&cs.shape), &mut warn_texts);
+        }
+        assert!(
+            warn_texts.join("\n").contains("当前存在未保存修改或进行中的任务"),
+            "{}",
+            warn_texts.join("\n")
+        );
+
+        // With `can_restart == true`, clicking 「确认回滚并重启」 returns true
+        let mut ok_out = None;
+        for _ in 0..2 {
+            ok_out = Some(ctx.run(raw.clone(), |ctx| {
+                let _ = about_window_with_rollback(
+                    ctx,
+                    &mut about_open,
+                    Some(AboutRollbackState {
+                        backup: Some(&prev),
+                        can_restart: true,
+                        confirm_open: &mut confirm_open,
+                        error: &mut error,
+                    }),
+                );
+            }));
+        }
+        let mut confirm_pos = None;
+        for cs in &ok_out.unwrap().shapes {
+            find_text_center(
+                std::slice::from_ref(&cs.shape),
+                "确认回滚并重启",
+                &mut confirm_pos,
+            );
+        }
+        let confirm_pos = confirm_pos.expect("confirm rollback button should render");
+        let mut triggered_any = false;
+        for pressed in [true, false] {
+            let mut click = raw.clone();
+            click.events = vec![
+                egui::Event::PointerMoved(confirm_pos),
+                egui::Event::PointerButton {
+                    pos: confirm_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            let _ = ctx.run(click, |ctx| {
+                if about_window_with_rollback(
+                    ctx,
+                    &mut about_open,
+                    Some(AboutRollbackState {
+                        backup: Some(&prev),
+                        can_restart: true,
+                        confirm_open: &mut confirm_open,
+                        error: &mut error,
+                    }),
+                ) {
+                    triggered_any = true;
+                }
+            });
+        }
+        assert!(triggered_any, "confirming rollback should trigger rollback action");
     }
 }
