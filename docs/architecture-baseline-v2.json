@@ -656,7 +656,7 @@
     "release_summary":  {
                             "verdict":  "GO_WITH_WARNINGS",
                             "detail":  "6 perf warning(s) above threshold (re-run 2-3x to verify disk/AV jitter)",
-                            "baseline_path":  "F:\\finance-native-sheets-ready\\.worktrees\\m4-gates-and-docs\\docs\\architecture-baseline-m0.json",
+                            "baseline_path":  "docs/architecture-baseline-m0.json",
                             "strict_ratchet":  true,
                             "structural_regressions":  0,
                             "perf_warnings":  6,

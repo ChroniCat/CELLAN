@@ -4,7 +4,7 @@ r"""Master Orchestrator for CELLAN 3-Way Formula Differential Testing Suite.
 Chains all 5 pipelines and produces a unified dashboard (`summary.json` + `REPORT.md`):
   (a) baseline : 17,579 frozen baseline (`04_CELLAN_formula_diagnostics_6c645ee.xlsx`)
                  -> CELLAN recalc -> `compare_recalculated.py` vs Excel & WPS + 14,737 core gate
-  (b) corpus   : `D:\CELLAN-acceptance` 6 real workbooks cache-vs-recalc scan
+  (b) corpus   : `--acceptance-dir` real workbooks (`.xlsx`/`.xls`/`.xlsm`) cache-vs-recalc scan
                  + live Excel/WPS COM re-verification of flagged internal diff cells
   (c) matrix   : 10,000+ full-function boundary matrix (all 500 functions) 3-Way diff
   (d) fuzz     : 2,000+ grammar AST fuzzer 3-Way diff + automatic AST shrinking
@@ -41,15 +41,21 @@ from schema import (
 
 DEFAULT_ACCEPTANCE_DIR = Path(r"D:\CELLAN-acceptance")
 DEFAULT_BASELINE_SUBDIR = "CELLAN_formula_baseline_Excel2021_20326_UTF8_r1"
-CORPUS_WORKBOOKS = [
-    "01_formula_engine.xlsx",
-    "02_rendering_layout.xlsx",
-    "03_data_pivots.xlsx",
-    "汇总附表.xls",
-    "绩效大表-5月(1).xlsx",
-    "货柜跟踪表.xls",
-]
+CORPUS_WORKBOOK_EXTS = {".xlsx", ".xls", ".xlsm"}
 _EXT_LINK_RE = re.compile(r"\[\d+\]")
+
+
+def discover_corpus_workbooks(acceptance_dir: Path, explicit_files: Optional[List[str]] = None) -> List[str]:
+    if explicit_files:
+        return [x.strip() for x in explicit_files if x.strip()]
+    if not acceptance_dir.exists():
+        return []
+    found = [
+        p.name
+        for p in sorted(acceptance_dir.iterdir(), key=lambda item: item.name.lower())
+        if p.is_file() and not p.name.startswith("~$") and p.suffix.lower() in CORPUS_WORKBOOK_EXTS
+    ]
+    return found
 
 
 def run_cmd(cmd: List[str], *, cwd: Optional[Path] = None, env: Optional[Dict[str, str]] = None, label: str = "") -> subprocess.CompletedProcess:
@@ -257,7 +263,7 @@ def run_pipeline_a_baseline(
 
 
 # ---------------------------------------------------------------------------
-# Pipeline (b): 6 Real Acceptance Workbooks Cache-vs-Recalc + Live COM Verify
+# Pipeline (b): Acceptance Corpus Workbooks Cache-vs-Recalc + Live COM Verify
 # ---------------------------------------------------------------------------
 def run_pipeline_b_corpus(
     formula_diff_exe: Path,
@@ -266,6 +272,7 @@ def run_pipeline_b_corpus(
     work_dir: Path,
     engine: str,
     verify_limit_per_book: int = 80,
+    corpus_files: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     out = work_dir / "corpus"
     out.mkdir(parents=True, exist_ok=True)
@@ -273,8 +280,9 @@ def run_pipeline_b_corpus(
 
     book_reports: List[Dict[str, Any]] = []
     totals = collections.Counter()
+    workbooks = discover_corpus_workbooks(acceptance_dir, corpus_files)
 
-    for idx, wb_name in enumerate(CORPUS_WORKBOOKS, start=1):
+    for idx, wb_name in enumerate(workbooks, start=1):
         wb_path = acceptance_dir / wb_name
         if not wb_path.exists():
             book_reports.append({"workbook": wb_name, "status": "missing"})
@@ -652,8 +660,9 @@ def write_master_report(work_dir: Path, dashboard: Dict[str, Any]) -> None:
 
     p_b = dashboard["pipelines"].get("b_corpus")
     if p_b and p_b.get("status") == "ok":
+        wb_count = p_b.get("workbooks_scanned", len(p_b.get("workbooks") or []))
         lines.append(
-            f"| **(b) Real Corpus (6 Workbooks)** | {p_b['total_formula_cells']:,} formula cells | "
+            f"| **(b) Real Corpus ({wb_count} Workbooks)** | {p_b['total_formula_cells']:,} formula cells | "
             f"Internal diffs=`{p_b['total_internal_diffs']}`, Ext-link diffs=`{p_b['total_external_link_diffs']}`, "
             f"COM verified=`{p_b['total_com_verified']}`, Confirmed CELLAN_BUG=`{p_b['total_com_confirmed_cellan_bugs']}` |"
         )
@@ -737,6 +746,7 @@ def main() -> None:
     p.add_argument("--seed", type=int, default=20261206)
     p.add_argument("--max-shrink", type=int, default=15)
     p.add_argument("--corpus-verify-limit", type=int, default=60)
+    p.add_argument("--corpus-files", type=str, default="", help="Optional comma-separated workbook filenames under --acceptance-dir")
     args = p.parse_args()
 
     repo_root = args.repo_root.resolve()
@@ -758,8 +768,9 @@ def main() -> None:
     if "a" in selected:
         pipelines_out["a_baseline"] = run_pipeline_a_baseline(exe, args.acceptance_dir, work_dir)
     if "b" in selected:
+        explicit_corpus = [x.strip() for x in args.corpus_files.split(",") if x.strip()] or None
         pipelines_out["b_corpus"] = run_pipeline_b_corpus(
-            exe, scripts_dir, args.acceptance_dir, work_dir, args.engine, args.corpus_verify_limit
+            exe, scripts_dir, args.acceptance_dir, work_dir, args.engine, args.corpus_verify_limit, explicit_corpus
         )
     if "c" in selected:
         pipelines_out["c_matrix"] = run_pipeline_c_matrix(repo_root, scripts_dir, exe, work_dir, args.engine)
