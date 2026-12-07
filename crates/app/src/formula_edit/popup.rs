@@ -9,6 +9,12 @@ const MAX_VISIBLE_ROWS: usize = 7;
 const FOOTER_H: f32 = 24.0;
 const POPUP_GAP: f32 = 4.0;
 const SCREEN_PAD: f32 = 6.0;
+const GRIP_W: f32 = 6.0;
+const GRIP_GAP: f32 = 4.0;
+const CLOSE_BTN_SZ: f32 = 18.0;
+const CLOSE_BTN_GAP: f32 = 4.0;
+const CLOSE_RESERVE: f32 = CLOSE_BTN_SZ + CLOSE_BTN_GAP;
+const DRAG_THRESHOLD_PX: f32 = 4.0;
 
 /// Result of rendering the formula autocomplete & parameter-hint popup.
 #[derive(Clone, Debug)]
@@ -19,9 +25,13 @@ pub(crate) struct FormulaHelpAction {
     pub hovered: Option<usize>,
     /// Parameter index clicked in the signature tooltip (0-based, for selecting that arg span).
     pub clicked_arg: Option<usize>,
+    /// True if the user clicked the close (`×`) button to hide the popup for this edit.
+    pub closed: bool,
+    /// Updated top-left screen position when the user drags the popup.
+    pub moved_pos: Option<Pos2>,
     /// Screen rect occupied by the popup card (`Rect::NOTHING` when not drawn).
     pub rect: Rect,
-    /// True if the pointer interacted with (clicked, pressed, or scrolled) the popup this frame.
+    /// True if the pointer interacted with (clicked, pressed, dragged, or scrolled) the popup this frame.
     pub interacted: bool,
 }
 
@@ -31,10 +41,20 @@ impl Default for FormulaHelpAction {
             picked: None,
             hovered: None,
             clicked_arg: None,
+            closed: false,
+            moved_pos: None,
             rect: Rect::NOTHING,
             interacted: false,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DragSession {
+    grab_offset: Vec2,
+    press_origin: Pos2,
+    active: bool,
+    last_pass: u64,
 }
 
 fn rect_cache_id() -> egui::Id {
@@ -43,6 +63,14 @@ fn rect_cache_id() -> egui::Id {
 
 fn pick_guard_cache_id() -> egui::Id {
     egui::Id::new("formula_help_pick_guard")
+}
+
+fn drag_cache_id() -> egui::Id {
+    egui::Id::new("formula_help_drag_state")
+}
+
+fn same_pass_guard_id() -> egui::Id {
+    egui::Id::new("formula_help_same_pass_guard")
 }
 
 fn sel_cache_id() -> egui::Id {
@@ -66,11 +94,19 @@ fn record_formula_help_pick_guard(ctx: &egui::Context, pos: Pos2) {
     ctx.data_mut(|d| d.insert_temp(pick_guard_cache_id(), Some((pos, now))));
 }
 
-/// Clears the cached formula-help popup rect (call when popup hides or editing ends).
+fn record_same_pass_guard(ctx: &egui::Context, rect: Rect) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(same_pass_guard_id(), Some((pass, rect))));
+}
+
+/// Clears the cached formula-help popup rect & drag state (call when popup hides or editing ends).
 /// Intentionally preserves the short post-pick double-click guard so a 2nd click on the same
 /// spot (~100–450ms after picking a lower row or 0-arg function) does not fall through to the grid.
 pub(crate) fn clear_formula_help_rect(ctx: &egui::Context) {
-    ctx.data_mut(|d| d.insert_temp(rect_cache_id(), None::<(u64, Rect)>));
+    ctx.data_mut(|d| {
+        d.insert_temp(rect_cache_id(), None::<(u64, Rect)>);
+        d.insert_temp(drag_cache_id(), None::<DragSession>);
+    });
 }
 
 /// Explicitly clears the short post-pick double-click grace guard (e.g. on commit or cancel).
@@ -79,15 +115,31 @@ pub(crate) fn clear_formula_help_pick_guard(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(pick_guard_cache_id(), None::<(Pos2, f64)>));
 }
 
-/// Returns true if `pos` falls inside the active formula-help popup rect OR inside the brief
-/// post-pick double-click grace radius (<= 12px within 0.45s of picking a suggestion).
+/// Returns true if `pos` falls inside the active formula-help popup rect, an active popup drag,
+/// the current-pass close/release guard, or inside the brief post-pick double-click grace radius
+/// (<= 12px within 0.45s of picking a suggestion).
 /// Accepts rects recorded in the current pass OR immediately preceding pass so grid gesture
 /// handlers (which execute before `draw_cell_editor`) reliably block click/scroll fall-through.
 pub(crate) fn pointer_over_formula_help(ctx: &egui::Context, pos: Pos2) -> bool {
+    let cur = ctx.cumulative_pass_nr();
+    if let Some(sess) = ctx.data(|d| d.get_temp::<Option<DragSession>>(drag_cache_id()).flatten()) {
+        if sess.active
+            && (sess.last_pass == cur || sess.last_pass + 1 == cur)
+            && ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_released())
+        {
+            return true;
+        }
+    }
+    if let Some((pass, rect)) =
+        ctx.data(|d| d.get_temp::<Option<(u64, Rect)>>(same_pass_guard_id()).flatten())
+    {
+        if pass == cur && rect.contains(pos) {
+            return true;
+        }
+    }
     if let Some((pass, rect)) =
         ctx.data(|d| d.get_temp::<Option<(u64, Rect)>>(rect_cache_id()).flatten())
     {
-        let cur = ctx.cumulative_pass_nr();
         if (pass == cur || pass + 1 == cur) && rect.contains(pos) {
             return true;
         }
@@ -104,6 +156,14 @@ pub(crate) fn pointer_over_formula_help(ctx: &egui::Context, pos: Pos2) -> bool 
         }
     }
     false
+}
+
+fn clamp_popup_pos(pos: Pos2, screen: Rect, outer_w: f32, est_h: f32) -> Pos2 {
+    let min_x = screen.left() + SCREEN_PAD;
+    let max_x = (screen.right() - outer_w - SCREEN_PAD).max(min_x);
+    let min_y = screen.top() + SCREEN_PAD;
+    let max_y = (screen.bottom() - est_h - SCREEN_PAD).max(min_y);
+    Pos2::new(pos.x.clamp(min_x, max_x), pos.y.clamp(min_y, max_y))
 }
 
 /// Computes a per-byte highlight mask of characters in `name` (ASCII) matched by `token`.
@@ -205,6 +265,51 @@ fn draw_fx_badge(
     painter.text(rect.center() + Vec2::new(0.0, -0.5), Align2::CENTER_CENTER, "fx", font, fg);
 }
 
+fn draw_drag_grip(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let cx = rect.center().x;
+    let cy = rect.center().y;
+    let dx = 1.75;
+    let dy = 3.2;
+    let r = 0.95;
+    for row in [-1.0_f32, 0.0, 1.0] {
+        for col in [-1.0_f32, 1.0] {
+            painter.circle_filled(Pos2::new(cx + col * dx, cy + row * dy), r, color);
+        }
+    }
+}
+
+fn draw_close_button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    resp: &egui::Response,
+    dragging: bool,
+    pal: theme::ThemePalette,
+) {
+    let hov_t = ui_kit::anim_hover(ui.ctx(), resp.id.with("hov"), resp.hovered() && !dragging);
+    let bg = if resp.is_pointer_button_down_on() {
+        pal.pressed
+    } else {
+        ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, hov_t)
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(tokens::radius::MD as u8), bg);
+    }
+    let col = ui_kit::lerp_color(pal.text_muted, pal.text, hov_t);
+    crate::ui_icons::draw_mono(
+        ui.painter(),
+        Rect::from_center_size(rect.center(), Vec2::splat(14.0)),
+        crate::ui_icons::Icon::Close,
+        col,
+    );
+    let tip = crate::i18n::pick("关闭提示", "Close tooltip");
+    if resp.hovered() && !dragging {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        let _ = resp.clone().on_hover_text(tip);
+    }
+    ui_kit::a11y_name(resp, tip, true, None);
+}
+
 /// Estimates the rendered height of `draw_signature_section` at `popup_w` (including wrapped
 /// argument pills and optional standalone description) so above-anchor placement never jumps
 /// or clips on the first frame.
@@ -216,13 +321,14 @@ fn estimate_signature_height(
     popup_w: f32,
 ) -> f32 {
     let pad_y = if standalone { 8.0 } else { 6.0 };
-    let inner_w = (popup_w - 20.0).max(80.0);
+    let inner_w = (popup_w - 20.0 - CLOSE_RESERVE).max(64.0);
+    let prefix_w = GRIP_W + GRIP_GAP + 18.0 + 6.0;
     let name_font = ui_kit::medium_in(ctx, tokens::text::BODY);
     let arg_font = FontId::proportional(tokens::text::SMALL);
     let active_font = ui_kit::ui_bold_in(ctx, tokens::text::BODY);
 
     let (sig_h, desc_h) = ctx.fonts(|f| {
-        let mut x = 18.0 + 6.0; // fx badge (18x16) + 6px space
+        let mut x = prefix_w; // drag grip (6+4) + fx badge (18x16) + 6px space
         let mut line_h = 16.0_f32;
         let mut total_h = 0.0_f32;
         let mut place = |w: f32, h: f32| {
@@ -287,7 +393,7 @@ fn estimate_signature_height(
             if !fn_name.is_empty() {
                 let desc = function_desc(fn_name);
                 if !desc.is_empty() && desc != "函数" {
-                    let desc_w = (inner_w - 24.0).max(40.0);
+                    let desc_w = (inner_w - prefix_w).max(40.0);
                     let mut job = egui::text::LayoutJob::default();
                     job.append(
                         desc,
@@ -304,10 +410,16 @@ fn estimate_signature_height(
                 }
             }
         }
-        (total_h, extra_desc)
+        (total_h.max(CLOSE_BTN_SZ), extra_desc)
     });
 
     (pad_y * 2.0 + sig_h + desc_h).ceil()
+}
+
+#[derive(Default)]
+struct SignatureLayoutInfo {
+    close_rect: Option<Rect>,
+    arg_rects: Vec<Rect>,
 }
 
 fn draw_signature_section(
@@ -315,11 +427,15 @@ fn draw_signature_section(
     sig: &str,
     active_arg: Option<usize>,
     standalone: bool,
+    dragging: bool,
+    suppress_arg_click: bool,
     pal: theme::ThemePalette,
     action: &mut FormulaHelpAction,
-) {
+) -> SignatureLayoutInfo {
+    let mut info = SignatureLayoutInfo::default();
     let ctx = ui.ctx().clone();
     let pad_y = if standalone { 8 } else { 6 };
+    let prefix_w = GRIP_W + GRIP_GAP + 18.0 + 6.0;
     egui::Frame::NONE
         .inner_margin(egui::Margin::symmetric(10, pad_y))
         .show(ui, |ui| {
@@ -327,143 +443,196 @@ fn draw_signature_section(
             ui.spacing_mut().interact_size = Vec2::ZERO;
             ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
             let fn_name = sig.find('(').map(|open| sig[..open].trim()).unwrap_or("");
-            ui.horizontal_wrapped(|ui| {
+            let total_w = ui.available_width().max(80.0);
+            let content_w = (total_w - CLOSE_RESERVE).max(64.0);
+            ui.horizontal_top(|ui| {
                 ui.spacing_mut().interact_size = Vec2::ZERO;
-                ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
-                // Compact `fx` badge aligned with the signature baseline
-                let (badge_rect, _) = ui.allocate_exact_size(Vec2::new(18.0, 16.0), Sense::hover());
-                draw_fx_badge(&ctx, ui.painter(), badge_rect, false, pal);
-                ui.add_space(6.0);
-
-                let name_font = ui_kit::medium_in(&ctx, tokens::text::BODY);
-                let arg_font = FontId::proportional(tokens::text::SMALL);
-                let active_font = ui_kit::ui_bold_in(&ctx, tokens::text::BODY);
-
-                if let (Some(open), Some(close)) = (sig.find('('), sig.rfind(')'))
-                    && close > open
-                {
-                    let head = &sig[..=open];
-                    ui.label(egui::RichText::new(head).font(name_font.clone()).color(pal.text));
-
-                    let inner = &sig[open + 1..close];
-                    if !inner.is_empty() {
-                        let parts: Vec<&str> = inner.split(',').collect();
-                        let target_idx = active_arg
-                            .and_then(|arg_idx| active_signature_part_index(sig, arg_idx));
-                        for (idx, part) in parts.iter().enumerate() {
-                            if idx > 0 {
-                                ui.label(
-                                    egui::RichText::new(", ")
-                                        .font(arg_font.clone())
-                                        .color(pal.text_muted),
-                                );
-                            }
-                            let is_active = target_idx == Some(idx);
-                            let font = if is_active {
-                                active_font.clone()
-                            } else {
-                                arg_font.clone()
-                            };
-                            let text_col = if is_active { pal.accent } else { pal.text_weak };
-                            let galley = ui.painter().layout_no_wrap(
-                                (*part).trim().to_string(),
-                                font,
-                                text_col,
-                            );
-                            // Keep commas tight against non-active args; give active arg a crisp pill.
-                            let pad_x = if is_active { 6.0 } else { 1.0 };
-                            let pill_size = galley.size() + Vec2::new(pad_x, 2.0);
-                            let (pill_rect, resp) = ui.allocate_exact_size(pill_size, Sense::click());
-                            if resp.hovered() {
-                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
-                            if resp.is_pointer_button_down_on() {
-                                action.interacted = true;
-                            }
-                            if resp.clicked() {
-                                action.clicked_arg = Some(idx);
-                                action.interacted = true;
-                            }
-                            if is_active {
-                                let stroke = if pal.theme == theme::AppTheme::HighContrast {
-                                    Stroke::new(tokens::stroke::HAIR, pal.accent)
-                                } else {
-                                    Stroke::NONE
-                                };
-                                ui.painter().rect(
-                                    pill_rect,
-                                    CornerRadius::same(tokens::radius::MD as u8),
-                                    pal.accent_tint,
-                                    stroke,
-                                    egui::StrokeKind::Inside,
-                                );
-                            } else if resp.hovered() {
-                                ui.painter().rect_filled(
-                                    pill_rect.expand2(Vec2::new(2.0, 0.0)),
-                                    CornerRadius::same(tokens::radius::MD as u8),
-                                    pal.hover,
-                                );
-                            }
-                            let draw_col = if is_active {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(content_w, 0.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.spacing_mut().interact_size = Vec2::ZERO;
+                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().interact_size = Vec2::ZERO;
+                            ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+                            // Subtle 6-dot drag grip indicating the card can be moved freely
+                            let (grip_rect, grip_resp) =
+                                ui.allocate_exact_size(Vec2::new(GRIP_W, 16.0), Sense::hover());
+                            let grip_col = if dragging {
                                 pal.accent
-                            } else if resp.hovered() {
-                                pal.text
-                            } else {
+                            } else if grip_resp.hovered() {
                                 pal.text_weak
+                            } else {
+                                pal.text_muted
                             };
-                            let text_pos = Align2::CENTER_CENTER
-                                .anchor_size(pill_rect.center(), galley.size())
-                                .min;
-                            ui.painter().galley(text_pos, galley, draw_col);
-                        }
-                    }
+                            draw_drag_grip(ui.painter(), grip_rect, grip_col);
+                            ui.add_space(GRIP_GAP);
 
-                    ui.label(
-                        egui::RichText::new(&sig[close..])
-                            .font(name_font)
-                            .color(pal.text),
-                    );
-                } else {
-                    ui.label(egui::RichText::new(sig).font(name_font).color(pal.text));
+                            // Compact `fx` badge aligned with the signature baseline
+                            let (badge_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(18.0, 16.0), Sense::hover());
+                            draw_fx_badge(&ctx, ui.painter(), badge_rect, false, pal);
+                            ui.add_space(6.0);
+
+                            let name_font = ui_kit::medium_in(&ctx, tokens::text::BODY);
+                            let arg_font = FontId::proportional(tokens::text::SMALL);
+                            let active_font = ui_kit::ui_bold_in(&ctx, tokens::text::BODY);
+
+                            if let (Some(open), Some(close)) = (sig.find('('), sig.rfind(')'))
+                                && close > open
+                            {
+                                let head = &sig[..=open];
+                                ui.label(
+                                    egui::RichText::new(head).font(name_font.clone()).color(pal.text),
+                                );
+
+                                let inner = &sig[open + 1..close];
+                                if !inner.is_empty() {
+                                    let parts: Vec<&str> = inner.split(',').collect();
+                                    let target_idx = active_arg.and_then(|arg_idx| {
+                                        active_signature_part_index(sig, arg_idx)
+                                    });
+                                    for (idx, part) in parts.iter().enumerate() {
+                                        if idx > 0 {
+                                            ui.label(
+                                                egui::RichText::new(", ")
+                                                    .font(arg_font.clone())
+                                                    .color(pal.text_muted),
+                                            );
+                                        }
+                                        let is_active = target_idx == Some(idx);
+                                        let font = if is_active {
+                                            active_font.clone()
+                                        } else {
+                                            arg_font.clone()
+                                        };
+                                        let text_col =
+                                            if is_active { pal.accent } else { pal.text_weak };
+                                        let galley = ui.painter().layout_no_wrap(
+                                            (*part).trim().to_string(),
+                                            font,
+                                            text_col,
+                                        );
+                                        // Keep commas tight against non-active args; give active arg a crisp pill.
+                                        let pad_x = if is_active { 6.0 } else { 1.0 };
+                                        let pill_size = galley.size() + Vec2::new(pad_x, 2.0);
+                                        let (pill_rect, resp) =
+                                            ui.allocate_exact_size(pill_size, Sense::click());
+                                        info.arg_rects.push(pill_rect);
+                                        if resp.hovered() && !dragging {
+                                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if resp.is_pointer_button_down_on() {
+                                            action.interacted = true;
+                                        }
+                                        if resp.clicked() && !suppress_arg_click {
+                                            action.clicked_arg = Some(idx);
+                                            action.interacted = true;
+                                        }
+                                        if is_active {
+                                            let stroke =
+                                                if pal.theme == theme::AppTheme::HighContrast {
+                                                    Stroke::new(tokens::stroke::HAIR, pal.accent)
+                                                } else {
+                                                    Stroke::NONE
+                                                };
+                                            ui.painter().rect(
+                                                pill_rect,
+                                                CornerRadius::same(tokens::radius::MD as u8),
+                                                pal.accent_tint,
+                                                stroke,
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        } else if resp.hovered() && !dragging {
+                                            ui.painter().rect_filled(
+                                                pill_rect.expand2(Vec2::new(2.0, 0.0)),
+                                                CornerRadius::same(tokens::radius::MD as u8),
+                                                pal.hover,
+                                            );
+                                        }
+                                        let draw_col = if is_active {
+                                            pal.accent
+                                        } else if resp.hovered() && !dragging {
+                                            pal.text
+                                        } else {
+                                            pal.text_weak
+                                        };
+                                        let text_pos = Align2::CENTER_CENTER
+                                            .anchor_size(pill_rect.center(), galley.size())
+                                            .min;
+                                        ui.painter().galley(text_pos, galley, draw_col);
+                                    }
+                                }
+
+                                ui.label(
+                                    egui::RichText::new(&sig[close..])
+                                        .font(name_font)
+                                        .color(pal.text),
+                                );
+                            } else {
+                                ui.label(
+                                    egui::RichText::new(sig).font(name_font).color(pal.text),
+                                );
+                            }
+                        });
+
+                        if standalone && !fn_name.is_empty() {
+                            let desc = function_desc(fn_name);
+                            if !desc.is_empty() && desc != "函数" {
+                                ui.add_space(4.0);
+                                let desc_w = (content_w - prefix_w).max(40.0);
+                                let mut job = egui::text::LayoutJob::default();
+                                job.append(
+                                    desc,
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: FontId::proportional(tokens::text::SMALL),
+                                        color: pal.text_muted,
+                                        ..Default::default()
+                                    },
+                                );
+                                job.wrap = egui::text::TextWrapping::truncate_at_width(desc_w);
+                                let g = ui.fonts(|f| f.layout_job(job));
+                                let (r, _) = ui.allocate_exact_size(
+                                    Vec2::new(content_w, g.size().y.max(14.0)),
+                                    Sense::hover(),
+                                );
+                                ui.painter().galley(
+                                    Pos2::new(r.left() + prefix_w, r.top()),
+                                    g,
+                                    pal.text_muted,
+                                );
+                            }
+                        }
+                    },
+                );
+
+                ui.add_space(CLOSE_BTN_GAP);
+                let (close_rect, close_resp) =
+                    ui.allocate_exact_size(Vec2::splat(CLOSE_BTN_SZ), Sense::click());
+                draw_close_button(ui, close_rect, &close_resp, dragging, pal);
+                info.close_rect = Some(close_rect);
+                if close_resp.is_pointer_button_down_on() {
+                    action.interacted = true;
+                }
+                if close_resp.clicked() {
+                    action.closed = true;
+                    action.interacted = true;
                 }
             });
-
-            if standalone && !fn_name.is_empty() {
-                let desc = function_desc(fn_name);
-                if !desc.is_empty() && desc != "函数" {
-                    ui.add_space(4.0);
-                    let total_w = ui.available_width().max(64.0);
-                    let indent = 24.0;
-                    let desc_w = (total_w - indent).max(40.0);
-                    let mut job = egui::text::LayoutJob::default();
-                    job.append(
-                        desc,
-                        0.0,
-                        egui::TextFormat {
-                            font_id: FontId::proportional(tokens::text::SMALL),
-                            color: pal.text_muted,
-                            ..Default::default()
-                        },
-                    );
-                    job.wrap = egui::text::TextWrapping::truncate_at_width(desc_w);
-                    let g = ui.fonts(|f| f.layout_job(job));
-                    let (r, _) = ui.allocate_exact_size(
-                        Vec2::new(total_w, g.size().y.max(14.0)),
-                        Sense::hover(),
-                    );
-                    ui.painter()
-                        .galley(Pos2::new(r.left() + indent, r.top()), g, pal.text_muted);
-                }
-            }
         });
+    info
 }
 
 /// Renders the formula autocomplete dropdown and/or active parameter signature tooltip.
 ///
-/// - Anchors relative to `anchor_rect` (the cell editor or formula-bar rect) and clamps within
-///   the viewport on both X and Y axes (flipping cleanly above `anchor_rect.top()` if needed).
+/// - Anchors relative to `anchor_rect` (or uses `pinned_pos` after the user drags the card)
+///   and clamps within the viewport on both X and Y axes.
 /// - Single-clicking a suggestion row returns `action.picked = Some(idx)` immediately.
-/// - Hover softens row background without stealing keyboard selection (`selected`).
+/// - Dragging the signature header / grip / footer moves the card freely without stealing focus.
+/// - Clicking the close (`×`) button returns `action.closed = true`.
 /// - Records its bounding rect in egui memory for `pointer_over_formula_help`.
 pub(crate) fn draw_formula_help(
     ctx: &egui::Context,
@@ -471,6 +640,7 @@ pub(crate) fn draw_formula_help(
     help: &FormulaHelp,
     selected: usize,
     show_suggestions: bool,
+    pinned_pos: Option<Pos2>,
 ) -> FormulaHelpAction {
     let mut action = FormulaHelpAction::default();
     let has_sugg = show_suggestions && !help.suggestions.is_empty();
@@ -487,7 +657,7 @@ pub(crate) fn draw_formula_help(
         384.0_f32.min(max_popup_w)
     } else {
         let sig_text = help.signature.as_deref().unwrap_or("");
-        let est_sig_w = (sig_text.chars().count() as f32 * 7.4 + 68.0).clamp(260.0, 460.0);
+        let est_sig_w = (sig_text.chars().count() as f32 * 7.4 + 100.0).clamp(290.0, 484.0);
         est_sig_w.min(max_popup_w)
     };
 
@@ -527,23 +697,81 @@ pub(crate) fn draw_formula_help(
         })
         .unwrap_or(analytic_h);
 
-    // 纯参数签名提示条（无函数候选项）向下弹出时多留出 12px 间距，
-    // 避免直接压住紧邻公式格正下方的单元格（如 B2 输入 =SUM( 时仍可直接点选 B3）。
-    let below_gap = if has_sugg { POPUP_GAP } else { 12.0 };
-    let space_below = screen.bottom() - anchor_rect.bottom() - below_gap - SCREEN_PAD;
-    let space_above = anchor_rect.top() - screen.top() - POPUP_GAP - SCREEN_PAD;
-    let place_above = space_below < est_h && space_above > space_below;
-    let y = if place_above {
-        (anchor_rect.top() - est_h - POPUP_GAP).max(screen.top() + SCREEN_PAD)
-    } else {
-        (anchor_rect.bottom() + below_gap)
-            .min((screen.bottom() - est_h - SCREEN_PAD).max(screen.top() + SCREEN_PAD))
-    };
     let outer_w = popup_w + 2.0; // 1px left + 1px right card_frame stroke
-    let x = anchor_rect.left().clamp(
-        screen.left() + SCREEN_PAD,
-        (screen.right() - outer_w - SCREEN_PAD).max(screen.left() + SCREEN_PAD),
-    );
+    let mut pos = if let Some(pinned) = pinned_pos {
+        clamp_popup_pos(pinned, screen, outer_w, est_h)
+    } else {
+        // 纯参数签名提示条（无函数候选项）向下弹出时多留出 12px 间距，
+        // 避免直接压住紧邻公式格正下方的单元格（如 B2 输入 =SUM( 时仍可直接点选 B3）。
+        let below_gap = if has_sugg { POPUP_GAP } else { 12.0 };
+        let space_below = screen.bottom() - anchor_rect.bottom() - below_gap - SCREEN_PAD;
+        let space_above = anchor_rect.top() - screen.top() - POPUP_GAP - SCREEN_PAD;
+        let place_above = space_below < est_h && space_above > space_below;
+        let y = if place_above {
+            (anchor_rect.top() - est_h - POPUP_GAP).max(screen.top() + SCREEN_PAD)
+        } else {
+            (anchor_rect.bottom() + below_gap)
+                .min((screen.bottom() - est_h - SCREEN_PAD).max(screen.top() + SCREEN_PAD))
+        };
+        let x = anchor_rect.left().clamp(
+            screen.left() + SCREEN_PAD,
+            (screen.right() - outer_w - SCREEN_PAD).max(screen.left() + SCREEN_PAD),
+        );
+        Pos2::new(x, y)
+    };
+
+    // Update active drag session BEFORE rendering Area so movement has zero 1-frame lag.
+    let cur_pass = ctx.cumulative_pass_nr();
+    let (primary_down, primary_pressed, primary_released, ptr_pos) = ctx.input(|i| {
+        (
+            i.pointer.primary_down(),
+            i.pointer.primary_pressed(),
+            i.pointer.primary_released(),
+            i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+        )
+    });
+    let mut dragging_now = false;
+    let mut suppress_arg_click = false;
+    if let Some(mut sess) =
+        ctx.data(|d| d.get_temp::<Option<DragSession>>(drag_cache_id()).flatten())
+    {
+        if primary_down && !primary_pressed {
+            if let Some(p) = ptr_pos {
+                if !sess.active && p.distance(sess.press_origin) >= DRAG_THRESHOLD_PX {
+                    sess.active = true;
+                }
+                if sess.active {
+                    let target = clamp_popup_pos(p - sess.grab_offset, screen, outer_w, est_h);
+                    pos = target;
+                    action.moved_pos = Some(target);
+                    action.interacted = true;
+                    dragging_now = true;
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                }
+            }
+            sess.last_pass = cur_pass;
+            ctx.data_mut(|d| d.insert_temp(drag_cache_id(), Some(sess)));
+        } else if primary_down && primary_pressed {
+            // Same press frame re-run on egui multi-pass discard: keep session alive.
+            dragging_now = sess.active;
+            sess.last_pass = cur_pass;
+            ctx.data_mut(|d| d.insert_temp(drag_cache_id(), Some(sess)));
+        } else {
+            if sess.active {
+                if let Some(p) = ptr_pos {
+                    let target = clamp_popup_pos(p - sess.grab_offset, screen, outer_w, est_h);
+                    pos = target;
+                    action.moved_pos = Some(target);
+                }
+                action.interacted = true;
+                suppress_arg_click = true;
+                if primary_released {
+                    record_same_pass_guard(ctx, Rect::EVERYTHING);
+                }
+            }
+            ctx.data_mut(|d| d.insert_temp(drag_cache_id(), None::<DragSession>));
+        }
+    }
 
     let shadow_color = match pal.theme {
         theme::AppTheme::HighContrast => Color32::TRANSPARENT,
@@ -562,8 +790,12 @@ pub(crate) fn draw_formula_help(
         })
         .inner_margin(egui::Margin::ZERO);
 
+    let mut close_btn_rect: Option<Rect> = None;
+    let mut arg_pill_rects: Vec<Rect> = Vec::new();
+    let mut list_rect: Option<Rect> = None;
+
     let area_resp = egui::Area::new(egui::Id::new("formula_complete"))
-        .fixed_pos(Pos2::new(x, y))
+        .fixed_pos(pos)
         .default_size(Vec2::new(outer_w, est_h))
         .fade_in(false)
         .order(egui::Order::Foreground)
@@ -575,14 +807,18 @@ pub(crate) fn draw_formula_help(
 
                 // 1. Parameter signature block (top header when nested, or standalone card)
                 if let Some(sig) = help.signature.as_deref() {
-                    draw_signature_section(
+                    let sig_info = draw_signature_section(
                         ui,
                         sig,
                         help.active_arg,
                         !has_sugg,
+                        dragging_now,
+                        suppress_arg_click,
                         pal,
                         &mut action,
                     );
+                    close_btn_rect = sig_info.close_rect;
+                    arg_pill_rects = sig_info.arg_rects;
                 }
 
                 // Hairline separator between signature and suggestion list
@@ -609,7 +845,7 @@ pub(crate) fn draw_formula_help(
                         ctx.data_mut(|d| d.insert_temp(sel_cache_id(), sel_state_now));
                     }
 
-                    egui::Frame::NONE
+                    let list_frame = egui::Frame::NONE
                         .inner_margin(egui::Margin::symmetric(4, 4))
                         .show(ui, |ui| {
                             ui_kit::style_list_scrollbar(ui);
@@ -642,14 +878,14 @@ pub(crate) fn draw_formula_help(
                                         let is_sel = i == sel_clamped;
                                         let is_hov = resp.hovered();
                                         let is_down = resp.is_pointer_button_down_on();
-                                        if is_hov {
+                                        if is_hov && !dragging_now {
                                             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                                             action.hovered = Some(i);
                                         }
                                         if is_down {
                                             action.interacted = true;
                                         }
-                                        if resp.clicked() {
+                                        if resp.clicked() && !dragging_now {
                                             action.picked = Some(i);
                                             action.interacted = true;
                                             let pick_pos = ctx
@@ -760,8 +996,9 @@ pub(crate) fn draw_formula_help(
                                     }
                                 });
                         });
+                    list_rect = Some(list_frame.response.rect);
 
-                    // Bottom shortcut hint bar
+                    // Bottom shortcut hint bar (also acts as drag grip + close bar when no signature header)
                     let (sep_rect, _) =
                         ui.allocate_exact_size(Vec2::new(popup_w, 1.0), Sense::hover());
                     ui.painter().hline(
@@ -770,10 +1007,7 @@ pub(crate) fn draw_formula_help(
                         Stroke::new(tokens::stroke::HAIR, pal.chrome_separator()),
                     );
                     let (foot_rect, foot_resp) =
-                        ui.allocate_exact_size(Vec2::new(popup_w, FOOTER_H), Sense::click());
-                    if foot_resp.is_pointer_button_down_on() || foot_resp.clicked() {
-                        action.interacted = true;
-                    }
+                        ui.allocate_exact_size(Vec2::new(popup_w, FOOTER_H), Sense::hover());
                     ui.painter().rect_filled(
                         foot_rect,
                         CornerRadius {
@@ -785,20 +1019,74 @@ pub(crate) fn draw_formula_help(
                         pal.surface_subtle(),
                     );
                     let hint_font = FontId::proportional(tokens::text::SMALL);
-                    let foot_painter = ui.painter().with_clip_rect(foot_rect);
-                    foot_painter.text(
-                        Pos2::new(foot_rect.left() + 10.0, foot_rect.center().y),
+                    let counter = format!("{}/{}", sel_clamped + 1, help.suggestions.len());
+                    let footer_close = !has_sig;
+                    let left_text_x = if footer_close {
+                        let grip_rect = Rect::from_center_size(
+                            Pos2::new(foot_rect.left() + 10.0, foot_rect.center().y),
+                            Vec2::new(GRIP_W, 14.0),
+                        );
+                        let grip_col = if dragging_now {
+                            pal.accent
+                        } else if foot_resp.hovered() {
+                            pal.text_weak
+                        } else {
+                            pal.text_muted
+                        };
+                        draw_drag_grip(ui.painter(), grip_rect, grip_col);
+                        foot_rect.left() + 18.0
+                    } else {
+                        foot_rect.left() + 10.0
+                    };
+                    let counter_right_x = if footer_close {
+                        let close_rect = Rect::from_center_size(
+                            Pos2::new(
+                                foot_rect.right() - 4.0 - CLOSE_BTN_SZ * 0.5,
+                                foot_rect.center().y,
+                            ),
+                            Vec2::splat(CLOSE_BTN_SZ),
+                        );
+                        let close_resp = ui.interact(
+                            close_rect,
+                            ui.make_persistent_id("formula_help_footer_close"),
+                            Sense::click(),
+                        );
+                        draw_close_button(ui, close_rect, &close_resp, dragging_now, pal);
+                        close_btn_rect = Some(close_rect);
+                        if close_resp.is_pointer_button_down_on() {
+                            action.interacted = true;
+                        }
+                        if close_resp.clicked() {
+                            action.closed = true;
+                            action.interacted = true;
+                        }
+                        close_rect.left() - 6.0
+                    } else {
+                        foot_rect.right() - 10.0
+                    };
+                    let counter_galley =
+                        ui.painter().layout_no_wrap(counter, hint_font.clone(), pal.text_muted);
+                    let counter_w = counter_galley.size().x;
+                    let counter_pos = Align2::RIGHT_CENTER
+                        .anchor_size(
+                            Pos2::new(counter_right_x, foot_rect.center().y),
+                            counter_galley.size(),
+                        )
+                        .min;
+                    let hint_clip = Rect::from_min_max(
+                        foot_rect.min,
+                        Pos2::new((counter_right_x - counter_w - 8.0).max(left_text_x), foot_rect.max.y),
+                    );
+                    ui.painter().with_clip_rect(hint_clip).text(
+                        Pos2::new(left_text_x, foot_rect.center().y),
                         Align2::LEFT_CENTER,
                         "Tab / Enter / 单击补全 · Esc 关闭",
-                        hint_font.clone(),
+                        hint_font,
                         pal.text_muted,
                     );
-                    let counter = format!("{}/{}", sel_clamped + 1, help.suggestions.len());
-                    foot_painter.text(
-                        Pos2::new(foot_rect.right() - 10.0, foot_rect.center().y),
-                        Align2::RIGHT_CENTER,
-                        counter,
-                        hint_font,
+                    ui.painter().with_clip_rect(foot_rect).galley(
+                        counter_pos,
+                        counter_galley,
                         pal.text_muted,
                     );
                 }
@@ -807,8 +1095,50 @@ pub(crate) fn draw_formula_help(
 
     let rect = area_resp.response.rect;
     action.rect = rect;
+
+    if action.closed {
+        clear_formula_help_rect(ctx);
+        record_same_pass_guard(ctx, rect);
+        return action;
+    }
+
     record_formula_help_rect(ctx, rect);
     ctx.data_mut(|d| d.insert_temp(height_cache_id(), (shape_key, rect.height())));
+
+    // Hover affordance: show open-hand grab cursor over draggable regions of the card.
+    if !dragging_now {
+        if let Some(hp) = ctx.input(|i| i.pointer.hover_pos()) {
+            let in_close = close_btn_rect.is_some_and(|r| r.contains(hp));
+            let in_list = list_rect.is_some_and(|r| r.contains(hp));
+            let in_arg = arg_pill_rects.iter().any(|r| r.contains(hp));
+            if rect.contains(hp) && !in_close && !in_list && !in_arg {
+                ctx.set_cursor_icon(egui::CursorIcon::Grab);
+            }
+        }
+    }
+
+    // Start a drag session when pressing on the signature card / grip / footer (excluding close & suggestion list).
+    if primary_pressed && action.picked.is_none() {
+        let press_pos = ctx.input(|i| i.pointer.press_origin().or_else(|| i.pointer.interact_pos()));
+        if let Some(press_pos) = press_pos {
+            let in_close = close_btn_rect.is_some_and(|r| r.contains(press_pos));
+            let in_list = list_rect.is_some_and(|r| r.contains(press_pos));
+            if rect.contains(press_pos) && !in_close && !in_list {
+                let on_arg_pill = arg_pill_rects.iter().any(|r| r.contains(press_pos));
+                let sess = DragSession {
+                    grab_offset: press_pos - rect.min,
+                    press_origin: press_pos,
+                    active: !on_arg_pill,
+                    last_pass: cur_pass,
+                };
+                if sess.active {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                }
+                ctx.data_mut(|d| d.insert_temp(drag_cache_id(), Some(sess)));
+                action.interacted = true;
+            }
+        }
+    }
 
     let ptr_over = ctx
         .input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()))
@@ -860,11 +1190,11 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run(raw1.clone(), |ctx| {
-            first = draw_formula_help(ctx, anchor, &help, 0, true);
+            first = draw_formula_help(ctx, anchor, &help, 0, true, None);
         });
         let mut settled = FormulaHelpAction::default();
         let _ = ctx.run(raw1, |ctx| {
-            settled = draw_formula_help(ctx, anchor, &help, 0, true);
+            settled = draw_formula_help(ctx, anchor, &help, 0, true, None);
         });
         assert!(settled.rect.is_positive());
         assert_eq!(first.rect, settled.rect, "default_size must prevent first-frame jump");
@@ -890,7 +1220,7 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run(raw_down, |ctx| {
-            second = draw_formula_help(ctx, anchor, &help, 0, true);
+            second = draw_formula_help(ctx, anchor, &help, 0, true, None);
         });
         assert!(second.interacted, "pointer press on row must flag interacted");
 
@@ -909,7 +1239,7 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run(raw_up, |ctx| {
-            third = draw_formula_help(ctx, anchor, &help, 0, true);
+            third = draw_formula_help(ctx, anchor, &help, 0, true, None);
         });
         assert_eq!(third.picked, Some(0), "single-click must return picked index 0");
         assert!(third.interacted);
@@ -952,7 +1282,7 @@ mod tests {
         let mut out = FormulaHelpAction::default();
         for _ in 0..2 {
             let _ = ctx.run(raw.clone(), |ctx| {
-                out = draw_formula_help(ctx, anchor, &help, 0, true);
+                out = draw_formula_help(ctx, anchor, &help, 0, true, None);
             });
         }
         assert!(
@@ -986,7 +1316,7 @@ mod tests {
         };
         let mut first = FormulaHelpAction::default();
         let _ = ctx.run(raw.clone(), |ctx| {
-            first = draw_formula_help(ctx, anchor, &help, 0, true);
+            first = draw_formula_help(ctx, anchor, &help, 0, true, None);
         });
         assert!(
             first.rect.top() >= screen.top(),
@@ -998,6 +1328,420 @@ mod tests {
             "first-frame wrapped signature above anchor must not cover editor: {:?} vs {:?}",
             first.rect,
             anchor
+        );
+        clear_formula_help_rect(&ctx);
+        clear_formula_help_pick_guard(&ctx);
+    }
+
+    #[test]
+    fn signature_popup_can_be_dragged_freely_and_clamped_to_viewport() {
+        let ctx = egui::Context::default();
+        let help = formula_help_at("=XLOOKUP(C2, )", 13).expect("=XLOOKUP(C2, |) has signature");
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let anchor = Rect::from_min_size(Pos2::new(180.0, 96.0), Vec2::new(400.0, 24.0));
+        let mut pinned: Option<Pos2> = None;
+
+        let mut settled = FormulaHelpAction::default();
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    settled = draw_formula_help(ctx, anchor, &help, 0, true, pinned);
+                },
+            );
+        }
+        let orig_min = settled.rect.min;
+        // Grab on the left drag grip area
+        let grab_pos = Pos2::new(settled.rect.left() + 14.0, settled.rect.top() + 16.0);
+        let mut press_out = FormulaHelpAction::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(grab_pos),
+                    egui::Event::PointerButton {
+                        pos: grab_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                press_out = draw_formula_help(ctx, anchor, &help, 0, true, pinned);
+            },
+        );
+        assert!(press_out.interacted, "press on drag grip must flag interacted");
+        assert!(!press_out.closed);
+
+        // Move far away in a single frame (outside original rect)
+        let drag_to = grab_pos + Vec2::new(360.0, 140.0);
+        let mut drag_out = FormulaHelpAction::default();
+        let mut guard_during_fast_drag = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerMoved(drag_to)],
+                ..Default::default()
+            },
+            |ctx| {
+                // Before draw_formula_help runs (like grid gestures), fast drag must still be guarded
+                guard_during_fast_drag = pointer_over_formula_help(ctx, drag_to);
+                drag_out = draw_formula_help(ctx, anchor, &help, 0, true, pinned);
+                if let Some(p) = drag_out.moved_pos {
+                    pinned = Some(p);
+                }
+            },
+        );
+        assert!(guard_during_fast_drag, "active popup drag must block grid hit-testing");
+        let moved = pinned.expect("drag must emit moved_pos");
+        assert!((moved.x - (orig_min.x + 360.0)).abs() <= 1.5);
+        assert!((moved.y - (orig_min.y + 140.0)).abs() <= 1.5);
+        assert!((drag_out.rect.left() - moved.x).abs() <= 1.5);
+        assert!((drag_out.rect.top() - moved.y).abs() <= 1.5);
+
+        // Release mouse button
+        let mut rel_out = FormulaHelpAction::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(drag_to),
+                    egui::Event::PointerButton {
+                        pos: drag_to,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                rel_out = draw_formula_help(ctx, anchor, &help, 0, true, pinned);
+                if let Some(p) = rel_out.moved_pos {
+                    pinned = Some(p);
+                }
+            },
+        );
+        assert!(rel_out.interacted);
+
+        // Next frame: original position is now unblocked and popup stays parked at pinned pos
+        let mut after_out = FormulaHelpAction::default();
+        let mut orig_still_blocked = true;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                after_out = draw_formula_help(ctx, anchor, &help, 0, true, pinned);
+                orig_still_blocked = pointer_over_formula_help(ctx, grab_pos);
+            },
+        );
+        assert!(
+            !orig_still_blocked,
+            "old location behind moved popup must be immediately clickable"
+        );
+        assert!((after_out.rect.min.x - moved.x).abs() <= 1.5);
+        assert!((after_out.rect.min.y - moved.y).abs() <= 1.5);
+
+        // Extreme pinned coordinates must clamp inside screen viewport
+        let mut clamped_out = FormulaHelpAction::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                clamped_out = draw_formula_help(
+                    ctx,
+                    anchor,
+                    &help,
+                    0,
+                    true,
+                    Some(Pos2::new(5000.0, -500.0)),
+                );
+            },
+        );
+        assert!(clamped_out.rect.right() <= screen.right());
+        assert!(clamped_out.rect.top() >= screen.top());
+        clear_formula_help_rect(&ctx);
+        clear_formula_help_pick_guard(&ctx);
+    }
+
+    #[test]
+    fn signature_popup_top_right_close_button_closes_without_blocking_next_frame_click() {
+        let ctx = egui::Context::default();
+        let help = formula_help_at("=XLOOKUP(C2, )", 13).expect("=XLOOKUP(C2, |) has signature");
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let anchor = Rect::from_min_size(Pos2::new(180.0, 96.0), Vec2::new(400.0, 24.0));
+
+        let mut settled = FormulaHelpAction::default();
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    settled = draw_formula_help(ctx, anchor, &help, 0, true, None);
+                },
+            );
+        }
+        // Top-right close button center (~20px from right edge, ~18px from top edge)
+        let close_pos = Pos2::new(settled.rect.right() - 20.0, settled.rect.top() + 18.0);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(close_pos),
+                    egui::Event::PointerButton {
+                        pos: close_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                let down = draw_formula_help(ctx, anchor, &help, 0, true, None);
+                assert!(down.interacted);
+                assert!(!down.closed);
+            },
+        );
+
+        let mut up = FormulaHelpAction::default();
+        let mut same_pass_blocked = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(close_pos),
+                    egui::Event::PointerButton {
+                        pos: close_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                up = draw_formula_help(ctx, anchor, &help, 0, true, None);
+                same_pass_blocked = pointer_over_formula_help(ctx, close_pos);
+            },
+        );
+        assert!(up.closed, "clicking top-right × must set action.closed = true");
+        assert!(
+            same_pass_blocked,
+            "same pass after clicking × must still absorb release to avoid grid fall-through"
+        );
+
+        // Immediately next frame: the spot behind × must NOT be blocked by a 0.45s guard
+        let mut next_frame_blocked = true;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                next_frame_blocked = pointer_over_formula_help(ctx, close_pos);
+            },
+        );
+        assert!(
+            !next_frame_blocked,
+            "spot underneath closed × must be immediately clickable on the next frame"
+        );
+    }
+
+    #[test]
+    fn suggestion_only_popup_footer_close_button_closes_popup() {
+        let ctx = egui::Context::default();
+        let help = formula_help_at("=SU", 3).expect("=SU should have suggestions");
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let anchor = Rect::from_min_size(Pos2::new(180.0, 96.0), Vec2::new(400.0, 24.0));
+
+        let mut settled = FormulaHelpAction::default();
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    settled = draw_formula_help(ctx, anchor, &help, 0, true, None);
+                },
+            );
+        }
+        // Footer close button sits at bottom-right of suggestion-only card
+        let close_pos = Pos2::new(settled.rect.right() - 14.0, settled.rect.bottom() - 12.0);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(close_pos),
+                    egui::Event::PointerButton {
+                        pos: close_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                let down = draw_formula_help(ctx, anchor, &help, 0, true, None);
+                assert!(down.interacted);
+                assert!(!down.closed);
+            },
+        );
+        let mut up = FormulaHelpAction::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(close_pos),
+                    egui::Event::PointerButton {
+                        pos: close_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                up = draw_formula_help(ctx, anchor, &help, 0, true, None);
+            },
+        );
+        assert!(up.closed, "clicking footer × on suggestion-only popup must close it");
+    }
+
+    #[test]
+    fn dragging_from_arg_pill_moves_popup_without_triggering_clicked_arg() {
+        let ctx = egui::Context::default();
+        let help = formula_help_at("=XLOOKUP(C2, )", 13).expect("=XLOOKUP(C2, |) has signature");
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let anchor = Rect::from_min_size(Pos2::new(180.0, 96.0), Vec2::new(400.0, 24.0));
+        let mut pinned: Option<Pos2> = None;
+
+        let mut settled = FormulaHelpAction::default();
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    settled = draw_formula_help(ctx, anchor, &help, 0, true, pinned);
+                },
+            );
+        }
+        // Center of the first argument pill (`lookup_value`) near top of signature row
+        let arg_pos = Pos2::new(settled.rect.left() + 135.0, settled.rect.top() + 16.0);
+
+        // 1) Plain click on argument pill still selects the argument (`clicked_arg = Some(0)`)
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(arg_pos),
+                    egui::Event::PointerButton {
+                        pos: arg_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = draw_formula_help(ctx, anchor, &help, 0, true, pinned);
+            },
+        );
+        let mut click_out = FormulaHelpAction::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(arg_pos),
+                    egui::Event::PointerButton {
+                        pos: arg_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                click_out = draw_formula_help(ctx, anchor, &help, 0, true, pinned);
+            },
+        );
+        assert_eq!(click_out.clicked_arg, Some(0), "short click on arg pill must select arg 0");
+        assert!(click_out.moved_pos.is_none());
+
+        // 2) Press on arg pill and drag >= 4px moves the popup instead of selecting the arg
+        let drag_to = arg_pos + Vec2::new(220.0, 90.0);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(arg_pos),
+                    egui::Event::PointerButton {
+                        pos: arg_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = draw_formula_help(ctx, anchor, &help, 0, true, pinned);
+            },
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerMoved(drag_to)],
+                ..Default::default()
+            },
+            |ctx| {
+                let out = draw_formula_help(ctx, anchor, &help, 0, true, pinned);
+                if let Some(p) = out.moved_pos {
+                    pinned = Some(p);
+                }
+            },
+        );
+        let mut release_out = FormulaHelpAction::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(drag_to),
+                    egui::Event::PointerButton {
+                        pos: drag_to,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                release_out = draw_formula_help(ctx, anchor, &help, 0, true, pinned);
+            },
+        );
+        assert!(pinned.is_some(), "dragging past deadzone from arg pill must move popup");
+        assert!(
+            release_out.clicked_arg.is_none(),
+            "releasing an arg-pill drag must not fire clicked_arg"
         );
         clear_formula_help_rect(&ctx);
         clear_formula_help_pick_guard(&ctx);

@@ -20823,3 +20823,197 @@ fn ux_audit_3a_3c_3d_3f_proof_f7_macro_dirty_launchers_and_page_tips() {
         assert!(tip.contains("打开页面设置"), "PageMargins tip must be honest: {tip}");
     }
 }
+
+#[test]
+fn formula_help_drag_and_close_unblock_column_header_selection() {
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    ui_frame(&mut app, &ctx, vec![]);
+
+    // 1) 编辑栏输入 =XLOOKUP(C2, 后参数提示框会盖在列头上；拖动挪开后应能立刻选中原本被盖住的列
+    let bar = formula_bar_point(&app);
+    click(&mut app, &ctx, bar);
+    ui_frame(&mut app, &ctx, vec![]);
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("=XLOOKUP(C2,".into())]);
+    ui_frame(&mut app, &ctx, vec![]);
+    ui_frame(&mut app, &ctx, vec![]);
+
+    let popup_rect = ctx
+        .memory(|m| m.area_rect(egui::Id::new("formula_complete")))
+        .expect("编辑栏输入 =XLOOKUP(C2, 应显示参数提示卡片");
+    let (cols, _) = app.view_axes();
+    let hdr_y = app.interaction.last_pane.y + HEAD_H * 0.5;
+    // 找一个确实被提示卡片盖住的列头（例如 C 或 D 列）
+    let blocked_col = (0u32..10)
+        .find(|&c| {
+            let x = app.interaction.last_pane.x + HEAD_W + cols.pos(c) + cols.size(c) * 0.5;
+            popup_rect.contains(egui::pos2(x, hdr_y))
+        })
+        .expect("参数提示卡片默认应覆盖至少一个列头");
+    let blocked_col_pt = egui::pos2(
+        app.interaction.last_pane.x + HEAD_W + cols.pos(blocked_col) + cols.size(blocked_col) * 0.5,
+        hdr_y,
+    );
+
+    // 按住提示卡片左侧拖拽区向右下方拖开
+    let grab_pos = egui::pos2(popup_rect.left() + 14.0, popup_rect.top() + 16.0);
+    let drop_pos = grab_pos + egui::vec2(260.0, 220.0);
+    ui_frame(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::PointerMoved(grab_pos),
+            egui::Event::PointerButton {
+                pos: grab_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    ui_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(drop_pos)]);
+    ui_frame(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::PointerMoved(drop_pos),
+            egui::Event::PointerButton {
+                pos: drop_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    ui_frame(&mut app, &ctx, vec![]);
+
+    let moved_rect = ctx
+        .memory(|m| m.area_rect(egui::Id::new("formula_complete")))
+        .expect("拖动后提示卡片应仍保持显示");
+    assert!(
+        moved_rect.top() > popup_rect.top() + 150.0,
+        "提示卡片应跟随拖拽移到下方: before={popup_rect:?}, after={moved_rect:?}"
+    );
+    assert!(
+        !moved_rect.contains(blocked_col_pt),
+        "移开后列头 {blocked_col} 不应再被提示卡片遮挡"
+    );
+    assert_eq!(
+        app.editing.as_ref().map(|e| e.buf.as_str()),
+        Some("=XLOOKUP(C2,"),
+        "拖动提示卡片不能误触底层网格或修改公式"
+    );
+    assert!(
+        app.editing.as_ref().and_then(|e| e.help_pos).is_some(),
+        "EditState 应记住拖拽后的提示位置"
+    );
+
+    // 点击原本被挡住的列头，应成功插入整列引用且提示框继续停留在用户拖出的位置
+    click(&mut app, &ctx, blocked_col_pt);
+    ui_frame(&mut app, &ctx, vec![]);
+    let expected_col = sheetcore::model::col_label(blocked_col);
+    let expected_ref = format!("{expected_col}:{expected_col}");
+    assert!(
+        app.editing
+            .as_ref()
+            .is_some_and(|e| e.buf.contains(&expected_ref)),
+        "移开提示框后应能正常选中列头插入 {expected_ref}，实际={:?}",
+        app.editing.as_ref().map(|e| &e.buf)
+    );
+    let stayed_rect = ctx
+        .memory(|m| m.area_rect(egui::Id::new("formula_complete")))
+        .expect("插入列引用后提示卡片应保持在拖拽位置");
+    assert!(
+        (stayed_rect.top() - moved_rect.top()).abs() <= 4.0,
+        "插入引用后提示卡片不应跳回原位: moved={moved_rect:?}, stayed={stayed_rect:?}"
+    );
+
+    // 2) 点击提示卡片右上角 × 关闭按钮：本次编辑期间持续隐藏，立刻可点选底下列头，且不丢失编辑态
+    let close_pos = egui::pos2(stayed_rect.right() - 20.0, stayed_rect.top() + 18.0);
+    click(&mut app, &ctx, close_pos);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert!(
+        app.editing.as_ref().is_some_and(|e| e.help_closed),
+        "点击右上角 × 后应标记 help_closed"
+    );
+    assert!(
+        !pointer_over_formula_help(&ctx, close_pos),
+        "关闭后原 × 位置下一帧应立即可点，不能被宽限保护挡住"
+    );
+    // 继续输入逗号与字符，提示卡片在本次编辑中保持关闭
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text(",".into())]);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert!(app.editing.as_ref().is_some_and(|e| e.help_closed));
+    assert!(
+        !pointer_over_formula_help(&ctx, stayed_rect.center()),
+        "继续输入参数时提示卡片应保持关闭"
+    );
+
+    // Esc 退出当前编辑后，再次开始新公式编辑时提示卡片自动恢复
+    ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Escape, false)]);
+    assert!(app.editing.is_none(), "提示已关闭时按 Esc 应直接取消本次编辑");
+
+    click(&mut app, &ctx, bar);
+    ui_frame(&mut app, &ctx, vec![]);
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("=SUM(".into())]);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert!(
+        app.editing.as_ref().is_some_and(|e| !e.help_closed && e.help_pos.is_none()),
+        "新一轮编辑应重置关闭与拖拽位置状态"
+    );
+    let fresh_rect = ctx
+        .memory(|m| m.area_rect(egui::Id::new("formula_complete")))
+        .expect("新一轮编辑应重新显示参数提示卡片");
+    assert!(pointer_over_formula_help(&ctx, fresh_rect.center()));
+
+    // 3) 格内编辑同样支持拖拽挪开与右上角一键关闭，且不抢走格内编辑焦点
+    ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Escape, false)]);
+    assert!(app.editing.is_none());
+    ui_frame(&mut app, &ctx, vec![egui::Event::Text("=XLOOKUP(C2,".into())]);
+    ui_frame(&mut app, &ctx, vec![]);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.editing.as_ref().map(|e| e.spot), Some(EditSpot::Grid));
+    let grid_popup = ctx
+        .memory(|m| m.area_rect(egui::Id::new("formula_complete")))
+        .expect("格内编辑 =XLOOKUP(C2, 应显示参数提示卡片");
+    let g_grab = egui::pos2(grid_popup.left() + 14.0, grid_popup.top() + 16.0);
+    let g_drop = g_grab + egui::vec2(280.0, 160.0);
+    ui_frame(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::PointerMoved(g_grab),
+            egui::Event::PointerButton {
+                pos: g_grab,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    ui_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(g_drop)]);
+    ui_frame(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::PointerMoved(g_drop),
+            egui::Event::PointerButton {
+                pos: g_drop,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    ui_frame(&mut app, &ctx, vec![]);
+    let g_moved = ctx
+        .memory(|m| m.area_rect(egui::Id::new("formula_complete")))
+        .expect("格内拖拽后提示卡片应保留");
+    assert!(g_moved.left() > grid_popup.left() + 200.0);
+    assert_eq!(app.editing.as_ref().map(|e| e.buf.as_str()), Some("=XLOOKUP(C2,"));
+    let g_close = egui::pos2(g_moved.right() - 20.0, g_moved.top() + 18.0);
+    click(&mut app, &ctx, g_close);
+    ui_frame(&mut app, &ctx, vec![]);
+    assert!(app.editing.as_ref().is_some_and(|e| e.help_closed));
+    assert_eq!(app.editing.as_ref().map(|e| e.spot), Some(EditSpot::Grid));
+}

@@ -783,14 +783,37 @@ impl SheetApp {
                         .and_then(|ed| formula_help_at_with_recent(&ed.buf, ed.caret, recent))
                 };
                 if let Some(h) = help_now {
+                    let help_closed = self.editing.as_ref().is_some_and(|ed| ed.help_closed);
                     let show_suggestions =
                         !self.editing.as_ref().is_some_and(|ed| ed.is_help_dismissed())
                             && !h.suggestions.is_empty();
-                    if show_suggestions || h.signature.is_some() {
-                        let selected = self.editing.as_ref().map(|ed| ed.complete_idx).unwrap_or(0);
-                        let action = draw_formula_help(ctx, rect, &h, selected, show_suggestions);
-                        drew_formula_help = true;
-                        if let Some(idx) = action.picked {
+                    if !help_closed && (show_suggestions || h.signature.is_some()) {
+                        let (selected, pinned_pos) = self
+                            .editing
+                            .as_ref()
+                            .map(|ed| (ed.complete_idx, ed.help_pos))
+                            .unwrap_or((0, None));
+                        let action = draw_formula_help(
+                            ctx,
+                            rect,
+                            &h,
+                            selected,
+                            show_suggestions,
+                            pinned_pos,
+                        );
+                        drew_formula_help = !action.closed;
+                        if let Some(pos) = action.moved_pos {
+                            if let Some(ed) = self.editing.as_mut() {
+                                ed.help_pos = Some(pos);
+                            }
+                        }
+                        if action.closed {
+                            if let Some(ed) = self.editing.as_mut() {
+                                ed.close_help();
+                                ed.focus_requested = true;
+                            }
+                            ensure_editor_focus_locked(ctx, gid);
+                        } else if let Some(idx) = action.picked {
                             self.apply_formula_help_pick_and_sync(ctx, gid, &h, idx, false);
                         } else if let Some(arg_idx) = action.clicked_arg {
                             self.select_formula_help_arg(ctx, gid, arg_idx);

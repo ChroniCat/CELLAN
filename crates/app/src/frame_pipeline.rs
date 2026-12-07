@@ -3129,28 +3129,45 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                 })
                             };
                             if let Some(h) = help_now {
+                                let help_closed = host
+                                    .ctx()
+                                    .editing
+                                    .as_ref()
+                                    .is_some_and(|ed| ed.help_closed);
                                 let show_suggestions = !host
                                     .ctx()
                                     .editing
                                     .as_ref()
                                     .is_some_and(|ed| ed.is_help_dismissed())
                                     && !h.suggestions.is_empty();
-                                if show_suggestions || h.signature.is_some() {
-                                    let selected = host
+                                if !help_closed && (show_suggestions || h.signature.is_some()) {
+                                    let (selected, pinned_pos) = host
                                         .ctx()
                                         .editing
                                         .as_ref()
-                                        .map(|ed| ed.complete_idx)
-                                        .unwrap_or(0);
+                                        .map(|ed| (ed.complete_idx, ed.help_pos))
+                                        .unwrap_or((0, None));
                                     let action = draw_formula_help(
                                         ui.ctx(),
                                         ed_rect,
                                         &h,
                                         selected,
                                         show_suggestions,
+                                        pinned_pos,
                                     );
-                                    drew_formula_help = true;
-                                    if let Some(idx) = action.picked {
+                                    drew_formula_help = !action.closed;
+                                    if let Some(pos) = action.moved_pos {
+                                        if let Some(ed) = host.ctx_mut().editing.as_mut() {
+                                            ed.help_pos = Some(pos);
+                                        }
+                                    }
+                                    if action.closed {
+                                        if let Some(ed) = host.ctx_mut().editing.as_mut() {
+                                            ed.close_help();
+                                            ed.focus_requested = true;
+                                        }
+                                        ensure_editor_focus_locked(ui.ctx(), fx_id);
+                                    } else if let Some(idx) = action.picked {
                                         host.apply_formula_help_pick_and_sync(
                                             ui.ctx(),
                                             fx_id,
