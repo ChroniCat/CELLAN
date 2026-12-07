@@ -3236,7 +3236,7 @@ impl SheetApp {
                 || sh.outline_pr_dirty || !self.tables_and_filter_synced(sh) || sh.charts_dirty || sh.tab_color_dirty
                 || sh.protect_dirty || ((sh.notes_dirty || sh.rich_dirty || sh.hyperlinks_dirty)
                     && !self.doc.collab.synced_record_metadata.get(&(self.doc_uid,sh.identity)).is_some_and(|m| m.covers(sh)))
-                || sh.sparklines_dirty || sh.textboxes_dirty || sh.hidden_dirty))
+                || sh.sparklines_dirty || sh.textboxes_dirty || sh.foreign_anchors_dirty || sh.hidden_dirty))
     }
 
     #[cfg(test)]

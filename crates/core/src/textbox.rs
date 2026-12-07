@@ -443,15 +443,28 @@ fn is_chart_anchor(block: &str) -> bool {
             || block.contains(":chart "))
 }
 
+fn is_slicer_or_timeline_anchor(block: &str) -> bool {
+    has_tag(block, "sle:slicer")
+        || has_tag(block, "slicer")
+        || has_tag(block, "sle:timeslicer")
+        || has_tag(block, "timeslicer")
+        || block.contains(":slicer ")
+        || block.contains(":slicer/")
+        || block.contains(":timeslicer ")
+        || block.contains(":timeslicer/")
+        || block.contains("drawing/2010/slicer")
+        || block.contains("drawing/2012/timeslicer")
+}
+
 /// 判断锚点块是否属于由 `ForeignAnchor` 统一维护坐标的外来绘图对象
-/// （组合形状、连接线、SmartArt 等非图表 graphicFrame、AlternateContent、单格锚点形状）。
+/// （组合形状、连接线、SmartArt 等非图表/非切片器 graphicFrame、AlternateContent、单格锚点形状）。
 pub(crate) fn is_foreign_shiftable_anchor(block: &str) -> bool {
     let is_two = block.starts_with("<xdr:twoCellAnchor") || block.starts_with("<twoCellAnchor");
     let is_one = block.starts_with("<xdr:oneCellAnchor") || block.starts_with("<oneCellAnchor");
     if !is_two && !is_one {
         return false;
     }
-    if is_picture_anchor(block) || is_chart_anchor(block) {
+    if is_picture_anchor(block) || is_chart_anchor(block) || is_slicer_or_timeline_anchor(block) {
         return false;
     }
     has_tag(block, "xdr:grpSp")
@@ -1609,7 +1622,7 @@ fn edit_block_with_theme(block: &str, tb: &TextBox, palette: &[[u8; 3]]) -> Opti
     }
     let block = work.as_str();
     // 空形状（Excel 写 <a:p/> 或 <a:p><a:endParaRPr/></a:p>，没有 <a:t>）：把文字插进第一个段落，仍然保留整块
-    if !block.contains("<a:t") {
+    if !has_tag(block, "a:t") {
         let run = format!("<a:r><a:t>{}</a:t></a:r>", esc(&tb.text));
         if let Some(para_end) = block.find("</a:p>") {
             // <a:endParaRPr> 必须是 <a:p> 的最后一个子元素，文字要插在它前面
@@ -1620,13 +1633,17 @@ fn edit_block_with_theme(block: &str, tb: &TextBox, palette: &[[u8; 3]]) -> Opti
             out.push_str(&block[p..]);
             return Some(tune_runs(&out, tb));
         }
-        if let Some(p_self) = block.find("<a:p/>") {
+        if let Some(p_start) = find_tag_pos(block, "a:p")
+            && let Some(gt) = block[p_start..].find('>').map(|e| p_start + e)
+            && block[p_start..=gt].ends_with("/>")
+        {
             let mut out = String::with_capacity(block.len() + run.len() + 16);
-            out.push_str(&block[..p_self]);
-            out.push_str("<a:p>");
+            out.push_str(&block[..p_start]);
+            out.push_str(&block[p_start..gt - 1]);
+            out.push('>');
             out.push_str(&run);
             out.push_str("</a:p>");
-            out.push_str(&block[p_self + "<a:p/>".len()..]);
+            out.push_str(&block[gt + 1..]);
             return Some(tune_runs(&out, tb));
         }
         return None;
@@ -1634,18 +1651,31 @@ fn edit_block_with_theme(block: &str, tb: &TextBox, palette: &[[u8; 3]]) -> Opti
     let mut out = String::with_capacity(block.len() + tb.text.len());
     let mut rest = block;
     let mut done = false;
-    while let Some(i) = rest.find("<a:t") {
+    while let Some(i) = find_tag_pos(rest, "a:t") {
         out.push_str(&rest[..i]);
         let seg = &rest[i..];
         let gt = seg.find('>')?;
-        let close = seg.find("</a:t>")?;
+        if seg[..=gt].ends_with("/>") {
+            if !done {
+                out.push_str(&seg[..gt - 1]);
+                out.push('>');
+                out.push_str(&esc(&tb.text));
+                out.push_str("</a:t>");
+                done = true;
+            } else {
+                out.push_str(&seg[..=gt]);
+            }
+            rest = &seg[gt + 1..];
+            continue;
+        }
+        let close = seg[gt + 1..].find("</a:t>").map(|e| gt + 1 + e)?;
         out.push_str(&seg[..=gt]);
         if !done {
             out.push_str(&esc(&tb.text));
             done = true;
         }
         out.push_str("</a:t>");
-        rest = &seg[close + 6..];
+        rest = &seg[close + "</a:t>".len()..];
     }
     out.push_str(rest);
     Some(tune_runs(&out, tb))
@@ -1740,7 +1770,7 @@ fn patch_body_wrap(xml: &str, wrap: bool) -> String {
 fn tune_runs(xml: &str, tb: &TextBox) -> String {
     let mut out = String::with_capacity(xml.len() + 32);
     let mut rest = xml;
-    while let Some(i) = rest.find("<a:rPr") {
+    while let Some(i) = find_tag_pos(rest, "a:rPr") {
         out.push_str(&rest[..i]);
         let seg = &rest[i..];
         let Some(gt) = seg.find('>') else {
@@ -1755,11 +1785,12 @@ fn tune_runs(xml: &str, tb: &TextBox) -> String {
         }
         tag = set_attr(&tag, "b", if tb.bold { "1" } else { "0" });
         tag = set_attr(&tag, "i", if tb.italic { "1" } else { "0" });
-        let _ = self_closing;
         out.push_str(&tag);
         rest = &seg[gt + 1..];
-        // 颜色：紧跟着的 solidFill/srgbClr
-        if let Some(rel) = rest.find("</a:rPr>") {
+        // 颜色：仅非自闭合的 <a:rPr> 才扫描到匹配的 </a:rPr>，避免吞掉后续文本节点
+        if !self_closing
+            && let Some(rel) = rest.find("</a:rPr>")
+        {
             let inner = &rest[..rel];
             if let Some(cp) = inner.find("<a:srgbClr val=\"") {
                 let val = format!("{:02X}{:02X}{:02X}", tb.color[0], tb.color[1], tb.color[2]);

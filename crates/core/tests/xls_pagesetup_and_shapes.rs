@@ -527,3 +527,128 @@ fn foreign_anchor_respects_edit_as_one_cell_absolute_and_one_cell_anchor_sp() {
     let reparsed = textbox::parse_foreign_anchors(&rewritten);
     assert_eq!(reparsed, wb.sheets[0].foreign_anchors);
 }
+
+#[test]
+fn editing_text_on_shapes_with_tint_tailend_and_self_closing_rpr_produces_valid_xml() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <xdr:twoCellAnchor>
+    <xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+    <xdr:to><xdr:col>3</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>3</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+    <xdr:sp>
+      <xdr:nvSpPr><xdr:cNvPr id="2" name="TintedNonEmpty"/><xdr:cNvSpPr/></xdr:nvSpPr>
+      <xdr:spPr>
+        <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+        <a:solidFill><a:schemeClr val="accent1"><a:tint val="50000"/></a:schemeClr></a:solidFill>
+        <a:ln w="12700"><a:solidFill><a:srgbClr val="112233"/></a:solidFill><a:tailEnd type="triangle"/></a:ln>
+      </xdr:spPr>
+      <xdr:txBody>
+        <a:bodyPr/><a:lstStyle/>
+        <a:p>
+          <a:r><a:rPr lang="zh-CN" sz="1200"/><a:t>旧第一段</a:t></a:r>
+          <a:r><a:rPr lang="zh-CN" sz="1200"><a:solidFill><a:srgbClr val="112233"/></a:solidFill></a:rPr><a:t>旧第二段</a:t></a:r>
+        </a:p>
+      </xdr:txBody>
+    </xdr:sp>
+  </xdr:twoCellAnchor>
+  <xdr:twoCellAnchor>
+    <xdr:from><xdr:col>4</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+    <xdr:to><xdr:col>7</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>3</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+    <xdr:sp>
+      <xdr:nvSpPr><xdr:cNvPr id="3" name="TintedEmpty3D"/><xdr:cNvSpPr/></xdr:nvSpPr>
+      <xdr:spPr>
+        <a:prstGeom prst="roundRect"><a:avLst/></a:prstGeom>
+        <a:solidFill><a:schemeClr val="accent1"><a:tint val="50000"/></a:schemeClr></a:solidFill>
+        <a:scene3d><a:camera prst="orthographicFront"/></a:scene3d>
+        <a:sp3d extrusionH="12700"/>
+      </xdr:spPr>
+      <xdr:style>
+        <a:lnRef idx="2"><a:schemeClr val="accent1"><a:shade val="50000"/></a:schemeClr></a:lnRef>
+        <a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef>
+        <a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef>
+      </xdr:style>
+      <xdr:txBody><a:bodyPr/><a:lstStyle/><a:p /></xdr:txBody>
+    </xdr:sp>
+  </xdr:twoCellAnchor>
+  <xdr:twoCellAnchor>
+    <xdr:from><xdr:col>8</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+    <xdr:to><xdr:col>10</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>2</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+    <xdr:sp>
+      <xdr:nvSpPr><xdr:cNvPr id="4" name="SelfClosingT"/><xdr:cNvSpPr/></xdr:nvSpPr>
+      <xdr:spPr><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:schemeClr val="accent2"><a:tint val="40000"/></a:schemeClr></a:solidFill></xdr:spPr>
+      <xdr:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr sz="1100"/><a:t/></a:r></a:p></xdr:txBody>
+    </xdr:sp>
+  </xdr:twoCellAnchor>
+</xdr:wsDr>"#;
+
+    let mut tbs = textbox::parse_drawing(xml);
+    assert_eq!(tbs.len(), 3);
+    tbs[0].text = "新标题文本".into();
+    tbs[1].text = "立体新字".into();
+    tbs[2].text = "补全空节点".into();
+
+    let out = textbox::rewrite_drawing(xml, &tbs);
+    roxmltree::Document::parse(&out)
+        .unwrap_or_else(|e| panic!("rewritten drawing XML must be well-formed: {e}\n{out}"));
+
+    assert!(out.contains(r#"<a:tint val="50000"/>"#), "a:tint must not be corrupted: {out}");
+    assert!(out.contains(r#"<a:tailEnd type="triangle"/>"#), "a:tailEnd must not be corrupted: {out}");
+    assert!(out.contains("<a:scene3d>"), "3D scene must survive adding text to <a:p />: {out}");
+    assert!(out.contains("<a:sp3d "), "sp3d must survive adding text to <a:p />: {out}");
+    assert!(out.contains("<xdr:style>"), "xdr:style must survive adding text to <a:p />: {out}");
+
+    let reparsed = textbox::parse_drawing(&out);
+    assert_eq!(reparsed.len(), 3);
+    assert_eq!(reparsed[0].text, "新标题文本");
+    assert_eq!(reparsed[1].text, "立体新字");
+    assert_eq!(reparsed[2].text, "补全空节点");
+}
+
+#[test]
+fn slicer_and_timeline_graphic_frames_are_excluded_from_foreign_anchors() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <xdr:twoCellAnchor>
+    <xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+    <xdr:to><xdr:col>2</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>5</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+    <xdr:graphicFrame macro="">
+      <xdr:nvGraphicFramePr><xdr:cNvPr id="10" name="RegionSlicer"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>
+      <a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/drawing/2010/slicer"><sle:slicer xmlns:sle="http://schemas.microsoft.com/office/drawing/2010/slicer" name="RegionSlicer"/></a:graphicData></a:graphic>
+    </xdr:graphicFrame>
+  </xdr:twoCellAnchor>
+  <xdr:twoCellAnchor>
+    <xdr:from><xdr:col>3</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+    <xdr:to><xdr:col>6</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>4</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+    <xdr:graphicFrame macro="">
+      <xdr:nvGraphicFramePr><xdr:cNvPr id="11" name="OrderTimeline"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>
+      <a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/drawing/2012/timeslicer"><tsle:timeslicer xmlns:tsle="http://schemas.microsoft.com/office/drawing/2012/timeslicer" name="OrderTimeline"/></a:graphicData></a:graphic>
+    </xdr:graphicFrame>
+  </xdr:twoCellAnchor>
+  <xdr:twoCellAnchor>
+    <xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>7</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+    <xdr:to><xdr:col>5</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>12</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+    <xdr:graphicFrame macro="">
+      <xdr:nvGraphicFramePr><xdr:cNvPr id="12" name="Diagram 1"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>
+      <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram"><dgm:relIds xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram"/></a:graphicData></a:graphic>
+    </xdr:graphicFrame>
+  </xdr:twoCellAnchor>
+</xdr:wsDr>"#;
+
+    let mut anchors = textbox::parse_foreign_anchors(xml);
+    assert_eq!(anchors.len(), 1, "only SmartArt must be captured, not slicer/timeline: {anchors:?}");
+    assert_eq!(anchors[0].from, (1, 0, 7, 0));
+    assert_eq!(anchors[0].to, Some((5, 0, 12, 0)));
+
+    anchors[0].from.2 += 2;
+    anchors[0].to.as_mut().unwrap().2 += 2;
+    let patched = textbox::patch_foreign_anchors(xml, &anchors);
+    roxmltree::Document::parse(&patched).unwrap();
+
+    // Slicer and timeline anchors must stay completely untouched; SmartArt shifts 7..12 -> 9..14.
+    let reparsed = textbox::parse_foreign_anchors(&patched);
+    assert_eq!(reparsed.len(), 1);
+    assert_eq!(reparsed[0].from, (1, 0, 9, 0));
+    assert_eq!(reparsed[0].to, Some((5, 0, 14, 0)));
+    assert!(patched.contains("<xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>"));
+    assert!(patched.contains("<xdr:from><xdr:col>3</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>"));
+}
