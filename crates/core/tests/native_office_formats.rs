@@ -172,6 +172,7 @@ fn legacy_xor_keeps_password_when_upgrading_a_rich_xls_in_place() {
     sheet.cf.blocks.push(CfBlock {
         ranges: vec![(0,0,0,0)],
         rules: vec![CfRule { kind: CfKind::CellIs { op: CfOp::Greater, a: "7".into(), b: String::new(), dxf: 0 }, stop: false, priority: 1 }],
+        pivot: false,
     });
     sheet.cf_dirty = true;
     assert!(

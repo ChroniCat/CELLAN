@@ -960,6 +960,17 @@ pub(crate) fn build_model_with_formats(
         }
         extensions.push_str("</cellan:slicerFilters></ext>");
     }
+    let effective_overrides = model.effective_style_overrides(wb.sheets.get(model.target_sheet), &wb.styles);
+    if opts.preserve_formatting
+        && !effective_overrides.is_empty()
+        && let Ok(json) = serde_json::to_string(&effective_overrides.into_iter().collect::<Vec<_>>())
+    {
+        let _ = write!(
+            extensions,
+            r#"<ext uri="{{A4E2F91C-6B38-4D12-8E7A-3C9B5F1D2E88}}"><cellan:styleOverrides xmlns:cellan="{REFRESH_POLICY_NS}">{}</cellan:styleOverrides></ext>"#,
+            esc(&json)
+        );
+    }
     if !extensions.is_empty() {
         extensions = format!("<extLst>{extensions}</extLst>");
     }
@@ -993,8 +1004,43 @@ pub(crate) fn build_model_with_formats(
     let item_print_titles = u8::from(opts.item_print_titles);
     let field_print_titles_attr = if opts.field_print_titles { r#" fieldPrintTitles="1""# } else { "" };
     let enable_drill_attr = if opts.enable_drill { "" } else { r#" enableDrill="0""# };
+    let preserved_formats = model.preserved_formats_xml.as_deref().unwrap_or("");
+    let preserved_cf = model.preserved_cf_xml.as_deref().unwrap_or("");
+    let preserved_chart_formats = model.preserved_chart_formats_xml.as_deref().unwrap_or("");
+    let preserved_has = |needle: &str| {
+        preserved_formats.contains(needle)
+            || preserved_cf.contains(needle)
+            || preserved_chart_formats.contains(needle)
+    };
+    let mut preserved_ns_attrs = String::new();
+    let has_xr = preserved_has("xr:");
+    if preserved_has("mc:") || has_xr {
+        preserved_ns_attrs.push_str(
+            r#" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#,
+        );
+    }
+    if has_xr {
+        preserved_ns_attrs.push_str(
+            r#" mc:Ignorable="xr" xmlns:xr="http://schemas.microsoft.com/office/spreadsheetml/2014/revision""#,
+        );
+    }
+    if preserved_has("x14:") {
+        preserved_ns_attrs.push_str(
+            r#" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main""#,
+        );
+    }
+    if preserved_has("xm:") {
+        preserved_ns_attrs.push_str(
+            r#" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main""#,
+        );
+    }
+    let chart_format_attr = if !preserved_chart_formats.is_empty() {
+        r#" chartFormat="1""#
+    } else {
+        ""
+    };
     let table = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><pivotTableDefinition xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" name=\"{}\" cacheId=\"{cache_id}\" dataCaption=\"{data_caption}\"{data_on_rows_attr}{grand_caption_attr}{preserve_fmt_attr}{show_drill_attr}{show_headers_attr}{page_over_attr}{page_wrap_attr}{sub_hidden_attr}{custom_list_attr}{grid_drop_attr}{empty_row_attr}{empty_col_attr}{fl_sort_attr}{print_drill_attr}{field_print_titles_attr}{enable_drill_attr} updatedVersion=\"6\" minRefreshableVersion=\"3\" createdVersion=\"6\" applyWidthHeightFormats=\"1\" useAutoFormatting=\"{fit}\" itemPrintTitles=\"{item_print_titles}\" indent=\"{indent_val}\" outline=\"{outline_flag}\" outlineData=\"{outline_flag}\" compact=\"{compact_flag}\" compactData=\"{compact_flag}\" multipleFieldFilters=\"{mult_flt}\"{rgrand_attr}{cgrand_attr}{missing_attr}{merge_attr}{error_attr}><location ref=\"{loc}\" firstHeaderRow=\"1\" firstDataRow=\"{first_data_row}\" firstDataCol=\"{first_data_col}\"{page_count_attrs}/><pivotFields count=\"{total_cache_fields}\">{pfields}</pivotFields>{row_fields_xml}{col_fields_xml}{page_fields_xml}{data_fields_section}<pivotTableStyleInfo{style_name_attr} showRowHeaders=\"{r_headers}\" showColHeaders=\"{c_headers}\" showRowStripes=\"{r_stripes}\" showColStripes=\"{c_stripes}\" showLastColumn=\"{last_col}\"/>{filters}{extensions}</pivotTableDefinition>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><pivotTableDefinition xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"{preserved_ns_attrs} name=\"{}\" cacheId=\"{cache_id}\" dataCaption=\"{data_caption}\"{data_on_rows_attr}{grand_caption_attr}{preserve_fmt_attr}{show_drill_attr}{show_headers_attr}{page_over_attr}{page_wrap_attr}{sub_hidden_attr}{custom_list_attr}{grid_drop_attr}{empty_row_attr}{empty_col_attr}{fl_sort_attr}{print_drill_attr}{field_print_titles_attr}{enable_drill_attr}{chart_format_attr} updatedVersion=\"6\" minRefreshableVersion=\"3\" createdVersion=\"6\" applyWidthHeightFormats=\"1\" useAutoFormatting=\"{fit}\" itemPrintTitles=\"{item_print_titles}\" indent=\"{indent_val}\" outline=\"{outline_flag}\" outlineData=\"{outline_flag}\" compact=\"{compact_flag}\" compactData=\"{compact_flag}\" multipleFieldFilters=\"{mult_flt}\"{rgrand_attr}{cgrand_attr}{missing_attr}{merge_attr}{error_attr}><location ref=\"{loc}\" firstHeaderRow=\"1\" firstDataRow=\"{first_data_row}\" firstDataCol=\"{first_data_col}\"{page_count_attrs}/><pivotFields count=\"{total_cache_fields}\">{pfields}</pivotFields>{row_fields_xml}{col_fields_xml}{page_fields_xml}{data_fields_section}{preserved_formats}{preserved_cf}{preserved_chart_formats}<pivotTableStyleInfo{style_name_attr} showRowHeaders=\"{r_headers}\" showColHeaders=\"{c_headers}\" showRowStripes=\"{r_stripes}\" showColStripes=\"{c_stripes}\" showLastColumn=\"{last_col}\"/>{filters}{extensions}</pivotTableDefinition>",
         esc(table_name)
     );
 

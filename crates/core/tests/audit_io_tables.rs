@@ -397,6 +397,7 @@ fn piu5_metadata_formulas_emit_xlfn_and_xlpm_prefixes() {
                 priority: 3,
             },
         ],
+        pivot: false,
     };
     let cf_xml = patch::cf_blocks_xml(&[cf_block]);
     assert!(cf_xml.contains("<formula>_xlfn.ISFORMULA(A1)</formula>"), "{cf_xml}");
@@ -874,6 +875,7 @@ fn wave3_xlsx2_and_xlsx3_bare_table_refs_and_fresh_defined_names() {
                 stop: false,
                 priority: 1,
             }],
+            pivot: false,
         });
         s.dv.push(DataValidation {
             ranges: vec![(0, 4, 0, 4)],

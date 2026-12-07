@@ -85,6 +85,7 @@ fn structural_tx_executes_and_roundtrips_undo_redo() {
             stop: false,
             priority: 1,
         }],
+        pivot: false,
     });
     report.sparklines.push(Sparkline {
         r: 1,
@@ -323,6 +324,7 @@ fn metadata_bearing_cell_shift_promotes_to_structure_and_reports_detached_source
             stop: false,
             priority: 1,
         }],
+        pivot: false,
     });
     wb.sheets.push(rules);
 

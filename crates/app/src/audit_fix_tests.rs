@@ -791,6 +791,7 @@ fn reg_m2_cf_edit_and_scroll_same_frame_clears_stale_overlay() {
                     dxf: 0,
                 },
             }],
+            pivot: false,
         });
     }
     run_frame(&mut app, &ctx);

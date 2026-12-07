@@ -166,6 +166,7 @@ fn icon_sort_uses_visible_reversed_icon_and_preserves_equal_order() {
                     ],
                 },
             }],
+            pivot: false,
         });
         let key = data_tools::SortKey {
             col: 0,
@@ -217,6 +218,7 @@ fn sort_by_conditional_fill_uses_cross_sheet_formula_and_native_rule_priority() 
                 dxf: 0,
             },
         }],
+        pivot: false,
     });
     let key = data_tools::SortKey {
         col: 0,

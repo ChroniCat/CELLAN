@@ -1315,6 +1315,7 @@ mod tests {
                     stop: false,
                     priority: 1,
                 }],
+                pivot: false,
             }],
             dxfs: vec![green.clone(), red.clone()],
             ..Default::default()
@@ -1332,6 +1333,7 @@ mod tests {
                     stop: false,
                     priority: 1,
                 }],
+                pivot: false,
             }],
             dxfs: vec![red.clone()],
             ..Default::default()

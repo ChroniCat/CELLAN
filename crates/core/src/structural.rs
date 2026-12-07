@@ -3765,6 +3765,7 @@ mod wave5_structural_tests {
                     stop: false,
                     priority: 1,
                 }],
+                pivot: false,
             });
             s.dv.push(DataValidation {
                 // `(2, 1, 26, 1)` has start deleted (`2` in `2..=4`) -> must shrink to `(2, 1, 14, 1)` without collapsing!

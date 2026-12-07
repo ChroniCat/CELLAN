@@ -690,6 +690,7 @@ fn v181_item17_sheet_page_renderer_reuses_cf_state_with_identical_multipage_outp
                 stop: false,
                 kind: CfKind::Dup { unique: false, dxf: 0 },
             }],
+            pivot: false,
         });
     }
     let layout = print::paginate(&wb.sheets[0], &wb.sheets[0].page);

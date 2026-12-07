@@ -468,6 +468,7 @@ fn cf_x_prefixed_xml_dxfs_rule_formulas_and_cached_calc() {
                 stop: false,
                 priority: 1,
             }],
+            pivot: false,
         }],
         dxfs: vec![Dxf {
             fill: Some([10, 20, 30]),

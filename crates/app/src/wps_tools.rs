@@ -405,7 +405,7 @@ impl SheetApp {
                     stop: false,
                     priority: next_prio,
                 }],
-                ..Default::default()
+                pivot: false,
             });
             true
         }) && self.net.is_none()

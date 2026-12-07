@@ -91,6 +91,7 @@ fn fixture() -> Workbook {
             stop: false,
             priority: 1,
         }],
+        pivot: false,
     });
     other.dv.push(DataValidation {
         ranges: vec![(2, 0, 3, 0)],

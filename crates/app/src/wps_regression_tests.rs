@@ -87,6 +87,7 @@ fn compact_cf_manager_keeps_long_formulas_and_rule_actions_inside_the_window() {
     app.wb.sheet_mut(0).cf.blocks = vec![CfBlock {
         ranges: vec![(0, 0, 2, 2)],
         rules: vec![CfRule { kind: CfKind::Expr { formula, dxf: 0 }, stop: false, priority: 1 }],
+        pivot: false,
     }];
     app.dialogs.cell_sheet.cf_mgr = true;
     let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(520.0, 380.0));
@@ -4255,6 +4256,7 @@ fn wps_ctrl_g_special_merged_blanks_diffs_levels_same_rules_and_2d_visible_copy(
                 stop: false,
                 priority: 1,
             }],
+            pivot: false,
         });
         sh.cf.blocks.push(CfBlock {
             ranges: vec![(13, 0, 13, 1)],
@@ -4263,6 +4265,7 @@ fn wps_ctrl_g_special_merged_blanks_diffs_levels_same_rules_and_2d_visible_copy(
                 stop: false,
                 priority: 2,
             }],
+            pivot: false,
         });
     }
     app.sel = (12, 0);

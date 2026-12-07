@@ -10500,7 +10500,7 @@ impl SheetApp {
             cf.blocks.push(sheetcore::cf::CfBlock {
                 ranges,
                 rules: vec![sheetcore::cf::CfRule { kind, stop, priority: next }],
-                ..Default::default()
+                pivot: false,
             });
             true
         }) && self.net.is_none()

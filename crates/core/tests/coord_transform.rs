@@ -103,6 +103,7 @@ fn cfvo_block(min_f: &str, mid_f: &str, max_f: &str, bar_min: &str, bar_max: &st
                 priority: 5,
             },
         ],
+        pivot: false,
     }
 }
 

@@ -586,7 +586,8 @@ pub(crate) fn cf_blocks_xml_with_tables(blocks: &[crate::cf::CfBlock], formula_n
         let mut rule_order: Vec<usize> = (0..b.rules.len()).collect();
         rule_order.sort_by_key(|i| assign[bi][*i]);
         let sqref: Vec<String> = b.ranges.iter().map(range_sqref).collect();
-        out.push_str(&format!("<conditionalFormatting sqref=\"{}\">", sqref.join(" ")));
+        let pivot_attr = if b.pivot { " pivot=\"1\"" } else { "" };
+        out.push_str(&format!("<conditionalFormatting sqref=\"{}\"{pivot_attr}>", sqref.join(" ")));
         for ri in rule_order {
             let rule = &b.rules[ri];
             let prio = assign[bi][ri];

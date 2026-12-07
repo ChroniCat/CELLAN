@@ -2100,6 +2100,7 @@ fn phase6_a3_whole_axis_insert_rejects_tail_overflow_solo_and_room() {
                 stop: false,
                 priority: 1,
             }],
+            pivot: false,
         });
         app.wb.sheet_mut(0).tables.push(Table {
             name: "Table1".into(),
@@ -2174,6 +2175,7 @@ fn phase6_a3_whole_axis_insert_rejects_tail_overflow_solo_and_room() {
                     stop: false,
                     priority: 1,
                 }],
+                pivot: false,
             });
             wb.sheet_mut(0).tables.push(Table {
                 name: "Table1".into(),
@@ -3639,6 +3641,7 @@ fn conditional_paste_room_copies_cuts_undo_redo_and_late_join() {
                 priority: 1,
                 stop: false,
             }],
+            pivot: false,
         });
     };
     let (mut host, mut guest) = sort_apps_with_baseline(&env, baseline);
@@ -3712,6 +3715,7 @@ fn conditional_paste_room_retains_offline_request_across_reconnect() {
                 priority: 1,
                 stop: false,
             }],
+            pivot: false,
         });
     });
     guest.net.as_ref().unwrap().disconnect_socket_for_test();

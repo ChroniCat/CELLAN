@@ -839,6 +839,17 @@ impl SheetApp {
         Some(new_idx)
     }
 
+    fn chart_content_readonly_reason(&self, idx: usize) -> Option<&'static str> {
+        let ch = self.wb.sheets.get(self.sheet_idx)?.charts.get(idx)?;
+        if ch.is_chartex {
+            Some("该图表为 Excel 2016 扩展图表（cx:*），CELLAN 以只读方式无损保留原 XML，避免保存时丢失；请点击「复制为可编辑图表」后再修改")
+        } else if matches!(ch.kind, ChartKind::Unknown) {
+            Some("该图表为外部高级/3D 部件，CELLAN 已无损保留原 XML 与样式，不可在此修改内容")
+        } else {
+            None
+        }
+    }
+
     /// 修改指定下标的图表并立即写入单条撤销记录（按钮、复选框、下拉选择等离散动作使用）。
     pub(crate) fn mutate_chart_at(
         &mut self,
@@ -847,6 +858,10 @@ impl SheetApp {
         f: impl FnOnce(&mut Chart) -> bool,
     ) -> bool {
         if !self.chart_edit_allowed(idx, label) { return false; }
+        if let Some(reason) = self.chart_content_readonly_reason(idx) {
+            self.set_status_warn(reason);
+            return false;
+        }
         self.flush_chart_pending_undo();
         let sh_idx = self.sheet_idx;
         if idx >= self.wb.sheets[sh_idx].charts.len() {
@@ -1051,6 +1066,10 @@ impl SheetApp {
         let Some(ci) = self.interaction.chart_sel else {
             return;
         };
+        if let Some(reason) = self.chart_content_readonly_reason(ci) {
+            self.set_status_warn(reason);
+            return;
+        }
         let Some(mut draft) = self.wb.sheet(self.sheet_idx).charts.get(ci).cloned() else {
             return;
         };
@@ -1224,6 +1243,10 @@ impl SheetApp {
             return;
         }
         if out.title_double_clicked {
+            if let Some(reason) = self.chart_content_readonly_reason(ci) {
+                self.set_status_warn(reason);
+                return;
+            }
             if let Some(ch) = self.wb.sheet(self.sheet_idx).charts.get(ci) {
                 self.interaction.chart_sel = Some(ci);
                 self.chart_studio.inline_title_modal =
@@ -1744,7 +1767,7 @@ impl SheetApp {
                 );
                 body_ui.set_clip_rect(body_rect.intersect(ui.clip_rect()));
 
-                if matches!(chart_snapshot.kind, ChartKind::Unknown) {
+                if matches!(chart_snapshot.kind, ChartKind::Unknown) || chart_snapshot.is_chartex {
                     egui::Frame::NONE
                         .inner_margin(egui::Margin::same(10))
                         .show(&mut body_ui, |ui| {
@@ -1757,16 +1780,24 @@ impl SheetApp {
                                 .show(ui, |ui| {
                                     ui.set_width((ui.available_width() - 2.0).max(80.0));
                                     ui.spacing_mut().item_spacing.y = 8.0;
+                                    let msg = if chart_snapshot.is_chartex {
+                                        "该图表为 Excel 2016 扩展图表（瀑布/漏斗/树状/箱线/直方图等），CELLAN 以只读方式无损保留原始 XML 以防止保存时丢失内容。如需编辑，请先复制为可编辑副本。"
+                                    } else {
+                                        "该图表为外部高级/3D 部件，CELLAN 已无损保留原 XML 与样式，不可在此覆盖结构。"
+                                    };
                                     ui.add(
                                         egui::Label::new(
-                                            egui::RichText::new(
-                                                "该图表为外部高级/3D 部件，CELLAN 已无损保留原 XML 与样式，不可在此覆盖结构。",
-                                            )
-                                            .size(12.0)
-                                            .color(pal.text_weak),
+                                            egui::RichText::new(msg)
+                                                .size(12.0)
+                                                .color(pal.text_weak),
                                         )
                                         .wrap(),
                                     );
+                                    if chart_snapshot.is_chartex
+                                        && ui_kit::primary_button(ui, "复制为可编辑图表").clicked()
+                                    {
+                                        trigger_duplicate = true;
+                                    }
                                     if ui_kit::secondary_button(ui, "删除图表").clicked() {
                                         trigger_delete = true;
                                     }
@@ -2002,6 +2033,10 @@ impl SheetApp {
 
     fn live_edit_chart(&mut self, ci: usize, label: &str, f: impl FnOnce(&mut Chart)) {
         if !self.chart_edit_allowed(ci, label) { return; }
+        if let Some(reason) = self.chart_content_readonly_reason(ci) {
+            self.set_status_warn(reason);
+            return;
+        }
         self.capture_chart_pending_undo(label);
         let sh = self.wb.sheet_mut(self.sheet_idx);
         if let Some(ch) = sh.charts.get_mut(ci) {
@@ -3650,7 +3685,7 @@ impl SheetApp {
                                         if ui.small_button("删除").clicked() {
                                             del = Some(i);
                                         }
-                                        if !matches!(ch.kind, ChartKind::Unknown) {
+                                        if !matches!(ch.kind, ChartKind::Unknown) && !ch.is_chartex {
                                             if ui.small_button("复制").clicked() {
                                                 dup = Some(i);
                                             }
@@ -3681,6 +3716,14 @@ impl SheetApp {
                                                     }
                                                 },
                                             );
+                                        } else if ch.is_chartex {
+                                            if ui.small_button("复制为可编辑").clicked() {
+                                                dup = Some(i);
+                                            }
+                                            if ui.small_button("SVG").clicked() {
+                                                svg = Some(i);
+                                            }
+                                            ui.label("只读扩展图");
                                         } else {
                                             ui.label("保留原图");
                                         }
@@ -3690,11 +3733,12 @@ impl SheetApp {
                         }
                     });
             });
-        if let Some((i, k)) = retype {
-            self.mutate_chart_at(i, "切换图表类型", |ch| {
+        if let Some((i, k)) = retype
+            && self.mutate_chart_at(i, "切换图表类型", |ch| {
                 ch.kind = k;
                 true
-            });
+            })
+        {
             self.status = format!("已切换为{}", k.label());
         }
         if let Some(i) = open_studio {
@@ -4000,5 +4044,76 @@ mod tests {
             after_vis_toggle + 1,
             "hiding rows with plot_vis_only=true must refresh the chart"
         );
+    }
+
+    #[test]
+    fn chartex_is_locked_readonly_until_duplicated_as_editable() {
+        let _env = TestEnv::new("chartex-readonly-lock");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        seed_sales_sheet(&mut app);
+
+        let mut cx = Chart {
+            kind: ChartKind::Waterfall,
+            title: "原瀑布图".into(),
+            part: "xl/charts/chartEx1.xml".into(),
+            is_chartex: true,
+            series: vec![sheetcore::charts::Series {
+                name: "利润".into(),
+                cats: vec!["收入".into(), "成本".into()],
+                vals: vec![100.0, -40.0],
+                ..Default::default()
+            }],
+            anchor: (1, 4, 15, 11),
+            ..Chart::default()
+        };
+        cx.content_dirty = false;
+        app.wb.sheets[0].charts = SharedList::from(vec![cx]);
+        app.interaction.chart_sel = Some(0);
+
+        // 1) All content mutations on is_chartex chart must be blocked without dirtying content
+        assert!(
+            !app.mutate_chart_at(0, "改标题", |c| {
+                c.title = "非法修改".into();
+                true
+            }),
+            "mutate_chart_at must reject is_chartex edits"
+        );
+        assert_eq!(app.wb.sheet(0).charts[0].title, "原瀑布图");
+        assert!(!app.wb.sheet(0).charts[0].content_dirty);
+
+        app.live_edit_chart(0, "改副标题", |c| c.subtitle = "非法副标题".into());
+        assert!(app.wb.sheet(0).charts[0].subtitle.is_empty());
+        assert!(!app.wb.sheet(0).charts[0].content_dirty);
+
+        app.apply_chart_interaction(
+            0,
+            chart_view::ChartInteractionOut {
+                title_double_clicked: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            app.chart_studio.inline_title_modal.is_none(),
+            "double-clicking title on is_chartex must not open inline title editor"
+        );
+
+        app.switch_selected_chart_row_col();
+        assert!(!app.wb.sheet(0).charts[0].content_dirty);
+
+        // 2) "复制为可编辑图表" (duplicate_chart_at) creates an editable copy with is_chartex == false
+        app.duplicate_chart_at(0);
+        assert_eq!(app.wb.sheet(0).charts.len(), 2);
+        assert!(!app.wb.sheet(0).charts[1].is_chartex);
+        assert!(app.mutate_chart_at(1, "修改副本标题", |c| {
+            c.title = "可编辑瀑布图".into();
+            true
+        }));
+        assert_eq!(app.wb.sheet(0).charts[1].title, "可编辑瀑布图");
+
+        // 3) Deleting the original read-only chartEx chart remains allowed
+        app.delete_chart_at(0);
+        assert_eq!(app.wb.sheet(0).charts.len(), 1);
+        assert_eq!(app.wb.sheet(0).charts[0].title, "可编辑瀑布图");
     }
 }

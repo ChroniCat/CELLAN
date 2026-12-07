@@ -1125,6 +1125,11 @@ pub struct PivotTableModel {
     pub source_name: Option<String>,
     /// 导入的透视表若从未被用户改动，保存时保留原 XML；改动后重写
     pub modified: bool,
+    /// 导入透视表自带的原生 `<formats>`、`<conditionalFormats>`、`<chartFormats>` 片段，
+    /// 供刷新重建 `pivotTable*.xml` 时按 ECMA-376 顺序原样回写。
+    pub preserved_formats_xml: Option<String>,
+    pub preserved_cf_xml: Option<String>,
+    pub preserved_chart_formats_xml: Option<String>,
     pub last_meta: PivotGridMeta,
 }
 
@@ -1163,6 +1168,9 @@ impl PivotTableModel {
             imported_cache: None,
             source_name: None,
             modified: true,
+            preserved_formats_xml: None,
+            preserved_cf_xml: None,
+            preserved_chart_formats_xml: None,
             last_meta: PivotGridMeta::default(),
         };
         m.ensure_ext_synced();
@@ -1191,14 +1199,18 @@ impl PivotTableModel {
         };
     }
 
-    /// 刷新前快照用户在透视表单元格上手动施加的样式覆盖，供「更新时保留单元格格式」跨刷新还原。
-    pub fn snapshot_user_style_overrides(&mut self, sheet: &Sheet, styles: &StyleTable) {
+    /// 收集当前透视表有效的用户手动样式覆盖（已快照覆盖 + 工作表上尚未刷新的新增样式改动）。
+    pub fn effective_style_overrides(&self, sheet: Option<&Sheet>, styles: &StyleTable) -> BTreeMap<PivotStyleKey, CellStyle> {
+        let mut overrides = self.options.cell_style_overrides.clone();
         if !self.options.preserve_formatting
             || self.last_meta.written_style_ids.is_empty()
             || self.last_meta.written_stride == 0
         {
-            return;
+            return overrides;
         }
+        let Some(sheet) = sheet else {
+            return overrides;
+        };
         let stride = self.last_meta.written_stride as usize;
         let (r0, c0, r1, c1) = self.last_meta.rect;
         for r in r0..=r1 {
@@ -1216,14 +1228,24 @@ impl PivotTableModel {
                     continue;
                 };
                 if actual == 0 {
-                    self.options.cell_style_overrides.remove(&key);
+                    overrides.remove(&key);
                 } else {
-                    self.options
-                        .cell_style_overrides
-                        .insert(key, styles.get(actual).clone());
+                    overrides.insert(key, styles.get(actual).clone());
                 }
             }
         }
+        overrides
+    }
+
+    /// 刷新前快照用户在透视表单元格上手动施加的样式覆盖，供「更新时保留单元格格式」跨刷新还原。
+    pub fn snapshot_user_style_overrides(&mut self, sheet: &Sheet, styles: &StyleTable) {
+        if !self.options.preserve_formatting
+            || self.last_meta.written_style_ids.is_empty()
+            || self.last_meta.written_stride == 0
+        {
+            return;
+        }
+        self.options.cell_style_overrides = self.effective_style_overrides(Some(sheet), styles);
     }
 
     /// Data fields share a caption namespace, including repeated uses of the same source column.

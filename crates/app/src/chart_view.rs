@@ -491,7 +491,7 @@ pub(crate) fn compute_chart_layout_in(
         // 饼图/圆环图：以各扇区分类名称与扇区颜色构建图例；其余图型：以系列名与系列图例标记构建
         let mut raw_entries: Vec<(usize, String, Color32, bool, bool, LegendSwatch)> = Vec::new();
         if matches!(chart.kind, ChartKind::Pie | ChartKind::Doughnut) {
-            if let Some(s) = chart.series.first() {
+            if let Some(s) = chart.series.iter().find(|s| !s.hidden).or_else(|| chart.series.first()) {
                 for (i, &v) in s.vals.iter().enumerate() {
                     if !v.is_finite() || v <= 0.0 {
                         continue;
@@ -502,7 +502,12 @@ pub(crate) fn compute_chart_layout_in(
                         .filter(|c| !c.is_empty())
                         .cloned()
                         .unwrap_or_else(|| format!("项 {}", i + 1));
-                    let color = rgb(th.palette[i % th.palette.len()]);
+                    let color = s
+                        .point_colors
+                        .iter()
+                        .find(|&&(pi, _)| pi == i)
+                        .map(|&(_, c)| rgb(c))
+                        .unwrap_or_else(|| rgb(th.palette[i % th.palette.len()]));
                     raw_entries.push((i, label, color, false, true, LegendSwatch::Box));
                     if raw_entries.len() >= 12 {
                         break;
@@ -2796,94 +2801,151 @@ fn paint_pie(
     th: &ChartThemeSpec,
     sys: DateSystem,
 ) {
-    let Some(s) = chart.series.first() else {
-        return;
+    let rings: Vec<&sheetcore::charts::Series> = if chart.kind == ChartKind::Doughnut {
+        let vis: Vec<_> = chart.series.iter().filter(|s| !s.hidden).collect();
+        if vis.is_empty() {
+            chart.series.first().into_iter().collect()
+        } else {
+            vis
+        }
+    } else {
+        chart
+            .series
+            .iter()
+            .find(|s| !s.hidden)
+            .or_else(|| chart.series.first())
+            .into_iter()
+            .collect()
     };
-    let vals = &s.vals;
-    let total: f64 = vals.iter().copied().filter(|v| v.is_finite() && *v > 0.0).sum();
-    if total <= 0.0 {
+    if rings.is_empty() {
         return;
     }
     let show_callout =
         chart.show_labels || chart.label_opts.show_pct || chart.label_opts.show_cat;
-    let radius = plot.width().min(plot.height()) * if show_callout { 0.34 } else { 0.42 };
+    let radius = plot.width().min(plot.height()) * if show_callout { 0.34_f32 } else { 0.42_f32 };
     let center = plot.center();
-    let mut start = -std::f32::consts::FRAC_PI_2
+    let base_start = -std::f32::consts::FRAC_PI_2
         + (chart.style.first_slice_ang as f32).to_radians();
     let inner = if chart.kind == ChartKind::Doughnut {
-        radius * (chart.style.hole_size.clamp(15, 86) as f32 / 100.0)
+        radius * (chart.style.hole_size.clamp(15, 86) as f32 / 100.0_f32)
     } else {
-        0.0
+        0.0_f32
+    };
+    let ring_count = rings.len();
+    let ring_step = if ring_count > 1 {
+        ((radius - inner) / ring_count as f32).max(2.0_f32)
+    } else {
+        radius - inner
     };
     let mut mesh = egui::Mesh::default();
     let mut callout_inputs = Vec::new();
-    let exp_px = radius * (chart.style.pie_explosion as f32 / 100.0) * 0.32;
+    let exp_px = if ring_count == 1 {
+        radius * (chart.style.pie_explosion as f32 / 100.0_f32) * 0.32_f32
+    } else {
+        0.0_f32
+    };
     let fmt = chart.effective_y_axis().num_fmt;
-    let mut dividers = Vec::new();
-    let mut rem_sweep = 0.0f32;
-    for (i, &v) in vals.iter().enumerate() {
-        if !v.is_finite() || v <= 0.0 {
+    let mut dividers: Vec<(Pos2, f32, f32, f32)> = Vec::new();
+    let mut outer_total = 0.0_f64;
+
+    for (ri, s) in rings.iter().enumerate() {
+        let vals = &s.vals;
+        let total: f64 = vals.iter().copied().filter(|v| v.is_finite() && *v > 0.0).sum();
+        if total <= 0.0 {
             continue;
         }
-        let sweep = (v / total) as f32 * std::f32::consts::TAU;
-        if sweep < 0.004 && vals.len() > 360 {
-            rem_sweep += sweep;
-            continue;
+        let is_outer = ri + 1 == ring_count;
+        if is_outer {
+            outer_total = total;
         }
-        let mid = start + sweep * 0.5;
-        let scenter = Pos2::new(center.x + exp_px * mid.cos(), center.y + exp_px * mid.sin());
-        let color = rgb(th.palette[i % th.palette.len()]);
-        add_annular_slice(&mut mesh, scenter, inner, radius, start, sweep, color);
-        dividers.push((scenter, start));
-        if show_callout && sweep >= 0.06 {
-            let mut parts = Vec::new();
-            if chart.label_opts.show_cat || (!chart.show_labels && chart.label_opts.show_pct) {
-                if let Some(c) = s.cats.get(i)
-                    && !c.is_empty()
-                {
-                    parts.push(c.clone());
+        let r_in = if ring_count > 1 {
+            inner + ri as f32 * ring_step
+        } else {
+            inner
+        };
+        let r_out = if ring_count > 1 {
+            let gap = if is_outer { 0.0_f32 } else { 1.5_f32 };
+            (inner + (ri + 1) as f32 * ring_step - gap).max(r_in + 1.0_f32)
+        } else {
+            radius
+        };
+        let mut start = base_start;
+        let mut rem_sweep = 0.0_f32;
+        let mut ring_div_count = 0usize;
+        for (i, &v) in vals.iter().enumerate() {
+            if !v.is_finite() || v <= 0.0 {
+                continue;
+            }
+            let sweep = (v / total) as f32 * std::f32::consts::TAU;
+            if sweep < 0.004_f32 && vals.len() > 360 {
+                rem_sweep += sweep;
+                continue;
+            }
+            let mid = start + sweep * 0.5_f32;
+            let scenter = Pos2::new(center.x + exp_px * mid.cos(), center.y + exp_px * mid.sin());
+            let color = s
+                .point_colors
+                .iter()
+                .find(|&&(pi, _)| pi == i)
+                .map(|&(_, c)| rgb(c))
+                .unwrap_or_else(|| rgb(th.palette[i % th.palette.len()]));
+            add_annular_slice(&mut mesh, scenter, r_in, r_out, start, sweep, color);
+            dividers.push((scenter, start, r_in, r_out));
+            ring_div_count += 1;
+            if is_outer && show_callout && sweep >= 0.06_f32 {
+                let mut parts = Vec::new();
+                if chart.label_opts.show_cat || (!chart.show_labels && chart.label_opts.show_pct) {
+                    if let Some(c) = s.cats.get(i)
+                        && !c.is_empty()
+                    {
+                        parts.push(c.clone());
+                    }
+                }
+                if chart.show_labels {
+                    parts.push(format_chart_number(v, &fmt, sys));
+                }
+                if chart.label_opts.show_pct {
+                    parts.push(format_percent(v / total));
+                }
+                if !parts.is_empty() {
+                    callout_inputs.push((i, mid, parts.join(" ")));
                 }
             }
-            if chart.show_labels {
-                parts.push(format_chart_number(v, &fmt, sys));
-            }
-            if chart.label_opts.show_pct {
-                parts.push(format_percent(v / total));
-            }
-            if !parts.is_empty() {
-                callout_inputs.push((i, mid, parts.join(" ")));
-            }
+            start += sweep;
         }
-        start += sweep;
+        if rem_sweep > 0.001_f32 {
+            add_annular_slice(&mut mesh, center, r_in, r_out, start, rem_sweep, rgb(th.muted_fg));
+        }
+        if ring_div_count <= 1 {
+            dividers.truncate(dividers.len().saturating_sub(ring_div_count));
+        }
     }
-    if rem_sweep > 0.001 {
-        add_annular_slice(&mut mesh, center, inner, radius, start, rem_sweep, rgb(th.muted_fg));
+    if mesh.is_empty() {
+        return;
     }
-    if !mesh.is_empty() {
-        cv.add(egui::Shape::mesh(mesh));
-    }
-    if dividers.len() > 1 {
+    cv.add(egui::Shape::mesh(mesh));
+    if !dividers.is_empty() {
         let sep = Stroke::new(1.2_f32, rgb(th.bg));
-        for (scenter, a) in dividers {
+        for (scenter, a, r_in, r_out) in dividers {
             let (ca, sa) = (a.cos(), a.sin());
             cv.line_segment(
                 [
-                    Pos2::new(scenter.x + inner * ca, scenter.y + inner * sa),
-                    Pos2::new(scenter.x + radius * ca, scenter.y + radius * sa),
+                    Pos2::new(scenter.x + r_in * ca, scenter.y + r_in * sa),
+                    Pos2::new(scenter.x + r_out * ca, scenter.y + r_out * sa),
                 ],
                 sep,
             );
         }
     }
-    if !callout_inputs.is_empty() && plot.width() > 150.0 {
+    if !callout_inputs.is_empty() && plot.width() > 150.0_f32 {
         let callouts = layout_pie_callouts(
             &callout_inputs,
             center.x,
             center.y,
             radius + exp_px,
-            plot.min.y + 8.0,
-            plot.max.y - 8.0,
-            13.0,
+            plot.min.y + 8.0_f32,
+            plot.max.y - 8.0_f32,
+            13.0_f32,
         );
         let line_s = Stroke::new(0.9_f32, rgb(th.axis_line));
         for c in callouts {
@@ -2892,32 +2954,32 @@ fn paint_pie(
                 cv.line_segment([Pos2::new(c.elbow_x, c.elbow_y), Pos2::new(c.label_x, c.label_y)], line_s);
             }
             let (tx, align) = if c.on_right {
-                (c.label_x + 3.0, Align2::LEFT_CENTER)
+                (c.label_x + 3.0_f32, Align2::LEFT_CENTER)
             } else {
-                (c.label_x - 3.0, Align2::RIGHT_CENTER)
+                (c.label_x - 3.0_f32, Align2::RIGHT_CENTER)
             };
-            cv.text(Pos2::new(tx, c.label_y), align, c.text, FontId::proportional(10.0), rgb(th.text_fg));
+            cv.text(Pos2::new(tx, c.label_y), align, c.text, FontId::proportional(10.0_f32), rgb(th.text_fg));
         }
     }
-    if chart.kind == ChartKind::Doughnut && chart.analytics.show_center_kpi && inner >= 24.0 {
-        let val_s = format_chart_number(total, &fmt, sys);
+    if chart.kind == ChartKind::Doughnut && chart.analytics.show_center_kpi && inner >= 24.0_f32 && outer_total > 0.0 {
+        let val_s = format_chart_number(outer_total, &fmt, sys);
         let sub = if chart.analytics.center_kpi_title.is_empty() {
             "总计"
         } else {
             chart.analytics.center_kpi_title.as_str()
         };
         cv.text(
-            Pos2::new(center.x, center.y - 4.0),
+            Pos2::new(center.x, center.y - 4.0_f32),
             Align2::CENTER_CENTER,
             val_s,
-            FontId::proportional((inner * 0.34).round().clamp(11.0, 18.0)),
+            FontId::proportional((inner * 0.34_f32).round().clamp(11.0_f32, 18.0_f32)),
             rgb(th.title_fg),
         );
         cv.text(
-            Pos2::new(center.x, center.y + 11.0),
+            Pos2::new(center.x, center.y + 11.0_f32),
             Align2::CENTER_CENTER,
             sub,
-            FontId::proportional(10.0),
+            FontId::proportional(10.0_f32),
             rgb(th.muted_fg),
         );
     }

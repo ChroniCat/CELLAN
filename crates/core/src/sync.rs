@@ -4619,6 +4619,7 @@ mod tests {
         sh0.cf.blocks.push(crate::cf::CfBlock {
             ranges: vec![(0, 0, 10, 0)],
             rules: Vec::new(),
+            pivot: false,
         });
         sh0.dv.push(crate::dv::DataValidation {
             ranges: vec![(0, 0, 5, 0)],

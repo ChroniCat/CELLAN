@@ -78,6 +78,7 @@ fn cf_greater_than(lit: &str) -> CfSheet {
                 stop: false,
                 priority: 1,
             }],
+            pivot: false,
         }],
         unknown_ext: false,
         dxf_unsupported: false,

@@ -60,6 +60,7 @@ fn axis_move_undo_redo_tracks_displaced_foreign_cells_names_cf_and_validation() 
                 stop: false,
                 priority: 1,
             }],
+            pivot: false,
         });
         wb.sheets.push(other);
         wb.names.push(("Tracked".into(), None, old.clone()));
@@ -125,6 +126,7 @@ fn band_insert_replays_only_foreign_conditional_formatting_and_validation() {
             stop: false,
             priority: 1,
         }],
+        pivot: false,
     });
     rules.dv.push(DataValidation {
         ranges: vec![dv_range],
@@ -517,6 +519,7 @@ fn foreign_cfvo_scale_bar_iconset_formulas_undo_redo_across_structural_axis_move
                     priority: 3,
                 },
             ],
+            pivot: false,
         });
         wb.sheets.push(rules);
         wb

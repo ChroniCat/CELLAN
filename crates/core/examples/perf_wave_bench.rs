@@ -101,6 +101,7 @@ fn bench_cf_stats_edit_200k() {
                         priority: 2,
                     },
                 ],
+                pivot: false,
             }],
             ..Default::default()
         };

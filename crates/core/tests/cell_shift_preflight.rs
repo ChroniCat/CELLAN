@@ -1233,6 +1233,7 @@ fn whole_axis_insert_allows_full_axis_rules_and_non_overflowing_objects_and_boun
             stop: false,
             priority: 1,
         }],
+        pivot: false,
     });
     wb.sheets[0].dv.push(DataValidation {
         ranges: vec![(0, 0, last_r, 0), (0, 0, 0, last_c)],

@@ -119,6 +119,7 @@ fn write_new_rules_and_save() {
                 kind: CfKind::Text { contains: "乙".into(), dxf: dxf_idx },
                 stop: false,
              priority: 1, }],
+            pivot: false,
         });
         sheet.cf_dirty = true;
     }

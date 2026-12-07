@@ -185,6 +185,7 @@ fn conditional_overlay_carries_font() {
             },
             stop: false,
          priority: 1, }],
+        pivot: false,
     });
     let sheet = &wb.sheets[0];
     let mut stats = CfStats::default();

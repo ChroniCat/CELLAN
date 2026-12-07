@@ -790,6 +790,7 @@ impl SheetApp {
                             cf_blocks.push(sheetcore::cf::CfBlock {
                                 ranges: rel_ranges,
                                 rules,
+                                pivot: false,
                             });
                         }
                     }

@@ -367,6 +367,7 @@ fn all_13_border_styles_diagonals_and_rich_decorations_icons_sparklines() {
                 },
             },
         ],
+        pivot: false,
     });
 
     // 迷你图

@@ -48,13 +48,137 @@ use sheetcore::pivot_multi::{AxisField, FilterField, PivotLayout, PivotSpec2, Sh
 use sheetcore::pivot_parse::parse_a1_range;
 use sheetcore::undo::{CellDelta, PivotUndoEdit};
 
+fn format_union_col_ref(sheet_name: &str, col: u32, rows: &[u32]) -> String {
+    if rows.is_empty() {
+        return String::new();
+    }
+    let col_lbl = sheetcore::model::col_label(col);
+    let escaped = sheet_name.replace('\'', "''");
+    let mut spans: Vec<(u32, u32)> = Vec::new();
+    for &r in rows {
+        if let Some(last) = spans.last_mut()
+            && r == last.1 + 1
+        {
+            last.1 = r;
+        } else {
+            spans.push((r, r));
+        }
+    }
+    let parts: Vec<String> = spans
+        .iter()
+        .map(|&(a, b)| format!("'{escaped}'!${col_lbl}${}:${col_lbl}${}", a + 1, b + 1))
+        .collect();
+    if parts.len() == 1 {
+        parts.into_iter().next().unwrap_or_default()
+    } else {
+        format!("({})", parts.join(","))
+    }
+}
+
+fn pivot_source_matches(pivot_source: &str, sheet_name: &str, pivot_name: &str) -> bool {
+    let trimmed = pivot_source.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some((prefix, p)) = trimmed.rsplit_once('!') {
+        if !p.eq_ignore_ascii_case(pivot_name) {
+            return false;
+        }
+        let (_, sheet, quoted) = pivot_chart_location(prefix);
+        let sheet_unesc = if quoted {
+            sheet.replace("''", "'")
+        } else {
+            sheet.to_string()
+        };
+        sheet_unesc.is_empty() || sheet_unesc.eq_ignore_ascii_case(sheet_name)
+    } else {
+        trimmed.eq_ignore_ascii_case(pivot_name)
+    }
+}
+
+fn f64_slice_eq_nan_aware(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(&x, &y)| (x.is_nan() && y.is_nan()) || x == y)
+}
+
+fn series_eq_nan_aware(a: &sheetcore::charts::Series, b: &sheetcore::charts::Series) -> bool {
+    a.name == b.name
+        && a.cats == b.cats
+        && f64_slice_eq_nan_aware(&a.vals, &b.vals)
+        && a.name_ref == b.name_ref
+        && a.cat_ref == b.cat_ref
+        && a.val_ref == b.val_ref
+        && a.color == b.color
+        && f64_slice_eq_nan_aware(&a.xv, &b.xv)
+        && a.kind == b.kind
+        && a.secondary == b.secondary
+        && a.size_ref == b.size_ref
+        && f64_slice_eq_nan_aware(&a.sizes, &b.sizes)
+        && a.smooth == b.smooth
+        && a.stepped == b.stepped
+        && a.marker == b.marker
+        && a.line_width == b.line_width
+        && a.dash == b.dash
+        && a.hidden == b.hidden
+        && a.trendlines == b.trendlines
+        && a.error_bars == b.error_bars
+        && a.point_colors == b.point_colors
+        && a.raw_dpts == b.raw_dpts
+        && a.raw_dlbls == b.raw_dlbls
+        && a.raw_dlbls_ext == b.raw_dlbls_ext
+        && a.raw_ser_ext == b.raw_ser_ext
+}
+
+fn merge_pivot_chart_series_styles(
+    existing: &[sheetcore::charts::Series],
+    refreshed: Vec<sheetcore::charts::Series>,
+) -> Vec<sheetcore::charts::Series> {
+    let mut used = vec![false; existing.len()];
+    let mut out = Vec::with_capacity(refreshed.len());
+    for (idx, mut s) in refreshed.into_iter().enumerate() {
+        let matched = existing
+            .iter()
+            .enumerate()
+            .position(|(ei, prev)| {
+                !used[ei] && !s.name.is_empty() && prev.name.eq_ignore_ascii_case(&s.name)
+            })
+            .or_else(|| (idx < existing.len() && !used[idx]).then_some(idx));
+        if let Some(ei) = matched {
+            used[ei] = true;
+            let prev = &existing[ei];
+            s.color = prev.color;
+            s.kind = prev.kind;
+            s.secondary = prev.secondary;
+            s.smooth = prev.smooth;
+            s.stepped = prev.stepped;
+            s.marker = prev.marker;
+            s.line_width = prev.line_width;
+            s.dash = prev.dash;
+            s.hidden = prev.hidden;
+            s.trendlines = prev.trendlines.clone();
+            s.error_bars = prev.error_bars.clone();
+            s.point_colors = prev.point_colors.clone();
+            s.raw_dpts = prev.raw_dpts.clone();
+            s.raw_dlbls = prev.raw_dlbls.clone();
+            s.raw_dlbls_ext = prev.raw_dlbls_ext.clone();
+            s.raw_ser_ext = prev.raw_ser_ext.clone();
+        }
+        out.push(s);
+    }
+    out
+}
+
 fn pivot_chart(
     model: &PivotTableModel,
     sheet: &sheetcore::model::Sheet,
+    styles: &sheetcore::style::StyleTable,
+    date_system: sheetcore::model::DateSystem,
     kind: sheetcore::charts::ChartKind,
 ) -> Option<sheetcore::charts::Chart> {
     let meta = &model.last_meta;
-    let header = meta
+    let header_rel = meta
         .row_kinds
         .iter()
         .rposition(|k| *k == PivotRowKind::Header)
@@ -65,28 +189,188 @@ fn pivot_chart(
                     matches!(
                         k,
                         PivotRowKind::Detail
+                            | PivotRowKind::CalcItem
                             | PivotRowKind::Subtotal(_)
+                            | PivotRowKind::GroupHeader(_)
                             | PivotRowKind::GrandTotal
                     )
                 })?
                 .checked_sub(1)
         })?;
-    let rect = (
-        model.rect.0 + header as u32,
-        model.rect.1,
-        model.rect.2.checked_sub(u32::from(
-            meta.row_kinds.last() == Some(&PivotRowKind::GrandTotal),
-        ))?,
-        model.rect.3.checked_sub(
-            meta.col_is_grand_total
+    let header_row = model.rect.0 + header_rel as u32;
+
+    // 优先仅纳入明细与计算项行，自动剔除分类汇总、分组标题和总计行；
+    // 若所有外层分组均已折叠导致无明细行，则回退到可见汇总/分组行（仍排除总计）。
+    let mut data_rows: Vec<(usize, u32)> = meta
+        .row_kinds
+        .iter()
+        .enumerate()
+        .skip(header_rel + 1)
+        .filter(|&(_, k)| matches!(k, PivotRowKind::Detail | PivotRowKind::CalcItem))
+        .map(|(rel, _)| (rel, model.rect.0 + rel as u32))
+        .filter(|&(_, r)| r <= model.rect.2)
+        .take(50_000)
+        .collect();
+    if data_rows.is_empty() {
+        data_rows = meta
+            .row_kinds
+            .iter()
+            .enumerate()
+            .skip(header_rel + 1)
+            .filter(|&(_, k)| matches!(k, PivotRowKind::Subtotal(_) | PivotRowKind::GroupHeader(_)))
+            .map(|(rel, _)| (rel, model.rect.0 + rel as u32))
+            .filter(|&(_, r)| r <= model.rect.2)
+            .take(50_000)
+            .collect();
+    }
+    if data_rows.is_empty() {
+        return None;
+    }
+
+    let total_cols = (model.rect.3.saturating_sub(model.rect.1) + 1) as usize;
+    let label_cols = (meta.row_label_cols as usize).max(1).min(total_cols);
+    let mut data_cols: Vec<(usize, u32)> = (label_cols..total_cols)
+        .filter(|&rel_c| {
+            !meta.col_is_grand_total.get(rel_c).copied().unwrap_or(false)
+                && !meta.col_is_subtotal.get(rel_c).copied().unwrap_or(false)
+        })
+        .map(|rel_c| (rel_c, model.rect.1 + rel_c as u32))
+        .take(256)
+        .collect();
+    if data_cols.is_empty() {
+        data_cols = (label_cols..total_cols)
+            .filter(|&rel_c| !meta.col_is_grand_total.get(rel_c).copied().unwrap_or(false))
+            .map(|rel_c| (rel_c, model.rect.1 + rel_c as u32))
+            .take(256)
+            .collect();
+    }
+    if data_cols.is_empty() {
+        return None;
+    }
+
+    let row_indices: Vec<u32> = data_rows.iter().map(|&(_, r)| r).collect();
+    let fmt_cell = |r: u32, c: u32| -> String {
+        sheetcore::style::format_cell_display(sheet, styles, date_system, r, c)
+    };
+    let cats: Vec<String> = data_rows
+        .iter()
+        .map(|&(rel_r, r)| {
+            if label_cols > 1 {
+                let row_path = meta
+                    .row_paths_by_grid_row
+                    .get(rel_r)
+                    .and_then(|o| o.as_deref())
+                    .unwrap_or(&[]);
+                let mut parts: Vec<String> = Vec::with_capacity(label_cols);
+                for off in 0..label_cols {
+                    let cell_txt = fmt_cell(r, model.rect.1 + off as u32);
+                    if !cell_txt.trim().is_empty() {
+                        parts.push(cell_txt);
+                    } else if let Some(key) = row_path.get(off) {
+                        let cap = sheetcore::pivot::member_caption(key);
+                        if !cap.trim().is_empty() {
+                            parts.push(cap.into_owned());
+                        }
+                    }
+                }
+                parts.join(" ")
+            } else {
+                fmt_cell(r, model.rect.1)
+            }
+        })
+        .collect();
+
+    let sheet_escaped = sheet.name.replace('\'', "''");
+    let cat_ref = format_union_col_ref(&sheet.name, model.rect.1, &row_indices);
+    let parse_num = |v: &sheetcore::model::Value| -> Option<f64> {
+        match v {
+            sheetcore::model::Value::Number(n) => Some(*n),
+            sheetcore::model::Value::Text(s) => s.trim().parse::<f64>().ok(),
+            _ => None,
+        }
+    };
+
+    let measure_count = model.spec.values.len() + model.options.calc_fields.len();
+    let mut series = Vec::with_capacity(data_cols.len());
+    for (idx, &(rel_c, col)) in data_cols.iter().enumerate() {
+        let hdr_text = fmt_cell(header_row, col);
+        let name = if let Some(Some(col_path)) = meta.col_paths_by_grid_col.get(rel_c)
+            && !col_path.is_empty()
+        {
+            let mut parts: Vec<String> = col_path
                 .iter()
-                .rev()
-                .take_while(|&&v| v)
-                .count() as u32,
-        )?,
+                .map(|p| sheetcore::pivot::member_caption(p).into_owned())
+                .filter(|p| !p.trim().is_empty())
+                .collect();
+            let trimmed_hdr = hdr_text.trim();
+            if !trimmed_hdr.is_empty() {
+                if parts
+                    .last()
+                    .is_some_and(|last| last.eq_ignore_ascii_case(trimmed_hdr))
+                {
+                    if let Some(last) = parts.last_mut() {
+                        *last = trimmed_hdr.to_string();
+                    }
+                } else if parts.len() == 1 && measure_count <= 1 {
+                    parts[0] = trimmed_hdr.to_string();
+                } else {
+                    parts.push(trimmed_hdr.to_string());
+                }
+            }
+            if parts.is_empty() {
+                format!("系列{}", idx + 1)
+            } else {
+                parts.join(" ")
+            }
+        } else if !hdr_text.trim().is_empty() {
+            hdr_text
+        } else {
+            format!("系列{}", idx + 1)
+        };
+
+        let mut vals = Vec::with_capacity(row_indices.len());
+        let mut xv = Vec::new();
+        for &r in &row_indices {
+            let y = sheet.get(r, col).and_then(|v| parse_num(&v.value));
+            if kind == sheetcore::charts::ChartKind::Scatter {
+                let x = sheet.get(r, model.rect.1).and_then(|v| parse_num(&v.value));
+                if let (Some(x), Some(y)) = (x, y) {
+                    xv.push(x);
+                    vals.push(y);
+                }
+            } else {
+                vals.push(y.unwrap_or(f64::NAN));
+            }
+        }
+        let col_lbl = sheetcore::model::col_label(col);
+        series.push(sheetcore::charts::Series {
+            name,
+            cats: cats.clone(),
+            vals,
+            name_ref: format!("'{sheet_escaped}'!${col_lbl}${}", header_row + 1),
+            cat_ref: cat_ref.clone(),
+            val_ref: format_union_col_ref(&sheet.name, col, &row_indices),
+            xv,
+            ..sheetcore::charts::Series::default()
+        });
+    }
+
+    let last_col = data_cols.last().map(|&(_, c)| c)?;
+    let last_row = *row_indices.last()?;
+    let src_ref = format!(
+        "'{sheet_escaped}'!${}${}:${}${}",
+        sheetcore::model::col_label(model.rect.1),
+        header_row + 1,
+        sheetcore::model::col_label(last_col),
+        last_row + 1
     );
-    (rect.2 > rect.0 && rect.3 > rect.1).then(|| {
-        sheetcore::chart_write::chart_from_selection(sheet, &sheet.name, rect, &model.name, kind)
+    Some(sheetcore::charts::Chart {
+        kind,
+        title: model.name.clone(),
+        series,
+        legend: true,
+        source_range: src_ref,
+        ..sheetcore::charts::Chart::default()
     })
 }
 
@@ -1693,17 +1977,7 @@ impl SheetApp {
                 sh.charts
                     .iter()
                     .enumerate()
-                    .filter(|(_, ch)| {
-                        ch.pivot_source.rsplit_once('!').is_some_and(|(prefix, p)| {
-                            let (_, sheet, quoted) = pivot_chart_location(prefix);
-                            let matches = if quoted {
-                                sheet.replace("''", "'").eq_ignore_ascii_case(old_sheet_name)
-                            } else {
-                                sheet.eq_ignore_ascii_case(old_sheet_name)
-                            };
-                            matches && p.eq_ignore_ascii_case(old_name)
-                        })
-                    })
+                    .filter(|(_, ch)| pivot_source_matches(&ch.pivot_source, old_sheet_name, old_name))
                     .map(move |(i, ch)| (si, i, ch.kind))
             })
             .collect();
@@ -1711,25 +1985,42 @@ impl SheetApp {
         for (si, i, kind) in linked {
             // An empty pivot has no data range. Its linked charts should clear
             // the previous report while retaining the pivot link for the next refresh.
-            let (range, series) = pivot_chart(&self.wb.pivots[pidx], self.wb.sheet(target_sheet), kind)
-                .map(|c| (c.source_range, c.series)).unwrap_or_default();
+            let (range, raw_series) = pivot_chart(
+                &self.wb.pivots[pidx],
+                self.wb.sheet(target_sheet),
+                &self.wb.styles,
+                self.wb.date_system,
+                kind,
+            )
+            .map(|c| (c.source_range, c.series))
+            .unwrap_or_default();
             let target = &mut self.wb.sheets[si];
             let ch = &mut target.charts[i];
-            let old_prefix = ch.pivot_source.rsplit_once('!').map(|(s, _)| s).unwrap_or("");
-            let new_link = if old_sheet == target_sheet {
-                format!("{old_prefix}!{name}")
-            } else {
-                let (book, _, quoted) = pivot_chart_location(old_prefix);
-                let needs_quote = quoted
-                    || report_sheet.contains([' ', '\'', '!', '[', ']'])
-                    || book.contains([' ', '\'']);
-                if needs_quote {
-                    format!("'{book}{}'!{name}", report_sheet.replace('\'', "''"))
+            let series = merge_pivot_chart_series_styles(&ch.series, raw_series);
+            let new_link = if let Some((old_prefix, _)) = ch.pivot_source.rsplit_once('!') {
+                if old_sheet == target_sheet {
+                    format!("{old_prefix}!{name}")
                 } else {
-                    format!("{book}{report_sheet}!{name}")
+                    let (book, _, quoted) = pivot_chart_location(old_prefix);
+                    let needs_quote = quoted
+                        || report_sheet.contains([' ', '\'', '!', '[', ']'])
+                        || book.contains([' ', '\'']);
+                    if needs_quote {
+                        format!("'{book}{}'!{name}", report_sheet.replace('\'', "''"))
+                    } else {
+                        format!("{book}{report_sheet}!{name}")
+                    }
                 }
+            } else {
+                name.clone()
             };
-            if ch.source_range == range && ch.series == series && ch.pivot_source == new_link {
+            let same_series = ch.series.len() == series.len()
+                && ch
+                    .series
+                    .iter()
+                    .zip(series.iter())
+                    .all(|(a, b)| series_eq_nan_aware(a, b));
+            if ch.source_range == range && same_series && ch.pivot_source == new_link {
                 continue;
             }
             let before = (
@@ -1789,15 +2080,7 @@ impl SheetApp {
         let mut linked_charts = Vec::new();
         for sh in &mut self.wb.sheets {
             for ch in &mut sh.charts {
-                let matches = ch.pivot_source.rsplit_once('!').is_some_and(|(prefix, p)| {
-                    let (_, sheet, quoted) = pivot_chart_location(prefix);
-                    let sheet_ok = if quoted {
-                        sheet.replace("''", "'").eq_ignore_ascii_case(&target_sheet_name)
-                    } else {
-                        sheet.eq_ignore_ascii_case(&target_sheet_name)
-                    };
-                    sheet_ok && p.eq_ignore_ascii_case(&name)
-                });
+                let matches = pivot_source_matches(&ch.pivot_source, &target_sheet_name, &name);
                 if matches {
                     let before = (
                         ch.source_range.clone(),
@@ -1936,13 +2219,6 @@ impl SheetApp {
 
     /// 根据图表的 `pivot_source` 字符串反查对应的透视表下标，供透视图字段筛选按钮使用。
     pub(crate) fn find_pivot_for_chart_source(&self, pivot_source: &str) -> Option<usize> {
-        let (prefix, pname) = pivot_source.rsplit_once('!')?;
-        let (_, sheet, quoted) = pivot_chart_location(prefix);
-        let sheet_unesc = if quoted {
-            sheet.replace("''", "'")
-        } else {
-            sheet.to_string()
-        };
         self.wb.pivots.iter().position(|p| {
             let tname = self
                 .wb
@@ -1950,8 +2226,7 @@ impl SheetApp {
                 .get(p.target_sheet)
                 .map(|s| s.name.as_str())
                 .unwrap_or("");
-            p.name.eq_ignore_ascii_case(pname)
-                && (sheet_unesc.is_empty() || tname.eq_ignore_ascii_case(&sheet_unesc))
+            pivot_source_matches(pivot_source, tname, &p.name)
         })
     }
 
@@ -2610,9 +2885,13 @@ impl SheetApp {
                 }
                 if let Some(pivot) = self.active_pivot().cloned() {
                     let sheet = self.wb.sheet(pivot.target_sheet);
-                    let Some(mut chart) =
-                        pivot_chart(&pivot, sheet, sheetcore::charts::ChartKind::Column)
-                    else {
+                    let Some(mut chart) = pivot_chart(
+                        &pivot,
+                        sheet,
+                        &self.wb.styles,
+                        self.wb.date_system,
+                        sheetcore::charts::ChartKind::Column,
+                    ) else {
                         self.status = "请先添加透视表字段".into();
                         return true;
                     };
@@ -3616,6 +3895,9 @@ impl SheetApp {
             imported_cache: src.imported_cache.clone(),
             source_name: src.source_name.clone(),
             modified: src.modified,
+            preserved_formats_xml: src.preserved_formats_xml.clone(),
+            preserved_cf_xml: src.preserved_cf_xml.clone(),
+            preserved_chart_formats_xml: src.preserved_chart_formats_xml.clone(),
             last_meta: light_meta,
         }
     }

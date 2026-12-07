@@ -45,6 +45,7 @@ impl CopiedRules {
                     CfBlock {
                         ranges,
                         rules: block.rules.clone(),
+                        pivot: false,
                     },
                 ));
             }
@@ -129,7 +130,7 @@ impl CopiedRules {
                     i64::from(c) - i64::from(*ac),
                     &sh.name,
                 );
-                incoming.push(CfBlock { ranges, rules });
+                incoming.push(CfBlock { ranges, rules, pivot: false });
             }
         }
         let cleared = if let Some(mask) = mask {
@@ -185,7 +186,7 @@ impl CopiedRules {
                     i64::from(c) - i64::from(*ac),
                     &sh.name,
                 );
-                incoming.push(CfBlock { ranges, rules });
+                incoming.push(CfBlock { ranges, rules, pivot: false });
             }
         }
         let cleared = plan.target_rects();

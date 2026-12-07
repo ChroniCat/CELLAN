@@ -850,6 +850,7 @@ fn build_rich_cross_workbook(seed: u64) -> Workbook {
                 stop: false,
                 priority: 1,
             }],
+            pivot: false,
         });
 
         // Data Validation on OrdersA Qty/Amt + independent DV on row 5 col B (expansion target!)

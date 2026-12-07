@@ -2435,6 +2435,7 @@ pub(crate) fn apply_painter_merges_and_cf(
                 sheet.cf.blocks.push(sheetcore::cf::CfBlock {
                     ranges: tiled_ranges,
                     rules,
+                    pivot: false,
                 });
                 sheet.cf_dirty = true;
             }
@@ -3267,6 +3268,7 @@ mod tests {
                         dxf: 0,
                     },
                 }],
+                pivot: false,
             }],
             cf_dxfs: vec![dxf],
             continuous: false,
