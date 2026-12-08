@@ -1,12 +1,19 @@
-//! Append-only BIFF8 SST/CONTINUE/EXTSST builder and cross-sheet pointer relocator.
+//! BIFF8 SST/CONTINUE/EXTSST builder (with safe orphan scrubbing and slot reclamation)
+//! and cross-sheet pointer relocator.
 //!
 //! Safety invariants:
-//! - Existing SST entries `0..orig_unique` are preserved byte-for-byte at their original indices
-//!   (including rich-text runs, ExtRst phonetics, and CONTINUE-split character arrays), so
-//!   `/ETExtData`, shared strings, charts, or unknown SST consumers are never mutated.
-//! - New strings are appended at `orig_unique..` with valid `<= 8224`-byte `SST`/`CONTINUE`
-//!   framing (emitting the mandatory 1-byte `fHighByte` flag only when a `CONTINUE` splits a
-//!   string's character array, never before a fresh string header).
+//! - Live SST entries `0..orig_unique` keep their exact original indices (including rich-text
+//!   runs, `ExtRst` phonetics, and UTF-16 code units) so shared strings, charts, or unknown SST
+//!   consumers are never shifted or corrupted.
+//! - Only strictly plain SST entries (`c_run == 0 && cb_ext == 0`, never `ExtRst`) are eligible
+//!   for `plain_map` reuse.
+//! - When top-level `LABELSST` refcounts across all substreams account for `SST.cstTotal`
+//!   completely, newly orphaned entries (`orig_ref > 0 && post_ref == 0`) are scrubbed to 3-byte
+//!   empty plain strings `[0, 0, 0]` (or trimmed when at the tail with no appended strings), and
+//!   previously scrubbed 0-ref empty slots are reclaimed by `intern()` to prevent unbounded growth.
+//! - New strings are written with valid `<= 8224`-byte `SST`/`CONTINUE` framing (emitting the
+//!   mandatory 1-byte `fHighByte` flag only when a `CONTINUE` splits a string's character array,
+//!   never before a fresh string header or inside `FormatRun`/`ExtRst`).
 //! - `EXTSST` (`0x00FF`) is rebuilt with exact new absolute stream offsets (`ib`) and owning
 //!   record relative offsets (`cb`).
 //! - Every `BOUNDSHEET` (`0x0085`) `lbPlyPos` is relocated accurately (including chart/macro sheets).
@@ -19,7 +26,7 @@
 //!   `MSODRAWINGGROUP` `OfficeArtFBSE.foDelay == 0`) and known-safe CFB sibling streams.
 
 use anyhow::{Context, Result, bail, ensure};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek};
 use std::ops::Range;
 use std::path::Path;
@@ -29,6 +36,7 @@ pub(crate) const EOF: u16 = 0x000A;
 pub(crate) const CONTINUE: u16 = 0x003C;
 pub(crate) const BOUNDSHEET: u16 = 0x0085;
 pub(crate) const SST: u16 = 0x00FC;
+pub(crate) const LABELSST: u16 = 0x00FD;
 pub(crate) const EXTSST: u16 = 0x00FF;
 pub(crate) const RECALCID: u16 = 0x01C1;
 pub(crate) const XF: u16 = 0x00E0;
@@ -746,6 +754,49 @@ fn scan_substream(
     Ok((p, index_info, issue))
 }
 
+/// Scan top-level `LABELSST (0x00FD)` records in a substream (`BOF`..`EOF`, skipping nested
+/// substreams) and increment `counts[isst]`. Returns `(total_labelsst, all_valid)` where
+/// `all_valid` is false if any `LABELSST` has an invalid body length or out-of-range index.
+fn count_labelsst_in_substream(bytes: &[u8], counts: &mut [u32]) -> Result<(usize, bool)> {
+    let mut p = 0usize;
+    let (_, bof_tag, _) = next_record(bytes, &mut p)?;
+    ensure!(bof_tag == BOF, "子流缺少 BOF 头");
+    let mut nested = 0usize;
+    let mut total = 0usize;
+    let mut all_valid = true;
+    while p < bytes.len() {
+        let (_, id, body_range) = next_record(bytes, &mut p)?;
+        if id == BOF {
+            nested += 1;
+            continue;
+        }
+        if id == EOF {
+            if nested == 0 {
+                break;
+            }
+            nested -= 1;
+            continue;
+        }
+        if nested > 0 {
+            continue;
+        }
+        if id == LABELSST {
+            if body_range.len() != 10 {
+                all_valid = false;
+            } else {
+                let isst = dword(bytes, body_range.start + 6)? as usize;
+                if let Some(slot) = counts.get_mut(isst) {
+                    *slot = slot.saturating_add(1);
+                    total += 1;
+                } else {
+                    all_valid = false;
+                }
+            }
+        }
+    }
+    Ok((total, all_valid))
+}
+
 #[derive(Clone, Debug)]
 struct OrigChunk {
     /// Offset of this `SST` or `CONTINUE` record header relative to `sst_range.start`.
@@ -754,10 +805,11 @@ struct OrigChunk {
     body: Vec<u8>,
 }
 
-/// Append-only BIFF8 Shared String Table builder.
+/// BIFF8 Shared String Table builder with orphan scrubbing and slot reclamation.
 ///
-/// Preserves every original SST entry `0..orig_unique` byte-for-byte at its original index
-/// and appends new plain strings at `orig_unique..`.
+/// Preserves live original SST entries `0..orig_unique` at their exact original indices,
+/// scrubs newly orphaned slots (`orig_ref > 0 && post_ref == 0`) when complete `cstTotal`
+/// accounting holds, and reclaims previously scrubbed empty 0-ref slots before appending.
 #[derive(Clone, Debug)]
 pub(crate) struct SstAppender {
     orig_total: u32,
@@ -765,12 +817,25 @@ pub(crate) struct SstAppender {
     orig_chunks: Vec<OrigChunk>,
     /// `(entry_rel_to_sst, owning_record_rel_to_sst)` for every original entry `0..orig_unique`.
     orig_starts: Vec<(usize, usize)>,
-    /// Plain (no rich-text runs, no phonetic ExtRst) text -> SST index (covers both original & appended).
+    /// Strictly plain (`c_run == 0 && cb_ext == 0`) live text -> SST index (covers original,
+    /// reclaimed, and appended entries; never includes `ExtRst` or free scrubbed slots).
     plain_map: HashMap<String, u32>,
     /// Newly appended plain strings (assigned indices `orig_unique..`).
     appended: Vec<String>,
     /// Net change to `cstTotal` across all edits.
     ref_delta: i64,
+    /// Pre-edit `LABELSST` reference counts for `0..orig_unique` (empty if `!accounting_complete`).
+    orig_refs: Vec<u32>,
+    /// True iff top-level `LABELSST` counts across all substreams equal `orig_total` and every
+    /// `isst < orig_unique`.
+    accounting_complete: bool,
+    /// Original indices that are already empty plain strings (`cch == 0`, `c_run == 0`,
+    /// `cb_ext == 0`) with `orig_refs[idx] == 0` under complete accounting, reclaimable in `intern`.
+    free_slots: VecDeque<u32>,
+    /// Snapshot of initial `free_slots` for trimming unreclaimed empty tail slots.
+    orig_free_slots: HashSet<u32>,
+    /// Free slots reclaimed by `intern()` during this save (`orig_idx -> new plain string`).
+    reclaimed: HashMap<u32, String>,
 }
 
 #[allow(dead_code)]
@@ -787,6 +852,11 @@ impl SstAppender {
                 plain_map: HashMap::new(),
                 appended: Vec::new(),
                 ref_delta: 0,
+                orig_refs: Vec::new(),
+                accounting_complete: true,
+                free_slots: VecDeque::new(),
+                orig_free_slots: HashSet::new(),
+                reclaimed: HashMap::new(),
             });
         };
 
@@ -815,6 +885,7 @@ impl SstAppender {
         };
         let mut orig_starts = Vec::with_capacity((orig_unique as usize).min(65_536));
         let mut plain_map = HashMap::new();
+        let mut empty_plain_indices = Vec::new();
         let mut u16_scratch = Vec::with_capacity(256);
 
         for index in 0..orig_unique {
@@ -841,18 +912,15 @@ impl SstAppender {
                 0
             };
 
-            let is_plain = c_run == 0 && cb_ext == 0;
-            if is_plain {
+            // Only strictly plain entries (`c_run == 0 && cb_ext == 0`) belong in `plain_map`.
+            // Entries carrying `ExtRst` (including Excel's 16-byte blank phonetic header) decode
+            // with `BiffText { phonetics: Some(..) }` in `xls_read`, so reusing them for newly
+            // entered plain text (`biff_text == None`) breaks `CellText::same_stored_value`.
+            if c_run == 0 && cb_ext == 0 {
                 let text = cursor.read_chars(cch, wide, &mut u16_scratch)?;
-                plain_map.entry(text).or_insert(index);
-            } else if c_run == 0 && cb_ext == 16 {
-                // Excel writes a 16-byte blank phonetic settings record (`01 00 0C 00 ... 00`)
-                // on ordinary strings (e.g. `features.xls`); reusing it for equal plain text is safe.
-                let text = cursor.read_chars(cch, wide, &mut u16_scratch)?;
-                let ext = cursor.read_raw_bytes(16)?;
-                let empty_phonetic =
-                    ext.starts_with(&[1, 0, 12, 0]) && ext[8..16].iter().all(|&b| b == 0);
-                if empty_phonetic {
+                if cch == 0 {
+                    empty_plain_indices.push(index);
+                } else {
                     plain_map.entry(text).or_insert(index);
                 }
             } else {
@@ -867,6 +935,31 @@ impl SstAppender {
         }
         ensure!(cursor.is_at_end(), "SST 记录末尾含未解析的冗余字节");
 
+        let mut orig_refs = vec![0u32; orig_unique as usize];
+        let mut ref_sum = 0usize;
+        let mut all_valid = true;
+        for sub in &layout.substreams {
+            let (cnt, valid) =
+                count_labelsst_in_substream(&data[sub.range.clone()], &mut orig_refs)?;
+            ref_sum += cnt;
+            all_valid &= valid;
+        }
+        let accounting_complete = all_valid && ref_sum == orig_total as usize;
+        if !accounting_complete {
+            orig_refs.clear();
+        }
+
+        let mut free_slots = VecDeque::new();
+        let mut orig_free_slots = HashSet::new();
+        for idx in empty_plain_indices {
+            if accounting_complete && orig_refs[idx as usize] == 0 {
+                free_slots.push_back(idx);
+                orig_free_slots.insert(idx);
+            } else {
+                plain_map.entry(String::new()).or_insert(idx);
+            }
+        }
+
         Ok(Self {
             orig_total,
             orig_unique,
@@ -875,6 +968,11 @@ impl SstAppender {
             plain_map,
             appended: Vec::new(),
             ref_delta: 0,
+            orig_refs,
+            accounting_complete,
+            free_slots,
+            orig_free_slots,
+            reclaimed: HashMap::new(),
         })
     }
 
@@ -886,9 +984,13 @@ impl SstAppender {
         self.orig_unique + self.appended.len() as u32
     }
 
-    /// True if any new string was appended or `cstTotal` changed.
+    pub(crate) fn has_complete_accounting(&self) -> bool {
+        self.accounting_complete
+    }
+
+    /// True if any new string was appended, a free slot was reclaimed, or `cstTotal` changed.
     pub(crate) fn is_dirty(&self) -> bool {
-        !self.appended.is_empty() || self.ref_delta != 0
+        !self.appended.is_empty() || !self.reclaimed.is_empty() || self.ref_delta != 0
     }
 
     /// Look up an existing plain string's SST index without appending.
@@ -896,19 +998,24 @@ impl SstAppender {
         self.plain_map.get(text).copied()
     }
 
-    /// Intern a plain text string: reuses an existing plain entry if present, otherwise appends
-    /// at `orig_unique..` without mutating any original SST entry.
+    /// Intern a plain text string: reuses an existing strictly-plain entry if present, otherwise
+    /// reclaims a previously scrubbed 0-ref empty slot if available, or appends at `orig_unique..`.
     pub(crate) fn intern(&mut self, text: &str) -> Result<u32> {
         let utf16_len = text.encode_utf16().count();
         ensure!(utf16_len <= 32767, "文本超出 Excel BIFF8 32767 字符上限");
         if let Some(&idx) = self.plain_map.get(text) {
             return Ok(idx);
         }
+        let owned = text.to_owned();
+        if let Some(slot) = self.free_slots.pop_front() {
+            self.plain_map.insert(owned.clone(), slot);
+            self.reclaimed.insert(slot, owned);
+            return Ok(slot);
+        }
         let idx = self
             .orig_unique
             .checked_add(u32::try_from(self.appended.len())?)
             .context("SST 唯一字符串数量溢出")?;
-        let owned = text.to_owned();
         self.plain_map.insert(owned.clone(), idx);
         self.appended.push(owned);
         Ok(idx)
@@ -924,105 +1031,357 @@ impl SstAppender {
     /// Serialize the updated `SST` + `CONTINUE` records and return `(sst_bytes, starts)` where
     /// `starts[i] = (entry_rel_to_sst, owning_record_rel_to_sst)`.
     pub(crate) fn build_sst_and_starts(&self) -> Result<(Vec<u8>, Vec<(usize, usize)>)> {
+        self.build_sst_and_starts_with_scrub(&HashSet::new())
+    }
+
+    /// Serialize `SST` + `CONTINUE` records, scrubbing every slot in `scrub_slots` to a 3-byte
+    /// empty plain string `[0, 0, 0]` (or trimming trailing dead slots when no strings were
+    /// appended) and writing any reclaimed slots in-place without shifting live SST indices.
+    pub(crate) fn build_sst_and_starts_with_scrub(
+        &self,
+        scrub_slots: &HashSet<u32>,
+    ) -> Result<(Vec<u8>, Vec<(usize, usize)>)> {
         let new_total_i64 = i64::from(self.orig_total)
             .checked_add(self.ref_delta)
             .context("SST 引用总数溢出")?;
         ensure!(new_total_i64 >= 0, "SST 引用总数变为负数");
         let new_total = u32::try_from(new_total_i64).context("SST 引用总数超出 u32")?;
-        let new_unique = self
-            .orig_unique
-            .checked_add(u32::try_from(self.appended.len())?)
-            .context("SST 唯一串数量超出 u32")?;
 
         if self.orig_chunks.is_empty() && self.appended.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
 
-        let mut out = Vec::new();
-        let mut starts = self.orig_starts.clone();
-        starts.reserve(self.appended.len());
-
-        let mut rec_start = if self.orig_chunks.is_empty() {
-            let start = begin_rec(&mut out, SST);
-            out.extend_from_slice(&new_total.to_le_bytes());
-            out.extend_from_slice(&new_unique.to_le_bytes());
-            start
-        } else {
-            let last_idx = self.orig_chunks.len() - 1;
-            for (idx, chunk) in self.orig_chunks[..last_idx].iter().enumerate() {
-                let tag = if idx == 0 { SST } else { CONTINUE };
-                append_record(&mut out, tag, &chunk.body)?;
+        // Only trim trailing dead original slots when `self.appended` is empty, so indices of
+        // newly appended entries (`orig_unique..`) never shift.
+        let mut kept_orig_unique = self.orig_unique as usize;
+        if self.appended.is_empty() && self.accounting_complete {
+            while kept_orig_unique > 0 {
+                let last = (kept_orig_unique - 1) as u32;
+                if scrub_slots.contains(&last)
+                    || (self.orig_free_slots.contains(&last) && !self.reclaimed.contains_key(&last))
+                {
+                    kept_orig_unique -= 1;
+                } else {
+                    break;
+                }
             }
-            let last_tag = if last_idx == 0 { SST } else { CONTINUE };
-            let start = begin_rec(&mut out, last_tag);
-            out.extend_from_slice(&self.orig_chunks[last_idx].body);
-            // Patch cstTotal and cstUnique in the SST header (always at out[4..12])
-            out[4..8].copy_from_slice(&new_total.to_le_bytes());
-            out[8..12].copy_from_slice(&new_unique.to_le_bytes());
-            start
-        };
+        }
+
+        let new_unique = u32::try_from(kept_orig_unique)
+            .context("SST 唯一串数量超出 u32")?
+            .checked_add(u32::try_from(self.appended.len())?)
+            .context("SST 唯一串数量超出 u32")?;
+
+        let needs_rebuild = !self.reclaimed.is_empty()
+            || !scrub_slots.is_empty()
+            || kept_orig_unique != self.orig_unique as usize;
 
         let mut encoded = Vec::new();
+        if !needs_rebuild {
+            let mut out = Vec::new();
+            let mut starts = self.orig_starts.clone();
+            starts.reserve(self.appended.len());
+
+            let mut rec_start = if self.orig_chunks.is_empty() {
+                let start = begin_rec(&mut out, SST);
+                out.extend_from_slice(&new_total.to_le_bytes());
+                out.extend_from_slice(&new_unique.to_le_bytes());
+                start
+            } else {
+                let last_idx = self.orig_chunks.len() - 1;
+                for (idx, chunk) in self.orig_chunks[..last_idx].iter().enumerate() {
+                    let tag = if idx == 0 { SST } else { CONTINUE };
+                    append_record(&mut out, tag, &chunk.body)?;
+                }
+                let last_tag = if last_idx == 0 { SST } else { CONTINUE };
+                let start = begin_rec(&mut out, last_tag);
+                out.extend_from_slice(&self.orig_chunks[last_idx].body);
+                // Patch cstTotal and cstUnique in the SST header (always at out[4..12])
+                out[4..8].copy_from_slice(&new_total.to_le_bytes());
+                out[8..12].copy_from_slice(&new_unique.to_le_bytes());
+                start
+            };
+
+            for s in &self.appended {
+                write_plain_sst_string(&mut out, &mut rec_start, &mut starts, s, &mut encoded)?;
+            }
+            end_rec(&mut out, rec_start)?;
+            ensure!(starts.len() == new_unique as usize, "SST 起点索引计数不一致");
+            return Ok((out, starts));
+        }
+
+        // Rebuild SST + CONTINUE from scratch, scrubbing orphaned slots, writing reclaimed slots,
+        // and preserving every untouched live entry (including FormatRuns and ExtRst) verbatim.
+        let mut out = Vec::with_capacity(
+            self.orig_chunks.iter().map(|c| c.body.len() + 4).sum::<usize>() + 256,
+        );
+        let mut starts = Vec::with_capacity(new_unique as usize);
+        let mut rec_start = begin_rec(&mut out, SST);
+        out.extend_from_slice(&new_total.to_le_bytes());
+        out.extend_from_slice(&new_unique.to_le_bytes());
+
+        let mut cursor = SstChunkCursor {
+            chunks: &self.orig_chunks,
+            chunk_idx: 0,
+            offset: 8,
+        };
+        for index in 0..kept_orig_unique as u32 {
+            let _ = cursor.align_next_string()?;
+            let cch = usize::from(cursor.read_u16()?);
+            let flags = cursor.read_u8()?;
+            ensure!(flags & !0x0D == 0 && cch <= 32767, "SST 字符串标志或长度无效");
+            let wide = (flags & 0x01) != 0;
+            let c_run = if (flags & 0x08) != 0 {
+                usize::from(cursor.read_u16()?)
+            } else {
+                0
+            };
+            let cb_ext = if (flags & 0x04) != 0 {
+                let n = cursor.read_u32()?;
+                ensure!(
+                    (4..=u32::from(u16::MAX) + 4).contains(&n),
+                    "SST ExtRst 长度无效"
+                );
+                n as usize
+            } else {
+                0
+            };
+
+            if scrub_slots.contains(&index) {
+                cursor.skip_chars(cch, wide)?;
+                if c_run > 0 {
+                    cursor.skip_raw(c_run.checked_mul(4).context("SST 格式段溢出")?)?;
+                }
+                if cb_ext > 0 {
+                    cursor.skip_raw(cb_ext)?;
+                }
+                write_raw_sst_entry(&mut out, &mut rec_start, &mut starts, 0, false, &[], &[], &[])?;
+            } else if let Some(new_text) = self.reclaimed.get(&index) {
+                cursor.skip_chars(cch, wide)?;
+                if c_run > 0 {
+                    cursor.skip_raw(c_run.checked_mul(4).context("SST 格式段溢出")?)?;
+                }
+                if cb_ext > 0 {
+                    cursor.skip_raw(cb_ext)?;
+                }
+                write_plain_sst_string(
+                    &mut out,
+                    &mut rec_start,
+                    &mut starts,
+                    new_text,
+                    &mut encoded,
+                )?;
+            } else {
+                let (entry_wide, raw_chars) = cursor.read_orig_chars(cch, wide)?;
+                let runs_raw = if c_run > 0 {
+                    cursor.read_raw_bytes(c_run.checked_mul(4).context("SST 格式段溢出")?)?
+                } else {
+                    Vec::new()
+                };
+                let ext_raw = if cb_ext > 0 {
+                    cursor.read_raw_bytes(cb_ext)?
+                } else {
+                    Vec::new()
+                };
+                write_raw_sst_entry(
+                    &mut out,
+                    &mut rec_start,
+                    &mut starts,
+                    cch,
+                    entry_wide,
+                    &raw_chars,
+                    &runs_raw,
+                    &ext_raw,
+                )?;
+            }
+        }
+
         for s in &self.appended {
-            let wide = !s.is_ascii();
-            let (units_count, raw_bytes): (usize, &[u8]) = if wide {
-                encoded.clear();
-                let mut cnt = 0usize;
-                for u in s.encode_utf16() {
-                    encoded.extend_from_slice(&u.to_le_bytes());
-                    cnt += 1;
-                }
-                (cnt, encoded.as_slice())
-            } else {
-                (s.len(), s.as_bytes())
-            };
-            ensure!(units_count <= 32767, "文本超出 Excel BIFF8 32767 字符上限");
-
-            let header_len = 3usize;
-            let min_space = if header_len + raw_bytes.len() <= MAX_BIFF_BODY {
-                header_len + raw_bytes.len()
-            } else {
-                header_len + if wide { 4 } else { 1 }
-            };
-            if out.len() - rec_start + min_space > MAX_BIFF_BODY {
-                end_rec(&mut out, rec_start)?;
-                rec_start = begin_rec(&mut out, CONTINUE);
-            }
-
-            // Record exact string start relative to SST start and its owning SST/CONTINUE header
-            starts.push((out.len(), rec_start - 4));
-            out.extend_from_slice(&(units_count as u16).to_le_bytes());
-            out.push(u8::from(wide));
-
-            let mut rem = raw_bytes;
-            while !rem.is_empty() {
-                let cap = MAX_BIFF_BODY - (out.len() - rec_start);
-                let mut take = rem.len().min(cap);
-                if wide {
-                    take -= take % 2;
-                    // Never split a UTF-16 surrogate pair across CONTINUE
-                    if take >= 2
-                        && take < rem.len()
-                        && (0xD8..=0xDB).contains(&rem[take - 1])
-                    {
-                        take -= 2;
-                    }
-                }
-                ensure!(take > 0, "SST CONTINUE 字符切分空间不足");
-                out.extend_from_slice(&rem[..take]);
-                rem = &rem[take..];
-                if !rem.is_empty() {
-                    end_rec(&mut out, rec_start)?;
-                    rec_start = begin_rec(&mut out, CONTINUE);
-                    // Mandatory 1-byte continuation fHighByte flag inside character array
-                    out.push(u8::from(wide));
-                }
-            }
+            write_plain_sst_string(&mut out, &mut rec_start, &mut starts, s, &mut encoded)?;
         }
         end_rec(&mut out, rec_start)?;
         ensure!(starts.len() == new_unique as usize, "SST 起点索引计数不一致");
         Ok((out, starts))
     }
+}
+
+fn write_plain_sst_string(
+    out: &mut Vec<u8>,
+    rec_start: &mut usize,
+    starts: &mut Vec<(usize, usize)>,
+    s: &str,
+    encoded: &mut Vec<u8>,
+) -> Result<()> {
+    let wide = !s.is_ascii();
+    let (units_count, raw_bytes): (usize, &[u8]) = if wide {
+        encoded.clear();
+        let mut cnt = 0usize;
+        for u in s.encode_utf16() {
+            encoded.extend_from_slice(&u.to_le_bytes());
+            cnt += 1;
+        }
+        (cnt, encoded.as_slice())
+    } else {
+        (s.len(), s.as_bytes())
+    };
+    write_raw_sst_entry(
+        out,
+        rec_start,
+        starts,
+        units_count,
+        wide,
+        raw_bytes,
+        &[],
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_raw_sst_entry(
+    out: &mut Vec<u8>,
+    rec_start: &mut usize,
+    starts: &mut Vec<(usize, usize)>,
+    cch: usize,
+    wide: bool,
+    raw_chars: &[u8],
+    runs_raw: &[u8],
+    ext_raw: &[u8],
+) -> Result<()> {
+    ensure!(cch <= 32767, "文本超出 Excel BIFF8 32767 字符上限");
+    ensure!(runs_raw.len() % 4 == 0, "SST FormatRun 字节长度无效");
+    let c_run = runs_raw.len() / 4;
+    let cb_ext = ext_raw.len();
+    let header_len = 3 + if c_run > 0 { 2 } else { 0 } + if cb_ext > 0 { 4 } else { 0 };
+    let min_space = if raw_chars.is_empty() {
+        header_len
+    } else if header_len + raw_chars.len() <= MAX_BIFF_BODY {
+        header_len + raw_chars.len()
+    } else {
+        header_len + if wide { 4 } else { 1 }
+    };
+    if out.len() - *rec_start + min_space > MAX_BIFF_BODY {
+        end_rec(out, *rec_start)?;
+        *rec_start = begin_rec(out, CONTINUE);
+    }
+
+    // Record exact string start relative to SST start and its owning SST/CONTINUE header
+    starts.push((out.len(), *rec_start - 4));
+    out.extend_from_slice(&(cch as u16).to_le_bytes());
+    let flags =
+        u8::from(wide) | (u8::from(c_run > 0) << 3) | (u8::from(cb_ext > 0) << 2);
+    out.push(flags);
+    if c_run > 0 {
+        out.extend_from_slice(
+            &u16::try_from(c_run)
+                .context("SST 格式段数量超出 u16")?
+                .to_le_bytes(),
+        );
+    }
+    if cb_ext > 0 {
+        out.extend_from_slice(
+            &u32::try_from(cb_ext)
+                .context("SST ExtRst 长度超出 u32")?
+                .to_le_bytes(),
+        );
+    }
+
+    let mut rem = raw_chars;
+    while !rem.is_empty() {
+        let cap = MAX_BIFF_BODY - (out.len() - *rec_start);
+        let mut take = rem.len().min(cap);
+        if wide {
+            take -= take % 2;
+            // Never split a UTF-16 surrogate pair across CONTINUE
+            if take >= 2 && take < rem.len() && (0xD8..=0xDB).contains(&rem[take - 1]) {
+                take -= 2;
+            }
+        }
+        ensure!(take > 0, "SST CONTINUE 字符切分空间不足");
+        out.extend_from_slice(&rem[..take]);
+        rem = &rem[take..];
+        if !rem.is_empty() {
+            end_rec(out, *rec_start)?;
+            *rec_start = begin_rec(out, CONTINUE);
+            // Mandatory 1-byte continuation fHighByte flag inside character array
+            out.push(u8::from(wide));
+        }
+    }
+
+    // FormatRun entries (4 bytes each): CONTINUE inside rgRun has NO fHighByte byte.
+    for run in runs_raw.chunks_exact(4) {
+        if out.len() - *rec_start + 4 > MAX_BIFF_BODY {
+            end_rec(out, *rec_start)?;
+            *rec_start = begin_rec(out, CONTINUE);
+        }
+        out.extend_from_slice(run);
+    }
+
+    // ExtRst payload: CONTINUE inside ExtRst has NO fHighByte byte.
+    if !ext_raw.is_empty() {
+        if ext_raw.len() <= MAX_BIFF_BODY {
+            if out.len() - *rec_start + ext_raw.len() > MAX_BIFF_BODY {
+                end_rec(out, *rec_start)?;
+                *rec_start = begin_rec(out, CONTINUE);
+            }
+            out.extend_from_slice(ext_raw);
+        } else {
+            let structured_ext = (|| -> Option<(usize, usize)> {
+                if ext_raw.len() < 14
+                    || word(ext_raw, 0).ok()? != 1
+                    || usize::from(word(ext_raw, 2).ok()?) + 4 != ext_raw.len()
+                {
+                    return None;
+                }
+                let ph_runs = usize::from(word(ext_raw, 8).ok()?);
+                let ph_chars = usize::from(word(ext_raw, 10).ok()?);
+                let chars_end = 14usize.checked_add(ph_chars.checked_mul(2)?)?;
+                let runs_end = chars_end.checked_add(ph_runs.checked_mul(6)?)?;
+                (runs_end <= ext_raw.len()).then_some((chars_end, runs_end))
+            })();
+            if let Some((chars_end, runs_end)) = structured_ext {
+                write_raw_part(out, rec_start, &ext_raw[..14], 14, false)?;
+                write_raw_part(out, rec_start, &ext_raw[14..chars_end], 2, true)?;
+                write_raw_part(out, rec_start, &ext_raw[chars_end..runs_end], 6, false)?;
+                write_raw_part(out, rec_start, &ext_raw[runs_end..], 1, false)?;
+            } else {
+                write_raw_part(out, rec_start, ext_raw, 1, false)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_raw_part(
+    out: &mut Vec<u8>,
+    rec_start: &mut usize,
+    mut bytes: &[u8],
+    width: usize,
+    surrogate_safe: bool,
+) -> Result<()> {
+    while !bytes.is_empty() {
+        let room = MAX_BIFF_BODY - (out.len() - *rec_start);
+        let mut take = (room.min(bytes.len()) / width) * width;
+        if surrogate_safe
+            && take >= 2
+            && take < bytes.len()
+            && (0xD8..=0xDB).contains(&bytes[take - 1])
+            && (take > 2 || out.len() > *rec_start)
+        {
+            take -= 2;
+        }
+        if take == 0 {
+            end_rec(out, *rec_start)?;
+            *rec_start = begin_rec(out, CONTINUE);
+            continue;
+        }
+        out.extend_from_slice(&bytes[..take]);
+        bytes = &bytes[take..];
+        if !bytes.is_empty() {
+            end_rec(out, *rec_start)?;
+            *rec_start = begin_rec(out, CONTINUE);
+        }
+    }
+    Ok(())
 }
 
 struct SstChunkCursor<'a> {
@@ -1169,6 +1528,38 @@ impl<'a> SstChunkCursor<'a> {
         Ok(String::from_utf16(scratch)?)
     }
 
+    fn read_orig_chars(&mut self, count: usize, initial_wide: bool) -> Result<(bool, Vec<u8>)> {
+        if count == 0 {
+            return Ok((initial_wide, Vec::new()));
+        }
+        let mut wide = initial_wide;
+        let mut buf = Vec::with_capacity(count * if initial_wide { 2 } else { 1 });
+        self.walk_chars(count, initial_wide, |raw, is_wide| {
+            if !wide && is_wide {
+                let mut promoted = Vec::with_capacity(buf.len() * 2 + raw.len());
+                for &b in &buf {
+                    promoted.push(b);
+                    promoted.push(0);
+                }
+                buf = promoted;
+                wide = true;
+            }
+            if wide {
+                if is_wide {
+                    buf.extend_from_slice(raw);
+                } else {
+                    for &b in raw {
+                        buf.push(b);
+                        buf.push(0);
+                    }
+                }
+            } else {
+                buf.extend_from_slice(raw);
+            }
+        })?;
+        Ok((wide, buf))
+    }
+
     fn skip_chars(&mut self, count: usize, wide: bool) -> Result<()> {
         self.walk_chars(count, wide, |_, _| {})
     }
@@ -1299,6 +1690,92 @@ fn inspect_rewritten_sheet(
 }
 
 impl WorkbookLayout {
+    fn compute_post_labelsst_refs(
+        &self,
+        data: &[u8],
+        sst: &SstAppender,
+        rewrites: &[SheetRewrite],
+    ) -> Result<Option<Vec<u32>>> {
+        if !sst.accounting_complete || sst.orig_unique == 0 {
+            return Ok(None);
+        }
+        let expected_total = i64::from(sst.orig_total)
+            .checked_add(sst.ref_delta)
+            .context("SST 引用总数溢出")?;
+        if expected_total < 0 {
+            return Ok(None);
+        }
+        let mut post_refs = vec![0u32; sst.unique_count() as usize];
+        let mut post_sum = 0usize;
+        let mut all_valid = true;
+        for (info, rewrite) in self.substreams.iter().zip(rewrites) {
+            let (cnt, valid) = match rewrite {
+                SheetRewrite::Unchanged => {
+                    count_labelsst_in_substream(&data[info.range.clone()], &mut post_refs)?
+                }
+                SheetRewrite::InPlacePatches(patches) => {
+                    let mut patched = data[info.range.clone()].to_vec();
+                    for (rel_off, patch_bytes) in patches {
+                        let end = rel_off
+                            .checked_add(patch_bytes.len())
+                            .filter(|&e| e <= patched.len())
+                            .context("工作表原位补丁越界")?;
+                        patched[*rel_off..end].copy_from_slice(patch_bytes);
+                    }
+                    count_labelsst_in_substream(&patched, &mut post_refs)?
+                }
+                SheetRewrite::Replaced(new_bytes) => {
+                    count_labelsst_in_substream(new_bytes, &mut post_refs)?
+                }
+            };
+            post_sum += cnt;
+            all_valid &= valid;
+        }
+        if !all_valid || post_sum != expected_total as usize {
+            return Ok(None);
+        }
+        Ok(Some(post_refs))
+    }
+
+    fn newly_orphaned_sst_slots(
+        &self,
+        data: &[u8],
+        sst: &SstAppender,
+        rewrites: &[SheetRewrite],
+    ) -> Result<HashSet<u32>> {
+        let Some(post_refs) = self.compute_post_labelsst_refs(data, sst, rewrites)? else {
+            return Ok(HashSet::new());
+        };
+        let mut scrub = HashSet::new();
+        for idx in 0..sst.orig_unique {
+            if !sst.reclaimed.contains_key(&idx)
+                && sst.orig_refs[idx as usize] > 0
+                && post_refs[idx as usize] == 0
+            {
+                scrub.insert(idx);
+            }
+        }
+        Ok(scrub)
+    }
+
+    /// Returns true if applying `rewrites` orphans at least one previously referenced SST entry
+    /// (under complete `cstTotal` accounting), so callers on the fixed-length in-place path can
+    /// escalate to `relocate` and scrub the stale text from `/Workbook`.
+    pub(crate) fn has_newly_orphaned_sst(
+        &self,
+        data: &[u8],
+        sst: &SstAppender,
+        rewrites: &[SheetRewrite],
+    ) -> Result<bool> {
+        if !sst.accounting_complete
+            || sst.orig_unique == 0
+            || rewrites.iter().all(|r| matches!(r, SheetRewrite::Unchanged))
+        {
+            return Ok(false);
+        }
+        Ok(!self.newly_orphaned_sst_slots(data, sst, rewrites)?.is_empty())
+    }
+
     /// Relocate the entire BIFF8 `Workbook` stream with updated `SST`/`EXTSST`, optional
     /// `RECALCID` reset, and per-substream edits (in-place patches or full M1b replacements).
     ///
@@ -1319,8 +1796,10 @@ impl WorkbookLayout {
 
         let mut out = Vec::with_capacity(data.len() + 4096);
 
-        // 1. Rebuild Globals with updated SST + EXTSST (or synthesized SST + EXTSST before EOF)
-        let (sst_bytes, starts) = sst.build_sst_and_starts()?;
+        // 1. Rebuild Globals with updated SST + EXTSST (or synthesized SST + EXTSST before EOF),
+        //    scrubbing any SST slots newly orphaned by `rewrites` when complete accounting holds.
+        let scrub_slots = self.newly_orphaned_sst_slots(data, sst, rewrites)?;
+        let (sst_bytes, starts) = sst.build_sst_and_starts_with_scrub(&scrub_slots)?;
         let emit_extsst = self.extsst_range.is_some()
             || (self.sst_range.is_none() && !sst_bytes.is_empty());
 
@@ -1709,5 +2188,157 @@ mod tests {
         assert!(is_relocatable_cfb_path(Path::new("/_VBA_PROJECT_CUR/VBA/dir")));
         assert!(!is_relocatable_cfb_path(Path::new("/VendorObjects/attachment")));
         assert!(!is_relocatable_cfb_path(Path::new("/_signatures")));
+    }
+
+    #[test]
+    fn sst_scrub_and_reclaim_preserves_rich_extrst_and_guards_incomplete_accounting() {
+        // Build a synthetic BIFF8 stream with 3 SST entries:
+        //  0: plain "SECRET_0" (ref=1 at A1)
+        //  1: rich + ExtRst "日本" (ref=1 at A2, 1 FormatRun + 16-byte ExtRst)
+        //  2: long >8224B plain string split across CONTINUE (ref=1 at A3)
+        let long_s = "跨CONTINUE保留验证-".repeat(450);
+        let mut orig = Vec::new();
+        append_record(&mut orig, BOF, &[0x00, 0x06, 0x05, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        let bs_pos_field = orig.len() + 4;
+        append_record(&mut orig, BOUNDSHEET, &[0, 0, 0, 0, 0, 0, 1, 0, b'S']).unwrap();
+
+        // Build initial SST (cstTotal=3, cstUnique=3)
+        let sst_start = orig.len();
+        let mut sst_buf = Vec::new();
+        let mut starts = Vec::new();
+        let mut rec_start = begin_rec(&mut sst_buf, SST);
+        sst_buf.extend_from_slice(&3u32.to_le_bytes());
+        sst_buf.extend_from_slice(&3u32.to_le_bytes());
+        let mut enc = Vec::new();
+        write_plain_sst_string(&mut sst_buf, &mut rec_start, &mut starts, "SECRET_0", &mut enc).unwrap();
+        // Entry 1: "日本" with 1 FormatRun (ich=1, ifnt=5) and 16-byte ExtRst
+        let jp_bytes: Vec<u8> = "日本".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let run_bytes: [u8; 4] = [1, 0, 5, 0];
+        let ext_bytes: [u8; 16] = [1, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        write_raw_sst_entry(
+            &mut sst_buf,
+            &mut rec_start,
+            &mut starts,
+            2,
+            true,
+            &jp_bytes,
+            &run_bytes,
+            &ext_bytes,
+        )
+        .unwrap();
+        write_plain_sst_string(&mut sst_buf, &mut rec_start, &mut starts, &long_s, &mut enc).unwrap();
+        end_rec(&mut sst_buf, rec_start).unwrap();
+        orig.extend_from_slice(&sst_buf);
+        let ext_body = build_extsst_body(sst_start, &starts).unwrap();
+        append_record(&mut orig, EXTSST, &ext_body).unwrap();
+        append_record(&mut orig, EOF, &[]).unwrap();
+
+        let sheet_start = orig.len();
+        orig[bs_pos_field..bs_pos_field + 4].copy_from_slice(&(sheet_start as u32).to_le_bytes());
+        append_record(&mut orig, BOF, &[0x00, 0x06, 0x10, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        let a1_isst_rel = orig.len() - sheet_start + 4 + 6;
+        append_record(&mut orig, LABELSST, &[0, 0, 0, 0, 15, 0, 0, 0, 0, 0]).unwrap();
+        append_record(&mut orig, LABELSST, &[1, 0, 0, 0, 15, 0, 1, 0, 0, 0]).unwrap();
+        append_record(&mut orig, LABELSST, &[2, 0, 0, 0, 15, 0, 2, 0, 0, 0]).unwrap();
+        append_record(&mut orig, EOF, &[]).unwrap();
+
+        let layout0 = WorkbookLayout::parse(&orig).unwrap();
+        let mut sst0 = SstAppender::from_stream(&orig, &layout0).unwrap();
+        assert!(sst0.has_complete_accounting());
+        // Entry 1 has FormatRun + ExtRst, so find_plain("日本") MUST return None (Issue 08)!
+        assert_eq!(sst0.find_plain("日本"), None);
+
+        // Save 1: replace A1 ("SECRET_0" -> "NEW_VAL_1") -> slot 0 scrubbed, "NEW_VAL_1" appended at 3
+        let idx1 = sst0.intern("NEW_VAL_1").unwrap();
+        assert_eq!(idx1, 3);
+        let stream1 = layout0
+            .relocate(
+                &orig,
+                &sst0,
+                &[SheetRewrite::InPlacePatches(vec![(
+                    a1_isst_rel,
+                    idx1.to_le_bytes().to_vec(),
+                )])],
+                RelocOptions::default(),
+            )
+            .unwrap();
+        assert!(
+            !stream1.windows(b"SECRET_0".len()).any(|w| w == b"SECRET_0"),
+            "SECRET_0 must be scrubbed from stream1"
+        );
+        // Verify entry 1 (rich + ExtRst) and entry 2 (long CONTINUE string) survived verbatim!
+        let layout1 = WorkbookLayout::parse(&stream1).unwrap();
+        let sr1 = layout1.sst_range.as_ref().unwrap();
+        let fl1 = usize::from(word(&stream1, sr1.start + 2).unwrap());
+        let (parsed1, _) = crate::xls_read::parse_sst_full(&stream1, sr1.start + 4, fl1);
+        assert!(!parsed1.incomplete);
+        assert_eq!(parsed1.texts.len(), 4);
+        assert_eq!(parsed1.texts[0].as_ref(), "");
+        assert_eq!(parsed1.texts[1].as_ref(), "日本");
+        let fmt1 = parsed1.formats.get(&1).expect("entry 1 must retain format");
+        assert_eq!(fmt1.runs.as_slice(), &[(1u16, 5u16)][..]);
+        assert_eq!(fmt1.extension.as_deref(), Some(&ext_bytes[..]));
+        assert_eq!(parsed1.texts[2].as_ref(), long_s);
+        assert_eq!(parsed1.texts[3].as_ref(), "NEW_VAL_1");
+
+        // Save 2: replace A1 ("NEW_VAL_1" -> "RECLAIMED_2") -> must reclaim scrubbed slot 0 and
+        // trim newly orphaned tail slot 3, returning cstUnique back to 3!
+        let mut sst1 = SstAppender::from_stream(&stream1, &layout1).unwrap();
+        assert!(sst1.has_complete_accounting());
+        let idx2 = sst1.intern("RECLAIMED_2").unwrap();
+        assert_eq!(idx2, 0, "must reclaim scrubbed empty slot 0");
+        let stream2 = layout1
+            .relocate(
+                &stream1,
+                &sst1,
+                &[SheetRewrite::InPlacePatches(vec![(
+                    a1_isst_rel,
+                    idx2.to_le_bytes().to_vec(),
+                )])],
+                RelocOptions::default(),
+            )
+            .unwrap();
+        assert!(
+            !stream2.windows(b"NEW_VAL_1".len()).any(|w| w == b"NEW_VAL_1"),
+            "NEW_VAL_1 must be scrubbed/trimmed from stream2"
+        );
+        let layout2 = WorkbookLayout::parse(&stream2).unwrap();
+        let sr2 = layout2.sst_range.as_ref().unwrap();
+        let fl2 = usize::from(word(&stream2, sr2.start + 2).unwrap());
+        let (parsed2, _) = crate::xls_read::parse_sst_full(&stream2, sr2.start + 4, fl2);
+        assert!(!parsed2.incomplete);
+        assert_eq!(parsed2.texts.len(), 3, "trailing orphaned slot 3 must be trimmed");
+        assert_eq!(parsed2.texts[0].as_ref(), "RECLAIMED_2");
+        assert_eq!(parsed2.texts[1].as_ref(), "日本");
+        let fmt2 = parsed2.formats.get(&1).expect("entry 1 must retain format");
+        assert_eq!(fmt2.runs.as_slice(), &[(1u16, 5u16)][..]);
+        assert_eq!(fmt2.extension.as_deref(), Some(&ext_bytes[..]));
+        assert_eq!(parsed2.texts[2].as_ref(), long_s);
+
+        // Incomplete cstTotal accounting guard: bump cstTotal from 3 -> 4 (simulating an
+        // unaccounted consumer) -> has_complete_accounting() MUST be false and slot 0 MUST NOT
+        // be scrubbed or reclaimed!
+        let mut unaccounted = orig.clone();
+        unaccounted[sst_start + 4..sst_start + 8].copy_from_slice(&4u32.to_le_bytes());
+        let layout_u = WorkbookLayout::parse(&unaccounted).unwrap();
+        let mut sst_u = SstAppender::from_stream(&unaccounted, &layout_u).unwrap();
+        assert!(!sst_u.has_complete_accounting());
+        let idx_u = sst_u.intern("SAFE_APPEND").unwrap();
+        assert_eq!(idx_u, 3);
+        let stream_u = layout_u
+            .relocate(
+                &unaccounted,
+                &sst_u,
+                &[SheetRewrite::InPlacePatches(vec![(
+                    a1_isst_rel,
+                    idx_u.to_le_bytes().to_vec(),
+                )])],
+                RelocOptions::default(),
+            )
+            .unwrap();
+        assert!(
+            stream_u.windows(b"SECRET_0".len()).any(|w| w == b"SECRET_0"),
+            "with incomplete cstTotal accounting, existing SST entries must stay untouched"
+        );
     }
 }
