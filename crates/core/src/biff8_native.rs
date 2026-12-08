@@ -351,17 +351,18 @@ fn plain_strings(data: &[u8], range: Option<Range<usize>>) -> Result<HashMap<u32
         let Some(next) = ext_start.checked_add(ext).filter(|&v| v <= b.len()) else {
             break;
         };
-        let empty_phonetic = ext == 16
-            && b[ext_start..next].starts_with(&[1, 0, 12, 0])
-            && b[ext_start + 8..next].iter().all(|&byte| byte == 0);
-        if runs == 0 && (ext == 0 || empty_phonetic) {
+        // Only strictly plain SST entries (`runs == 0 && ext == 0`) are safe to reuse or patch
+        // in-place for newly written plain `CellText` (`biff_text == None`). Entries carrying
+        // `ExtRst` (including Excel's 16-byte blank phonetic header) decode with `BiffText` and
+        // would fail `CellText::same_stored_value` on post-save roundtrip verification.
+        if runs == 0 && ext == 0 {
             out.insert(
                 index,
                 SharedText {
                     value: decode(&b[p..end], wide)?,
                     bytes: range.start + p..range.start + end,
                     wide,
-                    simple: flags & 0x0c == 0,
+                    simple: true,
                 },
             );
         }
@@ -945,6 +946,60 @@ fn replay_row_ops(
     Ok((expected, inserted_rows, style_origins))
 }
 
+fn verify_structural_roundtrip_metadata(wb: &Workbook, roundtrip: &Workbook) -> Result<()> {
+    ensure!(wb.names == roundtrip.names, "复开后定义名称不一致");
+    ensure!(
+        wb.sheets.len() == roundtrip.sheets.len(),
+        "复开后工作表数量不一致"
+    );
+    for (a, b) in wb.sheets.iter().zip(&roundtrip.sheets) {
+        let mut drifted: Vec<&'static str> = Vec::new();
+        if a.name != b.name {
+            drifted.push("name");
+        }
+        if a.dv != b.dv {
+            drifted.push("dv");
+        }
+        if a.hyperlinks != b.hyperlinks {
+            drifted.push("hyperlinks");
+        }
+        if a.tables != b.tables {
+            drifted.push("tables");
+        }
+        if a.merges.as_slice() != b.merges.as_slice() {
+            drifted.push("merges");
+        }
+        if a.cf != b.cf {
+            drifted.push("cf");
+        }
+        if a.filter != b.filter {
+            drifted.push("filter");
+        }
+        if a.page != b.page {
+            drifted.push("page");
+        }
+        if a.freeze != b.freeze {
+            drifted.push("freeze");
+        }
+        if a.notes != b.notes {
+            drifted.push("notes");
+        }
+        if effective_hidden_rows(a).intervals() != effective_hidden_rows(b).intervals() {
+            drifted.push("effective_hidden_rows");
+        }
+        if a.hidden_cols.intervals() != b.hidden_cols.intervals() {
+            drifted.push("hidden_cols");
+        }
+        ensure!(
+            drifted.is_empty(),
+            "复开后工作表 {} 结构元数据不一致（{}）",
+            a.name,
+            drifted.join(", ")
+        );
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stage_structural_row_ops(
     staged: &Path,
@@ -1125,6 +1180,7 @@ fn stage_structural_row_ops(
             .all(|(a, b)| same_effective_cell_styles(a, b)),
         "复开后单元格样式不一致"
     );
+    verify_structural_roundtrip_metadata(wb, &roundtrip)?;
 
     Ok(final_digest)
 }
@@ -1534,7 +1590,15 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
         ensure!(layout.recalc_field.is_some(), "缺少可验证的自动重算记录");
     }
 
-    let needs_reloc = any_replaced || sst_appender.as_ref().is_some_and(|s| s.is_dirty());
+    let has_orphaned_sst = !any_replaced
+        && legacy_sst_edits.is_empty()
+        && sst_appender
+            .as_ref()
+            .is_some_and(|s| !s.is_dirty() && s.has_complete_accounting())
+        && layout.has_newly_orphaned_sst(&data, sst_appender.as_ref().unwrap(), &sheet_rewrites)?
+        && ensure_can_relocate().is_ok();
+    let needs_reloc =
+        any_replaced || sst_appender.as_ref().is_some_and(|s| s.is_dirty()) || has_orphaned_sst;
     let expected = if needs_reloc {
         ensure_can_relocate()?;
         ensure!(
@@ -1632,4 +1696,128 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
         "复开后单元格内容不一致"
     );
     Ok(final_digest)
+}
+
+#[cfg(test)]
+mod structural_metadata_parity_tests {
+    use super::*;
+    use crate::cf::{CfBlock, CfKind, CfOp, CfRule, Dxf};
+    use crate::dv::DataValidation;
+    use crate::hyperlinks::Hyperlink;
+    use crate::notes::Note;
+    use crate::sort_filter::Filter;
+    use crate::table::Table;
+
+    #[test]
+    fn structural_roundtrip_metadata_catches_each_modeled_field_drift() {
+        let base = Workbook::new_blank();
+        assert!(verify_structural_roundtrip_metadata(&base, &base).is_ok());
+
+        // Legitimate row-height normalization (not part of structural metadata parity) passes.
+        let mut norm = base.clone();
+        norm.sheets[0].rows.set(5, 19.0);
+        assert!(verify_structural_roundtrip_metadata(&base, &norm).is_ok());
+
+        // Defined names drift
+        let mut names_drift = base.clone();
+        names_drift
+            .names
+            .push(("TaxRate".into(), None, "Sheet1!$A$1".into()));
+        assert!(
+            format!(
+                "{:#}",
+                verify_structural_roundtrip_metadata(&base, &names_drift).unwrap_err()
+            )
+            .contains("定义名称")
+        );
+
+        let cases: Vec<(&str, fn(&mut Workbook))> = vec![
+            ("dv", |w| {
+                w.sheets[0].dv.push(DataValidation {
+                    ranges: vec![(1, 0, 5, 0)],
+                    ..Default::default()
+                });
+            }),
+            ("hyperlinks", |w| {
+                w.sheets[0].hyperlinks.insert(
+                    (2, 0),
+                    Hyperlink {
+                        target: "Sheet1!A10".into(),
+                        external: false,
+                        ..Default::default()
+                    },
+                );
+            }),
+            ("tables", |w| {
+                w.sheets[0].tables.push(Table {
+                    name: "T1".into(),
+                    display: "T1".into(),
+                    range: (0, 0, 4, 2),
+                    columns: vec!["A".into(), "B".into(), "C".into()],
+                    column_ids: vec![1, 2, 3],
+                    header_row: true,
+                    totals_row: false,
+                    style_name: "TableStyleMedium2".into(),
+                    totals_fns: Vec::new(),
+                    calculated_columns: Default::default(),
+                    filter: None,
+                });
+            }),
+            ("merges", |w| w.sheets[0].merges.push((0, 0, 1, 1))),
+            ("cf", |w| {
+                w.sheets[0].cf.dxfs.push(Dxf::default());
+                w.sheets[0].cf.blocks.push(CfBlock {
+                    ranges: vec![(0, 0, 2, 0)],
+                    rules: vec![CfRule {
+                        kind: CfKind::CellIs {
+                            op: CfOp::Greater,
+                            a: "10".into(),
+                            b: String::new(),
+                            dxf: 0,
+                        },
+                        stop: false,
+                        priority: 1,
+                    }],
+                    pivot: false,
+                });
+            }),
+            ("filter", |w| {
+                w.sheets[0].filter = Some(Filter::new(0, 0, 5, 2));
+            }),
+            ("page", |w| {
+                w.sheets[0].page.print_area = Some((0, 0, 5, 2));
+            }),
+            ("freeze", |w| {
+                w.sheets[0].freeze = Some((1, 0));
+            }),
+            ("notes", |w| {
+                w.sheets[0].notes.insert(
+                    CellRef::new(1, 1),
+                    Note {
+                        r: 1,
+                        c: 1,
+                        author: "a".into(),
+                        text: "note".into(),
+                    },
+                );
+            }),
+            ("effective_hidden_rows", |w| {
+                w.sheets[0].hidden_rows_user.insert_range(3, 3);
+            }),
+            ("hidden_cols", |w| {
+                w.sheets[0].hidden_cols.insert_range(2, 2);
+            }),
+        ];
+
+        for (field, mutate) in cases {
+            let mut mutated = base.clone();
+            mutate(&mut mutated);
+            let err = verify_structural_roundtrip_metadata(&base, &mutated)
+                .expect_err(&format!("must detect drift in {field}"));
+            assert!(
+                format!("{err:#}").contains(field),
+                "expected error mentioning `{field}`, got: {err:#}"
+            );
+        }
+    }
 }
