@@ -1,0 +1,125 @@
+# CELLAN BIFF8 (`.xls`) 能力边界与 M4 实机验证矩阵
+
+本文档定义 CELLAN 对老式 Excel 二进制工作簿（BIFF8 `.xls`）、WPS 原生 `.et/.ett` 以及常见伪 `.xls` 导出文件的支持范围、安全保护边界与可复用实机发布门禁结果。
+
+---
+
+## 1. 验证方法与三类结果模型
+
+### 1.1 实机宿主矩阵
+
+- **主验证宿主**：WPS Office 12.0（`KET.Application`，覆盖国内财税/政企主流办公环境）。
+- **辅验证宿主**：Microsoft Excel 16.0（`Excel.Application`）。
+- **零修复底线**：所有实机验证均强制 `repairMode = false`，确认文件在 WPS 12.0 与 Excel 16.0 中零修复弹窗、零数据丢失、公式重算与数据透视表刷新准确，并覆盖 **外部宿主 `ReeditResave` → CELLAN 重开 → 二次编辑写回 → 宿主再验** 的双向回环。
+- **隔离原则**：纯 CELLAN 门禁阶段强制关闭本机 Office COM（确保 100% 由纯 Rust 引擎读写）；Office COM 辅助边界在独立测试进程中单独验证，互不污染全局状态。
+
+### 1.2 三类诚实结果模型
+
+CELLAN 严格遵守「**绝不静默丢对象、绝不静默损坏原件**」原则，所有 `.xls` 写回行为归入且仅归入以下三类结果：
+
+| 结果标记 | 中文含义 | 适用路径与保证 |
+|---|---|---|
+| `PURE_CELLAN_PASS` | 纯 CELLAN 原包无损写出 | 禁用本机 Office COM，由 `sheetcore` 纯 Rust 原生写出器（`xls_write`）或原包二进制重定位/结构补丁引擎（`biff8_native` + `biff8_reloc` + `biff8_rowblock` + `biff8_structural`）直接写出；非 `/Workbook` CFB 流（如 `/ETExtData`、`/_SX_DB_CUR/*`、`/_VBA_PROJECT_CUR/*`、`/MsoDataStore/*`）逐字节保留。 |
+| `OFFICE_COM_ASSISTED_PASS` | 本机 Office COM 辅助写回 | 当编辑超出纯 Rust 原包边界（如富对象原包的复杂对象新增/重写、`.et/.ett` 写回等）且用户机器具备受支持的本机 Office/WPS 转换能力时，通过隔离实例辅助转换并回填私有附件。 |
+| `PROTECTED_REFUSE_PASS` | 原件保护拒写 | 触发安全守卫（保护表、透视表落地区、删行命中批注/图形锚点、未建模高级记录、伪 `.xls` 覆盖原件等）时显式报错拒写，原文件 SHA-256 保持 100% 不变，并引导用户另存为 `.xlsx` 或全新 `.xls`。 |
+
+---
+
+## 2. 可复用 M4 发布门禁运行方式
+
+所有命令均在仓库根目录（或独立 worktree 根目录）以 Windows PowerShell 5.1 执行，脚本默认追加 `--offline` 离线构建，并在任一测试套件或台账条目出现 `FAIL` 时返回非零退出码。
+
+### 2.1 离线纯 Rust 门禁（默认，适用于 CI 与无 Office 环境）
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\biff8_m4_gate.ps1 `
+  -Mode Offline `
+  -TargetDir D:\cellan-target-xls-m1 `
+  -TempDir D:\cellan-tmp\xls-m1
+```
+
+离线门禁自动执行：
+- `sheetcore` 全部 11 组 BIFF8/XLS 单元测试（`biff8_reloc`、`biff8_rowblock`、`biff8_structural`、`xls_print_names`、`xls_autofilter`、`xls_cf`、`xls_table`、`xls_pseudo`、`xls_formula`、`xls_read`、`crypto::biff`）；
+- `sheetcore` 全部 22 个 BIFF8/XLS 集成测试套件（含 `biff8_m0_baseline`、`biff8_m1_varlen`、`biff8_m2_objects`、`biff8_m3_structural`、`biff8_m4_release_matrix`、`xls_pseudo_import`、`biff8_rich_source`、`biff8_validation`、`save_password_and_biff`、`office_file_compat`、`format_contracts`、`binary_boundaries`、`format_audit_roundtrip` 等）；
+- `crates/app` 全部 7 组 `.xls` 交互与诊断回归（`--no-default-features --features glow --bin app`，含 `xls_perf_ux_tests`、`open_formula_tests::preserved_biff_reference_`、`validation::*`、`doc_io::*`、`edit_regression_tests::load_banner_distinguishes_compat_inplace_biff_from_damaged_document`、`m4_e2e_invariant_tests`）。
+
+### 2.2 完整实机发布门禁（含离线 + 实机 WPS 12.0 & Excel 16.0 + JSON 台账与报告）
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\biff8_m4_gate.ps1 `
+  -Mode Full `
+  -TargetDir D:\cellan-target-xls-m1 `
+  -TempDir D:\cellan-tmp\xls-m1 `
+  -LedgerJsonOut D:\cellan-tmp\xls-m1\m4_ledger.json `
+  -ReportMdOut D:\cellan-tmp\xls-m1\m4_report.md
+```
+
+完整模式在通过离线门禁后，依次在两个独立进程中运行：
+1. `biff8_m4_release_matrix::m4_live_wps_and_excel_release_matrix`（纯 CELLAN，禁用 Office COM）；
+2. `biff8_m4_release_matrix::m4_live_office_com_assisted_boundary`（独立进程启用 Office COM 辅助边界对照）。
+
+两者均通过环境变量 `CELLAN_M4_LEDGER_OUT` 输出结构化 JSON 台账（`schema_version: 1`, `rows: [...]`），由 `scripts/biff8_m4_gate.ps1` 按 `id` 合并汇总打印，并写出 `-LedgerJsonOut` 与 `-ReportMdOut`。
+
+---
+
+## 3. 核心能力分层总览（M0–M4）
+
+| 能力域 | 实现模块 | 支持详情 |
+|---|---|---|
+| 纯原生 BIFF8 读写 | `xls_read.rs`、`xls_write.rs`、`xls_formula.rs` | 数值/文本/布尔/错误、样式/字体/边框/填充/数字格式、合并单元格、行列尺寸与隐藏、冻结窗格、批注（`NOTE`/`TXO`）、超链接（`HLINK`）、公式（含 3D 引用、`NAME` 3D 引用与作用域感知 `NameSpace`、`0x3A/0x5A/0x7A` 三类操作数）、`SHRFMLA` 容错与 `CONTINUE` 续块。 |
+| 高频办公对象（M2） | `xls_print_names.rs`、`xls_autofilter.rs`、`xls_cf.rs`、`xls_table.rs` | `Print_Area` / `Print_Titles`（兼容 Excel 内置名与 WPS 12.0 字面量）、`HPageBreaks`、`AutoFilter`（`_FilterDatabase`/`FILTERMODE`/`AUTOFILTERINFO`/`AUTOFILTER`）、条件格式（`CONDFMT`/`CF`/`CFEx`）、数据验证（`DVAL`/`DV`）、表格对象（`FeatHdr11`/`Feature11`/`Feature12`/`List12`，含 `totals_row` 与 WPS 重存 `Feature12` 升级兼容）。 |
+| 复杂原包无损写回（M1/M3） | `biff8_native.rs`、`biff8_reloc.rs`、`biff8_rowblock.rs`、`biff8_structural.rs` | 支持任意长度文本编辑（`SST`+`CONTINUE`+`EXTSST` 自动重算与 `BOUNDSHEET`/`INDEX`/`DBCELL` 重定位）、常量/布尔/错误/清空/空白补写（含 `MULRK`/`MULBLANK` 拆分）、未锁定表整行 `InsertRows`/`DeleteRows` 及新行常量与独立公式写入，同步重定位 `FORMULA`/`SHRFMLA`、跨表 3D 引用、全局 `NAME`、透视表源区 `DCONREF`、图表 `BRAI`、`MERGEDCELLS`、`CONDFMT`/`CF`/`CFEx`、`DVAL`/`DV`、`Feature11`/`Feature12`、`HLINK`、`NOTE`、`HPageBreaks`、`PANE`/`SELECTION` 与 `MSODRAWING` Escher `ClientAnchor`，逐字节保留 `/ETExtData`、`/_SX_DB_CUR/*`、`/_VBA_PROJECT_CUR/*`、`/MsoDataStore/*`。 |
+| BIFF8 加密与口令兼容 | `crypto_biff.rs` | 支持 Standard RC4、128 位 CryptoAPI RC4、Legacy XOR 及 `VelvetSweatshop` 透明解密；写回超过 15 字符或含非 ASCII 的 Legacy XOR 口令时自动升级为 128 位 CryptoAPI RC4。 |
+| 伪 `.xls` 兼容导入（M3） | `xls_pseudo.rs` | 严格仅在非 CFB（非 `D0 CF 11 E0`）且非 ZIP（非 `PK\x03\x04`）的 `.xls` 上触发；支持 HTML `<table>`、多表 SpreadsheetML 2003 XML、TSV/CSV；自动探测 UTF-8 BOM / UTF-16LE/BE / `<meta charset>` / XML `encoding` / UTF-8 / GB18030，保留前导零（如 `001234`）与 >15 位长编号（银行卡/身份证/20 位电票号）；强制 `fatal: true` + `load_incomplete = true` 保护原件，支持另存 `.xlsx` 或真 BIFF8 `.xls`。 |
+
+---
+
+## 4. 场景 × 样本实机验证矩阵（M4 发布门禁实测台账）
+
+以下数据直接同步自 `scripts/biff8_m4_gate.ps1 -Mode Full` 实机门禁（基线提交 `7b52141b79535ed8ce5ab60e9797b3946abe4403`，UTC `2026-12-08T10:11:51Z`，退出码 `0`）：
+
+- **离线纯 Rust 门禁（`sheetcore` + `app`）**：**40/40 套件 PASS**（通过 **239**，失败 **0**，忽略 **6**；涵盖 11 组 `sheetcore` 单元测试、22 个 `sheetcore` 集成套件及 7 组 `app` `.xls` 回归）。
+- **实机宿主门禁汇总（共 15 项台账，`FAIL = 0`）**：
+  - 独立进程：`m4_live_wps_and_excel_release_matrix` **PASS**（`1/1`）、`m4_live_office_com_assisted_boundary` **PASS**（`1/1`）。
+  - 三类结果：`PURE_CELLAN_PASS = 11` | `OFFICE_COM_ASSISTED_PASS = 2` | `PROTECTED_REFUSE_PASS = 4` | `FAIL = 0`（注：`M4-COM-01` / `M4-COM-02` 同时记录纯 CELLAN 拒写保护与 Office COM 辅助写回对照）。
+  - 宿主结论：**WPS 12.0**（`PASS = 14`, `LIMITATION = 1`, `SKIP = 0`, `FAIL = 0`）；**Excel 16.0**（`PASS = 14`, `LIMITATION = 0`, `SKIP = 1`, `FAIL = 0`）。
+
+| ID | 分类 | 样本 | 实测场景 | 纯 CELLAN | Office COM 辅助 | WPS 12.0 | Excel 16.0 | 外部重存回环 | 实测结论与证据 |
+|---|---|---|---|---|---|---|---|---|---|
+| M4-01 | `plain` | `real_excel.xls` | 2 次纯 CELLAN 变长/数值保存 + WPS `ReeditResave` → CELLAN 二次保存 | `PURE_CELLAN_PASS` | `NA` | `PASS` | `PASS` | `WPS+CELLAN` | 连续 2 次保存 + WPS 重存 + CELLAN 二次写回均 `repairMode=false` |
+| M4-02 | `gb2312` | `gb2312-double-underline-validation-cf.xls` | GB2312 富文本 + DV + CF + `InsertRows` 纯 CELLAN 保存 | `PURE_CELLAN_PASS` | `NA` | `PASS` | `PASS` | `NA` | GB2312 双下划线、DV 与 CF 在 WPS 12.0 / Excel 16.0 均完好 |
+| M4-03 | `chart_af_note` | `metadata.xls` | 2 次纯 CELLAN 变长/类型切换保存 + WPS `ReeditResave` → CELLAN 重开 | `PURE_CELLAN_PASS` | `NA` | `PASS` | `PASS` | `WPS+CELLAN` | 图表、AutoFilter、CF、DV、批注、超链接与冻结窗格完整保留 |
+| M4-04 | `table_cf12` | `features.xls` | 2 次纯 CELLAN 编辑并保留表格 `T1` + `CF12` 色阶 + DV | `PURE_CELLAN_PASS` | `NA` | `PASS` | `PASS` | `NA` | `T1` 与 `CF12` 色阶完好；对 `CF12` 的 `InsertRows` 守卫见 `M4-12` |
+| M4-05 | `pivot_media_shrfmla` | `wps_invoice_ledger.xls` | `InsertRows` + `VLOOKUP`/`ROUND` + 2 次保存 + 透视刷新 + WPS & Excel `ReeditResave` + CELLAN 二次写回 | `PURE_CELLAN_PASS` | `NA` | `PASS` | `PASS` | `WPS+EXCEL+CELLAN` | `DCONREF` 扩展至 `R4C1:R43C8`，`RefreshTable()` 增量 `+2000` 精确；`/ETExtData` 与 `/_SX_DB_CUR/0001` 逐字节一致；图形/图表/分页符/合并完好 |
+| M4-06 | `sst_protect_table` | `wps_recon_attendance.xls` | 多表 `InsertRows`（对账单 AF/CF/DV + 超级表扩行）+ 2 次保存 + WPS `ReeditResave` + CELLAN 二次写回 | `PURE_CELLAN_PASS` | `NA` | `PASS` | `PASS` | `WPS+CELLAN` | `SUBTOTAL`/CF=3/DV/保护表/表格 `A1:E10` 验证通过；`/ETExtData` 与 `/MsoDataStore` 逐字节一致 |
+| M4-07 | `vba_macro` | `real_macro.xlsm->.xls` | 隔离 VBA `.xls`：2 次纯 CELLAN 变长/数值保存 + WPS `ReeditResave` → CELLAN 重开 | `PURE_CELLAN_PASS` | `NA` | `PASS` | `PASS` | `WPS+CELLAN` | Excel 16.0 实测 `hasVBProject=true`，WPS 12.0 与 Excel 16.0 均 `repairMode=false`，全部 `/_VBA_PROJECT_CUR/*` 流逐字节一致 |
+| M4-08 | `native_xls_write` | `native_m2_m3_structural.xls` | 原生 `xls_write` 行列增删 + 全部 M2 对象 + 表格汇总行 + 表级 `NAME` + WPS 重存 | `PURE_CELLAN_PASS` | `NA` | `PASS` | `PASS` | `WPS+CELLAN` | M2 对象、表格 `totalsRow` 及 3D 表级 `NAME` 在 WPS 12.0 / Excel 16.0 全部通过 |
+| M4-09a | `encrypted` | `real.xls` + `xor.xls` + `unicode_rc4_15.xls` | 加密 `.xls`：CryptoAPI RC4、Legacy XOR 与 15 字符中文 XOR→RC4 升级 | `PURE_CELLAN_PASS` | `NA` | `PASS` | `PASS` | `NA` | `real.xls` 与 15 字符中文 XOR→RC4 升级在双宿主均 `PASS`；原始 `xor.xls` 在 CELLAN 与 WPS 12.0 正常打开（Excel 16.0 拦截过时 XOR `[0,0]`） |
+| M4-09b | `encrypted` | `unicode_rc4_25.xls` | 超过 15 字符中文口令加密 `.xls`（CryptoAPI RC4 升级） | `PURE_CELLAN_PASS` | `NA` | `LIMITATION` | `PASS` | `NA` | CELLAN 与 Excel 16.0 均 `PASS`；WPS 12.0 自身限制 `.xls` 打开口令最长 15 字符 |
+| M4-10 | `pseudo_xls` | `gbk_html.xls` + `xmlss_2003.xls` + `utf16_tsv.xls` | 伪 `.xls` C14 原件拒写保护 + 另存真 `.xls` 与 `.xlsx` | `PURE_CELLAN_PASS` | `NA` | `PASS` | `PASS` | `NA` | C14 禁止直接覆盖原文件；另存 `.xls`/`.xlsx` 在 WPS 与 Excel 均保留前导零、>15 位长编号及 XMLSS 3D 公式（`2501.0`） |
+| M4-11 | `wps_et` | `native.et` + `native.ett` | WPS `.et/.ett` 离线直接覆盖拒写保护 + 另存 `.xls/.xlsx` | `PROTECTED_REFUSE_PASS` | `NA` | `PASS` | `PASS` | `NA` | 禁用 Office COM 时拒绝直接覆盖 `.et/.ett`（原件未改动）；另存 `.xls`/`.xlsx` 在 WPS 与 Excel 均 `PASS` |
+| M4-12 | `guard_refusal` | `wps_invoice_ledger` + `wps_recon_attendance` + `features.xls` | 保护表、`SXVIEW` 透视页、`CF12` `InsertRows`、删行撞 `NOTE`/图片/合并守卫 | `PROTECTED_REFUSE_PASS` | `NA` | `PASS` | `PASS` | `NA` | 全部 6 类不安全结构编辑均干净拒写，原文件 SHA-256 100% 未变更 |
+| M4-COM-01 | `office_com_boundary` | `metadata.xls` | 含未建模对象的 BIFF8 上执行通用公式+样式编辑（Office COM 辅助 + 并发冲突守卫） | `PROTECTED_REFUSE_PASS` | `OFFICE_COM_ASSISTED_PASS` | `PASS` | `PASS` | `NA` | 纯 CELLAN 拒绝未建模原包的公式/样式写回；Office COM 辅助写回保留 Chart/AF/CF/DV/Note/HLink；外部并发修改冲突仍严格拒写 |
+| M4-COM-02 | `office_com_boundary` | `native.et` | 通过本机 WPS COM 对 `.et` 执行原位编辑保存 | `PROTECTED_REFUSE_PASS` | `OFFICE_COM_ASSISTED_PASS` | `PASS` | `SKIP` | `NA` | 纯 CELLAN 拒绝直接覆盖 `.et`（可另存 `.xls`/`.xlsx`）；WPS COM 可原位保存 `.et`；Excel 16.0 原生不支持 `.et` |
+
+---
+
+## 5. 已知平台与格式边界（含 M4 实机验证发现）
+
+1. **WPS 12.0 `.xls` 口令长度限制（`M4-09b`）**：WPS 12.0 自身通过 COM / 界面打开 `.xls` 的密码上限为 **15 字符**；超过 15 字符的 CryptoAPI RC4 加密 `.xls` 在 CELLAN 与 Microsoft Excel 16.0 中均可正常读写，在台账中对 WPS 12.0 诚实标注为 `LIMITATION`。
+2. **Legacy XOR `[0,0]` 加密兼容性（`M4-09a`）**：Microsoft Excel 16.0 会主动拦截过时的 Legacy XOR `[0,0]` 加密文件，WPS 12.0 自身的 Legacy XOR 读取器在解析原始 `xor.xls` 时对 `BOUNDSHEET` 尾字节存在瑕疵；CELLAN 严格按 MS-OFFCRYPTO §2.3.7.2 无损解密，并在写回超过 15 字符或含非 ASCII 口令时自动升级为 128 位 CryptoAPI RC4，升级产物在 WPS 12.0（≤15 字符）与 Excel 16.0 均可干净打开。
+3. **WPS 12.0 透视表重存跨宿主差异（`M4-05`）**：实机在未经 CELLAN 修改的原始 `wps_invoice_ledger.xls` 上即可复现：当 WPS 12.0 执行 `RefreshTable()` 后以 `SaveAs(56)` 重存含透视表的 `.xls` 时，生成的产物在 WPS 12.0 与 CELLAN 中可正常打开，但 Excel 16.0 会报 `Workbooks.Open` 失败；而 **CELLAN 纯 Rust 写出产物** 与 **Excel 16.0 `ReeditResave` 产物** 均可在 WPS 12.0 与 Excel 16.0 双宿主下 `repairMode=false` 无损打开。
+4. **WPS 12.0 个人版 VBA COM 属性差异（`M4-07`）**：WPS 个人版不通过 COM 暴露 `$wb.HasVBProject`（查询回退为 `false`），但文件打开 `repairMode=false`；Excel 16.0 实测返回 `hasVBProject=true`，且 CELLAN 二进制校验确认全部 `/_VBA_PROJECT_CUR/*` 流逐字节一致。
+5. **WPS `.et/.ett` 跨宿主与离线边界（`M4-11` / `M4-COM-02`）**：Microsoft Excel 16.0 不支持直接打开 `.et`（台账记 `SKIP`）；纯 CELLAN 离线模式下支持读取 `.et/.ett`、保护拒写原文件并另存为标准 `.xls`/`.xlsx`；原位保存 `.et` 需通过本机 WPS COM 辅助完成（`OFFICE_COM_ASSISTED_PASS`）。
+6. **结构行编辑原包安全边界（统一 `PROTECTED_REFUSE_PASS`，原文件零修改）**：
+   - 目标工作表开启保护（`PROTECT`/`PASSWORD`/`FEAT isf=2`）或工作簿开启结构保护/共享密码保护；
+   - 目标工作表含数据透视表落地区（`SXVIEW`）且位于或受行移位影响；
+   - `DeleteRows` 命中批注 `NOTE`、`MSODRAWING` 非绝对锚定图形/图片、`MERGEDCELLS` 合并区、`DCONREF`/`_FilterDatabase`/`Feature11` 表头或汇总行；
+   - 目标工作表存在未完整支持原包行移位的 `CF12`/`CondFmt12`/`AUTOFILTER12` 或与移位区域重叠的 `ARRAY`/`TABLE` 记录；
+   - 移位后任一坐标超过 BIFF8 物理上限（65,536 行 / 256 列），或新公式需要扩展全局 `EXTERNSHEET`/`_xlfn.*` `NAME` 表。
+7. **伪 `.xls` 文件保护边界（C14，`M4-10`）**：
+   - 任何非 CFB / 非 ZIP 的伪 `.xls`（HTML 表格、SpreadsheetML 2003 XML、TSV/CSV）打开后一律挂 `fatal: true` 兼容诊断并置 `load_incomplete = true`，**禁止直接 `Ctrl+S` 覆盖原文件**，用户可正常查看、编辑、复制并另存为标准 `.xlsx` 或全新真 BIFF8 `.xls`；
+   - 真实 BIFF8（`D0 CF 11 E0`）与改后缀 `.xlsx`（`PK\x03\x04`）绝不被伪 `.xls` 分支劫持；损坏 CFB、随机二进制、PDF/PNG/JSON、普通文本及非表格 XML 一律拒绝导入。
+8. **原生写出器的 BIFF8 格式固有限制**：
+   - `.xls` 物理上限 65,536 行 × 256 列、最多 255 张工作表；
+   - 不支持线程批注、动态数组 `#` / `@` 隐式交集、页面水印、奇偶/首页不同页眉页脚、CELLAN 审计链、现代加密密码或结构化引用公式的表格计算列——上述特性会通过 `xls_write::lossy_features` / `compatibility_warnings` 显式提示，并引导另存为 `.xlsx`。

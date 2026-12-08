@@ -696,4 +696,177 @@ mod tests {
         assert_eq!(export_import::print_page_span_for(1, 2, 1, 1, 5), Some((2, 2)));
         assert_eq!(export_import::print_page_span_for(2, 0, 4, 2, 5), Some((1, 3)));
     }
+
+    #[test]
+    fn biff8_save_error_detail_matches_live_m1_m3_messages_and_real_dv_rejection() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].dv_dirty = true;
+        for live_err in [
+            "原包写回只接受常量单元格的数值、布尔值、错误值、文本或清空更改",
+            "原包结构写回只接受整行增删及单元格内容更改",
+            "工作簿的保护、设置或对象已改变",
+        ] {
+            let msg = save::format_save_error_detail(&wb, live_err.into());
+            assert!(
+                msg.contains("无法原位写回旧版 .xls") && msg.contains(".xlsx"),
+                "expected DV Save As hint for live error `{live_err}`, got `{msg}`"
+            );
+        }
+
+        // Without dv_dirty, unrelated errors must not append the DV-specific suffix.
+        wb.sheets[0].dv_dirty = false;
+        let plain = save::format_save_error_detail(
+            &wb,
+            "原包写回只接受常量单元格的数值、布尔值、错误值、文本或清空更改".into(),
+        );
+        assert!(
+            !plain.contains("修改了数据验证"),
+            "clean dv_dirty must not append DV hint: {plain}"
+        );
+
+        // End-to-end against real BIFF8 fixture (`metadata.xls`): mutating DV must reject,
+        // leave source bytes untouched, and trigger the live DV guidance message.
+        let env = TestEnv::new("doc_io_biff8_live_dv_err");
+        let xls = env.root().join("metadata.xls");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../core/tests/fixtures/office-compat/metadata.xls");
+        std::fs::copy(&fixture, &xls).unwrap();
+        let orig_bytes = std::fs::read(&xls).unwrap();
+
+        let (mut loaded, _diag) = sheetcore::xlsx::load_diag(&xls).unwrap();
+        assert!(loaded.biff8_source.is_some());
+        loaded.sheets[0].dv.push(sheetcore::dv::DataValidation {
+            ranges: vec![(0, 0, 3, 0)],
+            kind: sheetcore::dv::DvKind::Whole,
+            op: sheetcore::dv::DvOp::Between,
+            f1: "1".into(),
+            f2: "100".into(),
+            ..Default::default()
+        });
+        loaded.sheets[0].dv_dirty = true;
+
+        let err = sheetcore::xlsx::save_atomic_with_receipt(&xls, &loaded)
+            .expect_err("DV mutation on complex .xls must reject in-place overwrite");
+        assert_eq!(
+            std::fs::read(&xls).unwrap(),
+            orig_bytes,
+            "rejected save must leave original .xls bytes untouched"
+        );
+        let detail = save::format_save_error_detail(&loaded, format!("{err:#}"));
+        assert!(
+            detail.contains("无法原位写回旧版 .xls") && detail.contains("数据验证"),
+            "live biff8_native DV error must trigger DV guidance: {detail}"
+        );
+    }
+
+    #[test]
+    fn pseudo_xls_open_shows_incomplete_notice_blocks_overwrite_and_allows_save_as() {
+        let env = TestEnv::new("doc_io_pseudo_xls_guard");
+
+        // 1. GBK HTML table saved with .xls extension ("科目" = BF C6 C4 BF, "金额" = BD F0 B6 EE)
+        let html_path = env.root().join("erp_export.xls");
+        let mut gbk_bytes = Vec::new();
+        gbk_bytes.extend_from_slice(b"<html><head><meta charset=\"gbk\"></head><body><table><tr><th>");
+        gbk_bytes.extend_from_slice(&[0xBF, 0xC6, 0xC4, 0xBF]);
+        gbk_bytes.extend_from_slice(b"</th><th>");
+        gbk_bytes.extend_from_slice(&[0xBD, 0xF0, 0xB6, 0xEE]);
+        gbk_bytes.extend_from_slice(
+            b"</th></tr><tr><td>001234</td><td>1234.56</td></tr></table></body></html>",
+        );
+        std::fs::write(&html_path, &gbk_bytes).unwrap();
+
+        // 2. Multi-sheet SpreadsheetML 2003 XML saved with .xls extension
+        let xmlss_path = env.root().join("xmlss_export.xls");
+        std::fs::write(
+            &xmlss_path,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<?mso-application progid="Excel.Sheet"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+  <Worksheet ss:Name="明细"><Table><Row><Cell><Data ss:Type="String">009988</Data></Cell><Cell><Data ss:Type="Number">88.5</Data></Cell></Row></Table></Worksheet>
+  <Worksheet ss:Name="汇总"><Table><Row><Cell ss:Formula="=明细!R1C2"><Data ss:Type="Number">88.5</Data></Cell></Row></Table></Worksheet>
+</Workbook>"#,
+        )
+        .unwrap();
+
+        // 3. UTF-16LE TSV saved with .xls extension
+        let tsv_path = env.root().join("tsv_export.xls");
+        let mut tsv_bytes = vec![0xFFu8, 0xFEu8];
+        for unit in "工号\t金额\r\n007766\t500\r\n".encode_utf16() {
+            tsv_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(&tsv_path, &tsv_bytes).unwrap();
+
+        for (label, path, save_ext) in [
+            ("html_gbk", html_path, "xlsx"),
+            ("xmlss_2003", xmlss_path, "xls"),
+            ("tsv_utf16", tsv_path, "xlsx"),
+        ] {
+            let orig_bytes = std::fs::read(&path).unwrap();
+            let (mut wb, diag) = sheetcore::xlsx::load_diag(&path)
+                .unwrap_or_else(|e| panic!("{label}: load_diag failed: {e:#}"));
+            assert!(wb.load_incomplete, "{label}: pseudo-.xls must set load_incomplete=true");
+            assert!(diag.has_fatal(), "{label}: pseudo-.xls must carry fatal diagnostic");
+            assert!(wb.biff8_source.is_none(), "{label}: pseudo-.xls must not bind biff8_source");
+            assert!(
+                !sheetcore::xlsx::can_save_compat_diagnostics(&wb, &diag),
+                "{label}: pseudo-.xls must not pass can_save_compat_diagnostics"
+            );
+            assert!(
+                !open::is_compat_inplace_load(&wb, &diag),
+                "{label}: pseudo-.xls must not be treated as compat-inplace BIFF8"
+            );
+            assert!(
+                open::should_open_load_diag(&wb, &diag),
+                "{label}: pseudo-.xls must surface diagnostics"
+            );
+
+            // In-app Ctrl+S (`start_document_save_to` with `force_dialog=false`) must block overwrite!
+            let mut tasks = crate::document_tasks::DocumentTasks::default();
+            let save_err = save::start_document_save_to(
+                &mut wb,
+                &mut tasks,
+                Some(&diag),
+                false,
+                &[],
+                None,
+                1,
+                None,
+                None,
+                None,
+            )
+            .expect_err("start_document_save_to must block direct overwrite on pseudo-.xls");
+            assert!(
+                save_err.contains("打开不完整，已禁止覆盖保存") && save_err.contains("另存为"),
+                "{label}: unexpected save block message: {save_err}"
+            );
+
+            let banner = open::build_load_incomplete_notice(&wb, &diag, 42)
+                .expect("pseudo-.xls must build incomplete-load notice banner");
+            assert_eq!(banner.level, crate::NoticeLevel::Error, "{label}: banner level");
+            assert_eq!(banner.title.as_str(), "打开不完整，已禁止覆盖保存");
+            assert!(
+                banner.detail.contains("伪 XLS 兼容导入"),
+                "{label}: banner detail should explain pseudo-.xls import: {}",
+                banner.detail
+            );
+            assert!(
+                banner.actions.iter().any(|(_, a)| matches!(a, crate::NoticeAction::SaveAs)),
+                "{label}: banner must offer Save As"
+            );
+
+            // Direct overwrite MUST fail and preserve source bytes identically.
+            assert!(
+                sheetcore::xlsx::save_atomic(&path, &wb).is_err(),
+                "{label}: direct overwrite of pseudo-.xls must be blocked"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), orig_bytes);
+
+            // Save As genuine .xlsx / .xls MUST succeed cleanly.
+            let out = env.root().join(format!("{label}_saved.{save_ext}"));
+            sheetcore::xlsx::save_atomic(&out, &wb)
+                .unwrap_or_else(|e| panic!("{label}: Save As .{save_ext} failed: {e:#}"));
+            let (reopened, _) = sheetcore::xlsx::load_diag(&out).unwrap();
+            assert_eq!(reopened.sheets.len(), wb.sheets.len(), "{label}: sheet count preserved");
+        }
+    }
 }

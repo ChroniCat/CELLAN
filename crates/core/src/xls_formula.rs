@@ -444,6 +444,13 @@ impl Compiler<'_> {
         self.compile_root_into(node, TokenClass::Value, false, out)
     }
 
+    /// 编译工作表引用类公式（如 DV 列表引用；顶层采用 Reference 类 0x24/0x25，不强制 3D）。
+    pub fn compile_ref(&mut self, node: &Node) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(32);
+        self.compile_root_into(node, TokenClass::Ref, false, &mut out)?;
+        Ok(out)
+    }
+
     /// 编译定义名称公式（MS-XLS §2.5.198.81 NameParsedFormula：顶层采用 Reference 类，
     /// 且所有未限定单元格/区域引用必须编码为绑定作用表 ixti 的 3D PtgRef3d/PtgArea3d）。
     pub fn compile_name(&mut self, node: &Node) -> Result<Vec<u8>> {

@@ -53,19 +53,19 @@ pub(crate) fn load_diag_ui<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                         "Original file preserved; some edits require Save As",
                     ),
                     tr(
-                        "打开时保持外部引用和加载项离线。如果缺少计算所需的来源值，公式显示上次保存的结果。部分对象或定义名称仅保留在原文件中。符合原记录布局的数值、布尔值和文本可直接保存，其他改动请另存为副本。",
-                        "External links and add-ins stay offline on open. Formulas display cached values when sources are unavailable. Standard value/boolean/text edits can be saved in place; use Save As for structural changes.",
+                        "打开时保持外部引用和加载项离线。如果缺少计算所需的来源值，公式显示上次保存的结果。部分对象或定义名称仅保留在原文件中。普通工作表中的常量、任意长度文本编辑及未保护表整行增删可直接原位保存，其他复杂改动请另存为副本。",
+                        "External links and add-ins stay offline on open. Formulas display cached values when sources are unavailable. Constant/text edits and unlocked whole-row insert/delete can be saved in place; use Save As for other complex edits.",
                     ),
                 );
             } else if fatal > 0 && compat_inplace {
                 let msg = if en {
                     format!(
-                        "{} diagnostic(s) ({fatal} native write restriction(s)); original file preserved with limited in-place save. Use Save As to export an XLSX copy for structural edits.",
+                        "{} diagnostic(s) ({fatal} native write restriction(s)); original file preserved with limited in-place save (constants, arbitrary-length text, and unlocked whole-row insert/delete). Use Save As to export an XLSX copy for other complex edits.",
                         diag.problems.len()
                     )
                 } else {
                     format!(
-                        "{} 处诊断（其中 {fatal} 处原生写入受限）；已保留原文件并支持受限原位保存，复杂编辑或结构修改请用「另存为」导出 XLSX 副本",
+                        "{} 处诊断（其中 {fatal} 处原生写入受限）；已保留原文件并支持受限原位保存（含常量、任意长度文本及未保护表整行增删），其他复杂编辑请用「另存为」导出 XLSX 副本",
                         diag.problems.len()
                     )
                 };

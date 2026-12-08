@@ -102,7 +102,9 @@ pub(crate) fn receive_host_save_with_watermark(
 
 pub(crate) fn format_save_error_detail(wb: &Workbook, error: String) -> String {
     let humanized = crate::document_tasks::humanize_save_error_text(&error);
-    if error.contains("原包写回只接受已有单元格的数值、布尔值或文本")
+    if (error.contains("原包写回只接受")
+        || error.contains("原包结构写回只接受")
+        || error.contains("工作簿的保护、设置或对象已改变"))
         && wb.sheets.iter().any(|sh| sh.dv_dirty)
     {
         format!(

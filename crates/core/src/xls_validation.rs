@@ -417,7 +417,7 @@ fn compile(
         .map_err(|e| anyhow!("数据验证公式解析失败: {e:?}"))?;
     compiler.extra.clear();
     let tokens = if list {
-        compiler.compile_name(&expr)?
+        compiler.compile_ref(&expr)?
     } else {
         compiler.compile(&expr)?
     };

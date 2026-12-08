@@ -707,7 +707,7 @@ pub(crate) fn build_load_incomplete_notice(
             NoticeLevel::Warn,
             "原格式受限兼容打开（复杂编辑需另存为）".into(),
             format!(
-                "已保留原文件并支持受限原位保存，复杂编辑或结构修改请使用「另存为」导出 XLSX 副本（{} 处诊断，其中 {fatal} 处原生写入受限）。",
+                "已保留原文件并支持受限原位保存（含常量、任意长度文本及未保护表整行增删），其他复杂编辑请使用「另存为」导出 XLSX 副本（{} 处诊断，其中 {fatal} 处原生写入受限）。",
                 diag.problems.len()
             ),
         )

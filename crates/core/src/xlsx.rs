@@ -773,7 +773,7 @@ fn load_document_contents(
                             None,
                             "Workbook",
                             "BIFF8 原包写回",
-                            "已保留原文件。普通工作表中可原位更新符合原记录布局的数值、布尔值和文本；其他编辑需另存。".into(),
+                            "已保留原文件。普通工作表中可原位修改数值、布尔值、错误值、任意长度文本、清空单元格，并支持未保护工作表的整行增删；其他复杂编辑请另存副本。".into(),
                             false,
                         );
                         if is_preserved_biff_reference_warning(&wb, &diag)
@@ -844,7 +844,7 @@ fn load_document_contents(
                 Ok(()) => {
                     wb.biff8_source = Some(digest);
                     diag.push(None, "Workbook", "BIFF8 原包写回",
-                        "已保留原文件。普通工作表中可原位更新符合原记录布局的数值、布尔值和文本；其他编辑需另存。".into(), false);
+                        "已保留原文件。普通工作表中可原位修改数值、布尔值、错误值、任意长度文本、清空单元格，并支持未保护工作表的整行增删；其他复杂编辑请另存副本。".into(), false);
                 }
                 Err(e) => diag.push(None, "Workbook", "原格式写回受限", e.to_string(), true),
             }
