@@ -348,6 +348,8 @@ impl Externs {
 pub struct NameSpace {
     /// (名字, 作用表, 定义 rgce)
     pub user: Vec<(String, Option<usize>, Vec<u8>)>,
+    /// 与 `user` 一一对应的尾部扩展数据 `rgcb`（例如定义名称里的数组常量 `PtgExtraArray`）
+    user_rgcb: Vec<Vec<u8>>,
     /// 用到过但表里没有的函数，按出现顺序
     pub future: Vec<String>,
     defined: HashMap<(Option<usize>, String), u16>,
@@ -358,6 +360,7 @@ impl NameSpace {
         let idx = self.user.len() as u16 + 1;
         self.defined.insert((scope, name.to_lowercase()), idx);
         self.user.push((name, scope, Vec::new()));
+        self.user_rgcb.push(Vec::new());
         idx
     }
 
@@ -367,6 +370,16 @@ impl NameSpace {
         }
     }
 
+    pub(crate) fn set_rgcb(&mut self, idx: u16, rgcb: Vec<u8>) {
+        if let Some(slot) = self.user_rgcb.get_mut(idx as usize - 1) {
+            *slot = rgcb;
+        }
+    }
+
+    pub(crate) fn user_rgcb(&self, pos: usize) -> &[u8] {
+        self.user_rgcb.get(pos).map_or(&[], Vec::as_slice)
+    }
+
     /// 优先查找当前工作表局部名称，未命中时回退工作簿全局名称。
     pub fn lookup_in_sheet(&self, name: &str, cur_sheet: usize) -> Option<u16> {
         let key = name.to_lowercase();
@@ -374,6 +387,12 @@ impl NameSpace {
             .get(&(Some(cur_sheet), key.clone()))
             .or_else(|| self.defined.get(&(None, key)))
             .copied()
+    }
+
+    /// 仅查找工作簿级全局名称（`scope == None`）。
+    pub fn lookup_workbook(&self, name: &str) -> Option<u16> {
+        let key = name.to_lowercase();
+        self.defined.get(&(None, key)).copied()
     }
 
     pub fn lookup(&self, name: &str) -> Option<u16> {
@@ -432,6 +451,18 @@ enum TokenClass {
     Array,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FormulaContext {
+    /// Regular worksheet/CF/DV formula: sheetless refs emit 2D `PtgRef` (0x24) / `PtgArea` (0x25).
+    Worksheet,
+    /// Sheet-scoped `NAME` (`itab = Some(sheet_idx + 1)`): sheetless refs emit 3D
+    /// `PtgRef3d` / `PtgArea3d` bound to `cur_sheet`.
+    SheetScopedName,
+    /// Workbook-scoped `NAME` (`itab = 0`, `scope = None`): sheetless refs emit
+    /// `PtgRefN` (0x2C/0x4C/0x6C) / `PtgAreaN` (0x2D/0x4D/0x6D) per MS-XLS §2.5.198.81 `NameRgce`.
+    WorkbookScopedName,
+}
+
 impl Compiler<'_> {
     pub fn compile(&mut self, node: &Node) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(32);
@@ -441,21 +472,47 @@ impl Compiler<'_> {
 
     pub fn compile_into(&mut self, node: &Node, out: &mut Vec<u8>) -> Result<()> {
         out.clear();
-        self.compile_root_into(node, TokenClass::Value, false, out)
+        self.compile_root_into(node, TokenClass::Value, FormulaContext::Worksheet, out)
     }
 
     /// 编译工作表引用类公式（如 DV 列表引用；顶层采用 Reference 类 0x24/0x25，不强制 3D）。
     pub fn compile_ref(&mut self, node: &Node) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(32);
-        self.compile_root_into(node, TokenClass::Ref, false, &mut out)?;
+        self.compile_root_into(node, TokenClass::Ref, FormulaContext::Worksheet, &mut out)?;
         Ok(out)
     }
 
-    /// 编译定义名称公式（MS-XLS §2.5.198.81 NameParsedFormula：顶层采用 Reference 类，
-    /// 且所有未限定单元格/区域引用必须编码为绑定作用表 ixti 的 3D PtgRef3d/PtgArea3d）。
+    /// 编译工作表级定义名称公式（MS-XLS §2.5.198.81 NameParsedFormula：顶层采用 Reference 类，
+    /// 且所有未限定单元格/区域引用绑定到 `self.cur_sheet` 的 3D `PtgRef3d`/`PtgArea3d`）。
     pub fn compile_name(&mut self, node: &Node) -> Result<Vec<u8>> {
+        self.compile_name_scoped(node, Some(self.cur_sheet))
+    }
+
+    /// 编译工作簿级定义名称公式（`scope = None`）：未限定单元格/区域引用编码为
+    /// `PtgRefN` (`0x2C/0x4C/0x6C`) / `PtgAreaN` (`0x2D/0x4D/0x6D`)，不绑定到 Sheet 0。
+    pub fn compile_workbook_name(&mut self, node: &Node) -> Result<Vec<u8>> {
+        self.compile_name_scoped(node, None)
+    }
+
+    /// 按作用域编译定义名称公式（MS-XLS §2.5.198.81 `NameParsedFormula`）：
+    /// - `scope = Some(sheet_idx)`：工作表级名称，未限定引用绑定到 `sheet_idx` 的 3D `PtgRef3d`/`PtgArea3d`；
+    /// - `scope = None`：工作簿级名称，未限定引用编码为 `PtgRefN`/`PtgAreaN`，避免静默绑定到 Sheet 0。
+    pub fn compile_name_scoped(&mut self, node: &Node, scope: Option<usize>) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(32);
-        self.compile_root_into(node, TokenClass::Ref, true, &mut out)?;
+        let prev_sheet = self.cur_sheet;
+        let fctx = match scope {
+            Some(si) => {
+                if si >= self.sheets.len() {
+                    bail!("名称作用表索引越界");
+                }
+                self.cur_sheet = si;
+                FormulaContext::SheetScopedName
+            }
+            None => FormulaContext::WorkbookScopedName,
+        };
+        let res = self.compile_root_into(node, TokenClass::Ref, fctx, &mut out);
+        self.cur_sheet = prev_sheet;
+        res?;
         Ok(out)
     }
 
@@ -463,10 +520,10 @@ impl Compiler<'_> {
         &mut self,
         node: &Node,
         ctx: TokenClass,
-        in_name: bool,
+        fctx: FormulaContext,
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        self.emit_ctx(node, ctx, in_name, out)?;
+        self.emit_ctx(node, ctx, fctx, out)?;
         if matches!(node, Node::Binary(BinOp::Add | BinOp::Sub, ..)) {
             out.push(0x15); // A parenthesized root keeps the intermediate IEEE result.
         }
@@ -477,7 +534,7 @@ impl Compiler<'_> {
         &mut self,
         node: &Node,
         ctx: TokenClass,
-        in_name: bool,
+        fctx: FormulaContext,
         out: &mut Vec<u8>,
     ) -> Result<()> {
         match node {
@@ -511,15 +568,27 @@ impl Compiler<'_> {
                 out.push(err_code(*e));
             }
             Node::Empty => out.push(0x16),
-            Node::Ref(r) => self.emit_ref(r, ctx, in_name, out)?,
+            Node::Ref(r) => self.emit_ref(r, ctx, fctx, out)?,
             Node::Spill(_) => bail!("动态数组溢出引用 A1# 不能写入 .xls"),
             Node::Implicit(_) => bail!("隐式交集 @ 不能写入 .xls"),
-            Node::Range(a, b) => self.emit_area(a, b, ctx, in_name, out)?,
+            Node::Range(a, b) => self.emit_area(a, b, ctx, fctx, out)?,
             Node::Array(rows, cols, vals) => self.emit_array(*rows, *cols, vals, out)?,
             Node::ScopedName { .. } => bail!("作用域限定名称暂不支持写入 .xls"),
             Node::Name(n) => {
-                let Some(idx) = self.names.lookup_in_sheet(n, self.cur_sheet) else {
-                    bail!("名称「{n}」没有定义，写不进 .xls");
+                let idx = match fctx {
+                    FormulaContext::WorkbookScopedName => match self.names.lookup_workbook(n) {
+                        Some(idx) => idx,
+                        None if self.names.lookup(n).is_some() => {
+                            bail!("工作簿级名称不能直接引用工作表局部名称「{n}」，写不进 .xls")
+                        }
+                        None => bail!("名称「{n}」没有定义，写不进 .xls"),
+                    },
+                    FormulaContext::Worksheet | FormulaContext::SheetScopedName => {
+                        let Some(idx) = self.names.lookup_in_sheet(n, self.cur_sheet) else {
+                            bail!("名称「{n}」没有定义，写不进 .xls");
+                        };
+                        idx
+                    }
                 };
                 out.push(match ctx {
                     TokenClass::Ref => 0x23,
@@ -535,7 +604,7 @@ impl Compiler<'_> {
                 } else {
                     TokenClass::Value
                 };
-                self.emit_ctx(inner, op_ctx, in_name, out)?;
+                self.emit_ctx(inner, op_ctx, fctx, out)?;
                 if matches!(inner.as_ref(), Node::Binary(..)) {
                     out.push(0x15); // ptgParen preserves display precedence, e.g. --(A2:A6="x")
                 }
@@ -547,7 +616,7 @@ impl Compiler<'_> {
                 } else {
                     TokenClass::Value
                 };
-                self.emit_ctx(inner, op_ctx, in_name, out)?;
+                self.emit_ctx(inner, op_ctx, fctx, out)?;
                 if matches!(inner.as_ref(), Node::Binary(..) | Node::Unary(..)) {
                     out.push(0x15);
                 }
@@ -559,11 +628,11 @@ impl Compiler<'_> {
                 } else {
                     TokenClass::Value
                 };
-                self.emit_ctx(a, op_ctx, in_name, out)?;
+                self.emit_ctx(a, op_ctx, fctx, out)?;
                 if lhs_needs_paren(*op, a) {
                     out.push(0x15);
                 }
-                self.emit_ctx(b, op_ctx, in_name, out)?;
+                self.emit_ctx(b, op_ctx, fctx, out)?;
                 if rhs_needs_paren(*op, b) {
                     out.push(0x15);
                 }
@@ -575,7 +644,7 @@ impl Compiler<'_> {
                 if let Some((idx, fixed)) = func_spec(&upper) {
                     for (i, a) in args.iter().enumerate() {
                         let child_cls = arg_class(&upper, i, ctx);
-                        self.emit_ctx(a, child_cls, in_name, out)?;
+                        self.emit_ctx(a, child_cls, fctx, out)?;
                     }
                     if (fixed != 0 && args.len() == usize::from(fixed))
                         || (fixed == 0 && args.is_empty() && is_const_func(&upper))
@@ -611,7 +680,7 @@ impl Compiler<'_> {
                     out.extend_from_slice(&[0, 0]);
                     for (i, a) in args.iter().enumerate() {
                         let child_cls = arg_class(&upper, i, ctx);
-                        self.emit_ctx(a, child_cls, in_name, out)?;
+                        self.emit_ctx(a, child_cls, fctx, out)?;
                     }
                     out.push(match ret_cls {
                         TokenClass::Ref => 0x22,
@@ -623,20 +692,20 @@ impl Compiler<'_> {
                 }
             }
             Node::DynRange(a, b) => {
-                self.emit_ctx(a, TokenClass::Ref, in_name, out)?;
-                self.emit_ctx(b, TokenClass::Ref, in_name, out)?;
+                self.emit_ctx(a, TokenClass::Ref, fctx, out)?;
+                self.emit_ctx(b, TokenClass::Ref, fctx, out)?;
                 out.push(0x11); // tRange (:)
             }
             Node::Intersect(a, b) => {
-                self.emit_ctx(a, TokenClass::Ref, in_name, out)?;
-                self.emit_ctx(b, TokenClass::Ref, in_name, out)?;
+                self.emit_ctx(a, TokenClass::Ref, fctx, out)?;
+                self.emit_ctx(b, TokenClass::Ref, fctx, out)?;
                 out.push(0x0F); // tIsect ( )
             }
             Node::Union(items) => {
                 if let Some((first, rest)) = items.split_first() {
-                    self.emit_ctx(first, TokenClass::Ref, in_name, out)?;
+                    self.emit_ctx(first, TokenClass::Ref, fctx, out)?;
                     for item in rest {
-                        self.emit_ctx(item, TokenClass::Ref, in_name, out)?;
+                        self.emit_ctx(item, TokenClass::Ref, fctx, out)?;
                         out.push(0x10); // tUnion (,)
                     }
                     out.push(0x15); // tParen
@@ -695,7 +764,7 @@ impl Compiler<'_> {
         &mut self,
         r: &RefExpr,
         ctx: TokenClass,
-        in_name: bool,
+        fctx: FormulaContext,
         out: &mut Vec<u8>,
     ) -> Result<()> {
         let (row, col) = self.check_coords(r)?;
@@ -724,27 +793,41 @@ impl Compiler<'_> {
             return Ok(());
         }
         match &r.sheet {
-            None if in_name => {
-                let sh = self
-                    .sheets
-                    .get(self.cur_sheet)
-                    .ok_or_else(|| anyhow::anyhow!("名称作用表索引越界"))?
-                    .clone();
-                let ixti = self.ixti(&sh)?;
-                out.push(ref3d_op);
-                out.extend_from_slice(&ixti.to_le_bytes());
-                out.extend_from_slice(&row.to_le_bytes());
-                out.extend_from_slice(&self.col_word(col, r).to_le_bytes());
-            }
-            None => {
-                out.push(match ctx {
-                    TokenClass::Ref => 0x24,
-                    TokenClass::Value => 0x44,
-                    TokenClass::Array => 0x64,
-                });
-                out.extend_from_slice(&row.to_le_bytes());
-                out.extend_from_slice(&self.col_word(col, r).to_le_bytes());
-            }
+            None => match fctx {
+                FormulaContext::SheetScopedName => {
+                    let sh = self
+                        .sheets
+                        .get(self.cur_sheet)
+                        .ok_or_else(|| anyhow::anyhow!("名称作用表索引越界"))?
+                        .clone();
+                    let ixti = self.ixti(&sh)?;
+                    out.push(ref3d_op);
+                    out.extend_from_slice(&ixti.to_le_bytes());
+                    out.extend_from_slice(&row.to_le_bytes());
+                    out.extend_from_slice(&self.col_word(col, r).to_le_bytes());
+                }
+                FormulaContext::WorkbookScopedName => {
+                    // MS-XLS §2.5.198.81 NameRgce: sheetless cell refs in workbook-scoped NAME
+                    // MUST use PtgRefN (0x2C/0x4C/0x6C), never 2D PtgRef (0x24/0x44/0x64) and
+                    // never PtgRef3d bound to Sheet 0.
+                    out.push(match ctx {
+                        TokenClass::Ref => 0x2C,
+                        TokenClass::Value => 0x4C,
+                        TokenClass::Array => 0x6C,
+                    });
+                    out.extend_from_slice(&row.to_le_bytes());
+                    out.extend_from_slice(&self.col_word(col, r).to_le_bytes());
+                }
+                FormulaContext::Worksheet => {
+                    out.push(match ctx {
+                        TokenClass::Ref => 0x24,
+                        TokenClass::Value => 0x44,
+                        TokenClass::Array => 0x64,
+                    });
+                    out.extend_from_slice(&row.to_le_bytes());
+                    out.extend_from_slice(&self.col_word(col, r).to_le_bytes());
+                }
+            },
             Some(sh) => {
                 let ixti = self.ixti(sh)?;
                 out.push(ref3d_op);
@@ -761,7 +844,7 @@ impl Compiler<'_> {
         a: &RefExpr,
         b: &RefExpr,
         ctx: TokenClass,
-        in_name: bool,
+        fctx: FormulaContext,
         out: &mut Vec<u8>,
     ) -> Result<()> {
         let mut a = a.clone();
@@ -805,21 +888,36 @@ impl Compiler<'_> {
             let ixti = self.ixti(&sh)?;
             out.push(area3d_op);
             out.extend_from_slice(&ixti.to_le_bytes());
-        } else if in_name {
-            let sh = self
-                .sheets
-                .get(self.cur_sheet)
-                .ok_or_else(|| anyhow::anyhow!("名称作用表索引越界"))?
-                .clone();
-            let ixti = self.ixti(&sh)?;
-            out.push(area3d_op);
-            out.extend_from_slice(&ixti.to_le_bytes());
         } else {
-            out.push(match ctx {
-                TokenClass::Ref => 0x25,
-                TokenClass::Value => 0x45,
-                TokenClass::Array => 0x65,
-            });
+            match fctx {
+                FormulaContext::SheetScopedName => {
+                    let sh = self
+                        .sheets
+                        .get(self.cur_sheet)
+                        .ok_or_else(|| anyhow::anyhow!("名称作用表索引越界"))?
+                        .clone();
+                    let ixti = self.ixti(&sh)?;
+                    out.push(area3d_op);
+                    out.extend_from_slice(&ixti.to_le_bytes());
+                }
+                FormulaContext::WorkbookScopedName => {
+                    // MS-XLS §2.5.198.81 NameRgce: sheetless area refs in workbook-scoped NAME
+                    // MUST use PtgAreaN (0x2D/0x4D/0x6D), never 2D PtgArea (0x25/0x45/0x65) and
+                    // never PtgArea3d bound to Sheet 0.
+                    out.push(match ctx {
+                        TokenClass::Ref => 0x2D,
+                        TokenClass::Value => 0x4D,
+                        TokenClass::Array => 0x6D,
+                    });
+                }
+                FormulaContext::Worksheet => {
+                    out.push(match ctx {
+                        TokenClass::Ref => 0x25,
+                        TokenClass::Value => 0x45,
+                        TokenClass::Array => 0x65,
+                    });
+                }
+            }
         }
         out.extend_from_slice(&r1.to_le_bytes());
         out.extend_from_slice(&r2.to_le_bytes());
@@ -2261,7 +2359,7 @@ impl DecodeContext {
                     push_cell_ref(r2, c2, !r2_rel, !c2_rel, buf);
                 }
                 0x2C | 0x4C | 0x6C => {
-                    // PtgRefN: relative offset from current cell (used in SHRFMLA)
+                    // PtgRefN: relative/sheetless ref (used in SHRFMLA, CF, DV, and workbook-scoped NAME)
                     let (Some(rw_raw), Some(col_word)) = (dec_u16(rgce, i), dec_u16(rgce, i + 2)) else {
                         bail!("BIFF8 PtgRefN 截断");
                     };
@@ -2282,7 +2380,7 @@ impl DecodeContext {
                     push_cell_ref(row, col, !row_rel, !col_rel, buf);
                 }
                 0x2D | 0x4D | 0x6D => {
-                    // PtgAreaN: relative offsets from current cell (used in SHRFMLA)
+                    // PtgAreaN: relative/sheetless area (used in SHRFMLA, CF, DV, and workbook-scoped NAME)
                     let (Some(r1_raw), Some(r2_raw), Some(c1_w), Some(c2_w)) = (
                         dec_u16(rgce, i),
                         dec_u16(rgce, i + 2),
@@ -3066,6 +3164,127 @@ mod tests {
         .compile_name(&cell_node)
         .unwrap();
         assert_eq!(cell_rgce[0], 0x3A, "NAME record must emit PtgRef3dR (0x3A), never 2D 0x24");
+    }
+
+    #[test]
+    fn workbook_scoped_name_emits_ptgrefn_and_ptgarean_without_binding_sheet0() {
+        let mut f = Fix::new();
+        f.sheets = vec!["First".into(), "Second".into()];
+        f.names.push_user("Rate".into(), Some(0)); // idx 1 (sheet 0 local)
+        f.names.push_user("Rate".into(), None); // idx 2 (workbook global)
+        f.names.push_user("LocalOnly".into(), Some(0)); // idx 3 (sheet 0 only)
+
+        let compile_wb = |f: &mut Fix, src: &str| -> Result<Vec<u8>> {
+            let node = parse(src).unwrap();
+            let mut c = Compiler {
+                sheets: &f.sheets,
+                cur_sheet: 0,
+                externs: &mut f.externs,
+                names: &mut f.names,
+                books: &f.books,
+                extra: Vec::new(),
+            };
+            c.compile_workbook_name(&node)
+        };
+
+        let decode = |rgce: &[u8]| -> String {
+            let ctx = DecodeContext {
+                sheets: vec!["First".into(), "Second".into()],
+                supbooks: vec![DecodedSupBook::SelfBook],
+                extern_names: vec![Vec::new()],
+                extern_sheets: vec![
+                    DecodedExternSheet { supbook: 0, first_sheet: 0, last_sheet: 0 },
+                    DecodedExternSheet { supbook: 0, first_sheet: 1, last_sheet: 1 },
+                ],
+                names: vec![
+                    DecodedName { name: "Rate".into(), is_builtin: false, scope_sheet: 1 },
+                    DecodedName { name: "Rate".into(), is_builtin: false, scope_sheet: 0 },
+                    DecodedName { name: "LocalOnly".into(), is_builtin: false, scope_sheet: 1 },
+                ],
+            };
+            let mut scratch = DecodeScratch::new();
+            ctx.decode_rgce(rgce, &[], (0, 0), None, &mut scratch).unwrap()
+        };
+
+        // 1. Ref class (0x2C / 0x2D): absolute, relative, mixed cell & area
+        let abs_ref = compile_wb(&mut f, "$A$1").unwrap();
+        assert_eq!(abs_ref, vec![0x2C, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(decode(&abs_ref), "=$A$1");
+
+        let rel_ref = compile_wb(&mut f, "B3").unwrap();
+        assert_eq!(rel_ref, vec![0x2C, 0x02, 0x00, 0x01, 0xC0]);
+        assert_eq!(decode(&rel_ref), "=B3");
+
+        let mixed_ref = compile_wb(&mut f, "$A2").unwrap();
+        assert_eq!(mixed_ref, vec![0x2C, 0x01, 0x00, 0x00, 0x80]);
+        assert_eq!(decode(&mixed_ref), "=$A2");
+
+        let abs_area = compile_wb(&mut f, "$A$1:$B$2").unwrap();
+        assert_eq!(abs_area[0], 0x2D);
+        assert_eq!(decode(&abs_area), "=$A$1:$B$2");
+
+        let rel_area = compile_wb(&mut f, "A1:B2").unwrap();
+        assert_eq!(rel_area[0], 0x2D);
+        assert_eq!(decode(&rel_area), "=A1:B2");
+
+        let sum_area = compile_wb(&mut f, "SUM($A$1:$A$2)").unwrap();
+        assert_eq!(sum_area[0], 0x2D, "SUM arg0 must emit PtgAreaNR (0x2D)");
+        assert_eq!(decode(&sum_area), "=SUM($A$1:$A$2)");
+
+        // 2. Value class (0x4C / 0x4D)
+        let val_ref = compile_wb(&mut f, "$A$1*2").unwrap();
+        assert_eq!(val_ref[0], 0x4C, "arithmetic operand must emit PtgRefNV (0x4C)");
+        assert_eq!(decode(&val_ref), "=$A$1*2");
+
+        let val_area = compile_wb(&mut f, "($A$1:$A$2)*2").unwrap();
+        assert_eq!(val_area[0], 0x4D, "arithmetic area operand must emit PtgAreaNV (0x4D)");
+        assert_eq!(decode(&val_area), "=$A$1:$A$2*2");
+
+        // 3. Array class (0x6C / 0x6D)
+        let arr_area = compile_wb(&mut f, "SUMPRODUCT($A$1:$A$2,$B$1:$B$2)").unwrap();
+        assert_eq!(arr_area[0], 0x6D, "SUMPRODUCT area arg must emit PtgAreaNA (0x6D)");
+        assert_eq!(arr_area[9], 0x6D);
+        assert_eq!(decode(&arr_area), "=SUMPRODUCT($A$1:$A$2,$B$1:$B$2)");
+
+        let arr_ref = compile_wb(&mut f, "SUMPRODUCT($A$1*2)").unwrap();
+        assert_eq!(arr_ref[0], 0x6C, "SUMPRODUCT scalar ref arg must emit PtgRefNA (0x6C)");
+        assert_eq!(decode(&arr_ref), "=SUMPRODUCT($A$1*2)");
+
+        // Zero EXTERNSHEET entries must have been created for sheetless workbook-scoped refs!
+        assert!(
+            f.externs.entries.is_empty(),
+            "sheetless workbook-scoped NAME must NOT register Sheet 0 externs: {:?}",
+            f.externs.entries
+        );
+
+        // 4. Workbook-scoped NAME referencing another name picks workbook-scoped Rate (idx=2),
+        //    never Sheet 0's local Rate (idx=1), and refuses sheet-local-only names.
+        let use_rate = compile_wb(&mut f, "Rate*2").unwrap();
+        assert_eq!(use_rate[0], 0x43);
+        assert_eq!(u16::from_le_bytes([use_rate[1], use_rate[2]]), 2);
+        assert!(compile_wb(&mut f, "LocalOnly*2").is_err());
+
+        // 5. Explicitly sheet-qualified refs inside workbook-scoped NAME still emit 3D tokens.
+        let qual_ref = compile_wb(&mut f, "Second!$A$1").unwrap();
+        assert_eq!(qual_ref[0], 0x3A);
+        let ixti = u16::from_le_bytes([qual_ref[1], qual_ref[2]]) as usize;
+        assert_eq!(f.externs.entries[ixti], (0, 1, 1));
+
+        let qual_area = compile_wb(&mut f, "Second!$A$1:$B$2").unwrap();
+        assert_eq!(qual_area[0], 0x3B);
+
+        // 6. Out-of-bounds sheet scope fails cleanly instead of silently clamping.
+        let node = parse("$A$1").unwrap();
+        let oob = Compiler {
+            sheets: &f.sheets,
+            cur_sheet: 0,
+            externs: &mut f.externs,
+            names: &mut f.names,
+            books: &f.books,
+            extra: Vec::new(),
+        }
+        .compile_name_scoped(&node, Some(5));
+        assert!(oob.is_err());
     }
 
     #[test]

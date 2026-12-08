@@ -1543,6 +1543,72 @@ fn sheet_stream_with_xf(
     Ok(out)
 }
 
+fn degraded_defined_names(wb: &Workbook) -> Vec<String> {
+    if wb.names.is_empty() {
+        return Vec::new();
+    }
+    let sheet_names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
+    let books: Vec<crate::xls_formula::BookSheets> = wb
+        .links
+        .iter()
+        .map(|l| crate::xls_formula::BookSheets {
+            file: l.file_name(),
+            sheets: l.sheets.clone(),
+        })
+        .collect();
+    let mut externs = crate::xls_formula::Externs::default();
+    let mut names = crate::xls_formula::NameSpace::default();
+    for (name, scope, _) in &wb.names {
+        names.push_user(name.clone(), *scope);
+    }
+    let mut bad = Vec::new();
+    for (name, scope, text) in &wb.names {
+        let label = match *scope {
+            Some(si) => sheet_names
+                .get(si)
+                .map(|sh| format!("{sh}!{name}"))
+                .unwrap_or_else(|| name.clone()),
+            None => name.clone(),
+        };
+        if name.is_empty()
+            || name.encode_utf16().count() > 255
+            || text.trim_start_matches('=').trim().is_empty()
+        {
+            bad.push(label);
+            continue;
+        }
+        if scope.is_some_and(|si| si >= sheet_names.len()) {
+            bad.push(label);
+            continue;
+        }
+        let Ok(node) = crate::formula::parse(text.trim_start_matches('=')) else {
+            bad.push(label);
+            continue;
+        };
+        let mut c = crate::xls_formula::Compiler {
+            sheets: &sheet_names,
+            cur_sheet: scope.unwrap_or(0),
+            externs: &mut externs,
+            names: &mut names,
+            books: &books,
+            extra: Vec::new(),
+        };
+        match c.compile_name_scoped(&node, *scope) {
+            Ok(rgce) => {
+                let itab = scope.map(|s| s + 1);
+                let body_len =
+                    crate::xls_formula::name_record(name, itab, &rgce, false).len()
+                        + c.extra.len();
+                if body_len > 8224 {
+                    bad.push(label);
+                }
+            }
+            Err(_) => bad.push(label),
+        }
+    }
+    bad
+}
+
 /// 检查工作簿另存为旧版 `.xls`（BIFF8）时的兼容性降级风险，返回面向用户的中文提醒列表。
 pub(crate) fn lossy_features(wb: &Workbook) -> Vec<String> {
     let mut warns = Vec::new();
@@ -1660,6 +1726,13 @@ pub(crate) fn lossy_features(wb: &Workbook) -> Vec<String> {
     }
     if !crate::xls_print_names::can_write(wb) {
         warns.push("超出 .xls 行列范围（65536 行 / 256 列）的打印区域或重复标题行/列在原生 .xls 写入器中不会被保留".into());
+    }
+    let bad_names = degraded_defined_names(wb);
+    if !bad_names.is_empty() {
+        warns.push(format!(
+            "部分定义名称（{}）无法在旧版 .xls 中完整保存，请另存为 .xlsx",
+            bad_names.join("、")
+        ));
     }
     if has_over_breaks {
         warns.push("超出 .xls 行列范围（65536 行 / 256 列）的手动分页符将被省略".into());
@@ -1800,33 +1873,38 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
         })
         .collect();
 
-    // 定义名称：先把索引排好（1 起），再编译各自的定义（按作用表 scope 编译未限定引用）
+    // 定义名称：先把索引排好（1 起），再按各自作用域编译定义
+    // （工作表级 Some(i) 绑定第 i 张表为 3D 引用；工作簿级 None 的未限定引用走 PtgRefN/PtgAreaN）
     let mut names = crate::xls_formula::NameSpace::default();
-    let mut order: Vec<(u16, Option<usize>, String)> = Vec::new();
+    let mut order: Vec<(u16, String, Option<usize>, String)> = Vec::new();
     for (name, scope, text) in &wb.names {
         let idx = names.push_user(name.clone(), *scope);
-        order.push((idx, *scope, text.clone()));
+        order.push((idx, name.clone(), *scope, text.clone()));
     }
-    for (idx, scope, text) in order {
+    for (idx, name, scope, text) in order {
         let node = match crate::formula::parse(text.trim_start_matches('=')) {
             Ok(n) => n,
             Err(e) => {
-                eprintln!("[xls] 名称定义 {text} 解析失败（{e:?}），跳过");
+                eprintln!("[xls] 名称定义 {name} = {text} 解析失败（{e:?}），跳过");
                 continue;
             }
         };
-        let rgce = {
+        let (rgce, rgcb) = {
             let mut c = crate::xls_formula::Compiler {
                 sheets: &sheet_names,
-                cur_sheet: scope.unwrap_or(0).min(sheet_names.len().saturating_sub(1)),
+                cur_sheet: scope.unwrap_or(0),
                 externs: &mut externs,
                 names: &mut names,
                 books: &books,
                 extra: Vec::new(),
             };
-            c.compile_name(&node)?
+            let rgce = c
+                .compile_name_scoped(&node, scope)
+                .with_context(|| format!("定义名称「{name}」= {text} 无法写入 .xls"))?;
+            (rgce, c.extra)
         };
         names.set_rgce(idx, rgce);
+        names.set_rgcb(idx, rgcb);
     }
 
     let note_drawings = notes::NoteDrawings::new(wb)?;
@@ -2123,9 +2201,14 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
 
     // 定义名称 + _xlfn 名（索引必须与 ptgName 一致：先用户名称，再未来函数）
     // MS-XLS Lbl.itab: 0 = 全局，1..=N = 1-based 工作表索引；wb.names 的 scope 为 0-based。
-    for (name, scope, rgce) in names.user.iter() {
+    for (i, (name, scope, rgce)) in names.user.iter().enumerate() {
         let itab = scope.map(|s| s + 1);
-        let body = crate::xls_formula::name_record(name, itab, rgce, false);
+        let mut body = crate::xls_formula::name_record(name, itab, rgce, false);
+        body.extend_from_slice(names.user_rgcb(i));
+        anyhow::ensure!(
+            body.len() <= 8224,
+            "定义名称「{name}」编译后的 BIFF8 NAME 记录超过 8224 字节上限"
+        );
         rec(&mut g, NAME, &body);
     }
     for f in names.future.iter() {
