@@ -100,6 +100,7 @@ pub(crate) mod xls_autofilter;
 pub(crate) mod xls_cf;
 pub mod xls_formula;
 pub(crate) mod xls_print_names;
+pub(crate) mod xls_pseudo;
 pub mod xls_read;
 pub(crate) mod xls_table;
 pub(crate) mod xls_validation;
@@ -107,6 +108,9 @@ pub mod xls_write;
 pub mod wire;
 pub mod sync;
 pub mod xlsx;
+pub(crate) use xlsx::biff8_reloc;
+pub(crate) use xlsx::biff8_rowblock;
+pub(crate) mod biff8_structural;
 pub mod office_compat;
 pub mod document_sign;
 

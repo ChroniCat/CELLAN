@@ -316,6 +316,7 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
         audit,
 
         // ---- DerivedOrDirty: dirty flags, recalc state & save journals ----
+        biff8_row_ops,
         names_dirty,
         links_removed,
         pivots_removed_parts,
@@ -370,6 +371,7 @@ pub(crate) fn verify_workbook_field_coverage(wb: &Workbook) {
     assert_field_policy(audit, FieldCoordPolicy::CoordFree);
 
     // DerivedOrDirty
+    assert_field_policy(biff8_row_ops, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(names_dirty, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(links_removed, FieldCoordPolicy::DerivedOrDirty);
     assert_field_policy(pivots_removed_parts, FieldCoordPolicy::DerivedOrDirty);

@@ -1710,6 +1710,18 @@ impl Sheet {
         self.insert_rows_inner(at, n, true);
     }
 
+    fn insert_rows_deferred_fills(&mut self, at: u32, n: u32) -> Vec<TableRowFill> {
+        if n == 0 {
+            return Vec::new();
+        }
+        let fills = self.capture_table_row_fills(at, n, &[]);
+        let shift = (Structural::InsertRows { at, n }).reference_shift();
+        self.insert_mapped_rows_inner(&MappedShift { shift: &shift, insertions: &[] }, true);
+        self.extend_table_dv_for_row_insert(at, n);
+        self.adjust_tables_for_row_insert(at, n);
+        fills
+    }
+
     fn insert_rows_inner(&mut self, at: u32, n: u32, move_cells: bool) {
         if n == 0 {
             return;
@@ -2911,8 +2923,35 @@ pub fn apply_structural_wb(wb: &mut crate::model::Workbook, sheet_idx: usize, op
         return;
     }
     let Some(sheet) = wb.sheets.get_mut(sheet_idx) else { return; };
-    sheet.apply_structural(op);
+    let deferred_fills = if let Structural::InsertRows { at, n } = *op {
+        sheet.insert_rows_deferred_fills(at, n)
+    } else {
+        sheet.apply_structural(op);
+        Vec::new()
+    };
     tx.apply_workbook_references(wb);
+    if !deferred_fills.is_empty() {
+        wb.sheets[sheet_idx].apply_table_row_fills(deferred_fills);
+    }
+    if wb.biff8_source.is_some() {
+        match *op {
+            Structural::InsertRows { at, n } if n > 0 => {
+                wb.biff8_row_ops.push(crate::model::BiffRowOp::InsertRows {
+                    sheet_idx,
+                    at,
+                    count: n,
+                });
+            }
+            Structural::DeleteRows { at, n } if n > 0 => {
+                wb.biff8_row_ops.push(crate::model::BiffRowOp::DeleteRows {
+                    sheet_idx,
+                    at,
+                    count: n,
+                });
+            }
+            _ => {}
+        }
+    }
 }
 
 /// 整工作簿级行移动：先在目标表执行无损行置换，再通过统一 `CoordTransform` 调度器同步
@@ -3771,6 +3810,15 @@ pub fn delete_row_intervals_wb(
     };
     wb.sheets[sheet_idx].delete_row_intervals(&del_map.intervals);
     wb.refresh_table_filter_rows(sheet_idx);
+    if wb.biff8_source.is_some() {
+        for &(lo, hi) in del_map.intervals.iter().rev() {
+            wb.biff8_row_ops.push(crate::model::BiffRowOp::DeleteRows {
+                sheet_idx,
+                at: lo,
+                count: hi - lo + 1,
+            });
+        }
+    }
 
     for sheet in &mut wb.sheets {
         let own_name = sheet.name.clone();

@@ -4,7 +4,8 @@ use super::{
     biff8_reloc::{RelocOptions, SheetRewrite, SstAppender, WorkbookLayout, check_relocatable_cfb},
     binary::native::digest,
 };
-use crate::model::{Sheet, Value, Workbook};
+use crate::biff8_structural::StructuralCellEdit;
+use crate::model::{BiffRowOp, CellRef, Sheet, Value, Workbook};
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::{
@@ -148,7 +149,7 @@ fn load_biff_fast_for_stage(
     path: &Path,
     stream: &[u8],
     has_vba: bool,
-) -> Result<Option<(Workbook, LoadDiag)>> {
+) -> Result<Option<(Workbook, LoadDiag, bool)>> {
     let res = crate::xls_read::load_biff_fast_stream(path, stream, has_vba, None)?;
     if !res.formulas_complete {
         return Ok(None);
@@ -157,7 +158,7 @@ fn load_biff_fast_for_stage(
     super::binary::apply_biff_missing_features(&res.missing_features, &mut diag);
     let mut wb = res.workbook;
     wb.load_incomplete = diag.has_fatal();
-    Ok(Some((wb, diag)))
+    Ok(Some((wb, diag, res.text_complete && res.values_complete)))
 }
 
 struct Layout {
@@ -554,6 +555,15 @@ fn effective_hidden_rows(sheet: &Sheet) -> crate::layout::HiddenIndices {
     )
 }
 
+fn unmodeled_sheet_dirty_flags_clean(expected: &Sheet, actual: &Sheet) -> bool {
+    (!actual.scenarios_dirty || expected.scenarios_dirty)
+        && (!actual.outline_pr_dirty || expected.outline_pr_dirty)
+        && (!actual.tab_color_dirty || expected.tab_color_dirty)
+        && (!actual.protect_dirty || expected.protect_dirty)
+        && (!actual.hidden_dirty || expected.hidden_dirty)
+        && (!actual.view_dirty || expected.view_dirty)
+}
+
 fn same_biff8_sheet_metadata(
     before: &Sheet,
     after: &Sheet,
@@ -561,7 +571,7 @@ fn same_biff8_sheet_metadata(
 ) -> bool {
     before.name == after.name
         && before.visibility() == after.visibility()
-        && !after.has_pending_sheet_metadata()
+        && unmodeled_sheet_dirty_flags_clean(before, after)
         && same_effective_cell_styles(before, after)
         && before.notes == after.notes
         && before.threads == after.threads
@@ -687,7 +697,353 @@ fn worksheet_records(
     }
 }
 
-pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 32]> {
+pub(super) struct StageOutcome {
+    pub digest: [u8; 32],
+    pub synced_styles: Vec<(u64, Vec<(CellRef, Option<u16>)>)>,
+}
+
+fn same_biff8_structural_sheet_metadata(
+    expected: &Sheet,
+    actual: &Sheet,
+    default_row_px: Option<f32>,
+) -> bool {
+    same_biff8_sheet_metadata(expected, actual, default_row_px)
+}
+
+fn structural_changes(
+    expected: &Sheet,
+    actual: &Sheet,
+    default_row_px: Option<f32>,
+    inserted_rows: &HashSet<u32>,
+) -> Result<HashMap<Pos, StructuralCellEdit>> {
+    ensure!(
+        same_biff8_structural_sheet_metadata(expected, actual, default_row_px),
+        "原包结构写回只接受整行增删及单元格内容更改"
+    );
+    let mut result = HashMap::new();
+    for (pos, c) in actual.iter_views() {
+        if inserted_rows.contains(&pos.row) {
+            if let Some(formula) = c.formula() {
+                result.insert(
+                    (pos.row, pos.col),
+                    StructuralCellEdit::Formula {
+                        formula: formula.to_owned(),
+                        cached: c.value().into_owned(),
+                    },
+                );
+            } else {
+                let cv = c.value();
+                if !matches!(cv.as_ref(), Value::Empty) {
+                    result.insert(
+                        (pos.row, pos.col),
+                        StructuralCellEdit::Constant(cv.into_owned()),
+                    );
+                }
+            }
+            continue;
+        }
+        match expected.get_view(pos.row, pos.col) {
+            Some(old) => {
+                ensure!(c.formula() == old.formula(), "原包结构写回不改写已有行的公式");
+                if c.formula().is_none() {
+                    let cv = c.value();
+                    let ov = old.value();
+                    if !cv.same_stored_value(&ov) {
+                        result.insert(
+                            (pos.row, pos.col),
+                            StructuralCellEdit::Constant(cv.into_owned()),
+                        );
+                    }
+                }
+            }
+            None => {
+                ensure!(c.formula().is_none(), "原包结构写回仅支持在新增行写入新公式");
+                let cv = c.value();
+                if !matches!(cv.as_ref(), Value::Empty) {
+                    result.insert(
+                        (pos.row, pos.col),
+                        StructuralCellEdit::Constant(cv.into_owned()),
+                    );
+                }
+            }
+        }
+    }
+    for (pos, old) in expected.iter_views() {
+        if !inserted_rows.contains(&pos.row) && actual.get_view(pos.row, pos.col).is_none() {
+            ensure!(old.formula().is_none(), "原包结构写回不改写已有行的公式");
+            if !matches!(old.value().as_ref(), Value::Empty) {
+                result.insert((pos.row, pos.col), StructuralCellEdit::Constant(Value::Empty));
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn replay_row_ops(
+    base: &Workbook,
+    ops: &[BiffRowOp],
+) -> Result<(Workbook, Vec<HashSet<u32>>)> {
+    let mut expected = base.clone();
+    expected.biff8_source = None;
+    expected.biff8_row_ops.clear();
+    let mut inserted_rows: Vec<HashSet<u32>> = vec![HashSet::new(); expected.sheets.len()];
+    for &op in ops {
+        let (sheet_idx, s_op) = match op {
+            BiffRowOp::InsertRows {
+                sheet_idx,
+                at,
+                count,
+            } => {
+                ensure!(
+                    sheet_idx < expected.sheets.len(),
+                    "原包结构变更引用的工作表索引越界"
+                );
+                if count > 0 {
+                    let set = &mut inserted_rows[sheet_idx];
+                    let mut next = HashSet::with_capacity(set.len() + count as usize);
+                    for &r in set.iter() {
+                        next.insert(if r >= at { r.saturating_add(count) } else { r });
+                    }
+                    for k in 0..count {
+                        next.insert(at.saturating_add(k));
+                    }
+                    *set = next;
+                }
+                (
+                    sheet_idx,
+                    crate::structural::Structural::InsertRows { at, n: count },
+                )
+            }
+            BiffRowOp::DeleteRows {
+                sheet_idx,
+                at,
+                count,
+            } => {
+                ensure!(
+                    sheet_idx < expected.sheets.len(),
+                    "原包结构变更引用的工作表索引越界"
+                );
+                if count > 0 {
+                    let del_end = at.saturating_add(count);
+                    let set = &mut inserted_rows[sheet_idx];
+                    let mut next = HashSet::with_capacity(set.len());
+                    for &r in set.iter() {
+                        if r < at {
+                            next.insert(r);
+                        } else if r >= del_end {
+                            next.insert(r - count);
+                        }
+                    }
+                    *set = next;
+                }
+                (
+                    sheet_idx,
+                    crate::structural::Structural::DeleteRows { at, n: count },
+                )
+            }
+        };
+        crate::structural::apply_structural_wb(&mut expected, sheet_idx, &s_op);
+    }
+    Ok((expected, inserted_rows))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_structural_row_ops(
+    staged: &Path,
+    part: &'static str,
+    data: &[u8],
+    layout: &WorkbookLayout,
+    wb: &Workbook,
+    base: &Workbook,
+    diag: &LoadDiag,
+    used_fast_loader: bool,
+    in_memory_limit: u64,
+) -> Result<StageOutcome> {
+    layout.ensure_relocatable()?;
+    {
+        let mut cf = cfb::open(staged)?;
+        check_relocatable_cfb(
+            &mut cf,
+            Some(layout.xf_locked.len()),
+            Some(layout.substreams.len()),
+        )?;
+    }
+
+    let check_and_collect = |candidate_base: &Workbook, candidate_diag: &LoadDiag| -> Result<(Vec<HashSet<u32>>, Vec<HashMap<Pos, StructuralCellEdit>>)> {
+        ensure!(known_diagnostics(candidate_diag), "工作表数据读取不完整");
+        let (expected_base, inserted_rows) = replay_row_ops(candidate_base, &wb.biff8_row_ops)?;
+        ensure!(
+            wb.sheets.len() == expected_base.sheets.len()
+                && wb.date_system == expected_base.date_system
+                && wb.precision_as_displayed == expected_base.precision_as_displayed
+                && wb.calc_manual == expected_base.calc_manual
+                && wb.calc_iterate == expected_base.calc_iterate
+                && wb.calc_max_iterations == expected_base.calc_max_iterations
+                && wb.calc_max_change == expected_base.calc_max_change
+                && wb.names == expected_base.names
+                && wb.has_vba == expected_base.has_vba
+                && wb.protection.is_none()
+                && !wb.protection_dirty
+                && wb.file_sharing == expected_base.file_sharing
+                && wb.encryption.is_none()
+                && wb.source_encryption.is_none()
+                && wb.cell_images.is_empty()
+                && wb.audit.log.is_none()
+                && !wb.audit.strip_on_save
+                && !wb.audit.has_anomaly()
+                && wb.chart_edits.is_empty()
+                && wb.links == expected_base.links
+                && !wb.links_removed
+                && wb.sources == expected_base.sources
+                && wb.pivot_shifts == expected_base.pivot_shifts
+                && wb.pivot_calc_fields.is_empty()
+                && wb.pivots == expected_base.pivots
+                && wb.external_pivots == expected_base.external_pivots
+                && wb.pivots_removed_parts.is_empty(),
+            "工作簿的保护、设置或对象已改变"
+        );
+        let mut sheet_edits = Vec::with_capacity(wb.sheets.len());
+        for (si, (s_exp, s_act)) in expected_base.sheets.iter().zip(&wb.sheets).enumerate() {
+            let def_row_px = layout
+                .sheet_by_name
+                .get(&s_act.name)
+                .and_then(|&idx| worksheet_default_row_px(data, layout.substreams[idx].range.start));
+            sheet_edits.push(structural_changes(
+                s_exp,
+                s_act,
+                def_row_px,
+                &inserted_rows[si],
+            )?);
+        }
+        Ok((inserted_rows, sheet_edits))
+    };
+
+    let (inserted_rows, sheet_edits, used_fast_loader) =
+        match check_and_collect(base, diag) {
+            Ok((ins, edits)) => (ins, edits, used_fast_loader),
+            Err(primary_err) if used_fast_loader => {
+                if let Ok((fb_base, fb_diag)) = super::load_rust(staged, None)
+                    && let Ok((ins, edits)) = check_and_collect(&fb_base, &fb_diag)
+                {
+                    (ins, edits, false)
+                } else {
+                    return Err(primary_err);
+                }
+            }
+            Err(err) => return Err(err),
+        };
+
+    let mut has_formulas = sheet_edits.iter().any(|m| {
+        m.values()
+            .any(|e| matches!(e, StructuralCellEdit::Formula { .. }))
+    });
+    let mut auto_calc = !wb.calc_manual;
+    for s1 in &wb.sheets {
+        if let Some(&sub_idx) = layout.sheet_by_name.get(&s1.name) {
+            let start = layout.substreams[sub_idx].range.start;
+            worksheet_records(data, start, |id, r| {
+                if id == 0x000d {
+                    auto_calc &= word(&data[r], 0)? == 1;
+                } else if id == 6 {
+                    has_formulas = true;
+                }
+                Ok(())
+            })?;
+        }
+    }
+    if has_formulas {
+        ensure!(auto_calc, "手动计算工作簿不能保证缓存更新");
+        ensure!(layout.recalc_field.is_some(), "缺少可验证的自动重算记录");
+    }
+
+    let sheet_names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
+    let expected = crate::biff8_structural::apply_row_ops_to_stream(
+        data,
+        &wb.biff8_row_ops,
+        &sheet_names,
+        &sheet_edits,
+        has_formulas,
+    )?;
+
+    let mut cf = cfb::open_rw(staged)?;
+    {
+        let mut stream = cf.open_stream(part)?;
+        stream.set_len(expected.len() as u64)?;
+        stream.rewind()?;
+        stream.write_all(&expected)?;
+        stream.flush()?;
+    }
+    cf.flush()?;
+    cf.into_inner().sync_all()?;
+
+    let staged_len = std::fs::metadata(staged)?.len();
+    let (actual, actual_vba, final_digest) = if staged_len <= in_memory_limit {
+        let staged_bytes = std::fs::read(staged)?;
+        let out_digest: [u8; 32] = Sha256::digest(&staged_bytes).into();
+        let (_, actual, actual_vba) = workbook_stream_from_bytes(&staged_bytes)?;
+        (actual, actual_vba, out_digest)
+    } else {
+        let (_, actual, actual_vba) = workbook_stream(staged)?;
+        let out_digest = digest(staged)?;
+        (actual, actual_vba, out_digest)
+    };
+    ensure!(actual == expected, "原生结构记录写回核验失败");
+
+    let (roundtrip, rt_diag, rt_complete) = if used_fast_loader {
+        match load_biff_fast_for_stage(staged, &actual, actual_vba)? {
+            Some(triple) => triple,
+            None => {
+                let (wb_rt, d_rt) = super::load_rust(staged, None)?;
+                (wb_rt, d_rt, true)
+            }
+        }
+    } else {
+        let (wb_rt, d_rt) = super::load_rust(staged, None)?;
+        (wb_rt, d_rt, true)
+    };
+    ensure!(
+        rt_complete
+            && known_diagnostics(&rt_diag)
+            && wb.sheets.len() == roundtrip.sheets.len()
+            && wb
+                .sheets
+                .iter()
+                .zip(&roundtrip.sheets)
+                .all(|(a, b)| {
+                    a.len() == b.len()
+                        && a.iter_views().all(|(pos, c)| {
+                            b.get_view(pos.row, pos.col)
+                                .is_some_and(|v| views_same_input(&v, &c))
+                        })
+                }),
+        "复开后单元格内容不一致"
+    );
+
+    let mut synced_styles = Vec::new();
+    for (si, (sh_wb, sh_rt)) in wb.sheets.iter().zip(&roundtrip.sheets).enumerate() {
+        if inserted_rows[si].is_empty() {
+            continue;
+        }
+        let mut diffs = Vec::new();
+        for (pos, &wb_sid) in sh_wb.styles.iter() {
+            if inserted_rows[si].contains(&pos.row)
+                && sh_rt.style_of(pos.row, pos.col) != wb_sid
+            {
+                diffs.push((pos, sh_rt.styles.get(&pos).copied()));
+            }
+        }
+        if !diffs.is_empty() {
+            synced_styles.push((sh_wb.identity, diffs));
+        }
+    }
+
+    Ok(StageOutcome {
+        digest: final_digest,
+        synced_styles,
+    })
+}
+
+pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<StageOutcome> {
     const IN_MEMORY_LIMIT: u64 = 64 * 1024 * 1024;
     let src_len = std::fs::metadata(source)?.len();
     let (part, data, has_vba) = if src_len <= IN_MEMORY_LIMIT {
@@ -729,7 +1085,6 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
                 && wb.calc_iterate == base.calc_iterate
                 && wb.calc_max_iterations == base.calc_max_iterations
                 && wb.calc_max_change == base.calc_max_change
-                && !wb.names_dirty
                 && wb.names == base.names
                 && wb.has_vba == base.has_vba
                 && wb.protection.is_none()
@@ -770,32 +1125,74 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
     // 优先复用已读入内存的 Workbook 流走稀疏原生加载，避免 calamine 稠密矩阵与重复磁盘读取；
     // 若调用方工作簿由旧 calamine 路径加载导致公式格式/富文本差异，则回退 `super::load_rust` 复核
     // （若 fast_base 已通过工作簿不变量核验，仅当 load_rust 也通过核验时才采用回退，保留真实错误）。
-    let (base, mut sheet_changes, used_fast_loader) =
-        match load_biff_fast_for_stage(staged, &data, has_vba)? {
-            Some((fast_base, fast_diag))
-                if check_wb_invariants(&fast_base, &fast_diag).is_ok() =>
+    let fast_loaded = load_biff_fast_for_stage(staged, &data, has_vba)?;
+
+    // 若记录了整行结构变更（InsertRows / DeleteRows），先检查是否已撤销回原基线；
+    // 若非原基线纯标量编辑，则交由 `biff8_structural` 执行全流结构重定位与写回。
+    if !wb.biff8_row_ops.is_empty() {
+        let scalar_matches = fast_loaded.as_ref().is_some_and(|(fb, fd, _)| {
+            check_wb_invariants(fb, fd).is_ok() && collect_all_changes(fb).is_ok()
+        });
+        if !scalar_matches {
+            if let Some((ref fast_base, ref fast_diag, fast_complete)) = fast_loaded {
+                ensure!(
+                    fast_complete,
+                    "原文件存在未完整解析的字符格式或单元格值，无法原包结构写回，请另存副本"
+                );
+                return stage_structural_row_ops(
+                    staged,
+                    part,
+                    &data,
+                    &layout,
+                    wb,
+                    fast_base,
+                    fast_diag,
+                    true,
+                    IN_MEMORY_LIMIT,
+                );
+            }
+            let (fb_base, fb_diag) = super::load_rust(staged, None)?;
+            if !(check_wb_invariants(&fb_base, &fb_diag).is_ok()
+                && collect_all_changes(&fb_base).is_ok())
             {
-                match collect_all_changes(&fast_base) {
-                    Ok(ch) => (fast_base, ch, true),
-                    Err(fast_err) => {
-                        if let Ok((fb_base, fb_diag)) = super::load_rust(staged, None)
-                            && check_wb_invariants(&fb_base, &fb_diag).is_ok()
-                            && let Ok(ch) = collect_all_changes(&fb_base)
-                        {
-                            (fb_base, ch, false)
-                        } else {
-                            return Err(fast_err);
-                        }
+                return stage_structural_row_ops(
+                    staged,
+                    part,
+                    &data,
+                    &layout,
+                    wb,
+                    &fb_base,
+                    &fb_diag,
+                    false,
+                    IN_MEMORY_LIMIT,
+                );
+            }
+        }
+    }
+
+    let (base, mut sheet_changes, used_fast_loader) = match fast_loaded {
+        Some((fast_base, fast_diag, _)) if check_wb_invariants(&fast_base, &fast_diag).is_ok() => {
+            match collect_all_changes(&fast_base) {
+                Ok(ch) => (fast_base, ch, true),
+                Err(fast_err) => {
+                    if let Ok((fb_base, fb_diag)) = super::load_rust(staged, None)
+                        && check_wb_invariants(&fb_base, &fb_diag).is_ok()
+                        && let Ok(ch) = collect_all_changes(&fb_base)
+                    {
+                        (fb_base, ch, false)
+                    } else {
+                        return Err(fast_err);
                     }
                 }
             }
-            _ => {
-                let (fb_base, fb_diag) = super::load_rust(staged, None)?;
-                check_wb_invariants(&fb_base, &fb_diag)?;
-                let ch = collect_all_changes(&fb_base)?;
-                (fb_base, ch, false)
-            }
-        };
+        }
+        _ => {
+            let (fb_base, fb_diag) = super::load_rust(staged, None)?;
+            check_wb_invariants(&fb_base, &fb_diag)?;
+            let ch = collect_all_changes(&fb_base)?;
+            (fb_base, ch, false)
+        }
+    };
 
     let mut reloc_checked: Option<Result<(), String>> = None;
     let mut ensure_can_relocate = || -> Result<()> {
@@ -1126,7 +1523,7 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
     ensure!(actual == expected, "原生记录写回核验失败");
     let (roundtrip, diag) = if used_fast_loader {
         match load_biff_fast_for_stage(staged, &actual, actual_vba)? {
-            Some(pair) => pair,
+            Some((wb_rt, d_rt, _)) => (wb_rt, d_rt),
             None => super::load_rust(staged, None)?,
         }
     } else {
@@ -1148,5 +1545,8 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
                 }),
         "复开后单元格内容不一致"
     );
-    Ok(final_digest)
+    Ok(StageOutcome {
+        digest: final_digest,
+        synced_styles: Vec::new(),
+    })
 }

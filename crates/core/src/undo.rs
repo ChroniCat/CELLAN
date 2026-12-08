@@ -3978,6 +3978,7 @@ pub struct StructureSnapshot {
     foreign: Vec<ForeignReferences>,
     names: Vec<(String, Option<usize>, String)>,
     pivot_shifts: Vec<(String, u8, u32, u32, bool)>,
+    biff8_row_ops: Vec<crate::model::BiffRowOp>,
     pivots: Vec<crate::pivot_engine::PivotTableModel>,
     external_pivots: Vec<crate::pivot_parse::external::ExternalPivot>,
     pivots_removed_parts: Vec<String>,
@@ -4044,6 +4045,7 @@ fn snapshot_with_mapping(wb: &Workbook, sheet: usize, shift: crate::refs::Shift,
         foreign,
         names: wb.names.clone(),
         pivot_shifts: wb.pivot_shifts.clone(),
+        biff8_row_ops: wb.biff8_row_ops.clone(),
         pivots: wb.pivots.clone(),
         external_pivots: wb.external_pivots.clone(),
         pivots_removed_parts: wb.pivots_removed_parts.clone(),
@@ -4188,6 +4190,7 @@ impl StructureSnapshot {
             }).collect(),
             names: wb.names.clone(),
             pivot_shifts: wb.pivot_shifts.clone(),
+            biff8_row_ops: wb.biff8_row_ops.clone(),
             pivots: wb.pivots.clone(),
             external_pivots: wb.external_pivots.clone(),
             pivots_removed_parts: wb.pivots_removed_parts.clone(),
@@ -4720,6 +4723,9 @@ fn restore_structure(
     }
     if expected.pivot_shifts != snap.pivot_shifts {
         wb.pivot_shifts.clone_from(&snap.pivot_shifts);
+    }
+    if expected.biff8_row_ops != snap.biff8_row_ops {
+        wb.biff8_row_ops.clone_from(&snap.biff8_row_ops);
     }
     // A deleted source/field/output removes its refreshable definition. Restore
     // the full entry on undo; save keeps this session-owned list authoritative.

@@ -350,13 +350,13 @@ pub struct NameSpace {
     pub user: Vec<(String, Option<usize>, Vec<u8>)>,
     /// 用到过但表里没有的函数，按出现顺序
     pub future: Vec<String>,
-    defined: HashMap<String, u16>,
+    defined: HashMap<(Option<usize>, String), u16>,
 }
 
 impl NameSpace {
     pub fn push_user(&mut self, name: String, scope: Option<usize>) -> u16 {
         let idx = self.user.len() as u16 + 1;
-        self.defined.insert(name.to_lowercase(), idx);
+        self.defined.insert((scope, name.to_lowercase()), idx);
         self.user.push((name, scope, Vec::new()));
         idx
     }
@@ -367,8 +367,23 @@ impl NameSpace {
         }
     }
 
+    /// 优先查找当前工作表局部名称，未命中时回退工作簿全局名称。
+    pub fn lookup_in_sheet(&self, name: &str, cur_sheet: usize) -> Option<u16> {
+        let key = name.to_lowercase();
+        self.defined
+            .get(&(Some(cur_sheet), key.clone()))
+            .or_else(|| self.defined.get(&(None, key)))
+            .copied()
+    }
+
     pub fn lookup(&self, name: &str) -> Option<u16> {
-        self.defined.get(&name.to_lowercase()).copied()
+        let key = name.to_lowercase();
+        if let Some(&idx) = self.defined.get(&(None, key.clone())) {
+            return Some(idx);
+        }
+        self.defined
+            .iter()
+            .find_map(|((_, k), &idx)| (*k == key).then_some(idx))
     }
 
     /// 未来函数：没有就登记一个 `_xlfn.名字`（FILTER/SORT 登记为 `_xlfn._xlws.名字`）
@@ -426,25 +441,38 @@ impl Compiler<'_> {
 
     pub fn compile_into(&mut self, node: &Node, out: &mut Vec<u8>) -> Result<()> {
         out.clear();
-        self.compile_root_into(node, TokenClass::Value, out)
+        self.compile_root_into(node, TokenClass::Value, false, out)
     }
 
-    /// 编译定义名称公式（顶层区域/单元格采用 Reference 类记号 0x24/0x25）。
+    /// 编译定义名称公式（MS-XLS §2.5.198.81 NameParsedFormula：顶层采用 Reference 类，
+    /// 且所有未限定单元格/区域引用必须编码为绑定作用表 ixti 的 3D PtgRef3d/PtgArea3d）。
     pub fn compile_name(&mut self, node: &Node) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(32);
-        self.compile_root_into(node, TokenClass::Ref, &mut out)?;
+        self.compile_root_into(node, TokenClass::Ref, true, &mut out)?;
         Ok(out)
     }
 
-    fn compile_root_into(&mut self, node: &Node, ctx: TokenClass, out: &mut Vec<u8>) -> Result<()> {
-        self.emit_ctx(node, ctx, out)?;
+    fn compile_root_into(
+        &mut self,
+        node: &Node,
+        ctx: TokenClass,
+        in_name: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        self.emit_ctx(node, ctx, in_name, out)?;
         if matches!(node, Node::Binary(BinOp::Add | BinOp::Sub, ..)) {
             out.push(0x15); // A parenthesized root keeps the intermediate IEEE result.
         }
         Ok(())
     }
 
-    fn emit_ctx(&mut self, node: &Node, ctx: TokenClass, out: &mut Vec<u8>) -> Result<()> {
+    fn emit_ctx(
+        &mut self,
+        node: &Node,
+        ctx: TokenClass,
+        in_name: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         match node {
             Node::Number(n) => {
                 if *n >= 0.0 && *n <= 65535.0 && n.fract() == 0.0 {
@@ -476,17 +504,21 @@ impl Compiler<'_> {
                 out.push(err_code(*e));
             }
             Node::Empty => out.push(0x16),
-            Node::Ref(r) => self.emit_ref(r, ctx, out)?,
+            Node::Ref(r) => self.emit_ref(r, ctx, in_name, out)?,
             Node::Spill(_) => bail!("动态数组溢出引用 A1# 不能写入 .xls"),
             Node::Implicit(_) => bail!("隐式交集 @ 不能写入 .xls"),
-            Node::Range(a, b) => self.emit_area(a, b, ctx, out)?,
+            Node::Range(a, b) => self.emit_area(a, b, ctx, in_name, out)?,
             Node::Array(rows, cols, vals) => self.emit_array(*rows, *cols, vals, out)?,
             Node::ScopedName { .. } => bail!("作用域限定名称暂不支持写入 .xls"),
             Node::Name(n) => {
-                let Some(idx) = self.names.lookup(n) else {
+                let Some(idx) = self.names.lookup_in_sheet(n, self.cur_sheet) else {
                     bail!("名称「{n}」没有定义，写不进 .xls");
                 };
-                out.push(if ctx == TokenClass::Array { 0x63 } else { 0x23 });
+                out.push(match ctx {
+                    TokenClass::Ref => 0x23,
+                    TokenClass::Value => 0x43,
+                    TokenClass::Array => 0x63,
+                });
                 out.extend_from_slice(&idx.to_le_bytes());
                 out.extend_from_slice(&[0, 0]);
             }
@@ -496,7 +528,7 @@ impl Compiler<'_> {
                 } else {
                     TokenClass::Value
                 };
-                self.emit_ctx(inner, op_ctx, out)?;
+                self.emit_ctx(inner, op_ctx, in_name, out)?;
                 if matches!(inner.as_ref(), Node::Binary(..)) {
                     out.push(0x15); // ptgParen preserves display precedence, e.g. --(A2:A6="x")
                 }
@@ -508,7 +540,7 @@ impl Compiler<'_> {
                 } else {
                     TokenClass::Value
                 };
-                self.emit_ctx(inner, op_ctx, out)?;
+                self.emit_ctx(inner, op_ctx, in_name, out)?;
                 if matches!(inner.as_ref(), Node::Binary(..) | Node::Unary(..)) {
                     out.push(0x15);
                 }
@@ -520,11 +552,11 @@ impl Compiler<'_> {
                 } else {
                     TokenClass::Value
                 };
-                self.emit_ctx(a, op_ctx, out)?;
+                self.emit_ctx(a, op_ctx, in_name, out)?;
                 if lhs_needs_paren(*op, a) {
                     out.push(0x15);
                 }
-                self.emit_ctx(b, op_ctx, out)?;
+                self.emit_ctx(b, op_ctx, in_name, out)?;
                 if rhs_needs_paren(*op, b) {
                     out.push(0x15);
                 }
@@ -536,7 +568,7 @@ impl Compiler<'_> {
                 if let Some((idx, fixed)) = func_spec(&upper) {
                     for (i, a) in args.iter().enumerate() {
                         let child_cls = arg_class(&upper, i, ctx);
-                        self.emit_ctx(a, child_cls, out)?;
+                        self.emit_ctx(a, child_cls, in_name, out)?;
                     }
                     if (fixed != 0 && args.len() == usize::from(fixed))
                         || (fixed == 0 && args.is_empty() && is_const_func(&upper))
@@ -572,7 +604,7 @@ impl Compiler<'_> {
                     out.extend_from_slice(&[0, 0]);
                     for (i, a) in args.iter().enumerate() {
                         let child_cls = arg_class(&upper, i, ctx);
-                        self.emit_ctx(a, child_cls, out)?;
+                        self.emit_ctx(a, child_cls, in_name, out)?;
                     }
                     out.push(match ret_cls {
                         TokenClass::Ref => 0x22,
@@ -584,20 +616,20 @@ impl Compiler<'_> {
                 }
             }
             Node::DynRange(a, b) => {
-                self.emit_ctx(a, TokenClass::Ref, out)?;
-                self.emit_ctx(b, TokenClass::Ref, out)?;
+                self.emit_ctx(a, TokenClass::Ref, in_name, out)?;
+                self.emit_ctx(b, TokenClass::Ref, in_name, out)?;
                 out.push(0x11); // tRange (:)
             }
             Node::Intersect(a, b) => {
-                self.emit_ctx(a, TokenClass::Ref, out)?;
-                self.emit_ctx(b, TokenClass::Ref, out)?;
+                self.emit_ctx(a, TokenClass::Ref, in_name, out)?;
+                self.emit_ctx(b, TokenClass::Ref, in_name, out)?;
                 out.push(0x0F); // tIsect ( )
             }
             Node::Union(items) => {
                 if let Some((first, rest)) = items.split_first() {
-                    self.emit_ctx(first, TokenClass::Ref, out)?;
+                    self.emit_ctx(first, TokenClass::Ref, in_name, out)?;
                     for item in rest {
-                        self.emit_ctx(item, TokenClass::Ref, out)?;
+                        self.emit_ctx(item, TokenClass::Ref, in_name, out)?;
                         out.push(0x10); // tUnion (,)
                     }
                     out.push(0x15); // tParen
@@ -652,9 +684,19 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    fn emit_ref(&mut self, r: &RefExpr, ctx: TokenClass, out: &mut Vec<u8>) -> Result<()> {
+    fn emit_ref(
+        &mut self,
+        r: &RefExpr,
+        ctx: TokenClass,
+        in_name: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         let (row, col) = self.check_coords(r)?;
-        let ref3d_op = if ctx == TokenClass::Array { 0x7A } else { 0x3A };
+        let ref3d_op = match ctx {
+            TokenClass::Ref => 0x3A,
+            TokenClass::Value => 0x5A,
+            TokenClass::Array => 0x7A,
+        };
         if let (Some(first), Some(last)) = (r.sheet.as_deref(), r.sheet2.as_deref()) {
             let ixti = match r.book.as_deref() {
                 Some(book) => self.book_ixti_span(book, first, last)?,
@@ -675,6 +717,18 @@ impl Compiler<'_> {
             return Ok(());
         }
         match &r.sheet {
+            None if in_name => {
+                let sh = self
+                    .sheets
+                    .get(self.cur_sheet)
+                    .ok_or_else(|| anyhow::anyhow!("名称作用表索引越界"))?
+                    .clone();
+                let ixti = self.ixti(&sh)?;
+                out.push(ref3d_op);
+                out.extend_from_slice(&ixti.to_le_bytes());
+                out.extend_from_slice(&row.to_le_bytes());
+                out.extend_from_slice(&self.col_word(col, r).to_le_bytes());
+            }
             None => {
                 out.push(match ctx {
                     TokenClass::Ref => 0x24,
@@ -700,6 +754,7 @@ impl Compiler<'_> {
         a: &RefExpr,
         b: &RefExpr,
         ctx: TokenClass,
+        in_name: bool,
         out: &mut Vec<u8>,
     ) -> Result<()> {
         let mut a = a.clone();
@@ -723,7 +778,11 @@ impl Compiler<'_> {
         let book = a.book.clone().or_else(|| b.book.clone());
         let sheet = a.sheet.clone().or_else(|| b.sheet.clone());
         let end_sheet = b.sheet2.as_deref().or(a.sheet2.as_deref());
-        let area3d_op = if ctx == TokenClass::Array { 0x7B } else { 0x3B };
+        let area3d_op = match ctx {
+            TokenClass::Ref => 0x3B,
+            TokenClass::Value => 0x5B,
+            TokenClass::Array => 0x7B,
+        };
         if let (Some(first), Some(last)) = (sheet.as_deref(), end_sheet) {
             let ixti = match book.as_deref() {
                 Some(bk) => self.book_ixti_span(bk, first, last)?,
@@ -736,6 +795,15 @@ impl Compiler<'_> {
             out.push(area3d_op);
             out.extend_from_slice(&ixti.to_le_bytes());
         } else if let Some(sh) = sheet {
+            let ixti = self.ixti(&sh)?;
+            out.push(area3d_op);
+            out.extend_from_slice(&ixti.to_le_bytes());
+        } else if in_name {
+            let sh = self
+                .sheets
+                .get(self.cur_sheet)
+                .ok_or_else(|| anyhow::anyhow!("名称作用表索引越界"))?
+                .clone();
             let ixti = self.ixti(&sh)?;
             out.push(area3d_op);
             out.extend_from_slice(&ixti.to_le_bytes());
@@ -2874,16 +2942,20 @@ mod tests {
     #[test]
     fn cross_sheet_and_cross_book() {
         let mut f = Fix::new();
+        // Root Value-class cross-sheet ref emits PtgRef3dV (0x5A); Ref-class inside SUM emits 0x3A.
         let t = f.go("T!A1").unwrap();
-        assert_eq!(t[0], 0x3A);
+        assert_eq!(t[0], 0x5A);
         assert_eq!(u16::from_le_bytes([t[1], t[2]]), 0);
+
+        let t_sum = f.go("SUM(T!A1:B2)").unwrap();
+        assert_eq!(t_sum[0], 0x3B);
 
         f.books.push(BookSheets {
             file: "book_b.xls".into(),
             sheets: vec!["Sheet1".into()],
         });
         let t = f.go("[book_b.xls]Sheet1!A1").unwrap();
-        assert_eq!(t[0], 0x3A);
+        assert_eq!(t[0], 0x5A);
         assert_eq!(u16::from_le_bytes([t[1], t[2]]), 1, "第一条外部簿");
         assert_eq!(f.externs.books.len(), 1);
 
@@ -2918,12 +2990,75 @@ mod tests {
     }
 
     #[test]
-    fn defined_name_uses_ptgname() {
+    fn defined_name_uses_ptgname_and_3d_refs_with_scope_lookup() {
         let mut f = Fix::new();
         f.names.push_user("Total".into(), None);
+        f.names.push_user("Rate".into(), Some(0));
+        f.names.push_user("Rate".into(), Some(1));
+
+        // Value-class PtgNameV (0x43) in arithmetic/root, Ref-class PtgNameR (0x23) in SUM()
         let t = f.go("Total*2").unwrap();
-        assert_eq!(t[0], 0x23);
+        assert_eq!(t[0], 0x43);
         assert_eq!(u16::from_le_bytes([t[1], t[2]]), 1, "第 1 条 NAME 记录");
+
+        let t_ref = f.go("SUM(Total)").unwrap();
+        assert_eq!(t_ref[0], 0x23);
+        assert_eq!(u16::from_le_bytes([t_ref[1], t_ref[2]]), 1);
+
+        // Scope-aware lookup: sheet 0 gets Rate(idx=2), sheet 1 gets Rate(idx=3)
+        let node = parse("SUM(Rate)").unwrap();
+        let rgce_s0 = Compiler {
+            sheets: &f.sheets,
+            cur_sheet: 0,
+            externs: &mut f.externs,
+            names: &mut f.names,
+            books: &f.books,
+            extra: Vec::new(),
+        }
+        .compile(&node)
+        .unwrap();
+        assert_eq!(u16::from_le_bytes([rgce_s0[1], rgce_s0[2]]), 2);
+
+        let rgce_s1 = Compiler {
+            sheets: &f.sheets,
+            cur_sheet: 1,
+            externs: &mut f.externs,
+            names: &mut f.names,
+            books: &f.books,
+            extra: Vec::new(),
+        }
+        .compile(&node)
+        .unwrap();
+        assert_eq!(u16::from_le_bytes([rgce_s1[1], rgce_s1[2]]), 3);
+
+        // compile_name MUST emit 3D PtgArea3dR (0x3B) / PtgRef3dR (0x3A) bound to cur_sheet!
+        let area_node = parse("$B$2:$B$3").unwrap();
+        let name_rgce = Compiler {
+            sheets: &f.sheets,
+            cur_sheet: 1,
+            externs: &mut f.externs,
+            names: &mut f.names,
+            books: &f.books,
+            extra: Vec::new(),
+        }
+        .compile_name(&area_node)
+        .unwrap();
+        assert_eq!(name_rgce[0], 0x3B, "NAME record must emit PtgArea3dR (0x3B), never 2D 0x25");
+        let ixti = u16::from_le_bytes([name_rgce[1], name_rgce[2]]) as usize;
+        assert_eq!(f.externs.entries[ixti], (0, 1, 1), "ixti must point to owning sheet 1");
+
+        let cell_node = parse("$B$2").unwrap();
+        let cell_rgce = Compiler {
+            sheets: &f.sheets,
+            cur_sheet: 1,
+            externs: &mut f.externs,
+            names: &mut f.names,
+            books: &f.books,
+            extra: Vec::new(),
+        }
+        .compile_name(&cell_node)
+        .unwrap();
+        assert_eq!(cell_rgce[0], 0x3A, "NAME record must emit PtgRef3dR (0x3A), never 2D 0x24");
     }
 
     #[test]
