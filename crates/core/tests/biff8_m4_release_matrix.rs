@@ -1231,7 +1231,146 @@ fn sheet_by_name<'a>(snap: &'a serde_json::Value, name: &str) -> &'a serde_json:
         .unwrap_or_else(|| panic!("sheet `{name}` not found in host snapshot: {snap}"))
 }
 
+fn parse_host_version_major(version: &str) -> Option<u32> {
+    let v = version.trim();
+    if v.is_empty() {
+        return None;
+    }
+    let mut parts = v.split('.');
+    let first = parts.next()?;
+    if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    for part in parts {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    first.parse::<u32>().ok()
+}
+
+/// Returns `true` ONLY when `err` from `run_host_verify_with_timeout` represents the known
+/// WPS 12.0 >15-char `.xls` password limitation:
+/// 1. The bounded 20s timeout while WPS hangs on its invisible password prompt during `Snapshot`
+///    (with no harness/PowerShell error in stderr), OR
+/// 2. An explicit WPS COM `Workbooks.Open` password rejection message.
+///
+/// Any verifier spawn error, JSON parse failure, mutex timeout, pre-existing process refusal,
+/// script syntax error, or unrelated open/crash failure returns `false` so real regressions panic
+/// instead of hiding as `LIMITATION`.
+fn is_expected_wps_long_password_limitation(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+
+    let forbidden_infra_markers = [
+        "create verify stage dir:",
+        "copy workbook to stage",
+        "stat staged workbook:",
+        "set ntfs readonly",
+        "create stdout log:",
+        "create stderr log:",
+        "launch verifier:",
+        "wait verifier:",
+        "read json out:",
+        "parse json:",
+        "timed out acquiring host verification mutex",
+        "refusing to attach to pre-existing",
+        "process timestamp mismatch",
+        "jobobject unavailable",
+        "assignprocesstojobobject failed",
+        "read-only host verification unexpectedly modified",
+        "parsererror",
+        "unexpectedtoken",
+        "missingclosing",
+        "retrieving the com class factory",
+        "cannot load com type",
+        "add-type :",
+        "syntax error",
+    ];
+    if forbidden_infra_markers.iter().any(|m| lower.contains(m)) {
+        return false;
+    }
+
+    if lower.contains("host verify (ket.application snapshot) timed out after 20s") {
+        let stderr_part = lower
+            .split_once("\nstderr:\n")
+            .map(|(_, s)| s)
+            .unwrap_or("");
+        let timeout_stderr_error_markers = [
+            "categoryinfo",
+            "fullyqualifiederrorid",
+            "exception",
+            "is not recognized",
+            "parsererror",
+            "error:",
+        ];
+        return !timeout_stderr_error_markers
+            .iter()
+            .any(|m| stderr_part.contains(m));
+    }
+
+    if lower.contains("host verify (ket.application snapshot) failed for") {
+        let has_open_ctx = lower.contains("workbooks.open")
+            || lower.contains("exception calling \"open\"")
+            || lower.contains("open(");
+        // Match explicit password-rejection diagnostics only; never match bare "password"
+        // because PowerShell echoes `$Password` from the source line even for unrelated errors.
+        let explicit_pw_rejection_markers = [
+            "password you supplied is not correct",
+            "password is not correct",
+            "password is incorrect",
+            "incorrect password",
+            "invalid password",
+            "wrong password",
+            "password is too long",
+            "password length",
+            "password cannot exceed",
+            "longer than 15",
+            "15 characters",
+            "密码不正确",
+            "密码错误",
+            "密码无效",
+            "密码过长",
+            "密码长度",
+            "口令不正确",
+            "口令错误",
+            "口令过长",
+            "口令长度",
+        ];
+        if has_open_ctx
+            && explicit_pw_rejection_markers
+                .iter()
+                .any(|m| lower.contains(m))
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
 fn assert_host_clean_open(snap: &serde_json::Value, prov: &str, ctx: &str) {
+    assert_eq!(
+        snap["provider"].as_str(),
+        Some(prov),
+        "{prov} {ctx}: snapshot provider mismatch: {}",
+        snap["provider"]
+    );
+    let version = snap["version"].as_str().map(str::trim).unwrap_or("");
+    let major = parse_host_version_major(version).unwrap_or_else(|| {
+        panic!("{prov} {ctx}: expected non-empty numeric host version, got {version:?}")
+    });
+    match prov {
+        "Excel.Application" => assert!(
+            major >= 15,
+            "{prov} {ctx}: expected Excel major version >= 15 (e.g. 16.0), got {version:?}"
+        ),
+        "KET.Application" => assert!(
+            major >= 11,
+            "{prov} {ctx}: expected WPS major version >= 11 (e.g. 12.0), got {version:?}"
+        ),
+        other => panic!("unexpected host provider `{other}` in {ctx}"),
+    }
+
     let known = snap["repairModeKnown"].as_bool().unwrap_or(false);
     if prov == "Excel.Application" {
         assert!(known, "{prov} {ctx}: expected repairModeKnown=true");
@@ -1289,7 +1428,7 @@ fn m4_live_wps_and_excel_release_matrix() {
         }
         // External WPS ReeditResave -> CELLAN reopen -> 2nd-cycle CELLAN edit & save -> WPS+Excel verify
         let wps_out = dir.path().join("m4_01_wps_resaved.xls");
-        let _ = must_host_verify(
+        let resave_snap = must_host_verify(
             &p,
             "KET.Application",
             "ReeditResave",
@@ -1300,6 +1439,7 @@ fn m4_live_wps_and_excel_release_matrix() {
                 "-OutPath", wps_out.to_str().unwrap(),
             ],
         );
+        assert_host_clean_open(&resave_snap, "KET.Application", "M4-01 ReeditResave");
         let (mut wb2, _) = xlsx::load_diag(&wps_out).unwrap();
         assert_eq!(wb2.sheets[0].value(12, 1), Value::Number(7777.5));
         wb2.sheets[0].set(12, 1, num(8888.25));
@@ -1373,13 +1513,19 @@ fn m4_live_wps_and_excel_release_matrix() {
         let r2 = xlsx::save_atomic_with_receipt(&p, &wb).unwrap();
         r2.apply_to(&mut wb);
 
-        let probes = format!(r#"{{"{sh0_name}":["A1","C11"]}}"#);
+        let probes = format!(r#"{{"{sh0_name}":["A1","B2","C11"]}}"#);
         for prov in providers {
             let snap = must_host_verify(&p, prov, "Snapshot", &["-ProbeCellsJson", &probes]);
             assert_host_clean_open(&snap, prov, "M4-03");
             let s0 = sheet_by_name(&snap, &sh0_name);
             assert_eq!(s0["probes"]["A1"]["value"].as_str(), Some("M4图表筛选批注保真"));
             assert_eq!(s0["probes"]["C11"]["value"].as_str(), Some("二次保存文本"));
+            assert_eq!(
+                s0["probes"]["B2"]["dvType"].as_i64(),
+                Some(3),
+                "{prov} M4-03 lost DV on B2: {}",
+                s0["probes"]["B2"]
+            );
             assert_eq!(s0["chartsCount"].as_u64(), Some(1));
             assert_eq!(s0["autoFilterMode"].as_bool(), Some(true));
             assert_eq!(s0["commentsCount"].as_u64(), Some(1));
@@ -1388,7 +1534,7 @@ fn m4_live_wps_and_excel_release_matrix() {
             assert_eq!(s0["freezePanes"].as_bool(), Some(true));
         }
         let wps_out = dir.path().join("m4_03_wps_resaved.xls");
-        let _ = must_host_verify(
+        let resave_snap = must_host_verify(
             &p,
             "KET.Application",
             "ReeditResave",
@@ -1399,6 +1545,7 @@ fn m4_live_wps_and_excel_release_matrix() {
                 "-OutPath", wps_out.to_str().unwrap(),
             ],
         );
+        assert_host_clean_open(&resave_snap, "KET.Application", "M4-03 ReeditResave");
         let reopened = xlsx::load(&wps_out).unwrap();
         assert_eq!(reopened.sheets[0].value(10, 2), Value::Number(999.0));
         assert!(reopened.sheets[0].filter.is_some());
@@ -1488,6 +1635,7 @@ fn m4_live_wps_and_excel_release_matrix() {
         let orig_siblings = read_cfb_non_workbook_hashes(&p);
         let probes_orig = r#"{"发票明细":["H43","F43"],"汇总分析":["B9"]}"#;
         let base_snap = must_host_verify(&p, "KET.Application", "Snapshot", &["-ProbeCellsJson", probes_orig]);
+        assert_host_clean_open(&base_snap, "KET.Application", "M4-05 baseline");
         let orig_h43 = sheet_by_name(&base_snap, "发票明细")["probes"]["H43"]["value"].as_f64().unwrap();
         let orig_f43 = sheet_by_name(&base_snap, "发票明细")["probes"]["F43"]["value"].as_f64().unwrap();
 
@@ -1563,7 +1711,7 @@ fn m4_live_wps_and_excel_release_matrix() {
         // Note: WPS 12.0 RefreshTable() + SaveAs(56) on a PivotTable .xls is a known WPS->Excel host quirk
         // (reproduced even on untouched wps_invoice_ledger.xls), so the WPS-resaved pivot leg is verified in WPS 12.0.
         let wps_out = dir.path().join("m4_05_wps_resaved.xls");
-        let _ = must_host_verify(
+        let wps_resave_snap = must_host_verify(
             &p,
             "KET.Application",
             "ReeditResave",
@@ -1574,6 +1722,7 @@ fn m4_live_wps_and_excel_release_matrix() {
                 "-OutPath", wps_out.to_str().unwrap(),
             ],
         );
+        assert_host_clean_open(&wps_resave_snap, "KET.Application", "M4-05 WPS ReeditResave");
         let (mut wb2, _) = xlsx::load_diag(&wps_out).unwrap();
         assert_eq!(wb2.sheets[0].value(10, 4), Value::Number(300.0));
         wb2.sheets[0].set(10, 4, num(400.0));
@@ -1590,7 +1739,7 @@ fn m4_live_wps_and_excel_release_matrix() {
         // Leg 2: External Excel 16.0 ReeditResave starting from CELLAN's pure-Rust saved `&p` (E11: 200 -> 500)
         // -> CELLAN reopen -> 2nd-cycle CELLAN save (500 -> 600) -> verify in BOTH WPS 12.0 & Excel 16.0!
         let xl_out = dir.path().join("m4_05_excel_resaved.xls");
-        let _ = must_host_verify(
+        let xl_resave_snap = must_host_verify(
             &p,
             "Excel.Application",
             "ReeditResave",
@@ -1601,6 +1750,7 @@ fn m4_live_wps_and_excel_release_matrix() {
                 "-OutPath", xl_out.to_str().unwrap(),
             ],
         );
+        assert_host_clean_open(&xl_resave_snap, "Excel.Application", "M4-05 Excel ReeditResave");
         let (mut wb3, _) = xlsx::load_diag(&xl_out).unwrap();
         assert_eq!(wb3.sheets[0].value(10, 4), Value::Number(500.0));
         wb3.sheets[0].set(10, 4, num(600.0));
@@ -1708,7 +1858,7 @@ fn m4_live_wps_and_excel_release_matrix() {
 
         // WPS ReeditResave (合同超级表!C5: 600 -> 700) -> CELLAN reopen -> 2nd-cycle CELLAN save (700 -> 800) -> WPS+Excel verify
         let wps_out = dir.path().join("m4_06_wps_resaved.xls");
-        let _ = must_host_verify(
+        let resave_snap = must_host_verify(
             &p,
             "KET.Application",
             "ReeditResave",
@@ -1719,6 +1869,7 @@ fn m4_live_wps_and_excel_release_matrix() {
                 "-OutPath", wps_out.to_str().unwrap(),
             ],
         );
+        assert_host_clean_open(&resave_snap, "KET.Application", "M4-06 ReeditResave");
         let (mut wb2, _) = xlsx::load_diag(&wps_out).unwrap();
         assert_eq!(wb2.sheets[3].value(4, 2), Value::Number(700.0));
         wb2.sheets[3].set(4, 2, num(800.0));
@@ -1754,12 +1905,13 @@ fn m4_live_wps_and_excel_release_matrix() {
     // --- M4-07: Isolated VBA Macro .xls (genuine real_macro.xlsm -> .xls via WPS, then pure-CELLAN 2x saves) ---
     {
         let vba_xls = dir.path().join("m4_07_real_vba.xls");
-        let _ = must_host_verify(
+        let init_resave_snap = must_host_verify(
             &macro_xlsm_path(),
             "KET.Application",
             "ReeditResave",
             &["-SaveFormat", "56", "-OutPath", vba_xls.to_str().unwrap()],
         );
+        assert_host_clean_open(&init_resave_snap, "KET.Application", "M4-07 xlsm->xls ReeditResave");
         let orig_vba = read_cfb_streams_under(&vba_xls, "/_VBA_PROJECT_CUR");
         assert!(orig_vba.len() >= 4, "expected genuine /_VBA_PROJECT_CUR streams");
 
@@ -1792,7 +1944,7 @@ fn m4_live_wps_and_excel_release_matrix() {
         }
 
         let wps_out = dir.path().join("m4_07_vba_wps_resaved.xls");
-        let _ = must_host_verify(
+        let resave_snap = must_host_verify(
             &vba_xls,
             "KET.Application",
             "ReeditResave",
@@ -1803,6 +1955,7 @@ fn m4_live_wps_and_excel_release_matrix() {
                 "-OutPath", wps_out.to_str().unwrap(),
             ],
         );
+        assert_host_clean_open(&resave_snap, "KET.Application", "M4-07 ReeditResave");
         let (re_vba, _) = xlsx::load_diag(&wps_out).unwrap();
         assert!(re_vba.has_vba);
         assert_eq!(re_vba.sheets[0].value(1, 0), Value::Number(999.5));
@@ -1852,7 +2005,7 @@ fn m4_live_wps_and_excel_release_matrix() {
             assert!((s2["probes"]["B5"]["value"].as_f64().unwrap() - 6000.0).abs() < 1e-4);
         }
         let wps_out = dir.path().join("m4_08_wps_resaved.xls");
-        let _ = must_host_verify(
+        let resave_snap = must_host_verify(
             &p,
             "KET.Application",
             "ReeditResave",
@@ -1863,6 +2016,7 @@ fn m4_live_wps_and_excel_release_matrix() {
                 "-OutPath", wps_out.to_str().unwrap(),
             ],
         );
+        assert_host_clean_open(&resave_snap, "KET.Application", "M4-08 ReeditResave");
         let re = xlsx::load(&wps_out).unwrap();
         assert!(re.sheets[2].tables[0].totals_row);
         assert_eq!(re.sheets[2].value(4, 1), Value::Number(7000.0));
@@ -1952,6 +2106,11 @@ fn m4_live_wps_and_excel_release_matrix() {
             &["-Password", pw25, "-ProbeCellsJson", &probes_rc4],
         );
         assert_host_clean_open(&s_xl, "Excel.Application", "M4-09b");
+        {
+            let sh0 = sheet_by_name(&s_xl, &sh0_name);
+            assert_eq!(sh0["probes"]["A1"]["value"].as_str(), Some("加密明细"));
+            assert!((sh0["probes"]["B1"]["value"].as_f64().unwrap() - 8888.5).abs() < 1e-4);
+        }
         let wps_long_status = match run_host_verify_with_timeout(
             &p_long,
             "KET.Application",
@@ -1959,8 +2118,30 @@ fn m4_live_wps_and_excel_release_matrix() {
             &["-Password", pw25, "-ProbeCellsJson", &probes_rc4],
             Duration::from_secs(20),
         ) {
-            Ok(s) if s["repairMode"].as_bool() != Some(true) => "PASS",
-            _ => "LIMITATION",
+            Ok(s) => {
+                assert_host_clean_open(&s, "KET.Application", "M4-09b");
+                let sh0 = sheet_by_name(&s, &sh0_name);
+                assert_eq!(
+                    sh0["probes"]["A1"]["value"].as_str(),
+                    Some("加密明细"),
+                    "KET.Application M4-09b A1 mismatch"
+                );
+                let b1 = sh0["probes"]["B1"]["value"].as_f64().unwrap_or_else(|| {
+                    panic!(
+                        "KET.Application M4-09b B1 missing numeric value: {}",
+                        sh0["probes"]["B1"]
+                    )
+                });
+                assert!(
+                    (b1 - 8888.5).abs() < 1e-4,
+                    "KET.Application M4-09b B1 expected 8888.5, got {b1}"
+                );
+                "PASS"
+            }
+            Err(e) if is_expected_wps_long_password_limitation(&e) => "LIMITATION",
+            Err(e) => panic!(
+                "KET.Application M4-09b failed with unexpected error (not known >15-char WPS password limitation): {e}"
+            ),
         };
         rows.push(LedgerRow {
             id: "M4-09b".into(),
@@ -2167,17 +2348,53 @@ fn m4_live_office_com_assisted_boundary() {
         let r1 = xlsx::save_atomic_with_receipt(&p, &wb).expect("Office COM assisted save on metadata.xls");
         r1.apply_to(&mut wb);
 
-        let probes = format!(r#"{{"{sh0_name}":["H9","H10"]}}"#);
+        let probes = format!(r#"{{"{sh0_name}":["B2","H9","H10"]}}"#);
         for prov in providers {
             let snap = must_host_verify(&p, prov, "Snapshot", &["-ProbeCellsJson", &probes]);
             assert_host_clean_open(&snap, prov, "M4-COM-01");
             let s0 = sheet_by_name(&snap, &sh0_name);
+            assert_eq!(
+                s0["probes"]["H9"]["formula"].as_str(),
+                Some("=2*3"),
+                "{prov} M4-COM-01 H9 formula mismatch: {}",
+                s0["probes"]["H9"]
+            );
             assert!((s0["probes"]["H9"]["value"].as_f64().unwrap() - 6.0).abs() < 1e-6);
             assert_eq!(s0["probes"]["H10"]["value"].as_str(), Some("COM辅助复核"));
+            assert_eq!(
+                s0["probes"]["H10"]["fontBold"].as_bool(),
+                Some(true),
+                "{prov} M4-COM-01 H10 lost bold style: {}",
+                s0["probes"]["H10"]
+            );
+            assert_eq!(
+                s0["probes"]["H10"]["fontUnderlineActive"].as_bool(),
+                Some(true),
+                "{prov} M4-COM-01 H10 lost underline style: {}",
+                s0["probes"]["H10"]
+            );
+            assert!(
+                s0["probes"]["H10"]["fontUnderline"]
+                    .as_i64()
+                    .is_some_and(|u| u != -4142 && u != 0),
+                "{prov} M4-COM-01 H10 fontUnderline expected active code (not -4142/0): {}",
+                s0["probes"]["H10"]
+            );
             assert_eq!(s0["chartsCount"].as_u64(), Some(1));
             assert_eq!(s0["autoFilterMode"].as_bool(), Some(true));
             assert_eq!(s0["commentsCount"].as_u64(), Some(1));
             assert_eq!(s0["hyperlinksCount"].as_u64(), Some(1));
+            assert!(
+                s0["cfCount"].as_u64().unwrap_or(0) >= 1,
+                "{prov} M4-COM-01 lost CF: {}",
+                s0["cfCount"]
+            );
+            assert_eq!(
+                s0["probes"]["B2"]["dvType"].as_i64(),
+                Some(3),
+                "{prov} M4-COM-01 lost DV on B2: {}",
+                s0["probes"]["B2"]
+            );
         }
 
         // Concurrent external modification conflict guard MUST still refuse even with Office COM enabled!
@@ -2239,4 +2456,192 @@ fn m4_live_office_com_assisted_boundary() {
     }
 
     write_ledger_if_requested("live_office_com_assisted", &rows);
+}
+
+#[test]
+fn m4_offline_wps_long_password_limitation_classifier() {
+    // 1. Expected known limitation: WPS 12.0 >15-char invisible password prompt hitting 20s timeout
+    assert!(is_expected_wps_long_password_limitation(
+        "host verify (KET.Application Snapshot) timed out after 20s for C:\\tmp\\m4_09_unicode_rc4_25.xls:\nstdout:\n\nstderr:\n"
+    ));
+
+    // 2. Expected known limitation: explicit English / Chinese COM Workbooks.Open password rejection
+    assert!(is_expected_wps_long_password_limitation(
+        "host verify (KET.Application Snapshot) failed for C:\\tmp\\m4_09_unicode_rc4_25.xls:\nstdout:\n\nstderr:\nException calling \"Open\" with \"5\" argument(s): \"The password you supplied is not correct.\"\n+ $wb = $app.Workbooks.Open($WorkbookPath, 0, $openReadOnly, [Type]::Missing, $Password)"
+    ));
+    assert!(is_expected_wps_long_password_limitation(
+        "host verify (KET.Application Snapshot) failed for C:\\tmp\\m4_09_unicode_rc4_25.xls:\nstdout:\n\nstderr:\nException calling \"Open\" with \"5\" argument(s): \"密码不正确\"\n+ $wb = $app.Workbooks.Open($WorkbookPath, 0, $openReadOnly, [Type]::Missing, $Password)"
+    ));
+    assert!(is_expected_wps_long_password_limitation(
+        "host verify (KET.Application Snapshot) failed for C:\\tmp\\m4_09_unicode_rc4_25.xls:\nstdout:\n\nstderr:\nException calling \"Open\" with \"5\" argument(s): \"密码长度不能超过15个字符\"\n+ $wb = $app.Workbooks.Open($WorkbookPath, 0, $openReadOnly, [Type]::Missing, $Password)"
+    ));
+
+    // 3. Unexpected errors MUST NEVER be classified as LIMITATION!
+    let must_reject = [
+        "launch verifier: program not found",
+        "wait verifier: broken pipe",
+        "read json out: The system cannot find the file specified",
+        "parse json: expected value at line 1 column 1",
+        "host verify (KET.Application Snapshot) failed for x.xls:\nstdout:\n\nstderr:\nTimed out acquiring host verification mutex for KET.Application",
+        "host verify (KET.Application Snapshot) timed out after 20s for x.xls:\nstdout:\n\nstderr:\nTimed out acquiring host verification mutex for KET.Application",
+        "host verify (KET.Application Snapshot) failed for x.xls:\nstdout:\n\nstderr:\nRefusing to attach to pre-existing KET.Application process (PID=1234)",
+        "host verify (KET.Application Snapshot) failed for x.xls:\nstdout:\n\nstderr:\nAt biff8_host_verify.ps1:530 char:5\n+ UnexpectedToken / ParserError in host script",
+        "host verify (KET.Application Snapshot) failed for x.xls:\nstdout:\n\nstderr:\nException calling \"Open\" with \"5\" argument(s): \"The file format and extension do not match or file is corrupt.\"\n+ $wb = $app.Workbooks.Open($WorkbookPath, 0, $openReadOnly, [Type]::Missing, $Password)",
+        "host verify (Excel.Application Snapshot) timed out after 20s for x.xls:\nstdout:\n\nstderr:\n",
+        "host verify (KET.Application Snapshot) timed out after 90s for x.xls:\nstdout:\n\nstderr:\n",
+        "host verify (KET.Application Snapshot) timed out after 20s for x.xls:\nstdout:\n\nstderr:\nCategoryInfo : InvalidOperation\nFullyQualifiedErrorId : ComMethodTargetInvocation",
+    ];
+    for err in must_reject {
+        assert!(
+            !is_expected_wps_long_password_limitation(err),
+            "unexpected error must NOT be hidden as LIMITATION: {err}"
+        );
+    }
+}
+
+#[test]
+fn m4_offline_assert_host_clean_open_enforces_version_and_repair_mode() {
+    // Valid Excel 16.0 / 15.0 and WPS 12.0 (both repairModeKnown=true/false)
+    assert_host_clean_open(
+        &serde_json::json!({
+            "provider": "Excel.Application",
+            "version": "16.0",
+            "repairModeKnown": true,
+            "repairMode": false
+        }),
+        "Excel.Application",
+        "unit-excel-16",
+    );
+    assert_host_clean_open(
+        &serde_json::json!({
+            "provider": "Excel.Application",
+            "version": "15.0",
+            "repairModeKnown": true,
+            "repairMode": false
+        }),
+        "Excel.Application",
+        "unit-excel-15",
+    );
+    assert_host_clean_open(
+        &serde_json::json!({
+            "provider": "KET.Application",
+            "version": "12.0",
+            "repairModeKnown": true,
+            "repairMode": false
+        }),
+        "KET.Application",
+        "unit-wps-known",
+    );
+    assert_host_clean_open(
+        &serde_json::json!({
+            "provider": "KET.Application",
+            "version": "12.1.0.17150",
+            "repairModeKnown": false,
+            "repairMode": null
+        }),
+        "KET.Application",
+        "unit-wps-unknown-null",
+    );
+
+    // Invalid snapshots MUST panic!
+    let bad_cases: [(&str, serde_json::Value, &str); 10] = [
+        (
+            "Excel.Application",
+            serde_json::json!({"provider":"Excel.Application","version":"16.0","repairModeKnown":false,"repairMode":null}),
+            "excel repairModeKnown=false",
+        ),
+        (
+            "Excel.Application",
+            serde_json::json!({"provider":"Excel.Application","version":"16.0","repairModeKnown":true,"repairMode":true}),
+            "excel repairMode=true",
+        ),
+        (
+            "KET.Application",
+            serde_json::json!({"provider":"KET.Application","version":"12.0","repairModeKnown":true,"repairMode":true}),
+            "wps repairMode=true",
+        ),
+        (
+            "KET.Application",
+            serde_json::json!({"provider":"KET.Application","version":"12.0","repairModeKnown":false,"repairMode":true}),
+            "wps unknown repairMode=true",
+        ),
+        (
+            "KET.Application",
+            serde_json::json!({"provider":"KET.Application","version":"12.0","repairModeKnown":false,"repairMode":false}),
+            "wps unknown non-null repairMode",
+        ),
+        (
+            "Excel.Application",
+            serde_json::json!({"provider":"Excel.Application","version":"","repairModeKnown":true,"repairMode":false}),
+            "empty version",
+        ),
+        (
+            "KET.Application",
+            serde_json::json!({"provider":"KET.Application","version":"12.x","repairModeKnown":false,"repairMode":null}),
+            "non-numeric version",
+        ),
+        (
+            "Excel.Application",
+            serde_json::json!({"provider":"Excel.Application","version":"12.0","repairModeKnown":true,"repairMode":false}),
+            "excel wrong major version",
+        ),
+        (
+            "KET.Application",
+            serde_json::json!({"provider":"KET.Application","version":"10.0","repairModeKnown":false,"repairMode":null}),
+            "wps wrong major version",
+        ),
+        (
+            "Excel.Application",
+            serde_json::json!({"provider":"KET.Application","version":"16.0","repairModeKnown":true,"repairMode":false}),
+            "provider mismatch",
+        ),
+    ];
+    for (prov, snap, label) in bad_cases {
+        let res = std::panic::catch_unwind(|| assert_host_clean_open(&snap, prov, label));
+        assert!(res.is_err(), "expected assert_host_clean_open to panic for `{label}`");
+    }
+}
+
+#[test]
+fn m4_offline_metadata_xls_dv_probe_address_is_b2() {
+    // Confirm directly against the BIFF8 DV (0x01BE) record in metadata.xls that Sheet 0's
+    // data validation resides on B2 (row=1, col=1, valType=3 List), matching M4-03 & M4-COM-01 probes.
+    let stream = read_workbook_stream(&fixture("office-compat/metadata.xls"));
+    let mut p = 0usize;
+    let mut found = Vec::new();
+    while p + 4 <= stream.len() {
+        let tag = u16::from_le_bytes([stream[p], stream[p + 1]]);
+        let len = usize::from(u16::from_le_bytes([stream[p + 2], stream[p + 3]]));
+        if p + 4 + len > stream.len() {
+            break;
+        }
+        let body = &stream[p + 4..p + 4 + len];
+        if tag == 0x01BE && body.len() >= 18 {
+            let flags = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+            let val_type = flags & 0x0F;
+            // Walk 4 XLUnicodeString fields + 2 formula blocks to reach sqref CellRangeAddressList.
+            let mut off = 4usize;
+            for _ in 0..4 {
+                let cch = usize::from(u16::from_le_bytes([body[off], body[off + 1]]));
+                let grbit = body[off + 2];
+                off += 3 + cch * if (grbit & 1) != 0 { 2 } else { 1 };
+            }
+            for _ in 0..2 {
+                let cce = usize::from(u16::from_le_bytes([body[off], body[off + 1]]));
+                off += 4 + cce;
+            }
+            let count = usize::from(u16::from_le_bytes([body[off], body[off + 1]]));
+            off += 2;
+            for _ in 0..count {
+                let r1 = u32::from(u16::from_le_bytes([body[off], body[off + 1]]));
+                let r2 = u32::from(u16::from_le_bytes([body[off + 2], body[off + 3]]));
+                let c1 = u32::from(u16::from_le_bytes([body[off + 4], body[off + 5]]));
+                let c2 = u32::from(u16::from_le_bytes([body[off + 6], body[off + 7]]));
+                off += 8;
+                found.push((val_type, col_to_a1(r1, c1), col_to_a1(r2, c2)));
+            }
+        }
+        p += 4 + len;
+    }
+    assert_eq!(found, vec![(3, "B2".to_string(), "B2".to_string())]);
 }

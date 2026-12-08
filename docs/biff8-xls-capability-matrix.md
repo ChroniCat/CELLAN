@@ -10,7 +10,7 @@
 
 - **主验证宿主**：WPS Office 12.0（`KET.Application`，覆盖国内财税/政企主流办公环境）。
 - **辅验证宿主**：Microsoft Excel 16.0（`Excel.Application`）。
-- **零修复底线**：所有实机验证均强制 `repairMode = false`，确认文件在 WPS 12.0 与 Excel 16.0 中零修复弹窗、零数据丢失、公式重算与数据透视表刷新准确，并覆盖 **外部宿主 `ReeditResave` → CELLAN 重开 → 二次编辑写回 → 宿主再验** 的双向回环。
+- **零修复底线（含 `repairModeKnown` 区分与宿主版本校验）**：所有实机验证（含每次 `Snapshot` 与外部 `ReeditResave`）均校验 `provider` 与 `$app.Version` 主版本家族（Excel ≥ 15、WPS ≥ 11），且严格执行零修复策略：Microsoft Excel 16.0 强制要求 `repairModeKnown = true && repairMode = false`；WPS 12.0 强制要求 `repairMode != true`（当 WPS COM 暴露 `Workbook.RepairMode` 时要求 `repairModeKnown = true && repairMode = false`，当 WPS COM 未暴露该属性时允许 `repairModeKnown = false` 且强制 `repairMode = null`）。确认文件在 WPS 12.0 与 Excel 16.0 中零修复弹窗、零数据丢失、公式重算与数据透视表刷新准确，并覆盖 **外部宿主 `ReeditResave` → CELLAN 重开 → 二次编辑写回 → 宿主再验** 的双向回环。
 - **隔离原则**：纯 CELLAN 门禁阶段强制关闭本机 Office COM（确保 100% 由纯 Rust 引擎读写）；Office COM 辅助边界在独立测试进程中单独验证，互不污染全局状态。
 
 ### 1.2 三类诚实结果模型
@@ -59,7 +59,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\biff8_m4_gate.
 1. `biff8_m4_release_matrix::m4_live_wps_and_excel_release_matrix`（纯 CELLAN，禁用 Office COM）；
 2. `biff8_m4_release_matrix::m4_live_office_com_assisted_boundary`（独立进程启用 Office COM 辅助边界对照）。
 
-两者均通过环境变量 `CELLAN_M4_LEDGER_OUT` 输出结构化 JSON 台账（`schema_version: 1`, `rows: [...]`），由 `scripts/biff8_m4_gate.ps1` 按 `id` 合并汇总、校验 15 项预期场景 ID 完整性（缺失任一 ID 即判定门禁失败）、记录 `git_dirty` 工作区干净状态（正式签发时传入 `-RequireCleanTree` 强制拒绝脏树），并写出 `-LedgerJsonOut` 与 `-ReportMdOut`。
+两者均通过环境变量 `CELLAN_M4_LEDGER_OUT` 输出结构化 JSON 台账（`schema_version: 1`, `rows: [...]`），由 `scripts/biff8_m4_gate.ps1` 按 `id` 合并汇总、校验 15 项预期场景 ID 完整性（`Test-ExpectedLedgerIds`）与逐场景强契约（`Test-LiveLedgerContracts`：逐行强校验 `pure_cellan` / `office_com` / `wps12` / `excel16` / `external_resave_cycle` 允许状态集，拒绝未知 ID、空状态、非预期 `SKIP` 及重复冲突行；缺失任一 ID 或出现任一契约违例即判定门禁失败）、记录 `git_dirty` 工作区干净状态（正式签发时传入 `-RequireCleanTree` 强制拒绝脏树），并写出 `-LedgerJsonOut`（含 `contract_violations`）与 `-ReportMdOut`。
 
 ---
 
@@ -77,7 +77,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\biff8_m4_gate.
 
 ## 4. 场景 × 样本实机验证矩阵（M4 发布门禁实测台账）
 
-以下数据直接同步自 `scripts/biff8_m4_gate.ps1 -Mode Full -RequireCleanTree` 实机门禁（基线代码提交 `ca963184cc7b2e33815544c58460b7a875889357`，`git_dirty = false` / `git_dirty_count = 0`，UTC `2026-12-08T11:46:15Z`，退出码 `0`）：
+以下实测数据保留并归属于基线代码提交 `ca963184cc7b2e33815544c58460b7a875889357` 的 `scripts/biff8_m4_gate.ps1 -Mode Full -RequireCleanTree` 实机门禁（`git_dirty = false` / `git_dirty_count = 0`，UTC `2026-12-08T11:46:15Z`，退出码 `0`）：
+
+> **M4.2 门禁收紧说明（不改写上述 `ca963184` 历史实测数字）**：在 `ca963184` 实机基线之上，M4.2 进一步收紧了门禁防假通过与实机断言：
+> 1. `scripts/biff8_m4_gate.ps1` 新增 `Test-LiveLedgerContracts` 逐场景契约校验，合并时不再将空状态静默回填为 `NA`/`SKIP`，并拒绝未知 ID、非预期 `SKIP` 与重复冲突行；
+> 2. `M4-09b` 对 WPS 12.0 超长口令不再将任意异常吞并为 `LIMITATION`——成功打开时必须同时通过 `assert_host_clean_open` 与 `A1`/`B1=8888.5` 探针校验，失败时仅对已知 20s 口令弹窗超时或显式 COM 口令拒开错误记 `LIMITATION`，其余崩溃/JSON/脚本/互斥锁错误一律直接报错失败；
+> 3. `biff8_host_verify.ps1` 为探针新增 `fontBold` / `fontUnderline` / `fontUnderlineActive`，`M4-COM-01`（及 `M4-03`）新增 `H9` 公式（`=2*3`）、`H10` 粗体+下划线、`cfCount >= 1` 与 `B2` 数据验证（`dvType = 3`）实机断言；
+> 4. `assert_host_clean_open` 新增 `provider` 与 `version` 主版本家族校验，且 `M4-01`/`M4-03`/`M4-05`/`M4-06`/`M4-07`/`M4-08` 全部外部 `ReeditResave` 结果均显式校验而不再丢弃。
 
 - **离线纯 Rust 门禁（`sheetcore` + `app`）**：**40/40 套件 PASS**（通过 **253**，失败 **0**，忽略 **6**；涵盖 11 组 `sheetcore` 单元测试、22 个 `sheetcore` 集成套件及 7 组 `app` `.xls` 回归）。
 - **实机宿主门禁汇总（15/15 预期场景 ID 齐全，`missing_expected_ids = []`，`FAIL = 0`）**：
@@ -110,7 +116,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\biff8_m4_gate.
 1. **WPS 12.0 `.xls` 口令长度限制（`M4-09b`）**：WPS 12.0 自身通过 COM / 界面打开 `.xls` 的密码上限为 **15 字符**；超过 15 字符的 CryptoAPI RC4 加密 `.xls` 在 CELLAN 与 Microsoft Excel 16.0 中均可正常读写，在台账中对 WPS 12.0 诚实标注为 `LIMITATION`。
 2. **Legacy XOR `[0,0]` 加密兼容性（`M4-09a`）**：Microsoft Excel 16.0 会主动拦截过时的 Legacy XOR `[0,0]` 加密文件，WPS 12.0 自身的 Legacy XOR 读取器在解析原始 `xor.xls` 时对 `BOUNDSHEET` 尾字节存在瑕疵；CELLAN 严格按 MS-OFFCRYPTO §2.3.7.2 无损解密，并在写回超过 15 字符或含非 ASCII 口令时自动升级为 128 位 CryptoAPI RC4，升级产物在 WPS 12.0（≤15 字符）与 Excel 16.0 均可干净打开。
 3. **WPS 12.0 透视表重存跨宿主差异（`M4-05`）**：实机在未经 CELLAN 修改的原始 `wps_invoice_ledger.xls` 上即可复现：当 WPS 12.0 执行 `RefreshTable()` 后以 `SaveAs(56)` 重存含透视表的 `.xls` 时，生成的产物在 WPS 12.0 与 CELLAN 中可正常打开，但 Excel 16.0 会报 `Workbooks.Open` 失败；而 **CELLAN 纯 Rust 写出产物** 与 **Excel 16.0 `ReeditResave` 产物** 均可在 WPS 12.0 与 Excel 16.0 双宿主下 `repairMode=false` 无损打开。
-4. **WPS 12.0 个人版 VBA COM 属性差异（`M4-07`）**：WPS 个人版不通过 COM 暴露 `$wb.HasVBProject`（查询回退为 `false`），但文件打开 `repairMode=false`；Excel 16.0 实测返回 `hasVBProject=true`，且 CELLAN 二进制校验确认全部 `/_VBA_PROJECT_CUR/*` 流逐字节一致。
+4. **WPS 12.0 个人版 COM 属性差异（`Workbook.RepairMode` 与 `HasVBProject`，`M4-07`）**：WPS 12.0 个人版在部分场景下不通过 COM 暴露 `$wb.RepairMode`（脚本记录 `repairModeKnown = false`、`repairMode = null`，门禁严格拒绝 `repairMode = true`；Microsoft Excel 16.0 则始终强制 `repairModeKnown = true && repairMode = false`）且不暴露 `$wb.HasVBProject`（查询回退为 `false`）；Excel 16.0 实测返回 `hasVBProject=true`，且 CELLAN 二进制校验确认全部 `/_VBA_PROJECT_CUR/*` 流逐字节一致。
 5. **WPS `.et/.ett` 跨宿主与离线边界（`M4-11` / `M4-COM-02`）**：Microsoft Excel 16.0 不支持直接打开 `.et`（台账记 `SKIP`）；纯 CELLAN 离线模式下支持读取 `.et/.ett`、保护拒写原文件并另存为标准 `.xls`/`.xlsx`；原位保存 `.et` 需通过本机 WPS COM 辅助完成（`OFFICE_COM_ASSISTED_PASS`）。
 6. **结构行编辑原包安全边界（统一 `PROTECTED_REFUSE_PASS`，原文件零修改）**：
    - 目标工作表开启保护（`PROTECT`/`PASSWORD`/`FEAT isf=2`）或工作簿开启结构保护/共享密码保护；
