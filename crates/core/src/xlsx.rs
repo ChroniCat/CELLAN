@@ -5,6 +5,10 @@ mod ods_formula;
 mod binary;
 #[path = "biff8_native.rs"]
 mod biff8;
+#[path = "biff8_reloc.rs"]
+pub(crate) mod biff8_reloc;
+#[path = "biff8_rowblock.rs"]
+pub(crate) mod biff8_rowblock;
 #[path = "xlsx_biff_reference_cache.rs"]
 mod biff_reference_cache;
 #[path = "xlsx_biff_text.rs"]

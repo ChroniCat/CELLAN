@@ -1,5 +1,9 @@
 //! Lossless edits to existing BIFF8 constants. Opaque streams never enter Office automation.
-use super::{LoadDiag, binary::native::digest};
+use super::{
+    LoadDiag,
+    biff8_reloc::{RelocOptions, SheetRewrite, SstAppender, WorkbookLayout, check_relocatable_cfb},
+    binary::native::digest,
+};
 use crate::model::{Sheet, Value, Workbook};
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
@@ -278,6 +282,39 @@ struct SharedText {
     simple: bool,
 }
 
+struct LazyLegacySst<'a> {
+    data: &'a [u8],
+    sst_body_range: Option<Range<usize>>,
+    loaded: std::cell::OnceCell<(HashMap<u32, SharedText>, HashMap<String, u32>)>,
+}
+
+impl<'a> LazyLegacySst<'a> {
+    fn new(data: &'a [u8], layout: &WorkbookLayout) -> Self {
+        let sst_body_range = layout.sst_range.as_ref().and_then(|r| {
+            let len = usize::from(word(data, r.start + 2).ok()?);
+            Some(r.start + 4..r.start + 4 + len)
+        });
+        Self {
+            data,
+            sst_body_range,
+            loaded: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn get(&self) -> Result<&(HashMap<u32, SharedText>, HashMap<String, u32>)> {
+        if let Some(pair) = self.loaded.get() {
+            return Ok(pair);
+        }
+        let strings = plain_strings(self.data, self.sst_body_range.clone())?;
+        let indices: HashMap<String, u32> = strings
+            .iter()
+            .map(|(index, value)| (value.value.clone(), *index))
+            .collect();
+        let _ = self.loaded.set((strings, indices));
+        Ok(self.loaded.get().expect("initialized"))
+    }
+}
+
 /// Keep stable offsets even when a complete rich or phonetic string precedes a
 /// plain entry. Continuation records may split any field; leave those untouched.
 fn plain_strings(data: &[u8], range: Option<Range<usize>>) -> Result<HashMap<u32, SharedText>> {
@@ -448,21 +485,155 @@ fn views_same_input(a: &crate::store::CellView<'_>, b: &crate::store::CellView<'
     a.value().same_stored_value(&b.value())
 }
 
+/// Compare effective cell styles so a newly materialized cell inheriting a row/column
+/// style on Save #1 does not look like a metadata change on Save #2, while any genuine
+/// cell/row/column style modification is still rejected.
+fn same_effective_cell_styles(before: &Sheet, after: &Sheet) -> bool {
+    if before.styles == after.styles {
+        return true;
+    }
+    if before.row_styles != after.row_styles || before.col_styles != after.col_styles {
+        return false;
+    }
+    before
+        .styles
+        .iter()
+        .all(|(pos, &sid)| after.style_of(pos.row, pos.col) == sid)
+        && after
+            .styles
+            .iter()
+            .all(|(pos, &sid)| before.style_of(pos.row, pos.col) == sid)
+}
+
+/// Compare row heights allowing `before` (reloaded from disk after Save #1) to carry
+/// default-height entries for newly materialized `ROW` records whose height equals the
+/// worksheet's `DEFAULTROWHEIGHT (0x0225)` (e.g., Excel's 285 twips = 19.0 px != CELLAN's 18.0 px),
+/// while rejecting any genuine row-height modification in `after`.
+fn same_biff8_row_heights(before: &Sheet, after: &Sheet, default_row_px: Option<f32>) -> bool {
+    let b: std::collections::BTreeMap<_, _> = before.rows.entries().collect();
+    let a: std::collections::BTreeMap<_, _> = after.rows.entries().collect();
+    if a == b {
+        return true;
+    }
+    let Some(def_px) = default_row_px else {
+        return false;
+    };
+    a.iter().all(|(r, &h)| b.get(r).copied() == Some(h))
+        && b.iter().all(|(r, &h)| {
+            a.get(r).copied() == Some(h) || (!a.contains_key(r) && (h - def_px).abs() < 0.01)
+        })
+}
+
+fn worksheet_default_row_px(data: &[u8], start: usize) -> Option<f32> {
+    let mut def_px = None;
+    let _ = worksheet_records(data, start, |id, r| {
+        if id == 0x0225 && r.len() >= 4 {
+            let twips = word(data, r.start + 2)?;
+            if twips != 0 && twips != 0x00FF {
+                def_px = Some(crate::layout::pt_to_px(twips as f32 / 20.0));
+            }
+        }
+        Ok(())
+    });
+    def_px
+}
+
+fn same_biff8_sheet_metadata(
+    before: &Sheet,
+    after: &Sheet,
+    default_row_px: Option<f32>,
+) -> bool {
+    before.name == after.name
+        && before.visibility() == after.visibility()
+        && !after.has_pending_sheet_metadata()
+        && same_effective_cell_styles(before, after)
+        && before.notes == after.notes
+        && before.threads == after.threads
+        && before.tab_color == after.tab_color
+        && before.filter == after.filter
+        && before.arrays == after.arrays
+        && before.row_styles == after.row_styles
+        && before.col_styles == after.col_styles
+        && before.row_levels == after.row_levels
+        && before.col_levels == after.col_levels
+        && before.outline_summary_below == after.outline_summary_below
+        && before.outline_summary_right == after.outline_summary_right
+        && before.outline_symbols == after.outline_symbols
+        && before.sparklines == after.sparklines
+        && before.textboxes == after.textboxes
+        && before.display_shapes == after.display_shapes
+        && before.foreign_anchors == after.foreign_anchors
+        && before.rich == after.rich
+        && before.hyperlinks == after.hyperlinks
+        && before.merges.as_slice() == after.merges.as_slice()
+        && before.freeze == after.freeze
+        && before.protection == after.protection
+        && before.protected_ranges == after.protected_ranges
+        && before.page == after.page
+        && before.tables == after.tables
+        && before.dv == after.dv
+        && before.rows.default_size() == after.rows.default_size()
+        && before.cols.default_size() == after.cols.default_size()
+        && same_biff8_row_heights(before, after, default_row_px)
+        && before
+            .cols
+            .entries()
+            .collect::<std::collections::BTreeMap<_, _>>()
+            == after.cols.entries().collect()
+        && before.hidden_cols.intervals() == after.hidden_cols.intervals()
+        && before.hidden_rows.intervals() == after.hidden_rows.intervals()
+        && before.hidden_rows_user.intervals() == after.hidden_rows_user.intervals()
+        && before.charts.as_slice() == after.charts.as_slice()
+        && before.pictures == after.pictures
+        && before.cf == after.cf
+        && before.scenarios == after.scenarios
+        && before.scenario_settings == after.scenario_settings
+        && *before.ignored_errors == *after.ignored_errors
+        && before.zoom_scale == after.zoom_scale
+        && before.show_gridlines == after.show_gridlines
+        && before.show_headings == after.show_headings
+        && before.deleted_charts == after.deleted_charts
+        && before.audit_sheet_idx == after.audit_sheet_idx
+        && after.spilled.is_empty()
+}
+
 type Pos = (u32, u32);
-fn changes(before: &Sheet, after: &Sheet) -> Result<HashMap<Pos, Value>> {
+fn changes(
+    before: &Sheet,
+    after: &Sheet,
+    default_row_px: Option<f32>,
+) -> Result<HashMap<Pos, Value>> {
     ensure!(
-        same_sheet_metadata(before, after) && before.len() == after.len(),
-        "原包写回只接受已有单元格的数值、布尔值或文本"
+        same_biff8_sheet_metadata(before, after, default_row_px),
+        "原包写回只接受常量单元格的数值、布尔值、错误值、文本或清空更改"
     );
     let mut result = HashMap::new();
     for (pos, c) in after.iter_views() {
-        let old = before.get_view(pos.row, pos.col).context("现有单元格位置改变")?;
-        ensure!(c.formula() == old.formula(), "原包写回不改写公式");
-        if c.formula().is_none() {
-            let cv = c.value();
-            let ov = old.value();
-            if !cv.same_stored_value(&ov) {
-                result.insert((pos.row, pos.col), cv.into_owned());
+        match before.get_view(pos.row, pos.col) {
+            Some(old) => {
+                ensure!(c.formula() == old.formula(), "原包写回不改写公式");
+                if c.formula().is_none() {
+                    let cv = c.value();
+                    let ov = old.value();
+                    if !cv.same_stored_value(&ov) {
+                        result.insert((pos.row, pos.col), cv.into_owned());
+                    }
+                }
+            }
+            None => {
+                ensure!(c.formula().is_none(), "原包写回不改写公式");
+                let cv = c.value();
+                if !matches!(cv.as_ref(), Value::Empty) {
+                    result.insert((pos.row, pos.col), cv.into_owned());
+                }
+            }
+        }
+    }
+    for (pos, old) in before.iter_views() {
+        if after.get_view(pos.row, pos.col).is_none() {
+            ensure!(old.formula().is_none(), "原包写回不改写公式");
+            if !matches!(old.value().as_ref(), Value::Empty) {
+                result.insert((pos.row, pos.col), Value::Empty);
             }
         }
     }
@@ -531,7 +702,7 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
         workbook_stream(staged)?
     };
 
-    let layout = globals(&data)?;
+    let layout = WorkbookLayout::parse(&data)?;
 
     let check_wb_invariants = |base: &Workbook, diag: &LoadDiag| -> Result<()> {
         ensure!(known_diagnostics(diag), "工作表数据读取不完整");
@@ -572,13 +743,18 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
     let collect_all_changes = |base: &Workbook| -> Result<Vec<HashMap<Pos, Value>>> {
         let mut per_sheet = Vec::with_capacity(base.sheets.len());
         for (s0, s1) in base.sheets.iter().zip(&wb.sheets) {
-            per_sheet.push(changes(s0, s1)?);
+            let def_row_px = layout
+                .sheet_by_name
+                .get(&s1.name)
+                .and_then(|&idx| worksheet_default_row_px(&data, layout.substreams[idx].range.start));
+            per_sheet.push(changes(s0, s1, def_row_px)?);
         }
         Ok(per_sheet)
     };
 
     // 优先复用已读入内存的 Workbook 流走稀疏原生加载，避免 calamine 稠密矩阵与重复磁盘读取；
-    // 若调用方工作簿由旧 calamine 路径加载导致公式格式/富文本差异，则回退 `super::load_rust` 复核（不放宽任何安全检查）。
+    // 若调用方工作簿由旧 calamine 路径加载导致公式格式/富文本差异，则回退 `super::load_rust` 复核
+    // （若 fast_base 已通过工作簿不变量核验，仅当 load_rust 也通过核验时才采用回退，保留真实错误）。
     let (base, mut sheet_changes, used_fast_loader) =
         match load_biff_fast_for_stage(staged, &data, has_vba)? {
             Some((fast_base, fast_diag))
@@ -586,11 +762,15 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
             {
                 match collect_all_changes(&fast_base) {
                     Ok(ch) => (fast_base, ch, true),
-                    Err(_) => {
-                        let (fb_base, fb_diag) = super::load_rust(staged, None)?;
-                        check_wb_invariants(&fb_base, &fb_diag)?;
-                        let ch = collect_all_changes(&fb_base)?;
-                        (fb_base, ch, false)
+                    Err(fast_err) => {
+                        if let Ok((fb_base, fb_diag)) = super::load_rust(staged, None)
+                            && check_wb_invariants(&fb_base, &fb_diag).is_ok()
+                            && let Ok(ch) = collect_all_changes(&fb_base)
+                        {
+                            (fb_base, ch, false)
+                        } else {
+                            return Err(fast_err);
+                        }
                     }
                 }
             }
@@ -602,16 +782,37 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
             }
         };
 
-    let mut edits = Vec::<(Range<usize>, Vec<u8>)>::new();
+    let mut reloc_checked: Option<Result<(), String>> = None;
+    let mut ensure_can_relocate = || -> Result<()> {
+        if reloc_checked.is_none() {
+            let res = (|| -> Result<()> {
+                layout.ensure_relocatable()?;
+                let mut cf = cfb::open(staged)?;
+                check_relocatable_cfb(
+                    &mut cf,
+                    Some(layout.xf_locked.len()),
+                    Some(layout.substreams.len()),
+                )?;
+                Ok(())
+            })();
+            reloc_checked = Some(res.map_err(|e| format!("{e:#}")));
+        }
+        match reloc_checked.as_ref().unwrap() {
+            Ok(()) => Ok(()),
+            Err(msg) => bail!("{msg}"),
+        }
+    };
+
+    let mut sst_appender = SstAppender::from_stream(&data, &layout).ok();
+    let legacy_layout = LazyLegacySst::new(&data, &layout);
+    let mut sheet_rewrites: Vec<SheetRewrite> = vec![SheetRewrite::Unchanged; layout.substreams.len()];
     let mut has_formulas = false;
     let mut auto_calc = !wb.calc_manual;
-    let strings = plain_strings(&data, layout.strings.clone())?;
-    let indices: HashMap<_, _> = strings
-        .iter()
-        .map(|(index, value)| (value.value.as_str(), *index))
-        .collect();
-    let mut new_text = Vec::new();
-    let mut reused = HashSet::new();
+    let mut any_edit = false;
+    let mut any_replaced = false;
+    let mut legacy_new_text = Vec::new();
+    let mut legacy_reused = HashSet::new();
+
     for ((_s0, s1), changed) in base
         .sheets
         .iter()
@@ -619,10 +820,26 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
         .zip(sheet_changes.iter_mut())
     {
         let editing = !changed.is_empty();
-        let Some(&start) = layout.sheets.get(&s1.name) else {
+        let Some(&sub_idx) = layout.sheet_by_name.get(&s1.name) else {
             ensure!(!editing, "只支持普通工作表");
             continue;
         };
+        let info = &layout.substreams[sub_idx];
+        let start = info.range.start;
+
+        // First scan worksheet records for CalcMode / Formula presence (all sheets) and attempt
+        // M0/M1a fixed-size cell patching tentatively (without mutating `sst_appender`) so any
+        // sheet needing M1b row-block rewriting can switch cleanly without side effects.
+        let mut sheet_protected = false;
+        let mut edited_xfs = Vec::new();
+        let mut tentative_patches: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut tentative_sst_interns: Vec<(usize, String)> = Vec::new();
+        let mut tentative_legacy_new_text: Vec<(u32, Range<usize>, Vec<u8>)> = Vec::new();
+        let mut tentative_legacy_reused: Vec<u32> = Vec::new();
+        let mut remaining = if editing { changed.clone() } else { HashMap::new() };
+        let mut needs_rowblock = false;
+        let mut inplace_err: Option<anyhow::Error> = None;
+
         worksheet_records(&data, start, |id, r| {
             let b = &data[r.clone()];
             if id == 0x000d {
@@ -632,11 +849,13 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
             if id == 6 {
                 has_formulas = true;
             }
-            if !editing {
+            if !editing || needs_rowblock {
                 return Ok(());
             }
             match id {
-                0x12 | 0x13 | 0x63 | 0xdd if word(b, 0)? != 0 => bail!("工作表已受保护"),
+                0x12 | 0x13 if word(b, 0)? != 0 => {
+                    sheet_protected = true;
+                }
                 0x868 if b.len() < 14 || word(b, 12)? == 2 => {
                     bail!("工作表包含允许编辑的受保护区域")
                 }
@@ -647,15 +866,6 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
             }
             let row = u32::from(word(b, 0)?);
             let col = u32::from(word(b, 2)?);
-            let append_rk =
-                |at, value: &Value, edits: &mut Vec<(Range<usize>, Vec<u8>)>| -> Result<()> {
-                    let Value::Number(n) = value else {
-                        bail!("原单元格要求数值")
-                    };
-                    let bits = super::binary::native::rk(*n).context("数值超出原 RK 记录精度")?;
-                    edits.push((at..at + 4, bits.to_le_bytes().to_vec()));
-                    Ok(())
-                };
             if id == 0xbd {
                 ensure!(
                     b.len() >= 12
@@ -664,22 +874,40 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
                     "无效的连续数值记录"
                 );
                 for (i, at) in (4..b.len() - 2).step_by(6).enumerate() {
-                    if let Some(v) = changed.remove(&(row, col + i as u32)) {
-                        append_rk(r.start + at + 2, &v, &mut edits)?;
+                    if let Some(v) = remaining.remove(&(row, col + i as u32)) {
+                        edited_xfs.push(word(b, at)?);
+                        if let Value::Number(n) = v
+                            && let Some(bits) = super::binary::native::rk(n)
+                        {
+                            tentative_patches
+                                .push((r.start - start + at + 2, bits.to_le_bytes().to_vec()));
+                        } else {
+                            needs_rowblock = true;
+                            inplace_err = Some(anyhow::anyhow!("数值超出原 RK 记录精度"));
+                            return Ok(());
+                        }
                     }
                 }
                 return Ok(());
             }
-            let Some(value) = changed.remove(&(row, col)) else {
+            let Some(value) = remaining.remove(&(row, col)) else {
                 return Ok(());
             };
+            edited_xfs.push(word(b, 4)?);
             match (id, value) {
                 (0x203, Value::Number(n)) if b.len() == 14 && n.is_finite() => {
-                    edits.push((r.start + 6..r.end, n.to_le_bytes().to_vec()))
+                    tentative_patches.push((r.start - start + 6, n.to_le_bytes().to_vec()))
                 }
-                (0x27e, v) if b.len() == 10 => append_rk(r.start + 6, &v, &mut edits)?,
+                (0x27e, Value::Number(n)) if b.len() == 10 => {
+                    if let Some(bits) = super::binary::native::rk(n) {
+                        tentative_patches.push((r.start - start + 6, bits.to_le_bytes().to_vec()));
+                    } else {
+                        needs_rowblock = true;
+                        inplace_err = Some(anyhow::anyhow!("数值超出原 RK 记录精度"));
+                    }
+                }
                 (0x205, Value::Bool(v)) if b.len() == 8 && b[7] == 0 => {
-                    edits.push((r.start + 6..r.start + 7, vec![v as u8]))
+                    tentative_patches.push((r.start - start + 6, vec![v as u8]))
                 }
                 (0x204, Value::Text(s)) if b.len() >= 9 && b[8] & !1 == 0 => {
                     let wide = b[8] != 0;
@@ -687,52 +915,187 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
                         usize::from(word(b, 6)?) * if wide { 2 } else { 1 } == b.len() - 9,
                         "内联文本布局无效"
                     );
-                    edits.push((r.start + 9..r.end, string_bytes(&s, wide, b.len() - 9)?));
+                    match string_bytes(&s, wide, b.len() - 9) {
+                        Ok(bytes) => tentative_patches.push((r.start - start + 9, bytes)),
+                        Err(e) => {
+                            needs_rowblock = true;
+                            inplace_err = Some(e);
+                        }
+                    }
                 }
                 (0xfd, Value::Text(s)) if b.len() == 10 => {
                     let old = dword(b, 6)?;
-                    let entry = strings.get(&old).context("原共享文本含格式或跨记录")?;
-                    if let Some(target) = indices.get(s.as_ref()) {
-                        reused.insert(*target);
-                        edits.push((r.start + 6..r.end, target.to_le_bytes().to_vec()));
+                    // 1. Reuse an existing plain SST entry with zero length change whenever possible.
+                    if let Some(target) = sst_appender
+                        .as_ref()
+                        .and_then(|sst| sst.find_plain(s.as_ref()))
+                    {
+                        tentative_legacy_reused.push(target);
+                        tentative_patches.push((r.start - start + 6, target.to_le_bytes().to_vec()));
+                    } else if ensure_can_relocate().is_ok() && sst_appender.is_some() {
+                        // 2. Append-only SST + cross-sheet relocation (M1a): old indices remain untouched!
+                        tentative_sst_interns.push((r.start - start + 6, s.as_ref().to_owned()));
                     } else {
-                        ensure!(entry.simple, "含拼音或富文本的原记录不能原位改写");
-                        let bytes = string_bytes(&s, entry.wide, entry.bytes.len())?;
-                        new_text.push((old, entry.bytes.clone(), bytes));
+                        // 3. Fallback for containers with unverified sibling streams (e.g. unknown
+                        //    vendor attachments): allow only legacy single-use same-layout in-place edit.
+                        let (strings, indices) = legacy_layout.get()?;
+                        let entry = strings.get(&old).context("原共享文本含格式或跨记录")?;
+                        if let Some(&target) = indices.get(s.as_ref()) {
+                            tentative_legacy_reused.push(target);
+                            tentative_patches
+                                .push((r.start - start + 6, target.to_le_bytes().to_vec()));
+                        } else {
+                            ensure!(entry.simple, "含拼音或富文本的原记录不能原位改写");
+                            let bytes = string_bytes(&s, entry.wide, entry.bytes.len())?;
+                            tentative_legacy_new_text.push((old, entry.bytes.clone(), bytes));
+                        }
                     }
                 }
-                _ => bail!("不能在原记录中无损写入该类型"),
+                _ => {
+                    needs_rowblock = true;
+                    inplace_err = Some(anyhow::anyhow!("不能在原记录中无损写入该类型"));
+                }
             }
             Ok(())
         })?;
-        ensure!(changed.is_empty(), "找不到可写的原单元格记录");
+
+        if !editing {
+            continue;
+        }
+        if !remaining.is_empty() {
+            needs_rowblock = true;
+            if inplace_err.is_none() {
+                inplace_err = Some(anyhow::anyhow!("找不到可写的原单元格记录"));
+            }
+        }
+
+        if needs_rowblock {
+            // M1b row-block rewrite (blank fill, MULRK/MULBLANK split, type widening/switching,
+            // cell clear, new rows & brand-new 32-row blocks).
+            // Require a verified relocatable container AND an indexed worksheet (`INDEX` present)
+            // so unknown vendor CFB streams and non-indexed VBA templates remain strictly guarded.
+            if ensure_can_relocate().is_err() || info.index.is_none() {
+                return Err(
+                    inplace_err.unwrap_or_else(|| anyhow::anyhow!("找不到可写的原单元格记录"))
+                );
+            }
+            let sst = sst_appender.as_mut().context("无法构建共享字符串表")?;
+            let rewritten = super::biff8_rowblock::rewrite_worksheet(
+                &data[info.range.clone()],
+                changed,
+                Some(&layout.xf_locked),
+                &mut |s| sst.intern(s),
+            )?;
+            sst.adjust_total_refs(rewritten.sst_ref_delta);
+            sheet_rewrites[sub_idx] = SheetRewrite::Replaced(rewritten.bytes);
+            any_replaced = true;
+            any_edit = true;
+        } else {
+            if sheet_protected {
+                for ixfe in edited_xfs {
+                    let locked = layout
+                        .xf_locked
+                        .get(usize::from(ixfe))
+                        .copied()
+                        .unwrap_or(true);
+                    ensure!(!locked, "工作表已受保护，无法修改已锁定单元格");
+                }
+            }
+            if !tentative_sst_interns.is_empty() {
+                let sst = sst_appender.as_mut().context("无法构建共享字符串表")?;
+                for (rel_off, text) in tentative_sst_interns {
+                    let target = sst.intern(&text)?;
+                    tentative_patches.push((rel_off, target.to_le_bytes().to_vec()));
+                }
+            }
+            legacy_reused.extend(tentative_legacy_reused);
+            legacy_new_text.extend(tentative_legacy_new_text);
+            if !tentative_patches.is_empty() {
+                sheet_rewrites[sub_idx] = SheetRewrite::InPlacePatches(tentative_patches);
+            }
+            any_edit = true;
+        }
     }
-    if !new_text.is_empty() {
-        let unique = known_unique_strings(staged, &data, &layout)?;
-        for (id, range, bytes) in new_text {
+
+    let mut legacy_sst_edits = Vec::<(Range<usize>, Vec<u8>)>::new();
+    if !legacy_new_text.is_empty() {
+        let legacy_globals = globals(&data)?;
+        let unique = known_unique_strings(staged, &data, &legacy_globals)?;
+        for (id, range, bytes) in legacy_new_text {
             ensure!(
-                unique.contains(&id) && !reused.contains(&id),
+                unique.contains(&id) && !legacy_reused.contains(&id),
                 "原字符串可能被其他单元格或部件共享，请另存副本"
             );
-            edits.push((range, bytes));
+            legacy_sst_edits.push((range, bytes));
         }
     }
-    if !edits.is_empty() && has_formulas {
+
+    let reset_recalc = any_edit && has_formulas;
+    if reset_recalc {
         ensure!(auto_calc, "手动计算工作簿不能保证缓存更新");
-        let r = layout.recalc.context("缺少可验证的自动重算记录")?;
-        edits.push((r, vec![0; 4]));
+        ensure!(layout.recalc_field.is_some(), "缺少可验证的自动重算记录");
     }
-    let mut cf = cfb::open_rw(staged)?;
-    {
-        let mut stream = cf.open_stream(part)?;
-        for (range, bytes) in &edits {
-            ensure!(range.len() == bytes.len(), "记录长度改变");
-            stream.seek(SeekFrom::Start(range.start as u64))?;
-            stream.write_all(bytes)?;
+
+    let needs_reloc = any_replaced || sst_appender.as_ref().is_some_and(|s| s.is_dirty());
+    let expected = if needs_reloc {
+        ensure_can_relocate()?;
+        ensure!(
+            legacy_sst_edits.is_empty(),
+            "重定位与旧原位 SST 补丁不可混用"
+        );
+        let sst = sst_appender.as_ref().context("无法构建共享字符串表")?;
+        let relocated = layout.relocate(
+            &data,
+            sst,
+            &sheet_rewrites,
+            RelocOptions {
+                reset_recalc_id: reset_recalc,
+            },
+        )?;
+        let mut cf = cfb::open_rw(staged)?;
+        {
+            let mut stream = cf.open_stream(part)?;
+            stream.set_len(relocated.len() as u64)?;
+            stream.rewind()?;
+            stream.write_all(&relocated)?;
+            stream.flush()?;
         }
-        stream.flush()?;
-    }
-    cf.into_inner().sync_all()?;
+        cf.flush()?;
+        cf.into_inner().sync_all()?;
+        relocated
+    } else {
+        // Pure fixed-length in-place patch: keep original CFB sector chains and exact container size!
+        let mut edits = Vec::<(Range<usize>, Vec<u8>)>::new();
+        for (info, rewrite) in layout.substreams.iter().zip(sheet_rewrites) {
+            if let SheetRewrite::InPlacePatches(patches) = rewrite {
+                for (rel_off, bytes) in patches {
+                    let abs = info.range.start + rel_off;
+                    edits.push((abs..abs + bytes.len(), bytes));
+                }
+            }
+        }
+        edits.extend(legacy_sst_edits);
+        if reset_recalc {
+            let r = layout.recalc_field.clone().context("缺少可验证的自动重算记录")?;
+            edits.push((r, vec![0; 4]));
+        }
+        let mut cf = cfb::open_rw(staged)?;
+        {
+            let mut stream = cf.open_stream(part)?;
+            for (range, bytes) in &edits {
+                ensure!(range.len() == bytes.len(), "记录长度改变");
+                stream.seek(SeekFrom::Start(range.start as u64))?;
+                stream.write_all(bytes)?;
+            }
+            stream.flush()?;
+        }
+        cf.into_inner().sync_all()?;
+        let mut expected = data;
+        for (range, bytes) in edits {
+            expected[range].copy_from_slice(&bytes);
+        }
+        expected
+    };
 
     let staged_len = std::fs::metadata(staged)?.len();
     let (actual, actual_vba, final_digest) = if staged_len <= IN_MEMORY_LIMIT {
@@ -745,10 +1108,6 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
         let out_digest = digest(staged)?;
         (actual, actual_vba, out_digest)
     };
-    let mut expected = data;
-    for (range, bytes) in edits {
-        expected[range].copy_from_slice(&bytes);
-    }
     ensure!(actual == expected, "原生记录写回核验失败");
     let (roundtrip, diag) = if used_fast_loader {
         match load_biff_fast_for_stage(staged, &actual, actual_vba)? {

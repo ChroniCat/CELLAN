@@ -241,6 +241,8 @@ fn excel_biff8_original_with_unmodeled_objects_is_never_overwritten() {
         sh.hyperlinks.get(&(0, 2)).unwrap().target,
         "https://example.com/"
     );
+    // M1b lossless row-block rewrite supports constant type-switching (`LABELSST` -> `RK`)
+    // without falling back to the lossy writer, preserving every unmodeled object verbatim.
     wb.sheet_mut(0).set(
         0,
         0,
@@ -249,8 +251,50 @@ fn excel_biff8_original_with_unmodeled_objects_is_never_overwritten() {
             formula: None,
         },
     );
+    let receipt = xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+    receipt.apply_to(&mut wb);
+    let (reloaded, reloaded_diag) = xlsx::load_diag(&path).unwrap();
+    assert_eq!(reloaded.sheet(0).value(0, 0), Value::Number(66.));
+    let reloaded_details = reloaded_diag
+        .problems
+        .iter()
+        .map(|p| p.detail.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    for kept in ["筛选", "条件格式", "批注", "数据验证", "图表"] {
+        assert!(
+            reloaded_details.contains(kept),
+            "unmodeled object {kept} lost after M1b save: {reloaded_details}"
+        );
+    }
+    let rsh = reloaded.sheet(0);
+    assert_eq!(rsh.freeze, Some((2, 0)));
+    assert!(rsh.hidden_cols.contains(&4) && rsh.hidden_rows_user.contains(&5));
+    assert!(rsh.notes.contains_key(&sheetcore::model::CellRef::new(1, 0)));
+    assert_eq!(
+        rsh.hyperlinks.get(&(0, 2)).unwrap().target,
+        "https://example.com/"
+    );
+
+    // Unsupported edits (e.g. adding a formula or changing worksheet metadata) MUST still
+    // reject and NEVER fall back to lossy full-file overwrite.
+    let saved_after_m1b = std::fs::read(&path).unwrap();
+    assert_ne!(saved_after_m1b, original);
+    let mut wb_formula = wb.clone();
+    wb_formula.sheet_mut(0).set(
+        0,
+        0,
+        Cell {
+            value: Value::Number(2.),
+            formula: Some("=1+1".into()),
+        },
+    );
+    assert!(xlsx::save_atomic(&path, &wb_formula).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), saved_after_m1b);
+
+    wb.sheet_mut(0).freeze = None;
     assert!(xlsx::save_atomic(&path, &wb).is_err());
-    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(std::fs::read(&path).unwrap(), saved_after_m1b);
 }
 #[test]
 fn native_xlsb_updates_existing_inputs_and_preserves_unknown_parts() {
