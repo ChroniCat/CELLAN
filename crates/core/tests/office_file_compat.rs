@@ -229,11 +229,13 @@ fn excel_biff8_original_with_unmodeled_objects_is_never_overwritten() {
         .map(|p| p.detail.as_str())
         .collect::<Vec<_>>()
         .join(" ");
-    for lost in ["筛选", "条件格式", "批注", "数据验证", "图表"] {
+    for lost in ["批注", "数据验证", "图表"] {
         assert!(details.contains(lost), "{details}");
     }
     assert!(wb.load_incomplete);
     let sh = wb.sheet(0);
+    assert!(sh.filter.is_some(), "M2 should decode metadata.xls AutoFilter into Sheet.filter");
+    assert!(!sh.cf.blocks.is_empty(), "M2 should decode metadata.xls CF into Sheet.cf");
     assert_eq!(sh.freeze, Some((2, 0)));
     assert!(sh.hidden_cols.contains(&4) && sh.hidden_rows_user.contains(&5));
     assert!(sh.notes.contains_key(&sheetcore::model::CellRef::new(1, 0)));
@@ -261,13 +263,15 @@ fn excel_biff8_original_with_unmodeled_objects_is_never_overwritten() {
         .map(|p| p.detail.as_str())
         .collect::<Vec<_>>()
         .join(" ");
-    for kept in ["筛选", "条件格式", "批注", "数据验证", "图表"] {
+    for kept in ["批注", "数据验证", "图表"] {
         assert!(
             reloaded_details.contains(kept),
             "unmodeled object {kept} lost after M1b save: {reloaded_details}"
         );
     }
     let rsh = reloaded.sheet(0);
+    assert!(rsh.filter.is_some(), "decoded AutoFilter must survive M1b save");
+    assert!(!rsh.cf.blocks.is_empty(), "decoded CF must survive M1b save");
     assert_eq!(rsh.freeze, Some((2, 0)));
     assert!(rsh.hidden_cols.contains(&4) && rsh.hidden_rows_user.contains(&5));
     assert!(rsh.notes.contains_key(&sheetcore::model::CellRef::new(1, 0)));

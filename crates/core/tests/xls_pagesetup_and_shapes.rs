@@ -249,6 +249,9 @@ fn xls_lossy_features_warns_only_for_unmodeled_page_setup() {
 
     wb.sheets[0].page = PageSetup::default();
     wb.sheets[0].page.print_area = Some((0, 0, 10, 5));
+    assert!(xls_write::compatibility_warnings(&wb).is_empty());
+
+    wb.sheets[0].page.print_area = Some((0, 0, 70_000, 5));
     assert!(xls_write::compatibility_warnings(&wb)
         .iter()
         .any(|w| w.contains("打印区域")));

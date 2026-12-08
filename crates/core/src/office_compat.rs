@@ -1069,7 +1069,14 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                                 formula_scan_incomplete = true;
                             }
                             if !is_xlfn {
-                                has_names_or_drawings = true;
+                                let modeled_builtin_name =
+                                    crate::xls_print_names::is_modeled_print_name(body)
+                                        || crate::xls_autofilter::is_modeled_filter_database_name(
+                                            body,
+                                        );
+                                if !modeled_builtin_name {
+                                    has_names_or_drawings = true;
+                                }
                                 if let Some(rgce) = body.get(15 + nb..15 + nb + cce) {
                                     match rgce_is_passive(rgce) {
                                         Some(true) => {}
@@ -1181,13 +1188,32 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                             }
                         }
                     }
+                    0x009B | 0x009D | 0x009E | 0x087E => {
+                        needs_office |= !crate::xls_autofilter::is_modeled_filter_record(tag, body);
+                    }
+                    0x01B0 | 0x01B1 | 0x0879 | 0x087A | 0x087B => {
+                        needs_office |= !crate::xls_cf::is_modeled_cf_record(tag, body);
+                        if tag == 0x01B1 {
+                            if let Some(formulas) = crate::xls_cf::formula_tokens(tag, body) {
+                                for tokens in formulas.into_iter().filter(|v| !v.is_empty()) {
+                                    match rgce_is_passive(tokens) {
+                                        Some(true) => {}
+                                        Some(false) => has_unsafe_formula = true,
+                                        None => formula_scan_incomplete = true,
+                                    }
+                                }
+                            } else {
+                                formula_scan_incomplete = true;
+                            }
+                        }
+                    }
+                    0x0871 | 0x0872 | 0x0877 | 0x0878 => {
+                        needs_office |= !crate::xls_table::is_modeled_table_record(tag, body);
+                    }
                     // Unmodeled BIFF8 feature records requiring Office conversion.
                     0x005D // Other OBJ
-                    | 0x01B0 | 0x01B1 | 0x0879 | 0x087A // CF / CF12
                     | 0x001C                          // NOTE (comments)
                     | 0x00B0                          // SXVIEW (pivot tables)
-                    | 0x0872 | 0x0877                 // Feature11 / List12 (table objects)
-                    | 0x009B | 0x009D | 0x009E | 0x087E // AutoFilter
                     | 0x0800                          // HLINKTOOLTIP
                     | 0x0236                          // TABLE (data table)
                     => {

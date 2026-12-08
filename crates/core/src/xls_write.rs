@@ -978,7 +978,30 @@ fn sheet_stream(
     sst: &XlsSst<'_>,
     note_drawings: &notes::NoteDrawings,
     calc_manual: bool,
+    cf_writable: bool,
+    tables_writable: bool,
+    next_table_id: &mut u32,
 ) -> Result<Vec<u8>> {
+    let mut cf_tail = Vec::new();
+    if cf_writable && !sheet.cf.blocks.is_empty() {
+        let mut compiler = crate::xls_formula::Compiler {
+            sheets: all_sheets,
+            cur_sheet: sheet_index,
+            externs,
+            names,
+            books,
+            extra: Vec::new(),
+        };
+        let mut palette_idx = |rgb: [u8; 3]| tables.palette.index(rgb);
+        crate::xls_cf::encode_sheet_cf(sheet, &mut compiler, &mut palette_idx, &mut |id, body| {
+            rec(&mut cf_tail, id, body);
+        })?;
+    }
+    let table_tail = if tables_writable && !sheet.tables.is_empty() {
+        crate::xls_table::encode_sheet_tables(sheet, next_table_id)?
+    } else {
+        Vec::new()
+    };
     let mut cell_xf = |sid: u16| {
         let index = usize::from(sid);
         if index >= styles_cache.len() {
@@ -999,6 +1022,8 @@ fn sheet_stream(
         sst,
         note_drawings,
         calc_manual,
+        &cf_tail,
+        &table_tail,
     )
 }
 
@@ -1013,6 +1038,8 @@ fn sheet_stream_with_xf(
     sst: &XlsSst<'_>,
     note_drawings: &notes::NoteDrawings,
     calc_manual: bool,
+    cf_tail: &[u8],
+    table_tail: &[u8],
 ) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(256 + sheet.len().saturating_mul(14));
     {
@@ -1139,6 +1166,9 @@ fn sheet_stream_with_xf(
             end_rec(&mut out, s);
         }
     }
+
+    // AutoFilter (FILTERMODE / AUTOFILTERINFO / AUTOFILTER) placed before DIMENSIONS.
+    crate::xls_autofilter::encode_sheet_autofilter(sheet, &mut |id, body| rec(&mut out, id, body));
 
     let (mut rmax, mut cmax) = sheet
         .used_bounds()
@@ -1443,6 +1473,9 @@ fn sheet_stream_with_xf(
     for (&(r,c),link) in sheet.hyperlinks.iter() {
         if let Some(data)=crate::xls_hyperlink::encode(r,c,link){rec(&mut out,0x01b8,&data);}
     }
+    if !cf_tail.is_empty() {
+        out.extend_from_slice(cf_tail);
+    }
     if !sheet.dv.is_empty() {
         let (externs, names) = formula_env
             .as_mut()
@@ -1451,6 +1484,9 @@ fn sheet_stream_with_xf(
             sheets: all_sheets, cur_sheet: sheet_index, externs: *externs, names: *names, books, extra: Vec::new(),
         };
         crate::xls_validation::write(&sheet.dv, &mut compiler, |id, body| rec(&mut out, id, body))?;
+    }
+    if !table_tail.is_empty() {
+        out.extend_from_slice(table_tail);
     }
     // Excel 自己把 PROTECT/PASSWORD 放在工作表流末尾（EOF 之前）；放前面会被判损坏。
     if let Some(p) = sheet.protection.as_ref().filter(|p| p.sheet) {
@@ -1472,9 +1508,7 @@ fn sheet_stream_with_xf(
 /// 检查工作簿另存为旧版 `.xls`（BIFF8）时的兼容性降级风险，返回面向用户的中文提醒列表。
 pub(crate) fn lossy_features(wb: &Workbook) -> Vec<String> {
     let mut warns = Vec::new();
-    let mut has_cf = false;
     let mut has_sparks = false;
-    let mut has_tables = false;
     let mut has_charts = false;
     let mut has_pics = false;
     let mut has_tbs = false;
@@ -1484,7 +1518,6 @@ pub(crate) fn lossy_features(wb: &Workbook) -> Vec<String> {
     let mut has_scenarios = false;
     let mut has_diff_hf = false;
     let mut has_watermark = false;
-    let mut has_print_names = false;
     let mut has_over_breaks = false;
     let mut over_bounds = false;
     for sh in &wb.sheets {
@@ -1494,9 +1527,7 @@ pub(crate) fn lossy_features(wb: &Workbook) -> Vec<String> {
         {
             over_bounds = true;
         }
-        has_cf |= !sh.cf.blocks.is_empty();
         has_sparks |= !sh.sparklines.is_empty();
-        has_tables |= !sh.tables.is_empty();
         has_charts |= !sh.charts.is_empty();
         has_pics |= !sh.pictures.is_empty();
         has_tbs |= !sh.textboxes.is_empty();
@@ -1511,9 +1542,6 @@ pub(crate) fn lossy_features(wb: &Workbook) -> Vec<String> {
             || !sh.page.even_header.is_empty()
             || !sh.page.even_footer.is_empty();
         has_watermark |= sh.page.watermark.is_active();
-        has_print_names |= sh.page.print_area.is_some()
-            || sh.page.title_rows.is_some()
-            || sh.page.title_cols.is_some();
         has_over_breaks |= sh.page.row_breaks.iter().any(|&r| r > u16::MAX as u32)
             || sh.page.col_breaks.iter().any(|&c| c > u8::MAX as u32);
     }
@@ -1526,20 +1554,20 @@ pub(crate) fn lossy_features(wb: &Workbook) -> Vec<String> {
     if !wb.cell_images.is_empty() {
         warns.push("嵌入式单元格图片（DISPIMG）在旧版 .xls 中不会被保留".into());
     }
-    if wb.sheets.iter().any(|s|s.filter.is_some()) {
-        warns.push("筛选条件不会写入旧版 .xls，隐藏的行仍保留".into());
+    if !crate::xls_autofilter::can_write(wb) {
+        warns.push("部分高级筛选条件（多于 2 项勾选、颜色/日期分组/动态筛选等）无法写入旧版 .xls，隐藏的行仍保留".into());
     }
     if wb.sheets.iter().any(|s|s.hyperlinks.iter().any(|(&(r,c),h)|crate::xls_hyperlink::encode(r,c,h).is_none())) {
         warns.push("部分超链接及其提示文本无法写入旧版 .xls".into());
     }
-    if has_cf {
-        warns.push("条件格式规则在旧版 .xls 中不会被保留".into());
+    if !crate::xls_cf::can_write(wb) {
+        warns.push("部分条件格式规则（色阶/数据条/图标集等）在旧版 .xls 中无法完整保存".into());
     }
     if !crate::xls_validation::can_write(wb) {
         warns.push("部分数据验证规则无法由原生 .xls 写入器完整保存".into());
     }
-    if has_tables {
-        warns.push("超级表（ListObject）将降级为普通单元格区域".into());
+    if !crate::xls_table::can_write(wb) {
+        warns.push("部分超级表（含计算列、结构化引用、表筛选或超限区域）无法完整写入旧版 .xls".into());
     }
     if has_sparks {
         warns.push("迷你图（Sparklines）在旧版 .xls 中不支持，将被丢弃".into());
@@ -1562,8 +1590,8 @@ pub(crate) fn lossy_features(wb: &Workbook) -> Vec<String> {
     if has_watermark {
         warns.push("页面水印在旧版 .xls 中不支持，将被丢弃".into());
     }
-    if has_print_names {
-        warns.push("打印区域与重复标题行/列在原生 .xls 写入器中不会被保留".into());
+    if !crate::xls_print_names::can_write(wb) {
+        warns.push("超出 .xls 行列范围（65536 行 / 256 列）的打印区域或重复标题行/列在原生 .xls 写入器中不会被保留".into());
     }
     if has_over_breaks {
         warns.push("超出 .xls 行列范围（65536 行 / 256 列）的手动分页符将被省略".into());
@@ -1730,11 +1758,20 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
 
     let note_drawings = notes::NoteDrawings::new(wb)?;
     let sst = XlsSst::from_workbook(wb, &mut tables)?;
+    let cf_writable = crate::xls_cf::can_write(wb);
+    let tables_writable = crate::xls_table::can_write(wb);
+    let mut next_table_id = 1u32;
     let parallel_indices: Vec<usize> = wb
         .sheets
         .iter()
         .enumerate()
-        .filter(|(_, s)| !s.has_formulas() && s.dv.is_empty())
+        .filter(|(_, s)| {
+            !s.has_formulas()
+                && s.dv.is_empty()
+                && s.filter.is_none()
+                && s.cf.blocks.is_empty()
+                && s.tables.is_empty()
+        })
         .map(|(i, _)| i)
         .collect();
     let parallel_cells: usize = parallel_indices.iter().map(|&i| wb.sheets[i].len()).sum();
@@ -1805,6 +1842,8 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
                         sst_ref,
                         note_drawings_ref,
                         wb.calc_manual,
+                        &[],
+                        &[],
                     );
                     *par_out[pos].lock().unwrap() = Some(res);
                 });
@@ -1844,6 +1883,9 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
                 &sst,
                 &note_drawings,
                 wb.calc_manual,
+                cf_writable,
+                tables_writable,
+                &mut next_table_id,
             )
             .with_context(|| {
                 format!(
@@ -1870,6 +1912,9 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
                 &sst,
                 &note_drawings,
                 wb.calc_manual,
+                cf_writable,
+                tables_writable,
+                &mut next_table_id,
             )
             .with_context(|| {
                 format!(
@@ -1963,6 +2008,12 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
         patch_at.push(g.len() + 4);
         rec(&mut g, BOUNDSHEET, &b);
     }
+    // Prepare built-in Print_Area / Print_Titles / _FilterDatabase NAME records BEFORE
+    // emitting SUPBOOK/EXTERNSHEET so their self-workbook extern entries are registered,
+    // and emit them AFTER user-defined and _xlfn.* NAMEs so 1-based PtgName indices stay intact.
+    let mut builtin_names = crate::xls_print_names::encode_builtin_print_names(wb, &mut externs);
+    builtin_names.extend(crate::xls_autofilter::encode_filter_database_names(wb, &mut externs));
+
     // 跨表引用要先有 SUPBOOK（本簿自引用）和 EXTERNSHEET 条目表
     if !externs.is_empty() {
         // 0 = 本簿自引用
@@ -2010,6 +2061,9 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
     for f in names.future.iter() {
         let body = crate::xls_formula::name_record(f, None, &crate::xls_formula::future_rgce(), true);
         rec(&mut g, NAME, &body);
+    }
+    for body in &builtin_names {
+        rec(&mut g, NAME, body);
     }
     note_drawings.write_globals(&mut g);
     sst.write_records(&mut g);

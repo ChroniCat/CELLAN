@@ -1,0 +1,1303 @@
+//! BIFF8 AutoFilter records:
+//! - Globals built-in `NAME (0x0018)` `_FilterDatabase` (`grbit = 0x0021`, `code = 0x0D`)
+//! - Sheet `FILTERMODE (0x009B)` (0 bytes, present iff filter has active criteria)
+//! - Sheet `AUTOFILTERINFO (0x009D)` (`cEntries: u16` = column count of filter range)
+//! - Sheet `AUTOFILTER (0x009E)` (`iEntry: u16`, `grbit: u16`, `doper1: [u8; 10]`, `doper2: [u8; 10]`, trailing `XLUnicodeStringNoCch` strings)
+//! - Sheet `AUTOFILTER12 (0x087E)` (Excel 2007+ extended AutoFilter: ALWAYS unmodeled)
+
+use std::collections::{BTreeSet, HashSet};
+
+use crate::model::{Sheet, Value, Workbook, format_number};
+use crate::sort_filter::{CmpOp, Criterion, Filter, TopFilter};
+use crate::xls_formula::{DecodedExternSheet, DecodedSupBook, Externs};
+use crate::xls_print_names::{
+    BIFF8_MAX_COL, BIFF8_MAX_ROW, BUILTIN_FILTER_DATABASE, BuiltinNameKind, encode_area3d_ptg,
+    encode_builtin_name_body, inspect_builtin_name_kind, parse_area3d_list,
+    parse_builtin_name_strict, verify_internal_ixti,
+};
+
+pub(crate) const FILTERMODE: u16 = 0x009B;
+pub(crate) const AUTOFILTERINFO: u16 = 0x009D;
+pub(crate) const AUTOFILTER: u16 = 0x009E;
+pub(crate) const AUTOFILTER12: u16 = 0x087E;
+
+const BOF: u16 = 0x0809;
+const EOF: u16 = 0x000A;
+
+const DOPER_UNUSED: u8 = 0x00;
+const DOPER_RK: u8 = 0x02;
+const DOPER_IEEE: u8 = 0x04;
+const DOPER_STR: u8 = 0x06;
+const DOPER_BOOLERR: u8 = 0x08;
+const DOPER_BLANK: u8 = 0x0C;
+const DOPER_NONBLANK: u8 = 0x0E;
+
+#[inline]
+fn u16le(b: &[u8], i: usize) -> Option<u16> {
+    Some(u16::from_le_bytes([*b.get(i)?, *b.get(i + 1)?]))
+}
+
+#[inline]
+fn u32le(b: &[u8], i: usize) -> Option<u32> {
+    Some(u32::from_le_bytes([
+        *b.get(i)?,
+        *b.get(i + 1)?,
+        *b.get(i + 2)?,
+        *b.get(i + 3)?,
+    ]))
+}
+
+#[inline]
+fn decode_rk(rk: u32) -> f64 {
+    let v = if (rk & 2) != 0 {
+        ((rk as i32) >> 2) as f64
+    } else {
+        f64::from_bits(((rk & 0xFFFF_FFFC) as u64) << 32)
+    };
+    if (rk & 1) != 0 { v / 100.0 } else { v }
+}
+
+fn biff_error_text(code: u8) -> Option<&'static str> {
+    Some(match code {
+        0x00 => "#NULL!",
+        0x07 => "#DIV/0!",
+        0x0F => "#VALUE!",
+        0x17 => "#REF!",
+        0x1D => "#NAME?",
+        0x24 => "#NUM!",
+        0x2A => "#N/A",
+        _ => return None,
+    })
+}
+
+fn biff_error_code(text: &str) -> Option<u8> {
+    Some(match text {
+        "#NULL!" => 0x00,
+        "#DIV/0!" => 0x07,
+        "#VALUE!" => 0x0F,
+        "#REF!" => 0x17,
+        "#NAME?" => 0x1D,
+        "#NUM!" => 0x24,
+        "#N/A" => 0x2A,
+        _ => return None,
+    })
+}
+
+fn sgn_to_op(sgn: u8) -> Option<CmpOp> {
+    Some(match sgn {
+        1 => CmpOp::Lt,
+        2 => CmpOp::Eq,
+        3 => CmpOp::Le,
+        4 => CmpOp::Gt,
+        5 => CmpOp::Ne,
+        6 => CmpOp::Ge,
+        _ => return None,
+    })
+}
+
+fn op_to_sgn(op: CmpOp) -> Option<u8> {
+    Some(match op {
+        CmpOp::Lt => 1,
+        CmpOp::Eq => 2,
+        CmpOp::Le => 3,
+        CmpOp::Gt => 4,
+        CmpOp::Ne => 5,
+        CmpOp::Ge => 6,
+        _ => return None,
+    })
+}
+
+#[inline]
+fn pattern_has_wildcard(s: &str) -> bool {
+    s.contains('*') || s.contains('?') || s.contains('~')
+}
+
+fn esc_wild(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '~' | '*' | '?') {
+            out.push('~');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn unesc_wild(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '~' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn trailing_unescaped_star(s: &str) -> bool {
+    if !s.ends_with('*') {
+        return false;
+    }
+    let tilde_run = s[..s.len() - 1]
+        .chars()
+        .rev()
+        .take_while(|&c| c == '~')
+        .count();
+    tilde_run % 2 == 0
+}
+
+fn normalize_wildcard_op(raw_op: CmpOp, val: String, is_str: bool) -> (CmpOp, String) {
+    if !is_str {
+        return (raw_op, val);
+    }
+    match raw_op {
+        CmpOp::Eq => {
+            let lead = val.starts_with('*');
+            let trail = trailing_unescaped_star(&val);
+            if lead && trail && val.len() >= 2 {
+                (CmpOp::Contains, unesc_wild(&val[1..val.len() - 1]))
+            } else if trail && !val.is_empty() {
+                (CmpOp::Begins, unesc_wild(&val[..val.len() - 1]))
+            } else if lead && !val.is_empty() {
+                (CmpOp::Ends, unesc_wild(&val[1..]))
+            } else {
+                (raw_op, val)
+            }
+        }
+        CmpOp::Ne => {
+            let lead = val.starts_with('*');
+            let trail = trailing_unescaped_star(&val);
+            if lead && trail && val.len() >= 2 {
+                (CmpOp::NotContains, unesc_wild(&val[1..val.len() - 1]))
+            } else {
+                (raw_op, val)
+            }
+        }
+        _ => (raw_op, val),
+    }
+}
+
+/// Returns `true` if `body` is a `_FilterDatabase (0x0D)` `NAME (0x0018)` record
+/// (regardless of whether its formula is modeled).
+pub(crate) fn is_any_filter_database_name(body: &[u8]) -> bool {
+    matches!(
+        inspect_builtin_name_kind(body),
+        Some((BuiltinNameKind::FilterDatabase, _, _))
+    )
+}
+
+/// Fast single-record predicate for `office_compat::preflight_biff`: returns `true` iff `body`
+/// is a cleanly modeled sheet-scoped `_FilterDatabase` `NAME (0x0018)` record.
+pub(crate) fn is_modeled_filter_database_name(body: &[u8]) -> bool {
+    let Some((kind, itab, rgce)) = parse_builtin_name_strict(body) else {
+        return false;
+    };
+    kind == BuiltinNameKind::FilterDatabase
+        && itab > 0
+        && parse_area3d_list(rgce).is_some_and(|a| a.len() == 1)
+}
+
+/// Decode a `_FilterDatabase` `NAME (0x0018)` record into `(ws_idx, (r1, c1, r2, c2))`.
+///
+/// - `None`: not a `_FilterDatabase` name.
+/// - `Some(Ok((ws_idx, range)))`: modeled internal sheet-scoped range.
+/// - `Some(Err(()))`: `_FilterDatabase` name with an unmodeled shape or invalid sheet reference.
+pub(crate) fn decode_filter_database_name(
+    body: &[u8],
+    extern_sheets: &[DecodedExternSheet],
+    supbooks: &[DecodedSupBook],
+    bof_order_ws_idx: &[Option<usize>],
+) -> Option<Result<(usize, (u32, u32, u32, u32)), ()>> {
+    if !is_any_filter_database_name(body) {
+        return None;
+    }
+    let Some((BuiltinNameKind::FilterDatabase, itab, rgce)) = parse_builtin_name_strict(body) else {
+        return Some(Err(()));
+    };
+    if itab == 0 {
+        return Some(Err(()));
+    }
+    let bof_idx = usize::from(itab - 1);
+    let Some(ws_idx) = bof_order_ws_idx.get(bof_idx).copied().flatten() else {
+        return Some(Err(()));
+    };
+    let Some(areas) = parse_area3d_list(rgce) else {
+        return Some(Err(()));
+    };
+    if areas.len() != 1 {
+        return Some(Err(()));
+    }
+    let (ixti, r1, c1, r2, c2) = areas[0];
+    if !verify_internal_ixti(ixti, bof_idx, extern_sheets, supbooks) {
+        return Some(Err(()));
+    }
+    Some(Ok((ws_idx, (r1, c1, r2, c2))))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum DecodedOper {
+    Unused,
+    Blank,
+    NonBlank,
+    Cmp {
+        op: CmpOp,
+        val: String,
+        is_str: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ParsedAutoFilterRec {
+    i_entry: u16,
+    is_or: bool,
+    top_filter: Option<TopFilter>,
+    oper1: DecodedOper,
+    oper2: DecodedOper,
+}
+
+fn decode_trailing_str(body: &[u8], pos: &mut usize, cch: usize) -> Option<String> {
+    if cch == 0 {
+        return Some(String::new());
+    }
+    let flags = *body.get(*pos)?;
+    if (flags & !1) != 0 {
+        return None;
+    }
+    *pos += 1;
+    let wide = (flags & 1) != 0;
+    if wide {
+        let byte_len = cch.checked_mul(2)?;
+        let slice = body.get(*pos..*pos + byte_len)?;
+        *pos += byte_len;
+        let units: Vec<u16> = slice
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        Some(String::from_utf16_lossy(&units))
+    } else {
+        let slice = body.get(*pos..*pos + cch)?;
+        *pos += cch;
+        Some(slice.iter().map(|&b| b as char).collect())
+    }
+}
+
+fn decode_doper(doper: &[u8], body: &[u8], str_pos: &mut usize) -> Option<DecodedOper> {
+    if doper.len() != 10 {
+        return None;
+    }
+    let vt = doper[0];
+    let sgn = doper[1];
+    match vt {
+        DOPER_UNUSED => Some(DecodedOper::Unused),
+        DOPER_RK => {
+            let op = sgn_to_op(sgn)?;
+            let rk = u32le(doper, 2)?;
+            let v = decode_rk(rk);
+            if !v.is_finite() {
+                return None;
+            }
+            Some(DecodedOper::Cmp {
+                op,
+                val: format_number(v),
+                is_str: false,
+            })
+        }
+        DOPER_IEEE => {
+            let op = sgn_to_op(sgn)?;
+            let bytes: [u8; 8] = doper[2..10].try_into().ok()?;
+            let v = f64::from_le_bytes(bytes);
+            if !v.is_finite() {
+                return None;
+            }
+            Some(DecodedOper::Cmp {
+                op,
+                val: format_number(v),
+                is_str: false,
+            })
+        }
+        DOPER_STR => {
+            let op = sgn_to_op(sgn)?;
+            let cch = usize::from(doper[6]);
+            let s = decode_trailing_str(body, str_pos, cch)?;
+            Some(DecodedOper::Cmp {
+                op,
+                val: s,
+                is_str: true,
+            })
+        }
+        DOPER_BOOLERR => {
+            let op = sgn_to_op(sgn)?;
+            let val_byte = doper[2];
+            let f_err = doper[3];
+            let text = match f_err {
+                0 => match val_byte {
+                    0 => "FALSE".to_owned(),
+                    1 => "TRUE".to_owned(),
+                    _ => return None,
+                },
+                1 => biff_error_text(val_byte)?.to_owned(),
+                _ => return None,
+            };
+            Some(DecodedOper::Cmp {
+                op,
+                val: text,
+                is_str: false,
+            })
+        }
+        DOPER_BLANK => {
+            if sgn != 0 && sgn != 2 {
+                return None;
+            }
+            Some(DecodedOper::Blank)
+        }
+        DOPER_NONBLANK => {
+            if sgn != 0 && sgn != 5 {
+                return None;
+            }
+            Some(DecodedOper::NonBlank)
+        }
+        _ => None,
+    }
+}
+
+fn parse_autofilter_record(body: &[u8]) -> Option<ParsedAutoFilterRec> {
+    if body.len() < 24 {
+        return None;
+    }
+    let i_entry = u16le(body, 0)?;
+    let grbit = u16le(body, 2)?;
+    let w_join = grbit & 0x0003;
+    if w_join > 1 {
+        return None;
+    }
+    let is_or = w_join == 1;
+    let f_top_n = (grbit & 0x0010) != 0;
+    let f_top = (grbit & 0x0020) != 0;
+    let f_percent = (grbit & 0x0040) != 0;
+    let w_top_n = (grbit >> 7) & 0x01FF;
+
+    let mut str_pos = 24usize;
+    let oper1 = decode_doper(&body[4..14], body, &mut str_pos)?;
+    let oper2 = decode_doper(&body[14..24], body, &mut str_pos)?;
+    if str_pos != body.len() {
+        return None;
+    }
+
+    let top_filter = if f_top_n {
+        if w_top_n == 0 || w_top_n > 500 || (f_percent && w_top_n > 100) {
+            return None;
+        }
+        Some(TopFilter {
+            top: f_top,
+            count: u32::from(w_top_n),
+            percent: f_percent,
+        })
+    } else {
+        None
+    };
+
+    Some(ParsedAutoFilterRec {
+        i_entry,
+        is_or,
+        top_filter,
+        oper1,
+        oper2,
+    })
+}
+
+/// Fast single-record predicate for `office_compat::preflight_biff`.
+///
+/// - `FILTERMODE (0x009B)`: modeled iff body is empty (0 bytes).
+/// - `AUTOFILTERINFO (0x009D)`: modeled iff body is 2 bytes with `cEntries > 0`.
+/// - `AUTOFILTER (0x009E)`: modeled iff binary structure and operators decode cleanly.
+/// - `AUTOFILTER12 (0x087E)`: ALWAYS `false` (unmodeled Excel 2007+ extended AutoFilter).
+pub(crate) fn is_modeled_filter_record(tag: u16, body: &[u8]) -> bool {
+    match tag {
+        FILTERMODE => body.is_empty(),
+        AUTOFILTERINFO => body.len() == 2 && u16le(body, 0).is_some_and(|n| n > 0),
+        AUTOFILTER => parse_autofilter_record(body).is_some(),
+        AUTOFILTER12 => false,
+        _ => false,
+    }
+}
+
+fn oper_to_parts(oper: DecodedOper) -> Option<(CmpOp, String, Option<String>)> {
+    match oper {
+        DecodedOper::Unused => None,
+        DecodedOper::Blank => Some((CmpOp::Eq, String::new(), Some(String::new()))),
+        DecodedOper::NonBlank => Some((CmpOp::Ne, String::new(), None)),
+        DecodedOper::Cmp { op, val, is_str } => {
+            if op == CmpOp::Eq && !(is_str && pattern_has_wildcard(&val)) {
+                Some((CmpOp::Eq, val.clone(), Some(val)))
+            } else {
+                let (norm_op, norm_val) = normalize_wildcard_op(op, val, is_str);
+                Some((norm_op, norm_val, None))
+            }
+        }
+    }
+}
+
+fn apply_parsed_record(filter: &mut Filter, abs_col: u32, rec: ParsedAutoFilterRec) -> bool {
+    if let Some(tf) = rec.top_filter {
+        if filter.top_filters.contains_key(&abs_col)
+            || filter.allows.contains_key(&abs_col)
+            || filter.criteria.contains_key(&abs_col)
+        {
+            return false;
+        }
+        filter.top_filters.insert(abs_col, tf);
+        return true;
+    }
+
+    let p1 = oper_to_parts(rec.oper1);
+    let p2 = oper_to_parts(rec.oper2);
+    match (p1, p2) {
+        (None, None) => true, // Empty/inactive column record
+        (Some(a), None) | (None, Some(a)) => {
+            if filter.top_filters.contains_key(&abs_col)
+                || filter.allows.contains_key(&abs_col)
+                || filter.criteria.contains_key(&abs_col)
+            {
+                return false;
+            }
+            let (op, val, simple_eq) = a;
+            if let Some(exact) = simple_eq {
+                filter
+                    .allows
+                    .insert(abs_col, HashSet::from([exact]));
+            } else {
+                filter.criteria.insert(abs_col, Criterion::new(op, val));
+            }
+            true
+        }
+        (Some(a), Some(b)) => {
+            if filter.top_filters.contains_key(&abs_col)
+                || filter.allows.contains_key(&abs_col)
+                || filter.criteria.contains_key(&abs_col)
+            {
+                return false;
+            }
+            let (op1, val1, simple1) = a;
+            let (op2, val2, simple2) = b;
+            // Two exact equality / blank values joined by OR -> checkbox `allows` set!
+            if rec.is_or
+                && let (Some(v1), Some(v2)) = (simple1, simple2)
+            {
+                let mut set = HashSet::with_capacity(2);
+                set.insert(v1);
+                set.insert(v2);
+                filter.allows.insert(abs_col, set);
+                return true;
+            }
+            // Standard AND Ge+Le / Le+Ge -> Between (matching OOXML merges.rs)
+            let is_and = !rec.is_or;
+            if is_and && op1 == CmpOp::Ge && op2 == CmpOp::Le {
+                filter.criteria.insert(abs_col, Criterion::between(val1, val2));
+            } else if is_and && op1 == CmpOp::Le && op2 == CmpOp::Ge {
+                filter.criteria.insert(abs_col, Criterion::between(val2, val1));
+            } else {
+                filter
+                    .criteria
+                    .insert(abs_col, Criterion::compound(op1, val1, is_and, op2, val2));
+            }
+            true
+        }
+    }
+}
+
+/// Decode all AutoFilter records (`FILTERMODE`, `AUTOFILTERINFO`, `AUTOFILTER`, `AUTOFILTER12`)
+/// from a single worksheet BIFF8 substream (`sheet_stream` starting at sheet `BOF` through `EOF`).
+///
+/// Returns `(Option<Filter>, all_modeled)`:
+/// - `all_modeled == false` whenever `AUTOFILTER12`, malformed records, mismatched column counts,
+///   or an orphaned `_FilterDatabase` (e.g. Advanced Filter without `AUTOFILTERINFO`) is seen.
+pub(crate) fn decode_sheet_autofilter(
+    sheet_stream: &[u8],
+    filter_db_range: Option<(u32, u32, u32, u32)>,
+) -> (Option<Filter>, bool) {
+    let mut pos = 0usize;
+    let mut bof_depth = 0u32;
+    let mut saw_filter_mode = false;
+    let mut af_info_cols: Option<u16> = None;
+    let mut parsed_recs: Vec<ParsedAutoFilterRec> = Vec::new();
+    let mut all_modeled = true;
+
+    while pos + 4 <= sheet_stream.len() {
+        let tag = u16::from_le_bytes([sheet_stream[pos], sheet_stream[pos + 1]]);
+        let len = usize::from(u16::from_le_bytes([
+            sheet_stream[pos + 2],
+            sheet_stream[pos + 3],
+        ]));
+        let body_start = pos + 4;
+        let Some(body_end) = body_start.checked_add(len) else {
+            break;
+        };
+        let Some(body) = sheet_stream.get(body_start..body_end) else {
+            break;
+        };
+        pos = body_end;
+
+        if tag == BOF {
+            bof_depth += 1;
+            continue;
+        }
+        if tag == EOF {
+            if bof_depth <= 1 {
+                break;
+            }
+            bof_depth -= 1;
+            continue;
+        }
+        if bof_depth != 1 {
+            continue;
+        }
+
+        match tag {
+            FILTERMODE => {
+                saw_filter_mode = true;
+                if !body.is_empty() {
+                    all_modeled = false;
+                }
+            }
+            AUTOFILTERINFO => {
+                if body.len() == 2 {
+                    let c_entries = u16::from_le_bytes([body[0], body[1]]);
+                    if c_entries == 0 || af_info_cols.replace(c_entries).is_some() {
+                        all_modeled = false;
+                    }
+                } else {
+                    all_modeled = false;
+                }
+            }
+            AUTOFILTER => {
+                if let Some(rec) = parse_autofilter_record(body) {
+                    parsed_recs.push(rec);
+                } else {
+                    all_modeled = false;
+                }
+            }
+            AUTOFILTER12 => {
+                all_modeled = false;
+            }
+            _ => {}
+        }
+    }
+
+    let saw_any_sheet_rec = saw_filter_mode || af_info_cols.is_some() || !parsed_recs.is_empty();
+    let Some((r1, c1, r2, c2)) = filter_db_range else {
+        // Sheet had AutoFilter records without a valid `_FilterDatabase` name!
+        if saw_any_sheet_rec {
+            return (None, false);
+        }
+        return (None, all_modeled);
+    };
+
+    if !saw_any_sheet_rec {
+        // `_FilterDatabase` without `AUTOFILTERINFO` (e.g. Advanced Filter): don't silently drop.
+        return (None, false);
+    }
+
+    let width = c2.saturating_sub(c1).saturating_add(1);
+    match af_info_cols {
+        Some(c_entries) if u32::from(c_entries) == width => {}
+        _ => all_modeled = false,
+    }
+
+    let mut filter = Filter::new(r1, c1, r2, c2);
+    for rec in parsed_recs {
+        let col_offset = u32::from(rec.i_entry);
+        let Some(abs_col) = c1.checked_add(col_offset) else {
+            all_modeled = false;
+            continue;
+        };
+        if abs_col > c2 || !apply_parsed_record(&mut filter, abs_col, rec) {
+            all_modeled = false;
+        }
+    }
+
+    (Some(filter), all_modeled)
+}
+
+fn encoded_custom_len_ok(op: CmpOp, val: &str) -> bool {
+    match op {
+        CmpOp::Contains | CmpOp::NotContains => {
+            let pat = format!("*{}*", esc_wild(val));
+            pat.encode_utf16().count() <= 255
+        }
+        CmpOp::Begins => {
+            let pat = format!("{}*", esc_wild(val));
+            pat.encode_utf16().count() <= 255
+        }
+        CmpOp::Ends => {
+            let pat = format!("*{}", esc_wild(val));
+            pat.encode_utf16().count() <= 255
+        }
+        CmpOp::Between => false, // Handled at Criterion level
+        CmpOp::Eq | CmpOp::Ne | CmpOp::Gt | CmpOp::Ge | CmpOp::Lt | CmpOp::Le => {
+            if let Ok(n) = val.trim().parse::<f64>()
+                && n.is_finite()
+                && !matches!(op, CmpOp::Eq | CmpOp::Ne)
+            {
+                return true;
+            }
+            val.encode_utf16().count() <= 255
+        }
+    }
+}
+
+/// True iff this sheet's AutoFilter (if any) can be represented losslessly in BIFF8.
+pub(crate) fn can_write_sheet(sheet: &Sheet) -> bool {
+    let Some(f) = &sheet.filter else {
+        return true;
+    };
+    let (r1, c1, r2, c2) = f.range;
+    if r1 > r2 || c1 > c2 || r2 > BIFF8_MAX_ROW || c2 > BIFF8_MAX_COL {
+        return false;
+    }
+    if !f.date_groups.is_empty()
+        || !f.color_filters.is_empty()
+        || !f.multi_color_filters.is_empty()
+        || !f.dynamic_filters.is_empty()
+    {
+        return false;
+    }
+
+    let mut seen_cols: HashSet<u32> = HashSet::new();
+
+    for (&col, set) in f.allows.iter() {
+        if col < c1 || col > c2 || !seen_cols.insert(col) {
+            return false;
+        }
+        if set.is_empty() || set.len() > 2 {
+            return false;
+        }
+        for v in set {
+            if !v.is_empty() && (pattern_has_wildcard(v) || v.encode_utf16().count() > 255) {
+                return false;
+            }
+        }
+    }
+
+    for (&col, crit) in &f.criteria {
+        if col < c1 || col > c2 || !seen_cols.insert(col) {
+            return false;
+        }
+        if crit.op == CmpOp::Between {
+            if crit.second.is_some() {
+                return false;
+            }
+            let Some(hi) = crit.val2.as_deref() else {
+                return false;
+            };
+            if !encoded_custom_len_ok(CmpOp::Ge, &crit.val)
+                || !encoded_custom_len_ok(CmpOp::Le, hi)
+            {
+                return false;
+            }
+        } else {
+            if !encoded_custom_len_ok(crit.op, &crit.val) {
+                return false;
+            }
+            if let Some((_, op2, val2)) = &crit.second {
+                if *op2 == CmpOp::Between || !encoded_custom_len_ok(*op2, val2) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    for (&col, tf) in &f.top_filters {
+        if col < c1 || col > c2 || !seen_cols.insert(col) {
+            return false;
+        }
+        if tf.count == 0 || tf.count > 500 || (tf.percent && tf.count > 100) {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// True iff every worksheet's AutoFilter in `wb` can be written losslessly to BIFF8.
+pub(crate) fn can_write(wb: &Workbook) -> bool {
+    wb.sheets.iter().all(can_write_sheet)
+}
+
+/// Emit built-in `_FilterDatabase (0x0D)` `NAME (0x0018)` record bodies for every sheet with
+/// a BIFF8-compatible `sheet.filter`. Registers required self-workbook entries into `externs`.
+///
+/// IMPORTANT: Caller MUST emit these built-in `NAME` records AFTER user-defined and `_xlfn.*`
+/// `NAME` records so 1-based `PtgName` indices in formulas stay unchanged.
+pub(crate) fn encode_filter_database_names(wb: &Workbook, externs: &mut Externs) -> Vec<Vec<u8>> {
+    let mut records = Vec::new();
+    for (si, sheet) in wb.sheets.iter().enumerate() {
+        let Some(f) = &sheet.filter else {
+            continue;
+        };
+        let (r1, c1, r2, c2) = f.range;
+        if r1 > r2 || c1 > c2 || r2 > BIFF8_MAX_ROW || c2 > BIFF8_MAX_COL {
+            continue;
+        }
+        let ixti = externs.add(0, si as u16, si as u16);
+        let rgce = encode_area3d_ptg(ixti, r1 as u16, r2 as u16, c1 as u16, c2 as u16);
+        records.push(encode_builtin_name_body(
+            0x0021, // fHidden | fBuiltin
+            (si + 1) as u16,
+            BUILTIN_FILTER_DATABASE,
+            &rgce,
+        ));
+    }
+    records
+}
+
+fn encode_unicode_no_cch(s: &str, out: &mut Vec<u8>) -> u8 {
+    let units: Vec<u16> = s.encode_utf16().take(255).collect();
+    if units.is_empty() {
+        return 0;
+    }
+    let wide = units.iter().any(|&u| u > 0xFF);
+    if wide {
+        out.push(1);
+        for u in &units {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+    } else {
+        out.push(0);
+        for &u in &units {
+            out.push(u as u8);
+        }
+    }
+    units.len() as u8
+}
+
+#[derive(Clone, Copy, Default)]
+struct ColValueHints {
+    has_num: bool,
+    has_text: bool,
+    has_bool: bool,
+    has_err: bool,
+}
+
+fn inspect_col_hints(sheet: &Sheet, r1: u32, r2: u32, col: u32) -> ColValueHints {
+    let mut h = ColValueHints::default();
+    if r1 >= r2 {
+        return h;
+    }
+    for (_, cell) in sheet.iter_rect_views((r1 + 1, col, r2, col)) {
+        match cell.value().as_ref() {
+            Value::Number(_) => h.has_num = true,
+            Value::Text(_) => h.has_text = true,
+            Value::Bool(_) => h.has_bool = true,
+            Value::Error(_) => h.has_err = true,
+            Value::Empty => {}
+        }
+    }
+    h
+}
+
+fn compute_top_threshold(sheet: &Sheet, r1: u32, r2: u32, col: u32, tf: TopFilter) -> Option<f64> {
+    if r1 >= r2 {
+        return None;
+    }
+    let mut vals: Vec<f64> = Vec::new();
+    for (_, cell) in sheet.iter_rect_views((r1 + 1, col, r2, col)) {
+        if let Value::Number(n) = cell.value().as_ref()
+            && n.is_finite()
+        {
+            vals.push(*n);
+        }
+    }
+    if vals.is_empty() {
+        return None;
+    }
+    let k = if tf.percent {
+        ((vals.len() as f64) * (tf.count.max(1) as f64) / 100.0)
+            .ceil()
+            .max(1.0) as usize
+    } else {
+        (tf.count as usize).max(1)
+    }
+    .min(vals.len());
+    let idx = if tf.top { vals.len() - k } else { k - 1 };
+    let (_, &mut thr, _) = vals.select_nth_unstable_by(idx, |a, b| a.total_cmp(b));
+    Some(thr)
+}
+
+/// Encode a single condition into a 10-byte `AFDOper` + optional trailing `XLUnicodeStringNoCch`.
+/// Returns `(doper, is_simple_eq)`.
+fn encode_single_oper(
+    op: CmpOp,
+    val: &str,
+    hints: ColValueHints,
+    str_buf: &mut Vec<u8>,
+) -> ([u8; 10], bool) {
+    let mut doper = [0u8; 10];
+    match op {
+        CmpOp::Contains => {
+            let pat = format!("*{}*", esc_wild(val));
+            doper[0] = DOPER_STR;
+            doper[1] = 2; // Eq
+            doper[6] = encode_unicode_no_cch(&pat, str_buf);
+            return (doper, false);
+        }
+        CmpOp::NotContains => {
+            let pat = format!("*{}*", esc_wild(val));
+            doper[0] = DOPER_STR;
+            doper[1] = 5; // Ne
+            doper[6] = encode_unicode_no_cch(&pat, str_buf);
+            return (doper, false);
+        }
+        CmpOp::Begins => {
+            let pat = format!("{}*", esc_wild(val));
+            doper[0] = DOPER_STR;
+            doper[1] = 2; // Eq
+            doper[6] = encode_unicode_no_cch(&pat, str_buf);
+            return (doper, false);
+        }
+        CmpOp::Ends => {
+            let pat = format!("*{}", esc_wild(val));
+            doper[0] = DOPER_STR;
+            doper[1] = 2; // Eq
+            doper[6] = encode_unicode_no_cch(&pat, str_buf);
+            return (doper, false);
+        }
+        CmpOp::Eq if val.is_empty() => {
+            doper[0] = DOPER_BLANK;
+            doper[1] = 0;
+            return (doper, false);
+        }
+        CmpOp::Ne if val.is_empty() => {
+            doper[0] = DOPER_NONBLANK;
+            doper[1] = 0;
+            return (doper, false);
+        }
+        _ => {}
+    }
+
+    let sgn = op_to_sgn(op).unwrap_or(2);
+    let is_eq = op == CmpOp::Eq;
+
+    // Ordering operators (Gt/Ge/Lt/Le) always prefer IEEE f64 when parseable.
+    if matches!(op, CmpOp::Gt | CmpOp::Ge | CmpOp::Lt | CmpOp::Le)
+        && let Ok(n) = val.trim().parse::<f64>()
+        && n.is_finite()
+    {
+        doper[0] = DOPER_IEEE;
+        doper[1] = sgn;
+        doper[2..10].copy_from_slice(&n.to_le_bytes());
+        return (doper, false);
+    }
+
+    // Exact Eq/Ne on Bool / Error when the column holds them (not text).
+    if matches!(op, CmpOp::Eq | CmpOp::Ne) && !pattern_has_wildcard(val) {
+        if hints.has_bool && !hints.has_text && (val == "TRUE" || val == "FALSE") {
+            doper[0] = DOPER_BOOLERR;
+            doper[1] = sgn;
+            doper[2] = u8::from(val == "TRUE");
+            doper[3] = 0;
+            return (doper, is_eq);
+        }
+        if hints.has_err
+            && !hints.has_text
+            && let Some(code) = biff_error_code(val)
+        {
+            doper[0] = DOPER_BOOLERR;
+            doper[1] = sgn;
+            doper[2] = code;
+            doper[3] = 1;
+            return (doper, is_eq);
+        }
+        // Canonical finite number when column has numbers (or no text) and string has no leading zeros
+        if let Ok(n) = val.parse::<f64>()
+            && n.is_finite()
+            && format_number(n) == val
+            && (hints.has_num || !hints.has_text)
+        {
+            doper[0] = DOPER_IEEE;
+            doper[1] = sgn;
+            doper[2..10].copy_from_slice(&n.to_le_bytes());
+            return (doper, is_eq);
+        }
+    }
+
+    doper[0] = DOPER_STR;
+    doper[1] = sgn;
+    doper[6] = encode_unicode_no_cch(val, str_buf);
+    let simple = is_eq && !pattern_has_wildcard(val);
+    (doper, simple)
+}
+
+/// Emit worksheet AutoFilter records (`FILTERMODE`, `AUTOFILTERINFO`, and `AUTOFILTER*`)
+/// into `emit(record_id, body)`.
+///
+/// Placement in worksheet stream: after page setup (`SETUP`) and before `DIMENSIONS`.
+pub(crate) fn encode_sheet_autofilter(
+    sheet: &Sheet,
+    emit: &mut dyn FnMut(u16, &[u8]),
+) {
+    let Some(f) = &sheet.filter else {
+        return;
+    };
+    let (r1, c1, r2, c2) = f.range;
+    if r1 > r2 || c1 > c2 || r2 > BIFF8_MAX_ROW || c2 > BIFF8_MAX_COL {
+        return;
+    }
+
+    let mut active_cols: BTreeSet<u32> = BTreeSet::new();
+    for (&col, set) in f.allows.iter() {
+        if col >= c1 && col <= c2 && !set.is_empty() && set.len() <= 2 {
+            active_cols.insert(col);
+        }
+    }
+    for &col in f.criteria.keys() {
+        if col >= c1 && col <= c2 {
+            active_cols.insert(col);
+        }
+    }
+    for (&col, tf) in &f.top_filters {
+        if col >= c1 && col <= c2 && tf.count >= 1 && tf.count <= 500 {
+            active_cols.insert(col);
+        }
+    }
+
+    if !active_cols.is_empty() {
+        emit(FILTERMODE, &[]);
+    }
+    let c_entries = (c2 - c1 + 1) as u16;
+    emit(AUTOFILTERINFO, &c_entries.to_le_bytes());
+
+    for col in active_cols {
+        let i_entry = (col - c1) as u16;
+        let mut body = Vec::with_capacity(48);
+        body.extend_from_slice(&i_entry.to_le_bytes());
+
+        if let Some(&tf) = f.top_filters.get(&col) {
+            let count = tf.count.clamp(1, if tf.percent { 100 } else { 500 }) as u16;
+            let mut grbit = 0x0010u16 | (count << 7);
+            if tf.top {
+                grbit |= 0x0020;
+            }
+            if tf.percent {
+                grbit |= 0x0040;
+            }
+            let mut doper1 = [0u8; 10];
+            if let Some(thr) = compute_top_threshold(sheet, r1, r2, col, tf) {
+                doper1[0] = DOPER_IEEE;
+                doper1[1] = if tf.top { 6 } else { 3 }; // >= for Top, <= for Bottom
+                doper1[2..10].copy_from_slice(&thr.to_le_bytes());
+            }
+            let doper2 = [0u8; 10];
+            body.extend_from_slice(&grbit.to_le_bytes());
+            body.extend_from_slice(&doper1);
+            body.extend_from_slice(&doper2);
+            emit(AUTOFILTER, &body);
+            continue;
+        }
+
+        let hints = inspect_col_hints(sheet, r1, r2, col);
+        let mut str_buf = Vec::new();
+        let mut grbit = 0u16;
+        let doper1;
+        let doper2;
+
+        if let Some(crit) = f.criteria.get(&col) {
+            if crit.op == CmpOp::Between {
+                let hi = crit.val2.as_deref().unwrap_or("");
+                let (d1, _) = encode_single_oper(CmpOp::Ge, &crit.val, hints, &mut str_buf);
+                let (d2, _) = encode_single_oper(CmpOp::Le, hi, hints, &mut str_buf);
+                doper1 = d1;
+                doper2 = d2;
+                // wJoin = 0 (AND)
+            } else {
+                let (d1, s1) = encode_single_oper(crit.op, &crit.val, hints, &mut str_buf);
+                doper1 = d1;
+                if s1 {
+                    grbit |= 0x0004;
+                }
+                if let Some((is_and, op2, val2)) = &crit.second {
+                    let (d2, s2) = encode_single_oper(*op2, val2, hints, &mut str_buf);
+                    doper2 = d2;
+                    if !*is_and {
+                        grbit |= 0x0001; // OR
+                    }
+                    if s2 {
+                        grbit |= 0x0008;
+                    }
+                } else {
+                    doper2 = [0u8; 10];
+                }
+            }
+        } else if let Some(set) = f.allows.get(&col) {
+            let mut vals: Vec<&String> = set.iter().collect();
+            vals.sort();
+            match vals.as_slice() {
+                [v1] => {
+                    let (d1, s1) = encode_single_oper(CmpOp::Eq, v1, hints, &mut str_buf);
+                    doper1 = d1;
+                    doper2 = [0u8; 10];
+                    if s1 {
+                        grbit |= 0x0004;
+                    }
+                }
+                [v1, v2] => {
+                    let (d1, s1) = encode_single_oper(CmpOp::Eq, v1, hints, &mut str_buf);
+                    let (d2, s2) = encode_single_oper(CmpOp::Eq, v2, hints, &mut str_buf);
+                    doper1 = d1;
+                    doper2 = d2;
+                    grbit |= 0x0001; // OR
+                    if s1 {
+                        grbit |= 0x0004;
+                    }
+                    if s2 {
+                        grbit |= 0x0008;
+                    }
+                }
+                _ => continue,
+            }
+        } else {
+            continue;
+        }
+
+        body.extend_from_slice(&grbit.to_le_bytes());
+        body.extend_from_slice(&doper1);
+        body.extend_from_slice(&doper2);
+        body.extend_from_slice(&str_buf);
+        emit(AUTOFILTER, &body);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Cell, Workbook};
+    use crate::sort_filter::{ColorFilter, DateGroupItem, DynamicFilter};
+
+    fn txt(s: &str) -> Cell {
+        Cell {
+            value: Value::Text(s.into()),
+            formula: None,
+        }
+    }
+
+    fn num(n: f64) -> Cell {
+        Cell {
+            value: Value::Number(n),
+            formula: None,
+        }
+    }
+
+    fn wrap_sheet_records(recs: &[(u16, Vec<u8>)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        // Minimal BOF (0x0809, 16B)
+        out.extend_from_slice(&BOF.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(&[0x00, 0x06, 0x10, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        for (tag, body) in recs {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            out.extend_from_slice(body);
+        }
+        out.extend_from_slice(&EOF.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn roundtrip_allows_criteria_between_wildcards_blanks_and_top10() {
+        let mut wb = Workbook::new_blank();
+        let sh = &mut wb.sheets[0];
+        sh.set(0, 0, txt("状态"));
+        sh.set(0, 1, txt("金额"));
+        sh.set(0, 2, txt("备注"));
+        sh.set(0, 3, txt("区间"));
+        sh.set(0, 4, txt("排名"));
+        sh.set(0, 5, txt("空白测试"));
+        for r in 1..=5u32 {
+            sh.set(r, 1, num((r * 100) as f64));
+            sh.set(r, 4, num((r * 10) as f64));
+        }
+
+        let mut f = Filter::new(0, 0, 5, 5);
+        f.allows.insert(
+            0,
+            HashSet::from(["未对账".to_owned(), "异常".to_owned()]),
+        );
+        f.criteria.insert(1, Criterion::new(CmpOp::Ge, "200"));
+        f.criteria.insert(2, Criterion::new(CmpOp::Contains, "发票"));
+        f.criteria.insert(3, Criterion::between("10", "50"));
+        f.top_filters.insert(
+            4,
+            TopFilter {
+                top: true,
+                count: 3,
+                percent: false,
+            },
+        );
+        f.allows.insert(5, HashSet::from([String::new()])); // blanks only
+        sh.filter = Some(f.clone());
+
+        assert!(can_write(&wb));
+
+        let mut externs = Externs::default();
+        let name_recs = encode_filter_database_names(&wb, &mut externs);
+        assert_eq!(name_recs.len(), 1);
+        assert!(is_modeled_filter_database_name(&name_recs[0]));
+
+        let supbooks = vec![DecodedSupBook::SelfBook];
+        let decoded_externs: Vec<DecodedExternSheet> = externs
+            .entries
+            .iter()
+            .map(|&(supbook, f, l)| DecodedExternSheet {
+                supbook,
+                first_sheet: f as i16,
+                last_sheet: l as i16,
+            })
+            .collect();
+        let (ws_idx, range) =
+            decode_filter_database_name(&name_recs[0], &decoded_externs, &supbooks, &[Some(0)])
+                .unwrap()
+                .unwrap();
+        assert_eq!(ws_idx, 0);
+        assert_eq!(range, (0, 0, 5, 5));
+
+        let mut emitted = Vec::new();
+        encode_sheet_autofilter(&wb.sheets[0], &mut |tag, body| {
+            assert!(is_modeled_filter_record(tag, body), "record 0x{tag:04X} must be modeled");
+            emitted.push((tag, body.to_vec()));
+        });
+        assert_eq!(emitted[0].0, FILTERMODE);
+        assert_eq!(emitted[1].0, AUTOFILTERINFO);
+        assert_eq!(emitted.len(), 2 + 6);
+
+        let stream = wrap_sheet_records(&emitted);
+        let (decoded, all_modeled) = decode_sheet_autofilter(&stream, Some(range));
+        assert!(all_modeled);
+        let decoded = decoded.expect("filter should decode");
+        assert_eq!(decoded.range, f.range);
+        assert_eq!(decoded.allows.get(&0), f.allows.get(&0));
+        assert_eq!(decoded.allows.get(&5), f.allows.get(&5));
+        assert_eq!(decoded.criteria.get(&1), f.criteria.get(&1));
+        assert_eq!(decoded.criteria.get(&2), f.criteria.get(&2));
+        assert_eq!(decoded.criteria.get(&3), f.criteria.get(&3));
+        assert_eq!(decoded.top_filters.get(&4), f.top_filters.get(&4));
+    }
+
+    #[test]
+    fn decodes_wps_recon_attendance_exact_36b_autofilter_bytes() {
+        // Exact 36-byte AUTOFILTER record verified on wps_recon_attendance.xls @34756:
+        // iEntry=6, grbit=0x000D (wJoin=1 OR, fSimple1=1, fSimple2=1),
+        // doper1=(vt=6 Str, op=2 '=', cch=3), doper2=(vt=6 Str, op=2 '=', cch=2),
+        // str1 = flags=1 + UTF-16LE "未对账", str2 = flags=1 + UTF-16LE "异常"
+        let mut af = Vec::new();
+        af.extend_from_slice(&6u16.to_le_bytes());
+        af.extend_from_slice(&0x000Du16.to_le_bytes());
+        af.extend_from_slice(&[6, 2, 0, 0, 0, 0, 3, 0, 0, 0]);
+        af.extend_from_slice(&[6, 2, 0, 0, 0, 0, 2, 0, 0, 0]);
+        af.push(1);
+        for u in "未对账".encode_utf16() {
+            af.extend_from_slice(&u.to_le_bytes());
+        }
+        af.push(1);
+        for u in "异常".encode_utf16() {
+            af.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(af.len(), 36);
+        assert!(is_modeled_filter_record(AUTOFILTER, &af));
+
+        let stream = wrap_sheet_records(&[
+            (FILTERMODE, vec![]),
+            (AUTOFILTERINFO, 8u16.to_le_bytes().to_vec()),
+            (AUTOFILTER, af),
+        ]);
+        let (decoded, all_modeled) = decode_sheet_autofilter(&stream, Some((3, 0, 21, 7)));
+        assert!(all_modeled);
+        let decoded = decoded.unwrap();
+        assert_eq!(decoded.range, (3, 0, 21, 7));
+        assert_eq!(
+            decoded.allows.get(&6),
+            Some(&HashSet::from(["未对账".to_owned(), "异常".to_owned()]))
+        );
+    }
+
+    #[test]
+    fn unmodeled_ooxml_and_autofilter12_are_honestly_flagged() {
+        assert!(!is_modeled_filter_record(AUTOFILTER12, &[0x7E, 0x08, 0, 0]));
+
+        // >2 allows values -> cannot write losslessly
+        let mut wb = Workbook::new_blank();
+        let mut f = Filter::new(0, 0, 5, 2);
+        f.allows.insert(
+            0,
+            HashSet::from(["A".into(), "B".into(), "C".into()]),
+        );
+        wb.sheets[0].filter = Some(f);
+        assert!(!can_write(&wb));
+
+        // Color filter -> cannot write losslessly
+        let mut f2 = Filter::new(0, 0, 5, 2);
+        f2.color_filters.insert(0, ColorFilter::Fill(Some([255, 0, 0])));
+        wb.sheets[0].filter = Some(f2);
+        assert!(!can_write(&wb));
+
+        // Date groups -> cannot write losslessly
+        let mut f3 = Filter::new(0, 0, 5, 2);
+        f3.date_groups.insert(
+            0,
+            vec![DateGroupItem { year: 2026, month: Some(1), day: None }],
+        );
+        wb.sheets[0].filter = Some(f3);
+        assert!(!can_write(&wb));
+
+        // Dynamic filter -> cannot write losslessly
+        let mut f4 = Filter::new(0, 0, 5, 2);
+        f4.dynamic_filters.insert(0, DynamicFilter::AboveAverage);
+        wb.sheets[0].filter = Some(f4);
+        assert!(!can_write(&wb));
+
+        // Simultaneous allows + criteria on same column -> cannot write losslessly
+        let mut f5 = Filter::new(0, 0, 5, 2);
+        f5.allows.insert(0, HashSet::from(["A".into()]));
+        f5.criteria.insert(0, Criterion::new(CmpOp::Ne, "B"));
+        wb.sheets[0].filter = Some(f5);
+        assert!(!can_write(&wb));
+
+        // AUTOFILTER12 in sheet stream flags all_modeled = false
+        let stream = wrap_sheet_records(&[
+            (AUTOFILTERINFO, 3u16.to_le_bytes().to_vec()),
+            (AUTOFILTER12, vec![0x7E, 0x08, 0, 0, 0, 0]),
+        ]);
+        let (_, all_modeled) = decode_sheet_autofilter(&stream, Some((0, 0, 5, 2)));
+        assert!(!all_modeled);
+    }
+
+    #[test]
+    fn rk_nonblank_and_compound_or_criteria_decode_cleanly() {
+        // Test RK (100 -> (100 << 2) | 2 = 0x192) and NonBlank (0x0E)
+        let rk_100 = ((100i32 << 2) as u32) | 2;
+        let mut af1 = vec![0u8; 24];
+        af1[0..2].copy_from_slice(&0u16.to_le_bytes()); // iEntry=0
+        af1[2..4].copy_from_slice(&0x0001u16.to_le_bytes()); // wJoin=1 (OR)
+        af1[4] = DOPER_RK;
+        af1[5] = 4; // Gt
+        af1[6..10].copy_from_slice(&rk_100.to_le_bytes());
+        af1[14] = DOPER_NONBLANK;
+        af1[15] = 0;
+
+        let stream = wrap_sheet_records(&[
+            (FILTERMODE, vec![]),
+            (AUTOFILTERINFO, 2u16.to_le_bytes().to_vec()),
+            (AUTOFILTER, af1),
+        ]);
+        let (decoded, all_modeled) = decode_sheet_autofilter(&stream, Some((0, 0, 10, 1)));
+        assert!(all_modeled);
+        let decoded = decoded.unwrap();
+        assert_eq!(
+            decoded.criteria.get(&0),
+            Some(&Criterion::compound(CmpOp::Gt, "100", false, CmpOp::Ne, ""))
+        );
+    }
+}

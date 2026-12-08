@@ -1742,19 +1742,35 @@ fn cat1_autofilter_xlsx_full_roundtrip_and_biff8_explicit_contract_s0_s1_s2_s3()
     assert!(!wb.sheets[0].hidden_rows.contains(&1));
     assert!(wb.sheets[0].hidden_rows_user.contains(&6));
 
-    // BIFF8 compatibility warning MUST be explicit (never silently discard AutoFilter)
+    // M2: BIFF8 natively supports 1-value `allows` + numeric `Ge` AutoFilter with zero warnings,
+    // while advanced OOXML-only filters (>2 allows) MUST still emit explicit compatibility warnings.
     let warns = xls_write::compatibility_warnings(&wb);
     assert!(
-        warns.iter().any(|w| w.contains("筛选")),
-        "XLS compatibility warnings must explicitly mention AutoFilter: {warns:?}"
+        warns.is_empty(),
+        "modeled BIFF8 AutoFilter must not emit false warnings: {warns:?}"
     );
+    {
+        let mut ooxml_only = wb.clone();
+        ooxml_only.sheets[0].filter.as_mut().unwrap().allows.insert(
+            0,
+            ["华东".to_owned(), "华北".to_owned(), "华南".to_owned()]
+                .into_iter()
+                .collect(),
+        );
+        let warns_ooxml = xls_write::compatibility_warnings(&ooxml_only);
+        assert!(
+            warns_ooxml.iter().any(|w| w.contains("筛选")),
+            "XLS compatibility warnings must explicitly mention unmodeled AutoFilter: {warns_ooxml:?}"
+        );
+    }
 
-    // S0: XLSX full roundtrip + XLS export contract (preserves effective hidden rows & grid)
+    // S0: XLSX + XLS native AutoFilter roundtrip (preserves filter + filtered vs manual hidden rows)
     let s0 = wb.clone();
     let (s0_xlsx, s0_xls) = roundtrip_dual_format(&s0, dir.path(), "cat1_af_s0");
     assert!(s0_xlsx.sheets[0].filter.is_some());
-    assert!(s0_xls.sheets[0].hidden_rows_user.contains(&2));
-    assert!(s0_xls.sheets[0].hidden_rows_user.contains(&4));
+    assert!(s0_xls.sheets[0].filter.is_some());
+    assert!(s0_xls.sheets[0].hidden_rows.contains(&2));
+    assert!(s0_xls.sheets[0].hidden_rows.contains(&4));
     assert!(s0_xls.sheets[0].hidden_rows_user.contains(&6));
 
     // S1: Structural insert row inside AutoFilter + cell edit via WorkbookTx
@@ -1802,7 +1818,8 @@ fn cat1_autofilter_xlsx_full_roundtrip_and_biff8_explicit_contract_s0_s1_s2_s3()
     let s1 = wb.clone();
     let (s1_xlsx, s1_xls) = roundtrip_dual_format(&s1, dir.path(), "cat1_af_s1");
     assert_eq!(s1_xlsx.sheets[0].filter.as_ref().unwrap().range, (0, 0, 5, 1));
-    assert!(s1_xls.sheets[0].hidden_rows_user.contains(&2)); // newly inserted "华西" hidden by filter
+    assert_eq!(s1_xls.sheets[0].filter.as_ref().unwrap().range, (0, 0, 5, 1));
+    assert!(s1_xls.sheets[0].hidden_rows.contains(&2)); // newly inserted "华西" hidden by filter
 
     // S2: Undo ≡ S0 (pure UndoStack replay, zero manual patching)
     undo.undo_workbook(&mut wb, allow_all).unwrap();
@@ -3191,7 +3208,14 @@ fn cat3_biff8_lossy_overwrite_incomplete_stream_and_inplace_guard_preserve_origi
             (
                 "autofilter",
                 Box::new(|w| {
-                    w.sheets[0].filter = Some(Filter::new(0, 0, 2, 0));
+                    let mut f = Filter::new(0, 0, 2, 0);
+                    f.allows.insert(
+                        0,
+                        ["A".to_owned(), "B".to_owned(), "C".to_owned()]
+                            .into_iter()
+                            .collect(),
+                    );
+                    w.sheets[0].filter = Some(f);
                 }),
             ),
             (
@@ -3216,11 +3240,14 @@ fn cat3_biff8_lossy_overwrite_incomplete_stream_and_inplace_guard_preserve_origi
             (
                 "table",
                 Box::new(|w| {
+                    let mut calc = std::collections::BTreeMap::new();
+                    calc.insert("Col1".to_owned(), "=[@Col1]*2".to_owned());
                     w.sheets[0].tables.push(Table {
                         name: "T1".into(),
                         display: "T1".into(),
                         range: (0, 0, 1, 0),
                         columns: vec!["Col1".into()],
+                        calculated_columns: calc,
                         ..Default::default()
                     });
                 }),

@@ -430,10 +430,11 @@ fn m1a_features_xls_and_real_excel_xls_excel_defcolwidth_relocation() {
     assert_eq!(non_workbook_streams(&feat), orig_feat_siblings);
     assert_biff8_pointers_valid(&read_workbook_stream(&feat), false, feat_has_formulas);
 
-    let (re_feat, diag_feat) = xlsx::load_diag(&feat).unwrap();
+    let (re_feat, _diag_feat) = xlsx::load_diag(&feat).unwrap();
     assert_eq!(re_feat.sheets[0].value(1, 0), Value::Text(a2_v2.into()));
     assert_eq!(re_feat.sheets[0].value(1, 1), Value::Number(30.0));
-    assert!(diag_feat.summary().contains("表格对象"), "Table records must stay intact");
+    assert_eq!(re_feat.sheets[0].tables.len(), 1, "Table T1 must stay intact");
+    assert_eq!(re_feat.sheets[0].tables[0].name, "T1");
 
     // 2. real_excel.xls with allowed /MsoDataStore storage so biff8_native relocates BOTH Sheet 1 & Sheet 2 INDEX!
     let rex = dir.path().join("real_excel.xls");
@@ -730,7 +731,7 @@ fn m1b_wps_recon_attendance_blank_fill_widen_new_block_clear_and_unlocked_prot_t
     assert_eq!(non_workbook_streams(&work), orig_siblings);
     assert_biff8_pointers_valid(&s2_stream, true, true);
 
-    let (re2, diag2) = xlsx::load_diag(&work).unwrap();
+    let (re2, _diag2) = xlsx::load_diag(&work).unwrap();
     assert_eq!(re2.sheets[0].value(7, 7), Value::Text("二次保存更新H8备注-验证连续行块重写".into()));
     assert_eq!(re2.sheets[0].value(4, 4), Value::Number(234.56789));
     assert_eq!(re2.sheets[0].value(6, 7), Value::Empty);
@@ -742,7 +743,14 @@ fn m1b_wps_recon_attendance_blank_fill_widen_new_block_clear_and_unlocked_prot_t
     assert_eq!(*re2.styles.get(re2.sheets[0].style_of(7, 7)), orig_h8_style);
     assert_eq!(*re2.styles.get(re2.sheets[0].style_of(6, 7)), orig_h7_style);
     assert_eq!(*re2.styles.get(re2.sheets[1].style_of(4, 9)), orig_j5_style);
-    assert!(diag2.summary().contains("表格对象"));
+    let table_sheet = re2
+        .sheets
+        .iter()
+        .find(|s| s.name == "合同超级表")
+        .expect("合同超级表 sheet must exist");
+    assert_eq!(table_sheet.tables.len(), 1, "Table 合同台账表 must stay intact");
+    assert_eq!(table_sheet.tables[0].name, "合同台账表");
+    assert_eq!(table_sheet.tables[0].range, (0, 0, 8, 4));
 }
 
 #[test]
@@ -773,12 +781,13 @@ fn m1b_features_and_real_excel_index_growth_and_type_changes_two_saves() {
     assert_eq!(non_workbook_streams(&feat), orig_feat_siblings);
     assert_biff8_pointers_valid(&read_workbook_stream(&feat), false, feat_has_formulas);
 
-    let (re_f, diag_f) = xlsx::load_diag(&feat).unwrap();
+    let (re_f, _diag_f) = xlsx::load_diag(&feat).unwrap();
     assert_eq!(re_f.sheets[0].value(1, 1), Value::Number(123.456789));
     assert_eq!(re_f.sheets[0].value(1, 2), Value::Empty);
     assert_eq!(re_f.sheets[0].value(40, 0), Value::Text("新块A41-二次保存".into()));
     assert_eq!(re_f.sheets[0].value(41, 0), Value::Bool(true));
-    assert!(diag_f.summary().contains("表格对象"));
+    assert_eq!(re_f.sheets[0].tables.len(), 1, "Table T1 must stay intact");
+    assert_eq!(re_f.sheets[0].tables[0].name, "T1");
 
     // 2. real_excel.xls (+ /MsoDataStore): grow Sheet 1 into block 1, verify Sheet 2 INDEX & DefColWidth
     let rex = dir.path().join("real_excel_m1b.xls");

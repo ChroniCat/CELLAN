@@ -459,8 +459,7 @@ pub(super) fn same_sheet_metadata(before: &Sheet, after: &Sheet) -> bool {
             .collect::<std::collections::BTreeMap<_, _>>()
             == after.cols.entries().collect()
         && before.hidden_cols.intervals() == after.hidden_cols.intervals()
-        && before.hidden_rows.intervals() == after.hidden_rows.intervals()
-        && before.hidden_rows_user.intervals() == after.hidden_rows_user.intervals()
+        && effective_hidden_rows(before).intervals() == effective_hidden_rows(after).intervals()
         && before.charts.as_slice() == after.charts.as_slice()
         && before.pictures == after.pictures
         && before.cf == after.cf
@@ -538,6 +537,23 @@ fn worksheet_default_row_px(data: &[u8], start: usize) -> Option<f32> {
     def_px
 }
 
+fn effective_hidden_rows(sheet: &Sheet) -> crate::layout::HiddenIndices {
+    if sheet.hidden_rows.is_empty() {
+        return sheet.hidden_rows_user.clone();
+    }
+    if sheet.hidden_rows_user.is_empty() {
+        return sheet.hidden_rows.clone();
+    }
+    crate::layout::HiddenIndices::from_intervals(
+        sheet
+            .hidden_rows
+            .intervals()
+            .iter()
+            .chain(sheet.hidden_rows_user.intervals().iter())
+            .copied(),
+    )
+}
+
 fn same_biff8_sheet_metadata(
     before: &Sheet,
     after: &Sheet,
@@ -581,8 +597,7 @@ fn same_biff8_sheet_metadata(
             .collect::<std::collections::BTreeMap<_, _>>()
             == after.cols.entries().collect()
         && before.hidden_cols.intervals() == after.hidden_cols.intervals()
-        && before.hidden_rows.intervals() == after.hidden_rows.intervals()
-        && before.hidden_rows_user.intervals() == after.hidden_rows_user.intervals()
+        && effective_hidden_rows(before).intervals() == effective_hidden_rows(after).intervals()
         && before.charts.as_slice() == after.charts.as_slice()
         && before.pictures == after.pictures
         && before.cf == after.cf

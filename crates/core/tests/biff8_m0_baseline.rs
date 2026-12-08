@@ -125,15 +125,17 @@ fn inject_record_before_first_sheet_eof(src: &Path, dst: &Path, rec_id: u16, rec
 
 #[test]
 fn feature11_and_list12_are_detected_as_unmodeled_table_objects() {
-    // 1. Existing features.xls and new wps_recon_attendance.xls must both flag "表格对象"
+    // 1. After M2, valid BIFF8 tables in features.xls (T1) and wps_recon_attendance.xls (合同台账表)
+    //    are natively decoded into `Sheet.tables` (while both workbooks still retain fatal compat
+    //    diagnostics from their remaining unmodeled features like CF12/drawings).
     for fixture in [FIXTURE_FEATURES, FIXTURE_RECON] {
-        let (_wb, diag) = xlsx::load_diag(Path::new(fixture))
+        let (wb, diag) = xlsx::load_diag(Path::new(fixture))
             .unwrap_or_else(|e| panic!("load {fixture}: {e:#}"));
         assert!(diag.has_fatal(), "{fixture} should carry fatal compat diagnostic");
-        let summary = diag.summary();
-        assert!(
-            summary.contains("表格对象"),
-            "{fixture} diagnostic must include 表格对象, got: {summary}"
+        let total_tables: usize = wb.sheets.iter().map(|s| s.tables.len()).sum();
+        assert_eq!(
+            total_tables, 1,
+            "{fixture} should decode its BIFF8 Table object into Sheet.tables"
         );
     }
 

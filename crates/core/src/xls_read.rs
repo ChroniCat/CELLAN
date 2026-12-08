@@ -218,7 +218,7 @@ fn rk_value(rk: u32) -> f64 {
 /// 跳过被动 `_xlfn.*` 未来函数存根 `NAME (0x0018)`，使 `SUMIFS`/`COUNTIFS`/`IFERROR`/`XLOOKUP` 可走快速原生路径。
 pub(crate) fn biff_unmodeled_feature(id: u16, body: &[u8]) -> Option<&'static str> {
     match id {
-        0x01B0 | 0x01B1 | 0x0879 | 0x087A => Some("条件格式"),
+        0x01B0 | 0x01B1 | 0x0879 | 0x087A | 0x087B => Some("条件格式"),
         // Compatibility readers do not populate Sheet::dv. Only the full native
         // reader below may clear this diagnostic after decoding the collection.
         DVAL | DV => Some("数据验证"),
@@ -226,7 +226,7 @@ pub(crate) fn biff_unmodeled_feature(id: u16, body: &[u8]) -> Option<&'static st
         0x001C => Some("批注"),
         RSTRING => Some("RSTRING 分段格式"),
         0x00B0 => Some("数据透视表"),
-        0x0872 | 0x0877 => Some("表格对象"),
+        0x0871 | 0x0872 | 0x0877 | 0x0878 => Some("表格对象"),
         0x009B | 0x009D | 0x009E | 0x087E => Some("筛选条件"),
         0x01B8 if crate::xls_hyperlink::decode(body).is_none() => Some("复杂超链接"),
         0x0800 => Some("超链接提示文本"),
@@ -1053,6 +1053,8 @@ fn parse_biff_worksheet_slot(
     resolved_fonts: &[ResolvedFont],
     text_fonts: &std::sync::Mutex<TextFonts<'_>>,
     retain_fonts: bool,
+    filter_db_range: Option<(u32, u32, u32, u32)>,
+    palette: &[[u8; 3]; 64],
 ) -> Result<SlotPassResult> {
     check_sheet_bof(stream, start, true)?;
     let style_id = |ixfe: u16| -> u16 { xf_ids.get(ixfe as usize).copied().unwrap_or(0) };
@@ -1138,6 +1140,37 @@ fn parse_biff_worksheet_slot(
             if matches!(typ, DVAL | DV) {
                 if stream_depth != 1 {
                     missing.insert("数据验证");
+                }
+            } else if matches!(
+                typ,
+                crate::xls_autofilter::FILTERMODE
+                    | crate::xls_autofilter::AUTOFILTERINFO
+                    | crate::xls_autofilter::AUTOFILTER
+                    | crate::xls_autofilter::AUTOFILTER12
+            ) {
+                if stream_depth != 1 {
+                    missing.insert("筛选条件");
+                }
+            } else if matches!(
+                typ,
+                crate::xls_cf::CONDFMT
+                    | crate::xls_cf::CF
+                    | crate::xls_cf::CONDFMT12
+                    | crate::xls_cf::CF12
+                    | crate::xls_cf::CFEX
+            ) {
+                if stream_depth != 1 {
+                    missing.insert("条件格式");
+                }
+            } else if matches!(
+                typ,
+                crate::xls_table::FEATHDR11
+                    | crate::xls_table::FEATURE11
+                    | crate::xls_table::LIST12
+                    | crate::xls_table::FEATURE12
+            ) {
+                if stream_depth != 1 {
+                    missing.insert("表格对象");
                 }
             } else if typ == RSTRING {
                 if stream_depth != 1 || body.len() < 8 {
@@ -1764,6 +1797,30 @@ fn parse_biff_worksheet_slot(
     for note in note_state.flush() {
         sh.notes.insert(CellRef::new(note.r, note.c), note);
     }
+    let (decoded_filter, filter_all_modeled) =
+        crate::xls_autofilter::decode_sheet_autofilter(&stream[start..limit], filter_db_range);
+    if let Some(f) = decoded_filter {
+        sh.filter = Some(f);
+    }
+    if !filter_all_modeled {
+        missing.insert("筛选条件");
+    }
+    let (decoded_cf, cf_all_modeled) =
+        crate::xls_cf::decode_sheet_cf(&stream[start..limit], palette, formula_ctx);
+    if !decoded_cf.blocks.is_empty() || decoded_cf.unknown_ext || decoded_cf.dxf_unsupported {
+        sh.cf = decoded_cf;
+    }
+    if !cf_all_modeled {
+        missing.insert("条件格式");
+    }
+    let (decoded_tables, tables_all_modeled) =
+        crate::xls_table::decode_sheet_tables(&stream[start..limit], sh);
+    if !decoded_tables.is_empty() {
+        sh.tables = decoded_tables;
+    }
+    if !tables_all_modeled {
+        missing.insert("表格对象");
+    }
     sh.loading = false;
     sh.edited = false;
 
@@ -1965,6 +2022,7 @@ fn read_biff8(
     let mut missing: BTreeSet<&'static str> = BTreeSet::new();
     let mut text_issues = BTreeSet::new();
     let mut style_builder = BiffStyleBuilder::new();
+    let mut palette = crate::xls_style::DEFAULT_PALETTE;
     let mut formula_ctx = DecodeContext::default();
     let mut sst = ParsedSst::default();
     let mut saw_sst = false;
@@ -2008,6 +2066,9 @@ fn read_biff8(
             text_issues.insert("RSTRING 分段格式");
         } else if matches!(typ, DVAL | DV) {
             missing.insert("数据验证");
+        } else if typ == NAME_REC {
+            // Defer NAME_REC classification until Pass 1 finishes so Print_Area / Print_Titles
+            // and _FilterDatabase can be decoded with full EXTERNSHEET/SUPBOOK/BOUNDSHEET context.
         } else if let Some(item) = biff_unmodeled_feature(typ, body) {
             missing.insert(item);
         }
@@ -2120,6 +2181,7 @@ fn read_biff8(
                     formula_ctx.names.push(dn);
                     raw_names.push((idx, payload));
                 } else {
+                    missing.insert("定义名称");
                     formula_ctx.names.push(crate::xls_formula::DecodedName {
                         name: String::new(),
                         is_builtin: false,
@@ -2139,7 +2201,18 @@ fn read_biff8(
                 i = after;
                 continue;
             }
-            _ => style_builder.feed_record(typ, body),
+            _ => {
+                if typ == 0x0092 && body.len() >= 2 {
+                    let ccv = u16le(body, 0).unwrap_or(0) as usize;
+                    for k in 0..ccv {
+                        let off = 2 + k * 4;
+                        if off + 3 <= body.len() && 8 + k < palette.len() {
+                            palette[8 + k] = [body[off], body[off + 1], body[off + 2]];
+                        }
+                    }
+                }
+                style_builder.feed_record(typ, body);
+            }
         }
         i = body_end;
     }
@@ -2189,11 +2262,67 @@ fn read_biff8(
         wb.sheets.push(sh);
     }
 
-    // Decode user-defined BIFF8 NAME records into `wb.names` so workbook formulas
-    // referencing defined names resolve cleanly without `#NAME?` or volatile_ref fallback.
+    // Decode built-in Print_Area / Print_Titles / _FilterDatabase and user-defined BIFF8 NAME
+    // records. Modeled built-in print/filter names populate `Sheet.page` / `sheet_filter_ranges`
+    // without leaking into `wb.names` or emitting a false `"定义名称"` diagnostic.
+    let mut sheet_filter_ranges: Vec<Option<(u32, u32, u32, u32)>> = vec![None; wb.sheets.len()];
     if !raw_names.is_empty() {
         let mut name_scratch = DecodeScratch::new();
         for (idx, payload) in raw_names {
+            if crate::xls_formula::is_passive_future_function_name(&payload) {
+                continue;
+            }
+            if let Some(print_res) = crate::xls_print_names::decode_print_name(
+                &payload,
+                &formula_ctx.extern_sheets,
+                &formula_ctx.supbooks,
+                &bof_order_ws_idx,
+            ) {
+                match print_res {
+                    Ok(crate::xls_print_names::DecodedPrintName::PrintArea { ws_idx, area }) => {
+                        if wb.sheets[ws_idx].page.print_area.replace(area).is_some() {
+                            missing.insert("定义名称");
+                        }
+                    }
+                    Ok(crate::xls_print_names::DecodedPrintName::PrintTitles {
+                        ws_idx,
+                        rows,
+                        cols,
+                    }) => {
+                        let dup_rows = rows
+                            .is_some_and(|r| wb.sheets[ws_idx].page.title_rows.replace(r).is_some());
+                        let dup_cols = cols
+                            .is_some_and(|c| wb.sheets[ws_idx].page.title_cols.replace(c).is_some());
+                        if dup_rows || dup_cols {
+                            missing.insert("定义名称");
+                        }
+                    }
+                    Err(()) => {
+                        missing.insert("定义名称");
+                    }
+                }
+                continue;
+            }
+            if let Some(af_res) = crate::xls_autofilter::decode_filter_database_name(
+                &payload,
+                &formula_ctx.extern_sheets,
+                &formula_ctx.supbooks,
+                &bof_order_ws_idx,
+            ) {
+                match af_res {
+                    Ok((ws_idx, range)) => {
+                        if sheet_filter_ranges[ws_idx].replace(range).is_some() {
+                            missing.insert("筛选条件");
+                        }
+                    }
+                    Err(()) => {
+                        missing.insert("筛选条件");
+                    }
+                }
+                continue;
+            }
+
+            missing.insert("定义名称");
             let Some(dn) = formula_ctx.names.get(idx) else {
                 continue;
             };
@@ -2323,6 +2452,8 @@ fn read_biff8(
                 let formula_ctx = &formula_ctx;
                 let resolved_fonts = &resolved_fonts;
                 let text_fonts_mutex = &text_fonts_mutex;
+                let sheet_filter_ranges = &sheet_filter_ranges;
+                let palette = &palette;
                 s.spawn(move || loop {
                     let ti = next_task.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if ti >= task_slots.len() {
@@ -2346,6 +2477,8 @@ fn read_biff8(
                         resolved_fonts,
                         text_fonts_mutex,
                         retain_fonts,
+                        sheet_filter_ranges[wi],
+                        palette,
                     )
                     .map(|r| (slot_idx, wi, sh, r));
                     *out_slots[ti].lock().unwrap() = Some(res);
@@ -2382,6 +2515,8 @@ fn read_biff8(
                 &resolved_fonts,
                 &text_fonts_mutex,
                 retain_fonts,
+                sheet_filter_ranges[wi],
+                &palette,
             )?;
             slot_results[slot_idx] = Some(pass_res);
         }
@@ -2414,6 +2549,54 @@ fn read_biff8(
     }
 
     wb.calc_manual = calc_manual;
+    // Separate filter-hidden rows from user-hidden rows while strictly preserving the on-disk
+    // BIFF8 ROW.fDyZero union (`hidden_rows ∪ hidden_rows_user == disk_hidden`).
+    for sh in &mut wb.sheets {
+        if sh.filters().any(|f| f.has_any_active()) && !sh.hidden_rows_user.is_empty() {
+            let filtered = sh.filtered_rows(&wb.styles, wb.date_system);
+            if !filtered.is_empty() {
+                let mut inter = Vec::new();
+                for &(s, e) in sh.hidden_rows_user.intervals() {
+                    for &(fs, fe) in filtered.intervals() {
+                        if fe < s {
+                            continue;
+                        }
+                        if fs > e {
+                            break;
+                        }
+                        inter.push((s.max(fs), e.min(fe)));
+                    }
+                }
+                if !inter.is_empty() {
+                    sh.hidden_rows = crate::layout::HiddenIndices::from_intervals(inter);
+                    let mut diff = Vec::new();
+                    for &(s, e) in sh.hidden_rows_user.intervals() {
+                        let mut cur = s;
+                        for &(fs, fe) in sh.hidden_rows.intervals() {
+                            if fe < cur {
+                                continue;
+                            }
+                            if fs > e {
+                                break;
+                            }
+                            if fs > cur {
+                                diff.push((cur, fs - 1));
+                            }
+                            if fe >= e {
+                                cur = u32::MAX;
+                                break;
+                            }
+                            cur = fe + 1;
+                        }
+                        if cur <= e {
+                            diff.push((cur, e));
+                        }
+                    }
+                    sh.hidden_rows_user = crate::layout::HiddenIndices::from_intervals(diff);
+                }
+            }
+        }
+    }
     let cache_declared_current = recalc_id_count == 1
         && recalc_id_nonzero
         && !saw_uncalced
