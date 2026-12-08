@@ -1013,38 +1013,21 @@ fn motion_duration(base_secs: f32) -> f32 {
     }
 }
 
-/// Alpha-safe sRGBA color interpolation for micro-animations.
+/// Gamma-space premultiplied color interpolation matching egui's renderer blend contract.
 ///
-/// - Exact endpoints: `t <= 0.001` returns `a`; `t >= 0.999` returns `b`.
-/// - When one endpoint is fully transparent (`alpha == 0`), animates alpha `0..other.a()`
-///   while preserving the visible endpoint's RGB (never blending through opaque black).
+/// - Exact endpoints: `t <= 0.001` (or `NaN`) returns `a`; `t >= 0.999` returns `b`.
+/// - Interpolates premultiplied sRGBA channels directly (`Color32::lerp_to_gamma`), which
+///   commutes with egui's gamma-space `ONE + ONE_MINUS_SRC_ALPHA` compositing (`Color32::blend`):
+///   fading from/to `Color32::TRANSPARENT` stays strictly monotonic over any background
+///   (neither blending through black nor over-brightening to white).
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
-    if t <= 0.001 {
+    if t.is_nan() || t <= 0.001 {
         return a;
     }
     if t >= 0.999 {
         return b;
     }
-    let t = t.clamp(0.0, 1.0);
-    let mix = |x: u8, y: u8| -> u8 {
-        (x as f32 + (y as f32 - x as f32) * t)
-            .round()
-            .clamp(0.0, 255.0) as u8
-    };
-    let [ar, ag, ab, aa] = a.to_srgba_unmultiplied();
-    let [br, bg, bb, ba] = b.to_srgba_unmultiplied();
-    if aa == 0 {
-        Color32::from_rgba_unmultiplied(br, bg, bb, mix(0, ba))
-    } else if ba == 0 {
-        Color32::from_rgba_unmultiplied(ar, ag, ab, mix(aa, 0))
-    } else {
-        Color32::from_rgba_unmultiplied(
-            mix(ar, br),
-            mix(ag, bg),
-            mix(ab, bb),
-            mix(aa, ba),
-        )
-    }
+    a.lerp_to_gamma(b, t.clamp(0.0, 1.0))
 }
 
 /// Smooth ~110ms hover ease-out (`0.0..=1.0`). Zero repaints at rest; immediate in HighContrast / `SC_SHOT`.
@@ -5685,33 +5668,108 @@ mod state_tests {
     fn lerp_color_preserves_endpoints_and_transparent_rgb() {
         let target = Color32::from_rgb(238, 242, 247);
         let accent = Color32::from_rgb(33, 115, 70);
-        // Exact endpoint equality
+        // Exact endpoint equality (including NaN / out-of-range guards)
         assert_eq!(lerp_color(Color32::TRANSPARENT, target, 0.0), Color32::TRANSPARENT);
         assert_eq!(lerp_color(Color32::TRANSPARENT, target, 0.0005), Color32::TRANSPARENT);
+        assert_eq!(lerp_color(Color32::TRANSPARENT, target, f32::NAN), Color32::TRANSPARENT);
+        assert_eq!(lerp_color(Color32::TRANSPARENT, target, -1.0), Color32::TRANSPARENT);
         assert_eq!(lerp_color(Color32::TRANSPARENT, target, 1.0), target);
         assert_eq!(lerp_color(Color32::TRANSPARENT, target, 0.9995), target);
+        assert_eq!(lerp_color(Color32::TRANSPARENT, target, 2.0), target);
         assert_eq!(lerp_color(target, accent, 0.0), target);
         assert_eq!(lerp_color(target, accent, 1.0), accent);
 
-        // Alpha-safe fade from TRANSPARENT keeps target RGB (never blends through black)
+        // Gamma-space premultiplied fade commutes with egui's Color32::blend (dst * (1 - a) + src):
+        // fading in from or out to TRANSPARENT stays strictly between backdrop and target
+        // (never dark-fringing through black and never over-brightening to white).
+        let backdrop = Color32::from_rgb(223, 229, 238);
         let mid_in = lerp_color(Color32::TRANSPARENT, target, 0.5);
-        let [r, g, b, a] = mid_in.to_srgba_unmultiplied();
-        assert!((120..=135).contains(&a), "expected ~50% alpha, got {a}");
+        assert!((120..=135).contains(&mid_in.a()), "expected ~50% alpha, got {}", mid_in.a());
         assert!(
-            r.abs_diff(target.r()) <= 2 && g.abs_diff(target.g()) <= 2 && b.abs_diff(target.b()) <= 2,
-            "TRANSPARENT -> target must preserve target RGB: got ({r},{g},{b}) vs {:?}",
-            target
+            mid_in.r() <= mid_in.a() && mid_in.g() <= mid_in.a() && mid_in.b() <= mid_in.a(),
+            "gamma-premultiplied channels must never exceed alpha: {mid_in:?}"
+        );
+        let comp_in = backdrop.blend(mid_in);
+        let exp_mid = backdrop.lerp_to_gamma(target, 0.5);
+        assert!(
+            comp_in.r().abs_diff(exp_mid.r()) <= 2
+                && comp_in.g().abs_diff(exp_mid.g()) <= 2
+                && comp_in.b().abs_diff(exp_mid.b()) <= 2,
+            "composited TRANSPARENT -> target midpoint mismatch: got {comp_in:?} vs {exp_mid:?}"
         );
 
-        // Alpha-safe fade to TRANSPARENT keeps source RGB
         let mid_out = lerp_color(accent, Color32::TRANSPARENT, 0.5);
-        let [r2, g2, b2, a2] = mid_out.to_srgba_unmultiplied();
-        assert!((120..=135).contains(&a2), "expected ~50% alpha, got {a2}");
+        assert!((120..=135).contains(&mid_out.a()), "expected ~50% alpha, got {}", mid_out.a());
         assert!(
-            r2.abs_diff(accent.r()) <= 2 && g2.abs_diff(accent.g()) <= 2 && b2.abs_diff(accent.b()) <= 2,
-            "source -> TRANSPARENT must preserve source RGB: got ({r2},{g2},{b2}) vs {:?}",
-            accent
+            mid_out.r() <= mid_out.a() && mid_out.g() <= mid_out.a() && mid_out.b() <= mid_out.a(),
+            "gamma-premultiplied channels must never exceed alpha: {mid_out:?}"
         );
+        let comp_out = backdrop.blend(mid_out);
+        let exp_out = accent.lerp_to_gamma(backdrop, 0.5);
+        assert!(
+            comp_out.r().abs_diff(exp_out.r()) <= 2
+                && comp_out.g().abs_diff(exp_out.g()) <= 2
+                && comp_out.b().abs_diff(exp_out.b()) <= 2,
+            "composited source -> TRANSPARENT midpoint mismatch: got {comp_out:?} vs {exp_out:?}"
+        );
+    }
+
+    #[test]
+    fn lerp_color_transparent_fade_never_overbrightens_across_all_themes() {
+        let assert_channel_bounded = |ch: u8, a: u8, b: u8, ctx: &str| {
+            let lo = a.min(b).saturating_sub(1);
+            let hi = a.max(b).saturating_add(1);
+            assert!(
+                (lo..=hi).contains(&ch),
+                "{ctx}: composited channel {ch} escaped [{lo}, {hi}] (endpoints {a}, {b})"
+            );
+        };
+        for theme in [
+            crate::theme::AppTheme::Light,
+            crate::theme::AppTheme::EyeCare,
+            crate::theme::AppTheme::Dark,
+            crate::theme::AppTheme::HighContrast,
+        ] {
+            let pal = crate::theme::palette_for(theme);
+            let rail_hover = lerp_color(pal.title_bg, pal.page_bg, 0.55);
+            let pairs = [
+                ("home_rail", pal.title_bg, rail_hover),
+                ("card_hover", pal.card_bg, pal.hover),
+                ("page_hover", pal.page_bg, pal.hover_on_page),
+                ("title_tab", pal.title_bg, lerp_color(pal.title_bg, pal.page_bg, 0.62)),
+            ];
+            for (name, bg, target) in pairs {
+                for step in 0..=100 {
+                    let t = step as f32 / 100.0;
+                    for (dir, fg) in [
+                        ("in", lerp_color(Color32::TRANSPARENT, target, t)),
+                        ("out", lerp_color(target, Color32::TRANSPARENT, t)),
+                    ] {
+                        assert!(
+                            fg.r() <= fg.a() && fg.g() <= fg.a() && fg.b() <= fg.a(),
+                            "{theme:?}/{name}/{dir} t={t:.2}: non-gamma-premultiplied {fg:?}"
+                        );
+                        let out = bg.blend(fg);
+                        let label = format!("{theme:?}/{name}/{dir} t={t:.2}");
+                        assert_channel_bounded(out.r(), bg.r(), target.r(), &label);
+                        assert_channel_bounded(out.g(), bg.g(), target.g(), &label);
+                        assert_channel_bounded(out.b(), bg.b(), target.b(), &label);
+                    }
+                }
+            }
+
+            // Nested semi-transparent -> opaque interpolation (used by tab drag lift & split controls)
+            let tab_hover = lerp_color(pal.title_bg, pal.page_bg, 0.62);
+            let lifted = lerp_color(tab_hover, pal.page_bg, 0.82);
+            let hover_mid = lerp_color(Color32::TRANSPARENT, tab_hover, 0.5);
+            let nested = lerp_color(hover_mid, lifted, 0.5);
+            assert!(nested.r() <= nested.a() && nested.g() <= nested.a() && nested.b() <= nested.a());
+            let nested_out = pal.title_bg.blend(nested);
+            let base_out = pal.title_bg.blend(hover_mid);
+            assert_channel_bounded(nested_out.r(), base_out.r(), lifted.r(), "nested_r");
+            assert_channel_bounded(nested_out.g(), base_out.g(), lifted.g(), "nested_g");
+            assert_channel_bounded(nested_out.b(), base_out.b(), lifted.b(), "nested_b");
+        }
     }
 
     #[test]

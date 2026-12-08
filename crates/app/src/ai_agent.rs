@@ -5565,36 +5565,7 @@ fn elide_to_width(
 }
 
 fn ai_lerp_color(from: Color32, to: Color32, t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    if t <= 0.0 {
-        return from;
-    }
-    if t >= 1.0 {
-        return to;
-    }
-    if from == Color32::TRANSPARENT {
-        return Color32::from_rgba_unmultiplied(
-            to.r(),
-            to.g(),
-            to.b(),
-            (to.a() as f32 * t).round() as u8,
-        );
-    }
-    if to == Color32::TRANSPARENT {
-        return Color32::from_rgba_unmultiplied(
-            from.r(),
-            from.g(),
-            from.b(),
-            (from.a() as f32 * (1.0 - t)).round() as u8,
-        );
-    }
-    let ch = |a: u8, b: u8| -> u8 { (a as f32 + (b as f32 - a as f32) * t).round() as u8 };
-    Color32::from_rgba_unmultiplied(
-        ch(from.r(), to.r()),
-        ch(from.g(), to.g()),
-        ch(from.b(), to.b()),
-        ch(from.a(), to.a()),
-    )
+    crate::ui_kit::lerp_color(from, to, t)
 }
 
 fn ai_anim_bool(ctx: &egui::Context, id: egui::Id, active: bool, secs: f32) -> f32 {
@@ -6587,6 +6558,23 @@ mod grouped_undo_tests {
         app.sel_end = app.sel;
         app.begin_edit(Some("200".into()));
         assert!(app.commit_edit(None));
+    }
+
+    #[test]
+    fn ai_lerp_color_fades_transparent_without_overbrightening() {
+        let pal = crate::theme::palette_for(crate::theme::AppTheme::Light);
+        let mid = ai_lerp_color(Color32::TRANSPARENT, pal.hover, 0.5);
+        assert!(
+            mid.r() <= mid.a() && mid.g() <= mid.a() && mid.b() <= mid.a(),
+            "ai_lerp_color must emit gamma-premultiplied color, got {mid:?}"
+        );
+        let comp = pal.card_bg.blend(mid);
+        let lo = pal.hover.r().min(pal.card_bg.r()).saturating_sub(1);
+        let hi = pal.hover.r().max(pal.card_bg.r()).saturating_add(1);
+        assert!(
+            (lo..=hi).contains(&comp.r()),
+            "composited AI hover fade {comp:?} escaped [{lo}, {hi}]"
+        );
     }
 
     #[test]

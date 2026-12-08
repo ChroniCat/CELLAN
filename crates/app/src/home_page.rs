@@ -1449,4 +1449,120 @@ mod tests {
         assert!(joined.contains("AI 助手"), "{joined}");
         assert!(!joined.contains("AI 表格助手"), "{joined}");
     }
+
+    #[test]
+    fn home_nav_hover_switch_fades_without_white_flash() {
+        fn collect_rect_fills(shapes: &[egui::epaint::Shape], out: &mut Vec<(Rect, Color32)>) {
+            for s in shapes {
+                match s {
+                    egui::epaint::Shape::Rect(rs) if rs.fill != Color32::TRANSPARENT => {
+                        out.push((rs.rect, rs.fill));
+                    }
+                    egui::epaint::Shape::Vec(inner) => collect_rect_fills(inner, out),
+                    _ => {}
+                }
+            }
+        }
+
+        let orig = theme::current_theme();
+        theme::set_current_theme(theme::AppTheme::Light);
+
+        let egui_ctx = egui::Context::default();
+        let mut query = String::new();
+        let mut thumbs = HashMap::new();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        // Left rail row geometry under Frame::NONE: rail_w = 224, rows at y = 14, 56, 98 (h = 38).
+        let ai_row = Rect::from_min_size(egui::pos2(12.0, 56.0), Vec2::new(200.0, 38.0));
+        let lan_row = Rect::from_min_size(egui::pos2(12.0, 98.0), Vec2::new(200.0, 38.0));
+
+        let mut step_frame = |time: f64, pointer: egui::Pos2| -> (theme::ThemePalette, Vec<(Rect, Color32)>) {
+            let pal = theme::palette();
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                predicted_dt: 1.0 / 60.0,
+                events: vec![egui::Event::PointerMoved(pointer)],
+                ..Default::default()
+            };
+            let out = egui_ctx.run(raw, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let mut hctx = HomePageCtx {
+                            has_open_workbook: false,
+                            modal_blocking_escape: false,
+                            home_query: &mut query,
+                            recent_entries: &[],
+                            home_thumbs: &mut thumbs,
+                        };
+                        let _ = show_home_page(ui, &mut hctx);
+                    });
+            });
+            let mut fills = Vec::new();
+            for cs in &out.shapes {
+                collect_rect_fills(std::slice::from_ref(&cs.shape), &mut fills);
+            }
+            (pal, fills)
+        };
+
+        // 1. Settle hover on "AI 助手"
+        let mut t = 1.0_f64;
+        for _ in 0..12 {
+            let _ = step_frame(t, ai_row.center());
+            t += 0.016;
+        }
+
+        // 2. Rapidly move pointer from "AI 助手" to "局域网协作" and inspect every fade frame.
+        let mut checked_nav_fills = 0usize;
+        let mut saw_semi_transparent_fade = false;
+        for _ in 0..12 {
+            let (pal, fills) = step_frame(t, lan_row.center());
+            let is_hc = pal.theme == theme::AppTheme::HighContrast;
+            let rail_hover = if is_hc {
+                pal.hover_on_page
+            } else {
+                ui_kit::lerp_color(pal.title_bg, pal.page_bg, 0.55)
+            };
+            for (rect, fill) in fills {
+                let matches_nav = (rect.min - ai_row.min).length() < 1.0
+                    && (rect.size() - ai_row.size()).length() < 1.0
+                    || (rect.min - lan_row.min).length() < 1.0
+                        && (rect.size() - lan_row.size()).length() < 1.0;
+                if !matches_nav {
+                    continue;
+                }
+                checked_nav_fills += 1;
+                if fill.a() > 0 && fill.a() < 255 {
+                    saw_semi_transparent_fade = true;
+                }
+                assert!(
+                    fill.r() <= fill.a() && fill.g() <= fill.a() && fill.b() <= fill.a(),
+                    "nav hover fill at t={t:.3} must be gamma-premultiplied, got {fill:?}"
+                );
+                let comp = pal.title_bg.blend(fill);
+                for (ch, a, b) in [
+                    (comp.r(), pal.title_bg.r(), rail_hover.r()),
+                    (comp.g(), pal.title_bg.g(), rail_hover.g()),
+                    (comp.b(), pal.title_bg.b(), rail_hover.b()),
+                ] {
+                    let lo = a.min(b).saturating_sub(1);
+                    let hi = a.max(b).saturating_add(1);
+                    assert!(
+                        (lo..=hi).contains(&ch),
+                        "nav hover composited color {comp:?} flashed outside [{lo}, {hi}] (rail={:?}, hover={:?})",
+                        pal.title_bg,
+                        rail_hover
+                    );
+                }
+            }
+            t += 0.016;
+        }
+
+        theme::set_current_theme(orig);
+        assert!(checked_nav_fills > 0, "expected nav hover rects during pointer switch");
+        assert!(
+            saw_semi_transparent_fade || crate::debug_flags::is_set("SC_SHOT"),
+            "expected intermediate semi-transparent fade frames during 110ms hover transition"
+        );
+    }
 }

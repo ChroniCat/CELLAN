@@ -1267,23 +1267,13 @@ fn render_code_block(
                 Vec2::new(copy_w, 18.0),
             );
             let copy_resp = ui.interact(copy_rect, block_id.with("copy_btn"), Sense::click());
-            let hover_t = if crate::debug_flags::shot() {
-                if copy_resp.hovered() { 1.0 } else { 0.0 }
-            } else {
-                ui.ctx().animate_bool_with_time_and_easing(
-                    block_id.with("copy_hover"),
-                    copy_resp.hovered(),
-                    0.11,
-                    egui::emath::easing::cubic_out,
-                )
-            };
-            if hover_t > 0.01 {
-                let bg = Color32::from_rgba_unmultiplied(
-                    pal.hover.r(),
-                    pal.hover.g(),
-                    pal.hover.b(),
-                    (pal.hover.a() as f32 * hover_t).round() as u8,
-                );
+            let hover_t = crate::ui_kit::anim_hover(
+                ui.ctx(),
+                block_id.with("copy_hover"),
+                copy_resp.hovered(),
+            );
+            let bg = crate::ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, hover_t);
+            if bg != Color32::TRANSPARENT {
                 ui.painter().rect_filled(copy_rect, 4.0, bg);
             }
             ui.painter().text(
@@ -1463,23 +1453,13 @@ fn render_table(
                 Vec2::new(copy_w, 16.0),
             );
             let copy_resp = ui.interact(copy_rect, table_id.with("copy_tsv"), Sense::click());
-            let hover_t = if crate::debug_flags::shot() {
-                if copy_resp.hovered() { 1.0 } else { 0.0 }
-            } else {
-                ui.ctx().animate_bool_with_time_and_easing(
-                    table_id.with("tsv_hover"),
-                    copy_resp.hovered(),
-                    0.11,
-                    egui::emath::easing::cubic_out,
-                )
-            };
-            if hover_t > 0.01 {
-                let bg = Color32::from_rgba_unmultiplied(
-                    pal.hover.r(),
-                    pal.hover.g(),
-                    pal.hover.b(),
-                    (pal.hover.a() as f32 * hover_t).round() as u8,
-                );
+            let hover_t = crate::ui_kit::anim_hover(
+                ui.ctx(),
+                table_id.with("tsv_hover"),
+                copy_resp.hovered(),
+            );
+            let bg = crate::ui_kit::lerp_color(Color32::TRANSPARENT, pal.hover, hover_t);
+            if bg != Color32::TRANSPARENT {
                 ui.painter().rect_filled(copy_rect, 4.0, bg);
             }
             ui.painter().text(
