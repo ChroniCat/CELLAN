@@ -208,6 +208,12 @@ pub enum NetEvent {
         head_seq: u64,
         payload_b64: String,
     },
+    /// 宿主主动优雅退出共享房间（此前已撤下共享目录占用卡与选主卡）；
+    /// 客户端收到后立即停止对已退出旧宿主的退避重连，且不再紧随发送重复的 `Disconnected`。
+    HostClosing {
+        site: u32,
+        session: String,
+    },
     Disconnected(String),
     /// 协作握手成功但双方处于相邻协议代际（`N ↔ N-1` / `N ↔ N+1`），给出非阻塞升级引导
     ProtocolUpgradeNotice {
@@ -2460,6 +2466,8 @@ pub struct Net {
     pub share_secret: String,
     alive: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
+    stop_signal: StopSignal,
+    listener_closed: Option<StopSignal>,
     wake_ctx: Arc<Mutex<Option<eframe::egui::Context>>>,
     sockets: Arc<Mutex<Vec<Weak<TcpStream>>>>,
     host_baseline: Option<SharedBaseline>,
@@ -2616,6 +2624,48 @@ impl Drop for Net {
 #[inline]
 fn lock_unpoison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+type StopSignal = Arc<(Mutex<bool>, std::sync::Condvar)>;
+
+fn new_stop_signal() -> StopSignal {
+    Arc::new((Mutex::new(false), std::sync::Condvar::new()))
+}
+
+fn signal_stop(sig: &StopSignal) {
+    let (lock, cvar) = &**sig;
+    *lock_unpoison(lock) = true;
+    cvar.notify_all();
+}
+
+/// 可被 `Net::shutdown()` 立即唤醒的休眠（返回 `true` 表示已收到停止信号）。
+fn wait_or_stopped(sig: &StopSignal, alive: &AtomicBool, dur: Duration) -> bool {
+    if !alive.load(Ordering::SeqCst) {
+        return true;
+    }
+    let (lock, cvar) = &**sig;
+    let g = lock_unpoison(lock);
+    if *g || !alive.load(Ordering::SeqCst) {
+        return true;
+    }
+    let (g2, _) = cvar
+        .wait_timeout_while(g, dur, |stopped| !*stopped && alive.load(Ordering::SeqCst))
+        .unwrap_or_else(|e| e.into_inner());
+    *g2 || !alive.load(Ordering::SeqCst)
+}
+
+/// 确保宿主 accept 线程退出时先关闭并释放 `TcpListener`，再唤醒 `Net::shutdown()`，
+/// 杜绝 `shutdown()` 返回后内核 listen backlog 仍短时接收探活连接导致的假 `Reachable`。
+struct AcceptExitGuard {
+    listener: Option<TcpListener>,
+    closed: StopSignal,
+}
+
+impl Drop for AcceptExitGuard {
+    fn drop(&mut self) {
+        self.listener.take();
+        signal_stop(&self.closed);
+    }
 }
 
 fn enable_tcp_keepalive(stream: &TcpStream) {
@@ -5525,10 +5575,10 @@ impl Net {
     /// 使用拍保存快照时刻捕获的 `(wm_seq, struct_rev)` 异步校验文件 `(len, modified)` 稳定后登记检查点并广播 `Saved`。
     #[allow(dead_code)]
     pub fn broadcast_saved_with_cursor(&self, clock: u64, cursor: Option<(u64, usize)>) {
-        self.broadcast_saved_impl(clock, cursor, true);
+        self.send_saved_receipt_impl(clock, cursor, true);
     }
 
-    fn broadcast_saved_impl(
+    fn send_saved_receipt_impl(
         &self,
         clock: u64,
         cursor: Option<(u64, usize)>,
@@ -5615,7 +5665,21 @@ impl Net {
         }
     }
 
+    /// 宿主保存完成后的统一回执广播入口（按是否持有快照时刻游标自动分派，供活动与后台宿主复用）。
+    #[allow(dead_code)]
+    pub fn notify_saved_receipt(&self, clock: u64, cursor: Option<(u64, usize)>) {
+        if cursor.is_some() {
+            self.send_saved_receipt_impl(clock, cursor, true);
+        } else {
+            self.send_saved_receipt_auto(clock);
+        }
+    }
+
     pub fn broadcast_saved(&self, clock: u64) {
+        self.send_saved_receipt_auto(clock);
+    }
+
+    fn send_saved_receipt_auto(&self, clock: u64) {
         if !self.hosting {
             return;
         }
@@ -5628,7 +5692,7 @@ impl Net {
             }
         };
         if let Some(cur) = staged {
-            self.broadcast_saved_impl(clock, Some(cur), true);
+            self.send_saved_receipt_impl(clock, Some(cur), true);
             return;
         }
         let cursor = (|| {
@@ -5645,7 +5709,7 @@ impl Net {
             // 未显式调 `note_save_snapshot` 时，仅在写盘期间逻辑时钟与房间水位均未越过快照时刻 `clock` 时才登记检查点
             (max_clk <= clock && wm_seq <= clock.max(1)).then_some((wm_seq, srev))
         })();
-        self.broadcast_saved_impl(clock, cursor, false);
+        self.send_saved_receipt_impl(clock, cursor, false);
     }
 
     /// 广播格式变更（自动启用调色板字典编码，消除数十万格重复序列化 `CellStyle`）
@@ -6376,6 +6440,37 @@ impl Net {
         }
     }
 
+    fn send_host_closing_and_flush(&self, timeout: Duration) {
+        if !self.hosting || !self.alive.load(Ordering::Acquire) {
+            return;
+        }
+        let msg = Msg::HostClosing {
+            site: self.site,
+            session: self.session_id.clone(),
+        };
+        if self.cmd.send(Cmd::BroadcastMsg(msg)).is_err() {
+            return;
+        }
+        if timeout.is_zero() {
+            return;
+        }
+        let (guard, finished, _state) = FlushGuard::new();
+        if self.cmd.send(Cmd::Flush(guard)).is_ok() {
+            let _ = finished.recv_timeout(timeout);
+        }
+    }
+
+    /// 宿主优雅关闭快捷入口：向在线成员广播 `Msg::HostClosing` 并限时 flush 后关闭传输层；
+    /// 共享目录宿主在调用前应先停止心跳并执行 `session_lock::withdraw_host_session(path, &session_id)`。
+    pub fn shutdown_graceful(&self) {
+        self.shutdown_graceful_with_timeout(Duration::from_millis(300));
+    }
+
+    pub fn shutdown_graceful_with_timeout(&self, timeout: Duration) {
+        self.send_host_closing_and_flush(timeout);
+        self.shutdown();
+    }
+
     /// Voluntary exit only (must be called solely via `collaboration/session.rs` unified exit state machine).
     ///
     /// Drains the dispatcher + per-peer socket writers (and waits for host watermark ACK on guests)
@@ -6387,10 +6482,32 @@ impl Net {
         baseline_deny_count: u64,
         in_flight_ops_hint: usize,
     ) -> crate::collab_outbox::DeliveryFlushOutcome {
+        self.shutdown_after_flush_with_hook(timeout, baseline_deny_count, in_flight_ops_hint, || {})
+    }
+
+    /// 统一主动退出排空状态机（带宿主撤卡回调）：
+    /// 1. 排空出站业务编辑（及访客水位/样式回执）；
+    /// 2. 宿主侧执行 `before_host_closing()`（供上层在 TCP 断开前先撤下 `.elect`/`.lock`）；
+    /// 3. 宿主侧广播 `Msg::HostClosing` 并有限时 flush，让新客户端立即感知宿主优雅退场；
+    /// 4. 执行 `shutdown()` 关闭监听端口与连接。
+    pub(crate) fn shutdown_after_flush_with_hook<F: FnOnce()>(
+        &self,
+        timeout: Duration,
+        baseline_deny_count: u64,
+        in_flight_ops_hint: usize,
+        before_host_closing: F,
+    ) -> crate::collab_outbox::DeliveryFlushOutcome {
         use crate::collab_outbox::DeliveryFlushOutcome;
 
+        let started = std::time::Instant::now();
+        let mut before_host_closing = Some(before_host_closing);
         if !self.alive.load(Ordering::Acquire) || !self.is_live() {
             let rejected = self.write_deny_count() > baseline_deny_count;
+            if self.hosting
+                && let Some(hook) = before_host_closing.take()
+            {
+                hook();
+            }
             self.shutdown();
             return if rejected {
                 DeliveryFlushOutcome::Rejected
@@ -6401,6 +6518,11 @@ impl Net {
 
         let (guard, finished, state) = FlushGuard::new();
         if self.cmd.send(Cmd::Flush(guard)).is_err() {
+            if self.hosting
+                && let Some(hook) = before_host_closing.take()
+            {
+                hook();
+            }
             self.shutdown();
             return DeliveryFlushOutcome::Disconnected;
         }
@@ -6430,6 +6552,20 @@ impl Net {
             }
             Ok(never) => match never {},
         };
+
+        if self.hosting {
+            if let Some(hook) = before_host_closing.take() {
+                hook();
+            }
+            let closing_wait = if matches!(outcome, DeliveryFlushOutcome::TimedOut { .. }) {
+                Duration::ZERO
+            } else {
+                let rem = timeout.saturating_sub(started.elapsed());
+                let floor = timeout.min(Duration::from_millis(80));
+                rem.max(floor).min(Duration::from_millis(400))
+            };
+            self.send_host_closing_and_flush(closing_wait);
+        }
         self.shutdown();
         outcome
     }
@@ -6438,11 +6574,23 @@ impl Net {
         if !self.alive.swap(false, Ordering::SeqCst) {
             return;
         }
+        signal_stop(&self.stop_signal);
+        if let Ok(mut guard) = self.wake_ctx.lock() {
+            *guard = None;
+        }
         if let Some(addr) = self.host_wake_addr {
             // 唤醒阻塞在 accept() 的宿主监听线程，避免 40ms 轮询且确保端口即时释放
             let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(100));
         }
+        if let Some(ref closed) = self.listener_closed {
+            let (lock, cvar) = &**closed;
+            let g = lock_unpoison(lock);
+            if !*g {
+                let _ = cvar.wait_timeout_while(g, Duration::from_millis(200), |done| !*done);
+            }
+        }
         for socket in self.sockets.lock().unwrap_or_else(|e| e.into_inner()).drain(..).filter_map(|s| s.upgrade()) {
+            let _ = socket.shutdown(std::net::Shutdown::Write);
             let _ = socket.shutdown(std::net::Shutdown::Both);
         }
         self.seeder_queue.shutdown();
@@ -6593,6 +6741,8 @@ fn host_initialized(
     let (evt_tx, wake_ctx) = EvtTx::new(evt_raw_tx);
     let alive = Arc::new(AtomicBool::new(true));
     let connected = Arc::new(AtomicBool::new(true));
+    let stop_signal = new_stop_signal();
+    let listener_closed = new_stop_signal();
 
     let roster = Arc::new(Mutex::new(RoomRoster::new(site, name)));
     let roster_for_self = roster.clone();
@@ -6811,16 +6961,16 @@ fn host_initialized(
         move || t0.elapsed().as_millis() as u64
     };
 
-    // 租约巡检：断线/崩溃的人 20 秒后自动放锁
+    // 租约巡检：断线/崩溃的人 20 秒后自动放锁（可被 shutdown 立即唤醒退出）
     {
         let locks = locks.clone();
         let roster = roster.clone();
         let alive = alive.clone();
+        let stop_signal = stop_signal.clone();
         let evt_tx = evt_tx.clone();
         let now_ms = now_ms;
         std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(5));
-            if !alive.load(Ordering::SeqCst) {
+            if wait_or_stopped(&stop_signal, &alive, Duration::from_secs(5)) {
                 break;
             }
             let dead = locks.lock().unwrap_or_else(|e| e.into_inner()).expire(now_ms());
@@ -6900,14 +7050,28 @@ fn host_initialized(
         let audit_sync_outer = host_audit_sync.clone();
         let host_protocol_negotiation_outer = host_protocol_negotiation.clone();
         let host_protocol_upgrade_notice_outer = host_protocol_upgrade_notice.clone();
+        let listener_closed_outer = listener_closed.clone();
         let now_ms_outer = now_ms;
         std::thread::spawn(move || {
+            let listener_guard = AcceptExitGuard {
+                listener: Some(listener),
+                closed: listener_closed_outer,
+            };
+            if !alive.load(Ordering::SeqCst) {
+                return;
+            }
             let room_key = sheetcore::wire::RoomKey::derive(&password, &room_salt);
             drop(password);
+            if !alive.load(Ordering::SeqCst) {
+                return;
+            }
             if initialized.recv().is_err() { return; }
             let active_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let preauth_per_ip = Arc::new(Mutex::new(HashMap::<std::net::IpAddr, usize>::new()));
             while alive.load(Ordering::SeqCst) {
+                let Some(listener) = listener_guard.listener.as_ref() else {
+                    break;
+                };
                 let (stream, peer_addr) = match listener.accept() {
                     Ok(pair) => pair,
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -9161,6 +9325,8 @@ fn host_initialized(
         lock_secret: String::new(),
         alive,
         connected,
+        stop_signal,
+        listener_closed: Some(listener_closed),
         wake_ctx,
         sockets,
         host_baseline: Some(host_baseline_for_self),
@@ -9634,6 +9800,7 @@ fn join_session(
     let evt_tx_clone = evt_tx.clone();
     let alive = Arc::new(AtomicBool::new(true));
     let connected_flag = Arc::new(AtomicBool::new(false));
+    let stop_signal = new_stop_signal();
     let connected_for_net = connected_flag.clone();
     let structural_ack = Arc::new(AtomicBool::new(false));
     let ack_for_reader = structural_ack.clone();
@@ -9968,6 +10135,7 @@ fn join_session(
         let evt_tx = evt_tx.clone();
         let writer = writer.clone();
         let alive = alive.clone();
+        let stop_signal = stop_signal.clone();
         let client_auth = client_auth.clone();
         let guest_conn_nonce = guest_conn_nonce.clone();
         std::thread::spawn(move || {
@@ -9982,10 +10150,9 @@ fn join_session(
                     Ok(s) => s,
                     Err(e) => {
                         let _ = evt_tx.send(NetEvent::Disconnected(format!("连接失败: {e}")));
-                        if !alive.load(Ordering::SeqCst) {
+                        if wait_or_stopped(&stop_signal, &alive, Duration::from_secs(backoff)) {
                             break;
                         }
-                        std::thread::sleep(Duration::from_secs(backoff));
                         backoff = (backoff * 2).min(10);
                         continue;
                     }
@@ -10000,6 +10167,7 @@ fn join_session(
                 let mut write_half = BufWriter::with_capacity(64 * 1024, write_raw);
                 let reader = BufReader::with_capacity(128 * 1024, &*connected);
                 let mut denied = false;
+                let mut host_closing: Option<(u32, String)> = None;
                 let mut got_welcome = false;
                 let mut in_initial_snapshot = false;
                 let mut shift_overlay = Vec::new();
@@ -10966,6 +11134,15 @@ fn join_session(
                         Msg::Bye { site: s } => {
                             let _ = evt_tx.send(NetEvent::PeerLeft(s));
                         }
+                        Msg::HostClosing { site: host_site, session } => {
+                            let closing_session = if !session.is_empty() {
+                                session
+                            } else {
+                                conn_room_id.clone()
+                            };
+                            host_closing = Some((host_site, closing_session));
+                            break;
+                        }
                         _ => {}
                     }
                 }
@@ -10999,16 +11176,22 @@ fn join_session(
                 if denied {
                     break;
                 }
+                if let Some((host_site, closing_session)) = host_closing {
+                    let _ = evt_tx.send(NetEvent::HostClosing {
+                        site: host_site,
+                        session: closing_session,
+                    });
+                    break;
+                }
                 let hint = if password.is_empty() || got_welcome {
                     "连接中断".to_string()
                 } else {
                     "连接中断（当前协作会话设有口令，请确认口令是否正确）".to_string()
                 };
                 let _ = evt_tx.send(NetEvent::Disconnected(hint));
-                if !alive.load(Ordering::SeqCst) {
+                if wait_or_stopped(&stop_signal, &alive, Duration::from_secs(backoff)) {
                     break;
                 }
-                std::thread::sleep(Duration::from_secs(backoff));
                 backoff = (backoff * 2).min(10);
             }
         });
@@ -11027,6 +11210,8 @@ fn join_session(
         lock_secret: String::new(),
         alive,
         connected: connected_for_net,
+        stop_signal,
+        listener_closed: None,
         wake_ctx,
         host_baseline: None,
         formula_keys: None,
@@ -11440,7 +11625,7 @@ mod tests {
         app.doc.collab.auto_share = true;
         app.set_workbook_open_password("book-password".into());
         assert!(app.net.is_none() && !app.doc.collab.auto_share && app.protected_workbook());
-        assert!(wait_for(&client, 3, |e| matches!(e, NetEvent::Disconnected(_))));
+        assert!(wait_for(&client, 3, |e| matches!(e, NetEvent::HostClosing { .. } | NetEvent::Disconnected(_))));
     }
 }
 
@@ -14733,6 +14918,342 @@ mod integrity_tests {
         assert!(guest.protocol_negotiation().is_some_and(|n| n.is_rejected()));
         guest.shutdown();
         let _ = server.join();
+    }
+
+    #[test]
+    fn host_graceful_shutdown_withdraws_before_host_closing_and_stops_client_backoff() {
+        let env = crate::test_env::TestEnv::new("host-graceful-closing");
+        let shared_file = env.path("shared_graceful.xlsx");
+        std::fs::write(&shared_file, b"xlsx").unwrap();
+
+        let (host, port) = host_for_test(1, "Host", "graceful", "pw");
+        let host_sess = host.session_id.clone();
+        let addr = format!("127.0.0.1:{port}");
+        assert!(crate::session_lock::claim_election_for(&shared_file, &host_sess));
+        crate::session_lock::write_session_full(
+            &shared_file,
+            &addr,
+            std::slice::from_ref(&addr),
+            "Host",
+            &host_sess,
+            host.started_ms,
+            "",
+            Some(1),
+        )
+        .unwrap();
+
+        let guest = join(2, "Guest".into(), "graceful".into(), &addr, "pw".into()).unwrap();
+        assert!(wait_event(&guest, 5000, |e| matches!(e, NetEvent::SnapshotDone)).is_some());
+        assert!(wait_event(&host, 5000, |e| matches!(e, NetEvent::PeerJoined(2, ..))).is_some());
+
+        // Enqueue a final cell edit right before graceful close and withdraw .elect/.lock in the hook.
+        host.broadcast_op(Op {
+            sheet: 0,
+            row: 3,
+            col: 4,
+            value: sheetcore::sync::ValueWire::Text("final_edit".into()),
+            formula: None,
+            ts: 42,
+            site: 1,
+        });
+        let outcome = host.shutdown_after_flush_with_hook(
+            Duration::from_secs(2),
+            0,
+            1,
+            || crate::session_lock::withdraw_host_session(&shared_file, &host_sess),
+        );
+        assert_eq!(outcome, crate::collab_outbox::DeliveryFlushOutcome::Delivered);
+
+        // Listener must already be released synchronously when shutdown returns: rebinding same port must succeed.
+        let replacement = TcpListener::bind(("127.0.0.1", port))
+            .expect("host listener must be closed before shutdown() returns");
+        replacement.set_nonblocking(true).unwrap();
+
+        // Guest must receive final_edit first, then HostClosing with matching site+session,
+        // and at that exact moment .lock/.elect are ALREADY withdrawn on disk.
+        let mut saw_final_op = false;
+        let mut saw_host_closing = None;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while saw_host_closing.is_none() && std::time::Instant::now() < deadline {
+            match guest.events.recv_timeout(Duration::from_millis(50)) {
+                Ok(NetEvent::Ops(ops)) => {
+                    if ops.iter().any(|o| o.row == 3 && o.col == 4 && o.ts == 42) {
+                        saw_final_op = true;
+                    }
+                }
+                Ok(NetEvent::HostClosing { site, session }) => {
+                    assert!(
+                        crate::session_lock::read(&shared_file).is_none(),
+                        ".lock must already be withdrawn before guest receives HostClosing"
+                    );
+                    assert!(
+                        !crate::session_lock::elect_path(&shared_file).exists(),
+                        ".elect must already be withdrawn before guest receives HostClosing"
+                    );
+                    saw_host_closing = Some((site, session));
+                }
+                Ok(NetEvent::Disconnected(msg)) => {
+                    panic!("graceful host close must emit HostClosing instead of Disconnected({msg})");
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(saw_final_op, "pending op before graceful close must arrive before HostClosing");
+        assert_eq!(saw_host_closing, Some((1, host_sess)));
+        assert!(!guest.is_live(), "guest must immediately be non-live after HostClosing");
+
+        // Ensure guest does NOT emit a duplicate Disconnected nor attempt backoff reconnect to the closed port!
+        let quiet_until = std::time::Instant::now() + Duration::from_millis(1300);
+        while std::time::Instant::now() < quiet_until {
+            if let Ok(ev) = guest.events.try_recv() {
+                assert!(
+                    !matches!(ev, NetEvent::Disconnected(_) | NetEvent::Connected),
+                    "guest must not reconnect or emit duplicate Disconnected after HostClosing: {ev:?}"
+                );
+            }
+            match replacement.accept() {
+                Ok(_) => panic!("guest must stop backoff reconnecting to closed host after HostClosing"),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("unexpected accept error: {e}"),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        guest.shutdown();
+    }
+
+    #[test]
+    fn unknown_control_frame_in_json_and_compact_v3_is_ignored_without_disconnect() {
+        let _env = crate::test_env::TestEnv::new("unknown-host-closing-compat");
+        for use_compact in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let _ = stream.set_nodelay(true);
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut w = stream.try_clone().unwrap();
+                let mut r = BufReader::new(stream);
+                let salt = [0x33u8; 16];
+                let room_salt = [0x44u8; 16];
+                let rk = sheetcore::wire::RoomKey::derive("pw", &room_salt);
+                let ch = Msg::ChallengeSalt {
+                    nonce: 99,
+                    salt: sheetcore::wire::b64_encode(&salt),
+                    room_salt: sheetcore::wire::b64_encode(&room_salt),
+                    protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
+                    min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+                };
+                write_line(&mut w, &serde_json::to_string(&ch).unwrap()).unwrap();
+                let mut hs = sheetcore::wire::Session::host_side(&rk, &salt);
+                let hello_line = read_line_bounded(&mut r, MAX_LINE).unwrap().unwrap();
+                let _ = hs.open(&hello_line).unwrap();
+                let welcome = Msg::Welcome {
+                    site: 2,
+                    doc: "doc".into(),
+                    peers: vec![(1, "Host".into(), 1), (2, "Guest".into(), 2)],
+                    protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
+                    min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+                    delta_sync: false,
+                    batch_ops: true,
+                    cell_shifts: true,
+                    sort_permutation: true,
+                    structural_ack: true,
+                    thread_changes: true,
+                    clock: 1,
+                    palette_styles: true,
+                    room_id: "sess-compat".into(),
+                    watermark: 1,
+                    structure_revision: 0,
+                    binary_v3: use_compact,
+                    compact_v3: use_compact,
+                    acked_op_ts: 0,
+                    room_tx: true,
+                    full_tx_overlay: true,
+                    conditional_paste: true,
+                    reorder_tx: true,
+                    table_image_sync: true,
+                    pivot_sync: true,
+                    validation_sync: true,
+                    table_filter_sync: true,
+                };
+                write_line(&mut w, &hs.seal(&serde_json::to_string(&welcome).unwrap())).unwrap();
+                let snap = Msg::SnapshotChunk { ops: Vec::new(), last: true };
+                let unknown_json = r#"{"t":"FutureHostSignalV99","site":1,"session":"sess-compat"}"#;
+                let follow_op = Msg::Op(Op {
+                    sheet: 0,
+                    row: 1,
+                    col: 2,
+                    value: sheetcore::sync::ValueWire::Number(77.0),
+                    formula: None,
+                    ts: 5,
+                    site: 1,
+                });
+                let closing = Msg::HostClosing {
+                    site: 1,
+                    session: "sess-compat".into(),
+                };
+                if use_compact {
+                    let mut buf = Vec::new();
+                    hs.seal_compact_binary_into(&sheetcore::sync::encode_msg_compact(&snap), true, &mut buf);
+                    write_binary_frame(&mut w, &buf).unwrap();
+                    let mut raw_unknown = vec![0u8]; // COMPACT_TAG_JSON
+                    raw_unknown.extend_from_slice(unknown_json.as_bytes());
+                    hs.seal_compact_binary_into(&raw_unknown, true, &mut buf);
+                    write_binary_frame(&mut w, &buf).unwrap();
+                    hs.seal_compact_binary_into(&sheetcore::sync::encode_msg_compact(&follow_op), true, &mut buf);
+                    write_binary_frame(&mut w, &buf).unwrap();
+                    hs.seal_compact_binary_into(&sheetcore::sync::encode_msg_compact(&closing), true, &mut buf);
+                    write_binary_frame(&mut w, &buf).unwrap();
+                } else {
+                    write_line(&mut w, &hs.seal(&serde_json::to_string(&snap).unwrap())).unwrap();
+                    write_line(&mut w, &hs.seal(unknown_json)).unwrap();
+                    write_line(&mut w, &hs.seal(&serde_json::to_string(&follow_op).unwrap())).unwrap();
+                    write_line(&mut w, &hs.seal(&serde_json::to_string(&closing).unwrap())).unwrap();
+                }
+                let _ = w.flush();
+                std::thread::sleep(Duration::from_millis(200));
+            });
+
+            let guest = join(2, "Guest".into(), "doc".into(), &format!("127.0.0.1:{port}"), "pw".into()).unwrap();
+            let mut saw_op = false;
+            let mut saw_closing = false;
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !(saw_op && saw_closing) && std::time::Instant::now() < deadline {
+                match guest.events.recv_timeout(Duration::from_millis(50)) {
+                    Ok(NetEvent::Ops(ops)) if ops.iter().any(|o| o.row == 1 && o.col == 2) => saw_op = true,
+                    Ok(NetEvent::HostClosing { site: 1, session }) if session == "sess-compat" => {
+                        saw_closing = true;
+                    }
+                    Ok(NetEvent::Disconnected(m)) => {
+                        panic!("unknown frame (use_compact={use_compact}) caused unexpected disconnect: {m}");
+                    }
+                    Ok(_) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            assert!(saw_op, "client must keep receiving ops after unknown frame (use_compact={use_compact})");
+            assert!(saw_closing, "client must receive HostClosing (use_compact={use_compact})");
+            guest.shutdown();
+            let _ = server.join();
+        }
+    }
+
+    #[test]
+    fn concurrent_multi_net_instances_auto_port_and_isolated_shutdown() {
+        let _env = crate::test_env::TestEnv::new("concurrent-multi-net");
+        // Ensure SC_NET_PORT is not pinning the port so host_auto_with_session exercises 7878..=7898 auto-increment.
+        let host_a = host_auto_with_session(
+            1,
+            "HostA".into(),
+            "DocA".into(),
+            "pw-a".into(),
+            "sess-multi-a".into(),
+            1000,
+        )
+        .expect("start host A via host_auto_with_session");
+        let host_b = host_auto_with_session(
+            1,
+            "HostB".into(),
+            "DocB".into(),
+            "pw-b".into(),
+            "sess-multi-b".into(),
+            1001,
+        )
+        .expect("start host B via host_auto_with_session");
+        assert_ne!(host_a.port, host_b.port, "two same-process hosts must auto-increment onto distinct ports");
+        assert_ne!(host_a.handle_id, host_b.handle_id);
+
+        let guest_a = join(
+            2,
+            "GuestA".into(),
+            "DocA".into(),
+            &format!("127.0.0.1:{}", host_a.port),
+            "pw-a".into(),
+        )
+        .unwrap();
+        let guest_b = join(
+            3,
+            "GuestB".into(),
+            "DocB".into(),
+            &format!("127.0.0.1:{}", host_b.port),
+            "pw-b".into(),
+        )
+        .unwrap();
+        assert!(wait_event(&guest_a, 5000, |e| matches!(e, NetEvent::SnapshotDone)).is_some());
+        assert!(wait_event(&guest_b, 5000, |e| matches!(e, NetEvent::SnapshotDone)).is_some());
+
+        // Independent cell traffic & notify_saved_receipt with zero cross-talk.
+        host_a.broadcast_op(Op {
+            sheet: 0,
+            row: 0,
+            col: 0,
+            value: sheetcore::sync::ValueWire::Text("only-a".into()),
+            formula: None,
+            ts: 10,
+            site: 1,
+        });
+        host_b.broadcast_op(Op {
+            sheet: 0,
+            row: 0,
+            col: 1,
+            value: sheetcore::sync::ValueWire::Text("only-b".into()),
+            formula: None,
+            ts: 11,
+            site: 1,
+        });
+        host_a.notify_saved_receipt(10, None);
+        assert!(wait_event(&guest_a, 3000, |e| matches!(e, NetEvent::Saved { clock: 10, .. })).is_some());
+        assert!(
+            wait_event(&guest_b, 3000, |e| matches!(e, NetEvent::Ops(ops) if ops.iter().any(|o| o.col == 1)))
+                .is_some()
+        );
+        assert!(
+            !guest_b.events.try_iter().any(|e| matches!(e, NetEvent::Saved { .. })),
+            "host_a Saved receipt must never leak to guest_b"
+        );
+
+        // Shutting down host_a gracefully must NOT disturb host_b <-> guest_b.
+        host_a.shutdown_graceful();
+        assert!(
+            wait_event(&guest_a, 3000, |e| matches!(
+                e,
+                NetEvent::HostClosing { site: 1, session } if session == "sess-multi-a"
+            ))
+            .is_some()
+        );
+        assert!(!guest_a.is_live());
+        assert!(host_b.is_live());
+        assert!(guest_b.is_live());
+
+        // Room B stays fully interactive after Room A shuts down.
+        guest_b.broadcast_op(Op {
+            sheet: 0,
+            row: 2,
+            col: 2,
+            value: sheetcore::sync::ValueWire::Number(123.0),
+            formula: None,
+            ts: 20,
+            site: 3,
+        });
+        assert!(
+            wait_event(&host_b, 3000, |e| matches!(e, NetEvent::Ops(ops) if ops.iter().any(|o| o.row == 2 && o.col == 2)))
+                .is_some()
+        );
+
+        // Clean teardown of remaining instances.
+        host_b.shutdown_graceful();
+        assert!(
+            wait_event(&guest_b, 3000, |e| matches!(
+                e,
+                NetEvent::HostClosing { site: 1, session } if session == "sess-multi-b"
+            ))
+            .is_some()
+        );
+        guest_a.shutdown();
+        guest_b.shutdown();
     }
 }
 

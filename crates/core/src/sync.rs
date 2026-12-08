@@ -1783,6 +1783,14 @@ pub enum Msg {
         payload_b64: String,
     },
     Bye { site: u32 },
+    /// 宿主主动优雅关闭房间前的退场通知（向后兼容：旧版客户端在 `got_welcome` 后自动跳过未知消息，
+    /// 新版客户端立即停止对旧宿主退避重连并触发无感顺延）。
+    HostClosing {
+        #[serde(default)]
+        site: u32,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        session: String,
+    },
     CellShiftRequest { site: u32, id: u64, phase: CellShiftPhase, revision: usize,
         patch: Arc<crate::cell_shift_patch::CellShiftPatch> },
     CellShiftCommitted { site: u32, id: u64, phase: CellShiftPhase, first_ts: u64, seq: u64,
@@ -2187,6 +2195,9 @@ impl Msg {
             Msg::Snapshot { .. } | Msg::SnapshotChunk { .. } | Msg::SheetMetaSnapshot { .. } => {
                 return Err("访客不能向主持人提交工作簿快照，此次更改未同步");
             }
+            Msg::HostClosing { .. } => {
+                return Err("访客不能发送主持人退场通知");
+            }
             Msg::Op(op) => op.ts <= limit,
             Msg::Ops { ops } => ops.iter().all(|op| op.ts <= limit),
             // 排序最多连续分配 MAX_SORT_CELLS 个时间戳，预留一次完整排序和后续编辑的空间。
@@ -2438,6 +2449,7 @@ impl Msg {
                 payload_b64,
                 ..
             } => doc_id.len() <= 64 && payload_b64.len() <= 1024 * 1024,
+            Msg::HostClosing { session, .. } => session.len() <= MAX_SHORT_TEXT,
             Msg::Challenge { .. }
             | Msg::ChallengeSalt { .. }
             | Msg::Denied { .. }
@@ -4994,5 +5006,56 @@ mod tests {
             .collect();
         assert_eq!(unique_fields.len(), HELLO_CAPABILITY_REGISTRY.len());
         assert_eq!(unique_wires.len(), HELLO_CAPABILITY_REGISTRY.len());
+    }
+
+    #[test]
+    fn host_closing_roundtrip_limits_and_guest_rejection() {
+        let msg = Msg::HostClosing {
+            site: 7,
+            session: "sess-host-abc123".into(),
+        };
+        assert!(msg.is_within_limits());
+        assert!(
+            msg.validate_guest_write(10).is_err(),
+            "guest must never be allowed to spoof HostClosing"
+        );
+
+        // JSON wire roundtrip & default-field compatibility
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(json.contains("\"t\":\"HostClosing\""));
+        let decoded_json: Msg = serde_json::from_str(&json).unwrap();
+        match decoded_json {
+            Msg::HostClosing { site, session } => {
+                assert_eq!(site, 7);
+                assert_eq!(session, "sess-host-abc123");
+            }
+            other => panic!("expected HostClosing, got {other:?}"),
+        }
+        let minimal: Msg = serde_json::from_str(r#"{"t":"HostClosing"}"#).unwrap();
+        match minimal {
+            Msg::HostClosing { site, session } => {
+                assert_eq!(site, 0);
+                assert!(session.is_empty());
+            }
+            other => panic!("expected minimal HostClosing, got {other:?}"),
+        }
+
+        // compact_v3 uses COMPACT_TAG_JSON so older peers cleanly decode None and ignore it
+        let compact = encode_msg_compact(&msg);
+        assert_eq!(compact.first().copied(), Some(COMPACT_TAG_JSON));
+        match decode_msg_compact(&compact) {
+            Some(Msg::HostClosing { site, session }) => {
+                assert_eq!(site, 7);
+                assert_eq!(session, "sess-host-abc123");
+            }
+            other => panic!("expected compact HostClosing, got {other:?}"),
+        }
+
+        // Oversized session is rejected by is_within_limits
+        let oversized = Msg::HostClosing {
+            site: 1,
+            session: "x".repeat(MAX_SHORT_TEXT + 1),
+        };
+        assert!(!oversized.is_within_limits());
     }
 }
