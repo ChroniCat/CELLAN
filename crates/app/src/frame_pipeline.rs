@@ -1416,6 +1416,13 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
         if let Some(net) = st.net.as_ref() {
             net.set_wake_ctx(ctx);
         }
+        for tab in &st.workspace.tabs {
+            if let TabSlot::Parked(doc) = tab {
+                if let Some(net) = doc.core.net.as_ref() {
+                    net.set_wake_ctx(ctx);
+                }
+            }
+        }
         if let Some(rx) = &st.app.recent_prune_rx {
             match rx.try_recv() {
                 Ok(pruned) => {
@@ -1465,10 +1472,17 @@ pub(crate) fn update_phase2_floating_dialogs_and_popups(
     host.run_phase2_chart_and_find_scan(ctx);
     let has_pending_outbox = {
         let r = host.ctx();
-        !r.doc.collab.outbox.is_empty()
+        let active_pending = !r.doc.collab.outbox.is_empty()
             && r.net
                 .as_ref()
-                .is_some_and(|n| n.is_live() && !r.doc.collab.room_lost)
+                .is_some_and(|n| n.is_live() && !r.doc.collab.room_lost);
+        active_pending
+            || r.workspace.tabs.iter().any(|tab| {
+                matches!(
+                    tab,
+                    TabSlot::Parked(doc) if crate::collab_session::parked_tab_has_pending_outbox(doc)
+                )
+            })
     };
     if has_pending_outbox {
         ctx.request_repaint();
@@ -4593,8 +4607,18 @@ pub(crate) fn update_phase6_overlays_probes_and_repaint_schedule(
                 .clipboard
                 .clip_copied_at
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(20));
+        let any_collab_active = st.net.is_some()
+            || st.doc.collab.room_lost
+            || st.doc.collab.pending_host_start.is_some()
+            || st.doc.collab.failover_retry_at.is_some()
+            || st.workspace.tabs.iter().any(|t| {
+                matches!(
+                    t,
+                    TabSlot::Parked(d) if crate::collab_session::parked_tab_needs_repaint(d)
+                )
+            });
         if let Some(delay) =
-            compute_idle_repaint_interval(busy_ui, ants_animating, st.net.is_some())
+            compute_idle_repaint_interval(busy_ui, ants_animating, any_collab_active)
         {
             ctx.request_repaint_after(delay);
         }

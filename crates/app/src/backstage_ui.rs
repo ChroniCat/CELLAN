@@ -61,6 +61,7 @@ pub(crate) enum BackstageAction {
     PrintPreview,
     StartHost,
     OpenMembers,
+    OpenNewWindow,
     CopyShareInvite(String),
     LeaveSession,
     OpenFirewall,
@@ -542,6 +543,15 @@ pub(crate) fn show_backstage(
                                     }
                                     if ui_kit::secondary_button(
                                         ui,
+                                        pick("加入其他共享表格…", "Join Another Shared Workbook…"),
+                                    )
+                                    .clicked()
+                                    {
+                                        actions.push(BackstageAction::OpenMembers);
+                                        close = true;
+                                    }
+                                    if ui_kit::secondary_button(
+                                        ui,
                                         if share.hosting {
                                             pick("停止共享", "Stop Sharing")
                                         } else {
@@ -571,9 +581,14 @@ pub(crate) fn show_backstage(
                                 });
                             }
                             ui.add_space(10.0);
-                            if ui_kit::secondary_button(ui, pick("放行防火墙", "Allow in Firewall")).clicked() {
-                                actions.push(BackstageAction::OpenFirewall);
-                            }
+                            ui.horizontal(|ui| {
+                                if ui_kit::secondary_button(ui, pick("放行防火墙", "Allow in Firewall")).clicked() {
+                                    actions.push(BackstageAction::OpenFirewall);
+                                }
+                                if ui_kit::secondary_button(ui, pick("新建窗口", "New Window")).clicked() {
+                                    actions.push(BackstageAction::OpenNewWindow);
+                                }
+                            });
                         }
                         _ => {
                             ui.label(

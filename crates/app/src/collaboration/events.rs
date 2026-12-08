@@ -25,8 +25,159 @@ fn spawn_overlay_capture(
 }
 
 impl SheetApp {
+    /// 与指定后台 `DocSession` 交换 9 个冻结 `DocCore` 投影字段及 `DocState`（零 `wb_epoch` / 缓存 / AI 挂载变动）。
+    fn swap_active_doc_with_parked(&mut self, parked: &mut DocSession) {
+        let SheetApp {
+            wb,
+            undo,
+            sheet_idx,
+            sel,
+            sel_end,
+            doc_gen,
+            doc_uid,
+            tasks,
+            net,
+            doc,
+            ..
+        } = self;
+        let doc_session::DocCore {
+            wb: p_wb,
+            undo: p_undo,
+            sheet_idx: p_sheet_idx,
+            sel: p_sel,
+            sel_end: p_sel_end,
+            doc_gen: p_doc_gen,
+            doc_uid: p_doc_uid,
+            tasks: p_tasks,
+            net: p_net,
+        } = &mut parked.core;
+        std::mem::swap(wb, p_wb);
+        std::mem::swap(undo, p_undo);
+        std::mem::swap(sheet_idx, p_sheet_idx);
+        std::mem::swap(sel, p_sel);
+        std::mem::swap(sel_end, p_sel_end);
+        std::mem::swap(doc_gen, p_doc_gen);
+        std::mem::swap(doc_uid, p_doc_uid);
+        std::mem::swap(tasks, p_tasks);
+        std::mem::swap(net, p_net);
+        std::mem::swap(doc, &mut parked.state);
+    }
+
+    /// 在不打断活动标签编辑态、不改 `wb_epoch`、不污染活动标签缓存/状态栏/弹窗/AI 挂载的前提下，
+    /// 对单个后台挂起标签页（`TabSlot::Parked`）执行协作事件轮询或无感顺延处理。
+    pub(crate) fn with_parked_doc_shielded<R>(
+        &mut self,
+        idx: usize,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> Option<R> {
+        if idx >= self.workspace.tabs.len()
+            || idx == self.workspace.active_tab
+            || !matches!(self.workspace.tabs[idx], TabSlot::Parked(_))
+        {
+            return None;
+        }
+        let TabSlot::Parked(mut target_doc) =
+            std::mem::replace(&mut self.workspace.tabs[idx], TabSlot::Active)
+        else {
+            return None;
+        };
+
+        // 暂存所有属于活动标签的前台 UI 瞬态，确保后台协作处理零串扰
+        let saved_editing = self.editing.take();
+        let saved_edit_doc_uid = self.editor.edit_doc_uid.take();
+        let saved_edit_sheet = self.editor.edit_sheet.take();
+        let saved_edit_sel = self.editor.edit_sel.take();
+        let saved_dv_alert = self.editor.dv_alert.take();
+        let saved_status = std::mem::take(&mut self.status);
+        let saved_status_level = self.app.status_level;
+        let saved_status_explicit = self.app.status_explicit_text.take();
+        let saved_status_history_len = self.app.status_history.len();
+        let saved_members_open = self.dialogs.collab_chart_app.members_open;
+        let saved_members_join_error = self.dialogs.collab_chart_app.members_join_error.take();
+        let saved_join_addr = std::mem::take(&mut self.dialogs.collab_chart_app.join_addr);
+        let saved_bg_paste = self.clipboard.bg_paste.take();
+        let saved_cf_stats_gen = self.caches.cf_stats_gen;
+        let saved_invalid_gen = self.caches.invalid_gen;
+        let saved_pivot_field_settings = self.pivot_ui.field_settings.take();
+        let saved_pivot_grid_filter = self.pivot_ui.grid_filter.take();
+        let saved_pivot_change_source = self.pivot_ui.change_source.take();
+        let saved_pivot_options_id = self.pivot_ui.options_pivot_id.take();
+        let saved_pivot_options_draft = self.pivot_ui.options_draft.take();
+        let saved_wb_epoch = self.workspace.wb_epoch;
+        let prev_polling = self.workspace.polling_parked_collab;
+
+        self.swap_active_doc_with_parked(&mut target_doc);
+        // 把原活动文档临时放入 tabs[idx]，保证 other_document_paths 等全标签扫描完整可见所有工作簿
+        self.workspace.tabs[idx] = TabSlot::Parked(target_doc);
+        self.workspace.polling_parked_collab = true;
+
+        let result = f(self);
+
+        self.workspace.polling_parked_collab = prev_polling;
+        self.workspace.wb_epoch = saved_wb_epoch;
+        if let TabSlot::Parked(mut orig_active) =
+            std::mem::replace(&mut self.workspace.tabs[idx], TabSlot::Active)
+        {
+            self.swap_active_doc_with_parked(&mut orig_active);
+            self.workspace.tabs[idx] = TabSlot::Parked(orig_active);
+        }
+
+        self.editing = saved_editing;
+        self.editor.edit_doc_uid = saved_edit_doc_uid;
+        self.editor.edit_sheet = saved_edit_sheet;
+        self.editor.edit_sel = saved_edit_sel;
+        self.editor.dv_alert = saved_dv_alert;
+        self.status = saved_status;
+        self.app.status_level = saved_status_level;
+        self.app.status_explicit_text = saved_status_explicit;
+        self.app.status_history.truncate(saved_status_history_len);
+        self.dialogs.collab_chart_app.members_open = saved_members_open;
+        self.dialogs.collab_chart_app.members_join_error = saved_members_join_error;
+        self.dialogs.collab_chart_app.join_addr = saved_join_addr;
+        self.clipboard.bg_paste = saved_bg_paste;
+        self.caches.cf_stats_gen = saved_cf_stats_gen;
+        self.caches.invalid_gen = saved_invalid_gen;
+        self.pivot_ui.field_settings = saved_pivot_field_settings;
+        self.pivot_ui.grid_filter = saved_pivot_grid_filter;
+        self.pivot_ui.change_source = saved_pivot_change_source;
+        self.pivot_ui.options_pivot_id = saved_pivot_options_id;
+        self.pivot_ui.options_draft = saved_pivot_options_draft;
+
+        Some(result)
+    }
+
+    /// 轮询所有后台挂起标签页（`TabSlot::Parked`）的网络事件与协作发件箱，确保切走标签后持续保活。
+    pub(crate) fn poll_parked_collab_tabs(&mut self) {
+        let tab_count = self.workspace.tabs.len();
+        for idx in 0..tab_count {
+            if idx == self.workspace.active_tab {
+                continue;
+            }
+            let has_events = match &mut self.workspace.tabs[idx] {
+                TabSlot::Parked(doc) => {
+                    if let Some(n) = doc.core.net.as_ref() {
+                        if n.hosting {
+                            n.enable_cell_shift_authority();
+                        }
+                        while let Ok(ev) = n.events.try_recv() {
+                            doc.state.collab.pending_bg_net_events.push(ev);
+                        }
+                    }
+                    !doc.state.collab.pending_bg_net_events.is_empty()
+                }
+                TabSlot::Active => false,
+            };
+            if has_events {
+                let _ = self.with_parked_doc_shielded(idx, |app| {
+                    app.poll_net();
+                    app.sync_history();
+                });
+            }
+        }
+    }
+
     pub(crate) fn poll_net(&mut self) {
-        let mut raw_events = Vec::new();
+        let mut raw_events = std::mem::take(&mut self.doc.collab.pending_bg_net_events);
         if let Some(n) = self.net.as_ref() {
             if n.hosting { n.enable_cell_shift_authority(); }
             while let Ok(e) = n.events.try_recv() {
@@ -34,7 +185,10 @@ impl SheetApp {
             }
         }
         if raw_events.is_empty() {
-            self.poll_queued_paste();
+            if !self.workspace.polling_parked_collab {
+                self.poll_queued_paste();
+                self.poll_parked_collab_tabs();
+            }
             return;
         }
         // 合并同一轮通道中连续的实时 Ops / Styles / ConfirmedStyles 分片，
@@ -314,7 +468,9 @@ impl SheetApp {
                     self.doc.collab.shift_intro.sync_struct_rev(revision);
                 }
                 crate::net::NetEvent::StructuralRejected(reason) => {
-                    self.ai_structural_reply(None, Some(&reason));
+                    if !self.workspace.polling_parked_collab {
+                        self.ai_structural_reply(None, Some(&reason));
+                    }
                     self.reject_queued_paste(&reason);
                     if let Some(net) = &self.net { net.finish_structure(); }
                     self.set_status_warn(reason);
@@ -329,10 +485,12 @@ impl SheetApp {
                                 let before = self.undo.checkpoint();
                                 self.apply_local_structural(sheet, op.clone());
                                 let ids = self.undo.ids_since(before);
-                                self.ai_structural_reply(Some((sheet, &op, ids.last().copied())), None);
+                                if !self.workspace.polling_parked_collab {
+                                    self.ai_structural_reply(Some((sheet, &op, ids.last().copied())), None);
+                                }
                                 self.doc.collab.struct_history.push((sheet, op));
                                 self.retire_struct_history();
-                            } else {
+                            } else if !self.workspace.polling_parked_collab {
                                 self.ai_structural_reply(None, Some("目标工作表已关闭"));
                             }
                             continue;
@@ -352,7 +510,9 @@ impl SheetApp {
                         self.tasks.last_edit = Some(std::time::Instant::now());
                         self.wb.dirty = true;
                         self.doc_gen = self.doc_gen.wrapping_add(1);
-                        if !self.sync_coord_epoch_side_effects() {
+                        if self.workspace.polling_parked_collab {
+                            self.doc.calc.last_seen_coord_epoch = self.wb.coord_epoch();
+                        } else if !self.sync_coord_epoch_side_effects() {
                             self.caches.cf_stats_gen = u64::MAX;
                             self.caches.invalid_gen = u64::MAX;
                             self.caches.cf_cache = None;
@@ -871,7 +1031,8 @@ impl SheetApp {
                         self.recover_unsent_guest_edits(&net.outbox_session_id(), &prev_coord);
                     }
                     let same_room = !new_room.is_empty() && prev_coord.room_id == new_room;
-                    let wb_matched_epoch = self.workspace.wb_epoch == self.doc.collab.history_last_epoch;
+                    let wb_matched_epoch = self.workspace.polling_parked_collab
+                        || self.workspace.wb_epoch == self.doc.collab.history_last_epoch;
                     self.doc.collab.shift_intro.begin_welcome(new_room);
                     if !delta_sync {
                         self.doc.collab.struct_history.clear();
@@ -1173,7 +1334,11 @@ impl SheetApp {
                     }
                     self.retire_struct_history();
                     self.doc.collab.shift_intro.baseline_struct_rev = 0;
-                    if !self.sync_coord_epoch_side_effects() && overlay_applied {
+                    self.doc.collab.urgent_failover = false;
+                    self.doc.collab.failover_retry_at = None;
+                    if self.workspace.polling_parked_collab {
+                        self.doc.calc.last_seen_coord_epoch = self.wb.coord_epoch();
+                    } else if !self.sync_coord_epoch_side_effects() && overlay_applied {
                         self.invalidate_render_and_layout_caches();
                         self.clear_transient_pivot_popups();
                     }
@@ -1618,6 +1783,9 @@ impl SheetApp {
                             self.doc.collab.rejoin_style_baseline = Some(self.wb.clone());
                         }
                         self.doc.collab.room_lost = true;
+                        self.doc.collab.urgent_failover =
+                            self.wb.path.is_some() && self.doc.collab.auto_share;
+                        self.doc.collab.failover_retry_at = None;
                         self.rescue_pending_pivot_sync_on_disconnect();
                         self.set_notice(NoticeBanner {
                             level: NoticeLevel::Warn,
@@ -1707,8 +1875,19 @@ impl SheetApp {
                             && self.tasks.open_rx.is_none()
                         {
                             if self.wb.document_signature_source.is_some() {
-                                self.status = "协作成员请求保存，请选择签署此工作簿的证书".into();
-                                self.open_resign_dialog();
+                                if self.workspace.polling_parked_collab {
+                                    self.set_notice(NoticeBanner {
+                                        level: NoticeLevel::Warn,
+                                        title: "协作成员请求保存已签名工作簿".into(),
+                                        detail: "该后台工作簿包含数字签名，请切换至此标签页并选择证书完成保存。".into(),
+                                        actions: Vec::new(),
+                                        tag: Some("collab_save_resign"),
+                                        target_doc_uid: Some(self.doc_uid),
+                                    });
+                                } else {
+                                    self.status = "协作成员请求保存，请选择签署此工作簿的证书".into();
+                                    self.open_resign_dialog();
+                                }
                                 continue;
                             }
                             let other_paths = self.other_document_paths(self.workspace.active_tab);
@@ -1842,7 +2021,10 @@ impl SheetApp {
                                     peer_name: resolved_name,
                                 },
                             });
-                            if !dismissed && !is_headless_probe_env() {
+                            if !dismissed
+                                && !is_headless_probe_env()
+                                && !self.workspace.polling_parked_collab
+                            {
                                 self.app.update_ui.dialog_open = true;
                             }
                         }
@@ -1873,10 +2055,15 @@ impl SheetApp {
                     self.app.update_ui.progress = None;
                     self.status = format!("协作同步更新失败：{err}");
                     self.app.update_ui.error = Some(err);
-                    self.app.update_ui.dialog_open = true;
+                    if !self.workspace.polling_parked_collab {
+                        self.app.update_ui.dialog_open = true;
+                    }
                 }
                 net::NetEvent::Error(msg) => self.status = msg,
             }
+        }
+        if !self.workspace.polling_parked_collab {
+            self.poll_parked_collab_tabs();
         }
     }
 }

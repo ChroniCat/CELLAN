@@ -5689,3 +5689,431 @@ fn new_tab_and_template_start_with_clean_doc_state() {
     assert!(app.doc.view.extra_sel.is_empty());
     assert!(app.dialogs.note.note_edit.is_none());
 }
+
+#[test]
+fn multitab_p2_parked_host_stays_live_across_edits_structural_join_save_and_autosave() {
+    let env = crate::test_env::TestEnv::new("multitab-p2-parked-host-live");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let doc_a = env.path("doc_a.xlsx");
+    let doc_b = env.path("doc_b.xlsx");
+    sheetcore::xlsx::save_atomic(&doc_a, &book(10.0)).unwrap();
+    sheetcore::xlsx::save_atomic(&doc_b, &book(200.0)).unwrap();
+
+    let mut main_win = app();
+    main_win.app.my_name = "主窗宿主".into();
+    main_win.workspace.has_open_workbook = true;
+    main_win.workspace.show_start = false;
+    main_win.wb = sheetcore::xlsx::load(&doc_a).unwrap();
+    main_win.start_host();
+    let (addr_a, secret_a) = main_win.active_share_addr_and_secret();
+    let link_a = session_lock::format_share_link(addr_a.as_deref().unwrap(), &secret_a);
+
+    let mut guest_a1 = app();
+    guest_a1.app.my_name = "访客A1".into();
+    guest_a1.workspace.has_open_workbook = true;
+    guest_a1.workspace.show_start = false;
+    guest_a1.dialogs.collab_chart_app.join_addr = link_a.clone();
+    guest_a1.join_shared();
+    review_183_poll_until(
+        &mut [&mut main_win, &mut guest_a1],
+        8000,
+        "guest_a1 joins Tab 0 host",
+        |p| {
+            p[1].doc.collab.joined_doc
+                && !p[1].doc.collab.in_snapshot
+                && p[0].doc.collab.peers_list.len() == 2
+        },
+    );
+
+    // 外部宿主 host_b 主持 doc_b.xlsx
+    let mut host_b = app();
+    host_b.app.my_name = "外部宿主B".into();
+    host_b.workspace.has_open_workbook = true;
+    host_b.workspace.show_start = false;
+    host_b.wb = sheetcore::xlsx::load(&doc_b).unwrap();
+    host_b.start_host();
+    let (addr_b, secret_b) = host_b.active_share_addr_and_secret();
+    let link_b = session_lock::format_share_link(addr_b.as_deref().unwrap(), &secret_b);
+
+    // 同窗口主持 Tab 0 期间，在协作面板触发“在新标签加入”连接 host_b，绝不断开 Tab 0 共享
+    main_win.dialogs.collab_chart_app.join_addr = link_b;
+    main_win.join_shared_in_new_tab();
+    assert_eq!(main_win.workspace.tabs.len(), 2);
+    assert_eq!(main_win.workspace.active_tab, 1);
+    assert!(
+        parked(&main_win, 0).core.net.as_ref().is_some_and(|n| n.hosting),
+        "开新标签加入其他共享后，原 Tab 0 宿主会话必须保持在线"
+    );
+
+    review_183_poll_until(
+        &mut [&mut host_b, &mut main_win, &mut guest_a1],
+        8000,
+        "Tab 1 joins host_b while Tab 0 stays live",
+        |p| {
+            p[1].doc.collab.joined_doc
+                && !p[1].doc.collab.in_snapshot
+                && p[1].wb.sheet(0).value(0, 0) == Value::Number(200.0)
+        },
+    );
+    assert_eq!(main_win.tab_title(1), "doc_b.xlsx（共享）");
+    assert_eq!(
+        crate::collab_session::tab_collab_badge(
+            parked(&main_win, 0).core.net.as_ref(),
+            parked(&main_win, 0).state.collab.room_lost,
+            parked(&main_win, 0).state.collab.peers_list.len(),
+        ),
+        crate::collab_session::TabCollabBadge::Hosting { peers: 2 }
+    );
+    assert_eq!(
+        crate::collab_session::tab_collab_badge(
+            main_win.net.as_ref(),
+            main_win.doc.collab.room_lost,
+            main_win.doc.collab.peers_list.len(),
+        ),
+        crate::collab_session::TabCollabBadge::Guest { peers: 2 }
+    );
+
+    // 在 Tab 1 上挂起一个未提交编辑草稿与状态栏文本，验证后台 Tab 0 轮询零串扰
+    main_win.sel = (3, 0);
+    main_win.sel_end = (3, 0);
+    main_win.begin_edit(Some("tab-b-draft".into()));
+    main_win.status = "tab-b-status".into();
+
+    // 1) 访客 A1 编辑单元格 B1 -> 后台 Tab 0 收到更新，Tab 1 编辑态与内容完全不受影响
+    guest_a1.sel = (0, 1);
+    guest_a1.sel_end = (0, 1);
+    guest_a1.begin_edit(Some("777".into()));
+    assert!(guest_a1.commit_edit(None));
+    review_183_poll_until(
+        &mut [&mut main_win, &mut guest_a1],
+        8000,
+        "parked Tab 0 receives remote cell edit",
+        |p| parked(p[0], 0).core.wb.sheet(0).value(0, 1) == Value::Number(777.0),
+    );
+    assert!(parked(&main_win, 0).core.wb.dirty);
+    assert_eq!(main_win.editing.as_ref().unwrap().buf, "tab-b-draft");
+    assert_eq!(main_win.status, "tab-b-status");
+    assert_eq!(main_win.wb.sheet(0).value(0, 1), Value::Empty);
+
+    // 2) 访客 A1 执行结构改动（第 0 行前插 1 行） -> 后台 Tab 0 正确同步结构且不破坏 Tab 1
+    guest_a1.structural(sheetcore::structural::Structural::InsertRows { at: 0, n: 1 });
+    review_183_poll_until(
+        &mut [&mut main_win, &mut guest_a1],
+        8000,
+        "parked Tab 0 applies remote structural insert",
+        |p| {
+            parked(p[0], 0).core.wb.sheet(0).value(1, 0) == Value::Number(10.0)
+                && parked(p[0], 0).core.wb.sheet(0).value(1, 1) == Value::Number(777.0)
+        },
+    );
+    assert_eq!(main_win.wb.sheet(0).value(0, 0), Value::Number(200.0));
+    assert_eq!(main_win.editing.as_ref().unwrap().buf, "tab-b-draft");
+
+    // 3) 新访客 A2 在 Tab 0 后台停放期间加入 -> CaptureCellShiftOverlay 正常异步回传并同步最新数据
+    let mut guest_a2 = app();
+    guest_a2.app.my_name = "访客A2".into();
+    guest_a2.workspace.has_open_workbook = true;
+    guest_a2.workspace.show_start = false;
+    guest_a2.dialogs.collab_chart_app.join_addr = link_a;
+    guest_a2.join_shared();
+    review_183_poll_until(
+        &mut [&mut main_win, &mut guest_a1, &mut guest_a2],
+        8000,
+        "guest_a2 joins parked Tab 0 host",
+        |p| {
+            p[2].doc.collab.joined_doc
+                && !p[2].doc.collab.in_snapshot
+                && p[2].wb.sheet(0).value(1, 1) == Value::Number(777.0)
+        },
+    );
+    assert_eq!(parked(&main_win, 0).state.collab.peers_list.len(), 3);
+
+    // 4) 访客 A1 发送委托保存请求 -> 后台 Tab 0 异步落盘
+    guest_a1.net.as_ref().unwrap().request_save();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        main_win.poll_net();
+        main_win.poll_save();
+        guest_a1.poll_net();
+        if !parked(&main_win, 0).core.wb.dirty && !main_win.has_pending_save() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !parked(&main_win, 0).core.wb.dirty,
+        "后台 Tab 0 响应 SaveRequested 后应完成落盘并清脏"
+    );
+    assert_eq!(
+        sheetcore::xlsx::load(&doc_a).unwrap().sheet(0).value(1, 1),
+        Value::Number(777.0)
+    );
+
+    // 5) 访客 A1 再做一笔修改 -> 后台 Tab 0 协同自动保存落盘
+    guest_a1.sel = (1, 2);
+    guest_a1.sel_end = (1, 2);
+    guest_a1.begin_edit(Some("888".into()));
+    assert!(guest_a1.commit_edit(None));
+    review_183_poll_until(
+        &mut [&mut main_win, &mut guest_a1],
+        8000,
+        "parked Tab 0 receives C2=888",
+        |p| parked(p[0], 0).core.wb.sheet(0).value(1, 2) == Value::Number(888.0),
+    );
+    main_win.cancel_edit();
+    main_win.app.autosave = true;
+    if let TabSlot::Parked(doc) = &mut main_win.workspace.tabs[0] {
+        doc.core.tasks.last_edit = Some(Instant::now() - Duration::from_secs(5));
+    }
+    main_win.tick_autosave(None);
+    wait_for_background_saves(&mut main_win);
+    assert_eq!(
+        sheetcore::xlsx::load(&doc_a).unwrap().sheet(0).value(1, 2),
+        Value::Number(888.0)
+    );
+
+    // 6) 关闭后台 Tab 0 不得影响活动 Tab 1 的协作连接，且清理 doc_a 的 .lock
+    main_win.force_close_tab(0);
+    assert_eq!(main_win.workspace.tabs.len(), 1);
+    assert!(!session_lock::lock_path(&doc_a).exists());
+    assert!(
+        main_win.net.as_ref().is_some_and(|n| !n.hosting),
+        "关闭 Tab 0 后，Tab 1 仍须保持与 host_b 的协作连接"
+    );
+    host_b.sel = (0, 2);
+    host_b.sel_end = (0, 2);
+    host_b.begin_edit(Some("202".into()));
+    assert!(host_b.commit_edit(None));
+    review_183_poll_until(
+        &mut [&mut host_b, &mut main_win],
+        8000,
+        "Tab 1 keeps receiving host_b edits after Tab 0 closes",
+        |p| p[1].wb.sheet(0).value(0, 2) == Value::Number(202.0),
+    );
+
+    guest_a2.leave_session();
+    guest_a1.leave_session();
+    main_win.leave_session();
+    host_b.leave_session();
+}
+
+#[test]
+fn multitab_p2_connected_guest_joins_second_session_with_isolated_password_and_remote_title() {
+    let env = crate::test_env::TestEnv::new("multitab-p2-dual-guest-pw-title");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let first_path = env.path("first_book.xlsx");
+    let second_path = env.path("second_book.xlsx");
+    sheetcore::xlsx::save_atomic(&first_path, &book(11.0)).unwrap();
+    sheetcore::xlsx::save_atomic(&second_path, &book(22.0)).unwrap();
+
+    let mut host1 = app();
+    host1.wb = sheetcore::xlsx::load(&first_path).unwrap();
+    host1.doc.collab.room_password = "pw1".into();
+    host1.start_host();
+    let addr1 = host1.active_share_addr_and_secret().0.unwrap();
+
+    let mut host2 = app();
+    host2.wb = sheetcore::xlsx::load(&second_path).unwrap();
+    host2.doc.collab.room_password = "pw2".into();
+    host2.start_host();
+    let addr2 = host2.active_share_addr_and_secret().0.unwrap();
+
+    let mut win = app();
+    win.workspace.has_open_workbook = true;
+    win.workspace.show_start = false;
+    win.dialogs.collab_chart_app.join_addr = addr1;
+    win.dialogs.collab_chart_app.join_password = "pw1".into();
+    win.join_shared();
+    review_183_poll_until(
+        &mut [&mut host1, &mut win],
+        8000,
+        "Tab 0 joins host1 via explicit join_password",
+        |p| p[1].doc.collab.joined_doc && !p[1].doc.collab.in_snapshot,
+    );
+    assert_eq!(win.doc.collab.room_password, "pw1");
+    assert_eq!(win.wb.sheet(0).value(0, 0), Value::Number(11.0));
+    assert_eq!(win.tab_title(0), "first_book.xlsx（共享）");
+
+    // 在线访客状态下通过 bare addr + 独立 join_password 加入 host2（即使调用 join_shared 也不得挤掉 Tab 0）
+    win.dialogs.collab_chart_app.join_addr = addr2;
+    win.dialogs.collab_chart_app.join_password = "pw2".into();
+    win.join_shared();
+    assert_eq!(win.workspace.tabs.len(), 2);
+    assert_eq!(win.workspace.active_tab, 1);
+    review_183_poll_until(
+        &mut [&mut host1, &mut host2, &mut win],
+        8000,
+        "Tab 1 joins host2 while Tab 0 stays connected",
+        |p| {
+            p[2].doc.collab.joined_doc
+                && !p[2].doc.collab.in_snapshot
+                && p[2].wb.sheet(0).value(0, 0) == Value::Number(22.0)
+        },
+    );
+    assert_eq!(win.doc.collab.room_password, "pw2");
+    assert_eq!(
+        parked(&win, 0).state.collab.room_password,
+        "pw1",
+        "加入第二个会话不得污染原 Tab 0 的房间口令"
+    );
+    assert_eq!(
+        win.tab_title(0),
+        "first_book.xlsx（共享）",
+        "无本地路径的远端访客标签停放后仍须保留远端文档标题"
+    );
+    assert_eq!(win.tab_title(1), "second_book.xlsx（共享）");
+
+    // 两个宿主分别推变更：后台 Tab 0 与活动 Tab 1 同时独立同步
+    host1.sel = (0, 0);
+    host1.sel_end = (0, 0);
+    host1.begin_edit(Some("111".into()));
+    assert!(host1.commit_edit(None));
+    host2.sel = (0, 0);
+    host2.sel_end = (0, 0);
+    host2.begin_edit(Some("222".into()));
+    assert!(host2.commit_edit(None));
+    review_183_poll_until(
+        &mut [&mut host1, &mut host2, &mut win],
+        8000,
+        "both parked Tab 0 and active Tab 1 sync independently",
+        |p| {
+            parked(p[2], 0).core.wb.sheet(0).value(0, 0) == Value::Number(111.0)
+                && p[2].wb.sheet(0).value(0, 0) == Value::Number(222.0)
+        },
+    );
+
+    win.force_close_tab(0);
+    win.leave_session();
+    host1.leave_session();
+    host2.leave_session();
+}
+
+#[test]
+fn multitab_p2_closing_parked_dirty_delegated_guest_requests_host_save_without_direct_overwrite() {
+    let env = crate::test_env::TestEnv::new("multitab-p2-parked-guest-close");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let shared_dir = env.path("shared_dir");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+    let path = shared_dir.join("ledger.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &book(50.0)).unwrap();
+    session_lock::set_dir_marked_shared(&path, true).unwrap();
+
+    let mut host = app();
+    host.app.my_name = "宿主".into();
+    host.workspace.has_open_workbook = true;
+    host.workspace.show_start = false;
+    host.wb = sheetcore::xlsx::load(&path).unwrap();
+    host.try_auto_join();
+    assert!(host.net.as_ref().is_some_and(|n| n.hosting));
+
+    let mut win = app();
+    win.app.my_name = "访客".into();
+    win.workspace.has_open_workbook = true;
+    win.workspace.show_start = false;
+    win.wb = sheetcore::xlsx::load(&path).unwrap();
+    win.try_auto_join();
+    review_183_poll_until(
+        &mut [&mut host, &mut win],
+        8000,
+        "guest auto-joins shared file",
+        |p| p[1].doc.collab.joined_doc && !p[1].doc.collab.in_snapshot,
+    );
+    assert!(win.is_delegated_collab_client());
+
+    // 访客改 A1=99 后停放 Tab 0 到后台
+    win.sel = (0, 0);
+    win.sel_end = (0, 0);
+    win.begin_edit(Some("99".into()));
+    assert!(win.commit_edit(None));
+    review_183_poll_until(
+        &mut [&mut host, &mut win],
+        8000,
+        "host receives A1=99 before Tab 0 parks",
+        |p| p[0].wb.sheet(0).value(0, 0) == Value::Number(99.0),
+    );
+    win.open_in_new_tab(PathBuf::new());
+    assert_eq!(win.workspace.active_tab, 1);
+    assert!(parked(&win, 0).core.wb.dirty);
+
+    // 关闭后台脏访客标签：必须委托给宿主保存，绝不直接起本地写盘覆写共享文件
+    win.save_closing_document(0, false);
+    assert!(
+        parked(&win, 0).core.tasks.saving.is_none(),
+        "后台委托访客关闭保存不得直接本地写盘覆盖原文件"
+    );
+    assert!(
+        parked(&win, 0).state.collab.delegated_save_pending.is_some(),
+        "后台委托访客关闭保存应发送 request_save 并挂起等待回执"
+    );
+    assert_eq!(
+        sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0),
+        Value::Number(50.0),
+        "宿主尚未处理 SaveRequested 前，磁盘文件应仍为旧值"
+    );
+
+    // 宿主收到 SaveRequested 后落盘并广播 Saved，后台访客收到回执清脏
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        host.poll_net();
+        host.poll_save();
+        win.poll_net();
+        if !parked(&win, 0).core.wb.dirty
+            && parked(&win, 0).state.collab.delegated_save_pending.is_none()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!parked(&win, 0).core.wb.dirty);
+    assert!(parked(&win, 0).state.collab.delegated_save_pending.is_none());
+    assert_eq!(
+        sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0),
+        Value::Number(99.0)
+    );
+
+    win.force_close_tab(0);
+    host.leave_session();
+}
+
+#[test]
+fn multitab_p2_drop_cleans_locks_and_elections_for_active_and_parked_hosts() {
+    let env = crate::test_env::TestEnv::new("multitab-p2-drop-cleanup");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let doc1 = env.path("host_one.xlsx");
+    let doc2 = env.path("host_two.xlsx");
+    sheetcore::xlsx::save_atomic(&doc1, &book(1.0)).unwrap();
+    sheetcore::xlsx::save_atomic(&doc2, &book(2.0)).unwrap();
+
+    {
+        let mut win = app();
+        win.workspace.has_open_workbook = true;
+        win.workspace.show_start = false;
+        win.wb = sheetcore::xlsx::load(&doc1).unwrap();
+        win.start_host();
+        assert!(session_lock::lock_path(&doc1).exists());
+
+        win.open_in_new_tab(PathBuf::new());
+        win.wb = sheetcore::xlsx::load(&doc2).unwrap();
+        win.start_host();
+        assert!(session_lock::lock_path(&doc2).exists());
+        assert!(parked(&win, 0).core.net.as_ref().is_some_and(|n| n.hosting));
+        assert!(win.net.as_ref().is_some_and(|n| n.hosting));
+    }
+
+    assert!(
+        !session_lock::lock_path(&doc1).exists(),
+        "整窗 Drop 必须清理后台宿主标签的 .lock"
+    );
+    assert!(
+        !session_lock::elect_path(&doc1).exists(),
+        "整窗 Drop 必须清理后台宿主标签的 .elect"
+    );
+    assert!(
+        !session_lock::lock_path(&doc2).exists(),
+        "整窗 Drop 必须清理活动宿主标签的 .lock"
+    );
+    assert!(
+        !session_lock::elect_path(&doc2).exists(),
+        "整窗 Drop 必须清理活动宿主标签的 .elect"
+    );
+}

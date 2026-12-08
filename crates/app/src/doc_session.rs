@@ -436,6 +436,14 @@ pub(crate) struct DocCollabState {
     pub(crate) ready_host_start: Option<ReadyHostStart>,
     /// 最近一次 UI 帧上下文（供后台预检完成后主动唤醒重绘）
     pub(crate) host_start_wake_ctx: Option<egui::Context>,
+    /// 宿主断开或优雅关闭后需要立即触发一次零等待无感顺延探测
+    pub(crate) urgent_failover: bool,
+    /// 单调递增的顺延唤醒序号（配合 `SessionMonitor` 零等待重探）
+    pub(crate) failover_nonce: u64,
+    /// 选主短暂繁忙（`ElectionBusy`）后的快速重试时刻（150-300ms）
+    pub(crate) failover_retry_at: Option<Instant>,
+    /// 后台标签页预取出的待处理网络事件（零拷贝交给统一 `poll_net` 消费）
+    pub(crate) pending_bg_net_events: Vec<net::NetEvent>,
 }
 
 impl DocCollabState {
@@ -497,10 +505,14 @@ impl DocCollabState {
             pending_host_start: None,
             ready_host_start: None,
             host_start_wake_ctx: None,
+            urgent_failover: false,
+            failover_nonce: 0,
+            failover_retry_at: None,
+            pending_bg_net_events: Vec::new(),
         }
     }
 
-    /// 停放或切离文档时清理仅限前台短暂有效的探针、光标与未授权等锁状态，保留后台协同会话与离线补发队列。
+    /// 停放或切离文档时清理仅限前台短暂有效的探针、光标与未授权等锁状态，保留后台协同会话、进行中的选主预检与离线补发队列。
     pub(crate) fn clear_transient_on_park(&mut self) {
         self.pending_edit = None;
         self.pending_spot = EditSpot::Grid;
@@ -517,11 +529,7 @@ impl DocCollabState {
         self.cancelled_offline_drafts.clear();
         self.cancelled_offline_draft_index.clear();
         self.cancelled_offline_drafts_dropped = 0;
-        if let Some(pending) = self.pending_host_start.take() {
-            pending.cancel();
-        }
         self.ready_host_start = None;
-        self.host_start_wake_ctx = None;
     }
 }
 

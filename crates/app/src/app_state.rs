@@ -86,6 +86,8 @@ pub(crate) struct AppWorkspaceState {
     pub(crate) detached_pick: Option<((u32, u32), bool)>,
     pub(crate) workbook_windows: Vec<workbook_views::WorkbookWindow>,
     pub(crate) split_grids: HashMap<(u64, u64), workbook_views::SplitGrid>,
+    /// 后台挂起标签页协作事件隔离轮询标记（防止后台事件触碰活动标签缓存/弹窗/AI）
+    pub(crate) polling_parked_collab: bool,
 }
 
 /// 非 AI 侧边栏标识（全应用仅允许「AI 助手」与最多 1 个此类侧边栏同时打开）。
@@ -251,6 +253,7 @@ impl DeleteSheetConfirm {
 pub(crate) enum NameOnboardingAction {
     StartHost { open_members: bool },
     JoinShared,
+    JoinSharedInNewTab,
     OpenNoteEditor { anchor: Option<Pos2> },
     ReplyComment {
         sheet: usize,
@@ -862,6 +865,8 @@ pub(crate) struct CollabChartAppDialogsState {
     pub(crate) members_open: bool,
     pub(crate) members_join_error: Option<String>,
     pub(crate) join_addr: String,
+    /// 加入其他共享表格时独立输入的口令（与当前标签自身的 `doc.collab.room_password` 隔离）
+    pub(crate) join_password: String,
     pub(crate) chart_edit: Option<sheetcore::charts::Chart>,
     pub(crate) chart_src: String,
     pub(crate) chart_reload_src: bool,

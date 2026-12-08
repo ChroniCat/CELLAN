@@ -37,6 +37,13 @@ pub(crate) fn update_window_title(host: &mut impl DocIoHost, ctx: &egui::Context
         .as_ref()
         .and_then(|p| p.file_name())
         .map(|s| s.to_string_lossy().to_string())
+        .or_else(|| {
+            c.net
+                .as_ref()
+                .filter(|n| !n.hosting)
+                .and_then(|n| n.connected_doc_title())
+                .filter(|t| t != "未命名" && t != "Untitled")
+        })
         .unwrap_or_else(|| crate::i18n::pick("未命名.xlsx", "Untitled.xlsx").into());
     let mut title = name;
     if c.wb.dirty || c.tasks.saving.is_some() {
@@ -78,6 +85,20 @@ pub(crate) fn update_window_title(host: &mut impl DocIoHost, ctx: &egui::Context
             title.push_str(&format!(" · {who} is editing"));
         } else {
             title.push_str(&format!(" · {who} 正在编辑"));
+        }
+    } else {
+        let bg_collab = c
+            .workspace
+            .tabs
+            .iter()
+            .filter(|tab| matches!(tab, TabSlot::Parked(d) if d.core.net.is_some()))
+            .count();
+        if bg_collab > 0 {
+            if en {
+                title.push_str(&format!(" · {bg_collab} background collab"));
+            } else {
+                title.push_str(&format!(" · 后台 {bg_collab} 个标签协作中"));
+            }
         }
     }
     title.push_str(" - CELLAN");
@@ -250,6 +271,7 @@ pub(crate) fn create_from_template(host: &mut impl DocIoHost, k: usize) {
                 && c.wb.path.is_none()
                 && !c.wb.dirty
                 && !is_editing
+                && c.net.is_none()
                 && c.wb.sheets.len() == 1
                 && c.wb.sheet(0).used_bounds().is_none()
         };
@@ -893,14 +915,12 @@ pub(crate) fn park_current_inner(host: &mut impl DocIoHost, preserve_edit: bool)
         deps_built_before
     };
     let (c, _) = host.io_mut();
-    let title = c
-        .wb
-        .path
-        .as_ref()
-        .or(c.tasks.open_path.as_ref())
-        .and_then(|p| p.file_name())
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "未命名".into());
+    let title = crate::collab_session::doc_title_with_remote(
+        c.wb,
+        c.tasks.open_path.as_ref(),
+        c.net.as_ref(),
+        false,
+    );
     c.doc.calc.deps_built = parked_deps_built;
     if c.tasks.open_rx.is_some()
         && (!c.doc.calc.open_edited_keys.is_empty() || c.doc.calc.open_edited_keys_overflow)
@@ -1002,6 +1022,11 @@ pub(crate) fn activate_parked_inner(
         *c.net = net;
         *c.doc = state;
         c.workspace.wb_epoch = c.workspace.wb_epoch.wrapping_add(1);
+        if let Some(pending) = c.doc.collab.pending_host_start.as_mut() {
+            if pending.doc_uid == *c.doc_uid && pending.path == c.wb.path {
+                pending.wb_epoch = c.workspace.wb_epoch;
+            }
+        }
         c.doc.collab.history_last_epoch = c.workspace.wb_epoch;
         c.doc.calc.last_seen_coord_epoch = c.wb.coord_epoch();
         c.workspace.confirm_close_target = None;
@@ -1176,7 +1201,20 @@ pub(crate) fn tab_title(host: &impl DocIoHost, idx: usize) -> String {
             })
             .unwrap_or_else(|| crate::i18n::pick("未命名", "Untitled").into()),
         Some(TabSlot::Parked(p)) => {
-            if p.title == "未命名" && crate::i18n::is_en() {
+            if p.core.wb.path.is_none()
+                && p.core.tasks.open_path.is_none()
+                && p.core
+                    .net
+                    .as_ref()
+                    .is_some_and(|n| !n.hosting && n.connected_doc_title().is_some())
+            {
+                crate::collab_session::doc_title_with_remote(
+                    &p.core.wb,
+                    p.core.tasks.open_path.as_ref(),
+                    p.core.net.as_ref(),
+                    crate::i18n::is_en(),
+                )
+            } else if p.title == "未命名" && crate::i18n::is_en() {
                 "Untitled".into()
             } else {
                 p.title.clone()
@@ -1286,8 +1324,8 @@ pub(crate) fn request_close_tab<H: DocIoHost>(host: &mut H, idx: usize) {
         return;
     }
     let pivot_running = host.pivot_bg_running();
-    let delegated = host.is_delegated_collab_client();
-    let covers = host.host_receipt_covers_workbook();
+    let active_delegated = host.is_delegated_collab_client();
+    let active_covers = host.host_receipt_covers_workbook();
     enum CloseDecision {
         Return,
         ForceClose,
@@ -1296,18 +1334,32 @@ pub(crate) fn request_close_tab<H: DocIoHost>(host: &mut H, idx: usize) {
     }
     let decision = {
         let (c, _) = host.io_mut();
-        let (uid, dirty, saving, has_reorder) = match &c.workspace.tabs[idx] {
+        let (uid, dirty, saving, has_reorder, delegated, covers) = match &c.workspace.tabs[idx] {
             TabSlot::Active => (
                 *c.doc_uid,
                 c.wb.dirty,
                 c.tasks.saving.is_some(),
                 c.tasks.reorder.is_some() || pivot_running,
+                active_delegated,
+                active_covers,
             ),
             TabSlot::Parked(doc) => (
                 doc.core.doc_uid,
                 doc.core.wb.dirty,
                 doc.core.tasks.saving.is_some(),
                 doc.core.tasks.reorder.is_some(),
+                crate::collab_session::is_doc_delegated_collab_client(
+                    doc.core.doc_uid,
+                    doc.core.wb.path.as_ref(),
+                    doc.core.net.as_ref(),
+                    &doc.state.collab,
+                ),
+                crate::collab_session::doc_host_receipt_covers_workbook(
+                    doc.core.doc_uid,
+                    doc.core.doc_gen,
+                    &doc.core.wb,
+                    &doc.state.collab,
+                ),
             ),
         };
         if c.workspace.tab_close_confirm == Some(uid) {
@@ -1322,7 +1374,7 @@ pub(crate) fn request_close_tab<H: DocIoHost>(host: &mut H, idx: usize) {
                 && !c.workspace.close_confirmed_uids.contains(&uid)
                 && std::env::var_os("SC_NO_CLOSE_PROMPT").is_none()
             {
-                let err = if idx == c.workspace.active_tab && delegated && !covers {
+                let err = if delegated && !covers {
                     Some("本地改动超出了主持人可确认的单元格内容，请另存副本。".into())
                 } else {
                     None

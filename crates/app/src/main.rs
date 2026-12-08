@@ -12,6 +12,7 @@ mod sheet_edit_target;
 use csv_import::CsvDlg;
 mod document_tasks;
 mod collab_outbox;
+mod collab_session;
 mod doc_session;
 mod app_state;
 use app_state::{
@@ -2328,7 +2329,7 @@ impl SheetApp {
             self.app.revision_writer.spawn_worker();
         }
         self.app.session_monitor.get_or_insert_with(|| {
-            SessionMonitor::start(SessionMonitorConfig::default(), ctx.clone())
+            SessionMonitor::start(SessionMonitorConfig::default(), Vec::new(), ctx.clone())
         });
         self.app.tree.prepare_readers(ctx);
     }
@@ -2456,6 +2457,7 @@ impl SheetApp {
                 detached_pick: None,
                 workbook_windows: Vec::new(),
                 split_grids: HashMap::new(),
+                polling_parked_collab: false,
             },
             app: AppRuntimeState {
                 prefs: loaded_prefs,
@@ -2915,6 +2917,7 @@ impl SheetApp {
                     members_open: false,
                     members_join_error: None,
                     join_addr: String::new(),
+                    join_password: String::new(),
                     chart_edit: None,
                     chart_src: String::new(),
                     chart_reload_src: false,
@@ -5430,6 +5433,7 @@ impl SheetApp {
                 open: &mut self.dialogs.collab_chart_app.members_open,
                 my_name: self.app.my_name.clone(),
                 join_addr: &mut self.dialogs.collab_chart_app.join_addr,
+                join_password: &mut self.dialogs.collab_chart_app.join_password,
                 room_password: &mut self.doc.collab.room_password,
                 auto_share: &mut self.doc.collab.auto_share,
                 has_file_path: self.wb.path.is_some(),
@@ -5450,6 +5454,7 @@ impl SheetApp {
         );
 
         let mut do_join = false;
+        let mut do_join_new_tab = false;
         for action in actions {
             match action {
                 members_ui::MembersUiAction::SetStatus(msg) => {
@@ -5504,12 +5509,33 @@ impl SheetApp {
                         do_join = true;
                     }
                 }
+                members_ui::MembersUiAction::PasteAndJoinInNewTab => {
+                    let clip = arboard::Clipboard::new()
+                        .ok()
+                        .and_then(|mut cb| cb.get_text().ok())
+                        .unwrap_or_default();
+                    if clip.trim().is_empty() {
+                        let msg = "剪贴板为空，请先复制同事发来的共享链接或邀请消息".to_string();
+                        self.set_status_warn(msg.clone());
+                        self.dialogs.collab_chart_app.members_join_error = Some(msg);
+                    } else {
+                        self.dialogs.collab_chart_app.join_addr = clip;
+                        do_join_new_tab = true;
+                    }
+                }
+                members_ui::MembersUiAction::OpenNewWindow => match collab_session::spawn_new_window() {
+                    Ok(()) => self.status = "已启动新的独立窗口".into(),
+                    Err(e) => self.set_status_warn(e),
+                },
                 members_ui::MembersUiAction::ClosedWhileHomeJoining => {
                     self.leave_session();
                     self.revert_pending_home_join(None);
                 }
                 members_ui::MembersUiAction::JoinShared => {
                     do_join = true;
+                }
+                members_ui::MembersUiAction::JoinSharedInNewTab => {
+                    do_join_new_tab = true;
                 }
                 members_ui::MembersUiAction::LeaveSession => {
                     self.leave_session();
@@ -5538,7 +5564,9 @@ impl SheetApp {
                 }
             }
         }
-        if do_join {
+        if do_join_new_tab {
+            self.request_join_shared_in_new_tab();
+        } else if do_join {
             self.request_join_shared();
         }
     }
@@ -8970,6 +8998,17 @@ impl SheetApp {
         }
     }
 
+    pub(crate) fn request_join_shared_in_new_tab(&mut self) {
+        if self.needs_display_name_onboarding() {
+            self.open_name_onboarding(app_state::NameOnboardingAction::JoinSharedInNewTab);
+            return;
+        }
+        self.join_shared_in_new_tab();
+        if self.net.is_none() && self.dialogs.collab_chart_app.members_join_error.is_none() {
+            self.dialogs.collab_chart_app.members_join_error = Some(self.status.clone());
+        }
+    }
+
     pub(crate) fn resolve_name_onboarding(
         &mut self,
         choice: small_dialogs::workspace_info::NameOnboardingChoice,
@@ -9015,6 +9054,13 @@ impl SheetApp {
             }
             app_state::NameOnboardingAction::JoinShared => {
                 self.join_shared();
+                if self.net.is_none() && self.dialogs.collab_chart_app.members_join_error.is_none()
+                {
+                    self.dialogs.collab_chart_app.members_join_error = Some(self.status.clone());
+                }
+            }
+            app_state::NameOnboardingAction::JoinSharedInNewTab => {
+                self.join_shared_in_new_tab();
                 if self.net.is_none() && self.dialogs.collab_chart_app.members_join_error.is_none()
                 {
                     self.dialogs.collab_chart_app.members_join_error = Some(self.status.clone());
@@ -10493,6 +10539,12 @@ impl SheetApp {
                 }
                 backstage_ui::BackstageAction::OpenMembers => {
                     self.dialogs.collab_chart_app.members_open = true;
+                }
+                backstage_ui::BackstageAction::OpenNewWindow => {
+                    match collab_session::spawn_new_window() {
+                        Ok(()) => self.status = "已启动新的独立窗口".into(),
+                        Err(e) => self.set_status_warn(e),
+                    }
                 }
                 backstage_ui::BackstageAction::CopyShareInvite(msg) => {
                     ctx.copy_text(msg);
@@ -12505,10 +12557,11 @@ struct SessionMonitorConfig {
     cur_addr: String,
     cur_room_id: String,
     my_name: String,
+    failover_nonce: u64,
 }
 
 impl SessionMonitorConfig {
-    /// 校验后台发现事件是否仍属于当前文档与连接态（忽略显示名 `my_name` 变更，避免改名丢弃发现事件）。
+    /// 校验后台发现事件是否仍属于目标文档与连接态（忽略显示名 `my_name` 与顺延唤醒序号 `failover_nonce`）。
     fn matches_session_context(&self, other: &Self) -> bool {
         self.doc_uid == other.doc_uid
             && self.path == other.path
@@ -12521,10 +12574,18 @@ impl SessionMonitorConfig {
             && self.cur_addr == other.cur_addr
             && self.cur_room_id == other.cur_room_id
     }
+
+    fn reset_needed(&self, next: &Self) -> bool {
+        self.path != next.path
+            || self.room_lost != next.room_lost
+            || self.connected != next.connected
+            || self.cur_room_id != next.cur_room_id
+            || self.failover_nonce != next.failover_nonce
+    }
 }
 
 enum SessionMonitorCmd {
-    Update(SessionMonitorConfig),
+    Update(SessionMonitorConfig, Vec<SessionMonitorConfig>),
     Stop,
 }
 
@@ -12541,81 +12602,87 @@ pub(crate) struct SessionMonitor {
     cmd_tx: std::sync::mpsc::Sender<SessionMonitorCmd>,
     evt_rx: std::sync::mpsc::Receiver<(SessionMonitorConfig, SessionMonitorEvent)>,
     last_cfg: SessionMonitorConfig,
+    last_parked: Vec<SessionMonitorConfig>,
 }
 
 impl SessionMonitor {
-    fn start(initial: SessionMonitorConfig, wake: egui::Context) -> Self {
+    fn start(
+        initial: SessionMonitorConfig,
+        initial_parked: Vec<SessionMonitorConfig>,
+        wake: egui::Context,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
         let (evt_tx, evt_rx) = std::sync::mpsc::channel();
         let worker_cfg = initial.clone();
+        let worker_parked = initial_parked.clone();
         std::thread::spawn(move || {
             let mut cfg = worker_cfg;
+            let mut parked = worker_parked;
             let mut last_editor: Option<String> = None;
-            let mut last_auto_check: Option<std::time::Instant> = None;
-            let mut fast_retry = false;
+            // 按 doc_uid 记录 `(last_auto_check, fast_retry)`，支持活动与多后台标签独立节流与快速重试
+            let mut timing: HashMap<u64, (Option<std::time::Instant>, bool)> = HashMap::new();
+            let apply_update = |cfg: &mut SessionMonitorConfig,
+                                parked: &mut Vec<SessionMonitorConfig>,
+                                timing: &mut HashMap<u64, (Option<std::time::Instant>, bool)>,
+                                next_active: SessionMonitorConfig,
+                                next_parked: Vec<SessionMonitorConfig>| {
+                if cfg.doc_uid != next_active.doc_uid || cfg.reset_needed(&next_active) {
+                    timing.remove(&next_active.doc_uid);
+                }
+                for np in &next_parked {
+                    let prev = parked.iter().find(|p| p.doc_uid == np.doc_uid);
+                    if prev.is_none_or(|p| p.reset_needed(np)) {
+                        timing.remove(&np.doc_uid);
+                    }
+                }
+                *cfg = next_active;
+                *parked = next_parked;
+                timing.retain(|uid, _| {
+                    *uid == cfg.doc_uid || parked.iter().any(|p| p.doc_uid == *uid)
+                });
+            };
             loop {
                 let active_path = if !cfg.connected || cfg.room_lost {
                     cfg.path.clone()
                 } else {
                     None
                 };
-                if let Some(ref path) = active_path {
-                    let send_event = |event| evt_tx.send((cfg.clone(), event));
-                    let info = session_lock::read(path);
-                    let foreign_info = info.as_ref().filter(|i| {
-                        !session_lock::is_owned_by_session(i, cfg.my_session.as_deref())
-                    });
-                    let due_interval = if fast_retry {
-                        std::time::Duration::from_millis(450)
-                    } else {
-                        std::time::Duration::from_millis(1900)
-                    };
-                    let auto_due = last_auto_check
-                        .map(|t| t.elapsed() >= due_interval)
-                        .unwrap_or(true);
-                    let mut probed_liveness: Option<session_lock::HostLiveness> = None;
-                    let mut next_fast_retry = false;
+                let any_parked = parked.iter().any(|p| p.path.is_some() && p.room_lost && p.connected);
+                let mut any_fast_retry = false;
 
-                    if cfg.auto_share && !cfg.hosting && auto_due {
-                        last_auto_check = Some(std::time::Instant::now());
-                        let can_auto = cfg.auto_share
-                            && (cfg.auto_share_forced || session_lock::is_network_path(path));
-                        if cfg.room_lost && cfg.connected {
-                            match foreign_info {
-                                None => {
-                                    if info.is_none() && can_auto {
-                                        if session_lock::has_fresh_election(path) {
-                                            // 对端刚抢到 `.elect` 正准备写 `.lock`，先短等 500ms 避免频繁向 UI 派发无效接任
-                                            next_fast_retry = true;
-                                        } else {
-                                            if send_event(SessionMonitorEvent::FailoverPromote).is_err() {
-                                                break;
-                                            }
-                                            wake.request_repaint();
-                                        }
-                                    }
-                                }
-                                Some(i) => {
-                                    let liveness = session_lock::probe_host_for_file(path, i);
-                                    probed_liveness = Some(liveness);
-                                    match liveness {
-                                        session_lock::HostLiveness::Reachable => {
-                                            let different_room = (!i.session.is_empty()
-                                                && i.session != cfg.cur_room_id)
-                                                || !i.matches_addr(&cfg.cur_addr);
-                                            if different_room {
-                                                if send_event(SessionMonitorEvent::FailoverJoin(
-                                                    i.clone(),
-                                                ))
-                                                .is_err()
-                                                {
-                                                    break;
-                                                }
-                                                wake.request_repaint();
-                                            }
-                                        }
-                                        session_lock::HostLiveness::Dead => {
-                                            if can_auto {
+                if active_path.is_some() || any_parked {
+                    if let Some(ref path) = active_path {
+                        let send_event = |event| evt_tx.send((cfg.clone(), event));
+                        let (last_auto_check, fast_retry) =
+                            timing.get(&cfg.doc_uid).copied().unwrap_or((None, false));
+                        let info = session_lock::read(path);
+                        let foreign_info = info.as_ref().filter(|i| {
+                            !session_lock::is_owned_by_session(i, cfg.my_session.as_deref())
+                        });
+                        let due_interval = if fast_retry {
+                            std::time::Duration::from_millis(200)
+                        } else {
+                            std::time::Duration::from_millis(1900)
+                        };
+                        let auto_due = last_auto_check
+                            .map(|t| t.elapsed() >= due_interval)
+                            .unwrap_or(true);
+                        let mut probed_liveness: Option<session_lock::HostLiveness> = None;
+                        let mut next_fast_retry = false;
+                        let mut next_last_check = last_auto_check;
+
+                        if cfg.auto_share && !cfg.hosting && auto_due {
+                            next_last_check = Some(std::time::Instant::now());
+                            let can_auto = cfg.auto_share
+                                && (cfg.auto_share_forced || session_lock::is_network_path(path));
+                            if cfg.room_lost && cfg.connected {
+                                match foreign_info {
+                                    None => {
+                                        if info.is_none() && can_auto {
+                                            if session_lock::has_fresh_election(path) {
+                                                // 对端刚抢到 `.elect` 正准备写 `.lock`，短等 200ms 快速复查
+                                                next_fast_retry = true;
+                                            } else {
                                                 if send_event(SessionMonitorEvent::FailoverPromote)
                                                     .is_err()
                                                 {
@@ -12624,71 +12691,96 @@ impl SessionMonitor {
                                                 wake.request_repaint();
                                             }
                                         }
-                                        session_lock::HostLiveness::UnreachableButFresh => {}
+                                    }
+                                    Some(i) => {
+                                        let liveness = session_lock::probe_host_for_file(path, i);
+                                        probed_liveness = Some(liveness);
+                                        match liveness {
+                                            session_lock::HostLiveness::Reachable => {
+                                                let different_room = (!i.session.is_empty()
+                                                    && i.session != cfg.cur_room_id)
+                                                    || !i.matches_addr(&cfg.cur_addr);
+                                                if different_room {
+                                                    if send_event(
+                                                        SessionMonitorEvent::FailoverJoin(
+                                                            i.clone(),
+                                                        ),
+                                                    )
+                                                    .is_err()
+                                                    {
+                                                        break;
+                                                    }
+                                                    wake.request_repaint();
+                                                }
+                                            }
+                                            session_lock::HostLiveness::Dead => {
+                                                if can_auto {
+                                                    if send_event(
+                                                        SessionMonitorEvent::FailoverPromote,
+                                                    )
+                                                    .is_err()
+                                                    {
+                                                        break;
+                                                    }
+                                                    wake.request_repaint();
+                                                }
+                                            }
+                                            session_lock::HostLiveness::UnreachableButFresh => {}
+                                        }
                                     }
                                 }
-                            }
-                        } else if !cfg.connected {
-                            if let Some(i) = foreign_info {
-                                let liveness = session_lock::probe_host_for_file(path, i);
-                                probed_liveness = Some(liveness);
-                                match liveness {
-                                    session_lock::HostLiveness::Reachable => {
-                                        // 即使跨机时钟偏差导致 `!is_fresh`，TCP 可达即确认宿主存活并直接加入；
-                                        // 重读 `.lock` 获取最新卡信息，若遇 SMB 瞬时读空则回退已探测通过的 `i`。
-                                        let join_target = match session_lock::read(path) {
-                                            Some(i2)
-                                                if !session_lock::is_owned_by_session(
-                                                    &i2,
-                                                    cfg.my_session.as_deref(),
-                                                ) && (i2.session == i.session
-                                                    || i2.join_spec() == i.join_spec()) =>
-                                            {
+                            } else if !cfg.connected {
+                                if let Some(i) = foreign_info {
+                                    let liveness = session_lock::probe_host_for_file(path, i);
+                                    probed_liveness = Some(liveness);
+                                    match liveness {
+                                        session_lock::HostLiveness::Reachable => {
+                                            let join_target = match session_lock::read(path) {
                                                 Some(i2)
-                                            }
-                                            Some(i2)
-                                                if !session_lock::is_owned_by_session(
-                                                    &i2,
-                                                    cfg.my_session.as_deref(),
-                                                ) && session_lock::probe_host_for_file(path, &i2)
-                                                    == session_lock::HostLiveness::Reachable =>
-                                            {
+                                                    if !session_lock::is_owned_by_session(
+                                                        &i2,
+                                                        cfg.my_session.as_deref(),
+                                                    ) && (i2.session == i.session
+                                                        || i2.join_spec() == i.join_spec()) =>
+                                                {
+                                                    Some(i2)
+                                                }
                                                 Some(i2)
+                                                    if !session_lock::is_owned_by_session(
+                                                        &i2,
+                                                        cfg.my_session.as_deref(),
+                                                    ) && session_lock::probe_host_for_file(
+                                                        path, &i2,
+                                                    ) == session_lock::HostLiveness::Reachable =>
+                                                {
+                                                    Some(i2)
+                                                }
+                                                None => Some(i.clone()),
+                                                _ => None,
+                                            };
+                                            if let Some(target) = join_target {
+                                                eprintln!("[net] 探测通过，加入 {}", target.host);
+                                                if send_event(SessionMonitorEvent::JoinDiscovered(
+                                                    target,
+                                                ))
+                                                .is_err()
+                                                {
+                                                    break;
+                                                }
+                                                wake.request_repaint();
                                             }
-                                            None => Some(i.clone()),
-                                            _ => None,
-                                        };
-                                        if let Some(target) = join_target {
-                                            eprintln!("[net] 探测通过，加入 {}", target.host);
-                                            if send_event(SessionMonitorEvent::JoinDiscovered(
-                                                target,
-                                            ))
-                                            .is_err()
-                                            {
-                                                break;
-                                            }
-                                            wake.request_repaint();
                                         }
-                                    }
-                                    session_lock::HostLiveness::UnreachableButFresh => {
-                                        let spec = i.join_spec();
-                                        let disp =
-                                            spec.split(',').next().unwrap_or(&spec).to_string();
-                                        session_lock::write_join_blocked_hint(path, &cfg.my_name);
-                                        eprintln!("[net] 探测失败 {spec}");
-                                        if send_event(SessionMonitorEvent::ProbeFailed { disp })
-                                            .is_err()
-                                        {
-                                            break;
-                                        }
-                                        wake.request_repaint();
-                                    }
-                                    session_lock::HostLiveness::Dead => {
-                                        if can_auto {
-                                            // 绝不透传 `Some(i.session)` 绕过 `UnreachableButFresh` 保护；
-                                            // 真正 Dead 的旧宿主在 `claim_election_takeover(..., None)` 内已原子回收。
-                                            if send_event(SessionMonitorEvent::AutoHost {
-                                                prev_expired: None,
+                                        session_lock::HostLiveness::UnreachableButFresh => {
+                                            let spec = i.join_spec();
+                                            let disp =
+                                                spec.split(',').next().unwrap_or(&spec).to_string();
+                                            session_lock::write_join_blocked_hint(
+                                                path,
+                                                &cfg.my_name,
+                                            );
+                                            eprintln!("[net] 探测失败 {spec}");
+                                            if send_event(SessionMonitorEvent::ProbeFailed {
+                                                disp,
                                             })
                                             .is_err()
                                             {
@@ -12696,87 +12788,182 @@ impl SessionMonitor {
                                             }
                                             wake.request_repaint();
                                         }
+                                        session_lock::HostLiveness::Dead => {
+                                            if can_auto {
+                                                if send_event(SessionMonitorEvent::AutoHost {
+                                                    prev_expired: None,
+                                                })
+                                                .is_err()
+                                                {
+                                                    break;
+                                                }
+                                                wake.request_repaint();
+                                            }
+                                        }
                                     }
-                                }
-                            } else if can_auto {
-                                if session_lock::has_fresh_election(path) {
-                                    // 对端刚抢到 `.elect` 正准备写 `.lock`（尤其是 UNC 路径），先等 500ms 避免向 UI 线程派发无效 AutoHost
-                                    next_fast_retry = true;
-                                } else {
-                                    if send_event(SessionMonitorEvent::AutoHost {
-                                        prev_expired: None,
-                                    })
-                                    .is_err()
-                                    {
-                                        break;
+                                } else if can_auto {
+                                    if session_lock::has_fresh_election(path) {
+                                        next_fast_retry = true;
+                                    } else {
+                                        if send_event(SessionMonitorEvent::AutoHost {
+                                            prev_expired: None,
+                                        })
+                                        .is_err()
+                                        {
+                                            break;
+                                        }
+                                        wake.request_repaint();
                                     }
-                                    wake.request_repaint();
                                 }
                             }
                         }
-                    }
 
-                    if !cfg.connected {
-                        let ed = foreign_info.and_then(|i| {
-                            let live = match probed_liveness {
-                                Some(session_lock::HostLiveness::Reachable)
-                                | Some(session_lock::HostLiveness::UnreachableButFresh) => true,
-                                Some(session_lock::HostLiveness::Dead) => false,
-                                None => {
-                                    session_lock::is_fresh(i)
-                                        || (auto_due
-                                            && session_lock::probe_host_for_file(path, i)
-                                                != session_lock::HostLiveness::Dead)
+                        if !cfg.connected {
+                            let ed = foreign_info.and_then(|i| {
+                                let live = match probed_liveness {
+                                    Some(session_lock::HostLiveness::Reachable)
+                                    | Some(session_lock::HostLiveness::UnreachableButFresh) => true,
+                                    Some(session_lock::HostLiveness::Dead) => false,
+                                    None => {
+                                        session_lock::is_fresh(i)
+                                            || (auto_due
+                                                && session_lock::probe_host_for_file(path, i)
+                                                    != session_lock::HostLiveness::Dead)
+                                    }
+                                };
+                                if !live {
+                                    None
+                                } else if i.user.is_empty() {
+                                    Some(i.machine.clone())
+                                } else {
+                                    Some(i.user.clone())
                                 }
-                            };
-                            if !live {
-                                None
-                            } else if i.user.is_empty() {
-                                Some(i.machine.clone())
-                            } else {
-                                Some(i.user.clone())
+                            });
+                            if ed != last_editor {
+                                last_editor = ed.clone();
+                                if send_event(SessionMonitorEvent::RemoteEditor(ed)).is_err() {
+                                    break;
+                                }
+                                wake.request_repaint();
                             }
-                        });
-                        if ed != last_editor {
-                            last_editor = ed.clone();
-                            if send_event(SessionMonitorEvent::RemoteEditor(ed)).is_err() {
-                                break;
-                            }
-                            wake.request_repaint();
+                        } else if last_editor.is_some() {
+                            last_editor = None;
                         }
-                    } else if last_editor.is_some() {
+
+                        timing.insert(cfg.doc_uid, (next_last_check, next_fast_retry));
+                        any_fast_retry |= next_fast_retry;
+                    } else {
                         last_editor = None;
                     }
 
-                    fast_retry = next_fast_retry;
-                    let wait_dur = if fast_retry {
-                        std::time::Duration::from_millis(500)
+                    // 后台挂起标签页的无感顺延监控（宿主退出或崩溃后后台访客自动接任或转连新宿主）
+                    let mut send_broken = false;
+                    for p_cfg in &parked {
+                        let Some(ref path) = p_cfg.path else {
+                            continue;
+                        };
+                        if !p_cfg.auto_share || p_cfg.hosting || !p_cfg.room_lost || !p_cfg.connected
+                        {
+                            continue;
+                        }
+                        let (last_auto_check, fast_retry) =
+                            timing.get(&p_cfg.doc_uid).copied().unwrap_or((None, false));
+                        let due_interval = if fast_retry {
+                            std::time::Duration::from_millis(200)
+                        } else {
+                            std::time::Duration::from_millis(1900)
+                        };
+                        let auto_due = last_auto_check
+                            .map(|t| t.elapsed() >= due_interval)
+                            .unwrap_or(true);
+                        if !auto_due {
+                            any_fast_retry |= fast_retry;
+                            continue;
+                        }
+                        let next_last_check = Some(std::time::Instant::now());
+                        let mut next_fast_retry = false;
+                        let can_auto = p_cfg.auto_share
+                            && (p_cfg.auto_share_forced || session_lock::is_network_path(path));
+                        let info = session_lock::read(path);
+                        let foreign_info = info.as_ref().filter(|i| {
+                            !session_lock::is_owned_by_session(i, p_cfg.my_session.as_deref())
+                        });
+                        match foreign_info {
+                            None => {
+                                if info.is_none() && can_auto {
+                                    if session_lock::has_fresh_election(path) {
+                                        next_fast_retry = true;
+                                    } else {
+                                        if evt_tx
+                                            .send((
+                                                p_cfg.clone(),
+                                                SessionMonitorEvent::FailoverPromote,
+                                            ))
+                                            .is_err()
+                                        {
+                                            send_broken = true;
+                                            break;
+                                        }
+                                        wake.request_repaint();
+                                    }
+                                }
+                            }
+                            Some(i) => match session_lock::probe_host_for_file(path, i) {
+                                session_lock::HostLiveness::Reachable => {
+                                    let different_room = (!i.session.is_empty()
+                                        && i.session != p_cfg.cur_room_id)
+                                        || !i.matches_addr(&p_cfg.cur_addr);
+                                    if different_room {
+                                        if evt_tx
+                                            .send((
+                                                p_cfg.clone(),
+                                                SessionMonitorEvent::FailoverJoin(i.clone()),
+                                            ))
+                                            .is_err()
+                                        {
+                                            send_broken = true;
+                                            break;
+                                        }
+                                        wake.request_repaint();
+                                    }
+                                }
+                                session_lock::HostLiveness::Dead => {
+                                    if can_auto {
+                                        if evt_tx
+                                            .send((
+                                                p_cfg.clone(),
+                                                SessionMonitorEvent::FailoverPromote,
+                                            ))
+                                            .is_err()
+                                        {
+                                            send_broken = true;
+                                            break;
+                                        }
+                                        wake.request_repaint();
+                                    }
+                                }
+                                session_lock::HostLiveness::UnreachableButFresh => {}
+                            },
+                        }
+                        timing.insert(p_cfg.doc_uid, (next_last_check, next_fast_retry));
+                        any_fast_retry |= next_fast_retry;
+                    }
+                    if send_broken {
+                        break;
+                    }
+
+                    let wait_dur = if any_fast_retry {
+                        std::time::Duration::from_millis(200)
                     } else {
                         std::time::Duration::from_secs(2)
                     };
                     match cmd_rx.recv_timeout(wait_dur) {
-                        Ok(SessionMonitorCmd::Update(next)) => {
-                            if next.path != cfg.path
-                                || next.room_lost != cfg.room_lost
-                                || next.connected != cfg.connected
-                                || next.cur_room_id != cfg.cur_room_id
-                            {
-                                last_auto_check = None;
-                                fast_retry = false;
-                            }
-                            cfg = next;
+                        Ok(SessionMonitorCmd::Update(next, next_p)) => {
+                            apply_update(&mut cfg, &mut parked, &mut timing, next, next_p);
                             while let Ok(cmd) = cmd_rx.try_recv() {
                                 match cmd {
-                                    SessionMonitorCmd::Update(n) => {
-                                        if n.path != cfg.path
-                                            || n.room_lost != cfg.room_lost
-                                            || n.connected != cfg.connected
-                                            || n.cur_room_id != cfg.cur_room_id
-                                        {
-                                            last_auto_check = None;
-                                            fast_retry = false;
-                                        }
-                                        cfg = n;
+                                    SessionMonitorCmd::Update(n, np) => {
+                                        apply_update(&mut cfg, &mut parked, &mut timing, n, np);
                                     }
                                     SessionMonitorCmd::Stop => return,
                                 }
@@ -12788,28 +12975,13 @@ impl SessionMonitor {
                     }
                 } else {
                     last_editor = None;
-                    fast_retry = false;
                     match cmd_rx.recv() {
-                        Ok(SessionMonitorCmd::Update(next)) => {
-                            if next.path != cfg.path
-                                || next.room_lost != cfg.room_lost
-                                || next.connected != cfg.connected
-                                || next.cur_room_id != cfg.cur_room_id
-                            {
-                                last_auto_check = None;
-                            }
-                            cfg = next;
+                        Ok(SessionMonitorCmd::Update(next, next_p)) => {
+                            apply_update(&mut cfg, &mut parked, &mut timing, next, next_p);
                             while let Ok(cmd) = cmd_rx.try_recv() {
                                 match cmd {
-                                    SessionMonitorCmd::Update(n) => {
-                                        if n.path != cfg.path
-                                            || n.room_lost != cfg.room_lost
-                                            || n.connected != cfg.connected
-                                            || n.cur_room_id != cfg.cur_room_id
-                                        {
-                                            last_auto_check = None;
-                                        }
-                                        cfg = n;
+                                    SessionMonitorCmd::Update(n, np) => {
+                                        apply_update(&mut cfg, &mut parked, &mut timing, n, np);
                                     }
                                     SessionMonitorCmd::Stop => return,
                                 }
@@ -12824,6 +12996,7 @@ impl SessionMonitor {
             cmd_tx,
             evt_rx,
             last_cfg: initial,
+            last_parked: initial_parked,
         }
     }
 
