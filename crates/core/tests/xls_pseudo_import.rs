@@ -383,13 +383,13 @@ fn tsv_and_csv_pseudo_xls_encodings_and_save_as() {
     assert_eq!(semi_sh.value(0, 1), Value::Text("金额".into()));
     assert_eq!(semi_sh.value(0, 2), Value::Empty);
     assert_eq!(semi_sh.value(1, 0), Value::Text("A001".into()));
-    assert_eq!(semi_sh.value(1, 1), Value::Text("12,50".into()));
+    assert_eq!(semi_sh.value(1, 1), Value::Number(12.5));
     assert_eq!(semi_sh.value(1, 2), Value::Empty);
     assert_eq!(semi_sh.value(2, 0), Value::Text("A002".into()));
-    assert_eq!(semi_sh.value(2, 1), Value::Text("23,75".into()));
+    assert_eq!(semi_sh.value(2, 1), Value::Number(23.75));
     assert_eq!(semi_sh.value(2, 2), Value::Empty);
 
-    // Save As genuine `.xls` and `.xlsx` preserve the exact 2-column layout
+    // Save As genuine `.xls` and `.xlsx` preserve the exact 2-column layout and numeric values
     let semi_xls = dir.path().join("eu_semicolon_out.xls");
     let semi_xlsx = dir.path().join("eu_semicolon_out.xlsx");
     xlsx::save_atomic(&semi_xls, &wb_semi).unwrap();
@@ -401,9 +401,9 @@ fn tsv_and_csv_pseudo_xls_encodings_and_save_as() {
         assert_eq!(sh.value(0, 0), Value::Text("货号".into()));
         assert_eq!(sh.value(0, 1), Value::Text("金额".into()));
         assert_eq!(sh.value(1, 0), Value::Text("A001".into()));
-        assert_eq!(sh.value(1, 1), Value::Text("12,50".into()));
+        assert_eq!(sh.value(1, 1), Value::Number(12.5));
         assert_eq!(sh.value(2, 0), Value::Text("A002".into()));
-        assert_eq!(sh.value(2, 1), Value::Text("23,75".into()));
+        assert_eq!(sh.value(2, 1), Value::Number(23.75));
     }
 }
 
@@ -498,5 +498,177 @@ fn never_hijacks_real_biff8_or_renamed_xlsx_and_rejects_corrupt_or_binary_garbag
     assert!(
         xlsx::load_diag(&random_bin_path).is_err(),
         "random binary blob must be rejected"
+    );
+}
+
+#[test]
+fn issue_05_european_semicolon_csv_end_to_end_no_1000x_inflation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("eu_rates.xls");
+    let csv = "账号;单价;系数;金额;税率\n\
+        001234;12,50;0,123;1.234,56;12,5%\n\
+        6222021234567890123;23,75;1,250;-0,125;€1.234,56\n";
+    std::fs::write(&path, csv.as_bytes()).unwrap();
+
+    let (wb, diag) = xlsx::load_diag(&path).expect("load EU semicolon pseudo-.xls");
+    assert!(diag.has_fatal());
+    let sh = &wb.sheets[0];
+    assert_eq!(sh.value(1, 0), Value::Text("001234".into()));
+    assert_eq!(sh.value(1, 1), Value::Number(12.5));
+    assert_eq!(sh.value(1, 2), Value::Number(0.123));
+    assert_eq!(sh.value(1, 3), Value::Number(1234.56));
+    assert_eq!(sh.value(1, 4), Value::Number(0.125));
+    assert_eq!(sh.value(2, 0), Value::Text("6222021234567890123".into()));
+    assert_eq!(sh.value(2, 1), Value::Number(23.75));
+    assert_eq!(sh.value(2, 2), Value::Number(1.25));
+    assert_eq!(sh.value(2, 3), Value::Number(-0.125));
+    assert_eq!(sh.value(2, 4), Value::Number(1234.56));
+
+    // Standard US comma CSV still preserves US thousands and rejects 0,123 inflation
+    let us_path = dir.path().join("us_comma.xls");
+    let us_csv = "Code,Amount,Weird\n001234,\"1,234.56\",\"0,123\"\n001235,\"1,250\",\"00,123\"\n";
+    std::fs::write(&us_path, us_csv.as_bytes()).unwrap();
+    let (wb_u, _) = xlsx::load_diag(&us_path).expect("load US comma pseudo-.xls");
+    assert_eq!(wb_u.sheets[0].value(1, 0), Value::Text("001234".into()));
+    assert_eq!(wb_u.sheets[0].value(1, 1), Value::Number(1234.56));
+    assert_eq!(wb_u.sheets[0].value(1, 2), Value::Text("0,123".into()));
+    assert_eq!(wb_u.sheets[0].value(2, 1), Value::Number(1250.0));
+    assert_eq!(wb_u.sheets[0].value(2, 2), Value::Text("00,123".into()));
+}
+
+#[test]
+fn issue_06_xmlss_out_of_bounds_row_index_rejected_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let oob_path = dir.path().join("oob_row.xls");
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"
+ xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+ <Worksheet ss:Name="Sheet1">
+  <Table>
+   <Row><Cell><Data ss:Type="String">valid</Data></Cell></Row>
+   <Row ss:Index="1048577"><Cell><Data ss:Type="String">overwrite</Data></Cell></Row>
+  </Table>
+ </Worksheet>
+</Workbook>"#;
+    std::fs::write(&oob_path, xml.as_bytes()).unwrap();
+    let err = xlsx::load_diag(&oob_path).unwrap_err();
+    assert!(
+        err.to_string().contains("行号超出工作表上限"),
+        "expected explicit out-of-bounds row error, got: {err}"
+    );
+
+    let zero_path = dir.path().join("zero_row.xls");
+    let xml_zero = xml.replace("1048577", "0");
+    std::fs::write(&zero_path, xml_zero.as_bytes()).unwrap();
+    assert!(xlsx::load_diag(&zero_path).is_err());
+}
+
+#[test]
+fn issue_07_and_13_html_huge_spans_x_num_and_bounds_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Issue 07: huge rowspan x colspan completes rapidly in O(1) memory
+    let span_ok = dir.path().join("huge_span_ok.xls");
+    std::fs::write(
+        &span_ok,
+        b"<table><tr><td rowspan=\"10000\" colspan=\"16383\">x</td></tr><tr><td>y</td></tr></table>",
+    )
+    .unwrap();
+    let t0 = std::time::Instant::now();
+    let (wb_span, _) = xlsx::load_diag(&span_ok).expect("rowspan=10000 colspan=16383 loads cleanly");
+    assert!(t0.elapsed() < std::time::Duration::from_millis(500));
+    assert_eq!(wb_span.sheets[0].value(0, 0), Value::Text("x".into()));
+    assert_eq!(
+        wb_span.sheets[0].value(1, sheetcore::sync::MAX_COLS - 1),
+        Value::Text("y".into())
+    );
+
+    // Issue 07 + 13.3: rowspan=10000 colspan=16384 pushes row 1's cell past MAX_COLS -> fast explicit Err
+    let span_oob = dir.path().join("huge_span_oob.xls");
+    std::fs::write(
+        &span_oob,
+        b"<table><tr><td rowspan=\"10000\" colspan=\"16384\">x</td></tr><tr><td>y</td></tr></table>",
+    )
+    .unwrap();
+    let t1 = std::time::Instant::now();
+    let err_col = xlsx::load_diag(&span_oob).unwrap_err();
+    assert!(t1.elapsed() < std::time::Duration::from_millis(500));
+    assert!(
+        err_col.to_string().contains("列数超过工作表上限"),
+        "unexpected col overflow error: {err_col}"
+    );
+
+    // Issue 13.3: HTML row overflow past MAX_ROWS returns explicit Err
+    let row_oob = dir.path().join("row_oob.xls");
+    let mut html_rows = String::from("<html><body>");
+    for _ in 0..106 {
+        html_rows.push_str("<table><tr><td rowspan=\"10000\">a</td></tr></table>");
+    }
+    html_rows.push_str("</body></html>");
+    std::fs::write(&row_oob, html_rows.as_bytes()).unwrap();
+    let err_row = xlsx::load_diag(&row_oob).unwrap_err();
+    assert!(
+        err_row.to_string().contains("行数超过工作表上限"),
+        "unexpected row overflow error: {err_row}"
+    );
+
+    // Issue 13.1: x:num respects mso-number-format:@ and leading-zero / >15-digit IDs
+    let xnum_path = dir.path().join("xnum_guard.xls");
+    let xnum_html = r#"<html><head><style>.t{mso-number-format:'@';}</style></head><body><table>
+        <tr>
+            <td x:num="001234">001234</td>
+            <td x:num="12345678901234567890">12345678901234567890</td>
+            <td class="t" x:num="98765">98765</td>
+            <td x:num="1234.56">1,234.56</td>
+        </tr>
+    </table></body></html>"#;
+    std::fs::write(&xnum_path, xnum_html.as_bytes()).unwrap();
+    let (wb_xn, _) = xlsx::load_diag(&xnum_path).expect("load HTML x:num guard");
+    let sx = &wb_xn.sheets[0];
+    assert_eq!(sx.value(0, 0), Value::Text("001234".into()));
+    assert_eq!(sx.value(0, 1), Value::Text("12345678901234567890".into()));
+    assert_eq!(sx.value(0, 2), Value::Text("98765".into()));
+    assert_eq!(sx.value(0, 3), Value::Number(1234.56));
+}
+
+#[test]
+fn issue_13_2_truncated_spreadsheetml_rejected_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let p1 = dir.path().join("trunc_mid.xls");
+    std::fs::write(
+        &p1,
+        br#"<?xml version="1.0"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+ <Worksheet ss:Name="S1"><Table><Row><Cell><Data ss:Type="String">ok</Data></Cell></Row>
+ <Row><Cell><Data ss:Type="Str"#,
+    )
+    .unwrap();
+    let e1 = xlsx::load_diag(&p1).unwrap_err();
+    assert!(e1.to_string().contains("损坏或被截断"), "got: {e1}");
+
+    let p2 = dir.path().join("trunc_eof.xls");
+    std::fs::write(
+        &p2,
+        br#"<?xml version="1.0"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+ <Worksheet ss:Name="S1"><Table><Row><Cell><Data ss:Type="String">ok</Data></Cell></Row>"#,
+    )
+    .unwrap();
+    let e2 = xlsx::load_diag(&p2).unwrap_err();
+    assert!(e2.to_string().contains("损坏或被截断"), "got: {e2}");
+}
+
+#[test]
+fn sec_6_4_cancelled_load_control_aborts_pseudo_xls_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cancel_pseudo.xls");
+    std::fs::write(&path, b"<table><tr><td>A</td><td>1</td></tr></table>").unwrap();
+
+    let ctrl = std::sync::Arc::new(xlsx::LoadControl::new());
+    ctrl.cancel();
+    let err = xlsx::load_diag_with_control(&path, Some(ctrl)).unwrap_err();
+    assert!(
+        xlsx::is_load_cancelled_err(&err),
+        "expected LOAD_CANCELLED error, got: {err}"
     );
 }

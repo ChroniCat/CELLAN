@@ -13,9 +13,10 @@
 //!    in-place `Ctrl+S` overwrite of the original pseudo-`.xls` file is blocked.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use quick_xml::Reader;
@@ -23,7 +24,7 @@ use quick_xml::events::Event;
 
 use crate::model::{Cell, CellRef, DateSystem, Sheet, Value, Workbook};
 use crate::style::{Border, BorderSide, CellStyle, normalize_font};
-use crate::xlsx::LoadDiag;
+use crate::xlsx::{LOAD_CANCELLED_ERR, LoadControl, LoadDiag};
 
 /// Upper bound on raw pseudo-`.xls` input size (64 MiB).
 const MAX_PSEUDO_XLS_BYTES: usize = 64 * 1024 * 1024;
@@ -61,6 +62,14 @@ impl PseudoXlsKind {
     }
 }
 
+#[inline]
+fn check_load_cancelled(ctrl: Option<&LoadControl>) -> Result<()> {
+    if ctrl.is_some_and(LoadControl::is_cancelled) {
+        bail!(LOAD_CANCELLED_ERR);
+    }
+    Ok(())
+}
+
 /// Inspect `path` and, if it is a non-CFB / non-ZIP `.xls` file containing
 /// SpreadsheetML 2003 XML, an HTML `<table>`, or tabular TSV/CSV text, import it
 /// into a `Workbook` with a fatal `LoadDiag` guarding the original file against
@@ -69,6 +78,15 @@ impl PseudoXlsKind {
 /// Returns `Ok(None)` for real CFB `.xls`, renamed ZIP/OOXML `.xls`, non-`.xls`
 /// extensions, empty files, and unrecognized/binary garbage.
 pub(crate) fn try_load_pseudo_xls(path: &Path) -> Result<Option<(Workbook, LoadDiag)>> {
+    try_load_pseudo_xls_with_control(path, None)
+}
+
+/// Cancellation-aware variant of [`try_load_pseudo_xls`].
+pub(crate) fn try_load_pseudo_xls_with_control(
+    path: &Path,
+    ctrl: Option<Arc<LoadControl>>,
+) -> Result<Option<(Workbook, LoadDiag)>> {
+    check_load_cancelled(ctrl.as_deref())?;
     if !path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("xls"))
@@ -84,6 +102,7 @@ pub(crate) fn try_load_pseudo_xls(path: &Path) -> Result<Option<(Workbook, LoadD
     if n == 0 || is_excluded_binary_magic(&head[..n]) {
         return Ok(None);
     }
+    check_load_cancelled(ctrl.as_deref())?;
 
     let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
     if file_len > MAX_PSEUDO_XLS_BYTES as u64 {
@@ -111,12 +130,28 @@ pub(crate) fn try_load_pseudo_xls(path: &Path) -> Result<Option<(Workbook, LoadD
         return Ok(None);
     }
 
-    let mut bytes = Vec::with_capacity(file_len as usize);
+    let mut bytes = Vec::with_capacity((file_len as usize).min(MAX_PSEUDO_XLS_BYTES));
     bytes.extend_from_slice(&head[..n]);
-    file.read_to_end(&mut bytes)?;
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        check_load_cancelled(ctrl.as_deref())?;
+        let k = file.read(&mut chunk)?;
+        if k == 0 {
+            break;
+        }
+        if bytes.len().saturating_add(k) > MAX_PSEUDO_XLS_BYTES {
+            bail!(
+                "伪 .xls 文件过大（超过 {} MB 上限），无法安全兼容导入",
+                MAX_PSEUDO_XLS_BYTES / (1024 * 1024)
+            );
+        }
+        bytes.extend_from_slice(&chunk[..k]);
+    }
 
     let stem = path.file_stem().and_then(|s| s.to_str());
-    let Some((mut wb, diag)) = try_parse_pseudo_xls_bytes(&bytes, stem)? else {
+    let Some((mut wb, diag)) =
+        try_parse_pseudo_xls_bytes_with_control(&bytes, stem, ctrl.as_deref())?
+    else {
         return Ok(None);
     };
     wb.path = Some(path.to_path_buf());
@@ -127,10 +162,20 @@ pub(crate) fn try_load_pseudo_xls(path: &Path) -> Result<Option<(Workbook, LoadD
 }
 
 /// Pure in-memory sniffer & parser for pseudo-`.xls` bytes.
+#[allow(dead_code)]
 pub(crate) fn try_parse_pseudo_xls_bytes(
     bytes: &[u8],
     file_stem: Option<&str>,
 ) -> Result<Option<(Workbook, LoadDiag)>> {
+    try_parse_pseudo_xls_bytes_with_control(bytes, file_stem, None)
+}
+
+fn try_parse_pseudo_xls_bytes_with_control(
+    bytes: &[u8],
+    file_stem: Option<&str>,
+    ctrl: Option<&LoadControl>,
+) -> Result<Option<(Workbook, LoadDiag)>> {
+    check_load_cancelled(ctrl)?;
     if bytes.is_empty() || is_excluded_binary_magic(bytes) {
         return Ok(None);
     }
@@ -144,13 +189,14 @@ pub(crate) fn try_parse_pseudo_xls_bytes(
     let Some(decoded) = decode_text_bytes(bytes) else {
         return Ok(None);
     };
+    check_load_cancelled(ctrl)?;
     if has_disallowed_binary_signature(&decoded.text, false) {
         return Ok(None);
     }
 
     // 1. SpreadsheetML 2003 XML
     if looks_like_xmlss(&decoded.text) {
-        if let Some(wb) = parse_xmlss_workbook(&decoded.text)? {
+        if let Some(wb) = parse_xmlss_workbook(&decoded.text, ctrl)? {
             return Ok(Some(finalize_pseudo_wb(
                 wb,
                 PseudoXlsKind::SpreadsheetMl2003,
@@ -161,7 +207,7 @@ pub(crate) fn try_parse_pseudo_xls_bytes(
 
     // 2. HTML <table>
     if looks_like_html_table(&decoded.text) {
-        if let Some(wb) = parse_html_workbook(&decoded.text, file_stem)? {
+        if let Some(wb) = parse_html_workbook(&decoded.text, file_stem, ctrl)? {
             return Ok(Some(finalize_pseudo_wb(
                 wb,
                 PseudoXlsKind::HtmlTable,
@@ -172,7 +218,7 @@ pub(crate) fn try_parse_pseudo_xls_bytes(
 
     // 3. Tab / Comma / Semicolon delimited text (strict anti-binary & tabular gates)
     if !decoded.had_errors && !has_disallowed_binary_signature(&decoded.text, true) {
-        if let Some((wb, kind)) = try_parse_delimited_workbook(&decoded.text, file_stem)? {
+        if let Some((wb, kind)) = try_parse_delimited_workbook(&decoded.text, file_stem, ctrl)? {
             return Ok(Some(finalize_pseudo_wb(wb, kind, &decoded.encoding_name)));
         }
     }
@@ -749,6 +795,22 @@ fn coerce_pseudo_text_cell(
     sys: DateSystem,
     allow_excel_eq_quote: bool,
 ) -> (Value, Option<String>, bool) {
+    coerce_pseudo_text_cell_with_eu(
+        raw,
+        existing_fmt,
+        sys,
+        allow_excel_eq_quote,
+        EuColumnMode::default(),
+    )
+}
+
+fn coerce_pseudo_text_cell_with_eu(
+    raw: &str,
+    existing_fmt: &str,
+    sys: DateSystem,
+    allow_excel_eq_quote: bool,
+    eu_mode: EuColumnMode,
+) -> (Value, Option<String>, bool) {
     if existing_fmt.trim() == "@" {
         if raw.is_empty() {
             return (Value::Empty, None, false);
@@ -788,6 +850,17 @@ fn coerce_pseudo_text_cell(
     if trimmed.starts_with('#') {
         if let Some(err) = crate::formula::ErrKind::from_text(trimmed) {
             return (Value::Error(err), None, false);
+        }
+    }
+
+    // European decimal-comma mode for semicolon-delimited CSV columns/tables:
+    // parse ALL comma-decimal values consistently (`12,50` -> `12.5`, `0,123` -> `0.123`,
+    // `1,250` -> `1.25`, `1.234,56` -> `1234.56`, `-0,125` -> `-0.125`).
+    if eu_mode.decimal_comma {
+        if let Some((val, auto_fmt, _, _)) =
+            parse_eu_decimal_cell(trimmed, eu_mode.dot_thousands)
+        {
+            return (val, auto_fmt, false);
         }
     }
 
@@ -1471,7 +1544,8 @@ struct ActiveXmlssCell {
     comment_text: String,
 }
 
-fn parse_xmlss_workbook(xml: &str) -> Result<Option<Workbook>> {
+fn parse_xmlss_workbook(xml: &str, ctrl: Option<&LoadControl>) -> Result<Option<Workbook>> {
+    check_load_cancelled(ctrl)?;
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
     // Tolerate minor HTML/ERP quirks inside SpreadsheetML exports (e.g. unquoted or extra attrs)
@@ -1490,6 +1564,7 @@ fn parse_xmlss_workbook(xml: &str) -> Result<Option<Workbook>> {
     let mut cur_style_patch = XmlssStylePatch::default();
 
     let mut saw_workbook = false;
+    let mut saw_workbook_end = false;
     let mut saw_worksheet = false;
     let mut total_cells = 0usize;
     let mut any_formula_missing_cache = false;
@@ -1499,7 +1574,7 @@ fn parse_xmlss_workbook(xml: &str) -> Result<Option<Workbook>> {
     let mut col_styles: HashMap<u32, u16> = HashMap::new();
     let mut col_cursor = 0usize;
     let mut row_cursor = 0usize;
-    let mut cur_row_idx = 0usize;
+    let mut cur_row_idx: Option<usize> = None;
     let mut cur_row_span = 1usize;
     let mut cur_row_style: Option<u16> = None;
     let mut next_col = 0usize;
@@ -1529,7 +1604,12 @@ fn parse_xmlss_workbook(xml: &str) -> Result<Option<Workbook>> {
         }
     };
 
+    let mut event_count = 0usize;
     loop {
+        event_count += 1;
+        if event_count & 1023 == 0 {
+            check_load_cancelled(ctrl)?;
+        }
         match reader.read_event() {
             Ok(Event::Start(e)) => {
                 let qname = e.name();
@@ -1570,7 +1650,7 @@ fn parse_xmlss_workbook(xml: &str) -> Result<Option<Workbook>> {
                         col_styles.clear();
                         col_cursor = 0;
                         row_cursor = 0;
-                        cur_row_idx = 0;
+                        cur_row_idx = None;
                         cur_row_span = 1;
                         cur_row_style = None;
                         next_col = 0;
@@ -1605,25 +1685,32 @@ fn parse_xmlss_workbook(xml: &str) -> Result<Option<Workbook>> {
                         );
                     }
                     b"Row" if cur_sheet.is_some() => {
+                        cur_row_idx = None;
+                        cur_row_style = None;
+                        cur_cell = None;
+                        next_col = 0;
                         let sh = cur_sheet.as_mut().unwrap();
                         if let Some((ri, span, rsty)) =
-                            begin_xmlss_row(&e, sh, &style_id_map, row_cursor)
+                            begin_xmlss_row(&e, sh, &style_id_map, row_cursor)?
                         {
-                            cur_row_idx = ri;
+                            cur_row_idx = Some(ri);
                             cur_row_span = span;
                             cur_row_style = rsty;
-                            next_col = 0;
                         }
                     }
                     b"Cell" if cur_sheet.is_some() => {
-                        cur_cell = begin_xmlss_cell(
-                            &e,
-                            cur_row_idx,
-                            &mut next_col,
-                            cur_row_style,
-                            &col_styles,
-                            &style_id_map,
-                        );
+                        if let Some(ri) = cur_row_idx {
+                            cur_cell = begin_xmlss_cell(
+                                &e,
+                                ri,
+                                &mut next_col,
+                                cur_row_style,
+                                &col_styles,
+                                &style_id_map,
+                            );
+                        } else {
+                            cur_cell = None;
+                        }
                     }
                     b"Comment" if cur_cell.is_some() => {
                         in_comment = true;
@@ -1709,30 +1796,35 @@ fn parse_xmlss_workbook(xml: &str) -> Result<Option<Workbook>> {
                         );
                     }
                     b"Row" if cur_sheet.is_some() => {
+                        cur_row_idx = None;
+                        cur_row_style = None;
+                        cur_cell = None;
                         let sh = cur_sheet.as_mut().unwrap();
                         if let Some((ri, span, _)) =
-                            begin_xmlss_row(&e, sh, &style_id_map, row_cursor)
+                            begin_xmlss_row(&e, sh, &style_id_map, row_cursor)?
                         {
                             row_cursor = ri.saturating_add(span);
                         }
                     }
                     b"Cell" if cur_sheet.is_some() => {
-                        if let Some(cell) = begin_xmlss_cell(
-                            &e,
-                            cur_row_idx,
-                            &mut next_col,
-                            cur_row_style,
-                            &col_styles,
-                            &style_id_map,
-                        ) {
-                            commit_xmlss_cell(
-                                cell,
-                                cur_sheet.as_mut().unwrap(),
-                                &mut wb.styles,
-                                wb.date_system,
-                                &mut total_cells,
-                                &mut any_formula_missing_cache,
-                            )?;
+                        if let Some(ri) = cur_row_idx {
+                            if let Some(cell) = begin_xmlss_cell(
+                                &e,
+                                ri,
+                                &mut next_col,
+                                cur_row_style,
+                                &col_styles,
+                                &style_id_map,
+                            ) {
+                                commit_xmlss_cell(
+                                    cell,
+                                    cur_sheet.as_mut().unwrap(),
+                                    &mut wb.styles,
+                                    wb.date_system,
+                                    &mut total_cells,
+                                    &mut any_formula_missing_cache,
+                                )?;
+                            }
                         }
                     }
                     b"br" | b"BR" if data_depth > 0 => {
@@ -1846,8 +1938,11 @@ fn parse_xmlss_workbook(xml: &str) -> Result<Option<Workbook>> {
                         comment_data_depth = 0;
                     }
                     b"Row" => {
-                        row_cursor = cur_row_idx.saturating_add(cur_row_span);
+                        if let Some(ri) = cur_row_idx.take() {
+                            row_cursor = ri.saturating_add(cur_row_span);
+                        }
                         cur_row_style = None;
+                        cur_cell = None;
                     }
                     b"Worksheet" => {
                         if let Some(mut sh) = cur_sheet.take() {
@@ -1855,21 +1950,35 @@ fn parse_xmlss_workbook(xml: &str) -> Result<Option<Workbook>> {
                             sh.edited = false;
                             wb.sheets.push(sh);
                         }
+                        cur_row_idx = None;
+                        cur_row_style = None;
+                        cur_cell = None;
+                    }
+                    b"Workbook" => {
+                        saw_workbook_end = true;
                     }
                     _ => {}
                 }
             }
             Ok(Event::Eof) => break,
-            Err(_) => {
-                // If we already parsed at least one complete worksheet or workbook content, stop cleanly;
-                // otherwise reject malformed XML.
-                if wb.sheets.is_empty() && cur_sheet.is_none() {
-                    return Ok(None);
+            Err(e) => {
+                if !saw_workbook_end {
+                    bail!(
+                        "伪 .xls SpreadsheetML 文件损坏或被截断（偏移 {} 字节）：{e}",
+                        reader.buffer_position()
+                    );
                 }
                 break;
             }
             _ => {}
         }
+    }
+
+    if saw_workbook && !saw_workbook_end {
+        bail!(
+            "伪 .xls SpreadsheetML 文件损坏或被截断（缺少 </Workbook> 结束标记，偏移 {} 字节）",
+            reader.buffer_position()
+        );
     }
 
     if let Some(mut sh) = cur_sheet.take() {
@@ -1882,6 +1991,7 @@ fn parse_xmlss_workbook(xml: &str) -> Result<Option<Workbook>> {
         return Ok(None);
     }
     if any_formula_missing_cache {
+        check_load_cancelled(ctrl)?;
         crate::formula::recalc_all(&mut wb);
     }
     Ok(Some(wb))
@@ -1937,14 +2047,40 @@ fn begin_xmlss_row(
     sheet: &mut Sheet,
     style_id_map: &HashMap<String, u16>,
     row_cursor: usize,
-) -> Option<(usize, usize, Option<u16>)> {
-    let ri = xml_usize_attr(e, b"Index")
-        .unwrap_or(row_cursor + 1)
-        .checked_sub(1)?;
-    let span = xml_usize_attr(e, b"Span").unwrap_or(0).saturating_add(1);
+) -> Result<Option<(usize, usize, Option<u16>)>> {
+    let one_based = if let Some(raw) = xml_attr_cow(e, b"Index") {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            row_cursor.saturating_add(1)
+        } else if let Ok(v) = trimmed.parse::<usize>() {
+            if v == 0 {
+                bail!(
+                    "伪 .xls SpreadsheetML 行号无效（ss:Index=0），已中止导入以避免数据覆盖或截断"
+                );
+            }
+            v
+        } else if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            bail!(
+                "伪 .xls SpreadsheetML 行号超出工作表上限（{} 行），已中止导入以避免数据覆盖或截断",
+                crate::sync::MAX_ROWS
+            );
+        } else {
+            bail!(
+                "伪 .xls SpreadsheetML 行号无效（ss:Index=\"{}\"），已中止导入以避免数据覆盖或截断",
+                trimmed
+            );
+        }
+    } else {
+        row_cursor.saturating_add(1)
+    };
+    let ri = one_based - 1;
     if ri >= crate::sync::MAX_ROWS as usize {
-        return None;
+        bail!(
+            "伪 .xls SpreadsheetML 行号超出工作表上限（{} 行），已中止导入以避免数据覆盖或截断",
+            crate::sync::MAX_ROWS
+        );
     }
+    let span = xml_usize_attr(e, b"Span").unwrap_or(0).saturating_add(1);
     let end = ri.saturating_add(span).min(crate::sync::MAX_ROWS as usize);
     if let Some(h_pt) = xml_f32_attr(e, b"Height") {
         if h_pt > 0.0 {
@@ -1960,7 +2096,7 @@ fn begin_xmlss_row(
     let rsty = xml_attr_cow(e, b"StyleID")
         .and_then(|id| style_id_map.get(id.as_ref()).copied())
         .filter(|&id| id != 0);
-    Some((ri, span, rsty))
+    Ok(Some((ri, span, rsty)))
 }
 
 fn begin_xmlss_cell(
@@ -3008,7 +3144,22 @@ fn apply_css_to_cell_style(css: &str, cs: &mut CellStyle) {
     }
 }
 
-fn parse_html_workbook(html: &str, file_stem: Option<&str>) -> Result<Option<Workbook>> {
+#[derive(Clone, Copy, Debug)]
+struct ActiveHtmlSpan {
+    /// Inclusive last row index occupied by this `rowspan` (`cell_r + rowspan - 1`).
+    end_row: u32,
+    /// Inclusive start column index (`cell_c`).
+    col_start: u32,
+    /// Exclusive end column index (`cell_c + colspan`).
+    col_end: u32,
+}
+
+fn parse_html_workbook(
+    html: &str,
+    file_stem: Option<&str>,
+    ctrl: Option<&LoadControl>,
+) -> Result<Option<Workbook>> {
+    check_load_cancelled(ctrl)?;
     let css_rules = HtmlCssRules::parse_all(html);
     let sheet_name = extract_html_sheet_name(html, file_stem);
 
@@ -3022,9 +3173,10 @@ fn parse_html_workbook(html: &str, file_stem: Option<&str>) -> Result<Option<Wor
     let mut any_row_seen = false;
     let mut any_formula_missing_cache = false;
 
-    // Occupied grid for active `rowspan` placements within the current `<table>`:
-    // maps future row index -> set of occupied column indices.
-    let mut occupied: BTreeMap<u32, HashSet<u32>> = BTreeMap::new();
+    // Active `rowspan` column intervals within the current `<table>`:
+    // strictly disjoint and kept sorted by `col_start` — O(1) memory per merged cell
+    // regardless of `rowspan * colspan`.
+    let mut active_spans: Vec<ActiveHtmlSpan> = Vec::new();
     let mut cur_row: u32 = 0;
     let mut in_table = false;
     let mut table_has_border = false;
@@ -3036,8 +3188,13 @@ fn parse_html_workbook(html: &str, file_stem: Option<&str>) -> Result<Option<Wor
 
     let bytes = html.as_bytes();
     let mut i = 0usize;
+    let mut iter_count = 0usize;
 
     while i < bytes.len() {
+        iter_count += 1;
+        if iter_count & 1023 == 0 {
+            check_load_cancelled(ctrl)?;
+        }
         let Some(rel) = bytes[i..].iter().position(|&b| b == b'<') else {
             break;
         };
@@ -3089,15 +3246,16 @@ fn parse_html_workbook(html: &str, file_stem: Option<&str>) -> Result<Option<Wor
                 if row_has_cells {
                     cur_row = cur_row.saturating_add(1);
                 }
+                active_spans.retain(|s| s.end_row >= cur_row);
                 in_row = false;
                 row_has_cells = false;
             }
             if !in_table {
                 // Starting a new top-level <table>: advance past any lingering rowspans from prior table
-                if let Some(&max_occ) = occupied.keys().next_back() {
+                if let Some(max_occ) = active_spans.iter().map(|s| s.end_row).max() {
                     cur_row = cur_row.max(max_occ.saturating_add(1));
                 }
-                occupied.clear();
+                active_spans.clear();
                 in_table = true;
                 let tag = &html[i..=i + gt];
                 table_has_border = html_attr_value(tag, b"border")
@@ -3119,10 +3277,10 @@ fn parse_html_workbook(html: &str, file_stem: Option<&str>) -> Result<Option<Wor
                 in_row = false;
                 row_has_cells = false;
             }
-            if let Some(&max_occ) = occupied.keys().next_back() {
+            if let Some(max_occ) = active_spans.iter().map(|s| s.end_row).max() {
                 cur_row = cur_row.max(max_occ.saturating_add(1));
             }
-            occupied.clear();
+            active_spans.clear();
             in_table = false;
             table_has_border = false;
             cur_row_css.clear();
@@ -3169,10 +3327,7 @@ fn parse_html_workbook(html: &str, file_stem: Option<&str>) -> Result<Option<Wor
                 if row_has_cells {
                     cur_row = cur_row.saturating_add(1);
                 }
-                occupied.retain(|&r, _| r >= cur_row);
-            }
-            if cur_row >= crate::sync::MAX_ROWS {
-                break;
+                active_spans.retain(|s| s.end_row >= cur_row);
             }
             in_table = true;
             in_row = true;
@@ -3202,14 +3357,16 @@ fn parse_html_workbook(html: &str, file_stem: Option<&str>) -> Result<Option<Wor
                 cur_row_css.push_str(&st);
                 cur_row_css.push(';');
             }
-            if let Some(h_px) = html_attr_value(tag, b"height")
-                .and_then(|h| parse_css_length_px(&h))
-                .or_else(|| {
-                    parse_css_prop(&cur_row_css, "height").and_then(|h| parse_css_length_px(&h))
-                })
-            {
-                let px = h_px.clamp(8.0, 800.0);
-                sheet.rows.set_many(std::iter::once((cur_row, px)));
+            if cur_row < crate::sync::MAX_ROWS {
+                if let Some(h_px) = html_attr_value(tag, b"height")
+                    .and_then(|h| parse_css_length_px(&h))
+                    .or_else(|| {
+                        parse_css_prop(&cur_row_css, "height").and_then(|h| parse_css_length_px(&h))
+                    })
+                {
+                    let px = h_px.clamp(8.0, 800.0);
+                    sheet.rows.set_many(std::iter::once((cur_row, px)));
+                }
             }
             i += gt + 1;
             continue;
@@ -3220,7 +3377,7 @@ fn parse_html_workbook(html: &str, file_stem: Option<&str>) -> Result<Option<Wor
                 if row_has_cells {
                     cur_row = cur_row.saturating_add(1);
                 }
-                occupied.retain(|&r, _| r >= cur_row);
+                active_spans.retain(|s| s.end_row >= cur_row);
                 in_row = false;
                 row_has_cells = false;
                 cur_row_css.clear();
@@ -3250,19 +3407,29 @@ fn parse_html_workbook(html: &str, file_stem: Option<&str>) -> Result<Option<Wor
                 cur_col = 0;
             }
             if cur_row >= crate::sync::MAX_ROWS {
-                break;
+                bail!(
+                    "伪 .xls HTML 表格行数超过工作表上限（{} 行），已中止导入以避免截断",
+                    crate::sync::MAX_ROWS
+                );
             }
             any_row_seen = true;
             row_has_cells = true;
 
             // Advance `cur_col` past any cells occupied by previous rows' `rowspan`.
-            if let Some(occ) = occupied.get(&cur_row) {
-                while occ.contains(&cur_col) && cur_col < crate::sync::MAX_COLS {
-                    cur_col += 1;
+            active_spans.retain(|s| s.end_row >= cur_row);
+            let mut span_idx = active_spans.partition_point(|s| s.col_end <= cur_col);
+            while let Some(span) = active_spans.get(span_idx) {
+                if span.col_start > cur_col {
+                    break;
                 }
+                cur_col = span.col_end;
+                span_idx += 1;
             }
             if cur_col >= crate::sync::MAX_COLS {
-                continue;
+                bail!(
+                    "伪 .xls HTML 表格列数超过工作表上限（{} 列），已中止导入以避免截断",
+                    crate::sync::MAX_COLS
+                );
             }
 
             let raw_colspan = html_attr_value(tag_head, b"colspan")
@@ -3280,28 +3447,23 @@ fn parse_html_workbook(html: &str, file_stem: Option<&str>) -> Result<Option<Wor
             let rowspan = raw_rowspan.min(max_r).max(1);
 
             // Prevent colspan from running into an already-occupied rowspan cell on the current row.
-            if let Some(occ) = occupied.get(&cur_row) {
-                for dc in 1..colspan {
-                    if occ.contains(&(cur_col + dc)) {
-                        colspan = dc;
-                        break;
-                    }
-                }
+            if let Some(next_span) = active_spans.get(span_idx) {
+                colspan = colspan.min(next_span.col_start - cur_col);
             }
 
             let cell_r = cur_row;
             let cell_c = cur_col;
             cur_col = cur_col.saturating_add(colspan);
 
-            // Mark spanned cells occupied for subsequent rows.
+            // Record spanned interval for subsequent rows in O(1) memory.
             if rowspan > 1 {
-                for dr in 1..rowspan {
-                    let target_r = cell_r + dr;
-                    let set = occupied.entry(target_r).or_default();
-                    for dc in 0..colspan {
-                        set.insert(cell_c + dc);
-                    }
-                }
+                let new_span = ActiveHtmlSpan {
+                    end_row: cell_r + rowspan - 1,
+                    col_start: cell_c,
+                    col_end: cell_c + colspan,
+                };
+                let insert_at = active_spans.partition_point(|s| s.col_start < new_span.col_start);
+                active_spans.insert(insert_at, new_span);
             }
 
             // Build cascaded CellStyle
@@ -3411,23 +3573,59 @@ fn parse_html_workbook(html: &str, file_stem: Option<&str>) -> Result<Option<Wor
                     Value::Text(chosen.into())
                 }
             } else if let Some(num_attr) = html_attr_value(tag_head, b"x:num") {
-                let candidate = if !num_attr.trim().is_empty() {
-                    num_attr.trim().to_string()
-                } else {
-                    extracted.text.trim().replace(',', "")
-                };
-                if let Some(n) = parse_strict_plain_f64(&candidate) {
-                    Value::Number(n)
-                } else {
-                    let (v, auto_fmt, qp) =
-                        coerce_pseudo_text_cell(&extracted.text, &cs.format, wb.date_system, false);
-                    quote_prefix = qp;
-                    if cs.format.is_empty() {
-                        if let Some(af) = auto_fmt {
-                            cs.format = af;
-                        }
+                if cs.format.trim() == "@" {
+                    let chosen = if !extracted.text.is_empty() {
+                        extracted.text.as_str()
+                    } else {
+                        num_attr.trim()
+                    };
+                    if chosen.is_empty() {
+                        Value::Empty
+                    } else {
+                        Value::Text(chosen.into())
                     }
-                    v
+                } else {
+                    let attr_trimmed = num_attr.trim();
+                    if !attr_trimmed.is_empty() {
+                        if is_leading_zero_or_long_id(attr_trimmed) {
+                            Value::Text(attr_trimmed.into())
+                        } else if let Some(n) = parse_strict_plain_f64(attr_trimmed) {
+                            Value::Number(n)
+                        } else {
+                            let src = if !extracted.text.is_empty() {
+                                extracted.text.as_str()
+                            } else {
+                                attr_trimmed
+                            };
+                            let (v, auto_fmt, qp) = coerce_pseudo_text_cell(
+                                src,
+                                &cs.format,
+                                wb.date_system,
+                                false,
+                            );
+                            quote_prefix = qp;
+                            if cs.format.is_empty() {
+                                if let Some(af) = auto_fmt {
+                                    cs.format = af;
+                                }
+                            }
+                            v
+                        }
+                    } else {
+                        let (v, auto_fmt, qp) = coerce_pseudo_text_cell(
+                            &extracted.text,
+                            &cs.format,
+                            wb.date_system,
+                            false,
+                        );
+                        quote_prefix = qp;
+                        if cs.format.is_empty() {
+                            if let Some(af) = auto_fmt {
+                                cs.format = af;
+                            }
+                        }
+                        v
+                    }
                 }
             } else {
                 let (v, auto_fmt, qp) =
@@ -3491,6 +3689,7 @@ fn parse_html_workbook(html: &str, file_stem: Option<&str>) -> Result<Option<Wor
     sheet.edited = false;
     wb.sheets.push(sheet);
     if any_formula_missing_cache {
+        check_load_cancelled(ctrl)?;
         crate::formula::recalc_all(&mut wb);
     }
     Ok(Some(wb))
@@ -3500,10 +3699,445 @@ fn parse_html_workbook(html: &str, file_stem: Option<&str>) -> Result<Option<Wor
 // 3. TSV / CSV disguised as `.xls`
 // ============================================================================
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EuDecimalSignal {
+    None,
+    UnambiguousEu { has_dot_thousands: bool },
+    AmbiguousComma3,
+    UnambiguousUs,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct EuColumnMode {
+    decimal_comma: bool,
+    dot_thousands: bool,
+}
+
+fn eu_decimals_suffix(decimals: usize, max_d: usize) -> String {
+    let d = decimals.min(max_d);
+    if d == 0 {
+        String::new()
+    } else {
+        let mut s = String::with_capacity(d + 1);
+        s.push('.');
+        for _ in 0..d {
+            s.push('0');
+        }
+        s
+    }
+}
+
+fn strip_eu_currency_suffix(s: &str) -> Option<(String, &str)> {
+    let s = s.trim_end();
+    if let Some(rest) = s.strip_suffix('€') {
+        return Some(("€".to_string(), rest.trim_end()));
+    }
+    if let Some(rest) = s.strip_suffix('£') {
+        return Some(("[$£-809]".to_string(), rest.trim_end()));
+    }
+    if let Some(rest) = s.strip_suffix('$') {
+        return Some(("$".to_string(), rest.trim_end()));
+    }
+    if let Some(rest) = s.strip_suffix('¥').or_else(|| s.strip_suffix('￥')) {
+        return Some(("¥".to_string(), rest.trim_end()));
+    }
+    if let Some((head, tail)) = s.rsplit_once(|c: char| c.is_whitespace()) {
+        match tail {
+            "EUR" | "USD" | "GBP" | "CHF" | "CNY" | "PLN" | "SEK" | "NOK" | "DKK" | "CZK" => {
+                return Some((format!("[${tail}] "), head.trim_end()));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Parse a European decimal-comma (and optional dot-thousands) numeric body.
+/// Returns `(value, has_dot_thousands, decimals, is_unambiguous_eu)`.
+fn parse_eu_core_number(
+    s: &str,
+    allow_dot_only_thousands: bool,
+) -> Option<(f64, bool, usize, bool)> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (neg, body) = if let Some(rest) = s.strip_prefix('-') {
+        (true, rest.trim_start())
+    } else if let Some(rest) = s.strip_prefix('+') {
+        (false, rest.trim_start())
+    } else {
+        (false, s)
+    };
+    if body.is_empty() {
+        return None;
+    }
+
+    if let Some((int_part, frac_part)) = body.split_once(',') {
+        if int_part.is_empty()
+            || frac_part.is_empty()
+            || frac_part.contains(',')
+            || frac_part.contains('.')
+            || !frac_part.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let (clean_int, has_dot_thousands) = if int_part.contains('.') {
+            let mut groups = int_part.split('.');
+            let first = groups.next()?;
+            if first.is_empty()
+                || first.len() > 3
+                || first.starts_with('0')
+                || !first.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let mut buf = String::with_capacity(int_part.len());
+            buf.push_str(first);
+            let mut count = 0usize;
+            for g in groups {
+                if g.len() != 3 || !g.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                buf.push_str(g);
+                count += 1;
+            }
+            if count == 0 {
+                return None;
+            }
+            (buf, true)
+        } else {
+            if !int_part.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            // Reject multi-digit leading-zero integer parts (`00,123`, `01,50`) so IDs stay text.
+            if int_part.len() > 1 && int_part.starts_with('0') {
+                return None;
+            }
+            (int_part.to_string(), false)
+        };
+        let mut num_str = String::with_capacity(clean_int.len() + frac_part.len() + 2);
+        if neg {
+            num_str.push('-');
+        }
+        num_str.push_str(&clean_int);
+        num_str.push('.');
+        num_str.push_str(frac_part);
+        let raw_val = num_str.parse::<f64>().ok()?;
+        if !raw_val.is_finite() {
+            return None;
+        }
+        let val = if raw_val == 0.0 { 0.0 } else { raw_val };
+        // Unambiguous EU decimal comma: cannot be a valid single-comma US thousands integer.
+        let is_unambiguous_eu =
+            has_dot_thousands || int_part == "0" || int_part.len() > 3 || frac_part.len() != 3;
+        return Some((val, has_dot_thousands, frac_part.len(), is_unambiguous_eu));
+    }
+
+    if body.contains('.') {
+        let mut groups = body.split('.');
+        let first = groups.next()?;
+        if first.is_empty()
+            || first.len() > 3
+            || first.starts_with('0')
+            || !first.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let mut buf = String::with_capacity(body.len());
+        buf.push_str(first);
+        let mut count = 0usize;
+        for g in groups {
+            if g.len() != 3 || !g.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            buf.push_str(g);
+            count += 1;
+        }
+        if count >= 2 || (count == 1 && allow_dot_only_thousands) {
+            let mut num_str = String::with_capacity(buf.len() + 1);
+            if neg {
+                num_str.push('-');
+            }
+            num_str.push_str(&buf);
+            let raw_val = num_str.parse::<f64>().ok()?;
+            if !raw_val.is_finite() {
+                return None;
+            }
+            let val = if raw_val == 0.0 { 0.0 } else { raw_val };
+            return Some((val, true, 0, false));
+        }
+    }
+
+    None
+}
+
+/// Parse a European decimal-comma cell (plain, percent, currency prefix/suffix, or accounting parens).
+/// Returns `(value, auto_format, is_unambiguous_eu, has_dot_thousands)`.
+fn parse_eu_decimal_cell(
+    t: &str,
+    allow_dot_only_thousands: bool,
+) -> Option<(Value, Option<String>, bool, bool)> {
+    let t = t.trim();
+    if t.is_empty() {
+        return None;
+    }
+
+    // 1. Accounting parentheses: `(12,50)`, `(1.234,56)`, `(€12,50)`, `€(12,50)`, `(12,50 €)`, `(12,5%)`
+    let mut outer_sym: Option<String> = None;
+    let paren_inner = if let Some(inner) = t.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        Some(inner.trim())
+    } else if let Some((sym, rest)) = crate::currency::strip_currency_input_prefix(t) {
+        let rest = rest.trim();
+        if let Some(inner) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+            outer_sym = Some(sym);
+            Some(inner.trim())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(body) = paren_inner {
+        if body.is_empty() || body.starts_with('-') || body.starts_with('+') {
+            return None;
+        }
+        if outer_sym.is_none() {
+            if let Some(pct_body) = body.strip_suffix('%') {
+                let (val, has_dot_thousands, decimals, unambig) =
+                    parse_eu_core_number(pct_body.trim(), allow_dot_only_thousands)?;
+                let dec = eu_decimals_suffix(decimals, 4);
+                let fmt = format!("0{dec}%;(0{dec}%)");
+                let out = if val == 0.0 { 0.0 } else { -val / 100.0 };
+                return Some((Value::Number(out), Some(fmt), unambig, has_dot_thousands));
+            }
+        }
+        let (sym, num_part) = if let Some(s) = outer_sym {
+            (Some(s), body)
+        } else if let Some((s, rest)) = crate::currency::strip_currency_input_prefix(body) {
+            (Some(s), rest.trim())
+        } else if let Some((s, rest)) = strip_eu_currency_suffix(body) {
+            (Some(s), rest.trim())
+        } else {
+            (None, body)
+        };
+        if num_part.is_empty() || num_part.starts_with('-') || num_part.starts_with('+') {
+            return None;
+        }
+        let (val, has_dot_thousands, decimals, unambig) =
+            parse_eu_core_number(num_part, allow_dot_only_thousands)?;
+        let dec = eu_decimals_suffix(decimals, 4);
+        let fmt = if let Some(s) = sym {
+            format!("{s}#,##0{dec};({s}#,##0{dec})")
+        } else if has_dot_thousands {
+            format!("#,##0{dec};(#,##0{dec})")
+        } else {
+            format!("0{dec};(0{dec})")
+        };
+        let out = if val == 0.0 { 0.0 } else { -val };
+        return Some((Value::Number(out), Some(fmt), unambig, has_dot_thousands));
+    }
+
+    // 2. Percent: `12,5%`, `-0,125%`, `12,5 %`
+    if let Some(pct_body) = t.strip_suffix('%') {
+        let (val, has_dot_thousands, decimals, unambig) =
+            parse_eu_core_number(pct_body.trim(), allow_dot_only_thousands)?;
+        let fmt = format!("0{}%", eu_decimals_suffix(decimals, 4));
+        let out = if val == 0.0 { 0.0 } else { val / 100.0 };
+        return Some((Value::Number(out), Some(fmt), unambig, has_dot_thousands));
+    }
+
+    // 3. Prefix currency: `€12,50`, `-€1.234,56`, `EUR 12,50`, `€-12,50`
+    let (leading_neg, rest_after_sign) = if let Some(r) = t.strip_prefix('-') {
+        (true, r.trim_start())
+    } else if let Some(r) = t.strip_prefix('+') {
+        (false, r.trim_start())
+    } else {
+        (false, t)
+    };
+    if let Some((sym, after_sym)) = crate::currency::strip_currency_input_prefix(rest_after_sign) {
+        let num_part = after_sym.trim();
+        if !num_part.is_empty()
+            && !(leading_neg && (num_part.starts_with('-') || num_part.starts_with('+')))
+        {
+            if let Some((mut val, has_dot_thousands, decimals, unambig)) =
+                parse_eu_core_number(num_part, allow_dot_only_thousands)
+            {
+                if leading_neg && val != 0.0 {
+                    val = -val;
+                }
+                let fmt = format!("{sym}#,##0{}", eu_decimals_suffix(decimals, 4));
+                return Some((Value::Number(val), Some(fmt), unambig, has_dot_thousands));
+            }
+        }
+    }
+
+    // 4. Suffix currency: `12,50 €`, `-1.234,56 €`, `12,50 EUR`
+    if let Some((sym, before_sym)) = strip_eu_currency_suffix(t) {
+        if let Some((val, has_dot_thousands, decimals, unambig)) =
+            parse_eu_core_number(before_sym.trim(), allow_dot_only_thousands)
+        {
+            let fmt = format!("{sym}#,##0{}", eu_decimals_suffix(decimals, 4));
+            return Some((Value::Number(val), Some(fmt), unambig, has_dot_thousands));
+        }
+    }
+
+    // 5. Plain European decimal-comma / dot-thousands number
+    let (val, has_dot_thousands, decimals, unambig) =
+        parse_eu_core_number(t, allow_dot_only_thousands)?;
+    let fmt = has_dot_thousands.then(|| format!("#,##0{}", eu_decimals_suffix(decimals, 4)));
+    Some((Value::Number(val), fmt, unambig, has_dot_thousands))
+}
+
+fn strip_us_numeric_wrappers(t: &str) -> &str {
+    let mut s = t.trim();
+    if let Some(inner) = s.strip_prefix('(').and_then(|x| x.strip_suffix(')')) {
+        s = inner.trim();
+    } else if let Some((_, rest)) = crate::currency::strip_currency_input_prefix(s) {
+        let rest = rest.trim();
+        if let Some(inner) = rest.strip_prefix('(').and_then(|x| x.strip_suffix(')')) {
+            s = inner.trim();
+        }
+    }
+    if let Some(pct) = s.strip_suffix('%') {
+        s = pct.trim();
+    }
+    if let Some(rest) = s.strip_prefix('-').or_else(|| s.strip_prefix('+')) {
+        s = rest.trim_start();
+    }
+    if let Some((_, after_sym)) = crate::currency::strip_currency_input_prefix(s) {
+        s = after_sym.trim();
+    }
+    if let Some((_, before_sym)) = strip_eu_currency_suffix(s) {
+        s = before_sym.trim();
+    }
+    if let Some(rest) = s.strip_prefix('-').or_else(|| s.strip_prefix('+')) {
+        s = rest.trim_start();
+    }
+    s
+}
+
+fn classify_semicolon_cell_locale(raw: &str) -> EuDecimalSignal {
+    let t = raw.trim();
+    if t.is_empty()
+        || raw.starts_with('\'')
+        || t.starts_with('=')
+        || is_leading_zero_or_long_id(t)
+    {
+        return EuDecimalSignal::None;
+    }
+
+    if let Some((_, _, is_unambiguous_eu, has_dot_thousands)) = parse_eu_decimal_cell(t, false) {
+        if is_unambiguous_eu {
+            return EuDecimalSignal::UnambiguousEu { has_dot_thousands };
+        }
+        if t.contains(',') {
+            return EuDecimalSignal::AmbiguousComma3;
+        }
+    }
+
+    let core = strip_us_numeric_wrappers(t);
+    if core.is_empty() {
+        return EuDecimalSignal::None;
+    }
+    let has_comma = core.contains(',');
+    let has_dot = core.contains('.');
+    if has_comma && has_dot {
+        if core.find(',') < core.find('.')
+            && matches!(
+                crate::input_parse::parse_cell_input(t, "", DateSystem::D1900).value,
+                Value::Number(_)
+            )
+        {
+            return EuDecimalSignal::UnambiguousUs;
+        }
+    } else if has_comma && !has_dot {
+        if core.matches(',').count() >= 2
+            && matches!(
+                crate::input_parse::parse_cell_input(t, "", DateSystem::D1900).value,
+                Value::Number(_)
+            )
+        {
+            return EuDecimalSignal::UnambiguousUs;
+        }
+    } else if has_dot && !has_comma && core.matches('.').count() == 1 {
+        if let Some((i, f)) = core.split_once('.') {
+            if !f.is_empty()
+                && f.bytes().all(|b| b.is_ascii_digit())
+                && i.bytes().all(|b| b.is_ascii_digit())
+                && !(i.len() > 1 && i.starts_with('0'))
+            {
+                let ambig_dot3 = (1..=3).contains(&i.len()) && !i.starts_with('0') && f.len() == 3;
+                if !ambig_dot3 {
+                    return EuDecimalSignal::UnambiguousUs;
+                }
+            }
+        }
+    }
+
+    EuDecimalSignal::None
+}
+
+fn detect_european_decimal_columns(
+    rows: &[Vec<String>],
+    ctrl: Option<&LoadControl>,
+) -> Result<Vec<EuColumnMode>> {
+    let max_cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if max_cols == 0 {
+        return Ok(Vec::new());
+    }
+    let mut col_eu = vec![0usize; max_cols];
+    let mut col_us = vec![0usize; max_cols];
+    let mut col_dot_thousands = vec![false; max_cols];
+    let mut table_eu = 0usize;
+    let mut table_us = 0usize;
+    let mut scanned = 0usize;
+
+    for row in rows {
+        for (c_idx, raw) in row.iter().enumerate() {
+            scanned += 1;
+            if scanned & 1023 == 0 {
+                check_load_cancelled(ctrl)?;
+            }
+            if raw.is_empty() {
+                continue;
+            }
+            match classify_semicolon_cell_locale(raw) {
+                EuDecimalSignal::UnambiguousEu { has_dot_thousands } => {
+                    col_eu[c_idx] += 1;
+                    table_eu += 1;
+                    if has_dot_thousands {
+                        col_dot_thousands[c_idx] = true;
+                    }
+                }
+                EuDecimalSignal::UnambiguousUs => {
+                    col_us[c_idx] += 1;
+                    table_us += 1;
+                }
+                EuDecimalSignal::AmbiguousComma3 | EuDecimalSignal::None => {}
+            }
+        }
+    }
+
+    let mut modes = Vec::with_capacity(max_cols);
+    for c in 0..max_cols {
+        let decimal_comma = (col_eu[c] > 0 && col_us[c] == 0)
+            || (col_us[c] == 0 && table_eu > 0 && table_us == 0);
+        let dot_thousands = decimal_comma && col_dot_thousands[c];
+        modes.push(EuColumnMode {
+            decimal_comma,
+            dot_thousands,
+        });
+    }
+    Ok(modes)
+}
+
 fn try_parse_delimited_workbook(
     text: &str,
     file_stem: Option<&str>,
+    ctrl: Option<&LoadControl>,
 ) -> Result<Option<(Workbook, PseudoXlsKind)>> {
+    check_load_cancelled(ctrl)?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -3525,8 +4159,9 @@ fn try_parse_delimited_workbook(
         return Ok(None);
     }
 
-    let mut chosen: Option<(Vec<Vec<String>>, PseudoXlsKind)> = None;
+    let mut chosen: Option<(Vec<Vec<String>>, char, PseudoXlsKind)> = None;
     for (delim, kind) in candidates {
+        check_load_cancelled(ctrl)?;
         let rows = match crate::csv::records_strict(text, delim) {
             Ok(r) => r,
             Err(_) if delim == '\t' => {
@@ -3536,12 +4171,18 @@ fn try_parse_delimited_workbook(
             Err(_) => continue,
         };
         if validate_parsed_tabular_rows(&rows, delim) {
-            chosen = Some((rows, kind));
+            chosen = Some((rows, delim, kind));
             break;
         }
     }
-    let Some((rows, kind)) = chosen else {
+    let Some((rows, delim, kind)) = chosen else {
         return Ok(None);
+    };
+
+    let eu_cols = if delim == ';' {
+        detect_european_decimal_columns(&rows, ctrl)?
+    } else {
+        Vec::new()
     };
 
     let mut wb = Workbook::new_blank();
@@ -3552,8 +4193,12 @@ fn try_parse_delimited_workbook(
 
     let default_style = CellStyle::default_dark();
     let mut total_cells = 0usize;
+    let mut processed = 0usize;
 
     for (r_idx, row) in rows.iter().enumerate() {
+        if r_idx & 1023 == 0 {
+            check_load_cancelled(ctrl)?;
+        }
         if r_idx >= crate::sync::MAX_ROWS as usize {
             bail!(
                 "伪 .xls 文本行数超过工作表上限（{} 行），已中止导入以避免截断",
@@ -3561,6 +4206,10 @@ fn try_parse_delimited_workbook(
             );
         }
         for (c_idx, raw) in row.iter().enumerate() {
+            processed += 1;
+            if processed & 1023 == 0 {
+                check_load_cancelled(ctrl)?;
+            }
             if c_idx >= crate::sync::MAX_COLS as usize {
                 bail!(
                     "伪 .xls 文本列数超过工作表上限（{} 列），已中止导入以避免截断",
@@ -3570,8 +4219,9 @@ fn try_parse_delimited_workbook(
             if raw.is_empty() {
                 continue;
             }
+            let eu_mode = eu_cols.get(c_idx).copied().unwrap_or_default();
             let (value, auto_fmt, quote_prefix) =
-                coerce_pseudo_text_cell(raw, "", wb.date_system, true);
+                coerce_pseudo_text_cell_with_eu(raw, "", wb.date_system, true, eu_mode);
             if matches!(value, Value::Empty) {
                 continue;
             }
@@ -4297,10 +4947,10 @@ mod tests {
         assert_eq!(sh.value(0, 1), Value::Text("金额".into()));
         assert_eq!(sh.value(0, 2), Value::Empty);
         assert_eq!(sh.value(1, 0), Value::Text("A001".into()));
-        assert_eq!(sh.value(1, 1), Value::Text("12,50".into()));
+        assert_eq!(sh.value(1, 1), Value::Number(12.5));
         assert_eq!(sh.value(1, 2), Value::Empty);
         assert_eq!(sh.value(2, 0), Value::Text("A002".into()));
-        assert_eq!(sh.value(2, 1), Value::Text("23,75".into()));
+        assert_eq!(sh.value(2, 1), Value::Number(23.75));
         assert_eq!(sh.value(2, 2), Value::Empty);
 
         // Even with a single-line report title above the header, `;` still beats `,` on mode coverage.
@@ -4314,7 +4964,8 @@ mod tests {
             .expect("titled semicolon CSV must parse");
         assert_eq!(wb_t.sheets[0].value(1, 0), Value::Text("货号".into()));
         assert_eq!(wb_t.sheets[0].value(1, 1), Value::Text("金额".into()));
-        assert_eq!(wb_t.sheets[0].value(2, 1), Value::Text("12,50".into()));
+        assert_eq!(wb_t.sheets[0].value(2, 1), Value::Number(12.5));
+        assert_eq!(wb_t.sheets[0].value(3, 1), Value::Number(23.75));
 
         // Normal comma CSV whose text cells contain semicolons must STILL pick `,` cleanly.
         let comma_with_semis = "品名,备注,金额\n螺丝,规格;M6,100.5\n螺母,规格;M8,200.25\n";
@@ -4333,5 +4984,308 @@ mod tests {
         assert_eq!(sc.value(1, 2), Value::Number(100.5));
         assert_eq!(sc.value(2, 1), Value::Text("规格;M8".into()));
         assert_eq!(sc.value(2, 2), Value::Number(200.25));
+    }
+
+    #[test]
+    fn issue_05_european_semicolon_csv_consistent_decimal_commas_and_guards() {
+        // Full European semicolon CSV with 0,123 / 12,50 / 1,250 / 1.234,56 / -0,125 / currency / percent / IDs
+        let eu = "编号;金额;重量;税率;备注\n\
+            001234;12,50;1,250;12,5%;€1.234,56\n\
+            6222021234567890123;0,123;2,500;-0,125%;12,50 €\n\
+            009999;1.234,56;0,050;(12,5%);(1.234,56)\n\
+            000001;-0,125;1,000;0,0%;2.000\n\
+            000002;00,123;3,250;5,0%;1.234.567\n";
+        let (wb, _) = try_parse_pseudo_xls_bytes(eu.as_bytes(), Some("eu"))
+            .unwrap()
+            .expect("EU semicolon CSV must parse");
+        let sh = &wb.sheets[0];
+        // Leading zeros & >15-digit IDs remain exact Text
+        assert_eq!(sh.value(1, 0), Value::Text("001234".into()));
+        assert_eq!(sh.value(2, 0), Value::Text("6222021234567890123".into()));
+        // Col 1 (金额): consistent EU decimal parsing (never 1000x inflated!)
+        assert_eq!(sh.value(1, 1), Value::Number(12.5));
+        assert_eq!(sh.value(2, 1), Value::Number(0.123));
+        assert_eq!(sh.value(3, 1), Value::Number(1234.56));
+        assert_eq!(wb.styles.get(sh.style_of(3, 1)).format, "#,##0.00");
+        assert_eq!(sh.value(4, 1), Value::Number(-0.125));
+        assert_eq!(sh.value(5, 1), Value::Text("00,123".into()));
+        // Col 2 (重量): 3-decimal comma values inherit table-wide EU decimal mode -> 1.25, 2.5, etc.
+        assert_eq!(sh.value(1, 2), Value::Number(1.25));
+        assert_eq!(sh.value(2, 2), Value::Number(2.5));
+        assert_eq!(sh.value(3, 2), Value::Number(0.05));
+        assert_eq!(sh.value(4, 2), Value::Number(1.0));
+        assert_eq!(sh.value(5, 2), Value::Number(3.25));
+        // Col 3 (税率): EU percents
+        assert_eq!(sh.value(1, 3), Value::Number(0.125));
+        assert_eq!(sh.value(2, 3), Value::Number(-0.00125));
+        assert_eq!(sh.value(3, 3), Value::Number(-0.125));
+        assert_eq!(sh.value(4, 3), Value::Number(0.0));
+        // Col 4 (备注): EU currency prefix/suffix, accounting parens, dot-thousands
+        assert_eq!(sh.value(1, 4), Value::Number(1234.56));
+        assert_eq!(sh.value(2, 4), Value::Number(12.5));
+        assert_eq!(sh.value(3, 4), Value::Number(-1234.56));
+        assert_eq!(sh.value(4, 4), Value::Number(2000.0));
+        assert_eq!(sh.value(5, 4), Value::Number(1_234_567.0));
+
+        // Mixed semicolon CSV: Col 1 is EU, Col 2 has US decimal dots (1,234.56 + 1,250)
+        let mixed = "ID;EU_Amt;US_Amt\nA;12,50;1,234.56\nB;1,250;1,250\nC;0,123;0.125\n";
+        let (wb_m, _) = try_parse_pseudo_xls_bytes(mixed.as_bytes(), None)
+            .unwrap()
+            .expect("mixed semicolon CSV must parse");
+        let sm = &wb_m.sheets[0];
+        assert_eq!(sm.value(1, 1), Value::Number(12.5));
+        assert_eq!(sm.value(2, 1), Value::Number(1.25));
+        assert_eq!(sm.value(3, 1), Value::Number(0.123));
+        assert_eq!(sm.value(1, 2), Value::Number(1234.56));
+        assert_eq!(sm.value(2, 2), Value::Number(1250.0));
+        assert_eq!(sm.value(3, 2), Value::Number(0.125));
+
+        // Standard US comma CSV: quoted `"1,234.56"` stays 1234.56 and `"0,123"` stays Text (NEVER 123!)
+        let us_csv = "Item,Amount,Raw\nA,\"1,234.56\",\"0,123\"\nB,\"1,250\",\"00,123\"\n";
+        let (wb_u, _) = try_parse_pseudo_xls_bytes(us_csv.as_bytes(), None)
+            .unwrap()
+            .expect("US comma CSV must parse");
+        let su = &wb_u.sheets[0];
+        assert_eq!(su.value(1, 1), Value::Number(1234.56));
+        assert_eq!(su.value(2, 1), Value::Number(1250.0));
+        assert_eq!(su.value(1, 2), Value::Text("0,123".into()));
+        assert_eq!(su.value(2, 2), Value::Text("00,123".into()));
+    }
+
+    #[test]
+    fn issue_06_xmlss_out_of_bounds_or_zero_row_index_fails_fast() {
+        let make_xml = |rows: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"
+ xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+ <Worksheet ss:Name="Sheet1"><Table>{rows}</Table></Worksheet>
+</Workbook>"#
+            )
+        };
+
+        // 1. Out-of-bounds ss:Index > MAX_ROWS must fail fast (never overwrite prior row!)
+        let oob = make_xml(
+            r#"<Row><Cell><Data ss:Type="String">keep</Data></Cell></Row>
+               <Row ss:Index="1048577"><Cell><Data ss:Type="String">clobber</Data></Cell></Row>"#,
+        );
+        let err = try_parse_pseudo_xls_bytes(oob.as_bytes(), None).unwrap_err();
+        assert!(
+            err.to_string().contains("行号超出工作表上限"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Empty <Row ss:Index="1048577"/> must also fail fast
+        let oob_empty = make_xml(
+            r#"<Row><Cell><Data ss:Type="String">keep</Data></Cell></Row>
+               <Row ss:Index="1048577"/>"#,
+        );
+        assert!(try_parse_pseudo_xls_bytes(oob_empty.as_bytes(), None).is_err());
+
+        // 3. Huge integer overflowing usize must also fail fast
+        let huge = make_xml(
+            r#"<Row><Cell><Data ss:Type="String">keep</Data></Cell></Row>
+               <Row ss:Index="99999999999999999999999999"><Cell><Data ss:Type="String">x</Data></Cell></Row>"#,
+        );
+        assert!(try_parse_pseudo_xls_bytes(huge.as_bytes(), None).is_err());
+
+        // 4. Invalid ss:Index="0" must fail fast (never overwrite prior row or rewind row_cursor)
+        let zero = make_xml(
+            r#"<Row><Cell><Data ss:Type="String">keep</Data></Cell></Row>
+               <Row ss:Index="0"><Cell><Data ss:Type="String">clobber</Data></Cell></Row>"#,
+        );
+        assert!(try_parse_pseudo_xls_bytes(zero.as_bytes(), None).is_err());
+
+        // 5. Sequential row after MAX_ROWS (1048576) must fail fast
+        let seq_oob = make_xml(
+            r#"<Row ss:Index="1048576"><Cell><Data ss:Type="String">last</Data></Cell></Row>
+               <Row><Cell><Data ss:Type="String">overflow</Data></Cell></Row>"#,
+        );
+        assert!(try_parse_pseudo_xls_bytes(seq_oob.as_bytes(), None).is_err());
+
+        // 6. Exact MAX_ROWS (1048576) is valid and places cell on 0-based index 1048575
+        let valid_last = make_xml(
+            r#"<Row ss:Index="1048576"><Cell><Data ss:Type="String">last</Data></Cell></Row>"#,
+        );
+        let (wb, _) = try_parse_pseudo_xls_bytes(valid_last.as_bytes(), None)
+            .unwrap()
+            .expect("row 1048576 is valid");
+        assert_eq!(
+            wb.sheets[0].value(crate::sync::MAX_ROWS - 1, 0),
+            Value::Text("last".into())
+        );
+    }
+
+    #[test]
+    fn issue_07_html_huge_rowspan_colspan_uses_o1_memory_and_clamps_spans() {
+        // 1. 65-byte DoS payload: rowspan=10000 x colspan=16384 followed by <tr><td>y</td></tr>
+        // Must NOT allocate 163.8M entries; finishes in <100ms and rejects col overflow (Issue 13.3).
+        let dos_full =
+            "<table><tr><td rowspan=\"10000\" colspan=\"16384\">x</td></tr><tr><td>y</td></tr></table>";
+        let t0 = std::time::Instant::now();
+        let res_full = try_parse_pseudo_xls_bytes(dos_full.as_bytes(), None);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(200),
+            "huge rowspan x colspan took too long: {:?}",
+            t0.elapsed()
+        );
+        let err = res_full.unwrap_err();
+        assert!(
+            err.to_string().contains("列数超过工作表上限"),
+            "expected MAX_COLS overflow error, got: {err}"
+        );
+
+        // 2. Huge rowspan=10000 x colspan=16383 leaves column 16383 open for row 1's `y`
+        let dos_open =
+            "<table><tr><td rowspan=\"10000\" colspan=\"16383\">x</td></tr><tr><td>y</td></tr></table>";
+        let t1 = std::time::Instant::now();
+        let (wb, _) = try_parse_pseudo_xls_bytes(dos_open.as_bytes(), None)
+            .unwrap()
+            .expect("rowspan=10000 colspan=16383 must parse cleanly");
+        assert!(
+            t1.elapsed() < std::time::Duration::from_millis(200),
+            "huge rowspan x colspan took too long: {:?}",
+            t1.elapsed()
+        );
+        let sh = &wb.sheets[0];
+        assert_eq!(sh.value(0, 0), Value::Text("x".into()));
+        assert_eq!(sh.value(1, crate::sync::MAX_COLS - 1), Value::Text("y".into()));
+        assert_eq!(sh.merges, vec![(0, 0, 9999, crate::sync::MAX_COLS - 2)]);
+
+        // 3. Interleaved active rowspans clamp colspan against the next active span properly
+        let interleaved = "<table>\
+            <tr><td rowspan=\"2\" colspan=\"2\">L</td><td>M1</td><td>M2</td><td rowspan=\"2\" colspan=\"2\">R</td></tr>\
+            <tr><td colspan=\"5\">CLAMPED</td><td>AFTER</td></tr>\
+            <tr><td>B0</td><td>B1</td><td>B2</td></tr>\
+            </table>";
+        let (wb_i, _) = try_parse_pseudo_xls_bytes(interleaved.as_bytes(), None)
+            .unwrap()
+            .expect("interleaved spans");
+        let si = &wb_i.sheets[0];
+        assert_eq!(si.value(1, 2), Value::Text("CLAMPED".into()));
+        assert_eq!(si.value(1, 6), Value::Text("AFTER".into()));
+        assert_eq!(si.value(2, 0), Value::Text("B0".into()));
+        assert!(si.merges.contains(&(1, 2, 1, 3)));
+    }
+
+    #[test]
+    fn issue_13_x_num_preservation_truncated_xmlss_and_html_bounds() {
+        // 13.1: x:num with leading zero, >15-digit ID, and mso-number-format:@
+        let html = r##"<html><head><style>.txt { mso-number-format: "\@"; }</style></head><body><table>
+            <tr>
+                <td x:num="001234">001234</td>
+                <td x:num="12345678901234567890">12345678901234567890</td>
+                <td x:num="12345678901234567890">1.23E+19</td>
+                <td class="txt" x:num="12345">12345</td>
+                <td style="mso-number-format:'@'" x:num="12345">0012345</td>
+                <td x:num>001234</td>
+                <td x:num="1234.56">¥1,234.56</td>
+            </tr>
+        </table></body></html>"##;
+        let (wb, _) = try_parse_pseudo_xls_bytes(html.as_bytes(), None)
+            .unwrap()
+            .expect("HTML x:num test");
+        let sh = &wb.sheets[0];
+        assert_eq!(sh.value(0, 0), Value::Text("001234".into()));
+        assert_eq!(sh.value(0, 1), Value::Text("12345678901234567890".into()));
+        assert_eq!(sh.value(0, 2), Value::Text("12345678901234567890".into()));
+        assert_eq!(sh.value(0, 3), Value::Text("12345".into()));
+        assert_eq!(sh.value(0, 4), Value::Text("0012345".into()));
+        assert_eq!(sh.value(0, 5), Value::Text("001234".into()));
+        assert_eq!(sh.value(0, 6), Value::Number(1234.56));
+
+        // 13.2: Truncated SpreadsheetML XML (both mid-tag syntax error AND clean EOF before </Workbook>)
+        let trunc_mid = r#"<?xml version="1.0"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+ <Worksheet ss:Name="S1"><Table>
+  <Row><Cell><Data ss:Type="String">ok</Data></Cell></Row>
+  <Row><Cell><Data ss:Type="Str"#;
+        let err_mid = try_parse_pseudo_xls_bytes(trunc_mid.as_bytes(), None).unwrap_err();
+        assert!(
+            err_mid.to_string().contains("损坏或被截断"),
+            "expected truncation error, got: {err_mid}"
+        );
+
+        let trunc_eof = r#"<?xml version="1.0"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+ <Worksheet ss:Name="S1"><Table>
+  <Row><Cell><Data ss:Type="String">ok</Data></Cell></Row>"#;
+        let err_eof = try_parse_pseudo_xls_bytes(trunc_eof.as_bytes(), None).unwrap_err();
+        assert!(
+            err_eof.to_string().contains("损坏或被截断"),
+            "expected missing </Workbook> error, got: {err_eof}"
+        );
+
+        // 13.3: HTML exceeding MAX_COLS and MAX_ROWS must bail explicitly
+        let html_col_oob = "<table><tr><td colspan=\"16384\">fill</td><td>overflow</td></tr></table>";
+        let err_col = try_parse_pseudo_xls_bytes(html_col_oob.as_bytes(), None).unwrap_err();
+        assert!(
+            err_col.to_string().contains("列数超过工作表上限"),
+            "expected MAX_COLS error, got: {err_col}"
+        );
+
+        let mut html_row_oob = String::from("<html><body>");
+        // 105 tables x rowspan=10000 pushes cur_row to MAX_ROWS (1_048_576); 106th table overflows!
+        for _ in 0..106 {
+            html_row_oob.push_str("<table><tr><td rowspan=\"10000\">r</td></tr></table>");
+        }
+        html_row_oob.push_str("</body></html>");
+        let err_row = try_parse_pseudo_xls_bytes(html_row_oob.as_bytes(), None).unwrap_err();
+        assert!(
+            err_row.to_string().contains("行数超过工作表上限"),
+            "expected MAX_ROWS error, got: {err_row}"
+        );
+    }
+
+    #[test]
+    fn sec_6_4_load_control_cancellation_for_xmlss_html_and_csv() {
+        let cancelled = Arc::new(LoadControl::new());
+        cancelled.cancel();
+
+        // 1. On-disk cancellation via try_load_pseudo_xls_with_control
+        let dir = tempfile::tempdir().unwrap();
+        let csv_path = dir.path().join("cancel_me.xls");
+        std::fs::write(&csv_path, "A,B\n1,2\n3,4\n").unwrap();
+        let err = try_load_pseudo_xls_with_control(&csv_path, Some(cancelled.clone())).unwrap_err();
+        assert!(crate::xlsx::is_load_cancelled_err(&err), "got: {err}");
+
+        // Non-cancelled LoadControl loads normally
+        let active = Arc::new(LoadControl::new());
+        let (wb, _) = try_load_pseudo_xls_with_control(&csv_path, Some(active))
+            .unwrap()
+            .expect("uncancelled LoadControl must load CSV");
+        assert_eq!(wb.sheets[0].value(1, 0), Value::Number(1.0));
+
+        // 2. Direct parser cancellation inside XMLSS, HTML, and CSV/TSV (each >1024 iterations)
+        let mut big_xml = String::from(
+            r#"<?xml version="1.0"?><Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"><Worksheet ss:Name="S"><Table>"#,
+        );
+        for i in 0..1200 {
+            big_xml.push_str(&format!("<Row><Cell><Data ss:Type=\"Number\">{i}</Data></Cell></Row>"));
+        }
+        big_xml.push_str("</Table></Worksheet></Workbook>");
+        let e_xml = parse_xmlss_workbook(&big_xml, Some(&cancelled)).unwrap_err();
+        assert!(crate::xlsx::is_load_cancelled_err(&e_xml), "xmlss err: {e_xml}");
+
+        let mut big_html = String::from("<table>");
+        for i in 0..1200 {
+            big_html.push_str(&format!("<tr><td>{i}</td><td>v</td></tr>"));
+        }
+        big_html.push_str("</table>");
+        let e_html = parse_html_workbook(&big_html, None, Some(&cancelled)).unwrap_err();
+        assert!(crate::xlsx::is_load_cancelled_err(&e_html), "html err: {e_html}");
+
+        let mut big_csv = String::from("k;v\n");
+        for i in 0..1200 {
+            big_csv.push_str(&format!("K{i};{i},50\n"));
+        }
+        let e_csv = try_parse_delimited_workbook(&big_csv, None, Some(&cancelled)).unwrap_err();
+        assert!(crate::xlsx::is_load_cancelled_err(&e_csv), "csv err: {e_csv}");
+
+        // 3. Uncancelled LoadControl passes through the 1024-iteration checkpoints cleanly
+        let ok_ctrl = LoadControl::new();
+        assert!(parse_xmlss_workbook(&big_xml, Some(&ok_ctrl)).unwrap().is_some());
+        assert!(parse_html_workbook(&big_html, None, Some(&ok_ctrl)).unwrap().is_some());
+        assert!(try_parse_delimited_workbook(&big_csv, None, Some(&ok_ctrl)).unwrap().is_some());
     }
 }
