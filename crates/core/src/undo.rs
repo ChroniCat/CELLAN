@@ -3961,6 +3961,7 @@ struct ForeignReferences {
     dv: Option<Vec<crate::dv::DataValidation>>,
     charts: Option<crate::model::SharedList<crate::charts::Chart>>,
     sparklines: Option<Vec<crate::sparkline::Sparkline>>,
+    hyperlinks: Option<crate::model::CellMetadata<(u32, u32), crate::hyperlinks::Hyperlink>>,
 }
 
 /// A structural edit owns one complete sheet, plus only the foreign formulas
@@ -4068,17 +4069,19 @@ impl StructureSnapshot {
                         .then(|| (key, cell.into_owned(), declared_dynamic))
                 }).collect();
             let charts_changed = !chart_refs_match(&old.charts, &new.charts, false);
-            if cells.is_empty() && !charts_changed { continue; }
+            let hyperlinks_changed = old.hyperlinks != new.hyperlinks;
+            if cells.is_empty() && !charts_changed && !hyperlinks_changed { continue; }
             let scope = if let Some(i) = self.foreign.iter().position(|s| s.sheet == index) {
                 &mut self.foreign[i]
             } else {
                 self.foreign.push(ForeignReferences { sheet: index, identity: old.identity,
-                    cells: Vec::new(), cf: None, dv: None, charts: None, sparklines: None });
+                    cells: Vec::new(), cf: None, dv: None, charts: None, sparklines: None, hyperlinks: None });
                 self.foreign.last_mut().unwrap()
             };
             let known: HashSet<_> = scope.cells.iter().map(|(k, _, _)| *k).collect();
             scope.cells.extend(cells.into_iter().filter(|(k, _, _)| !known.contains(k)));
             if charts_changed { scope.charts = Some(old.charts.clone()); }
+            if hyperlinks_changed { scope.hyperlinks = Some(old.hyperlinks.clone()); }
         }
     }
 
@@ -4186,6 +4189,7 @@ impl StructureSnapshot {
                     dv: scope.dv.as_ref().map(|_| sheet.dv.clone()),
                     charts: scope.charts.as_ref().map(|_| sheet.charts.clone()),
                     sparklines: scope.sparklines.as_ref().map(|_| sheet.sparklines.clone()),
+                    hyperlinks: scope.hyperlinks.as_ref().map(|_| sheet.hyperlinks.clone()),
                 }
             }).collect(),
             names: wb.names.clone(),
@@ -4326,6 +4330,7 @@ impl StructureSnapshot {
                     && expected.dv.as_ref().is_none_or(|dv| &sheet.dv == dv)
                     && expected.charts.as_ref().is_none_or(|ch| chart_refs_match(&sheet.charts, ch, false))
                     && expected.sparklines.as_ref().is_none_or(|sp| &sheet.sparklines == sp)
+                    && expected.hyperlinks.as_ref().is_none_or(|hl| &sheet.hyperlinks == hl)
             })
             && {
                 // The before snapshot of a subtotal used the earliest possible
@@ -4749,6 +4754,10 @@ fn restore_structure(
         if let Some(sparklines) = &foreign.sparklines {
             sheet.sparklines = sparklines.clone();
             sheet.sparklines_dirty = true;
+        }
+        if let Some(hyperlinks) = &foreign.hyperlinks {
+            sheet.hyperlinks = hyperlinks.clone();
+            sheet.hyperlinks_dirty = true;
         }
         sheet.edited = true;
     }

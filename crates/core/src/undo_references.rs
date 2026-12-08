@@ -348,9 +348,25 @@ fn visit(
                 charts_changed = true;
             }
         }
-        for (&(row, col), link) in sheet.hyperlinks.iter() {
-            if !link.external && changes(&link.location) {
-                emit_or_return!((Location::Hyperlink(id, row, col), link.location.as_str().into()));
+        let mut hyperlinks_changed = false;
+        if tx.band().is_none() {
+            for (&(row, col), link) in sheet.hyperlinks.iter() {
+                if !link.external
+                    && link.target.is_empty()
+                    && !link.location.is_empty()
+                    && crate::transform::internal_link_location_affected_for_target(
+                        &link.location,
+                        target_name,
+                        false,
+                        &tx,
+                    )
+                {
+                    emit_or_return!((
+                        Location::Hyperlink(id, row, col),
+                        link.location.as_str().into(),
+                    ));
+                    hyperlinks_changed = true;
+                }
             }
         }
         let mut sparklines_ref_target = false;
@@ -369,11 +385,13 @@ fn visit(
             let dv = dv_changed.then(|| sheet.dv.clone());
             let charts = charts_changed.then(|| sheet.charts.clone());
             let sparklines = sparklines_ref_target.then(|| sheet.sparklines.clone());
+            let hyperlinks = hyperlinks_changed.then(|| sheet.hyperlinks.clone());
             if !foreign_cells.is_empty()
                 || cf.is_some()
                 || dv.is_some()
                 || charts.is_some()
                 || sparklines.is_some()
+                || hyperlinks.is_some()
             {
                 out.push(super::ForeignReferences {
                     sheet: index,
@@ -383,6 +401,7 @@ fn visit(
                     dv,
                     charts,
                     sparklines,
+                    hyperlinks,
                 });
             }
         }

@@ -1733,10 +1733,23 @@ pub(crate) fn internal_link_location_affected(
     own_sheet: &str,
     transform: &CoordTransform,
 ) -> bool {
+    internal_link_location_affected_for_target(loc, own_sheet, true, transform)
+}
+
+/// Returns `true` if `loc` is an internal hyperlink location targeting `target_sheet`
+/// (matching unqualified refs only when `allow_unqualified` is `true`) whose referenced
+/// cell or range is shifted, shrunk, deleted, overflowed, or crosses a band boundary.
+pub(crate) fn internal_link_location_affected_for_target(
+    loc: &str,
+    target_sheet: &str,
+    allow_unqualified: bool,
+    transform: &CoordTransform,
+) -> bool {
     if transform.is_noop() {
         return false;
     }
-    let Some((_, _, target)) = parse_internal_link_location(loc, own_sheet, true) else {
+    let Some((_, _, target)) = parse_internal_link_location(loc, target_sheet, allow_unqualified)
+    else {
         return false;
     };
     match target {

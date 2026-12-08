@@ -893,3 +893,173 @@ fn sec6_1_deeply_nested_escher_container_returns_err_instead_of_stack_overflow()
         "unexpected error message: {msg}"
     );
 }
+
+#[test]
+fn issue03_issue04_cross_sheet_hyperlinks_insert_save_undo_save_redo_save_roundtrip() {
+    use sheetcore::model::BiffRowOp;
+    use sheetcore::undo::{UndoStack, snapshot_structure};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("issue03_04_undo_redo_cycle.xls");
+
+    let mut seed = Workbook::new_blank();
+    seed.sheets[0].name = "Data".into();
+    seed.sheets[0].set(0, 0, txt("Header"));
+    seed.sheets[0].set(0, 1, txt("Header"));
+    seed.sheets[0].set(8, 0, txt("Row9"));
+
+    let mut links = Sheet::new("Links");
+    links.set(0, 0, txt("IntCell"));
+    links.hyperlinks.insert(
+        (0, 0),
+        Hyperlink {
+            location: "Data!A9".into(),
+            ..Default::default()
+        },
+    );
+    links.set(1, 0, txt("IntRange"));
+    links.hyperlinks.insert(
+        (1, 0),
+        Hyperlink {
+            location: "#Data!$A$9:$B$12".into(),
+            ..Default::default()
+        },
+    );
+    links.set(2, 0, txt("LocalA9"));
+    links.hyperlinks.insert(
+        (2, 0),
+        Hyperlink {
+            location: "A9".into(),
+            ..Default::default()
+        },
+    );
+    links.set(3, 0, txt("HttpsExt"));
+    links.hyperlinks.insert(
+        (3, 0),
+        Hyperlink {
+            target: "https://example.com/other.xls".into(),
+            location: "Data!A9".into(),
+            external: true,
+            ..Default::default()
+        },
+    );
+    seed.sheets.push(links);
+    write_native_biff8_fixture(&path, &seed);
+
+    // Also inject raw relative URL moniker + UNC external hyperlinks on `Links` (rows 4 & 5)
+    inject_records_before_sheet_eof(
+        &path,
+        1,
+        &[
+            (0x01B8, build_url_hlink_body(4, 0, "other.xls", "Data!A9")),
+            (
+                0x01B8,
+                build_unc_hlink_body(5, 0, r"\\server\share\other.xls", "Data!A9"),
+            ),
+        ],
+    );
+
+    let (mut wb, _) = xlsx::load_diag(&path).expect("load undo/redo fixture");
+    assert!(wb.biff8_source.is_some());
+    let mut stack = UndoStack::new();
+
+    let assert_disk_links = |expected_cell: &str, expected_range: &str| {
+        let raw = extract_sheet_hlink_text_marks(&path, 1);
+        assert_eq!(raw.len(), 6);
+        let find = |r: u16| {
+            raw.iter()
+                .find(|(rr, cc, _, _)| *rr == r && *cc == 0)
+                .and_then(|(_, _, _, tm)| tm.as_deref())
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(find(0), expected_cell);
+        assert_eq!(find(1), expected_range);
+        assert_eq!(find(2), "A9");
+        assert_eq!(find(3), "Data!A9");
+        assert_eq!(find(4), "Data!A9");
+        assert_eq!(find(5), "Data!A9");
+    };
+
+    // 1. InsertRows(at=2, n=1) on Data + push Undo entry
+    let op = Structural::InsertRows { at: 2, n: 1 };
+    let before = snapshot_structure(&wb, 0, &op);
+    apply_structural_wb(&mut wb, 0, &op);
+    let after = before.capture_after(&wb);
+    stack.push_structure("插入行", before, after, (0, 2, 0));
+
+    assert_eq!(wb.sheets[1].hyperlinks[&(0, 0)].location, "Data!A10");
+    assert_eq!(wb.sheets[1].hyperlinks[&(1, 0)].location, "#Data!$A$10:$B$13");
+    assert_eq!(wb.sheets[1].hyperlinks[&(2, 0)].location, "A9");
+    assert_eq!(wb.sheets[1].hyperlinks[&(3, 0)].location, "Data!A9");
+    assert_eq!(wb.sheets[1].hyperlinks[&(4, 0)].location, "Data!A9");
+
+    // Save #1 (InsertRows)
+    let r1 = xlsx::save_atomic_with_receipt(&path, &wb).expect("Save #1 (InsertRows)");
+    r1.apply_to(&mut wb);
+    assert!(wb.biff8_row_ops.is_empty());
+    assert_disk_links("Data!A10", "#Data!$A$10:$B$13");
+    let (re1, _) = xlsx::load_diag(&path).unwrap();
+    assert_eq!(re1.sheets[1].hyperlinks, wb.sheets[1].hyperlinks);
+
+    // 2. Undo after Save #1 -> must revert BOTH Data & Links foreign hyperlinks + push DeleteRows
+    assert!(
+        stack.undo_workbook(&mut wb, |_, _, _, _| true).is_some(),
+        "Undo after Save #1 must succeed"
+    );
+    assert_eq!(
+        wb.biff8_row_ops,
+        vec![BiffRowOp::DeleteRows {
+            sheet_idx: 0,
+            at: 2,
+            count: 1
+        }]
+    );
+    assert_eq!(wb.sheets[1].hyperlinks[&(0, 0)].location, "Data!A9");
+    assert_eq!(wb.sheets[1].hyperlinks[&(1, 0)].location, "#Data!$A$9:$B$12");
+    assert_eq!(wb.sheets[1].hyperlinks[&(2, 0)].location, "A9");
+    assert_eq!(wb.sheets[1].hyperlinks[&(3, 0)].location, "Data!A9");
+    assert_eq!(wb.sheets[1].hyperlinks[&(4, 0)].location, "Data!A9");
+
+    // Save #2 (Undo -> DeleteRows)
+    let r2 = xlsx::save_atomic_with_receipt(&path, &wb).expect("Save #2 (Undo -> DeleteRows)");
+    r2.apply_to(&mut wb);
+    assert!(wb.biff8_row_ops.is_empty());
+    assert_disk_links("Data!A9", "#Data!$A$9:$B$12");
+    let (re2, _) = xlsx::load_diag(&path).unwrap();
+    assert_eq!(re2.sheets[1].hyperlinks, wb.sheets[1].hyperlinks);
+
+    // 3. Redo after Save #2 -> must re-apply BOTH Data & Links foreign hyperlinks + push InsertRows
+    assert!(
+        stack.redo_workbook(&mut wb, |_, _, _, _| true).is_some(),
+        "Redo after Save #2 must succeed"
+    );
+    assert_eq!(
+        wb.biff8_row_ops,
+        vec![BiffRowOp::InsertRows {
+            sheet_idx: 0,
+            at: 2,
+            count: 1
+        }]
+    );
+    assert_eq!(wb.sheets[1].hyperlinks[&(0, 0)].location, "Data!A10");
+    assert_eq!(wb.sheets[1].hyperlinks[&(1, 0)].location, "#Data!$A$10:$B$13");
+    assert_eq!(wb.sheets[1].hyperlinks[&(2, 0)].location, "A9");
+    assert_eq!(wb.sheets[1].hyperlinks[&(3, 0)].location, "Data!A9");
+    assert_eq!(wb.sheets[1].hyperlinks[&(4, 0)].location, "Data!A9");
+
+    // Save #3 (Redo -> InsertRows)
+    let r3 = xlsx::save_atomic_with_receipt(&path, &wb).expect("Save #3 (Redo -> InsertRows)");
+    r3.apply_to(&mut wb);
+    assert!(wb.biff8_row_ops.is_empty());
+    assert_disk_links("Data!A10", "#Data!$A$10:$B$13");
+    let (re3, _) = xlsx::load_diag(&path).unwrap();
+    assert_eq!(re3.sheets[1].hyperlinks, wb.sheets[1].hyperlinks);
+
+    // Save #4 (subsequent scalar edit) confirms full metadata parity on disk
+    wb.sheets[0].set(0, 0, txt("Header-After-Undo-Redo"));
+    let r4 = xlsx::save_atomic_with_receipt(&path, &wb).expect("Save #4 (scalar after Redo)");
+    r4.apply_to(&mut wb);
+    assert_eq!(read_cfb_stream(&path, OPAQUE_STREAM), OPAQUE_PAYLOAD);
+    assert_disk_links("Data!A10", "#Data!$A$10:$B$13");
+}
