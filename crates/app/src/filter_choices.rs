@@ -408,6 +408,7 @@ impl Choices {
             bulk_draft,
             ..Self::default()
         };
+        let allows_matcher = allows.map(sheetcore::sort_filter::AllowsMatcher::new);
         for (i, (value, cnt)) in values.into_iter().enumerate() {
             if i % 256 == 0 && cancel.load(Ordering::Relaxed) {
                 return None;
@@ -416,7 +417,7 @@ impl Choices {
                 .get(&value)
                 .copied()
                 .or(bulk_draft)
-                .unwrap_or_else(|| allows.is_none_or(|a| a.contains(&value)));
+                .unwrap_or_else(|| allows_matcher.as_ref().is_none_or(|m| m.matches_str(&value)));
             list.checked += usize::from(checked);
             let cnt64 = u64::from(cnt);
             list.total_rows += cnt64;
@@ -1000,12 +1001,13 @@ impl FilterPopup {
                     wake,
                     ..Choices::default()
                 };
+                let allows_matcher = allows.map(sheetcore::sort_filter::AllowsMatcher::new);
                 for (i, (raw, lbl, cnt)) in pairs.into_iter().enumerate() {
                     if i % 512 == 0 && cancel.load(Ordering::Relaxed) {
                         return None;
                     }
                     let checked = changes.get(&raw).copied().or(bulk_draft)
-                        .unwrap_or_else(|| allows.is_none_or(|a| a.contains(&raw)));
+                        .unwrap_or_else(|| allows_matcher.as_ref().is_none_or(|m| m.matches_str(&raw)));
                     list.checked += usize::from(checked);
                     let cnt64 = u64::from(cnt);
                     list.total_rows += cnt64;
@@ -1310,7 +1312,7 @@ fn format_int_stack(n: i64, buf: &mut [u8; 24]) -> &str {
 
 pub(crate) struct CompiledAllows<'a> {
     col: u32,
-    set: &'a HashSet<String>,
+    matcher: sheetcore::sort_filter::AllowsMatcher<'a>,
     allows_empty: bool,
     allows_true: bool,
     allows_false: bool,
@@ -1320,14 +1322,15 @@ pub(crate) struct CompiledAllows<'a> {
 
 impl<'a> CompiledAllows<'a> {
     pub(crate) fn new(col: u32, set: &'a HashSet<String>, merges: ColMergeIndex) -> Self {
-        let allows_empty = set.contains("");
-        let allows_true = set.contains("TRUE");
-        let allows_false = set.contains("FALSE");
+        let matcher = sheetcore::sort_filter::AllowsMatcher::new(set);
+        let allows_empty = matcher.allows_empty();
+        let allows_true = matcher.allows_true();
+        let allows_false = matcher.allows_false();
         let num_bits = (set.len() <= 131_072).then(|| {
             let mut bits = HashSet::new();
             for s in set {
                 if let Ok(n) = s.parse::<f64>() {
-                    if sheetcore::Value::Number(n).display() == *s {
+                    if sheetcore::Value::Number(n).display().eq_ignore_ascii_case(s) {
                         bits.insert(canonical_f64_bits(n));
                     }
                 }
@@ -1336,7 +1339,7 @@ impl<'a> CompiledAllows<'a> {
         });
         Self {
             col,
-            set,
+            matcher,
             allows_empty,
             allows_true,
             allows_false,
@@ -1352,7 +1355,7 @@ impl<'a> CompiledAllows<'a> {
         };
         match v {
             sheetcore::Value::Empty => self.allows_empty,
-            sheetcore::Value::Text(s) => self.set.contains(s.as_ref()),
+            sheetcore::Value::Text(s) => self.matcher.matches_str(s.as_ref()),
             sheetcore::Value::Bool(b) => {
                 if *b {
                     self.allows_true
@@ -1360,7 +1363,7 @@ impl<'a> CompiledAllows<'a> {
                     self.allows_false
                 }
             }
-            sheetcore::Value::Error(e) => self.set.contains(e.text()),
+            sheetcore::Value::Error(e) => self.matcher.matches_str(e.text()),
             sheetcore::Value::Number(n) => {
                 if let Some(bits) = &self.num_bits {
                     return bits.contains(&canonical_f64_bits(*n));
@@ -1368,9 +1371,9 @@ impl<'a> CompiledAllows<'a> {
                 if n.is_finite() && n.fract() == 0.0 && n.abs() < 1e15 {
                     let mut buf = [0u8; 24];
                     let s = format_int_stack(*n as i64, &mut buf);
-                    return self.set.contains(s);
+                    return self.matcher.matches_str(s);
                 }
-                sheetcore::Value::Number(*n).with_display_str(|s| self.set.contains(s))
+                sheetcore::Value::Number(*n).with_display_str(|s| self.matcher.matches_str(s))
             }
         }
     }
@@ -3214,6 +3217,37 @@ mod tests {
             assert!(sh.hidden_rows.contains(&3));
             assert!(!sh.hidden_rows.contains(&4));
             assert!(!sh.hidden_rows.contains(&5));
+        }
+    }
+
+    #[test]
+    fn fast_filter_allows_matches_case_insensitively_in_parity_with_sheetcore() {
+        let mut sh = Sheet::new("CaseParity");
+        sh.set(0, 0, Cell { value: Value::Text("Name".into()), formula: None });
+        sh.set(1, 0, Cell { value: Value::Text("ABC".into()), formula: None });
+        sh.set(2, 0, Cell { value: Value::Text("abc".into()), formula: None });
+        sh.set(3, 0, Cell { value: Value::Text("xyz".into()), formula: None });
+        sh.set(4, 0, Cell { value: Value::Bool(true), formula: None });
+        sh.set(5, 0, Cell { value: Value::Error(sheetcore::formula::ErrKind::Na), formula: None });
+
+        for allow_vals in [
+            vec!["abc"],
+            vec!["ABC"],
+            vec!["true", "#n/a"],
+        ] {
+            let mut f = Filter::new(0, 0, 5, 0);
+            f.allows.insert(
+                0,
+                allow_vals.into_iter().map(str::to_owned).collect(),
+            );
+            let fast = compute_filter_hidden_fast(&sh, &f);
+            let core = f.hidden_row_intervals(&sh);
+            assert_eq!(fast, core, "compute_filter_hidden_fast must match sheetcore case-insensitively");
+            if f.allows[&0].contains("abc") || f.allows[&0].contains("ABC") {
+                assert!(!fast.contains(&1), "ABC must remain visible");
+                assert!(!fast.contains(&2), "abc must remain visible");
+                assert!(fast.contains(&3), "xyz must be hidden");
+            }
         }
     }
 }

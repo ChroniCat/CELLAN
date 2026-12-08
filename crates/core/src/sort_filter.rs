@@ -2288,14 +2288,105 @@ impl CompiledCriterion {
     }
 }
 
+/// Compiled case-insensitive matcher for AutoFilter `allows` value sets
+/// (matching Excel's AutoFilter checkbox and exact-equality semantics).
+pub struct AllowsMatcher<'a> {
+    exact: &'a HashSet<String>,
+    /// Pre-lowercased entries when `exact` contains any non-lowercase string
+    /// (e.g. `"ABC"`, `"TRUE"`, `"#N/A"`). When `None`, every entry in `exact`
+    /// is already lowercase so lowercased lookups can probe `exact` directly.
+    lower: Option<HashSet<String>>,
+    allows_empty: bool,
+    allows_true: bool,
+    allows_false: bool,
+}
+
 #[inline]
-fn value_in_allows(v: &Value, allows: &HashSet<String>) -> bool {
-    match v {
-        Value::Empty => allows.contains(""),
-        Value::Text(t) => allows.contains(t.as_ref()),
-        Value::Bool(b) => allows.contains(if *b { "TRUE" } else { "FALSE" }),
-        Value::Error(e) => allows.contains(e.text()),
-        Value::Number(n) => crate::model::with_formatted_number(*n, |s| allows.contains(s)),
+fn is_already_lowercase(s: &str) -> bool {
+    if s.is_ascii() {
+        !s.bytes().any(|b| b.is_ascii_uppercase())
+    } else {
+        s.chars().all(|c| {
+            let mut it = c.to_lowercase();
+            it.next() == Some(c) && it.next().is_none()
+        })
+    }
+}
+
+impl<'a> AllowsMatcher<'a> {
+    pub fn new(exact: &'a HashSet<String>) -> Self {
+        let allows_empty = exact.contains("");
+        let has_non_lower = exact.iter().any(|s| !is_already_lowercase(s));
+        let lower = has_non_lower
+            .then(|| exact.iter().map(|s| s.to_lowercase()).collect::<HashSet<String>>());
+        let lookup_lower = lower.as_ref().unwrap_or(exact);
+        let allows_true = lookup_lower.contains("true");
+        let allows_false = lookup_lower.contains("false");
+        Self {
+            exact,
+            lower,
+            allows_empty,
+            allows_true,
+            allows_false,
+        }
+    }
+
+    #[inline]
+    pub fn allows_empty(&self) -> bool {
+        self.allows_empty
+    }
+
+    #[inline]
+    pub fn allows_true(&self) -> bool {
+        self.allows_true
+    }
+
+    #[inline]
+    pub fn allows_false(&self) -> bool {
+        self.allows_false
+    }
+
+    #[inline]
+    pub fn matches_str(&self, s: &str) -> bool {
+        if self.exact.contains(s) {
+            return true;
+        }
+        if s.is_ascii() {
+            if self.lower.is_none() && !s.bytes().any(|b| b.is_ascii_uppercase()) {
+                return false;
+            }
+            let lookup = self.lower.as_ref().unwrap_or(self.exact);
+            if s.len() <= 128 {
+                let mut buf = [0u8; 128];
+                for (dst, &src) in buf.iter_mut().zip(s.as_bytes()) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                if let Ok(low) = std::str::from_utf8(&buf[..s.len()]) {
+                    return lookup.contains(low);
+                }
+            }
+            let low = s.to_ascii_lowercase();
+            return lookup.contains(&low);
+        }
+        let lookup = self.lower.as_ref().unwrap_or(self.exact);
+        lookup.contains(&s.to_lowercase())
+    }
+
+    #[inline]
+    pub fn matches_value(&self, v: &Value) -> bool {
+        match v {
+            Value::Empty => self.allows_empty,
+            Value::Text(t) => self.matches_str(t.as_ref()),
+            Value::Bool(b) => {
+                if *b {
+                    self.allows_true
+                } else {
+                    self.allows_false
+                }
+            }
+            Value::Error(e) => self.matches_str(e.text()),
+            Value::Number(n) => crate::model::with_formatted_number(*n, |s| self.matches_str(s)),
+        }
     }
 }
 
@@ -2443,7 +2534,7 @@ impl Filter {
         let first = r1 + 1;
         struct ColRule<'a> {
             col: u32,
-            allows: Option<&'a HashSet<String>>,
+            allows: Option<AllowsMatcher<'a>>,
             crit: Option<CompiledCriterion>,
             empty_ok: bool,
             merges: ColMergeIndex,
@@ -2454,9 +2545,8 @@ impl Filter {
                 if matches!(v, Value::Empty) {
                     return self.empty_ok;
                 }
-                if let Some(allows) = self.allows {
-                    let ok = value_in_allows(v, allows);
-                    if !ok {
+                if let Some(allows) = &self.allows {
+                    if !allows.matches_value(v) {
                         return false;
                     }
                 }
@@ -2473,10 +2563,10 @@ impl Filter {
                 let allows = if skip_allows_cols.is_some_and(|s| s.contains(&col)) {
                     None
                 } else {
-                    self.allows.get(&col)
+                    self.allows.get(&col).map(AllowsMatcher::new)
                 };
                 let crit = self.criteria.get(&col).map(CompiledCriterion::new);
-                let empty_ok = allows.is_none_or(|a| a.contains(""))
+                let empty_ok = allows.as_ref().is_none_or(|a| a.allows_empty())
                     && crit.as_ref().is_none_or(|c| c.matches_str(""));
                 let merges = ColMergeIndex::for_col(sheet, r1, r2, col);
                 ColRule {
@@ -2708,6 +2798,10 @@ impl Filter {
             }
         }
 
+        let or_allows: HashMap<u32, AllowsMatcher<'_>> = or_cols
+            .iter()
+            .filter_map(|&col| self.allows.get(&col).map(|a| (col, AllowsMatcher::new(a))))
+            .collect();
         let mut is_date_style_cache: Vec<Option<bool>> = if !has_date_groups {
             Vec::new()
         } else {
@@ -2742,11 +2836,9 @@ impl Filter {
                     }
                     _ => false,
                 };
-                let allow_matched = or_cols.contains(&col)
-                    && self
-                        .allows
-                        .get(&col)
-                        .is_some_and(|a| value_in_allows(val, a));
+                let allow_matched = or_allows
+                    .get(&col)
+                    .is_some_and(|a| a.matches_value(val));
                 if !(date_matched || allow_matched) {
                     keep = false;
                     break;
@@ -5246,5 +5338,40 @@ mod tests {
             assert!(hid_bo.contains(&r), "populated date row {r} must be hidden");
         }
         assert!(!hid_bo.contains(&5), "blank row 5 kept");
+    }
+
+    #[test]
+    fn allows_matching_is_case_insensitive_for_text_bool_error_and_unicode() {
+        let mut sh = Sheet::new("CaseCI");
+        sh.set(0, 0, Cell { value: Value::Text("Name".into()), formula: None });
+        sh.set(1, 0, Cell { value: Value::Text("ABC".into()), formula: None });
+        sh.set(2, 0, Cell { value: Value::Text("abc".into()), formula: None });
+        sh.set(3, 0, Cell { value: Value::Text("AbC".into()), formula: None });
+        sh.set(4, 0, Cell { value: Value::Text("xyz".into()), formula: None });
+        sh.set(5, 0, Cell { value: Value::Text("ПРИВЕТ".into()), formula: None });
+        sh.set(6, 0, Cell { value: Value::Bool(true), formula: None });
+        sh.set(7, 0, Cell { value: Value::Error(crate::formula::ErrKind::Na), formula: None });
+        sh.set(8, 0, Cell { value: Value::Text("01".into()), formula: None });
+        sh.set(9, 0, Cell { value: Value::Number(1.0), formula: None });
+
+        // Lowercase allow entry matches uppercase/mixed-case ASCII and Unicode
+        let mut f = Filter::new(0, 0, 9, 0);
+        f.allows.insert(0, HashSet::from(["abc".to_owned(), "привет".to_owned()]));
+        assert_eq!(f.hidden_rows(&sh), HashSet::from([4, 6, 7, 8, 9]));
+
+        // Uppercase allow entry matches lowercase/mixed-case ASCII
+        let mut f_up = Filter::new(0, 0, 9, 0);
+        f_up.allows.insert(0, HashSet::from(["ABC".to_owned()]));
+        assert_eq!(f_up.hidden_rows(&sh), HashSet::from([4, 5, 6, 7, 8, 9]));
+
+        // Lowercase bool/error entries match Value::Bool / Value::Error
+        let mut f_be = Filter::new(0, 0, 9, 0);
+        f_be.allows.insert(0, HashSet::from(["true".to_owned(), "#n/a".to_owned()]));
+        assert_eq!(f_be.hidden_rows(&sh), HashSet::from([1, 2, 3, 4, 5, 8, 9]));
+
+        // Numeric "1" does NOT falsely match text "01"
+        let mut f_num = Filter::new(0, 0, 9, 0);
+        f_num.allows.insert(0, HashSet::from(["1".to_owned()]));
+        assert_eq!(f_num.hidden_rows(&sh), HashSet::from([1, 2, 3, 4, 5, 6, 7, 8]));
     }
 }

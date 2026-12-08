@@ -2600,43 +2600,16 @@ fn read_biff8(
         if sh.filters().any(|f| f.has_any_active()) && !sh.hidden_rows_user.is_empty() {
             let filtered = sh.filtered_rows(&wb.styles, wb.date_system);
             if !filtered.is_empty() {
-                let mut inter = Vec::new();
-                for &(s, e) in sh.hidden_rows_user.intervals() {
-                    for &(fs, fe) in filtered.intervals() {
-                        if fe < s {
-                            continue;
-                        }
-                        if fs > e {
-                            break;
-                        }
-                        inter.push((s.max(fs), e.min(fe)));
-                    }
-                }
+                let inter = intersect_sorted_intervals(
+                    sh.hidden_rows_user.intervals(),
+                    filtered.intervals(),
+                );
                 if !inter.is_empty() {
                     sh.hidden_rows = crate::layout::HiddenIndices::from_intervals(inter);
-                    let mut diff = Vec::new();
-                    for &(s, e) in sh.hidden_rows_user.intervals() {
-                        let mut cur = s;
-                        for &(fs, fe) in sh.hidden_rows.intervals() {
-                            if fe < cur {
-                                continue;
-                            }
-                            if fs > e {
-                                break;
-                            }
-                            if fs > cur {
-                                diff.push((cur, fs - 1));
-                            }
-                            if fe >= e {
-                                cur = u32::MAX;
-                                break;
-                            }
-                            cur = fe + 1;
-                        }
-                        if cur <= e {
-                            diff.push((cur, e));
-                        }
-                    }
+                    let diff = subtract_sorted_intervals(
+                        sh.hidden_rows_user.intervals(),
+                        sh.hidden_rows.intervals(),
+                    );
                     sh.hidden_rows_user = crate::layout::HiddenIndices::from_intervals(diff);
                 }
             }
@@ -2976,4 +2949,168 @@ fn load_stream_with_vba(path: &Path, stream: &[u8], has_vba: bool) -> Result<Wor
         bail!("文件里没有工作表");
     }
     Ok(wb)
+}
+
+/// O(|a| + |b|) two-pointer intersection of sorted, disjoint inclusive `u32` intervals.
+fn intersect_sorted_intervals(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        let (as_, ae) = a[i];
+        let (bs, be) = b[j];
+        if as_ > ae {
+            i += 1;
+            continue;
+        }
+        if bs > be {
+            j += 1;
+            continue;
+        }
+        let lo = as_.max(bs);
+        let hi = ae.min(be);
+        if lo <= hi {
+            out.push((lo, hi));
+        }
+        if ae < be {
+            i += 1;
+        } else if be < ae {
+            j += 1;
+        } else {
+            i += 1;
+            j += 1;
+        }
+    }
+    out
+}
+
+/// O(|a| + |b|) two-pointer difference (`a \ b`) of sorted, disjoint inclusive `u32` intervals.
+fn subtract_sorted_intervals(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut out = Vec::with_capacity(a.len());
+    let mut j = 0usize;
+    for &(s, e) in a {
+        if s > e {
+            continue;
+        }
+        let mut cur = s;
+        let mut exhausted = false;
+        while j < b.len() && (b[j].0 > b[j].1 || b[j].1 < cur) {
+            j += 1;
+        }
+        while j < b.len() && b[j].0 <= e {
+            let (bs, be) = b[j];
+            if bs > be {
+                j += 1;
+                continue;
+            }
+            if bs > cur {
+                out.push((cur, bs - 1));
+            }
+            if be >= e {
+                exhausted = true;
+                // Keep `j` on this `b` interval in case it also overlaps subsequent `a` intervals.
+                break;
+            }
+            // `be < e <= u32::MAX`, so `be + 1` cannot overflow.
+            cur = be + 1;
+            j += 1;
+        }
+        if !exhausted && cur <= e {
+            out.push((cur, e));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{intersect_sorted_intervals, subtract_sorted_intervals};
+
+    #[test]
+    fn interval_sweep_edge_cases() {
+        // Empty
+        assert_eq!(intersect_sorted_intervals(&[], &[(1, 5)]), vec![]);
+        assert_eq!(intersect_sorted_intervals(&[(1, 5)], &[]), vec![]);
+        assert_eq!(subtract_sorted_intervals(&[], &[(1, 5)]), vec![]);
+        assert_eq!(subtract_sorted_intervals(&[(1, 5)], &[]), vec![(1, 5)]);
+
+        // Disjoint
+        assert_eq!(
+            intersect_sorted_intervals(&[(1, 2), (10, 12)], &[(3, 9), (13, 20)]),
+            vec![]
+        );
+        assert_eq!(
+            subtract_sorted_intervals(&[(1, 2), (10, 12)], &[(3, 9), (13, 20)]),
+            vec![(1, 2), (10, 12)]
+        );
+
+        // Touching endpoints
+        assert_eq!(
+            intersect_sorted_intervals(&[(1, 5), (10, 15)], &[(5, 10)]),
+            vec![(5, 5), (10, 10)]
+        );
+        assert_eq!(
+            subtract_sorted_intervals(&[(1, 5), (10, 15)], &[(5, 10)]),
+            vec![(1, 4), (11, 15)]
+        );
+
+        // Partial overlap & multi-cut
+        assert_eq!(
+            intersect_sorted_intervals(&[(1, 10)], &[(0, 2), (4, 5), (8, 12)]),
+            vec![(1, 2), (4, 5), (8, 10)]
+        );
+        assert_eq!(
+            subtract_sorted_intervals(&[(1, 10)], &[(0, 2), (4, 5), (8, 12)]),
+            vec![(3, 3), (6, 7)]
+        );
+
+        // Full containment (single `b` spans multiple `a` intervals)
+        assert_eq!(
+            intersect_sorted_intervals(&[(1, 3), (5, 7), (12, 15)], &[(0, 10)]),
+            vec![(1, 3), (5, 7)]
+        );
+        assert_eq!(
+            subtract_sorted_intervals(&[(1, 3), (5, 7), (12, 15)], &[(0, 10)]),
+            vec![(12, 15)]
+        );
+
+        // u32::MAX and 0 boundaries (no overflow/underflow)
+        assert_eq!(
+            intersect_sorted_intervals(
+                &[(0, 0), (u32::MAX - 2, u32::MAX)],
+                &[(0, 1), (u32::MAX, u32::MAX)]
+            ),
+            vec![(0, 0), (u32::MAX, u32::MAX)]
+        );
+        assert_eq!(
+            subtract_sorted_intervals(
+                &[(0, 5), (u32::MAX - 2, u32::MAX)],
+                &[(0, 0), (5, 5), (u32::MAX, u32::MAX)]
+            ),
+            vec![(1, 4), (u32::MAX - 2, u32::MAX - 1)]
+        );
+    }
+
+    #[test]
+    fn interval_sweep_65535_alternating_rows_is_linear() {
+        // 32,768 alternating single-row intervals (even rows vs even+odd overlap).
+        let disk_hidden: Vec<(u32, u32)> = (0..=65_534u32).step_by(2).map(|r| (r, r)).collect();
+        let filtered: Vec<(u32, u32)> = (0..=65_534u32)
+            .step_by(2)
+            .filter(|r| r % 4 == 0)
+            .map(|r| (r, r))
+            .collect();
+
+        let t0 = std::time::Instant::now();
+        let inter = intersect_sorted_intervals(&disk_hidden, &filtered);
+        let diff = subtract_sorted_intervals(&disk_hidden, &inter);
+        let elapsed = t0.elapsed();
+
+        assert_eq!(inter.len(), 16_384);
+        assert_eq!(diff.len(), 16_384);
+        assert_eq!(inter.len() + diff.len(), disk_hidden.len());
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "O(N+M) interval sweep on 65,535 alternating rows took {elapsed:?} (expected < 500ms)"
+        );
+    }
 }
