@@ -421,6 +421,17 @@ pub(crate) fn is_modeled_filter_record(tag: u16, body: &[u8]) -> bool {
     }
 }
 
+fn between_bounds_ordered(lo: &str, hi: &str) -> bool {
+    match (
+        lo.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
+        hi.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
+    ) {
+        (Some(a), Some(b)) => a <= b,
+        (None, None) => lo.to_lowercase() <= hi.to_lowercase(),
+        _ => false,
+    }
+}
+
 fn oper_to_parts(oper: DecodedOper) -> Option<(CmpOp, String, Option<String>)> {
     match oper {
         DecodedOper::Unused => None,
@@ -489,11 +500,22 @@ fn apply_parsed_record(filter: &mut Filter, abs_col: u32, rec: ParsedAutoFilterR
                 filter.allows.insert(abs_col, set);
                 return true;
             }
-            // Standard AND Ge+Le / Le+Ge -> Between (matching OOXML merges.rs)
+            // Collapse `Ge(lo) AND Le(hi)` (or `Le(hi) AND Ge(lo)`) into `Between(lo, hi)`
+            // ONLY when `lo <= hi` under numeric-or-case-insensitive ordering; otherwise
+            // (e.g. `>= 20 AND <= 10`, an impossible/empty condition), keep `Criterion::compound`
+            // so `Between`'s `(min, max)` swap does not invert it into `[10, 20]`.
             let is_and = !rec.is_or;
-            if is_and && op1 == CmpOp::Ge && op2 == CmpOp::Le {
+            if is_and
+                && op1 == CmpOp::Ge
+                && op2 == CmpOp::Le
+                && between_bounds_ordered(&val1, &val2)
+            {
                 filter.criteria.insert(abs_col, Criterion::between(val1, val2));
-            } else if is_and && op1 == CmpOp::Le && op2 == CmpOp::Ge {
+            } else if is_and
+                && op1 == CmpOp::Le
+                && op2 == CmpOp::Ge
+                && between_bounds_ordered(&val2, &val1)
+            {
                 filter.criteria.insert(abs_col, Criterion::between(val2, val1));
             } else {
                 filter
@@ -995,8 +1017,16 @@ pub(crate) fn encode_sheet_autofilter(
 
         if let Some(crit) = f.criteria.get(&col) {
             if crit.op == CmpOp::Between {
-                let hi = crit.val2.as_deref().unwrap_or("");
-                let (d1, _) = encode_single_oper(CmpOp::Ge, &crit.val, hints, &mut str_buf);
+                let raw_a = crit.val.as_str();
+                let raw_b = crit.val2.as_deref().unwrap_or("");
+                let (lo, hi) = if between_bounds_ordered(raw_a, raw_b) {
+                    (raw_a, raw_b)
+                } else if between_bounds_ordered(raw_b, raw_a) {
+                    (raw_b, raw_a)
+                } else {
+                    (raw_a, raw_b)
+                };
+                let (d1, _) = encode_single_oper(CmpOp::Ge, lo, hints, &mut str_buf);
                 let (d2, _) = encode_single_oper(CmpOp::Le, hi, hints, &mut str_buf);
                 doper1 = d1;
                 doper2 = d2;
@@ -1321,5 +1351,101 @@ mod tests {
                 "escaped wildcard `{pat}` must survive BIFF8 roundtrip verbatim"
             );
         }
+    }
+
+    #[test]
+    fn inverted_ge_le_and_conditions_do_not_collapse_into_swapped_between() {
+        for (crit, label) in [
+            (
+                Criterion::compound(CmpOp::Ge, "20", true, CmpOp::Le, "10"),
+                "numeric Ge 20 AND Le 10",
+            ),
+            (
+                Criterion::compound(CmpOp::Le, "10", true, CmpOp::Ge, "20"),
+                "numeric Le 10 AND Ge 20",
+            ),
+            (
+                Criterion::compound(CmpOp::Ge, "z", true, CmpOp::Le, "a"),
+                "text Ge z AND Le a",
+            ),
+            (
+                Criterion::compound(CmpOp::Ge, "10", true, CmpOp::Le, "abc"),
+                "mixed Ge 10 AND Le abc",
+            ),
+        ] {
+            let mut wb = Workbook::new_blank();
+            let sh = &mut wb.sheets[0];
+            sh.set(0, 0, txt("Val"));
+            sh.set(1, 0, num(5.0));
+            sh.set(2, 0, num(15.0));
+            sh.set(3, 0, num(25.0));
+            let mut f = Filter::new(0, 0, 3, 0);
+            f.criteria.insert(0, crit.clone());
+            sh.filter = Some(f);
+
+            let mut emitted = Vec::new();
+            encode_sheet_autofilter(&wb.sheets[0], &mut |tag, body| {
+                assert!(is_modeled_filter_record(tag, body));
+                emitted.push((tag, body.to_vec()));
+            });
+            let stream = wrap_sheet_records(&emitted);
+            let (decoded, all_modeled) = decode_sheet_autofilter(&stream, Some((0, 0, 3, 0)));
+            assert!(all_modeled, "{label} must decode cleanly");
+            let decoded = decoded.unwrap();
+            assert_eq!(
+                decoded.criteria.get(&0),
+                Some(&crit),
+                "{label} must remain compound (never swapped into Between)"
+            );
+            if label.starts_with("numeric") {
+                assert_eq!(
+                    decoded.hidden_rows(&wb.sheets[0]),
+                    HashSet::from([1, 2, 3]),
+                    "{label} must reject all rows including 15"
+                );
+            }
+        }
+
+        // Valid ordered `Ge 10 AND Le 20` and `Le 20 AND Ge 10` still collapse into `Between(10, 20)`.
+        for crit in [
+            Criterion::compound(CmpOp::Ge, "10", true, CmpOp::Le, "20"),
+            Criterion::compound(CmpOp::Le, "20", true, CmpOp::Ge, "10"),
+        ] {
+            let mut wb = Workbook::new_blank();
+            wb.sheets[0].set(0, 0, txt("Val"));
+            wb.sheets[0].set(1, 0, num(15.0));
+            let mut f = Filter::new(0, 0, 1, 0);
+            f.criteria.insert(0, crit);
+            wb.sheets[0].filter = Some(f);
+            let mut emitted = Vec::new();
+            encode_sheet_autofilter(&wb.sheets[0], &mut |tag, body| {
+                emitted.push((tag, body.to_vec()));
+            });
+            let stream = wrap_sheet_records(&emitted);
+            let (decoded, all_modeled) = decode_sheet_autofilter(&stream, Some((0, 0, 1, 0)));
+            assert!(all_modeled);
+            assert_eq!(
+                decoded.unwrap().criteria.get(&0),
+                Some(&Criterion::between("10", "20"))
+            );
+        }
+
+        // Swapped `Criterion::between("50", "10")` (which means [10, 50]) writes ordered `Ge 10 AND Le 50`.
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, txt("Val"));
+        wb.sheets[0].set(1, 0, num(30.0));
+        let mut f = Filter::new(0, 0, 1, 0);
+        f.criteria.insert(0, Criterion::between("50", "10"));
+        wb.sheets[0].filter = Some(f);
+        let mut emitted = Vec::new();
+        encode_sheet_autofilter(&wb.sheets[0], &mut |tag, body| {
+            emitted.push((tag, body.to_vec()));
+        });
+        let stream = wrap_sheet_records(&emitted);
+        let (decoded, all_modeled) = decode_sheet_autofilter(&stream, Some((0, 0, 1, 0)));
+        assert!(all_modeled);
+        let decoded = decoded.unwrap();
+        assert_eq!(decoded.criteria.get(&0), Some(&Criterion::between("10", "50")));
+        assert!(decoded.hidden_rows(&wb.sheets[0]).is_empty());
     }
 }
