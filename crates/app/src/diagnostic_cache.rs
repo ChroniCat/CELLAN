@@ -477,7 +477,10 @@ impl Worker {
         std::thread::spawn(move || {
             while let Ok(job) = jobs.recv() {
                 match job {
-                    Task::Dispose(old) => drop(old),
+                    Task::Dispose(old) => {
+                        drop(old);
+                        crate::recalc_sched::collect_current_thread_heap();
+                    }
                     Task::Scan(mut job) => {
                         let mut out = job.run();
                         if job.stop.load(Ordering::Relaxed) {

@@ -1102,6 +1102,58 @@ impl PivotGridMeta {
     pub fn value_stats_for_col(&self, c: u32) -> Option<&ValueColStats> {
         self.value_col_stats.iter().find(|s| s.col == c)
     }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let path_vec_bytes = |paths: &[Option<Vec<String>>]| -> usize {
+            paths.len() * std::mem::size_of::<Option<Vec<String>>>()
+                + paths
+                    .iter()
+                    .flatten()
+                    .map(|p| {
+                        p.capacity() * std::mem::size_of::<String>()
+                            + p.iter().map(String::capacity).sum::<usize>()
+                    })
+                    .sum::<usize>()
+        };
+        let ranked_bytes = |set: &Option<HashSet<Vec<String>>>| -> usize {
+            set.as_ref().map_or(0, |s| {
+                s.capacity() * std::mem::size_of::<Vec<String>>()
+                    + s.iter()
+                        .map(|p| {
+                            p.capacity() * std::mem::size_of::<String>()
+                                + p.iter().map(String::capacity).sum::<usize>()
+                        })
+                        .sum::<usize>()
+            })
+        };
+        self.page_filter_offsets.capacity() * std::mem::size_of::<(u32, u32, u32)>()
+            + self.label_merges.capacity() * std::mem::size_of::<crate::merges::MergeRect>()
+            + self.row_kinds.capacity() * std::mem::size_of::<PivotRowKind>()
+            + self.row_indents.capacity()
+            + path_vec_bytes(&self.row_paths_by_grid_row)
+            + self.row_value_idx.capacity() * std::mem::size_of::<Option<usize>>()
+            + self.row_subtotal_agg.capacity() * std::mem::size_of::<Option<Agg>>()
+            + path_vec_bytes(&self.col_paths_by_grid_col)
+            + self.col_is_grand_total.capacity()
+            + self.col_is_subtotal.capacity()
+            + self.col_subtotal_agg.capacity() * std::mem::size_of::<Option<Agg>>()
+            + self.col_value_idx.capacity() * std::mem::size_of::<Option<usize>>()
+            + self.filter_buttons.capacity() * std::mem::size_of::<PivotFilterButton>()
+            + self.filter_buttons.iter().map(|b| b.label.capacity()).sum::<usize>()
+            + self.collapse_buttons.capacity() * std::mem::size_of::<PivotCollapseButton>()
+            + self
+                .collapse_buttons
+                .iter()
+                .map(|b| {
+                    b.path.capacity() * std::mem::size_of::<String>()
+                        + b.path.iter().map(String::capacity).sum::<usize>()
+                })
+                .sum::<usize>()
+            + self.value_col_stats.capacity() * std::mem::size_of::<ValueColStats>()
+            + self.written_style_ids.capacity() * std::mem::size_of::<u16>()
+            + ranked_bytes(&self.ranked_rows)
+            + ranked_bytes(&self.ranked_cols)
+    }
 }
 
 /// 一等公民工作簿级透视表对象（同表/跨表多透视共存、持久化、撤销、实时刷新）
@@ -1144,6 +1196,49 @@ impl PivotTableModel {
         self.modified
             || self.imported_part.is_none()
             || wb.pivots.iter().any(|p| p.modified && p.shares_cache(self))
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let opt_str = |s: &Option<String>| s.as_ref().map_or(0, String::capacity);
+        let paths = |v: &[Vec<String>]| -> usize {
+            v.len() * std::mem::size_of::<Vec<String>>()
+                + v.iter()
+                    .map(|p| {
+                        p.capacity() * std::mem::size_of::<String>()
+                            + p.iter().map(String::capacity).sum::<usize>()
+                    })
+                    .sum::<usize>()
+        };
+        std::mem::size_of::<Self>()
+            + self.name.capacity()
+            + self.source_sheet.capacity()
+            + opt_str(&self.imported_part)
+            + opt_str(&self.imported_cache)
+            + opt_str(&self.source_name)
+            + opt_str(&self.preserved_formats_xml)
+            + opt_str(&self.preserved_cf_xml)
+            + opt_str(&self.preserved_chart_formats_xml)
+            + self.options.data_caption.capacity()
+            + opt_str(&self.options.grand_total_caption)
+            + self.options.empty_cell_text.capacity()
+            + opt_str(&self.options.error_cell_text)
+            + opt_str(&self.options.style_name)
+            + self.options.alt_title.capacity()
+            + self.options.alt_desc.capacity()
+            + paths(&self.options.collapsed_rows)
+            + paths(&self.options.collapsed_cols)
+            + self
+                .options
+                .slicer_filters
+                .values()
+                .map(|v| {
+                    v.capacity() * std::mem::size_of::<String>()
+                        + v.iter().map(String::capacity).sum::<usize>()
+                })
+                .sum::<usize>()
+            + self.options.cell_style_overrides.len()
+                * (std::mem::size_of::<PivotStyleKey>() + std::mem::size_of::<CellStyle>() + 64)
+            + self.last_meta.heap_bytes()
     }
     pub fn new(
         name: String,

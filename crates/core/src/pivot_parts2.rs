@@ -300,6 +300,7 @@ pub(crate) fn build_model_with_formats(
         esc(&source_sheet.name)
     );
     let records = build_records_xml(n_records, &rec_cols);
+    drop(rec_cols);
 
     // pivotFields：写出 axis / hidden items / sortType / defaultSubtotal / custom caption / manual order
     let mut pfields = String::new();
@@ -1913,7 +1914,7 @@ fn build_records_xml(n_records: usize, cols: &[RecCol]) -> String {
                 }
                 let r_end = (r_start + chunk_rows).min(n_records);
                 let mut local =
-                    Vec::with_capacity((r_end - r_start).saturating_mul(n_fields * 11 + 7));
+                    Vec::with_capacity((r_end - r_start).saturating_mul(n_fields * 14 + 8));
                 write_record_rows_chunk(&mut local, cols, r_start, r_end);
                 // Safety: each chunk index `ci` is claimed at most once.
                 unsafe {
@@ -1932,7 +1933,7 @@ fn build_records_xml(n_records: usize, cols: &[RecCol]) -> String {
         String::from_utf8(final_buf).expect("pivotCacheRecords XML is pure ASCII/UTF-8")
     } else {
         let mut out =
-            Vec::with_capacity(prefix.len() + n_records.saturating_mul(n_fields * 11 + 7) + SUFFIX.len());
+            Vec::with_capacity(prefix.len() + n_records.saturating_mul(n_fields * 14 + 8) + SUFFIX.len());
         out.extend_from_slice(prefix.as_bytes());
         write_record_rows_chunk(&mut out, cols, 0, n_records);
         out.extend_from_slice(SUFFIX);

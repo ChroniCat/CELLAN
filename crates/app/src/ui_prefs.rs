@@ -129,6 +129,51 @@ pub enum AutoRenderer {
     ExplicitWgpuApi,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WgpuPresentStrategy {
+    /// Local desktop: VSync with 1-frame queue depth for crisp input latency.
+    VsyncLowLatency,
+    /// Windows RDP session: non-VSync presentation avoids Vulkan FIFO compositor stalls (90–190 ms/frame).
+    RemoteDesktopNoVsync,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WgpuPresentPolicy {
+    pub strategy: WgpuPresentStrategy,
+    pub desired_maximum_frame_latency: u32,
+}
+
+fn is_remote_desktop_from(os: &str, session: &str, remote: bool) -> bool {
+    let sess_lower = session.trim().to_ascii_lowercase();
+    os == "windows" && (remote || sess_lower.starts_with("rdp"))
+}
+
+pub fn is_remote_desktop_session() -> bool {
+    let session = std::env::var("SESSIONNAME").unwrap_or_default();
+    #[cfg(windows)]
+    let remote = unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+        GetSystemMetrics(SM_REMOTESESSION) != 0
+    };
+    #[cfg(not(windows))]
+    let remote = false;
+    is_remote_desktop_from(std::env::consts::OS, &session, remote)
+}
+
+pub fn wgpu_present_policy(is_remote_desktop: bool) -> WgpuPresentPolicy {
+    if is_remote_desktop {
+        WgpuPresentPolicy {
+            strategy: WgpuPresentStrategy::RemoteDesktopNoVsync,
+            desired_maximum_frame_latency: 2,
+        }
+    } else {
+        WgpuPresentPolicy {
+            strategy: WgpuPresentStrategy::VsyncLowLatency,
+            desired_maximum_frame_latency: 1,
+        }
+    }
+}
+
 pub fn gpu_environment(wgpu_api_requested: bool) -> (String, AutoRenderer) {
     let host = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
@@ -166,7 +211,7 @@ fn gpu_environment_from(
         .take(48)
         .collect();
     let sess_lower = session.trim().to_ascii_lowercase();
-    let is_rdp = os == "windows" && (remote || sess_lower.starts_with("rdp"));
+    let is_rdp = is_remote_desktop_from(os, session, remote);
     let sess_kind = if is_rdp {
         // Earlier records only verified that wgpu could start. Re-probe once
         // under the RDP-specific policy, retaining future successful fallbacks.
@@ -710,6 +755,25 @@ mod tests {
         assert!(after_reset.spotlight);
         assert!(after_reset.gpu_backend.is_empty());
         assert_eq!(after_reset.cached_gpu_backend(&fp_console), None);
+    }
+
+    #[test]
+    fn wgpu_present_policy_avoids_vsync_lockstep_only_in_remote_desktop_sessions() {
+        let local = wgpu_present_policy(is_remote_desktop_from("windows", "Console", false));
+        assert_eq!(local.strategy, WgpuPresentStrategy::VsyncLowLatency);
+        assert_eq!(local.desired_maximum_frame_latency, 1);
+
+        let rdp_metric = wgpu_present_policy(is_remote_desktop_from("windows", "", true));
+        assert_eq!(rdp_metric.strategy, WgpuPresentStrategy::RemoteDesktopNoVsync);
+        assert_eq!(rdp_metric.desired_maximum_frame_latency, 2);
+
+        let rdp_session = wgpu_present_policy(is_remote_desktop_from("windows", "RDP-Tcp#0", false));
+        assert_eq!(rdp_session.strategy, WgpuPresentStrategy::RemoteDesktopNoVsync);
+        assert_eq!(rdp_session.desired_maximum_frame_latency, 2);
+
+        let linux = wgpu_present_policy(is_remote_desktop_from("linux", "rdp-like", true));
+        assert_eq!(linux.strategy, WgpuPresentStrategy::VsyncLowLatency);
+        assert_eq!(linux.desired_maximum_frame_latency, 1);
     }
 }
 

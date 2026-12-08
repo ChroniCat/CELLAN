@@ -667,7 +667,8 @@ impl DocumentTasks {
     ) {
         let (tx, rx) = mpsc::channel();
         self.pdf_export = Some(rx);
-        std::thread::spawn(move || {
+        let tx_err = tx.clone();
+        if let Err(err) = crate::recalc_sched::save_worker_pool().submit(move || {
             let wb_path = wb.path.clone();
             let res = target.write_export(|stage| sheetcore::print::export_pdf_sheet_with_pack(
                 &wb,
@@ -680,7 +681,9 @@ impl DocumentTasks {
             .map(|n| (target.path().to_owned(), n))
             .map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
-        });
+        }) {
+            let _ = tx_err.send(Err(format!("无法启动后台 PDF 导出线程：{err}")));
+        }
     }
 
     pub fn start_workbook_pdf_export(
@@ -691,7 +694,8 @@ impl DocumentTasks {
     ) {
         let (tx, rx) = mpsc::channel();
         self.pdf_export = Some(rx);
-        std::thread::spawn(move || {
+        let tx_err = tx.clone();
+        if let Err(err) = crate::recalc_sched::save_worker_pool().submit(move || {
             let wb_path = wb.path.clone();
             let res = target.write_export(|stage| sheetcore::print::export_workbook_pdf_with_pack(
                 &wb,
@@ -702,7 +706,9 @@ impl DocumentTasks {
             .map(|n| (target.path().to_owned(), n))
             .map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
-        });
+        }) {
+            let _ = tx_err.send(Err(format!("无法启动后台 PDF 导出线程：{err}")));
+        }
     }
 
     pub fn poll_pdf_export(&mut self, status: &mut String, ctx: &egui::Context) {
@@ -1058,7 +1064,8 @@ impl DocumentTasks {
             self.audit_baseline_rx = None;
             None
         };
-        std::thread::spawn(move || {
+        let tx_err = tx.clone();
+        if let Err(err) = crate::recalc_sched::save_worker_pool().submit(move || {
             let approved = match approved {
                 Ok(approved) if approved.path() == target => approved,
                 Ok(_) => { let _ = tx.send(Err("保存目标与已确认路径不符".into())); return; }
@@ -1430,7 +1437,9 @@ impl DocumentTasks {
                 })
                 .map_err(|e| humanize_save_anyhow(&e));
             let _ = tx.send(result);
-        });
+        }) {
+            let _ = tx_err.send(Err(format!("无法启动后台保存线程：{err}")));
+        }
     }
 
     pub fn poll_save(&mut self, wb: &mut Workbook) -> Option<Result<(PathBuf, bool), String>> {
@@ -1524,7 +1533,17 @@ impl DocumentTasks {
                     self.needs_full = false;
                     self.dirty_recalc_seeds.clear();
                 }
-                receipt.adopt_document(wb, &pending.target, !calculated_on_save || applied);
+                let retired = receipt.adopt_document_disposing_old(
+                    wb,
+                    &pending.target,
+                    !calculated_on_save || applied,
+                );
+                if !retired.is_empty() {
+                    crate::recalc_sched::dispose_large_value((retired, receipt));
+                } else {
+                    drop(receipt);
+                }
+                crate::recalc_sched::collect_current_thread_heap_light();
                 if let Some(audit_rcpt) = audit_rx.and_then(|rx| rx.try_recv().ok()) {
                     self.last_audit_saved_receipt = Some(audit_rcpt);
                 }

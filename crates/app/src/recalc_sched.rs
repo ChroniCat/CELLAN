@@ -78,12 +78,150 @@ unsafe extern "C" {
     fn mi_collect(force: bool);
 }
 
-fn dispose_and_collect(value: Box<dyn Send>) {
-    drop(value);
+#[inline]
+pub(crate) fn collect_current_thread_heap() {
     #[cfg(all(windows, not(debug_assertions)))]
     unsafe {
         mi_collect(true);
     }
+}
+
+#[inline]
+pub(crate) fn collect_current_thread_heap_light() {
+    #[cfg(all(windows, not(debug_assertions)))]
+    unsafe {
+        mi_collect(false);
+    }
+}
+
+fn dispose_and_collect(value: Box<dyn Send>) {
+    drop(value);
+    collect_current_thread_heap();
+    sheetcore::formula::request_worker_heap_collect();
+}
+
+struct CollectHeapOnDrop;
+
+impl Drop for CollectHeapOnDrop {
+    fn drop(&mut self) {
+        collect_current_thread_heap();
+        sheetcore::formula::request_worker_heap_collect();
+    }
+}
+
+struct WorkerPoolState {
+    queue: VecDeque<Box<dyn FnOnce() + Send + 'static>>,
+    spawned: usize,
+    idle: usize,
+}
+
+/// Reusable persistent OS worker pool for heavy workbook I/O, saving, recalculation,
+/// and pivot jobs. Keeping workers alive avoids per-op thread exit under `mimalloc`
+/// (which otherwise leaves surviving `Arc<ColSlab>` / `Deps` / `SourceCells` pages in
+/// `abandoned` state) and reclaims temporary scratch pages via `mi_collect(true)` after
+/// every completed job.
+pub(crate) struct WorkerPool {
+    name_prefix: &'static str,
+    max_workers: usize,
+    stack_size: usize,
+    below_normal: bool,
+    shared: Arc<(std::sync::Mutex<WorkerPoolState>, std::sync::Condvar)>,
+}
+
+impl WorkerPool {
+    fn new(
+        name_prefix: &'static str,
+        max_workers: usize,
+        stack_size: usize,
+        below_normal: bool,
+    ) -> Self {
+        Self {
+            name_prefix,
+            max_workers: max_workers.max(1),
+            stack_size,
+            below_normal,
+            shared: Arc::new((
+                std::sync::Mutex::new(WorkerPoolState {
+                    queue: VecDeque::new(),
+                    spawned: 0,
+                    idle: 0,
+                }),
+                std::sync::Condvar::new(),
+            )),
+        }
+    }
+
+    pub(crate) fn submit(&self, job: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+        let (lock, cvar) = &*self.shared;
+        let spawn_idx = {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.queue.push_back(Box::new(job));
+            if state.idle == 0 && state.spawned < self.max_workers {
+                let idx = state.spawned;
+                state.spawned += 1;
+                Some(idx)
+            } else {
+                cvar.notify_one();
+                None
+            }
+        };
+        if let Some(idx) = spawn_idx {
+            let shared = Arc::clone(&self.shared);
+            let below_normal = self.below_normal;
+            let mut builder = std::thread::Builder::new().name(format!("{}-{idx}", self.name_prefix));
+            if self.stack_size > 0 {
+                builder = builder.stack_size(self.stack_size);
+            }
+            if let Err(err) = builder.spawn(move || {
+                if below_normal {
+                    set_background_thread_priority();
+                }
+                let (lock, cvar) = &*shared;
+                loop {
+                    let next_job = {
+                        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(job) = state.queue.pop_front() {
+                                break job;
+                            }
+                            state.idle += 1;
+                            state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                            state.idle = state.idle.saturating_sub(1);
+                        }
+                    };
+                    let _collect = CollectHeapOnDrop;
+                    #[cfg(panic = "unwind")]
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(next_job));
+                    #[cfg(not(panic = "unwind"))]
+                    next_job();
+                }
+            }) {
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                state.spawned = state.spawned.saturating_sub(1);
+                if state.spawned == 0 {
+                    let _ = state.queue.pop_back();
+                    return Err(err);
+                }
+                cvar.notify_one();
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn calc_worker_pool() -> &'static WorkerPool {
+    static POOL: std::sync::OnceLock<WorkerPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| WorkerPool::new("workbook-calculation", 4, 16 * 1024 * 1024, false))
+}
+
+pub(crate) fn save_worker_pool() -> &'static WorkerPool {
+    static POOL: std::sync::OnceLock<WorkerPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| WorkerPool::new("cellan-save", 4, 8 * 1024 * 1024, false))
+}
+
+pub(crate) fn bg_calc_worker_pool() -> &'static WorkerPool {
+    static POOL: std::sync::OnceLock<WorkerPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| WorkerPool::new("cellan-bg-calc", 4, 16 * 1024 * 1024, true))
 }
 
 fn set_background_thread_priority() {
@@ -107,13 +245,15 @@ pub(crate) fn disposal_worker() -> &'static std::sync::mpsc::SyncSender<Box<dyn 
     static WORKER: std::sync::OnceLock<std::sync::mpsc::SyncSender<Box<dyn Send>>> =
         std::sync::OnceLock::new();
     WORKER.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel(2);
-        std::thread::spawn(move || {
-            set_background_thread_priority();
-            for value in rx {
-                dispose_and_collect(value);
-            }
-        });
+        let (tx, rx) = std::sync::mpsc::sync_channel(32);
+        let _ = std::thread::Builder::new()
+            .name("cellan-disposal".into())
+            .spawn(move || {
+                set_background_thread_priority();
+                for value in rx {
+                    dispose_and_collect(value);
+                }
+            });
         tx
     })
 }
@@ -123,15 +263,28 @@ fn dispose_large(value: Box<dyn Send>) {
     match disposal_worker().try_send(value) {
         Ok(()) => {}
         Err(TrySendError::Full(value) | TrySendError::Disconnected(value)) => {
-            std::thread::spawn(move || {
-                set_background_thread_priority();
-                dispose_and_collect(value);
-            });
+            if let Err(_) = bg_calc_worker_pool().submit(move || dispose_and_collect(value)) {
+                collect_current_thread_heap_light();
+            }
         }
     }
 }
 
+pub(crate) fn dispose_large_value<T: Send + 'static>(value: T) {
+    dispose_large(Box::new(value));
+}
+
 pub(crate) const LARGE_WORKBOOK_DISPOSAL_CELLS: usize = 32_768;
+
+#[inline]
+pub(crate) fn drop_large_sheets_and_collect(sheets: Vec<sheetcore::Sheet>) {
+    let total_cells: usize = sheets.iter().map(|s| s.len()).sum();
+    if total_cells >= LARGE_WORKBOOK_DISPOSAL_CELLS {
+        #[cfg(test)]
+        DISPOSED_LARGE_WORKBOOKS.fetch_add(1, Ordering::Relaxed);
+        dispose_large(Box::new(sheets));
+    }
+}
 
 #[inline]
 pub(crate) fn drop_large_workbook_and_collect(wb: Workbook) {
@@ -262,11 +415,14 @@ pub(crate) fn apply_recalculated_workbook(wb: &mut Workbook, mut calculated: Wor
             std::mem::swap(live, result);
         }
     }
+    let old_sheets: Vec<_> = wb.sheets.drain(..).collect();
     wb.sheets = calculated.sheets;
     // The open worker also refreshes external link caches before evaluation.
     wb.links = calculated.links;
     wb.calc_pending = calculated.calc_pending;
     wb.calc_pending_sheets = calculated.calc_pending_sheets;
+    drop_large_sheets_and_collect(old_sheets);
+    collect_current_thread_heap_light();
 }
 
 // ============================================================================
@@ -403,8 +559,7 @@ pub(crate) fn ensure_deps_ready_or_bg(host: &mut impl RecalcSchedHost) {
         let generation = *ctx.doc_gen;
         let (tx, rx) = std::sync::mpsc::channel();
         ctx.calc.bg_deps_rx = Some(rx);
-        std::thread::spawn(move || {
-            set_background_thread_priority();
+        let _ = bg_calc_worker_pool().submit(move || {
             let deps = Deps::build(&sk);
             let _ = tx.send((uid, epoch, generation, Box::new(deps)));
         });
@@ -811,8 +966,7 @@ pub(crate) fn spawn_silent_recalc_worker(
     ctx.calc.bg_recalc_progress = progress.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     ctx.calc.bg_recalc_rx = Some(rx);
-    std::thread::spawn(move || {
-        set_background_thread_priority();
+    let _ = bg_calc_worker_pool().submit(move || {
         let mut wb2 = wb_now;
         let rebuilt = if let Some((deps, seeds)) = incremental {
             if !sheetcore::formula::recalc_dirty_cancelable(&mut wb2, &deps, &seeds, &cancel) {
@@ -2831,5 +2985,64 @@ mod tests {
             0,
             "offloaded old Arc<Deps> should be freed by disposal worker"
         );
+    }
+
+    #[test]
+    fn worker_pool_reuses_persistent_threads_and_survives_panics() {
+        let pool = WorkerPool::new("test-pool", 1, 0, false);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx1 = tx.clone();
+        pool.submit(move || {
+            let _ = tx1.send(std::thread::current().id());
+        })
+        .unwrap();
+        let tid1 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        #[cfg(panic = "unwind")]
+        {
+            pool.submit(|| panic!("intentional worker pool panic test")).unwrap();
+        }
+
+        pool.submit(move || {
+            let _ = tx.send(std::thread::current().id());
+        })
+        .unwrap();
+        let tid2 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            tid1, tid2,
+            "single-worker persistent pool must reuse the same OS thread across jobs"
+        );
+    }
+
+    #[test]
+    fn apply_recalculated_workbook_offloads_large_old_sheets() {
+        let mut live = Workbook::new_blank();
+        for r in 0..LARGE_WORKBOOK_DISPOSAL_CELLS as u32 {
+            live.sheets[0].set(
+                r,
+                0,
+                Cell {
+                    value: Value::Number(r as f64),
+                    formula: None,
+                },
+            );
+        }
+        let mut calc = live.clone();
+        calc.sheets[0].set(
+            0,
+            1,
+            Cell {
+                value: Value::Number(42.0),
+                formula: Some("=42".into()),
+            },
+        );
+        let before = DISPOSED_LARGE_WORKBOOKS.load(Ordering::Relaxed);
+        apply_recalculated_workbook(&mut live, calc);
+        let after = DISPOSED_LARGE_WORKBOOKS.load(Ordering::Relaxed);
+        assert!(
+            after > before,
+            "apply_recalculated_workbook must offload large displaced sheets off the UI thread"
+        );
+        assert_eq!(live.sheets[0].value(0, 1), Value::Number(42.0));
     }
 }

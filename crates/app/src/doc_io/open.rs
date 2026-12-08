@@ -989,9 +989,11 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                             };
                             snap.apply(c.wb)
                         } else {
+                            crate::recalc_sched::drop_large_boxed_workbook_and_collect(wb);
                             false
                         }
                     } else {
+                        crate::recalc_sched::drop_large_boxed_workbook_and_collect(wb);
                         false
                     }
                 };
@@ -1016,8 +1018,10 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                     } else {
                         "重算全部完成".into()
                     };
+                    crate::recalc_sched::collect_current_thread_heap_light();
                     eprintln!("[open] 手动重算完成");
                 } else {
+                    drop_large_deps_and_collect(deps.into());
                     *host.io_mut().0.status = "重算结果已过期（期间有单元格值编辑），已丢弃".into();
                 }
                 finished = true;

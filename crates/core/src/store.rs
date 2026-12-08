@@ -60,20 +60,26 @@ fn build_remapped_pages<P: Sync, T: Send>(
     if plan.len() < 16 {
         return plan.iter().filter_map(build).collect();
     }
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
-    let build = &build;
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for chunk in plan.chunks(plan.len().div_ceil(workers)) {
-            handles.push(scope.spawn(move || chunk.iter().filter_map(build).collect::<Vec<_>>()));
-        }
-        let mut pages = Vec::with_capacity(plan.len());
-        for handle in handles {
-            let chunk = handle.join().unwrap_or_else(|err| std::panic::resume_unwind(err));
+    let workers = crate::formula::pool::max_workers().min(8);
+    let chunks: Vec<&[P]> = plan.chunks(plan.len().div_ceil(workers)).collect();
+    let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<Vec<T>>>> =
+        (0..chunks.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    crate::formula::pool::run_parallel(workers.min(chunks.len()), |_| loop {
+        let ci = next_chunk.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let Some(&chunk) = chunks.get(ci) else {
+            break;
+        };
+        let built: Vec<T> = chunk.iter().filter_map(&build).collect();
+        *slots[ci].lock().unwrap() = Some(built);
+    });
+    let mut pages = Vec::with_capacity(plan.len());
+    for slot in slots {
+        if let Some(chunk) = slot.into_inner().unwrap() {
             pages.extend(chunk);
         }
-        pages
-    })
+    }
+    pages
 }
 
 #[inline]
@@ -9440,33 +9446,28 @@ impl Store {
             let next_task = std::sync::atomic::AtomicUsize::new(0);
             let mut per_col: Vec<Vec<BandResult>> = (0..cols.len()).map(|_| Vec::new()).collect();
             let mut sum_changed = 0usize;
-            std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(n_threads);
-                let tasks_ref = &tasks;
-                let next_ref = &next_task;
-                let build_ref = &build_band;
-                for _ in 0..n_threads {
-                    handles.push(s.spawn(move || {
-                        let mut local = Vec::new();
-                        loop {
-                            let t = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if t >= tasks_ref.len() {
-                                break;
-                            }
-                            let (ci, ps, pe) = tasks_ref[t];
-                            local.push(build_ref(ci, ps, pe));
-                        }
-                        local
-                    }));
-                }
-                for h in handles {
-                    let local = h.join().unwrap_or_else(|err| std::panic::resume_unwind(err));
-                    for br in local {
-                        sum_changed += br.changed_cells;
-                        per_col[br.col_idx].push(br);
+            let collected: std::sync::Mutex<Vec<Vec<BandResult>>> =
+                std::sync::Mutex::new(Vec::with_capacity(n_threads));
+            crate::formula::pool::run_parallel(n_threads, |_| {
+                let mut local = Vec::new();
+                loop {
+                    let t = next_task.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if t >= tasks.len() {
+                        break;
                     }
+                    let (ci, ps, pe) = tasks[t];
+                    local.push(build_band(ci, ps, pe));
+                }
+                if !local.is_empty() {
+                    collected.lock().unwrap().push(local);
                 }
             });
+            for local in collected.into_inner().unwrap() {
+                for br in local {
+                    sum_changed += br.changed_cells;
+                    per_col[br.col_idx].push(br);
+                }
+            }
             let mut all_cols = Vec::with_capacity(cols.len());
             for (col_idx, mut bands_res) in per_col.into_iter().enumerate() {
                 bands_res.sort_unstable_by_key(|b| b.page_start);

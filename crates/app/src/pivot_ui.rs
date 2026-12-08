@@ -1507,7 +1507,7 @@ impl SheetApp {
             let (tx, rx) = std::sync::mpsc::channel();
             self.pivot_ui.bg_rx = Some(rx);
             self.status = format!("正在后台刷新透视表「{}」…", model_snap.name);
-            std::thread::spawn(move || {
+            let _ = crate::recalc_sched::bg_calc_worker_pool().submit(move || {
                 let computed = sheetcore::formula::with_date_system(ds, || {
                     compute_table_with_styles(&src_snap, &styles_snap, &model_snap)
                 });

@@ -2507,31 +2507,33 @@ fn expand_shared(dst: &mut Loaded, f: Formulas) -> Result<()> {
         if workers >= 2 {
             let chunk_size = f.children.len().div_ceil(workers);
             let masters = &f.masters;
-            let expanded: Vec<((u32, u32), Arc<str>)> = std::thread::scope(|scope| -> Result<_> {
-                let mut handles = Vec::with_capacity(workers);
-                for slice in f.children.chunks(chunk_size) {
-                    handles.push(scope.spawn(move || -> Result<Vec<((u32, u32), Arc<str>)>> {
-                        let mut out = Vec::with_capacity(slice.len());
-                        let mut buf = String::with_capacity(128);
-                        for &((r, c), si) in slice {
-                            let master_entry =
-                                masters.get(&si).context("共享公式缺少主单元格")?;
-                            let formula =
-                                translate_shared_child_with_buf(master_entry, (r, c), &mut buf)?;
-                            out.push(((r, c), formula));
-                        }
-                        Ok(out)
-                    }));
-                }
-                let mut all = Vec::with_capacity(f.children.len());
-                for h in handles {
-                    all.extend(
-                        h.join()
-                            .map_err(|_| anyhow::anyhow!("共享公式展开线程异常退出"))??,
-                    );
-                }
-                Ok(all)
-            })?;
+            let chunks: Vec<&[((u32, u32), u32)]> = f.children.chunks(chunk_size).collect();
+            let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+            let slots: Vec<std::sync::Mutex<Option<Result<Vec<((u32, u32), Arc<str>)>>>>> =
+                (0..chunks.len()).map(|_| std::sync::Mutex::new(None)).collect();
+            crate::formula::pool::run_parallel(workers.min(chunks.len()), |_| loop {
+                let ci = next_chunk.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&slice) = chunks.get(ci) else {
+                    break;
+                };
+                let res = (|| -> Result<Vec<((u32, u32), Arc<str>)>> {
+                    let mut out = Vec::with_capacity(slice.len());
+                    let mut buf = String::with_capacity(128);
+                    for &((r, c), si) in slice {
+                        let master_entry =
+                            masters.get(&si).context("共享公式缺少主单元格")?;
+                        let formula =
+                            translate_shared_child_with_buf(master_entry, (r, c), &mut buf)?;
+                        out.push(((r, c), formula));
+                    }
+                    Ok(out)
+                })();
+                *slots[ci].lock().unwrap() = Some(res);
+            });
+            let mut expanded = Vec::with_capacity(f.children.len());
+            for slot in slots {
+                expanded.extend(slot.into_inner().unwrap().unwrap()?);
+            }
             for ((r, c), formula) in expanded {
                 dst.sheet.load_shared_formula(r, c, formula);
             }
@@ -2843,22 +2845,31 @@ pub(super) fn worksheets<'a>(
         }
         Ok(sheets)
     };
-    let mut out_sheets: Vec<Loaded> = std::thread::scope(|scope| -> Result<Vec<Loaded>> {
-        let mut jobs = Vec::new();
-        for _ in 1..workers {
-            let mut worker_zip = zip.clone();
-            jobs.push(scope.spawn(move || run(&mut worker_zip)));
-        }
-        let mut sheets = run(zip)?;
-        for job in jobs {
-            sheets.extend(
-                job.join()
-                    .map_err(|_| anyhow::anyhow!("读取工作表线程异常退出"))??,
-            );
-        }
-        sheets.sort_unstable_by_key(|(i, _)| *i);
-        Ok(sheets.into_iter().map(|(_, s)| s).collect())
-    })?;
+    let worker_zips = std::sync::Mutex::new((1..workers).map(|_| (*zip).clone()).collect::<Vec<_>>());
+    let caller_zip = std::sync::Mutex::new(Some(zip));
+    let collected: std::sync::Mutex<Vec<Result<Vec<(usize, Loaded)>>>> =
+        std::sync::Mutex::new(Vec::with_capacity(workers));
+    crate::formula::pool::run_parallel(workers, |tid| {
+        let res = if tid == 0 {
+            let mut guard = caller_zip.lock().unwrap();
+            let z = guard.as_mut().unwrap();
+            run(z)
+        } else {
+            let mut wz = {
+                let mut guard = worker_zips.lock().unwrap();
+                let Some(z) = guard.pop() else { return };
+                z
+            };
+            run(&mut wz)
+        };
+        collected.lock().unwrap().push(res);
+    });
+    let mut sheets = Vec::with_capacity(names.len());
+    for res in collected.into_inner().unwrap() {
+        sheets.extend(res?);
+    }
+    sheets.sort_unstable_by_key(|(i, _)| *i);
+    let mut out_sheets: Vec<Loaded> = sheets.into_iter().map(|(_, s)| s).collect();
     if shared.rich.is_empty()
         && shared.text.unpaired.is_empty()
         && !shared.text.items.is_empty()

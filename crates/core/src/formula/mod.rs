@@ -25,6 +25,18 @@ pub(crate) mod pool;
 pub fn prepare_workers() {
     pool::max_workers();
 }
+
+/// Register an optional idle-time cleanup callback for persistent core pool workers
+/// (for example `mi_collect(true)` when the application links `mimalloc`).
+pub fn set_worker_idle_hook(hook: fn()) {
+    pool::set_worker_idle_hook(hook);
+}
+
+/// Signal idle persistent core pool workers (`formula` and `data` pools) that have run
+/// work to invoke the registered heap cleanup hook once so cross-thread frees are purged.
+pub fn request_worker_heap_collect() {
+    pool::request_worker_heap_collect();
+}
 #[cfg(test)]
 mod performance_tests;
 pub(crate) use compiled::compile_at;

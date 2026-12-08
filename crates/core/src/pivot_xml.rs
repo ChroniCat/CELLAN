@@ -69,10 +69,53 @@ fn tags(xml: &[u8]) -> Result<Vec<(usize, BytesStart<'static>)>> {
     Ok(result)
 }
 
-fn root_is(xml: &[u8], root: &str) -> Result<()> {
-    let elements = tags(xml)?;
-    ensure!(elements[0].1.local_name().as_ref() == root, "XML 根元素应为 {root}");
+fn root_is_reader<R: std::io::BufRead>(input: R, root: &str) -> Result<()> {
+    let mut reader = Reader::from_reader(input);
+    let mut buf = Vec::with_capacity(4096);
+    let mut depth = 0usize;
+    let mut roots = 0usize;
+    let mut root_matched = false;
+    loop {
+        buf.clear();
+        match reader.read_event_into(&mut buf)? {
+            Event::Start(e) => {
+                if depth == 0 {
+                    roots += 1;
+                    if roots == 1 {
+                        root_matched = e.local_name().as_ref() == root;
+                    }
+                }
+                for a in e.attributes() {
+                    a?.normalized_value(XmlVersion::Implicit1_0)?;
+                }
+                depth += 1;
+            }
+            Event::Empty(e) => {
+                if depth == 0 {
+                    roots += 1;
+                    if roots == 1 {
+                        root_matched = e.local_name().as_ref() == root;
+                    }
+                }
+                for a in e.attributes() {
+                    a?.normalized_value(XmlVersion::Implicit1_0)?;
+                }
+            }
+            Event::End(_) => {
+                ensure!(depth > 0, "XML 结束标签没有开始标签");
+                depth -= 1;
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    ensure!(roots == 1 && depth == 0, "XML 根元素缺失或不完整");
+    ensure!(root_matched, "XML 根元素应为 {root}");
     Ok(())
+}
+
+fn root_is(xml: &[u8], root: &str) -> Result<()> {
+    root_is_reader(xml, root)
 }
 
 fn append_element(xml: &[u8], parent: &str, children: &[BytesStart<'_>]) -> Result<Vec<u8>> {
@@ -229,14 +272,14 @@ impl AttachmentPlan {
     fn read(path: &Path, sheet_name: &str) -> Result<Self> {
         let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
         let parts: HashSet<String> = (0..zip.len()).map(|i| zip.by_index_raw(i).map(|e| e.name().to_owned())).collect::<std::result::Result<_, _>>()?;
-        let mut read = |part: &str| -> Result<Vec<u8>> {
+        fn read_part(zip: &mut zip::ZipArchive<std::fs::File>, part: &str) -> Result<Vec<u8>> {
             let mut bytes = Vec::new();
             zip.by_name(part).with_context(|| format!("缺少部件 {part}"))?.read_to_end(&mut bytes)?;
             Ok(bytes)
-        };
-        let workbook = read("xl/workbook.xml")?;
-        let workbook_rels = read("xl/_rels/workbook.xml.rels")?;
-        let types = read("[Content_Types].xml")?;
+        }
+        let workbook = read_part(&mut zip, "xl/workbook.xml")?;
+        let workbook_rels = read_part(&mut zip, "xl/_rels/workbook.xml.rels")?;
+        let types = read_part(&mut zip, "[Content_Types].xml")?;
         root_is(&workbook, "workbook")?;
         root_is(&types, "Types")?;
         let workbook_ids = relationship_ids(&workbook_rels)?;
@@ -252,9 +295,14 @@ impl AttachmentPlan {
         ensure!(attr(&sheet_rel, "Type")?.is_some_and(|t| t.ends_with("/worksheet"))
             && attr(&sheet_rel, "TargetMode")?.as_deref() != Some("External"), "工作表关系无效");
         let sheet_part = resolve_target("xl/workbook.xml", &attr(&sheet_rel, "Target")?.context("工作表关系缺少目标")?)?;
-        root_is(&read(&sheet_part)?, "worksheet")?;
+        {
+            let entry = zip
+                .by_name(&sheet_part)
+                .with_context(|| format!("缺少部件 {sheet_part}"))?;
+            root_is_reader(std::io::BufReader::new(entry), "worksheet")?;
+        }
         let sheet_rels_part = rels_path(&sheet_part);
-        let sheet_rels = if parts.contains(&sheet_rels_part) { read(&sheet_rels_part)? }
+        let sheet_rels = if parts.contains(&sheet_rels_part) { read_part(&mut zip, &sheet_rels_part)? }
             else { format!("<Relationships xmlns=\"{PACKAGE_REL_NS}\"/>").into_bytes() };
         let sheet_ids = relationship_ids(&sheet_rels)?;
         let mut reserved = parts.clone();
@@ -275,7 +323,7 @@ impl AttachmentPlan {
                 else if let Some((dir, file)) = part.rsplit_once("/_rels/") { format!("{dir}/{}", file.trim_end_matches(".rels")) }
                 else if let Some(file) = part.strip_prefix("_rels/") { file.trim_end_matches(".rels").to_owned() }
                 else { continue };
-            for (_, e) in tags(&read(part)?)? {
+            for (_, e) in tags(&read_part(&mut zip, part)?)? {
                 if e.local_name().as_ref() != "Relationship" || attr(&e, "TargetMode")?.as_deref() == Some("External") { continue; }
                 if let Some(target) = attr(&e, "Target")? { reserved.insert(resolve_target(&owner, &target)?); }
             }
@@ -289,7 +337,7 @@ impl AttachmentPlan {
         let mut table_names = HashSet::new();
         for part in &parts {
             if !table_parts.contains(part) && !(part.starts_with("xl/pivotTables/") && part.ends_with(".xml")) { continue; }
-            for (_, e) in tags(&read(part)?)? {
+            for (_, e) in tags(&read_part(&mut zip, part)?)? {
                 if e.local_name().as_ref() != "pivotTableDefinition" { continue; }
                 if let Some(id) = attr(&e, "cacheId")? { cache_ids.insert(id.parse::<u32>()?); }
                 if let Some(name) = attr(&e, "name")? { table_names.insert(name.to_lowercase()); }
