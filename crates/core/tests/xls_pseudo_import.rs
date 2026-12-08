@@ -661,14 +661,62 @@ fn issue_13_2_truncated_spreadsheetml_rejected_end_to_end() {
 #[test]
 fn sec_6_4_cancelled_load_control_aborts_pseudo_xls_load() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("cancel_pseudo.xls");
-    std::fs::write(&path, b"<table><tr><td>A</td><td>1</td></tr></table>").unwrap();
+    let cases: [(&str, &[u8]); 3] = [
+        (
+            "cancel_html.xls",
+            b"<table><tr><td>A</td><td>1</td></tr></table>",
+        ),
+        (
+            "cancel_xmlss.xls",
+            br#"<?xml version="1.0"?><Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"><Worksheet ss:Name="S1"><Table><Row><Cell><Data ss:Type="String">A</Data></Cell></Row></Table></Worksheet></Workbook>"#,
+        ),
+        ("cancel_csv.xls", b"Code;Amount\nA001;12,50\nA002;23,75\n"),
+    ];
 
-    let ctrl = std::sync::Arc::new(xlsx::LoadControl::new());
-    ctrl.cancel();
-    let err = xlsx::load_diag_with_control(&path, Some(ctrl)).unwrap_err();
+    for (name, bytes) in cases {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+
+        let ctrl = std::sync::Arc::new(xlsx::LoadControl::new());
+        ctrl.cancel();
+        let err = xlsx::load_diag_with_control(&path, Some(ctrl)).unwrap_err();
+        assert!(
+            xlsx::is_load_cancelled_err(&err),
+            "{name}: expected LOAD_CANCELLED error, got: {err}"
+        );
+
+        let active = std::sync::Arc::new(xlsx::LoadControl::new());
+        let (wb, diag) = xlsx::load_diag_with_control(&path, Some(active))
+            .unwrap_or_else(|e| panic!("{name}: uncancelled LoadControl must load: {e}"));
+        assert!(diag.has_fatal(), "{name}: pseudo-xls must emit fatal diag");
+        assert!(!wb.sheets.is_empty());
+    }
+
+    // Mid-load cancellation through `xlsx::load_diag_with_control` -> `try_load_pseudo_xls_with_control`:
+    // build a large HTML table so parsing takes well beyond 10ms, cancel asynchronously, and confirm
+    // the internal 1024-iteration checkpoint aborts cleanly with `LOAD_CANCELLED_ERR`.
+    let big_path = dir.path().join("cancel_mid_html.xls");
+    let mut big_html = String::with_capacity(4 * 1024 * 1024);
+    big_html.push_str("<table>");
+    for i in 0..120_000u32 {
+        big_html.push_str("<tr><td>ROW-");
+        big_html.push_str(&i.to_string());
+        big_html.push_str("</td><td>1234.56</td></tr>");
+    }
+    big_html.push_str("</table>");
+    std::fs::write(&big_path, big_html.as_bytes()).unwrap();
+
+    let mid_ctrl = std::sync::Arc::new(xlsx::LoadControl::new());
+    let canceller = mid_ctrl.clone();
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        canceller.cancel();
+    });
+    let mid_res = xlsx::load_diag_with_control(&big_path, Some(mid_ctrl));
+    handle.join().unwrap();
+    let mid_err = mid_res.expect_err("mid-load cancellation must abort large pseudo-XLS parse");
     assert!(
-        xlsx::is_load_cancelled_err(&err),
-        "expected LOAD_CANCELLED error, got: {err}"
+        xlsx::is_load_cancelled_err(&mid_err),
+        "mid-load cancellation expected LOAD_CANCELLED error, got: {mid_err}"
     );
 }

@@ -812,7 +812,8 @@ fn load_document_contents(
 
     if !biff
         && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xls"))
-        && let Some((wb, diag)) = crate::xls_pseudo::try_load_pseudo_xls(path)?
+        && let Some((wb, diag)) =
+            crate::xls_pseudo::try_load_pseudo_xls_with_control(path, ctrl.clone())?
     {
         return Ok((wb, diag));
     }

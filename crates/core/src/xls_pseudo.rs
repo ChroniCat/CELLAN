@@ -77,6 +77,7 @@ fn check_load_cancelled(ctrl: Option<&LoadControl>) -> Result<()> {
 ///
 /// Returns `Ok(None)` for real CFB `.xls`, renamed ZIP/OOXML `.xls`, non-`.xls`
 /// extensions, empty files, and unrecognized/binary garbage.
+#[allow(dead_code)]
 pub(crate) fn try_load_pseudo_xls(path: &Path) -> Result<Option<(Workbook, LoadDiag)>> {
     try_load_pseudo_xls_with_control(path, None)
 }
