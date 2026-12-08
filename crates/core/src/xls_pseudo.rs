@@ -3520,22 +3520,29 @@ fn try_parse_delimited_workbook(
         return Ok(None);
     }
 
-    let Some((delim, kind)) = sniff_tabular_delimiter(text) else {
-        return Ok(None);
-    };
-
-    let rows = match crate::csv::records_strict(text, delim) {
-        Ok(r) => r,
-        Err(_) if delim == '\t' => {
-            // ERP TSV exports occasionally contain bare `"` characters (e.g. `24" Display`).
-            crate::csv::parse(text, '\t')
-        }
-        Err(_) => return Ok(None),
-    };
-
-    if !validate_parsed_tabular_rows(&rows, delim) {
+    let candidates = sniff_tabular_candidates(text);
+    if candidates.is_empty() {
         return Ok(None);
     }
+
+    let mut chosen: Option<(Vec<Vec<String>>, PseudoXlsKind)> = None;
+    for (delim, kind) in candidates {
+        let rows = match crate::csv::records_strict(text, delim) {
+            Ok(r) => r,
+            Err(_) if delim == '\t' => {
+                // ERP TSV exports occasionally contain bare `"` characters (e.g. `24" Display`).
+                crate::csv::parse(text, '\t')
+            }
+            Err(_) => continue,
+        };
+        if validate_parsed_tabular_rows(&rows, delim) {
+            chosen = Some((rows, kind));
+            break;
+        }
+    }
+    let Some((rows, kind)) = chosen else {
+        return Ok(None);
+    };
 
     let mut wb = Workbook::new_blank();
     wb.sheets.clear();
@@ -3624,7 +3631,32 @@ fn count_unquoted_delim(line: &str, delim: char) -> usize {
     count
 }
 
-fn sniff_tabular_delimiter(text: &str) -> Option<(char, PseudoXlsKind)> {
+/// Score a CSV delimiter (`,` or `;`) by full-row & header column-count consistency
+/// across `sample_lines`. Higher tuple wins; ties preserve the order in `candidates` (`,` before `;`).
+fn score_csv_delimiter(sample_lines: &[&str], delim: char) -> Option<(bool, bool, usize, usize, usize)> {
+    let counts: Vec<usize> = sample_lines
+        .iter()
+        .map(|l| count_unquoted_delim(l, delim))
+        .collect();
+    let multi = counts.iter().filter(|&&c| c >= 1).count();
+    if multi < 2 || multi * 2 < sample_lines.len() {
+        return None;
+    }
+    let mut freq: HashMap<usize, usize> = HashMap::new();
+    for &c in &counts {
+        if c >= 1 {
+            *freq.entry(c).or_insert(0) += 1;
+        }
+    }
+    let (mode_delim, mode_count) = freq
+        .into_iter()
+        .max_by_key(|&(delim_count, rows)| (rows, delim_count))?;
+    let all_match_mode = mode_count == sample_lines.len();
+    let header_matches_mode = counts.first().copied() == Some(mode_delim);
+    Some((all_match_mode, header_matches_mode, mode_count, multi, mode_delim))
+}
+
+fn sniff_tabular_candidates(text: &str) -> Vec<(char, PseudoXlsKind)> {
     let sample_lines: Vec<&str> = text
         .lines()
         .map(str::trim_end)
@@ -3632,7 +3664,7 @@ fn sniff_tabular_delimiter(text: &str) -> Option<(char, PseudoXlsKind)> {
         .take(32)
         .collect();
     if sample_lines.is_empty() {
-        return None;
+        return Vec::new();
     }
 
     // Priority 1: Tab-delimited (classic ERP / bank / Excel Unicode Text `.xls`)
@@ -3641,24 +3673,33 @@ fn sniff_tabular_delimiter(text: &str) -> Option<(char, PseudoXlsKind)> {
         .filter(|l| count_unquoted_delim(l, '\t') >= 1)
         .count();
     if tab_lines >= 1 && (sample_lines.len() == 1 || tab_lines * 2 >= sample_lines.len()) {
-        return Some(('\t', PseudoXlsKind::Tsv));
+        return vec![('\t', PseudoXlsKind::Tsv)];
     }
 
     // Priority 2: Comma or Semicolon CSV (requires >= 2 rows to distinguish from prose!)
+    // Score BOTH `,` and `;` across all sampled lines rather than picking first-match `,`,
+    // so semicolon-delimited exports with European decimal commas (`12,50`) select `;` cleanly.
     if sample_lines.len() < 2 {
-        return None;
+        return Vec::new();
     }
+    let mut scored: Vec<(char, (bool, bool, usize, usize, usize))> = Vec::with_capacity(2);
     for delim in [',', ';'] {
-        let counts: Vec<usize> = sample_lines
-            .iter()
-            .map(|l| count_unquoted_delim(l, delim))
-            .collect();
-        let multi = counts.iter().filter(|&&c| c >= 1).count();
-        if multi >= 2 && multi * 2 >= sample_lines.len() {
-            return Some((delim, PseudoXlsKind::Csv));
+        if let Some(score) = score_csv_delimiter(&sample_lines, delim) {
+            scored.push((delim, score));
         }
     }
-    None
+    if scored.len() == 2 && scored[1].1 > scored[0].1 {
+        scored.swap(0, 1);
+    }
+    scored
+        .into_iter()
+        .map(|(delim, _)| (delim, PseudoXlsKind::Csv))
+        .collect()
+}
+
+#[cfg(test)]
+fn sniff_tabular_delimiter(text: &str) -> Option<(char, PseudoXlsKind)> {
+    sniff_tabular_candidates(text).into_iter().next()
 }
 
 fn validate_parsed_tabular_rows(rows: &[Vec<String>], delim: char) -> bool {
@@ -4238,5 +4279,59 @@ mod tests {
         assert_eq!(re_xls.sheets[0].value(2, 1), Value::Number(42.5));
         assert!(re_xls.styles.get(re_xls.sheets[0].style_of(1, 0)).bold);
         assert_eq!(re_xls.styles.get(re_xls.sheets[0].style_of(1, 0)).format, "@");
+    }
+
+    #[test]
+    fn semicolon_csv_with_european_decimal_commas_prefers_semicolon_over_comma() {
+        // Semicolon CSV where every data row carries a European decimal comma (`12,50`).
+        // `,` appears on 2/3 lines (data rows only), while `;` matches all 3 lines including header.
+        let eu_semi = "货号;金额\nA001;12,50\nA002;23,75\n";
+        assert_eq!(sniff_tabular_delimiter(eu_semi), Some((';', PseudoXlsKind::Csv)));
+        let (wb, diag) = try_parse_pseudo_xls_bytes(eu_semi.as_bytes(), Some("eu_export"))
+            .unwrap()
+            .expect("semicolon CSV with decimal commas must parse");
+        assert!(diag.has_fatal());
+        assert!(diag.problems[0].what.contains("CSV"));
+        let sh = &wb.sheets[0];
+        assert_eq!(sh.value(0, 0), Value::Text("货号".into()));
+        assert_eq!(sh.value(0, 1), Value::Text("金额".into()));
+        assert_eq!(sh.value(0, 2), Value::Empty);
+        assert_eq!(sh.value(1, 0), Value::Text("A001".into()));
+        assert_eq!(sh.value(1, 1), Value::Text("12,50".into()));
+        assert_eq!(sh.value(1, 2), Value::Empty);
+        assert_eq!(sh.value(2, 0), Value::Text("A002".into()));
+        assert_eq!(sh.value(2, 1), Value::Text("23,75".into()));
+        assert_eq!(sh.value(2, 2), Value::Empty);
+
+        // Even with a single-line report title above the header, `;` still beats `,` on mode coverage.
+        let titled_semi = "欧洲对账单\n货号;金额\nA001;12,50\nA002;23,75\n";
+        assert_eq!(
+            sniff_tabular_delimiter(titled_semi),
+            Some((';', PseudoXlsKind::Csv))
+        );
+        let (wb_t, _) = try_parse_pseudo_xls_bytes(titled_semi.as_bytes(), None)
+            .unwrap()
+            .expect("titled semicolon CSV must parse");
+        assert_eq!(wb_t.sheets[0].value(1, 0), Value::Text("货号".into()));
+        assert_eq!(wb_t.sheets[0].value(1, 1), Value::Text("金额".into()));
+        assert_eq!(wb_t.sheets[0].value(2, 1), Value::Text("12,50".into()));
+
+        // Normal comma CSV whose text cells contain semicolons must STILL pick `,` cleanly.
+        let comma_with_semis = "品名,备注,金额\n螺丝,规格;M6,100.5\n螺母,规格;M8,200.25\n";
+        assert_eq!(
+            sniff_tabular_delimiter(comma_with_semis),
+            Some((',', PseudoXlsKind::Csv))
+        );
+        let (wb_c, _) = try_parse_pseudo_xls_bytes(comma_with_semis.as_bytes(), None)
+            .unwrap()
+            .expect("comma CSV with semicolons in values must parse");
+        let sc = &wb_c.sheets[0];
+        assert_eq!(sc.value(0, 0), Value::Text("品名".into()));
+        assert_eq!(sc.value(0, 1), Value::Text("备注".into()));
+        assert_eq!(sc.value(0, 2), Value::Text("金额".into()));
+        assert_eq!(sc.value(1, 1), Value::Text("规格;M6".into()));
+        assert_eq!(sc.value(1, 2), Value::Number(100.5));
+        assert_eq!(sc.value(2, 1), Value::Text("规格;M8".into()));
+        assert_eq!(sc.value(2, 2), Value::Number(200.25));
     }
 }

@@ -1966,6 +1966,65 @@ pub fn formula_skeleton(wb: &Workbook) -> Workbook {
     sk
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Biff8SheetDirtySnapshot {
+    styles_dirty: bool,
+    row_styles_dirty: bool,
+    col_styles_dirty: bool,
+    merges_dirty: bool,
+    cf_dirty: bool,
+    dv_dirty: bool,
+    notes_dirty: bool,
+    threads_dirty: bool,
+    rich_dirty: bool,
+    ignored_errors_dirty: bool,
+    freeze_dirty: bool,
+    layout_dirty: bool,
+    filter_dirty: bool,
+    page_dirty: bool,
+    tables_dirty: bool,
+    hyperlinks_dirty: bool,
+    hidden_dirty: bool,
+    charts_dirty: bool,
+    sparklines_dirty: bool,
+    foreign_anchors_dirty: bool,
+    pictures_dirty: bool,
+    textboxes_dirty: bool,
+    protected_ranges_dirty: bool,
+    scenarios_dirty: bool,
+}
+
+impl Biff8SheetDirtySnapshot {
+    fn capture(sh: &Sheet) -> Self {
+        Self {
+            styles_dirty: sh.styles_dirty,
+            row_styles_dirty: sh.row_styles_dirty,
+            col_styles_dirty: sh.col_styles_dirty,
+            merges_dirty: sh.merges_dirty,
+            cf_dirty: sh.cf_dirty,
+            dv_dirty: sh.dv_dirty,
+            notes_dirty: sh.notes_dirty,
+            threads_dirty: sh.threads_dirty,
+            rich_dirty: sh.rich_dirty,
+            ignored_errors_dirty: sh.ignored_errors_dirty,
+            freeze_dirty: sh.freeze_dirty,
+            layout_dirty: sh.layout_dirty,
+            filter_dirty: sh.filter_dirty,
+            page_dirty: sh.page_dirty,
+            tables_dirty: sh.tables_dirty,
+            hyperlinks_dirty: sh.hyperlinks_dirty,
+            hidden_dirty: sh.hidden_dirty,
+            charts_dirty: sh.charts_dirty,
+            sparklines_dirty: sh.sparklines_dirty,
+            foreign_anchors_dirty: sh.foreign_anchors_dirty,
+            pictures_dirty: sh.pictures_dirty,
+            textboxes_dirty: sh.textboxes_dirty,
+            protected_ranges_dirty: sh.protected_ranges_dirty,
+            scenarios_dirty: sh.scenarios_dirty,
+        }
+    }
+}
+
 /// Metadata produced by one successfully replaced OOXML package. It can be
 /// applied to a newer live document without resetting edits made during save.
 #[derive(Debug, Default)]
@@ -1977,7 +2036,10 @@ pub struct SaveReceipt {
     package_revision: Option<crate::model::PackageSource>,
     xlsb_source: Option<[u8;32]>,
     biff8_source: Option<[u8;32]>,
-    biff8_synced_styles: Vec<(u64, Vec<(crate::model::CellRef, Option<u16>)>)>,
+    biff8_committed_row_ops: Vec<crate::model::BiffRowOp>,
+    biff8_committed_pivot_shifts: Vec<(String, u8, u32, u32, bool)>,
+    biff8_committed_names_dirty: bool,
+    biff8_committed_sheet_dirty: Vec<(u64, Biff8SheetDirtySnapshot, crate::model::CellJournal)>,
     document_signature_source: Option<[u8;32]>,
     office_source: Option<std::sync::Arc<crate::office_compat::Source>>,
     committed_charts: std::collections::HashMap<u64, (Vec<SavedChart>, Vec<(String, String)>)>,
@@ -2056,48 +2118,178 @@ impl SaveReceipt {
         wb.source_encryption.clone_from(&self.source_encryption);
         wb.package_revision.set(self.package_revision.clone());
         wb.xlsb_source=self.xlsb_source;
-        wb.biff8_source=self.biff8_source;
+        wb.biff8_source = self.biff8_source;
         if self.biff8_source.is_some() {
-            wb.biff8_row_ops.clear();
-            wb.names_dirty = false;
-            wb.pivot_shifts.clear();
-            for sh in &mut wb.sheets {
-                sh.styles_dirty = false;
-                sh.row_styles_dirty = false;
-                sh.col_styles_dirty = false;
-                sh.style_edits.clear();
-                sh.merges_dirty = false;
-                sh.cf_dirty = false;
-                sh.dv_dirty = false;
-                sh.notes_dirty = false;
-                sh.threads_dirty = false;
-                sh.rich_dirty = false;
-                sh.ignored_errors_dirty = false;
-                sh.freeze_dirty = false;
-                sh.layout_dirty = false;
-                sh.filter_dirty = false;
-                sh.page_dirty = false;
-                sh.tables_dirty = false;
-                sh.hyperlinks_dirty = false;
-                sh.hidden_dirty = false;
-                sh.charts_dirty = false;
-                sh.sparklines_dirty = false;
-                sh.foreign_anchors_dirty = false;
-                sh.pictures_dirty = false;
-                sh.textboxes_dirty = false;
-                sh.protected_ranges_dirty = false;
-                sh.scenarios_dirty = false;
+            let row_ops_prefix_matched = wb
+                .biff8_row_ops
+                .starts_with(&self.biff8_committed_row_ops);
+            if row_ops_prefix_matched {
+                wb.biff8_row_ops
+                    .drain(..self.biff8_committed_row_ops.len());
+            } else {
+                // Live journal diverged from the committed snapshot (e.g., an uncommitted row op
+                // was undone while the async save was in flight): rebase live ops relative to the
+                // newly committed disk baseline.
+                let common = self
+                    .biff8_committed_row_ops
+                    .iter()
+                    .zip(&wb.biff8_row_ops)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let mut rebased = Vec::with_capacity(
+                    (self.biff8_committed_row_ops.len() - common)
+                        + (wb.biff8_row_ops.len() - common),
+                );
+                for op in self.biff8_committed_row_ops[common..].iter().rev() {
+                    rebased.push(match *op {
+                        crate::model::BiffRowOp::InsertRows {
+                            sheet_idx,
+                            at,
+                            count,
+                        } => crate::model::BiffRowOp::DeleteRows {
+                            sheet_idx,
+                            at,
+                            count,
+                        },
+                        crate::model::BiffRowOp::DeleteRows {
+                            sheet_idx,
+                            at,
+                            count,
+                        } => crate::model::BiffRowOp::InsertRows {
+                            sheet_idx,
+                            at,
+                            count,
+                        },
+                    });
+                }
+                rebased.extend_from_slice(&wb.biff8_row_ops[common..]);
+                wb.biff8_row_ops = rebased;
             }
-            for (identity, entries) in &self.biff8_synced_styles {
-                if let Some(sh) = wb.sheets.iter_mut().find(|s| s.identity == *identity) {
-                    for &(pos, sid) in entries {
-                        match sid {
-                            Some(id) => { sh.styles.insert(pos, id); }
-                            None => { sh.styles.remove(&pos); }
-                        }
+
+            let pivot_prefix_matched = wb
+                .pivot_shifts
+                .starts_with(&self.biff8_committed_pivot_shifts);
+            if pivot_prefix_matched {
+                wb.pivot_shifts
+                    .drain(..self.biff8_committed_pivot_shifts.len());
+            } else {
+                let common = self
+                    .biff8_committed_pivot_shifts
+                    .iter()
+                    .zip(&wb.pivot_shifts)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let mut rebased = Vec::with_capacity(
+                    (self.biff8_committed_pivot_shifts.len() - common)
+                        + (wb.pivot_shifts.len() - common),
+                );
+                for (sheet, axis, at, n, delete) in
+                    self.biff8_committed_pivot_shifts[common..].iter().rev()
+                {
+                    rebased.push((sheet.clone(), *axis, *at, *n, !*delete));
+                }
+                rebased.extend_from_slice(&wb.pivot_shifts[common..]);
+                wb.pivot_shifts = rebased;
+            }
+
+            if row_ops_prefix_matched
+                && pivot_prefix_matched
+                && wb.biff8_row_ops.is_empty()
+                && wb.pivot_shifts.is_empty()
+            {
+                if self.biff8_committed_names_dirty {
+                    wb.names_dirty = false;
+                }
+                for (identity, committed, committed_style_edits) in
+                    &self.biff8_committed_sheet_dirty
+                {
+                    let Some(sh) = wb.sheets.iter_mut().find(|s| s.identity == *identity) else {
+                        continue;
+                    };
+                    if committed.styles_dirty {
+                        sh.styles_dirty = false;
+                    }
+                    if committed.row_styles_dirty {
+                        sh.row_styles_dirty = false;
+                    }
+                    if committed.col_styles_dirty {
+                        sh.col_styles_dirty = false;
+                    }
+                    if !committed_style_edits.is_empty() {
+                        sh.style_edits
+                            .retain(|key| !committed_style_edits.contains(key));
+                    }
+                    if committed.merges_dirty {
+                        sh.merges_dirty = false;
+                    }
+                    if committed.cf_dirty {
+                        sh.cf_dirty = false;
+                    }
+                    if committed.dv_dirty {
+                        sh.dv_dirty = false;
+                    }
+                    if committed.notes_dirty {
+                        sh.notes_dirty = false;
+                    }
+                    if committed.threads_dirty {
+                        sh.threads_dirty = false;
+                    }
+                    if committed.rich_dirty {
+                        sh.rich_dirty = false;
+                    }
+                    if committed.ignored_errors_dirty {
+                        sh.ignored_errors_dirty = false;
+                    }
+                    if committed.freeze_dirty {
+                        sh.freeze_dirty = false;
+                    }
+                    if committed.layout_dirty {
+                        sh.layout_dirty = false;
+                    }
+                    if committed.filter_dirty {
+                        sh.filter_dirty = false;
+                    }
+                    if committed.page_dirty {
+                        sh.page_dirty = false;
+                    }
+                    if committed.tables_dirty {
+                        sh.tables_dirty = false;
+                    }
+                    if committed.hyperlinks_dirty {
+                        sh.hyperlinks_dirty = false;
+                    }
+                    if committed.hidden_dirty {
+                        sh.hidden_dirty = false;
+                    }
+                    if committed.charts_dirty {
+                        sh.charts_dirty = false;
+                    }
+                    if committed.sparklines_dirty {
+                        sh.sparklines_dirty = false;
+                    }
+                    if committed.foreign_anchors_dirty {
+                        sh.foreign_anchors_dirty = false;
+                    }
+                    if committed.pictures_dirty {
+                        sh.pictures_dirty = false;
+                    }
+                    if committed.textboxes_dirty {
+                        sh.textboxes_dirty = false;
+                    }
+                    if committed.protected_ranges_dirty {
+                        sh.protected_ranges_dirty = false;
+                    }
+                    if committed.scenarios_dirty {
+                        sh.scenarios_dirty = false;
                     }
                 }
+            } else {
+                // Post-snapshot structural ops remain uncommitted against the new disk baseline:
+                // keep the workbook dirty and do NOT clear live structural dirty flags.
+                wb.dirty = true;
             }
+        } else {
+            wb.biff8_row_ops.clear();
         }
         wb.document_signature_source=self.document_signature_source;
         wb.office_source.clone_from(&self.office_source);
@@ -2376,7 +2568,10 @@ fn package_receipt(path: &Path, wb: &Workbook, write: CellWrite) -> Result<SaveR
         package_revision:None,
         xlsb_source:None,
         biff8_source:None,
-        biff8_synced_styles: Vec::new(),
+        biff8_committed_row_ops: Vec::new(),
+        biff8_committed_pivot_shifts: Vec::new(),
+        biff8_committed_names_dirty: false,
+        biff8_committed_sheet_dirty: Vec::new(),
         document_signature_source:None,
         office_source:None,
         committed_audit: if wb.audit.strip_on_save { None } else { wb.audit.log.clone() },
@@ -3411,10 +3606,23 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
     let provider = office::uses_provider(wb,path);
     let patch_biff = biff8::is_original(wb, path);
     let mut receipt = if patch_biff {
-        let outcome = biff8::stage(path, &staged, wb)?;
+        let digest = biff8::stage(path, &staged, wb)?;
         SaveReceipt {
-            biff8_source: Some(outcome.digest),
-            biff8_synced_styles: outcome.synced_styles,
+            biff8_source: Some(digest),
+            biff8_committed_row_ops: wb.biff8_row_ops.clone(),
+            biff8_committed_pivot_shifts: wb.pivot_shifts.clone(),
+            biff8_committed_names_dirty: wb.names_dirty,
+            biff8_committed_sheet_dirty: wb
+                .sheets
+                .iter()
+                .map(|sh| {
+                    (
+                        sh.identity,
+                        Biff8SheetDirtySnapshot::capture(sh),
+                        sh.style_edits.clone(),
+                    )
+                })
+                .collect(),
             ..Default::default()
         }
     } else if provider {

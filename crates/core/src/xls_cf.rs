@@ -31,6 +31,10 @@ const BIFF8_MAX_COL: u32 = 255;
 const XLSX_MAX_ROW: u32 = 1_048_575;
 const XLSX_MAX_COL: u32 = 16_383;
 const MAX_CONDFMT_BLOCKS: usize = 32_767;
+/// MS-XLS §2.4.58: `CondFmt.ccf` MUST be in `1..=3`.
+/// Classic blocks with >3 rules are chunked across multiple `CONDFMT` records
+/// (each with `1 <= ccf <= 3` and distinct `nid`), accepted cleanly by both Excel 16.0 and WPS 12.0.
+const MAX_CF_RULES_PER_CONDFMT: usize = 3;
 const MAX_RANGES_PER_CONDFMT: usize = (MAX_BIFF_BODY - 14) / 8; // 1026
 
 const FLAG_NFMT: u32 = 1 << 25;
@@ -1255,62 +1259,160 @@ fn encode_cfex_record(
     out
 }
 
-/// 将单张工作表的条件格式编码为 BIFF8 `CONDFMT (0x01B0)` + `CF (0x01B1)` + `CFEx (0x087B)` 记录流。
-pub(crate) fn encode_sheet_cf(
+struct EncodedCfRule {
+    cf_body: Vec<u8>,
+    cp: u8,
+    template: u8,
+    priority: u16,
+    stop: bool,
+    has_dxf: bool,
+    dxfn: Vec<u8>,
+    props: Vec<(u16, [u8; 3])>,
+}
+
+fn cfex_encoded_len(has_dxf: bool, dxfn_len: usize, props_len: usize) -> usize {
+    // FrtRefHeaderU(12) + fIsCF12(4) + CFExNonCF12 fixed(10) + bHasDxf(1) + TemplateParm(17)
+    let base = 12 + 4 + 10 + 1 + 17;
+    if !has_dxf {
+        return base;
+    }
+    let xfprops_len = if props_len == 0 { 0 } else { 8 + props_len * 20 };
+    base + 4 + dxfn_len + xfprops_len
+}
+
+fn encode_single_cf_rule(
+    sheet: &Sheet,
+    rule: &CfRule,
+    anchor: (u32, u32),
+    priority_u32: u32,
+    compiler: &mut Compiler<'_>,
+    palette_idx: &mut dyn FnMut([u8; 3]) -> u8,
+) -> Result<EncodedCfRule> {
+    let priority = u16::try_from(priority_u32)
+        .map_err(|_| anyhow!("条件格式优先级超出 .xls u16 上限"))?;
+    let (ct, cp, template, f1, f2, dxf_idx) = match &rule.kind {
+        CfKind::CellIs { op, a, b, dxf } => {
+            let f1 = compile_cf_formula(a, anchor, compiler)?;
+            let f2 = if op_needs_pair(*op) {
+                compile_cf_formula(b, anchor, compiler)?
+            } else {
+                Vec::new()
+            };
+            (1u8, op_to_cp(*op), 0u8, f1, f2, *dxf)
+        }
+        CfKind::Expr { formula, dxf } => {
+            let f1 = compile_cf_formula(formula, anchor, compiler)?;
+            (2u8, 0u8, 1u8, f1, Vec::new(), *dxf)
+        }
+        _ => bail!(
+            "工作表 {} 含旧版 .xls 不支持的条件格式规则类型",
+            sheet.name
+        ),
+    };
+    let empty_dxf = Dxf::default();
+    let dxf = if dxf_idx == usize::MAX {
+        &empty_dxf
+    } else {
+        sheet
+            .cf
+            .dxfs
+            .get(dxf_idx)
+            .ok_or_else(|| anyhow!("条件格式 dxfId={dxf_idx} 越界"))?
+    };
+    let (dxfn, props, has_dxf) = encode_dxfn(dxf, palette_idx)?;
+
+    let mut cf_body = Vec::with_capacity(6 + dxfn.len() + f1.len() + f2.len());
+    cf_body.push(ct);
+    cf_body.push(cp);
+    cf_body.extend_from_slice(&(f1.len() as u16).to_le_bytes());
+    cf_body.extend_from_slice(&(f2.len() as u16).to_le_bytes());
+    cf_body.extend_from_slice(&dxfn);
+    cf_body.extend_from_slice(&f1);
+    cf_body.extend_from_slice(&f2);
+    ensure!(
+        cf_body.len() <= MAX_BIFF_BODY,
+        "工作表 {} 单条条件格式记录超过 8224 字节上限",
+        sheet.name
+    );
+    ensure!(
+        cfex_encoded_len(has_dxf, dxfn.len(), props.len()) <= MAX_BIFF_BODY,
+        "工作表 {} 条件格式扩展记录超过 8224 字节上限",
+        sheet.name
+    );
+
+    Ok(EncodedCfRule {
+        cf_body,
+        cp,
+        template,
+        priority,
+        stop: rule.stop,
+        has_dxf,
+        dxfn,
+        props,
+    })
+}
+
+fn encode_sheet_cf_inner(
     sheet: &Sheet,
     compiler: &mut Compiler<'_>,
     palette_idx: &mut dyn FnMut([u8; 3]) -> u8,
     emit: &mut dyn FnMut(u16, &[u8]),
+    allow_partial: bool,
 ) -> Result<()> {
     let cf = &sheet.cf;
-    ensure!(
-        !cf.unknown_ext && !cf.dxf_unsupported,
-        "工作表 {} 含未建模的扩展条件格式，无法无损写入 .xls",
-        sheet.name
-    );
+    if !allow_partial {
+        ensure!(
+            !cf.unknown_ext && !cf.dxf_unsupported,
+            "工作表 {} 含未建模的扩展条件格式，无法无损写入 .xls",
+            sheet.name
+        );
+    }
     if cf.blocks.is_empty() {
         return Ok(());
     }
-    ensure!(
-        cf.blocks.len() <= MAX_CONDFMT_BLOCKS,
-        "工作表 {} 条件格式块数量超出 .xls 上限",
-        sheet.name
-    );
 
     let mut cfex_records: Vec<Vec<u8>> = Vec::new();
     let mut seq_priority: u32 = 1;
+    let mut next_nid: usize = 1;
 
-    for (bi, block) in cf.blocks.iter().enumerate() {
-        ensure!(
-            !block.pivot,
-            "工作表 {} 含透视表作用域条件格式，无法写入 .xls",
-            sheet.name
-        );
+    'blocks: for block in &cf.blocks {
+        if block.pivot {
+            if allow_partial {
+                continue;
+            }
+            bail!("工作表 {} 含透视表作用域条件格式，无法写入 .xls", sheet.name);
+        }
         if block.rules.is_empty() {
             continue;
         }
-        ensure!(
-            !block.ranges.is_empty(),
-            "工作表 {} 条件格式块缺少有效区域",
-            sheet.name
-        );
-        ensure!(
-            block.ranges.len() <= MAX_RANGES_PER_CONDFMT,
-            "工作表 {} 条件格式区域数量超出 .xls 单记录上限",
-            sheet.name
-        );
-        ensure!(
-            block.rules.len() <= u16::MAX as usize,
-            "工作表 {} 单块条件格式规则数超出上限",
-            sheet.name
-        );
+        if block.ranges.is_empty() {
+            if allow_partial {
+                continue;
+            }
+            bail!("工作表 {} 条件格式块缺少有效区域", sheet.name);
+        }
+        if block.ranges.len() > MAX_RANGES_PER_CONDFMT {
+            if allow_partial {
+                continue;
+            }
+            bail!("工作表 {} 条件格式区域数量超出 .xls 单记录上限", sheet.name);
+        }
 
-        let norm_ranges: Vec<(u32, u32, u32, u32)> = block
+        let norm_ranges: Vec<(u32, u32, u32, u32)> = match block
             .ranges
             .iter()
             .copied()
             .map(biff8_range)
-            .collect::<Result<_>>()?;
+            .collect::<Result<Vec<_>>>()
+        {
+            Ok(r) => r,
+            Err(e) => {
+                if allow_partial {
+                    continue;
+                }
+                return Err(e);
+            }
+        };
 
         let mut min_r = u32::MAX;
         let mut min_c = u32::MAX;
@@ -1324,100 +1426,86 @@ pub(crate) fn encode_sheet_cf(
         }
         let bbox = (min_r, min_c, max_r, max_c);
         let anchor = (norm_ranges[0].0, norm_ranges[0].1);
-        let nid = (bi + 1) as u16;
 
-        let mut cf_bodies: Vec<Vec<u8>> = Vec::with_capacity(block.rules.len());
-        for (ri, rule) in block.rules.iter().enumerate() {
-            let (ct, cp, template, f1, f2, dxf_idx) = match &rule.kind {
-                CfKind::CellIs { op, a, b, dxf } => {
-                    let f1 = compile_cf_formula(a, anchor, compiler)?;
-                    let f2 = if op_needs_pair(*op) {
-                        compile_cf_formula(b, anchor, compiler)?
-                    } else {
-                        Vec::new()
-                    };
-                    (1u8, op_to_cp(*op), 0u8, f1, f2, *dxf)
-                }
-                CfKind::Expr { formula, dxf } => {
-                    let f1 = compile_cf_formula(formula, anchor, compiler)?;
-                    (2u8, 0u8, 1u8, f1, Vec::new(), *dxf)
-                }
-                _ => bail!(
-                    "工作表 {} 含旧版 .xls 不支持的条件格式规则类型",
-                    sheet.name
-                ),
-            };
-            let empty_dxf = Dxf::default();
-            let dxf = if dxf_idx == usize::MAX {
-                &empty_dxf
-            } else {
-                cf.dxfs
-                    .get(dxf_idx)
-                    .ok_or_else(|| anyhow!("条件格式 dxfId={dxf_idx} 越界"))?
-            };
-            let (dxfn, props, has_dxf) = encode_dxfn(dxf, palette_idx)?;
-
-            let mut cf_body = Vec::with_capacity(6 + dxfn.len() + f1.len() + f2.len());
-            cf_body.push(ct);
-            cf_body.push(cp);
-            cf_body.extend_from_slice(&(f1.len() as u16).to_le_bytes());
-            cf_body.extend_from_slice(&(f2.len() as u16).to_le_bytes());
-            cf_body.extend_from_slice(&dxfn);
-            cf_body.extend_from_slice(&f1);
-            cf_body.extend_from_slice(&f2);
-            ensure!(
-                cf_body.len() <= MAX_BIFF_BODY,
-                "工作表 {} 单条条件格式记录超过 8224 字节上限",
-                sheet.name
-            );
-            cf_bodies.push(cf_body);
-
+        let mut encoded_rules: Vec<EncodedCfRule> = Vec::with_capacity(block.rules.len());
+        for rule in &block.rules {
             let pri_u32 = if rule.priority > 0 {
                 rule.priority
             } else {
                 seq_priority
             };
             seq_priority = seq_priority.saturating_add(1);
-            let priority = u16::try_from(pri_u32)
-                .map_err(|_| anyhow!("条件格式优先级超出 .xls u16 上限"))?;
-            let cfex = encode_cfex_record(
-                bbox,
-                nid,
-                ri as u16,
-                cp,
-                template,
-                priority,
-                rule.stop,
-                has_dxf,
-                &dxfn,
-                &props,
-            );
+
+            match encode_single_cf_rule(sheet, rule, anchor, pri_u32, compiler, palette_idx) {
+                Ok(enc) => encoded_rules.push(enc),
+                Err(e) => {
+                    if allow_partial {
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+
+        if encoded_rules.is_empty() {
+            continue;
+        }
+
+        // Enforce MS-XLS §2.4.58: every emitted `CONDFMT` record has `1 <= ccf <= 3`.
+        // Blocks with >3 classic rules are split across multiple `CONDFMT` records with
+        // distinct `nid` and matching `CFEx` priorities/stop flags/RGB properties.
+        for chunk in encoded_rules.chunks(MAX_CF_RULES_PER_CONDFMT) {
+            if next_nid > MAX_CONDFMT_BLOCKS {
+                if allow_partial {
+                    break 'blocks;
+                }
+                bail!("工作表 {} 条件格式块数量超出 .xls 上限", sheet.name);
+            }
+            let nid = next_nid as u16;
+            next_nid += 1;
+
+            let mut condfmt = Vec::with_capacity(14 + norm_ranges.len() * 8);
+            condfmt.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+            let flags = (nid << 1) | 0x0001; // fNeedRecalc = 1
+            condfmt.extend_from_slice(&flags.to_le_bytes());
+            push_ref8u(&mut condfmt, bbox);
+            condfmt.extend_from_slice(&(norm_ranges.len() as u16).to_le_bytes());
+            for &rect in &norm_ranges {
+                push_ref8u(&mut condfmt, rect);
+            }
             ensure!(
-                cfex.len() <= MAX_BIFF_BODY,
-                "工作表 {} 条件格式扩展记录超过 8224 字节上限",
+                condfmt.len() <= MAX_BIFF_BODY,
+                "工作表 {} CONDFMT 记录超过 8224 字节上限",
                 sheet.name
             );
-            cfex_records.push(cfex);
-        }
 
-        let mut condfmt = Vec::with_capacity(14 + norm_ranges.len() * 8);
-        condfmt.extend_from_slice(&(cf_bodies.len() as u16).to_le_bytes());
-        let flags = (nid << 1) | 0x0001; // fNeedRecalc = 1
-        condfmt.extend_from_slice(&flags.to_le_bytes());
-        push_ref8u(&mut condfmt, bbox);
-        condfmt.extend_from_slice(&(norm_ranges.len() as u16).to_le_bytes());
-        for rect in norm_ranges {
-            push_ref8u(&mut condfmt, rect);
-        }
-        ensure!(
-            condfmt.len() <= MAX_BIFF_BODY,
-            "工作表 {} CONDFMT 记录超过 8224 字节上限",
-            sheet.name
-        );
+            let mut chunk_cfex: Vec<Vec<u8>> = Vec::with_capacity(chunk.len());
+            for (icf, rule) in chunk.iter().enumerate() {
+                let cfex = encode_cfex_record(
+                    bbox,
+                    nid,
+                    icf as u16,
+                    rule.cp,
+                    rule.template,
+                    rule.priority,
+                    rule.stop,
+                    rule.has_dxf,
+                    &rule.dxfn,
+                    &rule.props,
+                );
+                ensure!(
+                    cfex.len() <= MAX_BIFF_BODY,
+                    "工作表 {} 条件格式扩展记录超过 8224 字节上限",
+                    sheet.name
+                );
+                chunk_cfex.push(cfex);
+            }
 
-        emit(CONDFMT, &condfmt);
-        for body in &cf_bodies {
-            emit(CF, body);
+            emit(CONDFMT, &condfmt);
+            for rule in chunk {
+                emit(CF, &rule.cf_body);
+            }
+            cfex_records.extend(chunk_cfex);
         }
     }
 
@@ -1427,14 +1515,37 @@ pub(crate) fn encode_sheet_cf(
     Ok(())
 }
 
-/// 判断整本工作簿的所有条件格式能否由原生 BIFF8 写入器无损保存。
-pub(crate) fn can_write(wb: &Workbook) -> bool {
+/// 将单张工作表的条件格式严格编码为 BIFF8 `CONDFMT (0x01B0)` + `CF (0x01B1)` + `CFEx (0x087B)` 记录流。
+/// 遇到任何未建模规则或扩展属性时返回错误。
+pub(crate) fn encode_sheet_cf(
+    sheet: &Sheet,
+    compiler: &mut Compiler<'_>,
+    palette_idx: &mut dyn FnMut([u8; 3]) -> u8,
+    emit: &mut dyn FnMut(u16, &[u8]),
+) -> Result<()> {
+    encode_sheet_cf_inner(sheet, compiler, palette_idx, emit, false)
+}
+
+/// 逐块/逐规则写出工作表中所有可无损表示的经典条件格式（`CellIs` / `Expr`），
+/// 仅跳过不支持的规则或块（如色阶/数据条/图标集/透视作用域/超限区域），
+/// 避免单张工作表中的扩展条件格式拖累其他经典规则或其他工作表的条件格式。
+pub(crate) fn encode_sheet_cf_supported(
+    sheet: &Sheet,
+    compiler: &mut Compiler<'_>,
+    palette_idx: &mut dyn FnMut([u8; 3]) -> u8,
+    emit: &mut dyn FnMut(u16, &[u8]),
+) -> Result<()> {
+    encode_sheet_cf_inner(sheet, compiler, palette_idx, emit, true)
+}
+
+/// 返回工作簿中存在无法完整写入旧版 `.xls` 条件格式的工作表名称列表。
+pub(crate) fn degraded_sheets(wb: &Workbook) -> Vec<String> {
     if wb
         .sheets
         .iter()
         .all(|s| s.cf.blocks.is_empty() && !s.cf.unknown_ext && !s.cf.dxf_unsupported)
     {
-        return true;
+        return Vec::new();
     }
     let sheet_names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
     let mut names = NameSpace::default();
@@ -1445,7 +1556,8 @@ pub(crate) fn can_write(wb: &Workbook) -> bool {
     let mut dummy_palette = |_rgb: [u8; 3]| -> u8 { 8 };
     let mut dummy_emit = |_tag: u16, _body: &[u8]| {};
 
-    wb.sheets.iter().enumerate().all(|(cur_sheet, sheet)| {
+    let mut degraded = Vec::new();
+    for (cur_sheet, sheet) in wb.sheets.iter().enumerate() {
         let mut compiler = Compiler {
             sheets: &sheet_names,
             cur_sheet,
@@ -1454,8 +1566,17 @@ pub(crate) fn can_write(wb: &Workbook) -> bool {
             books: &[],
             extra: Vec::new(),
         };
-        encode_sheet_cf(sheet, &mut compiler, &mut dummy_palette, &mut dummy_emit).is_ok()
-    })
+        if encode_sheet_cf(sheet, &mut compiler, &mut dummy_palette, &mut dummy_emit).is_err() {
+            degraded.push(sheet.name.clone());
+        }
+    }
+    degraded
+}
+
+/// 判断整本工作簿的所有条件格式能否由原生 BIFF8 写入器无损保存。
+#[allow(dead_code)]
+pub(crate) fn can_write(wb: &Workbook) -> bool {
+    degraded_sheets(wb).is_empty()
 }
 
 #[cfg(test)]
@@ -2190,5 +2311,243 @@ mod tests {
         let (decoded, ok) = decode_sheet_cf(&stream, &crate::xls_style::DEFAULT_PALETTE, &ctx);
         assert!(ok);
         assert_eq!(decoded, sh.cf);
+    }
+
+    #[test]
+    fn condfmt_ccf_never_exceeds_three_and_chunks_four_and_seven_rules() {
+        let make_block_sheet = |count: usize| -> Sheet {
+            let mut sh = Sheet::new("MultiRule");
+            let colors = [
+                [255, 0, 0],
+                [0, 176, 80],
+                [0, 112, 192],
+                [255, 192, 0],
+                [112, 48, 160],
+                [237, 125, 49],
+                [68, 84, 106],
+            ];
+            let mut rules = Vec::with_capacity(count);
+            for i in 0..count {
+                let dxf = sh.cf.dxfs.len();
+                sh.cf.dxfs.push(Dxf {
+                    bold: i % 2 == 0,
+                    fill: Some(colors[i % colors.len()]),
+                    ..Default::default()
+                });
+                rules.push(CfRule {
+                    kind: CfKind::CellIs {
+                        op: CfOp::Greater,
+                        a: ((i + 1) * 10).to_string(),
+                        b: String::new(),
+                        dxf,
+                    },
+                    stop: i % 2 == 1,
+                    priority: (i + 1) as u32,
+                });
+            }
+            sh.cf.blocks.push(CfBlock {
+                ranges: vec![(0, 0, 9, 0)],
+                rules,
+                pivot: false,
+            });
+            sh
+        };
+
+        // 3 rules -> single CONDFMT(ccf=3), nid=1
+        let sh3 = make_block_sheet(3);
+        let mut wb3 = Workbook::new_blank();
+        wb3.sheets[0] = sh3.clone();
+        assert!(can_write(&wb3));
+        let (dec3, recs3) = roundtrip_sheet(&sh3, &[]);
+        let ccfs3: Vec<(usize, u16)> = recs3
+            .iter()
+            .filter(|(t, _)| *t == CONDFMT)
+            .map(|(_, b)| {
+                let p = parse_condfmt(b).unwrap();
+                (p.ccf, p.nid)
+            })
+            .collect();
+        assert_eq!(ccfs3, vec![(3, 1)]);
+        assert_eq!(dec3, sh3.cf);
+
+        // 4 rules -> two CONDFMT records: (ccf=3, nid=1) and (ccf=1, nid=2); NEVER ccf > 3
+        let sh4 = make_block_sheet(4);
+        let mut wb4 = Workbook::new_blank();
+        wb4.sheets[0] = sh4.clone();
+        assert!(can_write(&wb4));
+        let (dec4, recs4) = roundtrip_sheet(&sh4, &[]);
+        let ccfs4: Vec<(usize, u16)> = recs4
+            .iter()
+            .filter(|(t, _)| *t == CONDFMT)
+            .map(|(_, b)| {
+                let p = parse_condfmt(b).unwrap();
+                assert!(
+                    (1..=3).contains(&p.ccf),
+                    "MS-XLS §2.4.58 violation: emitted ccf={}",
+                    p.ccf
+                );
+                (p.ccf, p.nid)
+            })
+            .collect();
+        assert_eq!(ccfs4, vec![(3, 1), (1, 2)]);
+        // Verify CFEx records reference exact (nid, icf) pairs: (1,0), (1,1), (1,2), (2,0)
+        let cfex_pairs: Vec<(u16, u16, u16, bool)> = recs4
+            .iter()
+            .filter(|(t, _)| *t == CFEX)
+            .map(|(_, b)| {
+                let e = parse_cfex_non_cf12(b, &crate::xls_style::DEFAULT_PALETTE).unwrap();
+                (e.nid, e.icf, e.priority, e.stop)
+            })
+            .collect();
+        assert_eq!(
+            cfex_pairs,
+            vec![
+                (1, 0, 1, false),
+                (1, 1, 2, true),
+                (1, 2, 3, false),
+                (2, 0, 4, true),
+            ]
+        );
+        // Decoded sheet carries all 4 rules on A1:A10 with exact priorities, stops, thresholds & RGBs
+        assert_eq!(dec4.blocks.len(), 2);
+        assert_eq!(dec4.blocks[0].ranges, vec![(0, 0, 9, 0)]);
+        assert_eq!(dec4.blocks[1].ranges, vec![(0, 0, 9, 0)]);
+        let flat_rules: Vec<&CfRule> = dec4.blocks.iter().flat_map(|b| b.rules.iter()).collect();
+        assert_eq!(flat_rules.len(), 4);
+        for (i, r) in flat_rules.iter().enumerate() {
+            assert_eq!(r.priority, (i + 1) as u32);
+            assert_eq!(r.stop, i % 2 == 1);
+            match &r.kind {
+                CfKind::CellIs { op, a, dxf, .. } => {
+                    assert_eq!(*op, CfOp::Greater);
+                    assert_eq!(a, &((i + 1) * 10).to_string());
+                    assert_eq!(dec4.dxfs[*dxf], sh4.cf.dxfs[i]);
+                }
+                other => panic!("expected CellIs, got {other:?}"),
+            }
+        }
+
+        // 7 rules -> three CONDFMT records: ccf = [3, 3, 1]
+        let sh7 = make_block_sheet(7);
+        let (dec7, recs7) = roundtrip_sheet(&sh7, &[]);
+        let ccfs7: Vec<(usize, u16)> = recs7
+            .iter()
+            .filter(|(t, _)| *t == CONDFMT)
+            .map(|(_, b)| {
+                let p = parse_condfmt(b).unwrap();
+                assert!((1..=3).contains(&p.ccf));
+                (p.ccf, p.nid)
+            })
+            .collect();
+        assert_eq!(ccfs7, vec![(3, 1), (3, 2), (1, 3)]);
+        let total7: usize = dec7.blocks.iter().map(|b| b.rules.len()).sum();
+        assert_eq!(total7, 7);
+    }
+
+    #[test]
+    fn encode_sheet_cf_supported_skips_only_unsupported_blocks_and_rules() {
+        let mut sh = Sheet::new("Mixed");
+        sh.cf.unknown_ext = true;
+        sh.cf.dxfs.push(Dxf {
+            bold: true,
+            fill: Some([255, 235, 156]),
+            ..Default::default()
+        });
+        sh.cf.dxfs.push(Dxf {
+            color: Some([156, 0, 6]),
+            ..Default::default()
+        });
+        // Block 0: 1 unsupported DataBar rule + 1 valid classic CellIs rule on same range
+        sh.cf.blocks.push(CfBlock {
+            ranges: vec![(0, 0, 5, 0)],
+            rules: vec![
+                CfRule {
+                    kind: CfKind::bar_default([99, 142, 198], Cfvo::min(), Cfvo::max()),
+                    stop: false,
+                    priority: 1,
+                },
+                CfRule {
+                    kind: CfKind::CellIs {
+                        op: CfOp::Greater,
+                        a: "50".into(),
+                        b: String::new(),
+                        dxf: 0,
+                    },
+                    stop: true,
+                    priority: 2,
+                },
+            ],
+            pivot: false,
+        });
+        // Block 1: pure unsupported ColorScale block -> skipped completely
+        sh.cf.blocks.push(CfBlock {
+            ranges: vec![(0, 1, 5, 1)],
+            rules: vec![CfRule {
+                kind: CfKind::Scale {
+                    points: vec![
+                        (Cfvo::min(), [248, 105, 107]),
+                        (Cfvo::max(), [99, 190, 123]),
+                    ],
+                },
+                stop: false,
+                priority: 3,
+            }],
+            pivot: false,
+        });
+        // Block 2: valid classic Expr block -> preserved with contiguous nid=2
+        sh.cf.blocks.push(CfBlock {
+            ranges: vec![(0, 2, 5, 2)],
+            rules: vec![CfRule {
+                kind: CfKind::Expr {
+                    formula: "C1>0".into(),
+                    dxf: 1,
+                },
+                stop: false,
+                priority: 4,
+            }],
+            pivot: false,
+        });
+
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0] = sh.clone();
+        assert!(!can_write(&wb));
+        assert_eq!(degraded_sheets(&wb), vec!["Mixed".to_string()]);
+
+        let palette = crate::xls_style::DEFAULT_PALETTE;
+        let mut alloc = |rgb: [u8; 3]| -> u8 {
+            (8..64).find(|&i| palette[i] == rgb).unwrap_or(10) as u8
+        };
+        let sheet_names = vec![sh.name.clone()];
+        let mut externs = Externs::default();
+        let mut ns = NameSpace::default();
+        let mut compiler = Compiler {
+            sheets: &sheet_names,
+            cur_sheet: 0,
+            externs: &mut externs,
+            names: &mut ns,
+            books: &[],
+            extra: Vec::new(),
+        };
+        let mut stream = Vec::new();
+        encode_sheet_cf_supported(&sh, &mut compiler, &mut alloc, &mut |tag, body| {
+            stream.extend_from_slice(&tag.to_le_bytes());
+            stream.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            stream.extend_from_slice(body);
+        })
+        .unwrap();
+
+        let mut ctx = DecodeContext::default();
+        ctx.sheets = sheet_names;
+        let (decoded, ok) = decode_sheet_cf(&stream, &palette, &ctx);
+        assert!(ok, "emitted subset must be 100% spec-valid and modeled");
+        assert_eq!(decoded.blocks.len(), 2);
+        assert_eq!(decoded.blocks[0].ranges, vec![(0, 0, 5, 0)]);
+        assert_eq!(decoded.blocks[0].rules.len(), 1);
+        assert_eq!(decoded.blocks[0].rules[0].priority, 2);
+        assert!(decoded.blocks[0].rules[0].stop);
+        assert_eq!(decoded.blocks[1].ranges, vec![(0, 2, 5, 2)]);
+        assert_eq!(decoded.blocks[1].rules.len(), 1);
+        assert_eq!(decoded.blocks[1].rules[0].priority, 4);
+        assert!(!decoded.blocks[1].rules[0].stop);
     }
 }

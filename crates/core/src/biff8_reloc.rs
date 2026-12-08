@@ -1231,10 +1231,11 @@ fn build_extsst_body(new_sst_offset: usize, starts: &[(usize, usize)]) -> Result
     Ok(body)
 }
 
-/// Locate top-level `INDEX`, `DefColWidth`, and all `DBCELL` offsets inside a rewritten worksheet.
+/// Locate top-level `INDEX` `(rec_rel, body_len, rw_mic, rw_mac)`, `DefColWidth`, and all `DBCELL`
+/// offsets inside a rewritten worksheet.
 fn inspect_rewritten_sheet(
     bytes: &[u8],
-) -> Result<(Option<(usize, usize)>, Option<usize>, Vec<usize>)> {
+) -> Result<(Option<(usize, usize, u32, u32)>, Option<usize>, Vec<usize>)> {
     let mut p = 0usize;
     let (_, bof_tag, bof_body) = next_record(bytes, &mut p)?;
     ensure!(
@@ -1245,7 +1246,7 @@ fn inspect_rewritten_sheet(
         "重写后的工作表 BOF 无效"
     );
     let mut nested = 0usize;
-    let mut index_pos: Option<(usize, usize)> = None;
+    let mut index_pos: Option<(usize, usize, u32, u32)> = None;
     let mut defcol_rel: Option<usize> = None;
     let mut dbcell_rels = Vec::new();
     let mut saw_eof = false;
@@ -1274,7 +1275,11 @@ fn inspect_rewritten_sheet(
                     index_pos.is_none() && body_range.len() >= 16 && body_range.len() % 4 == 0,
                     "重写后的工作表 INDEX 记录无效"
                 );
-                index_pos = Some((rec_start, body_range.len()));
+                let idx_body = &bytes[body_range.clone()];
+                let rw_mic = dword(idx_body, 4)?;
+                let rw_mac = dword(idx_body, 8)?;
+                ensure!(rw_mac >= rw_mic, "重写后的工作表 INDEX 行界无效 ({rw_mic}..{rw_mac})");
+                index_pos = Some((rec_start, body_range.len(), rw_mic, rw_mac));
             }
             DEF_COL_WIDTH => {
                 ensure!(defcol_rel.is_none(), "重写后的工作表含重复 DefColWidth");
@@ -1406,7 +1411,17 @@ impl WorkbookLayout {
                     let (index_pos, defcol_rel, dbcell_rels) = inspect_rewritten_sheet(new_bytes)?;
                     out.extend_from_slice(new_bytes);
                     match (info.index.as_ref(), index_pos) {
-                        (Some(orig_idx), Some((idx_rel, idx_body_len))) => {
+                        (Some(orig_idx), Some((idx_rel, idx_body_len, rw_mic, rw_mac))) => {
+                            let expected_blocks = if rw_mac > rw_mic {
+                                (rw_mac - rw_mic).div_ceil(32) as usize
+                            } else {
+                                0
+                            };
+                            ensure!(
+                                dbcell_rels.len() == expected_blocks,
+                                "重写后的工作表 DBCELL 数量 ({}) 与 INDEX 行区间 {rw_mic}..{rw_mac} 块数 ({expected_blocks}) 不匹配",
+                                dbcell_rels.len()
+                            );
                             let expected_body_len = 16 + dbcell_rels.len() * 4;
                             ensure!(
                                 idx_body_len == expected_body_len,

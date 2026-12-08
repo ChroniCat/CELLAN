@@ -978,12 +978,11 @@ fn sheet_stream(
     sst: &XlsSst<'_>,
     note_drawings: &notes::NoteDrawings,
     calc_manual: bool,
-    cf_writable: bool,
-    tables_writable: bool,
     next_table_id: &mut u32,
+    seen_table_names: &mut std::collections::HashSet<String>,
 ) -> Result<Vec<u8>> {
     let mut cf_tail = Vec::new();
-    if cf_writable && !sheet.cf.blocks.is_empty() {
+    if !sheet.cf.blocks.is_empty() {
         let mut compiler = crate::xls_formula::Compiler {
             sheets: all_sheets,
             cur_sheet: sheet_index,
@@ -993,12 +992,17 @@ fn sheet_stream(
             extra: Vec::new(),
         };
         let mut palette_idx = |rgb: [u8; 3]| tables.palette.index(rgb);
-        crate::xls_cf::encode_sheet_cf(sheet, &mut compiler, &mut palette_idx, &mut |id, body| {
-            rec(&mut cf_tail, id, body);
-        })?;
+        crate::xls_cf::encode_sheet_cf_supported(
+            sheet,
+            &mut compiler,
+            &mut palette_idx,
+            &mut |id, body| {
+                rec(&mut cf_tail, id, body);
+            },
+        )?;
     }
-    let table_tail = if tables_writable && !sheet.tables.is_empty() {
-        crate::xls_table::encode_sheet_tables(sheet, next_table_id)?
+    let table_tail = if !sheet.tables.is_empty() {
+        crate::xls_table::encode_sheet_tables_supported(sheet, next_table_id, seen_table_names)?
     } else {
         Vec::new()
     };
@@ -1605,14 +1609,33 @@ pub(crate) fn lossy_features(wb: &Workbook) -> Vec<String> {
     if wb.sheets.iter().any(|s|s.hyperlinks.iter().any(|(&(r,c),h)|crate::xls_hyperlink::encode(r,c,h).is_none())) {
         warns.push("部分超链接及其提示文本无法写入旧版 .xls".into());
     }
-    if !crate::xls_cf::can_write(wb) {
-        warns.push("部分条件格式规则（色阶/数据条/图标集等）在旧版 .xls 中无法完整保存".into());
+    let cf_degraded = crate::xls_cf::degraded_sheets(wb);
+    if !cf_degraded.is_empty() {
+        warns.push(format!(
+            "部分条件格式规则（色阶/数据条/图标集等，涉及工作表：{}）在旧版 .xls 中无法完整保存，其余经典条件格式仍会保留",
+            cf_degraded.join("、")
+        ));
     }
     if !crate::xls_validation::can_write(wb) {
         warns.push("部分数据验证规则无法由原生 .xls 写入器完整保存".into());
     }
-    if !crate::xls_table::can_write(wb) {
-        warns.push("部分超级表（含计算列、结构化引用、表筛选或超限区域）无法完整写入旧版 .xls".into());
+    let table_degraded = crate::xls_table::degraded_info(wb);
+    if !table_degraded.is_empty() {
+        let mut details = Vec::new();
+        if !table_degraded.objects.is_empty() {
+            details.push(format!("涉及对象：{}", table_degraded.objects.join("、")));
+        }
+        if table_degraded.has_structured_refs {
+            details.push("含结构化引用公式".into());
+        }
+        let suffix = if details.is_empty() {
+            String::new()
+        } else {
+            format!("（{}）", details.join("；"))
+        };
+        warns.push(format!(
+            "部分超级表（含计算列、结构化引用、表筛选或超限区域）无法完整写入旧版 .xls{suffix}，其余受支持超级表仍会保留"
+        ));
     }
     if has_sparks {
         warns.push("迷你图（Sparklines）在旧版 .xls 中不支持，将被丢弃".into());
@@ -1808,9 +1831,8 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
 
     let note_drawings = notes::NoteDrawings::new(wb)?;
     let sst = XlsSst::from_workbook(wb, &mut tables)?;
-    let cf_writable = crate::xls_cf::can_write(wb);
-    let tables_writable = crate::xls_table::can_write(wb);
     let mut next_table_id = 1u32;
+    let mut seen_table_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     let parallel_indices: Vec<usize> = wb
         .sheets
         .iter()
@@ -1933,9 +1955,8 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
                 &sst,
                 &note_drawings,
                 wb.calc_manual,
-                cf_writable,
-                tables_writable,
                 &mut next_table_id,
+                &mut seen_table_names,
             )
             .with_context(|| {
                 format!(
@@ -1962,9 +1983,8 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
                 &sst,
                 &note_drawings,
                 wb.calc_manual,
-                cf_writable,
-                tables_writable,
                 &mut next_table_id,
+                &mut seen_table_names,
             )
             .with_context(|| {
                 format!(
@@ -2546,6 +2566,220 @@ mod tests {
             },
         ));
         assert!(lossy_features(&wb).iter().any(|w| w.contains("数据透视表")));
+    }
+
+    #[test]
+    fn multisheet_partial_cf_and_table_write_preserves_supported_objects_and_warns() {
+        use crate::cf::{CfBlock, CfKind, CfOp, CfRule, Cfvo, Dxf};
+        use crate::model::Cell;
+        use crate::sort_filter::{CmpOp, Criterion, Filter};
+        use crate::table::Table;
+        use std::collections::BTreeMap;
+
+        let mut wb = Workbook::new_blank();
+
+        // Sheet A: 4-rule classic CF (chunked to ccf=3 + ccf=1) + ordinary Table with totals row
+        wb.sheets[0].name = "经典汇总".into();
+        {
+            let sa = &mut wb.sheets[0];
+            for (c, hdr) in ["编号", "品名", "金额"].iter().enumerate() {
+                sa.set(0, c as u32, Cell { value: Value::Text((*hdr).into()), formula: None });
+            }
+            for r in 1..=2u32 {
+                sa.set(r, 0, Cell { value: Value::Text(format!("A0{r}").into()), formula: None });
+                sa.set(r, 1, Cell { value: Value::Text("商品".into()), formula: None });
+                sa.set(r, 2, Cell { value: Value::Number((r * 15) as f64), formula: None });
+            }
+            sa.set(3, 0, Cell { value: Value::Text("合计".into()), formula: None });
+            sa.set(3, 2, Cell { value: Value::Number(45.0), formula: Some("=SUBTOTAL(109,C2:C3)".into()) });
+
+            let colors = [[255, 0, 0], [0, 176, 80], [0, 112, 192], [255, 192, 0]];
+            let mut rules = Vec::new();
+            for (i, rgb) in colors.iter().enumerate() {
+                let dxf = sa.cf.dxfs.len();
+                sa.cf.dxfs.push(Dxf {
+                    bold: i % 2 == 0,
+                    fill: Some(*rgb),
+                    ..Default::default()
+                });
+                rules.push(CfRule {
+                    kind: CfKind::CellIs {
+                        op: CfOp::Greater,
+                        a: ((i + 1) * 10).to_string(),
+                        b: String::new(),
+                        dxf,
+                    },
+                    stop: i % 2 == 1,
+                    priority: (i + 1) as u32,
+                });
+            }
+            sa.cf.blocks.push(CfBlock {
+                ranges: vec![(1, 2, 2, 2)],
+                rules,
+                pivot: false,
+            });
+            sa.tables.push(Table {
+                name: "ValidTableA".into(),
+                display: "ValidTableA".into(),
+                range: (0, 0, 3, 2),
+                columns: vec!["编号".into(), "品名".into(), "金额".into()],
+                column_ids: vec![1, 2, 3],
+                header_row: true,
+                totals_row: true,
+                style_name: "TableStyleMedium2".into(),
+                totals_fns: vec!["none".into(), "none".into(), "sum".into()],
+                calculated_columns: BTreeMap::new(),
+                filter: None,
+            });
+        }
+
+        // Sheet B: unsupported DataBar CF + classic CF + unsupported CalcCol/Filtered tables + valid Table
+        let mut sb = Sheet::new("扩展对象");
+        for (c, hdr) in ["键", "值"].iter().enumerate() {
+            sb.set(0, c as u32, Cell { value: Value::Text((*hdr).into()), formula: None });
+            sb.set(0, (c + 4) as u32, Cell { value: Value::Text((*hdr).into()), formula: None });
+            sb.set(0, (c + 8) as u32, Cell { value: Value::Text((*hdr).into()), formula: None });
+        }
+        sb.set(1, 0, Cell { value: Value::Text("K1".into()), formula: None });
+        sb.set(1, 1, Cell { value: Value::Number(100.0), formula: None });
+        sb.set(1, 4, Cell { value: Value::Text("F1".into()), formula: None });
+        sb.set(1, 5, Cell { value: Value::Number(200.0), formula: None });
+        sb.set(1, 8, Cell { value: Value::Text("V1".into()), formula: None });
+        sb.set(1, 9, Cell { value: Value::Number(300.0), formula: None });
+
+        let dxf_b = sb.cf.dxfs.len();
+        sb.cf.dxfs.push(Dxf { italic: true, fill: Some([198, 239, 206]), ..Default::default() });
+        sb.cf.blocks.push(CfBlock {
+            ranges: vec![(1, 1, 1, 1)],
+            rules: vec![CfRule {
+                kind: CfKind::bar_default([99, 142, 198], Cfvo::min(), Cfvo::max()),
+                stop: false,
+                priority: 1,
+            }],
+            pivot: false,
+        });
+        sb.cf.blocks.push(CfBlock {
+            ranges: vec![(1, 9, 1, 9)],
+            rules: vec![CfRule {
+                kind: CfKind::CellIs {
+                    op: CfOp::GreaterEq,
+                    a: "100".into(),
+                    b: String::new(),
+                    dxf: dxf_b,
+                },
+                stop: false,
+                priority: 2,
+            }],
+            pivot: false,
+        });
+
+        let mut calc_cols = BTreeMap::new();
+        calc_cols.insert("值".into(), "=A2*2".into());
+        sb.tables.push(Table {
+            name: "CalcTableB".into(),
+            display: "CalcTableB".into(),
+            range: (0, 0, 1, 1),
+            columns: vec!["键".into(), "值".into()],
+            column_ids: vec![1, 2],
+            header_row: true,
+            totals_row: false,
+            style_name: "TableStyleMedium2".into(),
+            totals_fns: Vec::new(),
+            calculated_columns: calc_cols,
+            filter: None,
+        });
+        let mut active_flt = Filter::new(0, 4, 1, 5);
+        active_flt.criteria.insert(5, Criterion::new(CmpOp::Gt, "50"));
+        sb.tables.push(Table {
+            name: "FilterTableB".into(),
+            display: "FilterTableB".into(),
+            range: (0, 4, 1, 5),
+            columns: vec!["键".into(), "值".into()],
+            column_ids: vec![1, 2],
+            header_row: true,
+            totals_row: false,
+            style_name: "TableStyleMedium2".into(),
+            totals_fns: Vec::new(),
+            calculated_columns: BTreeMap::new(),
+            filter: Some(Box::new(active_flt)),
+        });
+        sb.tables.push(Table {
+            name: "ValidTableB".into(),
+            display: "ValidTableB".into(),
+            range: (0, 8, 1, 9),
+            columns: vec!["键".into(), "值".into()],
+            column_ids: vec![1, 2],
+            header_row: true,
+            totals_row: false,
+            style_name: "TableStyleMedium9".into(),
+            totals_fns: Vec::new(),
+            calculated_columns: BTreeMap::new(),
+            filter: None,
+        });
+        wb.sheets.push(sb);
+
+        // 1. lossy_features preserves expected substrings AND reports exact degraded sheet/table details
+        let warns = lossy_features(&wb);
+        let cf_warn = warns
+            .iter()
+            .find(|w| w.contains("部分条件格式规则"))
+            .expect("must report CF warning");
+        assert!(cf_warn.contains("扩展对象"), "CF warning must name Sheet B: {cf_warn}");
+        assert!(!cf_warn.contains("经典汇总"), "CF warning must not blame Sheet A: {cf_warn}");
+
+        let tbl_warn = warns
+            .iter()
+            .find(|w| w.contains("部分超级表"))
+            .expect("must report Table warning");
+        assert!(tbl_warn.contains("扩展对象!CalcTableB"), "Table warning must name CalcTableB: {tbl_warn}");
+        assert!(tbl_warn.contains("扩展对象!FilterTableB"), "Table warning must name FilterTableB: {tbl_warn}");
+        assert!(!tbl_warn.contains("ValidTableA"), "Table warning must not blame ValidTableA: {tbl_warn}");
+        assert!(!tbl_warn.contains("ValidTableB"), "Table warning must not blame ValidTableB: {tbl_warn}");
+
+        // 2. Write .xls and verify every emitted CONDFMT record strictly enforces 1 <= ccf <= 3
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("multisheet_partial.xls");
+        write(&out, &wb).expect("xls_write::write must succeed with partial CF/Table support");
+
+        let stream = crate::cfb::read_workbook_stream_file(&out).unwrap();
+        let mut condfmt_ccfs = Vec::new();
+        let mut p = 0usize;
+        while p + 4 <= stream.len() {
+            let tag = u16::from_le_bytes([stream[p], stream[p + 1]]);
+            let len = u16::from_le_bytes([stream[p + 2], stream[p + 3]]) as usize;
+            if p + 4 + len > stream.len() {
+                break;
+            }
+            if tag == crate::xls_cf::CONDFMT && len >= 2 {
+                let ccf = u16::from_le_bytes([stream[p + 4], stream[p + 5]]);
+                assert!((1..=3).contains(&ccf), "emitted CONDFMT violated ccf 1..=3: {ccf}");
+                condfmt_ccfs.push(ccf);
+            }
+            p += 4 + len;
+        }
+        // Sheet A: 4 rules -> [3, 1]; Sheet B: 1 surviving classic rule -> [1]
+        assert_eq!(condfmt_ccfs, vec![3, 1, 1]);
+
+        // 3. Reload via xlsx::load_diag: Sheet A's 4 CF rules & ValidTableA + Sheet B's classic CF & ValidTableB survive!
+        let (re, diag) = crate::xlsx::load_diag(&out).unwrap();
+        assert!(!diag.has_fatal(), "reopened .xls must not be fatal: {:?}", diag.problems);
+        assert_eq!(re.sheets.len(), 2);
+
+        let re_a = &re.sheets[0];
+        let a_rules: usize = re_a.cf.blocks.iter().map(|b| b.rules.len()).sum();
+        assert_eq!(a_rules, 4, "Sheet A's 4 classic CF rules must survive despite Sheet B's DataBar");
+        assert_eq!(re_a.tables.len(), 1);
+        assert_eq!(re_a.tables[0].name, "ValidTableA");
+        assert_eq!(re_a.tables[0].range, (0, 0, 3, 2));
+        assert!(re_a.tables[0].totals_row);
+
+        let re_b = &re.sheets[1];
+        let b_rules: usize = re_b.cf.blocks.iter().map(|b| b.rules.len()).sum();
+        assert_eq!(b_rules, 1, "Sheet B's classic CF block must survive while DataBar is skipped");
+        assert_eq!(re_b.tables.len(), 1, "Sheet B's ValidTableB must survive while Calc/Filter tables are skipped");
+        assert_eq!(re_b.tables[0].name, "ValidTableB");
+        assert_eq!(re_b.tables[0].range, (0, 8, 1, 9));
+        assert_eq!(re_b.tables[0].style_name, "TableStyleMedium9");
     }
 
 }

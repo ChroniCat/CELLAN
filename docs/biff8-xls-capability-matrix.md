@@ -48,6 +48,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\biff8_m4_gate.
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\biff8_m4_gate.ps1 `
   -Mode Full `
+  -RequireCleanTree `
   -TargetDir D:\cellan-target-xls-m1 `
   -TempDir D:\cellan-tmp\xls-m1 `
   -LedgerJsonOut D:\cellan-tmp\xls-m1\m4_ledger.json `
@@ -58,7 +59,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\biff8_m4_gate.
 1. `biff8_m4_release_matrix::m4_live_wps_and_excel_release_matrix`（纯 CELLAN，禁用 Office COM）；
 2. `biff8_m4_release_matrix::m4_live_office_com_assisted_boundary`（独立进程启用 Office COM 辅助边界对照）。
 
-两者均通过环境变量 `CELLAN_M4_LEDGER_OUT` 输出结构化 JSON 台账（`schema_version: 1`, `rows: [...]`），由 `scripts/biff8_m4_gate.ps1` 按 `id` 合并汇总打印，并写出 `-LedgerJsonOut` 与 `-ReportMdOut`。
+两者均通过环境变量 `CELLAN_M4_LEDGER_OUT` 输出结构化 JSON 台账（`schema_version: 1`, `rows: [...]`），由 `scripts/biff8_m4_gate.ps1` 按 `id` 合并汇总、校验 15 项预期场景 ID 完整性（缺失任一 ID 即判定门禁失败）、记录 `git_dirty` 工作区干净状态（正式签发时传入 `-RequireCleanTree` 强制拒绝脏树），并写出 `-LedgerJsonOut` 与 `-ReportMdOut`。
 
 ---
 
@@ -122,4 +123,5 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\biff8_m4_gate.
    - 真实 BIFF8（`D0 CF 11 E0`）与改后缀 `.xlsx`（`PK\x03\x04`）绝不被伪 `.xls` 分支劫持；损坏 CFB、随机二进制、PDF/PNG/JSON、普通文本及非表格 XML 一律拒绝导入。
 8. **原生写出器的 BIFF8 格式固有限制**：
    - `.xls` 物理上限 65,536 行 × 256 列、最多 255 张工作表；
-   - 不支持线程批注、动态数组 `#` / `@` 隐式交集、页面水印、奇偶/首页不同页眉页脚、CELLAN 审计链、现代加密密码或结构化引用公式的表格计算列——上述特性会通过 `xls_write::lossy_features` / `compatibility_warnings` 显式提示，并引导另存为 `.xlsx`。
+   - 不支持线程批注、动态数组 `#` / `@` 隐式交集、页面水印、奇偶/首页不同页眉页脚、CELLAN 审计链、现代加密密码或结构化引用公式的表格计算列——上述特性会通过 `xls_write::lossy_features` / `compatibility_warnings` 显式提示受影响工作表与对象，且逐块/逐表写出其余受支持的经典条件格式（含超过 3 条规则按 MS-XLS §2.4.58 自动拆分为 `ccf <= 3` 的多条 `CONDFMT`）与普通超级表；
+   - **BIFF8 `ROW.fDyZero` 单比特隐藏语义（活动 AutoFilter 与手动隐藏行叠加边界）**：BIFF8 二进制 `ROW` 记录仅提供单一隐藏标志位 `fDyZero`（`grbit & 0x0020`），不像 OOXML 那样区分「手工隐藏」与「筛选隐藏」两个独立位；因此当同一活动自动筛选区域内既有活动筛选条件又存在手工隐藏行时，写出并重读 `.xls` 后，落在活动筛选数据区内的被隐藏行会按活动筛选条件重新归类（清除筛选后可能一并恢复可见，或无法与筛选隐藏精确区分）。如需在活动筛选区严格区分手工隐藏与筛选隐藏，建议保存为 `.xlsx`。

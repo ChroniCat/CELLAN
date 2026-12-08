@@ -1202,20 +1202,32 @@ fn rewrite_worksheet_inner(
         });
     }
 
-    // 7. Serialize the cell table into 32-row blocks (ROW+ / cell records / DBCELL) when indexed,
+    // 7. Serialize the cell table into `rwMic`-anchored 32-row blocks (MS-XLS §2.4.144 / Excel 16.0 /
+    //    WPS 12.0: `block_idx(rw) = (rw - rwMic) / 32`, total slots = `(rwMac - rwMic).div_ceil(32)`,
+    //    emitting an empty 4-byte `DBCELL` (`dbRtrw=0`) for empty intermediate blocks) when indexed,
     //    or flat ROW* + cell records when the original file had neither INDEX nor DBCELL.
     let mut cell_table_bytes = Vec::new();
     let mut dbcell_count = 0usize;
 
-    if emit_blocks {
-        let mut idx = 0usize;
-        while idx < built_rows.len() {
-            let bucket = built_rows[idx].rw / 32;
-            let mut end_idx = idx + 1;
-            while end_idx < built_rows.len() && built_rows[end_idx].rw / 32 == bucket {
-                end_idx += 1;
+    if emit_blocks && !built_rows.is_empty() {
+        let first_rw = built_rows[0].rw;
+        let last_rw = built_rows[built_rows.len() - 1].rw;
+        let num_blocks = usize::from(last_rw - first_rw) / 32 + 1;
+        let mut cursor = 0usize;
+        for blk in 0..num_blocks {
+            let start_idx = cursor;
+            while cursor < built_rows.len()
+                && usize::from(built_rows[cursor].rw - first_rw) / 32 == blk
+            {
+                cursor += 1;
             }
-            let block = &built_rows[idx..end_idx];
+            if start_idx == cursor {
+                // Empty intermediate 32-row block: emit 4-byte empty DBCELL (`dbRtrw = 0, rgwOff = []`).
+                push_rec(&mut cell_table_bytes, DBCELL, &[0u8; 4])?;
+                dbcell_count += 1;
+                continue;
+            }
+            let block = &built_rows[start_idx..cursor];
             let k = block.len();
             let block_start = cell_table_bytes.len();
 
@@ -1250,9 +1262,9 @@ fn rewrite_worksheet_inner(
             }
             push_rec(&mut cell_table_bytes, DBCELL, &db_body)?;
             dbcell_count += 1;
-            idx = end_idx;
         }
-    } else {
+        debug_assert_eq!(cursor, built_rows.len());
+    } else if !emit_blocks {
         for row in &built_rows {
             if row.emit_row_rec {
                 push_rec(&mut cell_table_bytes, ROW, &row.body)?;
@@ -1431,14 +1443,30 @@ mod tests {
             .map(|(off, _, b)| (*off, b.as_slice()))
             .collect();
 
-        // Check INDEX record sizing if present.
+        // Check INDEX record sizing and rwMic/rwMac block-count compliance if present.
+        let mut index_rw_mic: Option<u16> = None;
         if let Some((_, _, idx_body)) = recs.iter().find(|(_, id, _)| *id == INDEX) {
+            let rw_mic = u32::from_le_bytes(idx_body[4..8].try_into().unwrap());
+            let rw_mac = u32::from_le_bytes(idx_body[8..12].try_into().unwrap());
+            let expected_slots = if rw_mac > rw_mic {
+                (rw_mac - rw_mic).div_ceil(32) as usize
+            } else {
+                0
+            };
+            assert_eq!(dbcells.len(), expected_slots, "INDEX rwMic..rwMac block count mismatch");
             assert_eq!(idx_body.len(), 16 + 4 * dbcells.len());
+            if rw_mac > rw_mic {
+                index_rw_mic = Some(rw_mic as u16);
+            }
         }
 
-        // Verify every DBCELL dbRtrw + rgwOff math exactly.
-        for &(dbc_off, dbc_body) in &dbcells {
+        // Verify every DBCELL dbRtrw + rgwOff math (including empty 4-byte intermediate DBCELLs).
+        for (blk_idx, &(dbc_off, dbc_body)) in dbcells.iter().enumerate() {
             let db_rtrw = u32::from_le_bytes(dbc_body[0..4].try_into().unwrap()) as usize;
+            if dbc_body.len() == 4 {
+                assert_eq!(db_rtrw, 0, "empty DBCELL must have dbRtrw == 0");
+                continue;
+            }
             let first_row_off = dbc_off.checked_sub(db_rtrw).expect("valid dbRtrw");
             let block_recs: Vec<&(usize, u16, Vec<u8>)> = recs
                 .iter()
@@ -1455,10 +1483,17 @@ mod tests {
                 .iter()
                 .map(|(_, _, b)| u16::from_le_bytes([b[0], b[1]]))
                 .collect();
-            // Verify strictly ascending and same 32-row bucket.
+            // Verify strictly ascending and anchored to `rwMic` 32-row bucket `blk_idx`.
+            let anchor = index_rw_mic.unwrap_or(row_ids[0]);
+            for &r in &row_ids {
+                assert_eq!(
+                    usize::from(r - anchor) / 32,
+                    blk_idx,
+                    "row {r} (anchor={anchor}) landed in wrong 32-row block {blk_idx}: {row_ids:?}"
+                );
+            }
             for w in row_ids.windows(2) {
                 assert!(w[0] < w[1], "rows not strictly ascending: {row_ids:?}");
-                assert_eq!(w[0] / 32, w[1] / 32, "rows cross 32-row bucket: {row_ids:?}");
             }
             // Compute expected rgwOff from actual byte positions in block.
             let mut row_cell_lens: HashMap<u16, usize> = row_ids.iter().map(|&r| (r, 0)).collect();
@@ -2305,5 +2340,81 @@ mod tests {
         assert_eq!(u32::from_le_bytes(dim.2[4..8].try_into().unwrap()), 71);
         assert_eq!(u16::from_le_bytes([dim.2[8], dim.2[9]]), 0);
         assert_eq!(u16::from_le_bytes([dim.2[10], dim.2[11]]), 4);
+    }
+
+    #[test]
+    fn sparse_a100_on_wps_invoice_ledger_aux_sheet_emits_dense_index_and_empty_dbcells() {
+        use crate::biff8_reloc::{RelocOptions, SheetRewrite, SstAppender, WorkbookLayout};
+        let stream = read_workbook_stream(FIXTURE_INVOICE);
+        let layout = WorkbookLayout::parse(&stream).unwrap();
+        layout.ensure_relocatable().unwrap();
+        let aux_idx = *layout.sheet_by_name.get("辅助参数").expect("辅助参数 sheet");
+        let orig_sheet = &stream[layout.substreams[aux_idx].range.clone()];
+
+        let mut sst = SstAppender::from_stream(&stream, &layout).unwrap();
+        let mut edits = HashMap::new();
+        edits.insert((99, 0), Value::Text("稀疏A100标记".into()));
+        let rebuilt = rewrite_worksheet(orig_sheet, &edits, None, &mut |s| sst.intern(s)).unwrap();
+        assert_valid_biff8_worksheet(&rebuilt.bytes);
+        // rwMic=0, rwMac=100 -> 4 blocks: [0..31], [32..63 empty], [64..95 empty], [96..99]
+        assert_eq!(rebuilt.dbcell_count, 4);
+
+        let recs = parse_top_records(&rebuilt.bytes);
+        let idx = recs.iter().find(|(_, id, _)| *id == INDEX).unwrap();
+        assert_eq!(u32::from_le_bytes(idx.2[4..8].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(idx.2[8..12].try_into().unwrap()), 100);
+        assert_eq!(idx.2.len(), 16 + 4 * 4);
+        let dbcells: Vec<&Vec<u8>> = recs
+            .iter()
+            .filter(|(_, id, _)| *id == DBCELL)
+            .map(|(_, _, b)| b)
+            .collect();
+        assert_eq!(dbcells.len(), 4);
+        assert!(dbcells[0].len() > 4, "block 0 has rows 0..4");
+        assert_eq!(dbcells[1].as_slice(), &[0, 0, 0, 0], "block 1 empty 4-byte DBCELL");
+        assert_eq!(dbcells[2].as_slice(), &[0, 0, 0, 0], "block 2 empty 4-byte DBCELL");
+        assert_eq!(dbcells[3].len(), 6, "block 3 has 1 row (rw=99)");
+
+        sst.adjust_total_refs(rebuilt.sst_ref_delta);
+        let mut rewrites = vec![SheetRewrite::Unchanged; layout.substreams.len()];
+        rewrites[aux_idx] = SheetRewrite::Replaced(rebuilt.bytes);
+        let relocated = layout
+            .relocate(&stream, &sst, &rewrites, RelocOptions::default())
+            .expect("relocate sparse A100 worksheet");
+        let check_layout = WorkbookLayout::parse(&relocated).unwrap();
+        check_layout.ensure_relocatable().unwrap();
+        let aux_info = check_layout.substreams[aux_idx].index.as_ref().unwrap();
+        assert_eq!(aux_info.dbcell_rels.len(), 4);
+    }
+
+    #[test]
+    fn sparse_nonzero_rwmic_a40_and_a100_anchors_blocks_at_rwmic() {
+        // Real Excel 16.0 & WPS 12.0 ground truth: A40 (rw=39) + A100 (rw=99) -> rwMic=39, rwMac=100,
+        // `(100 - 39).div_ceil(32) = 2` blocks (NOT 3!): block 0 covers 39..=70, block 1 covers 71..=102.
+        let mut r39 = default_row_body(39, 270);
+        r39[4..6].copy_from_slice(&1u16.to_le_bytes());
+        let mut c39 = Vec::new();
+        emit_rk(&mut c39, 39, 0, 15, encode_rk(40.0).unwrap());
+        let sheet = build_synthetic_sheet(&[], &[(39, r39, c39)]);
+
+        let mut edits = HashMap::new();
+        edits.insert((99, 0), Value::Number(100.0));
+        let rebuilt = rewrite_worksheet(&sheet, &edits, None, &mut |_| Ok(0)).unwrap();
+        assert_valid_biff8_worksheet(&rebuilt.bytes);
+        assert_eq!(rebuilt.dbcell_count, 2);
+
+        let recs = parse_top_records(&rebuilt.bytes);
+        let idx = recs.iter().find(|(_, id, _)| *id == INDEX).unwrap();
+        assert_eq!(u32::from_le_bytes(idx.2[4..8].try_into().unwrap()), 39);
+        assert_eq!(u32::from_le_bytes(idx.2[8..12].try_into().unwrap()), 100);
+        assert_eq!(idx.2.len(), 16 + 4 * 2);
+        let dbcells: Vec<&Vec<u8>> = recs
+            .iter()
+            .filter(|(_, id, _)| *id == DBCELL)
+            .map(|(_, _, b)| b)
+            .collect();
+        assert_eq!(dbcells.len(), 2);
+        assert_eq!(dbcells[0].len(), 6, "block 0 holds row 39");
+        assert_eq!(dbcells[1].len(), 6, "block 1 holds row 99");
     }
 }

@@ -205,6 +205,9 @@ fn m2_autofilter_native_roundtrip_hidden_rows_and_wps_fixture() {
     assert_eq!(lf.criteria.get(&3), f.criteria.get(&3));
     assert_eq!(lf.top_filters.get(&4), f.top_filters.get(&4));
     assert_eq!(loaded.sheets[0].hidden_rows, expected_hidden);
+    // P2-5 spec note: BIFF8 `ROW.fDyZero` carries only one hidden bit (unlike OOXML's
+    // separate manual vs filter attributes), so rows outside the filter band stay in
+    // `hidden_rows_user` while filtered rows inside the active filter band belong to `hidden_rows`.
     assert!(loaded.sheets[0].hidden_rows_user.contains(&8));
     assert!(
         !loaded.sheets[0].hidden_rows_user.contains(&1),
@@ -273,6 +276,100 @@ fn m2_autofilter_native_roundtrip_hidden_rows_and_wps_fixture() {
     f_dyn.dynamic_filters.insert(0, DynamicFilter::AboveAverage);
     bad_wb.sheets[0].filter = Some(f_dyn);
     assert!(xls_write::compatibility_warnings(&bad_wb).iter().any(|w| w.contains("筛选")));
+}
+
+#[test]
+fn m4_1_p2_4_autofilter_literal_wildcard_star_question_tilde_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m4_1_autofilter_literal_wildcards.xls");
+
+    // Verify `*~**` (literal `*`), `*~?*` (literal `?`), `*~~*` (literal `~`) and `Contains("~*")`
+    // across write -> read -> refilter -> re-save -> reload -> refilter.
+    let mut wb = Workbook::new_blank();
+    let sh = &mut wb.sheets[0];
+    sh.set(0, 0, txt("含星号"));
+    sh.set(0, 1, txt("不含星号"));
+    sh.set(0, 2, txt("含问号"));
+    sh.set(0, 3, txt("含波浪"));
+
+    // Row 1: AB12  (no literal `*` -> MUST be hidden by `*~**`)
+    sh.set(1, 0, txt("AB12"));
+    sh.set(1, 1, txt("AB12"));
+    sh.set(1, 2, txt("AB12"));
+    sh.set(1, 3, txt("AB12"));
+    // Row 2: AB*12 (has literal `*` -> MUST match `*~**`, NOT match Ne `*~**`)
+    sh.set(2, 0, txt("AB*12"));
+    sh.set(2, 1, txt("AB*12"));
+    sh.set(2, 2, txt("AB?12"));
+    sh.set(2, 3, txt("AB~12"));
+    // Row 3: AB*12 with clean col 1 (matches ALL 4 column criteria simultaneously!)
+    sh.set(3, 0, txt("AB*12"));
+    sh.set(3, 1, txt("AB12"));
+    sh.set(3, 2, txt("AB?12"));
+    sh.set(3, 3, txt("AB~12"));
+
+    let mut f = Filter::new(0, 0, 3, 3);
+    // Contains("~*") encodes to BIFF8 Eq `*~**`, and Eq `*~**` / Ne `*~**` / Eq `*~?*` / Eq `*~~*`
+    // must keep escaped wildcards intact on reload.
+    f.criteria.insert(0, Criterion::new(CmpOp::Contains, "~*"));
+    f.criteria.insert(1, Criterion::new(CmpOp::Ne, "*~**"));
+    f.criteria.insert(2, Criterion::new(CmpOp::Eq, "*~?*"));
+    f.criteria.insert(3, Criterion::new(CmpOp::Eq, "*~~*"));
+    sh.filter = Some(f);
+    sh.hidden_rows = sh.filtered_rows(&wb.styles, wb.date_system);
+    assert!(sh.hidden_rows.contains(&1), "row 1 (AB12) must be hidden");
+    assert!(sh.hidden_rows.contains(&2), "row 2 (col 1 AB*12 vs Ne *~**) must be hidden");
+    assert!(!sh.hidden_rows.contains(&3), "row 3 matches all literal wildcard filters");
+
+    assert!(xls_write::compatibility_warnings(&wb).is_empty());
+    xlsx::save_atomic(&path, &wb).expect("save literal wildcard autofilter .xls");
+
+    // Reload #1 -> check decoded criteria AND refilter!
+    let (mut loaded1, diag1) = xlsx::load_diag(&path).expect("load #1");
+    assert!(!diag1.has_fatal(), "{}", diag1.summary());
+    {
+        let lf = loaded1.sheets[0].filter.as_ref().unwrap();
+        assert_eq!(lf.criteria.get(&0), Some(&Criterion::new(CmpOp::Eq, "*~**")));
+        assert_eq!(lf.criteria.get(&1), Some(&Criterion::new(CmpOp::Ne, "*~**")));
+        assert_eq!(lf.criteria.get(&2), Some(&Criterion::new(CmpOp::Eq, "*~?*")));
+        assert_eq!(lf.criteria.get(&3), Some(&Criterion::new(CmpOp::Eq, "*~~*")));
+
+        // Explicitly refilter ONLY col 0 (`*~**`) against `AB12` vs `AB*12`!
+        let mut col0_only = Filter::new(0, 0, 3, 3);
+        col0_only
+            .criteria
+            .insert(0, lf.criteria.get(&0).unwrap().clone());
+        let mut probe_sh = loaded1.sheets[0].clone();
+        probe_sh.filter = Some(col0_only);
+        let hidden_col0 = probe_sh.filtered_rows(&loaded1.styles, loaded1.date_system);
+        assert!(
+            hidden_col0.contains(&1),
+            "`AB12` MUST NOT match decoded `*~**` (would falsely match if `~` were stripped!)"
+        );
+        assert!(!hidden_col0.contains(&2), "`AB*12` MUST match decoded `*~**`");
+        assert!(!hidden_col0.contains(&3), "`AB*12` MUST match decoded `*~**`");
+
+        // Full refilter on loaded1 must match exact hidden set
+        let refiltered = loaded1.sheets[0].filtered_rows(&loaded1.styles, loaded1.date_system);
+        assert!(refiltered.contains(&1));
+        assert!(refiltered.contains(&2));
+        assert!(!refiltered.contains(&3));
+        loaded1.sheets[0].hidden_rows = refiltered;
+    }
+
+    // Save #2 -> reload #2 -> verify byte-faithful roundtrip persists `*~**`, `*~?*`, `*~~*`!
+    xlsx::save_atomic(&path, &loaded1).expect("re-save literal wildcard autofilter .xls");
+    let (loaded2, diag2) = xlsx::load_diag(&path).expect("load #2");
+    assert!(!diag2.has_fatal(), "{}", diag2.summary());
+    let lf2 = loaded2.sheets[0].filter.as_ref().unwrap();
+    assert_eq!(lf2.criteria.get(&0), Some(&Criterion::new(CmpOp::Eq, "*~**")));
+    assert_eq!(lf2.criteria.get(&1), Some(&Criterion::new(CmpOp::Ne, "*~**")));
+    assert_eq!(lf2.criteria.get(&2), Some(&Criterion::new(CmpOp::Eq, "*~?*")));
+    assert_eq!(lf2.criteria.get(&3), Some(&Criterion::new(CmpOp::Eq, "*~~*")));
+    let refiltered2 = loaded2.sheets[0].filtered_rows(&loaded2.styles, loaded2.date_system);
+    assert!(refiltered2.contains(&1));
+    assert!(refiltered2.contains(&2));
+    assert!(!refiltered2.contains(&3));
 }
 
 #[test]

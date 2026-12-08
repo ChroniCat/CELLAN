@@ -4,6 +4,13 @@
 //! - Sheet `AUTOFILTERINFO (0x009D)` (`cEntries: u16` = column count of filter range)
 //! - Sheet `AUTOFILTER (0x009E)` (`iEntry: u16`, `grbit: u16`, `doper1: [u8; 10]`, `doper2: [u8; 10]`, trailing `XLUnicodeStringNoCch` strings)
 //! - Sheet `AUTOFILTER12 (0x087E)` (Excel 2007+ extended AutoFilter: ALWAYS unmodeled)
+//!
+//! Note on row hidden-bit semantics (MS-XLS §2.4.221 `ROW.fDyZero`):
+//! Unlike OOXML (which can distinguish manual `hidden` from AutoFilter-hidden rows),
+//! BIFF8 `ROW` carries only a single hidden bit (`fDyZero`). Within an active AutoFilter
+//! range, overlapping manual-hidden and filter-hidden rows therefore follow standard
+//! Excel/WPS/BIFF8 single-bit semantics (`hidden_rows` inside the filter band,
+//! `hidden_rows_user` outside it).
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -112,32 +119,6 @@ fn pattern_has_wildcard(s: &str) -> bool {
     s.contains('*') || s.contains('?') || s.contains('~')
 }
 
-fn esc_wild(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        if matches!(ch, '~' | '*' | '?') {
-            out.push('~');
-        }
-        out.push(ch);
-    }
-    out
-}
-
-fn unesc_wild(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '~' {
-            if let Some(next) = chars.next() {
-                out.push(next);
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
 fn trailing_unescaped_star(s: &str) -> bool {
     if !s.ends_with('*') {
         return false;
@@ -154,28 +135,43 @@ fn normalize_wildcard_op(raw_op: CmpOp, val: String, is_str: bool) -> (CmpOp, St
     if !is_str {
         return (raw_op, val);
     }
+    // Only fold `*inner*` / `inner*` / `*inner` into `Contains`/`NotContains`/`Begins`/`Ends`
+    // when `inner` contains NO wildcard or escape characters (`*`, `?`, `~`).
+    // Keeping escaped-literal / wildcard patterns such as `*~**`, `*~?*`, `*~~*`, `*a?b*` as
+    // `Eq`/`Ne` preserves exact Excel wildcard matching in `sort_filter` (`AB*12` matches `*~**`
+    // while `AB12` does NOT) AND guarantees byte-exact BIFF8 / OOXML roundtrip!
     match raw_op {
         CmpOp::Eq => {
             let lead = val.starts_with('*');
             let trail = trailing_unescaped_star(&val);
             if lead && trail && val.len() >= 2 {
-                (CmpOp::Contains, unesc_wild(&val[1..val.len() - 1]))
+                let inner = &val[1..val.len() - 1];
+                if !pattern_has_wildcard(inner) {
+                    return (CmpOp::Contains, inner.to_owned());
+                }
             } else if trail && !val.is_empty() {
-                (CmpOp::Begins, unesc_wild(&val[..val.len() - 1]))
+                let inner = &val[..val.len() - 1];
+                if !pattern_has_wildcard(inner) {
+                    return (CmpOp::Begins, inner.to_owned());
+                }
             } else if lead && !val.is_empty() {
-                (CmpOp::Ends, unesc_wild(&val[1..]))
-            } else {
-                (raw_op, val)
+                let inner = &val[1..];
+                if !pattern_has_wildcard(inner) {
+                    return (CmpOp::Ends, inner.to_owned());
+                }
             }
+            (raw_op, val)
         }
         CmpOp::Ne => {
             let lead = val.starts_with('*');
             let trail = trailing_unescaped_star(&val);
             if lead && trail && val.len() >= 2 {
-                (CmpOp::NotContains, unesc_wild(&val[1..val.len() - 1]))
-            } else {
-                (raw_op, val)
+                let inner = &val[1..val.len() - 1];
+                if !pattern_has_wildcard(inner) {
+                    return (CmpOp::NotContains, inner.to_owned());
+                }
             }
+            (raw_op, val)
         }
         _ => (raw_op, val),
     }
@@ -624,18 +620,8 @@ pub(crate) fn decode_sheet_autofilter(
 
 fn encoded_custom_len_ok(op: CmpOp, val: &str) -> bool {
     match op {
-        CmpOp::Contains | CmpOp::NotContains => {
-            let pat = format!("*{}*", esc_wild(val));
-            pat.encode_utf16().count() <= 255
-        }
-        CmpOp::Begins => {
-            let pat = format!("{}*", esc_wild(val));
-            pat.encode_utf16().count() <= 255
-        }
-        CmpOp::Ends => {
-            let pat = format!("*{}", esc_wild(val));
-            pat.encode_utf16().count() <= 255
-        }
+        CmpOp::Contains | CmpOp::NotContains => val.encode_utf16().count() + 2 <= 255,
+        CmpOp::Begins | CmpOp::Ends => val.encode_utf16().count() + 1 <= 255,
         CmpOp::Between => false, // Handled at Criterion level
         CmpOp::Eq | CmpOp::Ne | CmpOp::Gt | CmpOp::Ge | CmpOp::Lt | CmpOp::Le => {
             if let Ok(n) = val.trim().parse::<f64>()
@@ -838,28 +824,31 @@ fn encode_single_oper(
     let mut doper = [0u8; 10];
     match op {
         CmpOp::Contains => {
-            let pat = format!("*{}*", esc_wild(val));
+            // `sort_filter` evaluates `Contains`/`NotContains`/`Begins`/`Ends` with Excel
+            // wildcard syntax (`*val*`, where `~*` matches literal `*`), so preserve escapes
+            // verbatim rather than double-escaping `~`.
+            let pat = format!("*{val}*");
             doper[0] = DOPER_STR;
             doper[1] = 2; // Eq
             doper[6] = encode_unicode_no_cch(&pat, str_buf);
             return (doper, false);
         }
         CmpOp::NotContains => {
-            let pat = format!("*{}*", esc_wild(val));
+            let pat = format!("*{val}*");
             doper[0] = DOPER_STR;
             doper[1] = 5; // Ne
             doper[6] = encode_unicode_no_cch(&pat, str_buf);
             return (doper, false);
         }
         CmpOp::Begins => {
-            let pat = format!("{}*", esc_wild(val));
+            let pat = format!("{val}*");
             doper[0] = DOPER_STR;
             doper[1] = 2; // Eq
             doper[6] = encode_unicode_no_cch(&pat, str_buf);
             return (doper, false);
         }
         CmpOp::Ends => {
-            let pat = format!("*{}", esc_wild(val));
+            let pat = format!("*{val}");
             doper[0] = DOPER_STR;
             doper[1] = 2; // Eq
             doper[6] = encode_unicode_no_cch(&pat, str_buf);
@@ -1299,5 +1288,38 @@ mod tests {
             decoded.criteria.get(&0),
             Some(&Criterion::compound(CmpOp::Gt, "100", false, CmpOp::Ne, ""))
         );
+    }
+
+    #[test]
+    fn literal_wildcard_patterns_preserve_escapes_across_encode_and_decode() {
+        for (op, pat) in [
+            (CmpOp::Eq, "*~**"),
+            (CmpOp::Ne, "*~**"),
+            (CmpOp::Eq, "*~?*"),
+            (CmpOp::Eq, "*~~*"),
+            (CmpOp::Eq, "~**"),
+            (CmpOp::Eq, "*~*"),
+            (CmpOp::Eq, "*a?b*"),
+        ] {
+            let mut wb = Workbook::new_blank();
+            let mut f = Filter::new(0, 0, 5, 1);
+            f.criteria.insert(0, Criterion::new(op, pat));
+            wb.sheets[0].filter = Some(f);
+            assert!(can_write(&wb), "pattern `{pat}` must be writable");
+
+            let mut emitted = Vec::new();
+            encode_sheet_autofilter(&wb.sheets[0], &mut |tag, body| {
+                emitted.push((tag, body.to_vec()));
+            });
+            let stream = wrap_sheet_records(&emitted);
+            let (decoded, all_modeled) = decode_sheet_autofilter(&stream, Some((0, 0, 5, 1)));
+            assert!(all_modeled);
+            let decoded = decoded.unwrap();
+            assert_eq!(
+                decoded.criteria.get(&0),
+                Some(&Criterion::new(op, pat)),
+                "escaped wildcard `{pat}` must survive BIFF8 roundtrip verbatim"
+            );
+        }
     }
 }

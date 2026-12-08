@@ -365,6 +365,46 @@ fn tsv_and_csv_pseudo_xls_encodings_and_save_as() {
     assert_eq!(re_csv.sheets[0].value(2, 2), Value::Number(1250.0));
     assert_eq!(re_csv.sheets[0].value(3, 0), Value::Text("00004567".into()));
     assert_eq!(re_csv.sheets[0].value(3, 1), Value::Text("丙公司\n备注".into()));
+
+    // 3. Semicolon CSV with European decimal commas (`12,50`) disguised as `.xls`
+    let semi_path = dir.path().join("eu_semicolon.xls");
+    let semi_text = "货号;金额\nA001;12,50\nA002;23,75\n";
+    std::fs::write(&semi_path, semi_text.as_bytes()).unwrap();
+
+    let (wb_semi, diag_semi) =
+        xlsx::load_diag(&semi_path).expect("load semicolon CSV pseudo-.xls with decimal commas");
+    assert!(diag_semi.has_fatal());
+    assert!(wb_semi.load_incomplete);
+    assert!(diag_semi.problems[0].what.contains("CSV"));
+    assert!(xlsx::save_atomic(&semi_path, &wb_semi).is_err());
+
+    let semi_sh = &wb_semi.sheets[0];
+    assert_eq!(semi_sh.value(0, 0), Value::Text("货号".into()));
+    assert_eq!(semi_sh.value(0, 1), Value::Text("金额".into()));
+    assert_eq!(semi_sh.value(0, 2), Value::Empty);
+    assert_eq!(semi_sh.value(1, 0), Value::Text("A001".into()));
+    assert_eq!(semi_sh.value(1, 1), Value::Text("12,50".into()));
+    assert_eq!(semi_sh.value(1, 2), Value::Empty);
+    assert_eq!(semi_sh.value(2, 0), Value::Text("A002".into()));
+    assert_eq!(semi_sh.value(2, 1), Value::Text("23,75".into()));
+    assert_eq!(semi_sh.value(2, 2), Value::Empty);
+
+    // Save As genuine `.xls` and `.xlsx` preserve the exact 2-column layout
+    let semi_xls = dir.path().join("eu_semicolon_out.xls");
+    let semi_xlsx = dir.path().join("eu_semicolon_out.xlsx");
+    xlsx::save_atomic(&semi_xls, &wb_semi).unwrap();
+    xlsx::save_atomic(&semi_xlsx, &wb_semi).unwrap();
+    for out in [&semi_xls, &semi_xlsx] {
+        let (re, rd) = xlsx::load_diag(out).unwrap();
+        assert!(!rd.has_fatal());
+        let sh = &re.sheets[0];
+        assert_eq!(sh.value(0, 0), Value::Text("货号".into()));
+        assert_eq!(sh.value(0, 1), Value::Text("金额".into()));
+        assert_eq!(sh.value(1, 0), Value::Text("A001".into()));
+        assert_eq!(sh.value(1, 1), Value::Text("12,50".into()));
+        assert_eq!(sh.value(2, 0), Value::Text("A002".into()));
+        assert_eq!(sh.value(2, 1), Value::Text("23,75".into()));
+    }
 }
 
 #[test]

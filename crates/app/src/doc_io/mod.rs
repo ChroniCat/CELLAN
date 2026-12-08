@@ -869,4 +869,140 @@ mod tests {
             assert_eq!(reopened.sheets.len(), wb.sheets.len(), "{label}: sheet count preserved");
         }
     }
+
+    #[test]
+    fn biff8_async_save_receipt_adoption_preserves_post_snapshot_row_ops() {
+        let env = TestEnv::new("doc_io_biff8_async_row_ops");
+        let xls = env.root().join("wps_invoice_ledger.xls");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../core/tests/fixtures/xls-m0/wps_invoice_ledger.xls");
+        std::fs::copy(&fixture, &xls).unwrap();
+
+        let (mut wb, diag) = sheetcore::xlsx::load_diag(&xls).unwrap();
+        assert!(wb.biff8_source.is_some());
+
+        // 1. First structural edit before launching async Save #1
+        sheetcore::structural::apply_structural_wb(
+            &mut wb,
+            0,
+            &sheetcore::structural::Structural::InsertRows { at: 10, n: 1 },
+        );
+        wb.sheets[0].set(
+            10,
+            0,
+            sheetcore::model::Cell {
+                value: sheetcore::model::Value::Text("INV-APP-ASYNC-1".into()),
+                formula: None,
+            },
+        );
+        sheetcore::formula::recalc_all_force(&mut wb);
+
+        let mut tasks = crate::document_tasks::DocumentTasks::default();
+        save::start_document_save_to(
+            &mut wb,
+            &mut tasks,
+            Some(&diag),
+            false,
+            &[],
+            None,
+            1,
+            None,
+            None,
+            None,
+        )
+        .expect("async Save #1 must start cleanly");
+
+        // 2. Post-snapshot InsertRows on live `wb` BEFORE Save #1 receipt is adopted!
+        sheetcore::structural::apply_structural_wb(
+            &mut wb,
+            0,
+            &sheetcore::structural::Structural::InsertRows { at: 15, n: 2 },
+        );
+        wb.sheets[0].set(
+            15,
+            0,
+            sheetcore::model::Cell {
+                value: sheetcore::model::Value::Text("INV-APP-ASYNC-2".into()),
+                formula: None,
+            },
+        );
+        wb.dirty = true;
+        sheetcore::formula::recalc_all_force(&mut wb);
+
+        // 3. Wait for async Save #1 completion and adopt its SaveReceipt onto live `wb`
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let save1_res = loop {
+            if let Some(res) = tasks.poll_save(&mut wb) {
+                break res;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for async Save #1"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        save1_res.expect("async Save #1 must succeed");
+
+        // Post-snapshot op MUST survive receipt adoption!
+        assert_eq!(
+            wb.biff8_row_ops,
+            vec![sheetcore::model::BiffRowOp::InsertRows {
+                sheet_idx: 0,
+                at: 15,
+                count: 2
+            }]
+        );
+        assert!(wb.dirty, "post-snapshot op must keep workbook dirty");
+        assert!(
+            wb.sheets[0].page_dirty && wb.sheets[0].freeze_dirty && wb.sheets[0].layout_dirty,
+            "post-snapshot dirty flags must survive async SaveReceipt adoption (page={}, freeze={}, layout={})",
+            wb.sheets[0].page_dirty,
+            wb.sheets[0].freeze_dirty,
+            wb.sheets[0].layout_dirty
+        );
+
+        // 4. Async Save #2 commits the remaining post-snapshot op cleanly against the new disk digest
+        save::start_document_save_to(
+            &mut wb,
+            &mut tasks,
+            Some(&diag),
+            false,
+            &[],
+            None,
+            2,
+            None,
+            None,
+            None,
+        )
+        .expect("async Save #2 must start cleanly");
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let save2_res = loop {
+            if let Some(res) = tasks.poll_save(&mut wb) {
+                break res;
+            }
+            assert!(
+                std::time::Instant::now() < deadline2,
+                "timed out waiting for async Save #2"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        save2_res.expect("async Save #2 must succeed");
+        assert!(wb.biff8_row_ops.is_empty());
+
+        let (reloaded, _) = sheetcore::xlsx::load_diag(&xls).unwrap();
+        assert_eq!(
+            reloaded.sheets[0].value(10, 0),
+            sheetcore::model::Value::Text("INV-APP-ASYNC-1".into())
+        );
+        assert_eq!(
+            reloaded.sheets[0].value(15, 0),
+            sheetcore::model::Value::Text("INV-APP-ASYNC-2".into())
+        );
+        assert_eq!(
+            reloaded.sheets[0]
+                .get(45, 7)
+                .and_then(|c| c.formula.as_deref().map(str::to_owned)),
+            Some("=SUM(H5:H45)".to_owned())
+        );
+    }
 }

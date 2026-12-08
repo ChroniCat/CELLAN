@@ -4307,7 +4307,9 @@ impl StructureSnapshot {
         wb.sheets.get(self.sheet).is_some_and(|s| target_matches(s, &self.target) &&
             self.compact.as_ref().map_or_else(|| sheet_inputs_match(s,&self.target),
                 |history| history.matches(s,&self.target)))
-            && (self.pivot_shifts == desired.pivot_shifts || wb.pivot_shifts == self.pivot_shifts)
+            && (wb.biff8_source.is_some()
+                || self.pivot_shifts == desired.pivot_shifts
+                || wb.pivot_shifts == self.pivot_shifts)
             && (self.pivots == desired.pivots || wb.pivots == self.pivots)
             && (self.external_pivots == desired.external_pivots || wb.external_pivots == self.external_pivots)
             && (self.pivots_removed_parts == desired.pivots_removed_parts
@@ -4355,6 +4357,42 @@ fn changed_names(current: &[DefinedName], expected: &[DefinedName], desired: &[D
         updates.push((live_index, i));
     }
     Some(updates)
+}
+
+/// Replay a BIFF8 structural journal delta (`expected -> snap`) against a live workbook
+/// journal whose committed prefix may have been drained by an intermediate save.
+/// Cancels the last live entry only when it is the exact uncommitted inverse of the replay op;
+/// otherwise appends the replay op relative to the latest saved disk baseline.
+fn apply_biff8_journal_delta<T: PartialEq + Clone>(
+    live: &mut Vec<T>,
+    expected: &[T],
+    snap: &[T],
+    invert: impl Fn(&T) -> T,
+) {
+    if expected == snap {
+        return;
+    }
+    let replay: Vec<T> = if let Some(added) = snap.strip_prefix(expected) {
+        added.to_vec()
+    } else if let Some(removed) = expected.strip_prefix(snap) {
+        removed.iter().rev().map(&invert).collect()
+    } else {
+        let common = expected
+            .iter()
+            .zip(snap)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut ops: Vec<T> = expected[common..].iter().rev().map(&invert).collect();
+        ops.extend(snap[common..].iter().cloned());
+        ops
+    };
+    for op in replay {
+        if live.last().is_some_and(|prev| *prev == invert(&op)) {
+            live.pop();
+        } else {
+            live.push(op);
+        }
+    }
 }
 
 fn restore_structure(
@@ -4721,11 +4759,40 @@ fn restore_structure(
     for (i, desired) in source_indexes.into_iter().zip(&snap.sources) {
         wb.sources[i].clone_from(desired);
     }
-    if expected.pivot_shifts != snap.pivot_shifts {
+    if wb.biff8_source.is_some() {
+        apply_biff8_journal_delta(
+            &mut wb.pivot_shifts,
+            &expected.pivot_shifts,
+            &snap.pivot_shifts,
+            |(sheet, axis, at, n, delete)| (sheet.clone(), *axis, *at, *n, !*delete),
+        );
+        apply_biff8_journal_delta(
+            &mut wb.biff8_row_ops,
+            &expected.biff8_row_ops,
+            &snap.biff8_row_ops,
+            |op| match *op {
+                crate::model::BiffRowOp::InsertRows {
+                    sheet_idx,
+                    at,
+                    count,
+                } => crate::model::BiffRowOp::DeleteRows {
+                    sheet_idx,
+                    at,
+                    count,
+                },
+                crate::model::BiffRowOp::DeleteRows {
+                    sheet_idx,
+                    at,
+                    count,
+                } => crate::model::BiffRowOp::InsertRows {
+                    sheet_idx,
+                    at,
+                    count,
+                },
+            },
+        );
+    } else if expected.pivot_shifts != snap.pivot_shifts {
         wb.pivot_shifts.clone_from(&snap.pivot_shifts);
-    }
-    if expected.biff8_row_ops != snap.biff8_row_ops {
-        wb.biff8_row_ops.clone_from(&snap.biff8_row_ops);
     }
     // A deleted source/field/output removes its refreshable definition. Restore
     // the full entry on undo; save keeps this session-owned list authoritative.

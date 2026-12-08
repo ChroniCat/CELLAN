@@ -697,9 +697,36 @@ fn worksheet_records(
     }
 }
 
-pub(super) struct StageOutcome {
-    pub digest: [u8; 32],
-    pub synced_styles: Vec<(u64, Vec<(CellRef, Option<u16>)>)>,
+fn trace_orig_row(row: u32, ops_applied: &[BiffRowOp], sheet_idx: usize) -> Option<u16> {
+    let mut cur = row;
+    for &op in ops_applied.iter().rev() {
+        match op {
+            BiffRowOp::InsertRows {
+                sheet_idx: si,
+                at,
+                count,
+            } if si == sheet_idx && count > 0 => {
+                if cur < at {
+                    // before inserted band
+                } else if cur < at.saturating_add(count) {
+                    return None;
+                } else {
+                    cur -= count;
+                }
+            }
+            BiffRowOp::DeleteRows {
+                sheet_idx: si,
+                at,
+                count,
+            } if si == sheet_idx && count > 0 => {
+                if cur >= at {
+                    cur = cur.saturating_add(count);
+                }
+            }
+            _ => {}
+        }
+    }
+    u16::try_from(cur).ok()
 }
 
 fn same_biff8_structural_sheet_metadata(
@@ -782,12 +809,13 @@ fn structural_changes(
 fn replay_row_ops(
     base: &Workbook,
     ops: &[BiffRowOp],
-) -> Result<(Workbook, Vec<HashSet<u32>>)> {
+) -> Result<(Workbook, Vec<HashSet<u32>>, Vec<HashMap<Pos, u16>>)> {
     let mut expected = base.clone();
     expected.biff8_source = None;
     expected.biff8_row_ops.clear();
     let mut inserted_rows: Vec<HashSet<u32>> = vec![HashSet::new(); expected.sheets.len()];
-    for &op in ops {
+    let mut style_origins: Vec<HashMap<Pos, u16>> = vec![HashMap::new(); expected.sheets.len()];
+    for (idx, &op) in ops.iter().enumerate() {
         let (sheet_idx, s_op) = match op {
             BiffRowOp::InsertRows {
                 sheet_idx,
@@ -808,6 +836,16 @@ fn replay_row_ops(
                         next.insert(at.saturating_add(k));
                     }
                     *set = next;
+
+                    let origs = &mut style_origins[sheet_idx];
+                    if !origs.is_empty() {
+                        let mut next_origs = HashMap::with_capacity(origs.len());
+                        for (&(r, c), &orig_row) in origs.iter() {
+                            let nr = if r >= at { r.saturating_add(count) } else { r };
+                            next_origs.insert((nr, c), orig_row);
+                        }
+                        *origs = next_origs;
+                    }
                 }
                 (
                     sheet_idx,
@@ -835,6 +873,19 @@ fn replay_row_ops(
                         }
                     }
                     *set = next;
+
+                    let origs = &mut style_origins[sheet_idx];
+                    if !origs.is_empty() {
+                        let mut next_origs = HashMap::with_capacity(origs.len());
+                        for (&(r, c), &orig_row) in origs.iter() {
+                            if r < at {
+                                next_origs.insert((r, c), orig_row);
+                            } else if r >= del_end {
+                                next_origs.insert((r - count, c), orig_row);
+                            }
+                        }
+                        *origs = next_origs;
+                    }
                 }
                 (
                     sheet_idx,
@@ -843,8 +894,55 @@ fn replay_row_ops(
             }
         };
         crate::structural::apply_structural_wb(&mut expected, sheet_idx, &s_op);
+
+        // Capture exact pre-batch BIFF8 template row origins for any explicit styles copied onto
+        // newly inserted rows (e.g., Table calculated-column `E5` inheriting `E4`'s `XF 64`).
+        if let BiffRowOp::InsertRows {
+            sheet_idx,
+            at,
+            count,
+        } = op
+            && count > 0
+        {
+            let ins_end = at.saturating_add(count);
+            let sh = &expected.sheets[sheet_idx];
+            let new_styled: Vec<(CellRef, u16)> = sh
+                .styles
+                .iter()
+                .filter(|(pos, _)| pos.row >= at && pos.row < ins_end)
+                .map(|(pos, &sid)| (pos, sid))
+                .collect();
+            for (pos, sid) in new_styled {
+                let prefer_below = sh.tables.iter().any(|t| {
+                    let (r1, c1, r2, c2) = t.range;
+                    let data_start = if t.header_row { r1 + 1 } else { r1 };
+                    at == data_start
+                        && pos.row >= r1
+                        && pos.row <= r2
+                        && pos.col >= c1
+                        && pos.col <= c2
+                });
+                let candidates: [Option<u32>; 2] = if prefer_below {
+                    [at.checked_add(count), at.checked_sub(1)]
+                } else {
+                    [at.checked_sub(1), at.checked_add(count)]
+                };
+                for cand_row in candidates.into_iter().flatten() {
+                    if sh.styles.get(&CellRef::new(cand_row, pos.col)).copied() == Some(sid) {
+                        let orig = style_origins[sheet_idx]
+                            .get(&(cand_row, pos.col))
+                            .copied()
+                            .or_else(|| trace_orig_row(cand_row, &ops[..=idx], sheet_idx));
+                        if let Some(orig_row) = orig {
+                            style_origins[sheet_idx].insert((pos.row, pos.col), orig_row);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
-    Ok((expected, inserted_rows))
+    Ok((expected, inserted_rows, style_origins))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -858,7 +956,7 @@ fn stage_structural_row_ops(
     diag: &LoadDiag,
     used_fast_loader: bool,
     in_memory_limit: u64,
-) -> Result<StageOutcome> {
+) -> Result<[u8; 32]> {
     layout.ensure_relocatable()?;
     {
         let mut cf = cfb::open(staged)?;
@@ -869,9 +967,10 @@ fn stage_structural_row_ops(
         )?;
     }
 
-    let check_and_collect = |candidate_base: &Workbook, candidate_diag: &LoadDiag| -> Result<(Vec<HashSet<u32>>, Vec<HashMap<Pos, StructuralCellEdit>>)> {
+    let check_and_collect = |candidate_base: &Workbook, candidate_diag: &LoadDiag| -> Result<(Vec<HashMap<Pos, StructuralCellEdit>>, Vec<HashMap<Pos, u16>>)> {
         ensure!(known_diagnostics(candidate_diag), "工作表数据读取不完整");
-        let (expected_base, inserted_rows) = replay_row_ops(candidate_base, &wb.biff8_row_ops)?;
+        let (expected_base, inserted_rows, style_origins) =
+            replay_row_ops(candidate_base, &wb.biff8_row_ops)?;
         ensure!(
             wb.sheets.len() == expected_base.sheets.len()
                 && wb.date_system == expected_base.date_system
@@ -915,17 +1014,17 @@ fn stage_structural_row_ops(
                 &inserted_rows[si],
             )?);
         }
-        Ok((inserted_rows, sheet_edits))
+        Ok((sheet_edits, style_origins))
     };
 
-    let (inserted_rows, sheet_edits, used_fast_loader) =
+    let (sheet_edits, sheet_style_origins, used_fast_loader) =
         match check_and_collect(base, diag) {
-            Ok((ins, edits)) => (ins, edits, used_fast_loader),
+            Ok((edits, origins)) => (edits, origins, used_fast_loader),
             Err(primary_err) if used_fast_loader => {
                 if let Ok((fb_base, fb_diag)) = super::load_rust(staged, None)
-                    && let Ok((ins, edits)) = check_and_collect(&fb_base, &fb_diag)
+                    && let Ok((edits, origins)) = check_and_collect(&fb_base, &fb_diag)
                 {
-                    (ins, edits, false)
+                    (edits, origins, false)
                 } else {
                     return Err(primary_err);
                 }
@@ -957,11 +1056,12 @@ fn stage_structural_row_ops(
     }
 
     let sheet_names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
-    let expected = crate::biff8_structural::apply_row_ops_to_stream(
+    let expected = crate::biff8_structural::apply_row_ops_to_stream_with_style_origins(
         data,
         &wb.biff8_row_ops,
         &sheet_names,
         &sheet_edits,
+        &sheet_style_origins,
         has_formulas,
     )?;
 
@@ -1018,32 +1118,18 @@ fn stage_structural_row_ops(
                 }),
         "复开后单元格内容不一致"
     );
+    ensure!(
+        wb.sheets
+            .iter()
+            .zip(&roundtrip.sheets)
+            .all(|(a, b)| same_effective_cell_styles(a, b)),
+        "复开后单元格样式不一致"
+    );
 
-    let mut synced_styles = Vec::new();
-    for (si, (sh_wb, sh_rt)) in wb.sheets.iter().zip(&roundtrip.sheets).enumerate() {
-        if inserted_rows[si].is_empty() {
-            continue;
-        }
-        let mut diffs = Vec::new();
-        for (pos, &wb_sid) in sh_wb.styles.iter() {
-            if inserted_rows[si].contains(&pos.row)
-                && sh_rt.style_of(pos.row, pos.col) != wb_sid
-            {
-                diffs.push((pos, sh_rt.styles.get(&pos).copied()));
-            }
-        }
-        if !diffs.is_empty() {
-            synced_styles.push((sh_wb.identity, diffs));
-        }
-    }
-
-    Ok(StageOutcome {
-        digest: final_digest,
-        synced_styles,
-    })
+    Ok(final_digest)
 }
 
-pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<StageOutcome> {
+pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 32]> {
     const IN_MEMORY_LIMIT: u64 = 64 * 1024 * 1024;
     let src_len = std::fs::metadata(source)?.len();
     let (part, data, has_vba) = if src_len <= IN_MEMORY_LIMIT {
@@ -1545,8 +1631,5 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<Stage
                 }),
         "复开后单元格内容不一致"
     );
-    Ok(StageOutcome {
-        digest: final_digest,
-        synced_styles: Vec::new(),
-    })
+    Ok(final_digest)
 }

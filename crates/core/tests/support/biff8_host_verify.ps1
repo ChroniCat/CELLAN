@@ -151,6 +151,7 @@ $started = [DateTime]::UtcNow
 $app = $null
 $wb = $null
 $job = [IntPtr]::Zero
+$ownsProcess = $false
 
 try {
     $app = New-Object -ComObject $Provider
@@ -163,6 +164,7 @@ try {
         throw "$Provider process timestamp mismatch (PID=$pidVal)"
     }
     $job = [VerifyOfficeJob]::Bind($proc)
+    $ownsProcess = $true
     $app.Visible = $false
     $app.DisplayAlerts = $false
     try { $app.AutomationSecurity = 3 } catch {}
@@ -176,8 +178,12 @@ try {
         $wb = $app.Workbooks.Open($WorkbookPath, 0, $openReadOnly, [Type]::Missing, $Password)
     }
 
-    $repairMode = $false
-    try { $repairMode = [bool]$wb.RepairMode } catch {}
+    $repairMode = $null
+    $repairModeKnown = $false
+    try {
+        $repairMode = [bool]$wb.RepairMode
+        $repairModeKnown = $true
+    } catch {}
     $fileFormat = 0
     try { $fileFormat = [int]$wb.FileFormat } catch {}
     $hasVBProject = $false
@@ -590,6 +596,7 @@ try {
         workbook = $WorkbookPath
         fileFormat = $fileFormat
         repairMode = $repairMode
+        repairModeKnown = $repairModeKnown
         hasVBProject = $hasVBProject
         sheetCount = $sheetsOut.Count
         namesCount = $namesList.Count
@@ -613,8 +620,11 @@ try {
     }
     Write-Output $json
 } finally {
-    try { if ($null -ne $wb) { $wb.Close($false) } } catch {}
-    try { if ($null -ne $app) { $app.Quit() } } catch {}
+    if ($ownsProcess) {
+        try { if ($null -ne $wb) { $wb.Close($false) } } catch {}
+        try { if ($null -ne $app) { $app.Quit() } } catch {}
+    }
+    try { if ($null -ne $wb) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($wb) } } catch {}
     try { if ($null -ne $app) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($app) } } catch {}
     try { if ($job -ne [IntPtr]::Zero) { [VerifyOfficeJob]::Close($job) } } catch {}
     try { $mutex.ReleaseMutex() } catch {}

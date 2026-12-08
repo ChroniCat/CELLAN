@@ -9,7 +9,7 @@ use sheetcore::crypto::{self, EncryptionSettings};
 use sheetcore::dv::{DataValidation, DvKind, DvOp};
 use sheetcore::formula::recalc_all_force;
 use sheetcore::hyperlinks::Hyperlink;
-use sheetcore::model::{Cell, CellRef, Sheet, Value, Workbook};
+use sheetcore::model::{BiffRowOp, Cell, CellRef, Sheet, Value, Workbook};
 use sheetcore::notes::Note;
 use sheetcore::sort_filter::{CmpOp, Criterion, Filter};
 use sheetcore::structural::{Structural, apply_structural_wb};
@@ -915,6 +915,36 @@ fn m3_biff8_native_wps_recon_attendance_insert_row_and_table_expand_two_saves() 
         Some("=C5-D5".to_owned())
     );
     assert_eq!(reloaded1.sheets[3].value(4, 4), Value::Number(380.0));
+    // P1-2: inserted calculated-column cell E5 must preserve template E4 currency format (`¥#,##0.00`)
+    // BOTH on disk (`reloaded1`) AND in live memory (`wb` after `r1.apply_to(&mut wb)`).
+    let expected_e4_fmt = reloaded1
+        .styles
+        .get(reloaded1.sheets[3].style_of(3, 4))
+        .format
+        .clone();
+    assert!(
+        expected_e4_fmt.contains("#,##0.00")
+            && (expected_e4_fmt.contains('¥') || expected_e4_fmt.contains('￥')),
+        "expected E4 currency format, got `{expected_e4_fmt}`"
+    );
+    let reloaded_e5_fmt = reloaded1
+        .styles
+        .get(reloaded1.sheets[3].style_of(4, 4))
+        .format
+        .clone();
+    assert_eq!(
+        reloaded_e5_fmt, expected_e4_fmt,
+        "reloaded E5 must preserve E4 currency format instead of downgrading to General"
+    );
+    let live_e5_fmt = wb
+        .styles
+        .get(wb.sheets[3].style_of(4, 4))
+        .format
+        .clone();
+    assert_eq!(
+        live_e5_fmt, expected_e4_fmt,
+        "live wb E5 must preserve E4 currency format after r1.apply_to(&mut wb)"
+    );
 
     // Save #2 (consecutive DeleteRows on Table + scalar edit on Sheet 0 using live `wb`)
     apply_structural_wb(&mut wb, 3, &Structural::DeleteRows { at: 4, n: 1 });
@@ -1048,6 +1078,356 @@ fn m3_biff8_native_structural_safety_guards_and_undo_leave_original_untouched() 
                 .get(43, 7)
                 .and_then(|c| c.formula.as_deref().map(str::to_owned)),
             Some("=SUM(H5:H43)".to_owned())
+        );
+    }
+}
+
+#[test]
+fn m4_1_p1_1a_async_save_receipt_preserves_post_snapshot_row_ops() {
+    assert!(!sheetcore::office_compat::enabled());
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/xls-m0/wps_invoice_ledger.xls");
+    let dir = tempfile::tempdir().unwrap();
+
+    // Variant 1: snapshot already has InsertRows(10, 1); while Save #1 is in flight, live `wb`
+    // gets a post-snapshot InsertRows(15, 2). Adopting r1 must drain ONLY the committed prefix
+    // and retain post-snapshot dirty flags so Save #2 succeeds cleanly.
+    {
+        let work = dir.path().join("async_structural_then_structural.xls");
+        std::fs::copy(&fixture, &work).unwrap();
+        let orig_siblings = non_workbook_streams(&work);
+
+        let (mut wb, _diag) = xlsx::load_diag(&work).unwrap();
+        apply_structural_wb(&mut wb, 0, &Structural::InsertRows { at: 10, n: 1 });
+        wb.sheets[0].set(10, 0, txt("INV-SNAP-1"));
+        wb.sheets[0].set(10, 4, num(100.0));
+        recalc_all_force(&mut wb);
+
+        // Background save captures `snap`
+        let snap = wb.clone();
+        wb.dirty = false;
+
+        // Post-snapshot edit on live `wb` while Save #1 is running
+        apply_structural_wb(&mut wb, 0, &Structural::InsertRows { at: 15, n: 2 });
+        wb.sheets[0].set(15, 0, txt("INV-POST-2"));
+        wb.sheets[0].set(15, 4, num(250.0));
+        wb.dirty = true;
+        recalc_all_force(&mut wb);
+
+        // Save #1 finishes from `snap` and applies receipt to live `wb`
+        let r1 = xlsx::save_atomic_with_receipt(&work, &snap)
+            .expect("Save #1 from snapshot must succeed");
+        r1.apply_to(&mut wb);
+
+        assert_eq!(
+            wb.biff8_row_ops,
+            vec![BiffRowOp::InsertRows {
+                sheet_idx: 0,
+                at: 15,
+                count: 2
+            }],
+            "r1.apply_to must drain only committed prefix and preserve post-snapshot row ops"
+        );
+        assert!(wb.dirty, "post-snapshot row ops must keep wb.dirty = true");
+        assert!(
+            wb.sheets[0].page_dirty && wb.sheets[0].freeze_dirty && wb.sheets[0].layout_dirty,
+            "post-snapshot structural dirty flags must not be wiped by r1.apply_to (page={}, freeze={}, layout={})",
+            wb.sheets[0].page_dirty,
+            wb.sheets[0].freeze_dirty,
+            wb.sheets[0].layout_dirty
+        );
+
+        // Save #2 commits the remaining post-snapshot InsertRows cleanly!
+        let r2 = xlsx::save_atomic_with_receipt(&work, &wb)
+            .expect("Save #2 after post-snapshot InsertRows must succeed cleanly");
+        r2.apply_to(&mut wb);
+        assert!(wb.biff8_row_ops.is_empty());
+        assert_eq!(non_workbook_streams(&work), orig_siblings);
+
+        let (reloaded, _) = xlsx::load_diag(&work).unwrap();
+        assert_eq!(reloaded.sheets[0].value(10, 0), Value::Text("INV-SNAP-1".into()));
+        assert_eq!(reloaded.sheets[0].value(15, 0), Value::Text("INV-POST-2".into()));
+        // Original total row 42 shifted by +1 +2 = 45
+        assert_eq!(
+            reloaded.sheets[0]
+                .get(45, 7)
+                .and_then(|c| c.formula.as_deref().map(str::to_owned)),
+            Some("=SUM(H5:H45)".to_owned())
+        );
+    }
+
+    // Variant 2: snapshot is a pure scalar edit (`biff8_row_ops == []`); post-snapshot live `wb`
+    // gets InsertRows(12, 1) -> r1.apply_to preserves it -> Save #2 succeeds!
+    {
+        let work = dir.path().join("async_scalar_then_structural.xls");
+        std::fs::copy(&fixture, &work).unwrap();
+        let orig_siblings = non_workbook_streams(&work);
+
+        let (mut wb, _diag) = xlsx::load_diag(&work).unwrap();
+        wb.sheets[0].set(5, 8, txt("异步标量快照"));
+        let snap = wb.clone();
+        wb.dirty = false;
+
+        apply_structural_wb(&mut wb, 0, &Structural::InsertRows { at: 12, n: 1 });
+        wb.sheets[0].set(12, 0, txt("INV-AFTER-SCALAR"));
+        wb.dirty = true;
+        recalc_all_force(&mut wb);
+
+        let r1 = xlsx::save_atomic_with_receipt(&work, &snap).unwrap();
+        r1.apply_to(&mut wb);
+        assert_eq!(
+            wb.biff8_row_ops,
+            vec![BiffRowOp::InsertRows {
+                sheet_idx: 0,
+                at: 12,
+                count: 1
+            }]
+        );
+        assert!(wb.dirty);
+
+        let r2 = xlsx::save_atomic_with_receipt(&work, &wb)
+            .expect("Save #2 after scalar snapshot + post-snapshot InsertRows must succeed");
+        r2.apply_to(&mut wb);
+        assert!(wb.biff8_row_ops.is_empty());
+        assert_eq!(non_workbook_streams(&work), orig_siblings);
+
+        let (reloaded, _) = xlsx::load_diag(&work).unwrap();
+        assert_eq!(reloaded.sheets[0].value(5, 8), Value::Text("异步标量快照".into()));
+        assert_eq!(reloaded.sheets[0].value(12, 0), Value::Text("INV-AFTER-SCALAR".into()));
+        assert_eq!(
+            reloaded.sheets[0]
+                .get(43, 7)
+                .and_then(|c| c.formula.as_deref().map(str::to_owned)),
+            Some("=SUM(H5:H43)".to_owned())
+        );
+    }
+
+    // Variant 3: wps_recon_attendance.xls — verifies `cf_dirty`, `dv_dirty`, `filter_dirty`,
+    // `tables_dirty` AND `E5`/`E6` `¥#,##0.00` style preservation across post-snapshot row ops!
+    {
+        let recon_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/xls-m0/wps_recon_attendance.xls");
+        let work = dir.path().join("async_recon_cf_dv_table.xls");
+        std::fs::copy(&recon_fixture, &work).unwrap();
+        let orig_siblings = non_workbook_streams(&work);
+
+        let (mut wb, _diag) = xlsx::load_diag(&work).unwrap();
+        let orig_e4_fmt = wb.styles.get(wb.sheets[3].style_of(3, 4)).format.clone();
+        apply_structural_wb(&mut wb, 3, &Structural::InsertRows { at: 4, n: 1 });
+        wb.sheets[3].set(4, 2, num(500.0));
+        wb.sheets[3].set(4, 3, num(100.0));
+        recalc_all_force(&mut wb);
+        let snap = wb.clone();
+        wb.dirty = false;
+
+        // Post-snapshot ops on Sheet 0 (CF/DV/AutoFilter) and Sheet 3 (Table)
+        apply_structural_wb(&mut wb, 0, &Structural::InsertRows { at: 10, n: 1 });
+        apply_structural_wb(&mut wb, 3, &Structural::InsertRows { at: 5, n: 1 });
+        wb.sheets[3].set(5, 2, num(800.0));
+        wb.sheets[3].set(5, 3, num(200.0));
+        wb.dirty = true;
+        recalc_all_force(&mut wb);
+
+        let r1 = xlsx::save_atomic_with_receipt(&work, &snap).unwrap();
+        r1.apply_to(&mut wb);
+        assert_eq!(
+            wb.biff8_row_ops,
+            vec![
+                BiffRowOp::InsertRows {
+                    sheet_idx: 0,
+                    at: 10,
+                    count: 1
+                },
+                BiffRowOp::InsertRows {
+                    sheet_idx: 3,
+                    at: 5,
+                    count: 1
+                },
+            ]
+        );
+        assert!(wb.dirty);
+        assert!(
+            wb.sheets[0].cf_dirty
+                && wb.sheets[0].dv_dirty
+                && wb.sheets[0].filter_dirty
+                && wb.sheets[3].tables_dirty,
+            "post-snapshot cf/dv/filter/tables dirty flags must survive r1.apply_to"
+        );
+
+        let r2 = xlsx::save_atomic_with_receipt(&work, &wb)
+            .expect("Save #2 after multi-sheet post-snapshot ops must succeed");
+        r2.apply_to(&mut wb);
+        assert!(wb.biff8_row_ops.is_empty());
+        assert_eq!(non_workbook_streams(&work), orig_siblings);
+
+        let (reloaded, _) = xlsx::load_diag(&work).unwrap();
+        assert_eq!(reloaded.sheets[3].tables[0].range, (0, 0, 10, 4));
+        assert_eq!(reloaded.styles.get(reloaded.sheets[3].style_of(4, 4)).format, orig_e4_fmt);
+        assert_eq!(reloaded.styles.get(reloaded.sheets[3].style_of(5, 4)).format, orig_e4_fmt);
+    }
+}
+
+#[test]
+fn m4_1_p1_1b_insert_save_undo_save_redo_save_and_style_preservation() {
+    assert!(!sheetcore::office_compat::enabled());
+    let inv_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/xls-m0/wps_invoice_ledger.xls");
+    let recon_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/xls-m0/wps_recon_attendance.xls");
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. wps_invoice_ledger.xls (with PivotTable `pivot_shifts`, formulas, CF, DV, NOTE):
+    //    InsertRows(10, 2) -> Save #1 -> Undo -> Save #2 -> Redo -> Save #3 -> Undo+Redo -> Save #4
+    {
+        let work = dir.path().join("p1_1b_invoice.xls");
+        std::fs::copy(&inv_fixture, &work).unwrap();
+        let orig_siblings = non_workbook_streams(&work);
+        let (mut wb, _) = xlsx::load_diag(&work).unwrap();
+        let mut stack = sheetcore::undo::UndoStack::default();
+
+        let op = Structural::InsertRows { at: 10, n: 2 };
+        let before = sheetcore::undo::snapshot_structure(&wb, 0, &op);
+        apply_structural_wb(&mut wb, 0, &op);
+        let after = before.capture_after(&wb);
+        stack.push_structure("插入行", before, after, (0, 10, 0));
+        recalc_all_force(&mut wb);
+
+        // Save #1: +2 rows persisted
+        let r1 = xlsx::save_atomic_with_receipt(&work, &wb)
+            .expect("Save #1 (InsertRows) must succeed");
+        r1.apply_to(&mut wb);
+        assert!(wb.biff8_row_ops.is_empty());
+        assert!(wb.pivot_shifts.is_empty());
+        let (re1, _) = xlsx::load_diag(&work).unwrap();
+        assert_eq!(
+            re1.sheets[0]
+                .get(44, 7)
+                .and_then(|c| c.formula.as_deref().map(str::to_owned)),
+            Some("=SUM(H5:H44)".to_owned())
+        );
+
+        // Undo AFTER Save #1 -> must push inverse DeleteRows(10, 2)
+        assert!(
+            stack.undo_workbook(&mut wb, |_, _, _, _| true).is_some(),
+            "Undo after Save #1 must succeed"
+        );
+        assert_eq!(
+            wb.biff8_row_ops,
+            vec![BiffRowOp::DeleteRows {
+                sheet_idx: 0,
+                at: 10,
+                count: 2
+            }]
+        );
+        recalc_all_force(&mut wb);
+
+        // Save #2: Undo persisted (restored to original 42-row total formula!)
+        let r2 = xlsx::save_atomic_with_receipt(&work, &wb)
+            .expect("Save #2 (Undo -> DeleteRows) must succeed");
+        r2.apply_to(&mut wb);
+        assert!(wb.biff8_row_ops.is_empty());
+        assert!(wb.pivot_shifts.is_empty());
+        assert_eq!(non_workbook_streams(&work), orig_siblings);
+        let (re2, _) = xlsx::load_diag(&work).unwrap();
+        assert_eq!(
+            re2.sheets[0]
+                .get(42, 7)
+                .and_then(|c| c.formula.as_deref().map(str::to_owned)),
+            Some("=SUM(H5:H42)".to_owned())
+        );
+
+        // Redo AFTER Save #2 -> must push InsertRows(10, 2)
+        assert!(
+            stack.redo_workbook(&mut wb, |_, _, _, _| true).is_some(),
+            "Redo after Save #2 must succeed"
+        );
+        assert_eq!(
+            wb.biff8_row_ops,
+            vec![BiffRowOp::InsertRows {
+                sheet_idx: 0,
+                at: 10,
+                count: 2
+            }]
+        );
+        recalc_all_force(&mut wb);
+
+        // Save #3: Redo persisted (+2 rows again!)
+        let r3 = xlsx::save_atomic_with_receipt(&work, &wb)
+            .expect("Save #3 (Redo -> InsertRows) must succeed");
+        r3.apply_to(&mut wb);
+        assert!(wb.biff8_row_ops.is_empty());
+        assert_eq!(non_workbook_streams(&work), orig_siblings);
+        let (re3, _) = xlsx::load_diag(&work).unwrap();
+        assert_eq!(
+            re3.sheets[0]
+                .get(44, 7)
+                .and_then(|c| c.formula.as_deref().map(str::to_owned)),
+            Some("=SUM(H5:H44)".to_owned())
+        );
+
+        // Undo then Redo WITHOUT saving in between -> cancels back to empty journal -> Save #4!
+        assert!(stack.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert_eq!(wb.biff8_row_ops.len(), 1);
+        assert!(stack.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
+        assert!(
+            wb.biff8_row_ops.is_empty(),
+            "Undo followed by Redo without intervening save must collapse biff8_row_ops"
+        );
+        assert!(wb.pivot_shifts.is_empty());
+        wb.sheets[0].set(5, 8, txt("撤销重做归零后再存"));
+        let r4 = xlsx::save_atomic_with_receipt(&work, &wb)
+            .expect("Save #4 (scalar after Undo+Redo collapse) must succeed");
+        r4.apply_to(&mut wb);
+        let (re4, _) = xlsx::load_diag(&work).unwrap();
+        assert_eq!(re4.sheets[0].value(5, 8), Value::Text("撤销重做归零后再存".into()));
+    }
+
+    // 2. wps_recon_attendance.xls Sheet 3 (`合同超级表` with E5 `¥#,##0.00` style):
+    //    InsertRows(4, 1) -> Save #1 -> Undo -> Save #2 -> Redo -> Save #3
+    {
+        let work = dir.path().join("p1_1b_recon_table.xls");
+        std::fs::copy(&recon_fixture, &work).unwrap();
+        let orig_siblings = non_workbook_streams(&work);
+        let (mut wb, _) = xlsx::load_diag(&work).unwrap();
+        let mut stack = sheetcore::undo::UndoStack::default();
+
+        let orig_e4_fmt = wb.styles.get(wb.sheets[3].style_of(3, 4)).format.clone();
+        let op = Structural::InsertRows { at: 4, n: 1 };
+        let before = sheetcore::undo::snapshot_structure(&wb, 3, &op);
+        apply_structural_wb(&mut wb, 3, &op);
+        let after = before.capture_after(&wb);
+        stack.push_structure("合同表插行", before, after, (3, 4, 0));
+        recalc_all_force(&mut wb);
+
+        let r1 = xlsx::save_atomic_with_receipt(&work, &wb).expect("Table Save #1");
+        r1.apply_to(&mut wb);
+        assert_eq!(wb.styles.get(wb.sheets[3].style_of(4, 4)).format, orig_e4_fmt);
+
+        // Undo works cleanly because P1-2 preserved live E5 style matching `after`!
+        assert!(
+            stack.undo_workbook(&mut wb, |_, _, _, _| true).is_some(),
+            "Table Undo after Save #1 must succeed"
+        );
+        recalc_all_force(&mut wb);
+        let r2 = xlsx::save_atomic_with_receipt(&work, &wb).expect("Table Save #2 (Undo)");
+        r2.apply_to(&mut wb);
+        let (re2, _) = xlsx::load_diag(&work).unwrap();
+        assert_eq!(re2.sheets[3].tables[0].range, (0, 0, 8, 4));
+
+        assert!(
+            stack.redo_workbook(&mut wb, |_, _, _, _| true).is_some(),
+            "Table Redo after Save #2 must succeed"
+        );
+        recalc_all_force(&mut wb);
+        let r3 = xlsx::save_atomic_with_receipt(&work, &wb).expect("Table Save #3 (Redo)");
+        r3.apply_to(&mut wb);
+        assert_eq!(non_workbook_streams(&work), orig_siblings);
+        let (re3, _) = xlsx::load_diag(&work).unwrap();
+        assert_eq!(re3.sheets[3].tables[0].range, (0, 0, 9, 4));
+        assert_eq!(
+            re3.styles.get(re3.sheets[3].style_of(4, 4)).format,
+            orig_e4_fmt,
+            "Redo Save #3 must still preserve E5 currency format"
         );
     }
 }

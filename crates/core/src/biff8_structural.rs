@@ -42,6 +42,8 @@ const DCONREF: u16 = 0x0051;
 const COLINFO: u16 = 0x007D;
 const BOUNDSHEET: u16 = 0x0085;
 const AUTOFILTERINFO: u16 = 0x009D;
+const SCENMAN: u16 = 0x00AE;
+const SCENARIO: u16 = 0x00AF;
 const SXVIEW: u16 = 0x00B0;
 const MULRK: u16 = 0x00BD;
 const MULBLANK: u16 = 0x00BE;
@@ -2911,20 +2913,6 @@ fn assemble_worksheet_bytes(
     sheet_min_col: Option<u16>,
     sheet_max_col: Option<u16>,
 ) -> Result<Vec<u8>> {
-    let mut blocks: Vec<&[BuiltRow]> = Vec::new();
-    if emit_blocks {
-        let mut s = 0usize;
-        while s < built_rows.len() {
-            let blk_id = built_rows[s].rw / 32;
-            let mut e = s + 1;
-            while e < built_rows.len() && built_rows[e].rw / 32 == blk_id {
-                e += 1;
-            }
-            blocks.push(&built_rows[s..e]);
-            s = e;
-        }
-    }
-
     let (rw_mic, rw_mac): (u32, u32) = match (built_rows.first(), built_rows.last()) {
         (Some(f), Some(l)) => (u32::from(f.rw), u32::from(l.rw) + 1),
         _ => (0, 0),
@@ -2933,6 +2921,27 @@ fn assemble_worksheet_bytes(
         (Some(lo), Some(hi)) => (lo, hi + 1),
         _ => (0, 0),
     };
+
+    // MS-XLS §2.4.144 / Excel 16.0 / WPS 12.0: 32-row blocks are anchored at `rwMic`
+    // (`block_idx(rw) = (rw - rwMic) / 32`, total slots = `(rwMac - rwMic).div_ceil(32)`).
+    // Empty intermediate 32-row blocks emit an empty 4-byte DBCELL (`dbRtrw = 0, rgwOff = []`).
+    let mut blocks: Vec<&[BuiltRow]> = Vec::new();
+    if emit_blocks && !built_rows.is_empty() {
+        let first_rw = built_rows[0].rw;
+        let num_blocks = (rw_mac - rw_mic).div_ceil(32) as usize;
+        blocks.reserve(num_blocks);
+        let mut cursor = 0usize;
+        for blk in 0..num_blocks {
+            let start_idx = cursor;
+            while cursor < built_rows.len()
+                && usize::from(built_rows[cursor].rw - first_rw) / 32 == blk
+            {
+                cursor += 1;
+            }
+            blocks.push(&built_rows[start_idx..cursor]);
+        }
+        debug_assert_eq!(cursor, built_rows.len());
+    }
 
     let mut out = Vec::with_capacity(4096);
 
@@ -2966,6 +2975,10 @@ fn assemble_worksheet_bytes(
 
     if emit_blocks {
         for block in &blocks {
+            if block.is_empty() {
+                push_rec(&mut out, DBCELL, &[0u8; 4])?;
+                continue;
+            }
             let first_row_pos = out.len();
             for row in *block {
                 push_rec(&mut out, ROW, &row.body)?;
@@ -3037,6 +3050,12 @@ fn preflight_target_sheet_for_row_op(items: &[TopItem], shift: RowShift) -> Resu
             }
             AUTOFILTER12 => {
                 bail!("目标工作表含现代筛选（AUTOFILTER12），不支持 BIFF8 原包插删行");
+            }
+            SCENARIO => {
+                bail!("目标工作表含方案（SCENARIO），不支持 BIFF8 原包插删行");
+            }
+            SCENMAN if body.len() >= 2 && u16le(body, 0)? > 0 => {
+                bail!("目标工作表含方案管理器（SCENMAN），不支持 BIFF8 原包插删行");
             }
             SXVIEW if body.len() >= 8 => {
                 let rw_last = u16le(body, 2)?;
@@ -3894,12 +3913,89 @@ fn rewrite_target_sheet_for_row_op(
 // Post-Structural Cell Edit Pass (Constants + Standalone Formulas)
 // ============================================================================
 
+enum RowWriteOp<'a> {
+    Edit(&'a StructuralCellEdit, Option<u16>),
+    StyledBlank(u16),
+}
+
+fn lookup_cell_ixfe(parsed: &ParsedCellTable, orig_row: u16, col: u16) -> u16 {
+    let mut row_xf = None;
+    if let Some(row_data) = parsed.rows.get(&orig_row) {
+        row_xf = row_default_xf(&row_data.body);
+        for item in &row_data.items {
+            match item {
+                OwnedCellItem::Single { col: c, ixfe, .. } if *c == col => return *ixfe,
+                OwnedCellItem::MulBlank {
+                    col_first,
+                    col_last,
+                    xfs,
+                } if (*col_first..=*col_last).contains(&col) => {
+                    return xfs[usize::from(col - *col_first)];
+                }
+                OwnedCellItem::MulRk {
+                    col_first,
+                    col_last,
+                    entries,
+                } if (*col_first..=*col_last).contains(&col) => {
+                    return entries[usize::from(col - *col_first)].0;
+                }
+                OwnedCellItem::Formula(fc) if fc.col == col => return fc.ixfe,
+                _ => {}
+            }
+        }
+    }
+    row_xf
+        .or(parsed.col_default_xfs[usize::from(col)])
+        .unwrap_or(DEFAULT_CELL_XF)
+}
+
+fn resolve_sheet_style_origins(
+    wb_stream: &[u8],
+    sheet_names: &[String],
+    sheet_style_origins: &[HashMap<(u32, u32), u16>],
+) -> Result<Vec<HashMap<(u16, u16), u16>>> {
+    let mut resolved = vec![HashMap::new(); sheet_names.len()];
+    if sheet_style_origins.iter().all(|m| m.is_empty()) {
+        return Ok(resolved);
+    }
+    let layout = WorkbookLayout::parse(wb_stream)?;
+    let globals = GlobalsContext::parse(wb_stream, &layout)?;
+    ensure!(
+        globals.ws_to_bof.len() == sheet_names.len(),
+        "工作表数量不匹配（BIFF8={}，请求={}）",
+        globals.ws_to_bof.len(),
+        sheet_names.len()
+    );
+    for (ws_idx, origins) in sheet_style_origins.iter().enumerate() {
+        if origins.is_empty() {
+            continue;
+        }
+        let stream_order = globals.ws_to_stream[ws_idx];
+        let sub = &layout.substreams[stream_order];
+        let top_items = parse_top_items(&wb_stream[sub.range.clone()])?;
+        let parsed = parse_cell_table(&top_items)?;
+        for (&(dst_r, dst_c), &orig_row) in origins {
+            ensure!(
+                dst_r <= MAX_BIFF8_ROW && dst_c <= MAX_BIFF8_COL,
+                "样式继承目标坐标 ({}, {}) 超出 BIFF8 65536×256 上限",
+                dst_r + 1,
+                dst_c + 1
+            );
+            let ixfe = lookup_cell_ixfe(&parsed, orig_row, dst_c as u16);
+            resolved[ws_idx].insert((dst_r as u16, dst_c as u16), ixfe);
+        }
+    }
+    Ok(resolved)
+}
+
 /// Apply post-structural `StructuralCellEdit`s (`Constant` and `Formula`) to a single worksheet
-/// substream, preserving styles (`ixfe`), splitting `MULRK`/`MULBLANK`, cleanly detaching any
-/// edited `SHRFMLA` member, and recompiling new/modified standalone `FORMULA` records.
+/// substream, preserving styles (`ixfe`), inheriting pre-op template `ixfe` for requested cells,
+/// splitting `MULRK`/`MULBLANK`, cleanly detaching any edited `SHRFMLA` member, and recompiling
+/// new/modified standalone `FORMULA` records.
 fn rewrite_sheet_with_edits(
     sheet_bytes: &[u8],
     edits: &HashMap<(u32, u32), StructuralCellEdit>,
+    style_xfs: &HashMap<(u16, u16), u16>,
     globals: &GlobalsContext,
     cur_bof_idx: usize,
     xf_locked: &[bool],
@@ -3927,7 +4023,7 @@ fn rewrite_sheet_with_edits(
         Ok(())
     };
 
-    let mut edits_by_row: BTreeMap<u16, BTreeMap<u16, &StructuralCellEdit>> = BTreeMap::new();
+    let mut edits_by_row: BTreeMap<u16, BTreeMap<u16, RowWriteOp<'_>>> = BTreeMap::new();
     for (&(r, c), edit) in edits {
         ensure!(
             r <= MAX_BIFF8_ROW && c <= MAX_BIFF8_COL,
@@ -3935,10 +4031,26 @@ fn rewrite_sheet_with_edits(
             r + 1,
             c + 1
         );
+        let rw = r as u16;
+        let col = c as u16;
+        let xf_override = style_xfs.get(&(rw, col)).copied();
         edits_by_row
-            .entry(r as u16)
+            .entry(rw)
             .or_default()
-            .insert(c as u16, edit);
+            .insert(col, RowWriteOp::Edit(edit, xf_override));
+    }
+    for (&(rw, col), &ixfe) in style_xfs {
+        ensure!(
+            u32::from(col) <= MAX_BIFF8_COL,
+            "样式单元格 ({}, {}) 超出 BIFF8 列上限",
+            u32::from(rw) + 1,
+            u32::from(col) + 1
+        );
+        edits_by_row
+            .entry(rw)
+            .or_default()
+            .entry(col)
+            .or_insert(RowWriteOp::StyledBlank(ixfe));
     }
 
     let mut parsed = parse_cell_table(&top_items)?;
@@ -3953,7 +4065,7 @@ fn rewrite_sheet_with_edits(
         };
         for item in &row_data.items {
             if let OwnedCellItem::Formula(fc) = item
-                && row_edits.contains_key(&fc.col)
+                && matches!(row_edits.get(&fc.col), Some(RowWriteOp::Edit(..)))
             {
                 if fc.array_anchor.is_some() || fc.hosted_array.is_some() || !fc.extra_aux_recs.is_empty() {
                     bail!("不支持通过原包编辑改写数组公式或模拟运算表单元格 ({}, {})", rw + 1, fc.col + 1);
@@ -4019,15 +4131,18 @@ fn rewrite_sheet_with_edits(
         }
     }
 
-    // Ensure brand-new rows exist for any non-Empty edits targeting rows not yet in `parsed.rows`.
+    // Ensure brand-new rows exist for any non-Empty edits or styled blanks targeting rows not yet in `parsed.rows`.
     for (&rw, row_edits) in &edits_by_row {
         if parsed.rows.contains_key(&rw) {
             continue;
         }
-        let has_non_empty = row_edits
-            .values()
-            .any(|e| !matches!(e, StructuralCellEdit::Constant(Value::Empty)));
-        if !has_non_empty {
+        let has_material = row_edits.values().any(|op| match op {
+            RowWriteOp::StyledBlank(_) => true,
+            RowWriteOp::Edit(e, xf_override) => {
+                !matches!(e, StructuralCellEdit::Constant(Value::Empty)) || xf_override.is_some()
+            }
+        });
+        if !has_material {
             continue;
         }
         parsed.rows.insert(
@@ -4109,7 +4224,7 @@ fn rewrite_sheet_with_edits(
 
         if let Some(mut row_edits) = edits_by_row.remove(&rw) {
             let drain_before = |limit: Option<u16>,
-                                row_edits: &mut BTreeMap<u16, &StructuralCellEdit>,
+                                row_edits: &mut BTreeMap<u16, RowWriteOp<'_>>,
                                 out: &mut Vec<u8>,
                                 sst_delta: &mut i64,
                                 intern: &mut dyn FnMut(&str) -> Result<u32>,
@@ -4120,15 +4235,39 @@ fn rewrite_sheet_with_edits(
                     None => row_edits.keys().copied().collect(),
                 };
                 for col in keys {
-                    let edit = row_edits.remove(&col).unwrap();
-                    if matches!(edit, StructuralCellEdit::Constant(Value::Empty)) {
-                        continue;
-                    }
-                    let ixfe = row_xf
-                        .or(parsed.col_default_xfs[usize::from(col)])
-                        .unwrap_or(DEFAULT_CELL_XF);
-                    if emit_edit(out, col, ixfe, edit, false, sst_delta, intern)? {
-                        mark(col, col);
+                    let op = row_edits.remove(&col).unwrap();
+                    match op {
+                        RowWriteOp::StyledBlank(xf) => {
+                            let col_xf = parsed.col_default_xfs[usize::from(col)];
+                            if should_keep_blank_on_clear(xf, row_xf, col_xf) {
+                                check_unlocked(xf)?;
+                                emit_blank_rec(out, rw, col, xf)?;
+                                mark(col, col);
+                            }
+                        }
+                        RowWriteOp::Edit(edit, xf_override) => {
+                            if matches!(edit, StructuralCellEdit::Constant(Value::Empty)) {
+                                if let Some(xf) = xf_override
+                                    && should_keep_blank_on_clear(
+                                        xf,
+                                        row_xf,
+                                        parsed.col_default_xfs[usize::from(col)],
+                                    )
+                                {
+                                    check_unlocked(xf)?;
+                                    emit_blank_rec(out, rw, col, xf)?;
+                                    mark(col, col);
+                                }
+                                continue;
+                            }
+                            let ixfe = xf_override
+                                .or(row_xf)
+                                .or(parsed.col_default_xfs[usize::from(col)])
+                                .unwrap_or(DEFAULT_CELL_XF);
+                            if emit_edit(out, col, ixfe, edit, false, sst_delta, intern)? {
+                                mark(col, col);
+                            }
+                        }
                     }
                 }
                 Ok(())
@@ -4146,12 +4285,13 @@ fn rewrite_sheet_with_edits(
 
                 match item {
                     OwnedCellItem::Single { col, id, ixfe, raw } => {
-                        if let Some(edit) = row_edits.remove(col) {
+                        if let Some(RowWriteOp::Edit(edit, xf_override)) = row_edits.remove(col) {
                             ensure!(*id != RSTRING, "原包写回不改写富文本内联单元格");
+                            let target_ixfe = xf_override.unwrap_or(*ixfe);
                             if emit_edit(
                                 &mut cell_bytes,
                                 *col,
-                                *ixfe,
+                                target_ixfe,
                                 edit,
                                 *id == LABELSST,
                                 &mut sst_ref_delta,
@@ -4169,8 +4309,15 @@ fn rewrite_sheet_with_edits(
                         col_last,
                         xfs,
                     } => {
-                        let any_hit = row_edits.range(*col_first..=*col_last).next().is_some();
+                        let any_hit = row_edits
+                            .range(*col_first..=*col_last)
+                            .any(|(_, op)| matches!(op, RowWriteOp::Edit(..)));
                         if !any_hit {
+                            let stale_keys: Vec<u16> =
+                                row_edits.range(*col_first..=*col_last).map(|(&c, _)| c).collect();
+                            for c in stale_keys {
+                                row_edits.remove(&c);
+                            }
                             emit_mulblank_rec(&mut cell_bytes, rw, *col_first, xfs)?;
                             mark_cols(*col_first, *col_last);
                         } else {
@@ -4178,7 +4325,10 @@ fn rewrite_sheet_with_edits(
                             let mut run_xfs: Vec<u16> = Vec::new();
                             for (k, &xf) in xfs.iter().enumerate() {
                                 let col = *col_first + k as u16;
-                                if let Some(edit) = row_edits.remove(&col) {
+                                if let Some(RowWriteOp::Edit(edit, xf_override)) =
+                                    row_edits.remove(&col)
+                                {
+                                    let target_xf = xf_override.unwrap_or(xf);
                                     if let Some(rs) = run_start.take() {
                                         emit_mulblank_rec(&mut cell_bytes, rw, rs, &run_xfs)?;
                                         mark_cols(rs, rs + (run_xfs.len() as u16) - 1);
@@ -4186,12 +4336,12 @@ fn rewrite_sheet_with_edits(
                                     }
                                     if matches!(edit, StructuralCellEdit::Constant(Value::Empty)) {
                                         // Clearing an existing BLANK preserves it as BLANK.
-                                        emit_blank_rec(&mut cell_bytes, rw, col, xf)?;
+                                        emit_blank_rec(&mut cell_bytes, rw, col, target_xf)?;
                                         mark_cols(col, col);
                                     } else if emit_edit(
                                         &mut cell_bytes,
                                         col,
-                                        xf,
+                                        target_xf,
                                         edit,
                                         false,
                                         &mut sst_ref_delta,
@@ -4217,8 +4367,15 @@ fn rewrite_sheet_with_edits(
                         col_last,
                         entries,
                     } => {
-                        let any_hit = row_edits.range(*col_first..=*col_last).next().is_some();
+                        let any_hit = row_edits
+                            .range(*col_first..=*col_last)
+                            .any(|(_, op)| matches!(op, RowWriteOp::Edit(..)));
                         if !any_hit {
+                            let stale_keys: Vec<u16> =
+                                row_edits.range(*col_first..=*col_last).map(|(&c, _)| c).collect();
+                            for c in stale_keys {
+                                row_edits.remove(&c);
+                            }
                             emit_mulrk_rec(&mut cell_bytes, rw, *col_first, entries)?;
                             mark_cols(*col_first, *col_last);
                         } else {
@@ -4226,7 +4383,10 @@ fn rewrite_sheet_with_edits(
                             let mut run_entries: Vec<(u16, u32)> = Vec::new();
                             for (k, &(xf, rk)) in entries.iter().enumerate() {
                                 let col = *col_first + k as u16;
-                                if let Some(edit) = row_edits.remove(&col) {
+                                if let Some(RowWriteOp::Edit(edit, xf_override)) =
+                                    row_edits.remove(&col)
+                                {
+                                    let target_xf = xf_override.unwrap_or(xf);
                                     if let Some(rs) = run_start.take() {
                                         emit_mulrk_rec(&mut cell_bytes, rw, rs, &run_entries)?;
                                         mark_cols(rs, rs + (run_entries.len() as u16) - 1);
@@ -4235,7 +4395,7 @@ fn rewrite_sheet_with_edits(
                                     if emit_edit(
                                         &mut cell_bytes,
                                         col,
-                                        xf,
+                                        target_xf,
                                         edit,
                                         false,
                                         &mut sst_ref_delta,
@@ -4257,11 +4417,13 @@ fn rewrite_sheet_with_edits(
                         }
                     }
                     OwnedCellItem::Formula(fc) => {
-                        if let Some(edit) = row_edits.remove(&fc.col) {
+                        if let Some(RowWriteOp::Edit(edit, xf_override)) = row_edits.remove(&fc.col)
+                        {
+                            let target_xf = xf_override.unwrap_or(fc.ixfe);
                             if emit_edit(
                                 &mut cell_bytes,
                                 fc.col,
-                                fc.ixfe,
+                                target_xf,
                                 edit,
                                 false,
                                 &mut sst_ref_delta,
@@ -4464,11 +4626,13 @@ fn apply_single_row_op(
     )
 }
 
-/// Apply post-structural constant and standalone formula edits across all worksheets.
+/// Apply post-structural constant and standalone formula edits (plus any resolved template XFs)
+/// across all worksheets.
 fn apply_edits_pass(
     stream: &[u8],
     sheet_names: &[String],
     sheet_edits: &[HashMap<(u32, u32), StructuralCellEdit>],
+    sheet_style_xfs: &[HashMap<(u16, u16), u16>],
     reset_recalc_id: bool,
 ) -> Result<Vec<u8>> {
     let layout = WorkbookLayout::parse(stream)?;
@@ -4484,7 +4648,8 @@ fn apply_edits_pass(
     let mut total_sst_delta: i64 = 0;
 
     for (ws_idx, edits) in sheet_edits.iter().enumerate() {
-        if edits.is_empty() {
+        let style_xfs = &sheet_style_xfs[ws_idx];
+        if edits.is_empty() && style_xfs.is_empty() {
             continue;
         }
         let stream_order = globals.ws_to_stream[ws_idx];
@@ -4494,6 +4659,7 @@ fn apply_edits_pass(
         let (new_bytes, delta) = rewrite_sheet_with_edits(
             &stream[sub.range.clone()],
             edits,
+            style_xfs,
             &globals,
             bof_idx,
             &layout.xf_locked,
@@ -4510,18 +4676,27 @@ fn apply_edits_pass(
 }
 
 /// Apply whole-row structural operations (`ops`) followed by post-structural cell edits
-/// (`sheet_edits`, keyed by final post-op `(row, col)`) to a BIFF8 `/Workbook` stream.
-pub(crate) fn apply_row_ops_to_stream(
+/// (`sheet_edits`, keyed by final post-op `(row, col)`) to a BIFF8 `/Workbook` stream,
+/// resolving any requested pre-op style-origin rows (`sheet_style_origins[si][(final_row, col)] = orig_row`)
+/// into exact raw BIFF8 `ixfe` indices before shifting.
+pub(crate) fn apply_row_ops_to_stream_with_style_origins(
     wb_stream: &[u8],
     ops: &[BiffRowOp],
     sheet_names: &[String],
     sheet_edits: &[HashMap<(u32, u32), StructuralCellEdit>],
+    sheet_style_origins: &[HashMap<(u32, u32), u16>],
     reset_recalc_id: bool,
 ) -> Result<Vec<u8>> {
     ensure!(
         sheet_edits.len() == sheet_names.len(),
         "sheet_edits 长度 ({}) 与 sheet_names 长度 ({}) 不匹配",
         sheet_edits.len(),
+        sheet_names.len()
+    );
+    ensure!(
+        sheet_style_origins.len() == sheet_names.len(),
+        "sheet_style_origins 长度 ({}) 与 sheet_names 长度 ({}) 不匹配",
+        sheet_style_origins.len(),
         sheet_names.len()
     );
 
@@ -4533,10 +4708,11 @@ pub(crate) fn apply_row_ops_to_stream(
         })
         .collect();
     let has_any_edits = sheet_edits.iter().any(|m| !m.is_empty());
+    let has_any_style_origins = sheet_style_origins.iter().any(|m| !m.is_empty());
 
     // Always validate baseline stream even if ops and edits are empty.
     let mut cur = wb_stream.to_vec();
-    if active_ops.is_empty() && !has_any_edits {
+    if active_ops.is_empty() && !has_any_edits && !has_any_style_origins {
         let layout = WorkbookLayout::parse(&cur)?;
         layout.ensure_relocatable()?;
         if reset_recalc_id {
@@ -4547,16 +4723,48 @@ pub(crate) fn apply_row_ops_to_stream(
         return Ok(cur);
     }
 
+    // Resolve exact pre-op raw BIFF8 `ixfe` indices BEFORE any row shift/delete mutates `cur`.
+    let resolved_style_xfs =
+        resolve_sheet_style_origins(&cur, sheet_names, sheet_style_origins)?;
+
+    let run_edits_pass = has_any_edits || has_any_style_origins;
     for (idx, op) in active_ops.iter().enumerate() {
-        let is_final = idx + 1 == active_ops.len() && !has_any_edits;
+        let is_final = idx + 1 == active_ops.len() && !run_edits_pass;
         cur = apply_single_row_op(&cur, *op, sheet_names, is_final && reset_recalc_id)?;
     }
 
-    if has_any_edits {
-        cur = apply_edits_pass(&cur, sheet_names, sheet_edits, reset_recalc_id)?;
+    if run_edits_pass {
+        cur = apply_edits_pass(
+            &cur,
+            sheet_names,
+            sheet_edits,
+            &resolved_style_xfs,
+            reset_recalc_id,
+        )?;
     }
 
     Ok(cur)
+}
+
+/// Apply whole-row structural operations (`ops`) followed by post-structural cell edits
+/// (`sheet_edits`, keyed by final post-op `(row, col)`) to a BIFF8 `/Workbook` stream.
+#[cfg(test)]
+pub(crate) fn apply_row_ops_to_stream(
+    wb_stream: &[u8],
+    ops: &[BiffRowOp],
+    sheet_names: &[String],
+    sheet_edits: &[HashMap<(u32, u32), StructuralCellEdit>],
+    reset_recalc_id: bool,
+) -> Result<Vec<u8>> {
+    let empty_origins = vec![HashMap::new(); sheet_names.len()];
+    apply_row_ops_to_stream_with_style_origins(
+        wb_stream,
+        ops,
+        sheet_names,
+        sheet_edits,
+        &empty_origins,
+        reset_recalc_id,
+    )
 }
 
 #[cfg(test)]
@@ -5380,5 +5588,230 @@ mod tests {
             Some("=IF(D11>0,\"已核对\",\"待核对\")")
         );
         assert_eq!(s0.get(10, 8).unwrap().value, Value::Text("已核对".into()));
+    }
+
+    #[test]
+    fn scenario_guard_rejects_insert_delete_rows_and_preserves_original_bytes() {
+        let raw = read_fixture_stream("tests/fixtures/xls-m0/wps_invoice_ledger.xls");
+        let layout = WorkbookLayout::parse(&raw).unwrap();
+        layout.ensure_relocatable().unwrap();
+        let base = load_stream(&raw);
+        let sheet_names: Vec<String> = base.workbook.sheets.iter().map(|s| s.name.clone()).collect();
+        let empty = vec![HashMap::new(); sheet_names.len()];
+
+        // Helper to inject arbitrary records right before Sheet 0's EOF and relocate cleanly.
+        let inject_sheet0 = |extra: &[(u16, &[u8])]| -> Vec<u8> {
+            let sub0 = &layout.substreams[0];
+            let orig_s0 = &raw[sub0.range.clone()];
+            let eof_pos = orig_s0.len() - 4;
+            let mut new_s0 = Vec::with_capacity(orig_s0.len() + 64);
+            new_s0.extend_from_slice(&orig_s0[..eof_pos]);
+            for &(id, body) in extra {
+                push_rec(&mut new_s0, id, body).unwrap();
+            }
+            new_s0.extend_from_slice(&orig_s0[eof_pos..]);
+            let sst = SstAppender::from_stream(&raw, &layout).unwrap();
+            let mut rewrites = vec![SheetRewrite::Unchanged; layout.substreams.len()];
+            rewrites[0] = SheetRewrite::Replaced(new_s0);
+            layout
+                .relocate(&raw, &sst, &rewrites, RelocOptions::default())
+                .unwrap()
+        };
+
+        // 1. SCENMAN (cScen=1) + SCENARIO (0x00AF) -> MUST reject both InsertRows and DeleteRows.
+        let scenman_one = [1u8, 0, 0, 0, 0, 0, 0, 0];
+        let scenario_min = [1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let with_scenario = inject_sheet0(&[(SCENMAN, &scenman_one), (SCENARIO, &scenario_min)]);
+        for op in [
+            BiffRowOp::InsertRows { sheet_idx: 0, at: 10, count: 1 },
+            BiffRowOp::DeleteRows { sheet_idx: 0, at: 10, count: 1 },
+        ] {
+            let err = apply_row_ops_to_stream(&with_scenario, &[op], &sheet_names, &empty, true)
+                .expect_err("SCENARIO sheet must reject row ops");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("SCENARIO") || msg.contains("SCENMAN") || msg.contains("方案"),
+                "unexpected SCENARIO guard message: {msg}"
+            );
+        }
+
+        // 2. Standalone SCENARIO (0x00AF) without SCENMAN -> MUST reject.
+        let scenario_only = inject_sheet0(&[(SCENARIO, &scenario_min)]);
+        let err = apply_row_ops_to_stream(
+            &scenario_only,
+            &[BiffRowOp::InsertRows { sheet_idx: 0, at: 10, count: 1 }],
+            &sheet_names,
+            &empty,
+            true,
+        )
+        .expect_err("standalone SCENARIO must reject row ops");
+        assert!(format!("{err:#}").contains("SCENARIO"));
+
+        // 3. Full on-disk save_atomic refusal guard keeps original .xls bytes 100% untouched.
+        let dir = tempfile::tempdir().unwrap();
+        let xls_path = dir.path().join("with_scenario.xls");
+        std::fs::copy(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/xls-m0/wps_invoice_ledger.xls"),
+            &xls_path,
+        )
+        .unwrap();
+        {
+            use std::io::Write;
+            let mut cf = cfb::open_rw(&xls_path).unwrap();
+            let mut s = cf.create_stream("/Workbook").unwrap();
+            s.write_all(&with_scenario).unwrap();
+            s.flush().unwrap();
+            cf.flush().unwrap();
+        }
+        let orig_disk = std::fs::read(&xls_path).unwrap();
+        let (mut wb, _) = crate::xlsx::load_diag(&xls_path).unwrap();
+        crate::structural::apply_structural_wb(
+            &mut wb,
+            0,
+            &crate::structural::Structural::InsertRows { at: 10, n: 1 },
+        );
+        assert!(crate::xlsx::save_atomic(&xls_path, &wb).is_err());
+        assert_eq!(std::fs::read(&xls_path).unwrap(), orig_disk);
+    }
+
+    #[test]
+    fn insert_row_with_style_origins_preserves_contract_table_e5_currency_xf64() {
+        let raw = read_fixture_stream("tests/fixtures/xls-m0/wps_recon_attendance.xls");
+        let base = load_stream(&raw);
+        let sheet_names: Vec<String> = base.workbook.sheets.iter().map(|s| s.name.clone()).collect();
+        let e4_fmt = base
+            .workbook
+            .styles
+            .get(base.workbook.sheets[3].style_of(3, 4))
+            .format
+            .clone();
+        assert!(
+            e4_fmt.contains("#,##0.00"),
+            "expected E4 currency format, got {e4_fmt:?}"
+        );
+
+        let mut edits = vec![HashMap::new(); sheet_names.len()];
+        edits[3].insert((4, 0), StructuralCellEdit::Constant(Value::Text("HT-XF64".into())));
+        edits[3].insert((4, 2), StructuralCellEdit::Constant(Value::Number(600.0)));
+        edits[3].insert((4, 3), StructuralCellEdit::Constant(Value::Number(120.0)));
+        edits[3].insert(
+            (4, 4),
+            StructuralCellEdit::Formula {
+                formula: "=C5-D5".into(),
+                cached: Value::Number(480.0),
+            },
+        );
+        let mut style_origins = vec![HashMap::new(); sheet_names.len()];
+        // E5 (4, 4) inherits pre-op E4 (orig_row = 3 -> XF 64)
+        style_origins[3].insert((4, 4), 3u16);
+
+        let out = apply_row_ops_to_stream_with_style_origins(
+            &raw,
+            &[BiffRowOp::InsertRows {
+                sheet_idx: 3,
+                at: 4,
+                count: 1,
+            }],
+            &sheet_names,
+            &edits,
+            &style_origins,
+            true,
+        )
+        .expect("structural InsertRows with style_origins must succeed");
+
+        // Verify raw BIFF8 FORMULA record at (4, 4) on Sheet 3 has exact ixfe == 64!
+        let layout = WorkbookLayout::parse(&out).unwrap();
+        layout.ensure_relocatable().unwrap();
+        let s3_bytes = &out[layout.substreams[3].range.clone()];
+        let s3_items = parse_top_items(s3_bytes).unwrap();
+        let mut e5_ixfe = None;
+        let mut a5_ixfe = None;
+        for it in &s3_items {
+            if let TopItem::Record { id, body } = it
+                && body.len() >= 6
+            {
+                let rw = u16::from_le_bytes([body[0], body[1]]);
+                let col = u16::from_le_bytes([body[2], body[3]]);
+                let ixfe = u16::from_le_bytes([body[4], body[5]]);
+                if *id == FORMULA && rw == 4 && col == 4 {
+                    e5_ixfe = Some(ixfe);
+                } else if matches!(*id, LABELSST | LABEL) && rw == 4 && col == 0 {
+                    a5_ixfe = Some(ixfe);
+                }
+            }
+        }
+        assert_eq!(e5_ixfe, Some(64), "E5 must inherit exact XF 64 from E4");
+        assert_eq!(a5_ixfe, Some(15), "A5 must remain default XF 15");
+
+        // Reload and verify decoded CellStyle format matches E4 currency format!
+        let loaded = load_stream(&out);
+        let reloaded_fmt = &loaded
+            .workbook
+            .styles
+            .get(loaded.workbook.sheets[3].style_of(4, 4))
+            .format;
+        assert_eq!(reloaded_fmt, &e4_fmt);
+        assert_eq!(
+            loaded.workbook.sheets[3].get(4, 4).unwrap().formula.as_deref(),
+            Some("=C5-D5")
+        );
+    }
+
+    #[test]
+    fn sparse_a100_structural_edit_emits_dense_index_and_empty_dbcells() {
+        let raw = read_fixture_stream("tests/fixtures/xls-m0/wps_invoice_ledger.xls");
+        let base = load_stream(&raw);
+        let sheet_names: Vec<String> = base.workbook.sheets.iter().map(|s| s.name.clone()).collect();
+
+        let mut edits = vec![HashMap::new(); sheet_names.len()];
+        edits[2].insert((99, 0), StructuralCellEdit::Constant(Value::Text("稀疏结构A100".into())));
+
+        let out = apply_row_ops_to_stream(
+            &raw,
+            &[BiffRowOp::InsertRows {
+                sheet_idx: 2,
+                at: 2,
+                count: 1,
+            }],
+            &sheet_names,
+            &edits,
+            true,
+        )
+        .expect("structural InsertRows + sparse A100 must succeed");
+
+        let layout = WorkbookLayout::parse(&out).unwrap();
+        layout.ensure_relocatable().unwrap();
+        let aux_idx = *layout.sheet_by_name.get("辅助参数").unwrap();
+        let aux_bytes = &out[layout.substreams[aux_idx].range.clone()];
+        let items = parse_top_items(aux_bytes).unwrap();
+        let idx_body = items
+            .iter()
+            .find_map(|it| match it {
+                TopItem::Record { id, body } if *id == INDEX => Some(body),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(idx_body[4..8].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(idx_body[8..12].try_into().unwrap()), 100);
+        assert_eq!(idx_body.len(), 16 + 4 * 4);
+        let dbcells: Vec<&Vec<u8>> = items
+            .iter()
+            .filter_map(|it| match it {
+                TopItem::Record { id, body } if *id == DBCELL => Some(body),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dbcells.len(), 4);
+        assert!(dbcells[0].len() > 4);
+        assert_eq!(dbcells[1].as_slice(), &[0, 0, 0, 0]);
+        assert_eq!(dbcells[2].as_slice(), &[0, 0, 0, 0]);
+        assert_eq!(dbcells[3].len(), 6);
+
+        let loaded = load_stream(&out);
+        assert_eq!(
+            loaded.workbook.sheets[2].value(99, 0),
+            Value::Text("稀疏结构A100".into())
+        );
     }
 }

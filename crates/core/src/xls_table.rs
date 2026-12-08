@@ -827,38 +827,56 @@ pub(crate) fn can_write_table(table: &Table) -> bool {
     validate_table_for_biff8(table).is_ok()
 }
 
-/// Workbook-level lossless BIFF8 writability check for `xls_write::lossy_features`.
-/// Returns `true` when there are no tables OR every table across all sheets can be
-/// encoded losslessly into BIFF8 `FeatHdr11`/`Feature11`/`List12` AND no formula or
-/// defined name in the workbook uses modern structured references (`Table[Col]` / `[@Col]`).
-pub(crate) fn can_write(wb: &Workbook) -> bool {
+/// Per-workbook degraded BIFF8 table summary for `xls_write::lossy_features`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct DegradedInfo {
+    /// Degraded table identifiers in `Sheet!Table` form (failed validation, overlapping, or duplicate name).
+    pub objects: Vec<String>,
+    /// True when any workbook formula or defined name uses modern structured references (`Table[Col]` / `[@Col]`).
+    pub has_structured_refs: bool,
+}
+
+impl DegradedInfo {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.objects.is_empty() && !self.has_structured_refs
+    }
+}
+
+/// Inspect all tables & structured references across `wb` and report any objects that cannot
+/// be written losslessly into BIFF8 (`FeatHdr11`/`Feature11`/`List12`).
+pub(crate) fn degraded_info(wb: &Workbook) -> DegradedInfo {
+    let mut info = DegradedInfo::default();
     if wb.sheets.iter().all(|s| s.tables.is_empty()) {
-        return true;
+        return info;
     }
 
     let mut seen_names: HashSet<String> = HashSet::new();
     for sheet in &wb.sheets {
-        for (idx, table) in sheet.tables.iter().enumerate() {
-            if !can_write_table(table) {
-                return false;
-            }
-            for other in &sheet.tables[idx + 1..] {
-                if rects_overlap(table.range, other.range) {
-                    return false;
-                }
-            }
+        let mut accepted_ranges: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(sheet.tables.len());
+        for table in &sheet.tables {
             let name_key = table.name.to_lowercase();
             let display_key = resolved_display_name(table).to_lowercase();
-            if seen_names.contains(&name_key) || seen_names.contains(&display_key) {
-                return false;
+            let overlaps = accepted_ranges
+                .iter()
+                .any(|&r| rects_overlap(r, table.range));
+            let dup_name = seen_names.contains(&name_key) || seen_names.contains(&display_key);
+            if can_write_table(table) && !overlaps && !dup_name {
+                accepted_ranges.push(table.range);
+                seen_names.insert(name_key);
+                seen_names.insert(display_key);
+            } else {
+                let label = if table.name.is_empty() {
+                    format!("{}!(未命名表格)", sheet.name)
+                } else {
+                    format!("{}!{}", sheet.name, table.name)
+                };
+                info.objects.push(label);
             }
-            seen_names.insert(name_key);
-            seen_names.insert(display_key);
         }
     }
 
     // BIFF8 `xls_formula` does not emit `PtgList (0x18 0x19)` structured references.
-    for (si, sheet) in wb.sheets.iter().enumerate() {
+    'outer: for (si, sheet) in wb.sheets.iter().enumerate() {
         for (pos, cell) in sheet.formula_cells() {
             if let Some(formula) = cell.formula.as_deref()
                 && formula.as_bytes().contains(&b'[')
@@ -871,24 +889,37 @@ pub(crate) fn can_write(wb: &Workbook) -> bool {
                 )
                 .is_some()
             {
-                return false;
+                info.has_structured_refs = true;
+                break 'outer;
             }
         }
     }
-    for (_, scope, formula) in &wb.names {
-        if formula.as_bytes().contains(&b'[')
-            && crate::table::expand_structured(
-                wb,
-                scope.unwrap_or(0),
-                formula.trim_start_matches('='),
-            )
-            .is_some()
-        {
-            return false;
+    if !info.has_structured_refs {
+        for (_, scope, formula) in &wb.names {
+            if formula.as_bytes().contains(&b'[')
+                && crate::table::expand_structured(
+                    wb,
+                    scope.unwrap_or(0),
+                    formula.trim_start_matches('='),
+                )
+                .is_some()
+            {
+                info.has_structured_refs = true;
+                break;
+            }
         }
     }
 
-    true
+    info
+}
+
+/// Workbook-level lossless BIFF8 writability check for `xls_write::lossy_features`.
+/// Returns `true` when there are no tables OR every table across all sheets can be
+/// encoded losslessly into BIFF8 `FeatHdr11`/`Feature11`/`List12` AND no formula or
+/// defined name in the workbook uses modern structured references (`Table[Col]` / `[@Col]`).
+#[allow(dead_code)]
+pub(crate) fn can_write(wb: &Workbook) -> bool {
+    degraded_info(wb).is_empty()
 }
 
 fn push_record(out: &mut Vec<u8>, tag: u16, body: &[u8]) {
@@ -1055,15 +1086,53 @@ fn encode_list12_display_name(id_list: u32, display_name: &str) -> Result<Vec<u8
     Ok(body)
 }
 
-/// Encode all tables on `sheet` into framed BIFF8 records (`FeatHdr11`, followed by
-/// `Feature11` [+ `ContinueFrt11` if >8224 bytes] and `List12` `lsd=0,1,2` per table),
-/// ready to append to the worksheet substream before `PROTECT`/`EOF`.
-pub(crate) fn encode_sheet_tables(sheet: &Sheet, next_table_id: &mut u32) -> Result<Vec<u8>> {
-    if sheet.tables.is_empty() {
+fn encode_validated_tables(tables: &[&Table], next_table_id: &mut u32) -> Result<Vec<u8>> {
+    if tables.is_empty() {
         return Ok(Vec::new());
     }
     if *next_table_id == 0 {
         *next_table_id = 1;
+    }
+
+    let mut assigned_ids = Vec::with_capacity(tables.len());
+    for _ in tables {
+        let id = *next_table_id;
+        *next_table_id = id
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("工作簿表格编号超出 BIFF8 上限"))?;
+        assigned_ids.push(id);
+    }
+    let id_list_next = *next_table_id;
+
+    let mut out = Vec::with_capacity(33 + tables.len() * 384);
+    let hdr = encode_feathdr11(id_list_next);
+    push_record(&mut out, FEATHDR11, &hdr);
+
+    for (table, id_list) in tables.iter().zip(assigned_ids) {
+        let feat_body = encode_feature11_body(table, id_list)?;
+        push_frt_record_continued(&mut out, FEATURE11, CONTINUEFRT11, &feat_body);
+
+        let block_body = encode_list12_block_level(id_list);
+        push_record(&mut out, LIST12, &block_body);
+
+        let style_body = encode_list12_style(id_list, &table.style_name)?;
+        push_record(&mut out, LIST12, &style_body);
+
+        let display = resolved_display_name(table);
+        let disp_body = encode_list12_display_name(id_list, &display)?;
+        push_record(&mut out, LIST12, &disp_body);
+    }
+
+    Ok(out)
+}
+
+/// Encode all tables on `sheet` strictly into framed BIFF8 records (`FeatHdr11`, followed by
+/// `Feature11` [+ `ContinueFrt11` if >8224 bytes] and `List12` `lsd=0,1,2` per table),
+/// ready to append to the worksheet substream before `PROTECT`/`EOF`.
+#[allow(dead_code)]
+pub(crate) fn encode_sheet_tables(sheet: &Sheet, next_table_id: &mut u32) -> Result<Vec<u8>> {
+    if sheet.tables.is_empty() {
+        return Ok(Vec::new());
     }
 
     let mut seen_names: HashSet<String> = HashSet::with_capacity(sheet.tables.len() * 2);
@@ -1083,36 +1152,45 @@ pub(crate) fn encode_sheet_tables(sheet: &Sheet, next_table_id: &mut u32) -> Res
         seen_names.insert(display_key);
     }
 
-    let mut assigned_ids = Vec::with_capacity(sheet.tables.len());
-    for _ in &sheet.tables {
-        let id = *next_table_id;
-        *next_table_id = id
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("工作簿表格编号超出 BIFF8 上限"))?;
-        assigned_ids.push(id);
+    let refs: Vec<&Table> = sheet.tables.iter().collect();
+    encode_validated_tables(&refs, next_table_id)
+}
+
+/// Encode every individually supported, non-overlapping, workbook-unique table on `sheet`,
+/// skipping only unsupported tables (e.g. calculated columns, active table filters, out-of-bounds
+/// ranges, overlapping ranges, or cross-sheet duplicate names) so unsupported tables on one sheet
+/// never drop ordinary supported tables on other sheets.
+pub(crate) fn encode_sheet_tables_supported(
+    sheet: &Sheet,
+    next_table_id: &mut u32,
+    seen_names: &mut HashSet<String>,
+) -> Result<Vec<u8>> {
+    if sheet.tables.is_empty() {
+        return Ok(Vec::new());
     }
-    let id_list_next = *next_table_id;
-
-    let mut out = Vec::with_capacity(33 + sheet.tables.len() * 384);
-    let hdr = encode_feathdr11(id_list_next);
-    push_record(&mut out, FEATHDR11, &hdr);
-
-    for (table, id_list) in sheet.tables.iter().zip(assigned_ids) {
-        let feat_body = encode_feature11_body(table, id_list)?;
-        push_frt_record_continued(&mut out, FEATURE11, CONTINUEFRT11, &feat_body);
-
-        let block_body = encode_list12_block_level(id_list);
-        push_record(&mut out, LIST12, &block_body);
-
-        let style_body = encode_list12_style(id_list, &table.style_name)?;
-        push_record(&mut out, LIST12, &style_body);
-
-        let display = resolved_display_name(table);
-        let disp_body = encode_list12_display_name(id_list, &display)?;
-        push_record(&mut out, LIST12, &disp_body);
+    let mut accepted_ranges: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(sheet.tables.len());
+    let mut writable: Vec<&Table> = Vec::with_capacity(sheet.tables.len());
+    for table in &sheet.tables {
+        if !can_write_table(table) {
+            continue;
+        }
+        if accepted_ranges
+            .iter()
+            .any(|&r| rects_overlap(r, table.range))
+        {
+            continue;
+        }
+        let name_key = table.name.to_lowercase();
+        let display_key = resolved_display_name(table).to_lowercase();
+        if seen_names.contains(&name_key) || seen_names.contains(&display_key) {
+            continue;
+        }
+        accepted_ranges.push(table.range);
+        seen_names.insert(name_key);
+        seen_names.insert(display_key);
+        writable.push(table);
     }
-
-    Ok(out)
+    encode_validated_tables(&writable, next_table_id)
 }
 
 #[cfg(test)]
@@ -1737,5 +1815,66 @@ mod tests {
         let (bad_tables, bad_ok) = decode_sheet_tables(&bad_stream, &Sheet::new("Sheet1"));
         assert!(bad_tables.is_empty());
         assert!(!bad_ok);
+    }
+
+    #[test]
+    fn encode_sheet_tables_supported_preserves_valid_tables_and_reports_degraded() {
+        let valid_a = Table {
+            name: "OrdersA".into(),
+            display: "OrdersA".into(),
+            range: (0, 0, 3, 2),
+            columns: vec!["ID".into(), "Item".into(), "Amount".into()],
+            column_ids: vec![1, 2, 3],
+            header_row: true,
+            totals_row: false,
+            style_name: "TableStyleMedium2".into(),
+            totals_fns: Vec::new(),
+            calculated_columns: BTreeMap::new(),
+            filter: None,
+        };
+        let mut bad_calc = valid_a.clone();
+        bad_calc.name = "CalcB".into();
+        bad_calc.display = "CalcB".into();
+        bad_calc.calculated_columns.insert("Amount".into(), "=[@Amount]*2".into());
+
+        let mut valid_b = valid_a.clone();
+        valid_b.name = "ValidB".into();
+        valid_b.display = "ValidB".into();
+        valid_b.range = (0, 5, 3, 7);
+
+        let mut dup_name = valid_a.clone();
+        dup_name.name = "ordersa".into();
+        dup_name.display = "ordersa".into();
+        dup_name.range = (10, 0, 13, 2);
+
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "SheetA".into();
+        wb.sheets[0].tables.push(valid_a.clone());
+
+        let mut sb = Sheet::new("SheetB");
+        sb.tables.push(bad_calc);
+        sb.tables.push(valid_b.clone());
+        sb.tables.push(dup_name);
+        wb.sheets.push(sb);
+
+        assert!(!can_write(&wb));
+        let info = degraded_info(&wb);
+        assert!(!info.has_structured_refs);
+        assert_eq!(
+            info.objects,
+            vec!["SheetB!CalcB".to_string(), "SheetB!ordersa".to_string()]
+        );
+
+        let mut next_id = 1u32;
+        let mut seen = HashSet::new();
+        let bytes_a = encode_sheet_tables_supported(&wb.sheets[0], &mut next_id, &mut seen).unwrap();
+        let bytes_b = encode_sheet_tables_supported(&wb.sheets[1], &mut next_id, &mut seen).unwrap();
+        assert_eq!(next_id, 3);
+
+        let (dec_a, ok_a) = decode_sheet_tables(&bytes_a, &wb.sheets[0]);
+        let (dec_b, ok_b) = decode_sheet_tables(&bytes_b, &wb.sheets[1]);
+        assert!(ok_a && ok_b);
+        assert_eq!(dec_a, vec![valid_a]);
+        assert_eq!(dec_b, vec![valid_b]);
     }
 }

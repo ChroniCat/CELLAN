@@ -18,7 +18,8 @@ param(
     [string]$TempDir = '',
     [string]$LedgerJsonOut = '',
     [string]$ReportMdOut = '',
-    [switch]$Online
+    [switch]$Online,
+    [switch]$RequireCleanTree
 )
 
 $ErrorActionPreference = 'Stop'
@@ -233,6 +234,71 @@ function Merge-LedgerRows([object[]]$PureRows, [object[]]$ComRows) {
     return $merged
 }
 
+function Get-ExpectedLiveScenarioIds {
+    return @(
+        'M4-01', 'M4-02', 'M4-03', 'M4-04', 'M4-05', 'M4-06', 'M4-07', 'M4-08',
+        'M4-09a', 'M4-09b', 'M4-10', 'M4-11', 'M4-12',
+        'M4-COM-01', 'M4-COM-02'
+    )
+}
+
+function Test-ExpectedLedgerIds([object[]]$Rows, [string[]]$ExpectedIds) {
+    $Rows = @($Rows)
+    $ExpectedIds = @($ExpectedIds)
+    $present = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($r in $Rows) {
+        $id = Get-RowValue $r 'id' ''
+        if (-not [string]::IsNullOrWhiteSpace($id)) {
+            [void]$present.Add($id)
+        }
+    }
+    $missing = @()
+    foreach ($exp in $ExpectedIds) {
+        if (-not $present.Contains($exp)) {
+            $missing += $exp
+        }
+    }
+    return [pscustomobject]@{
+        ok             = ($missing.Count -eq 0)
+        expected_count = $ExpectedIds.Count
+        actual_count   = $Rows.Count
+        missing        = @($missing)
+    }
+}
+
+function Get-GitWorkingTreeState {
+    $sha = 'unknown'
+    $dirty = $false
+    $dirtyEntries = @()
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $shaOut = & git rev-parse HEAD 2>$null
+        if ($LASTEXITCODE -eq 0 -and $shaOut) {
+            $sha = ($shaOut | Select-Object -First 1).Trim()
+        }
+        $statusOut = & git status --porcelain=v1 --untracked-files=all 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            $dirty = $true
+            $dirtyEntries = @('<git status failed>')
+        } else {
+            $dirtyEntries = @($statusOut | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            $dirty = ($dirtyEntries.Count -gt 0)
+        }
+    } catch {
+        $dirty = $true
+        $dirtyEntries = @('<git query exception>')
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    return [pscustomobject]@{
+        commit        = $sha
+        git_dirty     = $dirty
+        dirty_count   = $dirtyEntries.Count
+        dirty_entries = @($dirtyEntries)
+    }
+}
+
 function Compute-LiveSummary([object[]]$Rows) {
     $Rows = @($Rows)
     $purePass = 0
@@ -242,10 +308,12 @@ function Compute-LiveSummary([object[]]$Rows) {
     $wpsPass = 0
     $wpsLim = 0
     $wpsSkip = 0
+    $wpsNa = 0
     $wpsFail = 0
     $xlPass = 0
     $xlLim = 0
     $xlSkip = 0
+    $xlNa = 0
     $xlFail = 0
 
     foreach ($r in $Rows) {
@@ -261,12 +329,14 @@ function Compute-LiveSummary([object[]]$Rows) {
             'PASS'       { $wpsPass += 1 }
             'LIMITATION' { $wpsLim += 1 }
             'SKIP'       { $wpsSkip += 1 }
+            'NA'         { $wpsNa += 1 }
             'FAIL'       { $wpsFail += 1 }
         }
         switch ($r.excel16) {
             'PASS'       { $xlPass += 1 }
             'LIMITATION' { $xlLim += 1 }
             'SKIP'       { $xlSkip += 1 }
+            'NA'         { $xlNa += 1 }
             'FAIL'       { $xlFail += 1 }
         }
     }
@@ -280,10 +350,12 @@ function Compute-LiveSummary([object[]]$Rows) {
         wps12_pass               = $wpsPass
         wps12_limitation         = $wpsLim
         wps12_skip               = $wpsSkip
+        wps12_na                 = $wpsNa
         wps12_fail               = $wpsFail
         excel16_pass             = $xlPass
         excel16_limitation       = $xlLim
         excel16_skip             = $xlSkip
+        excel16_na               = $xlNa
         excel16_fail             = $xlFail
     }
 }
@@ -296,24 +368,36 @@ function Escape-MdCell([string]$s) {
 function Build-MarkdownReport {
     param(
         [string]$CommitSha,
+        [bool]$GitDirty = $false,
+        [int]$GitDirtyCount = 0,
+        [bool]$RequireClean = $false,
         [string]$TimestampUtc,
         [string]$GateMode,
         [object[]]$SuiteResults,
         [object]$OfflineSummary,
         [object[]]$LiveRows,
         [object]$LiveSummary,
+        [string[]]$MissingExpectedIds = @(),
         [bool]$OverallPass
     )
 
     $LiveRows = @($LiveRows)
     $SuiteResults = @($SuiteResults)
+    $MissingExpectedIds = @($MissingExpectedIds)
+    $treeBadge = if ($GitDirty) { "DIRTY ($GitDirtyCount paths)" } else { 'clean' }
     $sb = [System.Text.StringBuilder]::new()
     [void]$sb.AppendLine('# CELLAN BIFF8 (.xls) M4 发布门禁报告')
     [void]$sb.AppendLine('')
     [void]$sb.AppendLine("- **状态**: $(if ($OverallPass) { 'PASS' } else { 'FAIL' })")
     [void]$sb.AppendLine("- **模式**: ``$GateMode``")
-    [void]$sb.AppendLine("- **Git 提交**: ``$CommitSha``")
+    [void]$sb.AppendLine("- **Git 提交**: ``$CommitSha``（工作区：``$treeBadge``$(if ($RequireClean) { '，已启用 `-RequireCleanTree`' } else { '' })）")
     [void]$sb.AppendLine("- **生成时间 (UTC)**: ``$TimestampUtc``")
+    if ($GitDirty) {
+        [void]$sb.AppendLine("- **脏工作区标记**: ``git_dirty = true``（共 $GitDirtyCount 项未提交/未跟踪改动；正式签发前请提交并开启 ``-RequireCleanTree`` 复跑）")
+    }
+    if ($MissingExpectedIds.Count -gt 0) {
+        [void]$sb.AppendLine("- **缺失预期场景 ID**: ``$($MissingExpectedIds -join ', ')``")
+    }
     [void]$sb.AppendLine('')
 
     [void]$sb.AppendLine('## 1. 离线纯 Rust 门禁（`sheetcore` + `app`）')
@@ -341,9 +425,9 @@ function Build-MarkdownReport {
         if ($null -ne $LiveSummary -and $LiveRows.Count -gt 0) {
             [void]$sb.AppendLine(("- 3 类结果统计：``PURE_CELLAN_PASS`` = **{0}** | ``OFFICE_COM_ASSISTED_PASS`` = **{1}** | ``PROTECTED_REFUSE_PASS`` = **{2}** | ``FAIL`` = **{3}**（共 **{4}** 项）" -f `
                 $LiveSummary.PURE_CELLAN_PASS, $LiveSummary.OFFICE_COM_ASSISTED_PASS, $LiveSummary.PROTECTED_REFUSE_PASS, $LiveSummary.FAIL, $LiveSummary.total_rows))
-            [void]$sb.AppendLine(("- 宿主结论统计：WPS 12.0（PASS={0}, LIMITATION={1}, SKIP={2}, FAIL={3}）；Excel 16.0（PASS={4}, LIMITATION={5}, SKIP={6}, FAIL={7}）" -f `
-                $LiveSummary.wps12_pass, $LiveSummary.wps12_limitation, $LiveSummary.wps12_skip, $LiveSummary.wps12_fail, `
-                $LiveSummary.excel16_pass, $LiveSummary.excel16_limitation, $LiveSummary.excel16_skip, $LiveSummary.excel16_fail))
+            [void]$sb.AppendLine(("- 宿主结论统计：WPS 12.0（PASS={0}, LIMITATION={1}, SKIP={2}, NA={3}, FAIL={4}）；Excel 16.0（PASS={5}, LIMITATION={6}, SKIP={7}, NA={8}, FAIL={9}）" -f `
+                $LiveSummary.wps12_pass, $LiveSummary.wps12_limitation, $LiveSummary.wps12_skip, $LiveSummary.wps12_na, $LiveSummary.wps12_fail, `
+                $LiveSummary.excel16_pass, $LiveSummary.excel16_limitation, $LiveSummary.excel16_skip, $LiveSummary.excel16_na, $LiveSummary.excel16_fail))
             [void]$sb.AppendLine('')
             [void]$sb.AppendLine('| ID | 分类 | 样本 | 场景 | 纯 CELLAN | Office COM 辅助 | WPS 12.0 | Excel 16.0 | 外部重存回环 | 备注 |')
             [void]$sb.AppendLine('|---|---|---|---|---|---|---|---|---|---|')
@@ -393,28 +477,33 @@ try {
     $workTemp = if (-not [string]::IsNullOrWhiteSpace($TempDir)) { $TempDir } else { [System.IO.Path]::GetTempPath() }
     $offlineFlag = if ($Online) { @() } else { @('--offline') }
 
-    $commitSha = 'unknown'
-    try {
-        $prevEap = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        $shaOut = & git rev-parse HEAD 2>$null
-        if ($LASTEXITCODE -eq 0 -and $shaOut) {
-            $commitSha = ($shaOut | Select-Object -First 1).Trim()
-        }
-        $ErrorActionPreference = $prevEap
-    } catch {
-        $commitSha = 'unknown'
-    }
+    $gitState = Get-GitWorkingTreeState
+    $commitSha = $gitState.commit
+    $gitDirty = [bool]$gitState.git_dirty
+    $gitDirtyCount = [int]$gitState.dirty_count
+    $gitDirtyEntries = @($gitState.dirty_entries)
+    $missingExpectedIds = @()
     $timestampUtc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
 
     Write-Host "============================================================" -ForegroundColor White
     Write-Host "CELLAN BIFF8 (.xls) M4 Release Gate" -ForegroundColor White
     Write-Host "  Mode      : $Mode"
     Write-Host "  Worktree  : $repoRoot"
-    Write-Host "  Commit    : $commitSha"
+    Write-Host ("  Commit    : {0} ({1})" -f $commitSha, $(if ($gitDirty) { "DIRTY: $gitDirtyCount paths" } else { 'clean' })) -ForegroundColor $(if ($gitDirty) { 'Yellow' } else { 'White' })
     Write-Host "  TargetDir : $($env:CARGO_TARGET_DIR)"
     Write-Host "  TempDir   : $($env:TEMP)"
+    if ($RequireCleanTree) {
+        Write-Host "  CleanTree : REQUIRED (-RequireCleanTree)" -ForegroundColor Cyan
+    }
     Write-Host "============================================================" -ForegroundColor White
+
+    if ($RequireCleanTree -and $gitDirty) {
+        Write-Host ("ERROR: 工作区存在 {0} 项未提交/未跟踪改动，且已启用 -RequireCleanTree，门禁中止：" -f $gitDirtyCount) -ForegroundColor Red
+        foreach ($entry in ($gitDirtyEntries | Select-Object -First 20)) {
+            Write-Host "  $entry" -ForegroundColor Red
+        }
+        $overallPass = $false
+    }
 
     # 1. Pre-compile sheetcore BIFF8/XLS test binaries in a single parallel cargo pass
     $coreUnitFilters = @(
@@ -455,14 +544,16 @@ try {
         'format_audit_roundtrip'
     )
 
-    $prebuildArgs = @('test') + $offlineFlag + @('-p', 'sheetcore', '--no-run', '--lib')
-    foreach ($t in $coreIntegrationSuites) {
-        $prebuildArgs += @('--test', $t)
-    }
-    $prebuildRes = Invoke-CargoStep -Label 'sheetcore::prebuild' -Group 'build' -CargoArgs $prebuildArgs -RequirePositivePassed $false
-    if ($prebuildRes.status -ne 'PASS') {
-        $overallPass = $false
-        $suiteResults += $prebuildRes
+    if ($overallPass) {
+        $prebuildArgs = @('test') + $offlineFlag + @('-p', 'sheetcore', '--no-run', '--lib')
+        foreach ($t in $coreIntegrationSuites) {
+            $prebuildArgs += @('--test', $t)
+        }
+        $prebuildRes = Invoke-CargoStep -Label 'sheetcore::prebuild' -Group 'build' -CargoArgs $prebuildArgs -RequirePositivePassed $false
+        if ($prebuildRes.status -ne 'PASS') {
+            $overallPass = $false
+            $suiteResults += $prebuildRes
+        }
     }
 
     if ($overallPass) {
@@ -582,6 +673,14 @@ try {
             if ($liveSummary.FAIL -gt 0) {
                 $overallPass = $false
             }
+            $expectedIds = @(Get-ExpectedLiveScenarioIds)
+            $idCheck = Test-ExpectedLedgerIds -Rows $liveRows -ExpectedIds $expectedIds
+            $missingExpectedIds = @($idCheck.missing)
+            if (-not $idCheck.ok) {
+                Write-Host ("ERROR: 实机台账缺少预期场景 ID（{0}/{1}）：{2}" -f `
+                    $missingExpectedIds.Count, $idCheck.expected_count, ($missingExpectedIds -join ', ')) -ForegroundColor Red
+                $overallPass = $false
+            }
 
             Write-Host ''
             Write-Host '================ M4 Live Host Ledger Summary ================' -ForegroundColor White
@@ -589,10 +688,13 @@ try {
             Write-Host ("OFFICE_COM_ASSISTED_PASS : {0}" -f $liveSummary.OFFICE_COM_ASSISTED_PASS) -ForegroundColor Cyan
             Write-Host ("PROTECTED_REFUSE_PASS    : {0}" -f $liveSummary.PROTECTED_REFUSE_PASS) -ForegroundColor Yellow
             Write-Host ("FAIL                     : {0}" -f $liveSummary.FAIL) -ForegroundColor $(if ($liveSummary.FAIL -gt 0) { 'Red' } else { 'Green' })
-            Write-Host ("WPS 12.0                 : PASS={0}, LIMITATION={1}, SKIP={2}, FAIL={3}" -f `
-                $liveSummary.wps12_pass, $liveSummary.wps12_limitation, $liveSummary.wps12_skip, $liveSummary.wps12_fail)
-            Write-Host ("Excel 16.0               : PASS={0}, LIMITATION={1}, SKIP={2}, FAIL={3}" -f `
-                $liveSummary.excel16_pass, $liveSummary.excel16_limitation, $liveSummary.excel16_skip, $liveSummary.excel16_fail)
+            Write-Host ("Expected Scenario IDs    : {0}/{1} present{2}" -f `
+                ($idCheck.expected_count - $missingExpectedIds.Count), $idCheck.expected_count, `
+                $(if ($missingExpectedIds.Count -gt 0) { " (MISSING: $($missingExpectedIds -join ', '))" } else { '' })) -ForegroundColor $(if ($missingExpectedIds.Count -gt 0) { 'Red' } else { 'Green' })
+            Write-Host ("WPS 12.0                 : PASS={0}, LIMITATION={1}, SKIP={2}, NA={3}, FAIL={4}" -f `
+                $liveSummary.wps12_pass, $liveSummary.wps12_limitation, $liveSummary.wps12_skip, $liveSummary.wps12_na, $liveSummary.wps12_fail)
+            Write-Host ("Excel 16.0               : PASS={0}, LIMITATION={1}, SKIP={2}, NA={3}, FAIL={4}" -f `
+                $liveSummary.excel16_pass, $liveSummary.excel16_limitation, $liveSummary.excel16_skip, $liveSummary.excel16_na, $liveSummary.excel16_fail)
             Write-Host ''
             $liveRows | Format-Table -AutoSize id, category, fixture, pure_cellan, office_com, wps12, excel16, external_resave_cycle | Out-String | Write-Host
         }
@@ -601,15 +703,19 @@ try {
     # 4. Write final JSON ledger & Markdown report if requested
     if (-not [string]::IsNullOrWhiteSpace($LedgerJsonOut)) {
         $ledgerPayload = [ordered]@{
-            schema_version  = 1
-            generated_at    = $timestampUtc
-            commit          = $commitSha
-            mode            = $(if ($Mode -eq 'Full') { 'full_merged' } else { 'offline' })
-            overall_status  = $(if ($overallPass) { 'PASS' } else { 'FAIL' })
-            offline_summary = $offlineSummary
-            live_summary    = $liveSummary
-            suites          = @($suiteResults)
-            rows            = @($liveRows)
+            schema_version       = 1
+            generated_at         = $timestampUtc
+            commit               = $commitSha
+            git_dirty            = $gitDirty
+            git_dirty_count      = $gitDirtyCount
+            require_clean_tree   = [bool]$RequireCleanTree
+            mode                 = $(if ($Mode -eq 'Full') { 'full_merged' } else { 'offline' })
+            overall_status       = $(if ($overallPass) { 'PASS' } else { 'FAIL' })
+            missing_expected_ids = @($missingExpectedIds)
+            offline_summary      = $offlineSummary
+            live_summary         = $liveSummary
+            suites               = @($suiteResults)
+            rows                 = @($liveRows)
         }
         $jsonText = $ledgerPayload | ConvertTo-Json -Depth 8
         Write-Utf8NoBom -Path $LedgerJsonOut -Text $jsonText
@@ -619,12 +725,16 @@ try {
     if (-not [string]::IsNullOrWhiteSpace($ReportMdOut)) {
         $mdText = Build-MarkdownReport `
             -CommitSha $commitSha `
+            -GitDirty $gitDirty `
+            -GitDirtyCount $gitDirtyCount `
+            -RequireClean ([bool]$RequireCleanTree) `
             -TimestampUtc $timestampUtc `
             -GateMode $Mode `
             -SuiteResults $suiteResults `
             -OfflineSummary $offlineSummary `
             -LiveRows $liveRows `
             -LiveSummary $liveSummary `
+            -MissingExpectedIds $missingExpectedIds `
             -OverallPass $overallPass
         Write-Utf8NoBom -Path $ReportMdOut -Text $mdText
         Write-Host "已写入 Markdown 报告：$ReportMdOut" -ForegroundColor Cyan

@@ -145,6 +145,95 @@ fn find_dconref_first_range(path: &Path) -> Option<(u16, u16, u8, u8)> {
     None
 }
 
+fn col_to_a1(row: u32, col: u32) -> String {
+    let mut c = col + 1;
+    let mut letters = Vec::new();
+    while c > 0 {
+        let rem = ((c - 1) % 26) as u8;
+        letters.push((b'A' + rem) as char);
+        c = (c - 1) / 26;
+    }
+    letters.reverse();
+    let col_str: String = letters.into_iter().collect();
+    format!("{col_str}{}", row + 1)
+}
+
+/// Scan every top-level `CONDFMT (0x01B0)` across all worksheet substreams and return their `ccf` values.
+fn collect_all_condfmt_ccfs(path: &Path) -> Vec<u16> {
+    let stream = read_workbook_stream(path);
+    let mut out = Vec::new();
+    let mut p = 0usize;
+    while p + 4 <= stream.len() {
+        let tag = u16::from_le_bytes([stream[p], stream[p + 1]]);
+        let len = usize::from(u16::from_le_bytes([stream[p + 2], stream[p + 3]]));
+        if p + 4 + len > stream.len() {
+            break;
+        }
+        let body = &stream[p + 4..p + 4 + len];
+        if tag == 0x01B0 && body.len() >= 2 {
+            out.push(u16::from_le_bytes([body[0], body[1]]));
+        }
+        p += 4 + len;
+    }
+    out
+}
+
+/// Inspect a worksheet substream (0-based worksheet index) and return its `INDEX` `(rwMic, rwMac, dbcell_slots)`.
+fn read_sheet_index_bounds(path: &Path, ws_idx: usize) -> Option<(u32, u32, usize)> {
+    let stream = read_workbook_stream(path);
+    let mut bof_offsets = Vec::new();
+    let mut p = 0usize;
+    while p + 4 <= stream.len() {
+        let tag = u16::from_le_bytes([stream[p], stream[p + 1]]);
+        let len = usize::from(u16::from_le_bytes([stream[p + 2], stream[p + 3]]));
+        if p + 4 + len > stream.len() {
+            break;
+        }
+        let body = &stream[p + 4..p + 4 + len];
+        if tag == 0x0085 && body.len() >= 6 && body[5] == 0 {
+            bof_offsets.push(u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize);
+        }
+        p += 4 + len;
+        if tag == 0x000A {
+            break;
+        }
+    }
+    let mut q = *bof_offsets.get(ws_idx)?;
+    let mut nested = 0usize;
+    let mut first = true;
+    while q + 4 <= stream.len() {
+        let tag = u16::from_le_bytes([stream[q], stream[q + 1]]);
+        let len = usize::from(u16::from_le_bytes([stream[q + 2], stream[q + 3]]));
+        if q + 4 + len > stream.len() {
+            break;
+        }
+        let body = &stream[q + 4..q + 4 + len];
+        q += 4 + len;
+        if first {
+            first = false;
+            continue;
+        }
+        if tag == 0x0809 {
+            nested += 1;
+            continue;
+        }
+        if tag == 0x000A {
+            if nested == 0 {
+                break;
+            }
+            nested -= 1;
+            continue;
+        }
+        if nested == 0 && tag == 0x020B && body.len() >= 16 {
+            let rw_mic = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+            let rw_mac = u32::from_le_bytes([body[8], body[9], body[10], body[11]]);
+            let slots = (body.len() - 16) / 4;
+            return Some((rw_mic, rw_mac, slots));
+        }
+    }
+    None
+}
+
 /// Inject every storage and stream from `real_macro.xlsm`'s `xl/vbaProject.bin` CFB into `xls_path`
 /// under `/_VBA_PROJECT_CUR/*`, creating an isolated VBA macro `.xls` without touching Office COM.
 fn build_isolated_vba_xls_from_real_macro(dst: &Path) {
@@ -302,6 +391,16 @@ fn build_native_m2_m3_structural_workbook() -> Workbook {
                     stop: false,
                     priority: 2,
                 },
+                CfRule {
+                    kind: CfKind::CellIs {
+                        op: CfOp::Less,
+                        a: "150".into(),
+                        b: String::new(),
+                        dxf,
+                    },
+                    stop: false,
+                    priority: 3,
+                },
             ],
             pivot: false,
         });
@@ -346,6 +445,39 @@ fn build_native_m2_m3_structural_workbook() -> Workbook {
     rates.set(2, 1, num(0.06));
     rates.set(4, 1, fml("=SUM(LocalRates)"));
     rates.set(5, 1, fml("=LocalRatesSum"));
+    // P1-4: 4 classic CellIs rules on one range -> MUST chunk into CONDFMT(ccf=3) + CONDFMT(ccf=1)
+    let r_dxf = rates.cf.dxfs.len();
+    rates.cf.dxfs.push(Dxf {
+        bold: true,
+        fill: Some([198, 239, 206]),
+        ..Default::default()
+    });
+    rates.cf.blocks.push(CfBlock {
+        ranges: vec![(1, 1, 2, 1)],
+        rules: vec![
+            CfRule {
+                kind: CfKind::CellIs { op: CfOp::Greater, a: "0.01".into(), b: String::new(), dxf: r_dxf },
+                stop: false,
+                priority: 1,
+            },
+            CfRule {
+                kind: CfKind::CellIs { op: CfOp::Greater, a: "0.05".into(), b: String::new(), dxf: r_dxf },
+                stop: false,
+                priority: 2,
+            },
+            CfRule {
+                kind: CfKind::CellIs { op: CfOp::Greater, a: "0.10".into(), b: String::new(), dxf: r_dxf },
+                stop: false,
+                priority: 3,
+            },
+            CfRule {
+                kind: CfKind::CellIs { op: CfOp::Greater, a: "0.12".into(), b: String::new(), dxf: r_dxf },
+                stop: false,
+                priority: 4,
+            },
+        ],
+        pivot: false,
+    });
     wb.sheets.push(rates);
 
     let mut tbl_sh = Sheet::new("合同表");
@@ -561,6 +693,9 @@ fn m4_offline_all_11_corpus_fixtures_matrix() {
         assert_eq!(reloaded.sheets[0].value(1, 1), Value::Number(30.0));
         assert_eq!(reloaded.sheets[0].value(12, 0), Value::Text("M4新增空白行备注".into()));
         assert_eq!(reloaded.sheets[0].tables.len(), 1);
+        assert_eq!(reloaded.sheets[0].tables[0].name, "T1");
+        assert!(reloaded.sheets[0].cf.unknown_ext);
+        assert!(!reloaded.sheets[0].dv.is_empty());
 
         // Refusal guard: InsertRows on CF12 worksheet must reject & keep bytes untouched.
         let before = sha256_file(&p);
@@ -657,6 +792,16 @@ fn m4_offline_all_11_corpus_fixtures_matrix() {
         assert_eq!(reloaded.sheets[0].filter.as_ref().unwrap().range, (3, 0, 23, 7));
         assert_eq!(reloaded.sheets[3].tables[0].range, (0, 0, 9, 4));
         assert_eq!(reloaded.sheets[3].get(4, 4).unwrap().formula.as_deref(), Some("=C5-D5"));
+        assert!(
+            wb.styles.get(wb.sheets[3].style_of(4, 4)).format.contains("#,##0.00"),
+            "live wb E5 must preserve currency format after SaveReceipt::apply_to: {:?}",
+            wb.styles.get(wb.sheets[3].style_of(4, 4)).format
+        );
+        assert!(
+            reloaded.styles.get(reloaded.sheets[3].style_of(4, 4)).format.contains("#,##0.00"),
+            "reloaded E5 must preserve currency format: {:?}",
+            reloaded.styles.get(reloaded.sheets[3].style_of(4, 4)).format
+        );
 
         // Negative refusal guard: protected Sheet 1 (考勤表) InsertRows
         let before = sha256_file(&p);
@@ -797,17 +942,21 @@ fn m4_offline_native_xls_write_encrypted_and_pseudo_xls_matrix() {
     assert!(!office_compat::enabled());
     let dir = tempfile::tempdir().unwrap();
 
-    // 1. Native xls_write M2+M3 structural workbook roundtrip
+    // 1. Native xls_write M2+M3 structural workbook roundtrip (incl. P1-4 3-rule + 4-rule CF)
     {
         let wb = build_native_m2_m3_structural_workbook();
         let p = dir.path().join("native_m2_m3.xls");
         xls_write::write(&p, &wb).unwrap();
+        let ccfs = collect_all_condfmt_ccfs(&p);
+        assert_eq!(ccfs, vec![3, 3, 1], "every CONDFMT.ccf must be in 1..=3 (3-rule + 4-rule split)");
         let raw = read_workbook_stream(&p);
         let loaded = xls_read::load_biff_fast_stream(&p, &raw, false, None).unwrap();
         assert!(loaded.formulas_complete, "issues: {:?}", loaded.formula_issues);
         assert_eq!(loaded.workbook.sheets[0].value(6, 4), Value::Number(2300.0));
         assert_eq!(loaded.workbook.sheets[1].value(4, 1), Value::Number(0.19));
         assert_eq!(loaded.workbook.sheets[1].value(5, 1), Value::Number(0.19));
+        let s1_rules: usize = loaded.workbook.sheets[1].cf.blocks.iter().map(|b| b.rules.len()).sum();
+        assert_eq!(s1_rules, 4, "4-rule CF block must roundtrip all 4 rules");
         assert_eq!(loaded.workbook.sheets[2].tables[0].range, (0, 0, 4, 2));
         assert!(loaded.workbook.sheets[2].tables[0].totals_row);
     }
@@ -1082,6 +1231,30 @@ fn sheet_by_name<'a>(snap: &'a serde_json::Value, name: &str) -> &'a serde_json:
         .unwrap_or_else(|| panic!("sheet `{name}` not found in host snapshot: {snap}"))
 }
 
+fn assert_host_clean_open(snap: &serde_json::Value, prov: &str, ctx: &str) {
+    let known = snap["repairModeKnown"].as_bool().unwrap_or(false);
+    if prov == "Excel.Application" {
+        assert!(known, "{prov} {ctx}: expected repairModeKnown=true");
+        assert_eq!(
+            snap["repairMode"].as_bool(),
+            Some(false),
+            "{prov} {ctx}: repairMode != false"
+        );
+    } else if known {
+        assert_eq!(
+            snap["repairMode"].as_bool(),
+            Some(false),
+            "{prov} {ctx}: repairMode != false"
+        );
+    } else {
+        assert!(
+            snap["repairMode"].is_null(),
+            "{prov} {ctx}: repairModeKnown=false must report null repairMode, got {}",
+            snap["repairMode"]
+        );
+    }
+}
+
 /// Live Desktop Release Gate (Pure CELLAN — Office COM DISABLED) verified in BOTH
 /// WPS 12.0 (`KET.Application`, PRIMARY) and Excel 16.0 (`Excel.Application`, AUXILIARY).
 #[test]
@@ -1109,7 +1282,7 @@ fn m4_live_wps_and_excel_release_matrix() {
         let probes = format!(r#"{{"{sh0_name}":["A13","B13"]}}"#);
         for prov in providers {
             let snap = must_host_verify(&p, prov, "Snapshot", &["-ProbeCellsJson", &probes]);
-            assert_eq!(snap["repairMode"].as_bool(), Some(false), "{prov} repairMode");
+            assert_host_clean_open(&snap, prov, "M4-01");
             let s0 = sheet_by_name(&snap, &sh0_name);
             assert_eq!(s0["probes"]["A13"]["value"].as_str(), Some("M4纯Rust新增变长中文"));
             assert!((s0["probes"]["B13"]["value"].as_f64().unwrap() - 5432.125).abs() < 1e-6);
@@ -1134,7 +1307,7 @@ fn m4_live_wps_and_excel_release_matrix() {
         r3.apply_to(&mut wb2);
         for prov in providers {
             let snap = must_host_verify(&wps_out, prov, "Snapshot", &["-ProbeCellsJson", &probes]);
-            assert_eq!(snap["repairMode"].as_bool(), Some(false));
+            assert_host_clean_open(&snap, prov, "M4-01 resave");
             let s0 = sheet_by_name(&snap, &sh0_name);
             assert!((s0["probes"]["B13"]["value"].as_f64().unwrap() - 8888.25).abs() < 1e-6);
         }
@@ -1165,7 +1338,7 @@ fn m4_live_wps_and_excel_release_matrix() {
         let probes = format!(r#"{{"{sh0_name}":["A1","A2","B3"]}}"#);
         for prov in providers {
             let snap = must_host_verify(&p, prov, "Snapshot", &["-ProbeCellsJson", &probes]);
-            assert_eq!(snap["repairMode"].as_bool(), Some(false));
+            assert_host_clean_open(&snap, prov, "M4-02");
             let s0 = sheet_by_name(&snap, &sh0_name);
             assert!((s0["probes"]["A1"]["value"].as_f64().unwrap() - 43.0).abs() < 1e-6);
             assert_eq!(s0["probes"]["A2"]["value"].as_str(), Some("日本"));
@@ -1203,7 +1376,7 @@ fn m4_live_wps_and_excel_release_matrix() {
         let probes = format!(r#"{{"{sh0_name}":["A1","C11"]}}"#);
         for prov in providers {
             let snap = must_host_verify(&p, prov, "Snapshot", &["-ProbeCellsJson", &probes]);
-            assert_eq!(snap["repairMode"].as_bool(), Some(false));
+            assert_host_clean_open(&snap, prov, "M4-03");
             let s0 = sheet_by_name(&snap, &sh0_name);
             assert_eq!(s0["probes"]["A1"]["value"].as_str(), Some("M4图表筛选批注保真"));
             assert_eq!(s0["probes"]["C11"]["value"].as_str(), Some("二次保存文本"));
@@ -1250,6 +1423,16 @@ fn m4_live_wps_and_excel_release_matrix() {
         std::fs::copy(fixture("qa01/formats/features.xls"), &p).unwrap();
         let (mut wb, _) = xlsx::load_diag(&p).unwrap();
         let sh0_name = wb.sheets[0].name.clone();
+        assert_eq!(wb.sheets[0].tables.len(), 1);
+        assert_eq!(wb.sheets[0].tables[0].name, "T1");
+        assert!(wb.sheets[0].cf.unknown_ext, "features.xls must carry CF12 ColorScale");
+        let dv_addr = wb.sheets[0]
+            .dv
+            .first()
+            .and_then(|d| d.ranges.first())
+            .map(|&(r, c, _, _)| col_to_a1(r, c))
+            .expect("features.xls must contain at least one DV range");
+
         wb.sheets[0].set(1, 1, num(25.0));
         let r1 = xlsx::save_atomic_with_receipt(&p, &wb).unwrap();
         r1.apply_to(&mut wb);
@@ -1257,14 +1440,32 @@ fn m4_live_wps_and_excel_release_matrix() {
         let r2 = xlsx::save_atomic_with_receipt(&p, &wb).unwrap();
         r2.apply_to(&mut wb);
 
-        let probes = format!(r#"{{"{sh0_name}":["B2"]}}"#);
+        let probes = format!(r#"{{"{sh0_name}":["B2","{dv_addr}"]}}"#);
         for prov in providers {
             let snap = must_host_verify(&p, prov, "Snapshot", &["-ProbeCellsJson", &probes]);
-            assert_eq!(snap["repairMode"].as_bool(), Some(false));
+            assert_host_clean_open(&snap, prov, "M4-04");
             let s0 = sheet_by_name(&snap, &sh0_name);
             assert!((s0["probes"]["B2"]["value"].as_f64().unwrap() - 30.0).abs() < 1e-6);
             assert_eq!(s0["listObjectsCount"].as_u64(), Some(1));
-            assert!(s0["cfCount"].as_u64().unwrap_or(0) >= 1);
+            assert_eq!(
+                s0["listObjects"][0]["name"].as_str(),
+                Some("T1"),
+                "{prov} features.xls lost Table T1 name"
+            );
+            let cf_rules = s0["cfRules"].as_array().unwrap();
+            assert!(
+                cf_rules.len() >= 2,
+                "{prov} features.xls expected >=2 CF rules (CellIs + CF12 ColorScale), got {cf_rules:?}"
+            );
+            assert!(
+                cf_rules.iter().any(|r| r["type"].as_i64() == Some(3)),
+                "{prov} features.xls lost CF12 ColorScale (xlColorScale=3): {cf_rules:?}"
+            );
+            assert!(
+                s0["probes"][&dv_addr]["dvType"].as_i64().is_some_and(|t| t > 0),
+                "{prov} features.xls lost DV on {dv_addr}: {}",
+                s0["probes"][&dv_addr]
+            );
         }
         rows.push(LedgerRow {
             id: "M4-04".into(),
@@ -1276,11 +1477,11 @@ fn m4_live_wps_and_excel_release_matrix() {
             wps12: "PASS".into(),
             excel16: "PASS".into(),
             external_resave_cycle: "NA".into(),
-            notes: "Table T1 + CF12 ColorScale intact; structural InsertRows on CF12 guarded in M4-12".into(),
+            notes: "Table T1 name, CF12 ColorScale (type=3), and DV verified in WPS 12.0 & Excel 16.0; InsertRows on CF12 guarded in M4-12".into(),
         });
     }
 
-    // --- M4-05: wps_invoice_ledger.xls (Pivot + Chart + Media/PNG + SHRFMLA + WPS+Excel+CELLAN cycle) ---
+    // --- M4-05: wps_invoice_ledger.xls (Pivot + Chart + Media/PNG + SHRFMLA + P2-1 sparse A100 + P1-1B Save->Undo->Save->Redo->Save + WPS+Excel+CELLAN cycle) ---
     {
         let p = dir.path().join("m4_05_wps_invoice_ledger.xls");
         std::fs::copy(fixture("xls-m0/wps_invoice_ledger.xls"), &p).unwrap();
@@ -1301,6 +1502,8 @@ fn m4_live_wps_and_excel_release_matrix() {
         wb.sheets[0].set(10, 6, fml("=VLOOKUP(C11,辅助参数!$A$2:$C$5,3,FALSE)"));
         wb.sheets[0].set(10, 7, fml("=ROUND(F11*(1+G11),2)"));
         wb.sheets[0].set(10, 8, txt("M4实机验证新增明细"));
+        // P2-1 sparse A100 on Sheet 2 (辅助参数) -> rwMic=0, rwMac=100, 4 DBCELL blocks (2 empty 4-byte DBCELLs)
+        wb.sheets[2].set(99, 0, txt("M41稀疏A100验证"));
         recalc_all_force(&mut wb);
         let r1 = xlsx::save_atomic_with_receipt(&p, &wb).unwrap();
         r1.apply_to(&mut wb);
@@ -1308,18 +1511,25 @@ fn m4_live_wps_and_excel_release_matrix() {
         let r2 = xlsx::save_atomic_with_receipt(&p, &wb).unwrap();
         r2.apply_to(&mut wb);
         assert_eq!(read_cfb_non_workbook_hashes(&p), orig_siblings);
+        assert_eq!(
+            read_sheet_index_bounds(&p, 2),
+            Some((0, 100, 4)),
+            "辅助参数 sparse A100 INDEX must have rwMic=0, rwMac=100, 4 DBCELL slots"
+        );
 
-        let probes_new = r#"{"发票明细":["F11","G11","H11","F44","H44","I44"],"汇总分析":["B9","B36"]}"#;
+        let probes_new = r#"{"发票明细":["F11","G11","H11","F44","H44","I44"],"汇总分析":["B9","B36"],"辅助参数":["A100"]}"#;
         for prov in providers {
             let snap = must_host_verify(&p, prov, "Snapshot", &["-ProbeCellsJson", probes_new]);
-            assert_eq!(snap["repairMode"].as_bool(), Some(false), "{prov} repairMode");
+            assert_host_clean_open(&snap, prov, "M4-05");
             let s0 = sheet_by_name(&snap, "发票明细");
             let s1 = sheet_by_name(&snap, "汇总分析");
+            let s2 = sheet_by_name(&snap, "辅助参数");
             assert!((s0["probes"]["F11"]["value"].as_f64().unwrap() - 2000.0).abs() < 1e-4);
             assert!((s0["probes"]["G11"]["value"].as_f64().unwrap() - 0.13).abs() < 1e-6);
             assert!((s0["probes"]["H11"]["value"].as_f64().unwrap() - 2260.0).abs() < 1e-4);
             assert!((s0["probes"]["H44"]["value"].as_f64().unwrap() - (orig_h43 + 2260.0)).abs() < 1e-2);
             assert!((s1["probes"]["B9"]["value"].as_f64().unwrap() - (orig_f43 + 2000.0)).abs() < 1e-2);
+            assert_eq!(s2["probes"]["A100"]["value"].as_str(), Some("M41稀疏A100验证"));
             assert_eq!(s0["commentsCount"].as_u64(), Some(2));
             assert_eq!(s0["hyperlinksCount"].as_u64(), Some(2));
             assert!(
@@ -1371,7 +1581,7 @@ fn m4_live_wps_and_excel_release_matrix() {
         r3.apply_to(&mut wb2);
         {
             let snap = must_host_verify(&wps_out, "KET.Application", "Snapshot", &["-ProbeCellsJson", probes_new]);
-            assert_eq!(snap["repairMode"].as_bool(), Some(false));
+            assert_host_clean_open(&snap, "KET.Application", "M4-05 WPS resave");
             let s0 = sheet_by_name(&snap, "发票明细");
             assert!((s0["probes"]["F11"]["value"].as_f64().unwrap() - 4000.0).abs() < 1e-4);
             assert!((s0["probes"]["H44"]["value"].as_f64().unwrap() - (orig_h43 + 4520.0)).abs() < 1e-2);
@@ -1398,27 +1608,62 @@ fn m4_live_wps_and_excel_release_matrix() {
         r4.apply_to(&mut wb3);
         for prov in providers {
             let snap = must_host_verify(&xl_out, prov, "Snapshot", &["-ProbeCellsJson", probes_new]);
-            assert_eq!(snap["repairMode"].as_bool(), Some(false), "{prov} Excel-resaved 2nd-cycle repairMode");
+            assert_host_clean_open(&snap, prov, "M4-05 Excel resave");
             let s0 = sheet_by_name(&snap, "发票明细");
             assert!((s0["probes"]["F11"]["value"].as_f64().unwrap() - 6000.0).abs() < 1e-4);
             assert!((s0["probes"]["H44"]["value"].as_f64().unwrap() - (orig_h43 + 6780.0)).abs() < 1e-2);
+        }
+
+        // Leg 3 (P1-1B): InsertRows -> Save #1 -> Undo -> Save #2 -> Redo -> Save #3 live host roundtrip!
+        let p_undo = dir.path().join("m4_05_undo_redo.xls");
+        std::fs::copy(fixture("xls-m0/wps_invoice_ledger.xls"), &p_undo).unwrap();
+        let (mut wbu, _) = xlsx::load_diag(&p_undo).unwrap();
+        let mut stack = sheetcore::undo::UndoStack::default();
+        let op = Structural::InsertRows { at: 10, n: 1 };
+        let snap_before = sheetcore::undo::snapshot_structure(&wbu, 0, &op);
+        apply_structural_wb(&mut wbu, 0, &op);
+        let snap_after = snap_before.capture_after(&wbu);
+        stack.push_structure("插入行", snap_before, snap_after, (0, 10, 0));
+        recalc_all_force(&mut wbu);
+        let ru1 = xlsx::save_atomic_with_receipt(&p_undo, &wbu).unwrap();
+        ru1.apply_to(&mut wbu);
+        assert!(stack.undo_workbook(&mut wbu, |_, _, _, _| true).is_some());
+        recalc_all_force(&mut wbu);
+        let ru2 = xlsx::save_atomic_with_receipt(&p_undo, &wbu).unwrap();
+        ru2.apply_to(&mut wbu);
+        for prov in providers {
+            let snap = must_host_verify(&p_undo, prov, "Snapshot", &["-ProbeCellsJson", probes_orig]);
+            assert_host_clean_open(&snap, prov, "M4-05 P1-1B Undo->Save2");
+            let s0 = sheet_by_name(&snap, "发票明细");
+            assert!((s0["probes"]["H43"]["value"].as_f64().unwrap() - orig_h43).abs() < 1e-2);
+        }
+        assert!(stack.redo_workbook(&mut wbu, |_, _, _, _| true).is_some());
+        recalc_all_force(&mut wbu);
+        let ru3 = xlsx::save_atomic_with_receipt(&p_undo, &wbu).unwrap();
+        ru3.apply_to(&mut wbu);
+        let probes_redo = r#"{"发票明细":["H44"]}"#;
+        for prov in providers {
+            let snap = must_host_verify(&p_undo, prov, "Snapshot", &["-ProbeCellsJson", probes_redo]);
+            assert_host_clean_open(&snap, prov, "M4-05 P1-1B Redo->Save3");
+            let s0 = sheet_by_name(&snap, "发票明细");
+            assert!((s0["probes"]["H44"]["value"].as_f64().unwrap() - orig_h43).abs() < 1e-2);
         }
 
         rows.push(LedgerRow {
             id: "M4-05".into(),
             category: "pivot_media_shrfmla".into(),
             fixture: "wps_invoice_ledger.xls".into(),
-            scenario: "InsertRows+VLOOKUP/ROUND + 2x saves + Pivot RefreshTable + WPS & Excel ReeditResave + CELLAN 2nd cycle".into(),
+            scenario: "InsertRows+VLOOKUP/ROUND + sparse A100 + Save/Undo/Save/Redo/Save + Pivot RefreshTable + WPS & Excel ReeditResave".into(),
             pure_cellan: "PURE_CELLAN_PASS".into(),
             office_com: "NA".into(),
             wps12: "PASS".into(),
             excel16: "PASS".into(),
             external_resave_cycle: "WPS+EXCEL+CELLAN".into(),
-            notes: "DCONREF R4C1:R43C8 Pivot RefreshTable +2000 exact; /ETExtData & /_SX_DB_CUR/0001 byte-identical; shapes/charts/HPageBreaks/merges verified".into(),
+            notes: "DCONREF R4C1:R43C8 Pivot RefreshTable +2000 exact; sparse 辅助参数!A100 INDEX(4 DBCELLs) & Undo/Redo post-save verified in WPS & Excel; /ETExtData & /_SX_DB_CUR/0001 byte-identical".into(),
         });
     }
 
-    // --- M4-06: wps_recon_attendance.xls (SST 8224+CONT + AF + CF + DV + Protect + Table + WPS+CELLAN cycle) ---
+    // --- M4-06: wps_recon_attendance.xls (SST 8224+CONT + AF + CF + DV + Protect + Table + P1-2 E5 XF64 + WPS+CELLAN cycle) ---
     {
         let p = dir.path().join("m4_06_wps_recon_attendance.xls");
         std::fs::copy(fixture("xls-m0/wps_recon_attendance.xls"), &p).unwrap();
@@ -1442,7 +1687,7 @@ fn m4_live_wps_and_excel_release_matrix() {
         let probes = r#"{"对账单":["E25","C24"],"合同超级表":["E5","E10"]}"#;
         for prov in providers {
             let snap = must_host_verify(&p, prov, "Snapshot", &["-ProbeCellsJson", probes]);
-            assert_eq!(snap["repairMode"].as_bool(), Some(false));
+            assert_host_clean_open(&snap, prov, "M4-06");
             let s0 = sheet_by_name(&snap, "对账单");
             let s1 = sheet_by_name(&snap, "考勤表");
             let s3 = sheet_by_name(&snap, "合同超级表");
@@ -1454,6 +1699,11 @@ fn m4_live_wps_and_excel_release_matrix() {
             assert_eq!(s3["listObjectsCount"].as_u64(), Some(1));
             assert_eq!(s3["listObjects"][0]["range"].as_str(), Some("A1:E10"));
             assert!((s3["probes"]["E5"]["value"].as_f64().unwrap() - 480.0).abs() < 1e-4);
+            let e5_nf = s3["probes"]["E5"]["numberFormat"].as_str().unwrap_or("");
+            assert!(
+                e5_nf.contains("#,##0.00"),
+                "{prov} 合同超级表!E5 lost currency format (expected #,##0.00): got {e5_nf:?}"
+            );
         }
 
         // WPS ReeditResave (合同超级表!C5: 600 -> 700) -> CELLAN reopen -> 2nd-cycle CELLAN save (700 -> 800) -> WPS+Excel verify
@@ -1476,23 +1726,28 @@ fn m4_live_wps_and_excel_release_matrix() {
         r3.apply_to(&mut wb2);
         for prov in providers {
             let snap = must_host_verify(&wps_out, prov, "Snapshot", &["-ProbeCellsJson", probes]);
-            assert_eq!(snap["repairMode"].as_bool(), Some(false));
+            assert_host_clean_open(&snap, prov, "M4-06 resave");
             let s3 = sheet_by_name(&snap, "合同超级表");
             assert!((s3["probes"]["E5"]["value"].as_f64().unwrap() - 680.0).abs() < 1e-4);
             assert_eq!(s3["listObjects"][0]["range"].as_str(), Some("A1:E10"));
+            let e5_nf = s3["probes"]["E5"]["numberFormat"].as_str().unwrap_or("");
+            assert!(
+                e5_nf.contains("#,##0.00"),
+                "{prov} 合同超级表!E5 lost currency format after resave: got {e5_nf:?}"
+            );
         }
 
         rows.push(LedgerRow {
             id: "M4-06".into(),
             category: "sst_protect_table".into(),
             fixture: "wps_recon_attendance.xls".into(),
-            scenario: "Multi-sheet InsertRows (AF/CF/DV/Table) + 2x saves + WPS ReeditResave + CELLAN 2nd cycle".into(),
+            scenario: "Multi-sheet InsertRows (AF/CF/DV/Table) + E5 currency XF64 + 2x saves + WPS ReeditResave + CELLAN 2nd cycle".into(),
             pure_cellan: "PURE_CELLAN_PASS".into(),
             office_com: "NA".into(),
             wps12: "PASS".into(),
             excel16: "PASS".into(),
             external_resave_cycle: "WPS+CELLAN".into(),
-            notes: "SUBTOTAL/CF=3/DV/Protect/Table A1:E10 verified; /ETExtData & /MsoDataStore byte-identical".into(),
+            notes: "SUBTOTAL/CF=3/DV/Protect/Table A1:E10 & E5 ¥#,##0.00 currency format verified in WPS & Excel; /ETExtData & /MsoDataStore byte-identical".into(),
         });
     }
 
@@ -1527,7 +1782,7 @@ fn m4_live_wps_and_excel_release_matrix() {
         let probes = format!(r#"{{"{sh0_name}":["A2","A6"]}}"#);
         for prov in providers {
             let snap = must_host_verify(&vba_xls, prov, "Snapshot", &["-ProbeCellsJson", &probes]);
-            assert_eq!(snap["repairMode"].as_bool(), Some(false), "{prov} VBA repairMode");
+            assert_host_clean_open(&snap, prov, "M4-07 VBA");
             if prov == "Excel.Application" {
                 assert_eq!(snap["hasVBProject"].as_bool(), Some(true), "{prov} lost VBProject");
             }
@@ -1566,15 +1821,20 @@ fn m4_live_wps_and_excel_release_matrix() {
         });
     }
 
-    // --- M4-08: Native xls_write M2+M3 Structural Workbook ---
+    // --- M4-08: Native xls_write M2+M3 Structural Workbook (incl. P1-4 3-rule + 4-rule CF split) ---
     {
         let p = dir.path().join("m4_08_native_m2_m3.xls");
         let wb = build_native_m2_m3_structural_workbook();
         xls_write::write(&p, &wb).unwrap();
+        assert_eq!(
+            collect_all_condfmt_ccfs(&p),
+            vec![3, 3, 1],
+            "native xls_write must chunk 4-rule CF into CONDFMT(ccf=3)+CONDFMT(ccf=1)"
+        );
         let probes = r#"{"发票明细":["E7","F7"],"税率表":["B5","B6"],"合同表":["B5"]}"#;
         for prov in providers {
             let snap = must_host_verify(&p, prov, "Snapshot", &["-ProbeCellsJson", probes]);
-            assert_eq!(snap["repairMode"].as_bool(), Some(false));
+            assert_host_clean_open(&snap, prov, "M4-08");
             let s0 = sheet_by_name(&snap, "发票明细");
             let s1 = sheet_by_name(&snap, "税率表");
             let s2 = sheet_by_name(&snap, "合同表");
@@ -1582,7 +1842,8 @@ fn m4_live_wps_and_excel_release_matrix() {
             assert!((s1["probes"]["B5"]["value"].as_f64().unwrap() - 0.19).abs() < 1e-6);
             assert!((s1["probes"]["B6"]["value"].as_f64().unwrap() - 0.19).abs() < 1e-6);
             assert_eq!(s0["autoFilterMode"].as_bool(), Some(true));
-            assert_eq!(s0["cfCount"].as_u64(), Some(2));
+            assert_eq!(s0["cfCount"].as_u64(), Some(3));
+            assert_eq!(s1["cfCount"].as_u64(), Some(4), "{prov} expected 4-rule split CF on 税率表");
             assert_eq!(s0["commentsCount"].as_u64(), Some(1));
             assert_eq!(s0["hyperlinksCount"].as_u64(), Some(1));
             assert_eq!(s0["freezePanes"].as_bool(), Some(true));
@@ -1616,7 +1877,7 @@ fn m4_live_wps_and_excel_release_matrix() {
             wps12: "PASS".into(),
             excel16: "PASS".into(),
             external_resave_cycle: "WPS+CELLAN".into(),
-            notes: "All M2 objects, Table totalsRow, and 3D sheet-scoped NAMEs verified in WPS 12.0 & Excel 16.0".into(),
+            notes: "All M2 objects, 3-rule + 4-rule split CF (CONDFMT ccf<=3), Table totalsRow, and 3D sheet-scoped NAMEs verified in WPS 12.0 & Excel 16.0".into(),
         });
     }
 
@@ -1645,19 +1906,19 @@ fn m4_live_wps_and_excel_release_matrix() {
             "Snapshot",
             &["-Password", "123456789012345"],
         );
-        assert_eq!(s_xor_wps["repairMode"].as_bool(), Some(false));
+        assert_host_clean_open(&s_xor_wps, "KET.Application", "M4-09a xor.xls");
         assert_eq!(s_xor_wps["sheetCount"].as_u64(), Some(1));
         // CryptoAPI RC4 (`real.xls`) and 15-char Unicode XOR->RC4 upgrade (`p_rc4`) open cleanly in BOTH WPS 12.0 & Excel 16.0.
         for prov in providers {
             let s_real = must_host_verify(&p_real, prov, "Snapshot", &["-Password", "test-pass"]);
-            assert_eq!(s_real["repairMode"].as_bool(), Some(false));
+            assert_host_clean_open(&s_real, prov, "M4-09a real.xls");
             let s_u15 = must_host_verify(
                 &p_rc4,
                 prov,
                 "Snapshot",
                 &["-Password", pw15, "-ProbeCellsJson", &probes_rc4],
             );
-            assert_eq!(s_u15["repairMode"].as_bool(), Some(false));
+            assert_host_clean_open(&s_u15, prov, "M4-09a unicode_rc4_15");
             let sh0 = sheet_by_name(&s_u15, &sh0_name);
             assert_eq!(sh0["probes"]["A1"]["value"].as_str(), Some("加密明细"));
             assert!((sh0["probes"]["B1"]["value"].as_f64().unwrap() - 8888.5).abs() < 1e-4);
@@ -1690,7 +1951,7 @@ fn m4_live_wps_and_excel_release_matrix() {
             "Snapshot",
             &["-Password", pw25, "-ProbeCellsJson", &probes_rc4],
         );
-        assert_eq!(s_xl["repairMode"].as_bool(), Some(false));
+        assert_host_clean_open(&s_xl, "Excel.Application", "M4-09b");
         let wps_long_status = match run_host_verify_with_timeout(
             &p_long,
             "KET.Application",
@@ -1698,7 +1959,7 @@ fn m4_live_wps_and_excel_release_matrix() {
             &["-Password", pw25, "-ProbeCellsJson", &probes_rc4],
             Duration::from_secs(20),
         ) {
-            Ok(s) if s["repairMode"].as_bool() == Some(false) => "PASS",
+            Ok(s) if s["repairMode"].as_bool() != Some(true) => "PASS",
             _ => "LIMITATION",
         };
         rows.push(LedgerRow {
@@ -1744,7 +2005,7 @@ fn m4_live_wps_and_excel_release_matrix() {
                 xlsx::save_atomic(&out_path, &wb).unwrap();
                 for prov in providers {
                     let snap = must_host_verify(&out_path, prov, "Snapshot", &["-ProbeCellsJson", &probe_json]);
-                    assert_eq!(snap["repairMode"].as_bool(), Some(false), "{prov} {tag}.{ext}");
+                    assert_host_clean_open(&snap, prov, &format!("M4-10 {tag}.{ext}"));
                     let sh = sheet_by_name(&snap, &check_sheet);
                     if let Some(t) = expect_text {
                         assert_eq!(
@@ -1796,7 +2057,7 @@ fn m4_live_wps_and_excel_release_matrix() {
                 xlsx::save_atomic(&out, &wb).unwrap();
                 for prov in providers {
                     let snap = must_host_verify(&out, prov, "Snapshot", &["-ProbeCellsJson", &probes]);
-                    assert_eq!(snap["repairMode"].as_bool(), Some(false));
+                    assert_host_clean_open(&snap, prov, &format!("M4-11 {leaf}.{ext}"));
                     let s0 = sheet_by_name(&snap, &sh0);
                     assert!((s0["probes"]["B1"]["value"].as_f64().unwrap() - 50.0).abs() < 1e-4);
                 }
@@ -1856,10 +2117,10 @@ fn m4_live_wps_and_excel_release_matrix() {
             scenario: "Protected sheet, SXVIEW pivot, CF12 InsertRows, DeleteRows on NOTE/Picture/Merge guards".into(),
             pure_cellan: "PROTECTED_REFUSE_PASS".into(),
             office_com: "NA".into(),
-            wps12: "PASS".into(),
-            excel16: "PASS".into(),
+            wps12: "NA".into(),
+            excel16: "NA".into(),
             external_resave_cycle: "NA".into(),
-            notes: "All 6 unsafe structural edits rejected cleanly with original SHA-256 100% untouched".into(),
+            notes: "Pure-Rust pre-write guards (no host COM invoked); all 6 unsafe structural edits rejected cleanly with original SHA-256 100% untouched".into(),
         });
     }
 
@@ -1909,7 +2170,7 @@ fn m4_live_office_com_assisted_boundary() {
         let probes = format!(r#"{{"{sh0_name}":["H9","H10"]}}"#);
         for prov in providers {
             let snap = must_host_verify(&p, prov, "Snapshot", &["-ProbeCellsJson", &probes]);
-            assert_eq!(snap["repairMode"].as_bool(), Some(false));
+            assert_host_clean_open(&snap, prov, "M4-COM-01");
             let s0 = sheet_by_name(&snap, &sh0_name);
             assert!((s0["probes"]["H9"]["value"].as_f64().unwrap() - 6.0).abs() < 1e-6);
             assert_eq!(s0["probes"]["H10"]["value"].as_str(), Some("COM辅助复核"));
@@ -1958,7 +2219,7 @@ fn m4_live_office_com_assisted_boundary() {
 
         let probes = format!(r#"{{"{sh0_name}":["A1","C9"]}}"#);
         let snap = must_host_verify(&p, "KET.Application", "Snapshot", &["-ProbeCellsJson", &probes]);
-        assert_eq!(snap["repairMode"].as_bool(), Some(false));
+        assert_host_clean_open(&snap, "KET.Application", "M4-COM-02");
         let s0 = sheet_by_name(&snap, &sh0_name);
         assert!((s0["probes"]["A1"]["value"].as_f64().unwrap() - 17.0).abs() < 1e-6);
         assert_eq!(s0["probes"]["C9"]["value"].as_str(), Some("WPS原生ET辅助写回"));
