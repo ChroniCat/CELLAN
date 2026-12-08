@@ -1186,6 +1186,7 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                     | 0x01B0 | 0x01B1 | 0x0879 | 0x087A // CF / CF12
                     | 0x001C                          // NOTE (comments)
                     | 0x00B0                          // SXVIEW (pivot tables)
+                    | 0x0872 | 0x0877                 // Feature11 / List12 (table objects)
                     | 0x009B | 0x009D | 0x009E | 0x087E // AutoFilter
                     | 0x0800                          // HLINKTOOLTIP
                     | 0x0236                          // TABLE (data table)

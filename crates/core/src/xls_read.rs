@@ -226,6 +226,7 @@ pub(crate) fn biff_unmodeled_feature(id: u16, body: &[u8]) -> Option<&'static st
         0x001C => Some("批注"),
         RSTRING => Some("RSTRING 分段格式"),
         0x00B0 => Some("数据透视表"),
+        0x0872 | 0x0877 => Some("表格对象"),
         0x009B | 0x009D | 0x009E | 0x087E => Some("筛选条件"),
         0x01B8 if crate::xls_hyperlink::decode(body).is_none() => Some("复杂超链接"),
         0x0800 => Some("超链接提示文本"),
