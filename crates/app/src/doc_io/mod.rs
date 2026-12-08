@@ -376,6 +376,7 @@ mod tests {
                     detached_pick: None,
                     workbook_windows: Vec::new(),
                     split_grids: HashMap::new(),
+                    polling_parked_collab: false,
                 },
                 t0: Instant::now(),
                 prefs: ui_prefs::UiPrefs::default(),

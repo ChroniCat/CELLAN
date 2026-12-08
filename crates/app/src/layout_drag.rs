@@ -12,6 +12,9 @@ impl SheetApp {
     }
 
     pub(super) fn cancel_layout_drags(&mut self) {
+        if self.workspace.polling_parked_collab {
+            return;
+        }
         self.interaction.layout_drag_target = None;
         self.interaction.chart_drag = None;
         self.interaction.pic_drag = None;

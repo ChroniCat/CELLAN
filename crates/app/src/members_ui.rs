@@ -142,6 +142,7 @@ pub(crate) struct MembersWindowCtx<'a> {
     pub(crate) open: &'a mut bool,
     pub(crate) my_name: String,
     pub(crate) join_addr: &'a mut String,
+    pub(crate) join_password: &'a mut String,
     pub(crate) room_password: &'a mut String,
     pub(crate) auto_share: &'a mut bool,
     pub(crate) has_file_path: bool,
@@ -170,6 +171,9 @@ pub(crate) enum MembersUiAction {
     StartHost,
     PasteAndJoin,
     JoinShared,
+    PasteAndJoinInNewTab,
+    JoinSharedInNewTab,
+    OpenNewWindow,
     LeaveSession,
     OpenFirewallPort,
     CheckUpdate,
@@ -314,6 +318,9 @@ pub(crate) fn show(
     let mut do_host = false;
     let mut do_join = false;
     let mut do_paste_join = false;
+    let mut do_join_new_tab = false;
+    let mut do_paste_join_new_tab = false;
+    let mut do_new_window = false;
     let mut do_leave = false;
     let mut do_fw = false;
     let mut do_check_update = false;
@@ -538,6 +545,27 @@ pub(crate) fn show(
                                     }
                                 },
                             );
+                            ui.add_space(5.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(w, 32.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    let pr = ui_kit::text_input(
+                                        ui,
+                                        state.join_password,
+                                        tr(
+                                            "口令（手动输入 IP:端口 时填写；粘贴共享链接可留空）",
+                                            "Passcode (for manual IP:port; leave blank for share link)",
+                                        ),
+                                    );
+                                    if pr.changed() {
+                                        clear_join_err = true;
+                                    }
+                                    if pr.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                        do_join = true;
+                                    }
+                                },
+                            );
                         });
                         ui.add_space(8.0);
                         if state.home_joining {
@@ -605,9 +633,20 @@ pub(crate) fn show(
                     .size(11.0)
                     .color(pal.text_weak),
                 );
-                if ui_kit::footer_close(ui, tr("关闭", "Close")) {
-                    do_close = true;
-                }
+                ui_kit::footer(ui, |ui| {
+                    if ui_kit::secondary_button(ui, tr("关闭", "Close")).clicked() {
+                        do_close = true;
+                    }
+                    if ui_kit::secondary_button(ui, tr("新建窗口", "New Window"))
+                        .on_hover_text(tr(
+                            "打开独立 CELLAN 窗口，方便双窗并排对照",
+                            "Open an independent CELLAN window for side-by-side work",
+                        ))
+                        .clicked()
+                    {
+                        do_new_window = true;
+                    }
+                });
             } else if !state.connected {
                 // 1. 主推卡片：仅共享当前这一个表格（不共享文件夹）
                 egui::Frame::NONE
@@ -760,6 +799,27 @@ pub(crate) fn show(
                         }
                     },
                 );
+                ui.add_space(5.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(w, 32.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let pr = ui_kit::text_input(
+                            ui,
+                            state.join_password,
+                            tr(
+                                "口令（手动输入 IP:端口 时填写；粘贴共享链接可留空）",
+                                "Passcode (for manual IP:port; leave blank for share link)",
+                            ),
+                        );
+                        if pr.changed() {
+                            clear_join_err = true;
+                        }
+                        if pr.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            do_join = true;
+                        }
+                    },
+                );
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui_kit::secondary_button(ui, tr("粘贴并加入", "Paste & Join"))
@@ -899,9 +959,20 @@ pub(crate) fn show(
                         }
                     }
                 }
-                if ui_kit::footer_close(ui, tr("关闭", "Close")) {
-                    do_close = true;
-                }
+                ui_kit::footer(ui, |ui| {
+                    if ui_kit::secondary_button(ui, tr("关闭", "Close")).clicked() {
+                        do_close = true;
+                    }
+                    if ui_kit::secondary_button(ui, tr("新建窗口", "New Window"))
+                        .on_hover_text(tr(
+                            "打开独立 CELLAN 窗口，方便双窗并排对照",
+                            "Open an independent CELLAN window for side-by-side work",
+                        ))
+                        .clicked()
+                    {
+                        do_new_window = true;
+                    }
+                });
             } else {
                 // 已连接 / 正在共享状态卡片
                 let (bg_col, bd_col, dot_col, headline, subtitle) = if state.hosting {
@@ -1010,6 +1081,22 @@ pub(crate) fn show(
                                     )
                                     .on_hover_text(&display_code);
                                 });
+                            ui.add_space(3.0);
+                            ui.label(
+                                egui::RichText::new(if en {
+                                    format!(
+                                        "Passcode: {} (supports Share Link or manual IP:port + passcode)",
+                                        state.share_secret
+                                    )
+                                } else {
+                                    format!(
+                                        "口令：{}（支持直接粘贴共享链接，或手动输入 IP:端口 + 口令加入）",
+                                        state.share_secret
+                                    )
+                                })
+                                .size(11.0)
+                                .color(pal.text_weak),
+                            );
                             ui.add_space(7.0);
                             ui.horizontal(|ui| {
                                 let doc_for_msg = if state.hosting {
@@ -1269,6 +1356,101 @@ pub(crate) fn show(
                             .on_hover_text(&disp_name);
                         }
                     });
+
+                ui.add_space(10.0);
+                dlg_section(
+                    ui,
+                    tr(
+                        "加入其他共享表格（新标签打开，不断开当前共享）",
+                        "Join Another Shared Workbook (Opens in New Tab)",
+                    ),
+                );
+                let w = ui.available_width().max(200.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(w, 32.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let r = ui_kit::text_input(
+                            ui,
+                            state.join_addr,
+                            tr(
+                                "粘贴共享链接或邀请消息（也可输入 IP:端口）",
+                                "Paste share link or invite message (or IP:port)",
+                            ),
+                        );
+                        if r.changed() {
+                            clear_join_err = true;
+                        }
+                        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            do_join_new_tab = true;
+                        }
+                    },
+                );
+                ui.add_space(5.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(w, 30.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let pr = ui_kit::text_input(
+                            ui,
+                            state.join_password,
+                            tr(
+                                "口令（手动输入 IP:端口 时填写；粘贴共享链接可留空）",
+                                "Passcode (for manual IP:port; leave blank for share link)",
+                            ),
+                        );
+                        if pr.changed() {
+                            clear_join_err = true;
+                        }
+                        if pr.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            do_join_new_tab = true;
+                        }
+                    },
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui_kit::secondary_button(ui, tr("粘贴并在新标签加入", "Paste & Join New Tab"))
+                        .on_hover_text(tr(
+                            "从剪贴板识别共享链接并在新标签页加入，当前标签页共享保持在线",
+                            "Join a share link from clipboard in a new tab without disconnecting the current session",
+                        ))
+                        .clicked()
+                    {
+                        do_paste_join_new_tab = true;
+                    }
+                    let can_join = !state.join_addr.trim().is_empty();
+                    let join_resp = ui
+                        .add_enabled_ui(can_join, |ui| {
+                            ui_kit::secondary_button(ui, tr("在新标签加入", "Join in New Tab"))
+                        })
+                        .inner
+                        .on_disabled_hover_text(tr(
+                            "请先输入有效的共享链接或地址",
+                            "Enter a valid share link or address first",
+                        ));
+                    if join_resp.clicked() {
+                        do_join_new_tab = true;
+                    }
+                });
+                if !state.join_err.is_empty() {
+                    ui.add_space(6.0);
+                    if sheetcore::sync::is_protocol_upgrade_message(&state.join_err) {
+                        render_protocol_upgrade_card(
+                            ui,
+                            &pal,
+                            tr(
+                                "协作协议代际不兼容（已保护本地编辑）",
+                                "Protocol Version Incompatible (Local Edits Safe)",
+                            ),
+                            &state.join_err,
+                            true,
+                            &mut do_check_update,
+                        );
+                    } else {
+                        render_join_error_alert(ui, &pal, &state.join_err);
+                    }
+                }
+
                 ui_kit::footer(ui, |ui| {
                     if state.hosting {
                         if confirm_stop {
@@ -1301,6 +1483,15 @@ pub(crate) fn show(
                             {
                                 do_fw = true;
                             }
+                            if ui_kit::secondary_button(ui, tr("新建窗口", "New Window"))
+                                .on_hover_text(tr(
+                                    "打开独立 CELLAN 窗口，方便双窗并排对照",
+                                    "Open an independent CELLAN window for side-by-side work",
+                                ))
+                                .clicked()
+                            {
+                                do_new_window = true;
+                            }
                         }
                     } else {
                         if ui_kit::secondary_button(ui, tr("断开协作", "Leave Session")).clicked()
@@ -1315,6 +1506,15 @@ pub(crate) fn show(
                             .clicked()
                         {
                             do_fw = true;
+                        }
+                        if ui_kit::secondary_button(ui, tr("新建窗口", "New Window"))
+                            .on_hover_text(tr(
+                                "打开独立 CELLAN 窗口，方便双窗并排对照",
+                                "Open an independent CELLAN window for side-by-side work",
+                            ))
+                            .clicked()
+                        {
+                            do_new_window = true;
                         }
                     }
                 });
@@ -1345,6 +1545,12 @@ pub(crate) fn show(
     if do_paste_join {
         actions.push(MembersUiAction::PasteAndJoin);
     }
+    if do_paste_join_new_tab {
+        actions.push(MembersUiAction::PasteAndJoinInNewTab);
+    }
+    if do_new_window {
+        actions.push(MembersUiAction::OpenNewWindow);
+    }
     if !open {
         ctx.data_mut(|d| {
             d.insert_temp(confirm_stop_id, false);
@@ -1357,6 +1563,9 @@ pub(crate) fn show(
     }
     if do_join {
         actions.push(MembersUiAction::JoinShared);
+    }
+    if do_join_new_tab {
+        actions.push(MembersUiAction::JoinSharedInNewTab);
     }
     if do_leave {
         actions.push(MembersUiAction::LeaveSession);
@@ -1410,6 +1619,7 @@ mod tests {
         };
         let mut open = true;
         let mut join_addr = String::new();
+        let mut join_password = String::new();
         let mut room_password = String::new();
         let mut auto_share = true;
 
@@ -1422,6 +1632,7 @@ mod tests {
                     open: &mut open,
                     my_name: "Alice".into(),
                     join_addr: &mut join_addr,
+                    join_password: &mut join_password,
                     room_password: &mut room_password,
                     auto_share: &mut auto_share,
                     has_file_path: true,
@@ -1461,6 +1672,7 @@ mod tests {
         };
         let mut open = true;
         let mut join_addr = "192.168.1.20:7878".to_string();
+        let mut join_password = String::new();
         let mut room_password = String::new();
         let mut auto_share = false;
 
@@ -1473,6 +1685,7 @@ mod tests {
                     open: &mut open,
                     my_name: "Alice".into(),
                     join_addr: &mut join_addr,
+                    join_password: &mut join_password,
                     room_password: &mut room_password,
                     auto_share: &mut auto_share,
                     has_file_path: true,
@@ -1503,6 +1716,7 @@ mod tests {
                     open: &mut open,
                     my_name: "Alice".into(),
                     join_addr: &mut join_addr,
+                    join_password: &mut join_password,
                     room_password: &mut room_password,
                     auto_share: &mut auto_share,
                     has_file_path: false,
@@ -1539,6 +1753,7 @@ mod tests {
                     open: &mut open,
                     my_name: "Alice".into(),
                     join_addr: &mut join_addr,
+                    join_password: &mut join_password,
                     room_password: &mut room_password,
                     auto_share: &mut auto_share,
                     has_file_path: true,
@@ -1591,6 +1806,7 @@ mod tests {
         };
         let mut open = true;
         let mut join_addr = String::new();
+        let mut join_password = String::new();
         let mut room_password = String::new();
         let mut auto_share = false;
 
@@ -1604,6 +1820,7 @@ mod tests {
                         open: &mut open,
                         my_name: "张会计".into(),
                         join_addr: &mut join_addr,
+                        join_password: &mut join_password,
                         room_password: &mut room_password,
                         auto_share: &mut auto_share,
                         has_file_path: true,
@@ -1647,6 +1864,7 @@ mod tests {
                         open: &mut open,
                         my_name: "张会计".into(),
                         join_addr: &mut join_addr,
+                        join_password: &mut join_password,
                         room_password: &mut room_password,
                         auto_share: &mut auto_share,
                         has_file_path: false,
@@ -1673,6 +1891,8 @@ mod tests {
         }
         let guest_joined = guest_texts.join("\n");
         assert!(guest_joined.contains("主持人"), "访客提示应使用主持人:\n{guest_joined}");
+        assert!(guest_joined.contains("在新标签加入"), "已连接协作面板也必须保留在新标签加入入口:\n{guest_joined}");
+        assert!(guest_joined.contains("新建窗口"), "协作面板应提供新建窗口入口:\n{guest_joined}");
         assert!(!guest_joined.contains("房主"), "不应残留房主:\n{guest_joined}");
         assert!(!guest_joined.contains("实时协同"), "不应残留实时协同:\n{guest_joined}");
     }

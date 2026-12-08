@@ -335,6 +335,9 @@ impl SheetApp {
     /// Invalidate all coordinate-, layout-, conditional-format-, validation-,
     /// formula-bar-, and print-preview render caches after a workbook mutation.
     pub(crate) fn invalidate_render_and_layout_caches(&mut self) {
+        if self.workspace.polling_parked_collab {
+            return;
+        }
         self.caches.cf_stats_gen = u64::MAX;
         self.caches.invalid_gen = u64::MAX;
         self.caches.cf_cache = None;
@@ -346,6 +349,9 @@ impl SheetApp {
 
     /// Dismiss transient pivot popups and resync the pivot sidebar with the live selection.
     pub(crate) fn clear_transient_pivot_popups(&mut self) {
+        if self.workspace.polling_parked_collab {
+            return;
+        }
         self.pivot_ui.field_settings = None;
         self.pivot_ui.grid_filter = None;
         self.pivot_ui.change_source = None;
@@ -363,6 +369,9 @@ impl SheetApp {
             return false;
         }
         self.doc.calc.last_seen_coord_epoch = epoch;
+        if self.workspace.polling_parked_collab {
+            return true;
+        }
         self.invalidate_render_and_layout_caches();
         self.clear_transient_pivot_popups();
         true

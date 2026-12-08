@@ -295,11 +295,20 @@ pub(crate) fn save_with_certificate<H: DocIoHost>(
 
 pub(crate) fn save_host(host: &impl DocIoHost) -> Option<(String, u64, Option<(u64, usize)>)> {
     let (c, _) = host.io_ref();
-    c.net.as_ref().filter(|n| n.hosting).map(|n| {
-        let clock = c.doc.collab.peer.as_ref().map_or(0, |p| p.clock);
-        let cursor = n.note_save_snapshot(clock);
-        (n.session_id.clone(), clock, cursor)
-    })
+    crate::collab_session::doc_save_host_info(c.net.as_ref(), &c.doc.collab)
+}
+
+pub(crate) fn save_host_for_tab(
+    host: &impl DocIoHost,
+    idx: usize,
+) -> Option<(String, u64, Option<(u64, usize)>)> {
+    let (c, _) = host.io_ref();
+    match c.workspace.tabs.get(idx)? {
+        TabSlot::Active => crate::collab_session::doc_save_host_info(c.net.as_ref(), &c.doc.collab),
+        TabSlot::Parked(doc) => {
+            crate::collab_session::doc_save_host_info(doc.core.net.as_ref(), &doc.state.collab)
+        }
+    }
 }
 
 pub(crate) fn check_save_host(path: &Path, my_session: Option<&str>) -> Option<String> {
@@ -734,6 +743,19 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
         let mut parked_save_err: Option<(u64, String, String)> = None;
         for tab in &mut c.workspace.tabs {
             let TabSlot::Parked(doc) = tab else { continue };
+            let saved_host = doc
+                .core
+                .tasks
+                .saving
+                .as_ref()
+                .and_then(|s| s.host.as_ref())
+                .filter(|(id, _, _)| {
+                    doc.core
+                        .net
+                        .as_ref()
+                        .is_some_and(|n| n.hosting && n.session_id == *id)
+                })
+                .map(|(_, clock, cursor)| (*clock, *cursor));
             let new_path = doc
                 .core
                 .tasks
@@ -800,6 +822,11 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                                 {
                                     doc.state.load.notice = None;
                                 }
+                            }
+                            if let (Some(net), Some((clock, cursor))) =
+                                (doc.core.net.as_ref(), saved_host)
+                            {
+                                net.notify_saved_receipt(clock, cursor);
                             }
                         }
                         if !doc.core.wb.dirty {
@@ -1000,12 +1027,8 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
             continue;
         }
         let other_paths = other_document_paths(host, index);
-        let save_host_info = if active { save_host(host) } else { None };
-        let is_active_slot = matches!(
-            host.io_mut().0.workspace.tabs[index],
-            TabSlot::Active
-        );
-        let active_deps_for_save = if is_active_slot {
+        let save_host_info = save_host_for_tab(host, index);
+        let active_deps_for_save = if active {
             host.fresh_deps_for_worker()
         } else {
             None
@@ -1253,9 +1276,9 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
             .retain(|&pending| pending != uid);
         return;
     }
-    let delegated = host.is_delegated_collab_client();
-    let covers = host.host_receipt_covers_workbook();
-    let shared_requires_host = host.shared_source_requires_host();
+    let active_delegated = host.is_delegated_collab_client();
+    let active_covers = host.host_receipt_covers_workbook();
+    let active_shared_requires_host = host.shared_source_requires_host();
     enum PreAction {
         SwitchAndPollReorder,
         PollReorder,
@@ -1267,7 +1290,7 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
     }
     let pre = {
         let (c, _) = host.io_mut();
-        let (has_reorder, saving, dirty, uid, original, signed, requires_host_parked) =
+        let (has_reorder, saving, dirty, uid, original, signed, delegated, covers, requires_host) =
             match &c.workspace.tabs[idx] {
                 TabSlot::Active => (
                     c.tasks.reorder.is_some(),
@@ -1276,7 +1299,9 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
                     *c.doc_uid,
                     c.wb.path.clone(),
                     c.wb.document_signature_source.is_some(),
-                    false,
+                    active_delegated,
+                    active_covers,
+                    active_shared_requires_host,
                 ),
                 TabSlot::Parked(doc) => (
                     doc.core.tasks.reorder.is_some(),
@@ -1285,7 +1310,25 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
                     doc.core.doc_uid,
                     doc.core.wb.path.clone(),
                     doc.core.wb.document_signature_source.is_some(),
-                    doc.core.tasks.autosave_after_detach == Some(false),
+                    crate::collab_session::is_doc_delegated_collab_client(
+                        doc.core.doc_uid,
+                        doc.core.wb.path.as_ref(),
+                        doc.core.net.as_ref(),
+                        &doc.state.collab,
+                    ),
+                    crate::collab_session::doc_host_receipt_covers_workbook(
+                        doc.core.doc_uid,
+                        doc.core.doc_gen,
+                        &doc.core.wb,
+                        &doc.state.collab,
+                    ),
+                    crate::collab_session::doc_shared_source_requires_host(
+                        doc.core.doc_uid,
+                        doc.core.wb.path.as_ref(),
+                        doc.core.net.as_ref(),
+                        &doc.core.tasks,
+                        &doc.state.collab,
+                    ),
                 ),
             };
         if has_reorder {
@@ -1335,43 +1378,59 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
                 } else {
                     PreAction::Return
                 }
-            } else if idx == c.workspace.active_tab && delegated {
+            } else if delegated {
                 if !covers {
                     PreAction::Pause(
                         uid,
                         Some("本地改动超出了主持人可确认的单元格内容，请另存副本。".into()),
                     )
-                } else if let Some(net) = &*c.net {
-                    net.request_save();
-                    c.tasks.autosave_after_detach = Some(false);
-                    c.doc.collab.delegated_save_pending = Some((uid, std::time::Instant::now()));
-                    PreAction::Return
-                } else if shared_requires_host {
-                    PreAction::Pause(
-                        uid,
-                        Some("请重新连接协作主持人后保存，或另存为副本。".into()),
-                    )
-                } else if signed {
-                    PreAction::ResignActive(uid)
                 } else {
-                    PreAction::Proceed { uid, original }
+                    let requested = match &mut c.workspace.tabs[idx] {
+                        TabSlot::Active => {
+                            if let Some(net) = &*c.net {
+                                net.request_save();
+                                c.tasks.autosave_after_detach = Some(false);
+                                c.doc.collab.delegated_save_pending =
+                                    Some((uid, std::time::Instant::now()));
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        TabSlot::Parked(doc) => {
+                            if let Some(net) = doc.core.net.as_ref() {
+                                net.request_save();
+                                doc.core.tasks.autosave_after_detach = Some(false);
+                                doc.state.collab.delegated_save_pending =
+                                    Some((uid, std::time::Instant::now()));
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                    if requested {
+                        PreAction::Return
+                    } else if requires_host {
+                        PreAction::Pause(
+                            uid,
+                            Some("请重新连接协作主持人后保存，或另存为副本。".into()),
+                        )
+                    } else if signed {
+                        PreAction::ResignActive(uid)
+                    } else {
+                        PreAction::Proceed { uid, original }
+                    }
                 }
+            } else if requires_host {
+                PreAction::Pause(
+                    uid,
+                    Some("请重新连接协作主持人后保存，或另存为副本。".into()),
+                )
+            } else if signed {
+                PreAction::ResignActive(uid)
             } else {
-                let requires_host = if idx == c.workspace.active_tab {
-                    shared_requires_host
-                } else {
-                    requires_host_parked
-                };
-                if requires_host {
-                    PreAction::Pause(
-                        uid,
-                        Some("请重新连接协作主持人后保存，或另存为副本。".into()),
-                    )
-                } else if signed {
-                    PreAction::ResignActive(uid)
-                } else {
-                    PreAction::Proceed { uid, original }
-                }
+                PreAction::Proceed { uid, original }
             }
         } else {
             PreAction::Proceed { uid, original }
@@ -1414,11 +1473,7 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
     if choose_path {
         paths.extend(original);
     }
-    let save_host_info = if idx == host.io_mut().0.workspace.active_tab {
-        save_host(host)
-    } else {
-        None
-    };
+    let save_host_info = save_host_for_tab(host, idx);
     let active_deps_for_save = if matches!(host.io_mut().0.workspace.tabs[idx], TabSlot::Active) {
         host.fresh_deps_for_worker()
     } else {

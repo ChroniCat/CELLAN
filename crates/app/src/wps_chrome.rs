@@ -200,6 +200,7 @@ fn clear_popup_pass(ctx: &egui::Context, pass_id: egui::Id) {
 
 enum FileMenuAction {
     NewBlank,
+    NewWindow,
     Open,
     OpenPath(PathBuf),
     TogglePinRecent(PathBuf),
@@ -820,7 +821,7 @@ impl SheetApp {
         let mut sub_anchor_y = pos.y + 42.0;
 
         let has_resign = self.wb.document_signature_source.is_some();
-        let item_count = if has_resign { 19usize } else { 18usize };
+        let item_count = if has_resign { 20usize } else { 19usize };
         let (k_down, k_up, k_right, k_left, k_enter) = ctx.input_mut(|i| {
             (
                 i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
@@ -838,7 +839,7 @@ impl SheetApp {
         if k_left && active_sub == 2 {
             active_sub = 0;
         }
-        if k_right && kb_sel == Some(2) {
+        if k_right && kb_sel == Some(3) {
             active_sub = 2;
         }
 
@@ -947,18 +948,20 @@ impl SheetApp {
 
                         let r0 = row(ui, Icon::NewFile, crate::i18n::pick("新建空白工作簿", "New Blank Workbook"), "Ctrl+N", false, false);
                         emit(&r0, 0, FileMenuAction::NewBlank);
+                        let r_nw = row(ui, Icon::NewFile, crate::i18n::pick("新建窗口", "New Window"), "", false, false);
+                        emit(&r_nw, 1, FileMenuAction::NewWindow);
                         let r1 = row(ui, Icon::Open, crate::i18n::pick("打开…", "Open…"), "Ctrl+O", false, false);
-                        emit(&r1, 1, FileMenuAction::Open);
+                        emit(&r1, 2, FileMenuAction::Open);
                         let rec_r = row(ui, Icon::FolderPlus, crate::i18n::pick("最近打开", "Open Recent"), "", true, active_sub == 2);
                         sub_anchor_y = rec_r.rect.top().max(ui.clip_rect().top());
-                        if rec_r.hovered() || rec_r.clicked() || (k_enter && kb_cell.get() == Some(2)) {
+                        if rec_r.hovered() || rec_r.clicked() || (k_enter && kb_cell.get() == Some(3)) {
                             active_sub = 2;
                             rec_row_hovered = true;
                         }
 
                         menu_sep_line(ui);
 
-                        let mut cur_i = 3usize;
+                        let mut cur_i = 4usize;
                         let r_save = row(ui, Icon::Save, crate::i18n::pick("保存", "Save"), "Ctrl+S", false, false);
                         emit(&r_save, cur_i, FileMenuAction::Save);
                         cur_i += 1;
@@ -1218,6 +1221,10 @@ impl SheetApp {
             self.chrome.file_menu_open = false;
             match a {
                 FileMenuAction::NewBlank => self.new_document(),
+                FileMenuAction::NewWindow => match crate::collab_session::spawn_new_window() {
+                    Ok(()) => self.status = "已启动新的独立窗口".into(),
+                    Err(e) => self.set_status_warn(e),
+                },
                 FileMenuAction::Open => self.open_dialog(),
                 FileMenuAction::OpenPath(p) => {
                     self.workspace.show_start = false;
@@ -1422,7 +1429,7 @@ impl SheetApp {
         };
         let chrome_tab_stroke = is_hc.then(|| Stroke::new(1.25_f32, pal.card_border));
 
-        let mut tab_metas: Vec<(u64, String, bool, bool)> = Vec::new();
+        let mut tab_metas: Vec<(u64, String, bool, bool, crate::collab_session::TabCollabBadge)> = Vec::new();
         if self.workspace.has_open_workbook {
             for i in 0..self.workspace.tabs.len() {
                 let uid = self.tab_uid(i).unwrap_or(i as u64);
@@ -1430,11 +1437,31 @@ impl SheetApp {
                 if i == self.workspace.active_tab && self.interaction.selected_sheets.len() > 1 {
                     title.push_str(crate::i18n::pick(" [工作组]", " [Group]"));
                 }
-                let dirty = match &self.workspace.tabs[i] {
-                    TabSlot::Active => self.wb.dirty || self.tasks.saving.is_some() || self.editing.is_some(),
-                    TabSlot::Parked(d) => d.core.wb.dirty || d.core.tasks.saving.is_some(),
+                let (dirty, collab) = match &self.workspace.tabs[i] {
+                    TabSlot::Active => (
+                        self.wb.dirty || self.tasks.saving.is_some() || self.editing.is_some(),
+                        crate::collab_session::tab_collab_badge(
+                            self.net.as_ref(),
+                            self.doc.collab.room_lost,
+                            self.doc.collab.peers_list.len(),
+                        ),
+                    ),
+                    TabSlot::Parked(d) => (
+                        d.core.wb.dirty || d.core.tasks.saving.is_some(),
+                        crate::collab_session::tab_collab_badge(
+                            d.core.net.as_ref(),
+                            d.state.collab.room_lost,
+                            d.state.collab.peers_list.len(),
+                        ),
+                    ),
                 };
-                tab_metas.push((uid, title, dirty, !self.workspace.show_start && i == self.workspace.active_tab));
+                tab_metas.push((
+                    uid,
+                    title,
+                    dirty,
+                    !self.workspace.show_start && i == self.workspace.active_tab,
+                    collab,
+                ));
             }
         }
         let mut do_switch: Option<usize> = None;
@@ -1572,6 +1599,7 @@ impl SheetApp {
                         title: String,
                         dirty: bool,
                         active: bool,
+                        collab: crate::collab_session::TabCollabBadge,
                         galley: std::sync::Arc<egui::Galley>,
                         tw: f32,
                         slot_x: f32,
@@ -1579,12 +1607,13 @@ impl SheetApp {
 
                     let mut vis_items: Vec<VisDocTab> = Vec::with_capacity(visible.len());
                     for i in visible {
-                        let (uid, title, dirty, active) = &tab_metas[i];
+                        let (uid, title, dirty, active, collab) = &tab_metas[i];
                         let font = if *active { ui_kit::medium_in(ctx, ui_kit::T_BODY) } else { FontId::proportional(ui_kit::T_BODY) };
                         let tc = if *active { pal.text } else { pal.text_weak };
                         let mut job = egui::text::LayoutJob::simple_singleline(title.clone(), font, tc);
-                        let padding = if *dirty { 44.0 } else { 36.0 };
-                        job.wrap = egui::text::TextWrapping::truncate_at_width(width_limit - padding);
+                        let collab_pad = if collab.is_active() { 13.0 } else { 0.0 };
+                        let padding = (if *dirty { 44.0 } else { 36.0 }) + collab_pad;
+                        job.wrap = egui::text::TextWrapping::truncate_at_width((width_limit - padding).max(20.0));
                         let galley = painter.layout_job(job);
                         let tw = (galley.size().x + padding).clamp(DOC_TAB_MIN, width_limit);
                         vis_items.push(VisDocTab {
@@ -1593,6 +1622,7 @@ impl SheetApp {
                             title: title.clone(),
                             dirty: *dirty,
                             active: *active,
+                            collab: *collab,
                             galley,
                             tw,
                             slot_x: cur_x,
@@ -1830,7 +1860,28 @@ impl SheetApp {
                         } else {
                             ui_kit::lerp_color(pal.text_weak, pal.text, lift_t * 0.85)
                         };
-                        let text_pos = egui::pos2(tab.left() + 12.0, tab_cy - item.galley.size().y / 2.0);
+                        let mut text_left = tab.left() + 12.0;
+                        match item.collab {
+                            crate::collab_session::TabCollabBadge::Hosting { .. } => {
+                                let dot_c = egui::pos2(tab.left() + 14.0, tab_cy);
+                                painter.circle_filled(dot_c, 5.2, pal.accent.gamma_multiply(0.22));
+                                painter.circle_filled(dot_c, 3.1, pal.accent);
+                                text_left += 13.0;
+                            }
+                            crate::collab_session::TabCollabBadge::Guest { .. } => {
+                                let dot_c = egui::pos2(tab.left() + 14.0, tab_cy);
+                                painter.circle_filled(dot_c, 5.2, pal.info_fg.gamma_multiply(0.22));
+                                painter.circle_filled(dot_c, 3.1, pal.info_fg);
+                                text_left += 13.0;
+                            }
+                            crate::collab_session::TabCollabBadge::Disconnected => {
+                                let dot_c = egui::pos2(tab.left() + 14.0, tab_cy);
+                                painter.circle_stroke(dot_c, 3.2, Stroke::new(1.4_f32, pal.warn_fg));
+                                text_left += 13.0;
+                            }
+                            crate::collab_session::TabCollabBadge::None => {}
+                        }
+                        let text_pos = egui::pos2(text_left, tab_cy - item.galley.size().y / 2.0);
                         painter.galley_with_override_text_color(text_pos, item.galley.clone(), text_col);
                         if item.dirty {
                             painter.circle_filled(egui::pos2(tab.right() - 27.0, tab_cy), 3.0, pal.warn_fg);
@@ -1848,8 +1899,9 @@ impl SheetApp {
                         let cc0 = close.center();
                         painter.line_segment([egui::pos2(cc0.x - 3.2, cc0.y - 3.2), egui::pos2(cc0.x + 3.2, cc0.y + 3.2)], Stroke::new(1.1_f32, cc));
                         painter.line_segment([egui::pos2(cc0.x + 3.2, cc0.y - 3.2), egui::pos2(cc0.x - 3.2, cc0.y + 3.2)], Stroke::new(1.1_f32, cc));
-                        let tab_tip = if item.dirty {
-                            if crate::i18n::is_en() {
+                        let en = crate::i18n::is_en();
+                        let mut tab_tip = if item.dirty {
+                            if en {
                                 format!("{} (unsaved changes)", item.title)
                             } else {
                                 format!("{}（有未保存的修改）", item.title)
@@ -1857,6 +1909,10 @@ impl SheetApp {
                         } else {
                             item.title.clone()
                         };
+                        if let Some(collab_note) = item.collab.tooltip_suffix(en) {
+                            tab_tip.push_str(" · ");
+                            tab_tip.push_str(&collab_note);
+                        }
                         ui_kit::a11y_role(tr, &tab_tip, egui::accesskit::Role::Tab, Some(item.active));
                         if ui_kit::is_accesskit_active(ctx) {
                             let close_a11y = if crate::i18n::is_en() {
@@ -1946,8 +2002,8 @@ impl SheetApp {
                                             .max_height(max_h - 12.0)
                                             .auto_shrink([false, true])
                                             .show(ui, |ui| {
-                                                for (i, (_uid, title, dirty, active)) in tab_metas.iter().enumerate() {
-                                                    let text = if *dirty {
+                                                for (i, (_uid, title, dirty, active, badge)) in tab_metas.iter().enumerate() {
+                                                    let mut text = if *dirty {
                                                         if crate::i18n::is_en() {
                                                             format!("{title} (unsaved)")
                                                         } else {
@@ -1956,6 +2012,10 @@ impl SheetApp {
                                                     } else {
                                                         title.clone()
                                                     };
+                                                    if let Some(suffix) = badge.tooltip_suffix(crate::i18n::is_en()) {
+                                                        text.push_str(" · ");
+                                                        text.push_str(&suffix);
+                                                    }
                                                     if ui_kit::combo_option_row(ui, &text, *active, pop_w - 20.0).clicked() {
                                                         do_switch = Some(i);
                                                         picked_tab = true;
