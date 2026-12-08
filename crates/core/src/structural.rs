@@ -8,10 +8,11 @@ use crate::model::{Cell, CellRef, Sheet};
 use crate::refs::MappedShift;
 use std::collections::HashSet;
 
-/// 当插入/删除本表行列时，同步重写指向本表的内部超链接目标（如 `Sheet1!B5`、`#Sheet1!$A$1:$C$3`、`B5`）。
+/// 当插入/删除行列时，同步重写指向 `target_sheet` 的内部超链接目标（如 `Sheet1!B5`、`#Sheet1!$A$1:$C$3`、`B5`）。
 fn shift_internal_link_location(
     loc: &str,
-    own_sheet: &str,
+    target_sheet: &str,
+    allow_unqualified: bool,
     shift: &MappedShift,
     rows: bool,
 ) -> Option<String> {
@@ -25,15 +26,24 @@ fn shift_internal_link_location(
         ("", trimmed)
     };
     let (sheet_prefix, range_part) = if let Some((sh, rg)) = rest.rsplit_once('!') {
-        let unquoted = sh.trim().trim_matches('\'').replace("''", "'");
-        if !unquoted.eq_ignore_ascii_case(own_sheet) {
+        let trimmed_sh = sh.trim();
+        let unquoted = match trimmed_sh
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+        {
+            Some(inner) => inner.replace("''", "'"),
+            None => trimmed_sh.to_owned(),
+        };
+        if !unquoted.eq_ignore_ascii_case(target_sheet) {
             return None;
         }
         (Some(sh), rg.trim())
-    } else {
+    } else if allow_unqualified {
         (None, rest.trim())
+    } else {
+        return None;
     };
-    let map_token = |tok: &str| -> Option<String> {
+    let parse_token = |tok: &str| -> Option<(u32, u32, bool, bool)> {
         let mut s = tok.trim();
         let col_abs = s.starts_with('$');
         if col_abs {
@@ -53,26 +63,43 @@ fn shift_internal_link_location(
             return None;
         }
         let (r, c) = crate::sparse::parse_ref(&format!("{col_str}{r_part}"))?;
+        Some((r, c, col_abs, row_abs))
+    };
+    let fmt_token = |r: u32, c: u32, col_abs: bool, row_abs: bool| -> String {
+        let mut out = String::new();
+        if col_abs {
+            out.push('$');
+        }
+        out.push_str(&crate::model::col_label(c));
+        if row_abs {
+            out.push('$');
+        }
+        out.push_str(&(r + 1).to_string());
+        out
+    };
+    let mapped = if let Some((a, b)) = range_part.split_once(':') {
+        let (r1, c1, ca1, ra1) = parse_token(a)?;
+        let (r2, c2, ca2, ra2) = parse_token(b)?;
+        let (nr1, nc1, nr2, nc2) = if rows {
+            let (nr1, nr2) = shift.map_range_bounded(r1.min(r2), r1.max(r2))?;
+            (nr1, c1.min(c2), nr2, c1.max(c2))
+        } else {
+            let (nc1, nc2) = shift.map_range_bounded(c1.min(c2), c1.max(c2))?;
+            (r1.min(r2), nc1, r1.max(r2), nc2)
+        };
+        format!(
+            "{}:{}",
+            fmt_token(nr1, nc1, ca1, ra1),
+            fmt_token(nr2, nc2, ca2, ra2)
+        )
+    } else {
+        let (r, c, col_abs, row_abs) = parse_token(range_part)?;
         let (nr, nc) = if rows {
             (shift.map_bounded(r)?, c)
         } else {
             (r, shift.map_bounded(c)?)
         };
-        let mut out = String::new();
-        if col_abs {
-            out.push('$');
-        }
-        out.push_str(&crate::model::col_label(nc));
-        if row_abs {
-            out.push('$');
-        }
-        out.push_str(&(nr + 1).to_string());
-        Some(out)
-    };
-    let mapped = if let Some((a, b)) = range_part.split_once(':') {
-        format!("{}:{}", map_token(a)?, map_token(b)?)
-    } else {
-        map_token(range_part)?
+        fmt_token(nr, nc, col_abs, row_abs)
     };
     Some(match sheet_prefix {
         Some(sh) => format!("{hash_prefix}{sh}!{mapped}"),
@@ -488,13 +515,15 @@ impl Sheet {
             let need_shift_locs = self
                 .hyperlinks
                 .values()
-                .any(|link| !link.location.is_empty());
+                .any(|link| !link.external && link.target.is_empty() && !link.location.is_empty());
             if need_shift_keys || need_shift_locs {
                 let old = std::mem::take(&mut self.hyperlinks);
                 let mut next = std::collections::HashMap::with_capacity(old.len());
                 for ((r, c), mut link) in old {
-                    if !link.location.is_empty() {
-                        if let Some(updated_loc) = shift_internal_link_location(&link.location, &own_name, shift, rows) {
+                    if !link.external && link.target.is_empty() && !link.location.is_empty() {
+                        if let Some(updated_loc) =
+                            shift_internal_link_location(&link.location, &own_name, true, shift, rows)
+                        {
                             if updated_loc != link.location {
                                 link.location = updated_loc;
                                 self.hyperlinks_dirty = true;
@@ -892,13 +921,18 @@ impl Sheet {
                 };
                 e >= lo && s < hi
             });
-            let need_locs = self.hyperlinks.values().any(|l| !l.location.is_empty());
+            let need_locs = self
+                .hyperlinks
+                .values()
+                .any(|l| !l.external && l.target.is_empty() && !l.location.is_empty());
             if need_keys || need_locs {
                 let old = std::mem::take(&mut self.hyperlinks);
                 let mut next = std::collections::HashMap::with_capacity(old.len());
                 let mut changed = false;
                 for ((r, c), mut link) in old {
-                    if !link.location.is_empty()
+                    if !link.external
+                        && link.target.is_empty()
+                        && !link.location.is_empty()
                         && let Some(updated) = crate::transform::rewrite_internal_link_location(
                             &link.location,
                             &own_name,
@@ -3371,13 +3405,13 @@ impl Sheet {
         let need_shift_link_locs = self
             .hyperlinks
             .values()
-            .any(|link| !link.location.is_empty());
+            .any(|link| !link.external && link.target.is_empty() && !link.location.is_empty());
         if !self.hyperlinks.is_empty() && (need_shift_link_keys || need_shift_link_locs) {
             let own_name = self.name.clone();
             self.hyperlinks = std::mem::take(&mut self.hyperlinks)
                 .into_iter()
                 .filter_map(|((r, c), mut link)| {
-                    if !link.location.is_empty() {
+                    if !link.external && link.target.is_empty() && !link.location.is_empty() {
                         let steps = del_map.coalesced_steps_for_texts([link.location.as_str()]);
                         if !steps.is_empty() {
                             let mut updated = link.location.clone();
@@ -3391,7 +3425,7 @@ impl Sheet {
                                 sh.n = n;
                                 let ms = MappedShift { shift: &sh, insertions: &[] };
                                 if let Some(next_loc) =
-                                    shift_internal_link_location(&updated, &own_name, &ms, true)
+                                    shift_internal_link_location(&updated, &own_name, true, &ms, true)
                                 {
                                     updated = next_loc;
                                 }
@@ -3820,7 +3854,7 @@ pub fn delete_row_intervals_wb(
         }
     }
 
-    for sheet in &mut wb.sheets {
+    for (si, sheet) in wb.sheets.iter_mut().enumerate() {
         let own_name = sheet.name.clone();
         let foreign = (!own_name.eq_ignore_ascii_case(&target_name)).then_some(target_name.as_str());
         let changed = sheet.cells_mut().rewrite_formulas_parallel(foreign, |old| {
@@ -3828,6 +3862,49 @@ pub fn delete_row_intervals_wb(
             (new != old).then(|| new.into())
         });
         sheet.edited |= changed;
+
+        if si != sheet_idx && !sheet.hyperlinks.is_empty() {
+            let mut updates: Vec<((u32, u32), String)> = Vec::new();
+            for (&pos, link) in sheet.hyperlinks.iter() {
+                if link.external || !link.target.is_empty() || link.location.is_empty() {
+                    continue;
+                }
+                let steps = del_map.coalesced_steps_for_texts([link.location.as_str()]);
+                if steps.is_empty() {
+                    continue;
+                }
+                let mut updated = link.location.clone();
+                let mut sh = crate::refs::Shift {
+                    axis: crate::refs::Axis::Row,
+                    delete: true,
+                    ..Default::default()
+                };
+                for &(at, n) in steps.iter().rev() {
+                    sh.at = at;
+                    sh.n = n;
+                    let ms = MappedShift {
+                        shift: &sh,
+                        insertions: &[],
+                    };
+                    if let Some(next_loc) =
+                        shift_internal_link_location(&updated, &target_name, false, &ms, true)
+                    {
+                        updated = next_loc;
+                    }
+                }
+                if updated != link.location {
+                    updates.push((pos, updated));
+                }
+            }
+            if !updates.is_empty() {
+                for (pos, next) in updates {
+                    if let Some(link) = sheet.hyperlinks.get_mut(&pos) {
+                        link.location = next;
+                    }
+                }
+                sheet.hyperlinks_dirty = true;
+            }
+        }
 
         for blk in sheet.cf.blocks.iter_mut() {
             for rule in blk.rules.iter_mut() {
