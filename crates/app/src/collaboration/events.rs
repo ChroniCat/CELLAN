@@ -1556,7 +1556,11 @@ impl SheetApp {
                     let shared_cells_only = self.only_shared_cell_edits();
                     self.handle_remote_sheet_meta(site, sheet, kind, snapshot, hosting, shared_cells_only);
                 }
-                net::NetEvent::Disconnected(msg) => {
+                ev @ (net::NetEvent::HostClosing { .. } | net::NetEvent::Disconnected(_)) => {
+                    let msg = match ev {
+                        net::NetEvent::Disconnected(m) => m,
+                        _ => "主持人已关闭共享".to_string(),
+                    };
                     if let Some(net) = &self.net { net.finish_unconfirmed_axis_structure(); }
                     eprintln!("[net] disconnected: {msg}");
                     if let Some((uid, _)) = self.doc.collab.delegated_save_pending.take() {

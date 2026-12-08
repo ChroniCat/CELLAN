@@ -784,13 +784,21 @@ pub fn remove(file: &Path) {
 
 /// 仅当占用卡确实归属当前宿主会话时才删除，绝不误删其他宿主的活跃占用卡
 pub fn remove_for_session(file: &Path, session: &str) {
-    let Ok(_guard) = discovery_guard(file) else { return };
+    let Ok(_guard) = discovery_guard_retry(file) else { return };
     if let Some(info) = read(file) {
         if is_owned_by_session(&info, Some(session)) {
             let _ = remove_file_retry(&lock_path(file));
             cleanup_stale_aux_files(file);
         }
     }
+}
+
+/// 宿主优雅退场撤卡：先释放本会话 `.elect`，再撤除本会话 `.lock`（及辅助文件）。
+/// 严格按 `session` 令牌隔离，绝不误删同进程其他标签或其他宿主的活跃卡片；
+/// 配合「先撤卡 -> 再发 `HostClosing` 并 flush -> `shutdown()`」消除存活成员读到旧卡的竞态窗口。
+pub fn withdraw_host_session(file: &Path, session: &str) {
+    release_election_for(file, session);
+    remove_for_session(file, session);
 }
 
 // Called only after parsing the discovery card returned None. A sharing
@@ -893,16 +901,12 @@ pub fn is_mine(info: &LockInfo) -> bool {
     info.machine == machine_name() && info.pid == std::process::id()
 }
 
-/// 按宿主会话令牌精确判定卡片归属；旧版卡片未写 `session` 时回退 `machine + pid`。
+/// 按宿主会话令牌精确判定卡片归属（严格隔离同进程多标签）：
+/// - 调用方提供非空 `my_session` 时，仅当卡片 `info.session == ms` 才视为己有（同 PID 的其他标签或无 `session` 旧卡均不误判）；
+/// - 调用方未提供 `my_session`（`None` 或空串）时，仅兼容匹配同进程写下的无 `session` 旧卡。
 pub fn is_owned_by_session(info: &LockInfo, my_session: Option<&str>) -> bool {
     match my_session.filter(|s| !s.is_empty()) {
-        Some(ms) => {
-            if !info.session.is_empty() {
-                info.session == ms
-            } else {
-                is_mine(info)
-            }
-        }
+        Some(ms) => !info.session.is_empty() && info.session == ms,
         None => info.session.is_empty() && is_mine(info),
     }
 }
@@ -949,12 +953,16 @@ fn parse_probe_sock(part: &str) -> Option<std::net::SocketAddr> {
 
 enum ParallelProbeOutcome {
     Reachable,
-    AllRefused,
+    Refused,
     TimedOutOrOther,
     NoAddrs,
 }
 
-/// 并行探测多个候选地址：任一地址连通即立刻返回 `Reachable`（不等待其他死虚拟网卡超时）。
+/// 并行探测多个候选地址：
+/// - 任一地址连通即立刻返回 `Reachable`（不等待其他死虚拟网卡超时）；
+/// - 全部地址均不可达且至少一个非 TUN 候选地址明确返回 `ConnectionRefused`（TCP RST）时判 `Refused`，
+///   避免宿主同时携带真实局域网 IP（立即 RST）与不可达虚拟网卡 IP（1.2s 超时）时被误判为防火墙而白等 20 秒；
+/// - 全部地址仅超时/无 RST 时判 `TimedOutOrOther`，保留对防火墙拦截的保护。
 fn probe_socks_parallel(socks: Vec<std::net::SocketAddr>) -> ParallelProbeOutcome {
     let mut uniq = Vec::with_capacity(socks.len().min(8));
     for s in socks {
@@ -971,7 +979,7 @@ fn probe_socks_parallel(socks: Vec<std::net::SocketAddr>) -> ParallelProbeOutcom
     if uniq.len() == 1 {
         return match probe_single_sock(&uniq[0]) {
             Ok(()) => ParallelProbeOutcome::Reachable,
-            Err(std::io::ErrorKind::ConnectionRefused) => ParallelProbeOutcome::AllRefused,
+            Err(std::io::ErrorKind::ConnectionRefused) => ParallelProbeOutcome::Refused,
             Err(_) => ParallelProbeOutcome::TimedOutOrOther,
         };
     }
@@ -984,18 +992,18 @@ fn probe_socks_parallel(socks: Vec<std::net::SocketAddr>) -> ParallelProbeOutcom
         });
     }
     drop(tx);
-    let mut all_refused = true;
+    let mut any_refused = false;
     for _ in 0..total {
         match rx.recv() {
             Ok(Ok(())) => return ParallelProbeOutcome::Reachable,
-            Ok(Err(std::io::ErrorKind::ConnectionRefused)) => {}
-            Ok(Err(_)) | Err(_) => {
-                all_refused = false;
+            Ok(Err(std::io::ErrorKind::ConnectionRefused)) => {
+                any_refused = true;
             }
+            Ok(Err(_)) | Err(_) => {}
         }
     }
-    if all_refused {
-        ParallelProbeOutcome::AllRefused
+    if any_refused {
+        ParallelProbeOutcome::Refused
     } else {
         ParallelProbeOutcome::TimedOutOrOther
     }
@@ -1021,6 +1029,34 @@ fn collect_probe_socks<'a>(addrs: impl IntoIterator<Item = &'a str>) -> Vec<std:
     }
 }
 
+fn collect_probe_socks_for_lock(info: &LockInfo) -> Vec<std::net::SocketAddr> {
+    let cands = info.candidate_addrs();
+    let socks = collect_probe_socks(cands.iter().map(String::as_str));
+    // 探测远端机器时，若候选列表中混有与本机完全相同的非回环虚拟网关 IP（例如双方均装了 VirtualBox 192.168.56.1
+    // 或 VMware 192.168.80.1），且存在其他候选地址，则剔除撞车地址，防止误探本机端口产生假 Reachable 或假 RST。
+    if socks.len() > 1
+        && !info.machine.is_empty()
+        && !info.machine.eq_ignore_ascii_case(&machine_name())
+    {
+        let local_ips: Vec<std::net::IpAddr> = local_lan_ips()
+            .into_iter()
+            .filter_map(|s| s.parse::<std::net::IpAddr>().ok())
+            .filter(|ip| !ip.is_loopback())
+            .collect();
+        if !local_ips.is_empty() {
+            let filtered: Vec<std::net::SocketAddr> = socks
+                .iter()
+                .copied()
+                .filter(|s| s.ip().is_loopback() || !local_ips.contains(&s.ip()))
+                .collect();
+            if !filtered.is_empty() {
+                return filtered;
+            }
+        }
+    }
+    socks
+}
+
 pub fn probe_addr(addr: &str) -> bool {
     let socks = collect_probe_socks(addr.split(','));
     matches!(probe_socks_parallel(socks), ParallelProbeOutcome::Reachable)
@@ -1028,14 +1064,13 @@ pub fn probe_addr(addr: &str) -> bool {
 
 /// 综合多网卡并行 TCP 探活与心跳判断占用卡对应宿主是否仍在线：
 /// - 任一候选地址可达 → 立刻返回 `Reachable`（不受墙钟偏差影响，也不等待其他虚拟网卡超时）；
-/// - 全部候选地址均明确拒绝连接（RST）→ 立即判 `Dead`；
-/// - 端口超时（可能跨网段/防火墙）→ 心跳仍新鲜则判 `UnreachableButFresh`，否则 `Dead`。
+/// - 全部地址不可达且至少一个非 TUN 地址明确拒绝连接（RST）→ 立即判 `Dead`；
+/// - 全部端口超时无 RST（可能跨网段/防火墙）→ 心跳仍新鲜则判 `UnreachableButFresh`，否则 `Dead`。
 pub fn probe_host(info: &LockInfo) -> HostLiveness {
-    let cands = info.candidate_addrs();
-    let socks = collect_probe_socks(cands.iter().map(String::as_str));
+    let socks = collect_probe_socks_for_lock(info);
     match probe_socks_parallel(socks) {
         ParallelProbeOutcome::Reachable => HostLiveness::Reachable,
-        ParallelProbeOutcome::AllRefused => HostLiveness::Dead,
+        ParallelProbeOutcome::Refused => HostLiveness::Dead,
         ParallelProbeOutcome::TimedOutOrOther | ParallelProbeOutcome::NoAddrs => {
             if is_fresh(info) {
                 HostLiveness::UnreachableButFresh
@@ -1049,11 +1084,10 @@ pub fn probe_host(info: &LockInfo) -> HostLiveness {
 /// 结合目标文件路径的宿主探活：在 TCP 超时分支优先使用同文件系统时钟判断 `.lock` 真实新鲜度，
 /// 避免防火墙拦截 + 跨机墙钟偏差导致误判活跃宿主为死亡。
 pub fn probe_host_for_file(file: &Path, info: &LockInfo) -> HostLiveness {
-    let cands = info.candidate_addrs();
-    let socks = collect_probe_socks(cands.iter().map(String::as_str));
+    let socks = collect_probe_socks_for_lock(info);
     match probe_socks_parallel(socks) {
         ParallelProbeOutcome::Reachable => HostLiveness::Reachable,
-        ParallelProbeOutcome::AllRefused => HostLiveness::Dead,
+        ParallelProbeOutcome::Refused => HostLiveness::Dead,
         ParallelProbeOutcome::TimedOutOrOther | ParallelProbeOutcome::NoAddrs => {
             let fresh = match fs_file_age_secs(&lock_path(file)) {
                 Some(age) => age <= STALE_SECS,
@@ -1550,6 +1584,21 @@ fn discovery_guard(file: &Path) -> std::io::Result<ReclaimGuard> {
     claim_marker(path).ok_or_else(|| std::io::ErrorKind::WouldBlock.into())
 }
 
+/// 退出撤卡专用有界重试守卫（上限 ~48ms），避免对端瞬时持锁导致退出漏删 `.lock`。
+fn discovery_guard_retry(file: &Path) -> std::io::Result<ReclaimGuard> {
+    const DELAYS_MS: [u64; 3] = [8, 16, 24];
+    for attempt in 0..=DELAYS_MS.len() {
+        match discovery_guard(file) {
+            Ok(guard) => return Ok(guard),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && attempt < DELAYS_MS.len() => {
+                std::thread::sleep(std::time::Duration::from_millis(DELAYS_MS[attempt]));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::ErrorKind::WouldBlock.into())
+}
+
 fn claim_marker(claim: PathBuf) -> Option<ReclaimGuard> {
     let acquire = || {
         #[cfg(windows)]
@@ -1596,10 +1645,10 @@ fn change_election_if_current(
 }
 
 fn owns_election(record: &ElectionRecord, session: &str) -> bool {
-    if record.0.is_empty() {
-        record.1 == machine_name() && record.2 == std::process::id()
+    if session.is_empty() {
+        record.0.is_empty() && record.1 == machine_name() && record.2 == std::process::id()
     } else {
-        record.0 == session
+        !record.0.is_empty() && record.0 == session
     }
 }
 
@@ -1667,10 +1716,7 @@ pub fn claim_election_takeover_with_cache(
     if lock.is_none() && !discovery_absent_or_expired(file) {
         return false;
     }
-    let foreign_lock = lock.filter(|li| match my_sess {
-        Some(ms) => !is_owned_by_session(li, Some(ms)),
-        None => !is_mine(li),
-    });
+    let foreign_lock = lock.filter(|li| !is_owned_by_session(li, my_sess));
     if let Some(ref li) = foreign_lock {
         let liveness = probe_cache.probe_host_for_file(file, li);
         match liveness {
@@ -1686,7 +1732,7 @@ pub fn claim_election_takeover_with_cache(
         }
 
         // 原宿主异常退出或断电但选主心跳尚未满 20 秒：
-        // 若其占用卡端口明确 Dead，或属于刚断开的原宿主且不可达，
+        // 若其占用卡端口明确 Dead，或属于刚优雅退场的原宿主且不可达，
         // 通过 `.dead-<esess>` 独占锁保证只有一个接任者能回收旧选主卡并当选。
         if let Some((ref esess, _, _, _)) = elect_info {
             if is_valid_session_id(esess) && li.session == *esess {
@@ -1698,6 +1744,15 @@ pub fn claim_election_takeover_with_cache(
                         remove_file_retry(&p).is_ok() && create().is_ok()
                     });
                 }
+            }
+        }
+    } else if let Some(dead_sess) = expected_dead.filter(|s| is_valid_session_id(s)) {
+        // 原宿主已删掉 `.lock`（无占用卡），但 `.elect` 仍残留其旧会话：原子回收避免干等 20 秒。
+        if let Some((ref esess, _, _, _)) = elect_info {
+            if esess == dead_sess {
+                return change_election_if_current(file, elect_info.as_ref(), || {
+                    remove_file_retry(&p).is_ok() && create().is_ok()
+                });
             }
         }
     }
@@ -1752,12 +1807,176 @@ pub fn release_election(file: &Path) {
 }
 
 pub fn release_election_for(file: &Path, session: &str) {
-    if let Some(record) = read_election(file)
-        && owns_election(&record, session)
-    {
-        let _ = change_election_if_current(file, Some(&record), || {
+    const DELAYS_MS: [u64; 3] = [8, 16, 24];
+    for attempt in 0..=DELAYS_MS.len() {
+        let Some(record) = read_election(file) else {
+            return;
+        };
+        if !owns_election(&record, session) {
+            return;
+        }
+        if change_election_if_current(file, Some(&record), || {
             remove_file_retry(&elect_path(file)).is_ok()
-        });
+        }) {
+            return;
+        }
+        if attempt < DELAYS_MS.len() {
+            std::thread::sleep(std::time::Duration::from_millis(DELAYS_MS[attempt]));
+        }
+    }
+}
+
+/// 共享盘宿主退出/断开后的快速故障转移探测结论（适合在后台线程或 `SessionMonitor` 中调用，绝不阻塞 UI）。
+#[derive(Clone, Debug, PartialEq)]
+pub enum FailoverProbe {
+    /// 可以立即原子抢占选主并接任宿主。
+    /// - 仅在原宿主明确优雅退场（`host_closed_gracefully == true`）或 TCP 探测明确 `Dead`（RST / 已过新鲜期）时返回；
+    /// - `expected_dead` 供下游调用 `claim_election_takeover_with_cache(file, new_session, expected_dead.as_deref(), &mut cache)`；
+    /// - 对纯 TCP 超时（无 RST、无 `HostClosing`）绝不返回此分支，严格防止防火墙拦截或单成员断网脑裂。
+    PromoteNow { expected_dead: Option<String> },
+    /// 已有其他存活成员抢占了新鲜 `.elect`（尚未写出 `.lock`）或 `.lock` 处于写入过渡期；
+    /// 调用方应短退避（建议 100~200ms）后快速复查，避免无效抢主。
+    WaitElection,
+    /// 磁盘已出现新的可达宿主（与原断开房间不同），调用方应立即转连新宿主。
+    JoinNewHost(LockInfo),
+    /// 原宿主仍在线（TCP 可达）或卡片已归属本会话，绝不抢主。
+    OldHostAlive(LockInfo),
+    /// 存在新鲜占用卡但全部候选地址超时无 RST（跨网段防火墙拦截或本端临时断网），保留防脑裂等待。
+    UnreachableButFresh(LockInfo),
+}
+
+fn other_peer_holds_fresh_election(
+    file: &Path,
+    my_sess: Option<&str>,
+    dead_lock_session: &str,
+    probe_cache: &mut ProbeCache,
+) -> bool {
+    let ep = elect_path(file);
+    if !ep.exists() {
+        return false;
+    }
+    if let Some((ref esess, _, _, _)) = read_election_with_retry(file) {
+        let same_dead_elect = !dead_lock_session.is_empty() && esess == dead_lock_session;
+        let is_my_elect = my_sess.is_some_and(|ms| !esess.is_empty() && esess == ms);
+        if !same_dead_elect
+            && !is_my_elect
+            && !election_is_stale_inner(file, my_sess, probe_cache)
+            && ep.exists()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 共享盘宿主退出/断开后的快速故障转移探测（复用 `probe_host_for_file` 与选主状态判断）：
+/// - 宿主优雅退出已撤卡（`host_closed_gracefully == true`）→ 毫秒级返回 `PromoteNow` / `WaitElection` / `JoinNewHost`；
+/// - 宿主异常崩溃强杀（`.lock` 仍在 20 秒内但 TCP 明确 RST 判 `Dead`）→ 立即返回 `PromoteNow { expected_dead }`，不再干等 20 秒；
+/// - 宿主或访客纯网络超时（无 RST 且未收到 `HostClosing`）→ 严格返回 `UnreachableButFresh`，防止防火墙/瞬断脑裂。
+pub fn probe_failover(
+    file: &Path,
+    my_session: Option<&str>,
+    prev_host_session: Option<&str>,
+    prev_host_addr: &str,
+    host_closed_gracefully: bool,
+) -> FailoverProbe {
+    let mut cache = ProbeCache::new();
+    probe_failover_with_cache(
+        file,
+        my_session,
+        prev_host_session,
+        prev_host_addr,
+        host_closed_gracefully,
+        &mut cache,
+    )
+}
+
+pub fn probe_failover_with_cache(
+    file: &Path,
+    my_session: Option<&str>,
+    prev_host_session: Option<&str>,
+    prev_host_addr: &str,
+    host_closed_gracefully: bool,
+    probe_cache: &mut ProbeCache,
+) -> FailoverProbe {
+    let prev_sess = prev_host_session.map(str::trim).filter(|s| !s.is_empty());
+    let my_sess = my_session.map(str::trim).filter(|s| !s.is_empty());
+    let lock = read(file);
+    if let Some(ref info) = lock {
+        if is_owned_by_session(info, my_sess) {
+            return FailoverProbe::OldHostAlive(info.clone());
+        }
+    }
+    match lock {
+        None => {
+            if !discovery_absent_or_expired(file) {
+                return FailoverProbe::WaitElection;
+            }
+            let ep = elect_path(file);
+            if ep.exists() {
+                if let Some((ref esess, _, _, _)) = read_election_with_retry(file) {
+                    if host_closed_gracefully
+                        && prev_sess.is_some_and(|ps| !esess.is_empty() && esess == ps)
+                    {
+                        return FailoverProbe::PromoteNow {
+                            expected_dead: Some(esess.clone()),
+                        };
+                    }
+                    if my_sess.is_some_and(|ms| !esess.is_empty() && esess == ms) {
+                        return FailoverProbe::PromoteNow { expected_dead: None };
+                    }
+                }
+                if !election_is_stale_inner(file, my_sess, probe_cache) && ep.exists() {
+                    return FailoverProbe::WaitElection;
+                }
+            }
+            FailoverProbe::PromoteNow { expected_dead: None }
+        }
+        Some(info) => {
+            let is_same_old_host = if let Some(ps) = prev_sess {
+                if !info.session.is_empty() {
+                    info.session == ps
+                } else {
+                    !prev_host_addr.is_empty() && info.matches_addr(prev_host_addr)
+                }
+            } else {
+                !prev_host_addr.is_empty() && info.matches_addr(prev_host_addr)
+            };
+            match probe_cache.probe_host_for_file(file, &info) {
+                HostLiveness::Reachable => {
+                    if is_same_old_host {
+                        FailoverProbe::OldHostAlive(info)
+                    } else {
+                        FailoverProbe::JoinNewHost(info)
+                    }
+                }
+                HostLiveness::Dead => {
+                    if other_peer_holds_fresh_election(file, my_sess, &info.session, probe_cache) {
+                        return FailoverProbe::WaitElection;
+                    }
+                    FailoverProbe::PromoteNow {
+                        expected_dead: (!info.session.is_empty()).then(|| info.session.clone()),
+                    }
+                }
+                HostLiveness::UnreachableButFresh => {
+                    if host_closed_gracefully && is_same_old_host {
+                        if other_peer_holds_fresh_election(
+                            file,
+                            my_sess,
+                            &info.session,
+                            probe_cache,
+                        ) {
+                            return FailoverProbe::WaitElection;
+                        }
+                        FailoverProbe::PromoteNow {
+                            expected_dead: (!info.session.is_empty()).then(|| info.session.clone()),
+                        }
+                    } else {
+                        FailoverProbe::UnreachableButFresh(info)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -3252,6 +3471,279 @@ beat={}
         );
         assert_eq!(read_election(&f).map(|e| e.0), Some("sess-promoter".to_string()));
         release_election_for(&f, "sess-promoter");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_process_multi_tab_session_isolation_never_cross_deletes_or_misidentifies() {
+        let dir = crate::test_env::scratch("lock-multi-tab-isolation");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("shared_tabs.xlsx");
+        std::fs::write(&f, b"x").unwrap();
+
+        // Tab A claims election and publishes a live lock card in the current process.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        assert!(claim_election_for(&f, "sess-tab-a"));
+        write_session_full(&f, &addr, &[addr.clone()], "TabA", "sess-tab-a", 1000, "sec-a", Some(1))
+            .unwrap();
+
+        let info = read(&f).expect("read Tab A lock");
+        assert!(is_mine(&info), "same PID/machine process check");
+        assert!(is_owned_by_session(&info, Some("sess-tab-a")));
+        assert!(!is_owned_by_session(&info, Some("sess-tab-b")));
+        assert!(!is_owned_by_session(&info, None), "unhosted sibling tab must treat Tab A card as foreign");
+        assert!(!is_owned_by_session(&info, Some("")));
+
+        // Tab B (same PID, different session) or sessionless callers must NOT delete Tab A's .lock or .elect.
+        remove_for_session(&f, "sess-tab-b");
+        release_election_for(&f, "sess-tab-b");
+        withdraw_host_session(&f, "sess-tab-b");
+        remove_for_session(&f, "");
+        release_election(&f);
+        assert_eq!(read(&f).map(|i| i.session), Some("sess-tab-a".to_string()));
+        assert_eq!(read_election(&f).map(|e| e.0), Some("sess-tab-a".to_string()));
+
+        // A sessionless claim_election() in the same PID must also respect Tab A's live card and NOT steal .elect.
+        backdate_mtime(&elect_path(&f), STALE_SECS + 30);
+        assert!(
+            !claim_election(&f),
+            "empty-session claim_election in same PID must treat sess-tab-a as foreign live host"
+        );
+        assert_eq!(read_election(&f).map(|e| e.0), Some("sess-tab-a".to_string()));
+
+        // Tab A withdraws its own session cleanly.
+        withdraw_host_session(&f, "sess-tab-a");
+        assert!(read(&f).is_none());
+        assert!(!elect_path(&f).exists());
+        drop(listener);
+
+        // Legacy sessionless card in the same PID: only sessionless caller owns/removes it, NOT a named session.
+        write(&f, "127.0.0.1:7878", "Legacy").unwrap();
+        assert!(claim_election(&f));
+        let legacy = read(&f).unwrap();
+        assert!(is_owned_by_session(&legacy, None));
+        assert!(!is_owned_by_session(&legacy, Some("sess-tab-b")));
+        withdraw_host_session(&f, "sess-tab-b");
+        assert!(read(&f).is_some(), "named session must not delete legacy sessionless lock");
+        assert!(elect_path(&f).exists(), "named session must not delete legacy sessionless election");
+        withdraw_host_session(&f, "");
+        assert!(read(&f).is_none());
+        assert!(!elect_path(&f).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_nic_rst_with_dead_virtual_nic_timeout_reports_dead_while_all_timeout_stays_fresh() {
+        let dir = crate::test_env::scratch("lock-multi-nic-rst");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("multi_nic.xlsx");
+        std::fs::write(&f, b"x").unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_addr = listener.local_addr().unwrap().to_string();
+        assert!(claim_election_for(&f, "sess-multi-crash"));
+        write_session_full(
+            &f,
+            &live_addr,
+            &[live_addr.clone(), "10.255.255.1:7878".into()],
+            "HostA",
+            "sess-multi-crash",
+            1000,
+            "",
+            Some(2),
+        )
+        .unwrap();
+
+        // While live: Reachable fast despite unreachable secondary virtual NIC.
+        let info = read(&f).unwrap();
+        assert_eq!(probe_host_for_file(&f, &info), HostLiveness::Reachable);
+        assert_eq!(
+            probe_failover(&f, None, Some("sess-multi-crash"), &live_addr, false),
+            FailoverProbe::OldHostAlive(info.clone())
+        );
+
+        // Simulate host crash/kill: primary port closes (RST), secondary virtual NIC times out,
+        // and .lock/.elect are still < 20s fresh! Must immediately report Dead & PromoteNow.
+        drop(listener);
+        assert_eq!(
+            probe_host_for_file(&f, &info),
+            HostLiveness::Dead,
+            "any non-TUN RST with no Reachable candidate must classify crashed multi-NIC host as Dead"
+        );
+        let mut cache = ProbeCache::new();
+        assert_eq!(
+            probe_failover_with_cache(&f, None, Some("sess-multi-crash"), &live_addr, false, &mut cache),
+            FailoverProbe::PromoteNow {
+                expected_dead: Some("sess-multi-crash".to_string()),
+            }
+        );
+        assert!(
+            claim_election_takeover_with_cache(&f, "sess-survivor", Some("sess-multi-crash"), &mut cache),
+            "survivor must atomically reclaim fresh .elect right after RST Dead without waiting 20s"
+        );
+        assert_eq!(read_election(&f).map(|e| e.0), Some("sess-survivor".to_string()));
+        withdraw_host_session(&f, "sess-survivor");
+        remove(&f);
+
+        // Pure timeout on ALL candidates (firewall / single-guest Wi-Fi glitch) with fresh mtime & no HostClosing:
+        // MUST stay UnreachableButFresh and NEVER authorize auto-takeover!
+        assert!(claim_election_for(&f, "sess-firewalled"));
+        write_session_full(
+            &f,
+            "10.255.255.1:7878",
+            &["10.255.255.1:7878".into(), "10.255.255.2:7878".into()],
+            "FwHost",
+            "sess-firewalled",
+            2000,
+            "",
+            Some(3),
+        )
+        .unwrap();
+        let fw_info = read(&f).unwrap();
+        assert_eq!(probe_host_for_file(&f, &fw_info), HostLiveness::UnreachableButFresh);
+        assert_eq!(
+            probe_failover(&f, None, Some("sess-firewalled"), "10.255.255.1:7878", false),
+            FailoverProbe::UnreachableButFresh(fw_info.clone()),
+            "pure timeout without RST or HostClosing must NEVER return PromoteNow"
+        );
+        assert!(
+            !claim_election_takeover(&f, "sess-rogue", None),
+            "firewall-protected host election must not be stolen without Dead or explicit HostClosing"
+        );
+
+        // If authenticated HostClosing WAS received for that same host session, failover IS allowed.
+        assert_eq!(
+            probe_failover(&f, None, Some("sess-firewalled"), "10.255.255.1:7878", true),
+            FailoverProbe::PromoteNow {
+                expected_dead: Some("sess-firewalled".to_string()),
+            }
+        );
+        withdraw_host_session(&f, "sess-firewalled");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_failover_graceful_close_concurrent_election_and_new_host_join() {
+        let dir = crate::test_env::scratch("lock-failover-probe");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("failover.xlsx");
+        std::fs::write(&f, b"x").unwrap();
+
+        // 1. Graceful close with withdraw_host_session -> instant PromoteNow (no stale .lock/.elect).
+        assert!(claim_election_for(&f, "sess-graceful"));
+        write_session_full(&f, "127.0.0.1:7878", &[], "HostA", "sess-graceful", 1000, "", Some(2))
+            .unwrap();
+        withdraw_host_session(&f, "sess-graceful");
+        assert_eq!(
+            probe_failover(&f, None, Some("sess-graceful"), "127.0.0.1:7878", true),
+            FailoverProbe::PromoteNow { expected_dead: None }
+        );
+
+        // 2. Graceful close where .lock disappeared while old .elect lingered -> reclaimable immediately,
+        //    and a second peer arriving after winner takes .elect sees WaitElection.
+        assert!(claim_election_for(&f, "sess-lingering"));
+        assert_eq!(
+            probe_failover(&f, None, Some("sess-lingering"), "127.0.0.1:7878", true),
+            FailoverProbe::PromoteNow {
+                expected_dead: Some("sess-lingering".to_string()),
+            }
+        );
+        assert!(claim_election_takeover(&f, "sess-winner-b", Some("sess-lingering")));
+        assert_eq!(
+            probe_failover(&f, Some("sess-peer-c"), Some("sess-lingering"), "127.0.0.1:7878", true),
+            FailoverProbe::WaitElection,
+            "second survivor must defer while winner holds fresh .elect before writing .lock"
+        );
+        release_election_for(&f, "sess-winner-b");
+
+        // 3. Crash with 4 concurrent contenders: only 1 wins .elect, then others see JoinNewHost.
+        let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap().to_string();
+        assert!(claim_election_for(&f, "sess-crashed"));
+        write_session_full(&f, &dead_addr, &[], "DeadHost", "sess-crashed", 1000, "", Some(4))
+            .unwrap();
+        drop(dead_listener);
+
+        let barrier = std::sync::Barrier::new(4);
+        let winners: Vec<String> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for idx in 0..4 {
+                let f_ref = &f;
+                let b_ref = &barrier;
+                let dead_addr_ref = &dead_addr;
+                handles.push(scope.spawn(move || {
+                    let my_sess = format!("sess-contender-{idx}");
+                    let mut cache = ProbeCache::new();
+                    b_ref.wait();
+                    match probe_failover_with_cache(
+                        f_ref,
+                        None,
+                        Some("sess-crashed"),
+                        dead_addr_ref,
+                        false,
+                        &mut cache,
+                    ) {
+                        FailoverProbe::PromoteNow { expected_dead } => {
+                            claim_election_takeover_with_cache(
+                                f_ref,
+                                &my_sess,
+                                expected_dead.as_deref(),
+                                &mut cache,
+                            )
+                            .then_some(my_sess)
+                        }
+                        _ => None,
+                    }
+                }));
+            }
+            handles.into_iter().filter_map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(winners.len(), 1, "exactly 1 survivor must win crash election: {winners:?}");
+        let winner = &winners[0];
+
+        // While winner hasn't written .lock yet, late contender sees WaitElection (not PromoteNow).
+        assert_eq!(
+            probe_failover(&f, None, Some("sess-crashed"), &dead_addr, false),
+            FailoverProbe::WaitElection
+        );
+
+        // Once winner publishes its live .lock, survivors discover JoinNewHost immediately.
+        let new_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let new_addr = new_listener.local_addr().unwrap().to_string();
+        write_session_full(&f, &new_addr, &[], "Winner", winner, 2000, "newsec", Some(1)).unwrap();
+        match probe_failover(&f, None, Some("sess-crashed"), &dead_addr, false) {
+            FailoverProbe::JoinNewHost(info) => {
+                assert_eq!(info.session, *winner);
+                assert_eq!(info.host, new_addr);
+            }
+            other => panic!("expected JoinNewHost, got {other:?}"),
+        }
+        drop(new_listener);
+        withdraw_host_session(&f, winner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn withdraw_host_session_retries_through_transient_guard_contention() {
+        let dir = crate::test_env::scratch("lock-withdraw-retry");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("busy_withdraw.xlsx");
+        std::fs::write(&f, b"x").unwrap();
+
+        assert!(claim_election_for(&f, "sess-busy"));
+        write_session_full(&f, "127.0.0.1:7878", &[], "Host", "sess-busy", 1000, "", Some(1))
+            .unwrap();
+        let guard = discovery_guard(&f).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(12));
+            drop(guard);
+        });
+        withdraw_host_session(&f, "sess-busy");
+        releaser.join().unwrap();
+        assert!(read(&f).is_none(), "transient guard contention must not leak .lock on exit");
+        assert!(!elect_path(&f).exists(), ".elect must also be removed cleanly");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
