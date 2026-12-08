@@ -100,9 +100,7 @@ const FLAG_PROT: u32 = 1 << 30;
 const HLINK_GUID: [u8; 16] = [
     0xd0, 0xc9, 0xea, 0x79, 0xf9, 0xba, 0xce, 0x11, 0x8c, 0x82, 0, 0xaa, 0, 0x4b, 0xa9, 0x0b,
 ];
-const URL_MONIKER_GUID: [u8; 16] = [
-    0xe0, 0xc9, 0xea, 0x79, 0xf9, 0xba, 0xce, 0x11, 0x8c, 0x82, 0, 0xaa, 0, 0x4b, 0xa9, 0x0b,
-];
+const MAX_ESCHER_DEPTH: usize = 64;
 
 #[inline]
 fn u16le(b: &[u8], off: usize) -> Result<u16> {
@@ -1462,7 +1460,14 @@ fn shift_hyperlink_location_str(
         None => ("", trimmed),
     };
     let (sheet_prefix, range_part) = if let Some((sh, rg)) = rest.rsplit_once('!') {
-        let unquoted = sh.trim().trim_matches('\'').replace("''", "'");
+        let trimmed_sh = sh.trim();
+        let unquoted = match trimmed_sh
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+        {
+            Some(inner) => inner.replace("''", "'"),
+            None => trimmed_sh.to_owned(),
+        };
         if !unquoted.eq_ignore_ascii_case(target_sheet_name) {
             return Ok(None);
         }
@@ -1560,6 +1565,12 @@ fn rewrite_hlink_text_mark(
     if flags & 0x08 == 0 {
         return Ok(None);
     }
+    // External hyperlink (bit 0: hlstmfHasMoniker = 0x01 for URL/File/Item moniker,
+    // or bit 8: hlstmfMonikerSavedAsStr = 0x0100 for UNC path): `textMark` points into
+    // an external workbook/resource and must NEVER be shifted for local row edits.
+    if flags & 0x0101 != 0 {
+        return Ok(None);
+    }
     let mut at = 32usize;
     // 1. displayName (bit 4: 0x10)
     if flags & 0x10 != 0 {
@@ -1577,30 +1588,7 @@ fn rewrite_hlink_text_mark(
             return Ok(None);
         }
     }
-    // 3. moniker / UNC (bit 0: 0x01)
-    if flags & 0x01 != 0 {
-        if flags & 0x0100 != 0 {
-            let cch = u32le(body, at)? as usize;
-            at = at.checked_add(4 + cch.checked_mul(2).context("HLINK UNC 溢出")?).context("HLINK 越界")?;
-            if at > body.len() {
-                return Ok(None);
-            }
-        } else {
-            let Some(clsid) = body.get(at..at + 16) else {
-                return Ok(None);
-            };
-            if clsid != URL_MONIKER_GUID {
-                // File/Item moniker layout is variable; conservatively leave untouched.
-                return Ok(None);
-            }
-            let cb = u32le(body, at + 16)? as usize;
-            at = at.checked_add(20 + cb).context("HLINK URL 越界")?;
-            if at > body.len() {
-                return Ok(None);
-            }
-        }
-    }
-    // 4. textMark (bit 3: 0x08): cch(u32) + UTF-16LE[cch] (including NUL terminator)
+    // 3. textMark (bit 3: 0x08): cch(u32) + UTF-16LE[cch] (including NUL terminator)
     let cch = u32le(body, at)? as usize;
     let byte_len = cch.checked_mul(2).context("HLINK textMark 溢出")?;
     let tm_start = at + 4;
@@ -1636,6 +1624,15 @@ fn walk_escher_client_anchors(
     buf: &mut [u8],
     visit: &mut impl FnMut(&mut [u8]) -> Result<()>,
 ) -> Result<()> {
+    walk_escher_client_anchors_depth(buf, 0, visit)
+}
+
+fn walk_escher_client_anchors_depth(
+    buf: &mut [u8],
+    depth: usize,
+    visit: &mut impl FnMut(&mut [u8]) -> Result<()>,
+) -> Result<()> {
+    ensure!(depth <= MAX_ESCHER_DEPTH, "Escher 容器嵌套超过安全深度上限");
     let mut pos = 0usize;
     while pos < buf.len() {
         ensure!(pos + 8 <= buf.len(), "Escher 记录头截断");
@@ -1649,7 +1646,7 @@ fn walk_escher_client_anchors(
             .context("Escher 记录越界")?;
         let ver = ver_inst & 0x0F;
         if ver == 0x0F {
-            walk_escher_client_anchors(&mut buf[pos + 8..end], visit)?;
+            walk_escher_client_anchors_depth(&mut buf[pos + 8..end], depth + 1, visit)?;
         } else if fbt == 0xF010 {
             ensure!(rlen >= 18, "Escher ClientAnchor (0xF010) 长度不足 18 字节");
             visit(&mut buf[pos + 8..pos + 8 + 18])?;
@@ -3148,6 +3145,162 @@ fn patch_sheet_msodrawings(items: &mut [TopItem], shift: RowShift) -> Result<()>
     Ok(())
 }
 
+/// Collect pre-shift table bottom-insert spans `(data_end, c1, c2, new_r2)` from
+/// worksheet `Feature11`/`Feature12` records matching `structural.rs::extend_table_dv_for_row_insert`.
+fn collect_table_dv_insert_spans(
+    items: &[TopItem],
+    shift: RowShift,
+) -> Result<Vec<(u32, u32, u32, u32)>> {
+    if shift.delete || shift.count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut spans = Vec::new();
+    for item in items {
+        let TopItem::Record { id, body } = item else {
+            continue;
+        };
+        if *id != FEATURE11 && *id != FEATURE12 {
+            continue;
+        }
+        ensure!(body.len() >= 35 + 64, "Feature11/Feature12 记录过短");
+        let isf = u16le(body, 12)?;
+        ensure!(
+            isf == 5,
+            "Feature11/Feature12 非超级表类型 (isf={isf})，不支持二进制插删行"
+        );
+        let cref2 = usize::from(u16le(body, 19)?);
+        let feat_start = 27 + cref2 * 8;
+        ensure!(
+            cref2 >= 1 && feat_start + 64 <= body.len(),
+            "Feature11/Feature12 refs 或固定头截断"
+        );
+        let crw_header = u32le(body, feat_start + 8)?;
+        let crw_totals = u32le(body, feat_start + 12)?;
+        let has_header = crw_header >= 1;
+        let has_totals = crw_totals >= 1;
+
+        for k in 0..cref2 {
+            let at = 27 + k * 8;
+            let r1 = u32::from(u16le(body, at)?);
+            let r2 = u32::from(u16le(body, at + 2)?);
+            let c1 = u32::from(u16le(body, at + 4)?);
+            let c2 = u32::from(u16le(body, at + 6)?);
+            if r1 > r2 || c1 > c2 || c2 > MAX_BIFF8_COL {
+                continue;
+            }
+            let data_start = if has_header { r1 + 1 } else { r1 };
+            let data_end = if has_totals { r2.saturating_sub(1) } else { r2 };
+            let Some(bottom_insert) = data_end.checked_add(1) else {
+                continue;
+            };
+            if shift.at <= r1 || shift.at != bottom_insert || data_start > data_end {
+                continue;
+            }
+            let Some(_) = r2.checked_add(shift.count).filter(|&v| v <= MAX_BIFF8_ROW) else {
+                continue;
+            };
+            let new_r2 = shift.at + shift.count - 1;
+            if new_r2 <= MAX_BIFF8_ROW {
+                spans.push((data_end, c1, c2, new_r2));
+            }
+        }
+    }
+    Ok(spans)
+}
+
+fn dv_covers_row_span(ranges: &[(u32, u32, u32, u32)], r1: u32, r2: u32, col: u32) -> bool {
+    if ranges
+        .iter()
+        .any(|&(a, c1, b, c2)| col >= c1 && col <= c2 && a <= r1 && b >= r2)
+    {
+        return true;
+    }
+    let mut cur = r1;
+    loop {
+        let Some(next_end) = ranges
+            .iter()
+            .filter(|&&(a, c1, b, c2)| col >= c1 && col <= c2 && a <= cur && b >= cur)
+            .map(|&(_, _, b, _)| b)
+            .max()
+        else {
+            return false;
+        };
+        if next_end >= r2 {
+            return true;
+        }
+        cur = next_end + 1;
+    }
+}
+
+struct PendingDv {
+    out_idx: usize,
+    prefix: Vec<u8>,
+    /// Model-order ranges `(r1, c1, r2, c2)` matching `DataValidation::ranges`.
+    ranges: Vec<(u32, u32, u32, u32)>,
+}
+
+/// Mirror `structural.rs::extend_table_dv_for_row_insert` across all shifted BIFF8 `DV`
+/// records in worksheet order.
+fn extend_biff8_dv_for_table_row_insert(
+    dvs: &mut [PendingDv],
+    table_spans: &[(u32, u32, u32, u32)],
+    at: u32,
+) {
+    if dvs.is_empty() || table_spans.is_empty() {
+        return;
+    }
+    for &(source_row, c1, c2, new_r2) in table_spans {
+        let mut col = c1;
+        while col <= c2 {
+            let Some(idx) = dvs
+                .iter()
+                .position(|d| crate::dv::in_ranges(&d.ranges, source_row, col))
+            else {
+                col += 1;
+                continue;
+            };
+            if dv_covers_row_span(&dvs[idx].ranges, at, new_r2, col) {
+                col += 1;
+                continue;
+            }
+            let run_start = col;
+            col += 1;
+            while col <= c2 {
+                let next_idx = dvs
+                    .iter()
+                    .position(|d| crate::dv::in_ranges(&d.ranges, source_row, col));
+                if next_idx == Some(idx)
+                    && !dv_covers_row_span(&dvs[idx].ranges, at, new_r2, col)
+                {
+                    col += 1;
+                } else {
+                    break;
+                }
+            }
+            let run_end = col - 1;
+            let ranges = &mut dvs[idx].ranges;
+            for rect in ranges.iter_mut() {
+                if rect.2 == source_row && rect.1 >= run_start && rect.3 <= run_end {
+                    rect.2 = new_r2;
+                }
+            }
+            let mut sub = run_start;
+            while sub <= run_end {
+                if dv_covers_row_span(ranges, at, new_r2, sub) {
+                    sub += 1;
+                    continue;
+                }
+                let sub_start = sub;
+                sub += 1;
+                while sub <= run_end && !dv_covers_row_span(ranges, at, new_r2, sub) {
+                    sub += 1;
+                }
+                ranges.push((at, sub_start, new_r2, sub - 1));
+            }
+        }
+    }
+}
+
 /// Transform non-cell-table coordinate records (`HPageBreaks`, `NOTE`, `PANE`, `SELECTION`,
 /// `MERGEDCELLS`, `CONDFMT`/`CF`/`CFEx`, `DVAL`/`DV`, `HLINK`/`HLinkTooltip`,
 /// `Feature11`/`Feature12`, and nested Chart `BRAI`).
@@ -3157,6 +3310,7 @@ fn transform_target_non_cell_items(
     target_bof_idx: usize,
     target_sheet_name: &str,
     shift: RowShift,
+    table_dv_spans: &[(u32, u32, u32, u32)],
 ) -> Result<Vec<TopItem>> {
     enum ActiveCf {
         Keep {
@@ -3174,10 +3328,13 @@ fn transform_target_non_cell_items(
     let mut active_cf: Option<ActiveCf> = None;
     let mut condfmt_bounds_by_nid: HashMap<u16, Option<(u16, u16, u16, u16)>> = HashMap::new();
     let mut dropped_hlinks: HashSet<(u16, u16, u16, u16)> = HashSet::new();
-    // Pending DVAL buffer: (dval_body, surviving_dv_bodies)
-    let mut pending_dval: Option<(Vec<u8>, Vec<Vec<u8>>)> = None;
+    // Pending DVAL buffer: (dval_body, surviving_dv_(prefix, ranges))
+    let mut pending_dval: Option<(Vec<u8>, Vec<(Vec<u8>, Vec<(u32, u32, u32, u32)>)>)> = None;
+    let mut emitted_dvs: Vec<PendingDv> = Vec::new();
 
-    let flush_dval = |pending: &mut Option<(Vec<u8>, Vec<Vec<u8>>)>, out: &mut Vec<TopItem>| {
+    let flush_dval = |pending: &mut Option<(Vec<u8>, Vec<(Vec<u8>, Vec<(u32, u32, u32, u32)>)>)>,
+                      out: &mut Vec<TopItem>,
+                      emitted_dvs: &mut Vec<PendingDv>| {
         if let Some((mut dval_body, dvs)) = pending.take()
             && !dvs.is_empty()
         {
@@ -3186,10 +3343,16 @@ fn transform_target_non_cell_items(
                 id: DVAL,
                 body: dval_body,
             });
-            for dv_body in dvs {
+            for (prefix, ranges) in dvs {
+                let out_idx = out.len();
                 out.push(TopItem::Record {
                     id: DV,
-                    body: dv_body,
+                    body: Vec::new(),
+                });
+                emitted_dvs.push(PendingDv {
+                    out_idx,
+                    prefix,
+                    ranges,
                 });
             }
         }
@@ -3198,7 +3361,7 @@ fn transform_target_non_cell_items(
     for item in items {
         let is_dv = matches!(&item, TopItem::Record { id, .. } if *id == DV);
         if !is_dv && pending_dval.is_some() {
-            flush_dval(&mut pending_dval, &mut out);
+            flush_dval(&mut pending_dval, &mut out, &mut emitted_dvs);
         }
 
         match item {
@@ -3490,19 +3653,20 @@ fn transform_target_non_cell_items(
                     let cref = usize::from(u16le(&body, sqref_off)?);
                     ensure!(cref >= 1, "DV sqref 为空");
                     let old_anchor_r = u16le(&body, sqref_off + 2)?;
-                    let mut kept: Vec<(u16, u16, u16, u16)> = Vec::with_capacity(cref);
+                    let mut kept: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(cref);
                     for k in 0..cref {
                         let at = sqref_off + 2 + k * 8;
                         let r1 = u16le(&body, at)?;
                         let r2 = u16le(&body, at + 2)?;
                         let c1 = u16le(&body, at + 4)?;
                         let c2 = u16le(&body, at + 6)?;
+                        let (nc1, nc2) = if c1 <= c2 { (c1, c2) } else { (c2, c1) };
                         if let Some((nr1, nr2)) = shift.map_row_range(r1, r2)? {
-                            kept.push((nr1, nr2, c1, c2));
+                            kept.push((u32::from(nr1), u32::from(nc1), u32::from(nr2), u32::from(nc2)));
                         }
                     }
                     if !kept.is_empty() {
-                        let rel = Some((old_anchor_r, kept[0].0));
+                        let rel = Some((old_anchor_r, kept[0].0 as u16));
                         if !f1_r.is_empty() {
                             let _ = shift_rgce_in_place(
                                 &mut body[f1_r],
@@ -3525,19 +3689,20 @@ fn transform_target_non_cell_items(
                                 rel,
                             )?;
                         }
-                        let mut nb = Vec::with_capacity(sqref_off + 2 + kept.len() * 8);
-                        nb.extend_from_slice(&body[..sqref_off]);
-                        nb.extend_from_slice(&(kept.len() as u16).to_le_bytes());
-                        for &(r1, r2, c1, c2) in &kept {
-                            nb.extend_from_slice(&r1.to_le_bytes());
-                            nb.extend_from_slice(&r2.to_le_bytes());
-                            nb.extend_from_slice(&c1.to_le_bytes());
-                            nb.extend_from_slice(&c2.to_le_bytes());
-                        }
+                        let prefix = body[..sqref_off].to_vec();
                         if let Some((_, ref mut list)) = pending_dval {
-                            list.push(nb);
+                            list.push((prefix, kept));
                         } else {
-                            out.push(TopItem::Record { id, body: nb });
+                            let out_idx = out.len();
+                            out.push(TopItem::Record {
+                                id,
+                                body: Vec::new(),
+                            });
+                            emitted_dvs.push(PendingDv {
+                                out_idx,
+                                prefix,
+                                ranges: kept,
+                            });
                         }
                     }
                 }
@@ -3614,7 +3779,43 @@ fn transform_target_non_cell_items(
         }
     }
 
-    flush_dval(&mut pending_dval, &mut out);
+    flush_dval(&mut pending_dval, &mut out, &mut emitted_dvs);
+
+    if !shift.delete && !table_dv_spans.is_empty() && !emitted_dvs.is_empty() {
+        extend_biff8_dv_for_table_row_insert(&mut emitted_dvs, table_dv_spans, shift.at);
+    }
+
+    for dv in emitted_dvs {
+        let cref =
+            u16::try_from(dv.ranges.len()).context("改写后的 DV sqref 数量超出 BIFF8 u16 上限")?;
+        let body_len = dv
+            .prefix
+            .len()
+            .checked_add(2)
+            .and_then(|v| v.checked_add(dv.ranges.len().checked_mul(8)?))
+            .context("改写后的 DV 记录长度溢出")?;
+        ensure!(
+            body_len <= MAX_BIFF_BODY,
+            "改写后的 DV 记录超出 BIFF8 8224 字节上限"
+        );
+        let mut nb = Vec::with_capacity(body_len);
+        nb.extend_from_slice(&dv.prefix);
+        nb.extend_from_slice(&cref.to_le_bytes());
+        for &(r1, c1, r2, c2) in &dv.ranges {
+            ensure!(
+                r1 <= r2 && r2 <= MAX_BIFF8_ROW && c1 <= c2 && c2 <= MAX_BIFF8_COL,
+                "改写后的 DV 区域超出 BIFF8 坐标上限"
+            );
+            nb.extend_from_slice(&(r1 as u16).to_le_bytes());
+            nb.extend_from_slice(&(r2 as u16).to_le_bytes());
+            nb.extend_from_slice(&(c1 as u16).to_le_bytes());
+            nb.extend_from_slice(&(c2 as u16).to_le_bytes());
+        }
+        if let TopItem::Record { body, .. } = &mut out[dv.out_idx] {
+            *body = nb;
+        }
+    }
+
     Ok(out)
 }
 
@@ -3870,6 +4071,7 @@ fn rewrite_target_sheet_for_row_op(
     }
 
     // 4. Transform pre-cell and post-cell coordinate records.
+    let table_dv_spans = collect_table_dv_insert_spans(&top_items, shift)?;
     let pre_raw: Vec<TopItem> = top_items[..parsed.ct_start].to_vec();
     let post_raw: Vec<TopItem> = top_items[parsed.ct_end..].to_vec();
     let pre_items = transform_target_non_cell_items(
@@ -3878,6 +4080,7 @@ fn rewrite_target_sheet_for_row_op(
         target_bof_idx,
         target_sheet_name,
         shift,
+        &table_dv_spans,
     )?;
     let post_items = transform_target_non_cell_items(
         post_raw,
@@ -3885,6 +4088,7 @@ fn rewrite_target_sheet_for_row_op(
         target_bof_idx,
         target_sheet_name,
         shift,
+        &table_dv_spans,
     )?;
 
     // Re-locate INDEX and DIMENSIONS indices inside `pre_items` (in case HPageBreaks was dropped).
@@ -5812,6 +6016,186 @@ mod tests {
         assert_eq!(
             loaded.workbook.sheets[2].value(99, 0),
             Value::Text("稀疏结构A100".into())
+        );
+    }
+
+    #[test]
+    fn walk_escher_client_anchors_enforces_max_depth_64() {
+        let build_nested = |depth: usize| -> Vec<u8> {
+            let mut cur = vec![0u8; 8 + 18];
+            cur[2..4].copy_from_slice(&0xF010u16.to_le_bytes());
+            cur[4..8].copy_from_slice(&18u32.to_le_bytes());
+            for _ in 0..depth {
+                let mut parent = Vec::with_capacity(8 + cur.len());
+                parent.extend_from_slice(&0x000Fu16.to_le_bytes());
+                parent.extend_from_slice(&0xF002u16.to_le_bytes());
+                parent.extend_from_slice(&(cur.len() as u32).to_le_bytes());
+                parent.extend_from_slice(&cur);
+                cur = parent;
+            }
+            cur
+        };
+
+        // Depth 64 must succeed and visit the leaf ClientAnchor
+        let mut ok_buf = build_nested(MAX_ESCHER_DEPTH);
+        let mut visited = 0usize;
+        walk_escher_client_anchors(&mut ok_buf, &mut |_| {
+            visited += 1;
+            Ok(())
+        })
+        .expect("depth 64 must be accepted");
+        assert_eq!(visited, 1);
+
+        // Depth 65 must cleanly fail with explicit depth error
+        let mut bad_buf = build_nested(MAX_ESCHER_DEPTH + 1);
+        let err = walk_escher_client_anchors(&mut bad_buf, &mut |_| Ok(()))
+            .expect_err("depth 65 must fail");
+        assert!(
+            format!("{err:#}").contains("Escher 容器嵌套超过安全深度上限"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn rewrite_hlink_text_mark_skips_external_moniker_and_unc_but_shifts_internal() {
+        let shift = RowShift {
+            at: 2,
+            count: 1,
+            delete: false,
+        };
+        let encode_tm = |s: &str| -> Vec<u8> {
+            let units: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut v = Vec::with_capacity(4 + units.len() * 2);
+            v.extend_from_slice(&(units.len() as u32).to_le_bytes());
+            for u in units {
+                v.extend_from_slice(&u.to_le_bytes());
+            }
+            v
+        };
+        let header = |flags: u32| -> Vec<u8> {
+            let mut b = Vec::new();
+            for n in [0u16, 0, 0, 0] {
+                b.extend_from_slice(&n.to_le_bytes());
+            }
+            b.extend_from_slice(&HLINK_GUID);
+            b.extend_from_slice(&2u32.to_le_bytes());
+            b.extend_from_slice(&flags.to_le_bytes());
+            b
+        };
+
+        // 1. Pure internal HLINK (`flags = 0x08`) -> rewrites `Data!A9` -> `Data!A10`
+        let mut internal = header(0x08);
+        internal.extend_from_slice(&encode_tm("Data!A9"));
+        let updated = rewrite_hlink_text_mark(&internal, "Data", false, shift)
+            .unwrap()
+            .expect("internal cross-sheet HLINK should rewrite");
+        let mut expected_internal = header(0x08);
+        expected_internal.extend_from_slice(&encode_tm("Data!A10"));
+        assert_eq!(updated, expected_internal);
+
+        // 2. External URL moniker (`flags = 0x0B`) -> MUST return Ok(None)
+        let mut url_ext = header(0x03 | 0x08);
+        url_ext.extend_from_slice(&[
+            0xe0, 0xc9, 0xea, 0x79, 0xf9, 0xba, 0xce, 0x11, 0x8c, 0x82, 0, 0xaa, 0, 0x4b, 0xa9,
+            0x0b,
+        ]);
+        let url_bytes: Vec<u8> = "other.xls"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        url_ext.extend_from_slice(&(url_bytes.len() as u32).to_le_bytes());
+        url_ext.extend_from_slice(&url_bytes);
+        url_ext.extend_from_slice(&encode_tm("Data!A9"));
+        assert!(
+            rewrite_hlink_text_mark(&url_ext, "Data", false, shift)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            rewrite_hlink_text_mark(&url_ext, "Data", true, shift)
+                .unwrap()
+                .is_none()
+        );
+
+        // 3. External UNC (`flags = 0x0109`) -> MUST return Ok(None)
+        let mut unc_ext = header(0x01 | 0x0100 | 0x08);
+        unc_ext.extend_from_slice(&encode_tm(r"\\server\share\other.xls"));
+        unc_ext.extend_from_slice(&encode_tm("Data!A9"));
+        assert!(
+            rewrite_hlink_text_mark(&unc_ext, "Data", false, shift)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            rewrite_hlink_text_mark(&unc_ext, "Data", true, shift)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn dv_extension_rejects_record_overflowing_max_biff_body() {
+        // Build a DV record whose serialized length is 8222 bytes (2 bytes short of 8224),
+        // with a wider rect covering cols 0..=3 on rows 1..=4, and a table spanning cols 1..=2.
+        // Appending one 8-byte sqref rect pushes length to 8230 > 8224 -> must return clean Err!
+        let mut dv_body = Vec::new();
+        dv_body.extend_from_slice(&0u32.to_le_bytes()); // flags
+        // 4 empty XLUnicodeStrings (cch=0, flags=0 -> 3 bytes each = 12 bytes)
+        for _ in 0..4 {
+            dv_body.extend_from_slice(&[0, 0, 0]);
+        }
+        // f1 (cb1=0, unused=0) + f2 (cb2=0, unused=0) -> 8 bytes
+        dv_body.extend_from_slice(&[0; 8]);
+        // prefix len is 4 + 12 + 8 = 24 bytes; + 2 (cref) = 26 bytes.
+        // (8224 - 26) / 8 = 1024 rects => 26 + 1024 * 8 = 8218 bytes (<= 8224).
+        // Wait: 8218 + 8 = 8226 > 8224!
+        let n_rects = 1024u16;
+        dv_body.extend_from_slice(&n_rects.to_le_bytes());
+        // First rect covers wider A2:D5 (r1=1, r2=4, c1=0, c2=3)
+        for v in [1u16, 4, 0, 3] {
+            dv_body.extend_from_slice(&v.to_le_bytes());
+        }
+        // Remaining 1023 rects sit on unrelated rows 10..=10
+        for _ in 1..n_rects {
+            for v in [10u16, 10, 5, 5] {
+                dv_body.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        assert_eq!(dv_body.len(), 8218);
+
+        let globals = GlobalsContext {
+            bound_sheets: Vec::new(),
+            ws_to_bof: Vec::new(),
+            ws_to_stream: Vec::new(),
+            bof_sheet_names: Vec::new(),
+            supbooks: Vec::new(),
+            extern_sheets: Vec::new(),
+            names: Vec::new(),
+            self_supbook_idx: None,
+        };
+        let shift = RowShift {
+            at: 5,
+            count: 1,
+            delete: false,
+        };
+        let items = vec![TopItem::Record {
+            id: DV,
+            body: dv_body,
+        }];
+        let err = transform_target_non_cell_items(
+            items,
+            &globals,
+            0,
+            "Sheet1",
+            shift,
+            &[(4, 1, 2, 5)],
+        )
+        .err()
+        .expect("DV overflowing 8224 bytes must error");
+        assert!(
+            format!("{err:#}").contains("8224"),
+            "unexpected error: {err:#}"
         );
     }
 }

@@ -841,6 +841,16 @@ impl CoordParticipant {
                 if ctx.is_band {
                     let target = &mut wb.sheets[ctx.sheet_idx];
                     crate::transform::rewrite_target_hyperlink_locations(target, tx);
+                } else {
+                    for (si, sheet) in wb.sheets.iter_mut().enumerate() {
+                        if si != ctx.sheet_idx {
+                            crate::transform::rewrite_foreign_hyperlink_locations(
+                                sheet,
+                                &ctx.target_name,
+                                tx,
+                            );
+                        }
+                    }
                 }
             }
             Self::CellsAndStyles => {
