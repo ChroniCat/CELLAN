@@ -986,6 +986,13 @@ impl SheetApp {
                 net::NetEvent::Connected => {
                     eprintln!("[net] connected");
                     self.doc.collab.room_lost = false;
+                    self.doc.collab.host_closed_gracefully = false;
+                    self.doc.collab.closed_host_session = None;
+                    self.doc.collab.urgent_failover = false;
+                    self.doc.collab.failover_retry_at = None;
+                    if self.doc.load.notice.as_ref().is_some_and(|n| n.tag == Some("collab_lost")) {
+                        self.doc.load.notice = None;
+                    }
                     self.status = "已连接".into();
                 }
                 net::NetEvent::Welcome { peers, delta_sync, clock } => {
@@ -1722,9 +1729,12 @@ impl SheetApp {
                     self.handle_remote_sheet_meta(site, sheet, kind, snapshot, hosting, shared_cells_only);
                 }
                 ev @ (net::NetEvent::HostClosing { .. } | net::NetEvent::Disconnected(_)) => {
-                    let msg = match ev {
-                        net::NetEvent::Disconnected(m) => m,
-                        _ => "主持人已关闭共享".to_string(),
+                    let (host_closed_gracefully, closing_session, msg) = match ev {
+                        net::NetEvent::HostClosing { session, .. } => {
+                            (true, (!session.is_empty()).then_some(session), "主持人已关闭共享".to_string())
+                        }
+                        net::NetEvent::Disconnected(m) => (false, None, m),
+                        _ => unreachable!(),
                     };
                     if let Some(net) = &self.net { net.finish_unconfirmed_axis_structure(); }
                     eprintln!("[net] disconnected: {msg}");
@@ -1736,8 +1746,9 @@ impl SheetApp {
                     }
                     if !self.doc.collab.joined_doc {
                         // 首次握手即未连通（例如对端防火墙尚未放行）：立即恢复单机无感可编辑态；
-                        // 若明确是端口拒绝（ConnectionRefused / 10061，代表旧宿主已退出），不误写防火墙受阻提示。
-                        let is_refused = msg.contains("10061")
+                        // 若明确是端口拒绝或主持人已优雅关闭，不误写防火墙受阻提示。
+                        let is_refused = host_closed_gracefully
+                            || msg.contains("10061")
                             || msg.to_ascii_lowercase().contains("refused")
                             || msg.contains("积极拒绝")
                             || msg.contains("拒绝连接");
@@ -1758,6 +1769,10 @@ impl SheetApp {
                         self.doc.collab.in_snapshot = false;
                         self.doc.collab.snapshot_is_delta = false;
                         self.doc.collab.room_lost = false;
+                        self.doc.collab.host_closed_gracefully = false;
+                        self.doc.collab.closed_host_session = None;
+                        self.doc.collab.urgent_failover = false;
+                        self.doc.collab.failover_retry_at = None;
                         self.doc.collab.rejoin_style_baseline = None;
                         self.reset_struct_history();
                         self.doc.collab.shift_intro.baseline_struct_rev = 0;
@@ -1786,19 +1801,52 @@ impl SheetApp {
                         if !self.doc.collab.room_lost && self.doc.collab.rejoin_style_baseline.is_none() {
                             self.doc.collab.rejoin_style_baseline = Some(self.wb.clone());
                         }
+                        let recorded_session = closing_session.or_else(|| {
+                            self.net
+                                .as_ref()
+                                .map(|n| n.connected_room_id())
+                                .filter(|s| !s.is_empty())
+                        });
+                        let can_auto = self
+                            .wb
+                            .path
+                            .as_deref()
+                            .is_some_and(|p| self.can_auto_share(p));
                         self.doc.collab.room_lost = true;
-                        self.doc.collab.urgent_failover =
-                            self.wb.path.is_some() && self.doc.collab.auto_share;
+                        self.doc.collab.host_closed_gracefully = host_closed_gracefully;
+                        self.doc.collab.closed_host_session = recorded_session;
+                        self.doc.collab.urgent_failover = can_auto;
                         self.doc.collab.failover_retry_at = None;
                         self.rescue_pending_pivot_sync_on_disconnect();
-                        self.set_notice(NoticeBanner {
-                            level: NoticeLevel::Warn,
-                            title: "协作连接已断开".into(),
-                            detail: format!("{msg}，当前改动仅保留在本地，正在后台重连或可手动接任主持人。"),
-                            actions: vec![("打开协作面板".into(), NoticeAction::ReconnectCollab)],
-                            tag: Some("collab_lost"),
-                            target_doc_uid: Some(self.doc_uid),
-                        });
+                        let notice = if host_closed_gracefully && can_auto {
+                            NoticeBanner {
+                                level: NoticeLevel::Info,
+                                title: "原主持人已关闭，正在自动顺延接管".into(),
+                                detail: "正在无缝切换至新的在线主持人，当前改动已保留在本地。".into(),
+                                actions: vec![("打开协作面板".into(), NoticeAction::ReconnectCollab)],
+                                tag: Some("collab_lost"),
+                                target_doc_uid: Some(self.doc_uid),
+                            }
+                        } else if host_closed_gracefully {
+                            NoticeBanner {
+                                level: NoticeLevel::Warn,
+                                title: "主持人已关闭共享".into(),
+                                detail: "原主持人已关闭此本机共享会话，当前改动仅保留在本地，可另存为副本或手动开启共享。".into(),
+                                actions: vec![("打开协作面板".into(), NoticeAction::ReconnectCollab)],
+                                tag: Some("collab_lost"),
+                                target_doc_uid: Some(self.doc_uid),
+                            }
+                        } else {
+                            NoticeBanner {
+                                level: NoticeLevel::Warn,
+                                title: "协作连接已断开".into(),
+                                detail: format!("{msg}，当前改动仅保留在本地，正在后台重连或可手动接任主持人。"),
+                                actions: vec![("打开协作面板".into(), NoticeAction::ReconnectCollab)],
+                                tag: Some("collab_lost"),
+                                target_doc_uid: Some(self.doc_uid),
+                            }
+                        };
+                        self.set_notice(notice);
                         if std::env::var("SC_PROMOTE").is_ok() {
                             self.promote_to_host();
                         }

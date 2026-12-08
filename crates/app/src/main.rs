@@ -12558,6 +12558,8 @@ struct SessionMonitorConfig {
     cur_room_id: String,
     my_name: String,
     failover_nonce: u64,
+    host_closed_gracefully: bool,
+    prev_host_session: Option<String>,
 }
 
 impl SessionMonitorConfig {
@@ -12581,6 +12583,7 @@ impl SessionMonitorConfig {
             || self.connected != next.connected
             || self.cur_room_id != next.cur_room_id
             || self.failover_nonce != next.failover_nonce
+            || self.host_closed_gracefully != next.host_closed_gracefully
     }
 }
 
@@ -12591,11 +12594,49 @@ enum SessionMonitorCmd {
 
 enum SessionMonitorEvent {
     RemoteEditor(Option<String>),
-    FailoverPromote,
+    FailoverPromote { expected_dead: Option<String> },
     FailoverJoin(session_lock::LockInfo),
     JoinDiscovered(session_lock::LockInfo),
     ProbeFailed { disp: String },
     AutoHost { prev_expired: Option<String> },
+}
+
+fn evaluate_failover_probe(
+    path: &std::path::Path,
+    cfg: &SessionMonitorConfig,
+    can_auto: bool,
+    probe_cache: &mut session_lock::ProbeCache,
+) -> (Option<SessionMonitorEvent>, bool) {
+    let prev_sess = cfg
+        .prev_host_session
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!cfg.cur_room_id.is_empty()).then_some(cfg.cur_room_id.as_str()));
+    match session_lock::probe_failover_with_cache(
+        path,
+        cfg.my_session.as_deref(),
+        prev_sess,
+        &cfg.cur_addr,
+        cfg.host_closed_gracefully,
+        probe_cache,
+    ) {
+        session_lock::FailoverProbe::PromoteNow { expected_dead } => {
+            if can_auto {
+                (
+                    Some(SessionMonitorEvent::FailoverPromote { expected_dead }),
+                    false,
+                )
+            } else {
+                (None, false)
+            }
+        }
+        session_lock::FailoverProbe::WaitElection => (None, true),
+        session_lock::FailoverProbe::JoinNewHost(info) => {
+            (Some(SessionMonitorEvent::FailoverJoin(info)), false)
+        }
+        session_lock::FailoverProbe::OldHostAlive(_)
+        | session_lock::FailoverProbe::UnreachableButFresh(_) => (None, false),
+    }
 }
 
 pub(crate) struct SessionMonitor {
@@ -12660,7 +12701,7 @@ impl SessionMonitor {
                             !session_lock::is_owned_by_session(i, cfg.my_session.as_deref())
                         });
                         let due_interval = if fast_retry {
-                            std::time::Duration::from_millis(200)
+                            std::time::Duration::from_millis(150)
                         } else {
                             std::time::Duration::from_millis(1900)
                         };
@@ -12676,58 +12717,15 @@ impl SessionMonitor {
                             let can_auto = cfg.auto_share
                                 && (cfg.auto_share_forced || session_lock::is_network_path(path));
                             if cfg.room_lost && cfg.connected {
-                                match foreign_info {
-                                    None => {
-                                        if info.is_none() && can_auto {
-                                            if session_lock::has_fresh_election(path) {
-                                                // 对端刚抢到 `.elect` 正准备写 `.lock`，短等 200ms 快速复查
-                                                next_fast_retry = true;
-                                            } else {
-                                                if send_event(SessionMonitorEvent::FailoverPromote)
-                                                    .is_err()
-                                                {
-                                                    break;
-                                                }
-                                                wake.request_repaint();
-                                            }
-                                        }
+                                let mut probe_cache = session_lock::ProbeCache::new();
+                                let (ev_opt, want_fast_retry) =
+                                    evaluate_failover_probe(path, &cfg, can_auto, &mut probe_cache);
+                                next_fast_retry |= want_fast_retry;
+                                if let Some(ev) = ev_opt {
+                                    if send_event(ev).is_err() {
+                                        break;
                                     }
-                                    Some(i) => {
-                                        let liveness = session_lock::probe_host_for_file(path, i);
-                                        probed_liveness = Some(liveness);
-                                        match liveness {
-                                            session_lock::HostLiveness::Reachable => {
-                                                let different_room = (!i.session.is_empty()
-                                                    && i.session != cfg.cur_room_id)
-                                                    || !i.matches_addr(&cfg.cur_addr);
-                                                if different_room {
-                                                    if send_event(
-                                                        SessionMonitorEvent::FailoverJoin(
-                                                            i.clone(),
-                                                        ),
-                                                    )
-                                                    .is_err()
-                                                    {
-                                                        break;
-                                                    }
-                                                    wake.request_repaint();
-                                                }
-                                            }
-                                            session_lock::HostLiveness::Dead => {
-                                                if can_auto {
-                                                    if send_event(
-                                                        SessionMonitorEvent::FailoverPromote,
-                                                    )
-                                                    .is_err()
-                                                    {
-                                                        break;
-                                                    }
-                                                    wake.request_repaint();
-                                                }
-                                            }
-                                            session_lock::HostLiveness::UnreachableButFresh => {}
-                                        }
-                                    }
+                                    wake.request_repaint();
                                 }
                             } else if !cfg.connected {
                                 if let Some(i) = foreign_info {
@@ -12869,7 +12867,7 @@ impl SessionMonitor {
                         let (last_auto_check, fast_retry) =
                             timing.get(&p_cfg.doc_uid).copied().unwrap_or((None, false));
                         let due_interval = if fast_retry {
-                            std::time::Duration::from_millis(200)
+                            std::time::Duration::from_millis(150)
                         } else {
                             std::time::Duration::from_millis(1900)
                         };
@@ -12881,69 +12879,17 @@ impl SessionMonitor {
                             continue;
                         }
                         let next_last_check = Some(std::time::Instant::now());
-                        let mut next_fast_retry = false;
                         let can_auto = p_cfg.auto_share
                             && (p_cfg.auto_share_forced || session_lock::is_network_path(path));
-                        let info = session_lock::read(path);
-                        let foreign_info = info.as_ref().filter(|i| {
-                            !session_lock::is_owned_by_session(i, p_cfg.my_session.as_deref())
-                        });
-                        match foreign_info {
-                            None => {
-                                if info.is_none() && can_auto {
-                                    if session_lock::has_fresh_election(path) {
-                                        next_fast_retry = true;
-                                    } else {
-                                        if evt_tx
-                                            .send((
-                                                p_cfg.clone(),
-                                                SessionMonitorEvent::FailoverPromote,
-                                            ))
-                                            .is_err()
-                                        {
-                                            send_broken = true;
-                                            break;
-                                        }
-                                        wake.request_repaint();
-                                    }
-                                }
+                        let mut probe_cache = session_lock::ProbeCache::new();
+                        let (ev_opt, next_fast_retry) =
+                            evaluate_failover_probe(path, p_cfg, can_auto, &mut probe_cache);
+                        if let Some(ev) = ev_opt {
+                            if evt_tx.send((p_cfg.clone(), ev)).is_err() {
+                                send_broken = true;
+                                break;
                             }
-                            Some(i) => match session_lock::probe_host_for_file(path, i) {
-                                session_lock::HostLiveness::Reachable => {
-                                    let different_room = (!i.session.is_empty()
-                                        && i.session != p_cfg.cur_room_id)
-                                        || !i.matches_addr(&p_cfg.cur_addr);
-                                    if different_room {
-                                        if evt_tx
-                                            .send((
-                                                p_cfg.clone(),
-                                                SessionMonitorEvent::FailoverJoin(i.clone()),
-                                            ))
-                                            .is_err()
-                                        {
-                                            send_broken = true;
-                                            break;
-                                        }
-                                        wake.request_repaint();
-                                    }
-                                }
-                                session_lock::HostLiveness::Dead => {
-                                    if can_auto {
-                                        if evt_tx
-                                            .send((
-                                                p_cfg.clone(),
-                                                SessionMonitorEvent::FailoverPromote,
-                                            ))
-                                            .is_err()
-                                        {
-                                            send_broken = true;
-                                            break;
-                                        }
-                                        wake.request_repaint();
-                                    }
-                                }
-                                session_lock::HostLiveness::UnreachableButFresh => {}
-                            },
+                            wake.request_repaint();
                         }
                         timing.insert(p_cfg.doc_uid, (next_last_check, next_fast_retry));
                         any_fast_retry |= next_fast_retry;
@@ -12953,7 +12899,7 @@ impl SessionMonitor {
                     }
 
                     let wait_dur = if any_fast_retry {
-                        std::time::Duration::from_millis(200)
+                        std::time::Duration::from_millis(150)
                     } else {
                         std::time::Duration::from_secs(2)
                     };

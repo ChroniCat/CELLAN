@@ -25,6 +25,7 @@ fn run_file_election_preflight(
     path: &std::path::Path,
     my_host_session: Option<&str>,
     takeover_from: Option<&str>,
+    host_closed_gracefully: bool,
     mark_auto_join_tried: bool,
     probe_cache: &mut session_lock::ProbeCache,
     cancelled: &AtomicBool,
@@ -40,7 +41,7 @@ fn run_file_election_preflight(
                 .filter(|s| !s.is_empty())
                 .is_some_and(|prev| info.session == prev);
             // 任何异主占用卡（即便因跨机时钟偏差 `!is_fresh` 或携带 `expected_dead`）都必须先做并行 TCP + 文件时钟探活，
-            // 只要对方 TCP 可达或防火墙受阻且文件时钟仍新鲜，一律让位/提示，绝不开出第二个宿主房间。
+            // 只要对方 TCP 可达，或非优雅退场且防火墙受阻仍新鲜，一律让位/提示，绝不开出第二个宿主房间。
             match probe_cache.probe_host_for_file(path, &info) {
                 session_lock::HostLiveness::Reachable => {
                     return HostStartPreflightOutcome::DeferToHost {
@@ -48,7 +49,9 @@ fn run_file_election_preflight(
                         mark_auto_join_tried,
                     };
                 }
-                session_lock::HostLiveness::UnreachableButFresh if !expected_dead => {
+                session_lock::HostLiveness::UnreachableButFresh
+                    if !(expected_dead && host_closed_gracefully) =>
+                {
                     return HostStartPreflightOutcome::FirewalledHost {
                         info,
                         write_hint_sent: false,
@@ -222,12 +225,20 @@ fn run_host_start_preflight(
                 path,
                 req.my_host_session.as_deref(),
                 None,
+                false,
                 true,
                 &mut probe_cache,
                 cancelled,
             )
         }
-        (Some(path), HostStartKind::Promote { old_addr, .. }) => {
+        (
+            Some(path),
+            HostStartKind::Promote {
+                old_addr,
+                host_closed_gracefully,
+                ..
+            },
+        ) => {
             let resolved_takeover = req
                 .takeover_from
                 .filter(|s| !s.is_empty())
@@ -240,6 +251,7 @@ fn run_host_start_preflight(
                 path,
                 req.my_host_session.as_deref(),
                 resolved_takeover.as_deref(),
+                *host_closed_gracefully,
                 false,
                 &mut probe_cache,
                 cancelled,
@@ -250,6 +262,7 @@ fn run_host_start_preflight(
                 path,
                 req.my_host_session.as_deref(),
                 req.takeover_from.as_deref(),
+                false,
                 false,
                 &mut probe_cache,
                 cancelled,
@@ -350,6 +363,7 @@ fn flush_and_shutdown_session_net(
     outbox: &mut collab_outbox::CollabOutbox,
     net: Option<net::Net>,
     room_lost: bool,
+    withdraw_source: Option<&std::path::Path>,
     reason: SessionExitReason,
     timeout: Duration,
 ) -> (Option<String>, SessionExitReport) {
@@ -383,6 +397,9 @@ fn flush_and_shutdown_session_net(
     let outcome = if room_lost || (drain_report.stopped_by_transport && unsent_ops > 0) {
         let rejected = net.write_deny_count() > baseline_deny;
         let expired = !room_lost && net.is_live() && remaining.is_zero();
+        if let (Some(sess), Some(path)) = (host_session.as_deref(), withdraw_source) {
+            session_lock::withdraw_host_session(path, sess);
+        }
         net.shutdown();
         if rejected {
             DeliveryFlushOutcome::Rejected
@@ -392,10 +409,16 @@ fn flush_and_shutdown_session_net(
             DeliveryFlushOutcome::Disconnected
         }
     } else {
-        net.shutdown_after_flush_with_timeout(
+        // 严格顺序：排空业务编辑 -> 回调撤除本会话 `.elect`/`.lock` -> 广播并 flush `HostClosing` -> `shutdown()`
+        net.shutdown_after_flush_with_hook(
             remaining,
             baseline_deny,
             drain_report.dispatched_ops.max(unsent_ops),
+            || {
+                if let (Some(sess), Some(path)) = (host_session.as_deref(), withdraw_source) {
+                    session_lock::withdraw_host_session(path, sess);
+                }
+            },
         )
     };
 
@@ -537,23 +560,24 @@ impl SheetApp {
         if let Some(mut hb) = doc.state.collab.host_heartbeat.take() {
             hb.stop();
         }
-        let (host_session, report) = flush_and_shutdown_session_net(
+        let (_host_session, report) = flush_and_shutdown_session_net(
             doc.core.doc_uid,
             &mut doc.state.collab.outbox,
             doc.core.net.take(),
             doc.state.collab.room_lost,
+            source,
             reason,
             timeout,
         );
-        if let (Some(sess), Some(p)) = (host_session, source) {
-            session_lock::remove_for_session(p, &sess);
-            session_lock::release_election_for(p, &sess);
-        }
         doc.state.collab.peer = None;
         doc.state.collab.remote.clear();
         doc.state.collab.peers_list.clear();
         doc.state.collab.locks = sheetcore::sync::LockTable::default();
         doc.state.collab.room_lost = false;
+        doc.state.collab.host_closed_gracefully = false;
+        doc.state.collab.closed_host_session = None;
+        doc.state.collab.urgent_failover = false;
+        doc.state.collab.failover_retry_at = None;
         doc.state.collab.joined_doc = false;
         doc.state.collab.in_snapshot = false;
         doc.state.collab.snapshot_is_delta = false;
@@ -592,6 +616,10 @@ impl SheetApp {
         doc.state.collab.peers_list.clear();
         doc.state.collab.locks = sheetcore::sync::LockTable::default();
         doc.state.collab.room_lost = false;
+        doc.state.collab.host_closed_gracefully = false;
+        doc.state.collab.closed_host_session = None;
+        doc.state.collab.urgent_failover = false;
+        doc.state.collab.failover_retry_at = None;
         doc.state.collab.joined_doc = false;
         doc.state.collab.in_snapshot = false;
         doc.state.collab.snapshot_is_delta = false;
@@ -653,6 +681,7 @@ impl SheetApp {
     fn disconnect_active_session_with_report(
         &mut self,
         reason: SessionExitReason,
+        withdraw_source: Option<&std::path::Path>,
         timeout: Duration,
     ) -> (Option<String>, SessionExitReport) {
         self.release_lock();
@@ -662,6 +691,7 @@ impl SheetApp {
             &mut self.doc.collab.outbox,
             net,
             self.doc.collab.room_lost,
+            withdraw_source,
             reason,
             timeout,
         )
@@ -745,13 +775,10 @@ impl SheetApp {
         self.tasks.shared_autosave = None;
         self.doc.collab.collab_ui_cache = None;
 
-        let (host_session, report) = self.disconnect_active_session_with_report(reason, timeout);
-        if let (Some(sess), Some(path)) = (host_session, source) {
-            session_lock::remove_for_session(path, &sess);
-            session_lock::release_election_for(path, &sess);
-            if reason == SessionExitReason::CloseWindow {
-                eprintln!("[net] 已撤下占用卡");
-            }
+        let (host_session, report) =
+            self.disconnect_active_session_with_report(reason, source, timeout);
+        if host_session.is_some() && source.is_some() && reason == SessionExitReason::CloseWindow {
+            eprintln!("[net] 已撤下占用卡");
         }
 
         self.discard_room_peer();
@@ -763,6 +790,10 @@ impl SheetApp {
         self.doc.collab.requested_lock = None;
         self.doc.collab.last_cursor = None;
         self.doc.collab.room_lost = false;
+        self.doc.collab.host_closed_gracefully = false;
+        self.doc.collab.closed_host_session = None;
+        self.doc.collab.urgent_failover = false;
+        self.doc.collab.failover_retry_at = None;
         self.doc.collab.joined_doc = false;
         self.doc.collab.in_snapshot = false;
         if reason != SessionExitReason::LeaveRoom {
@@ -842,6 +873,10 @@ impl SheetApp {
         self.doc.collab.requested_lock = None;
         self.doc.collab.last_cursor = None;
         self.doc.collab.room_lost = false;
+        self.doc.collab.host_closed_gracefully = false;
+        self.doc.collab.closed_host_session = None;
+        self.doc.collab.urgent_failover = false;
+        self.doc.collab.failover_retry_at = None;
         self.doc.collab.joined_doc = false;
         self.doc.collab.in_snapshot = false;
         self.reset_room_tracking();
@@ -922,6 +957,10 @@ impl SheetApp {
         self.doc.collab.requested_lock = None;
         self.doc.collab.last_cursor = None;
         self.doc.collab.room_lost = false;
+        self.doc.collab.host_closed_gracefully = false;
+        self.doc.collab.closed_host_session = None;
+        self.doc.collab.urgent_failover = false;
+        self.doc.collab.failover_retry_at = None;
         self.doc.collab.joined_doc = false;
         self.doc.collab.in_snapshot = false;
         self.doc.collab.snapshot_is_delta = false;
@@ -1276,7 +1315,7 @@ impl SheetApp {
                 }
                 if is_promotion || self.doc.collab.room_lost {
                     self.doc.collab.failover_retry_at =
-                        Some(std::time::Instant::now() + Duration::from_millis(200));
+                        Some(std::time::Instant::now() + Duration::from_millis(150));
                 }
                 if !allow_auto_join {
                     self.status = "另一个窗口正在建立共享会话，稍后将自动连入".into();
@@ -1309,10 +1348,17 @@ impl SheetApp {
 
     /// 宿主没了：通过原子选主以当前手里的数据接任，多人同时接任时只有一个升任宿主、其余自动转连赢家
     pub(crate) fn promote_to_host(&mut self) {
-        self.promote_to_host_with_ctx(None);
+        let graceful = self.doc.collab.host_closed_gracefully;
+        let expected_dead = self.doc.collab.closed_host_session.clone();
+        self.promote_to_host_with_takeover(expected_dead, graceful, None);
     }
 
-    fn promote_to_host_with_ctx(&mut self, explicit_ctx: Option<egui::Context>) {
+    fn promote_to_host_with_takeover(
+        &mut self,
+        expected_dead: Option<String>,
+        host_closed_gracefully: bool,
+        explicit_ctx: Option<egui::Context>,
+    ) {
         if self.editing.is_some()
             || self.doc.collab.pending_edit.is_some()
             || self.editor.dv_alert.is_some()
@@ -1336,12 +1382,16 @@ impl SheetApp {
             .as_ref()
             .map(|n| n.connected_room_id())
             .unwrap_or_default();
-        let prev_session = (!original_room_id.is_empty()).then(|| original_room_id.clone());
+        let prev_session = expected_dead
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.doc.collab.closed_host_session.clone().filter(|s| !s.is_empty()))
+            .or_else(|| (!original_room_id.is_empty()).then(|| original_room_id.clone()));
         // 选主可能转为跟随已接任的宿主。成功取得宿主身份前保留原连接和待确认编辑。
         self.launch_or_run_host_start(
             HostStartKind::Promote {
                 old_addr,
                 original_room_id,
+                host_closed_gracefully,
             },
             prev_session,
             true,
@@ -1366,6 +1416,13 @@ impl SheetApp {
         self.doc.collab.my_lock = None;
         self.doc.collab.requested_lock = None;
         self.doc.collab.room_lost = false;
+        self.doc.collab.host_closed_gracefully = false;
+        self.doc.collab.closed_host_session = None;
+        self.doc.collab.urgent_failover = false;
+        self.doc.collab.failover_retry_at = None;
+        if self.doc.load.notice.as_ref().is_some_and(|n| n.tag == Some("collab_lost")) {
+            self.doc.load.notice = None;
+        }
         self.doc.collab.joined_doc = false;
         self.doc.collab.in_snapshot = false;
         self.doc.collab.snapshot_is_delta = false;
@@ -1693,41 +1750,42 @@ impl SheetApp {
         }
         self.doc.collab.auto_tick = Some(std::time::Instant::now());
 
-        // 若此前连接的宿主已退出（room_lost），检查占用卡是已消失/死亡还是已有新同事接任
+        // 若此前连接的宿主已退出（room_lost），使用统一快速故障转移探测检查是否应立即接任或转连新宿主
         if self.doc.collab.room_lost && self.net.is_some() {
-            match session_lock::read(&path) {
-                None => {
+            let cur_addr = self.net.as_ref().map(|n| n.addr.clone()).unwrap_or_default();
+            let cur_room = self
+                .net
+                .as_ref()
+                .map(|n| n.connected_room_id())
+                .unwrap_or_default();
+            let prev_sess = self
+                .doc
+                .collab
+                .closed_host_session
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| (!cur_room.is_empty()).then_some(cur_room.as_str()));
+            let graceful = self.doc.collab.host_closed_gracefully;
+            match session_lock::probe_failover(
+                &path,
+                self.my_host_session(),
+                prev_sess,
+                &cur_addr,
+                graceful,
+            ) {
+                session_lock::FailoverProbe::PromoteNow { expected_dead } => {
                     if self.can_auto_share(&path) {
-                        self.promote_to_host();
+                        self.promote_to_host_with_takeover(expected_dead, graceful, None);
                     }
-                    return;
                 }
-                Some(info) if self.is_foreign_lock(&info) => {
-                    match session_lock::probe_host_for_file(&path, &info) {
-                        session_lock::HostLiveness::Reachable => {
-                            let cur_addr = self.net.as_ref().map(|n| n.addr.clone()).unwrap_or_default();
-                            let cur_room = self
-                                .net
-                                .as_ref()
-                                .map(|n| n.connected_room_id())
-                                .unwrap_or_default();
-                            let different_room = (!info.session.is_empty() && info.session != cur_room)
-                                || !info.matches_addr(&cur_addr);
-                            if different_room {
-                                self.join_lock(&info);
-                            }
-                        }
-                        session_lock::HostLiveness::Dead => {
-                            if self.can_auto_share(&path) {
-                                self.promote_to_host();
-                            }
-                        }
-                        session_lock::HostLiveness::UnreachableButFresh => {}
-                    }
-                    return;
+                session_lock::FailoverProbe::JoinNewHost(info) => {
+                    self.join_lock(&info);
                 }
-                _ => return,
+                session_lock::FailoverProbe::WaitElection
+                | session_lock::FailoverProbe::OldHostAlive(_)
+                | session_lock::FailoverProbe::UnreachableButFresh(_) => {}
             }
+            return;
         }
 
         // 同目录下只要发现同事的可达占用卡（含跨机时钟偏差 `!is_fresh`），立即加入；
@@ -1813,6 +1871,10 @@ impl SheetApp {
                 self.doc.collab.in_snapshot = false;
                 self.doc.collab.snapshot_is_delta = false;
                 self.doc.collab.room_lost = false;
+                self.doc.collab.host_closed_gracefully = false;
+                self.doc.collab.closed_host_session = None;
+                self.doc.collab.urgent_failover = false;
+                self.doc.collab.failover_retry_at = None;
                 self.doc.collab.collab_ui_cache = None;
                 // 从断线的旧会话换到新会话：旧副本里自己的编辑先暂存，快照后补发
                 self.stash_own_ops_for_rejoin();
@@ -2178,6 +2240,8 @@ impl SheetApp {
                     cur_room_id: p_net.map(|n| n.connected_room_id()).unwrap_or_default(),
                     my_name: self.app.my_name.clone(),
                     failover_nonce: doc.state.collab.failover_nonce,
+                    host_closed_gracefully: doc.state.collab.host_closed_gracefully,
+                    prev_host_session: doc.state.collab.closed_host_session.clone(),
                 })
             })
             .collect();
@@ -2200,6 +2264,8 @@ impl SheetApp {
                 cur_room_id,
                 my_name: self.app.my_name.clone(),
                 failover_nonce: self.doc.collab.failover_nonce,
+                host_closed_gracefully: self.doc.collab.host_closed_gracefully,
+                prev_host_session: self.doc.collab.closed_host_session.clone(),
             };
             self.app.session_monitor = Some(SessionMonitor::start(cfg, parked_cfgs, ctx.clone()));
             return;
@@ -2219,7 +2285,9 @@ impl SheetApp {
                 && mon.last_cfg.cur_addr.as_str() == cur_addr
                 && mon.last_cfg.cur_room_id.as_str() == cur_room_id.as_str()
                 && mon.last_cfg.my_name.as_str() == self.app.my_name.as_str()
-                && mon.last_cfg.failover_nonce == self.doc.collab.failover_nonce;
+                && mon.last_cfg.failover_nonce == self.doc.collab.failover_nonce
+                && mon.last_cfg.host_closed_gracefully == self.doc.collab.host_closed_gracefully
+                && mon.last_cfg.prev_host_session == self.doc.collab.closed_host_session;
             let same_parked = mon.last_parked == parked_cfgs;
             if !same_active || !same_parked {
                 let cfg = SessionMonitorConfig {
@@ -2235,6 +2303,8 @@ impl SheetApp {
                     cur_room_id: cur_room_id.clone(),
                     my_name: self.app.my_name.clone(),
                     failover_nonce: self.doc.collab.failover_nonce,
+                    host_closed_gracefully: self.doc.collab.host_closed_gracefully,
+                    prev_host_session: self.doc.collab.closed_host_session.clone(),
                 };
                 let _ = mon
                     .cmd_tx
@@ -2261,9 +2331,14 @@ impl SheetApp {
                         self.doc.collab.remote_editor = ed;
                     }
                 }
-                SessionMonitorEvent::FailoverPromote => {
+                SessionMonitorEvent::FailoverPromote { expected_dead } => {
                     if self.doc.collab.room_lost && self.net.is_some() && self.doc.collab.auto_share {
-                        self.promote_to_host_with_ctx(Some(ctx.clone()));
+                        let graceful = self.doc.collab.host_closed_gracefully;
+                        self.promote_to_host_with_takeover(
+                            expected_dead,
+                            graceful,
+                            Some(ctx.clone()),
+                        );
                     }
                 }
                 SessionMonitorEvent::FailoverJoin(info) => {
@@ -2313,9 +2388,14 @@ impl SheetApp {
                 continue;
             }
             let _ = self.with_parked_doc_shielded(idx, |app| match ev {
-                SessionMonitorEvent::FailoverPromote => {
+                SessionMonitorEvent::FailoverPromote { expected_dead } => {
                     if app.doc.collab.room_lost && app.net.is_some() && app.doc.collab.auto_share {
-                        app.promote_to_host_with_ctx(Some(ctx.clone()));
+                        let graceful = app.doc.collab.host_closed_gracefully;
+                        app.promote_to_host_with_takeover(
+                            expected_dead,
+                            graceful,
+                            Some(ctx.clone()),
+                        );
                     }
                 }
                 SessionMonitorEvent::FailoverJoin(info) => {
@@ -2547,6 +2627,10 @@ impl SheetApp {
                 self.doc.collab.in_snapshot = false;
                 self.doc.collab.snapshot_is_delta = false;
                 self.doc.collab.room_lost = false;
+                self.doc.collab.host_closed_gracefully = false;
+                self.doc.collab.closed_host_session = None;
+                self.doc.collab.urgent_failover = false;
+                self.doc.collab.failover_retry_at = None;
                 self.doc.collab.collab_ui_cache = None;
                 // 从断线的旧会话换到新会话：旧副本里自己的编辑先暂存，快照后补发
                 self.stash_own_ops_for_rejoin();

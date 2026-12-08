@@ -823,8 +823,11 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                                     doc.state.load.notice = None;
                                 }
                             }
-                            // Phase 2 合入 @failover 的 Net::notify_saved_receipt 后向访客广播保存回执
-                            let _ = (&doc.core.net, saved_host);
+                            if let (Some(net), Some((clock, cursor))) =
+                                (doc.core.net.as_ref(), saved_host)
+                            {
+                                net.notify_saved_receipt(clock, cursor);
+                            }
                         }
                         if !doc.core.wb.dirty {
                             recovery::retire(a.recovery_worker, doc.core.doc_uid);

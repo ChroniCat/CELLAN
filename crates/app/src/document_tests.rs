@@ -6117,3 +6117,525 @@ fn multitab_p2_drop_cleans_locks_and_elections_for_active_and_parked_hosts() {
         "整窗 Drop 必须清理活动宿主标签的 .elect"
     );
 }
+
+#[test]
+fn multitab_p2_parked_host_save_broadcasts_saved_receipt_clearing_delegated_guest_dirty() {
+    let env = crate::test_env::TestEnv::new("multitab-p2-parked-host-saved-receipt");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let shared_dir = env.path("shared_receipt_dir");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+    let path = shared_dir.join("receipt.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &book(10.0)).unwrap();
+    session_lock::set_dir_marked_shared(&path, true).unwrap();
+
+    let mut host = app();
+    host.app.my_name = "后台宿主".into();
+    host.workspace.has_open_workbook = true;
+    host.workspace.show_start = false;
+    host.wb = sheetcore::xlsx::load(&path).unwrap();
+    host.try_auto_join();
+    assert!(host.net.as_ref().is_some_and(|n| n.hosting));
+
+    let mut guest = app();
+    guest.app.my_name = "在线访客".into();
+    guest.workspace.has_open_workbook = true;
+    guest.workspace.show_start = false;
+    guest.wb = sheetcore::xlsx::load(&path).unwrap();
+    guest.try_auto_join();
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "guest joins shared host",
+        |p| p[1].doc.collab.joined_doc && !p[1].doc.collab.in_snapshot,
+    );
+    assert!(guest.is_delegated_collab_client());
+
+    // 将宿主标签 0 停放到后台（切到空白标签 1）
+    host.open_in_new_tab(PathBuf::new());
+    assert_eq!(host.workspace.active_tab, 1);
+    assert!(parked(&host, 0).core.net.as_ref().is_some_and(|n| n.hosting));
+
+    // 访客编辑并按 Ctrl+S 委托保存 -> 后台宿主落盘并通过 notify_saved_receipt 回执访客清脏
+    guest.sel = (0, 0);
+    guest.sel_end = (0, 0);
+    guest.begin_edit(Some("321".into()));
+    assert!(guest.commit_edit(None));
+    assert!(guest.wb.dirty);
+    review_183_poll_until(
+        &mut [&mut host, &mut guest],
+        8000,
+        "parked host receives guest edit",
+        |p| parked(p[0], 0).core.wb.sheet(0).value(0, 0) == Value::Number(321.0),
+    );
+    guest.save(false);
+    assert!(guest.doc.collab.delegated_save_pending.is_some());
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        host.poll_net();
+        host.poll_save();
+        guest.poll_net();
+        if !guest.wb.dirty && guest.doc.collab.delegated_save_pending.is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !guest.wb.dirty && guest.doc.collab.delegated_save_pending.is_none(),
+        "后台宿主保存完成后必须通过 notify_saved_receipt 通知访客清脏，status={}",
+        guest.status
+    );
+    assert_eq!(
+        sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0),
+        Value::Number(321.0)
+    );
+
+    guest.leave_session();
+    host.force_close_tab(0);
+}
+
+#[test]
+fn failover_p1_shared_drive_graceful_close_multi_guest_fast_seamless_takeover() {
+    let env = crate::test_env::TestEnv::new("failover-p1-graceful-multi");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let shared_dir = env.path("smb_graceful");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+    let path = shared_dir.join("report.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &book(100.0)).unwrap();
+    session_lock::set_dir_marked_shared(&path, true).unwrap();
+    let ctx = egui::Context::default();
+
+    let mut host_a = app();
+    host_a.app.my_name = "宿主甲".into();
+    host_a.workspace.has_open_workbook = true;
+    host_a.workspace.show_start = false;
+    host_a.wb = sheetcore::xlsx::load(&path).unwrap();
+    host_a.try_auto_join();
+    assert!(host_a.net.as_ref().is_some_and(|n| n.hosting));
+    let old_session = host_a.net.as_ref().unwrap().session_id.clone();
+
+    let mut peer_b = app();
+    peer_b.app.my_name = "成员乙".into();
+    peer_b.workspace.has_open_workbook = true;
+    peer_b.workspace.show_start = false;
+    peer_b.wb = sheetcore::xlsx::load(&path).unwrap();
+    peer_b.try_auto_join();
+
+    let mut peer_c = app();
+    peer_c.app.my_name = "成员丙".into();
+    peer_c.workspace.has_open_workbook = true;
+    peer_c.workspace.show_start = false;
+    peer_c.wb = sheetcore::xlsx::load(&path).unwrap();
+    peer_c.try_auto_join();
+
+    review_183_poll_until(
+        &mut [&mut host_a, &mut peer_b, &mut peer_c],
+        8000,
+        "both peers join shared host_a",
+        |p| {
+            p[1].doc.collab.joined_doc
+                && !p[1].doc.collab.in_snapshot
+                && p[2].doc.collab.joined_doc
+                && !p[2].doc.collab.in_snapshot
+        },
+    );
+
+    // 宿主正常关闭标签：必须先撤 .lock/.elect 再发 HostClosing
+    let t0 = Instant::now();
+    host_a.force_close_tab(0);
+    assert!(
+        !session_lock::lock_path(&path).exists() && !session_lock::elect_path(&path).exists(),
+        "宿主正常关闭后必须立刻撤下 .lock 与 .elect"
+    );
+
+    // 乙、丙并发顺延：无需干等 3 秒定时器，毫秒级仅选出 1 位新宿主、另一位自动转连
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        peer_b.poll_net();
+        peer_c.poll_net();
+        peer_b.tick_session_monitor(&ctx);
+        peer_c.tick_session_monitor(&ctx);
+        let b_host = peer_b.net.as_ref().is_some_and(|n| n.hosting);
+        let c_host = peer_c.net.as_ref().is_some_and(|n| n.hosting);
+        let b_guest_ok = peer_b.net.as_ref().is_some_and(|n| !n.hosting)
+            && peer_b.doc.collab.joined_doc
+            && !peer_b.doc.collab.room_lost
+            && !peer_b.doc.collab.in_snapshot;
+        let c_guest_ok = peer_c.net.as_ref().is_some_and(|n| !n.hosting)
+            && peer_c.doc.collab.joined_doc
+            && !peer_c.doc.collab.room_lost
+            && !peer_c.doc.collab.in_snapshot;
+        if (b_host && c_guest_ok) || (c_host && b_guest_ok) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let elapsed = t0.elapsed();
+    let b_host = peer_b.net.as_ref().is_some_and(|n| n.hosting);
+    let c_host = peer_c.net.as_ref().is_some_and(|n| n.hosting);
+    assert!(
+        b_host ^ c_host,
+        "多成员并发顺延必须且仅选出 1 位新宿主 (b_host={b_host}, c_host={c_host}, elapsed={elapsed:?})"
+    );
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "优雅关闭快速顺延应远快于旧 3s+ 轮询，实际耗时 {elapsed:?}"
+    );
+    let (new_host, remaining_guest) = if b_host {
+        (&mut peer_b, &mut peer_c)
+    } else {
+        (&mut peer_c, &mut peer_b)
+    };
+    let new_session = new_host.net.as_ref().unwrap().session_id.clone();
+    assert_ne!(new_session, old_session);
+    assert_eq!(
+        remaining_guest.net.as_ref().unwrap().connected_room_id(),
+        new_session
+    );
+    assert!(
+        !new_host
+            .doc
+            .load
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.tag == Some("collab_lost")),
+        "成功接任后应清除断线提示横幅"
+    );
+
+    // 验证接任后双向实时协作立即生效
+    new_host.sel = (0, 1);
+    new_host.sel_end = (0, 1);
+    new_host.begin_edit(Some("555".into()));
+    assert!(new_host.commit_edit(None));
+    review_183_poll_until(
+        &mut [new_host, remaining_guest],
+        6000,
+        "new host edit syncs to remaining guest",
+        |p| p[1].wb.sheet(0).value(0, 1) == Value::Number(555.0),
+    );
+
+    remaining_guest.leave_session();
+    new_host.leave_session();
+}
+
+#[test]
+fn failover_p1_shared_drive_parked_background_guest_takes_over_when_host_closes() {
+    let env = crate::test_env::TestEnv::new("failover-p1-parked-guest");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let shared_dir = env.path("smb_parked");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+    let path = shared_dir.join("parked_failover.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &book(77.0)).unwrap();
+    session_lock::set_dir_marked_shared(&path, true).unwrap();
+    let ctx = egui::Context::default();
+
+    let mut host_a = app();
+    host_a.app.my_name = "原宿主".into();
+    host_a.workspace.has_open_workbook = true;
+    host_a.workspace.show_start = false;
+    host_a.wb = sheetcore::xlsx::load(&path).unwrap();
+    host_a.try_auto_join();
+    assert!(host_a.net.as_ref().is_some_and(|n| n.hosting));
+    let old_session = host_a.net.as_ref().unwrap().session_id.clone();
+
+    let mut win_b = app();
+    win_b.app.my_name = "后台接任者".into();
+    win_b.workspace.has_open_workbook = true;
+    win_b.workspace.show_start = false;
+    win_b.wb = sheetcore::xlsx::load(&path).unwrap();
+    win_b.try_auto_join();
+    review_183_poll_until(
+        &mut [&mut host_a, &mut win_b],
+        8000,
+        "win_b Tab 0 joins host_a",
+        |p| p[1].doc.collab.joined_doc && !p[1].doc.collab.in_snapshot,
+    );
+
+    // 切到 Tab 1 并在 Tab 1 保持编辑态草稿，让协作标签 0 处于后台停放态
+    win_b.open_in_new_tab(PathBuf::new());
+    assert_eq!(win_b.workspace.active_tab, 1);
+    win_b.begin_edit(Some("stay-safe".into()));
+
+    // 原宿主正常退出 -> 后台停放的 Tab 0 自动无感顺延接任宿主，且不打断 Tab 1 编辑态
+    host_a.leave_session();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        win_b.poll_net();
+        win_b.tick_session_monitor(&ctx);
+        if parked(&win_b, 0).core.net.as_ref().is_some_and(|n| n.hosting) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        parked(&win_b, 0).core.net.as_ref().is_some_and(|n| n.hosting),
+        "后台停放标签页在宿主关闭后应自动接任新宿主"
+    );
+    assert_eq!(
+        win_b.editing.as_ref().map(|e| e.buf.as_str()),
+        Some("stay-safe"),
+        "后台标签接任宿主不得打断当前活动标签的编辑态"
+    );
+    let new_lock = session_lock::read(&path).expect("后台接任宿主应写出新 .lock");
+    assert_ne!(new_lock.session, old_session);
+
+    // 新同事打开同一文件能直接加入后台 Tab 0 接任的新宿主
+    let mut peer_c = app();
+    peer_c.app.my_name = "新同事丙".into();
+    peer_c.workspace.has_open_workbook = true;
+    peer_c.workspace.show_start = false;
+    peer_c.wb = sheetcore::xlsx::load(&path).unwrap();
+    peer_c.try_auto_join();
+    review_183_poll_until(
+        &mut [&mut win_b, &mut peer_c],
+        8000,
+        "peer_c joins promoted parked host",
+        |p| {
+            p[1].doc.collab.joined_doc
+                && !p[1].doc.collab.in_snapshot
+                && p[1].wb.sheet(0).value(0, 0) == Value::Number(77.0)
+        },
+    );
+
+    peer_c.leave_session();
+    win_b.force_close_tab(0);
+}
+
+#[test]
+fn failover_p1_shared_drive_host_crash_fresh_lock_fast_rst_takeover_without_20s_wait() {
+    let env = crate::test_env::TestEnv::new("failover-p1-crash-rst");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let shared_dir = env.path("smb_crash");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+    let path = shared_dir.join("crash_fast.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &book(42.0)).unwrap();
+    session_lock::set_dir_marked_shared(&path, true).unwrap();
+    let ctx = egui::Context::default();
+
+    let mut host_a = app();
+    host_a.app.my_name = "崩溃宿主".into();
+    host_a.workspace.has_open_workbook = true;
+    host_a.workspace.show_start = false;
+    host_a.wb = sheetcore::xlsx::load(&path).unwrap();
+    host_a.try_auto_join();
+    assert!(host_a.net.as_ref().is_some_and(|n| n.hosting));
+    let old_session = host_a.net.as_ref().unwrap().session_id.clone();
+
+    let mut guest_b = app();
+    guest_b.app.my_name = "存活成员".into();
+    guest_b.workspace.has_open_workbook = true;
+    guest_b.workspace.show_start = false;
+    guest_b.wb = sheetcore::xlsx::load(&path).unwrap();
+    guest_b.try_auto_join();
+    review_183_poll_until(
+        &mut [&mut host_a, &mut guest_b],
+        8000,
+        "guest_b joins host_a",
+        |p| p[1].doc.collab.joined_doc && !p[1].doc.collab.in_snapshot,
+    );
+
+    // 模拟宿主进程异常崩溃（TerminateProcess）：停掉测试宿主线程并关闭监听端口（产生 RST），
+    // 同时保留崩溃瞬间仍在 20s 新鲜期内的 `.lock` 与 `.elect`（未发 HostClosing、未撤卡）
+    let saved_lock_bytes = std::fs::read(session_lock::lock_path(&path)).unwrap();
+    let saved_elect_bytes = std::fs::read(session_lock::elect_path(&path)).ok();
+    host_a.stop_host_heartbeat();
+    let dead_net = host_a.net.take().unwrap();
+    dead_net.shutdown();
+    drop(dead_net);
+    std::fs::write(session_lock::lock_path(&path), &saved_lock_bytes).unwrap();
+    if let Some(bytes) = saved_elect_bytes {
+        std::fs::write(session_lock::elect_path(&path), &bytes).unwrap();
+    }
+    let stale_lock = session_lock::read(&path).expect("崩溃后旧 .lock 应仍残留");
+    assert_eq!(stale_lock.session, old_session);
+    assert!(
+        session_lock::is_fresh(&stale_lock),
+        "前置条件：旧 .lock 仍处于 20s 新鲜期内"
+    );
+
+    // 存活成员通过快速 TCP RST 探活识别 Dead 并毫秒级原子抢主接任，绝不傻等 20s！
+    let t0 = Instant::now();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        guest_b.poll_net();
+        guest_b.tick_session_monitor(&ctx);
+        if guest_b.net.as_ref().is_some_and(|n| n.hosting) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let elapsed = t0.elapsed();
+    assert!(
+        guest_b.net.as_ref().is_some_and(|n| n.hosting),
+        "宿主异常崩溃后存活成员应快速接任，status={}",
+        guest_b.status
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "崩溃接任应通过 RST 快速判死而非等待 20s，实际耗时 {elapsed:?}"
+    );
+    let new_lock = session_lock::read(&path).expect("接任宿主应写出新 .lock");
+    assert_ne!(new_lock.session, old_session);
+    assert_eq!(guest_b.wb.sheet(0).value(0, 0), Value::Number(42.0));
+
+    guest_b.leave_session();
+}
+
+#[test]
+fn failover_p1_local_non_shared_file_host_close_does_not_auto_promote() {
+    let env = crate::test_env::TestEnv::new("failover-p1-local-no-promote");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let local_dir = env.path("private_local_dir");
+    std::fs::create_dir_all(&local_dir).unwrap();
+    let local_path = local_dir.join("private_local.xlsx");
+    sheetcore::xlsx::save_atomic(&local_path, &book(12.0)).unwrap();
+    assert!(!session_lock::is_network_path(&local_path));
+    let ctx = egui::Context::default();
+
+    let mut host_a = app();
+    host_a.app.my_name = "本机宿主".into();
+    host_a.workspace.has_open_workbook = true;
+    host_a.workspace.show_start = false;
+    host_a.wb = sheetcore::xlsx::load(&local_path).unwrap();
+    host_a.start_host();
+    let (addr, secret) = host_a.active_share_addr_and_secret();
+    let link = session_lock::format_share_link(addr.as_deref().unwrap(), &secret);
+
+    // 访客 1：通过邀请链接加入（无本地路径）
+    let mut guest_invite = app();
+    guest_invite.workspace.has_open_workbook = true;
+    guest_invite.workspace.show_start = false;
+    guest_invite.dialogs.collab_chart_app.join_addr = link;
+    guest_invite.join_shared();
+
+    // 访客 2：同机本地非共享目录打开文件并加入
+    let mut guest_local_path = app();
+    guest_local_path.workspace.has_open_workbook = true;
+    guest_local_path.workspace.show_start = false;
+    guest_local_path.wb = sheetcore::xlsx::load(&local_path).unwrap();
+    guest_local_path.try_auto_join();
+
+    review_183_poll_until(
+        &mut [&mut host_a, &mut guest_invite, &mut guest_local_path],
+        8000,
+        "both guests join local host",
+        |p| {
+            p[1].doc.collab.joined_doc
+                && !p[1].doc.collab.in_snapshot
+                && p[2].doc.collab.joined_doc
+                && !p[2].doc.collab.in_snapshot
+        },
+    );
+
+    // 本机宿主关闭共享：两个访客都收到 HostClosing 进入 room_lost，但绝不自动接任宿主！
+    host_a.leave_session();
+    let deadline = Instant::now() + Duration::from_millis(800);
+    while Instant::now() < deadline {
+        guest_invite.poll_net();
+        guest_local_path.poll_net();
+        guest_invite.tick_session_monitor(&ctx);
+        guest_local_path.tick_session_monitor(&ctx);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    for (label, g) in [
+        ("invite guest", &guest_invite),
+        ("local-path guest", &guest_local_path),
+    ] {
+        assert!(g.doc.collab.room_lost, "{label} 应进入 room_lost");
+        assert!(
+            g.doc.collab.host_closed_gracefully,
+            "{label} 应记录 host_closed_gracefully"
+        );
+        assert!(
+            !g.net.as_ref().is_some_and(|n| n.hosting),
+            "{label} 本机非共享目录文件关闭后绝不得自动接任宿主"
+        );
+        assert_eq!(g.wb.sheet(0).value(0, 0), Value::Number(12.0));
+        assert_eq!(
+            g.doc.load.notice.as_ref().map(|n| n.title.as_str()),
+            Some("主持人已关闭共享")
+        );
+    }
+    assert!(
+        !session_lock::lock_path(&local_path).exists(),
+        "本机非共享文件宿主关闭后磁盘不应出现新的 .lock"
+    );
+
+    guest_invite.leave_session();
+    guest_local_path.leave_session();
+}
+
+#[test]
+fn failover_p1_firewalled_timeout_fresh_host_does_not_split_brain() {
+    let env = crate::test_env::TestEnv::new("failover-p1-fw-no-split");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let shared_dir = env.path("smb_fw_failover");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+    let path = shared_dir.join("fw_no_split.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &book(88.0)).unwrap();
+    session_lock::set_dir_marked_shared(&path, true).unwrap();
+    let ctx = egui::Context::default();
+
+    let mut host_a = app();
+    host_a.workspace.has_open_workbook = true;
+    host_a.workspace.show_start = false;
+    host_a.wb = sheetcore::xlsx::load(&path).unwrap();
+    host_a.try_auto_join();
+    let old_session = host_a.net.as_ref().unwrap().session_id.clone();
+
+    let mut guest_b = app();
+    guest_b.workspace.has_open_workbook = true;
+    guest_b.workspace.show_start = false;
+    guest_b.wb = sheetcore::xlsx::load(&path).unwrap();
+    guest_b.try_auto_join();
+    review_183_poll_until(
+        &mut [&mut host_a, &mut guest_b],
+        8000,
+        "guest_b joins host_a before firewall partition",
+        |p| p[1].doc.collab.joined_doc && !p[1].doc.collab.in_snapshot,
+    );
+
+    // 模拟防火墙/网络分区：旧宿主连接瞬断（无 HostClosing），而磁盘 .lock 仍是新鲜的不可达超时地址（240.0.0.1，无 RST）
+    host_a.stop_host_heartbeat();
+    let now_s = session_lock::now_secs();
+    let now_m = session_lock::now_ms();
+    let fw_lock = format!(
+        "version=2\nfile=fw_no_split.xlsx\nhost=240.0.0.1:7878\nhosts=240.0.0.1:7878\nuser=防火墙宿主\nmachine=FW-HOST\npid=9999\nbeat={now_s}\nsession={old_session}\nstarted_ms={now_m}\nsecret=fwsec\npeers=2\n"
+    );
+    let fw_elect = format!(
+        "machine=FW-HOST\npid=9999\nbeat={now_s}\nsession={old_session}\n"
+    );
+    std::fs::write(session_lock::lock_path(&path), fw_lock).unwrap();
+    std::fs::write(session_lock::elect_path(&path), fw_elect).unwrap();
+
+    // 访客侧仅发生底层 TCP 断线（Disconnected，非 HostClosing）
+    guest_b.net.as_ref().unwrap().disconnect_socket_for_test();
+    review_183_poll_until(
+        &mut [&mut guest_b],
+        4000,
+        "guest_b enters room_lost on partition",
+        |p| p[0].doc.collab.room_lost,
+    );
+    assert!(!guest_b.doc.collab.host_closed_gracefully);
+
+    // 驱动 SessionMonitor 探测：面对 UnreachableButFresh（无 RST、无 HostClosing），严禁脑裂抢主！
+    let deadline = Instant::now() + Duration::from_millis(1800);
+    while Instant::now() < deadline {
+        guest_b.poll_net();
+        guest_b.tick_session_monitor(&ctx);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !guest_b.net.as_ref().is_some_and(|n| n.hosting),
+        "防火墙超时新鲜卡片（无 RST、无 HostClosing）下绝不得抢主脑裂"
+    );
+    assert_eq!(
+        session_lock::read(&path).unwrap().session,
+        old_session,
+        "原防火墙宿主的 .lock 不得被覆盖"
+    );
+
+    guest_b.leave_session();
+    host_a.leave_session();
+}

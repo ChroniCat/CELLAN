@@ -92,6 +92,7 @@ pub(crate) enum HostStartKind {
     Promote {
         old_addr: String,
         original_room_id: String,
+        host_closed_gracefully: bool,
     },
     AutoJoin,
 }
@@ -438,6 +439,10 @@ pub(crate) struct DocCollabState {
     pub(crate) host_start_wake_ctx: Option<egui::Context>,
     /// 宿主断开或优雅关闭后需要立即触发一次零等待无感顺延探测
     pub(crate) urgent_failover: bool,
+    /// 原宿主是通过 `HostClosing` 优雅关闭的（区分于异常崩溃/网络中断）
+    pub(crate) host_closed_gracefully: bool,
+    /// 原宿主优雅关闭或断线前记录的会话 ID（供 `probe_failover` 精确识别死卡/旧 `.elect`）
+    pub(crate) closed_host_session: Option<String>,
     /// 单调递增的顺延唤醒序号（配合 `SessionMonitor` 零等待重探）
     pub(crate) failover_nonce: u64,
     /// 选主短暂繁忙（`ElectionBusy`）后的快速重试时刻（150-300ms）
@@ -506,6 +511,8 @@ impl DocCollabState {
             ready_host_start: None,
             host_start_wake_ctx: None,
             urgent_failover: false,
+            host_closed_gracefully: false,
+            closed_host_session: None,
             failover_nonce: 0,
             failover_retry_at: None,
             pending_bg_net_events: Vec::new(),
@@ -529,6 +536,15 @@ impl DocCollabState {
         self.cancelled_offline_drafts.clear();
         self.cancelled_offline_draft_index.clear();
         self.cancelled_offline_drafts_dropped = 0;
+        if self
+            .pending_host_start
+            .as_ref()
+            .is_some_and(|p| !p.kind.is_promotion())
+        {
+            if let Some(pending) = self.pending_host_start.take() {
+                pending.cancel();
+            }
+        }
         self.ready_host_start = None;
     }
 }
