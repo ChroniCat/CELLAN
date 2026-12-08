@@ -3062,6 +3062,14 @@ impl PackageRevision {
     }
 }
 
+/// Whole-row structural operation recorded against an active `biff8_source` baseline
+/// so `biff8_native` can replay row shifts + post-structural edits in pure Rust.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BiffRowOp {
+    InsertRows { sheet_idx: usize, at: u32, count: u32 },
+    DeleteRows { sheet_idx: usize, at: u32, count: u32 },
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Workbook {
     pub cell_images: crate::cell_images::Assets,
@@ -3135,6 +3143,8 @@ pub struct Workbook {
     pub xlsb_source: Option<[u8;32]>,
     /// Exact source accepted for lossless, fixed-size BIFF8 cell edits.
     pub biff8_source: Option<[u8;32]>,
+    /// Whole-row structural operations accumulated since the active `biff8_source` baseline.
+    pub biff8_row_ops: Vec<BiffRowOp>,
     /// Digest of the signed file the user actually opened (ciphertext for protected files).
     pub document_signature_source: Option<[u8;32]>,
     pub office_source:Option<std::sync::Arc<crate::office_compat::Source>>,
@@ -3184,6 +3194,7 @@ impl Workbook {
             xlsb_source: None,
             package_revision: Default::default(),
             biff8_source: None,
+            biff8_row_ops: Vec::new(),
             document_signature_source: None,
             office_source:None,
             protection: None,

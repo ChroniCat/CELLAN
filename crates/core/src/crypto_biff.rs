@@ -324,8 +324,11 @@ impl WriteCipher {
             .and_then(|mut cf| filepass(&mut cf));
         let pw = &settings.password;
         let mut hdr = Vec::new();
-        let key = if original.as_ref().is_some_and(|h| h.starts_with(&[0, 0])) {
-            let (k, verify, mask) = xor::derive(pw)?;
+        // Legacy XOR only supports 1..=15 ASCII characters; longer or non-ASCII passwords
+        // transparently upgrade to 128-bit CryptoAPI RC4 instead of failing save.
+        let key = if original.as_ref().is_some_and(|h| h.starts_with(&[0, 0]))
+            && let Ok((k, verify, mask)) = xor::derive(pw)
+        {
             hdr.extend([0, 0]);
             hdr.extend(k.to_le_bytes());
             hdr.extend(verify.to_le_bytes());

@@ -810,6 +810,13 @@ fn load_document_contents(
         }
     }
 
+    if !biff
+        && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xls"))
+        && let Some((wb, diag)) = crate::xls_pseudo::try_load_pseudo_xls(path)?
+    {
+        return Ok((wb, diag));
+    }
+
     let source_digest = biff.then(|| binary::native::digest(path)).transpose()?;
     let (mut wb, mut diag) = load_rust(path, ctrl.clone())?;
     let inspection = biff.then(|| crate::office_compat::inspect(path));
@@ -1126,6 +1133,7 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
         package_revision: Default::default(),
         xlsb_source: None,
         biff8_source: None,
+        biff8_row_ops: Vec::new(),
         document_signature_source: None,
         office_source:None,
         protection: crate::protection::parse_workbook_tag(&workbook_xml),
@@ -1969,6 +1977,7 @@ pub struct SaveReceipt {
     package_revision: Option<crate::model::PackageSource>,
     xlsb_source: Option<[u8;32]>,
     biff8_source: Option<[u8;32]>,
+    biff8_synced_styles: Vec<(u64, Vec<(crate::model::CellRef, Option<u16>)>)>,
     document_signature_source: Option<[u8;32]>,
     office_source: Option<std::sync::Arc<crate::office_compat::Source>>,
     committed_charts: std::collections::HashMap<u64, (Vec<SavedChart>, Vec<(String, String)>)>,
@@ -2048,6 +2057,48 @@ impl SaveReceipt {
         wb.package_revision.set(self.package_revision.clone());
         wb.xlsb_source=self.xlsb_source;
         wb.biff8_source=self.biff8_source;
+        if self.biff8_source.is_some() {
+            wb.biff8_row_ops.clear();
+            wb.names_dirty = false;
+            wb.pivot_shifts.clear();
+            for sh in &mut wb.sheets {
+                sh.styles_dirty = false;
+                sh.row_styles_dirty = false;
+                sh.col_styles_dirty = false;
+                sh.style_edits.clear();
+                sh.merges_dirty = false;
+                sh.cf_dirty = false;
+                sh.dv_dirty = false;
+                sh.notes_dirty = false;
+                sh.threads_dirty = false;
+                sh.rich_dirty = false;
+                sh.ignored_errors_dirty = false;
+                sh.freeze_dirty = false;
+                sh.layout_dirty = false;
+                sh.filter_dirty = false;
+                sh.page_dirty = false;
+                sh.tables_dirty = false;
+                sh.hyperlinks_dirty = false;
+                sh.hidden_dirty = false;
+                sh.charts_dirty = false;
+                sh.sparklines_dirty = false;
+                sh.foreign_anchors_dirty = false;
+                sh.pictures_dirty = false;
+                sh.textboxes_dirty = false;
+                sh.protected_ranges_dirty = false;
+                sh.scenarios_dirty = false;
+            }
+            for (identity, entries) in &self.biff8_synced_styles {
+                if let Some(sh) = wb.sheets.iter_mut().find(|s| s.identity == *identity) {
+                    for &(pos, sid) in entries {
+                        match sid {
+                            Some(id) => { sh.styles.insert(pos, id); }
+                            None => { sh.styles.remove(&pos); }
+                        }
+                    }
+                }
+            }
+        }
         wb.document_signature_source=self.document_signature_source;
         wb.office_source.clone_from(&self.office_source);
         let mut any_charts_still_dirty = false;
@@ -2325,6 +2376,7 @@ fn package_receipt(path: &Path, wb: &Workbook, write: CellWrite) -> Result<SaveR
         package_revision:None,
         xlsb_source:None,
         biff8_source:None,
+        biff8_synced_styles: Vec::new(),
         document_signature_source:None,
         office_source:None,
         committed_audit: if wb.audit.strip_on_save { None } else { wb.audit.log.clone() },
@@ -3359,8 +3411,12 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
     let provider = office::uses_provider(wb,path);
     let patch_biff = biff8::is_original(wb, path);
     let mut receipt = if patch_biff {
-        let digest = biff8::stage(path, &staged, wb)?;
-        SaveReceipt { biff8_source: Some(digest), ..Default::default() }
+        let outcome = biff8::stage(path, &staged, wb)?;
+        SaveReceipt {
+            biff8_source: Some(outcome.digest),
+            biff8_synced_styles: outcome.synced_styles,
+            ..Default::default()
+        }
     } else if provider {
         office::stage(&staged, wb)?
     } else if is_xlsb {
@@ -4371,6 +4427,7 @@ fn try_load_ooxml_from_memory(
         package_revision: Default::default(),
         xlsb_source: None,
         biff8_source: None,
+        biff8_row_ops: Vec::new(),
         document_signature_source: None,
         office_source:None,
         protection: crate::protection::parse_workbook_tag(&workbook_xml),
@@ -4655,6 +4712,7 @@ pub fn load_with_password_diag_with_control(
         wb.document_signature_source = Some(encrypted_digest);
     }
     wb.biff8_source = None;
+    wb.biff8_row_ops.clear();
     wb.xlsb_source = None;
     if let Some(src)=wb.office_source.as_mut().and_then(std::sync::Arc::get_mut) {
         let digest=binary::native::digest(path)?;

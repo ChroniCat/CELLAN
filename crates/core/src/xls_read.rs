@@ -1087,6 +1087,8 @@ fn parse_biff_worksheet_slot(
     let mut last_formula_cell: Option<(u32, u32)> = None;
     let mut shared_formulas: HashMap<(u32, u32), ((u32, u32), Cow<'_, [u8]>, Cow<'_, [u8]>)> =
         HashMap::new();
+    let mut shared_formula_rects: Vec<((u32, u32, u32, u32), (u32, u32), Cow<'_, [u8]>, Cow<'_, [u8]>)> =
+        Vec::new();
     let mut array_formulas: HashMap<(u32, u32), (Cow<'_, [u8]>, Cow<'_, [u8]>)> = HashMap::new();
     let mut pending_ptg_exp: Vec<(u32, u32, u32, u32)> = Vec::new();
 
@@ -1476,7 +1478,7 @@ fn parse_biff_worksheet_slot(
                     let col_first = u32::from(payload[4]);
                     let col_last = u32::from(payload[5]);
                     let cce = u16le(&payload, 8).unwrap() as usize;
-                    if 10 + cce <= payload.len() {
+                    if 10 + cce <= payload.len() && rw_first <= rw_last && col_first <= col_last {
                         let (rgce, rgcb) = match payload {
                             Cow::Borrowed(slice) => (
                                 Cow::Borrowed(&slice[10..10 + cce]),
@@ -1488,7 +1490,7 @@ fn parse_biff_worksheet_slot(
                             ),
                         };
                         let ref_key = (rw_first, col_first);
-                        if let Some((hr, hc)) = owner_cell
+                        let origin = if let Some((hr, hc)) = owner_cell
                             && (hr, hc) != ref_key
                         {
                             // Excel/WPS can detach the top cell into a standalone FORMULA while
@@ -1505,13 +1507,37 @@ fn parse_biff_worksheet_slot(
                             shared_formulas
                                 .entry(ref_key)
                                 .or_insert_with(|| (ref_key, rgce.clone(), rgcb.clone()));
-                            shared_formulas.insert((hr, hc), (origin, rgce, rgcb));
+                            shared_formulas.insert((hr, hc), (origin, rgce.clone(), rgcb.clone()));
+                            origin
                         } else {
-                            shared_formulas.insert(ref_key, (ref_key, rgce, rgcb));
-                        }
+                            shared_formulas.insert(ref_key, (ref_key, rgce.clone(), rgcb.clone()));
+                            ref_key
+                        };
+                        shared_formula_rects.push((
+                            (rw_first, col_first, rw_last, col_last),
+                            origin,
+                            rgce,
+                            rgcb,
+                        ));
+                    } else {
+                        formulas_complete = false;
+                        formula_issues.push((
+                            sh.name.clone(),
+                            rw_first,
+                            col_first,
+                            "SHRFMLA 共享公式记录截断或范围非法".to_owned(),
+                        ));
                     }
                     p = after;
                     continue;
+                } else {
+                    formulas_complete = false;
+                    formula_issues.push((
+                        sh.name.clone(),
+                        0,
+                        0,
+                        "SHRFMLA 共享公式记录体不足 10 字节".to_owned(),
+                    ));
                 }
             }
             ARRAY_REC if body.len() >= 14 => {
@@ -1732,12 +1758,31 @@ fn parse_biff_worksheet_slot(
     flush_biff_styles(sh, &mut pending_styles);
 
     for (r, c, ar, ac) in pending_ptg_exp {
-        if let Some((origin, rgce, rgcb)) = shared_formulas.get(&(ar, ac)) {
+        let resolved_shared = shared_formulas
+            .get(&(ar, ac))
+            .map(|(origin, rgce, rgcb)| (*origin, rgce.as_ref(), rgcb.as_ref()))
+            .or_else(|| {
+                shared_formula_rects
+                    .iter()
+                    .find(|((r1, c1, r2, c2), ..)| {
+                        (*r1..=*r2).contains(&ar)
+                            && (*c1..=*c2).contains(&ac)
+                            && (*r1..=*r2).contains(&r)
+                            && (*c1..=*c2).contains(&c)
+                    })
+                    .or_else(|| {
+                        shared_formula_rects.iter().find(|((r1, c1, r2, c2), ..)| {
+                            (*r1..=*r2).contains(&ar) && (*c1..=*c2).contains(&ac)
+                        })
+                    })
+                    .map(|(_, origin, rgce, rgcb)| (*origin, rgce.as_ref(), rgcb.as_ref()))
+            });
+        if let Some((origin, rgce, rgcb)) = resolved_shared {
             match formula_ctx.decode_rgce(
-                rgce.as_ref(),
-                rgcb.as_ref(),
+                rgce,
+                rgcb,
                 (r, c),
-                Some(*origin),
+                Some(origin),
                 &mut formula_scratch,
             ) {
                 Ok(f) => {

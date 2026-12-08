@@ -1178,6 +1178,40 @@ fn sheet_stream_with_xf(
         rmax = rmax.max(row);
         cmax = cmax.max(col);
     }
+    for (row, _) in sheet.rows.custom_pairs() {
+        rmax = rmax.max(row);
+    }
+    for &row in sheet.row_styles.keys() {
+        rmax = rmax.max(row);
+    }
+    if let Some(&(_, r)) = sheet.hidden_rows_user.intervals().last() {
+        rmax = rmax.max(r);
+    }
+    if let Some(&(_, r)) = sheet.hidden_rows.intervals().last() {
+        rmax = rmax.max(r);
+    }
+    for &(_, _, r2, c2) in &sheet.merges {
+        rmax = rmax.max(r2);
+        cmax = cmax.max(c2);
+    }
+    for pos in sheet.notes.keys() {
+        rmax = rmax.max(pos.row);
+        cmax = cmax.max(pos.col);
+    }
+    for &(r, c) in sheet.hyperlinks.keys() {
+        if r <= u16::MAX as u32 && c <= u8::MAX as u32 {
+            rmax = rmax.max(r);
+            cmax = cmax.max(c);
+        }
+    }
+    for table in &sheet.tables {
+        if table.range.2 <= u16::MAX as u32 && table.range.3 <= u8::MAX as u32 {
+            rmax = rmax.max(table.range.2);
+            cmax = cmax.max(table.range.3);
+        }
+    }
+    rmax = rmax.min(u16::MAX as u32);
+    cmax = cmax.min(u8::MAX as u32);
     {
         let s = begin_rec(&mut out, DIMENSIONS);
         push_u32(&mut out, 0);
@@ -1524,6 +1558,17 @@ pub(crate) fn lossy_features(wb: &Workbook) -> Vec<String> {
         if sh
             .used_bounds()
             .is_some_and(|(_, _, r2, c2)| r2 > u16::MAX as u32 || c2 > u8::MAX as u32)
+            || sh
+                .freeze
+                .is_some_and(|(r, c)| r > u16::MAX as u32 || c > u8::MAX as u32)
+            || sh
+                .merges
+                .iter()
+                .any(|&(_, _, r2, c2)| r2 > u16::MAX as u32 || c2 > u8::MAX as u32)
+            || sh
+                .notes
+                .keys()
+                .any(|pos| pos.row > u16::MAX as u32 || pos.col > u8::MAX as u32)
         {
             over_bounds = true;
         }
@@ -1681,6 +1726,11 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
         {
             bail!("工作表 {} 的隐藏行列超出 .xls 范围，请另存为 .xlsx", sheet.name);
         }
+        if let Some((r, c)) = sheet.freeze
+            && (r > u16::MAX as u32 || c > u8::MAX as u32)
+        {
+            bail!("工作表 {} 的冻结窗格超出 .xls 范围，请另存为 .xlsx", sheet.name);
+        }
         let meta_coords = sheet
             .notes
             .keys()
@@ -1727,14 +1777,14 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
         })
         .collect();
 
-    // 定义名称：先把索引排好（1 起），再编译各自的定义
+    // 定义名称：先把索引排好（1 起），再编译各自的定义（按作用表 scope 编译未限定引用）
     let mut names = crate::xls_formula::NameSpace::default();
-    let mut order: Vec<(u16, String)> = Vec::new();
+    let mut order: Vec<(u16, Option<usize>, String)> = Vec::new();
     for (name, scope, text) in &wb.names {
         let idx = names.push_user(name.clone(), *scope);
-        order.push((idx, text.clone()));
+        order.push((idx, *scope, text.clone()));
     }
-    for (idx, text) in order {
+    for (idx, scope, text) in order {
         let node = match crate::formula::parse(text.trim_start_matches('=')) {
             Ok(n) => n,
             Err(e) => {
@@ -1745,7 +1795,7 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
         let rgce = {
             let mut c = crate::xls_formula::Compiler {
                 sheets: &sheet_names,
-                cur_sheet: 0,
+                cur_sheet: scope.unwrap_or(0).min(sheet_names.len().saturating_sub(1)),
                 externs: &mut externs,
                 names: &mut names,
                 books: &books,
