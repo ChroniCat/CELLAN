@@ -480,7 +480,11 @@ fn parse_decimal_with_optional_commas(s: &str) -> Option<(f64, bool, usize)> {
     if has_comma {
         let mut groups = int_part.split(',');
         let first = groups.next()?;
-        if first.is_empty() || first.len() > 3 || !first.bytes().all(|b| b.is_ascii_digit()) {
+        if first.is_empty()
+            || first.len() > 3
+            || first.starts_with('0')
+            || !first.bytes().all(|b| b.is_ascii_digit())
+        {
             return None;
         }
         clean_int = {
@@ -1037,6 +1041,31 @@ mod tests {
         assert_eq!(parse_cell_input("inf", "", DateSystem::D1900).value, Value::Text("inf".into()));
         assert_eq!(parse_cell_input("NaN", "", DateSystem::D1900).value, Value::Text("NaN".into()));
         assert_eq!(parse_cell_input("2026/02/30", "", DateSystem::D1900).value, Value::Text("2026/02/30".into()));
+
+        // Issue 05: leading-zero thousands groups are invalid and must never amplify 1000x
+        for bad in [
+            "0,123",
+            "-0,123",
+            "+0,123",
+            "00,123",
+            "000,123",
+            "01,234",
+            "0,000",
+            "0,123.45",
+            "¥0,123",
+            "0,123%",
+            "(0,123)",
+        ] {
+            assert_eq!(
+                parse_cell_input(bad, "", DateSystem::D1900).value,
+                Value::Text(bad.into()),
+                "{bad:?} must stay Text rather than being misparsed as thousands-grouped number"
+            );
+        }
+        // Valid plain zero-leading decimals and valid thousands groups remain numeric
+        assert_eq!(parse_cell_input("0.123", "", DateSystem::D1900).value, Value::Number(0.123));
+        assert_eq!(parse_cell_input("10,234.50", "", DateSystem::D1900).value, Value::Number(10234.5));
+        assert_eq!(parse_cell_input("-100,000", "", DateSystem::D1900).value, Value::Number(-100000.0));
     }
 
     #[test]

@@ -1662,7 +1662,8 @@ enum InternalLinkTarget {
 
 fn parse_internal_link_location<'a>(
     loc: &'a str,
-    own_sheet: &str,
+    target_sheet: &str,
+    allow_unqualified: bool,
 ) -> Option<(&'static str, Option<&'a str>, InternalLinkTarget)> {
     let trimmed = loc.trim();
     if trimmed.is_empty() {
@@ -1674,13 +1675,22 @@ fn parse_internal_link_location<'a>(
         ("", trimmed)
     };
     let (sheet_prefix, range_part) = if let Some((sh, rg)) = rest.rsplit_once('!') {
-        let unquoted = sh.trim().trim_matches('\'').replace("''", "'");
-        if !unquoted.eq_ignore_ascii_case(own_sheet) {
+        let trimmed_sh = sh.trim();
+        let unquoted = match trimmed_sh
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+        {
+            Some(inner) => inner.replace("''", "'"),
+            None => trimmed_sh.to_owned(),
+        };
+        if !unquoted.eq_ignore_ascii_case(target_sheet) {
             return None;
         }
         (Some(sh), rg.trim())
-    } else {
+    } else if allow_unqualified {
         (None, rest.trim())
+    } else {
+        return None;
     };
     let parse_token = |tok: &str| -> Option<(u32, u32, bool, bool)> {
         let mut s = tok.trim();
@@ -1723,10 +1733,23 @@ pub(crate) fn internal_link_location_affected(
     own_sheet: &str,
     transform: &CoordTransform,
 ) -> bool {
+    internal_link_location_affected_for_target(loc, own_sheet, true, transform)
+}
+
+/// Returns `true` if `loc` is an internal hyperlink location targeting `target_sheet`
+/// (matching unqualified refs only when `allow_unqualified` is `true`) whose referenced
+/// cell or range is shifted, shrunk, deleted, overflowed, or crosses a band boundary.
+pub(crate) fn internal_link_location_affected_for_target(
+    loc: &str,
+    target_sheet: &str,
+    allow_unqualified: bool,
+    transform: &CoordTransform,
+) -> bool {
     if transform.is_noop() {
         return false;
     }
-    let Some((_, _, target)) = parse_internal_link_location(loc, own_sheet) else {
+    let Some((_, _, target)) = parse_internal_link_location(loc, target_sheet, allow_unqualified)
+    else {
         return false;
     };
     match target {
@@ -1745,10 +1768,23 @@ pub(crate) fn rewrite_internal_link_location(
     own_sheet: &str,
     transform: &CoordTransform,
 ) -> Option<String> {
+    rewrite_internal_link_location_for_target(loc, own_sheet, true, transform)
+}
+
+/// Rewrite an internal hyperlink `location` targeting `target_sheet` under `transform`.
+/// When `allow_unqualified` is `false` (cross-sheet hyperlinks), only sheet-qualified
+/// locations (`Target!A1`, `'Target'!$A$1:$B$2`, `#Target!A1`) are matched.
+pub(crate) fn rewrite_internal_link_location_for_target(
+    loc: &str,
+    target_sheet: &str,
+    allow_unqualified: bool,
+    transform: &CoordTransform,
+) -> Option<String> {
     if transform.is_noop() {
         return None;
     }
-    let (hash_prefix, sheet_prefix, target) = parse_internal_link_location(loc, own_sheet)?;
+    let (hash_prefix, sheet_prefix, target) =
+        parse_internal_link_location(loc, target_sheet, allow_unqualified)?;
     let fmt_token = |r: u32, c: u32, col_abs: bool, row_abs: bool| -> String {
         let mut out = String::new();
         if col_abs {
@@ -1782,20 +1818,44 @@ pub(crate) fn rewrite_internal_link_location(
     })
 }
 
-/// Rewrite all internal hyperlink `location` strings on `sheet` in place.
+/// Rewrite all internal hyperlink `location` strings on `sheet` in place (same-sheet).
 pub(crate) fn rewrite_target_hyperlink_locations(sheet: &mut Sheet, transform: &CoordTransform) {
+    let own_name = sheet.name.clone();
+    rewrite_hyperlink_locations_for_target(sheet, &own_name, true, transform);
+}
+
+/// Rewrite all cross-sheet internal hyperlink `location` strings on a non-target `sheet`
+/// that point into `target_sheet`.
+pub(crate) fn rewrite_foreign_hyperlink_locations(
+    sheet: &mut Sheet,
+    target_sheet: &str,
+    transform: &CoordTransform,
+) {
+    rewrite_hyperlink_locations_for_target(sheet, target_sheet, false, transform);
+}
+
+fn rewrite_hyperlink_locations_for_target(
+    sheet: &mut Sheet,
+    target_sheet: &str,
+    allow_unqualified: bool,
+    transform: &CoordTransform,
+) {
     if sheet.hyperlinks.is_empty() || transform.is_noop() {
         return;
     }
-    let own_name = sheet.name.clone();
     let updates: Vec<((u32, u32), String)> = sheet
         .hyperlinks
         .iter()
         .filter_map(|(&pos, link)| {
-            if link.location.is_empty() {
+            if link.external || !link.target.is_empty() || link.location.is_empty() {
                 return None;
             }
-            let next = rewrite_internal_link_location(&link.location, &own_name, transform)?;
+            let next = rewrite_internal_link_location_for_target(
+                &link.location,
+                target_sheet,
+                allow_unqualified,
+                transform,
+            )?;
             (next != link.location).then_some((pos, next))
         })
         .collect();

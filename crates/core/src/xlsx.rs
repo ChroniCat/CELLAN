@@ -812,7 +812,8 @@ fn load_document_contents(
 
     if !biff
         && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xls"))
-        && let Some((wb, diag)) = crate::xls_pseudo::try_load_pseudo_xls(path)?
+        && let Some((wb, diag)) =
+            crate::xls_pseudo::try_load_pseudo_xls_with_control(path, ctrl.clone())?
     {
         return Ok((wb, diag));
     }
@@ -1966,61 +1967,142 @@ pub fn formula_skeleton(wb: &Workbook) -> Workbook {
     sk
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
+struct Biff8LayoutSnapshot {
+    rows: crate::layout::Axis,
+    cols: crate::layout::Axis,
+    hidden_rows: crate::layout::HiddenIndices,
+    hidden_rows_user: crate::layout::HiddenIndices,
+    hidden_cols: crate::layout::HiddenIndices,
+    row_levels: std::collections::HashMap<u32, u8>,
+    col_levels: std::collections::HashMap<u32, u8>,
+}
+
+impl Biff8LayoutSnapshot {
+    fn capture(sh: &Sheet) -> Self {
+        Self {
+            rows: sh.rows.clone(),
+            cols: sh.cols.clone(),
+            hidden_rows: sh.hidden_rows.clone(),
+            hidden_rows_user: sh.hidden_rows_user.clone(),
+            hidden_cols: sh.hidden_cols.clone(),
+            row_levels: sh.row_levels.clone(),
+            col_levels: sh.col_levels.clone(),
+        }
+    }
+
+    fn matches(&self, sh: &Sheet) -> bool {
+        self.rows == sh.rows
+            && self.cols == sh.cols
+            && self.hidden_rows == sh.hidden_rows
+            && self.hidden_rows_user == sh.hidden_rows_user
+            && self.hidden_cols == sh.hidden_cols
+            && self.row_levels == sh.row_levels
+            && self.col_levels == sh.col_levels
+    }
+}
+
+/// Exact per-subsystem committed state snapshots captured only for dirty subsystems on a BIFF8
+/// save snapshot. During `SaveReceipt::apply_to`, a dirty flag is cleared ONLY if the live
+/// workbook's current state for that subsystem still matches what was actually committed to disk.
+#[derive(Clone, Debug, Default)]
 struct Biff8SheetDirtySnapshot {
+    styles: Option<crate::store::CellStyles>,
     styles_dirty: bool,
-    row_styles_dirty: bool,
-    col_styles_dirty: bool,
-    merges_dirty: bool,
-    cf_dirty: bool,
-    dv_dirty: bool,
-    notes_dirty: bool,
-    threads_dirty: bool,
-    rich_dirty: bool,
-    ignored_errors_dirty: bool,
-    freeze_dirty: bool,
-    layout_dirty: bool,
-    filter_dirty: bool,
-    page_dirty: bool,
-    tables_dirty: bool,
-    hyperlinks_dirty: bool,
-    hidden_dirty: bool,
-    charts_dirty: bool,
-    sparklines_dirty: bool,
-    foreign_anchors_dirty: bool,
-    pictures_dirty: bool,
-    textboxes_dirty: bool,
-    protected_ranges_dirty: bool,
-    scenarios_dirty: bool,
+    row_styles: Option<crate::model::CellMetadata<u32, u16>>,
+    col_styles: Option<crate::model::CellMetadata<u32, u16>>,
+    style_edits: crate::model::CellJournal,
+    merges: Option<crate::merges::Merges>,
+    cf: Option<crate::cf::CfSheet>,
+    dv: Option<Vec<crate::dv::DataValidation>>,
+    notes: Option<crate::model::CellMetadata<crate::model::CellRef, crate::notes::Note>>,
+    threads: Option<std::collections::HashMap<crate::model::CellRef, crate::notes::ThreadedComment>>,
+    rich: Option<crate::model::CellMetadata<(u32, u32), Vec<crate::richtext::RichRun>>>,
+    ignored_errors: Option<crate::model::CellSet<(u32, u32)>>,
+    freeze: Option<Option<(u32, u32)>>,
+    layout: Option<Biff8LayoutSnapshot>,
+    filter: Option<(
+        Option<crate::sort_filter::Filter>,
+        Vec<Option<Box<crate::sort_filter::Filter>>>,
+    )>,
+    page: Option<crate::page::PageSetup>,
+    tables: Option<Vec<crate::table::Table>>,
+    hyperlinks: Option<crate::model::CellMetadata<(u32, u32), crate::hyperlinks::Hyperlink>>,
+    hidden: Option<(bool, bool)>,
+    charts: Option<(crate::model::SharedList<crate::charts::Chart>, Vec<(String, String)>)>,
+    sparklines: Option<Vec<crate::sparkline::Sparkline>>,
+    foreign_anchors: Option<Vec<crate::textbox::ForeignAnchor>>,
+    pictures: Option<Vec<crate::pic::Picture>>,
+    textboxes: Option<Vec<crate::textbox::TextBox>>,
+    protected_ranges: Option<Vec<crate::protection::ProtectedRange>>,
+    scenarios: Option<(
+        Vec<crate::scenarios::Scenario>,
+        crate::scenarios::ScenarioSettings,
+    )>,
 }
 
 impl Biff8SheetDirtySnapshot {
     fn capture(sh: &Sheet) -> Self {
         Self {
+            styles: (sh.styles_dirty || !sh.style_edits.is_empty()).then(|| sh.styles.clone()),
             styles_dirty: sh.styles_dirty,
-            row_styles_dirty: sh.row_styles_dirty,
-            col_styles_dirty: sh.col_styles_dirty,
-            merges_dirty: sh.merges_dirty,
-            cf_dirty: sh.cf_dirty,
-            dv_dirty: sh.dv_dirty,
-            notes_dirty: sh.notes_dirty,
-            threads_dirty: sh.threads_dirty,
-            rich_dirty: sh.rich_dirty,
-            ignored_errors_dirty: sh.ignored_errors_dirty,
-            freeze_dirty: sh.freeze_dirty,
-            layout_dirty: sh.layout_dirty,
-            filter_dirty: sh.filter_dirty,
-            page_dirty: sh.page_dirty,
-            tables_dirty: sh.tables_dirty,
-            hyperlinks_dirty: sh.hyperlinks_dirty,
-            hidden_dirty: sh.hidden_dirty,
-            charts_dirty: sh.charts_dirty,
-            sparklines_dirty: sh.sparklines_dirty,
-            foreign_anchors_dirty: sh.foreign_anchors_dirty,
-            pictures_dirty: sh.pictures_dirty,
-            textboxes_dirty: sh.textboxes_dirty,
-            protected_ranges_dirty: sh.protected_ranges_dirty,
-            scenarios_dirty: sh.scenarios_dirty,
+            row_styles: sh.row_styles_dirty.then(|| sh.row_styles.clone()),
+            col_styles: sh.col_styles_dirty.then(|| sh.col_styles.clone()),
+            style_edits: sh.style_edits.clone(),
+            merges: sh.merges_dirty.then(|| sh.merges.clone()),
+            cf: sh.cf_dirty.then(|| sh.cf.clone()),
+            dv: sh.dv_dirty.then(|| sh.dv.clone()),
+            notes: sh.notes_dirty.then(|| sh.notes.clone()),
+            threads: sh.threads_dirty.then(|| sh.threads.clone()),
+            rich: sh.rich_dirty.then(|| sh.rich.clone()),
+            ignored_errors: sh.ignored_errors_dirty.then(|| sh.ignored_errors.clone()),
+            freeze: sh.freeze_dirty.then_some(sh.freeze),
+            layout: sh.layout_dirty.then(|| Biff8LayoutSnapshot::capture(sh)),
+            filter: sh.filter_dirty.then(|| {
+                (
+                    sh.filter.clone(),
+                    sh.tables.iter().map(|t| t.filter.clone()).collect(),
+                )
+            }),
+            page: sh.page_dirty.then(|| sh.page.clone()),
+            tables: sh.tables_dirty.then(|| sh.tables.clone()),
+            hyperlinks: sh.hyperlinks_dirty.then(|| sh.hyperlinks.clone()),
+            hidden: sh.hidden_dirty.then_some((sh.hidden, sh.very_hidden)),
+            charts: sh
+                .charts_dirty
+                .then(|| (sh.charts.clone(), sh.deleted_charts.clone())),
+            sparklines: sh.sparklines_dirty.then(|| sh.sparklines.clone()),
+            foreign_anchors: sh
+                .foreign_anchors_dirty
+                .then(|| sh.foreign_anchors.clone()),
+            pictures: sh.pictures_dirty.then(|| sh.pictures.clone()),
+            textboxes: sh.textboxes_dirty.then(|| sh.textboxes.clone()),
+            protected_ranges: sh
+                .protected_ranges_dirty
+                .then(|| sh.protected_ranges.clone()),
+            scenarios: sh
+                .scenarios_dirty
+                .then(|| (sh.scenarios.clone(), sh.scenario_settings.clone())),
+        }
+    }
+}
+
+#[inline]
+fn reconcile_biff8_dirty_flag(
+    live_dirty: &mut bool,
+    committed_matches: Option<bool>,
+    any_post_snapshot_dirty: &mut bool,
+) {
+    match committed_matches {
+        Some(true) => *live_dirty = false,
+        Some(false) => {
+            *live_dirty = true;
+            *any_post_snapshot_dirty = true;
+        }
+        None => {
+            if *live_dirty {
+                *any_post_snapshot_dirty = true;
+            }
         }
     }
 }
@@ -2038,8 +2120,11 @@ pub struct SaveReceipt {
     biff8_source: Option<[u8;32]>,
     biff8_committed_row_ops: Vec<crate::model::BiffRowOp>,
     biff8_committed_pivot_shifts: Vec<(String, u8, u32, u32, bool)>,
-    biff8_committed_names_dirty: bool,
-    biff8_committed_sheet_dirty: Vec<(u64, Biff8SheetDirtySnapshot, crate::model::CellJournal)>,
+    biff8_committed_names: Option<(
+        Vec<(String, Option<usize>, String)>,
+        std::collections::BTreeSet<(String, Option<usize>)>,
+    )>,
+    biff8_committed_sheet_dirty: Vec<(u64, Biff8SheetDirtySnapshot)>,
     document_signature_source: Option<[u8;32]>,
     office_source: Option<std::sync::Arc<crate::office_compat::Source>>,
     committed_charts: std::collections::HashMap<u64, (Vec<SavedChart>, Vec<(String, String)>)>,
@@ -2197,91 +2282,198 @@ impl SaveReceipt {
                 && wb.biff8_row_ops.is_empty()
                 && wb.pivot_shifts.is_empty()
             {
-                if self.biff8_committed_names_dirty {
-                    wb.names_dirty = false;
-                }
-                for (identity, committed, committed_style_edits) in
-                    &self.biff8_committed_sheet_dirty
-                {
+                let mut any_post_snapshot_dirty = wb.protection_dirty
+                    || wb.sheets.len() != self.biff8_committed_sheet_dirty.len();
+                reconcile_biff8_dirty_flag(
+                    &mut wb.names_dirty,
+                    self.biff8_committed_names
+                        .as_ref()
+                        .map(|(names, hidden)| wb.names == *names && wb.hidden_names == *hidden),
+                    &mut any_post_snapshot_dirty,
+                );
+                for (identity, committed) in &self.biff8_committed_sheet_dirty {
                     let Some(sh) = wb.sheets.iter_mut().find(|s| s.identity == *identity) else {
+                        any_post_snapshot_dirty = true;
                         continue;
                     };
-                    if committed.styles_dirty {
-                        sh.styles_dirty = false;
+                    let styles_same = committed
+                        .styles
+                        .as_ref()
+                        .map(|saved| sh.styles == *saved);
+                    reconcile_biff8_dirty_flag(
+                        &mut sh.styles_dirty,
+                        committed.styles_dirty.then(|| styles_same.unwrap_or(false)),
+                        &mut any_post_snapshot_dirty,
+                    );
+                    reconcile_biff8_dirty_flag(
+                        &mut sh.row_styles_dirty,
+                        committed.row_styles.as_ref().map(|s| sh.row_styles == *s),
+                        &mut any_post_snapshot_dirty,
+                    );
+                    reconcile_biff8_dirty_flag(
+                        &mut sh.col_styles_dirty,
+                        committed.col_styles.as_ref().map(|s| sh.col_styles == *s),
+                        &mut any_post_snapshot_dirty,
+                    );
+                    if !committed.style_edits.is_empty() {
+                        if styles_same == Some(true) {
+                            sh.style_edits
+                                .retain(|key| !committed.style_edits.contains(key));
+                        } else {
+                            let saved_styles = committed.styles.as_ref();
+                            let live_styles = &sh.styles;
+                            sh.style_edits.retain(|key| {
+                                !committed.style_edits.contains(key)
+                                    || saved_styles
+                                        .is_none_or(|saved| saved.get(key) != live_styles.get(key))
+                            });
+                        }
                     }
-                    if committed.row_styles_dirty {
-                        sh.row_styles_dirty = false;
+                    if !sh.style_edits.is_empty() {
+                        any_post_snapshot_dirty = true;
                     }
-                    if committed.col_styles_dirty {
-                        sh.col_styles_dirty = false;
+                    reconcile_biff8_dirty_flag(
+                        &mut sh.merges_dirty,
+                        committed.merges.as_ref().map(|s| {
+                            s.revision() == sh.merges.revision()
+                                || s.as_slice() == sh.merges.as_slice()
+                        }),
+                        &mut any_post_snapshot_dirty,
+                    );
+                    reconcile_biff8_dirty_flag(
+                        &mut sh.cf_dirty,
+                        committed.cf.as_ref().map(|s| sh.cf == *s),
+                        &mut any_post_snapshot_dirty,
+                    );
+                    reconcile_biff8_dirty_flag(
+                        &mut sh.dv_dirty,
+                        committed.dv.as_ref().map(|s| sh.dv == *s),
+                        &mut any_post_snapshot_dirty,
+                    );
+                    reconcile_biff8_dirty_flag(
+                        &mut sh.notes_dirty,
+                        committed.notes.as_ref().map(|s| sh.notes == *s),
+                        &mut any_post_snapshot_dirty,
+                    );
+                    reconcile_biff8_dirty_flag(
+                        &mut sh.threads_dirty,
+                        committed.threads.as_ref().map(|s| sh.threads == *s),
+                        &mut any_post_snapshot_dirty,
+                    );
+                    reconcile_biff8_dirty_flag(
+                        &mut sh.rich_dirty,
+                        committed.rich.as_ref().map(|s| sh.rich == *s),
+                        &mut any_post_snapshot_dirty,
+                    );
+                    reconcile_biff8_dirty_flag(
+                        &mut sh.ignored_errors_dirty,
+                        committed
+                            .ignored_errors
+                            .as_ref()
+                            .map(|s| sh.ignored_errors == *s),
+                        &mut any_post_snapshot_dirty,
+                    );
+                    reconcile_biff8_dirty_flag(
+                        &mut sh.freeze_dirty,
+                        committed.freeze.map(|s| sh.freeze == s),
+                        &mut any_post_snapshot_dirty,
+                    );
+                    let layout_matches = committed.layout.as_ref().map(|s| s.matches(sh));
+                    reconcile_biff8_dirty_flag(
+                        &mut sh.layout_dirty,
+                        layout_matches,
+                        &mut any_post_snapshot_dirty,
+                    );
+                    reconcile_biff8_dirty_flag(
+                        &mut sh.filter_dirty,
+                        committed.filter.as_ref().map(|(sf, tfs)| {
+                            sh.filter == *sf
+                                && sh.tables.len() == tfs.len()
+                                && sh
+                                    .tables
+                                    .iter()
+                                    .zip(tfs.iter())
+                                    .all(|(t, tf)| t.filter == *tf)
+                        }),
+                        &mut any_post_snapshot_dirty,
+                    );
+                    reconcile_biff8_dirty_flag(
+                        &mut sh.page_dirty,
+                        committed.page.as_ref().map(|s| sh.page == *s),
+                        &mut any_post_snapshot_dirty,
+                    );
+                    reconcile_biff8_dirty_flag(
+                        &mut sh.tables_dirty,
+                        committed.tables.as_ref().map(|s| sh.tables == *s),
+                        &mut any_post_snapshot_dirty,
+                    );
+                    reconcile_biff8_dirty_flag(
+                        &mut sh.hyperlinks_dirty,
+                        committed.hyperlinks.as_ref().map(|s| sh.hyperlinks == *s),
+                        &mut any_post_snapshot_dirty,
+                    );
+                    reconcile_biff8_dirty_flag(
+                        &mut sh.hidden_dirty,
+                        committed
+                            .hidden
+                            .map(|(h, vh)| sh.hidden == h && sh.very_hidden == vh),
+                        &mut any_post_snapshot_dirty,
+                    );
+                    reconcile_biff8_dirty_flag(
+                        &mut sh.charts_dirty,
+                        committed.charts.as_ref().map(|(cs, del)| {
+                            cs.as_slice() == sh.charts.as_slice() && *del == sh.deleted_charts
+                        }),
+                        &mut any_post_snapshot_dirty,
+                    );
+                    reconcile_biff8_dirty_flag(
+                        &mut sh.sparklines_dirty,
+                        committed.sparklines.as_ref().map(|s| sh.sparklines == *s),
+                        &mut any_post_snapshot_dirty,
+                    );
+                    reconcile_biff8_dirty_flag(
+                        &mut sh.foreign_anchors_dirty,
+                        committed
+                            .foreign_anchors
+                            .as_ref()
+                            .map(|s| sh.foreign_anchors == *s),
+                        &mut any_post_snapshot_dirty,
+                    );
+                    reconcile_biff8_dirty_flag(
+                        &mut sh.pictures_dirty,
+                        committed.pictures.as_ref().map(|s| sh.pictures == *s),
+                        &mut any_post_snapshot_dirty,
+                    );
+                    reconcile_biff8_dirty_flag(
+                        &mut sh.textboxes_dirty,
+                        committed.textboxes.as_ref().map(|s| sh.textboxes == *s),
+                        &mut any_post_snapshot_dirty,
+                    );
+                    reconcile_biff8_dirty_flag(
+                        &mut sh.protected_ranges_dirty,
+                        committed
+                            .protected_ranges
+                            .as_ref()
+                            .map(|s| sh.protected_ranges == *s),
+                        &mut any_post_snapshot_dirty,
+                    );
+                    reconcile_biff8_dirty_flag(
+                        &mut sh.scenarios_dirty,
+                        committed.scenarios.as_ref().map(|(sc, cfg)| {
+                            sh.scenarios == *sc && sh.scenario_settings == *cfg
+                        }),
+                        &mut any_post_snapshot_dirty,
+                    );
+                    if sh.outline_pr_dirty
+                        || sh.tab_color_dirty
+                        || sh.protect_dirty
+                        || sh.view_dirty
+                    {
+                        any_post_snapshot_dirty = true;
                     }
-                    if !committed_style_edits.is_empty() {
-                        sh.style_edits
-                            .retain(|key| !committed_style_edits.contains(key));
-                    }
-                    if committed.merges_dirty {
-                        sh.merges_dirty = false;
-                    }
-                    if committed.cf_dirty {
-                        sh.cf_dirty = false;
-                    }
-                    if committed.dv_dirty {
-                        sh.dv_dirty = false;
-                    }
-                    if committed.notes_dirty {
-                        sh.notes_dirty = false;
-                    }
-                    if committed.threads_dirty {
-                        sh.threads_dirty = false;
-                    }
-                    if committed.rich_dirty {
-                        sh.rich_dirty = false;
-                    }
-                    if committed.ignored_errors_dirty {
-                        sh.ignored_errors_dirty = false;
-                    }
-                    if committed.freeze_dirty {
-                        sh.freeze_dirty = false;
-                    }
-                    if committed.layout_dirty {
-                        sh.layout_dirty = false;
-                    }
-                    if committed.filter_dirty {
-                        sh.filter_dirty = false;
-                    }
-                    if committed.page_dirty {
-                        sh.page_dirty = false;
-                    }
-                    if committed.tables_dirty {
-                        sh.tables_dirty = false;
-                    }
-                    if committed.hyperlinks_dirty {
-                        sh.hyperlinks_dirty = false;
-                    }
-                    if committed.hidden_dirty {
-                        sh.hidden_dirty = false;
-                    }
-                    if committed.charts_dirty {
-                        sh.charts_dirty = false;
-                    }
-                    if committed.sparklines_dirty {
-                        sh.sparklines_dirty = false;
-                    }
-                    if committed.foreign_anchors_dirty {
-                        sh.foreign_anchors_dirty = false;
-                    }
-                    if committed.pictures_dirty {
-                        sh.pictures_dirty = false;
-                    }
-                    if committed.textboxes_dirty {
-                        sh.textboxes_dirty = false;
-                    }
-                    if committed.protected_ranges_dirty {
-                        sh.protected_ranges_dirty = false;
-                    }
-                    if committed.scenarios_dirty {
-                        sh.scenarios_dirty = false;
-                    }
+                }
+                if any_post_snapshot_dirty {
+                    wb.dirty = true;
                 }
             } else {
                 // Post-snapshot structural ops remain uncommitted against the new disk baseline:
@@ -2570,7 +2762,7 @@ fn package_receipt(path: &Path, wb: &Workbook, write: CellWrite) -> Result<SaveR
         biff8_source:None,
         biff8_committed_row_ops: Vec::new(),
         biff8_committed_pivot_shifts: Vec::new(),
-        biff8_committed_names_dirty: false,
+        biff8_committed_names: None,
         biff8_committed_sheet_dirty: Vec::new(),
         document_signature_source:None,
         office_source:None,
@@ -3611,17 +3803,13 @@ fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<
             biff8_source: Some(digest),
             biff8_committed_row_ops: wb.biff8_row_ops.clone(),
             biff8_committed_pivot_shifts: wb.pivot_shifts.clone(),
-            biff8_committed_names_dirty: wb.names_dirty,
+            biff8_committed_names: wb
+                .names_dirty
+                .then(|| (wb.names.clone(), wb.hidden_names.clone())),
             biff8_committed_sheet_dirty: wb
                 .sheets
                 .iter()
-                .map(|sh| {
-                    (
-                        sh.identity,
-                        Biff8SheetDirtySnapshot::capture(sh),
-                        sh.style_edits.clone(),
-                    )
-                })
+                .map(|sh| (sh.identity, Biff8SheetDirtySnapshot::capture(sh)))
                 .collect(),
             ..Default::default()
         }
@@ -8373,6 +8561,98 @@ mod tests {
             "in-place encrypted save must detect external file replacement"
         );
         assert_eq!(std::fs::read(&path).unwrap(), disk_after_external);
+    }
+
+    #[test]
+    fn biff8_save_receipt_keeps_post_snapshot_metadata_and_style_edits_dirty() {
+        let mut live = Workbook::new_blank();
+        live.biff8_source = Some([0x11; 32]);
+        live.names.push(("Rate".into(), None, "0.1".into()));
+        live.names_dirty = true;
+
+        let s1 = live.styles.intern(crate::style::CellStyle {
+            bold: true,
+            ..Default::default()
+        });
+        let s2 = live.styles.intern(crate::style::CellStyle {
+            italic: true,
+            ..Default::default()
+        });
+        {
+            let sh = &mut live.sheets[0];
+            sh.dv.push(crate::dv::DataValidation {
+                ranges: vec![(0, 0, 5, 0)],
+                kind: crate::dv::DvKind::Whole,
+                op: crate::dv::DvOp::Between,
+                f1: "1".into(),
+                f2: "10".into(),
+                ..Default::default()
+            });
+            sh.dv_dirty = true;
+            sh.cf.blocks.push(crate::cf::CfBlock {
+                ranges: vec![(0, 1, 5, 1)],
+                rules: Vec::new(),
+                pivot: false,
+            });
+            sh.cf_dirty = true;
+            sh.freeze = Some((1, 0));
+            sh.freeze_dirty = true;
+            sh.set_style(2, 3, s1);
+            sh.set_style(2, 4, s1);
+            sh.style_edits.insert(crate::model::CellRef { row: 2, col: 3 });
+            sh.style_edits.insert(crate::model::CellRef { row: 2, col: 4 });
+            sh.styles_dirty = true;
+        }
+
+        // Capture receipt as if `save_atomic_model` committed this snapshot.
+        let receipt = SaveReceipt {
+            biff8_source: Some([0x22; 32]),
+            biff8_committed_row_ops: live.biff8_row_ops.clone(),
+            biff8_committed_pivot_shifts: live.pivot_shifts.clone(),
+            biff8_committed_names: live
+                .names_dirty
+                .then(|| (live.names.clone(), live.hidden_names.clone())),
+            biff8_committed_sheet_dirty: live
+                .sheets
+                .iter()
+                .map(|sh| (sh.identity, Biff8SheetDirtySnapshot::capture(sh)))
+                .collect(),
+            ..Default::default()
+        };
+
+        // Simulate async save starting (live.dirty cleared), followed by post-snapshot mutations
+        // on `names`, `dv`, and cell `(2, 3)`'s style — while `cf`, `freeze`, and `(2, 4)` stay unchanged.
+        live.dirty = false;
+        live.names[0].2 = "0.2".into();
+        live.sheets[0].dv[0].f2 = "99".into();
+        live.sheets[0].set_style(2, 3, s2);
+        live.sheets[0]
+            .style_edits
+            .insert(crate::model::CellRef { row: 2, col: 3 });
+
+        receipt.apply_to(&mut live);
+
+        assert!(live.dirty, "post-snapshot metadata edits must keep wb.dirty = true");
+        assert!(live.names_dirty, "post-snapshot wb.names edit must keep names_dirty = true");
+        assert!(live.sheets[0].dv_dirty, "post-snapshot dv edit must keep dv_dirty = true");
+        assert!(
+            live.sheets[0].styles_dirty,
+            "post-snapshot cell style edit must keep styles_dirty = true"
+        );
+        assert!(
+            live.sheets[0]
+                .style_edits
+                .contains(&crate::model::CellRef { row: 2, col: 3 }),
+            "same-cell post-snapshot style edit must stay in style_edits"
+        );
+        assert!(
+            !live.sheets[0]
+                .style_edits
+                .contains(&crate::model::CellRef { row: 2, col: 4 }),
+            "unchanged committed cell style edit must be retired from style_edits"
+        );
+        assert!(!live.sheets[0].cf_dirty, "unchanged cf_dirty must be cleared");
+        assert!(!live.sheets[0].freeze_dirty, "unchanged freeze_dirty must be cleared");
     }
 }
 

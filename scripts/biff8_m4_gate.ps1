@@ -8,7 +8,7 @@
     - Offline（默认）：在禁用 Office COM 的纯 Rust 环境下运行全量 BIFF8/XLS 单元与集成回归（含 M0–M4、伪 .xls、加密与安全守卫）以及 crates/app .xls 相关测试。
     - Full：先运行全部 Offline 门禁，再分别在独立进程中执行实机 WPS 12.0（主）+ Excel 16.0（辅）纯 CELLAN 发布矩阵与 Office COM 辅助边界测试，合并输出结构化 JSON 台账与 Markdown 门禁报告。
 
-    只要任一测试套件或台账条目出现 FAIL（或缺少预期用例），脚本返回非零退出码。
+    只要任一测试套件或台账条目出现 FAIL（或缺少预期用例、违反逐场景台账契约），脚本返回非零退出码。
 #>
 [CmdletBinding()]
 param(
@@ -138,6 +138,14 @@ function Invoke-CargoStep {
 
 function Get-RowValue($Obj, [string]$Prop, [string]$DefaultVal = 'NA') {
     if ($null -eq $Obj) { return $DefaultVal }
+    if ($Obj -is [System.Collections.IDictionary]) {
+        if (-not $Obj.Contains($Prop)) { return $DefaultVal }
+        $v = $Obj[$Prop]
+        if ($null -eq $v) { return $DefaultVal }
+        $s = [string]$v
+        if ([string]::IsNullOrWhiteSpace($s)) { return $DefaultVal }
+        return $s.Trim()
+    }
     $p = $Obj.PSObject.Properties[$Prop]
     if ($null -eq $p -or $null -eq $p.Value) { return $DefaultVal }
     $s = [string]$p.Value
@@ -146,21 +154,13 @@ function Get-RowValue($Obj, [string]$Prop, [string]$DefaultVal = 'NA') {
 }
 
 function Merge-StatusField([string]$Existing, [string]$Incoming) {
-    if ($Existing -eq 'FAIL' -or $Incoming -eq 'FAIL') { return 'FAIL' }
-    if ($Existing -eq 'NA' -or $Existing -eq 'SKIP' -or [string]::IsNullOrWhiteSpace($Existing)) {
-        if (-not [string]::IsNullOrWhiteSpace($Incoming)) { return $Incoming }
-        return $Existing
-    }
-    if ($Incoming -eq 'NA' -or $Incoming -eq 'SKIP' -or [string]::IsNullOrWhiteSpace($Incoming)) {
-        return $Existing
-    }
-    if ($Existing -eq 'WPS+CELLAN' -and $Incoming -eq 'WPS+EXCEL+CELLAN') {
-        return 'WPS+EXCEL+CELLAN'
-    }
-    if ($Existing -eq 'LIMITATION' -and $Incoming -eq 'PASS') {
-        return 'PASS'
-    }
-    return $Existing
+    $a = if ($null -eq $Existing) { '' } else { $Existing.Trim() }
+    $b = if ($null -eq $Incoming) { '' } else { $Incoming.Trim() }
+    if ($a -ceq $b) { return $a }
+    if ($a -ceq 'FAIL' -or $b -ceq 'FAIL') { return 'FAIL' }
+    $aDisp = if ([string]::IsNullOrEmpty($a)) { '<empty>' } else { $a }
+    $bDisp = if ([string]::IsNullOrEmpty($b)) { '<empty>' } else { $b }
+    return "CONFLICT($aDisp|$bDisp)"
 }
 
 function Read-LedgerRows([string]$Path) {
@@ -182,12 +182,14 @@ function Read-LedgerRows([string]$Path) {
     return @($rowsProp.Value)
 }
 
-function Merge-LedgerRows([object[]]$PureRows, [object[]]$ComRows) {
+function Merge-LedgerRows([object[]]$PureRows = @(), [object[]]$ComRows = @()) {
     $ordered = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::OrdinalIgnoreCase)
 
     $ingest = {
         param([object[]]$Batch)
+        if ($null -eq $Batch) { return }
         foreach ($r in $Batch) {
+            if ($null -eq $r) { continue }
             $id = Get-RowValue $r 'id' ''
             if ([string]::IsNullOrWhiteSpace($id)) {
                 throw "台账条目缺少 id 字段"
@@ -197,11 +199,11 @@ function Merge-LedgerRows([object[]]$PureRows, [object[]]$ComRows) {
                 category              = Get-RowValue $r 'category' 'uncategorized'
                 fixture               = Get-RowValue $r 'fixture' ''
                 scenario              = Get-RowValue $r 'scenario' ''
-                pure_cellan           = Get-RowValue $r 'pure_cellan' 'NA'
-                office_com            = Get-RowValue $r 'office_com' 'NA'
-                wps12                 = Get-RowValue $r 'wps12' 'SKIP'
-                excel16               = Get-RowValue $r 'excel16' 'SKIP'
-                external_resave_cycle = Get-RowValue $r 'external_resave_cycle' 'NA'
+                pure_cellan           = Get-RowValue $r 'pure_cellan' ''
+                office_com            = Get-RowValue $r 'office_com' ''
+                wps12                 = Get-RowValue $r 'wps12' ''
+                excel16               = Get-RowValue $r 'excel16' ''
+                external_resave_cycle = Get-RowValue $r 'external_resave_cycle' ''
                 notes                 = Get-RowValue $r 'notes' ''
             }
             if (-not $ordered.Contains($id)) {
@@ -234,12 +236,123 @@ function Merge-LedgerRows([object[]]$PureRows, [object[]]$ComRows) {
     return $merged
 }
 
+function Get-LiveLedgerContracts {
+    $contracts = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $contracts['M4-01'] = [ordered]@{
+        pure_cellan           = @('PURE_CELLAN_PASS')
+        office_com            = @('NA')
+        wps12                 = @('PASS')
+        excel16               = @('PASS')
+        external_resave_cycle = @('WPS+CELLAN', 'WPS+EXCEL+CELLAN')
+    }
+    $contracts['M4-02'] = [ordered]@{
+        pure_cellan           = @('PURE_CELLAN_PASS')
+        office_com            = @('NA')
+        wps12                 = @('PASS')
+        excel16               = @('PASS')
+        external_resave_cycle = @('NA')
+    }
+    $contracts['M4-03'] = [ordered]@{
+        pure_cellan           = @('PURE_CELLAN_PASS')
+        office_com            = @('NA')
+        wps12                 = @('PASS')
+        excel16               = @('PASS')
+        external_resave_cycle = @('WPS+CELLAN', 'WPS+EXCEL+CELLAN')
+    }
+    $contracts['M4-04'] = [ordered]@{
+        pure_cellan           = @('PURE_CELLAN_PASS')
+        office_com            = @('NA')
+        wps12                 = @('PASS')
+        excel16               = @('PASS')
+        external_resave_cycle = @('NA')
+    }
+    $contracts['M4-05'] = [ordered]@{
+        pure_cellan           = @('PURE_CELLAN_PASS')
+        office_com            = @('NA')
+        wps12                 = @('PASS')
+        excel16               = @('PASS')
+        external_resave_cycle = @('WPS+EXCEL+CELLAN')
+    }
+    $contracts['M4-06'] = [ordered]@{
+        pure_cellan           = @('PURE_CELLAN_PASS')
+        office_com            = @('NA')
+        wps12                 = @('PASS')
+        excel16               = @('PASS')
+        external_resave_cycle = @('WPS+CELLAN', 'WPS+EXCEL+CELLAN')
+    }
+    $contracts['M4-07'] = [ordered]@{
+        pure_cellan           = @('PURE_CELLAN_PASS')
+        office_com            = @('NA')
+        wps12                 = @('PASS')
+        excel16               = @('PASS')
+        external_resave_cycle = @('WPS+CELLAN', 'WPS+EXCEL+CELLAN')
+    }
+    $contracts['M4-08'] = [ordered]@{
+        pure_cellan           = @('PURE_CELLAN_PASS')
+        office_com            = @('NA')
+        wps12                 = @('PASS')
+        excel16               = @('PASS')
+        external_resave_cycle = @('WPS+CELLAN', 'WPS+EXCEL+CELLAN')
+    }
+    $contracts['M4-09a'] = [ordered]@{
+        pure_cellan           = @('PURE_CELLAN_PASS')
+        office_com            = @('NA')
+        wps12                 = @('PASS')
+        excel16               = @('PASS')
+        external_resave_cycle = @('NA')
+    }
+    $contracts['M4-09b'] = [ordered]@{
+        pure_cellan           = @('PURE_CELLAN_PASS')
+        office_com            = @('NA')
+        wps12                 = @('PASS', 'LIMITATION')
+        excel16               = @('PASS')
+        external_resave_cycle = @('NA')
+    }
+    $contracts['M4-10'] = [ordered]@{
+        pure_cellan           = @('PURE_CELLAN_PASS')
+        office_com            = @('NA')
+        wps12                 = @('PASS')
+        excel16               = @('PASS')
+        external_resave_cycle = @('NA')
+    }
+    $contracts['M4-11'] = [ordered]@{
+        pure_cellan           = @('PROTECTED_REFUSE_PASS')
+        office_com            = @('NA')
+        wps12                 = @('PASS')
+        excel16               = @('PASS')
+        external_resave_cycle = @('NA')
+    }
+    $contracts['M4-12'] = [ordered]@{
+        pure_cellan           = @('PROTECTED_REFUSE_PASS')
+        office_com            = @('NA')
+        wps12                 = @('NA')
+        excel16               = @('NA')
+        external_resave_cycle = @('NA')
+    }
+    $contracts['M4-COM-01'] = [ordered]@{
+        pure_cellan           = @('PROTECTED_REFUSE_PASS')
+        office_com            = @('OFFICE_COM_ASSISTED_PASS')
+        wps12                 = @('PASS')
+        excel16               = @('PASS')
+        external_resave_cycle = @('NA')
+    }
+    $contracts['M4-COM-02'] = [ordered]@{
+        pure_cellan           = @('PROTECTED_REFUSE_PASS')
+        office_com            = @('OFFICE_COM_ASSISTED_PASS')
+        wps12                 = @('PASS')
+        excel16               = @('SKIP', 'PASS')
+        external_resave_cycle = @('NA')
+    }
+    return $contracts
+}
+
 function Get-ExpectedLiveScenarioIds {
-    return @(
-        'M4-01', 'M4-02', 'M4-03', 'M4-04', 'M4-05', 'M4-06', 'M4-07', 'M4-08',
-        'M4-09a', 'M4-09b', 'M4-10', 'M4-11', 'M4-12',
-        'M4-COM-01', 'M4-COM-02'
-    )
+    $contracts = Get-LiveLedgerContracts
+    $ids = @()
+    foreach ($k in $contracts.Keys) {
+        $ids += [string]$k
+    }
+    return $ids
 }
 
 function Test-ExpectedLedgerIds([object[]]$Rows, [string[]]$ExpectedIds) {
@@ -263,6 +376,100 @@ function Test-ExpectedLedgerIds([object[]]$Rows, [string[]]$ExpectedIds) {
         expected_count = $ExpectedIds.Count
         actual_count   = $Rows.Count
         missing        = @($missing)
+    }
+}
+
+function Test-LiveLedgerContracts([object[]]$Rows) {
+    $Rows = @($Rows)
+    $contracts = Get-LiveLedgerContracts
+    $statusFields = @('pure_cellan', 'office_com', 'wps12', 'excel16', 'external_resave_cycle')
+
+    $seenRows = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $violatedSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $missingIds = @()
+    $unknownIds = @()
+    $duplicateIds = @()
+    $violations = @()
+
+    for ($i = 0; $i -lt $Rows.Count; $i++) {
+        $r = $Rows[$i]
+        $id = Get-RowValue $r 'id' ''
+        if ([string]::IsNullOrWhiteSpace($id)) {
+            $violations += ("row[{0}]: missing or empty id" -f $i)
+            continue
+        }
+
+        if (-not $contracts.Contains($id)) {
+            $unknownIds += $id
+            [void]$violatedSet.Add($id)
+            $violations += ("{0}: unknown scenario id (not in expected 15-scenario M4 contract)" -f $id)
+            continue
+        }
+
+        if ($seenRows.Contains($id)) {
+            $prev = $seenRows[$id]
+            $conflicts = @()
+            foreach ($field in $statusFields) {
+                $vPrev = Get-RowValue $prev $field ''
+                $vCur = Get-RowValue $r $field ''
+                if ($vPrev -cne $vCur) {
+                    $dPrev = if ([string]::IsNullOrEmpty($vPrev)) { '<empty>' } else { $vPrev }
+                    $dCur = if ([string]::IsNullOrEmpty($vCur)) { '<empty>' } else { $vCur }
+                    $conflicts += ("{0}: '{1}' vs '{2}'" -f $field, $dPrev, $dCur)
+                }
+            }
+            if ($duplicateIds -notcontains $id) { $duplicateIds += $id }
+            [void]$violatedSet.Add($id)
+            if ($conflicts.Count -gt 0) {
+                $violations += ("{0}: duplicate conflicting row ({1})" -f $id, ($conflicts -join '; '))
+            } else {
+                $violations += ("{0}: duplicate scenario row" -f $id)
+            }
+            continue
+        }
+
+        $seenRows[$id] = $r
+        $rule = $contracts[$id]
+        $rowProblems = @()
+        foreach ($field in $statusFields) {
+            $actual = Get-RowValue $r $field ''
+            $allowed = @($rule[$field])
+            if ([string]::IsNullOrEmpty($actual)) {
+                $rowProblems += ("{0}='<empty>' (allowed: {1})" -f $field, ($allowed -join '|'))
+            } elseif ($actual.StartsWith('CONFLICT(', [System.StringComparison]::Ordinal)) {
+                $rowProblems += ("{0}='{1}' [duplicate conflict] (allowed: {2})" -f $field, $actual, ($allowed -join '|'))
+            } elseif ($allowed -cnotcontains $actual) {
+                $rowProblems += ("{0}='{1}' (allowed: {2})" -f $field, $actual, ($allowed -join '|'))
+            }
+        }
+        if ($rowProblems.Count -gt 0) {
+            [void]$violatedSet.Add($id)
+            $violations += ("{0}: {1}" -f $id, ($rowProblems -join '; '))
+        }
+    }
+
+    foreach ($exp in $contracts.Keys) {
+        if (-not $seenRows.Contains($exp)) {
+            $missingIds += [string]$exp
+            [void]$violatedSet.Add([string]$exp)
+            $violations += ("{0}: missing required scenario row" -f $exp)
+        }
+    }
+
+    $violatedIds = @()
+    foreach ($vid in $violatedSet) {
+        $violatedIds += [string]$vid
+    }
+
+    return [pscustomobject]@{
+        ok             = ($violations.Count -eq 0)
+        expected_count = $contracts.Count
+        actual_count   = $Rows.Count
+        violated_ids   = @($violatedIds)
+        missing_ids    = @($missingIds)
+        unknown_ids    = @($unknownIds)
+        duplicate_ids  = @($duplicateIds)
+        violations     = @($violations)
     }
 }
 
@@ -317,22 +524,25 @@ function Compute-LiveSummary([object[]]$Rows) {
     $xlFail = 0
 
     foreach ($r in $Rows) {
-        $isFail = ($r.pure_cellan -eq 'FAIL') -or ($r.office_com -eq 'FAIL') -or `
-                  ($r.wps12 -eq 'FAIL') -or ($r.excel16 -eq 'FAIL') -or `
-                  ($r.external_resave_cycle -eq 'FAIL')
+        $isFail = ($r.pure_cellan -ceq 'FAIL') -or ($r.office_com -ceq 'FAIL') -or `
+                  ($r.wps12 -ceq 'FAIL') -or ($r.excel16 -ceq 'FAIL') -or `
+                  ($r.external_resave_cycle -ceq 'FAIL') -or `
+                  ($r.pure_cellan -like 'CONFLICT(*') -or ($r.office_com -like 'CONFLICT(*') -or `
+                  ($r.wps12 -like 'CONFLICT(*') -or ($r.excel16 -like 'CONFLICT(*') -or `
+                  ($r.external_resave_cycle -like 'CONFLICT(*')
         if ($isFail) { $failRows += 1 }
-        if ($r.pure_cellan -eq 'PURE_CELLAN_PASS') { $purePass += 1 }
-        if ($r.office_com -eq 'OFFICE_COM_ASSISTED_PASS') { $comPass += 1 }
-        if ($r.pure_cellan -eq 'PROTECTED_REFUSE_PASS' -or $r.office_com -eq 'PROTECTED_REFUSE_PASS') { $refusePass += 1 }
+        if ($r.pure_cellan -ceq 'PURE_CELLAN_PASS') { $purePass += 1 }
+        if ($r.office_com -ceq 'OFFICE_COM_ASSISTED_PASS') { $comPass += 1 }
+        if ($r.pure_cellan -ceq 'PROTECTED_REFUSE_PASS' -or $r.office_com -ceq 'PROTECTED_REFUSE_PASS') { $refusePass += 1 }
 
-        switch ($r.wps12) {
+        switch -CaseSensitive ($r.wps12) {
             'PASS'       { $wpsPass += 1 }
             'LIMITATION' { $wpsLim += 1 }
             'SKIP'       { $wpsSkip += 1 }
             'NA'         { $wpsNa += 1 }
             'FAIL'       { $wpsFail += 1 }
         }
-        switch ($r.excel16) {
+        switch -CaseSensitive ($r.excel16) {
             'PASS'       { $xlPass += 1 }
             'LIMITATION' { $xlLim += 1 }
             'SKIP'       { $xlSkip += 1 }
@@ -378,12 +588,14 @@ function Build-MarkdownReport {
         [object[]]$LiveRows,
         [object]$LiveSummary,
         [string[]]$MissingExpectedIds = @(),
+        [string[]]$ContractViolations = @(),
         [bool]$OverallPass
     )
 
     $LiveRows = @($LiveRows)
     $SuiteResults = @($SuiteResults)
     $MissingExpectedIds = @($MissingExpectedIds)
+    $ContractViolations = @($ContractViolations)
     $treeBadge = if ($GitDirty) { "DIRTY ($GitDirtyCount paths)" } else { 'clean' }
     $sb = [System.Text.StringBuilder]::new()
     [void]$sb.AppendLine('# CELLAN BIFF8 (.xls) M4 发布门禁报告')
@@ -397,6 +609,12 @@ function Build-MarkdownReport {
     }
     if ($MissingExpectedIds.Count -gt 0) {
         [void]$sb.AppendLine("- **缺失预期场景 ID**: ``$($MissingExpectedIds -join ', ')``")
+    }
+    if ($ContractViolations.Count -gt 0) {
+        [void]$sb.AppendLine("- **台账契约违例（$($ContractViolations.Count) 项）**:")
+        foreach ($v in $ContractViolations) {
+            [void]$sb.AppendLine("  - ``$(Escape-MdCell $v)``")
+        }
     }
     [void]$sb.AppendLine('')
 
@@ -444,6 +662,10 @@ function Build-MarkdownReport {
     return $sb.ToString()
 }
 
+if ($MyInvocation.InvocationName -eq '.') {
+    return
+}
+
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $savedTarget = $env:CARGO_TARGET_DIR
 $savedTemp = $env:TEMP
@@ -483,6 +705,7 @@ try {
     $gitDirtyCount = [int]$gitState.dirty_count
     $gitDirtyEntries = @($gitState.dirty_entries)
     $missingExpectedIds = @()
+    $contractViolations = @()
     $timestampUtc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
 
     Write-Host "============================================================" -ForegroundColor White
@@ -681,6 +904,16 @@ try {
                     $missingExpectedIds.Count, $idCheck.expected_count, ($missingExpectedIds -join ', ')) -ForegroundColor Red
                 $overallPass = $false
             }
+            $contractCheck = Test-LiveLedgerContracts -Rows $liveRows
+            $contractViolations = @($contractCheck.violations)
+            if (-not $contractCheck.ok) {
+                Write-Host ("ERROR: 实机台账违反逐场景契约（{0} 项违例，涉及 {1} 个场景）：" -f `
+                    $contractViolations.Count, $contractCheck.violated_ids.Count) -ForegroundColor Red
+                foreach ($v in $contractViolations) {
+                    Write-Host ("  - {0}" -f $v) -ForegroundColor Red
+                }
+                $overallPass = $false
+            }
 
             Write-Host ''
             Write-Host '================ M4 Live Host Ledger Summary ================' -ForegroundColor White
@@ -691,6 +924,8 @@ try {
             Write-Host ("Expected Scenario IDs    : {0}/{1} present{2}" -f `
                 ($idCheck.expected_count - $missingExpectedIds.Count), $idCheck.expected_count, `
                 $(if ($missingExpectedIds.Count -gt 0) { " (MISSING: $($missingExpectedIds -join ', '))" } else { '' })) -ForegroundColor $(if ($missingExpectedIds.Count -gt 0) { 'Red' } else { 'Green' })
+            Write-Host ("Ledger Contracts         : {0}" -f `
+                $(if ($contractCheck.ok) { "PASS ($($contractCheck.expected_count)/$($contractCheck.expected_count))" } else { "FAIL ($($contractViolations.Count) violations across $($contractCheck.violated_ids.Count) IDs)" })) -ForegroundColor $(if ($contractCheck.ok) { 'Green' } else { 'Red' })
             Write-Host ("WPS 12.0                 : PASS={0}, LIMITATION={1}, SKIP={2}, NA={3}, FAIL={4}" -f `
                 $liveSummary.wps12_pass, $liveSummary.wps12_limitation, $liveSummary.wps12_skip, $liveSummary.wps12_na, $liveSummary.wps12_fail)
             Write-Host ("Excel 16.0               : PASS={0}, LIMITATION={1}, SKIP={2}, NA={3}, FAIL={4}" -f `
@@ -712,6 +947,7 @@ try {
             mode                 = $(if ($Mode -eq 'Full') { 'full_merged' } else { 'offline' })
             overall_status       = $(if ($overallPass) { 'PASS' } else { 'FAIL' })
             missing_expected_ids = @($missingExpectedIds)
+            contract_violations  = @($contractViolations)
             offline_summary      = $offlineSummary
             live_summary         = $liveSummary
             suites               = @($suiteResults)
@@ -735,6 +971,7 @@ try {
             -LiveRows $liveRows `
             -LiveSummary $liveSummary `
             -MissingExpectedIds $missingExpectedIds `
+            -ContractViolations $contractViolations `
             -OverallPass $overallPass
         Write-Utf8NoBom -Path $ReportMdOut -Text $mdText
         Write-Host "已写入 Markdown 报告：$ReportMdOut" -ForegroundColor Cyan

@@ -527,12 +527,30 @@ try {
                     try { if ($null -ne $dvType) { $dvOp = [int]$rg.Validation.Operator } } catch {}
                     $dispText = ""
                     try { $dispText = [string]$rg.Text } catch {}
+                    $fontBold = $null; $fontUnderline = $null; $fontUnderlineActive = $null
+                    try {
+                        $fb = $rg.Font.Bold
+                        if ($null -ne $fb -and -not ($fb -is [System.DBNull])) {
+                            $fontBold = [bool]$fb
+                        }
+                    } catch {}
+                    try {
+                        $fu = $rg.Font.Underline
+                        if ($null -ne $fu -and -not ($fu -is [System.DBNull])) {
+                            $u = [int]$fu
+                            $fontUnderline = $u
+                            $fontUnderlineActive = ($u -ne -4142 -and $u -ne 0)
+                        }
+                    } catch {}
                     $probes[[string]$addr] = [ordered]@{
                         value = $rg.Value2
                         text = $dispText
                         formula = [string]$rg.Formula
                         numberFormat = [string]$rg.NumberFormat
                         locked = [bool]$rg.Locked
+                        fontBold = $fontBold
+                        fontUnderline = $fontUnderline
+                        fontUnderlineActive = $fontUnderlineActive
                         dvType = $dvType
                         dvFormula1 = $dvF1
                         dvFormula2 = $dvF2
