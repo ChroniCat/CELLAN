@@ -4884,12 +4884,43 @@ impl UndoStack {
             }
             TxDelta::Chart(edit) => 512 + edit.charts_after.len() * 256,
             TxDelta::Pivot(edit) => {
-                512 + edit.deltas.len() * std::mem::size_of::<CellDelta>()
-                    + edit.relocation.as_ref().map_or(0, |m| m.references.bytes() + m.annotations.payload_bytes())
-                    + edit.col_widths.len() * 16
-                    + edit.linked_charts.iter().flat_map(|c| c.before.1.iter().chain(&c.after.1))
-                        .map(|s| 256 + 8*(s.vals.len()+s.xv.len()+s.sizes.len())
-                            + s.cats.iter().map(|v| 24 + v.len()).sum::<usize>()).sum::<usize>()
+                512
+                    + edit.deltas.capacity() * std::mem::size_of::<CellDelta>()
+                    + edit
+                        .deltas
+                        .iter()
+                        .map(|d| cell_heap_bytes(&d.before) + cell_heap_bytes(&d.after))
+                        .sum::<usize>()
+                    + edit
+                        .pivots_before
+                        .iter()
+                        .chain(&edit.pivots_after)
+                        .map(crate::pivot_engine::PivotTableModel::heap_bytes)
+                        .sum::<usize>()
+                    + edit
+                        .inserted_sheets
+                        .iter()
+                        .map(|(_, s)| s.allocated_bytes() + 1024)
+                        .sum::<usize>()
+                    + edit
+                        .removed_before
+                        .iter()
+                        .chain(&edit.removed_after)
+                        .map(|s| std::mem::size_of::<String>() + s.capacity())
+                        .sum::<usize>()
+                    + edit.relocation.as_ref().map_or(0, |m| {
+                        m.references.bytes() + m.annotations.payload_bytes()
+                    })
+                    + edit.col_widths.capacity() * std::mem::size_of::<(u32, Option<f32>, Option<f32>)>()
+                    + edit
+                        .linked_charts
+                        .iter()
+                        .flat_map(|c| c.before.1.iter().chain(&c.after.1))
+                        .map(|s| {
+                            256 + 8 * (s.vals.len() + s.xv.len() + s.sizes.len())
+                                + s.cats.iter().map(|v| 24 + v.len()).sum::<usize>()
+                        })
+                        .sum::<usize>()
             }
             TxDelta::DefinedNames { before, after } => before
                 .iter()
@@ -7322,5 +7353,85 @@ mod array_edit_tests {
         assert!(u3.style_only);
         let r3 = undo.redo(&mut wb.sheets, |_, _, _, _| true).unwrap();
         assert!(r3.style_only);
+    }
+
+    #[test]
+    fn tx_delta_pivot_counts_cell_text_and_model_heap_bytes_and_evicts_over_budget() {
+        use std::sync::Arc;
+        let mut undo = UndoStack::new();
+        let big_text: Arc<str> = Arc::from("x".repeat(64 * 1024));
+        let mut deltas = Vec::with_capacity(16);
+        for r in 0..16u32 {
+            deltas.push(CellDelta {
+                dynamic: None,
+                sheet: 0,
+                row: r,
+                col: 0,
+                before: Cell {
+                    value: Value::Text(Arc::clone(&big_text).into()),
+                    formula: None,
+                },
+                after: Cell {
+                    value: Value::Text(Arc::clone(&big_text).into()),
+                    formula: None,
+                },
+                before_style: 0,
+                after_style: 0,
+            });
+        }
+        let spec = crate::pivot_multi::PivotSpec2 {
+            source: (0, 0, 10, 2),
+            rows: Vec::new(),
+            cols: Vec::new(),
+            values: Vec::new(),
+            filters: Vec::new(),
+            layout: crate::pivot_multi::PivotLayout::default(),
+        };
+        let mut pivot = crate::pivot_engine::PivotTableModel::new(
+            "Pivot1".into(),
+            "Data".into(),
+            None,
+            0,
+            (0, 0),
+            spec,
+        );
+        pivot.last_meta.written_style_ids = vec![1u16; 1024 * 1024]; // 2 MiB
+        let edit = PivotUndoEdit {
+            relocation: None,
+            target_sheet: 0,
+            inserted_sheets: Vec::new(),
+            deltas,
+            col_widths: Vec::new(),
+            linked_charts: Vec::new(),
+            pivots_before: vec![pivot.clone()],
+            pivots_after: vec![pivot],
+            removed_before: Vec::new(),
+            removed_after: Vec::new(),
+        };
+        let bytes = undo.tx_delta_bytes(&crate::tx::TxDelta::Pivot(Box::new(edit.clone())));
+        // 16 deltas * 2 * 64 KiB (~2 MiB) + 2 pivots * ~2 MiB (~4 MiB) >= 6 MiB
+        assert!(
+            bytes >= 6 * 1024 * 1024,
+            "Pivot undo bytes must include cell text heap and PivotTableModel heap, got {bytes}"
+        );
+
+        // Push enough heavy Pivot edits to exceed HISTORY_PAYLOAD_BUDGET (256 MiB)
+        // well before hitting UndoStack's entry limit (200).
+        for _ in 0..60 {
+            undo.push_tx_delta(
+                "刷新透视表".into(),
+                (0, 0, 0),
+                crate::tx::TxDelta::Pivot(Box::new(edit.clone())),
+            );
+        }
+        assert!(
+            undo.done.len() < 60,
+            "Pivot undo history should be trimmed by HISTORY_PAYLOAD_BUDGET, got {} entries",
+            undo.done.len()
+        );
+        assert!(
+            !undo.done.is_empty(),
+            "at least the latest pivot undo entry must be retained"
+        );
     }
 }

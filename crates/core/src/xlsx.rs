@@ -2013,6 +2013,17 @@ impl Drop for RestoreFile {
     }
 }
 
+/// Previous `SourceCells` baselines displaced by adopting a newer `SaveReceipt`.
+/// Callers may move this onto a background disposal worker to avoid dropping
+/// large `Store` / `StyleMap` snapshots synchronously on the UI thread.
+pub struct RetiredSaveBaselines(Vec<SourceCells>);
+
+impl RetiredSaveBaselines {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 impl SaveReceipt {
     pub(crate) fn set_source_encryption(&mut self, settings: Option<crate::crypto::EncryptionSettings>) {
         self.source_encryption = settings;
@@ -2131,6 +2142,17 @@ impl SaveReceipt {
     /// Adopt a completed save as the document's new source file. Exports and
     /// stale in-flight snapshots must not retire the live document's journals.
     pub fn adopt_document(&self, wb: &mut Workbook, target: &Path, calculation_matches: bool) {
+        let _ = self.adopt_document_disposing_old(wb, target, calculation_matches);
+    }
+
+    /// Adopt a completed save while returning any replaced `SourceCells` baselines
+    /// so the UI thread can hand them to an off-thread disposal worker.
+    pub fn adopt_document_disposing_old(
+        &self,
+        wb: &mut Workbook,
+        target: &Path,
+        calculation_matches: bool,
+    ) -> RetiredSaveBaselines {
         self.apply_to(wb);
         wb.path = Some(target.to_owned());
         wb.base_package = None;
@@ -2152,10 +2174,13 @@ impl SaveReceipt {
                 committed.bind_workbook_sheets(wb);
             }
         }
+        let mut retired = Vec::new();
         for sheet in &mut wb.sheets {
             let Some(saved) = self.sheets.get(&sheet.identity) else { continue };
             sheet.saved_cells = Some(saved.cells.clone());
-            sheet.source_cells.clone_from(&saved.source_cells);
+            if let Some(old_source) = std::mem::replace(&mut sheet.source_cells, saved.source_cells.clone()) {
+                retired.push(old_source);
+            }
             sheet.source_needs_dom_repair = saved.source_needs_dom_repair;
             if sheet.cell_version() != &saved.cells {
                 continue;
@@ -2189,6 +2214,7 @@ impl SaveReceipt {
             sheet.filter_dirty = false;
             sheet.page_dirty = false;
         }
+        RetiredSaveBaselines(retired)
     }
 }
 

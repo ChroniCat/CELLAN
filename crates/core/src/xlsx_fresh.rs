@@ -2022,6 +2022,69 @@ pub(super) fn write_parallel_deflate_entry<W: Write + std::io::Seek>(
     Ok(Some(xml_ok.load(std::sync::atomic::Ordering::Relaxed).then_some((entry.crc, entry.bytes))))
 }
 
+/// Deflate an in-memory XML payload in parallel chunks using the persistent core worker pool
+/// (avoiding ephemeral OS threads per save for large `sharedStrings.xml` parts).
+fn write_parallel_deflate_slice<W: Write + std::io::Seek>(
+    out: &mut ZipWriter<W>,
+    part: &str,
+    level: u32,
+    expected_root: Option<&str>,
+    data: &[u8],
+) -> Result<Option<(u32, u64)>> {
+    const CHUNK_BYTES: usize = 2 * 1024 * 1024;
+    if data.len() < CHUNK_BYTES {
+        let mut crc = flate2::Crc::new();
+        crc.update(data);
+        let sig = (crc.sum(), data.len() as u64);
+        out.start_file(
+            part,
+            SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .compression_level(Some(i64::from(level))),
+        )?;
+        out.write_all(data)?;
+        let mut check = XmlCheckState::new_document();
+        check.feed(data);
+        return Ok(check.finish_document(expected_root).then_some(sig));
+    }
+    let chunks: Vec<&[u8]> = data.chunks(CHUNK_BYTES).collect();
+    let num_chunks = chunks.len();
+    let workers = crate::formula::pool::max_workers().min(8).min(num_chunks);
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<Result<(Vec<u8>, u32, u64)>>>> = (0..num_chunks)
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+    crate::formula::pool::run_parallel(workers, |_| loop {
+        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let Some(&chunk) = chunks.get(idx) else {
+            break;
+        };
+        let is_last = idx + 1 == num_chunks;
+        let res = deflate_raw_chunk(chunk, level, is_last)
+            .map(|(comp, crc)| (comp, crc, chunk.len() as u64));
+        *slots[idx].lock().unwrap() = Some(res);
+    });
+    let mut total_crc = 0u32;
+    let mut total_len = 0u64;
+    let mut comp_slices = Vec::with_capacity(num_chunks);
+    for slot in slots {
+        let (comp, crc, raw_len) = slot.into_inner().unwrap().unwrap()?;
+        total_crc = if total_len == 0 {
+            crc
+        } else {
+            crc32_combine(total_crc, crc, raw_len)
+        };
+        total_len += raw_len;
+        comp_slices.push(comp);
+    }
+    let mini = build_single_entry_zip(part, total_crc, total_len, &comp_slices)?;
+    let mut mini_zip = ZipArchive::new(std::io::Cursor::new(mini))?;
+    out.raw_copy_file(mini_zip.by_index_raw(0)?)?;
+    let mut check = XmlCheckState::new_document();
+    check.feed(data);
+    Ok(check.finish_document(expected_root).then_some((total_crc, total_len)))
+}
+
 #[inline]
 fn push_u32(out: &mut Vec<u8>, mut v: u32) {
     let mut tmp = [0u8; 10];
@@ -2345,16 +2408,10 @@ impl<'a> FreshSst<'a> {
                 let next_idx = std::sync::atomic::AtomicUsize::new(0);
                 let slots: Vec<std::sync::Mutex<Option<(bool, FxHashMap<(usize, usize), (u32, &'a str)>, Vec<(usize, usize)>)>>> =
                     (0..ordered_sheets.len()).map(|_| std::sync::Mutex::new(None)).collect();
-                std::thread::scope(|s| {
-                    for _ in 0..workers {
-                        let next_idx = &next_idx;
-                        let slots = &slots;
-                        s.spawn(move || loop {
-                            let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(&(_, sheet)) = ordered_sheets.get(i) else { break };
-                            *slots[i].lock().unwrap() = Some(Self::scan_sheet_ptrs(sheet));
-                        });
-                    }
+                crate::formula::pool::run_parallel(workers, |_| loop {
+                    let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&(_, sheet)) = ordered_sheets.get(i) else { break };
+                    *slots[i].lock().unwrap() = Some(Self::scan_sheet_ptrs(sheet));
                 });
                 slots.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
             } else {
@@ -5392,36 +5449,36 @@ pub(super) fn write_sheet_parallel_zip_bands_with_orig_xf(
     let num_bands = bands.len();
     let results: std::sync::Mutex<Vec<Result<(usize, Vec<u8>, u32, u64, bool)>>> =
         std::sync::Mutex::new(Vec::with_capacity(num_bands));
+    let next_band = std::sync::atomic::AtomicUsize::new(0);
 
-    std::thread::scope(|scope| {
-        for (idx, &(r1, r2)) in bands.iter().enumerate() {
-            let res_ref = &results;
-            scope.spawn(move || {
-                let one = (|| -> Result<(usize, Vec<u8>, u32, u64, bool)> {
-                    let is_first = idx == 0;
-                    let is_last = idx + 1 == num_bands;
-                    let mut band = DeflatedSheetBand::new();
-                    if is_first {
-                        band.append(header_ref.as_bytes())?;
-                        band.append(sd_open_ref)?;
-                    }
-                    let mut buf = Vec::with_capacity(256 * 1024);
-                    write_band_rows_streaming(
-                        &mut buf, Some(&mut band), sheet, arrays_ref, sst, direct_xf, orig_xf,
-                        row_xfs_ref, row_levels_ref, r1, r2, shared_ref, formula_names,
-                        prefix, cm_index,
-                    )?;
-                    band.write_all(&buf)?;
-                    if is_last {
-                        band.append(sd_close_ref)?;
-                        band.append(footer.as_bytes())?;
-                    }
-                    let (comp, crc, raw_len, frag_ok) = band.finish(is_last)?;
-                    Ok((idx, comp, crc, raw_len, frag_ok))
-                })();
-                res_ref.lock().unwrap().push(one);
-            });
-        }
+    crate::formula::pool::run_parallel(num_bands, |_| loop {
+        let idx = next_band.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let Some(&(r1, r2)) = bands.get(idx) else {
+            break;
+        };
+        let one = (|| -> Result<(usize, Vec<u8>, u32, u64, bool)> {
+            let is_first = idx == 0;
+            let is_last = idx + 1 == num_bands;
+            let mut band = DeflatedSheetBand::new();
+            if is_first {
+                band.append(header_ref.as_bytes())?;
+                band.append(sd_open_ref)?;
+            }
+            let mut buf = Vec::with_capacity(256 * 1024);
+            write_band_rows_streaming(
+                &mut buf, Some(&mut band), sheet, arrays_ref, sst, direct_xf, orig_xf,
+                row_xfs_ref, row_levels_ref, r1, r2, shared_ref, formula_names,
+                prefix, cm_index,
+            )?;
+            band.write_all(&buf)?;
+            if is_last {
+                band.append(sd_close_ref)?;
+                band.append(footer.as_bytes())?;
+            }
+            let (comp, crc, raw_len, frag_ok) = band.finish(is_last)?;
+            Ok((idx, comp, crc, raw_len, frag_ok))
+        })();
+        results.lock().unwrap().push(one);
     });
 
     let mut ordered = Vec::with_capacity(num_bands);
@@ -5602,30 +5659,23 @@ pub(super) fn write_direct(path: &Path, wb: &Workbook) -> Result<FreshResult> {
         let results: std::sync::Mutex<
             Vec<Result<(usize, Option<(Vec<u8>, Option<(u32, u64)>)>)>>,
         > = std::sync::Mutex::new(Vec::with_capacity(large_jobs.len()));
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                let jobs_ref = &large_jobs;
-                let next_ref = &next_job;
-                let res_ref = &results;
-                scope.spawn(move || loop {
-                    let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some((part, shell, sheet, _)) = jobs_ref.get(idx) else {
-                        break;
-                    };
-                    let sheet_sst = sst_ref.map(|s| s.map_for(sheet));
-                    let one = write_sheet_parallel_zip_bands(
-                        part,
-                        shell,
-                        sheet,
-                        sheet_sst,
-                        direct_xf,
-                        formula_names_ref,
-                        inner_bands,
-                    )
-                    .map(|opt| (idx, opt));
-                    res_ref.lock().unwrap().push(one);
-                });
-            }
+        crate::formula::pool::run_parallel(workers, |_| loop {
+            let idx = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some((part, shell, sheet, _)) = large_jobs.get(idx) else {
+                break;
+            };
+            let sheet_sst = sst_ref.map(|s| s.map_for(sheet));
+            let one = write_sheet_parallel_zip_bands(
+                part,
+                shell,
+                sheet,
+                sheet_sst,
+                direct_xf,
+                formula_names_ref,
+                inner_bands,
+            )
+            .map(|opt| (idx, opt));
+            results.lock().unwrap().push(one);
         });
         for item in results.into_inner().unwrap() {
             let (idx, opt) = item?;
@@ -5664,41 +5714,34 @@ pub(super) fn write_direct(path: &Path, wb: &Workbook) -> Result<FreshResult> {
         let results: std::sync::Mutex<
             Vec<Result<(String, tempfile::TempPath, Option<(u32, u64)>)>>,
         > = std::sync::Mutex::new(Vec::with_capacity(small_jobs.len()));
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                let jobs_ref = &small_jobs;
-                let next_ref = &next_job;
-                let res_ref = &results;
-                scope.spawn(move || loop {
-                    let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some((part, shell, sheet)) = jobs_ref.get(idx) else {
-                        break;
-                    };
-                    let one = (|| -> Result<(String, tempfile::TempPath, Option<(u32, u64)>)> {
-                        let (f, tp) = tempfile::NamedTempFile::new_in(dir)?.into_parts();
-                        let mut zw = ZipWriter::new(BufWriter::with_capacity(128 * 1024, f));
-                        zw.start_file(
-                            part.as_str(),
-                            SimpleFileOptions::default()
-                                .compression_method(CompressionMethod::Deflated)
-                                .compression_level(Some(2)),
-                        )?;
-                        let mut vw = VerifiedXmlWriter::new(&mut zw);
-                        write_sheet(
-                            &mut vw,
-                            shell,
-                            sheet,
-                            sst_ref.map(|s| s.map_for(sheet)),
-                            Some(direct_xf),
-                            formula_names_ref,
-                        )?;
-                        let sig = vw.finish(Some("worksheet"))?;
-                        zw.finish()?.flush()?;
-                        Ok((part.clone(), tp, sig))
-                    })();
-                    res_ref.lock().unwrap().push(one);
-                });
-            }
+        crate::formula::pool::run_parallel(workers, |_| loop {
+            let idx = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some((part, shell, sheet)) = small_jobs.get(idx) else {
+                break;
+            };
+            let one = (|| -> Result<(String, tempfile::TempPath, Option<(u32, u64)>)> {
+                let (f, tp) = tempfile::NamedTempFile::new_in(dir)?.into_parts();
+                let mut zw = ZipWriter::new(BufWriter::with_capacity(128 * 1024, f));
+                zw.start_file(
+                    part.as_str(),
+                    SimpleFileOptions::default()
+                        .compression_method(CompressionMethod::Deflated)
+                        .compression_level(Some(2)),
+                )?;
+                let mut vw = VerifiedXmlWriter::new(&mut zw);
+                write_sheet(
+                    &mut vw,
+                    shell,
+                    sheet,
+                    sst_ref.map(|s| s.map_for(sheet)),
+                    Some(direct_xf),
+                    formula_names_ref,
+                )?;
+                let sig = vw.finish(Some("worksheet"))?;
+                zw.finish()?.flush()?;
+                Ok((part.clone(), tp, sig))
+            })();
+            results.lock().unwrap().push(one);
         });
         for item in results.into_inner().unwrap() {
             let (part, tp, sig) = item?;
@@ -5726,10 +5769,7 @@ pub(super) fn write_direct(path: &Path, wb: &Workbook) -> Result<FreshResult> {
     out.write_all(&fresh_styles.xml)?;
     if let Some(sst) = &fresh_sst {
         if sst.xml.len() >= 2 * 1024 * 1024 {
-            let _ = write_parallel_deflate_entry(&mut out, SST_PART, 2, Some("sst"), |w| {
-                w.write_all(&sst.xml)?;
-                Ok(true)
-            })?;
+            let _ = write_parallel_deflate_slice(&mut out, SST_PART, 2, Some("sst"), &sst.xml)?;
         } else {
             out.start_file(SST_PART, meta_opts)?;
             out.write_all(&sst.xml)?;
@@ -5849,29 +5889,22 @@ pub(super) fn write(
                 let results: std::sync::Mutex<
                     Vec<Result<(usize, Option<(Vec<u8>, Option<(u32, u64)>)>)>>,
                 > = std::sync::Mutex::new(Vec::with_capacity(large_jobs.len()));
-                std::thread::scope(|scope| {
-                    for _ in 0..workers {
-                        let jobs_ref = &large_jobs;
-                        let next_ref = &next_job;
-                        let res_ref = &results;
-                        scope.spawn(move || loop {
-                            let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some((part, shell, sheet, _)) = jobs_ref.get(idx) else {
-                                break;
-                            };
-                            let one = write_sheet_parallel_zip_bands(
-                                part,
-                                shell,
-                                sheet,
-                                sst_ref.map(|s| s.map_for(sheet)),
-                                dxf,
-                                formula_names_ref,
-                                inner_bands,
-                            )
-                            .map(|opt| (idx, opt));
-                            res_ref.lock().unwrap().push(one);
-                        });
-                    }
+                crate::formula::pool::run_parallel(workers, |_| loop {
+                    let idx = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((part, shell, sheet, _)) = large_jobs.get(idx) else {
+                        break;
+                    };
+                    let one = write_sheet_parallel_zip_bands(
+                        part,
+                        shell,
+                        sheet,
+                        sst_ref.map(|s| s.map_for(sheet)),
+                        dxf,
+                        formula_names_ref,
+                        inner_bands,
+                    )
+                    .map(|opt| (idx, opt));
+                    results.lock().unwrap().push(one);
                 });
                 let mut outcomes = vec![None; large_jobs.len()];
                 for item in results.into_inner().unwrap() {
@@ -5921,69 +5954,62 @@ pub(super) fn write(
         let results: std::sync::Mutex<
             Vec<Result<(String, SmallOut, Option<(u32, u64)>)>>,
         > = std::sync::Mutex::new(Vec::with_capacity(small_jobs.len()));
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                let jobs_ref = &small_jobs;
-                let next_ref = &next_job;
-                let res_ref = &results;
-                scope.spawn(move || loop {
-                    let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some((part, shell, sheet)) = jobs_ref.get(idx) else {
-                        break;
+        crate::formula::pool::run_parallel(workers, |_| loop {
+            let idx = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some((part, shell, sheet)) = small_jobs.get(idx) else {
+                break;
+            };
+            let one = (|| -> Result<(String, SmallOut, Option<(u32, u64)>)> {
+                if sheet_estimated_work(sheet) < 131_072 {
+                    let mut cur = std::io::Cursor::new(Vec::with_capacity(
+                        (sheet.len().saturating_mul(24)).clamp(1024, 512 * 1024),
+                    ));
+                    let sig = {
+                        let mut zw = ZipWriter::new(&mut cur);
+                        zw.start_file(
+                            part.as_str(),
+                            SimpleFileOptions::default()
+                                .compression_method(CompressionMethod::Deflated)
+                                .compression_level(Some(2)),
+                        )?;
+                        let mut vw = VerifiedXmlWriter::new(&mut zw);
+                        write_sheet(
+                            &mut vw,
+                            shell,
+                            sheet,
+                            sst_ref.map(|s| s.map_for(sheet)),
+                            direct_xf,
+                            formula_names_ref,
+                        )?;
+                        let sig = vw.finish(Some("worksheet"))?;
+                        zw.finish()?;
+                        sig
                     };
-                    let one = (|| -> Result<(String, SmallOut, Option<(u32, u64)>)> {
-                        if sheet_estimated_work(sheet) < 131_072 {
-                            let mut cur = std::io::Cursor::new(Vec::with_capacity(
-                                (sheet.len().saturating_mul(24)).clamp(1024, 512 * 1024),
-                            ));
-                            let sig = {
-                                let mut zw = ZipWriter::new(&mut cur);
-                                zw.start_file(
-                                    part.as_str(),
-                                    SimpleFileOptions::default()
-                                        .compression_method(CompressionMethod::Deflated)
-                                        .compression_level(Some(2)),
-                                )?;
-                                let mut vw = VerifiedXmlWriter::new(&mut zw);
-                                write_sheet(
-                                    &mut vw,
-                                    shell,
-                                    sheet,
-                                    sst_ref.map(|s| s.map_for(sheet)),
-                                    direct_xf,
-                                    formula_names_ref,
-                                )?;
-                                let sig = vw.finish(Some("worksheet"))?;
-                                zw.finish()?;
-                                sig
-                            };
-                            Ok((part.clone(), SmallOut::Mem(cur.into_inner()), sig))
-                        } else {
-                            let (f, tp) = tempfile::NamedTempFile::new_in(dir)?.into_parts();
-                            let mut zw = ZipWriter::new(BufWriter::with_capacity(128 * 1024, f));
-                            zw.start_file(
-                                part.as_str(),
-                                SimpleFileOptions::default()
-                                    .compression_method(CompressionMethod::Deflated)
-                                    .compression_level(Some(2)),
-                            )?;
-                            let mut vw = VerifiedXmlWriter::new(&mut zw);
-                            write_sheet(
-                                &mut vw,
-                                shell,
-                                sheet,
-                                sst_ref.map(|s| s.map_for(sheet)),
-                                direct_xf,
-                                formula_names_ref,
-                            )?;
-                            let sig = vw.finish(Some("worksheet"))?;
-                            zw.finish()?.flush()?;
-                            Ok((part.clone(), SmallOut::File(tp), sig))
-                        }
-                    })();
-                    res_ref.lock().unwrap().push(one);
-                });
-            }
+                    Ok((part.clone(), SmallOut::Mem(cur.into_inner()), sig))
+                } else {
+                    let (f, tp) = tempfile::NamedTempFile::new_in(dir)?.into_parts();
+                    let mut zw = ZipWriter::new(BufWriter::with_capacity(128 * 1024, f));
+                    zw.start_file(
+                        part.as_str(),
+                        SimpleFileOptions::default()
+                            .compression_method(CompressionMethod::Deflated)
+                            .compression_level(Some(2)),
+                    )?;
+                    let mut vw = VerifiedXmlWriter::new(&mut zw);
+                    write_sheet(
+                        &mut vw,
+                        shell,
+                        sheet,
+                        sst_ref.map(|s| s.map_for(sheet)),
+                        direct_xf,
+                        formula_names_ref,
+                    )?;
+                    let sig = vw.finish(Some("worksheet"))?;
+                    zw.finish()?.flush()?;
+                    Ok((part.clone(), SmallOut::File(tp), sig))
+                }
+            })();
+            results.lock().unwrap().push(one);
         });
         for item in results.into_inner().unwrap() {
             let (part, out_part, sig) = item?;
@@ -6052,10 +6078,7 @@ pub(super) fn write(
         } else if part == SST_PART && fresh_sst.as_ref().is_some_and(|s| s.modified) {
             let sst = fresh_sst.as_ref().unwrap();
             if sst.xml.len() >= 2 * 1024 * 1024 {
-                let _ = write_parallel_deflate_entry(&mut out, SST_PART, 2, Some("sst"), |w| {
-                    w.write_all(&sst.xml)?;
-                    Ok(true)
-                })?;
+                let _ = write_parallel_deflate_slice(&mut out, SST_PART, 2, Some("sst"), &sst.xml)?;
             } else {
                 out.start_file(
                     SST_PART,
@@ -7303,39 +7326,33 @@ pub(super) fn rebuild_from_base(
         > = (0..fallback_jobs.len())
             .map(|_| std::sync::Mutex::new(None))
             .collect();
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                let next_idx = &next_idx;
-                let out_slots = &out_slots;
-                scope.spawn(move || {
-                    let mut local_zip = match ZipArchive::new(std::io::Cursor::new(base_slice)) {
-                        Ok(z) => z,
-                        Err(e) => {
-                            let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if idx < out_slots.len() {
-                                *out_slots[idx].lock().unwrap() = Some(Err(anyhow::Error::from(e)));
-                            }
-                            return;
-                        }
-                    };
-                    loop {
-                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some((part, sheet)) = jobs_ref.get(idx) else {
-                            break;
-                        };
-                        let one = (|| -> Result<(String, u64, RebuiltZip, Option<(u32, u64)>, bool, bool)> {
-                            let mut entry = local_zip
-                                .by_name(part)
-                                .with_context(|| format!("读取基准工作表失败: {part}"))?;
-                            let mut raw = Vec::with_capacity(entry.size().min(16 * 1024 * 1024) as usize);
-                            entry.read_to_end(&mut raw)?;
-                            let base_xml = super::patch_xml_text(&raw, part)?;
-                            let (rz, sig, hl, hf) = build_ref(part, sheet, &base_xml)?;
-                            Ok((part.clone(), sheet.identity, rz, sig, hl, hf))
-                        })();
-                        *out_slots[idx].lock().unwrap() = Some(one);
+        crate::formula::pool::run_parallel(workers, |_| {
+            let mut local_zip = match ZipArchive::new(std::io::Cursor::new(base_slice)) {
+                Ok(z) => z,
+                Err(e) => {
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx < out_slots.len() {
+                        *out_slots[idx].lock().unwrap() = Some(Err(anyhow::Error::from(e)));
                     }
-                });
+                    return;
+                }
+            };
+            loop {
+                let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((part, sheet)) = jobs_ref.get(idx) else {
+                    break;
+                };
+                let one = (|| -> Result<(String, u64, RebuiltZip, Option<(u32, u64)>, bool, bool)> {
+                    let mut entry = local_zip
+                        .by_name(part)
+                        .with_context(|| format!("读取基准工作表失败: {part}"))?;
+                    let mut raw = Vec::with_capacity(entry.size().min(16 * 1024 * 1024) as usize);
+                    entry.read_to_end(&mut raw)?;
+                    let base_xml = super::patch_xml_text(&raw, part)?;
+                    let (rz, sig, hl, hf) = build_ref(part, sheet, &base_xml)?;
+                    Ok((part.clone(), sheet.identity, rz, sig, hl, hf))
+                })();
+                *out_slots[idx].lock().unwrap() = Some(one);
             }
         });
         for slot in out_slots {
@@ -7427,10 +7444,7 @@ pub(super) fn rebuild_from_base(
         if part == SST_PART && fresh_sst.as_ref().is_some_and(|s| s.modified) {
             let sst = fresh_sst.as_ref().unwrap();
             if sst.xml.len() >= 2 * 1024 * 1024 {
-                let _ = write_parallel_deflate_entry(&mut out, SST_PART, 2, Some("sst"), |w| {
-                    w.write_all(&sst.xml)?;
-                    Ok(true)
-                })?;
+                let _ = write_parallel_deflate_slice(&mut out, SST_PART, 2, Some("sst"), &sst.xml)?;
             } else {
                 out.start_file(SST_PART, opts)?;
                 out.write_all(&sst.xml)?;

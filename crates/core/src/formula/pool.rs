@@ -8,8 +8,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 #[cfg(panic = "unwind")]
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-#[cfg(panic = "unwind")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 thread_local! {
@@ -28,7 +27,7 @@ struct JobState {
     helpers_finished: usize,
     closed: bool,
     #[cfg(panic = "unwind")]
-    panicked: AtomicBool,
+    panic_payload: Option<Box<dyn std::any::Any + Send>>,
 }
 
 struct JobEntry {
@@ -53,6 +52,47 @@ struct PoolShared {
 }
 
 static POOL_SHARED: OnceLock<Arc<PoolShared>> = OnceLock::new();
+static WORKER_IDLE_HOOK: OnceLock<fn()> = OnceLock::new();
+static COLLECT_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Register an optional allocator/heap cleanup callback executed once on a persistent
+/// pool worker after it finishes a burst and stays idle for 250ms, or when explicitly
+/// nudged after cross-thread drops.
+pub(crate) fn set_worker_idle_hook(hook: fn()) {
+    let _ = WORKER_IDLE_HOOK.set(hook);
+}
+
+#[inline]
+pub(crate) fn worker_idle_hook() -> Option<fn()> {
+    WORKER_IDLE_HOOK.get().copied()
+}
+
+#[inline]
+pub(crate) fn invoke_worker_idle_hook() {
+    if let Some(hook) = worker_idle_hook() {
+        hook();
+    }
+}
+
+#[inline]
+pub(crate) fn collect_epoch() -> u64 {
+    COLLECT_EPOCH.load(Ordering::Acquire)
+}
+
+/// Nudge idle persistent core pool workers (`formula` and `data`) that have executed
+/// work to invoke the registered heap cleanup hook once (e.g. `mi_collect(true)`) so
+/// cross-thread frees dropped on another worker/disposal thread are reclaimed promptly.
+pub(crate) fn request_worker_heap_collect() {
+    if WORKER_IDLE_HOOK.get().is_none() {
+        return;
+    }
+    COLLECT_EPOCH.fetch_add(1, Ordering::AcqRel);
+    if let Some(shared) = POOL_SHARED.get() {
+        let _q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        shared.wake_cv.notify_all();
+    }
+    crate::sort_filter::data_pool::wake_for_collect();
+}
 
 fn set_worker_below_normal_priority() {
     #[cfg(windows)]
@@ -93,6 +133,9 @@ fn shared_pool() -> &'static Arc<PoolShared> {
 fn worker_loop(shared: Arc<PoolShared>) {
     set_worker_below_normal_priority();
     IN_POOL_WORKER.with(|flag| flag.set(true));
+    let mut ever_ran_work = false;
+    let mut ran_work = false;
+    let mut seen_epoch = collect_epoch();
     loop {
         let claimed: (Arc<JobEntry>, *const (), fn(*const (), usize), usize) = {
             let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -110,9 +153,45 @@ fn worker_loop(shared: Arc<PoolShared>) {
                 if let Some(item) = found {
                     break item;
                 }
-                q = shared.wake_cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                let cur_epoch = collect_epoch();
+                if ever_ran_work && seen_epoch != cur_epoch {
+                    if let Some(hook) = worker_idle_hook() {
+                        drop(q);
+                        hook();
+                        seen_epoch = cur_epoch;
+                        ran_work = false;
+                        q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
+                    seen_epoch = cur_epoch;
+                }
+                if ran_work && let Some(hook) = worker_idle_hook() {
+                    let (next_q, wait_res) = shared
+                        .wake_cv
+                        .wait_timeout(q, std::time::Duration::from_millis(250))
+                        .unwrap_or_else(|e| e.into_inner());
+                    q = next_q;
+                    if wait_res.timed_out() {
+                        let has_claimable = q.jobs.iter().any(|job_arc| {
+                            let job = job_arc.state.lock().unwrap_or_else(|e| e.into_inner());
+                            !job.closed && job.helpers_joined < job.max_helpers
+                        });
+                        if !has_claimable {
+                            let epoch_now = collect_epoch();
+                            drop(q);
+                            hook();
+                            seen_epoch = epoch_now;
+                            ran_work = false;
+                            q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        }
+                    }
+                } else {
+                    q = shared.wake_cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                }
             }
         };
+        ever_ran_work = true;
+        ran_work = true;
 
         let (job_arc, func_ptr, trampoline, tid) = claimed;
         #[cfg(panic = "unwind")]
@@ -124,8 +203,10 @@ fn worker_loop(shared: Arc<PoolShared>) {
 
         let mut job = job_arc.state.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(panic = "unwind")]
-        if res.is_err() {
-            job.panicked.store(true, Ordering::Release);
+        if let Err(payload) = res {
+            if job.panic_payload.is_none() {
+                job.panic_payload = Some(payload);
+            }
         }
         job.helpers_finished += 1;
         if job.closed && job.helpers_finished == job.helpers_joined {
@@ -171,7 +252,7 @@ where
             helpers_finished: 0,
             closed: false,
             #[cfg(panic = "unwind")]
-            panicked: AtomicBool::new(false),
+            panic_payload: None,
         }),
         done_cv: Condvar::new(),
     });
@@ -230,14 +311,14 @@ where
         if let Err(payload) = caller_res {
             resume_unwind(payload);
         }
-        let helper_panicked = job_arc
+        let helper_panic = job_arc
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .panicked
-            .load(Ordering::Acquire);
-        if helper_panicked {
-            panic!("formula pool worker panicked");
+            .panic_payload
+            .take();
+        if let Some(payload) = helper_panic {
+            resume_unwind(payload);
         }
     }
     #[cfg(not(panic = "unwind"))]
@@ -277,5 +358,48 @@ mod tests {
             }
         });
         assert_eq!(sum.load(Ordering::Relaxed), 64 * 65 / 2);
+    }
+
+    #[test]
+    fn worker_idle_hook_and_collect_epoch_wake_formula_and_data_pools() {
+        static HOOK_HITS: AtomicUsize = AtomicUsize::new(0);
+        fn count_hit() {
+            HOOK_HITS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        set_worker_idle_hook(count_hit);
+        let before = HOOK_HITS.load(Ordering::Relaxed);
+
+        // Exercise both persistent pools so at least one helper worker in each has `ever_ran_work = true`.
+        let f_next = AtomicUsize::new(0);
+        run_parallel(max_workers().min(4).max(2), |_| {
+            while f_next.fetch_add(1, Ordering::Relaxed) < 128 {
+                std::hint::spin_loop();
+            }
+        });
+        let d_next = AtomicUsize::new(0);
+        crate::sort_filter::data_pool::run_parallel(
+            crate::sort_filter::data_pool::max_workers().min(4).max(2),
+            |_| {
+                while d_next.fetch_add(1, Ordering::Relaxed) < 128 {
+                    std::hint::spin_loop();
+                }
+            },
+        );
+
+        request_worker_heap_collect();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while HOOK_HITS.load(Ordering::Relaxed) == before
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // On single-core systems where no background helper threads exist, `max_workers() == 1`.
+        if max_workers() > 1 {
+            assert!(
+                HOOK_HITS.load(Ordering::Relaxed) > before,
+                "expected request_worker_heap_collect() to invoke idle hook on pool workers"
+            );
+        }
     }
 }

@@ -785,31 +785,33 @@ fn flush_si_batch(
         Vec<crate::model::CellText>,
         Vec<(usize, Vec<crate::richtext::RichRun>)>,
     )>;
-    let parts: Vec<PartOut> = std::thread::scope(|pool| {
-        let mut handles = Vec::with_capacity(workers);
-        for (chunk_idx, sub) in si_ranges.chunks(chunk_len).enumerate() {
-            let offset = base_idx + chunk_idx * chunk_len;
-            handles.push(pool.spawn(move || -> PartOut {
-                let mut arcs = Vec::with_capacity(sub.len());
-                let mut rich = Vec::new();
-                for (local_i, &(start, end)) in sub.iter().enumerate() {
-                    let (arc, runs) = decode_si_slice(&buf[start..end], empty_arc)?;
-                    if !runs.is_empty() {
-                        rich.push((offset + local_i, runs));
-                    }
-                    arcs.push(arc);
+    let chunks: Vec<&[(usize, usize)]> = si_ranges.chunks(chunk_len).collect();
+    let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<PartOut>>> = (0..chunks.len()).map(|_| Mutex::new(None)).collect();
+    crate::formula::pool::run_parallel(workers.min(chunks.len()), |_| loop {
+        let chunk_idx = next_chunk.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let Some(&sub) = chunks.get(chunk_idx) else {
+            break;
+        };
+        let offset = base_idx + chunk_idx * chunk_len;
+        let out = (|| -> PartOut {
+            let mut arcs = Vec::with_capacity(sub.len());
+            let mut rich = Vec::new();
+            for (local_i, &(start, end)) in sub.iter().enumerate() {
+                let (arc, runs) = decode_si_slice(&buf[start..end], empty_arc)?;
+                if !runs.is_empty() {
+                    rich.push((offset + local_i, runs));
                 }
-                Ok((arcs, rich))
-            }));
-        }
-        handles
-            .into_iter()
-            .map(|h| {
-                h.join()
-                    .map_err(|_| anyhow::anyhow!("sharedStrings 并行解码线程异常退出"))?
-            })
-            .collect()
+                arcs.push(arc);
+            }
+            Ok((arcs, rich))
+        })();
+        *slots[chunk_idx].lock().unwrap() = Some(out);
     });
+    let parts: Vec<PartOut> = slots
+        .into_iter()
+        .map(|slot| slot.into_inner().unwrap().unwrap())
+        .collect();
     si_ranges.clear();
     table.text.reserve(count);
     for part in parts {

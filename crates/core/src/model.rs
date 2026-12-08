@@ -2889,6 +2889,51 @@ pub struct BasePackage {
     pending_write: Option<std::sync::Arc<AsyncBaseWrite>>,
 }
 
+struct RetainWriteJob {
+    dst: PathBuf,
+    bytes: Vec<u8>,
+    signal: std::sync::Arc<AsyncBaseWrite>,
+}
+
+fn execute_retain_write(job: RetainWriteJob) {
+    let RetainWriteJob { dst, bytes, signal } = job;
+    let ok = if signal.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        false
+    } else {
+        let write_ok = std::fs::write(&dst, &bytes).is_ok();
+        if !write_ok || signal.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = std::fs::remove_file(&dst);
+            false
+        } else {
+            true
+        }
+    };
+    drop(bytes);
+    let mut guard = signal.state.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = (true, ok);
+    signal.cvar.notify_all();
+}
+
+fn retain_write_worker() -> Option<&'static std::sync::mpsc::Sender<RetainWriteJob>> {
+    static WORKER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<RetainWriteJob>>> =
+        std::sync::OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<RetainWriteJob>();
+            std::thread::Builder::new()
+                .name("cellan-retain-io".into())
+                .spawn(move || {
+                    for job in rx {
+                        execute_retain_write(job);
+                        crate::formula::pool::invoke_worker_idle_hook();
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        })
+        .as_ref()
+}
+
 impl BasePackage {
     pub fn retained_temp(path: PathBuf) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self { path, owned_temp: true, pending_write: None })
@@ -2900,24 +2945,18 @@ impl BasePackage {
             cvar: std::sync::Condvar::new(),
             cancelled: std::sync::atomic::AtomicBool::new(false),
         });
-        let signal_bg = std::sync::Arc::clone(&signal);
-        let dst = path.clone();
-        std::thread::spawn(move || {
-            let ok = if signal_bg.cancelled.load(std::sync::atomic::Ordering::Acquire) {
-                false
-            } else {
-                let write_ok = std::fs::write(&dst, &bytes).is_ok();
-                if !write_ok || signal_bg.cancelled.load(std::sync::atomic::Ordering::Acquire) {
-                    let _ = std::fs::remove_file(&dst);
-                    false
-                } else {
-                    true
-                }
-            };
-            let mut guard = signal_bg.state.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = (true, ok);
-            signal_bg.cvar.notify_all();
-        });
+        let job = RetainWriteJob {
+            dst: path.clone(),
+            bytes,
+            signal: std::sync::Arc::clone(&signal),
+        };
+        if let Some(tx) = retain_write_worker() {
+            if let Err(err) = tx.send(job) {
+                execute_retain_write(err.0);
+            }
+        } else {
+            execute_retain_write(job);
+        }
         std::sync::Arc::new(Self {
             path,
             owned_temp: true,

@@ -16,11 +16,7 @@ pub(super) fn spawn_calculation(
     on_error: Sender<OpenMsg>,
     job: impl FnOnce() + Send + 'static,
 ) {
-    if let Err(err) = std::thread::Builder::new()
-        .name("workbook-calculation".into())
-        .stack_size(16 * 1024 * 1024)
-        .spawn(job)
-    {
+    if let Err(err) = crate::recalc_sched::calc_worker_pool().submit(job) {
         let _ = on_error.send(OpenMsg::Failed(format!("无法启动工作簿计算线程：{err}")));
     }
 }

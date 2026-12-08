@@ -15869,6 +15869,7 @@ fn main() -> eframe::Result<()> {
         std::process::exit(ai_sandbox::run_worker_stdio());
     }
     sheetcore::office_compat::enable();
+    sheetcore::formula::set_worker_idle_hook(recalc_sched::collect_current_thread_heap);
     // QA-07：进程起点，用于量「冷启动 → 首帧」「打开 → 可编辑」
     let _ = START.set(std::time::Instant::now());
     install_crash_hook();
@@ -16039,8 +16040,17 @@ fn main() -> eframe::Result<()> {
     };
     #[cfg(feature = "wgpu")]
     {
-        opts.wgpu_options.present_mode = eframe::wgpu::PresentMode::AutoVsync;
-        opts.wgpu_options.desired_maximum_frame_latency = Some(1);
+        let present_policy = ui_prefs::wgpu_present_policy(ui_prefs::is_remote_desktop_session());
+        opts.wgpu_options.present_mode = match present_policy.strategy {
+            ui_prefs::WgpuPresentStrategy::VsyncLowLatency => {
+                eframe::wgpu::PresentMode::AutoVsync
+            }
+            ui_prefs::WgpuPresentStrategy::RemoteDesktopNoVsync => {
+                eframe::wgpu::PresentMode::AutoNoVsync
+            }
+        };
+        opts.wgpu_options.desired_maximum_frame_latency =
+            Some(present_policy.desired_maximum_frame_latency);
         opts.wgpu_options.on_surface_error =
             std::sync::Arc::new(win_chrome::handle_wgpu_surface_error);
         if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) = opts.wgpu_options.wgpu_setup

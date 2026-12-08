@@ -118,8 +118,6 @@ pub(crate) mod data_pool {
     use std::collections::VecDeque;
     #[cfg(panic = "unwind")]
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-    #[cfg(panic = "unwind")]
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
     thread_local! {
@@ -134,7 +132,7 @@ pub(crate) mod data_pool {
         helpers_finished: usize,
         closed: bool,
         #[cfg(panic = "unwind")]
-        panicked: AtomicBool,
+        panic_payload: Option<Box<dyn std::any::Any + Send>>,
     }
 
     struct JobEntry {
@@ -156,6 +154,13 @@ pub(crate) mod data_pool {
     }
 
     static POOL_SHARED: OnceLock<Arc<PoolShared>> = OnceLock::new();
+
+    pub(crate) fn wake_for_collect() {
+        if let Some(shared) = POOL_SHARED.get() {
+            let _q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            shared.wake_cv.notify_all();
+        }
+    }
 
     fn shared_pool() -> &'static Arc<PoolShared> {
         POOL_SHARED.get_or_init(|| {
@@ -181,6 +186,9 @@ pub(crate) mod data_pool {
 
     fn worker_loop(shared: Arc<PoolShared>) {
         IN_DATA_WORKER.with(|flag| flag.set(true));
+        let mut ever_ran_work = false;
+        let mut ran_work = false;
+        let mut seen_epoch = crate::formula::pool::collect_epoch();
         loop {
             let claimed = {
                 let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -198,9 +206,45 @@ pub(crate) mod data_pool {
                     if let Some(item) = found {
                         break item;
                     }
-                    q = shared.wake_cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                    let cur_epoch = crate::formula::pool::collect_epoch();
+                    if ever_ran_work && seen_epoch != cur_epoch {
+                        if let Some(hook) = crate::formula::pool::worker_idle_hook() {
+                            drop(q);
+                            hook();
+                            seen_epoch = cur_epoch;
+                            ran_work = false;
+                            q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+                            continue;
+                        }
+                        seen_epoch = cur_epoch;
+                    }
+                    if ran_work && let Some(hook) = crate::formula::pool::worker_idle_hook() {
+                        let (next_q, wait_res) = shared
+                            .wake_cv
+                            .wait_timeout(q, std::time::Duration::from_millis(250))
+                            .unwrap_or_else(|e| e.into_inner());
+                        q = next_q;
+                        if wait_res.timed_out() {
+                            let has_claimable = q.iter().any(|job_arc| {
+                                let job = job_arc.state.lock().unwrap_or_else(|e| e.into_inner());
+                                !job.closed && job.helpers_joined < job.max_helpers
+                            });
+                            if !has_claimable {
+                                let epoch_now = crate::formula::pool::collect_epoch();
+                                drop(q);
+                                hook();
+                                seen_epoch = epoch_now;
+                                ran_work = false;
+                                q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+                            }
+                        }
+                    } else {
+                        q = shared.wake_cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                    }
                 }
             };
+            ever_ran_work = true;
+            ran_work = true;
 
             let (job_arc, func_ptr, trampoline, tid) = claimed;
             #[cfg(panic = "unwind")]
@@ -212,8 +256,10 @@ pub(crate) mod data_pool {
 
             let mut job = job_arc.state.lock().unwrap_or_else(|e| e.into_inner());
             #[cfg(panic = "unwind")]
-            if res.is_err() {
-                job.panicked.store(true, Ordering::Release);
+            if let Err(payload) = res {
+                if job.panic_payload.is_none() {
+                    job.panic_payload = Some(payload);
+                }
             }
             job.helpers_finished += 1;
             if job.closed && job.helpers_finished == job.helpers_joined {
@@ -255,7 +301,7 @@ pub(crate) mod data_pool {
                 helpers_finished: 0,
                 closed: false,
                 #[cfg(panic = "unwind")]
-                panicked: AtomicBool::new(false),
+                panic_payload: None,
             }),
             done_cv: Condvar::new(),
         });
@@ -308,14 +354,14 @@ pub(crate) mod data_pool {
             if let Err(payload) = caller_res {
                 resume_unwind(payload);
             }
-            let helper_panicked = job_arc
+            let helper_panic = job_arc
                 .state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .panicked
-                .load(Ordering::Acquire);
-            if helper_panicked {
-                panic!("data pool worker panicked");
+                .panic_payload
+                .take();
+            if let Some(payload) = helper_panic {
+                resume_unwind(payload);
             }
         }
         #[cfg(not(panic = "unwind"))]

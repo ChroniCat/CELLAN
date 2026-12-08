@@ -2787,104 +2787,100 @@ pub(super) fn write_with_style_receipt(
         let results: std::sync::Mutex<
             Vec<Result<Option<(String, ParallelDeltaPart, bool, Option<(u32, u64)>)>>>,
         > = std::sync::Mutex::new(Vec::new());
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                let q = &job_queue;
-                let res = &results;
-                scope.spawn(move || {
-                    loop {
-                        let next = { q.lock().unwrap().next() };
-                        let Some((part, idx, sheet, store, mut changes)) = next else {
-                            break;
-                        };
-                        let one = (|| -> Result<
-                            Option<(String, ParallelDeltaPart, bool, Option<(u32, u64)>)>,
-                        > {
-                            let mut z = ZipArchive::new(File::open(base)?)?;
-                            if let Some((mini, sig, used_sst_before)) =
-                                try_parallel_high_dirty_sheet(
-                                    &mut z,
-                                    &part,
-                                    wb,
-                                    sheet,
-                                    &changes,
-                                    sst_exists,
-                                    formula_names_ref,
-                                    inner_bands,
-                                )?
-                            {
-                                return Ok(Some((
-                                    part,
-                                    ParallelDeltaPart::Mini(mini),
-                                    used_sst_before,
-                                    sig,
-                                )));
-                            }
-                            changes.ensure_keys_populated(sheet, store);
-                            // Avoid zlib-rs level 1 (`deflate_quick` fixed Huffman, +50% XML size bloat);
-                            // level 3 (`deflate_medium`) matches Excel/zlib size while keeping parallel speed.
-                            let deflate_opts = SimpleFileOptions::default()
-                                .compression_method(zip::CompressionMethod::Deflated)
-                                .compression_level(Some(3));
-                            let raw_uncomp = z.by_index_raw(idx)?.size();
-                            if raw_uncomp <= 64 * 1024 * 1024 {
-                                let mut zw = ZipWriter::new(std::io::Cursor::new(Vec::with_capacity(
-                                    (raw_uncomp as usize / 6).max(64 * 1024),
-                                )));
-                                zw.start_file(part.as_str(), deflate_opts)?;
-                                let mut local_sst = false;
-                                let mut vw = super::fresh::VerifiedXmlWriter::new(&mut zw);
-                                let supported = stream_supported(stream::xml_input(
-                                    z.by_index(idx)?,
-                                    &part,
-                                    |input| {
-                                        stream::worksheet(
-                                            input,
-                                            &mut vw,
-                                            sheet,
-                                            store,
-                                            changes,
-                                            &mut local_sst,
-                                        )
-                                    },
-                                ))?;
-                                if !supported {
-                                    return Ok(None);
-                                }
-                                let sig = vw.finish(Some("worksheet"))?;
-                                let mini = zw.finish()?.into_inner();
-                                Ok(Some((part, ParallelDeltaPart::Mini(mini), local_sst, sig)))
-                            } else {
-                                let (f, tp) = tempfile::NamedTempFile::new_in(dir)?.into_parts();
-                                let mut zw = ZipWriter::new(BufWriter::with_capacity(128 * 1024, f));
-                                zw.start_file(part.as_str(), deflate_opts)?;
-                                let mut local_sst = false;
-                                let mut vw = super::fresh::VerifiedXmlWriter::new(&mut zw);
-                                let supported = stream_supported(stream::xml_input(
-                                    z.by_index(idx)?,
-                                    &part,
-                                    |input| {
-                                        stream::worksheet(
-                                            input,
-                                            &mut vw,
-                                            sheet,
-                                            store,
-                                            changes,
-                                            &mut local_sst,
-                                        )
-                                    },
-                                ))?;
-                                if !supported {
-                                    return Ok(None);
-                                }
-                                let sig = vw.finish(Some("worksheet"))?;
-                                zw.finish()?.flush()?;
-                                Ok(Some((part, ParallelDeltaPart::Temp(tp), local_sst, sig)))
-                            }
-                        })();
-                        res.lock().unwrap().push(one);
+        crate::formula::pool::run_parallel(workers, |_| {
+            let q = &job_queue;
+            let res = &results;
+            loop {
+                let next = { q.lock().unwrap().next() };
+                let Some((part, idx, sheet, store, mut changes)) = next else {
+                    break;
+                };
+                let one = (|| -> Result<
+                    Option<(String, ParallelDeltaPart, bool, Option<(u32, u64)>)>,
+                > {
+                    let mut z = ZipArchive::new(File::open(base)?)?;
+                    if let Some((mini, sig, used_sst_before)) =
+                        try_parallel_high_dirty_sheet(
+                            &mut z,
+                            &part,
+                            wb,
+                            sheet,
+                            &changes,
+                            sst_exists,
+                            formula_names_ref,
+                            inner_bands,
+                        )?
+                    {
+                        return Ok(Some((
+                            part,
+                            ParallelDeltaPart::Mini(mini),
+                            used_sst_before,
+                            sig,
+                        )));
                     }
-                });
+                    changes.ensure_keys_populated(sheet, store);
+                    // Avoid zlib-rs level 1 (`deflate_quick` fixed Huffman, +50% XML size bloat);
+                    // level 3 (`deflate_medium`) matches Excel/zlib size while keeping parallel speed.
+                    let deflate_opts = SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Deflated)
+                        .compression_level(Some(3));
+                    let raw_uncomp = z.by_index_raw(idx)?.size();
+                    if raw_uncomp <= 64 * 1024 * 1024 {
+                        let mut zw = ZipWriter::new(std::io::Cursor::new(Vec::with_capacity(
+                            (raw_uncomp as usize / 6).max(64 * 1024),
+                        )));
+                        zw.start_file(part.as_str(), deflate_opts)?;
+                        let mut local_sst = false;
+                        let mut vw = super::fresh::VerifiedXmlWriter::new(&mut zw);
+                        let supported = stream_supported(stream::xml_input(
+                            z.by_index(idx)?,
+                            &part,
+                            |input| {
+                                stream::worksheet(
+                                    input,
+                                    &mut vw,
+                                    sheet,
+                                    store,
+                                    changes,
+                                    &mut local_sst,
+                                )
+                            },
+                        ))?;
+                        if !supported {
+                            return Ok(None);
+                        }
+                        let sig = vw.finish(Some("worksheet"))?;
+                        let mini = zw.finish()?.into_inner();
+                        Ok(Some((part, ParallelDeltaPart::Mini(mini), local_sst, sig)))
+                    } else {
+                        let (f, tp) = tempfile::NamedTempFile::new_in(dir)?.into_parts();
+                        let mut zw = ZipWriter::new(BufWriter::with_capacity(128 * 1024, f));
+                        zw.start_file(part.as_str(), deflate_opts)?;
+                        let mut local_sst = false;
+                        let mut vw = super::fresh::VerifiedXmlWriter::new(&mut zw);
+                        let supported = stream_supported(stream::xml_input(
+                            z.by_index(idx)?,
+                            &part,
+                            |input| {
+                                stream::worksheet(
+                                    input,
+                                    &mut vw,
+                                    sheet,
+                                    store,
+                                    changes,
+                                    &mut local_sst,
+                                )
+                            },
+                        ))?;
+                        if !supported {
+                            return Ok(None);
+                        }
+                        let sig = vw.finish(Some("worksheet"))?;
+                        zw.finish()?.flush()?;
+                        Ok(Some((part, ParallelDeltaPart::Temp(tp), local_sst, sig)))
+                    }
+                })();
+                res.lock().unwrap().push(one);
             }
         });
         for item in results.into_inner().unwrap() {

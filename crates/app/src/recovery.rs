@@ -398,6 +398,8 @@ impl RecoveryWorker {
                             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 write_recovery_snapshot(&entry, &wb)
                             }));
+                            drop(wb);
+                            crate::recalc_sched::collect_current_thread_heap();
                             let err = match res {
                                 Ok(Ok(())) => None,
                                 Ok(Err(e)) => Some(format!("{e:#}")),
