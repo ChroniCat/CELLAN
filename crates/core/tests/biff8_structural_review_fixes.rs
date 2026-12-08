@@ -1063,3 +1063,105 @@ fn issue03_issue04_cross_sheet_hyperlinks_insert_save_undo_save_redo_save_roundt
     assert_eq!(read_cfb_stream(&path, OPAQUE_STREAM), OPAQUE_PAYLOAD);
     assert_disk_links("Data!A10", "#Data!$A$10:$B$13");
 }
+
+#[test]
+fn lowercase_cross_sheet_link_matches_in_memory_and_on_disk_after_insert() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lowercase.xls");
+    let mut seed = Workbook::new_blank();
+    seed.sheets[0].name = "Data".into();
+    seed.sheets[0].set(8, 0, num(9.0));
+    let mut links = Sheet::new("Links");
+    for (r, location) in [(0, "Data!a9"), (1, "#Data!$a$9:$b$19")] {
+        links.set(r, 0, txt("Jump"));
+        links.hyperlinks.insert(
+            (r, 0),
+            Hyperlink {
+                location: location.into(),
+                ..Default::default()
+            },
+        );
+    }
+    seed.sheets.push(links);
+    write_native_biff8_fixture(&path, &seed);
+    let (mut wb, _) = xlsx::load_diag(&path).unwrap();
+    assert_eq!(wb.sheets[1].hyperlinks[&(0, 0)].location, "Data!a9");
+    apply_structural_wb(&mut wb, 0, &Structural::InsertRows { at: 8, n: 1 });
+    xlsx::save_atomic_with_receipt(&path, &wb)
+        .unwrap()
+        .apply_to(&mut wb);
+    let (disk, _) = xlsx::load_diag(&path).unwrap();
+    assert_eq!(disk.sheets[1].hyperlinks, wb.sheets[1].hyperlinks);
+    assert_eq!(disk.sheets[1].hyperlinks[&(0, 0)].location, "Data!A10");
+    assert_eq!(
+        disk.sheets[1].hyperlinks[&(1, 0)].location,
+        "#Data!$A$10:$B$20"
+    );
+}
+
+#[test]
+fn deleting_link_target_then_saving_and_undoing_restores_exact_internal_locations() {
+    use sheetcore::undo::{UndoStack, snapshot_structure};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("undo-link-target.xls");
+    let mut seed = Workbook::new_blank();
+    seed.sheets[0].name = "Data".into();
+    seed.sheets[0].set(9, 0, num(10.0));
+    let mut links = Sheet::new("Links");
+    for (r, location) in [(0, "Data!A9"), (1, "#Data!$A$9:$B$12"), (2, "Data!C10")] {
+        links.set(r, 0, txt("Jump"));
+        links.hyperlinks.insert(
+            (r, 0),
+            Hyperlink {
+                location: location.into(),
+                ..Default::default()
+            },
+        );
+    }
+    seed.sheets.push(links);
+    write_native_biff8_fixture(&path, &seed);
+    let (mut wb, _) = xlsx::load_diag(&path).unwrap();
+    let original_links = wb.sheets[1].hyperlinks.clone();
+    let mut history = UndoStack::new();
+    let op = Structural::DeleteRows { at: 8, n: 1 };
+    let before = snapshot_structure(&wb, 0, &op);
+    apply_structural_wb(&mut wb, 0, &op);
+    let after = before.capture_after(&wb);
+    history.push_structure("删除目标行", before, after, (0, 8, 0));
+    let deleted_links = wb.sheets[1].hyperlinks.clone();
+    xlsx::save_atomic_with_receipt(&path, &wb)
+        .unwrap()
+        .apply_to(&mut wb);
+    assert!(history.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+    assert_eq!(wb.sheets[1].hyperlinks, original_links);
+    let mut unrelated = wb.clone();
+    unrelated.sheets[1]
+        .hyperlinks
+        .get_mut(&(0, 0))
+        .unwrap()
+        .location = "Data!B9".into();
+    let previous = std::fs::read(&path).unwrap();
+    assert!(xlsx::save_atomic_with_receipt(&path, &unrelated).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), previous);
+    let mut external = wb.clone();
+    let changed = external.sheets[1].hyperlinks.get_mut(&(0, 0)).unwrap();
+    changed.external = true;
+    changed.target = "https://example.com/other.xls".into();
+    assert!(xlsx::save_atomic_with_receipt(&path, &external).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), previous);
+    xlsx::save_atomic_with_receipt(&path, &wb)
+        .unwrap()
+        .apply_to(&mut wb);
+    let (disk, _) = xlsx::load_diag(&path).unwrap();
+    assert_eq!(disk.sheets[1].hyperlinks, original_links);
+    assert_eq!(disk.sheets[0].value(9, 0), Value::Number(10.0));
+    assert!(history.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
+    xlsx::save_atomic_with_receipt(&path, &wb)
+        .unwrap()
+        .apply_to(&mut wb);
+    assert_eq!(
+        xlsx::load_diag(&path).unwrap().0.sheets[1].hyperlinks,
+        deleted_links
+    );
+    assert_eq!(read_cfb_stream(&path, OPAQUE_STREAM), OPAQUE_PAYLOAD);
+}

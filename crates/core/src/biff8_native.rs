@@ -946,6 +946,145 @@ fn replay_row_ops(
     Ok((expected, inserted_rows, style_origins))
 }
 
+/// Deleting a link target keeps its address when the entire destination disappears.
+/// Undo restores the snapshot, whereas simply replaying an insertion moves that address
+/// down. Only accept internal locations that collapse back to the exact disk location
+/// when the inserted rows are removed. All other hyperlink metadata is still checked.
+type RestoredLinks = HashMap<String, HashMap<Pos, (String, String)>>;
+
+fn reconcile_restored_links(
+    base: &Workbook,
+    expected: &mut Workbook,
+    live: &Workbook,
+) -> RestoredLinks {
+    let mut restored = RestoredLinks::new();
+    let ops = &live.biff8_row_ops;
+    for (si, (replayed, actual)) in expected.sheets.iter_mut().zip(&live.sheets).enumerate() {
+        if replayed.hyperlinks == actual.hyperlinks {
+            continue;
+        }
+        for (&pos, link) in actual.hyperlinks.iter() {
+            let Some(prev) = replayed.hyperlinks.get(&pos) else {
+                continue;
+            };
+            if link.location == prev.location || link.external || !link.target.is_empty() {
+                continue;
+            }
+            let Some(orig_row) = trace_orig_row(pos.0, ops, si) else {
+                continue;
+            };
+            let Some(orig) = base.sheets[si]
+                .hyperlinks
+                .get(&(u32::from(orig_row), pos.1))
+            else {
+                continue;
+            };
+            let mut collapsed = link.location.clone();
+            let mut affected = false;
+            for &op in ops.iter().rev() {
+                use crate::structural::Structural;
+                let (sheet_idx, inverse) = match op {
+                    BiffRowOp::InsertRows { sheet_idx, at, count } => {
+                        (sheet_idx, Structural::DeleteRows { at, n: count })
+                    }
+                    BiffRowOp::DeleteRows { sheet_idx, at, count } => {
+                        (sheet_idx, Structural::InsertRows { at, n: count })
+                    }
+                };
+                let inverse = crate::transform::CoordTransform::from_structural(sheet_idx, &inverse);
+                let target = &live.sheets[sheet_idx].name;
+                if crate::transform::internal_link_location_affected_for_target(
+                    &collapsed,
+                    target,
+                    si == sheet_idx,
+                    &inverse,
+                ) {
+                    affected |= matches!(op, BiffRowOp::InsertRows { .. });
+                    if let Some(next) = crate::transform::rewrite_internal_link_location_for_target(
+                        &collapsed,
+                        target,
+                        si == sheet_idx,
+                        &inverse,
+                    ) {
+                        collapsed = next;
+                    }
+                }
+            }
+            if affected && collapsed == orig.location {
+                restored
+                    .entry(actual.name.clone())
+                    .or_default()
+                    .insert(pos, (prev.location.clone(), link.location.clone()));
+                replayed
+                    .hyperlinks
+                    .get_mut(&pos)
+                    .unwrap()
+                    .location
+                    .clone_from(&link.location);
+            }
+        }
+    }
+    restored
+}
+
+/// Replace only canonical internal HLINK records verified above. A location can cross
+/// a digit boundary (A10 -> A9), so re-run the ordinary stream pointer relocator.
+fn patch_restored_links(data: Vec<u8>, restored: RestoredLinks) -> Result<Vec<u8>> {
+    if restored.is_empty() {
+        return Ok(data);
+    }
+    let layout = WorkbookLayout::parse(&data)?;
+    let mut rewrites = vec![SheetRewrite::Unchanged; layout.substreams.len()];
+    for (sheet, mut links) in restored {
+        let idx = *layout
+            .sheet_by_name
+            .get(&sheet)
+            .context("找不到超链接所在工作表")?;
+        let source = &data[layout.substreams[idx].range.clone()];
+        let mut out = Vec::with_capacity(source.len());
+        let mut start = 0;
+        worksheet_records(source, 0, |id, body| {
+            if id != 0x01b8 {
+                return Ok(());
+            }
+            let Some((pos, mut link)) = crate::xls_hyperlink::decode(&source[body.clone()]) else {
+                return Ok(());
+            };
+            let Some((old, new)) = links.remove(&pos) else {
+                return Ok(());
+            };
+            ensure!(
+                !link.external
+                    && link.target.is_empty()
+                    && link.location == old
+                    && crate::xls_hyperlink::encode(pos.0, pos.1, &link).as_deref()
+                        == Some(&source[body.clone()]),
+                "原超链接含未核验的附加数据，无法安全还原"
+            );
+            link.location = new;
+            let replacement = crate::xls_hyperlink::encode(pos.0, pos.1, &link)
+                .context("无法还原工作表内部超链接")?;
+            out.extend_from_slice(&source[start..body.start - 2]);
+            out.extend_from_slice(&u16::try_from(replacement.len())?.to_le_bytes());
+            out.extend_from_slice(&replacement);
+            start = body.end;
+            Ok(())
+        })?;
+        ensure!(links.is_empty(), "未找到要还原的内部超链接");
+        out.extend_from_slice(&source[start..]);
+        rewrites[idx] = SheetRewrite::Replaced(out);
+    }
+    let sst = SstAppender::from_stream(&data, &layout)?;
+    layout.relocate(
+        &data,
+        &sst,
+        &rewrites,
+        RelocOptions {
+            reset_recalc_id: false,
+        },
+    )
+}
+
 fn verify_structural_roundtrip_metadata(wb: &Workbook, roundtrip: &Workbook) -> Result<()> {
     ensure!(wb.names == roundtrip.names, "复开后定义名称不一致");
     ensure!(
@@ -1000,6 +1139,35 @@ fn verify_structural_roundtrip_metadata(wb: &Workbook, roundtrip: &Workbook) -> 
     Ok(())
 }
 
+/// CFB frees sectors without clearing their bytes. Wipe only the outgoing part of the
+/// staged Workbook stream before resizing, including the old chain on a mini-stream move.
+fn replace_workbook_stream(staged: &Path, part: &str, bytes: &[u8]) -> Result<()> {
+    let mut cf = cfb::open_rw(staged)?;
+    {
+        let mut stream = cf.open_stream(part)?;
+        let old_len = stream.len();
+        let new_len = bytes.len() as u64;
+        let wipe_from = if (old_len < 4096) != (new_len < 4096) {
+            0
+        } else {
+            new_len
+        };
+        if wipe_from < old_len {
+            stream.seek(SeekFrom::Start(wipe_from))?;
+            let mut zeros = std::io::repeat(0).take(old_len - wipe_from);
+            std::io::copy(&mut zeros, &mut stream)?;
+            stream.flush()?;
+        }
+        stream.set_len(new_len)?;
+        stream.rewind()?;
+        stream.write_all(bytes)?;
+        stream.flush()?;
+    }
+    cf.flush()?;
+    cf.into_inner().sync_all()?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stage_structural_row_ops(
     staged: &Path,
@@ -1022,9 +1190,9 @@ fn stage_structural_row_ops(
         )?;
     }
 
-    let check_and_collect = |candidate_base: &Workbook, candidate_diag: &LoadDiag| -> Result<(Vec<HashMap<Pos, StructuralCellEdit>>, Vec<HashMap<Pos, u16>>)> {
+    let check_and_collect = |candidate_base: &Workbook, candidate_diag: &LoadDiag| -> Result<(Vec<HashMap<Pos, StructuralCellEdit>>, Vec<HashMap<Pos, u16>>, RestoredLinks)> {
         ensure!(known_diagnostics(candidate_diag), "工作表数据读取不完整");
-        let (expected_base, inserted_rows, style_origins) =
+        let (mut expected_base, inserted_rows, style_origins) =
             replay_row_ops(candidate_base, &wb.biff8_row_ops)?;
         ensure!(
             wb.sheets.len() == expected_base.sheets.len()
@@ -1056,6 +1224,7 @@ fn stage_structural_row_ops(
                 && wb.pivots_removed_parts.is_empty(),
             "工作簿的保护、设置或对象已改变"
         );
+        let restored = reconcile_restored_links(candidate_base, &mut expected_base, wb);
         let mut sheet_edits = Vec::with_capacity(wb.sheets.len());
         for (si, (s_exp, s_act)) in expected_base.sheets.iter().zip(&wb.sheets).enumerate() {
             let def_row_px = layout
@@ -1069,17 +1238,17 @@ fn stage_structural_row_ops(
                 &inserted_rows[si],
             )?);
         }
-        Ok((sheet_edits, style_origins))
+        Ok((sheet_edits, style_origins, restored))
     };
 
-    let (sheet_edits, sheet_style_origins, used_fast_loader) =
+    let (sheet_edits, sheet_style_origins, restored, used_fast_loader) =
         match check_and_collect(base, diag) {
-            Ok((edits, origins)) => (edits, origins, used_fast_loader),
+            Ok((edits, origins, restored)) => (edits, origins, restored, used_fast_loader),
             Err(primary_err) if used_fast_loader => {
                 if let Ok((fb_base, fb_diag)) = super::load_rust(staged, None)
-                    && let Ok((edits, origins)) = check_and_collect(&fb_base, &fb_diag)
+                    && let Ok((edits, origins, restored)) = check_and_collect(&fb_base, &fb_diag)
                 {
-                    (edits, origins, false)
+                    (edits, origins, restored, false)
                 } else {
                     return Err(primary_err);
                 }
@@ -1120,16 +1289,8 @@ fn stage_structural_row_ops(
         has_formulas,
     )?;
 
-    let mut cf = cfb::open_rw(staged)?;
-    {
-        let mut stream = cf.open_stream(part)?;
-        stream.set_len(expected.len() as u64)?;
-        stream.rewind()?;
-        stream.write_all(&expected)?;
-        stream.flush()?;
-    }
-    cf.flush()?;
-    cf.into_inner().sync_all()?;
+    let expected = patch_restored_links(expected, restored)?;
+    replace_workbook_stream(staged, part, &expected)?;
 
     let staged_len = std::fs::metadata(staged)?.len();
     let (actual, actual_vba, final_digest) = if staged_len <= in_memory_limit {
@@ -1590,13 +1751,18 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
         ensure!(layout.recalc_field.is_some(), "缺少可验证的自动重算记录");
     }
 
-    let has_orphaned_sst = !any_replaced
-        && legacy_sst_edits.is_empty()
-        && sst_appender
-            .as_ref()
-            .is_some_and(|s| !s.is_dirty() && s.has_complete_accounting())
-        && layout.has_newly_orphaned_sst(&data, sst_appender.as_ref().unwrap(), &sheet_rewrites)?
-        && ensure_can_relocate().is_ok();
+    // Repointing LABELSST can orphan text even when the new value already exists.
+    // Never lose this fact merely because an opaque sibling forbids relocation.
+    let has_orphaned_sst = if !legacy_reused.is_empty() && !any_replaced {
+        let sst = sst_appender.as_ref()
+            .context("无法核实共享文本引用，不能安全清除原文本，请另存副本")?;
+        !sst.is_dirty() && layout.has_newly_orphaned_sst(&data, sst, &sheet_rewrites)?
+    } else {
+        false
+    };
+    if has_orphaned_sst {
+        ensure_can_relocate().context("无法安全清除失去引用的共享文本，请另存副本")?;
+    }
     let needs_reloc =
         any_replaced || sst_appender.as_ref().is_some_and(|s| s.is_dirty()) || has_orphaned_sst;
     let expected = if needs_reloc {
@@ -1614,16 +1780,7 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
                 reset_recalc_id: reset_recalc,
             },
         )?;
-        let mut cf = cfb::open_rw(staged)?;
-        {
-            let mut stream = cf.open_stream(part)?;
-            stream.set_len(relocated.len() as u64)?;
-            stream.rewind()?;
-            stream.write_all(&relocated)?;
-            stream.flush()?;
-        }
-        cf.flush()?;
-        cf.into_inner().sync_all()?;
+        replace_workbook_stream(staged, part, &relocated)?;
         relocated
     } else {
         // Pure fixed-length in-place patch: keep original CFB sector chains and exact container size!

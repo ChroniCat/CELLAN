@@ -191,7 +191,7 @@ fn try_parse_pseudo_xls_bytes_with_control(
         return Ok(None);
     };
     check_load_cancelled(ctrl)?;
-    if has_disallowed_binary_signature(&decoded.text, false) {
+    if has_disallowed_binary_signature(&decoded.text, false, ctrl)? {
         return Ok(None);
     }
 
@@ -218,7 +218,7 @@ fn try_parse_pseudo_xls_bytes_with_control(
     }
 
     // 3. Tab / Comma / Semicolon delimited text (strict anti-binary & tabular gates)
-    if !decoded.had_errors && !has_disallowed_binary_signature(&decoded.text, true) {
+    if !decoded.had_errors && !has_disallowed_binary_signature(&decoded.text, true, ctrl)? {
         if let Some((wb, kind)) = try_parse_delimited_workbook(&decoded.text, file_stem, ctrl)? {
             return Ok(Some(finalize_pseudo_wb(wb, kind, &decoded.encoding_name)));
         }
@@ -560,23 +560,30 @@ fn extract_charset_token(s: &str) -> Option<&str> {
 
 /// Reject texts containing NULs or unacceptable control-character density.
 /// When `strict == true` (used for TSV/CSV fallback), ANY disallowed C0 control byte rejects.
-fn has_disallowed_binary_signature(text: &str, strict: bool) -> bool {
+fn has_disallowed_binary_signature(
+    text: &str,
+    strict: bool,
+    ctrl: Option<&LoadControl>,
+) -> Result<bool> {
     let mut bad_ctrl = 0usize;
     let mut rep_chars = 0usize;
     let mut checked = 0usize;
     for ch in text.chars() {
+        if checked & 8191 == 0 {
+            check_load_cancelled(ctrl)?;
+        }
         let code = ch as u32;
         if code == 0 {
-            return true;
+            return Ok(true);
         }
         if (code < 0x20 && !matches!(ch, '\t' | '\n' | '\r')) || code == 0x7F {
             if strict {
-                return true;
+                return Ok(true);
             }
             bad_ctrl += 1;
         } else if ch == '\u{FFFD}' {
             if strict {
-                return true;
+                return Ok(true);
             }
             rep_chars += 1;
         }
@@ -586,10 +593,10 @@ fn has_disallowed_binary_signature(text: &str, strict: bool) -> bool {
         }
     }
     if checked == 0 {
-        return true;
+        return Ok(true);
     }
     // Reject files with >0.2% control bytes or >2% replacement chars even for markup sniffing.
-    bad_ctrl * 500 > checked || rep_chars * 50 > checked
+    Ok(bad_ctrl * 500 > checked || rep_chars * 50 > checked)
 }
 
 // ============================================================================
@@ -1683,7 +1690,7 @@ fn parse_xmlss_workbook(xml: &str, ctrl: Option<&LoadControl>) -> Result<Option<
                             &style_id_map,
                             &mut col_styles,
                             &mut col_cursor,
-                        );
+                        )?;
                     }
                     b"Row" if cur_sheet.is_some() => {
                         cur_row_idx = None;
@@ -1701,14 +1708,14 @@ fn parse_xmlss_workbook(xml: &str, ctrl: Option<&LoadControl>) -> Result<Option<
                     }
                     b"Cell" if cur_sheet.is_some() => {
                         if let Some(ri) = cur_row_idx {
-                            cur_cell = begin_xmlss_cell(
+                            cur_cell = Some(begin_xmlss_cell(
                                 &e,
                                 ri,
                                 &mut next_col,
                                 cur_row_style,
                                 &col_styles,
                                 &style_id_map,
-                            );
+                            )?);
                         } else {
                             cur_cell = None;
                         }
@@ -1794,7 +1801,7 @@ fn parse_xmlss_workbook(xml: &str, ctrl: Option<&LoadControl>) -> Result<Option<
                             &style_id_map,
                             &mut col_styles,
                             &mut col_cursor,
-                        );
+                        )?;
                     }
                     b"Row" if cur_sheet.is_some() => {
                         cur_row_idx = None;
@@ -1809,23 +1816,22 @@ fn parse_xmlss_workbook(xml: &str, ctrl: Option<&LoadControl>) -> Result<Option<
                     }
                     b"Cell" if cur_sheet.is_some() => {
                         if let Some(ri) = cur_row_idx {
-                            if let Some(cell) = begin_xmlss_cell(
+                            let cell = begin_xmlss_cell(
                                 &e,
                                 ri,
                                 &mut next_col,
                                 cur_row_style,
                                 &col_styles,
                                 &style_id_map,
-                            ) {
-                                commit_xmlss_cell(
-                                    cell,
-                                    cur_sheet.as_mut().unwrap(),
-                                    &mut wb.styles,
-                                    wb.date_system,
-                                    &mut total_cells,
-                                    &mut any_formula_missing_cache,
-                                )?;
-                            }
+                            )?;
+                            commit_xmlss_cell(
+                                cell,
+                                cur_sheet.as_mut().unwrap(),
+                                &mut wb.styles,
+                                wb.date_system,
+                                &mut total_cells,
+                                &mut any_formula_missing_cache,
+                            )?;
                         }
                     }
                     b"br" | b"BR" if data_depth > 0 => {
@@ -1998,27 +2004,63 @@ fn parse_xmlss_workbook(xml: &str, ctrl: Option<&LoadControl>) -> Result<Option<
     Ok(Some(wb))
 }
 
+/// SpreadsheetML uses one-based explicit indices. Invalid values must never fall
+/// back to the implicit cursor, or the next cell can overwrite unrelated data.
+fn xmlss_column_index(e: &quick_xml::events::BytesStart<'_>, cursor: usize) -> Result<usize> {
+    let col = match xml_attr_cow(e, b"Index") {
+        Some(raw) => raw
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .and_then(|v| v.checked_sub(1))
+            .ok_or_else(|| {
+                anyhow::anyhow!("伪 .xls SpreadsheetML 列号无效（ss:Index），已中止导入")
+            })?,
+        None => cursor,
+    };
+    if col >= crate::sync::MAX_COLS as usize {
+        bail!(
+            "伪 .xls SpreadsheetML 列号超出工作表上限（{} 列），已中止导入",
+            crate::sync::MAX_COLS
+        );
+    }
+    if col < cursor {
+        bail!("伪 .xls SpreadsheetML 列号回退或重叠，已中止导入以避免数据覆盖");
+    }
+    Ok(col)
+}
+
+/// Span and MergeAcross count additional columns, excluding the starting column.
+fn xmlss_column_end(
+    e: &quick_xml::events::BytesStart<'_>,
+    col: usize,
+    attr: &[u8],
+) -> Result<usize> {
+    let extra = match xml_attr_cow(e, attr) {
+        Some(raw) => raw
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| anyhow::anyhow!("伪 .xls SpreadsheetML 列跨度无效，已中止导入"))?,
+        None => 0,
+    };
+    if extra >= crate::sync::MAX_COLS as usize - col {
+        bail!(
+            "伪 .xls SpreadsheetML 列跨度超出工作表上限（{} 列），已中止导入",
+            crate::sync::MAX_COLS
+        );
+    }
+    Ok(col + extra + 1)
+}
+
 fn apply_xmlss_column(
     e: &quick_xml::events::BytesStart<'_>,
     sheet: &mut Sheet,
     style_id_map: &HashMap<String, u16>,
     col_styles: &mut HashMap<u32, u16>,
     col_cursor: &mut usize,
-) {
-    let Some(c_idx) = xml_usize_attr(e, b"Index")
-        .unwrap_or(*col_cursor + 1)
-        .checked_sub(1)
-    else {
-        return;
-    };
-    let span = xml_usize_attr(e, b"Span")
-        .unwrap_or(0)
-        .saturating_add(1)
-        .min(crate::sync::MAX_COLS as usize);
-    let end = c_idx.saturating_add(span).min(crate::sync::MAX_COLS as usize);
-    if c_idx >= crate::sync::MAX_COLS as usize {
-        return;
-    }
+) -> Result<()> {
+    let c_idx = xmlss_column_index(e, *col_cursor)?;
+    let end = xmlss_column_end(e, c_idx, b"Span")?;
 
     if let Some(w_pt) = xml_f32_attr(e, b"Width") {
         if w_pt > 0.0 {
@@ -2041,6 +2083,7 @@ fn apply_xmlss_column(
         }
     }
     *col_cursor = end;
+    Ok(())
 }
 
 fn begin_xmlss_row(
@@ -2107,20 +2150,14 @@ fn begin_xmlss_cell(
     row_style: Option<u16>,
     col_styles: &HashMap<u32, u16>,
     style_id_map: &HashMap<String, u16>,
-) -> Option<ActiveXmlssCell> {
-    let col = xml_usize_attr(e, b"Index")
-        .unwrap_or(*next_col + 1)
-        .checked_sub(1)?;
-    if row_idx >= crate::sync::MAX_ROWS as usize || col >= crate::sync::MAX_COLS as usize {
-        return None;
-    }
-    let across = xml_usize_attr(e, b"MergeAcross").unwrap_or(0).saturating_add(1);
+) -> Result<ActiveXmlssCell> {
+    let col = xmlss_column_index(e, *next_col)?;
+    let end = xmlss_column_end(e, col, b"MergeAcross")?;
+    let colspan = (end - col) as u32;
     let down = xml_usize_attr(e, b"MergeDown").unwrap_or(0).saturating_add(1);
-    let max_c = (crate::sync::MAX_COLS as usize).saturating_sub(col);
     let max_r = (crate::sync::MAX_ROWS as usize).saturating_sub(row_idx);
-    let colspan = across.min(max_c).max(1) as u32;
     let rowspan = down.min(max_r).max(1) as u32;
-    *next_col = col.saturating_add(colspan as usize);
+    *next_col = end;
 
     let style_id = xml_attr_cow(e, b"StyleID")
         .and_then(|id| style_id_map.get(id.as_ref()).copied())
@@ -2134,7 +2171,7 @@ fn begin_xmlss_cell(
         .filter(|h| !h.trim().is_empty())
         .map(|h| h.into_owned());
 
-    Some(ActiveXmlssCell {
+    Ok(ActiveXmlssCell {
         row: row_idx as u32,
         col: col as u32,
         colspan,
@@ -3866,7 +3903,9 @@ fn parse_eu_core_number(
                 return None;
             }
             let val = if raw_val == 0.0 { 0.0 } else { raw_val };
-            return Some((val, true, 0, false));
+            // A single dot may be a decimal point. Two or more valid groups
+            // establish the column's thousands separator even without cents.
+            return Some((val, true, 0, count >= 2));
         }
     }
 
@@ -4080,10 +4119,10 @@ fn classify_semicolon_cell_locale(raw: &str) -> EuDecimalSignal {
 }
 
 fn detect_european_decimal_columns(
-    rows: &[Vec<String>],
+    cells: &[(u32, u32, String)],
+    max_cols: usize,
     ctrl: Option<&LoadControl>,
 ) -> Result<Vec<EuColumnMode>> {
-    let max_cols = rows.iter().map(Vec::len).max().unwrap_or(0);
     if max_cols == 0 {
         return Ok(Vec::new());
     }
@@ -4092,38 +4131,31 @@ fn detect_european_decimal_columns(
     let mut col_dot_thousands = vec![false; max_cols];
     let mut table_eu = 0usize;
     let mut table_us = 0usize;
-    let mut scanned = 0usize;
-
-    for row in rows {
-        for (c_idx, raw) in row.iter().enumerate() {
-            scanned += 1;
-            if scanned & 1023 == 0 {
-                check_load_cancelled(ctrl)?;
-            }
-            if raw.is_empty() {
-                continue;
-            }
-            match classify_semicolon_cell_locale(raw) {
-                EuDecimalSignal::UnambiguousEu { has_dot_thousands } => {
-                    col_eu[c_idx] += 1;
-                    table_eu += 1;
-                    if has_dot_thousands {
-                        col_dot_thousands[c_idx] = true;
-                    }
+    for (idx, (_, c, raw)) in cells.iter().enumerate() {
+        if idx & 1023 == 0 {
+            check_load_cancelled(ctrl)?;
+        }
+        let c_idx = *c as usize;
+        match classify_semicolon_cell_locale(raw) {
+            EuDecimalSignal::UnambiguousEu { has_dot_thousands } => {
+                col_eu[c_idx] += 1;
+                table_eu += 1;
+                if has_dot_thousands {
+                    col_dot_thousands[c_idx] = true;
                 }
-                EuDecimalSignal::UnambiguousUs => {
-                    col_us[c_idx] += 1;
-                    table_us += 1;
-                }
-                EuDecimalSignal::AmbiguousComma3 | EuDecimalSignal::None => {}
             }
+            EuDecimalSignal::UnambiguousUs => {
+                col_us[c_idx] += 1;
+                table_us += 1;
+            }
+            EuDecimalSignal::AmbiguousComma3 | EuDecimalSignal::None => {}
         }
     }
 
     let mut modes = Vec::with_capacity(max_cols);
     for c in 0..max_cols {
-        let decimal_comma = (col_eu[c] > 0 && col_us[c] == 0)
-            || (col_us[c] == 0 && table_eu > 0 && table_us == 0);
+        let decimal_comma =
+            (col_eu[c] > 0 && col_us[c] == 0) || (col_us[c] == 0 && table_eu > 0 && table_us == 0);
         let dot_thousands = decimal_comma && col_dot_thousands[c];
         modes.push(EuColumnMode {
             decimal_comma,
@@ -4131,6 +4163,94 @@ fn detect_european_decimal_columns(
         });
     }
     Ok(modes)
+}
+
+/// Keep only populated fields. Even a valid sparse file can have millions of
+/// delimiters, so neither blank fields nor blank rows get a String/Vec slot.
+struct DelimitedCells {
+    cells: Vec<(u32, u32, String)>,
+    max_cols: usize,
+}
+
+fn collect_delimited_cells(
+    text: &str,
+    delim: char,
+    strict: bool,
+    mut check: impl FnMut() -> Result<()>,
+) -> Result<Option<DelimitedCells>> {
+    use crate::csv::FieldScanError;
+
+    let mut data = DelimitedCells {
+        cells: Vec::new(),
+        max_cols: 0,
+    };
+    let mut row = 0u32;
+    let mut col = 0u32;
+    let mut multi = 0u32;
+    let mut populated_second = 0u32;
+    let mut has_second = false;
+    let mut widths = HashMap::<u32, u32>::new();
+    let result =
+        crate::csv::visit_fields_while(text, delim, '"', strict, &mut check, |field, last| {
+            let empty = field.trim().is_empty();
+            if last && col == 0 && (field.is_empty() || (strict && empty)) {
+                return Ok(());
+            }
+            if row >= crate::sync::MAX_ROWS {
+                bail!(
+                    "伪 .xls 文本行数超过工作表上限（{} 行），已中止导入以避免截断",
+                    crate::sync::MAX_ROWS
+                );
+            }
+            // A delimiter after the last column starts one more field, even at EOF.
+            if !last && col + 1 >= crate::sync::MAX_COLS {
+                bail!(
+                    "伪 .xls 文本列数超过工作表上限（{} 列），已中止导入以避免截断",
+                    crate::sync::MAX_COLS
+                );
+            }
+            if !empty {
+                if data.cells.len() >= MAX_PSEUDO_CELLS {
+                    bail!(
+                        "伪 .xls 文本单元格数量超过上限（最多 {} 格），已中止导入以避免截断",
+                        MAX_PSEUDO_CELLS
+                    );
+                }
+                has_second |= col > 0;
+                data.cells.push((row, col, field));
+            }
+            col += 1;
+            if last {
+                data.max_cols = data.max_cols.max(col as usize);
+                if col >= 2 {
+                    multi += 1;
+                    *widths.entry(col).or_default() += 1;
+                }
+                populated_second += u32::from(has_second);
+                has_second = false;
+                row += 1;
+                col = 0;
+            }
+            Ok(())
+        });
+    match result {
+        Err(FieldScanError::Stopped(err)) => return Err(err),
+        Err(FieldScanError::Syntax(_)) if delim == '\t' && strict => {
+            // Drop partial output before retrying ERP exports with malformed quoting.
+            drop(data);
+            return collect_delimited_cells(text, delim, false, check);
+        }
+        Err(FieldScanError::Syntax(_)) => return Ok(None),
+        Ok(()) => {}
+    }
+    let tabular = if delim == '\t' {
+        multi > 0 && multi * 2 >= row
+    } else {
+        // Keep the prose guard and allow sparse report titles/footers.
+        let mode = widths.values().copied().max().unwrap_or(0);
+        mode >= 2 && mode * 2 >= row && populated_second >= 2
+    };
+    Ok(tabular.then_some(data))
 }
 
 fn try_parse_delimited_workbook(
@@ -4155,33 +4275,22 @@ fn try_parse_delimited_workbook(
         return Ok(None);
     }
 
-    let candidates = sniff_tabular_candidates(text);
-    if candidates.is_empty() {
-        return Ok(None);
-    }
-
-    let mut chosen: Option<(Vec<Vec<String>>, char, PseudoXlsKind)> = None;
-    for (delim, kind) in candidates {
+    let mut chosen = None;
+    for (delim, kind) in sniff_tabular_candidates(text, ctrl)? {
         check_load_cancelled(ctrl)?;
-        let rows = match crate::csv::records_strict(text, delim) {
-            Ok(r) => r,
-            Err(_) if delim == '\t' => {
-                // ERP TSV exports occasionally contain bare `"` characters (e.g. `24" Display`).
-                crate::csv::parse(text, '\t')
-            }
-            Err(_) => continue,
-        };
-        if validate_parsed_tabular_rows(&rows, delim) {
-            chosen = Some((rows, delim, kind));
+        if let Some(data) =
+            collect_delimited_cells(text, delim, true, || check_load_cancelled(ctrl))?
+        {
+            chosen = Some((data, delim, kind));
             break;
         }
     }
-    let Some((rows, delim, kind)) = chosen else {
+    let Some((data, delim, kind)) = chosen else {
         return Ok(None);
     };
 
     let eu_cols = if delim == ';' {
-        detect_european_decimal_columns(&rows, ctrl)?
+        detect_european_decimal_columns(&data.cells, data.max_cols, ctrl)?
     } else {
         Vec::new()
     };
@@ -4194,57 +4303,35 @@ fn try_parse_delimited_workbook(
 
     let default_style = CellStyle::default_dark();
     let mut total_cells = 0usize;
-    let mut processed = 0usize;
-
-    for (r_idx, row) in rows.iter().enumerate() {
-        if r_idx & 1023 == 0 {
+    for (idx, (r_idx, c_idx, raw)) in data.cells.into_iter().enumerate() {
+        if idx & 1023 == 0 {
             check_load_cancelled(ctrl)?;
         }
-        if r_idx >= crate::sync::MAX_ROWS as usize {
-            bail!(
-                "伪 .xls 文本行数超过工作表上限（{} 行），已中止导入以避免截断",
-                crate::sync::MAX_ROWS
-            );
+        let eu_mode = eu_cols.get(c_idx as usize).copied().unwrap_or_default();
+        let (value, auto_fmt, quote_prefix) =
+            coerce_pseudo_text_cell_with_eu(&raw, "", wb.date_system, true, eu_mode);
+        if matches!(value, Value::Empty) {
+            continue;
         }
-        for (c_idx, raw) in row.iter().enumerate() {
-            processed += 1;
-            if processed & 1023 == 0 {
-                check_load_cancelled(ctrl)?;
+        total_cells += 1;
+        sheet.set(
+            r_idx,
+            c_idx,
+            Cell {
+                value,
+                formula: None,
+            },
+        );
+        if auto_fmt.is_some() || quote_prefix {
+            let mut cs = default_style.clone();
+            if let Some(fmt) = auto_fmt {
+                cs.format = fmt;
             }
-            if c_idx >= crate::sync::MAX_COLS as usize {
-                bail!(
-                    "伪 .xls 文本列数超过工作表上限（{} 列），已中止导入以避免截断",
-                    crate::sync::MAX_COLS
-                );
-            }
-            if raw.is_empty() {
-                continue;
-            }
-            let eu_mode = eu_cols.get(c_idx).copied().unwrap_or_default();
-            let (value, auto_fmt, quote_prefix) =
-                coerce_pseudo_text_cell_with_eu(raw, "", wb.date_system, true, eu_mode);
-            if matches!(value, Value::Empty) {
-                continue;
-            }
-            if total_cells >= MAX_PSEUDO_CELLS {
-                bail!(
-                    "伪 .xls 文本单元格数量超过上限（最多 {} 格），已中止导入以避免截断",
-                    MAX_PSEUDO_CELLS
-                );
-            }
-            total_cells += 1;
-            sheet.set(r_idx as u32, c_idx as u32, Cell { value, formula: None });
-            if auto_fmt.is_some() || quote_prefix {
-                let mut cs = default_style.clone();
-                if let Some(fmt) = auto_fmt {
-                    cs.format = fmt;
-                }
-                let sid = wb
-                    .styles
-                    .intern_with_ext(cs, Default::default(), None, quote_prefix);
-                if sid != 0 {
-                    sheet.set_style_loaded(r_idx as u32, c_idx as u32, sid);
-                }
+            let sid = wb
+                .styles
+                .intern_with_ext(cs, Default::default(), None, quote_prefix);
+            if sid != 0 {
+                sheet.set_style_loaded(r_idx, c_idx, sid);
             }
         }
     }
@@ -4260,11 +4347,16 @@ fn try_parse_delimited_workbook(
 }
 
 /// Count unquoted occurrences of `delim` in a single line.
-fn count_unquoted_delim(line: &str, delim: char) -> usize {
+fn count_unquoted_delim(line: &str, delim: char, ctrl: Option<&LoadControl>) -> Result<usize> {
     let mut in_quotes = false;
     let mut count = 0usize;
     let mut chars = line.chars().peekable();
+    let mut ticks = 0usize;
     while let Some(c) = chars.next() {
+        if ticks & 8191 == 0 {
+            check_load_cancelled(ctrl)?;
+        }
+        ticks += 1;
         if in_quotes {
             if c == '"' {
                 if chars.peek() == Some(&'"') {
@@ -4279,22 +4371,18 @@ fn count_unquoted_delim(line: &str, delim: char) -> usize {
             count += 1;
         }
     }
-    count
+    Ok(count)
 }
 
 /// Score a CSV delimiter (`,` or `;`) by full-row & header column-count consistency
 /// across `sample_lines`. Higher tuple wins; ties preserve the order in `candidates` (`,` before `;`).
-fn score_csv_delimiter(sample_lines: &[&str], delim: char) -> Option<(bool, bool, usize, usize, usize)> {
-    let counts: Vec<usize> = sample_lines
-        .iter()
-        .map(|l| count_unquoted_delim(l, delim))
-        .collect();
+fn score_csv_delimiter(counts: &[usize]) -> Option<(bool, bool, usize, usize, usize)> {
     let multi = counts.iter().filter(|&&c| c >= 1).count();
-    if multi < 2 || multi * 2 < sample_lines.len() {
+    if multi < 2 || multi * 2 < counts.len() {
         return None;
     }
     let mut freq: HashMap<usize, usize> = HashMap::new();
-    for &c in &counts {
+    for &c in counts {
         if c >= 1 {
             *freq.entry(c).or_insert(0) += 1;
         }
@@ -4302,96 +4390,79 @@ fn score_csv_delimiter(sample_lines: &[&str], delim: char) -> Option<(bool, bool
     let (mode_delim, mode_count) = freq
         .into_iter()
         .max_by_key(|&(delim_count, rows)| (rows, delim_count))?;
-    let all_match_mode = mode_count == sample_lines.len();
+    let all_match_mode = mode_count == counts.len();
     let header_matches_mode = counts.first().copied() == Some(mode_delim);
-    Some((all_match_mode, header_matches_mode, mode_count, multi, mode_delim))
+    Some((
+        all_match_mode,
+        header_matches_mode,
+        mode_count,
+        multi,
+        mode_delim,
+    ))
 }
 
-fn sniff_tabular_candidates(text: &str) -> Vec<(char, PseudoXlsKind)> {
-    let sample_lines: Vec<&str> = text
-        .lines()
-        .map(str::trim_end)
-        .filter(|l| !l.trim().is_empty())
-        .take(32)
-        .collect();
+fn sniff_tabular_candidates(
+    text: &str,
+    ctrl: Option<&LoadControl>,
+) -> Result<Vec<(char, PseudoXlsKind)>> {
+    let mut sample_lines = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if i & 1023 == 0 {
+            check_load_cancelled(ctrl)?;
+        }
+        let line = line.trim_end();
+        if !line.is_empty() {
+            sample_lines.push(line);
+            if sample_lines.len() == 32 {
+                break;
+            }
+        }
+    }
     if sample_lines.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     // Priority 1: Tab-delimited (classic ERP / bank / Excel Unicode Text `.xls`)
-    let tab_lines = sample_lines
-        .iter()
-        .filter(|l| count_unquoted_delim(l, '\t') >= 1)
-        .count();
+    let mut tab_lines = 0usize;
+    for line in &sample_lines {
+        tab_lines += usize::from(count_unquoted_delim(line, '\t', ctrl)? > 0);
+    }
     if tab_lines >= 1 && (sample_lines.len() == 1 || tab_lines * 2 >= sample_lines.len()) {
-        return vec![('\t', PseudoXlsKind::Tsv)];
+        return Ok(vec![('\t', PseudoXlsKind::Tsv)]);
     }
 
     // Priority 2: Comma or Semicolon CSV (requires >= 2 rows to distinguish from prose!)
     // Score BOTH `,` and `;` across all sampled lines rather than picking first-match `,`,
     // so semicolon-delimited exports with European decimal commas (`12,50`) select `;` cleanly.
     if sample_lines.len() < 2 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut scored: Vec<(char, (bool, bool, usize, usize, usize))> = Vec::with_capacity(2);
     for delim in [',', ';'] {
-        if let Some(score) = score_csv_delimiter(&sample_lines, delim) {
+        let counts = sample_lines
+            .iter()
+            .map(|line| count_unquoted_delim(line, delim, ctrl))
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(score) = score_csv_delimiter(&counts) {
             scored.push((delim, score));
         }
     }
     if scored.len() == 2 && scored[1].1 > scored[0].1 {
         scored.swap(0, 1);
     }
-    scored
+    Ok(scored
         .into_iter()
         .map(|(delim, _)| (delim, PseudoXlsKind::Csv))
-        .collect()
+        .collect())
 }
 
 #[cfg(test)]
 fn sniff_tabular_delimiter(text: &str) -> Option<(char, PseudoXlsKind)> {
-    sniff_tabular_candidates(text).into_iter().next()
+    sniff_tabular_candidates(text, None)
+        .unwrap()
+        .into_iter()
+        .next()
 }
-
-fn validate_parsed_tabular_rows(rows: &[Vec<String>], delim: char) -> bool {
-    if rows.is_empty() {
-        return false;
-    }
-    let max_cols = rows.iter().map(Vec::len).max().unwrap_or(0);
-    if max_cols < 2 {
-        return false;
-    }
-    if delim == '\t' {
-        let multi = rows.iter().filter(|r| r.len() >= 2).count();
-        return multi >= 1 && (rows.len() == 1 || multi * 2 >= rows.len());
-    }
-    // For `,` and `;`: require >= 2 rows and a consistent column-count mode >= 2
-    // covering at least 50% of non-empty rows (allowing 1-cell report title / footer lines).
-    if rows.len() < 2 {
-        return false;
-    }
-    let mut freq: HashMap<usize, usize> = HashMap::new();
-    for r in rows {
-        if r.len() >= 2 {
-            *freq.entry(r.len()).or_insert(0) += 1;
-        }
-    }
-    let best_mode_count = freq.values().copied().max().unwrap_or(0);
-    if best_mode_count < 2 || best_mode_count * 2 < rows.len() {
-        return false;
-    }
-    // Guard against prose lines ending with trailing commas (`"Dear team,\nRegards,\n"`):
-    // require at least 2 rows to carry non-empty content in column >= 1.
-    let populated_second_col = rows
-        .iter()
-        .filter(|r| r.iter().skip(1).any(|cell| !cell.trim().is_empty()))
-        .count();
-    populated_second_col >= 2
-}
-
-// ============================================================================
-// Unit tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -5235,6 +5306,94 @@ mod tests {
         assert!(
             err_row.to_string().contains("行数超过工作表上限"),
             "expected MAX_ROWS error, got: {err_row}"
+        );
+    }
+
+    #[test]
+    fn delimited_limits_are_checked_during_tokenization_and_stop_tsv_fallback() {
+        let max_cols = crate::sync::MAX_COLS as usize;
+        for (delim, prefix) in [
+            (',', "id,"),
+            (';', "id;"),
+            ('\t', "id\t"),
+            ('\t', "\"id\"x\t"),
+        ] {
+            let text = format!(
+                "{prefix}{}{}",
+                delim.to_string().repeat(max_cols),
+                "x".repeat(100_000)
+            );
+            let mut polls = 0;
+            let err = collect_delimited_cells(&text, delim, true, || {
+                polls += 1;
+                if polls > 5 {
+                    bail!("parser consumed the oversized row's tail");
+                }
+                Ok(())
+            })
+            .err()
+            .expect("column overflow must fail before scanning the tail");
+            assert!(err.to_string().contains("列数超过"), "{err}");
+        }
+
+        let too_many_rows = ",\n".repeat(crate::sync::MAX_ROWS as usize + 1);
+        let err = collect_delimited_cells(&too_many_rows, ',', true, || Ok(()))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("行数超过"), "{err}");
+        let too_many_cells = "x,x\n".repeat(MAX_PSEUDO_CELLS / 2 + 1);
+        let err = collect_delimited_cells(&too_many_cells, ',', true, || Ok(()))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("单元格数量超过"), "{err}");
+    }
+
+    #[test]
+    fn delimited_load_cancels_inside_multiline_fields_in_strict_and_loose_modes() {
+        for (delim, prefix, cancel_at) in [
+            (',', "id,", 2),
+            (';', "id;", 2),
+            ('\t', "id\t", 2),
+            // First poll is in strict mode, then malformed quoting triggers the permissive retry.
+            ('\t', "\"id\"x\t", 3),
+        ] {
+            let text = format!("{prefix}\"{}\"", "abc\n".repeat(30_000));
+            let ctrl = LoadControl::new();
+            let mut polls = 0;
+            let err = collect_delimited_cells(&text, delim, true, || {
+                polls += 1;
+                if polls == cancel_at {
+                    ctrl.cancel();
+                }
+                check_load_cancelled(Some(&ctrl))
+            })
+            .err()
+            .expect("mid-field cancellation must not be mistaken for a syntax error");
+            assert!(crate::xlsx::is_load_cancelled_err(&err), "{err}");
+            assert_eq!(polls, cancel_at, "must not retry after cancellation");
+        }
+    }
+
+    #[test]
+    fn delimited_sparse_records_preserve_coordinates_without_counting_empty_fields() {
+        let last = crate::sync::MAX_COLS - 1;
+        let row = format!("x{}y\n", ",".repeat(last as usize));
+        let text = row.repeat(40); // 655,360 fields, only 80 populated
+        let data = collect_delimited_cells(&text, ',', true, || Ok(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(data.max_cols, crate::sync::MAX_COLS as usize);
+        assert_eq!(data.cells.len(), 80);
+        assert_eq!(data.cells[79], (39, last, "y".into()));
+
+        let tsv = "id\titem\n1\t\"24\" Display\n2\t\"abc\tdef\nnext\"\n";
+        let (wb, _) = try_parse_delimited_workbook(tsv, None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(wb.sheets[0].value(1, 1), Value::Text("24 Display".into()));
+        assert_eq!(
+            wb.sheets[0].value(2, 1),
+            Value::Text("abc\tdef\nnext".into())
         );
     }
 

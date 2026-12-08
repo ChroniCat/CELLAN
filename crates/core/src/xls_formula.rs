@@ -325,13 +325,28 @@ impl Externs {
     /// 延迟解析 add-in SUPBOOK 哨兵值：编译完所有外部簿后在写 EXTERNSHEET 时统一映射到 `books.len() + 1`
     pub const ADDIN_SUPBOOK: u16 = u16::MAX;
 
+    // MS-XLS §2.4.271 & §2.5.344. A same-sheet link is a separate SUPBOOK
+    // with a one-character NUL path and an unscoped XTI (-2, -2). Resolve
+    // its index only after the external workbook list is complete.
+    const SAME_SHEET_SUPBOOK: u16 = u16::MAX - 1;
+
+    fn same_sheet_ixti(&mut self) -> u16 {
+        self.add(Self::SAME_SHEET_SUPBOOK, 0xfffe, 0xfffe)
+    }
+
+    pub(crate) fn uses_same_sheet(&self) -> bool {
+        self.map.contains_key(&(Self::SAME_SHEET_SUPBOOK, 0xfffe, 0xfffe))
+    }
+
     pub fn addin_index(&mut self) -> u16 {
         self.addin = true;
         Self::ADDIN_SUPBOOK
     }
 
     pub fn resolved_supbook(&self, sup: u16) -> u16 {
-        if sup == Self::ADDIN_SUPBOOK {
+        if sup == Self::SAME_SHEET_SUPBOOK {
+            self.books.len() as u16 + 1 + u16::from(self.addin)
+        } else if sup == Self::ADDIN_SUPBOOK {
             self.books.len() as u16 + 1
         } else {
             sup
@@ -458,8 +473,7 @@ enum FormulaContext {
     /// Sheet-scoped `NAME` (`itab = Some(sheet_idx + 1)`): sheetless refs emit 3D
     /// `PtgRef3d` / `PtgArea3d` bound to `cur_sheet`.
     SheetScopedName,
-    /// Workbook-scoped `NAME` (`itab = 0`, `scope = None`): sheetless refs emit
-    /// `PtgRefN` (0x2C/0x4C/0x6C) / `PtgAreaN` (0x2D/0x4D/0x6D) per MS-XLS §2.5.198.81 `NameRgce`.
+    /// Sheetless workbook names use 3D references to the caller's sheet.
     WorkbookScopedName,
 }
 
@@ -482,21 +496,20 @@ impl Compiler<'_> {
         Ok(out)
     }
 
-    /// 编译工作表级定义名称公式（MS-XLS §2.5.198.81 NameParsedFormula：顶层采用 Reference 类，
+    /// 编译工作表级定义名称公式（MS-XLS §2.5.198.21 NameParsedFormula：顶层采用 Reference 类，
     /// 且所有未限定单元格/区域引用绑定到 `self.cur_sheet` 的 3D `PtgRef3d`/`PtgArea3d`）。
     pub fn compile_name(&mut self, node: &Node) -> Result<Vec<u8>> {
         self.compile_name_scoped(node, Some(self.cur_sheet))
     }
 
-    /// 编译工作簿级定义名称公式（`scope = None`）：未限定单元格/区域引用编码为
-    /// `PtgRefN` (`0x2C/0x4C/0x6C`) / `PtgAreaN` (`0x2D/0x4D/0x6D`)，不绑定到 Sheet 0。
+    /// 工作簿级名称中的未限定引用指向调用公式所在工作表。
     pub fn compile_workbook_name(&mut self, node: &Node) -> Result<Vec<u8>> {
         self.compile_name_scoped(node, None)
     }
 
-    /// 按作用域编译定义名称公式（MS-XLS §2.5.198.81 `NameParsedFormula`）：
+    /// 按作用域编译定义名称公式（MS-XLS §2.5.198.21 `NameParsedFormula`）：
     /// - `scope = Some(sheet_idx)`：工作表级名称，未限定引用绑定到 `sheet_idx` 的 3D `PtgRef3d`/`PtgArea3d`；
-    /// - `scope = None`：工作簿级名称，未限定引用编码为 `PtgRefN`/`PtgAreaN`，避免静默绑定到 Sheet 0。
+    /// - 工作簿级名称使用 same-sheet SUPBOOK，不绑定到第一张表。
     pub fn compile_name_scoped(&mut self, node: &Node, scope: Option<usize>) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(32);
         let prev_sheet = self.cur_sheet;
@@ -781,7 +794,7 @@ impl Compiler<'_> {
             out.push(ref3d_op);
             out.extend_from_slice(&ixti.to_le_bytes());
             out.extend_from_slice(&row.to_le_bytes());
-            out.extend_from_slice(&self.col_word(col, r).to_le_bytes());
+            out.extend_from_slice(&self.col_word(col, r, fctx).to_le_bytes());
             return Ok(());
         }
         if let Some(book) = r.book.clone() {
@@ -789,7 +802,7 @@ impl Compiler<'_> {
             out.push(ref3d_op);
             out.extend_from_slice(&ixti.to_le_bytes());
             out.extend_from_slice(&row.to_le_bytes());
-            out.extend_from_slice(&self.col_word(col, r).to_le_bytes());
+            out.extend_from_slice(&self.col_word(col, r, fctx).to_le_bytes());
             return Ok(());
         }
         match &r.sheet {
@@ -804,19 +817,13 @@ impl Compiler<'_> {
                     out.push(ref3d_op);
                     out.extend_from_slice(&ixti.to_le_bytes());
                     out.extend_from_slice(&row.to_le_bytes());
-                    out.extend_from_slice(&self.col_word(col, r).to_le_bytes());
+                    out.extend_from_slice(&self.col_word(col, r, fctx).to_le_bytes());
                 }
                 FormulaContext::WorkbookScopedName => {
-                    // MS-XLS §2.5.198.81 NameRgce: sheetless cell refs in workbook-scoped NAME
-                    // MUST use PtgRefN (0x2C/0x4C/0x6C), never 2D PtgRef (0x24/0x44/0x64) and
-                    // never PtgRef3d bound to Sheet 0.
-                    out.push(match ctx {
-                        TokenClass::Ref => 0x2C,
-                        TokenClass::Value => 0x4C,
-                        TokenClass::Array => 0x6C,
-                    });
+                    out.push(ref3d_op);
+                    out.extend_from_slice(&self.externs.same_sheet_ixti().to_le_bytes());
                     out.extend_from_slice(&row.to_le_bytes());
-                    out.extend_from_slice(&self.col_word(col, r).to_le_bytes());
+                    out.extend_from_slice(&self.col_word(col, r, fctx).to_le_bytes());
                 }
                 FormulaContext::Worksheet => {
                     out.push(match ctx {
@@ -825,7 +832,7 @@ impl Compiler<'_> {
                         TokenClass::Array => 0x64,
                     });
                     out.extend_from_slice(&row.to_le_bytes());
-                    out.extend_from_slice(&self.col_word(col, r).to_le_bytes());
+                    out.extend_from_slice(&self.col_word(col, r, fctx).to_le_bytes());
                 }
             },
             Some(sh) => {
@@ -833,7 +840,7 @@ impl Compiler<'_> {
                 out.push(ref3d_op);
                 out.extend_from_slice(&ixti.to_le_bytes());
                 out.extend_from_slice(&row.to_le_bytes());
-                out.extend_from_slice(&self.col_word(col, r).to_le_bytes());
+                out.extend_from_slice(&self.col_word(col, r, fctx).to_le_bytes());
             }
         }
         Ok(())
@@ -901,14 +908,8 @@ impl Compiler<'_> {
                     out.extend_from_slice(&ixti.to_le_bytes());
                 }
                 FormulaContext::WorkbookScopedName => {
-                    // MS-XLS §2.5.198.81 NameRgce: sheetless area refs in workbook-scoped NAME
-                    // MUST use PtgAreaN (0x2D/0x4D/0x6D), never 2D PtgArea (0x25/0x45/0x65) and
-                    // never PtgArea3d bound to Sheet 0.
-                    out.push(match ctx {
-                        TokenClass::Ref => 0x2D,
-                        TokenClass::Value => 0x4D,
-                        TokenClass::Array => 0x6D,
-                    });
+                    out.push(area3d_op);
+                    out.extend_from_slice(&self.externs.same_sheet_ixti().to_le_bytes());
                 }
                 FormulaContext::Worksheet => {
                     out.push(match ctx {
@@ -921,8 +922,8 @@ impl Compiler<'_> {
         }
         out.extend_from_slice(&r1.to_le_bytes());
         out.extend_from_slice(&r2.to_le_bytes());
-        out.extend_from_slice(&self.col_word(c1, &a).to_le_bytes());
-        out.extend_from_slice(&self.col_word(c2, &b).to_le_bytes());
+        out.extend_from_slice(&self.col_word(c1, &a, fctx).to_le_bytes());
+        out.extend_from_slice(&self.col_word(c2, &b, fctx).to_le_bytes());
         Ok(())
     }
 
@@ -936,7 +937,13 @@ impl Compiler<'_> {
         Ok((r.row as u16, r.col as u16))
     }
 
-    fn col_word(&self, col: u16, r: &RefExpr) -> u16 {
+    fn col_word(&self, col: u16, r: &RefExpr, context: FormulaContext) -> u16 {
+        // CELLAN evaluates a defined name's A1 at A1 regardless of the calling
+        // cell. Excel interprets relative NAME bits as offsets from that cell.
+        // Anchor the coordinates independently of how the sheet is selected.
+        if context != FormulaContext::Worksheet {
+            return col;
+        }
         let mut w = col & 0x3FFF;
         if !r.col_abs {
             w |= 0x4000;
@@ -1437,6 +1444,7 @@ pub fn is_passive_future_function_name(body: &[u8]) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DecodedSupBook {
     SelfBook,
+    SameSheet,
     AddIn,
     External { file: String, sheets: Vec<String> },
     Unknown,
@@ -1499,7 +1507,16 @@ fn clean_virtual_path(raw: &str) -> String {
         .to_string()
 }
 
+pub(crate) fn is_same_sheet_supbook(body: &[u8]) -> bool {
+    // XLUnicodeStringNoCch may be compressed or wide. Do not classify
+    // arbitrary zero-sheet external links (e.g. DDE) as internal.
+    matches!(body, [0, 0, 1, 0, 0, 0] | [0, 0, 1, 0, 1, 0, 0])
+}
+
 pub fn parse_supbook(body: &[u8]) -> DecodedSupBook {
+    if is_same_sheet_supbook(body) {
+        return DecodedSupBook::SameSheet;
+    }
     if body.len() == 4 {
         if body[2..4] == [0x01, 0x04] {
             return DecodedSupBook::SelfBook;
@@ -1797,6 +1814,7 @@ impl DecodeContext {
             .get(usize::from(xti.supbook))
             .unwrap_or(&DecodedSupBook::SelfBook);
         match sup {
+            DecodedSupBook::SameSheet => Ok(xti.first_sheet == -2 && xti.last_sheet == -2),
             DecodedSupBook::SelfBook => {
                 if xti.first_sheet < 0 || xti.last_sheet < 0 {
                     return Ok(false);
@@ -2359,7 +2377,7 @@ impl DecodeContext {
                     push_cell_ref(r2, c2, !r2_rel, !c2_rel, buf);
                 }
                 0x2C | 0x4C | 0x6C => {
-                    // PtgRefN: relative/sheetless ref (used in SHRFMLA, CF, DV, and workbook-scoped NAME)
+                    // PtgRefN: relative/sheetless ref (SHRFMLA, CF, DV; tolerate legacy CELLAN names on read)
                     let (Some(rw_raw), Some(col_word)) = (dec_u16(rgce, i), dec_u16(rgce, i + 2)) else {
                         bail!("BIFF8 PtgRefN 截断");
                     };
@@ -2380,7 +2398,7 @@ impl DecodeContext {
                     push_cell_ref(row, col, !row_rel, !col_rel, buf);
                 }
                 0x2D | 0x4D | 0x6D => {
-                    // PtgAreaN: relative/sheetless area (used in SHRFMLA, CF, DV, and workbook-scoped NAME)
+                    // PtgAreaN: relative/sheetless area (SHRFMLA, CF, DV; tolerate legacy CELLAN names on read)
                     let (Some(r1_raw), Some(r2_raw), Some(c1_w), Some(c2_w)) = (
                         dec_u16(rgce, i),
                         dec_u16(rgce, i + 2),
@@ -3167,7 +3185,7 @@ mod tests {
     }
 
     #[test]
-    fn workbook_scoped_name_emits_ptgrefn_and_ptgarean_without_binding_sheet0() {
+    fn workbook_scoped_name_uses_same_sheet_xti_for_3d_references() {
         let mut f = Fix::new();
         f.sheets = vec!["First".into(), "Second".into()];
         f.names.push_user("Rate".into(), Some(0)); // idx 1 (sheet 0 local)
@@ -3190,10 +3208,10 @@ mod tests {
         let decode = |rgce: &[u8]| -> String {
             let ctx = DecodeContext {
                 sheets: vec!["First".into(), "Second".into()],
-                supbooks: vec![DecodedSupBook::SelfBook],
+                supbooks: vec![DecodedSupBook::SelfBook, DecodedSupBook::SameSheet],
                 extern_names: vec![Vec::new()],
                 extern_sheets: vec![
-                    DecodedExternSheet { supbook: 0, first_sheet: 0, last_sheet: 0 },
+                    DecodedExternSheet { supbook: 1, first_sheet: -2, last_sheet: -2 },
                     DecodedExternSheet { supbook: 0, first_sheet: 1, last_sheet: 1 },
                 ],
                 names: vec![
@@ -3206,56 +3224,57 @@ mod tests {
             ctx.decode_rgce(rgce, &[], (0, 0), None, &mut scratch).unwrap()
         };
 
-        // 1. Ref class (0x2C / 0x2D): absolute, relative, mixed cell & area
+        // 1. Ref class (0x3A / 0x3B): absolute, relative, mixed cell & area
         let abs_ref = compile_wb(&mut f, "$A$1").unwrap();
-        assert_eq!(abs_ref, vec![0x2C, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(abs_ref, vec![0x3A, 0, 0, 0x00, 0x00, 0x00, 0x00]);
         assert_eq!(decode(&abs_ref), "=$A$1");
 
         let rel_ref = compile_wb(&mut f, "B3").unwrap();
-        assert_eq!(rel_ref, vec![0x2C, 0x02, 0x00, 0x01, 0xC0]);
-        assert_eq!(decode(&rel_ref), "=B3");
+        assert_eq!(rel_ref, vec![0x3A, 0, 0, 0x02, 0x00, 0x01, 0x00]);
+        assert_eq!(decode(&rel_ref), "=$B$3");
 
         let mixed_ref = compile_wb(&mut f, "$A2").unwrap();
-        assert_eq!(mixed_ref, vec![0x2C, 0x01, 0x00, 0x00, 0x80]);
-        assert_eq!(decode(&mixed_ref), "=$A2");
+        assert_eq!(mixed_ref, vec![0x3A, 0, 0, 0x01, 0x00, 0x00, 0x00]);
+        assert_eq!(decode(&mixed_ref), "=$A$2");
 
         let abs_area = compile_wb(&mut f, "$A$1:$B$2").unwrap();
-        assert_eq!(abs_area[0], 0x2D);
+        assert_eq!(abs_area[0], 0x3B);
         assert_eq!(decode(&abs_area), "=$A$1:$B$2");
 
         let rel_area = compile_wb(&mut f, "A1:B2").unwrap();
-        assert_eq!(rel_area[0], 0x2D);
-        assert_eq!(decode(&rel_area), "=A1:B2");
+        assert_eq!(rel_area[0], 0x3B);
+        assert_eq!(decode(&rel_area), "=$A$1:$B$2");
 
         let sum_area = compile_wb(&mut f, "SUM($A$1:$A$2)").unwrap();
-        assert_eq!(sum_area[0], 0x2D, "SUM arg0 must emit PtgAreaNR (0x2D)");
+        assert_eq!(sum_area[0], 0x3B, "SUM arg0 must emit PtgArea3dR (0x3B)");
         assert_eq!(decode(&sum_area), "=SUM($A$1:$A$2)");
 
-        // 2. Value class (0x4C / 0x4D)
+        // 2. Value class (0x5A / 0x5B)
         let val_ref = compile_wb(&mut f, "$A$1*2").unwrap();
-        assert_eq!(val_ref[0], 0x4C, "arithmetic operand must emit PtgRefNV (0x4C)");
+        assert_eq!(val_ref[0], 0x5A, "arithmetic operand must emit PtgRef3dV (0x5A)");
         assert_eq!(decode(&val_ref), "=$A$1*2");
 
         let val_area = compile_wb(&mut f, "($A$1:$A$2)*2").unwrap();
-        assert_eq!(val_area[0], 0x4D, "arithmetic area operand must emit PtgAreaNV (0x4D)");
+        assert_eq!(val_area[0], 0x5B, "arithmetic area operand must emit PtgArea3dV (0x5B)");
         assert_eq!(decode(&val_area), "=$A$1:$A$2*2");
 
-        // 3. Array class (0x6C / 0x6D)
+        // 3. Array class (0x7A / 0x7B)
         let arr_area = compile_wb(&mut f, "SUMPRODUCT($A$1:$A$2,$B$1:$B$2)").unwrap();
-        assert_eq!(arr_area[0], 0x6D, "SUMPRODUCT area arg must emit PtgAreaNA (0x6D)");
-        assert_eq!(arr_area[9], 0x6D);
+        assert_eq!(arr_area[0], 0x7B, "SUMPRODUCT area arg must emit PtgArea3dA (0x7B)");
+        assert_eq!(arr_area[11], 0x7B);
         assert_eq!(decode(&arr_area), "=SUMPRODUCT($A$1:$A$2,$B$1:$B$2)");
 
         let arr_ref = compile_wb(&mut f, "SUMPRODUCT($A$1*2)").unwrap();
-        assert_eq!(arr_ref[0], 0x6C, "SUMPRODUCT scalar ref arg must emit PtgRefNA (0x6C)");
+        assert_eq!(arr_ref[0], 0x7A, "SUMPRODUCT scalar ref arg must emit PtgRef3dA (0x7A)");
         assert_eq!(decode(&arr_ref), "=SUMPRODUCT($A$1*2)");
 
-        // Zero EXTERNSHEET entries must have been created for sheetless workbook-scoped refs!
-        assert!(
-            f.externs.entries.is_empty(),
-            "sheetless workbook-scoped NAME must NOT register Sheet 0 externs: {:?}",
-            f.externs.entries
-        );
+        assert_eq!(f.externs.entries, [(Externs::SAME_SHEET_SUPBOOK, 0xfffe, 0xfffe)]);
+        assert_eq!(f.externs.resolved_supbook(Externs::SAME_SHEET_SUPBOOK), 1);
+        // External workbooks and add-ins registered later must keep distinct indices.
+        let addin = f.externs.addin_index();
+        assert_eq!(f.externs.book("Other.xls", vec!["Data".into()]), 1);
+        assert_eq!(f.externs.resolved_supbook(addin), 2);
+        assert_eq!(f.externs.resolved_supbook(Externs::SAME_SHEET_SUPBOOK), 3);
 
         // 4. Workbook-scoped NAME referencing another name picks workbook-scoped Rate (idx=2),
         //    never Sheet 0's local Rate (idx=1), and refuses sheet-local-only names.
@@ -3270,7 +3289,9 @@ mod tests {
         let ixti = u16::from_le_bytes([qual_ref[1], qual_ref[2]]) as usize;
         assert_eq!(f.externs.entries[ixti], (0, 1, 1));
 
+        assert_eq!(compile_wb(&mut f, "Second!A1").unwrap(), qual_ref);
         let qual_area = compile_wb(&mut f, "Second!$A$1:$B$2").unwrap();
+        assert_eq!(compile_wb(&mut f, "Second!A1:B2").unwrap(), qual_area);
         assert_eq!(qual_area[0], 0x3B);
 
         // 6. Out-of-bounds sheet scope fails cleanly instead of silently clamping.

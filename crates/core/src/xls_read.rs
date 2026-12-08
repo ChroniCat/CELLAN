@@ -430,7 +430,7 @@ pub fn preflight_biff_stream(stream: &[u8]) -> BiffPreflight {
                 SUPBOOK => {
                     let is_self = body.len() == 4 && body[2..4] == [0x01, 0x04];
                     let is_addin = body.len() == 4 && body[2..4] == [0x01, 0x3A];
-                    if !is_self && !is_addin {
+                    if !is_self && !is_addin && !crate::xls_formula::is_same_sheet_supbook(body) {
                         out.has_external_links = true;
                     }
                 }

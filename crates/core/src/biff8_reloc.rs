@@ -824,7 +824,8 @@ pub(crate) struct SstAppender {
     appended: Vec<String>,
     /// Net change to `cstTotal` across all edits.
     ref_delta: i64,
-    /// Pre-edit `LABELSST` reference counts for `0..orig_unique` (empty if `!accounting_complete`).
+    /// Known pre-edit LABELSST references. Even an incomplete inventory can tell us
+    /// when an edit would remove the last visible reference to an entry.
     orig_refs: Vec<u32>,
     /// True iff top-level `LABELSST` counts across all substreams equal `orig_total` and every
     /// `isst < orig_unique`.
@@ -945,9 +946,6 @@ impl SstAppender {
             all_valid &= valid;
         }
         let accounting_complete = all_valid && ref_sum == orig_total as usize;
-        if !accounting_complete {
-            orig_refs.clear();
-        }
 
         let mut free_slots = VecDeque::new();
         let mut orig_free_slots = HashSet::new();
@@ -1695,16 +1693,11 @@ impl WorkbookLayout {
         data: &[u8],
         sst: &SstAppender,
         rewrites: &[SheetRewrite],
-    ) -> Result<Option<Vec<u32>>> {
-        if !sst.accounting_complete || sst.orig_unique == 0 {
-            return Ok(None);
-        }
+    ) -> Result<(Vec<u32>, bool)> {
         let expected_total = i64::from(sst.orig_total)
             .checked_add(sst.ref_delta)
             .context("SST 引用总数溢出")?;
-        if expected_total < 0 {
-            return Ok(None);
-        }
+        ensure!(expected_total >= 0, "SST 引用总数变为负数");
         let mut post_refs = vec![0u32; sst.unique_count() as usize];
         let mut post_sum = 0usize;
         let mut all_valid = true;
@@ -1731,10 +1724,8 @@ impl WorkbookLayout {
             post_sum += cnt;
             all_valid &= valid;
         }
-        if !all_valid || post_sum != expected_total as usize {
-            return Ok(None);
-        }
-        Ok(Some(post_refs))
+        let complete = sst.accounting_complete && all_valid && post_sum == expected_total as usize;
+        Ok((post_refs, complete))
     }
 
     fn newly_orphaned_sst_slots(
@@ -1743,9 +1734,10 @@ impl WorkbookLayout {
         sst: &SstAppender,
         rewrites: &[SheetRewrite],
     ) -> Result<HashSet<u32>> {
-        let Some(post_refs) = self.compute_post_labelsst_refs(data, sst, rewrites)? else {
+        if sst.orig_unique == 0 {
             return Ok(HashSet::new());
-        };
+        }
+        let (post_refs, complete) = self.compute_post_labelsst_refs(data, sst, rewrites)?;
         let mut scrub = HashSet::new();
         for idx in 0..sst.orig_unique {
             if !sst.reclaimed.contains_key(&idx)
@@ -1755,6 +1747,12 @@ impl WorkbookLayout {
                 scrub.insert(idx);
             }
         }
+        // Unknown consumers prohibit erasing their source. Preserving the newly
+        // orphaned bytes would silently retain the user's removed text instead.
+        ensure!(
+            complete || scrub.is_empty(),
+            "无法核实共享文本引用，不能安全清除原文本，请另存副本"
+        );
         Ok(scrub)
     }
 
@@ -1767,8 +1765,7 @@ impl WorkbookLayout {
         sst: &SstAppender,
         rewrites: &[SheetRewrite],
     ) -> Result<bool> {
-        if !sst.accounting_complete
-            || sst.orig_unique == 0
+        if sst.orig_unique == 0
             || rewrites.iter().all(|r| matches!(r, SheetRewrite::Unchanged))
         {
             return Ok(false);
@@ -2325,7 +2322,7 @@ mod tests {
         assert!(!sst_u.has_complete_accounting());
         let idx_u = sst_u.intern("SAFE_APPEND").unwrap();
         assert_eq!(idx_u, 3);
-        let stream_u = layout_u
+        let err = layout_u
             .relocate(
                 &unaccounted,
                 &sst_u,
@@ -2335,10 +2332,15 @@ mod tests {
                 )])],
                 RelocOptions::default(),
             )
-            .unwrap();
-        assert!(
-            stream_u.windows(b"SECRET_0".len()).any(|w| w == b"SECRET_0"),
-            "with incomplete cstTotal accounting, existing SST entries must stay untouched"
-        );
+            .expect_err("cannot safely scrub or silently retain the last known reference");
+        assert!(format!("{err:#}").contains("共享文本"));
+        // No known references are dropped by an unchanged rewrite.
+        let unchanged = layout_u.relocate(
+            &unaccounted,
+            &SstAppender::from_stream(&unaccounted, &layout_u).unwrap(),
+            &[SheetRewrite::Unchanged],
+            RelocOptions::default(),
+        ).unwrap();
+        assert!(unchanged.windows(b"SECRET_0".len()).any(|w| w == b"SECRET_0"));
     }
 }

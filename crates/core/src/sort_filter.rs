@@ -3071,6 +3071,44 @@ impl Filter {
     }
 }
 
+/// Match the checkbox equivalence used by AllowsMatcher. Inputs are already
+/// sorted, so the surviving spelling and its formatted label are deterministic.
+/// Fold distinct keys only, after counting dictionary values and merged cells.
+fn group_filter_choices<'a>(
+    items: impl Iterator<Item = (&'a str, &'a mut u32)>,
+    keep: impl Fn() -> bool,
+) -> Option<()> {
+    use std::borrow::Cow;
+    use std::collections::hash_map::Entry;
+
+    let mut groups: FxHashMap<Cow<'_, str>, &mut u32> = FxHashMap::default();
+    for (i, (raw, count)) in items.enumerate() {
+        if i % 1024 == 0 && !keep() {
+            return None;
+        }
+        // Distinct decimal display keys cannot gain aliases by lowercasing.
+        if raw.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'+')) {
+            continue;
+        }
+        let key = if is_already_lowercase(raw) {
+            Cow::Borrowed(raw)
+        } else {
+            Cow::Owned(raw.to_lowercase())
+        };
+        match groups.entry(key) {
+            Entry::Vacant(first) => {
+                first.insert(count);
+            }
+            Entry::Occupied(mut first) => {
+                let total = first.get_mut();
+                **total = total.saturating_add(*count);
+                *count = 0;
+            }
+        }
+    }
+    Some(())
+}
+
 /// 级联筛选候选项：仅收集满足**其他列**筛选条件的行，同时返回 `(原始显示键, 带数字/日期格式展示标签)`。
 pub fn cascading_column_choices(
     sheet: &Sheet,
@@ -3165,8 +3203,14 @@ pub fn cascading_column_choices_with_counts_and_hidden(
         (None, Some(_)) if !a.is_empty() => Ordering::Greater,
         _ => a.cmp(b),
     });
+    group_filter_choices(
+        pairs.iter_mut().map(|(_, key, _, count)| (key.as_str(), count)),
+        || true,
+    )
+    .unwrap();
     let out = pairs
         .into_iter()
+        .filter(|(_, _, _, count)| *count != 0)
         .map(|(_, k, lbl, cnt)| (k, lbl, cnt))
         .collect();
     (out, any_nonempty && all_numeric)
@@ -4220,6 +4264,11 @@ impl FilterColumn {
             }
         }
 
+        group_filter_choices(
+            out.iter_mut().map(|(key, count)| (key.as_str(), count)),
+            &keep,
+        )?;
+        out.retain(|(_, count)| *count != 0);
         keep().then_some((out, numeric))
     }
 }
@@ -5338,6 +5387,42 @@ mod tests {
             assert!(hid_bo.contains(&r), "populated date row {r} must be hidden");
         }
         assert!(!hid_bo.contains(&5), "blank row 5 kept");
+    }
+
+    #[test]
+    fn checkbox_choices_group_case_variants_after_cascading_and_keep_display_keys() {
+        let mut sh = Sheet::new("Case");
+        let txt = |s: &str| Cell { value: Value::Text(s.into()), formula: None };
+        let values = ["ABC", "abc", "Abc", "Ä", "ä", "TRUE", "true", "01", "1", "xyz"];
+        for (i, raw) in values.iter().enumerate() {
+            let row = i as u32 + 1;
+            sh.set(row, 0, txt(raw));
+            sh.set(row, 1, txt(if row == 2 { "drop" } else { "keep" }));
+        }
+        sh.set(11, 0, Cell { value: Value::Bool(true), formula: None });
+        sh.set(11, 1, txt("keep"));
+        let mut filter = Filter::new(0, 0, 11, 1);
+        let (plain, _) = FilterColumn::new(&sh, filter.range, 0).choices_with_counts();
+        let expected = [("01", 1), ("1", 1), ("ABC", 3), ("TRUE", 3), ("xyz", 1), ("Ä", 2)];
+        assert_eq!(plain, expected.map(|(k, n)| (k.to_owned(), n)));
+        let styles = crate::style::StyleTable::new();
+        let sys = crate::model::DateSystem::D1900;
+        for cascade in [false, true] {
+            if cascade {
+                filter.allows.insert(1, HashSet::from(["keep".to_owned()]));
+            }
+            let (choices, _) = cascading_column_choices_with_counts(&sh, &filter, 0, &styles, sys);
+            assert_eq!(choices.len(), expected.len());
+            for ((key, label, count), (raw, n)) in choices.iter().zip(expected) {
+                assert_eq!(key, raw);
+                assert_eq!(label, raw);
+                assert_eq!(*count, if cascade && raw == "ABC" { 2 } else { n });
+                let mut chosen = filter.clone();
+                chosen.allows.insert(0, HashSet::from([key.clone()]));
+                let hidden = chosen.hidden_row_intervals(&sh);
+                assert_eq!(*count as usize, (1..=11).filter(|r| !hidden.contains(r)).count());
+            }
+        }
     }
 
     #[test]

@@ -735,6 +735,7 @@ try {
         'biff8_structural',
         'xls_print_names',
         'xls_autofilter',
+        'sort_filter::',
         'xls_cf',
         'xls_table',
         'xls_pseudo',
@@ -749,6 +750,10 @@ try {
         'biff8_m3_structural',
         'biff8_m4_release_matrix',
         'xls_pseudo_import',
+        'biff8_sst_review_fixes',
+        'biff8_structural_review_fixes',
+        'xls_af_read_save_fixes',
+        'xls_defined_name_scope',
         'biff8_rich_source',
         'biff8_validation',
         'biff8_semantic_roundtrip',
@@ -803,6 +808,7 @@ try {
         } else {
             $appFilters = @(
                 'xls_perf_ux_tests',
+                'filter_choices::',
                 'open_formula_tests::preserved_biff_reference_',
                 'validation::tests::dv_dialog_open_smart_lookup_literal_list_quoting_and_xls_error_message',
                 'validation::tests::split_biff8_rules_keep_the_same_validation_result',

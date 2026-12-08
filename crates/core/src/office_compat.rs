@@ -1039,7 +1039,8 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                             stream_err = Some(anyhow::anyhow!("只支持普通工作表"));
                         }
                     }
-                    0x01AE if !(body.len() == 4 && body[2..] == [1, 4]) => {
+                    0x01AE if !(body.len() == 4 && body[2..] == [1, 4])
+                        && !crate::xls_formula::is_same_sheet_supbook(body) => {
                         if in_globals && bof_depth == 1 && crate::xls_formula::is_preservable_supbook(body) {
                             // Report this after all records have been checked. A subsequent
                             // unknown record or macro must still take priority.

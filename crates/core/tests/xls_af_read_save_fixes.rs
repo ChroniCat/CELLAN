@@ -95,6 +95,58 @@ fn issue_10_custom_autofilter_eq_preserves_case_insensitivity_after_xls_roundtri
 }
 
 #[test]
+fn numeric_custom_equality_and_checkbox_keys_stay_distinct_in_xls_and_xlsx() {
+    let dir = tempfile::tempdir().unwrap();
+    for ext in ["xls", "xlsx"] {
+        for (case, criterion, keys, visible) in [
+            ("eq", Some(Criterion::new(CmpOp::Eq, "1")), vec![], vec![1, 2, 4]),
+            ("padded", Some(Criterion::new(CmpOp::Eq, "01")), vec![], vec![1, 2, 4]),
+            ("exp", Some(Criterion::new(CmpOp::Eq, "1e0")), vec![], vec![1, 2, 4]),
+            ("or", Some(Criterion::compound(CmpOp::Eq, "1", false, CmpOp::Eq, "2")),
+                vec![], vec![1, 2, 3, 4]),
+            ("mixed", Some(Criterion::compound(CmpOp::Eq, "other", false, CmpOp::Eq, "1")),
+                vec![], vec![1, 2, 4, 5]),
+            ("checkbox", None, vec!["1"], vec![1]),
+            ("padded_checkbox", None, vec!["01"], vec![2]),
+            ("two_checkboxes", None, vec!["1", "2"], vec![1, 3]),
+        ] {
+            let mut wb = Workbook::new_blank();
+            let sh = &mut wb.sheets[0];
+            for (i, cell) in [txt("Item"), num(1.0), txt("01"), num(2.0), txt("1.00"), txt("other")]
+                .into_iter().enumerate()
+            {
+                sh.set(i as u32, 0, cell);
+            }
+            let mut filter = Filter::new(0, 0, 5, 0);
+            if let Some(criterion) = criterion {
+                filter.criteria.insert(0, criterion);
+            } else {
+                filter.allows.insert(0, keys.into_iter().map(str::to_owned).collect());
+            }
+            sh.filter = Some(filter);
+            sh.hidden_rows = sh.filtered_rows(&wb.styles, wb.date_system);
+            let expected = sh.hidden_rows.clone();
+            assert_eq!((1..=5).filter(|r| !expected.contains(r)).collect::<Vec<_>>(), visible);
+
+            let other = if ext == "xls" { "xlsx" } else { "xls" };
+            for (round, format) in [ext, ext, other].into_iter().enumerate() {
+                let path = dir.path().join(format!("{case}-{ext}-{round}.{format}"));
+                xlsx::save_atomic(&path, &wb).unwrap();
+                let (loaded, diag) = xlsx::load_diag(&path).unwrap();
+                assert!(!diag.has_fatal(), "{case}.{ext}: {}", diag.summary());
+                let sh = &loaded.sheets[0];
+                assert_eq!(sh.hidden_rows, expected, "{case}.{ext} saved rows, round {round}");
+                assert_eq!(
+                    sh.filtered_rows(&loaded.styles, loaded.date_system), expected,
+                    "{case}.{ext} reapply, round {round}"
+                );
+                wb = loaded;
+            }
+        }
+    }
+}
+
+#[test]
 fn sec_6_2_inverted_dual_condition_autofilter_does_not_flip_to_between() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("sec6_2_inverted_between.xls");
