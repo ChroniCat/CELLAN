@@ -931,6 +931,12 @@ pub(crate) fn park_current_inner(host: &mut impl DocIoHost, preserve_edit: bool)
     c.doc.calc.open_edited_keys.clear();
     c.doc.calc.open_edited_keys_overflow = false;
     c.doc.collab.clear_transient_on_park();
+    if c.workspace
+        .pending_home_join_doc
+        .is_some_and(|(uid, _, _)| uid == *c.doc_uid)
+    {
+        c.workspace.pending_home_join_doc = None;
+    }
     let carry_global_notice = if c
         .doc
         .load

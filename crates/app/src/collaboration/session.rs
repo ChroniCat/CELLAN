@@ -1420,9 +1420,7 @@ impl SheetApp {
         self.doc.collab.closed_host_session = None;
         self.doc.collab.urgent_failover = false;
         self.doc.collab.failover_retry_at = None;
-        if self.doc.load.notice.as_ref().is_some_and(|n| n.tag == Some("collab_lost")) {
-            self.doc.load.notice = None;
-        }
+        self.clear_notice_tag("collab_lost");
         self.doc.collab.joined_doc = false;
         self.doc.collab.in_snapshot = false;
         self.doc.collab.snapshot_is_delta = false;
@@ -2430,21 +2428,34 @@ impl SheetApp {
     }
 
     pub(crate) fn revert_pending_home_join(&mut self, err_msg: Option<String>) {
+        if self.workspace.polling_parked_collab {
+            if self
+                .workspace
+                .pending_home_join_doc
+                .is_some_and(|(uid, _, _)| uid == self.doc_uid)
+            {
+                self.workspace.pending_home_join_doc = None;
+            }
+            return;
+        }
         if let Some(msg) = err_msg {
             self.dialogs.collab_chart_app.members_join_error = Some(msg);
         }
-        if let Some((uid, created_new_tab, prev_has_open_workbook)) =
-            self.workspace.pending_home_join_doc.take()
+        if self
+            .workspace
+            .pending_home_join_doc
+            .is_some_and(|(uid, _, _)| uid == self.doc_uid)
+            && let Some((_, created_new_tab, prev_has_open_workbook)) =
+                self.workspace.pending_home_join_doc.take()
         {
-            if uid == self.doc_uid {
-                if created_new_tab && self.workspace.tabs.len() > 1 {
-                    self.force_close_tab(self.workspace.active_tab);
-                }
-                // 恢复进入首页加入前的窗口状态；若仍有多个标签存在，绝不把窗口错标为“未打开工作簿”
-                self.workspace.has_open_workbook = prev_has_open_workbook || self.workspace.tabs.len() > 1;
-                self.workspace.show_start = true;
-                self.dialogs.collab_chart_app.members_open = true;
+            if created_new_tab && self.workspace.tabs.len() > 1 {
+                self.force_close_tab(self.workspace.active_tab);
             }
+            // 恢复进入首页加入前的窗口状态；若仍有多个标签存在，绝不把窗口错标为“未打开工作簿”
+            self.workspace.has_open_workbook =
+                prev_has_open_workbook || self.workspace.tabs.len() > 1;
+            self.workspace.show_start = true;
+            self.dialogs.collab_chart_app.members_open = true;
         }
     }
 

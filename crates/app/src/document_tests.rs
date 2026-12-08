@@ -6639,3 +6639,196 @@ fn failover_p1_firewalled_timeout_fresh_host_does_not_split_brain() {
     guest_b.leave_session();
     host_a.leave_session();
 }
+
+#[test]
+fn multitab_p2_parked_pending_home_join_denied_or_disconnected_never_panics_or_hijacks_active_tab() {
+    let env = crate::test_env::TestEnv::new("multitab-p2-parked-home-join-guard");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let doc_a = env.path("active_doc.xlsx");
+    sheetcore::xlsx::save_atomic(&doc_a, &book(123.0)).unwrap();
+
+    let mut win = app();
+    win.workspace.has_open_workbook = true;
+    win.workspace.show_start = false;
+    win.wb = sheetcore::xlsx::load(&doc_a).unwrap();
+    let uid_a = win.doc_uid;
+
+    // 1) 从首页发起新标签加入后在握手前切回标签 A：park_current_inner 必须清掉归属标签 B 的 pending_home_join_doc
+    win.open_in_new_tab(PathBuf::new());
+    let uid_b = win.doc_uid;
+    assert_ne!(uid_a, uid_b);
+    win.workspace.pending_home_join_doc = Some((uid_b, true, true));
+    win.switch_tab(0);
+    assert_eq!(win.doc_uid, uid_a);
+    assert!(
+        win.workspace.pending_home_join_doc.is_none(),
+        "切走停放首页加入标签后，park_current_inner 必须清理其 pending_home_join_doc"
+    );
+
+    // 2) 纵深防御：即使后台停放标签 B 在 pending_home_join_doc 仍指向自身时收到 Denied / Disconnected / Welcome，
+    //    后台轮询绝不得越界 panic、不得误关活动标签 A，也不得将前台拉回首页或改写 has_open_workbook
+    for case in ["denied", "disconnected", "welcome"] {
+        let (fake_net, _addr) = net::host_for_test(9, "占位", "remote.xlsx", "pw");
+        match case {
+            "denied" => fake_net.inject_event_for_test(net::NetEvent::Denied("口令错误".into())),
+            "disconnected" => {
+                fake_net.inject_event_for_test(net::NetEvent::Disconnected("连接中断".into()))
+            }
+            "welcome" => fake_net.inject_event_for_test(net::NetEvent::Welcome {
+                peers: vec![(9, "占位".into(), 0)],
+                delta_sync: false,
+                clock: 1,
+            }),
+            _ => unreachable!(),
+        }
+        if let TabSlot::Parked(doc_b) = &mut win.workspace.tabs[1] {
+            doc_b.core.net = Some(fake_net);
+            doc_b.state.collab.joined_doc = false;
+        }
+        win.workspace.pending_home_join_doc = Some((uid_b, true, true));
+        win.workspace.show_start = false;
+        win.workspace.has_open_workbook = true;
+        win.dialogs.collab_chart_app.members_open = false;
+
+        win.poll_net();
+
+        assert_eq!(
+            win.workspace.tabs.len(),
+            2,
+            "case={case}: 后台标签事件不得误关活动标签或改变 tabs 数量"
+        );
+        assert_eq!(win.workspace.active_tab, 0);
+        assert_eq!(win.doc_uid, uid_a);
+        assert_eq!(win.wb.sheet(0).value(0, 0), Value::Number(123.0));
+        assert!(
+            !win.workspace.show_start && win.workspace.has_open_workbook,
+            "case={case}: 后台标签事件不得篡改前台 show_start/has_open_workbook"
+        );
+        assert!(
+            !win.dialogs.collab_chart_app.members_open,
+            "case={case}: 后台标签事件不得强行打开前台协作面板"
+        );
+        assert!(
+            win.workspace.pending_home_join_doc.is_none(),
+            "case={case}: 后台轮询后应清理陈旧 pending_home_join_doc"
+        );
+    }
+
+    win.force_close_tab(1);
+}
+
+#[test]
+fn multitab_p2_parked_coord_epoch_and_snapshot_shield_active_pivot_sidebar_caches_and_drags() {
+    let env = crate::test_env::TestEnv::new("multitab-p2-parked-ui-shield");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let doc_a = env.path("parked_host_shield.xlsx");
+    let doc_b = env.path("active_pivot_doc.xlsx");
+    let mut wb_a = book(10.0);
+    wb_a.sheets.push(sheetcore::Sheet::new("Sheet2"));
+    sheetcore::xlsx::save_atomic(&doc_a, &wb_a).unwrap();
+    sheetcore::xlsx::save_atomic(&doc_b, &book(200.0)).unwrap();
+
+    let mut win = app();
+    win.workspace.has_open_workbook = true;
+    win.workspace.show_start = false;
+    win.wb = sheetcore::xlsx::load(&doc_a).unwrap();
+    win.start_host();
+    let (addr_a, secret_a) = win.active_share_addr_and_secret();
+    let link_a = session_lock::format_share_link(addr_a.as_deref().unwrap(), &secret_a);
+
+    let mut guest_a = app();
+    guest_a.workspace.has_open_workbook = true;
+    guest_a.workspace.show_start = false;
+    guest_a.dialogs.collab_chart_app.join_addr = link_a;
+    guest_a.join_shared();
+    review_183_poll_until(
+        &mut [&mut win, &mut guest_a],
+        8000,
+        "guest_a joins Tab 0",
+        |p| p[1].doc.collab.joined_doc && !p[1].doc.collab.in_snapshot,
+    );
+
+    // 切到活动标签 B，并布置透视表侧边栏、渲染缓存、DV/导航弹层与正在进行的列宽拖拽
+    win.open_in_new_tab(PathBuf::new());
+    win.wb = sheetcore::xlsx::load(&doc_b).unwrap();
+    assert_eq!(win.workspace.active_tab, 1);
+
+    win.pivot_ui.sidebar_open = true;
+    win.pivot_ui.active_pivot_id = Some(42);
+    win.pivot_ui.field_search = "销售额".into();
+    win.caches.cf_stats_gen = 7;
+    win.caches.invalid_gen = 7;
+    win.caches.cf_cache = Some((
+        (0, 0, 0, 0, None, 0, None, 0, 0, (0, None), (0, None)),
+        std::sync::Arc::new(HashMap::new()),
+        std::collections::HashSet::new(),
+    ));
+    win.interaction.dv_open = Some((2, 3));
+    win.interaction.nav_rect = Some((1, 1, 4, 4));
+    win.interaction.col_drag = Some(crate::AxisDrag {
+        targets: std::sync::Arc::from([(0u32, 80.0f32)]),
+        anchor: 0,
+        start_pos: 0.0,
+        start_size: 80.0,
+        preview: None,
+        unhiding: false,
+    });
+
+    // 1) 远端结构改动推高后台 Tab 0 的 coord_epoch -> 触发 sync_coord_epoch_side_effects / invalidate_render_and_layout_caches / clear_transient_pivot_popups
+    let before_epoch = parked(&win, 0).core.wb.coord_epoch();
+    guest_a.structural(sheetcore::structural::Structural::InsertRows { at: 0, n: 1 });
+    review_183_poll_until(
+        &mut [&mut win, &mut guest_a],
+        8000,
+        "parked Tab 0 applies structural row insert advancing coord_epoch",
+        |p| parked(p[0], 0).core.wb.sheet(0).value(1, 0) == Value::Number(10.0),
+    );
+    // 同步推进后台 Tab 0 的 coord_epoch 副作用并模拟后台 SnapshotDone/SheetTabSync::Visibility 调用 load_sheet_view(1)
+    let parked_epoch_after = parked(&win, 0).core.wb.coord_epoch();
+    assert!(parked_epoch_after > before_epoch);
+    let _ = win.with_parked_doc_shielded(0, |app| {
+        app.sync_coord_epoch_side_effects();
+        app.invalidate_render_and_layout_caches();
+        app.clear_transient_pivot_popups();
+        app.load_sheet_view(1);
+    });
+
+    // 校验后台 Tab 0 自身已同步 coord_epoch 且切到了 Sheet2
+    assert_eq!(
+        parked(&win, 0).state.calc.last_seen_coord_epoch,
+        parked_epoch_after
+    );
+    assert_eq!(parked(&win, 0).core.sheet_idx, 1);
+
+    // 校验活动 Tab 1 的透视表侧边栏、渲染缓存、DV/导航弹层与列宽拖拽毫发无损
+    assert!(win.pivot_ui.sidebar_open, "后台轮询不得关闭活动标签透视表侧边栏");
+    assert_eq!(
+        win.pivot_ui.active_pivot_id,
+        Some(42),
+        "后台轮询不得清空活动标签 active_pivot_id"
+    );
+    assert_eq!(win.pivot_ui.field_search, "销售额");
+    assert_eq!(win.caches.cf_stats_gen, 7);
+    assert_eq!(win.caches.invalid_gen, 7);
+    assert!(
+        win.caches.cf_cache.is_some(),
+        "后台轮询不得清空活动标签 cf_cache"
+    );
+    assert_eq!(
+        win.interaction.dv_open,
+        Some((2, 3)),
+        "后台 load_sheet_view 不得清空活动标签 dv_open"
+    );
+    assert_eq!(
+        win.interaction.nav_rect,
+        Some((1, 1, 4, 4)),
+        "后台 load_sheet_view 不得清空活动标签 nav_rect"
+    );
+    assert!(
+        win.interaction.col_drag.is_some(),
+        "后台 load_sheet_view 不得中断活动标签进行中的列宽拖拽"
+    );
+
+    guest_a.leave_session();
+    win.force_close_tab(0);
+}

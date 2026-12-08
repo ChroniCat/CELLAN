@@ -2013,6 +2013,7 @@ impl SheetApp {
                                                         title.clone()
                                                     };
                                                     if let Some(suffix) = badge.tooltip_suffix(crate::i18n::is_en()) {
+                                                        text.push_str(" · ");
                                                         text.push_str(&suffix);
                                                     }
                                                     if ui_kit::combo_option_row(ui, &text, *active, pop_w - 20.0).clicked() {

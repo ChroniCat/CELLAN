@@ -103,6 +103,8 @@ impl SheetApp {
         let saved_pivot_change_source = self.pivot_ui.change_source.take();
         let saved_pivot_options_id = self.pivot_ui.options_pivot_id.take();
         let saved_pivot_options_draft = self.pivot_ui.options_draft.take();
+        let saved_nav_rect = self.interaction.nav_rect.take();
+        let saved_dv_open = self.interaction.dv_open.take();
         let saved_wb_epoch = self.workspace.wb_epoch;
         let prev_polling = self.workspace.polling_parked_collab;
 
@@ -142,6 +144,8 @@ impl SheetApp {
         self.pivot_ui.change_source = saved_pivot_change_source;
         self.pivot_ui.options_pivot_id = saved_pivot_options_id;
         self.pivot_ui.options_draft = saved_pivot_options_draft;
+        self.interaction.nav_rect = saved_nav_rect;
+        self.interaction.dv_open = saved_dv_open;
 
         Some(result)
     }
@@ -990,9 +994,7 @@ impl SheetApp {
                     self.doc.collab.closed_host_session = None;
                     self.doc.collab.urgent_failover = false;
                     self.doc.collab.failover_retry_at = None;
-                    if self.doc.load.notice.as_ref().is_some_and(|n| n.tag == Some("collab_lost")) {
-                        self.doc.load.notice = None;
-                    }
+                    self.clear_notice_tag("collab_lost");
                     self.status = "已连接".into();
                 }
                 net::NetEvent::Welcome { peers, delta_sync, clock } => {
@@ -1005,9 +1007,11 @@ impl SheetApp {
                         .is_some_and(|(uid, _, _)| uid == self.doc_uid)
                     {
                         self.workspace.pending_home_join_doc = None;
-                        self.workspace.has_open_workbook = true;
-                        self.workspace.show_start = false;
-                        self.dialogs.collab_chart_app.members_open = false;
+                        if !self.workspace.polling_parked_collab {
+                            self.workspace.has_open_workbook = true;
+                            self.workspace.show_start = false;
+                            self.dialogs.collab_chart_app.members_open = false;
+                        }
                     }
                     self.dialogs.collab_chart_app.members_join_error = None;
                     let was_in_snapshot = self.doc.collab.in_snapshot;
@@ -1729,15 +1733,22 @@ impl SheetApp {
                     self.handle_remote_sheet_meta(site, sheet, kind, snapshot, hosting, shared_cells_only);
                 }
                 ev @ (net::NetEvent::HostClosing { .. } | net::NetEvent::Disconnected(_)) => {
-                    let (host_closed_gracefully, closing_session, msg) = match ev {
-                        net::NetEvent::HostClosing { session, .. } => {
-                            (true, (!session.is_empty()).then_some(session), "主持人已关闭共享".to_string())
-                        }
-                        net::NetEvent::Disconnected(m) => (false, None, m),
+                    let (host_closed_gracefully, closing_site, closing_session, msg) = match ev {
+                        net::NetEvent::HostClosing { site, session } => (
+                            true,
+                            Some(site),
+                            (!session.is_empty()).then_some(session),
+                            "主持人已关闭共享".to_string(),
+                        ),
+                        net::NetEvent::Disconnected(m) => (false, None, None, m),
                         _ => unreachable!(),
                     };
                     if let Some(net) = &self.net { net.finish_unconfirmed_axis_structure(); }
-                    eprintln!("[net] disconnected: {msg}");
+                    if let Some(site) = closing_site {
+                        eprintln!("[net] host #{site} closing: {msg}");
+                    } else {
+                        eprintln!("[net] disconnected: {msg}");
+                    }
                     if let Some((uid, _)) = self.doc.collab.delegated_save_pending.take() {
                         if uid == self.doc_uid { self.tasks.autosave_after_detach = Some(false); }
                         if self.closing_document(uid) {
