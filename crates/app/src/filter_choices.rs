@@ -141,6 +141,14 @@ pub(super) struct Choices {
     pub(super) popup_list_height: Option<f32>,
 }
 
+// A source refresh can change which spelling represents a checkbox group.
+fn draft_choice(changes: &HashMap<String, bool>, raw: &str) -> Option<bool> {
+    if changes.is_empty() {
+        return None;
+    }
+    changes.get(raw).or_else(|| changes.get(&raw.to_lowercase())).copied()
+}
+
 impl Choices {
     pub(super) fn preserve_ui_state(&mut self, prev: &Self) {
         self.add_search_to_selection = prev.add_search_to_selection;
@@ -413,9 +421,7 @@ impl Choices {
             if i % 256 == 0 && cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            let checked = changes
-                .get(&value)
-                .copied()
+            let checked = draft_choice(changes, &value)
                 .or(bulk_draft)
                 .unwrap_or_else(|| allows_matcher.as_ref().is_none_or(|m| m.matches_str(&value)));
             list.checked += usize::from(checked);
@@ -565,7 +571,7 @@ impl Choices {
                                         }
                                         if visible_len <= 4_096 {
                                             Arc::make_mut(changes)
-                                                .insert(self.items[i].0.clone(), target);
+                                                .insert(self.items[i].0.to_lowercase(), target);
                                         }
                                     }
                                     self.checked_total -= self.checked;
@@ -607,7 +613,7 @@ impl Choices {
                                     self.toggled.remove(&i);
                                     self.items[i].1 = next;
                                 }
-                                Arc::make_mut(changes).insert(self.items[i].0.clone(), next);
+                                Arc::make_mut(changes).insert(self.items[i].0.to_lowercase(), next);
                                 let c = u64::from(cnt);
                                 if next {
                                     self.checked += 1;
@@ -1006,7 +1012,7 @@ impl FilterPopup {
                     if i % 512 == 0 && cancel.load(Ordering::Relaxed) {
                         return None;
                     }
-                    let checked = changes.get(&raw).copied().or(bulk_draft)
+                    let checked = draft_choice(&changes, &raw).or(bulk_draft)
                         .unwrap_or_else(|| allows_matcher.as_ref().is_none_or(|m| m.matches_str(&raw)));
                     list.checked += usize::from(checked);
                     let cnt64 = u64::from(cnt);
@@ -3218,6 +3224,54 @@ mod tests {
             assert!(!sh.hidden_rows.contains(&4));
             assert!(!sh.hidden_rows.contains(&5));
         }
+    }
+
+    #[test]
+    fn case_group_preview_search_and_refresh_match_applied_rows() {
+        let _env = crate::test_env::TestEnv::new("filter-case-group-preview");
+        let mut sheet = Sheet::new("Case");
+        let txt = |s: &str| Cell { value: Value::Text(s.into()), formula: None };
+        for (r, raw) in ["Name", "ABC", "abc", "xyz"].into_iter().enumerate() {
+            sheet.set(r as u32, 0, txt(raw));
+        }
+        let mut filter = Filter::new(0, 0, 3, 0);
+        filter.allows.insert(0, HashSet::from(["aBc".to_string()]));
+        sheet.filter = Some(filter.clone());
+        let styles = sheetcore::style::StyleTable::new();
+        let sys = sheetcore::model::DateSystem::D1900;
+        let mut popup = FilterPopup::open_with_styles(
+            &sheet, &styles, sys, 0, 0, egui::Pos2::ZERO, None,
+        ).unwrap();
+        let plain = Choices::prepare(
+            FilterColumn::new(&sheet, filter.range, 0),
+            filter.allows.get(&0), &HashMap::new(), None, &AtomicBool::new(false),
+        ).unwrap();
+        for mut list in [plain, std::mem::take(&mut popup.list)] {
+            assert_eq!(list.items, [("ABC".to_owned(), true), ("xyz".to_owned(), false)]);
+            assert_eq!(list.counts, [2, 1]);
+            assert_eq!(list.preview_apply_count(), 1);
+            assert_eq!(list.preview_apply_rows(), 2);
+            list.sync_search("abc");
+            assert_eq!(list.shown_len(), 1);
+            assert_eq!(list.preview_apply_rows(), 2);
+            let (allowed, all, count) = list.into_allowed_set_for_apply("abc");
+            assert!(!all);
+            assert_eq!(count, 1);
+            let mut applied = filter.clone();
+            applied.allows.insert(0, allowed);
+            let hidden = compute_filter_hidden_fast(&sheet, &applied);
+            assert_eq!(hidden, applied.hidden_row_intervals(&sheet));
+            assert_eq!(hidden.len(), 1);
+            assert!(hidden.contains(&3));
+        }
+
+        // The first spelling disappears while the popup is open. The edited
+        // checkbox state belongs to the whole group and survives the refresh.
+        Arc::make_mut(&mut popup.changed_choices).insert("abc".into(), false);
+        sheet.set(1, 0, txt("aBc"));
+        assert!(popup.refresh_source(&sheet, 1, &styles, sys));
+        assert_eq!(popup.list.checked_rows_total, 0);
+        assert_eq!(popup.list.items, [("aBc".to_owned(), false), ("xyz".to_owned(), false)]);
     }
 
     #[test]

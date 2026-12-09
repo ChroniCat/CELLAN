@@ -720,3 +720,89 @@ fn sec_6_4_cancelled_load_control_aborts_pseudo_xls_load() {
         "mid-load cancellation expected LOAD_CANCELLED error, got: {mid_err}"
     );
 }
+
+#[test]
+fn semicolon_grouped_integers_establish_eu_thousands_in_their_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("grouping.xls");
+    for grouped in ["1.234.567", "1.234.567,00"] {
+        let csv = format!("ID;Amount;US\nA;12,50;1.25\nB;{grouped};0.125\nC;2.000;2.000\n");
+        std::fs::write(&path, csv).unwrap();
+        let (wb, _) = xlsx::load_diag(&path).unwrap();
+        let sh = &wb.sheets[0];
+        assert_eq!(sh.value(1, 1), Value::Number(12.5));
+        assert_eq!(sh.value(2, 1), Value::Number(1_234_567.0));
+        assert_eq!(sh.value(3, 1), Value::Number(2_000.0));
+        assert_eq!(sh.value(3, 2), Value::Number(2.0));
+    }
+    std::fs::write(&path, "ID;Amount\nA;1.234\nB;2.000\n").unwrap();
+    let (wb, _) = xlsx::load_diag(&path).unwrap();
+    assert_eq!(wb.sheets[0].value(1, 1), Value::Number(1.234));
+    assert_eq!(wb.sheets[0].value(2, 1), Value::Number(2.0));
+}
+
+#[test]
+fn xmlss_invalid_column_never_shifts_following_implicit_cells() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("column.xls");
+    let load = |body: &str| {
+        let xml = format!(
+            r#"<?xml version="1.0"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+<Worksheet ss:Name="Sheet1"><Table>{body}</Table></Worksheet></Workbook>"#
+        );
+        std::fs::write(&path, &xml).unwrap();
+        let result = xlsx::load_diag(&path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), xml);
+        result
+    };
+    for index in ["0", "16385", "999999999999999999999999", "-1", "bad", ""] {
+        for cell in [
+            format!(r#"<Cell ss:Index="{index}"/>"#),
+            format!(r#"<Cell ss:Index="{index}"><Data ss:Type="String">bad</Data></Cell>"#),
+        ] {
+            let xml = format!(
+                r#"<Row><Cell/>{cell}<Cell><Data ss:Type="String">next</Data></Cell></Row>"#
+            );
+            let err = load(&xml).unwrap_err();
+            assert!(err.to_string().contains("列号"), "{index}: {err}");
+        }
+        assert!(
+            load(&format!(
+                r#"<Column ss:Index="{index}"/><Row><Cell/></Row>"#
+            ))
+            .is_err()
+        );
+    }
+    for invalid in [
+        r#"<Row><Cell ss:Index="16384"/><Cell/></Row>"#,
+        r#"<Row><Cell ss:Index="16384" ss:MergeAcross="1"/></Row>"#,
+        r#"<Row><Cell ss:MergeAcross="999999999999999999999999"/></Row>"#,
+        r#"<Row><Cell ss:MergeAcross="1"/><Cell ss:Index="2"/></Row>"#,
+        r#"<Column ss:Index="16384" ss:Span="1"/>"#,
+        r#"<Column ss:Index="16384"></Column><Column/>"#,
+    ] {
+        assert!(load(invalid).is_err(), "{invalid}");
+    }
+    let (wb, _) = load(
+        r#"<Row><Cell ss:Index="16383"/><Cell><Data ss:Type="String">last</Data></Cell></Row>"#,
+    )
+    .unwrap();
+    assert_eq!(wb.sheets[0].value(0, 16383), Value::Text("last".into()));
+}
+
+#[test]
+fn overwide_csv_and_tsv_fail_without_returning_a_partial_sheet() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("too_wide.xls");
+    for delim in [',', ';', '\t'] {
+        let text = format!(
+            "id{delim}v\n1{delim}2\nx{}last\n",
+            delim.to_string().repeat(16_384)
+        );
+        std::fs::write(&path, &text).unwrap();
+        let err = xlsx::load_diag(&path).unwrap_err();
+        assert!(err.to_string().contains("列数超过"), "{delim:?}: {err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+}

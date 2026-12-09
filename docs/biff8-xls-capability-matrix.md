@@ -10,7 +10,7 @@
 
 - **主验证宿主**：WPS Office 12.0（`KET.Application`，覆盖国内财税/政企主流办公环境）。
 - **辅验证宿主**：Microsoft Excel 16.0（`Excel.Application`）。
-- **零修复底线（含 `repairModeKnown` 区分与宿主版本校验）**：所有实机验证（含每次 `Snapshot` 与外部 `ReeditResave`）均校验 `provider` 与 `$app.Version` 主版本家族（Excel ≥ 15、WPS ≥ 11），且严格执行零修复策略：Microsoft Excel 16.0 强制要求 `repairModeKnown = true && repairMode = false`；WPS 12.0 强制要求 `repairMode != true`（当 WPS COM 暴露 `Workbook.RepairMode` 时要求 `repairModeKnown = true && repairMode = false`，当 WPS COM 未暴露该属性时允许 `repairModeKnown = false` 且强制 `repairMode = null`）。确认文件在 WPS 12.0 与 Excel 16.0 中零修复弹窗、零数据丢失、公式重算与数据透视表刷新准确，并覆盖 **外部宿主 `ReeditResave` → CELLAN 重开 → 二次编辑写回 → 宿主再验** 的双向回环。
+- **零修复底线（含 `repairModeKnown` 区分与宿主版本校验）**：所有实机验证（含每次 `Snapshot` 与外部 `ReeditResave`）均校验 `provider` 与 `$app.Version` 主版本家族（Excel ≥ 15、WPS ≥ 11），且严格执行零修复策略：Microsoft Excel 16.0 显式指定 [Workbooks.Open 的 xlNormalLoad](https://learn.microsoft.com/office/vba/api/Excel.workbooks.open) 禁用自动恢复，记录 `excelCorruptLoad = 0`。若宿主提供 `RepairMode`，该值必须为 `false`；属性不可用时明确记录 `repairModeKnown = false` 和 `repairMode = null`，并要求正常打开模式的证据；WPS 12.0 强制要求 `repairMode != true`（当 WPS COM 暴露 `Workbook.RepairMode` 时要求 `repairModeKnown = true && repairMode = false`，当 WPS COM 未暴露该属性时允许 `repairModeKnown = false` 且强制 `repairMode = null`）。确认文件在 WPS 12.0 与 Excel 16.0 中零修复弹窗、零数据丢失、公式重算与数据透视表刷新准确，并覆盖 **外部宿主 `ReeditResave` → CELLAN 重开 → 二次编辑写回 → 宿主再验** 的双向回环。
 - **隔离原则**：纯 CELLAN 门禁阶段强制关闭本机 Office COM（确保 100% 由纯 Rust 引擎读写）；Office COM 辅助边界在独立测试进程中单独验证，互不污染全局状态。
 
 ### 1.2 三类诚实结果模型
@@ -39,9 +39,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\biff8_m4_gate.
 ```
 
 离线门禁自动执行：
-- `sheetcore` 全部 11 组 BIFF8/XLS 单元测试（`biff8_reloc`、`biff8_rowblock`、`biff8_structural`、`xls_print_names`、`xls_autofilter`、`xls_cf`、`xls_table`、`xls_pseudo`、`xls_formula`、`xls_read`、`crypto::biff`）；
-- `sheetcore` 全部 22 个 BIFF8/XLS 集成测试套件（含 `biff8_m0_baseline`、`biff8_m1_varlen`、`biff8_m2_objects`、`biff8_m3_structural`、`biff8_m4_release_matrix`、`xls_pseudo_import`、`biff8_rich_source`、`biff8_validation`、`save_password_and_biff`、`office_file_compat`、`format_contracts`、`binary_boundaries`、`format_audit_roundtrip` 等）；
-- `crates/app` 全部 7 组 `.xls` 交互与诊断回归（`--no-default-features --features glow --bin app`，含 `xls_perf_ux_tests`、`open_formula_tests::preserved_biff_reference_`、`validation::*`、`doc_io::*`、`edit_regression_tests::load_banner_distinguishes_compat_inplace_biff_from_damaged_document`、`m4_e2e_invariant_tests`）。
+- `sheetcore` 12 组 BIFF8/XLS 相关单元测试（`biff8_reloc`、`biff8_rowblock`、`biff8_structural`、`xls_print_names`、`xls_autofilter`、`sort_filter::`、`xls_cf`、`xls_table`、`xls_pseudo`、`xls_formula`、`xls_read`、`crypto::biff`）；
+- `sheetcore` 26 个 BIFF8/XLS 集成测试套件（含 `biff8_m0_baseline`、`biff8_m1_varlen`、`biff8_m2_objects`、`biff8_m3_structural`、`biff8_m4_release_matrix`、`xls_pseudo_import`、`biff8_sst_review_fixes`、`biff8_structural_review_fixes`、`xls_af_read_save_fixes`、`xls_defined_name_scope`、`biff8_rich_source`、`biff8_validation`、`save_password_and_biff`、`office_file_compat`、`format_contracts`、`binary_boundaries`、`format_audit_roundtrip` 等）；
+- `crates/app` 8 组 `.xls` 交互与诊断回归（`--no-default-features --features glow --bin app`，含 `xls_perf_ux_tests`、`filter_choices::`、`open_formula_tests::preserved_biff_reference_`、`validation::*`、`doc_io::*`、`edit_regression_tests::load_banner_distinguishes_compat_inplace_biff_from_damaged_document`、`m4_e2e_invariant_tests`）。
+
+针对定义名称，完整实机门禁会在 Excel 和 WPS 中强制重算两张表并校验每个探针的数值。BIFF8 导出使用同表 SUPBOOK 表示随调用工作表变化的引用。CELLAN 的名称求值按指定坐标取值，因此导出时将名称中的行列锚定，例如 `A1` 重开显示为 `$A$1`。Excel 中原本按调用单元格偏移的外来名称仍需核实，原包保留与重新导出需区分。
+
+WPS 长口令验证单独记录进入和离开带口令的 `Workbooks.Open` 的时间阶段。只有该调用中持续 20 秒的超时，或明确的口令拒绝，才可记录为 `LIMITATION`。等待互斥锁、启动进程和打开后的验证超时均判失败。
 
 ### 2.2 完整实机发布门禁（含离线 + 实机 WPS 12.0 & Excel 16.0 + JSON 台账与报告）
 
@@ -116,7 +120,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\biff8_m4_gate.
 1. **WPS 12.0 `.xls` 口令长度限制（`M4-09b`）**：WPS 12.0 自身通过 COM / 界面打开 `.xls` 的密码上限为 **15 字符**；超过 15 字符的 CryptoAPI RC4 加密 `.xls` 在 CELLAN 与 Microsoft Excel 16.0 中均可正常读写，在台账中对 WPS 12.0 诚实标注为 `LIMITATION`。
 2. **Legacy XOR `[0,0]` 加密兼容性（`M4-09a`）**：Microsoft Excel 16.0 会主动拦截过时的 Legacy XOR `[0,0]` 加密文件，WPS 12.0 自身的 Legacy XOR 读取器在解析原始 `xor.xls` 时对 `BOUNDSHEET` 尾字节存在瑕疵；CELLAN 严格按 MS-OFFCRYPTO §2.3.7.2 无损解密，并在写回超过 15 字符或含非 ASCII 口令时自动升级为 128 位 CryptoAPI RC4，升级产物在 WPS 12.0（≤15 字符）与 Excel 16.0 均可干净打开。
 3. **WPS 12.0 透视表重存跨宿主差异（`M4-05`）**：实机在未经 CELLAN 修改的原始 `wps_invoice_ledger.xls` 上即可复现：当 WPS 12.0 执行 `RefreshTable()` 后以 `SaveAs(56)` 重存含透视表的 `.xls` 时，生成的产物在 WPS 12.0 与 CELLAN 中可正常打开，但 Excel 16.0 会报 `Workbooks.Open` 失败；而 **CELLAN 纯 Rust 写出产物** 与 **Excel 16.0 `ReeditResave` 产物** 均可在 WPS 12.0 与 Excel 16.0 双宿主下 `repairMode=false` 无损打开。
-4. **WPS 12.0 个人版 COM 属性差异（`Workbook.RepairMode` 与 `HasVBProject`，`M4-07`）**：WPS 12.0 个人版在部分场景下不通过 COM 暴露 `$wb.RepairMode`（脚本记录 `repairModeKnown = false`、`repairMode = null`，门禁严格拒绝 `repairMode = true`；Microsoft Excel 16.0 则始终强制 `repairModeKnown = true && repairMode = false`）且不暴露 `$wb.HasVBProject`（查询回退为 `false`）；Excel 16.0 实测返回 `hasVBProject=true`，且 CELLAN 二进制校验确认全部 `/_VBA_PROJECT_CUR/*` 流逐字节一致。
+4. **WPS 12.0 个人版 COM 属性差异（`Workbook.RepairMode` 与 `HasVBProject`，`M4-07`）**：WPS 12.0 个人版在部分场景下不通过 COM 暴露 `$wb.RepairMode`（脚本记录 `repairModeKnown = false`、`repairMode = null`，门禁严格拒绝 `repairMode = true`；Microsoft Excel 16.0 在属性不可用时须有显式 `xlNormalLoad` 打开证据）且不暴露 `$wb.HasVBProject`（查询回退为 `false`）；Excel 16.0 实测返回 `hasVBProject=true`，且 CELLAN 二进制校验确认全部 `/_VBA_PROJECT_CUR/*` 流逐字节一致。
 5. **WPS `.et/.ett` 跨宿主与离线边界（`M4-11` / `M4-COM-02`）**：Microsoft Excel 16.0 不支持直接打开 `.et`（台账记 `SKIP`）；纯 CELLAN 离线模式下支持读取 `.et/.ett`、保护拒写原文件并另存为标准 `.xls`/`.xlsx`；原位保存 `.et` 需通过本机 WPS COM 辅助完成（`OFFICE_COM_ASSISTED_PASS`）。
 6. **结构行编辑原包安全边界（统一 `PROTECTED_REFUSE_PASS`，原文件零修改）**：
    - 目标工作表开启保护（`PROTECT`/`PASSWORD`/`FEAT isf=2`）或工作簿开启结构保护/共享密码保护；

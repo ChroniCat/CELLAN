@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use crate::model::{Sheet, Value, Workbook, format_number};
+use crate::model::{Sheet, Value, Workbook};
 use crate::sort_filter::{CmpOp, Criterion, Filter, TopFilter};
 use crate::xls_formula::{DecodedExternSheet, DecodedSupBook, Externs};
 use crate::xls_print_names::{
@@ -239,6 +239,7 @@ enum DecodedOper {
     Unused,
     Blank,
     NonBlank,
+    Number(CmpOp, f64),
     Cmp {
         op: CmpOp,
         val: String,
@@ -296,11 +297,7 @@ fn decode_doper(doper: &[u8], body: &[u8], str_pos: &mut usize) -> Option<Decode
             if !v.is_finite() {
                 return None;
             }
-            Some(DecodedOper::Cmp {
-                op,
-                val: format_number(v),
-                is_str: false,
-            })
+            Some(DecodedOper::Number(op, v))
         }
         DOPER_IEEE => {
             let op = sgn_to_op(sgn)?;
@@ -309,11 +306,7 @@ fn decode_doper(doper: &[u8], body: &[u8], str_pos: &mut usize) -> Option<Decode
             if !v.is_finite() {
                 return None;
             }
-            Some(DecodedOper::Cmp {
-                op,
-                val: format_number(v),
-                is_str: false,
-            })
+            Some(DecodedOper::Number(op, v))
         }
         DOPER_STR => {
             let op = sgn_to_op(sgn)?;
@@ -437,6 +430,9 @@ fn oper_to_parts(oper: DecodedOper) -> Option<(CmpOp, String, Option<String>)> {
         DecodedOper::Unused => None,
         DecodedOper::Blank => Some((CmpOp::Eq, String::new(), Some(String::new()))),
         DecodedOper::NonBlank => Some((CmpOp::Ne, String::new(), None)),
+        // A numeric comparison also matches numeric text such as "01". A
+        // checkbox key tests the display string, so it cannot stand in for Eq.
+        DecodedOper::Number(op, n) => Some((op, n.to_string(), None)),
         DecodedOper::Cmp { op, val, is_str } => {
             if op == CmpOp::Eq && !(is_str && pattern_has_wildcard(&val)) {
                 Some((CmpOp::Eq, val.clone(), Some(val)))
@@ -784,7 +780,6 @@ fn encode_unicode_no_cch(s: &str, out: &mut Vec<u8>) -> u8 {
 
 #[derive(Clone, Copy, Default)]
 struct ColValueHints {
-    has_num: bool,
     has_text: bool,
     has_bool: bool,
     has_err: bool,
@@ -797,11 +792,10 @@ fn inspect_col_hints(sheet: &Sheet, r1: u32, r2: u32, col: u32) -> ColValueHints
     }
     for (_, cell) in sheet.iter_rect_views((r1 + 1, col, r2, col)) {
         match cell.value().as_ref() {
-            Value::Number(_) => h.has_num = true,
             Value::Text(_) => h.has_text = true,
             Value::Bool(_) => h.has_bool = true,
             Value::Error(_) => h.has_err = true,
-            Value::Empty => {}
+            Value::Empty | Value::Number(_) => {}
         }
     }
     h
@@ -835,14 +829,25 @@ fn compute_top_threshold(sheet: &Sheet, r1: u32, r2: u32, col: u32, tf: TopFilte
     Some(thr)
 }
 
-/// Encode a single condition into a 10-byte `AFDOper` + optional trailing `XLUnicodeStringNoCch`.
-/// Returns `(doper, is_simple_eq)`.
+#[derive(Clone, Copy)]
+enum FilterOperand {
+    Checkbox,
+    Custom(CmpOp),
+}
+
+/// Encodes an AFDOper and appends any string constant. The second return
+/// value is fSimple (MS-XLS §2.4.7), an optimization for non-pattern
+/// strings, blank and nonblank tests.
 fn encode_single_oper(
-    op: CmpOp,
+    operand: FilterOperand,
     val: &str,
     hints: ColValueHints,
     str_buf: &mut Vec<u8>,
 ) -> ([u8; 10], bool) {
+    let op = match operand {
+        FilterOperand::Checkbox => CmpOp::Eq,
+        FilterOperand::Custom(op) => op,
+    };
     let mut doper = [0u8; 10];
     match op {
         CmpOp::Contains => {
@@ -879,21 +884,21 @@ fn encode_single_oper(
         CmpOp::Eq if val.is_empty() => {
             doper[0] = DOPER_BLANK;
             doper[1] = 0;
-            return (doper, false);
+            return (doper, true);
         }
         CmpOp::Ne if val.is_empty() => {
             doper[0] = DOPER_NONBLANK;
             doper[1] = 0;
-            return (doper, false);
+            return (doper, true);
         }
         _ => {}
     }
 
     let sgn = op_to_sgn(op).unwrap_or(2);
-    let is_eq = op == CmpOp::Eq;
 
-    // Ordering operators (Gt/Ge/Lt/Le) always prefer IEEE f64 when parseable.
-    if matches!(op, CmpOp::Gt | CmpOp::Ge | CmpOp::Lt | CmpOp::Le)
+    // The engine compares custom numeric operands by value (including
+    // numeric text), but a selected checkbox represents its exact display key.
+    if matches!(operand, FilterOperand::Custom(_))
         && let Ok(n) = val.trim().parse::<f64>()
         && n.is_finite()
     {
@@ -910,7 +915,7 @@ fn encode_single_oper(
             doper[1] = sgn;
             doper[2] = u8::from(val == "TRUE");
             doper[3] = 0;
-            return (doper, is_eq);
+            return (doper, false);
         }
         if hints.has_err
             && !hints.has_text
@@ -920,25 +925,14 @@ fn encode_single_oper(
             doper[1] = sgn;
             doper[2] = code;
             doper[3] = 1;
-            return (doper, is_eq);
-        }
-        // Canonical finite number when column has numbers (or no text) and string has no leading zeros
-        if let Ok(n) = val.parse::<f64>()
-            && n.is_finite()
-            && format_number(n) == val
-            && (hints.has_num || !hints.has_text)
-        {
-            doper[0] = DOPER_IEEE;
-            doper[1] = sgn;
-            doper[2..10].copy_from_slice(&n.to_le_bytes());
-            return (doper, is_eq);
+            return (doper, false);
         }
     }
 
     doper[0] = DOPER_STR;
     doper[1] = sgn;
     doper[6] = encode_unicode_no_cch(val, str_buf);
-    let simple = is_eq && !pattern_has_wildcard(val);
+    let simple = !pattern_has_wildcard(val);
     (doper, simple)
 }
 
@@ -950,6 +944,8 @@ pub(crate) fn encode_sheet_autofilter(
     sheet: &Sheet,
     emit: &mut dyn FnMut(u16, &[u8]),
 ) {
+    use FilterOperand::{Checkbox, Custom};
+
     let Some(f) = &sheet.filter else {
         return;
     };
@@ -1026,19 +1022,20 @@ pub(crate) fn encode_sheet_autofilter(
                 } else {
                     (raw_a, raw_b)
                 };
-                let (d1, _) = encode_single_oper(CmpOp::Ge, lo, hints, &mut str_buf);
-                let (d2, _) = encode_single_oper(CmpOp::Le, hi, hints, &mut str_buf);
+                let (d1, s1) = encode_single_oper(Custom(CmpOp::Ge), lo, hints, &mut str_buf);
+                let (d2, s2) = encode_single_oper(Custom(CmpOp::Le), hi, hints, &mut str_buf);
                 doper1 = d1;
                 doper2 = d2;
+                grbit |= (u16::from(s1) << 2) | (u16::from(s2) << 3);
                 // wJoin = 0 (AND)
             } else {
-                let (d1, s1) = encode_single_oper(crit.op, &crit.val, hints, &mut str_buf);
+                let (d1, s1) = encode_single_oper(Custom(crit.op), &crit.val, hints, &mut str_buf);
                 doper1 = d1;
                 if s1 {
                     grbit |= 0x0004;
                 }
                 if let Some((is_and, op2, val2)) = &crit.second {
-                    let (d2, s2) = encode_single_oper(*op2, val2, hints, &mut str_buf);
+                    let (d2, s2) = encode_single_oper(Custom(*op2), val2, hints, &mut str_buf);
                     doper2 = d2;
                     if !*is_and {
                         grbit |= 0x0001; // OR
@@ -1055,7 +1052,7 @@ pub(crate) fn encode_sheet_autofilter(
             vals.sort();
             match vals.as_slice() {
                 [v1] => {
-                    let (d1, s1) = encode_single_oper(CmpOp::Eq, v1, hints, &mut str_buf);
+                    let (d1, s1) = encode_single_oper(Checkbox, v1, hints, &mut str_buf);
                     doper1 = d1;
                     doper2 = [0u8; 10];
                     if s1 {
@@ -1063,8 +1060,8 @@ pub(crate) fn encode_sheet_autofilter(
                     }
                 }
                 [v1, v2] => {
-                    let (d1, s1) = encode_single_oper(CmpOp::Eq, v1, hints, &mut str_buf);
-                    let (d2, s2) = encode_single_oper(CmpOp::Eq, v2, hints, &mut str_buf);
+                    let (d1, s1) = encode_single_oper(Checkbox, v1, hints, &mut str_buf);
+                    let (d2, s2) = encode_single_oper(Checkbox, v2, hints, &mut str_buf);
                     doper1 = d1;
                     doper2 = d2;
                     grbit |= 0x0001; // OR
@@ -1291,6 +1288,32 @@ mod tests {
         ]);
         let (_, all_modeled) = decode_sheet_autofilter(&stream, Some((0, 0, 5, 2)));
         assert!(!all_modeled);
+    }
+
+    #[test]
+    fn numeric_eq_uses_typed_operands_and_checkbox_keys_stay_literal() {
+        let mut strings = Vec::new();
+        let hints = ColValueHints { has_text: true, ..Default::default() };
+        let (numeric, simple) = encode_single_oper(
+            FilterOperand::Custom(CmpOp::Eq), "01", hints, &mut strings,
+        );
+        assert_eq!(numeric[0], DOPER_IEEE);
+        assert!(!simple);
+        assert!(strings.is_empty());
+        let (checkbox, simple) = encode_single_oper(FilterOperand::Checkbox, "1", hints, &mut strings);
+        assert_eq!(checkbox[0], DOPER_STR);
+        assert!(simple);
+        assert!(!strings.is_empty());
+
+        // Excel may also encode an exact numeric comparison as an RK integer.
+        let mut body = [0u8; 24];
+        body[4] = DOPER_RK;
+        body[5] = 2;
+        body[6..10].copy_from_slice(&((1u32 << 2) | 2).to_le_bytes());
+        let mut filter = Filter::new(0, 0, 3, 0);
+        assert!(apply_parsed_record(&mut filter, 0, parse_autofilter_record(&body).unwrap()));
+        assert!(filter.allows.is_empty());
+        assert_eq!(filter.criteria[&0], Criterion::new(CmpOp::Eq, "1"));
     }
 
     #[test]

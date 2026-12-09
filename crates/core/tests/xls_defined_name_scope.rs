@@ -1,8 +1,7 @@
 //! Regression tests for Issue 01:
 //! Workbook-scoped Defined Names (`scope == None`) with sheetless cell/area references
-//! MUST encode via MS-XLS `PtgRefN` (`0x2C/0x4C/0x6C`) / `PtgAreaN` (`0x2D/0x4D/0x6D`),
-//! NEVER binding to Sheet 0 (`PtgRef3d`/`PtgArea3d`) and NEVER emitting forbidden 2D
-//! `PtgRef (0x24)` / `PtgArea (0x25)`.
+//! use 3D references through the same-sheet SUPBOOK and its unscoped XTI.
+//! NAME must never contain PtgRefN/PtgAreaN (MS-XLS §2.5.198.21).
 //! Sheet-scoped Defined Names (`scope == Some(i)`) MUST keep emitting 3D tokens bound to sheet `i`.
 
 use sheetcore::{
@@ -127,12 +126,11 @@ fn workbook_scoped_sheetless_ref_and_area_recalc_across_sheets() {
 
     xls_write::write(&path, &wb).expect("write .xls");
 
-    // 1. Verify raw BIFF8 NAME records use PtgRefN/PtgAreaN (never 0x24/0x25 and never 0x3A/0x3B)
+    // All five names share one same-sheet XTI, regardless of token class.
     let (raw_names, raw_externs) = read_globals_names_and_externs(&path);
-    assert!(
-        raw_externs.is_empty(),
-        "workbook with only sheetless workbook-scoped names must not bind Sheet 0 in EXTERNSHEET: {raw_externs:?}"
-    );
+    assert_eq!(raw_externs, [DecodedExternSheet {
+        supbook: 1, first_sheet: -2, last_sheet: -2,
+    }]);
     let by_name = |n: &str| -> &RawNameRecord {
         raw_names
             .iter()
@@ -142,27 +140,37 @@ fn workbook_scoped_sheetless_ref_and_area_recalc_across_sheets() {
 
     let tb = by_name("TotalBase");
     assert_eq!(tb.itab, 0);
-    assert_eq!(tb.rgce, vec![0x2C, 0x00, 0x00, 0x00, 0x00], "TotalBase must emit PtgRefNR (0x2C)");
+    assert_eq!(tb.rgce, vec![0x3A, 0, 0, 0x00, 0x00, 0x00, 0x00], "TotalBase must emit PtgRef3dR (0x3A)");
 
     let ta = by_name("TotalArea");
     assert_eq!(ta.itab, 0);
-    assert_eq!(ta.rgce[0], 0x2D, "TotalArea must emit PtgAreaNR (0x2D)");
+    assert_eq!(ta.rgce[0], 0x3B, "TotalArea must emit PtgArea3dR (0x3B)");
 
     let tv = by_name("TotalValExpr");
     assert_eq!(tv.itab, 0);
-    assert_eq!(tv.rgce[0], 0x4C, "TotalValExpr must emit PtgRefNV (0x4C)");
+    assert_eq!(tv.rgce[0], 0x5A, "TotalValExpr must emit PtgRef3dV (0x5A)");
 
     let tp = by_name("TotalProd");
     assert_eq!(tp.itab, 0);
-    assert_eq!(tp.rgce[0], 0x6D, "TotalProd arg0 must emit PtgAreaNA (0x6D)");
-    assert_eq!(tp.rgce[9], 0x6D, "TotalProd arg1 must emit PtgAreaNA (0x6D)");
+    assert_eq!(tp.rgce[0], 0x7B, "TotalProd arg0 must emit PtgArea3dA (0x7B)");
+    assert_eq!(tp.rgce[11], 0x7B, "TotalProd arg1 must emit PtgArea3dA (0x7B)");
 
     let tba = by_name("TotalBareArea");
     assert_eq!(tba.itab, 0);
-    assert_eq!(tba.rgce[0], 0x2D, "TotalBareArea must emit PtgAreaNR (0x2D)");
+    assert_eq!(tba.rgce[0], 0x3B, "TotalBareArea must emit PtgArea3dR (0x3B)");
 
-    // 2. Reopen via xlsx::load, verify wb.names stays sheetless, and recalc_all preserves cross-sheet values
-    let mut loaded = xlsx::load(&path).expect("reload .xls");
+    // 2. Reopen via xlsx::load_diag, verify same-sheet SUPBOOK is not flagged as an external/add-in
+    //    reference, wb.names stays sheetless, and recalc_all preserves cross-sheet values
+    let (mut loaded, diag) = xlsx::load_diag(&path).expect("reload .xls");
+    assert!(
+        !diag.problems.iter().any(|p| {
+            p.what == "原生部件未完整建模"
+                || p.detail.contains("外部")
+                || p.detail.contains("加载项")
+        }),
+        "workbook-scoped sheetless NAME (.xls with same-sheet SUPBOOK) must not be flagged as an external/add-in link: {:?}",
+        diag.problems
+    );
     assert_eq!(
         loaded.names,
         vec![
@@ -212,7 +220,7 @@ fn workbook_scoped_sheetless_ref_and_area_recalc_across_sheets() {
 }
 
 #[test]
-fn workbook_scoped_relative_and_mixed_sheetless_refs_roundtrip() {
+fn workbook_scoped_relative_and_mixed_refs_keep_their_values_at_any_caller() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("issue01_relative_refs.xls");
 
@@ -255,28 +263,32 @@ fn workbook_scoped_relative_and_mixed_sheetless_refs_roundtrip() {
     xls_write::write(&path, &wb).expect("write relative refs .xls");
 
     let (raw_names, raw_externs) = read_globals_names_and_externs(&path);
-    assert!(raw_externs.is_empty());
+    assert_eq!(raw_externs, [DecodedExternSheet {
+        supbook: 1, first_sheet: -2, last_sheet: -2,
+    }]);
     let find = |n: &str| raw_names.iter().find(|r| r.name == n).unwrap();
-    assert_eq!(find("RelCell").rgce, vec![0x2C, 0x00, 0x00, 0x00, 0xC0]);
-    assert_eq!(find("RelOffset").rgce, vec![0x2C, 0x02, 0x00, 0x01, 0xC0]);
-    assert_eq!(find("MixedRowRel").rgce, vec![0x2C, 0x01, 0x00, 0x00, 0x80]);
-    assert_eq!(find("MixedColRel").rgce, vec![0x2C, 0x00, 0x00, 0x01, 0x40]);
+    // Excel treats relative NAME bits as offsets from each calling cell.
+    // The exported coordinates are anchored, but the sheet is still dynamic.
+    assert_eq!(find("RelCell").rgce, vec![0x3A, 0, 0, 0x00, 0x00, 0x00, 0x00]);
+    assert_eq!(find("RelOffset").rgce, vec![0x3A, 0, 0, 0x02, 0x00, 0x01, 0x00]);
+    assert_eq!(find("MixedRowRel").rgce, vec![0x3A, 0, 0, 0x01, 0x00, 0x00, 0x00]);
+    assert_eq!(find("MixedColRel").rgce, vec![0x3A, 0, 0, 0x00, 0x00, 0x01, 0x00]);
     assert_eq!(
         find("RelArea").rgce,
-        vec![0x2D, 0x00, 0x00, 0x01, 0x00, 0x00, 0xC0, 0x01, 0xC0]
+        vec![0x3B, 0, 0, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00]
     );
-    assert_eq!(find("RelAreaSum").rgce[0], 0x2D);
+    assert_eq!(find("RelAreaSum").rgce[0], 0x3B);
 
     let mut loaded = xlsx::load(&path).expect("reload relative refs .xls");
     assert_eq!(
         loaded.names,
         vec![
-            ("RelCell".into(), None, "A1".into()),
-            ("RelOffset".into(), None, "B3".into()),
-            ("MixedRowRel".into(), None, "$A2".into()),
-            ("MixedColRel".into(), None, "B$1".into()),
-            ("RelArea".into(), None, "A1:B2".into()),
-            ("RelAreaSum".into(), None, "SUM(A1:A2)".into()),
+            ("RelCell".into(), None, "$A$1".into()),
+            ("RelOffset".into(), None, "$B$3".into()),
+            ("MixedRowRel".into(), None, "$A$2".into()),
+            ("MixedColRel".into(), None, "$B$1".into()),
+            ("RelArea".into(), None, "$A$1:$B$2".into()),
+            ("RelAreaSum".into(), None, "SUM($A$1:$A$2)".into()),
         ]
     );
 
@@ -322,7 +334,7 @@ fn sheet_scoped_name_keeps_3d_ref_bound_to_owning_sheet_alongside_workbook_scope
     wb.names.push(("Rate".into(), Some(0), "99".into())); // idx 1
     wb.names.push(("Rate".into(), None, "10".into())); // idx 2
     wb.names.push(("GlobalDoubleRate".into(), None, "Rate*2".into())); // idx 3 -> must reference idx 2!
-    wb.names.push(("GlobalBase".into(), None, "$A$1".into())); // idx 4 -> PtgRefNR
+    wb.names.push(("GlobalBase".into(), None, "$A$1".into())); // idx 4 -> PtgRef3dR
     wb.names.push(("ExplicitSecond".into(), None, "Second!$A$1".into())); // idx 5 -> PtgRef3dR(Second)
     wb.names.push(("LocalBase".into(), Some(1), "$A$1".into())); // idx 6 -> PtgRef3dR(Second)
     wb.names.push(("LocalArea".into(), Some(1), "$A$1:$A$2".into())); // idx 7 -> PtgArea3dR(Second)
@@ -338,8 +350,10 @@ fn sheet_scoped_name_keeps_3d_ref_bound_to_owning_sheet_alongside_workbook_scope
             .unwrap_or_else(|| panic!("missing NAME {n} (itab={itab})"))
     };
 
-    // GlobalBase uses PtgRefNR (0x2C)
-    assert_eq!(find("GlobalBase", 0).rgce, vec![0x2C, 0, 0, 0, 0]);
+    let global = &find("GlobalBase", 0).rgce;
+    assert_eq!(global[0], 0x3A);
+    let global_xti = raw_externs[u16::from_le_bytes([global[1], global[2]]) as usize];
+    assert_eq!((global_xti.supbook, global_xti.first_sheet, global_xti.last_sheet), (1, -2, -2));
 
     // GlobalDoubleRate points PtgNameV (0x43) to idx=2 (workbook Rate), never idx=1 (First!Rate)
     let gdr = find("GlobalDoubleRate", 0);

@@ -561,3 +561,125 @@ fn structural_metadata_parity_passes_real_fixtures_across_two_consecutive_saves(
     r2.apply_to(&mut wb);
     assert_eq!(non_workbook_streams(&work), orig_siblings);
 }
+
+#[test]
+fn truncating_workbook_erases_released_sectors_on_scalar_and_structural_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    for structural in [false, true] {
+        let path = dir.path().join(format!("released-{structural}.xls"));
+        std::fs::copy(FIXTURE_INVOICE, &path).unwrap();
+        let siblings = non_workbook_streams(&path);
+        let (mut wb, _) = xlsx::load_diag(&path).unwrap();
+        let marker = "SCRUB_RELEASED_SECTOR_251046";
+        let payload = format!("{}{marker}", "X".repeat(28000));
+        let row = if structural {
+            apply_structural_wb(&mut wb, 0, &Structural::InsertRows { at: 10, n: 1 });
+            10
+        } else {
+            4
+        };
+        wb.sheets[0].set(row, 8, txt(&payload));
+        xlsx::save_atomic_with_receipt(&path, &wb)
+            .unwrap()
+            .apply_to(&mut wb);
+        assert!(contains_subslice(
+            &std::fs::read(&path).unwrap(),
+            marker.as_bytes()
+        ));
+        if structural {
+            apply_structural_wb(&mut wb, 0, &Structural::DeleteRows { at: row, n: 1 });
+        } else {
+            wb.sheets[0].set(row, 8, txt("clean"));
+        }
+        xlsx::save_atomic_with_receipt(&path, &wb)
+            .unwrap()
+            .apply_to(&mut wb);
+        assert_secret_absent(
+            &std::fs::read(&path).unwrap(),
+            marker,
+            "whole CFB, including free sectors",
+        );
+        assert_eq!(non_workbook_streams(&path), siblings);
+        xlsx::load_diag(&path).unwrap();
+    }
+}
+
+#[test]
+fn unknown_vendor_stream_blocks_orphaning_an_sst_slot_without_modifying_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("opaque-reuse.xls");
+    std::fs::copy(FIXTURE_INVOICE, &path).unwrap();
+    let (mut wb, _) = xlsx::load_diag(&path).unwrap();
+    wb.sheets[0].set(4, 8, txt("SINGLE_USE_SECRET_07018"));
+    xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+    {
+        let mut cf = cfb::open_rw(&path).unwrap();
+        cf.create_storage("/VendorObjects").unwrap();
+        cf.create_stream("/VendorObjects/unknown.bin")
+            .unwrap()
+            .write_all(b"opaque")
+            .unwrap();
+        cf.flush().unwrap();
+    }
+    let before = std::fs::read(&path).unwrap();
+    let (mut wb, _) = xlsx::load_diag(&path).unwrap();
+    assert!(wb.biff8_source.is_some());
+    wb.sheets[0].set(4, 8, txt("常规"));
+    let err = xlsx::save_atomic_with_receipt(&path, &wb).expect_err("must fail closed");
+    assert!(format!("{err:#}").contains("共享文本"), "{err:#}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    // A remaining reference to the old entry makes fixed-length reuse safe.
+    let (mut wb, _) = xlsx::load_diag(&path).unwrap();
+    wb.sheets[0].set(5, 8, txt("OK"));
+    xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+    let (disk, _) = xlsx::load_diag(&path).unwrap();
+    assert_eq!(disk.sheets[0].value(5, 8), Value::Text("OK".into()));
+    assert_eq!(disk.sheets[0].value(6, 8), Value::Text("常规".into()));
+}
+
+#[test]
+fn incomplete_sst_accounting_allows_safe_edits_but_rejects_losing_last_known_reference() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("incomplete-count.xls");
+    std::fs::copy(FIXTURE_INVOICE, &path).unwrap();
+    let mut stream = read_workbook_stream(&path);
+    let mut p = 0usize;
+    loop {
+        let id = u16::from_le_bytes(stream[p..p + 2].try_into().unwrap());
+        let len = u16::from_le_bytes(stream[p + 2..p + 4].try_into().unwrap()) as usize;
+        assert_ne!(id, 0x000a, "fixture needs an SST");
+        if id == 0x00fc {
+            let total = u32::from_le_bytes(stream[p + 4..p + 8].try_into().unwrap());
+            stream[p + 4..p + 8].copy_from_slice(&(total + 1).to_le_bytes());
+            break;
+        }
+        p += 4 + len;
+    }
+    {
+        let mut cf = cfb::open_rw(&path).unwrap();
+        cf.open_stream("/Workbook")
+            .unwrap()
+            .write_all(&stream)
+            .unwrap();
+        cf.flush().unwrap();
+    }
+    let (mut wb, _) = xlsx::load_diag(&path).unwrap();
+    assert!(wb.biff8_source.is_some());
+    wb.sheets[0].set(4, 4, num(125.0));
+    wb.sheets[0].set(5, 8, txt("OK")); // I7 and I8 still refer to 常规.
+    wb.sheets[0].set(9, 8, txt("brand-new text")); // Adding a reference is safe.
+    xlsx::save_atomic_with_receipt(&path, &wb)
+        .unwrap()
+        .apply_to(&mut wb);
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(wb.sheets[0].value(4, 8), Value::Text("急件".into()));
+    for replacement in [txt("常规"), txt("another new value"), Cell::default()] {
+        let mut edit = wb.clone();
+        edit.sheets[0].set(4, 8, replacement);
+        let err = xlsx::save_atomic_with_receipt(&path, &edit)
+            .expect_err("cannot scrub or leave a secret behind");
+        assert!(format!("{err:#}").contains("共享文本"), "{err:#}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+}

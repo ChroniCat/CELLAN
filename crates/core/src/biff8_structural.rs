@@ -1488,7 +1488,8 @@ fn shift_hyperlink_location_str(
         if !(1..=3).contains(&col_end) {
             return None;
         }
-        let col_str = s[..col_end].to_string();
+        // Match the model's col_label() normalization, including lowercase user input.
+        let col_str = s[..col_end].to_ascii_uppercase();
         let mut r_part = &s[col_end..];
         let row_abs = r_part.starts_with('$');
         if row_abs {

@@ -251,19 +251,76 @@ pub fn records_strict_while(text: &str, delim: char, quote: char, keep_going: im
     parse_strict_while(text, delim, quote, true, keep_going)
 }
 
-fn parse_strict_while(text: &str, delim: char, quote: char, skip_whitespace: bool, mut keep_going: impl FnMut() -> bool) -> Result<Vec<Vec<String>>, String> {
-    let skip = |row: &[String]| row.len() == 1 && (row[0].is_empty() || (skip_whitespace && row[0].trim().is_empty()));
-    let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut row: Vec<String> = Vec::new();
+fn parse_strict_while(
+    text: &str,
+    delim: char,
+    quote: char,
+    skip_whitespace: bool,
+    mut keep_going: impl FnMut() -> bool,
+) -> Result<Vec<Vec<String>>, String> {
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    visit_fields_while(
+        text,
+        delim,
+        quote,
+        true,
+        || {
+            if keep_going() {
+                Ok(())
+            } else {
+                Err("CSV 读取已取消".to_owned())
+            }
+        },
+        |field, last| {
+            if last
+                && row.is_empty()
+                && (field.is_empty() || (skip_whitespace && field.trim().is_empty()))
+            {
+                return Ok(());
+            }
+            row.push(field);
+            if last {
+                rows.push(std::mem::take(&mut row));
+            }
+            Ok(())
+        },
+    )
+    .map_err(|e| match e {
+        FieldScanError::Syntax(msg) | FieldScanError::Stopped(msg) => msg,
+    })?;
+    Ok(rows)
+}
+
+/// Only syntax errors allow trying a different delimiter or permissive TSV.
+/// A consumer's cancellation or resource limit must terminate the whole import.
+pub(crate) enum FieldScanError<E> {
+    Syntax(String),
+    Stopped(E),
+}
+
+/// Emit each field immediately, passing true at the end of a logical record.
+/// The consumer decides which blank records to skip. No row buffer is required.
+pub(crate) fn visit_fields_while<E>(
+    text: &str,
+    delim: char,
+    quote: char,
+    strict: bool,
+    mut check: impl FnMut() -> Result<(), E>,
+    mut visit: impl FnMut(String, bool) -> Result<(), E>,
+) -> Result<(), FieldScanError<E>> {
     let mut field = String::new();
     let mut in_quotes = false;
+    let mut has_delimiter = false;
     let mut quoted_field = false;
     let mut closed = false;
     let mut line = 1usize;
     let mut chars = text.chars().peekable();
     let mut ticks = 0usize;
     while let Some(ch) = chars.next() {
-        if ticks % 8192 == 0 && !keep_going() { return Err("CSV 读取已取消".into()); }
+        if ticks % 8192 == 0 {
+            check().map_err(FieldScanError::Stopped)?;
+        }
         ticks += 1;
         if in_quotes {
             if ch == quote {
@@ -282,47 +339,48 @@ fn parse_strict_while(text: &str, delim: char, quote: char, skip_whitespace: boo
             }
             continue;
         }
-        if closed && ch != delim && ch != '\r' && ch != '\n' {
-            return Err(format!("第 {line} 行：引号字段结束后还有多余字符"));
+        if strict && closed && ch != delim && ch != '\r' && ch != '\n' {
+            return Err(FieldScanError::Syntax(format!(
+                "第 {line} 行：引号字段结束后还有多余字符"
+            )));
         }
         match ch {
             c if c == quote && field.is_empty() => {
                 in_quotes = true;
                 quoted_field = true;
             }
-            c if c == quote && quoted_field => {
-                return Err(format!("第 {line} 行：引号字段结束后还有多余字符"));
+            c if strict && c == quote && quoted_field => {
+                return Err(FieldScanError::Syntax(format!(
+                    "第 {line} 行：引号字段结束后还有多余字符"
+                )));
             }
             c if c == delim => {
-                row.push(std::mem::take(&mut field));
+                visit(std::mem::take(&mut field), false).map_err(FieldScanError::Stopped)?;
+                has_delimiter = true;
                 quoted_field = false;
                 closed = false;
             }
             '\r' => {}
             '\n' => {
-                row.push(std::mem::take(&mut field));
+                visit(std::mem::take(&mut field), true).map_err(FieldScanError::Stopped)?;
+                has_delimiter = false;
                 quoted_field = false;
                 closed = false;
-                if !skip(&row) {
-                    rows.push(std::mem::take(&mut row));
-                } else {
-                    row.clear();
-                }
                 line += 1;
             }
             c => field.push(c),
         }
     }
-    if in_quotes {
-        return Err(format!("第 {line} 行：引号没有闭合"));
+    check().map_err(FieldScanError::Stopped)?;
+    if strict && in_quotes {
+        return Err(FieldScanError::Syntax(format!(
+            "第 {line} 行：引号没有闭合"
+        )));
     }
-    if !field.is_empty() || !row.is_empty() {
-        row.push(field);
-        if !skip(&row) {
-            rows.push(row);
-        }
+    if !field.is_empty() || has_delimiter {
+        visit(field, true).map_err(FieldScanError::Stopped)?;
     }
-    Ok(rows)
+    Ok(())
 }
 
 /// 严格模式的记录视图（跳过空行）

@@ -1130,6 +1130,11 @@ fn run_host_verify_with_timeout(
     };
 
     let json_out = stage_dir.path().join("verify.json");
+    let open_phase = stage_dir.path().join("password-open.phase");
+    let watch_password = provider == "KET.Application"
+        && mode == "Snapshot"
+        && timeout == Duration::from_secs(20)
+        && extra_args.contains(&"-Password");
     let stdout_path = stage_dir.path().join("stdout.log");
     let stderr_path = stage_dir.path().join("stderr.log");
     let mut child = {
@@ -1157,6 +1162,9 @@ fn run_host_verify_with_timeout(
             "-JsonOut",
             json_out.to_str().unwrap(),
         ]);
+        if watch_password {
+            cmd.arg("-OpenPhasePath").arg(&open_phase);
+        }
         cmd.args(extra_args);
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::from(stdout_file));
@@ -1164,11 +1172,19 @@ fn run_host_verify_with_timeout(
         cmd.spawn().map_err(|e| format!("launch verifier: {e}"))?
     };
     let start = Instant::now();
+    let mut opening_since = None;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
-                if start.elapsed() >= timeout {
+                // Give WPS a full 20s inside Workbooks.Open. An earlier stall
+                // (including a held mutex) or later hang must fail the gate.
+                let in_password_open = watch_password
+                    && matches!(std::fs::read_to_string(&open_phase).as_deref(), Ok("opening"));
+                let prompt_timeout = in_password_open
+                    && opening_since.get_or_insert_with(Instant::now).elapsed() >= timeout;
+                let deadline = if watch_password { Duration::from_secs(120) } else { timeout };
+                if prompt_timeout || start.elapsed() >= deadline {
                     // Terminating powershell.exe closes its VerifyOfficeJob handle,
                     // which immediately kills the bound WPS/Excel COM host process.
                     let _ = child.kill();
@@ -1176,9 +1192,10 @@ fn run_host_verify_with_timeout(
                     std::thread::sleep(Duration::from_millis(500));
                     let out_s = std::fs::read_to_string(&stdout_path).unwrap_or_default();
                     let err_s = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+                    let phase = if prompt_timeout { " during password open" } else { "" };
                     return Err(format!(
-                        "host verify ({provider} {mode}) timed out after {}s for {}:\nstdout:\n{out_s}\nstderr:\n{err_s}",
-                        timeout.as_secs(),
+                        "host verify ({provider} {mode}) timed out after {}s{phase} for {}:\nstdout:\n{out_s}\nstderr:\n{err_s}",
+                        if prompt_timeout { timeout } else { deadline }.as_secs(),
                         workbook.display(),
                     ));
                 }
@@ -1290,7 +1307,7 @@ fn is_expected_wps_long_password_limitation(err: &str) -> bool {
         return false;
     }
 
-    if lower.contains("host verify (ket.application snapshot) timed out after 20s") {
+    if lower.starts_with("host verify (ket.application snapshot) timed out after 20s during password open for ") {
         let stderr_part = lower
             .split_once("\nstderr:\n")
             .map(|(_, s)| s)
@@ -1371,15 +1388,17 @@ fn assert_host_clean_open(snap: &serde_json::Value, prov: &str, ctx: &str) {
         other => panic!("unexpected host provider `{other}` in {ctx}"),
     }
 
-    let known = snap["repairModeKnown"].as_bool().unwrap_or(false);
+    let known = snap["repairModeKnown"].as_bool()
+        .unwrap_or_else(|| panic!("{prov} {ctx}: missing repairModeKnown"));
     if prov == "Excel.Application" {
-        assert!(known, "{prov} {ctx}: expected repairModeKnown=true");
-        assert_eq!(
-            snap["repairMode"].as_bool(),
-            Some(false),
-            "{prov} {ctx}: repairMode != false"
-        );
-    } else if known {
+        // An unavailable COM property is not proof of a clean open. Require
+        // explicit xlNormalLoad in that case. Neither repair nor extraction is allowed.
+        if !known || !snap["excelCorruptLoad"].is_null() {
+            assert_eq!(snap["excelCorruptLoad"].as_i64(), Some(0),
+                "{prov} {ctx}: no evidence of xlNormalLoad");
+        }
+    }
+    if known {
         assert_eq!(
             snap["repairMode"].as_bool(),
             Some(false),
@@ -1396,6 +1415,63 @@ fn assert_host_clean_open(snap: &serde_json::Value, prov: &str, ctx: &str) {
 
 /// Live Desktop Release Gate (Pure CELLAN — Office COM DISABLED) verified in BOTH
 /// WPS 12.0 (`KET.Application`, PRIMARY) and Excel 16.0 (`Excel.Application`, AUXILIARY).
+// A healthy open (RepairMode=false) does not prove that the host decoded
+// NAME tokens. Check results after a forced recalc in both independent engines.
+fn verify_same_sheet_names(dir: &Path) {
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].name = "First".into();
+    wb.sheets.push(Sheet::new("Second"));
+    for (sheet, base) in wb.sheets.iter_mut().zip([100.0, 300.0]) {
+        sheet.set(0, 0, num(base));
+        sheet.set(1, 0, num(5.0));
+        sheet.set(0, 1, fml("=TotalBase*2"));
+        sheet.set(0, 2, fml("=SUM(TotalArea)"));
+        sheet.set(0, 3, fml("=TotalRel*2"));
+        sheet.set(0, 4, fml("=TotalMixed"));
+        sheet.set(0, 5, fml("=ExplicitBase*2"));
+        sheet.set(0, 6, fml("=ExplicitRel*2"));
+        sheet.set(0, 7, fml("=LocalTotal"));
+    }
+    for (name, expr) in [
+        ("TotalBase", "$A$1"), ("TotalArea", "$A$1:$A$2"),
+        ("TotalRel", "A1"), ("TotalMixed", "SUM($A1:A$2)"),
+        ("ExplicitBase", "First!$A$1"), ("ExplicitRel", "First!A1"),
+    ] {
+        wb.names.push((name.into(), None, expr.into()));
+    }
+    for si in 0..2 {
+        wb.names.push(("LocalTotal".into(), Some(si), "SUM(A1:A2)".into()));
+    }
+    let path = dir.join("same_sheet_names.xls");
+    xls_write::write(&path, &wb).unwrap();
+    let probes = r#"{"First":["B1","C1","D1","E1","F1","G1","H1"],"Second":["B1","C1","D1","E1","F1","G1","H1"]}"#;
+    for provider in ["Excel.Application", "KET.Application"] {
+        let snap = must_host_verify(&path, provider, "Snapshot", &["-ProbeCellsJson", probes]);
+        assert_host_clean_open(&snap, provider, "same-sheet names");
+        for (sheet, base) in [("First", 100.0), ("Second", 300.0)] {
+            let cells = &sheet_by_name(&snap, sheet)["probes"];
+            for (addr, expected) in [
+                ("B1", base * 2.0), ("C1", base + 5.0), ("D1", base * 2.0),
+                ("E1", base + 5.0), ("F1", 200.0),
+                ("G1", 200.0), ("H1", base + 5.0),
+            ] {
+                assert!(
+                    cells[addr]["formula"].as_str().is_some_and(|f| f.starts_with('=')),
+                    "{provider} {sheet}!{addr} lost its formula: {}", cells[addr]
+                );
+                assert_eq!(cells[addr]["value"].as_f64(), Some(expected),
+                    "{provider} {sheet}!{addr} = {}. Names: {}", cells[addr], snap["names"]);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires desktop Excel and WPS"]
+fn live_same_sheet_name_recalculation() {
+    verify_same_sheet_names(tempfile::tempdir().unwrap().path());
+}
+
 #[test]
 #[ignore = "requires local desktop WPS 12.0 (KET.Application) and Excel 16.0 (Excel.Application)"]
 fn m4_live_wps_and_excel_release_matrix() {
@@ -1403,6 +1479,8 @@ fn m4_live_wps_and_excel_release_matrix() {
     let dir = tempfile::tempdir().unwrap();
     let mut rows: Vec<LedgerRow> = Vec::new();
     let providers = ["KET.Application", "Excel.Application"];
+
+    verify_same_sheet_names(dir.path());
 
     // --- M4-01: real_excel.xls (Plain BIFF8 + 2x saves + WPS ReeditResave -> CELLAN 2nd cycle) ---
     {
@@ -1461,7 +1539,7 @@ fn m4_live_wps_and_excel_release_matrix() {
             wps12: "PASS".into(),
             excel16: "PASS".into(),
             external_resave_cycle: "WPS+CELLAN".into(),
-            notes: "repairMode=false across 2 saves + WPS resave + CELLAN 2nd-cycle save".into(),
+            notes: "Clean opens across 2 saves + WPS resave + CELLAN 2nd-cycle save".into(),
         });
     }
 
@@ -1970,7 +2048,7 @@ fn m4_live_wps_and_excel_release_matrix() {
             wps12: "PASS".into(),
             excel16: "PASS".into(),
             external_resave_cycle: "WPS+CELLAN".into(),
-            notes: "hasVBProject=true in Excel 16.0; repairMode=false in WPS 12.0 & Excel 16.0; every /_VBA_PROJECT_CUR/* stream byte-identical".into(),
+            notes: "hasVBProject=true in Excel 16.0; clean opens in WPS 12.0 & Excel 16.0; every /_VBA_PROJECT_CUR/* stream byte-identical".into(),
         });
     }
 
@@ -2462,7 +2540,7 @@ fn m4_live_office_com_assisted_boundary() {
 fn m4_offline_wps_long_password_limitation_classifier() {
     // 1. Expected known limitation: WPS 12.0 >15-char invisible password prompt hitting 20s timeout
     assert!(is_expected_wps_long_password_limitation(
-        "host verify (KET.Application Snapshot) timed out after 20s for C:\\tmp\\m4_09_unicode_rc4_25.xls:\nstdout:\n\nstderr:\n"
+        "host verify (KET.Application Snapshot) timed out after 20s during password open for C:\\tmp\\m4_09_unicode_rc4_25.xls:\nstdout:\n\nstderr:\n"
     ));
 
     // 2. Expected known limitation: explicit English / Chinese COM Workbooks.Open password rejection
@@ -2478,6 +2556,9 @@ fn m4_offline_wps_long_password_limitation_classifier() {
 
     // 3. Unexpected errors MUST NEVER be classified as LIMITATION!
     let must_reject = [
+        "host verify (KET.Application Snapshot) timed out after 20s for x.xls:\nstdout:\n\nstderr:\n",
+        "host verify (KET.Application Snapshot) timed out after 120s for x.xls:\nstdout:\n\nstderr:\n",
+        "host verify (KET.Application Snapshot) timed out after 20s during password open for x.xls:\nstdout:\n\nstderr:\nCategoryInfo : InvalidOperation",
         "launch verifier: program not found",
         "wait verifier: broken pipe",
         "read json out: The system cannot find the file specified",
@@ -2501,6 +2582,13 @@ fn m4_offline_wps_long_password_limitation_classifier() {
 
 #[test]
 fn m4_offline_assert_host_clean_open_enforces_version_and_repair_mode() {
+    assert_host_clean_open(
+        &serde_json::json!({
+            "provider": "Excel.Application", "version": "16.0",
+            "repairModeKnown": false, "repairMode": null, "excelCorruptLoad": 0
+        }),
+        "Excel.Application", "unit-excel-explicit-normal-load",
+    );
     // Valid Excel 16.0 / 15.0 and WPS 12.0 (both repairModeKnown=true/false)
     assert_host_clean_open(
         &serde_json::json!({
@@ -2544,11 +2632,21 @@ fn m4_offline_assert_host_clean_open_enforces_version_and_repair_mode() {
     );
 
     // Invalid snapshots MUST panic!
-    let bad_cases: [(&str, serde_json::Value, &str); 10] = [
+    let bad_cases = [
         (
             "Excel.Application",
             serde_json::json!({"provider":"Excel.Application","version":"16.0","repairModeKnown":false,"repairMode":null}),
-            "excel repairModeKnown=false",
+            "excel unknown without explicit normal load",
+        ),
+        (
+            "Excel.Application",
+            serde_json::json!({"provider":"Excel.Application","version":"16.0","repairModeKnown":false,"repairMode":null,"excelCorruptLoad":1}),
+            "excel requested repair",
+        ),
+        (
+            "Excel.Application",
+            serde_json::json!({"provider":"Excel.Application","version":"16.0","repairModeKnown":true,"repairMode":true,"excelCorruptLoad":0}),
+            "normal load must not mask repair",
         ),
         (
             "Excel.Application",

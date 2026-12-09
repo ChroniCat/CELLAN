@@ -1874,7 +1874,7 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
         .collect();
 
     // 定义名称：先把索引排好（1 起），再按各自作用域编译定义
-    // （工作表级 Some(i) 绑定第 i 张表为 3D 引用；工作簿级 None 的未限定引用走 PtgRefN/PtgAreaN）
+    // （工作表级 Some(i) 绑定第 i 张表为 3D 引用；工作簿级 None 的未限定引用经同表 SUPBOOK 解析）
     let mut names = crate::xls_formula::NameSpace::default();
     let mut order: Vec<(u16, String, Option<usize>, String)> = Vec::new();
     for (name, scope, text) in &wb.names {
@@ -2180,13 +2180,18 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
             }
             rec(&mut g, SUPBOOK, &sb);
         }
-        // 末尾是 add-in（2007+ 的 _xlfn 函数名靠它挂）
+        // 外部簿后是 add-in（2007+ 的 _xlfn 函数名靠它挂）
         if externs.addin {
             let mut sb = Vec::new();
             sb.extend_from_slice(&w16(1));
             // 加插件 SUPBOOK 的标记字节是 0x3A01（实测，不是 0x013A）
             sb.extend_from_slice(&w16(0x3A01));
             rec(&mut g, SUPBOOK, &sb);
+        }
+
+        if externs.uses_same_sheet() {
+            // ctab=0, cch=1, compressed U+0000 (MS-XLS §2.4.271).
+            rec(&mut g, SUPBOOK, &[0, 0, 1, 0, 0, 0]);
         }
 
         let mut es = Vec::new();

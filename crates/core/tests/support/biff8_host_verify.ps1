@@ -12,6 +12,7 @@
     [string]$Password = "",
     [int]$SaveFormat = 56,
     [string]$OutPath = "",
+    [string]$OpenPhasePath = "",
     [string]$JsonOut = ""
 )
 
@@ -172,17 +173,33 @@ try {
     try { $app.AskToUpdateLinks = $false } catch {}
 
     $openReadOnly = ($Mode -eq 'Snapshot')
-    if ([string]::IsNullOrEmpty($Password)) {
+    $excelCorruptLoad = $null
+    if ($Provider -eq 'Excel.Application') {
+        # Workbooks.Open argument 15 is CorruptLoad. xlNormalLoad (0) disables
+        # recovery via the object model. Some Excel builds expose no RepairMode.
+        # Windows PowerShell's late-bound 15-argument call does not reliably
+        # marshal Missing.Value. Format and Origin apply only to text files.
+        $wb = $app.Workbooks.Open($WorkbookPath, 0, $openReadOnly, 5, $Password,
+            '', $true, 2, '', $false, $false, 0, $false, $false, 0)
+        $excelCorruptLoad = 0
+    } elseif ([string]::IsNullOrEmpty($Password)) {
         $wb = $app.Workbooks.Open($WorkbookPath, 0, $openReadOnly)
     } else {
+        # A per-run sidecar lets the parent distinguish a password prompt
+        # from time spent awaiting the mutex or starting the COM process.
+        if ($OpenPhasePath) { [IO.File]::WriteAllText($OpenPhasePath, 'opening') }
         $wb = $app.Workbooks.Open($WorkbookPath, 0, $openReadOnly, [Type]::Missing, $Password)
+        if ($OpenPhasePath) { [IO.File]::WriteAllText($OpenPhasePath, 'opened') }
     }
 
     $repairMode = $null
     $repairModeKnown = $false
     try {
-        $repairMode = [bool]$wb.RepairMode
-        $repairModeKnown = $true
+        $modeValue = $wb.RepairMode
+        if ($null -ne $modeValue) {
+            $repairMode = [bool]$modeValue
+            $repairModeKnown = $true
+        }
     } catch {}
     $fileFormat = 0
     try { $fileFormat = [int]$wb.FileFormat } catch {}
@@ -613,6 +630,7 @@ try {
         mode = $Mode
         workbook = $WorkbookPath
         fileFormat = $fileFormat
+        excelCorruptLoad = $excelCorruptLoad
         repairMode = $repairMode
         repairModeKnown = $repairModeKnown
         hasVBProject = $hasVBProject
