@@ -1131,6 +1131,10 @@ pub struct CellShiftOverlay {
     /// 宿主相对于 `biff8_source` 尚未写回磁盘的整行增删记录（供共享盘成员顺延接管时无损写回）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     biff8_row_ops: Vec<crate::model::BiffRowOp>,
+    /// 捕获快照时宿主工作簿是否处于干净状态（`!wb.dirty`）：
+    /// `Some(true)` 表示宿主相对磁盘文件无任何未保存改动；`Some(false)` 表示宿主有未保存改动；`None` 为旧版宿主。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_clean: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1230,7 +1234,12 @@ impl OverlayStyles {
                         m &= m - 1;
                         let r = base_r + (wi as u32) * 64 + bit;
                         let a = sh.style_of(r, c);
-                        let b = desired.get(&CellRef::new(r, c)).copied().unwrap_or(0);
+                        let b = desired
+                            .get(&CellRef::new(r, c))
+                            .copied()
+                            .or_else(|| rows.get(&r).copied())
+                            .or_else(|| cols.get(&c).copied())
+                            .unwrap_or(0);
                         if !same_effective_style(styles, a, b) {
                             semantic_diff = true;
                             break 'scan;
@@ -1314,6 +1323,10 @@ impl CellShiftOverlay {
 
     pub fn biff8_row_ops(&self) -> &[crate::model::BiffRowOp] {
         &self.biff8_row_ops
+    }
+
+    pub fn host_clean(&self) -> Option<bool> {
+        self.host_clean
     }
 
     pub fn chart_ref_count(&self) -> usize {
@@ -1736,6 +1749,7 @@ impl CellShiftOverlay {
             } else {
                 Vec::new()
             },
+            host_clean: Some(!wb.dirty),
         };
         let mut ids = HashMap::new();
         for participant in CoordParticipant::ALL {
@@ -2127,6 +2141,19 @@ impl CellShiftOverlay {
         if !self.wire_valid() || self.sheets.is_empty() {
             return false;
         }
+        // When both peer and host hold the exact same clean on-disk BIFF8 `.xls`
+        // (`biff8_source` matches, zero pending row ops / pivot shifts, `!wb.dirty`,
+        // and `host_clean == Some(true)`), any overlay differences are pure post-save
+        // in-memory-vs-disk BIFF8 projections (e.g. bottom-pinned CF/DV `65537` vs
+        // `65536`, omitted default row heights, quantized styles) and must NOT
+        // spuriously dirty a freshly opened read-only peer.
+        let is_clean_biff8_match = !adopt_sheets
+            && !wb.dirty
+            && self.host_clean == Some(true)
+            && self.biff8_row_ops.is_empty()
+            && self.pivot_shifts.is_empty()
+            && wb.biff8_source.is_some()
+            && wb.biff8_source == self.biff8_source;
         let mut changed = false;
         if adopt_sheets {
             if wb.sheets.len() != self.sheets.len() {
@@ -2329,7 +2356,42 @@ impl CellShiftOverlay {
             dst.coordinates_shifted();
         }
         wb.bump_coord_epoch();
-        if changed {
+        if is_clean_biff8_match {
+            wb.dirty = false;
+            wb.names_dirty = false;
+            wb.protection_dirty = false;
+            for dst in &mut wb.sheets {
+                dst.edited = false;
+                dst.styles_dirty = false;
+                dst.row_styles_dirty = false;
+                dst.col_styles_dirty = false;
+                dst.merges_dirty = false;
+                dst.cf_dirty = false;
+                dst.dv_dirty = false;
+                dst.notes_dirty = false;
+                dst.threads_dirty = false;
+                dst.freeze_dirty = false;
+                dst.layout_dirty = false;
+                dst.scenarios_dirty = false;
+                dst.ignored_errors_dirty = false;
+                dst.outline_pr_dirty = false;
+                dst.filter_dirty = false;
+                dst.page_dirty = false;
+                dst.charts_dirty = false;
+                dst.tab_color_dirty = false;
+                dst.tables_dirty = false;
+                dst.protect_dirty = false;
+                dst.protected_ranges_dirty = false;
+                dst.rich_dirty = false;
+                dst.hyperlinks_dirty = false;
+                dst.sparklines_dirty = false;
+                dst.textboxes_dirty = false;
+                dst.foreign_anchors_dirty = false;
+                dst.pictures_dirty = false;
+                dst.hidden_dirty = false;
+                dst.view_dirty = false;
+            }
+        } else if changed {
             wb.dirty = true;
         }
         true
@@ -2853,12 +2915,70 @@ mod pivot_overlay_tests {
         clean_host.biff8_source = Some([0xCD; 32]);
         clean_host.dirty = false;
         let clean_overlay = CellShiftOverlay::capture(&clean_host);
+        assert_eq!(clean_overlay.host_clean(), Some(true));
         let mut clean_peer = clean_host.clone();
         clean_peer.dirty = false;
         assert!(clean_overlay.apply_to(&mut clean_peer));
         assert!(
             !clean_peer.dirty && !clean_peer.sheets[0].styles_dirty && !clean_peer.sheets[0].layout_dirty,
             "clean identical overlay must not spuriously dirty shared peer"
+        );
+
+        // Clean late peer joining a CLEAN host on matching D2 with BIFF8 in-memory projections
+        // (shifted CF 65537 vs disk 65536, #FFEB9C vs #FFFF99, omitted default row height)
+        // must stay clean (`!dirty`, all sheet dirty flags false) under `apply_to_delta(..., true)`.
+        let mut proj_host = make_sales_wb();
+        proj_host.biff8_source = Some([0xEF; 32]);
+        let h_sid = proj_host.styles.intern(CellStyle {
+            bold: true,
+            fill: Some([0xFF, 0xEB, 0x9C]),
+            ..Default::default()
+        });
+        proj_host.sheets[0].set_style(1, 0, h_sid);
+        proj_host.sheets[0].cf.blocks.push(crate::cf::CfBlock {
+            ranges: vec![(0, 0, 65_536, 0)],
+            rules: Vec::new(),
+            pivot: false,
+        });
+        proj_host.dirty = false;
+        let proj_clean_ov = CellShiftOverlay::capture(&proj_host);
+        assert_eq!(proj_clean_ov.host_clean(), Some(true));
+
+        let mut late_peer_c = make_sales_wb();
+        late_peer_c.biff8_source = Some([0xEF; 32]);
+        let p_sid = late_peer_c.styles.intern(CellStyle {
+            bold: true,
+            fill: Some([0xFF, 0xFF, 0x99]),
+            ..Default::default()
+        });
+        late_peer_c.sheets[0].set_style(1, 0, p_sid);
+        late_peer_c.sheets[0].cf.blocks.push(crate::cf::CfBlock {
+            ranges: vec![(0, 0, 65_535, 0)],
+            rules: Vec::new(),
+            pivot: false,
+        });
+        late_peer_c.sheets[0].rows.set(8, 19.0);
+        late_peer_c.dirty = false;
+        assert!(proj_clean_ov.apply_to(&mut late_peer_c));
+        assert!(
+            !late_peer_c.dirty
+                && !late_peer_c.sheets[0].cf_dirty
+                && !late_peer_c.sheets[0].styles_dirty
+                && !late_peer_c.sheets[0].layout_dirty,
+            "clean late peer joining clean host on matching D2 must remain clean"
+        );
+
+        // When host IS dirty (`host_clean == Some(false)`), late peer MUST stay dirty for failover!
+        proj_host.dirty = true;
+        let proj_dirty_ov = CellShiftOverlay::capture(&proj_host);
+        assert_eq!(proj_dirty_ov.host_clean(), Some(false));
+        let mut late_peer_d = make_sales_wb();
+        late_peer_d.biff8_source = Some([0xEF; 32]);
+        late_peer_d.dirty = false;
+        assert!(proj_dirty_ov.apply_to(&mut late_peer_d));
+        assert!(
+            late_peer_d.dirty && late_peer_d.sheets[0].cf_dirty && late_peer_d.sheets[0].styles_dirty,
+            "late peer joining dirty host must mark workbook and metadata dirty for failover"
         );
 
         // Invalid biff8_row_ops without biff8_source or out-of-bounds sheet index is rejected.

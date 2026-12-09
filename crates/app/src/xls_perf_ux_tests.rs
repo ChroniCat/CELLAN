@@ -820,6 +820,15 @@ fn biff8_shared_drive_delta_sync_and_failover_after_single_and_double_host_save(
         peer_c.doc.collab.snapshot_is_delta,
         "peer joining from updated D2 after Host saves must still use fast delta-sync"
     );
+    assert!(
+        !peer_c.wb.dirty
+            && !peer_c.wb.sheets[0].layout_dirty
+            && !peer_c.wb.sheets[0].styles_dirty
+            && !peer_c.wb.sheets[0].cf_dirty
+            && !peer_c.wb.sheets[0].dv_dirty,
+        "clean late Peer C joining clean Host A on D2 after InsertRows save must stay clean (dirty={})",
+        peer_c.wb.dirty
+    );
     peer_c.leave_session();
 
     // 6. Host A closes -> Peer B promotes to Host -> Peer B edits & saves in-place (D2 -> D3).
@@ -1584,6 +1593,25 @@ fn biff8_bottom_pinned_cf_formula_multisave_and_rich_structural_host_receipt_cov
             );
         }
 
+        // Bug #5: Clean Late Peer C joining clean Host A on D1 (where Host A still holds shifted
+        // bottom-pinned 65537 in memory vs D1's clamped 65536 on disk!) MUST stay `!dirty`!
+        let mut peer_c = new_test_app("丙");
+        open_path_until_ready(&mut peer_c, xls.clone());
+        assert_eq!(peer_c.wb.biff8_source, Some(d1));
+        pump_pair_until(&mut host_a, &mut peer_c, 10, "late clean Peer C join on D1", |_, c| {
+            c.doc.collab.joined_doc
+        });
+        assert!(peer_c.doc.collab.snapshot_is_delta);
+        assert!(
+            !peer_c.wb.dirty
+                && !peer_c.wb.sheets[0].cf_dirty
+                && !peer_c.wb.sheets[0].layout_dirty
+                && !peer_c.wb.sheets[0].styles_dirty
+                && !peer_c.wb.sheets[0].dv_dirty,
+            "clean late Peer C joining clean Host A on bottom-pinned D1 must stay clean"
+        );
+        peer_c.leave_session();
+
         // Local-only edit protection: a subsequent local page.header edit MUST still fail coverage!
         peer_b.wb.sheets[0].page.header = "本地页眉".into();
         peer_b.wb.sheets[0].page_dirty = true;
@@ -1621,5 +1649,63 @@ fn biff8_bottom_pinned_cf_formula_multisave_and_rich_structural_host_receipt_cov
         assert_eq!(reopened.sheets[0].value(5, 0), Value::Text("RICH-INS-1".into()));
         assert_eq!(reopened.sheets[0].value(8, 0), Value::Text("RICH-INS-2-UNSAVED".into()));
         assert_eq!(reopened.sheets[0].value(12, 0), Value::Text("RICH-FAILOVER-B".into()));
+    }
+
+    // --- Part C (Bug #4): BIFF8-projected custom cell style (#FFEB9C -> #FFFF99) Save #1 ->
+    //     InsertRows Save #2 -> DeleteRows Save #3 must route via ComposedPhase2 without style drift ---
+    {
+        let xls = copy_xls_fixture(
+            &env,
+            "../core/tests/fixtures/xls-m0/wps_invoice_ledger.xls",
+            "projected_style/ledger.xls",
+        );
+        let mut app = new_test_app("甲");
+        open_path_until_ready(&mut app, xls.clone());
+        assert!(app.wb.biff8_source.is_some());
+
+        // Apply Excel's standard yellow fill #FFEB9C (quantized to BIFF8 palette #FFFF99 on Save #1!)
+        app.sel = (4, 2);
+        app.sel_end = (4, 2);
+        app.apply_style(|st| {
+            st.bold = true;
+            st.fill = Some([0xFF, 0xEB, 0x9C]);
+        });
+        app.save(false);
+        wait_for_saves_idle(&mut app);
+        assert!(
+            !app.wb.dirty,
+            "Bug #4 Save #1 (BIFF8 projected #FFEB9C style) failed: {:?}",
+            app.doc.load.notice
+        );
+
+        // Save #2: InsertRows after projected-style Save #1 (in-memory still holds #FFEB9C vs disk #FFFF99!)
+        app.structural(sheetcore::structural::Structural::InsertRows { at: 15, n: 1 });
+        edit_cell_text(&mut app, 15, 0, "STYLE-PROJ-INS");
+        app.save(false);
+        wait_for_saves_idle(&mut app);
+        assert!(
+            !app.wb.dirty,
+            "Bug #4 Save #2 (InsertRows after #FFEB9C Save #1) must NOT fail with style drift: {:?}",
+            app.doc.load.notice
+        );
+
+        // Save #3: DeleteRows after Save #2
+        app.structural(sheetcore::structural::Structural::DeleteRows { at: 15, n: 1 });
+        app.save(false);
+        wait_for_saves_idle(&mut app);
+        assert!(
+            !app.wb.dirty,
+            "Bug #4 Save #3 (DeleteRows after Save #2) must NOT fail with style drift: {:?}",
+            app.doc.load.notice
+        );
+
+        let (reopened, _) = sheetcore::xlsx::load_diag(&xls).unwrap();
+        let st = reopened.styles.get(reopened.sheets[0].style_of(4, 2));
+        assert!(st.bold, "projected cell style bold must persist across Save #1/#2/#3");
+        assert_eq!(
+            st.fill,
+            Some([0xFF, 0xFF, 0x99]),
+            "BIFF8 56-color quantized fill #FFFF99 must persist cleanly"
+        );
     }
 }

@@ -1341,24 +1341,49 @@ fn sync_wps_etextdata_xfs(
     Ok(())
 }
 
-/// Compare effective cell styles so a newly materialized cell inheriting a row/column
-/// style on Save #1 does not look like a metadata change on Save #2, while any genuine
-/// cell/row/column style modification is still rejected.
-fn same_effective_cell_styles(before: &Sheet, after: &Sheet) -> bool {
-    if before.styles == after.styles {
-        return true;
-    }
-    if before.row_styles != after.row_styles || before.col_styles != after.col_styles {
+/// Compare effective cell styles across both workbooks' `StyleTable`s so:
+/// 1. A newly materialized cell inheriting a row/column style on Save #1 does not look like
+///    a metadata change on Save #2;
+/// 2. Any BIFF8-projected style difference (e.g., `#FFEB9C` in memory vs `#FFFF99` on disk
+///    sharing the same raw `u16` `StyleId`) is detected and routed through `ComposedPhase2`
+///    (which populates `projected_styles` and deduplicates XFs cleanly); and
+/// 3. Any genuine cell/row/column style modification is still rejected in scalar/PureM3 paths.
+fn same_effective_cell_styles(
+    before_wb: &Workbook,
+    after_wb: &Workbook,
+    before: &Sheet,
+    after: &Sheet,
+) -> bool {
+    if !same_axis_styles(before_wb, after_wb, &before.row_styles, &after.row_styles)
+        || !same_axis_styles(before_wb, after_wb, &before.col_styles, &after.col_styles)
+    {
         return false;
     }
+    let shared_len = before_wb.styles.len().min(after_wb.styles.len());
+    let same_slot: Vec<bool> = (0..shared_len)
+        .map(|i| before_wb.styles.get(i as u16) == after_wb.styles.get(i as u16))
+        .collect();
+    if before.styles == after.styles
+        && before_wb.styles.len() == after_wb.styles.len()
+        && same_slot.iter().all(|&ok| ok)
+    {
+        return true;
+    }
+    let styles_eq = |sid_b: u16, sid_a: u16| -> bool {
+        if sid_b == sid_a && (sid_b as usize) < same_slot.len() {
+            same_slot[sid_b as usize]
+        } else {
+            before_wb.styles.get(sid_b) == after_wb.styles.get(sid_a)
+        }
+    };
     before
         .styles
         .iter()
-        .all(|(pos, &sid)| after.style_of(pos.row, pos.col) == sid)
+        .all(|(pos, &sid_b)| styles_eq(sid_b, after.style_of(pos.row, pos.col)))
         && after
             .styles
             .iter()
-            .all(|(pos, &sid)| before.style_of(pos.row, pos.col) == sid)
+            .all(|(pos, &sid_a)| styles_eq(before.style_of(pos.row, pos.col), sid_a))
 }
 
 /// Compare row heights allowing `before` (reloaded from disk after Save #1) to carry
@@ -1421,6 +1446,8 @@ fn unmodeled_sheet_dirty_flags_clean(expected: &Sheet, actual: &Sheet) -> bool {
 }
 
 fn same_biff8_sheet_metadata(
+    before_wb: &Workbook,
+    after_wb: &Workbook,
     before: &Sheet,
     after: &Sheet,
     default_row_px: Option<f32>,
@@ -1428,14 +1455,14 @@ fn same_biff8_sheet_metadata(
     before.name == after.name
         && before.visibility() == after.visibility()
         && unmodeled_sheet_dirty_flags_clean(before, after)
-        && same_effective_cell_styles(before, after)
+        && same_effective_cell_styles(before_wb, after_wb, before, after)
         && before.notes == after.notes
         && before.threads == after.threads
         && before.tab_color == after.tab_color
         && before.filter == after.filter
         && before.arrays == after.arrays
-        && before.row_styles == after.row_styles
-        && before.col_styles == after.col_styles
+        && same_axis_styles(before_wb, after_wb, &before.row_styles, &after.row_styles)
+        && same_axis_styles(before_wb, after_wb, &before.col_styles, &after.col_styles)
         && before.row_levels == after.row_levels
         && before.col_levels == after.col_levels
         && before.outline_summary_below == after.outline_summary_below
@@ -1480,12 +1507,14 @@ fn same_biff8_sheet_metadata(
 
 type Pos = (u32, u32);
 fn changes(
+    before_wb: &Workbook,
+    after_wb: &Workbook,
     before: &Sheet,
     after: &Sheet,
     default_row_px: Option<f32>,
 ) -> Result<HashMap<Pos, Value>> {
     ensure!(
-        same_biff8_sheet_metadata(before, after, default_row_px),
+        same_biff8_sheet_metadata(before_wb, after_wb, before, after, default_row_px),
         "原包写回只接受常量单元格的数值、布尔值、错误值、文本或清空更改"
     );
     let mut result = HashMap::new();
@@ -1589,21 +1618,25 @@ fn trace_orig_row(row: u32, ops_applied: &[BiffRowOp], sheet_idx: usize) -> Opti
 }
 
 fn same_biff8_structural_sheet_metadata(
+    expected_wb: &Workbook,
+    actual_wb: &Workbook,
     expected: &Sheet,
     actual: &Sheet,
     default_row_px: Option<f32>,
 ) -> bool {
-    same_biff8_sheet_metadata(expected, actual, default_row_px)
+    same_biff8_sheet_metadata(expected_wb, actual_wb, expected, actual, default_row_px)
 }
 
 fn structural_changes(
+    expected_wb: &Workbook,
+    actual_wb: &Workbook,
     expected: &Sheet,
     actual: &Sheet,
     default_row_px: Option<f32>,
     inserted_rows: &HashSet<u32>,
 ) -> Result<HashMap<Pos, StructuralCellEdit>> {
     ensure!(
-        same_biff8_structural_sheet_metadata(expected, actual, default_row_px),
+        same_biff8_structural_sheet_metadata(expected_wb, actual_wb, expected, actual, default_row_px),
         "原包结构写回只接受整行增删及单元格内容更改"
     );
     let mut result = HashMap::new();
@@ -2626,7 +2659,7 @@ fn stage_structural_row_ops(
                     .sheet_by_name
                     .get(&s_act.name)
                     .and_then(|&idx| worksheet_default_row_px(data, layout.substreams[idx].range.start));
-                match structural_changes(s_exp, s_act, def_row_px, &inserted_rows[si]) {
+                match structural_changes(&expected_base, wb, s_exp, s_act, def_row_px, &inserted_rows[si]) {
                     Ok(m) => pure_edits.push(m),
                     Err(_) => {
                         pure_ok = false;
@@ -2961,7 +2994,7 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
                 .sheet_by_name
                 .get(&s1.name)
                 .and_then(|&idx| worksheet_default_row_px(&data, layout.substreams[idx].range.start));
-            per_sheet.push(changes(s0, s1, def_row_px)?);
+            per_sheet.push(changes(base, wb, s0, s1, def_row_px)?);
         }
         Ok(per_sheet)
     };
@@ -3645,6 +3678,49 @@ mod structural_metadata_parity_tests {
         };
         assert!(!cf_kind_biff8_structural_equiv(&k_mem, &k_bad));
         assert!(!cf_kind_biff8_structural_equiv(&k_bad, &k_mem));
+    }
+
+    #[test]
+    fn same_effective_cell_styles_detects_biff8_projected_color_sharing_same_style_id() {
+        let mut disk_wb = Workbook::new_blank();
+        let mut mem_wb = Workbook::new_blank();
+        let disk_sid = disk_wb.styles.intern(CellStyle {
+            bold: true,
+            fill: Some([0xFF, 0xFF, 0x99]),
+            ..Default::default()
+        });
+        let mem_sid = mem_wb.styles.intern(CellStyle {
+            bold: true,
+            fill: Some([0xFF, 0xEB, 0x9C]),
+            ..Default::default()
+        });
+        assert_eq!(disk_sid, mem_sid, "both tables must allocate the same raw u16 StyleId");
+        disk_wb.sheets[0].set_style(4, 1, disk_sid);
+        mem_wb.sheets[0].set_style(4, 1, mem_sid);
+        assert!(
+            !same_effective_cell_styles(&disk_wb, &mem_wb, &disk_wb.sheets[0], &mem_wb.sheets[0]),
+            "projected #FFFF99 vs in-memory #FFEB9C sharing raw StyleId must route to Phase 2"
+        );
+        // Same resolved CellStyle with identical or different StyleId must still return true.
+        let mut same_wb = Workbook::new_blank();
+        let dummy = same_wb.styles.intern(CellStyle {
+            italic: true,
+            ..Default::default()
+        });
+        let _ = dummy;
+        let same_sid = same_wb.styles.intern(CellStyle {
+            bold: true,
+            fill: Some([0xFF, 0xFF, 0x99]),
+            ..Default::default()
+        });
+        assert_ne!(disk_sid, same_sid);
+        same_wb.sheets[0].set_style(4, 1, same_sid);
+        assert!(same_effective_cell_styles(
+            &disk_wb,
+            &same_wb,
+            &disk_wb.sheets[0],
+            &same_wb.sheets[0]
+        ));
     }
 
     #[test]
