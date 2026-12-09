@@ -320,6 +320,7 @@ impl SelectionIndex {
         extra_sel: &[CellRect],
         has_merges: bool,
         expand_single: impl Fn(u32, u32) -> Option<CellRect>,
+        expand_closure: impl Fn(CellRect) -> CellRect,
     ) -> Self {
         let primary = key.primary;
         let primary_expanded = if has_merges && primary.0 == primary.2 && primary.1 == primary.3 {
@@ -333,12 +334,12 @@ impl SelectionIndex {
         };
 
         if extra_sel.is_empty() {
-            let total_area = area_of(primary);
+            let total_area = area_of(primary_expanded);
             let mut h = std::collections::hash_map::DefaultHasher::new();
             key.sheet_id.hash(&mut h);
-            primary.hash(&mut h);
+            primary_expanded.hash(&mut h);
             let fingerprint = h.finish();
-            let all_sorted_raw = vec![primary];
+            let all_sorted_raw = vec![primary_expanded];
             let all_raw = RectBandIndex::from_normalized(&all_sorted_raw);
             return Self {
                 key,
@@ -356,7 +357,7 @@ impl SelectionIndex {
 
         let mut all_sorted_raw: Vec<CellRect> = Vec::with_capacity(extra_sel.len() + 1);
         let mut extra_exp_vec: Vec<CellRect> = Vec::with_capacity(extra_sel.len());
-        let mut total_area = area_of(primary);
+        let mut total_area = area_of(primary_expanded);
 
         let mut uniform_col: Option<(u32, u32)> = None;
         let mut cols_uniform = true;
@@ -365,8 +366,14 @@ impl SelectionIndex {
             let norm = normalize_rect(raw);
             total_area = total_area.saturating_add(area_of(norm));
             all_sorted_raw.push(norm);
-            let exp = if has_merges && norm.0 == norm.2 && norm.1 == norm.3 {
-                expand_single(norm.0, norm.1).unwrap_or(norm)
+            let exp = if has_merges {
+                if norm.0 == norm.2 && norm.1 == norm.3 {
+                    // Single cell: merges are pairwise disjoint, so expanding the containing merge
+                    // is already its exact merge closure without running the multi-cell closure loop.
+                    expand_single(norm.0, norm.1).unwrap_or(norm)
+                } else {
+                    expand_closure(norm)
+                }
             } else {
                 norm
             };
@@ -377,7 +384,7 @@ impl SelectionIndex {
             }
             extra_exp_vec.push(exp);
         }
-        all_sorted_raw.push(primary);
+        all_sorted_raw.push(primary_expanded);
         all_sorted_raw.sort_unstable();
 
         let known_disjoint = sorted_rects_are_pairwise_disjoint(&all_sorted_raw);
@@ -402,7 +409,7 @@ impl SelectionIndex {
 
         let mut h = std::collections::hash_map::DefaultHasher::new();
         key.sheet_id.hash(&mut h);
-        primary.hash(&mut h);
+        primary_expanded.hash(&mut h);
         all_sorted_raw.len().hash(&mut h);
         for &r in &all_sorted_raw {
             r.hash(&mut h);
@@ -602,7 +609,7 @@ mod tests {
         // Also mix in a whole-column tall selection on column 5
         extra.push((0, 5, 1_048_575, 5));
         let key = SelectionIndexKey::compute(1, 0, (0, 2, 0, 2), 1, &extra);
-        let idx = SelectionIndex::build(key, &extra, false, |_, _| None);
+        let idx = SelectionIndex::build(key, &extra, false, |_, _| None, |r| r);
         assert!(idx.known_disjoint());
         assert_eq!(idx.rect_count(), 5870);
         assert_eq!(idx.extra_col_intervals(), &[(2, 2), (5, 5)]);
@@ -628,7 +635,7 @@ mod tests {
     fn selection_index_detects_overlapping_and_duplicate_rects() {
         let extra = vec![(0, 0, 5, 0), (5, 0, 10, 0)];
         let key = SelectionIndexKey::compute(1, 0, (20, 0, 20, 0), 1, &extra);
-        let idx = SelectionIndex::build(key, &extra, false, |_, _| None);
+        let idx = SelectionIndex::build(key, &extra, false, |_, _| None, |r| r);
         assert!(!idx.known_disjoint());
         assert!(!rects_are_pairwise_disjoint(&extra));
 

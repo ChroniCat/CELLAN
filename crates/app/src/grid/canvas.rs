@@ -15,162 +15,38 @@ pub(crate) fn formula_might_be_cell_image(raw: &str) -> bool {
     name.eq_ignore_ascii_case("DISPIMG") || name.eq_ignore_ascii_case("IMAGE")
 }
 
-fn paint_shape_geometry(
-    pt: &egui::Painter,
-    r: Rect,
-    kind: sheetcore::textbox::ShapeKind,
-    fill_c: Option<Color32>,
-    line_s: Option<Stroke>,
-    fallback_line: Color32,
-) {
-    let w = r.width();
-    let h = r.height();
-    match kind {
-        sheetcore::textbox::ShapeKind::TextBox | sheetcore::textbox::ShapeKind::Rect => {
-            if let Some(fc) = fill_c {
-                pt.rect_filled(r, 1.0, fc);
-            }
-            if let Some(st) = line_s {
-                pt.rect_stroke(r, 1.0, st, egui::StrokeKind::Inside);
-            }
-        }
-        sheetcore::textbox::ShapeKind::RoundedRect => {
-            let rad = (w.min(h) * 0.22).clamp(6.0, 20.0);
-            if let Some(fc) = fill_c {
-                pt.rect_filled(r, rad, fc);
-            }
-            if let Some(st) = line_s {
-                pt.rect_stroke(r, rad, st, egui::StrokeKind::Inside);
-            }
-        }
-        sheetcore::textbox::ShapeKind::Line => {
-            let st = line_s.unwrap_or_else(|| Stroke::new(2.0_f32, fallback_line));
-            pt.line_segment(
-                [egui::pos2(r.left() + 2.0, r.center().y), egui::pos2(r.right() - 2.0, r.center().y)],
-                st,
-            );
-        }
-        sheetcore::textbox::ShapeKind::Ellipse => {
-            let cx = r.center().x;
-            let cy = r.center().y;
-            let rx = (w * 0.5 - 1.0).max(2.0);
-            let ry = (h * 0.5 - 1.0).max(2.0);
-            let pts: Vec<egui::Pos2> = (0..36)
-                .map(|k| {
-                    let a = (k as f32) * std::f32::consts::TAU / 36.0;
-                    egui::pos2(cx + rx * a.cos(), cy + ry * a.sin())
-                })
-                .collect();
-            pt.add(egui::Shape::convex_polygon(
-                pts,
-                fill_c.unwrap_or(Color32::TRANSPARENT),
-                line_s.unwrap_or(Stroke::NONE),
-            ));
-        }
-        sheetcore::textbox::ShapeKind::Diamond => {
-            let pts = vec![
-                egui::pos2(r.center().x, r.top() + 1.0),
-                egui::pos2(r.right() - 1.0, r.center().y),
-                egui::pos2(r.center().x, r.bottom() - 1.0),
-                egui::pos2(r.left() + 1.0, r.center().y),
-            ];
-            pt.add(egui::Shape::convex_polygon(
-                pts,
-                fill_c.unwrap_or(Color32::TRANSPARENT),
-                line_s.unwrap_or(Stroke::NONE),
-            ));
-        }
-        sheetcore::textbox::ShapeKind::RightArrow => {
-            let head_x = r.left() + w * 0.62;
-            let shaft_top = r.top() + h * 0.25;
-            let shaft_bot = r.bottom() - h * 0.25;
-            if let Some(fc) = fill_c {
-                let shaft = Rect::from_min_max(
-                    egui::pos2(r.left() + 1.0, shaft_top),
-                    egui::pos2(head_x, shaft_bot),
-                );
-                pt.rect_filled(shaft, 0.0, fc);
-                let head = vec![
-                    egui::pos2(head_x, r.top() + 1.0),
-                    egui::pos2(r.right() - 1.0, r.center().y),
-                    egui::pos2(head_x, r.bottom() - 1.0),
-                ];
-                pt.add(egui::Shape::convex_polygon(head, fc, Stroke::NONE));
-            }
-            if let Some(st) = line_s {
-                let outline = vec![
-                    egui::pos2(r.left() + 1.0, shaft_top),
-                    egui::pos2(head_x, shaft_top),
-                    egui::pos2(head_x, r.top() + 1.0),
-                    egui::pos2(r.right() - 1.0, r.center().y),
-                    egui::pos2(head_x, r.bottom() - 1.0),
-                    egui::pos2(head_x, shaft_bot),
-                    egui::pos2(r.left() + 1.0, shaft_bot),
-                ];
-                pt.add(egui::Shape::closed_line(outline, st));
-            }
-        }
-        sheetcore::textbox::ShapeKind::Callout => {
-            let body_h = (h * 0.78).max(16.0);
-            let body = Rect::from_min_size(r.min, Vec2::new(w, body_h));
-            let tail = vec![
-                egui::pos2(r.left() + w * 0.18, body.bottom() - 1.0),
-                egui::pos2(r.left() + w * 0.34, body.bottom() - 1.0),
-                egui::pos2(r.left() + w * 0.12, r.bottom() - 1.0),
-            ];
-            if let Some(fc) = fill_c {
-                pt.rect_filled(body, 6.0, fc);
-                pt.add(egui::Shape::convex_polygon(tail.clone(), fc, Stroke::NONE));
-            }
-            if let Some(st) = line_s {
-                pt.rect_stroke(body, 6.0, st, egui::StrokeKind::Inside);
-                pt.line_segment([tail[0], tail[2]], st);
-                pt.line_segment([tail[1], tail[2]], st);
-            }
-        }
-    }
-}
-
 fn paint_arrow_head(pt: &egui::Painter, tip: egui::Pos2, from: egui::Pos2, color: Color32, width: f32) {
-    let dir = tip - from;
-    let len = dir.length();
-    if len <= 2.0 {
-        return;
-    }
-    let u = dir / len;
-    let perp = Vec2::new(-u.y, u.x);
-    let head_len = (7.0 + width * 1.5).min(len * 0.45);
-    let half_w = 3.5 + width * 0.7;
-    let base = tip - u * head_len;
-    let tri = vec![tip, base + perp * half_w, base - perp * half_w];
-    pt.add(egui::Shape::convex_polygon(tri, color, Stroke::NONE));
+    crate::shape_geometry::paint_arrow_end(
+        pt,
+        tip,
+        from,
+        sheetcore::textbox::ShapeArrowEnd::Triangle,
+        color,
+        width,
+    );
 }
 
 impl SheetApp {
     pub(super) fn draw_grid_textboxes(&mut self, surface: &GridSurface, dumping: bool, dump: &mut Vec<String>) -> Vec<(usize, Rect)> {
         let view = surface.view;
-        let cols = surface.view.x.axis;
-        let rows = surface.view.y.axis;
         let resp = surface.response;
         let painter = surface.painter;
         let grid_pal = theme::palette();
-        // 文本框：画在格子与表格框之上、图表之下（严格裁剪到网格正文区，滚动时绝不溢出列标/行号）
+        // 文本框/矢量形状：画在格子与表格框之上、图表之下（严格裁剪到网格正文区，滚动时绝不溢出列标/行号）
         let grid_body_clip = Rect::from_min_max(
             egui::pos2(view.rect.min.x + view.header.x, view.rect.min.y + view.header.y),
             resp.rect.max,
         )
         .intersect(painter.clip_rect());
-        let base_x = view.x.body(0);
-        let base_y = view.y.body(0);
+        let pt_body = painter.with_clip_rect(grid_body_clip);
+
         // 连接线（cxnSp）与组合子形状（grpSp）只读渲染（绝不加入 tb_rects，避免误选/拆平写回）
         for (i, ds) in self.wb.sheet(self.sheet_idx).display_shapes.iter().enumerate() {
-            let (x, y, w, h) = ds.rect_px(&cols, &rows);
-            let r = Rect::from_min_size(egui::pos2(base_x + x, base_y + y), Vec2::new(w, h));
+            let r = view.display_shape_rect(ds);
             if ds.is_connector {
-                if !r.expand(ds.line_width_px + 8.0).intersects(grid_body_clip) {
+                if !r.expand(ds.line_width_px + 12.0).intersects(grid_body_clip) {
                     continue;
                 }
-                let pt = painter.with_clip_rect(grid_body_clip);
                 let mut p0 = egui::pos2(r.left(), r.top());
                 let mut p1 = egui::pos2(r.right(), r.bottom());
                 if ds.flip_h {
@@ -183,27 +59,36 @@ impl SheetApp {
                     .line
                     .map(|l| Color32::from_rgb(l[0], l[1], l[2]))
                     .unwrap_or(grid_pal.info_fg);
-                let st = Stroke::new(ds.line_width_px, lc);
-                pt.line_segment([p0, p1], st);
+                let st = Stroke::new(ds.line_width_px * view.zoom, lc);
+                pt_body.line_segment([p0, p1], st);
                 if ds.head_arrow {
-                    paint_arrow_head(&pt, p0, p1, lc, ds.line_width_px);
+                    paint_arrow_head(&pt_body, p0, p1, lc, st.width);
                 }
                 if ds.tail_arrow {
-                    paint_arrow_head(&pt, p1, p0, lc, ds.line_width_px);
+                    paint_arrow_head(&pt_body, p1, p0, lc, st.width);
                 }
             } else {
-                if !r.intersects(grid_body_clip) {
+                if !r.expand(8.0).intersects(grid_body_clip) {
                     continue;
                 }
-                let pt = painter.with_clip_rect(r.intersect(grid_body_clip));
                 let fill_c = ds.fill.map(|f| Color32::from_rgb(f[0], f[1], f[2]));
                 let line_s = ds
                     .line
-                    .map(|l| Stroke::new(ds.line_width_px, Color32::from_rgb(l[0], l[1], l[2])));
-                paint_shape_geometry(&pt, r, ds.kind, fill_c, line_s, grid_pal.info_fg);
+                    .map(|l| Stroke::new(ds.line_width_px * view.zoom, Color32::from_rgb(l[0], l[1], l[2])));
+                crate::shape_geometry::paint_display_shape_geometry(
+                    &pt_body,
+                    r,
+                    ds.kind,
+                    ds.flip_h,
+                    ds.flip_v,
+                    fill_c,
+                    line_s,
+                    grid_pal.info_fg,
+                );
                 if !ds.text.is_empty() {
-                    let fs = (ds.size * 4.0 / 3.0 * self.interaction.paint_scale * self.doc.view.zoom)
-                        .max(6.0);
+                    let text_clip = r.intersect(grid_body_clip);
+                    let tpt = painter.with_clip_rect(text_clip);
+                    let fs = (ds.size * 4.0 / 3.0 * self.interaction.paint_scale * view.zoom).max(6.0);
                     let (fam, fsz, _) = if ds.bold {
                         bold_font("", fs)
                     } else {
@@ -211,14 +96,14 @@ impl SheetApp {
                     };
                     let font = FontId::new(fsz, fam);
                     let col = Color32::from_rgb(ds.color[0], ds.color[1], ds.color[2]);
-                    let max_w = (w - 8.0).max(8.0);
-                    let galley = pt.layout(ds.text.clone(), font, col, max_w);
+                    let max_w = (r.width() - 8.0).max(8.0);
+                    let galley = tpt.layout(ds.text.clone(), font, col, max_w);
                     let gx0 = match ds.align {
                         1 => r.center().x - galley.size().x / 2.0,
                         2 => r.right() - 4.0 - galley.size().x,
                         _ => r.left() + 4.0,
                     };
-                    pt.galley(egui::pos2(gx0, r.top() + 3.0), galley, col);
+                    tpt.galley(egui::pos2(gx0, r.top() + 3.0), galley, col);
                 }
             }
             if dumping {
@@ -235,36 +120,59 @@ impl SheetApp {
                 ));
             }
         }
+
+        let editing_tb_idx = self.interaction.tb_inline_edit.as_ref().map(|(idx, _, _)| *idx);
         let mut tb_rects: Vec<(usize, Rect)> =
             Vec::with_capacity(self.wb.sheet(self.sheet_idx).textboxes.len());
         for (i, tb) in self.wb.sheet(self.sheet_idx).textboxes.iter().enumerate() {
-            let (x, y, w, h) = tb.rect_px(&cols, &rows);
-            let r = Rect::from_min_size(
-                egui::pos2(base_x + x, base_y + y),
-                Vec2::new(w, h),
-            );
+            let r = view.textbox_rect(tb);
             tb_rects.push((i, r));
-            if !r.intersects(grid_body_clip) {
+            // 外接扩展区裁剪：容许旋转、阴影、外探标注尖端与线条箭头完整显示而不被轴对齐框截断
+            let expand_pad = (r.width().hypot(r.height()) * 0.5 + 48.0).max(48.0);
+            if !r.expand(expand_pad).intersects(grid_body_clip) {
                 continue;
             }
-            let clip = r.intersect(grid_body_clip);
-            let pt = painter.with_clip_rect(clip);
-            let fill_c = tb.fill.map(|f| Color32::from_rgb(f[0], f[1], f[2]));
-            let line_s = tb.line.map(|l| Stroke::new(1.25_f32, Color32::from_rgb(l[0], l[1], l[2])));
-            paint_shape_geometry(&pt, r, tb.kind, fill_c, line_s, grid_pal.info_fg);
-            if !tb.text.is_empty() {
-                let fs = (tb.size * 4.0 / 3.0 * self.interaction.paint_scale * self.doc.view.zoom).max(6.0);
+            crate::shape_geometry::paint_textbox_shape(&pt_body, r, tb, view.zoom, grid_pal.info_fg);
+
+            if !tb.text.is_empty() && !tb.kind.is_line_like() && editing_tb_idx != Some(i) {
+                let text_clip = r.expand(if tb.rot_deg.abs() > 0.5 { 24.0 } else { 0.0 }).intersect(grid_body_clip);
+                let tpt = painter.with_clip_rect(text_clip);
+                let fs = (tb.size * 4.0 / 3.0 * self.interaction.paint_scale * view.zoom).max(6.0);
                 let (fam, fsz, _) = if tb.bold { bold_font("", fs) } else { (cell_family(""), fs, false) };
                 let font = FontId::new(fsz, fam);
                 let col = Color32::from_rgb(tb.color[0], tb.color[1], tb.color[2]);
-                let max_w = (w - 8.0).max(8.0);
-                let galley = pt.layout(tb.text.clone(), font, col, max_w);
-                let gx0 = match tb.align {
-                    1 => r.center().x - galley.size().x / 2.0,
-                    2 => r.right() - 4.0 - galley.size().x,
-                    _ => r.left() + 4.0,
+                let pad_x = (5.0 * view.zoom).max(3.0);
+                let pad_y = (3.0 * view.zoom).max(2.0);
+                let max_w = if tb.wrap {
+                    (r.width() - pad_x * 2.0).max(8.0)
+                } else {
+                    f32::INFINITY
                 };
-                pt.galley(egui::pos2(gx0, r.top() + 3.0), galley, col);
+                let mut job = egui::text::LayoutJob::default();
+                job.wrap.max_width = max_w;
+                job.halign = match tb.align {
+                    1 => egui::Align::Center,
+                    2 => egui::Align::Max,
+                    _ => egui::Align::Min,
+                };
+                let mut fmt = egui::text::TextFormat::simple(font, col);
+                fmt.italics = tb.italic;
+                if tb.underline {
+                    fmt.underline = Stroke::new((fsz * 0.07).max(1.0), col);
+                }
+                job.append(&tb.text, 0.0, fmt);
+                let galley = tpt.layout_job(job);
+                let gx0 = match tb.align {
+                    1 => r.center().x,
+                    2 => r.right() - pad_x,
+                    _ => r.left() + pad_x,
+                };
+                let gy0 = match tb.v_align {
+                    1 => (r.center().y - galley.size().y * 0.5).max(r.top() + pad_y),
+                    2 => (r.bottom() - pad_y - galley.size().y).max(r.top() + pad_y),
+                    _ => r.top() + pad_y,
+                };
+                tpt.galley(egui::pos2(gx0, gy0), galley, col);
             }
             if dumping {
                 dump.push(format!(
@@ -280,49 +188,71 @@ impl SheetApp {
                 ));
             }
         }
-        // 选中的文本框：虚线框 + 八个手柄（严格裁剪在网格正文区，绝不覆盖行/列表头）
-        if let Some(i) = self.interaction.tb_sel {
-            if let Some((_, r)) = tb_rects.iter().find(|(k, _)| *k == i) {
-                let r = *r;
-                if r.expand(4.0).intersects(grid_body_clip) {
-                    let sel_p = painter.with_clip_rect(grid_body_clip);
-                    sel_p.add(egui::Shape::dashed_line(
-                        &[
-                            r.left_top(),
-                            r.right_top(),
-                            r.right_bottom(),
-                            r.left_bottom(),
-                            r.left_top(),
-                        ],
-                        Stroke::new(1.0_f32, grid_pal.accent),
-                        4.0,
-                        3.0,
-                    ));
-                    for p in [
-                        r.left_top(),
-                        egui::pos2(r.center().x, r.top()),
-                        r.right_top(),
-                        egui::pos2(r.right(), r.center().y),
-                        r.right_bottom(),
-                        egui::pos2(r.center().x, r.bottom()),
-                        r.left_bottom(),
-                        egui::pos2(r.left(), r.center().y),
-                    ] {
-                        sel_p.rect_filled(
-                            Rect::from_center_size(p, Vec2::splat(6.0)),
-                            0.0,
+
+        // 智能对齐参考线（拖拽移动期间实时提示与其他形状的左/中/右/顶/中/底对齐）
+        if !self.interaction.tb_align_guides.is_empty() {
+            let guide_col = Color32::from_rgb(0xE9, 0x1E, 0x63);
+            for &(is_vert, coord) in &self.interaction.tb_align_guides {
+                let seg = if is_vert {
+                    [
+                        egui::pos2(coord, grid_body_clip.top()),
+                        egui::pos2(coord, grid_body_clip.bottom()),
+                    ]
+                } else {
+                    [
+                        egui::pos2(grid_body_clip.left(), coord),
+                        egui::pos2(grid_body_clip.right(), coord),
+                    ]
+                };
+                pt_body.add(egui::Shape::dashed_line(&seg, Stroke::new(1.0_f32, guide_col), 4.0, 3.0));
+            }
+        }
+
+        // 选中的形状：旋转虚线框 + 8 向圆形缩放手柄 + 顶部旋转柄 + 黄色菱形变形柄（或线条双端点柄）
+        let selected = self.tb_selected_indices();
+        if !selected.is_empty() {
+            let tbs = &self.wb.sheet(self.sheet_idx).textboxes;
+            for idx in selected {
+                if let (Some((_, r)), Some(tb)) = (
+                    tb_rects.iter().find(|(k, _)| *k == idx),
+                    tbs.get(idx),
+                ) {
+                    let primary = self.interaction.tb_sel == Some(idx);
+                    let r = *r;
+                    let pad = (r.width().hypot(r.height()) * 0.5 + 36.0).max(36.0);
+                    if r.expand(pad).intersects(grid_body_clip) {
+                        crate::shape_geometry::paint_selection_chrome(
+                            &pt_body,
+                            r,
+                            tb,
+                            grid_pal.accent,
                             grid_pal.card_bg,
-                        );
-                        sel_p.rect_stroke(
-                            Rect::from_center_size(p, Vec2::splat(6.0)),
-                            0.0,
-                            Stroke::new(1.0_f32, grid_pal.accent),
-                            egui::StrokeKind::Inside,
+                            primary,
                         );
                     }
                 }
             }
         }
+
+        // 拖拽/缩放/旋转/变形期间的实时 HUD 气泡提示
+        if let Some(d) = &self.interaction.tb_drag
+            && !d.hud_text.is_empty()
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            let hud_pos = egui::pos2(
+                (p.x + 14.0).min(grid_body_clip.right() - 120.0),
+                (p.y + 18.0).min(grid_body_clip.bottom() - 26.0),
+            );
+            let galley = pt_body.layout_no_wrap(
+                d.hud_text.clone(),
+                FontId::proportional(11.0),
+                Color32::WHITE,
+            );
+            let bg_rect = Rect::from_min_size(hud_pos, galley.size() + Vec2::new(12.0, 6.0));
+            pt_body.rect_filled(bg_rect, 4.0, Color32::from_rgba_unmultiplied(28, 34, 46, 224));
+            pt_body.galley(hud_pos + Vec2::new(6.0, 3.0), galley, Color32::WHITE);
+        }
+
         tb_rects
     }
 
@@ -859,59 +789,696 @@ impl SheetApp {
             self.apply_chart_interaction(ci, out);
         }
 
-        // 文本框：手柄缩放、本体拖动、双击编辑、绘制模式（屏幕坐标先换算到表格坐标）
+        // 矢量形状/文本框：悬浮快捷条、原地文字编辑、右键菜单、换形状弹窗、精准屏幕坐标拖拽/缩放/旋转/变形/绘制
+        let grid_body_bounds = Rect::from_min_max(
+            egui::pos2(origin.x + head_w, origin.y + hh),
+            resp.rect.max,
+        );
+        if !readonly && !dumping {
+            // A) 选中形状上方悬浮快捷工具条
+            if let Some(sel_i) = self.interaction.tb_sel
+                && !self.chrome.dialog_modal
+                && self.interaction.tb_drag.is_none()
+                && self.interaction.tb_inline_edit.is_none()
+                && self.interaction.tb_ctx_menu.is_none()
+                && self.interaction.tb_change_picker.is_none()
+                && !self.interaction.tb_insert
+                && let Some((_, anchor_r)) = tb_rects.iter().find(|(k, _)| *k == sel_i)
+                && let Some(tb_snap) = self.wb.sheet(self.sheet_idx).textboxes.get(sel_i).cloned()
+            {
+                let multi_cnt = self.tb_selected_indices().len();
+                if let Some(act) = crate::shape_ui::draw_shape_float_toolbar(
+                    ctx,
+                    *anchor_r,
+                    grid_body_bounds,
+                    &tb_snap,
+                    multi_cnt,
+                    self.dialogs.collab_chart_app.shape_studio_open,
+                ) {
+                    chart_ui_consumed = true;
+                    self.tb_apply_quick_action(act);
+                }
+            }
+
+            // B) 原地文字编辑器（双击形状或 F2/Enter 直接在形状内输入文字，零模态弹窗）
+            if let Some((edit_idx, mut draft_text, before_snap)) = self.interaction.tb_inline_edit.take() {
+                if let Some((_, er)) = tb_rects.iter().find(|(k, _)| *k == edit_idx)
+                    && let Some(tb_snap) = self.wb.sheet(self.sheet_idx).textboxes.get(edit_idx).cloned()
+                {
+                    let edit_rect = Rect::from_min_size(
+                        er.min + Vec2::new(3.0, 3.0),
+                        Vec2::new((er.width() - 6.0).max(96.0), (er.height() - 6.0).max(28.0)),
+                    );
+                    let mut commit_now = false;
+                    let mut cancel_now = false;
+                    let area = egui::Area::new(egui::Id::new("shape_inline_text_editor"))
+                        .fixed_pos(edit_rect.min)
+                        .order(egui::Order::Foreground)
+                        .show(ctx, |ui| {
+                            let pal = theme::palette();
+                            egui::Frame::NONE
+                                .fill(Color32::from_rgba_unmultiplied(
+                                    pal.card_bg.r(),
+                                    pal.card_bg.g(),
+                                    pal.card_bg.b(),
+                                    238,
+                                ))
+                                .stroke(Stroke::new(1.5_f32, pal.accent))
+                                .corner_radius(3.0)
+                                .inner_margin(egui::Margin::symmetric(4, 2))
+                                .show(ui, |ui| {
+                                    let te_id = egui::Id::new(("shape_inline_te", edit_idx));
+                                    let te = ui.add_sized(
+                                        edit_rect.size(),
+                                        egui::TextEdit::multiline(&mut draft_text)
+                                            .id(te_id)
+                                            .frame(false)
+                                            .font(FontId::proportional(
+                                                (tb_snap.size * 4.0 / 3.0 * view.zoom).clamp(9.0, 48.0),
+                                            ))
+                                            .text_color(Color32::from_rgb(
+                                                tb_snap.color[0],
+                                                tb_snap.color[1],
+                                                tb_snap.color[2],
+                                            )),
+                                    );
+                                    if !te.has_focus() && !ctx.memory(|m| m.has_focus(te_id)) {
+                                        te.request_focus();
+                                    }
+                                    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                        cancel_now = true;
+                                    } else if ctx.input(|i| {
+                                        (i.modifiers.ctrl || i.modifiers.command)
+                                            && i.key_pressed(egui::Key::Enter)
+                                    }) {
+                                        commit_now = true;
+                                    }
+                                });
+                        });
+                    let clicked_outside = ctx.input(|i| {
+                        i.pointer.primary_pressed()
+                            && i.pointer
+                                .interact_pos()
+                                .is_some_and(|p| !area.response.rect.contains(p))
+                    });
+                    if cancel_now {
+                        self.interaction.tb_inline_edit = Some((edit_idx, draft_text, before_snap));
+                        self.tb_cancel_inline_edit();
+                        chart_ui_consumed = true;
+                    } else if commit_now || clicked_outside {
+                        self.interaction.tb_inline_edit = Some((edit_idx, draft_text, before_snap));
+                        self.tb_commit_inline_edit();
+                        if !clicked_outside {
+                            chart_ui_consumed = true;
+                        }
+                    } else {
+                        self.interaction.tb_inline_edit = Some((edit_idx, draft_text, before_snap));
+                    }
+                }
+            }
+
+            // C) 形状右键菜单
+            if let Some((ctx_idx, ctx_pos)) = self.interaction.tb_ctx_menu {
+                if let Some(tb_snap) = self.wb.sheet(self.sheet_idx).textboxes.get(ctx_idx).cloned() {
+                    let (act, close) = crate::shape_ui::draw_shape_context_menu(ctx, ctx_pos, &tb_snap);
+                    if close {
+                        self.interaction.tb_ctx_menu = None;
+                    }
+                    if let Some(a) = act {
+                        chart_ui_consumed = true;
+                        self.tb_apply_quick_action(a);
+                    }
+                } else {
+                    self.interaction.tb_ctx_menu = None;
+                }
+            }
+
+            // D) 浮动「更改形状」可视化形状库弹窗
+            if let Some((chg_idx, chg_pos)) = self.interaction.tb_change_picker {
+                if let Some(tb_snap) = self.wb.sheet(self.sheet_idx).textboxes.get(chg_idx).cloned() {
+                    let screen = ctx.screen_rect().shrink(6.0);
+                    let mut picked: Option<sheetcore::textbox::ShapeKind> = None;
+                    let area = egui::Area::new(egui::Id::new("shape_change_picker_popup"))
+                        .fixed_pos(chg_pos)
+                        .constrain_to(screen)
+                        .order(egui::Order::Foreground)
+                        .show(ctx, |ui| {
+                            ui_kit::popup_frame(ui.style()).show(ui, |ui| {
+                                ui.set_width(344.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("shape_change_gallery_scroll")
+                                    .max_height(360.0)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        if let Some(crate::shape_ui::ShapeGalleryOutcome::PickShape(k)) =
+                                            crate::shape_ui::draw_shapes_gallery(
+                                                ui,
+                                                &self.interaction.tb_recent_shapes,
+                                                Some(tb_snap.kind),
+                                                true,
+                                                false,
+                                            )
+                                        {
+                                            picked = Some(k);
+                                        }
+                                    });
+                            });
+                        });
+                    if let Some(k) = picked {
+                        chart_ui_consumed = true;
+                        self.interaction.tb_change_picker = None;
+                        self.tb_apply_quick_action(crate::shape_ui::ShapeQuickAction::ChangeKind(k));
+                    } else {
+                        let outside = ctx.input(|i| {
+                            (i.pointer.primary_pressed() || i.pointer.secondary_pressed())
+                                && i.pointer
+                                    .interact_pos()
+                                    .is_some_and(|p| !area.response.rect.contains(p))
+                        });
+                        if outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            self.interaction.tb_change_picker = None;
+                        }
+                    }
+                } else {
+                    self.interaction.tb_change_picker = None;
+                }
+            }
+        }
+
+        // 形状/文本框：画布屏幕坐标拖拽/8向旋转缩放/顶柄旋转/黄点变形/线条双端点/十字绘制/双击原地编辑/右键菜单
         if !readonly {
             if self.interaction.tb_insert {
                 ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
             }
-            let tb_sheet_rects: Vec<(usize, (f32, f32, f32, f32))> = tb_rects
-                .iter()
-                .map(|(i, r)| (*i, (r.left() - base_x, r.top() - base_y, r.width(), r.height())))
-                .collect();
-            if resp.drag_started() {
+            let (shift_down, alt_down, ctrl_down) = ctx.input(|i| {
+                (
+                    i.modifiers.shift,
+                    i.modifiers.alt,
+                    i.modifiers.ctrl || i.modifiers.command,
+                )
+            });
+
+            // 1) 右键命中形状 → 打开形状专属右键菜单
+            if resp.secondary_clicked() && !chart_ui_consumed {
                 if let Some(pos) = resp.interact_pointer_pos() {
-                    let sp = egui::pos2(pos.x - base_x, pos.y - base_y);
-                    let tbs = self.wb.sheet(self.sheet_idx).textboxes.clone();
-                    self.interaction.tb_drag = self.tb_drag_begin(sp, &tb_sheet_rects, &tbs);
+                    let tbs = &self.wb.sheet(self.sheet_idx).textboxes;
+                    let hit = tb_rects.iter().rev().find_map(|&(i, r)| {
+                        tbs.get(i)
+                            .is_some_and(|tb| crate::shape_geometry::hit_test_shape_body(r, tb, pos))
+                            .then_some(i)
+                    });
+                    if let Some(i) = hit {
+                        if !self.tb_selected_indices().contains(&i) {
+                            self.tb_select_single(Some(i));
+                        }
+                        self.interaction.tb_ctx_menu = Some((i, pos));
+                        self.interaction.ctx_menu = None;
+                        chart_ui_consumed = true;
+                    }
                 }
             }
+
+            // 2) 开始拖拽（使用 press_origin 确保小手柄永不因拖拽阈值漏抓！）
+            if resp.drag_started() && !chart_ui_consumed && self.interaction.tb_inline_edit.is_none() {
+                if let Some(start_pos) =
+                    ctx.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos())
+                {
+                    let tbs = self.wb.sheet(self.sheet_idx).textboxes.clone();
+                    let mut started: Option<TbDrag> = None;
+
+                    // 2a) 绘制模式：按住拖出新形状
+                    if self.interaction.tb_insert {
+                        if self.object_edit_allowed("绘制形状") {
+                            let kind = self
+                                .interaction
+                                .tb_insert_kind
+                                .unwrap_or(sheetcore::textbox::ShapeKind::TextBox);
+                            let p0 = if alt_down {
+                                view.snap_screen_pos_to_grid(start_pos)
+                            } else {
+                                start_pos
+                            };
+                            started = Some(TbDrag {
+                                idx: usize::MAX,
+                                mode: 20,
+                                start: p0,
+                                rect: (p0.x, p0.y, p0.x, p0.y),
+                                before: tbs,
+                                multi_rects: Vec::new(),
+                                orig_rot_deg: 0.0,
+                                orig_flip_h: false,
+                                orig_flip_v: false,
+                                ctrl_copy_idx: None,
+                                draw_kind: Some(kind),
+                                hud_text: String::new(),
+                                screen_space: true,
+                            });
+                        } else {
+                            self.tb_cancel_draw_mode();
+                        }
+                    } else {
+                        // 2b) 优先命中主选中形状的交互手柄（黄色变形点 / 线条端点 / 旋转柄 / 8 向旋转缩放柄）
+                        if let Some(sel_i) = self.interaction.tb_sel
+                            && let Some((_, r)) = tb_rects.iter().find(|(k, _)| *k == sel_i)
+                            && let Some(tb) = tbs.get(sel_i)
+                            && let Some(handle) =
+                                crate::shape_geometry::hit_test_handles(*r, tb, start_pos)
+                        {
+                            if self.object_edit_allowed("调整形状") {
+                                let mode = match handle {
+                                    crate::shape_geometry::ShapeHandle::Resize(m) => m,
+                                    crate::shape_geometry::ShapeHandle::Rotate => 10,
+                                    crate::shape_geometry::ShapeHandle::Adjust(0) => 11,
+                                    crate::shape_geometry::ShapeHandle::Adjust(_) => 12,
+                                    crate::shape_geometry::ShapeHandle::LineHead => 13,
+                                    crate::shape_geometry::ShapeHandle::LineTail => 14,
+                                };
+                                started = Some(TbDrag {
+                                    idx: sel_i,
+                                    mode,
+                                    start: start_pos,
+                                    rect: (r.left(), r.top(), r.right(), r.bottom()),
+                                    before: tbs.clone(),
+                                    multi_rects: Vec::new(),
+                                    orig_rot_deg: tb.rot_deg,
+                                    orig_flip_h: tb.flip_h,
+                                    orig_flip_v: tb.flip_v,
+                                    ctrl_copy_idx: None,
+                                    draw_kind: None,
+                                    hud_text: String::new(),
+                                    screen_space: true,
+                                });
+                            }
+                        }
+
+                        // 2c) 其次命中任意形状本体：整体移动（支持多选同移 & Ctrl+拖拽复制！）
+                        if started.is_none() {
+                            let hit_body = tb_rects.iter().rev().find_map(|&(i, r)| {
+                                tbs.get(i)
+                                    .is_some_and(|tb| {
+                                        crate::shape_geometry::hit_test_shape_body(r, tb, start_pos)
+                                    })
+                                    .then_some((i, r))
+                            });
+                            if let Some((hit_i, hit_r)) = hit_body
+                                && self.object_edit_allowed("移动形状")
+                            {
+                                if !self.tb_selected_indices().contains(&hit_i) {
+                                    self.tb_select_single(Some(hit_i));
+                                }
+                                let mut drag_idx = hit_i;
+                                let mut ctrl_copy_idx = None;
+                                let mut multi_rects: Vec<(usize, (f32, f32, f32, f32))> = Vec::new();
+                                if ctrl_down {
+                                    // Ctrl+拖动：复制一份在手下移动，原形状纹丝不动
+                                    let mut next = tbs.clone();
+                                    let max_id = next.iter().map(|t| t.id).max().unwrap_or(1);
+                                    let mut dup = tbs[hit_i].clone();
+                                    dup.id = max_id + 1;
+                                    dup.name = format!("{} {}", dup.kind.label(), next.len() + 1);
+                                    next.push(dup);
+                                    let new_i = next.len() - 1;
+                                    self.wb.preview_sheet_textboxes(self.sheet_idx, next);
+                                    drag_idx = new_i;
+                                    ctrl_copy_idx = Some(new_i);
+                                    multi_rects.push((
+                                        new_i,
+                                        (hit_r.left(), hit_r.top(), hit_r.right(), hit_r.bottom()),
+                                    ));
+                                } else {
+                                    for si in self.tb_selected_indices() {
+                                        if let Some((_, sr)) = tb_rects.iter().find(|(k, _)| *k == si) {
+                                            multi_rects.push((
+                                                si,
+                                                (sr.left(), sr.top(), sr.right(), sr.bottom()),
+                                            ));
+                                        }
+                                    }
+                                }
+                                let (orig_rot_deg, orig_flip_h, orig_flip_v) = (
+                                    tbs[hit_i].rot_deg,
+                                    tbs[hit_i].flip_h,
+                                    tbs[hit_i].flip_v,
+                                );
+                                started = Some(TbDrag {
+                                    idx: drag_idx,
+                                    mode: 0,
+                                    start: start_pos,
+                                    rect: (hit_r.left(), hit_r.top(), hit_r.right(), hit_r.bottom()),
+                                    before: tbs,
+                                    multi_rects,
+                                    orig_rot_deg,
+                                    orig_flip_h,
+                                    orig_flip_v,
+                                    ctrl_copy_idx,
+                                    draw_kind: None,
+                                    hud_text: String::new(),
+                                    screen_space: true,
+                                });
+                            }
+                        }
+                    }
+
+                    self.interaction.tb_drag = started;
+                    if self.interaction.tb_drag.is_some() {
+                        self.interaction.tb_ctx_menu = None;
+                        self.interaction.tb_change_picker = None;
+                    }
+                }
+            }
+
+            // 3) 拖拽进行中
             if resp.dragged() {
-                if let (Some(mut d), Some(pos)) = (self.interaction.tb_drag.take(), resp.interact_pointer_pos()) {
-                    let sp = egui::pos2(pos.x - base_x, pos.y - base_y);
-                    self.tb_drag_update(&mut d, sp);
+                if let (Some(mut d), Some(pos)) =
+                    (self.interaction.tb_drag.take(), resp.interact_pointer_pos())
+                {
+                    if !d.screen_space {
+                        let sp = egui::pos2(pos.x - base_x, pos.y - base_y);
+                        self.tb_drag_update(&mut d, sp);
+                    } else {
+                        self.interaction.tb_align_guides.clear();
+                        let mut next = self.wb.sheet(self.sheet_idx).textboxes.clone();
+                        let orig_r = Rect::from_min_max(
+                            egui::pos2(d.rect.0, d.rect.1),
+                            egui::pos2(d.rect.2, d.rect.3),
+                        );
+                        match d.mode {
+                            0 => {
+                                // 移动（支持 Shift 水平/垂直锁定、Alt 单元格网格吸附、智能对齐参考线）
+                                let mut dx = pos.x - d.start.x;
+                                let mut dy = pos.y - d.start.y;
+                                if shift_down {
+                                    if dx.abs() >= dy.abs() {
+                                        dy = 0.0;
+                                    } else {
+                                        dx = 0.0;
+                                    }
+                                }
+                                let moved_primary = orig_r.translate(Vec2::new(dx, dy));
+                                if alt_down {
+                                    let snapped = view.snap_screen_pos_to_grid(moved_primary.min);
+                                    dx += snapped.x - moved_primary.min.x;
+                                    dy += snapped.y - moved_primary.min.y;
+                                } else {
+                                    let moving_ids: Vec<usize> =
+                                        d.multi_rects.iter().map(|(i, _)| *i).collect();
+                                    let others: Vec<Rect> = tb_rects
+                                        .iter()
+                                        .filter(|(i, _)| !moving_ids.contains(i))
+                                        .map(|(_, r)| *r)
+                                        .collect();
+                                    let (snap_d, guides) =
+                                        crate::shape_geometry::compute_smart_snap_move(
+                                            moved_primary,
+                                            &others,
+                                            5.5,
+                                        );
+                                    dx += snap_d.x;
+                                    dy += snap_d.y;
+                                    self.interaction.tb_align_guides = guides;
+                                }
+                                for &(si, (x0, y0, x1, y1)) in &d.multi_rects {
+                                    if let Some(tb) = next.get_mut(si) {
+                                        let nr = Rect::from_min_max(
+                                            egui::pos2(x0 + dx, y0 + dy),
+                                            egui::pos2(x1 + dx, y1 + dy),
+                                        );
+                                        view.set_textbox_screen_rect(tb, nr);
+                                    }
+                                }
+                                let prefix = if d.ctrl_copy_idx.is_some() { "+ 复制 · " } else { "" };
+                                d.hud_text = format!(
+                                    "{prefix}Δ({:+.0}, {:+.0})",
+                                    dx / view.zoom.max(0.05),
+                                    dy / view.zoom.max(0.05)
+                                );
+                                self.wb.preview_sheet_textboxes(self.sheet_idx, next);
+                            }
+                            1..=8 => {
+                                // 旋转坐标系 8 向缩放（Shift 锁纵横比 / Ctrl 中心对称 / Alt 吸附网格 / 越界平滑翻转）
+                                let target_pos = if alt_down {
+                                    view.snap_screen_pos_to_grid(pos)
+                                } else {
+                                    pos
+                                };
+                                if let Some(tb) = next.get_mut(d.idx) {
+                                    let lock_aspect = shift_down || tb.lock_aspect;
+                                    let (new_r, fh, fv) =
+                                        crate::shape_geometry::compute_rotated_resize(
+                                            orig_r,
+                                            d.orig_rot_deg,
+                                            d.mode,
+                                            target_pos,
+                                            lock_aspect,
+                                            ctrl_down,
+                                        );
+                                    tb.flip_h = d.orig_flip_h ^ fh;
+                                    tb.flip_v = d.orig_flip_v ^ fv;
+                                    view.set_textbox_screen_rect(tb, new_r);
+                                    d.hud_text = format!(
+                                        "{:.0} × {:.0} px",
+                                        new_r.width() / view.zoom.max(0.05),
+                                        new_r.height() / view.zoom.max(0.05)
+                                    );
+                                    self.wb.preview_sheet_textboxes(self.sheet_idx, next);
+                                }
+                            }
+                            10 => {
+                                // 顶部旋转手柄（Shift 15° 步进吸附）
+                                if let Some(tb) = next.get_mut(d.idx) {
+                                    let c = orig_r.center();
+                                    let mut deg = ((pos.y - c.y).atan2(pos.x - c.x).to_degrees()
+                                        + 90.0)
+                                        .rem_euclid(360.0);
+                                    if shift_down {
+                                        deg = ((deg / 15.0).round() * 15.0).rem_euclid(360.0);
+                                    }
+                                    tb.rot_deg = deg;
+                                    d.hud_text = format!("旋转 {:.0}°", deg);
+                                    self.wb.preview_sheet_textboxes(self.sheet_idx, next);
+                                }
+                            }
+                            11 | 12 => {
+                                // 黄色菱形变形控制点实时变形
+                                if let Some(tb) = next.get_mut(d.idx) {
+                                    let slot = d.mode - 11;
+                                    crate::shape_geometry::apply_adj_drag(orig_r, tb, slot, pos);
+                                    d.hud_text = "变形调整".into();
+                                    self.wb.preview_sheet_textboxes(self.sheet_idx, next);
+                                }
+                            }
+                            13 | 14 => {
+                                // 线条/连接符双端点自由 360° 拖拽（Shift 15° 吸附，Alt 吸附单元格网格交点）
+                                if let Some(tb) = next.get_mut(d.idx) {
+                                    let orig_tb = d.before.get(d.idx).unwrap_or(tb);
+                                    let (orig_p0, orig_p1) =
+                                        crate::shape_geometry::line_endpoints(orig_r, orig_tb);
+                                    let (anchor, mut moved) = if d.mode == 13 {
+                                        (orig_p1, pos)
+                                    } else {
+                                        (orig_p0, pos)
+                                    };
+                                    if alt_down {
+                                        moved = view.snap_screen_pos_to_grid(moved);
+                                    }
+                                    if shift_down {
+                                        moved = crate::shape_geometry::snap_line_endpoint_15deg(
+                                            anchor, moved,
+                                        );
+                                    }
+                                    let (p0, p1) = if d.mode == 13 {
+                                        (moved, anchor)
+                                    } else {
+                                        (anchor, moved)
+                                    };
+                                    let new_r = Rect::from_two_pos(p0, p1);
+                                    tb.rot_deg = 0.0;
+                                    tb.flip_h = p0.x > p1.x;
+                                    tb.flip_v = p0.y > p1.y;
+                                    view.set_textbox_screen_rect(tb, new_r);
+                                    let delta = p1 - p0;
+                                    let deg = delta.y.atan2(delta.x).to_degrees().rem_euclid(360.0);
+                                    d.hud_text = format!(
+                                        "{:.0} px · {:.0}°",
+                                        delta.length() / view.zoom.max(0.05),
+                                        deg
+                                    );
+                                    self.wb.preview_sheet_textboxes(self.sheet_idx, next);
+                                }
+                            }
+                            20 => {
+                                // WPS 十字拖拽绘制新形状（实时预览真实矢量形状，支持 Shift 等比/15°、Alt 吸附网格）
+                                let kind = d
+                                    .draw_kind
+                                    .unwrap_or(sheetcore::textbox::ShapeKind::TextBox);
+                                let mut p1 = if alt_down {
+                                    view.snap_screen_pos_to_grid(pos)
+                                } else {
+                                    pos
+                                };
+                                let p0 = d.start;
+                                if kind.is_line_like() {
+                                    if shift_down {
+                                        p1 = crate::shape_geometry::snap_line_endpoint_15deg(p0, p1);
+                                    }
+                                    if p0.distance(p1) >= 4.0 {
+                                        let new_r = Rect::from_two_pos(p0, p1);
+                                        if d.idx == usize::MAX {
+                                            let max_id = next.iter().map(|t| t.id).max().unwrap_or(1);
+                                            let mut tb = Self::tb_build_default_shape(
+                                                kind,
+                                                max_id + 1,
+                                                next.len() + 1,
+                                            );
+                                            tb.flip_h = p0.x > p1.x;
+                                            tb.flip_v = p0.y > p1.y;
+                                            view.set_textbox_screen_rect(&mut tb, new_r);
+                                            next.push(tb);
+                                            d.idx = next.len() - 1;
+                                            self.tb_select_single(Some(d.idx));
+                                        } else if let Some(tb) = next.get_mut(d.idx) {
+                                            tb.flip_h = p0.x > p1.x;
+                                            tb.flip_v = p0.y > p1.y;
+                                            view.set_textbox_screen_rect(tb, new_r);
+                                        }
+                                        let delta = p1 - p0;
+                                        let deg =
+                                            delta.y.atan2(delta.x).to_degrees().rem_euclid(360.0);
+                                        d.hud_text = format!(
+                                            "{:.0} px · {:.0}°",
+                                            delta.length() / view.zoom.max(0.05),
+                                            deg
+                                        );
+                                        self.wb.preview_sheet_textboxes(self.sheet_idx, next);
+                                    }
+                                } else {
+                                    let mut dx = p1.x - p0.x;
+                                    let mut dy = p1.y - p0.y;
+                                    if shift_down {
+                                        let side = dx.abs().max(dy.abs());
+                                        dx = side * if dx < 0.0 { -1.0 } else { 1.0 };
+                                        dy = side * if dy < 0.0 { -1.0 } else { 1.0 };
+                                    }
+                                    let new_r = Rect::from_two_pos(p0, egui::pos2(p0.x + dx, p0.y + dy));
+                                    if new_r.width() >= 10.0 && new_r.height() >= 10.0 {
+                                        if d.idx == usize::MAX {
+                                            let max_id = next.iter().map(|t| t.id).max().unwrap_or(1);
+                                            let mut tb = Self::tb_build_default_shape(
+                                                kind,
+                                                max_id + 1,
+                                                next.len() + 1,
+                                            );
+                                            view.set_textbox_screen_rect(&mut tb, new_r);
+                                            next.push(tb);
+                                            d.idx = next.len() - 1;
+                                            self.tb_select_single(Some(d.idx));
+                                        } else if let Some(tb) = next.get_mut(d.idx) {
+                                            view.set_textbox_screen_rect(tb, new_r);
+                                        }
+                                        d.hud_text = format!(
+                                            "{:.0} × {:.0} px",
+                                            new_r.width() / view.zoom.max(0.05),
+                                            new_r.height() / view.zoom.max(0.05)
+                                        );
+                                        self.wb.preview_sheet_textboxes(self.sheet_idx, next);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     self.interaction.tb_drag = Some(d);
                 }
             }
+
+            // 4) 松手提交撤销栈（绘制模式下若仅微抖未达拖拽阈值，自动按默认舒适尺寸落地，避免点放落空）
             if resp.drag_stopped() {
-                if let Some(d) = self.interaction.tb_drag.take() {
+                if let Some(mut d) = self.interaction.tb_drag.take() {
+                    if d.mode == 20 && d.idx == usize::MAX {
+                        let kind = d
+                            .draw_kind
+                            .unwrap_or(sheetcore::textbox::ShapeKind::TextBox);
+                        let (dw, dh) = kind.default_size_px();
+                        let new_r = Rect::from_min_size(
+                            d.start,
+                            Vec2::new(dw * view.zoom, dh * view.zoom),
+                        );
+                        let mut next = d.before.clone();
+                        let max_id = next.iter().map(|t| t.id).max().unwrap_or(1);
+                        let mut tb = Self::tb_build_default_shape(kind, max_id + 1, next.len() + 1);
+                        view.set_textbox_screen_rect(&mut tb, new_r);
+                        next.push(tb);
+                        d.idx = next.len() - 1;
+                        self.wb.preview_sheet_textboxes(self.sheet_idx, next);
+                        self.tb_select_single(Some(d.idx));
+                        chart_ui_consumed = true;
+                    }
+                    let was_textbox_draw = d.mode == 20
+                        && d.draw_kind == Some(sheetcore::textbox::ShapeKind::TextBox)
+                        && !self.interaction.tb_lock_draw_mode;
+                    let created_idx = d.idx;
                     self.tb_drag_end(d);
+                    if was_textbox_draw && created_idx < self.wb.sheet(self.sheet_idx).textboxes.len() {
+                        self.tb_begin_inline_edit(created_idx);
+                    }
                 }
             }
-            // 绘制模式下单击：按默认尺寸放一个
-            if self.interaction.tb_insert && resp.clicked() {
+
+            // 5) 绘制模式下单击画布：按 WPS 默认舒适尺寸落地一个形状
+            if self.interaction.tb_insert && resp.clicked() && !chart_ui_consumed {
                 if let Some(pos) = resp.interact_pointer_pos() {
-                    let (lx, ly) = (pos.x - base_x, pos.y - base_y);
-                    self.interaction.tb_insert = false;
-                    self.tb_create(lx, ly, 180.0, 60.0);
-                    let idx = self.interaction.tb_sel.unwrap_or(0);
-                    self.tb_open_edit(idx);
+                    let kind = self
+                        .interaction
+                        .tb_insert_kind
+                        .unwrap_or(sheetcore::textbox::ShapeKind::TextBox);
+                    if self.object_edit_allowed("插入形状") {
+                        let p0 = if alt_down {
+                            view.snap_screen_pos_to_grid(pos)
+                        } else {
+                            pos
+                        };
+                        let (dw, dh) = kind.default_size_px();
+                        let new_r = Rect::from_min_size(p0, Vec2::new(dw * view.zoom, dh * view.zoom));
+                        let before = self.wb.sheet(self.sheet_idx).textboxes.clone();
+                        let max_id = before.iter().map(|t| t.id).max().unwrap_or(1);
+                        let mut tb = Self::tb_build_default_shape(kind, max_id + 1, before.len() + 1);
+                        view.set_textbox_screen_rect(&mut tb, new_r);
+                        let mut after = before.clone();
+                        after.push(tb);
+                        let idx = after.len() - 1;
+                        self.tb_commit_shapes_vec(
+                            &format!("插入{}", kind.label()),
+                            before,
+                            after,
+                            Some(format!("已插入{}", kind.label())),
+                        );
+                        self.tb_select_single(Some(idx));
+                        if !self.interaction.tb_lock_draw_mode {
+                            self.interaction.tb_insert = false;
+                            self.interaction.tb_insert_kind = None;
+                            if kind == sheetcore::textbox::ShapeKind::TextBox {
+                                self.tb_begin_inline_edit(idx);
+                            }
+                        }
+                    } else {
+                        self.tb_cancel_draw_mode();
+                    }
+                    chart_ui_consumed = true;
                 }
             }
-            // 双击文本框 → 编辑内容
-            if resp.double_clicked() {
+
+            // 6) 双击形状 → 直接在画布原地编辑文字
+            if resp.double_clicked() && !chart_ui_consumed && !self.interaction.tb_insert {
                 if let Some(pos) = resp.interact_pointer_pos() {
-                    let (lx, ly) = (pos.x - base_x, pos.y - base_y);
-                    if let Some((i, _)) = tb_sheet_rects
-                        .iter()
-                        .rev()
-                        .find(|(_, (x, y, w, h))| {
-                            egui::Rect::from_min_size(egui::pos2(*x, *y), Vec2::new(*w, *h))
-                                .contains(egui::pos2(lx, ly))
-                        })
-                        .map(|(i, r)| (*i, *r))
-                    {
-                        self.interaction.tb_sel = Some(i);
-                        self.tb_open_edit(i);
+                    let tbs = &self.wb.sheet(self.sheet_idx).textboxes;
+                    let hit = tb_rects.iter().rev().find_map(|&(i, r)| {
+                        tbs.get(i)
+                            .is_some_and(|tb| crate::shape_geometry::hit_test_shape_body(r, tb, pos))
+                            .then_some(i)
+                    });
+                    if let Some(i) = hit {
+                        self.tb_begin_inline_edit(i);
+                        chart_ui_consumed = true;
                     }
                 }
             }
@@ -919,7 +1486,7 @@ impl SheetApp {
 
         // 图表拖动 / 缩放（手柄优先，其次拖图表本体；松手写入可撤销历史）
         if !readonly {
-            if resp.drag_started() && !chart_ui_consumed {
+            if resp.drag_started() && !chart_ui_consumed && self.interaction.tb_drag.is_none() {
                 if let Some(pos) = ctx.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos())
                     && !matches!(view.top_object(self.wb.sheet(self.sheet_idx),pos), Some((false,_))) {
                     let sh = self.wb.sheet(self.sheet_idx);
@@ -1034,7 +1601,7 @@ impl SheetApp {
             }
 
             // 图片拖动 / 缩放（和图表同一套手柄判定；松手进撤销栈）
-            if resp.drag_started() && self.interaction.chart_drag.is_none() {
+            if resp.drag_started() && !chart_ui_consumed && self.interaction.chart_drag.is_none() && self.interaction.tb_drag.is_none() {
                 if let Some(pos) = ctx.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()) {
                     let pics = self.wb.sheet(self.sheet_idx).pictures.clone();
                     let mut started: Option<PicDrag> = None;
@@ -1126,21 +1693,54 @@ impl SheetApp {
                 ctx.set_cursor_icon(handle_cursor(d.mode));
             } else if let Some(d) = &self.interaction.pic_drag {
                 ctx.set_cursor_icon(handle_cursor(d.mode));
-            } else if self.interaction.tb_drag.is_some() {
-                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-            } else if resp.hovered() && !self.chrome.dialog_modal {
+            } else if let Some(d) = &self.interaction.tb_drag {
+                let icon = match d.mode {
+                    0 => egui::CursorIcon::Grabbing,
+                    1..=8 => crate::shape_geometry::cursor_for_handle(
+                        crate::shape_geometry::ShapeHandle::Resize(d.mode),
+                        d.orig_rot_deg,
+                    ),
+                    10 => egui::CursorIcon::Grabbing,
+                    11 | 12 => egui::CursorIcon::PointingHand,
+                    13 | 14 | 20 => egui::CursorIcon::Crosshair,
+                    _ => egui::CursorIcon::Grabbing,
+                };
+                ctx.set_cursor_icon(icon);
+            } else if resp.hovered() && !self.chrome.dialog_modal && !self.interaction.tb_insert {
                 if let Some(pos) = resp.hover_pos() {
                     let sh = self.wb.sheet(self.sheet_idx);
-                    if let Some(ci) = self.interaction.chart_sel
-                        && let Some(ch) = sh.charts.get(ci)
-                        && let Some(m) = chart_handle_at(view.chart_rect(ch), pos)
+                    let mut shape_cursor_set = false;
+                    if let Some(ti) = self.interaction.tb_sel
+                        && let Some((_, tr)) = tb_rects.iter().find(|(k, _)| *k == ti)
+                        && let Some(tb) = sh.textboxes.get(ti)
+                        && let Some(h) = crate::shape_geometry::hit_test_handles(*tr, tb, pos)
                     {
-                        ctx.set_cursor_icon(handle_cursor(m));
-                    } else if let Some(pi) = self.interaction.pic_sel
-                        && let Some(pic) = sh.pictures.get(pi)
-                        && let Some(m) = chart_handle_at(view.picture_rect(pic), pos)
-                    {
-                        ctx.set_cursor_icon(handle_cursor(m));
+                        ctx.set_cursor_icon(crate::shape_geometry::cursor_for_handle(h, tb.rot_deg));
+                        shape_cursor_set = true;
+                    }
+                    if !shape_cursor_set {
+                        let over_shape = tb_rects.iter().rev().any(|&(i, r)| {
+                            sh.textboxes
+                                .get(i)
+                                .is_some_and(|tb| crate::shape_geometry::hit_test_shape_body(r, tb, pos))
+                        });
+                        if over_shape {
+                            ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                            shape_cursor_set = true;
+                        }
+                    }
+                    if !shape_cursor_set {
+                        if let Some(ci) = self.interaction.chart_sel
+                            && let Some(ch) = sh.charts.get(ci)
+                            && let Some(m) = chart_handle_at(view.chart_rect(ch), pos)
+                        {
+                            ctx.set_cursor_icon(handle_cursor(m));
+                        } else if let Some(pi) = self.interaction.pic_sel
+                            && let Some(pic) = sh.pictures.get(pi)
+                            && let Some(m) = chart_handle_at(view.picture_rect(pic), pos)
+                        {
+                            ctx.set_cursor_icon(handle_cursor(m));
+                        }
                     }
                 }
             }

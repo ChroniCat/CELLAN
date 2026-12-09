@@ -3443,6 +3443,31 @@ impl Workbook {
         &mut self.sheets[i]
     }
 
+    /// 原子替换指定工作表的形状/文本框列表，并标记 `textboxes_dirty`，返回替换前的快照。
+    pub fn replace_sheet_textboxes(
+        &mut self,
+        idx: usize,
+        next: Vec<crate::textbox::TextBox>,
+    ) -> Option<Vec<crate::textbox::TextBox>> {
+        let sh = self.sheets.get_mut(idx)?;
+        if sh.textboxes == next {
+            return None;
+        }
+        let before = std::mem::replace(&mut sh.textboxes, next);
+        sh.textboxes_dirty = true;
+        Some(before)
+    }
+
+    /// 拖拽/滑块交互期间原地预览形状列表（标记 `textboxes_dirty`，松手时再统一入撤销栈）。
+    pub fn preview_sheet_textboxes(&mut self, idx: usize, next: Vec<crate::textbox::TextBox>) {
+        if let Some(sh) = self.sheets.get_mut(idx) {
+            if sh.textboxes != next {
+                sh.textboxes = next;
+                sh.textboxes_dirty = true;
+            }
+        }
+    }
+
     /// Number of worksheets in the workbook.
     #[inline]
     pub fn sheet_count(&self) -> usize {

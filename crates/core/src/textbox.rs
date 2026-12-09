@@ -26,67 +26,864 @@ pub fn sz_to_pt(sz: i64) -> f32 {
     sz as f32 / 100.0
 }
 
-/// 向量形状类别（对应 OOXML `<a:prstGeom prst="..."/>`）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum ShapeKind {
-    #[default]
-    TextBox,
-    Rect,
-    RoundedRect,
-    RightArrow,
-    Line,
-    Ellipse,
-    Diamond,
-    Callout,
+/// 形状库分类（对标 WPS 插入 → 形状 7 大分类）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ShapeCategory {
+    Lines,
+    Rectangles,
+    Basic,
+    BlockArrows,
+    Flowchart,
+    StarsAndBanners,
+    Callouts,
 }
 
-impl ShapeKind {
-    pub const ALL: [ShapeKind; 8] = [
-        ShapeKind::TextBox,
-        ShapeKind::Rect,
-        ShapeKind::RoundedRect,
-        ShapeKind::RightArrow,
-        ShapeKind::Line,
-        ShapeKind::Ellipse,
-        ShapeKind::Diamond,
-        ShapeKind::Callout,
+impl ShapeCategory {
+    pub const ALL: [ShapeCategory; 7] = [
+        ShapeCategory::Lines,
+        ShapeCategory::Rectangles,
+        ShapeCategory::Basic,
+        ShapeCategory::BlockArrows,
+        ShapeCategory::Flowchart,
+        ShapeCategory::StarsAndBanners,
+        ShapeCategory::Callouts,
     ];
 
-    pub fn prst_geom(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            ShapeKind::TextBox | ShapeKind::Rect => "rect",
-            ShapeKind::RoundedRect => "roundRect",
-            ShapeKind::RightArrow => "rightArrow",
-            ShapeKind::Line => "line",
-            ShapeKind::Ellipse => "ellipse",
-            ShapeKind::Diamond => "diamond",
-            ShapeKind::Callout => "wedgeRoundRectCallout",
+            Self::Lines => "线条",
+            Self::Rectangles => "矩形",
+            Self::Basic => "基本形状",
+            Self::BlockArrows => "箭头总汇",
+            Self::Flowchart => "流程图",
+            Self::StarsAndBanners => "星与旗帜",
+            Self::Callouts => "标注",
         }
     }
 
-    pub fn from_prst(prst: &str, is_tx_box: bool) -> Self {
-        match prst.trim() {
-            "roundRect" => ShapeKind::RoundedRect,
-            "rightArrow" | "leftArrow" | "upArrow" | "downArrow" => ShapeKind::RightArrow,
-            "line" | "straightConnector1" => ShapeKind::Line,
-            "ellipse" => ShapeKind::Ellipse,
-            "diamond" => ShapeKind::Diamond,
-            "wedgeRoundRectCallout" | "wedgeRectCallout" | "cloudCallout" => ShapeKind::Callout,
-            _ if is_tx_box => ShapeKind::TextBox,
-            _ => ShapeKind::Rect,
+    pub fn label_en(self) -> &'static str {
+        match self {
+            Self::Lines => "Lines",
+            Self::Rectangles => "Rectangles",
+            Self::Basic => "Basic Shapes",
+            Self::BlockArrows => "Block Arrows",
+            Self::Flowchart => "Flowchart",
+            Self::StarsAndBanners => "Stars & Banners",
+            Self::Callouts => "Callouts",
+        }
+    }
+}
+
+/// 轮廓虚线线型（对应 OOXML `<a:prstDash val="..."/>`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+pub enum ShapeLineDash {
+    #[default]
+    Solid,
+    Dash,
+    Dot,
+    DashDot,
+    LongDash,
+}
+
+impl ShapeLineDash {
+    pub const ALL: [ShapeLineDash; 5] = [
+        Self::Solid,
+        Self::Dash,
+        Self::Dot,
+        Self::DashDot,
+        Self::LongDash,
+    ];
+
+    pub fn ooxml_val(self) -> &'static str {
+        match self {
+            Self::Solid => "solid",
+            Self::Dash => "dash",
+            Self::Dot => "sysDot",
+            Self::DashDot => "dashDot",
+            Self::LongDash => "lgDash",
+        }
+    }
+
+    pub fn from_ooxml(val: &str) -> Self {
+        match val.trim() {
+            "dash" | "sysDash" => Self::Dash,
+            "dot" | "sysDot" => Self::Dot,
+            "dashDot" | "sysDashDot" | "sysDashDotDot" | "lgDashDot" | "lgDashDotDot" => {
+                Self::DashDot
+            }
+            "lgDash" => Self::LongDash,
+            _ => Self::Solid,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            ShapeKind::TextBox => "文本框",
-            ShapeKind::Rect => "矩形",
-            ShapeKind::RoundedRect => "圆角矩形",
-            ShapeKind::RightArrow => "右箭头",
-            ShapeKind::Line => "直线",
-            ShapeKind::Ellipse => "椭圆",
-            ShapeKind::Diamond => "菱形",
-            ShapeKind::Callout => "标注框",
+            Self::Solid => "实线",
+            Self::Dash => "短虚线",
+            Self::Dot => "点线",
+            Self::DashDot => "点划线",
+            Self::LongDash => "长虚线",
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            Self::Solid => "Solid",
+            Self::Dash => "Dash",
+            Self::Dot => "Dot",
+            Self::DashDot => "Dash Dot",
+            Self::LongDash => "Long Dash",
+        }
+    }
+}
+
+/// 线条端点箭头样式（对应 OOXML `<a:headEnd>` / `<a:tailEnd>`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+pub enum ShapeArrowEnd {
+    #[default]
+    None,
+    Triangle,
+    Stealth,
+    Open,
+    Oval,
+    Diamond,
+}
+
+impl ShapeArrowEnd {
+    pub const ALL: [ShapeArrowEnd; 6] = [
+        Self::None,
+        Self::Triangle,
+        Self::Stealth,
+        Self::Open,
+        Self::Oval,
+        Self::Diamond,
+    ];
+
+    pub fn ooxml_type(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Triangle => "triangle",
+            Self::Stealth => "stealth",
+            Self::Open => "arrow",
+            Self::Oval => "oval",
+            Self::Diamond => "diamond",
+        }
+    }
+
+    pub fn from_ooxml(val: &str) -> Self {
+        match val.trim() {
+            "triangle" => Self::Triangle,
+            "stealth" => Self::Stealth,
+            "arrow" => Self::Open,
+            "oval" => Self::Oval,
+            "diamond" => Self::Diamond,
+            _ => Self::None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "无箭头",
+            Self::Triangle => "三角箭头",
+            Self::Stealth => "燕尾箭头",
+            Self::Open => "开放箭头",
+            Self::Oval => "圆点端点",
+            Self::Diamond => "菱形端点",
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Triangle => "Triangle",
+            Self::Stealth => "Stealth",
+            Self::Open => "Open Arrow",
+            Self::Oval => "Oval",
+            Self::Diamond => "Diamond",
+        }
+    }
+}
+
+/// 向量形状类别（对应 OOXML `<a:prstGeom prst="..."/>`，完整覆盖 WPS 7 大类 52 种形状）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+pub enum ShapeKind {
+    // 线条 (6)
+    Line,
+    ArrowLine,
+    DoubleArrowLine,
+    ElbowConnector,
+    ElbowArrowConnector,
+    CurvedConnector,
+    // 矩形 (6)
+    #[default]
+    TextBox,
+    Rect,
+    RoundedRect,
+    SnipSingleCornerRect,
+    SnipSameSideRect,
+    RoundSingleCornerRect,
+    // 基本形状 (16)
+    Ellipse,
+    Triangle,
+    RightTriangle,
+    Parallelogram,
+    Trapezoid,
+    Diamond,
+    Pentagon,
+    Hexagon,
+    Octagon,
+    Plus,
+    Donut,
+    Heart,
+    LightningBolt,
+    Cloud,
+    LeftBrace,
+    RightBrace,
+    // 箭头总汇 (9)
+    RightArrow,
+    LeftArrow,
+    UpArrow,
+    DownArrow,
+    LeftRightArrow,
+    UpDownArrow,
+    QuadArrow,
+    Chevron,
+    PentagonArrow,
+    // 流程图 (6)
+    FlowProcess,
+    FlowDecision,
+    FlowData,
+    FlowTerminator,
+    FlowDocument,
+    FlowDatabase,
+    // 星与旗帜 (5)
+    Star4,
+    Star5,
+    Star6,
+    Star8,
+    RibbonBanner,
+    // 标注 (4)
+    Callout,
+    RectCallout,
+    OvalCallout,
+    CloudCallout,
+}
+
+impl ShapeKind {
+    pub const ALL: [ShapeKind; 52] = [
+        // 线条
+        Self::Line,
+        Self::ArrowLine,
+        Self::DoubleArrowLine,
+        Self::ElbowConnector,
+        Self::ElbowArrowConnector,
+        Self::CurvedConnector,
+        // 矩形
+        Self::TextBox,
+        Self::Rect,
+        Self::RoundedRect,
+        Self::SnipSingleCornerRect,
+        Self::SnipSameSideRect,
+        Self::RoundSingleCornerRect,
+        // 基本形状
+        Self::Ellipse,
+        Self::Triangle,
+        Self::RightTriangle,
+        Self::Parallelogram,
+        Self::Trapezoid,
+        Self::Diamond,
+        Self::Pentagon,
+        Self::Hexagon,
+        Self::Octagon,
+        Self::Plus,
+        Self::Donut,
+        Self::Heart,
+        Self::LightningBolt,
+        Self::Cloud,
+        Self::LeftBrace,
+        Self::RightBrace,
+        // 箭头总汇
+        Self::RightArrow,
+        Self::LeftArrow,
+        Self::UpArrow,
+        Self::DownArrow,
+        Self::LeftRightArrow,
+        Self::UpDownArrow,
+        Self::QuadArrow,
+        Self::Chevron,
+        Self::PentagonArrow,
+        // 流程图
+        Self::FlowProcess,
+        Self::FlowDecision,
+        Self::FlowData,
+        Self::FlowTerminator,
+        Self::FlowDocument,
+        Self::FlowDatabase,
+        // 星与旗帜
+        Self::Star4,
+        Self::Star5,
+        Self::Star6,
+        Self::Star8,
+        Self::RibbonBanner,
+        // 标注
+        Self::Callout,
+        Self::RectCallout,
+        Self::OvalCallout,
+        Self::CloudCallout,
+    ];
+
+    pub const DEFAULT_RECENT: [ShapeKind; 12] = [
+        Self::TextBox,
+        Self::Line,
+        Self::ArrowLine,
+        Self::Rect,
+        Self::RoundedRect,
+        Self::Ellipse,
+        Self::Triangle,
+        Self::Diamond,
+        Self::RightArrow,
+        Self::Star5,
+        Self::Callout,
+        Self::ElbowArrowConnector,
+    ];
+
+    pub const LINES: [ShapeKind; 6] = [
+        Self::Line,
+        Self::ArrowLine,
+        Self::DoubleArrowLine,
+        Self::ElbowConnector,
+        Self::ElbowArrowConnector,
+        Self::CurvedConnector,
+    ];
+
+    pub const RECTANGLES: [ShapeKind; 6] = [
+        Self::TextBox,
+        Self::Rect,
+        Self::RoundedRect,
+        Self::SnipSingleCornerRect,
+        Self::SnipSameSideRect,
+        Self::RoundSingleCornerRect,
+    ];
+
+    pub const BASIC: [ShapeKind; 16] = [
+        Self::Ellipse,
+        Self::Triangle,
+        Self::RightTriangle,
+        Self::Parallelogram,
+        Self::Trapezoid,
+        Self::Diamond,
+        Self::Pentagon,
+        Self::Hexagon,
+        Self::Octagon,
+        Self::Plus,
+        Self::Donut,
+        Self::Heart,
+        Self::LightningBolt,
+        Self::Cloud,
+        Self::LeftBrace,
+        Self::RightBrace,
+    ];
+
+    pub const BLOCK_ARROWS: [ShapeKind; 9] = [
+        Self::RightArrow,
+        Self::LeftArrow,
+        Self::UpArrow,
+        Self::DownArrow,
+        Self::LeftRightArrow,
+        Self::UpDownArrow,
+        Self::QuadArrow,
+        Self::Chevron,
+        Self::PentagonArrow,
+    ];
+
+    pub const FLOWCHART: [ShapeKind; 6] = [
+        Self::FlowProcess,
+        Self::FlowDecision,
+        Self::FlowData,
+        Self::FlowTerminator,
+        Self::FlowDocument,
+        Self::FlowDatabase,
+    ];
+
+    pub const STARS_AND_BANNERS: [ShapeKind; 5] = [
+        Self::Star4,
+        Self::Star5,
+        Self::Star6,
+        Self::Star8,
+        Self::RibbonBanner,
+    ];
+
+    pub const CALLOUTS: [ShapeKind; 4] = [
+        Self::Callout,
+        Self::RectCallout,
+        Self::OvalCallout,
+        Self::CloudCallout,
+    ];
+
+    pub fn by_category(cat: ShapeCategory) -> &'static [ShapeKind] {
+        match cat {
+            ShapeCategory::Lines => &Self::LINES,
+            ShapeCategory::Rectangles => &Self::RECTANGLES,
+            ShapeCategory::Basic => &Self::BASIC,
+            ShapeCategory::BlockArrows => &Self::BLOCK_ARROWS,
+            ShapeCategory::Flowchart => &Self::FLOWCHART,
+            ShapeCategory::StarsAndBanners => &Self::STARS_AND_BANNERS,
+            ShapeCategory::Callouts => &Self::CALLOUTS,
+        }
+    }
+
+    pub fn category(self) -> ShapeCategory {
+        match self {
+            Self::Line
+            | Self::ArrowLine
+            | Self::DoubleArrowLine
+            | Self::ElbowConnector
+            | Self::ElbowArrowConnector
+            | Self::CurvedConnector => ShapeCategory::Lines,
+            Self::TextBox
+            | Self::Rect
+            | Self::RoundedRect
+            | Self::SnipSingleCornerRect
+            | Self::SnipSameSideRect
+            | Self::RoundSingleCornerRect => ShapeCategory::Rectangles,
+            Self::Ellipse
+            | Self::Triangle
+            | Self::RightTriangle
+            | Self::Parallelogram
+            | Self::Trapezoid
+            | Self::Diamond
+            | Self::Pentagon
+            | Self::Hexagon
+            | Self::Octagon
+            | Self::Plus
+            | Self::Donut
+            | Self::Heart
+            | Self::LightningBolt
+            | Self::Cloud
+            | Self::LeftBrace
+            | Self::RightBrace => ShapeCategory::Basic,
+            Self::RightArrow
+            | Self::LeftArrow
+            | Self::UpArrow
+            | Self::DownArrow
+            | Self::LeftRightArrow
+            | Self::UpDownArrow
+            | Self::QuadArrow
+            | Self::Chevron
+            | Self::PentagonArrow => ShapeCategory::BlockArrows,
+            Self::FlowProcess
+            | Self::FlowDecision
+            | Self::FlowData
+            | Self::FlowTerminator
+            | Self::FlowDocument
+            | Self::FlowDatabase => ShapeCategory::Flowchart,
+            Self::Star4 | Self::Star5 | Self::Star6 | Self::Star8 | Self::RibbonBanner => {
+                ShapeCategory::StarsAndBanners
+            }
+            Self::Callout | Self::RectCallout | Self::OvalCallout | Self::CloudCallout => {
+                ShapeCategory::Callouts
+            }
+        }
+    }
+
+    /// 是否为线条/连接符类型（使用起止双端点手柄、不强制最小填充盒宽高、默认无填充）。
+    pub fn is_line_like(self) -> bool {
+        matches!(
+            self,
+            Self::Line
+                | Self::ArrowLine
+                | Self::DoubleArrowLine
+                | Self::ElbowConnector
+                | Self::ElbowArrowConnector
+                | Self::CurvedConnector
+        )
+    }
+
+    /// 是否为开放轮廓形状（仅描边无封闭填充，例如线条与大括号）。
+    pub fn is_open_stroke(self) -> bool {
+        self.is_line_like() || matches!(self, Self::LeftBrace | Self::RightBrace)
+    }
+
+    /// 默认端点箭头 `(head_arrow, tail_arrow)`。
+    pub fn default_arrows(self) -> (ShapeArrowEnd, ShapeArrowEnd) {
+        match self {
+            Self::ArrowLine | Self::ElbowArrowConnector => {
+                (ShapeArrowEnd::None, ShapeArrowEnd::Triangle)
+            }
+            Self::DoubleArrowLine => (ShapeArrowEnd::Triangle, ShapeArrowEnd::Triangle),
+            _ => (ShapeArrowEnd::None, ShapeArrowEnd::None),
+        }
+    }
+
+    /// 单击画布插入时的舒适默认尺寸 `(width_px, height_px)`。
+    pub fn default_size_px(self) -> (f32, f32) {
+        match self {
+            Self::TextBox => (180.0, 64.0),
+            Self::Line | Self::ArrowLine | Self::DoubleArrowLine => (160.0, 0.0),
+            Self::ElbowConnector | Self::ElbowArrowConnector | Self::CurvedConnector => {
+                (160.0, 64.0)
+            }
+            Self::LeftBrace | Self::RightBrace => (32.0, 110.0),
+            Self::Ellipse
+            | Self::Triangle
+            | Self::RightTriangle
+            | Self::Diamond
+            | Self::Pentagon
+            | Self::Hexagon
+            | Self::Octagon
+            | Self::Plus
+            | Self::Donut
+            | Self::Heart
+            | Self::LightningBolt
+            | Self::QuadArrow
+            | Self::Star4
+            | Self::Star5
+            | Self::Star6
+            | Self::Star8
+            | Self::FlowDecision => (108.0, 108.0),
+            Self::UpArrow | Self::DownArrow | Self::UpDownArrow => (68.0, 128.0),
+            Self::FlowDatabase => (108.0, 92.0),
+            Self::Callout | Self::RectCallout | Self::OvalCallout | Self::CloudCallout => {
+                (168.0, 88.0)
+            }
+            _ => (160.0, 72.0),
+        }
+    }
+
+    /// 默认形状变形控制参数 `(adj1, adj2)`（归一化比例）。
+    pub fn default_adjs(self) -> (Option<f32>, Option<f32>) {
+        match self {
+            Self::RoundedRect | Self::RoundSingleCornerRect => (Some(0.18), None),
+            Self::SnipSingleCornerRect | Self::SnipSameSideRect => (Some(0.20), None),
+            Self::Triangle => (Some(0.50), None),
+            Self::Parallelogram | Self::FlowData => (Some(0.22), None),
+            Self::Trapezoid => (Some(0.20), None),
+            Self::Hexagon => (Some(0.22), None),
+            Self::Octagon => (Some(0.29), None),
+            Self::Plus => (Some(0.32), None),
+            Self::Donut => (Some(0.28), None),
+            Self::RightArrow
+            | Self::LeftArrow
+            | Self::UpArrow
+            | Self::DownArrow
+            | Self::LeftRightArrow
+            | Self::UpDownArrow => (Some(0.50), Some(0.36)),
+            Self::Chevron | Self::PentagonArrow => (Some(0.25), None),
+            Self::Star4 => (Some(0.34), None),
+            Self::Star5 => (Some(0.382), None),
+            Self::Star6 => (Some(0.52), None),
+            Self::Star8 => (Some(0.58), None),
+            Self::ElbowConnector | Self::ElbowArrowConnector | Self::CurvedConnector => {
+                (Some(0.50), None)
+            }
+            Self::Callout | Self::RectCallout | Self::OvalCallout | Self::CloudCallout => {
+                (Some(-0.34), Some(0.76))
+            }
+            _ => (None, None),
+        }
+    }
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Line => "Line",
+            Self::ArrowLine => "ArrowLine",
+            Self::DoubleArrowLine => "DoubleArrowLine",
+            Self::ElbowConnector => "ElbowConnector",
+            Self::ElbowArrowConnector => "ElbowArrowConnector",
+            Self::CurvedConnector => "CurvedConnector",
+            Self::TextBox => "TextBox",
+            Self::Rect => "Rect",
+            Self::RoundedRect => "RoundedRect",
+            Self::SnipSingleCornerRect => "SnipSingleCornerRect",
+            Self::SnipSameSideRect => "SnipSameSideRect",
+            Self::RoundSingleCornerRect => "RoundSingleCornerRect",
+            Self::Ellipse => "Ellipse",
+            Self::Triangle => "Triangle",
+            Self::RightTriangle => "RightTriangle",
+            Self::Parallelogram => "Parallelogram",
+            Self::Trapezoid => "Trapezoid",
+            Self::Diamond => "Diamond",
+            Self::Pentagon => "Pentagon",
+            Self::Hexagon => "Hexagon",
+            Self::Octagon => "Octagon",
+            Self::Plus => "Plus",
+            Self::Donut => "Donut",
+            Self::Heart => "Heart",
+            Self::LightningBolt => "LightningBolt",
+            Self::Cloud => "Cloud",
+            Self::LeftBrace => "LeftBrace",
+            Self::RightBrace => "RightBrace",
+            Self::RightArrow => "RightArrow",
+            Self::LeftArrow => "LeftArrow",
+            Self::UpArrow => "UpArrow",
+            Self::DownArrow => "DownArrow",
+            Self::LeftRightArrow => "LeftRightArrow",
+            Self::UpDownArrow => "UpDownArrow",
+            Self::QuadArrow => "QuadArrow",
+            Self::Chevron => "Chevron",
+            Self::PentagonArrow => "PentagonArrow",
+            Self::FlowProcess => "FlowProcess",
+            Self::FlowDecision => "FlowDecision",
+            Self::FlowData => "FlowData",
+            Self::FlowTerminator => "FlowTerminator",
+            Self::FlowDocument => "FlowDocument",
+            Self::FlowDatabase => "FlowDatabase",
+            Self::Star4 => "Star4",
+            Self::Star5 => "Star5",
+            Self::Star6 => "Star6",
+            Self::Star8 => "Star8",
+            Self::RibbonBanner => "RibbonBanner",
+            Self::Callout => "Callout",
+            Self::RectCallout => "RectCallout",
+            Self::OvalCallout => "OvalCallout",
+            Self::CloudCallout => "CloudCallout",
+        }
+    }
+
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|k| k.tag() == tag.trim())
+    }
+
+    pub fn prst_geom(self) -> &'static str {
+        match self {
+            Self::Line | Self::ArrowLine | Self::DoubleArrowLine => "line",
+            Self::ElbowConnector | Self::ElbowArrowConnector => "bentConnector3",
+            Self::CurvedConnector => "curvedConnector3",
+            Self::TextBox | Self::Rect => "rect",
+            Self::RoundedRect => "roundRect",
+            Self::SnipSingleCornerRect => "snip1Rect",
+            Self::SnipSameSideRect => "snip2SameRect",
+            Self::RoundSingleCornerRect => "round1Rect",
+            Self::Ellipse => "ellipse",
+            Self::Triangle => "triangle",
+            Self::RightTriangle => "rtTriangle",
+            Self::Parallelogram => "parallelogram",
+            Self::Trapezoid => "trapezoid",
+            Self::Diamond => "diamond",
+            Self::Pentagon => "pentagon",
+            Self::Hexagon => "hexagon",
+            Self::Octagon => "octagon",
+            Self::Plus => "plus",
+            Self::Donut => "donut",
+            Self::Heart => "heart",
+            Self::LightningBolt => "lightningBolt",
+            Self::Cloud => "cloud",
+            Self::LeftBrace => "leftBrace",
+            Self::RightBrace => "rightBrace",
+            Self::RightArrow => "rightArrow",
+            Self::LeftArrow => "leftArrow",
+            Self::UpArrow => "upArrow",
+            Self::DownArrow => "downArrow",
+            Self::LeftRightArrow => "leftRightArrow",
+            Self::UpDownArrow => "upDownArrow",
+            Self::QuadArrow => "quadArrow",
+            Self::Chevron => "chevron",
+            Self::PentagonArrow => "homePlate",
+            Self::FlowProcess => "flowChartProcess",
+            Self::FlowDecision => "flowChartDecision",
+            Self::FlowData => "flowChartInputOutput",
+            Self::FlowTerminator => "flowChartTerminator",
+            Self::FlowDocument => "flowChartDocument",
+            Self::FlowDatabase => "flowChartMagneticDisk",
+            Self::Star4 => "star4",
+            Self::Star5 => "star5",
+            Self::Star6 => "star6",
+            Self::Star8 => "star8",
+            Self::RibbonBanner => "ribbon2",
+            Self::Callout => "wedgeRoundRectCallout",
+            Self::RectCallout => "wedgeRectCallout",
+            Self::OvalCallout => "wedgeEllipseCallout",
+            Self::CloudCallout => "cloudCallout",
+        }
+    }
+
+    pub fn from_prst(prst: &str, is_tx_box: bool) -> Self {
+        Self::from_prst_with_arrows(prst, is_tx_box, ShapeArrowEnd::None, ShapeArrowEnd::None)
+    }
+
+    pub fn from_prst_with_arrows(
+        prst: &str,
+        is_tx_box: bool,
+        head_arrow: ShapeArrowEnd,
+        tail_arrow: ShapeArrowEnd,
+    ) -> Self {
+        match prst.trim() {
+            "line" | "straightConnector1" => match (head_arrow, tail_arrow) {
+                (ShapeArrowEnd::None, ShapeArrowEnd::None) => Self::Line,
+                (ShapeArrowEnd::None, _) => Self::ArrowLine,
+                (_, ShapeArrowEnd::None) => Self::ArrowLine,
+                _ => Self::DoubleArrowLine,
+            },
+            "bentConnector2" | "bentConnector3" | "bentConnector4" | "bentConnector5" => {
+                if head_arrow != ShapeArrowEnd::None || tail_arrow != ShapeArrowEnd::None {
+                    Self::ElbowArrowConnector
+                } else {
+                    Self::ElbowConnector
+                }
+            }
+            "curvedConnector2" | "curvedConnector3" | "curvedConnector4" | "curvedConnector5" => {
+                Self::CurvedConnector
+            }
+            "roundRect" | "round2SameRect" | "round2DiagRect" => Self::RoundedRect,
+            "snip1Rect" => Self::SnipSingleCornerRect,
+            "snip2SameRect" | "snip2DiagRect" | "snipRoundRect" => Self::SnipSameSideRect,
+            "round1Rect" => Self::RoundSingleCornerRect,
+            "ellipse" => Self::Ellipse,
+            "triangle" => Self::Triangle,
+            "rtTriangle" => Self::RightTriangle,
+            "parallelogram" => Self::Parallelogram,
+            "trapezoid" => Self::Trapezoid,
+            "diamond" => Self::Diamond,
+            "pentagon" => Self::Pentagon,
+            "hexagon" => Self::Hexagon,
+            "octagon" => Self::Octagon,
+            "plus" | "mathPlus" => Self::Plus,
+            "donut" => Self::Donut,
+            "heart" => Self::Heart,
+            "lightningBolt" => Self::LightningBolt,
+            "cloud" => Self::Cloud,
+            "leftBrace" | "leftBracket" => Self::LeftBrace,
+            "rightBrace" | "rightBracket" => Self::RightBrace,
+            "rightArrow" => Self::RightArrow,
+            "leftArrow" => Self::LeftArrow,
+            "upArrow" => Self::UpArrow,
+            "downArrow" => Self::DownArrow,
+            "leftRightArrow" => Self::LeftRightArrow,
+            "upDownArrow" => Self::UpDownArrow,
+            "quadArrow" => Self::QuadArrow,
+            "chevron" => Self::Chevron,
+            "homePlate" => Self::PentagonArrow,
+            "flowChartProcess" => Self::FlowProcess,
+            "flowChartDecision" => Self::FlowDecision,
+            "flowChartInputOutput" => Self::FlowData,
+            "flowChartTerminator" => Self::FlowTerminator,
+            "flowChartDocument" => Self::FlowDocument,
+            "flowChartMagneticDisk" | "can" => Self::FlowDatabase,
+            "star4" => Self::Star4,
+            "star5" => Self::Star5,
+            "star6" => Self::Star6,
+            "star8" | "star10" | "star12" | "star16" | "star24" | "star32" => Self::Star8,
+            "ribbon" | "ribbon2" | "ellipseRibbon" | "ellipseRibbon2" => Self::RibbonBanner,
+            "wedgeRoundRectCallout" => Self::Callout,
+            "wedgeRectCallout" | "callout1" | "callout2" | "callout3" => Self::RectCallout,
+            "wedgeEllipseCallout" => Self::OvalCallout,
+            "cloudCallout" => Self::CloudCallout,
+            _ if is_tx_box => Self::TextBox,
+            _ => Self::Rect,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Line => "直线",
+            Self::ArrowLine => "箭头直线",
+            Self::DoubleArrowLine => "双箭头直线",
+            Self::ElbowConnector => "肘形连接符",
+            Self::ElbowArrowConnector => "肘形箭头连接符",
+            Self::CurvedConnector => "曲线连接符",
+            Self::TextBox => "文本框",
+            Self::Rect => "矩形",
+            Self::RoundedRect => "圆角矩形",
+            Self::SnipSingleCornerRect => "剪去单角的矩形",
+            Self::SnipSameSideRect => "剪去同侧角的矩形",
+            Self::RoundSingleCornerRect => "单圆角矩形",
+            Self::Ellipse => "椭圆",
+            Self::Triangle => "等腰三角形",
+            Self::RightTriangle => "直角三角形",
+            Self::Parallelogram => "平行四边形",
+            Self::Trapezoid => "梯形",
+            Self::Diamond => "菱形",
+            Self::Pentagon => "正五边形",
+            Self::Hexagon => "六边形",
+            Self::Octagon => "八边形",
+            Self::Plus => "十字形",
+            Self::Donut => "同心圆",
+            Self::Heart => "心形",
+            Self::LightningBolt => "闪电形",
+            Self::Cloud => "云形",
+            Self::LeftBrace => "左大括号",
+            Self::RightBrace => "右大括号",
+            Self::RightArrow => "右箭头",
+            Self::LeftArrow => "左箭头",
+            Self::UpArrow => "上箭头",
+            Self::DownArrow => "下箭头",
+            Self::LeftRightArrow => "左右箭头",
+            Self::UpDownArrow => "上下箭头",
+            Self::QuadArrow => "十字箭头",
+            Self::Chevron => "燕尾形箭头",
+            Self::PentagonArrow => "五边形箭头",
+            Self::FlowProcess => "流程图：过程",
+            Self::FlowDecision => "流程图：判断",
+            Self::FlowData => "流程图：数据",
+            Self::FlowTerminator => "流程图：终止",
+            Self::FlowDocument => "流程图：文档",
+            Self::FlowDatabase => "流程图：数据库",
+            Self::Star4 => "四角星",
+            Self::Star5 => "五角星",
+            Self::Star6 => "六角星",
+            Self::Star8 => "八角星",
+            Self::RibbonBanner => "丝带横幅",
+            Self::Callout => "圆角矩形标注",
+            Self::RectCallout => "矩形标注",
+            Self::OvalCallout => "椭圆形标注",
+            Self::CloudCallout => "云形标注",
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            Self::Line => "Line",
+            Self::ArrowLine => "Line Arrow",
+            Self::DoubleArrowLine => "Double Arrow Line",
+            Self::ElbowConnector => "Elbow Connector",
+            Self::ElbowArrowConnector => "Elbow Arrow Connector",
+            Self::CurvedConnector => "Curved Connector",
+            Self::TextBox => "Text Box",
+            Self::Rect => "Rectangle",
+            Self::RoundedRect => "Rounded Rectangle",
+            Self::SnipSingleCornerRect => "Snip Single Corner Rect",
+            Self::SnipSameSideRect => "Snip Same Side Corner Rect",
+            Self::RoundSingleCornerRect => "Round Single Corner Rect",
+            Self::Ellipse => "Oval",
+            Self::Triangle => "Isosceles Triangle",
+            Self::RightTriangle => "Right Triangle",
+            Self::Parallelogram => "Parallelogram",
+            Self::Trapezoid => "Trapezoid",
+            Self::Diamond => "Diamond",
+            Self::Pentagon => "Regular Pentagon",
+            Self::Hexagon => "Hexagon",
+            Self::Octagon => "Octagon",
+            Self::Plus => "Cross",
+            Self::Donut => "Donut",
+            Self::Heart => "Heart",
+            Self::LightningBolt => "Lightning Bolt",
+            Self::Cloud => "Cloud",
+            Self::LeftBrace => "Left Brace",
+            Self::RightBrace => "Right Brace",
+            Self::RightArrow => "Right Arrow",
+            Self::LeftArrow => "Left Arrow",
+            Self::UpArrow => "Up Arrow",
+            Self::DownArrow => "Down Arrow",
+            Self::LeftRightArrow => "Left-Right Arrow",
+            Self::UpDownArrow => "Up-Down Arrow",
+            Self::QuadArrow => "Quad Arrow",
+            Self::Chevron => "Chevron",
+            Self::PentagonArrow => "Pentagon Arrow",
+            Self::FlowProcess => "Flowchart: Process",
+            Self::FlowDecision => "Flowchart: Decision",
+            Self::FlowData => "Flowchart: Data",
+            Self::FlowTerminator => "Flowchart: Terminator",
+            Self::FlowDocument => "Flowchart: Document",
+            Self::FlowDatabase => "Flowchart: Database",
+            Self::Star4 => "4-Point Star",
+            Self::Star5 => "5-Point Star",
+            Self::Star6 => "6-Point Star",
+            Self::Star8 => "8-Point Star",
+            Self::RibbonBanner => "Ribbon Banner",
+            Self::Callout => "Rounded Rect Callout",
+            Self::RectCallout => "Rectangular Callout",
+            Self::OvalCallout => "Oval Callout",
+            Self::CloudCallout => "Cloud Callout",
         }
     }
 }
@@ -97,7 +894,7 @@ pub struct TextBox {
     pub id: u32,
     /// 显示名（`文本框 1`）
     pub name: String,
-    /// 形状类型（默认 `ShapeKind::TextBox`；支持圆角矩形/箭头/直线/椭圆/菱形/标注框等矢量几何）
+    /// 形状类型（默认 `ShapeKind::TextBox`；完整支持 WPS 52 种矢量形状）
     pub kind: ShapeKind,
     /// 左上锚点：(列, 列内偏移 EMU, 行, 行内偏移 EMU)
     pub from: (u32, i64, u32, i64),
@@ -108,15 +905,42 @@ pub struct TextBox {
     pub size: f32,
     pub bold: bool,
     pub italic: bool,
+    pub underline: bool,
     pub color: [u8; 3],
     /// 填充色；None = 无填充（透明）
     pub fill: Option<[u8; 3]>,
+    /// 填充不透明度（0..=255，默认 255 完全不透明）
+    pub fill_alpha: u8,
     /// 边框色；None = 无边框
     pub line: Option<[u8; 3]>,
+    /// 边框粗细（磅，默认 1.0 pt）
+    pub line_width_pt: f32,
+    /// 边框虚线线型
+    pub line_dash: ShapeLineDash,
+    /// 始端箭头样式（线条/连接符有效）
+    pub head_arrow: ShapeArrowEnd,
+    /// 末端箭头样式（线条/连接符有效）
+    pub tail_arrow: ShapeArrowEnd,
+    /// 旋转角度（度，`0.0..360.0`，顺时针）
+    pub rot_deg: f32,
+    /// 水平翻转（OOXML `xfrm/@flipH`）
+    pub flip_h: bool,
+    /// 垂直翻转（OOXML `xfrm/@flipV`）
+    pub flip_v: bool,
+    /// 黄色变形控制点参数 1（归一化比例，如圆角半径、箭头杆厚、标注尖端 X）
+    pub adj1: Option<f32>,
+    /// 黄色变形控制点参数 2（如箭头头长、标注尖端 Y）
+    pub adj2: Option<f32>,
     /// 0 左 / 1 中 / 2 右
     pub align: u8,
+    /// 垂直对齐：0 顶 / 1 居中 / 2 底
+    pub v_align: u8,
     /// 自动换行（bodyPr wrap="square"）
     pub wrap: bool,
+    /// 外阴影效果
+    pub shadow: bool,
+    /// 锁定纵横比（尺寸面板与拖拽缩放辅助）
+    pub lock_aspect: bool,
 }
 
 impl Default for TextBox {
@@ -131,36 +955,72 @@ impl Default for TextBox {
             size: 11.0,
             bold: false,
             italic: false,
+            underline: false,
             color: [0, 0, 0],
             fill: None,
+            fill_alpha: 255,
             line: Some([0x7F, 0x7F, 0x7F]),
+            line_width_pt: 1.0,
+            line_dash: ShapeLineDash::Solid,
+            head_arrow: ShapeArrowEnd::None,
+            tail_arrow: ShapeArrowEnd::None,
+            rot_deg: 0.0,
+            flip_h: false,
+            flip_v: false,
+            adj1: None,
+            adj2: None,
             align: 0,
+            v_align: 0,
             wrap: true,
+            shadow: false,
+            lock_aspect: false,
         }
     }
 }
 
 impl TextBox {
-    /// 屏幕像素矩形 (x, y, w, h)
+    /// 屏幕像素矩形 (x, y, w, h)；线条类允许退化到水平/垂直零宽或零高
     pub fn rect_px(&self, cols: &Axis, rows: &Axis) -> (f32, f32, f32, f32) {
-        let x = cols.pos(self.from.0) + emu_to_px(self.from.1);
-        let y = rows.pos(self.from.2) + emu_to_px(self.from.3);
+        let x1 = cols.pos(self.from.0) + emu_to_px(self.from.1);
+        let y1 = rows.pos(self.from.2) + emu_to_px(self.from.3);
         let x2 = cols.pos(self.to.0) + emu_to_px(self.to.1);
         let y2 = rows.pos(self.to.2) + emu_to_px(self.to.3);
-        (x, y, (x2 - x).max(8.0), (y2 - y).max(8.0))
+        if self.kind.is_line_like() {
+            (x1.min(x2), y1.min(y2), (x2 - x1).abs(), (y2 - y1).abs())
+        } else {
+            (x1, y1, (x2 - x1).max(8.0), (y2 - y1).max(8.0))
+        }
     }
 
-    /// 用像素矩形反推锚点（拖拽/缩放后调用）。宽高小于 16×12 时夹住。
+    /// 用像素矩形反推锚点（拖拽/缩放后调用）。非线条形状夹紧至最小 16×12，线条允许水平/垂直精准贴齐。
     pub fn set_rect_px(&mut self, cols: &Axis, rows: &Axis, x: f32, y: f32, w: f32, h: f32) {
         let (x, y) = (x.max(0.0), y.max(0.0));
-        let (w, h) = (w.max(16.0), h.max(12.0));
+        let (w, h) = if self.kind.is_line_like() {
+            (w.max(0.0), h.max(0.0))
+        } else {
+            (w.max(16.0), h.max(12.0))
+        };
         self.from = anchor_of(cols, rows, x, y);
         self.to = anchor_of(cols, rows, x + w, y + h);
         // 自相交的锚点在 Excel 里会显示错位，夹一下
-        if (self.to.0, self.to.2) < (self.from.0, self.from.2) {
+        if self.to.0 < self.from.0 || (self.to.0 == self.from.0 && self.to.1 < self.from.1) {
             self.to.0 = self.from.0;
-            self.to.2 = self.from.2;
+            self.to.1 = self.from.1;
         }
+        if self.to.2 < self.from.2 || (self.to.2 == self.from.2 && self.to.3 < self.from.3) {
+            self.to.2 = self.from.2;
+            self.to.3 = self.from.3;
+        }
+    }
+
+    /// 当前形状的生效变形参数 1（优先取显式值，否则回退形状默认值）。
+    pub fn eff_adj1(&self) -> Option<f32> {
+        self.adj1.or_else(|| self.kind.default_adjs().0)
+    }
+
+    /// 当前形状的生效变形参数 2。
+    pub fn eff_adj2(&self) -> Option<f32> {
+        self.adj2.or_else(|| self.kind.default_adjs().1)
     }
 }
 
@@ -350,7 +1210,7 @@ pub fn parse_drawing_with_theme(xml: &str, palette: &[[u8; 3]]) -> Vec<TextBox> 
         };
         // 文字：拼接所有 a:t（段落之间换行）
         tb.text = extract_paragraphs_text(chunk);
-        // 字号/粗斜体：取第一个 run 的属性（回退 endParaRPr / defRPr）
+        // 字号/粗斜体/下划线：取第一个 run 的属性（回退 endParaRPr / defRPr）
         if let Some(rpr) = find_tag(chunk, "a:rPr")
             .or_else(|| find_tag(chunk, "a:endParaRPr"))
             .or_else(|| find_tag(chunk, "a:defRPr"))
@@ -360,25 +1220,104 @@ pub fn parse_drawing_with_theme(xml: &str, palette: &[[u8; 3]]) -> Vec<TextBox> 
             }
             tb.bold = matches!(attr(&rpr, "b").as_deref(), Some("1") | Some("true"));
             tb.italic = matches!(attr(&rpr, "i").as_deref(), Some("1") | Some("true"));
+            tb.underline = attr(&rpr, "u")
+                .is_some_and(|u| !u.is_empty() && !u.eq_ignore_ascii_case("none"));
         }
-        // 形状预设几何：prstGeom + cNvSpPr txBox
+        let sp_pr_block = find_block(chunk, "xdr:spPr").or_else(|| find_block(chunk, "spPr"));
+        // 旋转与翻转：<a:xfrm rot="..." flipH="1" flipV="1">
+        if let Some(xfrm) = sp_pr_block
+            .as_deref()
+            .and_then(|sp| find_tag(sp, "a:xfrm").or_else(|| find_tag(sp, "xfrm")))
+        {
+            if let Some(rot) = attr(&xfrm, "rot").and_then(|v| v.trim().parse::<f64>().ok()) {
+                tb.rot_deg = ((rot / 60000.0).rem_euclid(360.0)) as f32;
+            }
+            tb.flip_h = matches!(attr(&xfrm, "flipH").as_deref(), Some("1") | Some("true"));
+            tb.flip_v = matches!(attr(&xfrm, "flipV").as_deref(), Some("1") | Some("true"));
+        }
+        // 线宽 / 虚线 / 始末端箭头
+        if let Some(ln_tag) = sp_pr_block
+            .as_deref()
+            .and_then(|sp| find_tag(sp, "a:ln").or_else(|| find_tag(sp, "ln")))
+        {
+            if let Some(w) = attr(&ln_tag, "w").and_then(|v| v.trim().parse::<f64>().ok()) {
+                tb.line_width_pt = ((w / 12700.0) as f32).clamp(0.25, 24.0);
+            }
+        }
+        if let Some(ln_block) = sp_pr_block
+            .as_deref()
+            .and_then(|sp| find_block(sp, "a:ln").or_else(|| find_block(sp, "ln")))
+        {
+            if let Some(dash) = find_tag(&ln_block, "a:prstDash")
+                .or_else(|| find_tag(&ln_block, "prstDash"))
+                .and_then(|t| attr(&t, "val"))
+            {
+                tb.line_dash = ShapeLineDash::from_ooxml(&dash);
+            }
+            if let Some(he) = find_tag(&ln_block, "a:headEnd")
+                .or_else(|| find_tag(&ln_block, "headEnd"))
+                .and_then(|t| attr(&t, "type"))
+            {
+                tb.head_arrow = ShapeArrowEnd::from_ooxml(&he);
+            }
+            if let Some(te) = find_tag(&ln_block, "a:tailEnd")
+                .or_else(|| find_tag(&ln_block, "tailEnd"))
+                .and_then(|t| attr(&t, "type"))
+            {
+                tb.tail_arrow = ShapeArrowEnd::from_ooxml(&te);
+            }
+        }
+        // 阴影：<a:outerShdw>
+        if let Some(ref sp) = sp_pr_block {
+            tb.shadow = has_tag(sp, "a:outerShdw") || has_tag(sp, "outerShdw");
+        }
+        // 形状预设几何：prstGeom + avLst + cNvSpPr txBox
         let is_tx = find_tag(chunk, "xdr:cNvSpPr")
             .or_else(|| find_tag(chunk, "cNvSpPr"))
             .and_then(|t| attr(&t, "txBox"))
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         if let Some(pg) = find_tag(chunk, "a:prstGeom") {
             if let Some(prst) = attr(&pg, "prst") {
-                tb.kind = ShapeKind::from_prst(&prst, is_tx);
+                tb.kind = ShapeKind::from_prst_with_arrows(
+                    &prst,
+                    is_tx,
+                    tb.head_arrow,
+                    tb.tail_arrow,
+                );
             }
         } else if !is_tx {
             tb.kind = ShapeKind::Rect;
         }
-        // 填充 / 边框 / 文本颜色：spPr + <xdr:style> 主题色回退
+        if let Some(av) = sp_pr_block
+            .as_deref()
+            .and_then(|sp| find_block(sp, "a:avLst").or_else(|| find_block(sp, "avLst")))
+        {
+            let (a1, a2) = parse_av_lst(&av);
+            tb.adj1 = a1;
+            tb.adj2 = a2;
+        }
+        // 填充 / 边框 / 文本颜色：spPr + <xdr:style> 主题色回退 + 填充不透明度
         let (fill, line, text_color) = resolve_shape_colors(chunk, palette);
         tb.fill = fill;
         tb.line = line;
         if let Some(c) = text_color {
             tb.color = c;
+        }
+        if tb.fill.is_some()
+            && let Some(ref sp) = sp_pr_block
+        {
+            let fill_part = strip_block(&strip_block(sp, "a:ln"), "ln");
+            if let Some(sf) =
+                find_block(&fill_part, "a:solidFill").or_else(|| find_block(&fill_part, "solidFill"))
+                && let Some(alpha_tag) =
+                    find_tag(&sf, "a:alpha").or_else(|| find_tag(&sf, "alpha"))
+                && let Some(val) = attr(&alpha_tag, "val").and_then(|v| v.trim().parse::<f64>().ok())
+            {
+                let a = ((val / 100_000.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+                if a > 0 {
+                    tb.fill_alpha = a;
+                }
+            }
         }
         // 对齐：pPr algn
         if let Some(ppr) = find_tag(chunk, "a:pPr") {
@@ -388,9 +1327,14 @@ pub fn parse_drawing_with_theme(xml: &str, palette: &[[u8; 3]]) -> Vec<TextBox> 
                 _ => 0,
             };
         }
-        // 自动换行
+        // 自动换行与垂直对齐
         if let Some(bp) = find_tag(chunk, "a:bodyPr") {
             tb.wrap = attr(&bp, "wrap").as_deref() != Some("none");
+            tb.v_align = match attr(&bp, "anchor").as_deref() {
+                Some("ctr") => 1,
+                Some("b") => 2,
+                _ => 0,
+            };
         }
         out.push(tb);
     }
@@ -1324,38 +2268,165 @@ fn parse_cxn_sp_node(
 
 // ---------------------------------------------------------------- 写
 
-/// 一个文本框 → `<xdr:twoCellAnchor>` 片段
+fn parse_av_lst(av_xml: &str) -> (Option<f32>, Option<f32>) {
+    let mut a1: Option<f32> = None;
+    let mut a2: Option<f32> = None;
+    let mut pos = 0usize;
+    while let Some(rel) = find_tag_pos(&av_xml[pos..], "a:gd")
+        .or_else(|| find_tag_pos(&av_xml[pos..], "gd"))
+    {
+        let i = pos + rel;
+        let Some(gt) = av_xml[i..].find('>').map(|e| i + e) else {
+            break;
+        };
+        let tag = &av_xml[i..=gt];
+        pos = gt + 1;
+        let name = attr(tag, "name").unwrap_or_default();
+        let fmla = attr(tag, "fmla").unwrap_or_default();
+        let val = fmla
+            .trim()
+            .strip_prefix("val")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .map(|v| (v / 100_000.0) as f32);
+        let Some(v) = val else {
+            continue;
+        };
+        match name.as_str() {
+            "adj" | "adj1" => a1 = Some(v),
+            "adj2" => a2 = Some(v),
+            _ => {}
+        }
+    }
+    (a1, a2)
+}
+
+fn av_lst_xml(kind: ShapeKind, adj1: Option<f32>, adj2: Option<f32>) -> String {
+    let two_adj = matches!(
+        kind,
+        ShapeKind::RightArrow
+            | ShapeKind::LeftArrow
+            | ShapeKind::UpArrow
+            | ShapeKind::DownArrow
+            | ShapeKind::LeftRightArrow
+            | ShapeKind::UpDownArrow
+            | ShapeKind::Callout
+            | ShapeKind::RectCallout
+            | ShapeKind::OvalCallout
+            | ShapeKind::CloudCallout
+    );
+    let mut inner = String::new();
+    if let Some(v1) = adj1 {
+        let name = if two_adj { "adj1" } else { "adj" };
+        let val = (v1 as f64 * 100_000.0).round() as i64;
+        inner.push_str(&format!("<a:gd name=\"{name}\" fmla=\"val {val}\"/>"));
+    }
+    if two_adj
+        && let Some(v2) = adj2
+    {
+        let val = (v2 as f64 * 100_000.0).round() as i64;
+        inner.push_str(&format!("<a:gd name=\"adj2\" fmla=\"val {val}\"/>"));
+    }
+    if inner.is_empty() {
+        "<a:avLst/>".to_string()
+    } else {
+        format!("<a:avLst>{inner}</a:avLst>")
+    }
+}
+
+fn line_xml_for(tb: &TextBox) -> String {
+    match tb.line {
+        Some(l) => {
+            let w_emu = (tb.line_width_pt.clamp(0.25, 24.0) as f64 * 12700.0).round() as i64;
+            let mut body = format!(
+                "<a:solidFill><a:srgbClr val=\"{:02X}{:02X}{:02X}\"/></a:solidFill>",
+                l[0], l[1], l[2]
+            );
+            if tb.line_dash != ShapeLineDash::Solid {
+                body.push_str(&format!(
+                    "<a:prstDash val=\"{}\"/>",
+                    tb.line_dash.ooxml_val()
+                ));
+            }
+            if tb.head_arrow != ShapeArrowEnd::None {
+                body.push_str(&format!(
+                    "<a:headEnd type=\"{}\" w=\"med\" len=\"med\"/>",
+                    tb.head_arrow.ooxml_type()
+                ));
+            }
+            if tb.tail_arrow != ShapeArrowEnd::None {
+                body.push_str(&format!(
+                    "<a:tailEnd type=\"{}\" w=\"med\" len=\"med\"/>",
+                    tb.tail_arrow.ooxml_type()
+                ));
+            }
+            format!("<a:ln w=\"{w_emu}\">{body}</a:ln>")
+        }
+        None => "<a:ln><a:noFill/></a:ln>".to_string(),
+    }
+}
+
+fn fill_xml_for(tb: &TextBox) -> String {
+    match tb.fill {
+        Some(f) => {
+            if tb.fill_alpha < 255 {
+                let alpha = ((tb.fill_alpha as f64 / 255.0) * 100_000.0).round() as i64;
+                format!(
+                    "<a:solidFill><a:srgbClr val=\"{:02X}{:02X}{:02X}\"><a:alpha val=\"{alpha}\"/></a:srgbClr></a:solidFill>",
+                    f[0], f[1], f[2]
+                )
+            } else {
+                format!(
+                    "<a:solidFill><a:srgbClr val=\"{:02X}{:02X}{:02X}\"/></a:solidFill>",
+                    f[0], f[1], f[2]
+                )
+            }
+        }
+        None => "<a:noFill/>".to_string(),
+    }
+}
+
+/// 一个文本框/矢量形状 → `<xdr:twoCellAnchor>` 片段
 pub fn anchor_xml(tb: &TextBox) -> String {
     let algn = match tb.align {
         1 => "ctr",
         2 => "r",
         _ => "l",
     };
+    let v_anchor = match tb.v_align {
+        1 => "ctr",
+        2 => "b",
+        _ => "t",
+    };
     let color = format!(
         "{:02X}{:02X}{:02X}",
         tb.color[0], tb.color[1], tb.color[2]
     );
     let prst = tb.kind.prst_geom();
-    let mut sp_pr = format!("<a:prstGeom prst=\"{prst}\"><a:avLst/></a:prstGeom>");
+    let av_lst = av_lst_xml(tb.kind, tb.adj1, tb.adj2);
+    let mut sp_pr = format!("<a:prstGeom prst=\"{prst}\">{av_lst}</a:prstGeom>");
     let tx_attr = if tb.kind == ShapeKind::TextBox {
         " txBox=\"1\""
     } else {
         ""
     };
-    if let Some(f) = tb.fill {
-        sp_pr.push_str(&format!(
-            "<a:solidFill><a:srgbClr val=\"{:02X}{:02X}{:02X}\"/></a:solidFill>",
-            f[0], f[1], f[2]
-        ));
-    } else {
-        sp_pr.push_str("<a:noFill/>");
+    sp_pr.push_str(&fill_xml_for(tb));
+    sp_pr.push_str(&line_xml_for(tb));
+    if tb.shadow {
+        sp_pr.push_str(
+            "<a:effectLst><a:outerShdw blurRad=\"50800\" dist=\"38100\" dir=\"2700000\" algn=\"tl\" rotWithShape=\"0\"><a:srgbClr val=\"000000\"><a:alpha val=\"35000\"/></a:srgbClr></a:outerShdw></a:effectLst>",
+        );
     }
-    match tb.line {
-        Some(l) => sp_pr.push_str(&format!(
-            "<a:ln w=\"9525\"><a:solidFill><a:srgbClr val=\"{:02X}{:02X}{:02X}\"/></a:solidFill></a:ln>",
-            l[0], l[1], l[2]
-        )),
-        None => sp_pr.push_str("<a:ln><a:noFill/></a:ln>"),
+    let mut xfrm_attrs = String::new();
+    let rot_norm = tb.rot_deg.rem_euclid(360.0);
+    if rot_norm > 0.005 && (360.0 - rot_norm) > 0.005 {
+        let rot_60k = (rot_norm as f64 * 60000.0).round() as i64;
+        xfrm_attrs.push_str(&format!(" rot=\"{rot_60k}\""));
+    }
+    if tb.flip_h {
+        xfrm_attrs.push_str(" flipH=\"1\"");
+    }
+    if tb.flip_v {
+        xfrm_attrs.push_str(" flipV=\"1\"");
     }
     // 多段文字 → 多个 <a:p>；空文本也要留一个空段落，否则 Excel 认为形状没有正文
     let paras: Vec<&str> = if tb.text.is_empty() {
@@ -1368,12 +2439,13 @@ pub fn anchor_xml(tb: &TextBox) -> String {
         body.push_str(&format!("<a:p><a:pPr algn=\"{algn}\"/>"));
         if !p.is_empty() {
             body.push_str(&format!(
-                "<a:r><a:rPr lang=\"zh-CN\" sz=\"{}\"{}{}>\
+                "<a:r><a:rPr lang=\"zh-CN\" sz=\"{}\"{}{}{}>\
                  <a:solidFill><a:srgbClr val=\"{color}\"/></a:solidFill>\
                  <a:latin typeface=\"等线\"/></a:rPr><a:t>{}</a:t></a:r>",
                 pt_to_sz(tb.size),
                 if tb.bold { " b=\"1\"" } else { "" },
                 if tb.italic { " i=\"1\"" } else { "" },
+                if tb.underline { " u=\"sng\"" } else { "" },
                 esc(p)
             ));
         }
@@ -1385,8 +2457,8 @@ pub fn anchor_xml(tb: &TextBox) -> String {
 <xdr:to><xdr:col>{}</xdr:col><xdr:colOff>{}</xdr:colOff><xdr:row>{}</xdr:row><xdr:rowOff>{}</xdr:rowOff></xdr:to>\
 <xdr:sp macro=\"\" textlink=\"\">\
 <xdr:nvSpPr><xdr:cNvPr id=\"{}\" name=\"{}\"/><xdr:cNvSpPr{tx_attr}/></xdr:nvSpPr>\
-<xdr:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></a:xfrm>{sp_pr}</xdr:spPr>\
-<xdr:txBody><a:bodyPr wrap=\"{}\" rtlCol=\"0\" anchor=\"t\"/><a:lstStyle/>{body}</xdr:txBody>\
+<xdr:spPr><a:xfrm{xfrm_attrs}><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></a:xfrm>{sp_pr}</xdr:spPr>\
+<xdr:txBody><a:bodyPr wrap=\"{}\" rtlCol=\"0\" anchor=\"{v_anchor}\"/><a:lstStyle/>{body}</xdr:txBody>\
 </xdr:sp><xdr:clientData/></xdr:twoCellAnchor>",
         tb.from.0,
         tb.from.1,
@@ -1594,11 +2666,32 @@ fn edit_block_with_theme(block: &str, tb: &TextBox, palette: &[[u8; 3]]) -> Opti
         work = replace_anchor_point(&work, "to", tb.to)?;
     }
     if let Some(ref parsed) = orig {
-        if parsed.kind != tb.kind {
-            // 形状几何类别改变时，直接退回整块重写以更新 prstGeom 与 txBox 属性
+        let opt_f32_eq = |a: Option<f32>, b: Option<f32>| match (a, b) {
+            (None, None) => true,
+            (Some(x), Some(y)) => (x - y).abs() < 0.0005,
+            _ => false,
+        };
+        if parsed.kind != tb.kind
+            || (parsed.rot_deg.rem_euclid(360.0) - tb.rot_deg.rem_euclid(360.0)).abs() >= 0.05
+            || parsed.flip_h != tb.flip_h
+            || parsed.flip_v != tb.flip_v
+            || !opt_f32_eq(parsed.adj1, tb.adj1)
+            || !opt_f32_eq(parsed.adj2, tb.adj2)
+            || parsed.shadow != tb.shadow
+            || parsed.v_align != tb.v_align
+            || parsed.underline != tb.underline
+        {
+            // 几何类别、旋转/翻转、变形参数、阴影或文本垂直对齐/下划线变动时整块重写，确保全部属性无损写回
             return None;
         }
-        if parsed.fill != tb.fill || parsed.line != tb.line {
+        if parsed.fill != tb.fill
+            || parsed.fill_alpha != tb.fill_alpha
+            || parsed.line != tb.line
+            || (parsed.line_width_pt - tb.line_width_pt).abs() >= 0.02
+            || parsed.line_dash != tb.line_dash
+            || parsed.head_arrow != tb.head_arrow
+            || parsed.tail_arrow != tb.tail_arrow
+        {
             work = patch_sp_pr_style(&work, tb)?;
         }
         if parsed.align != tb.align {
@@ -1699,20 +2792,8 @@ fn patch_sp_pr_style(block: &str, tb: &TextBox) -> Option<String> {
     cleaned = strip_block(&cleaned, "a:noFill");
     cleaned = strip_block(&cleaned, "a:gradFill");
     cleaned = strip_block(&cleaned, "a:pattFill");
-    let fill_xml = match tb.fill {
-        Some(f) => format!(
-            "<a:solidFill><a:srgbClr val=\"{:02X}{:02X}{:02X}\"/></a:solidFill>",
-            f[0], f[1], f[2]
-        ),
-        None => "<a:noFill/>".to_string(),
-    };
-    let line_xml = match tb.line {
-        Some(l) => format!(
-            "<a:ln w=\"9525\"><a:solidFill><a:srgbClr val=\"{:02X}{:02X}{:02X}\"/></a:solidFill></a:ln>",
-            l[0], l[1], l[2]
-        ),
-        None => "<a:ln><a:noFill/></a:ln>".to_string(),
-    };
+    let fill_xml = fill_xml_for(tb);
+    let line_xml = line_xml_for(tb);
     // OOXML CT_ShapeProperties 顺序：xfrm → prstGeom/custGeom → fill → ln → effectLst
     let insert_at = cleaned
         .find("<a:effectLst")
@@ -1846,16 +2927,34 @@ fn block_matches_with_theme(block: &str, tb: &TextBox, palette: &[[u8; 3]]) -> b
     let Some(parsed) = parse_drawing_with_theme(block, palette).into_iter().next() else {
         return false;
     };
+    let opt_f32_eq = |a: Option<f32>, b: Option<f32>| match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => (x - y).abs() < 0.0005,
+        _ => false,
+    };
     parsed.text == tb.text
         && parsed.kind == tb.kind
         && parsed.fill == tb.fill
+        && parsed.fill_alpha == tb.fill_alpha
         && parsed.line == tb.line
+        && (parsed.line_width_pt - tb.line_width_pt).abs() < 0.02
+        && parsed.line_dash == tb.line_dash
+        && parsed.head_arrow == tb.head_arrow
+        && parsed.tail_arrow == tb.tail_arrow
+        && (parsed.rot_deg.rem_euclid(360.0) - tb.rot_deg.rem_euclid(360.0)).abs() < 0.05
+        && parsed.flip_h == tb.flip_h
+        && parsed.flip_v == tb.flip_v
+        && opt_f32_eq(parsed.adj1, tb.adj1)
+        && opt_f32_eq(parsed.adj2, tb.adj2)
         && (parsed.size - tb.size).abs() < 0.01
         && parsed.bold == tb.bold
         && parsed.italic == tb.italic
+        && parsed.underline == tb.underline
         && parsed.color == tb.color
         && parsed.align == tb.align
+        && parsed.v_align == tb.v_align
         && parsed.wrap == tb.wrap
+        && parsed.shadow == tb.shadow
 }
 
 /// 取 <xdr:from> / <xdr:to> 里的四个整数（col, colOff, row, rowOff）
@@ -2320,6 +3419,7 @@ mod tests {
             line: None,
             align: 1,
             wrap: true,
+            ..Default::default()
         };
         let xml = new_drawing_xml(std::slice::from_ref(&tb));
         let back = parse_drawing(&xml);
@@ -2334,6 +3434,84 @@ mod tests {
         assert_eq!(b.fill, Some([0xFF, 0xFF, 0]));
         assert_eq!(b.line, None, "无边框要能读回");
         assert_eq!(b.align, 1);
+    }
+
+    #[test]
+    fn wps_all_52_shapes_and_rich_properties_roundtrip_ooxml() {
+        for (idx, &kind) in ShapeKind::ALL.iter().enumerate() {
+            let (head_arrow, tail_arrow) = kind.default_arrows();
+            let (adj1, adj2) = kind.default_adjs();
+            let tb = TextBox {
+                id: (idx + 10) as u32,
+                name: format!("{} {}", kind.label(), idx + 1),
+                kind,
+                from: (1, 9525, 2, 19050),
+                to: (4, 28575, 6, 38100),
+                text: format!("形状{idx}"),
+                size: 13.0,
+                bold: idx % 2 == 0,
+                italic: idx % 3 == 0,
+                underline: idx % 4 == 0,
+                color: [0x1A, 0x2B, 0x3C],
+                fill: if kind.is_open_stroke() {
+                    None
+                } else {
+                    Some([0x44, 0x72, 0xC4])
+                },
+                fill_alpha: if kind.is_open_stroke() { 255 } else { 204 },
+                line: Some([0x2F, 0x55, 0x97]),
+                line_width_pt: 2.25,
+                line_dash: ShapeLineDash::ALL[idx % ShapeLineDash::ALL.len()],
+                head_arrow,
+                tail_arrow,
+                rot_deg: ((idx * 15) % 360) as f32,
+                flip_h: idx % 2 == 1,
+                flip_v: idx % 3 == 1,
+                adj1,
+                adj2,
+                align: (idx % 3) as u8,
+                v_align: ((idx + 1) % 3) as u8,
+                wrap: true,
+                shadow: idx % 2 == 0,
+                lock_aspect: false,
+            };
+            let xml = new_drawing_xml(std::slice::from_ref(&tb));
+            let back = parse_drawing(&xml);
+            assert_eq!(back.len(), 1, "kind={kind:?}");
+            let b = &back[0];
+            assert_eq!(b.kind, tb.kind, "roundtrip kind mismatch for {kind:?}");
+            assert_eq!(b.from, tb.from);
+            assert_eq!(b.to, tb.to);
+            assert_eq!(b.text, tb.text);
+            assert_eq!(b.underline, tb.underline);
+            assert_eq!(b.fill, tb.fill);
+            assert!((b.fill_alpha as i16 - tb.fill_alpha as i16).abs() <= 1);
+            assert_eq!(b.line, tb.line);
+            assert!((b.line_width_pt - tb.line_width_pt).abs() < 0.05);
+            assert_eq!(b.line_dash, tb.line_dash);
+            assert_eq!(b.head_arrow, tb.head_arrow);
+            assert_eq!(b.tail_arrow, tb.tail_arrow);
+            assert!(
+                (b.rot_deg.rem_euclid(360.0) - tb.rot_deg.rem_euclid(360.0)).abs() < 0.1,
+                "rot mismatch for {kind:?}: {} vs {}",
+                b.rot_deg,
+                tb.rot_deg
+            );
+            assert_eq!(b.flip_h, tb.flip_h);
+            assert_eq!(b.flip_v, tb.flip_v);
+            assert_eq!(b.v_align, tb.v_align);
+            assert_eq!(b.shadow, tb.shadow);
+            if let (Some(a), Some(ba)) = (tb.adj1, b.adj1) {
+                assert!((a - ba).abs() < 0.001, "adj1 mismatch for {kind:?}");
+            }
+            if let (Some(a), Some(ba)) = (tb.adj2, b.adj2) {
+                assert!((a - ba).abs() < 0.001, "adj2 mismatch for {kind:?}");
+            }
+            assert!(
+                block_matches_with_theme(&xml, &tb, &crate::style_theme::DEFAULT_THEME_PALETTE),
+                "roundtripped block must match itself for {kind:?}"
+            );
+        }
     }
 
     #[test]

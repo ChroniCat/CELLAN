@@ -101,11 +101,11 @@ impl FilterHeaders {
 pub(crate) enum GridPressMode {
     #[default]
     None,
-    /// 普通点选/框选：`sel` 为锚点，`sel_end` 随拖动更新。
-    Replace,
-    /// Ctrl 追加非连续选区：按下时已把上一选区存入 `extra_sel`，`sel` 为新锚点，`sel_end` 随拖动更新。
-    CtrlAdd,
-    /// Ctrl 反选/取消选中：以按下前选区快照为底，拖动时实时按 `anchor..=cur` 扣除。
+    /// 普通点选/框选：`anchor` 为按下锚点，拖动时按合并闭包更新选区。
+    Replace { anchor: (u32, u32) },
+    /// Ctrl 追加非连续选区：按下时已把上一选区存入 `extra_sel`，`anchor` 为新块锚点。
+    CtrlAdd { anchor: (u32, u32) },
+    /// Ctrl 反选/取消选中：以按下前选区快照为底，拖动时实时按 `anchor..=cur` 合并闭包扣除。
     CtrlDeselect {
         anchor: (u32, u32),
         before_sel: (u32, u32),
@@ -114,10 +114,10 @@ pub(crate) enum GridPressMode {
         before_extra: Vec<(u32, u32, u32, u32)>,
         before_rects: Vec<(u32, u32, u32, u32)>,
     },
-    /// Shift+按下连续扩选：保留原锚点 `sel_end`，`sel` 随拖动更新。
-    ShiftExtend,
-    /// Ctrl+Shift+按下连续扩选：保留 `extra_sel` 与原锚点 `sel`，`sel_end` 随拖动更新。
-    CtrlShiftExtend,
+    /// Shift+按下连续扩选：保留原锚点 `anchor`，拖动时按合并闭包扩展。
+    ShiftExtend { anchor: (u32, u32) },
+    /// Ctrl+Shift+按下连续扩选：保留 `extra_sel` 与原锚点 `anchor`，拖动时按合并闭包扩展。
+    CtrlShiftExtend { anchor: (u32, u32) },
     /// Ctrl+按下超链接：交由松开点击打开链接，不移动选区也不进入拖选。
     Hyperlink,
 }
@@ -161,6 +161,146 @@ struct GridSurface<'a, 'axis> {
     response: &'a egui::Response,
     painter: &'a egui::Painter,
     readonly: bool,
+}
+
+/// 按冻结窗格将选区矩形 `(r1, c1, r2, c2)` 切分到最多 4 个象限（左上冻结角/上冻结/左冻结/正文），
+/// 返回 `(象限原始像素框, 象限裁剪框, [左/右/上/下是否为选区外边界])`。
+fn selection_quads(
+    view: &GridViewport<'_>,
+    root_clip: Rect,
+    rect: (u32, u32, u32, u32),
+) -> Vec<(Rect, Rect, [bool; 4])> {
+    let (rr1, rc1, rr2, rc2) = rect;
+    let origin = view.rect.min;
+    let max = view.rect.max;
+    let head_w = view.header.x;
+    let hh = view.header.y;
+    let fx = if view.split { 0 } else { view.x.frozen_index };
+    let fy = if view.split { 0 } else { view.y.frozen_index };
+    let body_x = if fx > 0 { view.x.body_start } else { origin.x + head_w };
+    let body_y = if fy > 0 { view.y.body_start } else { origin.y + hh };
+    let rows = view.y.axis;
+    let cols = view.x.axis;
+    let mut out = Vec::with_capacity(4);
+
+    let mut y_bands: [(u32, u32, bool, f32, f32); 2] = [(0, 0, false, 0.0, 0.0); 2];
+    let mut ny = 0usize;
+    if fy > 0 && rr1 < fy {
+        y_bands[ny] = (rr1, rr2.min(fy - 1), true, origin.y + hh, body_y.min(max.y));
+        ny += 1;
+    }
+    let body_r1 = if fy > 0 { rr1.max(fy) } else { rr1 };
+    if body_r1 <= rr2 {
+        let y_lo = if fy > 0 { body_y } else { origin.y + hh };
+        y_bands[ny] = (body_r1, rr2, false, y_lo, max.y);
+        ny += 1;
+    }
+
+    let mut x_bands: [(u32, u32, bool, f32, f32); 2] = [(0, 0, false, 0.0, 0.0); 2];
+    let mut nx = 0usize;
+    if fx > 0 && rc1 < fx {
+        x_bands[nx] = (rc1, rc2.min(fx - 1), true, origin.x + head_w, body_x.min(max.x));
+        nx += 1;
+    }
+    let body_c1 = if fx > 0 { rc1.max(fx) } else { rc1 };
+    if body_c1 <= rc2 {
+        let x_lo = if fx > 0 { body_x } else { origin.x + head_w };
+        x_bands[nx] = (body_c1, rc2, false, x_lo, max.x);
+        nx += 1;
+    }
+
+    for &(qr1, qr2, y_froz, cy0, cy1) in &y_bands[..ny] {
+        if cy1 <= cy0 {
+            continue;
+        }
+        let (y0, y1) = if view.split {
+            (view.y.position(qr1), view.y.end_position(qr2))
+        } else if y_froz {
+            (view.y.frozen(qr1), view.y.frozen(qr2) + rows.size(qr2))
+        } else {
+            (view.y.body(qr1), view.y.body(qr2) + rows.size(qr2))
+        };
+        for &(qc1, qc2, x_froz, cx0, cx1) in &x_bands[..nx] {
+            if cx1 <= cx0 {
+                continue;
+            }
+            let (x0, x1) = if view.split {
+                (view.x.position(qc1), view.x.end_position(qc2))
+            } else if x_froz {
+                (view.x.frozen(qc1), view.x.frozen(qc2) + cols.size(qc2))
+            } else {
+                (view.x.body(qc1), view.x.body(qc2) + cols.size(qc2))
+            };
+            let qclip = Rect::from_min_max(egui::pos2(cx0, cy0), egui::pos2(cx1, cy1))
+                .intersect(root_clip);
+            if qclip.width() <= 0.0 || qclip.height() <= 0.0 {
+                continue;
+            }
+            let qraw = Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1));
+            if !qraw.intersects(qclip) {
+                continue;
+            }
+            let edges = [qc1 == rc1, qc2 == rc2, qr1 == rr1, qr2 == rr2];
+            out.push((qraw, qclip, edges));
+        }
+    }
+    out
+}
+
+/// 绘制跨冻结象限选区外框的可见外沿（内描 2px，不画冻结拆分接缝内边）。
+fn draw_selection_quad_border(
+    qp: &egui::Painter,
+    qraw: Rect,
+    qclip: Rect,
+    edges: [bool; 4],
+    color: Color32,
+) {
+    let t = 2.0_f32;
+    let vis = qraw.intersect(qclip.expand(t * 2.0));
+    if vis.width() <= 0.0 || vis.height() <= 0.0 {
+        return;
+    }
+    let [left, right, top, bottom] = edges;
+    if left && qraw.left() >= qclip.left() - t && qraw.left() <= qclip.right() {
+        qp.rect_filled(
+            Rect::from_min_max(
+                egui::pos2(qraw.left(), vis.top()),
+                egui::pos2((qraw.left() + t).min(qraw.right()), vis.bottom()),
+            ),
+            0.0,
+            color,
+        );
+    }
+    if right && qraw.right() >= qclip.left() && qraw.right() <= qclip.right() + t {
+        qp.rect_filled(
+            Rect::from_min_max(
+                egui::pos2((qraw.right() - t).max(qraw.left()), vis.top()),
+                egui::pos2(qraw.right(), vis.bottom()),
+            ),
+            0.0,
+            color,
+        );
+    }
+    if top && qraw.top() >= qclip.top() - t && qraw.top() <= qclip.bottom() {
+        qp.rect_filled(
+            Rect::from_min_max(
+                egui::pos2(vis.left(), qraw.top()),
+                egui::pos2(vis.right(), (qraw.top() + t).min(qraw.bottom())),
+            ),
+            0.0,
+            color,
+        );
+    }
+    if bottom && qraw.bottom() >= qclip.top() && qraw.bottom() <= qclip.bottom() + t {
+        qp.rect_filled(
+            Rect::from_min_max(
+                egui::pos2(vis.left(), (qraw.bottom() - t).max(qraw.top())),
+                egui::pos2(vis.right(), qraw.bottom()),
+            ),
+            0.0,
+            color,
+        );
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1087,58 +1227,6 @@ impl SheetApp {
             );
         }
         let has_notes = !self.wb.sheet(self.sheet_idx).notes.is_empty();
-        // 选区用主题色轻染，活动格所在合并块保持原有底色。
-        // 画在格子之前，文字才不会被压暗；冻结带用固定坐标，正文用滚动坐标。
-        {
-            let (qr1, qc1, qr2, qc2) = self.sel_rect();
-            let (ar1, ac1, ar2, ac2) = self
-                .caches.cf_inputs
-                .merges
-                .at(self.sel.0, self.sel.1)
-                .unwrap_or((self.sel.0, self.sel.1, self.sel.0, self.sel.1));
-            if (qr1, qc1) != (qr2, qc2) || (ar1, ac1, ar2, ac2) != (qr1, qc1, qr2, qc2) {
-                let tint = grid_pal.accent.gamma_multiply(0.13);
-                let grid_area = Rect::from_min_max(
-                    egui::pos2(origin.x + head_w, origin.y + hh),
-                    resp.rect.max,
-                );
-                let pt = painter.with_clip_rect(grid_area.intersect(painter.clip_rect()));
-                let mut parts: Vec<(u32, u32, u32, u32)> = Vec::new();
-                // 抠掉活动块：上 / 下 / 左 / 右四块
-                if qr1 < ar1 {
-                    parts.push((qr1, ar1 - 1, qc1, qc2));
-                }
-                if qr2 > ar2 {
-                    parts.push((ar2 + 1, qr2, qc1, qc2));
-                }
-                let mr1 = qr1.max(ar1);
-                let mr2 = qr2.min(ar2);
-                if mr1 <= mr2 {
-                    if qc1 < ac1 {
-                        parts.push((mr1, mr2, qc1, ac1 - 1));
-                    }
-                    if qc2 > ac2 {
-                        parts.push((mr1, mr2, ac2 + 1, qc2));
-                    }
-                }
-                for (r1, r2, c1, c2) in parts {
-                    if r1 > r2 || c1 > c2 {
-                        continue;
-                    }
-                    let x0 = view.x.position(c1);
-                    let y0 = view.y.position(r1);
-                    let w = view.x.end_position(c2) - x0;
-                    let h = view.y.end_position(r2) - y0;
-                    if w > 0.0 && h > 0.0 {
-                        pt.rect_filled(
-                            Rect::from_min_size(egui::pos2(x0, y0), Vec2::new(w, h)),
-                            0.0,
-                            tint,
-                        );
-                    }
-                }
-            }
-        }
         let filter_headers = FilterHeaders::new(self.wb.sheet(self.sheet_idx));
         // 正文区 painter：滚到冻结带下面的半行必须裁掉，否则它的文字会压到冻结行上
         let body_area = Rect::from_min_max(
@@ -1577,6 +1665,56 @@ impl SheetApp {
             }
         }
 
+        // 主选区半透明主题色高亮：统一画在正文单元格与冻结窗格之上（抠掉活动格/活动合并块），
+        // 并按冻结象限分别裁剪，确保冻结行列、带填充底色单元格及跨冻结线滚动选区都有清晰颜色突出显示。
+        {
+            let (qr1, qc1, qr2, qc2) = self.expand_single_merge_rect(self.sel_rect());
+            let (ar1, ac1, ar2, ac2) = self
+                .caches
+                .cf_inputs
+                .merges
+                .at(self.sel.0, self.sel.1)
+                .unwrap_or((self.sel.0, self.sel.1, self.sel.0, self.sel.1));
+            if (qr1, qc1, qr2, qc2) != (ar1, ac1, ar2, ac2) {
+                let alpha = match grid_pal.theme {
+                    theme::AppTheme::HighContrast => 0.22,
+                    theme::AppTheme::Dark => 0.18,
+                    _ => 0.13,
+                };
+                let tint = grid_pal.accent.gamma_multiply(alpha);
+                let root_clip = painter.clip_rect();
+                let mut parts: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(4);
+                // 抠掉活动块：上 / 下 / 左 / 右四块
+                if qr1 < ar1 {
+                    parts.push((qr1, qc1, ar1 - 1, qc2));
+                }
+                if qr2 > ar2 {
+                    parts.push((ar2 + 1, qc1, qr2, qc2));
+                }
+                let mr1 = qr1.max(ar1);
+                let mr2 = qr2.min(ar2);
+                if mr1 <= mr2 {
+                    if qc1 < ac1 {
+                        parts.push((mr1, qc1, mr2, ac1 - 1));
+                    }
+                    if qc2 > ac2 {
+                        parts.push((mr1, ac2 + 1, mr2, qc2));
+                    }
+                }
+                for part in parts {
+                    if part.0 > part.2 || part.1 > part.3 {
+                        continue;
+                    }
+                    for (qraw, qclip, _) in selection_quads(&view, root_clip, part) {
+                        let r = qraw.intersect(qclip.expand(4.0));
+                        if r.width() > 0.0 && r.height() > 0.0 {
+                            painter.with_clip_rect(qclip).rect_filled(r, 0.0, tint);
+                        }
+                    }
+                }
+            }
+        }
+
         // 聚光灯（阅读模式）十字交叉高亮条：在正文与冻结单元格底色之上统一叠加，
         // 跨越合并单元格并拆为左/右/上/下 4 臂避免活动格自身双重 alpha 叠暗。
         if self.app.prefs.spotlight {
@@ -1738,33 +1876,30 @@ impl SheetApp {
 
         self.draw_audit_and_selection_overlays(ui, ctx, &surface, visible);
 
-        // 复制/剪切选区蚂蚁线（仅在可见视口交集内生成单 Mesh 虚线框；聚焦且 20s 内 6Hz 步进，失焦或超时后静止 0Hz 保空闲休眠）
+        // 复制/剪切选区蚂蚁线（按冻结象限拆分裁剪，避免跨冻结线滚动错位或压盖冻结带；聚焦且 20s 内 6Hz 步进，失焦或超时后静止 0Hz 保空闲休眠）
         if !readonly {
             if let Some(clip) = self.clipboard.clip.as_ref().filter(|c| self.clipboard.clip_outline.on_sheet(self.doc_uid, self.wb.sheet(self.sheet_idx).identity, c.sheet == self.sheet_idx)) {
+                let root_clip = painter.clip_rect();
                 for (cr1, cc1, cr2, cc2) in self.clipboard.clip_outline.visible(clip.rect, &body_rows, &body_cols, &frozen_rows, &frozen_cols) {
-                    let cx0 = view.x.position(cc1);
-                    let cy0 = view.y.position(cr1);
-                    let cx1 = view.x.end_position(cc2);
-                    let cy1 = view.y.end_position(cr2);
-                    let grid_vis = Rect::from_min_max(
-                        egui::pos2(origin.x + head_w, origin.y + hh),
-                        resp.rect.max,
-                    )
-                    .intersect(painter.clip_rect());
-                    let raw_r = Rect::from_min_max(egui::pos2(cx0, cy0), egui::pos2(cx1, cy1));
-                    if raw_r.intersects(grid_vis) && grid_vis.width() > 1.0 && grid_vis.height() > 1.0 {
-                        let focused = ctx.input(|i| i.focused);
-                        let phase = if focused {
-                            self.clipboard.clip_copied_at
-                                .filter(|t| t.elapsed() < std::time::Duration::from_secs(20))
-                                .map(|t| ((t.elapsed().as_millis() / 166) % 8) as f32)
-                                .unwrap_or(0.0)
-                        } else {
-                            0.0
-                        };
+                    let focused = ctx.input(|i| i.focused);
+                    let phase = if focused {
+                        self.clipboard.clip_copied_at
+                            .filter(|t| t.elapsed() < std::time::Duration::from_secs(20))
+                            .map(|t| ((t.elapsed().as_millis() / 166) % 8) as f32)
+                            .unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
+                    let accent = grid_pal.accent;
+                    let ants_bg = grid_pal.grid_bg;
+                    for (qraw, grid_vis, [edge_l, edge_r, edge_t, edge_b]) in
+                        selection_quads(&view, root_clip, (cr1, cc1, cr2, cc2))
+                    {
+                        if grid_vis.width() <= 1.0 || grid_vis.height() <= 1.0 {
+                            continue;
+                        }
+                        let (cx0, cy0, cx1, cy1) = (qraw.left(), qraw.top(), qraw.right(), qraw.bottom());
                         let mut ants_mesh = egui::Mesh::default();
-                        let accent = grid_pal.accent;
-                        let ants_bg = grid_pal.grid_bg;
                         let vis_pad = grid_vis.expand(12.0);
                         let hx0 = cx0.max(vis_pad.left());
                         let hx1 = cx1.min(vis_pad.right());
@@ -1820,10 +1955,18 @@ impl SheetApp {
                                 }
                             }
                         };
-                        draw_h_ants(&mut ants_mesh, cy0, false);
-                        draw_h_ants(&mut ants_mesh, cy1, true);
-                        draw_v_ants(&mut ants_mesh, cx0, true);
-                        draw_v_ants(&mut ants_mesh, cx1, false);
+                        if edge_t {
+                            draw_h_ants(&mut ants_mesh, cy0, false);
+                        }
+                        if edge_b {
+                            draw_h_ants(&mut ants_mesh, cy1, true);
+                        }
+                        if edge_l {
+                            draw_v_ants(&mut ants_mesh, cx0, true);
+                        }
+                        if edge_r {
+                            draw_v_ants(&mut ants_mesh, cx1, false);
+                        }
                         if !ants_mesh.is_empty() {
                             painter
                                 .with_clip_rect(grid_vis)
@@ -1835,6 +1978,7 @@ impl SheetApp {
         }
 
         // 选区边框：Excel 365 是整块外框 #217346 2px（合并区按整块算），填充柄在右下角；
+        // 按冻结象限拆分外框与裁剪区，确保冻结行列与跨冻结线滚动选区永不丢框、不穿缝。
         // 格内浮层编辑器激活时由编辑器自身统一绘制锐角边框，避免与选区边框叠加碰撞。
         let (mut er1, mut ec1, mut er2, mut ec2) = self.sel_rect();
         if er1 == er2 && ec1 == ec2 {
@@ -1869,19 +2013,26 @@ impl SheetApp {
         };
         let grid_editing =
             !readonly && self.editing.as_ref().is_some_and(|ed| ed.spot == EditSpot::Grid);
-        let sel_clip_x = if ec1 < fx { origin.x + head_w } else { body_x };
-        let sel_clip_y = if er1 < fy { origin.y + hh } else { body_y };
+        let sel_clip_x = if !is_split && fx > 0 && ec1 >= fx { body_x } else { origin.x + head_w };
+        let sel_clip_y = if !is_split && fy > 0 && er1 >= fy { body_y } else { origin.y + hh };
         let sel_clip = Rect::from_min_max(egui::pos2(sel_clip_x, sel_clip_y), resp.rect.max)
             .intersect(painter.clip_rect());
-        let sel_painter = painter.with_clip_rect(sel_clip);
-        if sx + sw > sel_clip_x && sy + sh > sel_clip_y {
+        let sel_quads = selection_quads(&view, painter.clip_rect(), (er1, ec1, er2, ec2));
+        if !sel_quads.is_empty() {
             if !(grid_editing && self.is_on_edit_origin() && single_editor_cell) {
-                sel_painter.rect_stroke(
-                    Rect::from_min_size(egui::pos2(sx, sy), Vec2::new(sw, sh)),
-                    0.0,
-                    Stroke::new(2.0_f32, grid_pal.accent),
-                    egui::StrokeKind::Inside,
-                );
+                for &(qraw, qclip, edges) in &sel_quads {
+                    let qp = painter.with_clip_rect(qclip);
+                    if edges == [true, true, true, true] {
+                        qp.rect_stroke(
+                            qraw,
+                            0.0,
+                            Stroke::new(2.0_f32, grid_pal.accent),
+                            egui::StrokeKind::Inside,
+                        );
+                    } else {
+                        draw_selection_quad_border(&qp, qraw, qclip, edges, grid_pal.accent);
+                    }
+                }
                 // 若选中格含批注，在 2px 选区框内侧补绘清晰的右上角批注红三角，防止被选区边框吃掉
                 if !readonly
                     && has_notes
@@ -1891,16 +2042,20 @@ impl SheetApp {
                         .notes
                         .contains_key(&sheetcore::model::CellRef::new(er1, ec1))
                 {
-                    let (rx, ry) = (sx + sw, sy);
-                    sel_painter.add(egui::Shape::convex_polygon(
-                        vec![
-                            egui::pos2(rx - 8.0, ry),
-                            egui::pos2(rx, ry),
-                            egui::pos2(rx, ry + 8.0),
-                        ],
-                        retained::note_triangle_color(grid_pal),
-                        Stroke::NONE,
-                    ));
+                    if let Some(&(qraw, qclip, _)) =
+                        sel_quads.iter().find(|(_, _, edges)| edges[1] && edges[2])
+                    {
+                        let (rx, ry) = (qraw.right(), qraw.top());
+                        painter.with_clip_rect(qclip).add(egui::Shape::convex_polygon(
+                            vec![
+                                egui::pos2(rx - 8.0, ry),
+                                egui::pos2(rx, ry),
+                                egui::pos2(rx, ry + 8.0),
+                            ],
+                            retained::note_triangle_color(grid_pal),
+                            Stroke::NONE,
+                        ));
+                    }
                 }
             }
             if dumping {
@@ -1960,23 +2115,57 @@ impl SheetApp {
             zoom: self.doc.view.zoom,
         });
         let sel_box = Rect::from_min_size(egui::pos2(sx, sy), Vec2::new(sw, sh));
+        let handle_clip = {
+            let (hx0, hx1) = if !is_split && fx > 0 {
+                if ec2 < fx {
+                    (origin.x + head_w, body_x.min(resp.rect.max.x))
+                } else {
+                    (body_x, resp.rect.max.x)
+                }
+            } else {
+                (origin.x + head_w, resp.rect.max.x)
+            };
+            let (hy0, hy1) = if !is_split && fy > 0 {
+                if er2 < fy {
+                    (origin.y + hh, body_y.min(resp.rect.max.y))
+                } else {
+                    (body_y, resp.rect.max.y)
+                }
+            } else {
+                (origin.y + hh, resp.rect.max.y)
+            };
+            Rect::from_min_max(egui::pos2(hx0, hy0), egui::pos2(hx1, hy1))
+                .intersect(painter.clip_rect())
+        };
+        let handle_painter = painter.with_clip_rect(handle_clip);
         let hit_zones = SelectionHitZones::new(sel_box, sel_clip);
+        let handle_corner_visible =
+            handle_clip.width() >= 1.0
+                && handle_clip.height() >= 1.0
+                && handle_clip.expand(3.0).contains(sel_box.right_bottom());
+        let mut fill_handle_clicked_pos: Option<egui::Pos2> = None;
         if !readonly && self.editing.is_none() {
             let hx = sx + sw;
             let hy = sy + sh;
-            if let Some(handle) = hit_zones.fill_handle_visual {
-                sel_painter.rect_filled(handle.expand(pixel), 0.0, grid_pal.grid_bg);
-                sel_painter.rect_filled(handle, 0.0, grid_pal.accent);
+            if let Some(handle) = hit_zones.fill_handle_visual.filter(|_| handle_corner_visible) {
+                handle_painter.rect_filled(handle.expand(pixel), 0.0, grid_pal.grid_bg);
+                handle_painter.rect_filled(handle, 0.0, grid_pal.accent);
                 if let Some(grab) = hit_zones.fill_handle_hit {
                     let handle_under_pivot_overlay = self
                         .pivot_ui
                         .overlay_hit_rects
                         .iter()
                         .any(|r| r.contains(grab.center()));
+                    let modifier_outer_fringe = ui.input(|i| {
+                        i.modifiers.shift
+                            || ((i.modifiers.command || i.modifiers.ctrl)
+                                && i.pointer.hover_pos().is_some_and(|p| !sel_box.contains(p)))
+                    });
                     let handle_sense = if self.chrome.dialog_modal
                         || self.chrome.palette_open
                         || self.chrome.file_menu_open
                         || handle_under_pivot_overlay
+                        || modifier_outer_fringe
                         || self.interaction.grid_press.is_some()
                         || self.interaction.cell_move.is_some()
                         || self.interaction.cell_move_armed.is_some()
@@ -2006,12 +2195,12 @@ impl SheetApp {
                                 || ui_kit::pointer_over_floating_window(ctx, p)
                                 || (self.editing.is_some() && pointer_over_formula_help(ctx, p))
                         });
-                    if !handle_blocked && (resp_h.hovered() || resp_h.dragged()) {
+                    if !handle_blocked && !modifier_outer_fringe && (resp_h.hovered() || resp_h.dragged()) {
                         ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
                     }
                     if !handle_blocked && resp_h.double_clicked() {
                         // Excel：双击填充柄，按相邻列的数据长度向下填
-                        let (sr1, sc1, sr2, sc2) = self.sel_rect();
+                        let (sr1, sc1, sr2, sc2) = self.expand_single_merge_rect(self.sel_rect());
                         let last = self.fill_down_limit(sc1, sc2);
                         if last > sr2 {
                             if self.fill_to_checked(last, true)
@@ -2023,9 +2212,16 @@ impl SheetApp {
                         let _ = sr1;
                     }
                     if !handle_blocked && !self.interaction.drag_cancelled_until_release && resp_h.drag_started() {
-                        let (sr1, sc1, sr2, sc2) = self.sel_rect();
+                        let (sr1, sc1, sr2, sc2) = self.expand_single_merge_rect(self.sel_rect());
                         let _ = (sr1, sc1);
                         self.interaction.fill_drag = Some((0, sr2, sc2));
+                    } else if !handle_blocked
+                        && resp_h.clicked()
+                        && !resp_h.double_clicked()
+                        && !resp_h.dragged()
+                        && ui.input(|i| i.modifiers.command || i.modifiers.ctrl || i.modifiers.shift)
+                    {
+                        fill_handle_clicked_pos = resp_h.interact_pointer_pos();
                     }
                 }
             }
@@ -2635,6 +2831,7 @@ impl SheetApp {
             editor_hit_rect,
             &hit_zones,
             (er1, ec1, er2, ec2),
+            fill_handle_clicked_pos,
         );
 
         self.draw_validation_list(
@@ -2954,16 +3151,24 @@ impl SheetApp {
         tb_rects: &[(usize, Rect)],
         p: egui::Pos2,
     ) -> bool {
-        if tb_rects.iter().any(|(i, r)| {
-            if self.interaction.tb_sel == Some(*i) {
-                r.expand(4.0).contains(p)
-            } else {
-                r.contains(p)
-            }
-        }) {
+        if self.interaction.tb_insert {
             return true;
         }
         let sh = self.wb.sheet(self.sheet_idx);
+        if let Some(ti) = self.interaction.tb_sel
+            && let Some((_, tr)) = tb_rects.iter().find(|(k, _)| *k == ti)
+            && let Some(tb) = sh.textboxes.get(ti)
+            && crate::shape_geometry::hit_test_handles(*tr, tb, p).is_some()
+        {
+            return true;
+        }
+        if tb_rects.iter().any(|(i, r)| {
+            sh.textboxes
+                .get(*i)
+                .is_some_and(|tb| crate::shape_geometry::hit_test_shape_body(*r, tb, p))
+        }) {
+            return true;
+        }
         if view.top_object(sh, p).is_some() {
             return true;
         }

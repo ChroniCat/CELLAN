@@ -18,6 +18,13 @@ fn intersects_array_or_merge(sheet: &Sheet, first: u32, last: u32) -> bool {
         || intersects_array(sheet, first, last)
 }
 
+fn intersects_contained_merge(sheet: &Sheet, first: u32, last: u32) -> bool {
+    sheet
+        .merges
+        .iter()
+        .any(|&(_, c, _, d)| c >= first && d <= last)
+}
+
 pub(super) fn intersects_array(sheet: &Sheet, first: u32, last: u32) -> bool {
     sheet
         .arrays
@@ -586,7 +593,9 @@ fn plan_with_transfer(
     let dest = transfer_plan.dst_col;
     let dest_last = dest + width - 1;
     if intersects_array_or_merge(target, dest, dest_last)
-        || (policy.writes_merges() && intersects_array_or_merge(source, first, last))
+        || (policy.writes_merges()
+            && (intersects_array(source, first, last)
+                || intersects_contained_merge(source, first, last)))
     {
         return Err("整列区域含合并单元格或数组公式，请改选具体范围");
     }
@@ -1317,5 +1326,120 @@ mod tests {
         }
         assert!(!app.tasks.recalc_pending());
         assert_formulas_match_full(&app.wb, "after referenced 20k paste");
+    }
+
+    #[test]
+    fn full_columns_copy_and_paste_succeed_with_straddling_and_contained_merges() {
+        let _env = TestEnv::new("whole-column-merges");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        let fill_sid = {
+            let mut st = app.wb.styles.get(0).clone();
+            st.fill = Some([220, 235, 250]);
+            app.wb.styles.intern(st)
+        };
+        {
+            let sh = &mut app.wb.sheets[0];
+            // A1:F1 横向跨列合并（跨越 A:A）
+            sh.set(0, 0, sheetcore::Cell { value: Value::Text("报表标题".into()), formula: None });
+            sh.set_style(0, 0, fill_sid);
+            sh.merge_range(0, 0, 0, 5);
+            // A2:A4 纵向列内合并（完全包含于 A:A）
+            sh.set(1, 0, sheetcore::Cell { value: Value::Text("分类甲".into()), formula: None });
+            sh.merge_range(1, 0, 3, 0);
+            sh.set(4, 0, num(12.0));
+            sh.set(
+                5,
+                0,
+                sheetcore::Cell {
+                    value: Value::Empty,
+                    formula: Some("=A5*3".into()),
+                },
+            );
+            // 另一块不相关的跨列合并
+            sh.merge_range(9, 2, 9, 4);
+        }
+        sheetcore::formula::recalc_all(&mut app.wb);
+
+        // 1) 选中整列 A 并复制：含跨列合并 A1:F1 与列内合并 A2:A4 时必须成功（对齐 WPS）
+        app.sel = (0, 0);
+        app.sel_end = (ROWS - 1, 0);
+        app.clip_copy(false, &ctx);
+        let clip = app
+            .clipboard
+            .clip
+            .as_ref()
+            .expect("含合并单元格的整列复制必须成功");
+        assert_eq!(clip.merges, vec![(1, 0, 3, 0)], "仅保留列内完整合并 A2:A4，不携带跨列合并 A1:F1");
+        let xml = clip
+            .deferred
+            .as_ref()
+            .and_then(|r| r.xmlss())
+            .expect("含跨列合并的整列复制应能生成 XMLSS 供外部表格粘贴");
+        assert!(xml.contains("报表标题"));
+        assert!(xml.contains("分类甲"));
+        assert!(xml.contains(r#"ss:MergeDown="2""#));
+        assert!(!xml.contains(r#"ss:MergeAcross="5""#));
+
+        // 2) 整列粘贴到 H 列：H1 保留文本与格式且不合并，H2:H4 保留列内合并，公式平移生效，撤销/重做完整
+        app.sel = (0, 7);
+        app.sel_end = (ROWS - 1, 7);
+        app.clip_paste(false, None);
+        assert_eq!(app.wb.sheets[0].value(0, 7), Value::Text("报表标题".into()));
+        assert_eq!(app.wb.sheets[0].style_of(0, 7), fill_sid);
+        assert!(app.wb.sheets[0].merge_at(0, 7).is_none(), "跨列合并 A1:F1 不应在 H 列生成错误合并");
+        assert_eq!(app.wb.sheets[0].value(1, 7), Value::Text("分类甲".into()));
+        assert_eq!(app.wb.sheets[0].merge_at(1, 7), Some((1, 7, 3, 7)), "列内合并 A2:A4 应完整粘贴到 H2:H4");
+        assert_eq!(app.wb.sheets[0].value(4, 7), Value::Number(12.0));
+        assert_eq!(app.wb.sheets[0].value(5, 7), Value::Number(36.0));
+        assert_eq!(app.wb.sheets[0].merge_at(0, 0), Some((0, 0, 0, 5)), "源合并 A1:F1 不受影响");
+
+        app.do_undo(false);
+        assert_eq!(app.wb.sheets[0].value(0, 7), Value::Empty);
+        assert!(app.wb.sheets[0].merge_at(1, 7).is_none());
+        app.do_undo(true);
+        assert_eq!(app.wb.sheets[0].value(0, 7), Value::Text("报表标题".into()));
+        assert_eq!(app.wb.sheets[0].merge_at(1, 7), Some((1, 7, 3, 7)));
+
+        // 3) 仅粘贴数值到 J 列：同样成功且不带入公式与合并
+        app.sel = (0, 9);
+        app.sel_end = (ROWS - 1, 9);
+        app.clip_paste(true, None);
+        assert_eq!(app.wb.sheets[0].value(0, 9), Value::Text("报表标题".into()));
+        assert_eq!(app.wb.sheets[0].value(5, 9), Value::Number(36.0));
+        assert!(app.wb.sheets[0].get(5, 9).is_none_or(|c| c.formula.is_none()));
+        assert!(app.wb.sheets[0].merge_at(1, 9).is_none());
+
+        // 4) 目标列含部分/跨列合并 K1:M1 时粘贴到 L 列仍须拒绝并保持目标无损
+        app.wb.sheets[0].merge_range(0, 10, 0, 12);
+        app.sel = (0, 11);
+        app.sel_end = (ROWS - 1, 11);
+        app.clip_paste(false, None);
+        assert!(app.status.contains("合并"), "目标含跨列部分合并应拒绝粘贴：{}", app.status);
+        assert_eq!(app.wb.sheets[0].value(0, 11), Value::Empty);
+
+        // 5) 目标列含完全包含于该列的合并 N5:N7 时允许覆盖粘贴并可撤销恢复
+        app.wb.sheets[0].merge_range(4, 13, 6, 13);
+        app.sel = (0, 13);
+        app.sel_end = (ROWS - 1, 13);
+        app.clip_paste(false, None);
+        assert_eq!(app.wb.sheets[0].merge_at(1, 13), Some((1, 13, 3, 13)));
+        assert!(app.wb.sheets[0].merge_at(4, 13).is_none());
+        app.do_undo(false);
+        assert_eq!(app.wb.sheets[0].merge_at(4, 13), Some((4, 13, 6, 13)));
+
+        // 6) 仅含跨列合并（无列内合并）的整列复制与粘贴：直接走增量整列粘贴通道且可撤销
+        app.wb.sheets[0].unmerge_range(1, 0, 3, 0);
+        app.sel = (0, 0);
+        app.sel_end = (ROWS - 1, 0);
+        app.clip_copy(false, &ctx);
+        assert!(app.clipboard.clip.as_ref().is_some_and(|c| c.merges.is_empty()));
+        app.sel = (0, 14);
+        app.sel_end = (ROWS - 1, 14);
+        app.clip_paste(false, None);
+        assert_eq!(app.wb.sheets[0].value(0, 14), Value::Text("报表标题".into()));
+        assert_eq!(app.wb.sheets[0].value(5, 14), Value::Number(36.0));
+        app.do_undo(false);
+        assert_eq!(app.wb.sheets[0].value(0, 14), Value::Empty);
     }
 }

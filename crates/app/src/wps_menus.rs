@@ -3203,9 +3203,9 @@ impl SheetApp {
         let sh = self.wb.sheet(si);
         let sel_rects = self.sel_rects();
         let multi = sel_rects.len() > 1
-            || sel_rects
-                .first()
-                .is_some_and(|&(r1, c1, r2, c2)| r1 != r2 || c1 != c2);
+            || sel_rects.first().is_some_and(|&rect| {
+                (rect.0 != rect.2 || rect.1 != rect.3) && sh.merge_at(rect.0, rect.1) != Some(rect)
+            });
         let (mut used_mr, mut used_mc) = self.used_end();
         if let Some(emr) = sh.max_merge_row() {
             used_mr = used_mr.max(emr);

@@ -2442,13 +2442,31 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), b
             crate::style::format_value(&crate::model::Value::Number(v), fmt)
         }
     };
+    let lbl_caps = crate::chart_engine::chart_label_capabilities(ch);
+    let has_data_labels = crate::chart_engine::chart_has_visible_data_labels(ch);
+    let lbl_pos = crate::chart_engine::effective_label_position(ch.kind, &ch.label_opts.position);
+    let raw_y_lbl_fmt = ch.effective_y_axis().num_fmt;
     let lbl_fmt = if !ch.label_opts.num_fmt.is_empty() {
         ch.label_opts.num_fmt.as_str()
     } else {
-        y_fmt.as_str()
+        raw_y_lbl_fmt.as_str()
     };
     let fmt_data_label = |v: f64| -> String {
         crate::chart_engine::format_chart_number(v, lbl_fmt, crate::model::DateSystem::D1900)
+    };
+    let pdf_ser_name = |s: &crate::charts::Series, si: usize| -> String {
+        if s.name.is_empty() {
+            format!("系列 {}", si + 1)
+        } else {
+            s.name.clone()
+        }
+    };
+    let pdf_cat_name = |s: &crate::charts::Series, i: usize| -> String {
+        s.cats
+            .get(i)
+            .filter(|c| !c.is_empty())
+            .cloned()
+            .unwrap_or_else(|| format!("{}", i + 1))
     };
 
     // 散点图 / 气泡图全局共享横轴范围，避免多系列各自归一化导致 X 坐标错位
@@ -2616,9 +2634,17 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), b
         } else {
             0.0
         };
-        if (ch.show_labels || ch.label_opts.show_pct || ch.label_opts.show_cat) && rad >= 14.0 {
-            let lr = if ch.kind == ChartKind::Doughnut {
+        if has_data_labels && rad >= 14.0 {
+            let ser_name = vis_series
+                .first()
+                .map(|&(si, s)| pdf_ser_name(s, si))
+                .unwrap_or_default();
+            let lr = if lbl_pos == "inEnd" {
+                inner_r + (rad - inner_r) * 0.78
+            } else if ch.kind == ChartKind::Doughnut {
                 (rad + inner_r) * 0.5
+            } else if lbl_pos == "ctr" {
+                rad * 0.58
             } else {
                 rad * 0.65
             };
@@ -2626,19 +2652,22 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), b
                 if v / total < 0.04 {
                     continue;
                 }
-                let mut parts = Vec::new();
-                if ch.label_opts.show_cat
-                    && let Some(c) = cats.get(i).filter(|s| !s.is_empty())
-                {
-                    parts.push(c.clone());
-                }
-                if ch.show_labels {
-                    parts.push(fmt_data_label(v));
-                }
-                if ch.label_opts.show_pct {
-                    parts.push(crate::chart_engine::format_percent(v / total));
-                }
-                let txt = parts.join(" ");
+                let cat_s = cats
+                    .get(i)
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| format!("项 {}", i + 1));
+                let val_s = fmt_data_label(v);
+                let pct_s = crate::chart_engine::format_percent(v / total);
+                let txt = crate::chart_engine::compose_data_label(
+                    ch,
+                    lbl_caps,
+                    Some(&ser_name),
+                    Some(&cat_s),
+                    Some(&val_s),
+                    Some(&pct_s),
+                    " ",
+                );
                 if txt.is_empty() {
                     continue;
                 }
@@ -2712,10 +2741,42 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), b
                     out.rects.push((a.0 - 1.5, a.1 - 1.5, 3.0, 3.0, color));
                 }
             }
+            if has_data_labels {
+                let ser_name = pdf_ser_name(se, si);
+                let cats = vis_series.first().map(|(_, s)| s.cats.as_slice()).unwrap_or(&[]);
+                for (i, (&v, &(px, py))) in se.vals.iter().zip(pts.iter()).enumerate() {
+                    if !v.is_finite() {
+                        continue;
+                    }
+                    let cat_s = cats
+                        .get(i)
+                        .filter(|c| !c.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| format!("维度 {}", i + 1));
+                    let val_s = fmt_data_label(v);
+                    let txt = crate::chart_engine::compose_data_label(
+                        ch,
+                        lbl_caps,
+                        Some(&ser_name),
+                        Some(&cat_s),
+                        Some(&val_s),
+                        None,
+                        " · ",
+                    );
+                    if !txt.is_empty() {
+                        let tw = out.tw(&txt, 6.0);
+                        chart_text(out, px - tw * 0.5, py + 3.0, 6.0, &txt, text_fg);
+                    }
+                }
+            }
         }
     } else if matches!(ch.kind, ChartKind::Waterfall) {
         let slot = pw / wf_bars.len().max(1) as f32;
         let b_w = (slot * 0.62).max(2.0);
+        let wf_ser = vis_series
+            .first()
+            .map(|&(si, s)| pdf_ser_name(s, si))
+            .unwrap_or_default();
         for (i, b) in wf_bars.iter().enumerate() {
             let bx = px0 + i as f32 * slot + (slot - b_w) * 0.5;
             let ya = py0 + ph * norm_main(b.y_start);
@@ -2737,23 +2798,43 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), b
                 let tw = out.tw(&b.label, 6.5);
                 chart_text(out, bx + b_w * 0.5 - tw * 0.5, py0 - 9.0, 6.5, &b.label, muted_fg);
             }
-            if ch.show_labels && wf_bars.len() <= 20 {
-                let txt = fmt_data_label(b.delta);
-                let tw = out.tw(&txt, 6.5);
-                let ly = if b.y_end >= b.y_start {
-                    ya.max(yb) + 2.0
-                } else {
-                    ya.min(yb) - 7.5
-                };
-                chart_text(out, bx + b_w * 0.5 - tw * 0.5, ly, 6.5, &txt, text_fg);
+            if has_data_labels && wf_bars.len() <= 24 {
+                let val_s = fmt_data_label(b.delta);
+                let txt = crate::chart_engine::compose_data_label(
+                    ch,
+                    lbl_caps,
+                    Some(&wf_ser),
+                    Some(&b.label),
+                    Some(&val_s),
+                    None,
+                    " · ",
+                );
+                if !txt.is_empty() {
+                    let tw = out.tw(&txt, 6.5);
+                    let (ly, fg) = match lbl_pos {
+                        "ctr" => ((ya + yb) * 0.5 - 2.0, contrast_on(col)),
+                        "inEnd" => (ya.max(yb) - 7.5, contrast_on(col)),
+                        "inBase" => (ya.min(yb) + 2.0, contrast_on(col)),
+                        _ => (
+                            if b.y_end >= b.y_start {
+                                ya.max(yb) + 2.0
+                            } else {
+                                ya.min(yb) - 7.5
+                            },
+                            text_fg,
+                        ),
+                    };
+                    chart_text(out, bx + b_w * 0.5 - tw * 0.5, ly, 6.5, &txt, fg);
+                }
             }
         }
     } else if matches!(ch.kind, ChartKind::Funnel) {
-        if let Some((_, s)) = vis_series.first() {
+        if let Some(&(si, s)) = vis_series.first() {
             let stages = crate::chart_engine::compute_funnel(s);
             let cnt = stages.len().max(1);
             let rh = (ph / cnt as f32).min(24.0);
             let cx = px0 + pw * 0.5;
+            let ser_name = pdf_ser_name(s, si);
             for (i, st) in stages.iter().enumerate() {
                 let wt = pw * 0.72 * st.width_frac as f32;
                 let wb_s = stages
@@ -2772,21 +2853,35 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), b
                     ],
                     col,
                 ));
-                if rh >= 10.0 {
-                    let lbl = if ch.show_labels {
-                        format!("{} · {}", st.label, fmt_data_label(st.value))
-                    } else {
-                        st.label.clone()
-                    };
-                    let tw = out.tw(&lbl, 6.5);
-                    if tw <= wt.max(wb_s) + 12.0 {
-                        chart_text(out, cx - tw * 0.5, (y_top + y_bot) * 0.5 - 2.0, 6.5, &lbl, contrast_on(col));
+                if has_data_labels && rh >= 10.0 {
+                    let val_s = fmt_data_label(st.value);
+                    let pct_s = st
+                        .step_conv
+                        .or(st.total_conv)
+                        .map(crate::chart_engine::format_percent);
+                    let lbl = crate::chart_engine::compose_data_label(
+                        ch,
+                        lbl_caps,
+                        Some(&ser_name),
+                        Some(&st.label),
+                        Some(&val_s),
+                        pct_s.as_deref(),
+                        " · ",
+                    );
+                    if !lbl.is_empty() {
+                        let tw = out.tw(&lbl, 6.5);
+                        if lbl_pos == "outEnd" {
+                            chart_text(out, cx + wt.max(wb_s) * 0.5 + 4.0, (y_top + y_bot) * 0.5 - 2.0, 6.5, &lbl, text_fg);
+                        } else if tw <= wt.max(wb_s) + 12.0 {
+                            chart_text(out, cx - tw * 0.5, (y_top + y_bot) * 0.5 - 2.0, 6.5, &lbl, contrast_on(col));
+                        }
                     }
                 }
             }
         }
     } else if matches!(ch.kind, ChartKind::Treemap) {
-        if let Some((_, s)) = vis_series.first() {
+        if let Some(&(si, s)) = vis_series.first() {
+            let ser_name = pdf_ser_name(s, si);
             for (i, t) in crate::chart_engine::compute_treemap(s, px0, py0, pw, ph)
                 .into_iter()
                 .enumerate()
@@ -2794,20 +2889,28 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), b
                 let ry = py0 + ph - (t.y - py0) - t.h;
                 let col = gray_shade(i, th.palette[i % th.palette.len()]);
                 out.rects.push((t.x, ry, t.w.max(1.0), t.h.max(1.0), col));
-                if t.w > 26.0 && t.h > 12.0 {
-                    let tw = out.tw(&t.label, 6.5);
-                    if tw <= t.w - 4.0 {
-                        let lc = contrast_on(col);
-                        let cy = ry + t.h * 0.5;
-                        if ch.show_labels && t.h > 22.0 {
-                            chart_text(out, t.x + (t.w - tw) * 0.5, cy + 1.5, 6.5, &t.label, lc);
-                            let vs = fmt_data_label(t.value);
-                            let vw = out.tw(&vs, 6.0);
-                            if vw <= t.w - 4.0 {
-                                chart_text(out, t.x + (t.w - vw) * 0.5, cy - 7.0, 6.0, &vs, lc);
-                            }
-                        } else {
-                            chart_text(out, t.x + (t.w - tw) * 0.5, cy - 2.2, 6.5, &t.label, lc);
+                if has_data_labels && t.w > 24.0 && t.h > 12.0 {
+                    let val_s = fmt_data_label(t.value);
+                    let pct_s = crate::chart_engine::format_percent(t.share);
+                    let txt = crate::chart_engine::compose_data_label(
+                        ch,
+                        lbl_caps,
+                        Some(&ser_name),
+                        Some(&t.label),
+                        Some(&val_s),
+                        Some(&pct_s),
+                        " · ",
+                    );
+                    if !txt.is_empty() {
+                        let tw = out.tw(&txt, 6.0);
+                        if tw <= t.w - 2.0 {
+                            let lc = contrast_on(col);
+                            let ly = match lbl_pos {
+                                "inEnd" => ry + t.h - 8.0,
+                                "inBase" => ry + 2.5,
+                                _ => ry + t.h * 0.5 - 2.2,
+                            };
+                            chart_text(out, t.x + (t.w - tw) * 0.5, ly, 6.0, &txt, lc);
                         }
                     }
                 }
@@ -2816,6 +2919,11 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), b
     } else if matches!(ch.kind, ChartKind::Histogram) {
         let slot = pw / hist_bins.len().max(1) as f32;
         let col = gray_shade(0, crate::chart_engine::series_rgb(ch, 0));
+        let total_c = hist_bins.iter().map(|b| b.count).sum::<usize>().max(1) as f64;
+        let hist_ser = vis_series
+            .first()
+            .map(|&(si, s)| pdf_ser_name(s, si))
+            .unwrap_or_else(|| "频数".into());
         let mut ppts = Vec::new();
         let stride = (hist_bins.len() / 6).max(1);
         for (i, b) in hist_bins.iter().enumerate() {
@@ -2829,10 +2937,28 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), b
                 let tw = out.tw(&b.label, 6.0);
                 chart_text(out, bx + b_w * 0.5 - tw * 0.5, py0 - 9.0, 6.0, &b.label, muted_fg);
             }
-            if ch.show_labels && b.count > 0 && hist_bins.len() <= 20 {
-                let txt = b.count.to_string();
-                let tw = out.tw(&txt, 6.5);
-                chart_text(out, bx + b_w * 0.5 - tw * 0.5, vy + 2.0, 6.5, &txt, text_fg);
+            if has_data_labels && b.count > 0 && hist_bins.len() <= 24 {
+                let cnt_s = b.count.to_string();
+                let pct_s = crate::chart_engine::format_percent(b.count as f64 / total_c);
+                let txt = crate::chart_engine::compose_data_label(
+                    ch,
+                    lbl_caps,
+                    Some(&hist_ser),
+                    Some(&b.label),
+                    Some(&cnt_s),
+                    Some(&pct_s),
+                    " · ",
+                );
+                if !txt.is_empty() {
+                    let tw = out.tw(&txt, 6.5);
+                    let (ly, fg) = match lbl_pos {
+                        "ctr" => (zero_y_main.min(vy) + bh * 0.5 - 2.0, contrast_on(col)),
+                        "inEnd" => (vy - 7.5, contrast_on(col)),
+                        "inBase" => (zero_y_main + 2.0, contrast_on(col)),
+                        _ => (vy + 2.0, text_fg),
+                    };
+                    chart_text(out, bx + b_w * 0.5 - tw * 0.5, ly, 6.5, &txt, fg);
+                }
             }
         }
         if ch.analytics.show_pareto_line && ppts.len() >= 2 {
@@ -2846,6 +2972,11 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), b
     } else if matches!(ch.kind, ChartKind::BoxWhisker) {
         let slot = pw / bw_boxes.len().max(1) as f32;
         let b_w = (slot * 0.42).max(4.0);
+        let grouped = crate::chart_engine::box_whisker_is_category_grouped(ch);
+        let single_ser = vis_series
+            .first()
+            .map(|&(si, s)| pdf_ser_name(s, si))
+            .unwrap_or_default();
         for (i, b) in bw_boxes.iter().enumerate() {
             let cx = px0 + (i as f32 + 0.5) * slot;
             let y_of = |v: f64| py0 + ph * norm_main(v);
@@ -2863,6 +2994,31 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), b
             for &ov in &b.outliers {
                 let yo = y_of(ov);
                 out.rects.push((cx - 1.5, yo - 1.5, 3.0, 3.0, col));
+            }
+            if has_data_labels {
+                let val_s = fmt_data_label(b.median);
+                let ser_s = if grouped { single_ser.as_str() } else { b.label.as_str() };
+                let cat_opt = grouped.then_some(b.label.as_str());
+                let txt = crate::chart_engine::compose_data_label(
+                    ch,
+                    lbl_caps,
+                    Some(ser_s),
+                    cat_opt,
+                    Some(&val_s),
+                    None,
+                    " · ",
+                );
+                if !txt.is_empty() {
+                    let tw = out.tw(&txt, 6.0);
+                    let (lx, ly) = match lbl_pos {
+                        "b" => (cx - tw * 0.5, y_lo - 7.5),
+                        "l" => (cx - b_w * 0.5 - tw - 2.5, ym - 2.0),
+                        "r" => (cx + b_w * 0.5 + 2.5, ym - 2.0),
+                        "ctr" => (cx - tw * 0.5, ym - 2.0),
+                        _ => (cx - tw * 0.5, y_hi + 2.5),
+                    };
+                    chart_text(out, lx, ly, 6.0, &txt, text_fg);
+                }
             }
             if bw_boxes.len() <= 14 && !b.label.is_empty() {
                 let tw = out.tw(&b.label, 6.5);
@@ -2910,9 +3066,10 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), b
             }
             tot
         };
-        let col100_tot = cat_abs_totals(|k| k == ChartKind::ColumnStacked100);
-        let bar100_tot = cat_abs_totals(|k| k == ChartKind::BarStacked100);
-        let area100_tot = cat_abs_totals(|k| k == ChartKind::AreaStacked100);
+        let col_stack_tot = cat_abs_totals(|k| matches!(k, ChartKind::ColumnStacked | ChartKind::ColumnStacked100));
+        let bar_stack_tot = cat_abs_totals(|k| matches!(k, ChartKind::BarStacked | ChartKind::BarStacked100));
+        let area_stack_tot = cat_abs_totals(|k| matches!(k, ChartKind::AreaStacked | ChartKind::AreaStacked100));
+        let line_stack_tot = cat_abs_totals(|k| k == ChartKind::LineStacked);
 
         let mut col_pos_acc = vec![0.0f64; n];
         let mut col_neg_acc = vec![0.0f64; n];
@@ -3019,11 +3176,46 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), b
                             out.rects.push((p.0 - r, p.1 - r, r * 2.0, r * 2.0, color));
                         }
                     }
-                    if ch.show_labels && pts_meta.len() <= 24 {
-                        for &(_, px, py, raw_v) in &pts_meta {
-                            let txt = fmt_data_label(raw_v);
-                            let tw = out.tw(&txt, 6.5);
-                            chart_text(out, px - tw * 0.5, py + 3.5, 6.5, &txt, text_fg);
+                    if has_data_labels && pts_meta.len() <= 32 {
+                        let ser_name = pdf_ser_name(se, si);
+                        for &(idx, px, py, raw_v) in &pts_meta {
+                            let cat_s = if is_scatter {
+                                se.cats
+                                    .get(idx)
+                                    .filter(|c| !c.is_empty())
+                                    .cloned()
+                                    .unwrap_or_else(|| {
+                                        let xv = if use_x { se.xv[idx] } else { (idx + 1) as f64 };
+                                        crate::model::format_number(xv)
+                                    })
+                            } else {
+                                pdf_cat_name(se, idx)
+                            };
+                            let val_s = fmt_data_label(raw_v);
+                            let pct_s = (sk == ChartKind::LineStacked).then(|| {
+                                let den = line_stack_tot.get(idx).copied().unwrap_or(1.0).max(1e-9);
+                                crate::chart_engine::format_percent(raw_v.abs() / den)
+                            });
+                            let txt = crate::chart_engine::compose_data_label(
+                                ch,
+                                lbl_caps,
+                                Some(&ser_name),
+                                Some(&cat_s),
+                                Some(&val_s),
+                                pct_s.as_deref(),
+                                " · ",
+                            );
+                            if !txt.is_empty() {
+                                let tw = out.tw(&txt, 6.5);
+                                let (lx, ly) = match lbl_pos {
+                                    "b" | "inBase" => (px - tw * 0.5, py - 8.5),
+                                    "l" => (px - tw - 4.0, py - 2.0),
+                                    "r" => (px + 4.0, py - 2.0),
+                                    "ctr" => (px - tw * 0.5, py - 2.0),
+                                    _ => (px - tw * 0.5, py + 3.5),
+                                };
+                                chart_text(out, lx, ly, 6.5, &txt, text_fg);
+                            }
                         }
                     }
                 }
@@ -3034,9 +3226,13 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), b
                         0.0
                     };
                     let mut inner = Vec::with_capacity(se.vals.len().min(2048));
+                    let mut pts_meta: Vec<(usize, f32, f32, f64)> = Vec::new();
                     for (i, v) in se.vals.iter().enumerate() {
                         if v.is_finite() {
-                            inner.push((px0 + step * i as f32, py0 + ph * norm_v(*v)));
+                            let px = px0 + step * i as f32;
+                            let py = py0 + ph * norm_v(*v);
+                            inner.push((px, py));
+                            pts_meta.push((i, px, py, *v));
                         }
                     }
                     let inner = decimate_pdf_polyline(inner, 1000);
@@ -3045,6 +3241,33 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), b
                     pts.extend(inner);
                     pts.push((px0 + step * (se.vals.len().saturating_sub(1)) as f32, zero_y));
                     out.polys.push((pts, color));
+                    if has_data_labels && pts_meta.len() <= 32 {
+                        let ser_name = pdf_ser_name(se, si);
+                        for &(idx, px, py, raw_v) in &pts_meta {
+                            let cat_s = pdf_cat_name(se, idx);
+                            let val_s = fmt_data_label(raw_v);
+                            let txt = crate::chart_engine::compose_data_label(
+                                ch,
+                                lbl_caps,
+                                Some(&ser_name),
+                                Some(&cat_s),
+                                Some(&val_s),
+                                None,
+                                " · ",
+                            );
+                            if !txt.is_empty() {
+                                let tw = out.tw(&txt, 6.5);
+                                let (lx, ly) = match lbl_pos {
+                                    "b" | "inBase" => (px - tw * 0.5, py - 8.5),
+                                    "l" => (px - tw - 4.0, py - 2.0),
+                                    "r" => (px + 4.0, py - 2.0),
+                                    "ctr" => (px - tw * 0.5, py - 2.0),
+                                    _ => (px - tw * 0.5, py + 3.5),
+                                };
+                                chart_text(out, lx, ly, 6.5, &txt, text_fg);
+                            }
+                        }
+                    }
                 }
                 ChartKind::AreaStacked | ChartKind::AreaStacked100 => {
                     let count = se.vals.len().min(n);
@@ -3055,11 +3278,12 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), b
                     };
                     let mut top_pts = Vec::with_capacity(count);
                     let mut bot_pts = Vec::with_capacity(count);
+                    let mut pts_meta: Vec<(usize, f32, f32, f64)> = Vec::new();
                     for i in 0..count {
                         let v = se.vals[i];
                         let dv = if v.is_finite() && v > 0.0 {
                             if sk == ChartKind::AreaStacked100 {
-                                let den = area100_tot[i];
+                                let den = area_stack_tot[i];
                                 if den > 0.0 { v / den } else { 0.0 }
                             } else {
                                 v
@@ -3073,6 +3297,9 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), b
                         let px_i = px0 + step * i as f32;
                         top_pts.push((px_i, y_top));
                         bot_pts.push((px_i, y_bot));
+                        if v.is_finite() {
+                            pts_meta.push((i, px_i, y_top, v));
+                        }
                     }
                     if top_pts.len() >= 2 {
                         let mut top_pts = decimate_pdf_polyline(top_pts, 1000);
@@ -3081,8 +3308,38 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), b
                         top_pts.extend(bot_pts);
                         out.polys.push((top_pts, color));
                     }
+                    if has_data_labels && pts_meta.len() <= 32 {
+                        let ser_name = pdf_ser_name(se, si);
+                        for &(idx, px, py, raw_v) in &pts_meta {
+                            let cat_s = pdf_cat_name(se, idx);
+                            let val_s = fmt_data_label(raw_v);
+                            let den = area_stack_tot.get(idx).copied().unwrap_or(1.0).max(1e-9);
+                            let pct_s = crate::chart_engine::format_percent(raw_v.abs() / den);
+                            let txt = crate::chart_engine::compose_data_label(
+                                ch,
+                                lbl_caps,
+                                Some(&ser_name),
+                                Some(&cat_s),
+                                Some(&val_s),
+                                Some(&pct_s),
+                                " · ",
+                            );
+                            if !txt.is_empty() {
+                                let tw = out.tw(&txt, 6.5);
+                                let (lx, ly) = match lbl_pos {
+                                    "b" | "inBase" => (px - tw * 0.5, py - 8.5),
+                                    "l" => (px - tw - 4.0, py - 2.0),
+                                    "r" => (px + 4.0, py - 2.0),
+                                    "ctr" => (px - tw * 0.5, py - 2.0),
+                                    _ => (px - tw * 0.5, py + 3.5),
+                                };
+                                chart_text(out, lx, ly, 6.5, &txt, text_fg);
+                            }
+                        }
+                    }
                 }
                 ChartKind::ColumnStacked | ChartKind::ColumnStacked100 => {
+                    let ser_name = pdf_ser_name(se, si);
                     for (i, &v) in se.vals.iter().enumerate().take(n) {
                         if !v.is_finite() {
                             continue;
@@ -3091,7 +3348,7 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), b
                             continue;
                         }
                         let (v0, v1) = if sk == ChartKind::ColumnStacked100 {
-                            let den = col100_tot[i];
+                            let den = col_stack_tot[i];
                             let frac = if den > 0.0 { v / den } else { 0.0 };
                             let a = col_pos_acc[i];
                             col_pos_acc[i] += frac;
@@ -3111,28 +3368,43 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), b
                         let by = y0.min(y1);
                         let bh = (y1 - y0).abs();
                         out.rects.push((bx, by, bw_col_stacked, bh, color));
-                        if ch.show_labels && n <= 20 && bh >= 9.0 {
-                            let txt = if sk == ChartKind::ColumnStacked100 {
-                                let den = col100_tot[i].max(1e-9);
-                                crate::chart_engine::format_percent(v / den)
-                            } else {
-                                fmt_data_label(v)
-                            };
-                            let tw = out.tw(&txt, 6.0);
-                            if tw <= bw_col_stacked + 6.0 {
-                                chart_text(
-                                    out,
-                                    bx + (bw_col_stacked - tw) * 0.5,
-                                    by + bh * 0.5 - 2.0,
-                                    6.0,
-                                    &txt,
-                                    contrast_on(color),
-                                );
+                        if has_data_labels && n <= 24 && bh >= 9.0 {
+                            let cat_s = pdf_cat_name(se, i);
+                            let val_s = fmt_data_label(v);
+                            let den = col_stack_tot[i].max(1e-9);
+                            let pct_s = crate::chart_engine::format_percent(v.abs() / den);
+                            let txt = crate::chart_engine::compose_data_label(
+                                ch,
+                                lbl_caps,
+                                Some(&ser_name),
+                                Some(&cat_s),
+                                Some(&val_s),
+                                Some(&pct_s),
+                                " · ",
+                            );
+                            if !txt.is_empty() {
+                                let tw = out.tw(&txt, 6.0);
+                                if tw <= bw_col_stacked + 10.0 {
+                                    let ly = match lbl_pos {
+                                        "inEnd" => if v >= 0.0 { by + bh - 7.5 } else { by + 2.0 },
+                                        "inBase" => if v >= 0.0 { by + 2.0 } else { by + bh - 7.5 },
+                                        _ => by + bh * 0.5 - 2.0,
+                                    };
+                                    chart_text(
+                                        out,
+                                        bx + (bw_col_stacked - tw) * 0.5,
+                                        ly,
+                                        6.0,
+                                        &txt,
+                                        contrast_on(color),
+                                    );
+                                }
                             }
                         }
                     }
                 }
                 ChartKind::BarStacked | ChartKind::BarStacked100 => {
+                    let ser_name = pdf_ser_name(se, si);
                     for (i, &v) in se.vals.iter().enumerate().take(n) {
                         if !v.is_finite() {
                             continue;
@@ -3141,7 +3413,7 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), b
                             continue;
                         }
                         let (v0, v1) = if sk == ChartKind::BarStacked100 {
-                            let den = bar100_tot[i];
+                            let den = bar_stack_tot[i];
                             let frac = if den > 0.0 { v / den } else { 0.0 };
                             let a = bar_pos_acc[i];
                             bar_pos_acc[i] += frac;
@@ -3161,23 +3433,37 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), b
                         let bw_bar = (x1 - x0).abs();
                         let by = py0 + ph - gh * (i as f32 + 0.81);
                         out.rects.push((bx, by, bw_bar, bh_bar_stacked, color));
-                        if ch.show_labels && n <= 20 && bw_bar >= 16.0 {
-                            let txt = if sk == ChartKind::BarStacked100 {
-                                let den = bar100_tot[i].max(1e-9);
-                                crate::chart_engine::format_percent(v / den)
-                            } else {
-                                fmt_data_label(v)
-                            };
-                            let tw = out.tw(&txt, 6.0);
-                            if tw <= bw_bar - 2.0 {
-                                chart_text(
-                                    out,
-                                    bx + (bw_bar - tw) * 0.5,
-                                    by + bh_bar_stacked * 0.5 - 2.0,
-                                    6.0,
-                                    &txt,
-                                    contrast_on(color),
-                                );
+                        if has_data_labels && n <= 24 && bw_bar >= 14.0 {
+                            let cat_s = pdf_cat_name(se, i);
+                            let val_s = fmt_data_label(v);
+                            let den = bar_stack_tot[i].max(1e-9);
+                            let pct_s = crate::chart_engine::format_percent(v.abs() / den);
+                            let txt = crate::chart_engine::compose_data_label(
+                                ch,
+                                lbl_caps,
+                                Some(&ser_name),
+                                Some(&cat_s),
+                                Some(&val_s),
+                                Some(&pct_s),
+                                " · ",
+                            );
+                            if !txt.is_empty() {
+                                let tw = out.tw(&txt, 6.0);
+                                if tw <= bw_bar - 2.0 {
+                                    let lx = match lbl_pos {
+                                        "inEnd" => if v >= 0.0 { bx + bw_bar - tw - 2.0 } else { bx + 2.0 },
+                                        "inBase" => if v >= 0.0 { bx + 2.0 } else { bx + bw_bar - tw - 2.0 },
+                                        _ => bx + (bw_bar - tw) * 0.5,
+                                    };
+                                    chart_text(
+                                        out,
+                                        lx,
+                                        by + bh_bar_stacked * 0.5 - 2.0,
+                                        6.0,
+                                        &txt,
+                                        contrast_on(color),
+                                    );
+                                }
                             }
                         }
                     }
@@ -3185,6 +3471,7 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), b
                 ChartKind::Bar => {
                     let slot = clustered_bar_slots.iter().position(|i| *i == si).unwrap_or(0);
                     let cnt = se.vals.len().min(n);
+                    let ser_name = pdf_ser_name(se, si);
                     if cnt > 2000 {
                         let buckets = 1000usize;
                         for b in 0..buckets {
@@ -3216,15 +3503,37 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), b
                             let bw_bar = (vx - zero_x).abs();
                             let by = py0 + ph - gh * (i as f32 + 0.15) - bh_bar_clustered * (slot as f32 + 1.0);
                             out.rects.push((bx, by, bw_bar, bh_bar_clustered, color));
-                            if ch.show_labels && cnt <= 24 {
-                                let txt = fmt_data_label(v);
-                                let tw = out.tw(&txt, 6.5);
-                                let lx = if v >= 0.0 {
-                                    bx + bw_bar + 2.5
-                                } else {
-                                    bx - tw - 2.5
-                                };
-                                chart_text(out, lx, by + bh_bar_clustered * 0.5 - 2.2, 6.5, &txt, text_fg);
+                            if has_data_labels && cnt <= 32 {
+                                let cat_s = pdf_cat_name(se, i);
+                                let val_s = fmt_data_label(v);
+                                let txt = crate::chart_engine::compose_data_label(
+                                    ch,
+                                    lbl_caps,
+                                    Some(&ser_name),
+                                    Some(&cat_s),
+                                    Some(&val_s),
+                                    None,
+                                    " · ",
+                                );
+                                if !txt.is_empty() {
+                                    let tw = out.tw(&txt, 6.5);
+                                    let (lx, fg) = match lbl_pos {
+                                        "ctr" => (bx + (bw_bar - tw) * 0.5, contrast_on(color)),
+                                        "inEnd" => (
+                                            if v >= 0.0 { bx + bw_bar - tw - 2.0 } else { bx + 2.0 },
+                                            contrast_on(color),
+                                        ),
+                                        "inBase" => (
+                                            if v >= 0.0 { bx + 2.0 } else { bx + bw_bar - tw - 2.0 },
+                                            contrast_on(color),
+                                        ),
+                                        _ => (
+                                            if v >= 0.0 { bx + bw_bar + 2.5 } else { bx - tw - 2.5 },
+                                            text_fg,
+                                        ),
+                                    };
+                                    chart_text(out, lx, by + bh_bar_clustered * 0.5 - 2.2, 6.5, &txt, fg);
+                                }
                             }
                         }
                     }
@@ -3232,6 +3541,7 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), b
                 _ => {
                     let slot = clustered_col_slots.iter().position(|i| *i == si).unwrap_or(0);
                     let cnt = se.vals.len();
+                    let ser_name = pdf_ser_name(se, si);
                     if cnt > 2000 {
                         let buckets = 1000usize;
                         for b in 0..buckets {
@@ -3263,15 +3573,37 @@ fn draw_chart_content(ch: &crate::charts::Chart, bounds: (f32, f32, f32, f32), b
                             let bh = (vy - zero_y).abs();
                             let bx = px0 + gw * (i as f32 + 0.15) + bw_col_clustered * slot as f32;
                             out.rects.push((bx, by, bw_col_clustered, bh, color));
-                            if ch.show_labels && cnt <= 24 {
-                                let txt = fmt_data_label(v);
-                                let tw = out.tw(&txt, 6.5);
-                                let ly = if v >= 0.0 {
-                                    by + bh + 2.0
-                                } else {
-                                    by - 7.5
-                                };
-                                chart_text(out, bx + (bw_col_clustered - tw) * 0.5, ly, 6.5, &txt, text_fg);
+                            if has_data_labels && cnt <= 32 {
+                                let cat_s = pdf_cat_name(se, i);
+                                let val_s = fmt_data_label(v);
+                                let txt = crate::chart_engine::compose_data_label(
+                                    ch,
+                                    lbl_caps,
+                                    Some(&ser_name),
+                                    Some(&cat_s),
+                                    Some(&val_s),
+                                    None,
+                                    " · ",
+                                );
+                                if !txt.is_empty() {
+                                    let tw = out.tw(&txt, 6.5);
+                                    let (ly, fg) = match lbl_pos {
+                                        "ctr" => (by + bh * 0.5 - 2.0, contrast_on(color)),
+                                        "inEnd" => (
+                                            if v >= 0.0 { by + bh - 7.5 } else { by + 2.0 },
+                                            contrast_on(color),
+                                        ),
+                                        "inBase" => (
+                                            if v >= 0.0 { by + 2.0 } else { by + bh - 7.5 },
+                                            contrast_on(color),
+                                        ),
+                                        _ => (
+                                            if v >= 0.0 { by + bh + 2.0 } else { by - 7.5 },
+                                            text_fg,
+                                        ),
+                                    };
+                                    chart_text(out, bx + (bw_col_clustered - tw) * 0.5, ly, 6.5, &txt, fg);
+                                }
                             }
                         }
                     }
@@ -3424,7 +3756,7 @@ fn draw_objects(
         if !contains(r1, c1) {
             continue;
         }
-        let (x, yy, w, h) = grid_rect_in_page(
+        let (x, yy, raw_w, raw_h) = grid_rect_in_page(
             sheet,
             span,
             r1,
@@ -3436,23 +3768,92 @@ fn draw_objects(
             sy,
             px,
         );
-        let w = w.max(8.0);
-        let h = h.max(8.0);
+        let stroke_w = (tb.line_width_pt * (px / 0.75)).clamp(0.4, 8.0);
+        if tb.kind.is_line_like() {
+            let lc = bw_color(tb.line.unwrap_or([0x2F, 0x55, 0x97]), setup.black_and_white);
+            let mut x0 = x;
+            let mut y0 = yy + raw_h;
+            let mut x1 = x + raw_w;
+            let mut y1 = yy;
+            if tb.flip_h {
+                std::mem::swap(&mut x0, &mut x1);
+            }
+            if tb.flip_v {
+                std::mem::swap(&mut y0, &mut y1);
+            }
+            if matches!(
+                tb.kind,
+                crate::textbox::ShapeKind::ElbowConnector
+                    | crate::textbox::ShapeKind::ElbowArrowConnector
+                    | crate::textbox::ShapeKind::CurvedConnector
+            ) {
+                let mid_x = x0 + (x1 - x0) * tb.eff_adj1().unwrap_or(0.5).clamp(0.05, 0.95);
+                out.lines.push((x0, y0, mid_x, y0, stroke_w, lc));
+                out.lines.push((mid_x, y0, mid_x, y1, stroke_w, lc));
+                out.lines.push((mid_x, y1, x1, y1, stroke_w, lc));
+            } else {
+                out.lines.push((x0, y0, x1, y1, stroke_w, lc));
+            }
+            let emit_tip = |out: &mut Out, tip_x: f32, tip_y: f32, from_x: f32, from_y: f32| {
+                let dx = tip_x - from_x;
+                let dy = tip_y - from_y;
+                let len = dx.hypot(dy);
+                if len > 2.0 {
+                    let (ux, uy) = (dx / len, dy / len);
+                    let (px_n, py_n) = (-uy, ux);
+                    let sz = (5.0 + stroke_w * 2.0).min(len * 0.4);
+                    let bx = tip_x - ux * sz;
+                    let by = tip_y - uy * sz;
+                    out.lines.push((tip_x, tip_y, bx + px_n * (sz * 0.5), by + py_n * (sz * 0.5), stroke_w, lc));
+                    out.lines.push((tip_x, tip_y, bx - px_n * (sz * 0.5), by - py_n * (sz * 0.5), stroke_w, lc));
+                }
+            };
+            if tb.head_arrow != crate::textbox::ShapeArrowEnd::None {
+                emit_tip(out, x0, y0, x1, y1);
+            }
+            if tb.tail_arrow != crate::textbox::ShapeArrowEnd::None {
+                emit_tip(out, x1, y1, x0, y0);
+            }
+            continue;
+        }
+        let w = raw_w.max(8.0);
+        let h = raw_h.max(8.0);
         if !setup.black_and_white
             && !setup.draft
+            && !tb.kind.is_open_stroke()
             && let Some(fill) = tb.fill
         {
             out.rects.push((x, yy, w, h, fill));
+        }
+        if let Some(line_rgb) = tb.line {
+            let lc = bw_color(line_rgb, setup.black_and_white);
+            out.lines.push((x, yy, x + w, yy, stroke_w, lc));
+            out.lines.push((x + w, yy, x + w, yy + h, stroke_w, lc));
+            out.lines.push((x + w, yy + h, x, yy + h, stroke_w, lc));
+            out.lines.push((x, yy + h, x, yy, stroke_w, lc));
         }
         let size = tb.size.max(4.0);
         let (tb_asc, tb_desc) = match &out.vmetric {
             Some(f) => f(size),
             None => (size * 0.92, size * 0.26),
         };
-        let mut ty = yy + h - tb_asc;
-        for line in display::wrap_lines_with(&tb.text, (w - 4.0).max(4.0), size, out.metric.as_deref()) {
+        let wrapped = display::wrap_lines_with(&tb.text, (w - 4.0).max(4.0), size, out.metric.as_deref());
+        let line_h = tb_asc + tb_desc;
+        let total_h = wrapped.len() as f32 * line_h;
+        let mut ty = match tb.v_align {
+            1 => yy + h * 0.5 + total_h * 0.5 - tb_asc,
+            2 => yy + total_h - tb_asc + 2.0,
+            _ => yy + h - tb_asc - 2.0,
+        };
+        for line in wrapped {
+            let lw = out.tw(&line, size);
+            let tx = match tb.align {
+                1 => x + (w - lw) * 0.5,
+                2 => x + w - 2.0 - lw,
+                _ => x + 2.0,
+            };
             out.texts.push(TextOp {
-                x: x + 2.0,
+                x: tx,
                 baseline: ty,
                 size,
                 text: line,
@@ -3460,13 +3861,13 @@ fn draw_objects(
                 bold: tb.bold,
                 italic: tb.italic,
                 rotation: 0.0,
-                underline: false,
+                underline: tb.underline,
                 double_underline: false,
                 strikethrough: false,
                 clip: Some([x, yy, w, h]),
                 alpha: 1.0,
             });
-            ty -= tb_asc + tb_desc;
+            ty -= line_h;
         }
     }
 }
