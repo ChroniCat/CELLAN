@@ -34,7 +34,7 @@ use crate::office_clipboard;
 use crate::recent;
 use crate::recovery;
 use crate::ribbon;
-use crate::selection_stats::{StatsJob, StatsKey, StatsWorker};
+use crate::selection_stats::{StatsAcc, StatsJob, StatsKey, StatsWorker};
 use crate::sheet_edit_target;
 use crate::single_instance;
 use crate::solver;
@@ -548,6 +548,30 @@ impl ClipboardState {
         self.border_brush = None;
         self.border_brush_start = None;
     }
+
+    /// 纯文本复制（例如状态栏统计值一键复制）取代系统剪贴板时，退场旧的内部选区/图片剪贴板状态，
+    /// 避免用户随后按 Ctrl+V 时误贴出先前复制的单元格区域或图片。
+    pub(crate) fn replace_with_plain_text(&mut self) {
+        if let Some(owner) = self.clipboard_owner.take() {
+            owner.after_replacement();
+        }
+        self.clip_generation = self.clip_generation.wrapping_add(1);
+        self.clip = None;
+        self.clip_pic = None;
+        self.pic_clip_obj = None;
+        self.clip_stamp = None;
+        self.clip_seq = None;
+        self.clip_seq_pending_sync = false;
+        self.clip_outline = Default::default();
+        self.clip_notes.clear();
+        self.clip_threads.clear();
+        self.clip_metadata_captured = false;
+        self.clip_cf = Default::default();
+        self.clip_dv = Default::default();
+        self.clip_dynamic = Default::default();
+        self.clip_runs.clear();
+        self.eager_cut_source = None;
+    }
 }
 
 /// 5. 查找替换后台任务（2 字段；大批量替换协作广播已迁移至 `doc.collab.outbox`）。
@@ -1019,7 +1043,7 @@ pub(crate) struct RenderCacheState {
     pub(crate) outline_cache: Option<((u64, u64, u64), Arc<OutlineGroups>)>,
     pub(crate) page_geometry: Option<((u64, u64, u64, u64, u8, u32), sheetcore::page::PageSetup, Arc<PageGeo>)>,
     pub(crate) cf_cache: Option<grid_render_cache::CfViewportCache>,
-    pub(crate) stat_cache: Option<(StatsKey, String, Option<Arc<sheetcore::Sheet>>)>,
+    pub(crate) stat_cache: Option<(StatsKey, StatsAcc, Option<Arc<sheetcore::Sheet>>)>,
     pub(crate) diagnostics: diagnostic_cache::Diagnostics,
     pub(crate) error_marks: HashSet<(u32, u32)>,
     pub(crate) error_marks_rev: u64,
