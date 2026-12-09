@@ -2928,10 +2928,6 @@ impl SheetApp {
                     macro_run_dlg: None,
                     macro_result_dlg: None,
                     about_open: false,
-                    about_rollback_checked: false,
-                    about_rollback_backup: None,
-                    about_rollback_confirm: false,
-                    about_rollback_error: None,
                     help_open: false,
                     profile_open: false,
                     profile_draft: String::new(),
@@ -9111,34 +9107,7 @@ impl SheetApp {
     }
 
     fn about_window(&mut self, ctx: &egui::Context) {
-        if !self.dialogs.collab_chart_app.about_open {
-            self.dialogs.collab_chart_app.about_rollback_checked = false;
-            self.dialogs.collab_chart_app.about_rollback_confirm = false;
-            self.dialogs.collab_chart_app.about_rollback_error = None;
-            return;
-        }
-        if !self.dialogs.collab_chart_app.about_rollback_checked {
-            self.dialogs.collab_chart_app.about_rollback_checked = true;
-            self.dialogs.collab_chart_app.about_rollback_backup = update::inspect_rollback_backup();
-        }
-        let can_restart = doc_io::tabs::can_manual_restart_after_update(self);
-        let backup = self.dialogs.collab_chart_app.about_rollback_backup.clone();
-        let trigger_rollback = small_dialogs::workspace_info::about_window_with_rollback(
-            ctx,
-            &mut self.dialogs.collab_chart_app.about_open,
-            Some(small_dialogs::workspace_info::AboutRollbackState {
-                backup: backup.as_ref(),
-                can_restart,
-                confirm_open: &mut self.dialogs.collab_chart_app.about_rollback_confirm,
-                error: &mut self.dialogs.collab_chart_app.about_rollback_error,
-            }),
-        );
-        if trigger_rollback {
-            if let Err(err) = doc_io::tabs::rollback_to_prev_now(self, ctx) {
-                self.dialogs.collab_chart_app.about_rollback_error = Some(err.clone());
-                self.status = err;
-            }
-        }
+        small_dialogs::workspace_info::about_window(ctx, &mut self.dialogs.collab_chart_app.about_open);
     }
 
     /// 使用帮助与快捷键指南窗口（独立于「关于」对话框）
@@ -15986,8 +15955,6 @@ fn main() -> eframe::Result<()> {
     let mut serve_updates_dir: Option<PathBuf> = None;
     let mut serve_updates_port: u16 = update::DEFAULT_UPDATE_PORT;
     let mut after_update_pid: Option<u32> = None;
-    let mut no_promote_prev = false;
-    let mut do_rollback = false;
     let mut i = 0usize;
     while i < raw_args.len() {
         let a = &raw_args[i];
@@ -16012,10 +15979,6 @@ fn main() -> eframe::Result<()> {
             }
         } else if let Some(pid_s) = a.strip_prefix("--after-update=") {
             after_update_pid = pid_s.trim().parse::<u32>().ok();
-        } else if a == "--no-promote-prev" {
-            no_promote_prev = true;
-        } else if a == "--rollback" {
-            do_rollback = true;
         } else if !a.starts_with("--") {
             let p = single_instance::normalize_forward_path(PathBuf::from(a));
             if !initial_paths.iter().any(|existing| single_instance::same_file_path(existing, &p)) {
@@ -16024,30 +15987,12 @@ fn main() -> eframe::Result<()> {
         }
         i += 1;
     }
-    if do_rollback {
-        match update::rollback_in_place() {
-            Ok(manifest) => {
-                println!("已回滚至 {} v{}，正在重启…", update::APP_NAME, manifest.version);
-                if let Err(e) = update::spawn_restarted_after_rollback(
-                    initial_paths.first().map(|p| p.as_path()),
-                ) {
-                    eprintln!("自动重启回滚后的版本失败：{e}");
-                    std::process::exit(1);
-                }
-                return Ok(());
-            }
-            Err(e) => {
-                eprintln!("回滚失败：{e}");
-                std::process::exit(1);
-            }
-        }
-    }
     if let Some(dir) = serve_updates_dir {
         let _ = update::serve_updates_blocking(&dir, serve_updates_port);
         return Ok(());
     }
     if after_update_pid.is_some() {
-        update::wait_for_old_process_and_cleanup_opts(after_update_pid, !no_promote_prev);
+        update::wait_for_old_process_and_cleanup(after_update_pid);
     }
     // 命令行注册关联：打包脚本/安装器可以直接调用
     if std::env::args().any(|a| a == "--register-assoc") {

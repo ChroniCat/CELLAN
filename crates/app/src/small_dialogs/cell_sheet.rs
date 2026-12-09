@@ -1230,10 +1230,11 @@ pub(crate) fn rich_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
         let mut buf = text;
         let rich = std::cell::RefCell::new(Some(std::mem::take(&mut d.runs)));
         let mut editor = rich_edit::RunBuffer::new(&mut buf, &rich);
-        let out = egui::TextEdit::multiline(&mut editor)
+        let mut out = egui::TextEdit::multiline(&mut editor)
             .desired_rows(4)
             .desired_width(ui.available_width())
             .show(ui);
+        ui_kit::text_edit_context_menu(ui, &mut out.response, &mut editor, true, false);
         ui_kit::autofocus(ui, &out.response);
         if let Some(range) = out.cursor_range {
             let a = range.primary.ccursor.index;
@@ -1664,7 +1665,7 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
         .show(egui_ctx, |ui| {
             dlg_section(ui, tr("链接", "Link"));
             hyperlink_field(ui, en, tr("地址", "Address"), |ui| {
-                let r = ui.add(
+                let mut r = ui.add(
                     egui::TextEdit::singleline(&mut url)
                         .desired_width(ui.available_width())
                         .hint_text(tr(
@@ -1672,13 +1673,16 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
                             "https://... or #Sheet2!A1 or #A10",
                         )),
                 );
+                ui_kit::text_edit_context_menu(ui, &mut r, &mut url, false, false);
                 ui_kit::autofocus(ui, &r);
             });
             hyperlink_field(ui, en, tr("显示文字", "Text to display"), |ui| {
-                ui.add(egui::TextEdit::singleline(&mut text).desired_width(ui.available_width()));
+                let mut r =
+                    ui.add(egui::TextEdit::singleline(&mut text).desired_width(ui.available_width()));
+                ui_kit::text_edit_context_menu(ui, &mut r, &mut text, false, false);
             });
             hyperlink_field(ui, en, tr("屏幕提示", "ScreenTip"), |ui| {
-                ui.add(
+                let mut r = ui.add(
                     egui::TextEdit::singleline(&mut tooltip)
                         .desired_width(ui.available_width())
                         .hint_text(tr(
@@ -1686,6 +1690,7 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
                             "Optional: text shown on hover",
                         )),
                 );
+                ui_kit::text_edit_context_menu(ui, &mut r, &mut tooltip, false, false);
             });
             if !ctx.formula_dlg.link_err.is_empty() {
                 ui.colored_label(theme::palette().err_fg, &ctx.formula_dlg.link_err);
@@ -2203,11 +2208,12 @@ pub(crate) fn view_new_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::C
         .resizable(false)
         .show(egui_ctx, |ui| {
             ui_kit::field(ui, tr("名称", "Name"), |ui| {
-                let r = ui.add(
+                let mut r = ui.add(
                     egui::TextEdit::singleline(&mut name)
                         .desired_width(ui.available_width())
                         .hint_text(tr("例如：看一季度", "e.g. Q1 Review")),
                 );
+                ui_kit::text_edit_context_menu(ui, &mut r, &mut name, false, false);
                 ui_kit::autofocus(ui, &r);
             });
             ui.label(
@@ -2605,11 +2611,12 @@ pub(crate) fn sheet_list_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui:
             .show(egui_ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(tr("搜索", "Search"));
-                    let search = ui.add(
+                    let mut search = ui.add(
                         egui::TextEdit::singleline(&mut query)
                             .desired_width(ui.available_width())
                             .hint_text(tr("输入表名", "Filter by sheet name")),
                     );
+                    ui_kit::text_edit_context_menu(ui, &mut search, &mut query, false, false);
                     ui_kit::autofocus(ui, &search);
                 });
                 ui.separator();

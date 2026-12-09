@@ -293,6 +293,37 @@ pub(super) fn read_system_clip() -> SysClip {
 #[cfg(windows)]
 unsafe extern "system" {
     pub(super) fn GetClipboardSequenceNumber() -> u32;
+    #[cfg(not(test))]
+    fn IsClipboardFormatAvailable(format: u32) -> i32;
+}
+
+/// 读取系统剪贴板纯文本（集中加锁；单测走线程隔离的 `TEST_CLIP`，不污染真实剪贴板）。
+pub(crate) fn read_text() -> Option<String> {
+    static IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = IO.lock().ok()?;
+    let text = read_system_clip().text;
+    (!text.is_empty()).then_some(text)
+}
+
+/// O(1) 无锁探测系统剪贴板是否存在可粘贴文本（不调用 `OpenClipboard`，避免右键菜单轮询抢锁）。
+pub(crate) fn has_text() -> bool {
+    #[cfg(test)]
+    {
+        TEST_CLIP.with(|c| c.borrow().as_ref().is_some_and(|s| !s.text.is_empty()))
+    }
+    #[cfg(all(windows, not(test)))]
+    {
+        const CF_TEXT: u32 = 1;
+        const CF_UNICODETEXT: u32 = 13;
+        unsafe {
+            IsClipboardFormatAvailable(CF_UNICODETEXT) != 0
+                || IsClipboardFormatAvailable(CF_TEXT) != 0
+        }
+    }
+    #[cfg(not(any(windows, test)))]
+    {
+        true
+    }
 }
 
 #[inline]
@@ -628,10 +659,7 @@ impl SheetApp {
 
     /// 系统剪贴板读取集中加锁：并行测试/多个 arboard 实例在 Windows 上会互相踩。
     fn read_clipboard_text() -> Option<String> {
-        static IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _g = IO.lock().ok()?;
-        let text = read_system_clip().text;
-        (!text.is_empty()).then_some(text)
+        read_text()
     }
 
     pub(super) fn clear_internal_clip(&mut self) {

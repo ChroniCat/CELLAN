@@ -337,7 +337,7 @@ pub(crate) fn draw_currency_picker(
 
                         ui.horizontal(|ui| {
                             let clear_w = if search.is_empty() { 0.0 } else { 24.0 };
-                            let search_resp = ui.add(
+                            let mut search_resp = ui.add(
                                 egui::TextEdit::singleline(search)
                                     .desired_width((inner_w - clear_w - 4.0).max(140.0))
                                     .hint_text(tr(
@@ -345,6 +345,7 @@ pub(crate) fn draw_currency_picker(
                                         "Search symbol, ISO code, or name (e.g. USD, EUR, £)",
                                     )),
                             );
+                            ui_kit::text_edit_context_menu(ui, &mut search_resp, search, false, false);
                             if just_opened {
                                 search_resp.request_focus();
                             }
@@ -1407,17 +1408,22 @@ impl SheetApp {
                                                 .color(pal.text_weak),
                                         );
                                         let mut custom = self.dialogs.format.fmt_state.format.clone();
-                                        if ui
-                                            .add(
-                                                egui::TextEdit::singleline(&mut custom)
-                                                    .desired_width(ui.available_width())
-                                                    .hint_text(tr(
-                                                        "例如 #,##0.00;[Red]-#,##0.00",
-                                                        "e.g. #,##0.00;[Red]-#,##0.00",
-                                                    )),
-                                            )
-                                            .changed()
-                                        {
+                                        let mut custom_resp = ui.add(
+                                            egui::TextEdit::singleline(&mut custom)
+                                                .desired_width(ui.available_width())
+                                                .hint_text(tr(
+                                                    "例如 #,##0.00;[Red]-#,##0.00",
+                                                    "e.g. #,##0.00;[Red]-#,##0.00",
+                                                )),
+                                        );
+                                        ui_kit::text_edit_context_menu(
+                                            ui,
+                                            &mut custom_resp,
+                                            &mut custom,
+                                            false,
+                                            false,
+                                        );
+                                        if custom_resp.changed() {
                                             self.dialogs.format.fmt_state.format = custom;
                                             self.dialogs.format.fmt_touched.format = true;
                                         }

@@ -139,7 +139,7 @@ pub(crate) fn show_with_usage(
                     if reset || typing {
                         ctx.memory_mut(|m| m.request_focus(input_id));
                     }
-                    let input = field_ui.add(
+                    let mut input = field_ui.add(
                         egui::TextEdit::singleline(state.query)
                             .id(input_id)
                             .frame(false)
@@ -153,6 +153,13 @@ pub(crate) fn show_with_usage(
                                 .color(pal.text_weak),
                             )
                             .desired_width(edit_rect.width()),
+                    );
+                    ui_kit::text_edit_context_menu(
+                        &mut field_ui,
+                        &mut input,
+                        state.query,
+                        false,
+                        false,
                     );
 
                     // Read the query after TextEdit consumes this frame's text, including IME commits.

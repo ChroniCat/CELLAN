@@ -259,8 +259,15 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
                     [lbl_w, 20.0_f32],
                     egui::Label::new(tr("目标单元格:", "Set cell:")),
                 );
-                let r = ui.add(
+                let mut r = ui.add(
                     egui::TextEdit::singleline(&mut ctx.what_if.goal_target).desired_width(150.0),
+                );
+                ui_kit::text_edit_context_menu(
+                    ui,
+                    &mut r,
+                    &mut ctx.what_if.goal_target,
+                    false,
+                    false,
                 );
                 ui_kit::autofocus(ui, &r);
             });
@@ -269,8 +276,15 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
                     [lbl_w, 20.0_f32],
                     egui::Label::new(tr("目标值:", "To value:")),
                 );
-                ui.add(
+                let mut r = ui.add(
                     egui::TextEdit::singleline(&mut ctx.what_if.goal_goal).desired_width(150.0),
+                );
+                ui_kit::text_edit_context_menu(
+                    ui,
+                    &mut r,
+                    &mut ctx.what_if.goal_goal,
+                    false,
+                    false,
                 );
             });
             ui.horizontal(|ui| {
@@ -278,8 +292,15 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
                     [lbl_w, 20.0_f32],
                     egui::Label::new(tr("可变单元格:", "By changing cell:")),
                 );
-                ui.add(
+                let mut r = ui.add(
                     egui::TextEdit::singleline(&mut ctx.what_if.goal_input).desired_width(150.0),
+                );
+                ui_kit::text_edit_context_menu(
+                    ui,
+                    &mut r,
+                    &mut ctx.what_if.goal_input,
+                    false,
+                    false,
                 );
             });
             if !ctx.what_if.goal_msg.is_empty() {
@@ -1574,14 +1595,28 @@ pub(crate) fn name_manager_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: 
             let ref_w = (avail_w - name_w - label_overhead - gap * 3.0_f32).max(110.0_f32);
             ui.horizontal(|ui| {
                 ui.label(tr("名称", "Name"));
-                let name_resp = ui.add(
+                let mut name_resp = ui.add(
                     egui::TextEdit::singleline(&mut ctx.formula_dlg.name_new).desired_width(name_w),
+                );
+                ui_kit::text_edit_context_menu(
+                    ui,
+                    &mut name_resp,
+                    &mut ctx.formula_dlg.name_new,
+                    false,
+                    false,
                 );
                 ui_kit::autofocus(ui, &name_resp);
                 ui.label(tr("引用", "Refers to"));
-                ui.add(
+                let mut ref_resp = ui.add(
                     egui::TextEdit::singleline(&mut ctx.formula_dlg.name_refers)
                         .desired_width(ref_w),
+                );
+                ui_kit::text_edit_context_menu(
+                    ui,
+                    &mut ref_resp,
+                    &mut ctx.formula_dlg.name_refers,
+                    false,
+                    false,
                 );
             });
             ui.add_space(4.0);
@@ -1838,11 +1873,12 @@ pub(crate) fn draw_link_dialog(ctx: &egui::Context, text: &mut String) -> LinkDi
         .open(&mut open)
         .show(ctx, |ui| {
             ui.label(tr("格式：表名!A1:C10", "Format: SheetName!A1:C10"));
-            let r = ui.add(
+            let mut r = ui.add(
                 egui::TextEdit::singleline(text)
                     .desired_width(f32::INFINITY)
                     .hint_text(tr("销售!A1:C100", "Sales!A1:C100")),
             );
+            ui_kit::text_edit_context_menu(ui, &mut r, text, false, false);
             ui_kit::autofocus(ui, &r);
             let (ok_c, cancel_c) =
                 ui_kit::footer_ok_cancel(ui, tr("确定", "OK"), true, tr("取消", "Cancel"));
@@ -1925,11 +1961,12 @@ pub(crate) fn macro_run_dialog_with_dirty(
             "填宏名，例如 Module1.MyMacro",
             "Macro name, e.g. Module1.MyMacro",
         ));
-        let edit_resp = ui.add(
+        let mut edit_resp = ui.add(
             egui::TextEdit::singleline(&mut text)
                 .desired_width(f32::INFINITY)
                 .hint_text("Module1.MyMacro"),
         );
+        ui_kit::text_edit_context_menu(ui, &mut edit_resp, &mut text, false, false);
         ui_kit::autofocus(ui, &edit_resp);
         let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
             ui,

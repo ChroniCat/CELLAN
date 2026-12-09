@@ -3194,10 +3194,17 @@ impl SheetApp {
                     }
                 },
             );
-            ui.add(
+            let mut rev_kw_resp = ui.add(
                 egui::TextEdit::singleline(&mut self.dialogs.review.rev_filter_kw)
                     .hint_text("按表/位置/内容筛选")
                     .desired_width(155.0),
+            );
+            ui_kit::text_edit_context_menu(
+                ui,
+                &mut rev_kw_resp,
+                &mut self.dialogs.review.rev_filter_kw,
+                false,
+                false,
             );
             if ui.small_button("导出 CSV…").clicked() {
                 do_export_csv = true;

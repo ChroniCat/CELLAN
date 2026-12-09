@@ -647,7 +647,9 @@ pub(crate) fn csv_export_dialog(host: &mut impl DocIoHost, ctx: &egui::Context) 
             });
             if d.delim == 4 {
                 ui_kit::field(ui, tr("分隔字符", "Character"), |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut d.custom_delim).desired_width(60.0));
+                    let mut r =
+                        ui.add(egui::TextEdit::singleline(&mut d.custom_delim).desired_width(60.0));
+                    ui_kit::text_edit_context_menu(ui, &mut r, &mut d.custom_delim, false, false);
                 });
             }
             if !d.msg.is_empty() {

@@ -2115,6 +2115,13 @@ impl SheetApp {
                                                 .color(pal.text_weak),
                                             ),
                                     );
+                                    ui_kit::text_edit_context_menu(
+                                        ui,
+                                        &mut q_resp,
+                                        &mut self.comments_panel.query,
+                                        false,
+                                        false,
+                                    );
                                     q_resp.rect += margin;
                                     let focused = q_resp.has_focus();
                                     let hov_t = ui_kit::anim_hover(
@@ -2588,7 +2595,7 @@ impl SheetApp {
                                         |ui| {
                                             let send_clicked =
                                                 filter_chip(ui, tr("发送", "Send"), true).clicked();
-                                            let r_resp = ui.add(
+                                            let mut r_resp = ui.add(
                                                 egui::TextEdit::singleline(
                                                     &mut self.comments_panel.reply_draft,
                                                 )
@@ -2597,6 +2604,13 @@ impl SheetApp {
                                                     "输入回复，Enter 发送…",
                                                     "Write a reply, press Enter to send…",
                                                 )),
+                                            );
+                                            ui_kit::text_edit_context_menu(
+                                                ui,
+                                                &mut r_resp,
+                                                &mut self.comments_panel.reply_draft,
+                                                false,
+                                                false,
                                             );
                                             let ime_composing = ctx.input(|i| {
                                                 i.events.iter().any(|e| {

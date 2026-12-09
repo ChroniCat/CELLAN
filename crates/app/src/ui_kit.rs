@@ -2656,6 +2656,326 @@ pub fn combo_option_row(ui: &mut egui::Ui, label: &str, selected: bool, min_w: f
     }
 }
 
+/// 统一文本输入框右键菜单状态（全局同时至多开启一个，使用 `Order::Tooltip` 浮于模态弹窗与侧栏之上）。
+#[derive(Clone, Debug)]
+struct TextCtxMenuState {
+    owner: egui::Id,
+    pos: egui::Pos2,
+    opened_pass: u64,
+    last_seen_pass: u64,
+    saved_range: Option<(usize, usize)>,
+}
+
+const TEXT_CTX_MENU_KEY: &str = "ui_kit_text_edit_ctx_menu";
+
+/// 当前是否正在为指定 `TextEdit` 显示右键编辑菜单。
+pub fn text_edit_context_menu_open(ctx: &egui::Context, id: egui::Id) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| {
+        d.get_temp::<Option<TextCtxMenuState>>(egui::Id::new(TEXT_CTX_MENU_KEY))
+            .flatten()
+            .is_some_and(|st| st.owner == id && pass <= st.last_seen_pass.saturating_add(2))
+    })
+}
+
+fn sanitize_text_edit_paste(raw: &str, multiline: bool) -> String {
+    if multiline {
+        raw.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        raw.replace(['\r', '\n'], "")
+    }
+}
+
+fn set_text_edit_cursor(ctx: &egui::Context, id: egui::Id, primary: usize, secondary: usize) {
+    let mut st = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    let range = if primary == secondary {
+        egui::text::CCursorRange::one(egui::text::CCursor::new(primary))
+    } else {
+        egui::text::CCursorRange::two(
+            egui::text::CCursor::new(secondary),
+            egui::text::CCursor::new(primary),
+        )
+    };
+    st.cursor.set_char_range(Some(range));
+    egui::TextEdit::store_state(ctx, id, st);
+}
+
+fn text_ctx_menu_row(ui: &mut egui::Ui, label: &str, shortcut: &str, enabled: bool) -> Response {
+    let pal = crate::theme::palette();
+    let fg = if enabled {
+        text_color(ui.visuals())
+    } else {
+        disabled_color(pal)
+    };
+    let hint_fg = if enabled {
+        pal.text_weak
+    } else {
+        disabled_color(pal)
+    };
+    let label_galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(12.0), fg);
+    let hint_galley = ui
+        .painter()
+        .layout_no_wrap(shortcut.to_owned(), FontId::proportional(11.0), hint_fg);
+    let w = (label_galley.size().x + hint_galley.size().x + 36.0)
+        .max(152.0)
+        .max(ui.available_width());
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), sense);
+    let bg = anim_state_bg(
+        ui.ctx(),
+        resp.id,
+        enabled,
+        false,
+        resp.hovered(),
+        resp.is_pointer_button_down_on(),
+        pal.theme.is_dark(),
+    );
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, 5.0, bg);
+    }
+    let lpos = Align2::LEFT_CENTER
+        .anchor_size(egui::pos2(rect.left() + 10.0, rect.center().y), label_galley.size())
+        .min;
+    ui.painter().galley(lpos, label_galley, fg);
+    let rpos = Align2::RIGHT_CENTER
+        .anchor_size(egui::pos2(rect.right() - 10.0, rect.center().y), hint_galley.size())
+        .min;
+    ui.painter().galley(rpos, hint_galley, hint_fg);
+    a11y_role(&resp, label, egui::accesskit::Role::MenuItem, None);
+    resp
+}
+
+/// 为任意 `egui::TextEdit` 挂载统一 Fluent 右键菜单（剪切 / 复制 / 粘贴 / 全选）。
+///
+/// - `multiline == false` 时粘贴自动剔除 `\r`/`\n`，避免单行输入框（如 API Key、URL、密码框）混入换行；
+/// - `password_masked == true` 时禁用剪切与复制（防止密文泄露），但保持粘贴与全选可用；
+/// - 右键瞬间快照选区/光标位置，避免点击菜单项导致失焦后丢失选区。
+pub fn text_edit_context_menu(
+    ui: &mut egui::Ui,
+    response: &mut Response,
+    buf: &mut dyn egui::TextBuffer,
+    multiline: bool,
+    password_masked: bool,
+) {
+    let ctx = ui.ctx().clone();
+    let key = egui::Id::new(TEXT_CTX_MENU_KEY);
+    let sel_cache_key = response.id.with("ui_kit_text_ctx_last_sel");
+    let pass = ctx.cumulative_pass_nr();
+    let char_len = buf.as_str().chars().count();
+
+    let cur_range = egui::TextEdit::load_state(&ctx, response.id)
+        .and_then(|s| s.cursor.char_range())
+        .map(|r| {
+            let lo = r.primary.index.min(r.secondary.index).min(char_len);
+            let hi = r.primary.index.max(r.secondary.index).min(char_len);
+            (lo, hi)
+        });
+    let secondary_pressed_here =
+        response.hovered() && ctx.input(|i| i.pointer.secondary_pressed());
+    let prev_sel = ctx
+        .data(|d| d.get_temp::<Option<(usize, usize)>>(sel_cache_key).flatten())
+        .map(|(lo, hi)| (lo.min(char_len), hi.min(char_len)));
+    // egui 0.31 TextCursorState::pointer_interaction 在任意按键按下（含右键）时会把现有选区折叠成单光标；
+    // 右键按下瞬间立即恢复上一帧非空选区，确保「全选/拖选 → 右键复制/剪切/覆盖粘贴」选区不丢失。
+    let effective_range = if secondary_pressed_here
+        && let Some((lo, hi)) = prev_sel
+        && lo < hi
+    {
+        set_text_edit_cursor(&ctx, response.id, hi, lo);
+        Some((lo, hi))
+    } else {
+        if !secondary_pressed_here {
+            ctx.data_mut(|d| d.insert_temp(sel_cache_key, cur_range));
+        }
+        cur_range
+    };
+
+    if response.secondary_clicked() {
+        let saved_range = effective_range.or(prev_sel);
+        let pos = ctx
+            .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
+            .unwrap_or_else(|| response.rect.center());
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                key,
+                Some(TextCtxMenuState {
+                    owner: response.id,
+                    pos,
+                    opened_pass: pass,
+                    last_seen_pass: pass,
+                    saved_range,
+                }),
+            );
+        });
+    }
+
+    let Some(mut state) = ctx.data(|d| d.get_temp::<Option<TextCtxMenuState>>(key).flatten()) else {
+        return;
+    };
+    if state.owner != response.id {
+        return;
+    }
+    if pass > state.last_seen_pass.saturating_add(2) {
+        ctx.data_mut(|d| d.insert_temp(key, None::<TextCtxMenuState>));
+        return;
+    }
+    state.last_seen_pass = pass;
+    ctx.data_mut(|d| d.insert_temp(key, Some(state.clone())));
+
+    let range = state
+        .saved_range
+        .map(|(lo, hi)| (lo.min(char_len), hi.min(char_len)));
+    let has_sel = range.is_some_and(|(lo, hi)| lo < hi);
+    let editable = ui.is_enabled() && buf.is_mutable();
+    let can_cut = editable && has_sel && !password_masked;
+    let can_copy = has_sel && !password_masked;
+    let can_paste = editable && crate::clipboard::has_text();
+    let can_select_all = char_len > 0;
+
+    let screen = ctx.screen_rect().shrink(6.0);
+    let est_w = 168.0;
+    let est_h = 134.0;
+    let draw_pos = egui::pos2(
+        state.pos.x.clamp(screen.left(), (screen.right() - est_w).max(screen.left())),
+        state.pos.y.clamp(screen.top(), (screen.bottom() - est_h).max(screen.top())),
+    );
+
+    #[derive(Clone, Copy)]
+    enum TextCtxAction {
+        Cut,
+        Copy,
+        Paste,
+        SelectAll,
+    }
+
+    let mut action: Option<TextCtxAction> = None;
+    let tr = crate::i18n::pick;
+    let area_id = egui::Id::new("ui_kit_text_edit_ctx_area");
+    let need_sizing_discard = egui::AreaState::load(&ctx, area_id).is_none();
+    let area = egui::Area::new(area_id)
+        .order(egui::Order::Tooltip)
+        .movable(false)
+        .fade_in(false)
+        .fixed_pos(draw_pos)
+        .default_size(Vec2::new(est_w, est_h))
+        .constrain(true)
+        .interactable(true)
+        .show(&ctx, |ui| {
+            popup_frame(ui.style()).show(ui, |ui| {
+                ui.set_width(156.0);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if text_ctx_menu_row(ui, tr("剪切", "Cut"), "Ctrl+X", can_cut).clicked() && can_cut {
+                    action = Some(TextCtxAction::Cut);
+                }
+                if text_ctx_menu_row(ui, tr("复制", "Copy"), "Ctrl+C", can_copy).clicked()
+                    && can_copy
+                {
+                    action = Some(TextCtxAction::Copy);
+                }
+                if text_ctx_menu_row(ui, tr("粘贴", "Paste"), "Ctrl+V", can_paste).clicked()
+                    && can_paste
+                {
+                    action = Some(TextCtxAction::Paste);
+                }
+                let pal = crate::theme::palette();
+                let (sep_r, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 5.0), Sense::hover());
+                ui.painter().hline(
+                    (sep_r.left() + 6.0)..=(sep_r.right() - 6.0),
+                    sep_r.center().y,
+                    Stroke::new(1.0_f32, pal.chrome_separator()),
+                );
+                if text_ctx_menu_row(ui, tr("全选", "Select All"), "Ctrl+A", can_select_all)
+                    .clicked()
+                    && can_select_all
+                {
+                    action = Some(TextCtxAction::SelectAll);
+                }
+            });
+        });
+    if need_sizing_discard {
+        ctx.request_discard("text_ctx_menu_sizing");
+    }
+
+    let mut should_close = action.is_some();
+    if !should_close && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        should_close = true;
+    }
+    if !should_close && state.opened_pass != pass {
+        let clicked_outside = ctx.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer
+                    .interact_pos()
+                    .or_else(|| i.pointer.hover_pos())
+                    .is_some_and(|p| !area.response.rect.contains(p))
+        });
+        if clicked_outside {
+            should_close = true;
+        }
+    }
+
+    if let Some(act) = action {
+        match act {
+            TextCtxAction::Cut => {
+                if let Some((lo, hi)) = range
+                    && lo < hi
+                {
+                    let selected = buf.char_range(lo..hi).to_owned();
+                    ctx.copy_text(selected);
+                    buf.delete_char_range(lo..hi);
+                    set_text_edit_cursor(&ctx, response.id, lo, lo);
+                    ctx.data_mut(|d| d.insert_temp(sel_cache_key, Some((lo, lo))));
+                    response.mark_changed();
+                    response.request_focus();
+                }
+            }
+            TextCtxAction::Copy => {
+                if let Some((lo, hi)) = range
+                    && lo < hi
+                {
+                    let selected = buf.char_range(lo..hi).to_owned();
+                    ctx.copy_text(selected);
+                    response.request_focus();
+                }
+            }
+            TextCtxAction::Paste => {
+                if let Some(raw_clip) = crate::clipboard::read_text() {
+                    let sanitized = sanitize_text_edit_paste(&raw_clip, multiline);
+                    if !sanitized.is_empty() {
+                        let insert_at = match range {
+                            Some((lo, hi)) => {
+                                if lo < hi {
+                                    buf.delete_char_range(lo..hi);
+                                }
+                                lo
+                            }
+                            None => char_len,
+                        };
+                        let inserted = buf.insert_text(&sanitized, insert_at);
+                        let next_pos = insert_at + inserted;
+                        set_text_edit_cursor(&ctx, response.id, next_pos, next_pos);
+                        ctx.data_mut(|d| d.insert_temp(sel_cache_key, Some((next_pos, next_pos))));
+                        response.mark_changed();
+                        response.request_focus();
+                    }
+                }
+            }
+            TextCtxAction::SelectAll => {
+                set_text_edit_cursor(&ctx, response.id, char_len, 0);
+                ctx.data_mut(|d| d.insert_temp(sel_cache_key, Some((0usize, char_len))));
+                response.request_focus();
+            }
+        }
+    }
+
+    if should_close {
+        ctx.data_mut(|d| d.insert_temp(key, None::<TextCtxMenuState>));
+        ctx.request_repaint();
+    }
+}
+
 /// 统一 Fluent 密码输入框（与 `text_input` 外观完全一致，内置明文/密文切换眼睛按钮）。
 pub fn password_input(
     ui: &mut egui::Ui,
@@ -2729,6 +3049,7 @@ pub fn password_input(
         visible = !visible;
         ui.ctx().data_mut(|d| d.insert_temp(vis_id, visible));
     }
+    text_edit_context_menu(ui, &mut response, buf, false, !visible);
     response
 }
 
@@ -3399,6 +3720,7 @@ pub fn text_input(ui: &mut egui::Ui, buf: &mut String, hint: &str) -> Response {
         border,
         egui::StrokeKind::Inside,
     ));
+    text_edit_context_menu(ui, &mut response, buf, false, false);
     response
 }
 
@@ -4239,8 +4561,7 @@ pub fn spin(ui: &mut egui::Ui, v: &mut f64, min: f64, max: f64, step: f64, width
     let mut elided = false;
     if let Some(mut buf) = edit_buf {
         let enter_hit = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-        let esc_hit = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        let te_resp = ui.put(
+        let mut te_resp = ui.put(
             value_rect,
             egui::TextEdit::singleline(&mut buf)
                 .id(edit_widget_id)
@@ -4250,10 +4571,14 @@ pub fn spin(ui: &mut egui::Ui, v: &mut f64, min: f64, max: f64, step: f64, width
                 .font(FontId::proportional(T_BODY))
                 .text_color(pal.text),
         );
+        text_edit_context_menu(ui, &mut te_resp, &mut buf, false, false);
+        let ctx_menu_open = text_edit_context_menu_open(ui.ctx(), te_resp.id);
+        let esc_hit =
+            !ctx_menu_open && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         if esc_hit {
             ui.ctx().data_mut(|d| d.remove_temp::<String>(edit_state_id));
             ui.memory_mut(|m| m.request_focus(resp.id));
-        } else if enter_hit || te_resp.lost_focus() {
+        } else if enter_hit || (te_resp.lost_focus() && !ctx_menu_open) {
             if let Ok(parsed) = buf.trim().parse::<f64>() {
                 let clamped = parsed.clamp(min, max);
                 if (clamped - *v).abs() > 1e-9 {
@@ -5198,12 +5523,13 @@ pub fn filter_list_box<T, S: std::hash::Hash>(
                 search.clear();
             }
             let edit_w = ui.available_width().max(80.0);
-            ui.add_sized(
+            let mut search_resp = ui.add_sized(
                 [edit_w, 24.0],
                 egui::TextEdit::singleline(search)
                     .desired_width(edit_w)
                     .hint_text(cfg.search_hint),
             );
+            text_edit_context_menu(ui, &mut search_resp, search, false, false);
         });
     });
     ui.add_space(4.0);
@@ -6057,5 +6383,467 @@ mod state_tests {
         (last_out, _) = run_frame(vec![], &mut search);
         assert_eq!(last_out.matched_count, 0);
         assert_eq!(last_out.scroll_y, 0.0);
+    }
+
+    #[test]
+    fn text_input_and_password_input_right_click_paste_copy_cut_select_all() {
+        fn find_text_center(
+            shapes: &[egui::epaint::Shape],
+            needle: &str,
+            out: &mut Option<egui::Pos2>,
+        ) {
+            for s in shapes {
+                match s {
+                    egui::epaint::Shape::Text(ts) => {
+                        if ts.galley.job.text == needle && out.is_none() {
+                            *out = Some(ts.visual_bounding_rect().center());
+                        }
+                    }
+                    egui::epaint::Shape::Vec(inner) => find_text_center(inner, needle, out),
+                    _ => {}
+                }
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let mut url = String::new();
+        let mut api_key = String::new();
+        let mut url_rect = egui::Rect::NOTHING;
+        let mut pw_rect = egui::Rect::NOTHING;
+        let mut url_changed_any = false;
+        let mut pw_changed_any = false;
+
+        let run_step = |events: Vec<egui::Event>,
+                        url: &mut String,
+                        api_key: &mut String,
+                        url_rect: &mut egui::Rect,
+                        pw_rect: &mut egui::Rect,
+                        url_changed_any: &mut bool,
+                        pw_changed_any: &mut bool|
+         -> egui::FullOutput {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            ctx.run(raw, |ctx| {
+                window(ctx, "设置测试", 360.0).show(ctx, |ui| {
+                    let r1 = text_input(ui, url, "接口地址");
+                    *url_rect = r1.rect;
+                    *url_changed_any |= r1.changed();
+                    ui.add_space(6.0);
+                    let r2 = password_input(ui, "test_api_key_pw", api_key, "API Key");
+                    *pw_rect = r2.rect;
+                    *pw_changed_any |= r2.changed();
+                });
+            })
+        };
+
+        for _ in 0..3 {
+            let _ = run_step(
+                vec![],
+                &mut url,
+                &mut api_key,
+                &mut url_rect,
+                &mut pw_rect,
+                &mut url_changed_any,
+                &mut pw_changed_any,
+            );
+        }
+
+        // 1) 右键 text_input -> 粘贴（剔除 \r\n 并触发 changed）
+        crate::clipboard::set_test_clipboard("https://example.com/v1\r\n");
+        let mut menu_out = None;
+        for pressed in [true, false] {
+            menu_out = Some(run_step(
+                vec![
+                    egui::Event::PointerMoved(url_rect.center()),
+                    egui::Event::PointerButton {
+                        pos: url_rect.center(),
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut url,
+                &mut api_key,
+                &mut url_rect,
+                &mut pw_rect,
+                &mut url_changed_any,
+                &mut pw_changed_any,
+            ));
+        }
+        let mut paste_pos = None;
+        for cs in &menu_out.unwrap().shapes {
+            find_text_center(std::slice::from_ref(&cs.shape), "粘贴", &mut paste_pos);
+        }
+        let paste_pos = paste_pos.expect("text_input 右键菜单应包含粘贴");
+        for pressed in [true, false] {
+            let _ = run_step(
+                vec![
+                    egui::Event::PointerMoved(paste_pos),
+                    egui::Event::PointerButton {
+                        pos: paste_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut url,
+                &mut api_key,
+                &mut url_rect,
+                &mut pw_rect,
+                &mut url_changed_any,
+                &mut pw_changed_any,
+            );
+        }
+        assert_eq!(url, "https://example.com/v1");
+        assert!(url_changed_any, "右键粘贴必须标记 response.changed()");
+        let _ = run_step(
+            vec![],
+            &mut url,
+            &mut api_key,
+            &mut url_rect,
+            &mut pw_rect,
+            &mut url_changed_any,
+            &mut pw_changed_any,
+        );
+
+        // 2) 全选 + 剪切：应把文本写入剪贴板命令并清空输入框
+        let mut menu_out = None;
+        for pressed in [true, false] {
+            menu_out = Some(run_step(
+                vec![
+                    egui::Event::PointerMoved(url_rect.center()),
+                    egui::Event::PointerButton {
+                        pos: url_rect.center(),
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut url,
+                &mut api_key,
+                &mut url_rect,
+                &mut pw_rect,
+                &mut url_changed_any,
+                &mut pw_changed_any,
+            ));
+        }
+        let mut sel_all_pos = None;
+        for cs in &menu_out.unwrap().shapes {
+            find_text_center(std::slice::from_ref(&cs.shape), "全选", &mut sel_all_pos);
+        }
+        let sel_all_pos = sel_all_pos.expect("应显示全选");
+        for pressed in [true, false] {
+            let _ = run_step(
+                vec![
+                    egui::Event::PointerMoved(sel_all_pos),
+                    egui::Event::PointerButton {
+                        pos: sel_all_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut url,
+                &mut api_key,
+                &mut url_rect,
+                &mut pw_rect,
+                &mut url_changed_any,
+                &mut pw_changed_any,
+            );
+        }
+        let _ = run_step(
+            vec![],
+            &mut url,
+            &mut api_key,
+            &mut url_rect,
+            &mut pw_rect,
+            &mut url_changed_any,
+            &mut pw_changed_any,
+        );
+        let mut menu_out = None;
+        for pressed in [true, false] {
+            menu_out = Some(run_step(
+                vec![
+                    egui::Event::PointerMoved(url_rect.center()),
+                    egui::Event::PointerButton {
+                        pos: url_rect.center(),
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut url,
+                &mut api_key,
+                &mut url_rect,
+                &mut pw_rect,
+                &mut url_changed_any,
+                &mut pw_changed_any,
+            ));
+        }
+        let mut cut_pos = None;
+        for cs in &menu_out.unwrap().shapes {
+            find_text_center(std::slice::from_ref(&cs.shape), "剪切", &mut cut_pos);
+        }
+        let cut_pos = cut_pos.expect("应显示剪切");
+        let mut copied_cmd = None;
+        for pressed in [true, false] {
+            let out = run_step(
+                vec![
+                    egui::Event::PointerMoved(cut_pos),
+                    egui::Event::PointerButton {
+                        pos: cut_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut url,
+                &mut api_key,
+                &mut url_rect,
+                &mut pw_rect,
+                &mut url_changed_any,
+                &mut pw_changed_any,
+            );
+            for cmd in &out.platform_output.commands {
+                if let egui::OutputCommand::CopyText(s) = cmd {
+                    copied_cmd = Some(s.clone());
+                }
+            }
+        }
+        assert_eq!(copied_cmd.as_deref(), Some("https://example.com/v1"));
+        assert!(url.is_empty(), "全选后右键剪切应清空输入框");
+        let _ = run_step(
+            vec![],
+            &mut url,
+            &mut api_key,
+            &mut url_rect,
+            &mut pw_rect,
+            &mut url_changed_any,
+            &mut pw_changed_any,
+        );
+
+        // 3) 密文 password_input 右键粘贴可用，且密文态下复制不得泄露密钥
+        crate::clipboard::set_test_clipboard("sk-secret-key\n");
+        let pw_click = egui::pos2(pw_rect.left() + 40.0, pw_rect.center().y);
+        let mut menu_out = None;
+        for pressed in [true, false] {
+            menu_out = Some(run_step(
+                vec![
+                    egui::Event::PointerMoved(pw_click),
+                    egui::Event::PointerButton {
+                        pos: pw_click,
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut url,
+                &mut api_key,
+                &mut url_rect,
+                &mut pw_rect,
+                &mut url_changed_any,
+                &mut pw_changed_any,
+            ));
+        }
+        let mut pw_paste_pos = None;
+        for cs in &menu_out.unwrap().shapes {
+            find_text_center(std::slice::from_ref(&cs.shape), "粘贴", &mut pw_paste_pos);
+        }
+        let pw_paste_pos = pw_paste_pos.expect("password_input 右键菜单应包含粘贴");
+        for pressed in [true, false] {
+            let _ = run_step(
+                vec![
+                    egui::Event::PointerMoved(pw_paste_pos),
+                    egui::Event::PointerButton {
+                        pos: pw_paste_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut url,
+                &mut api_key,
+                &mut url_rect,
+                &mut pw_rect,
+                &mut url_changed_any,
+                &mut pw_changed_any,
+            );
+        }
+        assert_eq!(api_key, "sk-secret-key");
+        assert!(pw_changed_any, "密文框右键粘贴必须标记 response.changed()");
+        let _ = run_step(
+            vec![],
+            &mut url,
+            &mut api_key,
+            &mut url_rect,
+            &mut pw_rect,
+            &mut url_changed_any,
+            &mut pw_changed_any,
+        );
+
+        // 全选密文后点击复制，密文态不得输出 CopyText
+        let mut menu_out = None;
+        for pressed in [true, false] {
+            menu_out = Some(run_step(
+                vec![
+                    egui::Event::PointerMoved(pw_click),
+                    egui::Event::PointerButton {
+                        pos: pw_click,
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut url,
+                &mut api_key,
+                &mut url_rect,
+                &mut pw_rect,
+                &mut url_changed_any,
+                &mut pw_changed_any,
+            ));
+        }
+        let mut pw_sel_all = None;
+        for cs in &menu_out.unwrap().shapes {
+            find_text_center(std::slice::from_ref(&cs.shape), "全选", &mut pw_sel_all);
+        }
+        for pressed in [true, false] {
+            let _ = run_step(
+                vec![
+                    egui::Event::PointerMoved(pw_sel_all.unwrap()),
+                    egui::Event::PointerButton {
+                        pos: pw_sel_all.unwrap(),
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut url,
+                &mut api_key,
+                &mut url_rect,
+                &mut pw_rect,
+                &mut url_changed_any,
+                &mut pw_changed_any,
+            );
+        }
+        let _ = run_step(
+            vec![],
+            &mut url,
+            &mut api_key,
+            &mut url_rect,
+            &mut pw_rect,
+            &mut url_changed_any,
+            &mut pw_changed_any,
+        );
+        let mut menu_out = None;
+        for pressed in [true, false] {
+            menu_out = Some(run_step(
+                vec![
+                    egui::Event::PointerMoved(pw_click),
+                    egui::Event::PointerButton {
+                        pos: pw_click,
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut url,
+                &mut api_key,
+                &mut url_rect,
+                &mut pw_rect,
+                &mut url_changed_any,
+                &mut pw_changed_any,
+            ));
+        }
+        let mut pw_copy_pos = None;
+        for cs in &menu_out.unwrap().shapes {
+            find_text_center(std::slice::from_ref(&cs.shape), "复制", &mut pw_copy_pos);
+        }
+        let mut leaked_secret = false;
+        for pressed in [true, false] {
+            let out = run_step(
+                vec![
+                    egui::Event::PointerMoved(pw_copy_pos.unwrap()),
+                    egui::Event::PointerButton {
+                        pos: pw_copy_pos.unwrap(),
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut url,
+                &mut api_key,
+                &mut url_rect,
+                &mut pw_rect,
+                &mut url_changed_any,
+                &mut pw_changed_any,
+            );
+            leaked_secret |= out
+                .platform_output
+                .commands
+                .iter()
+                .any(|c| matches!(c, egui::OutputCommand::CopyText(_)));
+        }
+        assert!(!leaked_secret, "密文状态下右键复制不得泄露密钥");
+
+        // 全选密文后右键粘贴新密钥，应整体覆盖旧密钥而不是拼接
+        crate::clipboard::set_test_clipboard("sk-replaced-key\r\n");
+        let _ = run_step(
+            vec![],
+            &mut url,
+            &mut api_key,
+            &mut url_rect,
+            &mut pw_rect,
+            &mut url_changed_any,
+            &mut pw_changed_any,
+        );
+        let mut menu_out = None;
+        for pressed in [true, false] {
+            menu_out = Some(run_step(
+                vec![
+                    egui::Event::PointerMoved(pw_click),
+                    egui::Event::PointerButton {
+                        pos: pw_click,
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut url,
+                &mut api_key,
+                &mut url_rect,
+                &mut pw_rect,
+                &mut url_changed_any,
+                &mut pw_changed_any,
+            ));
+        }
+        let mut pw_replace_paste = None;
+        for cs in &menu_out.unwrap().shapes {
+            find_text_center(std::slice::from_ref(&cs.shape), "粘贴", &mut pw_replace_paste);
+        }
+        for pressed in [true, false] {
+            let _ = run_step(
+                vec![
+                    egui::Event::PointerMoved(pw_replace_paste.unwrap()),
+                    egui::Event::PointerButton {
+                        pos: pw_replace_paste.unwrap(),
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut url,
+                &mut api_key,
+                &mut url_rect,
+                &mut pw_rect,
+                &mut url_changed_any,
+                &mut pw_changed_any,
+            );
+        }
+        assert_eq!(api_key, "sk-replaced-key");
+        crate::clipboard::clear_test_clipboard();
     }
 }

@@ -550,7 +550,8 @@ fn draw_home_page(
                     .size(12.0)
                     .color(pal.text_weak),
             );
-        let te_resp = ui.put(te_rect, te);
+        let mut te_resp = ui.put(te_rect, te);
+        ui_kit::text_edit_context_menu(ui, &mut te_resp, ctx.home_query, false, false);
         if te_resp.has_focus() {
             p.rect_stroke(
                 sb,

@@ -1009,4 +1009,94 @@ mod tests {
             Some("=SUM(H5:H45)".to_owned())
         );
     }
+
+    #[test]
+    fn update_probe_opens_popup_dialog_for_auto_discovery_ready_and_failure() {
+        let ctx = egui::Context::default();
+        let make_avail = |ver: &str| crate::update::AvailableUpdate {
+            manifest: crate::update::SignedManifest {
+                version: ver.into(),
+                exe: "CELLAN.exe".into(),
+                size: 1024,
+                sha256: "a".repeat(64),
+                sig: "b".repeat(128),
+                notes: "测试更新说明".into(),
+            },
+            source: crate::update::UpdateSource::Http {
+                base_url: "http://127.0.0.1:48768".into(),
+            },
+        };
+
+        // 1) 自动后台检查发现新版本：必须直接弹出软件更新弹窗，而非仅在顶部显示横条
+        let mut host = MockDocIoHost::new();
+        host.update_done = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        host.update_ui.rx = Some(rx);
+        tx.send(crate::UpdateWorkerMsg::CheckDone {
+            manual: false,
+            result: Ok(Some(make_avail("9.99"))),
+        })
+        .unwrap();
+        tabs::update_probe(&mut host, &ctx);
+        assert!(
+            host.update_ui.dialog_open,
+            "自动检测到新版本时应直接弹出软件更新对话框"
+        );
+        assert!(
+            host.doc.load.notice.is_none(),
+            "自动检测到新版本时不应只落到顶部横条"
+        );
+
+        // 2) 用户点击「稍后提醒」后同一版本不再重复自动弹窗
+        let mut snoozed_host = MockDocIoHost::new();
+        snoozed_host.update_done = true;
+        snoozed_host.update_ui.dismissed_version = Some("9.99".into());
+        let (tx, rx) = std::sync::mpsc::channel();
+        snoozed_host.update_ui.rx = Some(rx);
+        tx.send(crate::UpdateWorkerMsg::CheckDone {
+            manual: false,
+            result: Ok(Some(make_avail("9.99"))),
+        })
+        .unwrap();
+        tabs::update_probe(&mut snoozed_host, &ctx);
+        assert!(
+            !snoozed_host.update_ui.dialog_open,
+            "已选择稍后提醒的版本不应自动重复弹窗"
+        );
+
+        // 3) 就地安装完成但存在未保存改动（不可自动重启）：弹出重启就绪对话框
+        let mut ready_host = MockDocIoHost::new();
+        ready_host.update_done = true;
+        ready_host.wb.dirty = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        ready_host.update_ui.rx = Some(rx);
+        tx.send(crate::UpdateWorkerMsg::InstalledInPlace {
+            version: "9.99".into(),
+        })
+        .unwrap();
+        tabs::update_probe(&mut ready_host, &ctx);
+        assert!(
+            ready_host.update_ui.dialog_open,
+            "更新就绪但无法立即自动重启时应弹出更新对话框提醒重启"
+        );
+        assert_eq!(
+            ready_host.update_ui.installed_ready_version.as_deref(),
+            Some("9.99")
+        );
+
+        // 4) 更新失败：直接弹出软件更新对话框展示错误详情
+        let mut fail_host = MockDocIoHost::new();
+        fail_host.update_done = true;
+        fail_host.update_ui.available = Some(make_avail("9.99"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        fail_host.update_ui.rx = Some(rx);
+        tx.send(crate::UpdateWorkerMsg::Failed("网络中断".into()))
+            .unwrap();
+        tabs::update_probe(&mut fail_host, &ctx);
+        assert!(
+            fail_host.update_ui.dialog_open,
+            "更新失败时应弹出软件更新对话框展示错误"
+        );
+        assert_eq!(fail_host.update_ui.error.as_deref(), Some("网络中断"));
+    }
 }

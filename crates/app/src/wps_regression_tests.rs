@@ -1176,55 +1176,245 @@ fn ai_composer_ime_commit_enter_does_not_prematurely_send() {
     app.ai.cfg.api_key = "test-key".into();
     app.ai.draft = "请帮我用 ".into();
 
+    let enter_ev = |modifiers: egui::Modifiers| egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: Some(egui::Key::Enter),
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+
     // 第 0 帧渲染出输入框并赋予焦点
     wps_frame(&mut app, &ctx, vec![], egui::Modifiers::NONE);
     ctx.memory_mut(|m| m.request_focus(egui::Id::new("wps_ai_draft_input")));
 
-    // 第 1 帧：中文输入法组字态 Preedit
+    // 第 1 帧：中文输入法组字态 Preedit + 组字期内 Enter，既不得发送也不得插入换行
     wps_frame(
         &mut app,
         &ctx,
-        vec![egui::Event::Ime(egui::ImeEvent::Preedit("vlookup".into()))],
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Preedit("vlookup".into())),
+            enter_ev(egui::Modifiers::NONE),
+        ],
         egui::Modifiers::NONE,
     );
+    assert!(!app.ai.busy);
+    assert!(app.ai.messages.is_empty(), "组字期 Enter 不得触发发送");
+    assert!(
+        !app.ai.draft.contains('\n'),
+        "中文输入法组字期按 Enter 不得插入换行：{:?}",
+        app.ai.draft
+    );
 
-    // 第 2 帧：输入法按 Enter 确认上屏（Commit + Enter），不得误发送请求
+    // 第 2 帧：输入法按 Enter 确认上屏（Commit + Enter），不得误发送请求，也不得自动换行
     wps_frame(
         &mut app,
         &ctx,
         vec![
             egui::Event::Ime(egui::ImeEvent::Commit("vlookup".into())),
-            egui::Event::Key {
-                key: egui::Key::Enter,
-                physical_key: Some(egui::Key::Enter),
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            },
+            enter_ev(egui::Modifiers::NONE),
         ],
         egui::Modifiers::NONE,
     );
     assert!(!app.ai.busy);
     assert!(app.ai.messages.is_empty(), "IME 上屏时的 Enter 不得触发发送");
-    assert!(app.ai.draft.contains("vlookup"), "上屏文本应留在输入框：{}", app.ai.draft);
+    assert_eq!(
+        app.ai.draft, "请帮我用 vlookup",
+        "IME 上屏按 Enter 应仅上屏文本且不插入换行：{:?}",
+        app.ai.draft
+    );
+
+    // 第 2b 帧：非输入法态按 Shift+Enter 仍可正常换行
+    ctx.memory_mut(|m| m.request_focus(egui::Id::new("wps_ai_draft_input")));
+    wps_frame(
+        &mut app,
+        &ctx,
+        vec![enter_ev(egui::Modifiers::SHIFT)],
+        egui::Modifiers::SHIFT,
+    );
+    assert!(app.ai.messages.is_empty(), "Shift+Enter 应换行而不发送");
+    assert_eq!(app.ai.draft, "请帮我用 vlookup\n");
+
+    // 第 2c 帧：若 ime_composing 因系统输入法静默退出而卡住，普通文本事件应解锁
+    app.ai.ime_composing = true;
+    wps_frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Text("第二行".into())],
+        egui::Modifiers::NONE,
+    );
+    assert!(!app.ai.ime_composing, "普通文本应自动解锁卡住的 ime_composing");
+    assert_eq!(app.ai.draft, "请帮我用 vlookup\n第二行");
 
     // 第 3 帧：非输入法状态直接按 Enter，正常发送
     ctx.memory_mut(|m| m.request_focus(egui::Id::new("wps_ai_draft_input")));
     wps_frame(
         &mut app,
         &ctx,
-        vec![egui::Event::Key {
-            key: egui::Key::Enter,
-            physical_key: Some(egui::Key::Enter),
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        }],
+        vec![enter_ev(egui::Modifiers::NONE)],
         egui::Modifiers::NONE,
     );
     assert_eq!(app.ai.messages.len(), 2, "普通 Enter 应正常提交消息");
     assert!(app.ai.draft.is_empty());
     app.stop_ai_generation();
+
+    // 第 4 帧：空草稿按普通 Enter 也不应塞入空换行
+    ctx.memory_mut(|m| m.request_focus(egui::Id::new("wps_ai_draft_input")));
+    wps_frame(
+        &mut app,
+        &ctx,
+        vec![enter_ev(egui::Modifiers::NONE)],
+        egui::Modifiers::NONE,
+    );
+    assert!(
+        app.ai.draft.is_empty(),
+        "空草稿按 Enter 不得插入换行：{:?}",
+        app.ai.draft
+    );
+}
+
+#[test]
+fn ai_composer_and_settings_inputs_support_right_click_paste() {
+    fn find_last_text_center(
+        shapes: &[egui::epaint::Shape],
+        needle: &str,
+        out: &mut Option<egui::Pos2>,
+    ) {
+        for s in shapes {
+            match s {
+                egui::epaint::Shape::Text(ts) => {
+                    if ts.galley.job.text == needle {
+                        *out = Some(ts.visual_bounding_rect().center());
+                    }
+                }
+                egui::epaint::Shape::Vec(inner) => find_last_text_center(inner, needle, out),
+                _ => {}
+            }
+        }
+    }
+
+    let ctx = egui::Context::default();
+    let mut app = wps_app(&ctx);
+    app.ai.open = true;
+    app.ai.settings_open = true;
+    app.ai.draft.clear();
+    app.ai.draft_cfg.api_key.clear();
+
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut run_ai_frame = |app: &mut SheetApp, events: Vec<egui::Event>| -> egui::FullOutput {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 900.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        ctx.run(raw, |ctx| eframe::App::update(app, ctx, &mut frame))
+    };
+
+    // 1) 在 AI 助手对话框输入框右键粘贴多行文本
+    crate::clipboard::set_test_clipboard("第一行需求\r\n第二行补充");
+    let mut out = None;
+    for _ in 0..3 {
+        out = Some(run_ai_frame(&mut app, vec![]));
+    }
+    let mut draft_hint_pos = None;
+    for cs in &out.as_ref().unwrap().shapes {
+        find_last_text_center(
+            std::slice::from_ref(&cs.shape),
+            "输入需求，可拖入文件或粘贴路径…（Enter 发送）",
+            &mut draft_hint_pos,
+        );
+    }
+    let draft_pos = draft_hint_pos.expect("AI 输入框应渲染");
+    let mut menu_out = None;
+    for pressed in [true, false] {
+        menu_out = Some(run_ai_frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(draft_pos),
+                egui::Event::PointerButton {
+                    pos: draft_pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        ));
+    }
+    let mut paste_pos = None;
+    for cs in &menu_out.as_ref().unwrap().shapes {
+        find_last_text_center(std::slice::from_ref(&cs.shape), "粘贴", &mut paste_pos);
+    }
+    let paste_pos = paste_pos.expect("右键菜单应显示「粘贴」项");
+    for pressed in [true, false] {
+        let _ = run_ai_frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(paste_pos),
+                egui::Event::PointerButton {
+                    pos: paste_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    assert_eq!(app.ai.draft, "第一行需求\n第二行补充");
+
+    // 2) 在 AI 设置里的 API Key 密文输入框右键粘贴（自动去末尾换行）
+    crate::clipboard::set_test_clipboard("sk-cellan-test-123456\r\n");
+    let mut settings_out = None;
+    for _ in 0..2 {
+        settings_out = Some(run_ai_frame(&mut app, vec![]));
+    }
+    let mut api_key_pos = None;
+    for cs in &settings_out.as_ref().unwrap().shapes {
+        find_last_text_center(
+            std::slice::from_ref(&cs.shape),
+            "输入访问密钥",
+            &mut api_key_pos,
+        );
+    }
+    let api_key_pos = api_key_pos.expect("API Key 输入框应渲染");
+    let mut key_menu_out = None;
+    for pressed in [true, false] {
+        key_menu_out = Some(run_ai_frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(api_key_pos),
+                egui::Event::PointerButton {
+                    pos: api_key_pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        ));
+    }
+    let mut key_paste_pos = None;
+    for cs in &key_menu_out.as_ref().unwrap().shapes {
+        find_last_text_center(std::slice::from_ref(&cs.shape), "粘贴", &mut key_paste_pos);
+    }
+    let key_paste_pos = key_paste_pos.expect("API Key 右键菜单应显示「粘贴」项");
+    for pressed in [true, false] {
+        let _ = run_ai_frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(key_paste_pos),
+                egui::Event::PointerButton {
+                    pos: key_paste_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    assert_eq!(app.ai.draft_cfg.api_key, "sk-cellan-test-123456");
+    crate::clipboard::clear_test_clipboard();
 }
 
 #[test]

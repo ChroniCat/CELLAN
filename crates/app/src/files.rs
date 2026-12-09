@@ -956,6 +956,7 @@ fn fluent_input_28(ui: &mut egui::Ui, buf: &mut String, hint: &str, width: f32) 
             egui::StrokeKind::Inside,
         ),
     );
+    ui_kit::text_edit_context_menu(ui, &mut response, buf, false, false);
     response
 }
 

@@ -590,7 +590,7 @@ pub(crate) fn show_note_dialog(
                             };
                             ui.label(egui::RichText::new(badge).size(11.0).weak());
                         }
-                        let f_resp = ui.add(
+                        let mut f_resp = ui.add(
                             egui::TextEdit::singleline(&mut ui_ctx.note_editor_ui.find_query)
                                 .id(find_id)
                                 .desired_width(f32::INFINITY)
@@ -598,6 +598,13 @@ pub(crate) fn show_note_dialog(
                                     "在当前批注内查找关键词（如单号、日期）…",
                                     "Find in this comment (e.g., ID, date)…",
                                 )),
+                        );
+                        ui_kit::text_edit_context_menu(
+                            ui,
+                            &mut f_resp,
+                            &mut ui_ctx.note_editor_ui.find_query,
+                            false,
+                            false,
                         );
                         if ui_ctx.note_editor_ui.find_focus_requested {
                             f_resp.request_focus();
@@ -682,7 +689,7 @@ pub(crate) fn show_note_dialog(
                         }
                         sa.show(ui, |ui| {
                             ui.visuals_mut().widgets = orig_widgets;
-                            let out = egui::TextEdit::multiline(ui_ctx.text)
+                            let mut out = egui::TextEdit::multiline(ui_ctx.text)
                                 .id(te_id)
                                 .frame(false)
                                 .margin(egui::Margin::ZERO)
@@ -694,6 +701,13 @@ pub(crate) fn show_note_dialog(
                                         .color(pal.text_weak),
                                 )
                                 .show(ui);
+                            ui_kit::text_edit_context_menu(
+                                ui,
+                                &mut out.response,
+                                ui_ctx.text,
+                                true,
+                                false,
+                            );
 
                             // 批注内查找高亮叠加绘制（保留焦点在查找框内，同时直观标出全部命中）
                             if !find_matches.is_empty() {
@@ -847,10 +861,17 @@ pub(crate) fn show_note_dialog(
                             let val = std::mem::take(&mut ui_ctx.comments_panel.new_phrase_buf);
                             let _ = ui_ctx.comments_panel.add_custom_phrase(&val);
                         }
-                        ui.add(
+                        let mut phrase_resp = ui.add(
                             egui::TextEdit::singleline(&mut ui_ctx.comments_panel.new_phrase_buf)
                                 .desired_width(f32::INFINITY)
                                 .hint_text(tr("添加自定义常用语…", "Add custom quick phrase…")),
+                        );
+                        ui_kit::text_edit_context_menu(
+                            ui,
+                            &mut phrase_resp,
+                            &mut ui_ctx.comments_panel.new_phrase_buf,
+                            false,
+                            false,
                         );
                     });
                 });
@@ -954,7 +975,7 @@ pub(crate) fn show_note_dialog(
                 egui::Layout::right_to_left(egui::Align::Center),
                 |ui| {
                     let reply_clicked = ui_kit::secondary_button(ui, tr("回复", "Reply")).clicked();
-                    let r_resp = ui.add(
+                    let mut r_resp = ui.add(
                         egui::TextEdit::singleline(ui_ctx.note_reply_buf)
                             .id(reply_id)
                             .desired_width(f32::INFINITY)
@@ -962,6 +983,13 @@ pub(crate) fn show_note_dialog(
                                 "添加线程回复（Enter 发送）…",
                                 "Add a reply (Enter to send)…",
                             )),
+                    );
+                    ui_kit::text_edit_context_menu(
+                        ui,
+                        &mut r_resp,
+                        ui_ctx.note_reply_buf,
+                        false,
+                        false,
                     );
                     let enter_in_reply = r_resp.lost_focus()
                         && ui.input(|i| {

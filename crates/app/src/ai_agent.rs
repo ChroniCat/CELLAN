@@ -3393,40 +3393,91 @@ impl SheetApp {
                         let had_focus = ui.ctx().memory(|m| m.has_focus(te_id));
                         let was_composing = self.ai.ime_composing;
                         let mut ime_event_this_frame = false;
+                        let mut saw_preedit = false;
+                        let mut saw_plain_text = false;
                         let mut raw_enter_pressed = false;
-                        ui.input(|i| {
-                            for ev in &i.events {
-                                if let egui::Event::Ime(ime_ev) = ev {
-                                    match ime_ev {
-                                        egui::ImeEvent::Preedit(s) => {
-                                            if !s.is_empty() {
-                                                self.ai.ime_composing = true;
-                                                ime_event_this_frame = true;
-                                            } else {
-                                                if was_composing {
+                        if had_focus {
+                            if !ui.ctx().memory(|m| m.had_focus_last_frame(te_id)) {
+                                ui.input_mut(|input| {
+                                    let has_preedit = input.events.iter().any(|e| {
+                                        matches!(
+                                            e,
+                                            egui::Event::Ime(egui::ImeEvent::Preedit(t))
+                                                if !t.is_empty()
+                                        )
+                                    });
+                                    if has_preedit {
+                                        input.events.retain(|e| {
+                                            !matches!(e, egui::Event::Ime(egui::ImeEvent::Enabled))
+                                        });
+                                    }
+                                });
+                            }
+                            ui.input(|i| {
+                                for ev in &i.events {
+                                    match ev {
+                                        egui::Event::Ime(ime_ev) => match ime_ev {
+                                            egui::ImeEvent::Preedit(s) => {
+                                                if !s.is_empty() {
+                                                    saw_preedit = true;
+                                                    self.ai.ime_composing = true;
                                                     ime_event_this_frame = true;
+                                                } else {
+                                                    if was_composing {
+                                                        ime_event_this_frame = true;
+                                                    }
+                                                    self.ai.ime_composing = false;
                                                 }
+                                            }
+                                            egui::ImeEvent::Commit(_) => {
+                                                ime_event_this_frame = true;
                                                 self.ai.ime_composing = false;
                                             }
+                                            egui::ImeEvent::Disabled => {
+                                                self.ai.ime_composing = false;
+                                            }
+                                            egui::ImeEvent::Enabled => {}
+                                        },
+                                        egui::Event::Text(text) if !text.is_empty() => {
+                                            saw_plain_text = true;
                                         }
-                                        egui::ImeEvent::Commit(_) => {
-                                            ime_event_this_frame = true;
-                                            self.ai.ime_composing = false;
-                                        }
-                                        egui::ImeEvent::Disabled => {
-                                            self.ai.ime_composing = false;
-                                        }
-                                        egui::ImeEvent::Enabled => {}
+                                        _ => {}
                                     }
                                 }
-                            }
-                            raw_enter_pressed = i.key_pressed(Key::Enter)
-                                && !i.modifiers.shift
-                                && !i.modifiers.alt
-                                && !i.modifiers.command;
-                        });
-                        let ime_busy =
+                                raw_enter_pressed = i.key_pressed(Key::Enter)
+                                    && !i.modifiers.shift
+                                    && !i.modifiers.alt
+                                    && !i.modifiers.command;
+                            });
+                        } else {
+                            self.ai.ime_composing = false;
+                        }
+                        let mut ime_busy =
                             was_composing || self.ai.ime_composing || ime_event_this_frame;
+                        if saw_plain_text && !saw_preedit && self.ai.ime_composing {
+                            self.ai.ime_composing = false;
+                            ime_busy = false;
+                        }
+                        if had_focus && ime_busy {
+                            ui.input_mut(|i| {
+                                i.events.retain(|event| {
+                                    !matches!(
+                                        event,
+                                        egui::Event::Key {
+                                            key: Key::Enter
+                                                | Key::Escape
+                                                | Key::Tab
+                                                | Key::Backspace
+                                                | Key::ArrowUp
+                                                | Key::ArrowDown
+                                                | Key::ArrowLeft
+                                                | Key::ArrowRight,
+                                            ..
+                                        } | egui::Event::Key { repeat: true, .. }
+                                    )
+                                });
+                            });
+                        }
                         let mut enter_send = false;
                         if had_focus
                             && !self.ai.busy
@@ -3472,7 +3523,7 @@ impl SheetApp {
                                     .max_height(120.0)
                                     .auto_shrink([false, true])
                                     .show(ui, |ui| {
-                                        ui.add(
+                                        let mut resp = ui.add(
                                             egui::TextEdit::multiline(&mut self.ai.draft)
                                                 .id(te_id)
                                                 .frame(false)
@@ -3480,6 +3531,10 @@ impl SheetApp {
                                                 .font(FontId::proportional(13.0))
                                                 .desired_rows(2)
                                                 .desired_width(ui.available_width())
+                                                .return_key(Some(egui::KeyboardShortcut::new(
+                                                    egui::Modifiers::SHIFT,
+                                                    Key::Enter,
+                                                )))
                                                 .hint_text(
                                                     egui::RichText::new(crate::i18n::pick(
                                                         "输入需求，可拖入文件或粘贴路径…（Enter 发送）",
@@ -3488,7 +3543,15 @@ impl SheetApp {
                                                     .size(12.0)
                                                     .color(pal.text_muted),
                                                 ),
-                                        )
+                                        );
+                                        ui_kit::text_edit_context_menu(
+                                            ui,
+                                            &mut resp,
+                                            &mut self.ai.draft,
+                                            true,
+                                            false,
+                                        );
+                                        resp
                                     })
                                     .inner;
 

@@ -1994,13 +1994,20 @@ pub(crate) fn protect_dialog<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
                     let btn_w = if en { 132.0_f32 } else { 96.0_f32 };
                     let gap = ui.spacing().item_spacing.x;
                     let name_w = (ui.available_width() - btn_w - gap).max(100.0);
-                    ui.add(
+                    let mut title_resp = ui.add(
                         egui::TextEdit::singleline(&mut d.new_range_title)
                             .hint_text(tr(
                                 "区域名称（留空自动命名）",
                                 "Range title (auto-named if blank)",
                             ))
                             .desired_width(name_w),
+                    );
+                    ui_kit::text_edit_context_menu(
+                        ui,
+                        &mut title_resp,
+                        &mut d.new_range_title,
+                        false,
+                        false,
                     );
                     if ui
                         .add_sized(

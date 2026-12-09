@@ -590,49 +590,6 @@ pub(crate) fn restart_for_update_now<H: DocIoHost>(host: &mut H, ctx: &egui::Con
     }
 }
 
-pub(crate) fn rollback_to_prev_now<H: DocIoHost>(
-    host: &mut H,
-    ctx: &egui::Context,
-) -> Result<(), String> {
-    if !can_manual_restart_after_update(host) {
-        return Err("请先保存未保存的工作簿并结束正在进行的任务后再回滚".into());
-    }
-    let manifest = update::rollback_in_place()?;
-    let saved_session = save_restart_session(host);
-    let reopen_path = if saved_session {
-        None
-    } else {
-        host.io_ref().0.wb.path.clone()
-    };
-    match update::spawn_restarted_after_rollback(reopen_path.as_deref()) {
-        Ok(()) => {
-            host.io_mut().0.doc.collab.pending_exit_reason =
-                Some(crate::collab_outbox::SessionExitReason::CloseWindow);
-            host.detach_session_for_navigation();
-            {
-                let (c, _) = host.io_mut();
-                for tab in &mut c.workspace.tabs {
-                    if let TabSlot::Parked(doc) = tab {
-                        doc.state.collab.pending_exit_reason =
-                            Some(crate::collab_outbox::SessionExitReason::CloseWindow);
-                        H::stop_parked_doc_session(doc);
-                        if let Some(report) = doc.state.collab.last_exit_report.take() {
-                            c.doc.collab.last_exit_report = Some(report);
-                        }
-                    }
-                }
-                *c.status = format!("已回滚至 CELLAN v{}，正在重启…", manifest.version);
-            }
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            Ok(())
-        }
-        Err(e) => Err(format!(
-            "已将程序替换为上一版本 v{}，但自动重启失败（{e}），请手动关闭并重新打开 CELLAN。",
-            manifest.version
-        )),
-    }
-}
-
 pub(crate) fn trigger_restart_into_updated_exe<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
     if !safe_to_restart_after_update(host) {
         return;
@@ -777,27 +734,13 @@ pub(crate) fn update_probe<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                                     || a.update_ui.dismissed_version.as_deref()
                                         == Some(avail.manifest.version.as_str());
                                 let ver = avail.manifest.version.clone();
-                                let src_label = avail.source_label();
                                 *c.status = format!(
                                     "发现新版本 v{ver}，可在「检查更新」中一键升级"
                                 );
                                 a.update_ui.available = Some(avail);
-                                if manual {
+                                if manual || !dismissed {
                                     a.update_ui.dialog_open = true;
                                     clear_old_update_notices = true;
-                                } else if !dismissed {
-                                    notice_to_push = Some(NoticeBanner {
-                                        level: NoticeLevel::Info,
-                                        title: format!("发现新版本 v{ver}"),
-                                        detail: format!(
-                                            "当前 v{} → 最新 v{}（来源：{src_label}，已通过官方公钥数字签名校验）",
-                                            update::VERSION,
-                                            ver
-                                        ),
-                                        actions: vec![("立即更新".into(), NoticeAction::CheckUpdate)],
-                                        tag: Some("update_available"),
-                                        target_doc_uid: None,
-                                    });
                                 }
                             }
                         },
@@ -852,28 +795,22 @@ pub(crate) fn update_probe<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                         tag: Some("update_ready"),
                         target_doc_uid: None,
                     });
+                    if !is_headless_probe_env() {
+                        host.io_mut().1.update_ui.dialog_open = true;
+                    }
                 }
             }
             UpdateWorkerMsg::Failed(err) => {
-                let was_open = {
+                {
                     let (c, a) = host.io_mut();
                     a.update_ui.downloading = false;
                     a.update_ui.progress = None;
                     *c.status = format!("更新失败：{err}");
-                    a.update_ui.error = Some(err.clone());
-                    a.update_ui.dialog_open
-                };
-                host.clear_notice_tag("update_downloading");
-                if !was_open {
-                    host.set_notice(NoticeBanner {
-                        level: NoticeLevel::Error,
-                        title: "软件更新失败".into(),
-                        detail: err,
-                        actions: vec![("查看更新".into(), NoticeAction::CheckUpdate)],
-                        tag: Some("update_failed"),
-                        target_doc_uid: None,
-                    });
+                    a.update_ui.error = Some(err);
+                    a.update_ui.dialog_open = true;
                 }
+                host.clear_notice_tag("update_downloading");
+                host.clear_notice_tag("update_failed");
             }
         }
     }

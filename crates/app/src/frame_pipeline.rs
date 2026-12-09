@@ -2297,10 +2297,18 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                 );
                 let nb_resp = {
                     let st = host.ctx_mut();
-                    child.add_sized(
+                    let mut resp = child.add_sized(
                         Vec2::new(inner.width(), 20.0),
                         egui::TextEdit::singleline(&mut st.editor.name_buf).frame(false),
-                    )
+                    );
+                    ui_kit::text_edit_context_menu(
+                        &mut child,
+                        &mut resp,
+                        &mut st.editor.name_buf,
+                        false,
+                        false,
+                    );
+                    resp
                 };
                 // UI-24.2：名称框在 UIA 里要有名字（否则只念「编辑 A1」）
                 let _ = ui.ctx().accesskit_node_builder(nb_resp.id, |node| {
@@ -2315,7 +2323,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                     let len = host.ctx().editor.name_buf.chars().count();
                     sync_text_edit_cursor(ui.ctx(), nb_resp.id, (0, len));
                 }
-                if nb_resp.lost_focus() {
+                if nb_resp.lost_focus() && !ui_kit::text_edit_context_menu_open(ui.ctx(), nb_resp.id) {
                     let enter = ui.input(|i| i.key_pressed(Key::Enter));
                     host.ctx_mut().editor.name_edit = false;
                     if enter {
@@ -3019,7 +3027,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                     };
                                 let mut buffer =
                                     rich_edit::RunBuffer::new(&mut ed.buf, &ed.rich);
-                                let te = if use_multiline {
+                                let mut te = if use_multiline {
                                     egui::ScrollArea::vertical()
                                         .id_salt("fx_multiline_scroll")
                                         .max_height((ed_rect.height() - 2.0).max(20.0))
@@ -3051,6 +3059,13 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                             .layouter(&mut layouter),
                                     )
                                 };
+                                ui_kit::text_edit_context_menu(
+                                    &mut child,
+                                    &mut te,
+                                    &mut buffer,
+                                    use_multiline,
+                                    false,
+                                );
                                 ed.selection_format_ui(ui.ctx(), &te);
                                 // UI-24.2：编辑栏在 UIA 里要有名字（值本身由 TextEdit 的 Value 给出）
                                 let _ = ui.ctx().accesskit_node_builder(te.id, |node| {
