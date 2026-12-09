@@ -37,11 +37,12 @@ use super::fs_guard::{
 };
 use super::io_helpers::{
     self, DEFAULT_MAX_DIM_PX, DEFAULT_READ_TEXT_MAX_BYTES, DEFAULT_TABLE_MAX_COLS,
-    DEFAULT_TABLE_MAX_ROWS, cell_value_to_json, compute_contain_picture_off, json_to_cell_value,
-    parse_a1_checked, parse_col_0based, parse_hex_rgb, valid_sheet_name,
+    DEFAULT_TABLE_MAX_ROWS, HARD_MAX_DIM_PX, MIN_MAX_DIM_PX, PreparedImage, cell_value_to_json,
+    compute_contain_picture_off, json_to_cell_value, parse_a1_checked, parse_col_0based,
+    parse_hex_rgb, valid_sheet_name,
 };
 use super::protocol::{HostExcType, HostRequest, HostResponse, MountSpec, SandboxProgress};
-use super::SandboxHost;
+use super::{SandboxCancel, SandboxHost};
 
 pub const MAX_TOTAL_CELL_WRITES: usize = 20_000;
 pub const MAX_IMAGES_PER_SCRIPT: usize = 500;
@@ -151,8 +152,6 @@ struct StagedPicture {
     /// single-cell EMU `off` is recomputed against the target cell's final pixel size
     /// whenever row heights / col widths change and again during `into_patch` / `commit_to_app`.
     contain_dims: Option<(u32, u32)>,
-    /// Index into `working_wb.sheets[si].pictures` so layout edits update live snapshot too.
-    working_pic_idx: usize,
 }
 
 /// Buffered workbook mutations produced during a background sandbox run.
@@ -738,7 +737,7 @@ impl StagedWorkbookPatch {
     }
 }
 
-/// Thread-safe (`Send`) host bridge that handles all 15 Python sandbox host calls
+/// Thread-safe (`Send`) host bridge that handles all 16 Python sandbox host calls
 /// against a private CoW workbook snapshot and stages every mutation cleanly.
 pub struct WorkbookBridge {
     working_wb: Workbook,
@@ -757,6 +756,7 @@ pub struct WorkbookBridge {
     layout_edit_count: usize,
     stats: HostBridgeStats,
     progress: Option<Arc<SandboxProgress>>,
+    cancel: Option<SandboxCancel>,
 }
 
 impl WorkbookBridge {
@@ -806,6 +806,7 @@ impl WorkbookBridge {
             layout_edit_count: 0,
             stats: HostBridgeStats::default(),
             progress: None,
+            cancel: None,
         })
     }
 
@@ -835,6 +836,21 @@ impl WorkbookBridge {
         self.progress = progress;
     }
 
+    /// Attach a shared [`SandboxCancel`] token so long-running host operations
+    /// (directory listing, table reading, parallel batch image prep) abort promptly.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: SandboxCancel) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    /// Replace or clear the cooperative [`SandboxCancel`] token.
+    #[allow(dead_code)]
+    pub fn set_cancel(&mut self, cancel: Option<SandboxCancel>) {
+        self.cancel = cancel;
+    }
+
     #[allow(dead_code)]
     pub fn progress(&self) -> Option<&Arc<SandboxProgress>> {
         self.progress.as_ref()
@@ -845,6 +861,11 @@ impl WorkbookBridge {
         if let Some(p) = &self.progress {
             p.touch_activity();
         }
+    }
+
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(SandboxCancel::is_cancelled)
     }
 
     #[allow(dead_code)]
@@ -869,7 +890,7 @@ impl WorkbookBridge {
         if si >= self.working_wb.sheets.len() {
             return;
         }
-        let sh = self.working_wb.sheet_mut(si);
+        let sh = self.working_wb.sheet(si);
         for sp in staged_list.iter_mut() {
             let Some((img_w, img_h)) = sp.contain_dims else {
                 continue;
@@ -882,10 +903,6 @@ impl WorkbookBridge {
             let off = compute_contain_picture_off(sh.cols.size(c), sh.rows.size(r), img_w, img_h);
             sp.picture.rect = (r, c, r, c);
             sp.picture.off = off;
-            if let Some(wp) = sh.pictures.get_mut(sp.working_pic_idx) {
-                wp.rect = (r, c, r, c);
-                wp.off = off;
-            }
         }
     }
 
@@ -1097,12 +1114,14 @@ impl WorkbookBridge {
             Ok(v) => v.unwrap_or(false),
             Err(e) => return e,
         };
-        match io_helpers::list_files_json(
+        match io_helpers::list_files_json_with_progress(
             &mut self.mounts,
             &virtual_dir,
             recursive,
             exts.as_deref(),
             include_dirs,
+            self.progress.as_deref(),
+            self.cancel.as_ref(),
         ) {
             Ok(v) => HostResponse::ok(v),
             Err(e) => e.into(),
@@ -1121,7 +1140,13 @@ impl WorkbookBridge {
                 None => return HostResponse::type_error("max_bytes must be an integer"),
             },
         };
-        match io_helpers::read_text_str(&mut self.mounts, vpath, max_bytes) {
+        match io_helpers::read_text_str_with_progress(
+            &mut self.mounts,
+            vpath,
+            max_bytes,
+            self.progress.as_deref(),
+            self.cancel.as_ref(),
+        ) {
             Ok(text) => HostResponse::ok(JsonValue::String(text)),
             Err(e) => e.into(),
         }
@@ -1151,12 +1176,14 @@ impl WorkbookBridge {
                 None => return HostResponse::type_error("max_cols must be an integer"),
             },
         };
-        match io_helpers::read_table_json(
+        match io_helpers::read_table_json_with_progress(
             &mut self.mounts,
             vpath,
             sheet.as_deref(),
             max_rows,
             max_cols,
+            self.progress.as_deref(),
+            self.cancel.as_ref(),
         ) {
             Ok(val) => HostResponse::ok(val),
             Err(e) => e.into(),
@@ -1167,7 +1194,12 @@ impl WorkbookBridge {
         let Some(vpath) = req.arg_str(0, "virtual_path") else {
             return HostResponse::type_error("image_info requires virtual_path string");
         };
-        match io_helpers::image_info_json(&mut self.mounts, vpath) {
+        match io_helpers::image_info_json_with_progress(
+            &mut self.mounts,
+            vpath,
+            self.progress.as_deref(),
+            self.cancel.as_ref(),
+        ) {
             Ok(v) => HostResponse::ok(v),
             Err(e) => e.into(),
         }
@@ -1693,83 +1725,45 @@ impl WorkbookBridge {
         }
     }
 
-    fn op_wb_insert_image(&mut self, req: &HostRequest) -> HostResponse {
-        if self.stats.images_inserted >= MAX_IMAGES_PER_SCRIPT {
-            return HostResponse::value_error(format!(
-                "image insertion limit exceeded ({MAX_IMAGES_PER_SCRIPT} images per script)"
-            ));
+    fn parse_fit_mode(raw: &str) -> Result<&'static str, HostResponse> {
+        let norm = raw.trim().to_ascii_lowercase();
+        match norm.as_str() {
+            "" | "contain" | "cell" => Ok("contain"),
+            "embed" => Ok("embed"),
+            "stretch" => Ok("stretch"),
+            "original" | "native" => Ok("original"),
+            _ => Err(HostResponse::value_error(format!(
+                "unsupported fit mode '{norm}'; expected 'contain', 'embed', or 'stretch'"
+            ))),
         }
-        let Some(row_v) = req.param(0, "row") else {
-            return HostResponse::type_error("wb_insert_image requires 'row' (1-based int)");
-        };
-        let Some(col_v) = req.param(1, "col") else {
-            return HostResponse::type_error("wb_insert_image requires 'col' (1-based int or letter)");
-        };
-        let Some(vpath) = req.arg_str(2, "virtual_path") else {
-            return HostResponse::type_error("wb_insert_image requires 'virtual_path' string");
-        };
-        let r = match Self::parse_row_0based(row_v) {
-            Ok(r) => r,
-            Err(e) => return e,
-        };
-        let c = match parse_col_0based(col_v) {
-            Ok(c) => c,
-            Err(m) => return HostResponse::value_error(m),
-        };
-        let sheet = match Self::parse_optional_str_param(req, 3, "sheet") {
-            Ok(s) => s,
-            Err(e) => return e,
-        };
-        let si = match self.resolve_sheet_idx(sheet.as_deref()) {
-            Ok(si) => si,
-            Err(e) => return e,
-        };
-        let fit_raw = match Self::parse_optional_str_param(req, 4, "fit") {
-            Ok(Some(s)) if !s.trim().is_empty() => s.trim().to_ascii_lowercase(),
-            Ok(_) => "contain".to_owned(),
-            Err(e) => return e,
-        };
-        let fit_mode = match fit_raw.as_str() {
-            "contain" | "cell" => "contain",
-            "embed" => "embed",
-            "stretch" => "stretch",
-            "original" | "native" => "original",
-            _ => {
-                return HostResponse::value_error(format!(
-                    "unsupported fit mode '{fit_raw}'; expected 'contain', 'embed', or 'stretch'"
-                ));
-            }
-        };
-        let max_dim_px = match req.param(5, "max_dim_px") {
-            None | Some(JsonValue::Null) => DEFAULT_MAX_DIM_PX,
+    }
+
+    fn parse_max_dim_px_val(val: Option<&JsonValue>, default_val: u32) -> Result<u32, HostResponse> {
+        match val {
+            None | Some(JsonValue::Null) => Ok(default_val),
             Some(v) => match v.as_i64() {
-                Some(n) if n > 0 && n <= i64::from(u32::MAX) => n as u32,
-                Some(_) => return HostResponse::value_error("max_dim_px must be a positive integer"),
-                None => return HostResponse::type_error("max_dim_px must be an integer"),
+                Some(n)
+                    if n >= i64::from(MIN_MAX_DIM_PX) && n <= i64::from(HARD_MAX_DIM_PX) =>
+                {
+                    Ok(n as u32)
+                }
+                Some(_) => Err(HostResponse::value_error(format!(
+                    "max_dim_px must be between {MIN_MAX_DIM_PX} and {HARD_MAX_DIM_PX}"
+                ))),
+                None => Err(HostResponse::type_error("max_dim_px must be an integer")),
             },
-        };
-
-        let prepared = match io_helpers::prepare_image_for_workbook_with_progress(
-            &mut self.mounts,
-            vpath,
-            max_dim_px,
-            self.progress.as_deref(),
-        ) {
-            Ok(p) => p,
-            Err(e) => return e.into(),
-        };
-
-        if self
-            .total_image_bytes
-            .saturating_add(prepared.bytes.len())
-            > MAX_TOTAL_IMAGE_BYTES
-        {
-            return HostResponse::value_error(format!(
-                "total inserted image payload exceeds {} MiB limit",
-                MAX_TOTAL_IMAGE_BYTES / (1024 * 1024)
-            ));
         }
+    }
 
+    fn stage_prepared_image(
+        &mut self,
+        si: usize,
+        r: u32,
+        c: u32,
+        vpath: &str,
+        fit_mode: &'static str,
+        prepared: PreparedImage,
+    ) -> JsonValue {
         let byte_len = prepared.bytes.len();
         let file_label = vpath
             .rsplit(['/', '\\'])
@@ -1826,7 +1820,7 @@ impl WorkbookBridge {
             if let Some(p) = &self.progress {
                 p.inc_images();
             }
-            return HostResponse::ok(json!({
+            return json!({
                 "width": prepared.orig_width,
                 "height": prepared.orig_height,
                 "stored_width": prepared.stored_width,
@@ -1835,7 +1829,7 @@ impl WorkbookBridge {
                 "bytes": byte_len,
                 "fit": "embed",
                 "image_id": id,
-            }));
+            });
         }
 
         let (rect, off, contain_dims) = match fit_mode {
@@ -1880,7 +1874,9 @@ impl WorkbookBridge {
         };
 
         let part = sheetcore::pic_write::memory_part(&prepared.bytes, &prepared.ext);
-        let pic_num = self.working_wb.sheet(si).pictures.len() + 1;
+        let pic_num = self.working_wb.sheet(si).pictures.len()
+            + self.pictures.get(&si).map_or(0, Vec::len)
+            + 1;
         let pic_name = file_label.unwrap_or_else(|| format!("图片 {pic_num}"));
 
         let picture = Picture {
@@ -1894,17 +1890,9 @@ impl WorkbookBridge {
             crop: [0.0; 4],
         };
 
-        let working_pic_idx = {
-            let sh = self.working_wb.sheet_mut(si);
-            let idx = sh.pictures.len();
-            sh.pictures.push(picture.clone());
-            sh.pictures_dirty = true;
-            idx
-        };
         self.pictures.entry(si).or_default().push(StagedPicture {
             picture,
             contain_dims,
-            working_pic_idx,
         });
         self.total_image_bytes += byte_len;
         self.stats.images_inserted += 1;
@@ -1912,7 +1900,7 @@ impl WorkbookBridge {
             p.inc_images();
         }
 
-        HostResponse::ok(json!({
+        json!({
             "width": prepared.orig_width,
             "height": prepared.orig_height,
             "stored_width": prepared.stored_width,
@@ -1920,6 +1908,268 @@ impl WorkbookBridge {
             "format": prepared.ext,
             "bytes": byte_len,
             "fit": fit_mode,
+        })
+    }
+
+    fn op_wb_insert_image(&mut self, req: &HostRequest) -> HostResponse {
+        if self.stats.images_inserted >= MAX_IMAGES_PER_SCRIPT {
+            return HostResponse::value_error(format!(
+                "image insertion limit exceeded ({MAX_IMAGES_PER_SCRIPT} images per script)"
+            ));
+        }
+        let Some(row_v) = req.param(0, "row") else {
+            return HostResponse::type_error("wb_insert_image requires 'row' (1-based int)");
+        };
+        let Some(col_v) = req.param(1, "col") else {
+            return HostResponse::type_error("wb_insert_image requires 'col' (1-based int or letter)");
+        };
+        let Some(vpath) = req.arg_str(2, "virtual_path") else {
+            return HostResponse::type_error("wb_insert_image requires 'virtual_path' string");
+        };
+        let r = match Self::parse_row_0based(row_v) {
+            Ok(r) => r,
+            Err(e) => return e,
+        };
+        let c = match parse_col_0based(col_v) {
+            Ok(c) => c,
+            Err(m) => return HostResponse::value_error(m),
+        };
+        let sheet = match Self::parse_optional_str_param(req, 3, "sheet") {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let si = match self.resolve_sheet_idx(sheet.as_deref()) {
+            Ok(si) => si,
+            Err(e) => return e,
+        };
+        let fit_mode = match Self::parse_optional_str_param(req, 4, "fit") {
+            Ok(Some(s)) => match Self::parse_fit_mode(&s) {
+                Ok(mode) => mode,
+                Err(e) => return e,
+            },
+            Ok(None) => "contain",
+            Err(e) => return e,
+        };
+        let max_dim_px = match Self::parse_max_dim_px_val(req.param(5, "max_dim_px"), DEFAULT_MAX_DIM_PX)
+        {
+            Ok(px) => px,
+            Err(e) => return e,
+        };
+
+        let prepared = match io_helpers::prepare_image_for_workbook_with_progress(
+            &mut self.mounts,
+            vpath,
+            max_dim_px,
+            self.progress.as_deref(),
+            self.cancel.as_ref(),
+        ) {
+            Ok(p) => p,
+            Err(e) => return e.into(),
+        };
+
+        if self
+            .total_image_bytes
+            .saturating_add(prepared.bytes.len())
+            > MAX_TOTAL_IMAGE_BYTES
+        {
+            return HostResponse::value_error(format!(
+                "total inserted image payload exceeds {} MiB limit",
+                MAX_TOTAL_IMAGE_BYTES / (1024 * 1024)
+            ));
+        }
+
+        let summary = self.stage_prepared_image(si, r, c, vpath, fit_mode, prepared);
+        HostResponse::ok(summary)
+    }
+
+    fn op_wb_insert_images(&mut self, req: &HostRequest) -> HostResponse {
+        struct ParsedImageItem {
+            si: usize,
+            row: u32,
+            col: u32,
+            vpath: String,
+            fit_mode: &'static str,
+        }
+
+        let Some(items_val) = req.param(0, "items") else {
+            return HostResponse::type_error("wb_insert_images requires 'items' list");
+        };
+        let Some(items) = items_val.as_array() else {
+            return HostResponse::type_error("items must be a list of image insert dicts");
+        };
+
+        let default_sheet = match Self::parse_optional_str_param(req, 1, "sheet") {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let default_si = match self.resolve_sheet_idx(default_sheet.as_deref()) {
+            Ok(si) => si,
+            Err(e) => return e,
+        };
+        let default_fit = match Self::parse_optional_str_param(req, 2, "fit") {
+            Ok(Some(s)) => match Self::parse_fit_mode(&s) {
+                Ok(mode) => mode,
+                Err(e) => return e,
+            },
+            Ok(None) => "contain",
+            Err(e) => return e,
+        };
+        let default_max_dim_px =
+            match Self::parse_max_dim_px_val(req.param(3, "max_dim_px"), DEFAULT_MAX_DIM_PX) {
+                Ok(px) => px,
+                Err(e) => return e,
+            };
+
+        if items.is_empty() {
+            return HostResponse::ok(json!({ "inserted": 0, "images": [] }));
+        }
+        if self.stats.images_inserted.saturating_add(items.len()) > MAX_IMAGES_PER_SCRIPT {
+            return HostResponse::value_error(format!(
+                "image insertion limit exceeded (max {MAX_IMAGES_PER_SCRIPT} images per script)"
+            ));
+        }
+
+        // Parse & validate all items up front (all-or-nothing before reading/staging any image).
+        let mut parsed: Vec<ParsedImageItem> = Vec::with_capacity(items.len());
+        let mut prep_inputs: Vec<(String, u32)> = Vec::with_capacity(items.len());
+        for (idx, item) in items.iter().enumerate() {
+            let Some(obj) = item.as_object() else {
+                return HostResponse::type_error(format!("items[{idx}] must be a dict"));
+            };
+            let si = match obj.get("sheet") {
+                None | Some(JsonValue::Null) => default_si,
+                Some(JsonValue::String(s)) => match self.resolve_sheet_idx(Some(s)) {
+                    Ok(si) => si,
+                    Err(e) => return e,
+                },
+                Some(_) => {
+                    return HostResponse::type_error(format!(
+                        "items[{idx}].sheet must be a string"
+                    ));
+                }
+            };
+            let (row, col) = match obj.get("cell") {
+                Some(JsonValue::String(cell_addr)) => match parse_a1_checked(cell_addr) {
+                    Some(rc) => rc,
+                    None => {
+                        return HostResponse::value_error(format!(
+                            "items[{idx}].cell invalid A1 address '{cell_addr}'"
+                        ));
+                    }
+                },
+                Some(JsonValue::Null) | None => {
+                    if let (Some(rv), Some(cv)) = (obj.get("row"), obj.get("col")) {
+                        let r = match Self::parse_row_0based(rv) {
+                            Ok(r) => r,
+                            Err(e) => return e,
+                        };
+                        let c = match parse_col_0based(cv) {
+                            Ok(c) => c,
+                            Err(m) => {
+                                return HostResponse::value_error(format!("items[{idx}].col: {m}"));
+                            }
+                        };
+                        (r, c)
+                    } else {
+                        return HostResponse::value_error(format!(
+                            "items[{idx}] must specify either 'cell' (e.g. 'B2') or both 'row' and 'col'"
+                        ));
+                    }
+                }
+                Some(_) => {
+                    return HostResponse::type_error(format!(
+                        "items[{idx}].cell must be an A1 address string"
+                    ));
+                }
+            };
+            let vpath = match obj.get("virtual_path").or_else(|| obj.get("path")) {
+                Some(JsonValue::String(s)) if !s.trim().is_empty() => s.clone(),
+                Some(JsonValue::String(_)) => {
+                    return HostResponse::value_error(format!(
+                        "items[{idx}].virtual_path cannot be empty"
+                    ));
+                }
+                None | Some(JsonValue::Null) => {
+                    return HostResponse::type_error(format!(
+                        "items[{idx}] requires 'virtual_path' (or 'path') string"
+                    ));
+                }
+                Some(_) => {
+                    return HostResponse::type_error(format!(
+                        "items[{idx}].virtual_path must be a string"
+                    ));
+                }
+            };
+            let fit_mode = match obj.get("fit") {
+                None | Some(JsonValue::Null) => default_fit,
+                Some(JsonValue::String(s)) if s.trim().is_empty() => default_fit,
+                Some(JsonValue::String(s)) => match Self::parse_fit_mode(s) {
+                    Ok(mode) => mode,
+                    Err(e) => return e,
+                },
+                Some(_) => {
+                    return HostResponse::type_error(format!("items[{idx}].fit must be a string"));
+                }
+            };
+            let max_dim_px = match Self::parse_max_dim_px_val(obj.get("max_dim_px"), default_max_dim_px)
+            {
+                Ok(px) => px,
+                Err(e) => return e,
+            };
+
+            prep_inputs.push((vpath.clone(), max_dim_px));
+            parsed.push(ParsedImageItem {
+                si,
+                row,
+                col,
+                vpath,
+                fit_mode,
+            });
+        }
+
+        let prepared_list = match io_helpers::prepare_images_batch_parallel(
+            &mut self.mounts,
+            &prep_inputs,
+            self.progress.as_deref(),
+            self.cancel.as_ref(),
+        ) {
+            Ok(list) => list,
+            Err(e) => return e.into(),
+        };
+
+        let batch_bytes: usize = prepared_list
+            .iter()
+            .fold(0usize, |acc, p| acc.saturating_add(p.bytes.len()));
+        if self.total_image_bytes.saturating_add(batch_bytes) > MAX_TOTAL_IMAGE_BYTES {
+            return HostResponse::value_error(format!(
+                "total inserted image payload exceeds {} MiB limit",
+                MAX_TOTAL_IMAGE_BYTES / (1024 * 1024)
+            ));
+        }
+
+        let mut summaries = Vec::with_capacity(parsed.len());
+        for (item, prepared) in parsed.into_iter().zip(prepared_list) {
+            let sheet_name = self.working_wb.sheet(item.si).name.clone();
+            let mut summary = self.stage_prepared_image(
+                item.si,
+                item.row,
+                item.col,
+                &item.vpath,
+                item.fit_mode,
+                prepared,
+            );
+            if let Some(map) = summary.as_object_mut() {
+                map.insert("sheet".into(), JsonValue::String(sheet_name));
+                map.insert("row".into(), json!(item.row + 1));
+                map.insert("col".into(), json!(item.col + 1));
+                map.insert("cell".into(), JsonValue::String(crate::cell_name(item.row, item.col)));
+            }
+            summaries.push(summary);
+        }
+
+        HostResponse::ok(json!({
+            "inserted": summaries.len(),
+            "images": summaries,
         }))
     }
 
@@ -2021,9 +2271,30 @@ impl WorkbookBridge {
                 "create-only output directory is not authorized for this session",
             );
         };
+        let staged_wb;
+        let export_src = if let Some(staged) = self.pictures.get(&si)
+            && !staged.is_empty()
+        {
+            let mut wb_copy = self.working_wb.clone();
+            wb_copy.sheets = wb_copy
+                .sheets
+                .into_iter()
+                .enumerate()
+                .map(|(idx, mut sh)| {
+                    if idx == si {
+                        sh.pictures.extend(staged.iter().map(|sp| sp.picture.clone()));
+                    }
+                    sh
+                })
+                .collect();
+            staged_wb = wb_copy;
+            &staged_wb
+        } else {
+            &self.working_wb
+        };
         match io_helpers::export_filtered_xlsx_file(
             output_dir,
-            &self.working_wb,
+            export_src,
             si,
             rel_path,
             &row_indices,
@@ -2072,12 +2343,18 @@ impl WorkbookBridge {
                 "create-only output directory is not authorized for this session",
             );
         };
-        let result = io_helpers::export_sheet_image_file(
+        let extra_pictures: Vec<&Picture> = self
+            .pictures
+            .get(&si)
+            .map(|list| list.iter().map(|sp| &sp.picture).collect())
+            .unwrap_or_default();
+        let result = io_helpers::export_sheet_image_file_with_extra_pictures(
             output_dir,
             &self.working_wb,
             si,
             rel_path,
             index_or_cell,
+            &extra_pictures,
         );
         self.touch_progress();
         match result {
@@ -2102,6 +2379,9 @@ impl SandboxHost for WorkbookBridge {
     fn handle_call(&mut self, req: HostRequest) -> HostResponse {
         self.stats.host_calls += 1;
         self.touch_progress();
+        if self.is_cancelled() {
+            return HostResponse::runtime_error("operation cancelled");
+        }
         match req.name.as_str() {
             "list_files" => self.op_list_files(&req),
             "read_text" => self.op_read_text(&req),
@@ -2115,6 +2395,7 @@ impl SandboxHost for WorkbookBridge {
             "wb_set_col_width" => self.op_wb_set_col_width(&req),
             "wb_manage_sheet" => self.op_wb_manage_sheet(&req),
             "wb_insert_image" => self.op_wb_insert_image(&req),
+            "wb_insert_images" => self.op_wb_insert_images(&req),
             "export_new_xlsx" => self.op_export_new_xlsx(&req),
             "export_filtered_xlsx" => self.op_export_filtered_xlsx(&req),
             "export_sheet_image" => self.op_export_sheet_image(&req),
@@ -3328,5 +3609,222 @@ export_new_xlsx("extra.xlsx", {"S1": [["ok"]]})
         // 6 host calls in script — must NOT be double-counted (6, not 12)
         assert_eq!(snap.host_calls, 6);
         assert_eq!(bridge.stats().host_calls, 6);
+    }
+
+    #[test]
+    fn wb_insert_images_batch_parallel_order_modes_all_or_nothing_cancel_and_undo() {
+        let env = crate::test_env::TestEnv::new("sbx-bridge-batch-images");
+        let in_dir = env.path("batch_imgs");
+        std::fs::create_dir_all(&in_dir).unwrap();
+        std::fs::write(in_dir.join("a.png"), make_png(80, 40)).unwrap();
+        std::fs::write(in_dir.join("b.webp"), make_webp(60, 60)).unwrap();
+        std::fs::write(in_dir.join("c_big.png"), make_png(1800, 900)).unwrap();
+        std::fs::write(in_dir.join("corrupt.png"), b"\x89PNG\r\n\x1a\nbad-payload").unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.ai.bound_doc_uid = Some(app.doc_uid);
+        app.ai.messages.push(crate::ai_agent::AiMessage {
+            role: crate::ai_agent::AiRole::Assistant,
+            content: String::new(),
+            reasoning: String::new(),
+            reasoning_open: false,
+            tool_logs: Vec::new(),
+            error: None,
+            undo_ids: Vec::new(),
+            exported_files: Vec::new(),
+        });
+
+        let mounts = mount_specs_from_paths(&[in_dir.clone()]);
+        let progress = Arc::new(SandboxProgress::new());
+        let cancel = SandboxCancel::new();
+        let mut bridge = WorkbookBridge::from_app(&app, &mounts, None)
+            .unwrap()
+            .with_progress(Arc::clone(&progress))
+            .with_cancel(cancel.clone());
+
+        // 1. All-or-nothing rejection when one item has a corrupt image -> zero images staged.
+        let (exc, _) = unwrap_err(bridge.handle_call(req(
+            "wb_insert_images",
+            vec![json!([
+                {"cell": "B2", "virtual_path": "/input/a.png"},
+                {"row": 3, "col": "B", "path": "/input/corrupt.png"}
+            ])],
+            vec![],
+        )));
+        assert_eq!(exc, HostExcType::ValueError);
+        assert_eq!(bridge.stats().images_inserted, 0);
+        assert_eq!(progress.snapshot().images_inserted, 0);
+
+        // 2. Empty batch returns inserted=0 cleanly.
+        let empty = unwrap_ok(bridge.handle_call(req("wb_insert_images", vec![json!([])], vec![])));
+        assert_eq!(empty["inserted"], 0);
+        assert_eq!(empty["images"], json!([]));
+
+        // 3. Batch insert 5 images mixing cell/row+col, virtual_path/path, contain/embed/stretch,
+        //    and large image (>1600px Triangle fast resize).
+        let res = unwrap_ok(bridge.handle_call(req(
+            "wb_insert_images",
+            vec![json!([
+                {"cell": "B2", "virtual_path": "/input/a.png"},
+                {"row": 3, "col": 2, "path": "/input/b.webp"},
+                {"cell": "B4", "virtual_path": "/input/c_big.png", "max_dim_px": 600},
+                {"row": 5, "col": "B", "path": "/input/a.png", "fit": "embed"},
+                {"cell": "B6", "virtual_path": "/input/b.webp", "fit": "stretch"}
+            ])],
+            vec![("fit", json!("contain")), ("max_dim_px", json!(1000))],
+        )));
+        assert_eq!(res["inserted"], 5);
+        let imgs = res["images"].as_array().unwrap();
+        assert_eq!(imgs.len(), 5);
+        // Exact deterministic input order preserved
+        assert_eq!(imgs[0]["cell"], "B2");
+        assert_eq!(imgs[0]["fit"], "contain");
+        assert_eq!(imgs[1]["cell"], "B3");
+        assert_eq!(imgs[1]["format"], "png");
+        assert_eq!(imgs[2]["cell"], "B4");
+        assert_eq!(imgs[2]["width"], 1800);
+        assert_eq!(imgs[2]["height"], 900);
+        assert_eq!(imgs[2]["stored_width"], 600);
+        assert_eq!(imgs[2]["stored_height"], 300);
+        assert_eq!(imgs[3]["cell"], "B5");
+        assert_eq!(imgs[3]["fit"], "embed");
+        assert!(imgs[3]["image_id"].as_str().unwrap().starts_with("ID_"));
+        assert_eq!(imgs[4]["cell"], "B6");
+        assert_eq!(imgs[4]["fit"], "stretch");
+        assert_eq!(bridge.stats().images_inserted, 5);
+        assert_eq!(progress.snapshot().images_inserted, 5);
+
+        // 4. Cancelled token aborts immediately before staging anything more.
+        cancel.cancel();
+        let (exc, msg) = unwrap_err(bridge.handle_call(req(
+            "wb_insert_images",
+            vec![json!([{"cell": "C2", "virtual_path": "/input/a.png"}])],
+            vec![],
+        )));
+        assert_eq!(exc, HostExcType::RuntimeError);
+        assert!(msg.contains("cancelled"), "{msg}");
+        assert_eq!(bridge.stats().images_inserted, 5);
+
+        // 5. Commit atomically -> 4 floating pics + 1 embedded DISPIMG -> one-click AI undo reverts all.
+        let receipt = bridge.into_patch().commit_to_app(&mut app).unwrap();
+        assert!(receipt.mutated_workbook);
+        assert_eq!(app.wb.sheets[0].pictures.len(), 4);
+        assert_eq!(app.wb.cell_images.len(), 1);
+        assert_eq!(app.wb.sheets[0].pictures[0].rect, (1, 1, 1, 1));
+        assert_eq!(app.wb.sheets[0].pictures[1].rect, (2, 1, 2, 1));
+        assert_eq!(app.wb.sheets[0].pictures[2].rect, (3, 1, 3, 1));
+        assert_eq!(app.wb.sheets[0].pictures[3].rect, (5, 1, 6, 2));
+
+        app.ai.messages.last_mut().unwrap().undo_ids = receipt.undo_ids;
+        app.undo_last_ai_change();
+        assert!(app.wb.sheets[0].pictures.is_empty());
+        assert!(app.wb.cell_images.is_empty());
+        assert!(app.wb.sheets[0].get(4, 1).is_none());
+    }
+
+    #[test]
+    fn fs_guard_unmounted_probes_empty_files_streaming_image_info_and_cancel() {
+        use monty_fs::MountCallOutcome;
+        use monty_types::{MontyObject, MontyPath, OsFunctionCall};
+
+        let env = crate::test_env::TestEnv::new("sbx-fs-guard-probes");
+        let root = env.path("root");
+        let in_dir = root.join("input");
+        let sub_dir = in_dir.join("sub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(root.join("outside.txt"), "secret").unwrap();
+        std::fs::write(sub_dir.join("pic.png"), make_png(123, 77)).unwrap();
+
+        #[cfg(windows)]
+        let junction_ok = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &in_dir.join("escape_junc").to_string_lossy(),
+                &root.to_string_lossy(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        #[cfg(not(windows))]
+        let junction_ok = false;
+
+        let specs = mount_specs_from_paths(&[in_dir.clone()]);
+        let mut mounts = ReadOnlyMounts::from_specs(&specs).unwrap();
+        let progress = SandboxProgress::new();
+        let cancel = SandboxCancel::new();
+
+        // 1. Existence checks on unmounted well-formed virtual paths return False (not PermissionError).
+        for vpath in ["/files", "/output", "/input_2", "/nonexistent"] {
+            let call = OsFunctionCall::Exists(MontyPath::from(vpath).into());
+            match mounts.handle_os_call_with_progress(call, Some(&progress), Some(&cancel)) {
+                MountCallOutcome::Handled(Ok(obj)) => assert_eq!(obj, MontyObject::bool(false), "{vpath}"),
+                other => panic!("expected Handled(Ok(false)) for {vpath}, got {other:?}"),
+            }
+        }
+        // Traversal `..` escaping mount MUST still be blocked with PathEscape/PermissionError.
+        match mounts.handle_os_call_with_progress(
+            OsFunctionCall::Exists(MontyPath::from("/input/../outside.txt").into()),
+            Some(&progress),
+            Some(&cancel),
+        ) {
+            MountCallOutcome::Handled(Err(_)) => {}
+            other => panic!("traversal exists probe must fail, got {other:?}"),
+        }
+        // Unmounted non-existence read MUST still be NotHandled (PermissionError).
+        match mounts.handle_os_call_with_progress(
+            OsFunctionCall::ReadText(MontyPath::from("/secret.txt").into()),
+            Some(&progress),
+            Some(&cancel),
+        ) {
+            MountCallOutcome::NotHandled(_) => {}
+            other => panic!("unmounted read_text must stay NotHandled/PermissionError, got {other:?}"),
+        }
+
+        // 2. list_files("/files") returns [] when no single files attached; /secret still raises PermissionError.
+        let files_empty = mounts
+            .list_files_with_progress("/files", true, None, 100, false, Some(&progress), Some(&cancel))
+            .unwrap();
+        assert!(files_empty.is_empty());
+        let err = mounts
+            .list_files_with_progress("/secret", false, None, 100, false, Some(&progress), Some(&cancel))
+            .unwrap_err();
+        assert_eq!(err.exc_type, HostExcType::PermissionError);
+
+        // 3. Recursive list_files skips escaping NTFS junction while finding regular nested files.
+        let listed = mounts
+            .list_files_with_progress("/input", true, None, 100, true, Some(&progress), Some(&cancel))
+            .unwrap();
+        assert!(listed.iter().any(|e| e.path == "/input/sub" && e.is_dir));
+        assert!(listed.iter().any(|e| e.path == "/input/sub/pic.png" && e.is_file));
+        if junction_ok {
+            assert!(!listed.iter().any(|e| e.path.contains("outside.txt")));
+            assert!(!listed.iter().any(|e| e.path.contains("escape_junc")));
+        }
+
+        // 4. open_confined_file + streaming image_info_json_with_progress.
+        let (_f, sz) = mounts.open_confined_file("/input/sub/pic.png", 1024 * 1024).unwrap();
+        assert!(sz > 0);
+        let info = io_helpers::image_info_json_with_progress(
+            &mut mounts,
+            "/input/sub/pic.png",
+            Some(&progress),
+            Some(&cancel),
+        )
+        .unwrap();
+        assert_eq!(info["width"], 123);
+        assert_eq!(info["height"], 77);
+        assert_eq!(info["format"], "png");
+        assert_eq!(info["size"], sz);
+
+        // 5. Cancelled list_files aborts cleanly.
+        cancel.cancel();
+        let err = mounts
+            .list_files_with_progress("/input", true, None, 100, false, Some(&progress), Some(&cancel))
+            .unwrap_err();
+        assert_eq!(err.exc_type, HostExcType::RuntimeError);
     }
 }

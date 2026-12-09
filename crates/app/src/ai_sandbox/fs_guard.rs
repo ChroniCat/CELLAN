@@ -28,7 +28,8 @@ use monty_types::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::protocol::{HostExcType, HostResponse, MountSpec};
+use super::SandboxCancel;
+use super::protocol::{HostExcType, HostResponse, MountSpec, SandboxProgress};
 
 /// Strict allowlist of file extensions allowed inside the Create-Only output directory.
 pub const ALLOWED_OUTPUT_EXTS: &[&str] = &[
@@ -43,7 +44,7 @@ pub const DEFAULT_OUTPUT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_OUTPUT_MAX_FILES: usize = 200;
 
 const MAX_LIST_ENTRIES_HARD_CAP: usize = 20_000;
-const MAX_LIST_DIRS_VISITED: usize = 2_000;
+const MAX_LIST_DIRS_VISITED: usize = 10_000;
 const MAX_VIRTUAL_DEPTH: usize = 32;
 const MAX_VIRTUAL_PATH_BYTES: usize = 4_096;
 const MAX_VIRTUAL_COMPONENT_BYTES: usize = 255;
@@ -337,7 +338,23 @@ impl ReadOnlyMounts {
     /// Routes an interpreter `OsFunctionCall` through the confined read-only mounts.
     ///
     /// Defense-in-depth: rejects write operations upfront even before path lookup.
+    #[allow(dead_code)]
     pub fn handle_os_call(&mut self, call: OsFunctionCall) -> MountCallOutcome {
+        self.handle_os_call_with_progress(call, None, None)
+    }
+
+    /// Routes an interpreter `OsFunctionCall` through the confined read-only mounts
+    /// while periodically refreshing `progress` and checking `cancel` during scans
+    /// and directory listings.
+    ///
+    /// Defense-in-depth: rejects write operations upfront even before path lookup.
+    pub fn handle_os_call_with_progress(
+        &mut self,
+        call: OsFunctionCall,
+        progress: Option<&SandboxProgress>,
+        cancel: Option<&SandboxCancel>,
+    ) -> MountCallOutcome {
+        touch_progress(progress);
         let is_mutating_open = matches!(&call, OsFunctionCall::Open(a) if a.mode.writable());
         if call.is_write() || is_mutating_open {
             let vpath = call
@@ -349,6 +366,9 @@ impl ReadOnlyMounts {
         let Some(raw_path) = call.fs_primary_path().map(str::to_owned) else {
             return MountCallOutcome::NotHandled(call);
         };
+        if is_cancelled(cancel) {
+            return MountCallOutcome::Handled(Err(cancelled_mount_error(&raw_path)));
+        }
 
         // O(1) length limit first, then NUL byte check (matching CPython/monty-fs semantics).
         let pre_err = reject_overlong_virtual_path(&raw_path).err().or_else(|| {
@@ -374,25 +394,32 @@ impl ReadOnlyMounts {
             }));
         }
 
+        let has_dotdot = raw_path.split('/').any(|seg| seg == "..");
         let norm = normalize_virtual_path(&raw_path).into_owned();
 
         // Synthetic read-only virtual parent directories (`/` and `/files` when single files are attached).
         if self.is_synthetic_dir(&norm) {
-            return MountCallOutcome::Handled(self.handle_synthetic_dir_call(&norm, call));
+            return MountCallOutcome::Handled(
+                self.handle_synthetic_dir_call(&norm, call, progress, cancel),
+            );
         }
 
         let Some(mount_idx) = self.find_mount_index(&norm) else {
+            if has_dotdot {
+                return MountCallOutcome::Handled(Err(MountError::PathEscape {
+                    virtual_path: raw_path,
+                }));
+            }
+            if call.is_existence_check() {
+                return MountCallOutcome::Handled(Ok(MontyObject::bool(false)));
+            }
             if norm.starts_with("/files/") && self.is_synthetic_dir("/files") {
-                return MountCallOutcome::Handled(if call.is_existence_check() {
-                    Ok(MontyObject::bool(false))
-                } else {
-                    Err(mount_not_found(&norm))
-                });
+                return MountCallOutcome::Handled(Err(mount_not_found(&norm)));
             }
             return MountCallOutcome::NotHandled(call);
         };
 
-        MountCallOutcome::Handled(self.execute_on_mount(mount_idx, &norm, call))
+        MountCallOutcome::Handled(self.execute_on_mount(mount_idx, &norm, call, progress, cancel))
     }
 
     /// Scrubs all mounted host paths (raw, canonical, UNC, slash-variant, case-insensitive
@@ -427,9 +454,14 @@ impl ReadOnlyMounts {
         Ok(build_virtual_entry(norm, size, mtime_ms, is_file, is_dir))
     }
 
-    /// Reads raw bytes from a virtual file strictly within mounted directories, enforcing
-    /// `max_bytes` before and after reading.
-    pub fn read_bytes(&mut self, virtual_path: &str, max_bytes: usize) -> Result<Vec<u8>, GuardError> {
+    /// Opens a confined read-only regular file handle strictly within mounted directories,
+    /// verifying path confinement, regular-file type, and `size <= max_bytes` both before
+    /// and after opening the file handle.
+    pub fn open_confined_file(
+        &mut self,
+        virtual_path: &str,
+        max_bytes: usize,
+    ) -> Result<(File, u64), GuardError> {
         let req_path = validate_virtual_query_path(virtual_path)?;
         let norm = normalize_virtual_path(&req_path).into_owned();
         if self.is_synthetic_dir(&norm) {
@@ -501,11 +533,19 @@ impl ReadOnlyMounts {
             ));
         }
 
-        let prealloc = usize::try_from(handle_meta.len())
+        Ok((file, handle_meta.len()))
+    }
+
+    /// Reads raw bytes from a virtual file strictly within mounted directories, enforcing
+    /// `max_bytes` before and after reading.
+    pub fn read_bytes(&mut self, virtual_path: &str, max_bytes: usize) -> Result<Vec<u8>, GuardError> {
+        let (file, file_len) = self.open_confined_file(virtual_path, max_bytes)?;
+        let prealloc = usize::try_from(file_len)
             .unwrap_or(0)
             .min(max_bytes)
             .min(8 * 1024 * 1024);
         let mut bytes = Vec::with_capacity(prealloc);
+        let norm = normalize_virtual_path(virtual_path).into_owned();
         file.take((max_bytes as u64).saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(|e| self.map_mount_error(map_std_io(e, &norm)))?;
@@ -536,6 +576,7 @@ impl ReadOnlyMounts {
 
     /// Lists files (and optionally subdirectories when `include_dirs` is `true`)
     /// under `virtual_dir` strictly within mounted directories.
+    #[allow(dead_code)]
     pub fn list_files_with_options(
         &mut self,
         virtual_dir: &str,
@@ -544,6 +585,36 @@ impl ReadOnlyMounts {
         max_entries: usize,
         include_dirs: bool,
     ) -> Result<Vec<VirtualFileEntry>, GuardError> {
+        self.list_files_with_progress(
+            virtual_dir,
+            recursive,
+            exts,
+            max_entries,
+            include_dirs,
+            None,
+            None,
+        )
+    }
+
+    /// Lists files (and optionally subdirectories when `include_dirs` is `true`)
+    /// under `virtual_dir` strictly within mounted directories, periodically refreshing
+    /// `progress` and checking `cancel`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_files_with_progress(
+        &mut self,
+        virtual_dir: &str,
+        recursive: bool,
+        exts: Option<&[String]>,
+        max_entries: usize,
+        include_dirs: bool,
+        progress: Option<&SandboxProgress>,
+        cancel: Option<&SandboxCancel>,
+    ) -> Result<Vec<VirtualFileEntry>, GuardError> {
+        if is_cancelled(cancel) {
+            return Err(cancelled_guard_error());
+        }
+        touch_progress(progress);
+
         let req_path = validate_virtual_query_path(virtual_dir)?;
         let root_norm = normalize_virtual_path(&req_path).into_owned();
 
@@ -562,11 +633,23 @@ impl ReadOnlyMounts {
         if self.is_synthetic_dir(&root_norm) {
             let mut synth_queue: VecDeque<(String, usize)> = VecDeque::new();
             synth_queue.push_back((root_norm.clone(), 0));
+            let mut scanned_synth = 0usize;
             while let Some((synth_dir, depth)) = synth_queue.pop_front() {
+                if is_cancelled(cancel) {
+                    return Err(cancelled_guard_error());
+                }
+                touch_progress(progress);
                 if results.len() >= cap {
                     break;
                 }
                 for (child_name, info) in self.synthetic_dir_children(&synth_dir) {
+                    scanned_synth += 1;
+                    if scanned_synth.is_multiple_of(64) {
+                        if is_cancelled(cancel) {
+                            return Err(cancelled_guard_error());
+                        }
+                        touch_progress(progress);
+                    }
                     if results.len() >= cap {
                         break;
                     }
@@ -625,6 +708,9 @@ impl ReadOnlyMounts {
                     }
                 }
             }
+        } else if root_norm == "/files" {
+            // No single files attached: treat `/files` cleanly as empty instead of crashing.
+            return Ok(Vec::new());
         } else {
             let Some(mount_idx) = self.find_mount_index(&root_norm) else {
                 return Err(GuardError::new(
@@ -646,6 +732,10 @@ impl ReadOnlyMounts {
         }
 
         while let Some((mount_idx, dir_vpath, dir_host, depth)) = queue.pop_front() {
+            if is_cancelled(cancel) {
+                return Err(cancelled_guard_error());
+            }
+            touch_progress(progress);
             if results.len() >= cap || dirs_visited >= MAX_LIST_DIRS_VISITED {
                 break;
             }
@@ -662,8 +752,16 @@ impl ReadOnlyMounts {
             };
 
             let mount_root = &self.mounts[mount_idx].canonical_root;
-            let mut raw_entries: Vec<(String, PathBuf)> = Vec::new();
+            let mut raw_entries: Vec<(String, fs::DirEntry)> = Vec::new();
+            let mut read_count = 0usize;
             for item in read_dir {
+                read_count += 1;
+                if read_count.is_multiple_of(64) {
+                    if is_cancelled(cancel) {
+                        return Err(cancelled_guard_error());
+                    }
+                    touch_progress(progress);
+                }
                 let Ok(entry) = item else {
                     continue;
                 };
@@ -678,77 +776,149 @@ impl ReadOnlyMounts {
                 {
                     continue;
                 }
-                raw_entries.push((name_str.to_owned(), entry.path()));
+                raw_entries.push((name_str.to_owned(), entry));
             }
             raw_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-            for (name, child_host) in raw_entries {
+            for (idx, (name, entry)) in raw_entries.into_iter().enumerate() {
+                if idx.is_multiple_of(64) {
+                    if is_cancelled(cancel) {
+                        return Err(cancelled_guard_error());
+                    }
+                    touch_progress(progress);
+                }
                 if results.len() >= cap {
                     break;
                 }
                 let child_vpath = format_child_vpath(&dir_vpath, &name);
-                let Ok(sym_meta) = fs::symlink_metadata(&child_host) else {
-                    continue;
-                };
 
-                let is_link = is_symlink_or_junction(&child_host, &sym_meta);
-                let (resolved_host, effective_meta) = if is_link {
-                    // Symlinks and NTFS junctions MUST resolve strictly within mount_root.
-                    let Ok(canon) = fs::canonicalize(&child_host) else {
-                        continue;
-                    };
-                    if !path_is_within(&canon, mount_root) {
-                        continue;
+                match entry.file_type() {
+                    Ok(ft) if ft.is_symlink() => {
+                        // On Windows (Rust 1.75+), `FileType::is_symlink()` is true for both
+                        // symlinks AND NTFS junctions (`mklink /J`), and false for OneDrive /
+                        // Cloud / DLP non-surrogate reparse points. Confine links strictly.
+                        let child_host = entry.path();
+                        let Ok(canon) = fs::canonicalize(&child_host) else {
+                            continue;
+                        };
+                        if !path_is_within(&canon, mount_root) {
+                            continue;
+                        }
+                        let Ok(target_meta) = fs::metadata(&canon) else {
+                            continue;
+                        };
+                        if target_meta.is_dir() {
+                            if include_dirs {
+                                results.push(build_virtual_entry(
+                                    child_vpath.clone(),
+                                    0,
+                                    meta_mtime_ms(&target_meta),
+                                    false,
+                                    true,
+                                ));
+                            }
+                            if recursive && depth < MAX_VIRTUAL_DEPTH {
+                                queue.push_back((mount_idx, child_vpath, canon, depth + 1));
+                            }
+                        } else if target_meta.is_file() {
+                            if ext_filter_matches(&name, ext_filter.as_ref()) {
+                                results.push(build_virtual_entry(
+                                    child_vpath,
+                                    target_meta.len(),
+                                    meta_mtime_ms(&target_meta),
+                                    true,
+                                    false,
+                                ));
+                            }
+                        }
                     }
-                    let Ok(target_meta) = fs::metadata(&canon) else {
-                        continue;
-                    };
-                    (canon, target_meta)
-                } else {
-                    // For non-symlink reparse points (e.g. OneDrive cloud placeholders or DLP),
-                    // verify canonical confinement if canonicalize succeeds without hydrating files.
-                    if is_reparse_point(&sym_meta)
-                        && let Ok(canon) = fs::canonicalize(&child_host)
-                        && !path_is_within(&canon, mount_root)
-                    {
-                        continue;
+                    Ok(ft) if ft.is_dir() => {
+                        if include_dirs {
+                            let mtime_ms = entry
+                                .metadata()
+                                .ok()
+                                .map(|m| meta_mtime_ms(&m))
+                                .unwrap_or(0);
+                            results.push(build_virtual_entry(
+                                child_vpath.clone(),
+                                0,
+                                mtime_ms,
+                                false,
+                                true,
+                            ));
+                        }
+                        if recursive && depth < MAX_VIRTUAL_DEPTH {
+                            queue.push_back((mount_idx, child_vpath, entry.path(), depth + 1));
+                        }
                     }
-                    (child_host, sym_meta)
-                };
-
-                if effective_meta.is_dir() {
-                    if include_dirs {
+                    Ok(ft) if ft.is_file() => {
+                        if !ext_filter_matches(&name, ext_filter.as_ref()) {
+                            continue;
+                        }
+                        let Ok(meta) = entry.metadata() else {
+                            continue;
+                        };
                         results.push(build_virtual_entry(
-                            child_vpath.clone(),
-                            0,
-                            meta_mtime_ms(&effective_meta),
-                            false,
+                            child_vpath,
+                            meta.len(),
+                            meta_mtime_ms(&meta),
                             true,
+                            false,
                         ));
                     }
-                    if recursive && depth < MAX_VIRTUAL_DEPTH {
-                        queue.push_back((mount_idx, child_vpath, resolved_host, depth + 1));
-                    }
-                } else if effective_meta.is_file() {
-                    let entry = build_virtual_entry(
-                        child_vpath,
-                        effective_meta.len(),
-                        meta_mtime_ms(&effective_meta),
-                        true,
-                        false,
-                    );
-                    let keep = match &ext_filter {
-                        Some(allowed) => allowed.contains(&entry.ext),
-                        None => true,
-                    };
-                    if keep {
-                        results.push(entry);
+                    Ok(_) => {}
+                    Err(_) => {
+                        // Fallback if `DirEntry::file_type()` fails on an unusual filesystem.
+                        let child_host = entry.path();
+                        let Ok(sym_meta) = fs::symlink_metadata(&child_host) else {
+                            continue;
+                        };
+                        let is_link = is_symlink_or_junction(&child_host, &sym_meta);
+                        let (resolved_host, effective_meta) = if is_link {
+                            let Ok(canon) = fs::canonicalize(&child_host) else {
+                                continue;
+                            };
+                            if !path_is_within(&canon, mount_root) {
+                                continue;
+                            }
+                            let Ok(target_meta) = fs::metadata(&canon) else {
+                                continue;
+                            };
+                            (canon, target_meta)
+                        } else {
+                            (child_host, sym_meta)
+                        };
+                        if effective_meta.is_dir() {
+                            if include_dirs {
+                                results.push(build_virtual_entry(
+                                    child_vpath.clone(),
+                                    0,
+                                    meta_mtime_ms(&effective_meta),
+                                    false,
+                                    true,
+                                ));
+                            }
+                            if recursive && depth < MAX_VIRTUAL_DEPTH {
+                                queue.push_back((mount_idx, child_vpath, resolved_host, depth + 1));
+                            }
+                        } else if effective_meta.is_file()
+                            && ext_filter_matches(&name, ext_filter.as_ref())
+                        {
+                            results.push(build_virtual_entry(
+                                child_vpath,
+                                effective_meta.len(),
+                                meta_mtime_ms(&effective_meta),
+                                true,
+                                false,
+                            ));
+                        }
                     }
                 }
             }
         }
 
         results.sort_by(|a, b| a.path.cmp(&b.path));
+        touch_progress(progress);
         Ok(results)
     }
 
@@ -813,6 +983,8 @@ impl ReadOnlyMounts {
         &self,
         dir_norm: &str,
         call: OsFunctionCall,
+        progress: Option<&SandboxProgress>,
+        cancel: Option<&SandboxCancel>,
     ) -> Result<MontyObject, MountError> {
         match call {
             OsFunctionCall::Exists(_) | OsFunctionCall::IsDir(_) => Ok(MontyObject::bool(true)),
@@ -830,7 +1002,7 @@ impl ReadOnlyMounts {
                     .map(|(name, _)| MontyObject::path(format_child_vpath(dir_norm, &name)));
                 Ok(MontyObject::list(items))
             }
-            OsFunctionCall::Scan(args) => self.execute_scan(&args, dir_norm),
+            OsFunctionCall::Scan(args) => self.execute_scan(&args, dir_norm, progress, cancel),
             OsFunctionCall::ReadText(_)
             | OsFunctionCall::ReadBytes(_)
             | OsFunctionCall::Open(_) => Err(mount_io_err(
@@ -847,6 +1019,8 @@ impl ReadOnlyMounts {
         mount_idx: usize,
         norm: &str,
         call: OsFunctionCall,
+        progress: Option<&SandboxProgress>,
+        cancel: Option<&SandboxCancel>,
     ) -> Result<MontyObject, MountError> {
         let mount = &self.mounts[mount_idx];
         match call {
@@ -930,6 +1104,10 @@ impl ReadOnlyMounts {
                 }))
             }
             OsFunctionCall::Iterdir(_) => {
+                if is_cancelled(cancel) {
+                    return Err(cancelled_mount_error(norm));
+                }
+                touch_progress(progress);
                 let host_path = resolve_in_mount(mount, norm, true)?;
                 let meta = fs::metadata(&host_path).map_err(|e| map_std_io(e, norm))?;
                 if !meta.is_dir() {
@@ -942,7 +1120,13 @@ impl ReadOnlyMounts {
                 let read_dir = fs::read_dir(&host_path).map_err(|e| map_std_io(e, norm))?;
                 let mut names = Vec::new();
                 let mut mem = 0u64;
-                for item in read_dir {
+                for (idx, item) in read_dir.enumerate() {
+                    if idx.is_multiple_of(64) {
+                        if is_cancelled(cancel) {
+                            return Err(cancelled_mount_error(norm));
+                        }
+                        touch_progress(progress);
+                    }
                     let Ok(entry) = item else {
                         continue;
                     };
@@ -967,16 +1151,27 @@ impl ReadOnlyMounts {
                     names.push(child_vpath);
                 }
                 names.sort();
+                touch_progress(progress);
                 Ok(MontyObject::list(
                     names.into_iter().map(MontyObject::path),
                 ))
             }
-            OsFunctionCall::Scan(args) => self.execute_scan(&args, norm),
+            OsFunctionCall::Scan(args) => self.execute_scan(&args, norm, progress, cancel),
             _ => Err(MountError::ReadOnly(norm.to_owned())),
         }
     }
 
-    fn execute_scan(&self, args: &ScanArgs, norm_root: &str) -> Result<MontyObject, MountError> {
+    fn execute_scan(
+        &self,
+        args: &ScanArgs,
+        norm_root: &str,
+        progress: Option<&SandboxProgress>,
+        cancel: Option<&SandboxCancel>,
+    ) -> Result<MontyObject, MountError> {
+        if is_cancelled(cancel) {
+            return Err(cancelled_mount_error(norm_root));
+        }
+        touch_progress(progress);
         if let Some(parts) = &args.pattern {
             reject_overlong_pattern(parts)?;
         }
@@ -985,8 +1180,12 @@ impl ReadOnlyMounts {
             root: norm_root.trim_end_matches('/'),
             used_bytes: 0,
             visits: 0,
+            progress,
+            cancel,
         };
-        match collect_scan(args, &mut source)? {
+        let reply = collect_scan(args, &mut source)?;
+        touch_progress(progress);
+        match reply {
             Some(reply) => Ok(reply.into_object()),
             None => Err(mount_not_found(norm_root)),
         }
@@ -1042,7 +1241,13 @@ impl ReadOnlyMounts {
         &self,
         vpath: &str,
         is_scan_root: bool,
+        progress: Option<&SandboxProgress>,
+        cancel: Option<&SandboxCancel>,
     ) -> Result<Option<Vec<(String, EntryInfo)>>, MountError> {
+        if is_cancelled(cancel) {
+            return Err(cancelled_mount_error(vpath));
+        }
+        touch_progress(progress);
         if reject_overlong_virtual_path(vpath).is_err() {
             return Ok(None);
         }
@@ -1074,7 +1279,13 @@ impl ReadOnlyMounts {
         };
 
         let mut entries = Vec::new();
-        for item in read_dir {
+        for (idx, item) in read_dir.enumerate() {
+            if idx.is_multiple_of(64) {
+                if is_cancelled(cancel) {
+                    return Err(cancelled_mount_error(&norm));
+                }
+                touch_progress(progress);
+            }
             let Ok(entry) = item else {
                 continue;
             };
@@ -1089,50 +1300,81 @@ impl ReadOnlyMounts {
             {
                 continue;
             }
-            let child_host = entry.path();
-            let Ok(sym_meta) = fs::symlink_metadata(&child_host) else {
-                continue;
-            };
-            let is_symlink = is_symlink_or_junction(&child_host, &sym_meta);
-            let info = if is_symlink {
-                match fs::canonicalize(&child_host) {
-                    Ok(canon) if path_is_within(&canon, &mount.canonical_root) => {
-                        match fs::metadata(&canon) {
-                            Ok(m) => EntryInfo {
-                                is_dir: m.is_dir(),
-                                is_file: m.is_file(),
-                                is_symlink: true,
-                            },
-                            Err(_) => EntryInfo {
+            let info = match entry.file_type() {
+                Ok(ft) if ft.is_symlink() => {
+                    // On Windows (Rust 1.75+), `FileType::is_symlink()` is true for both
+                    // symlinks and NTFS junctions (`mklink /J`), and false for OneDrive /
+                    // Cloud / DLP non-surrogate reparse points.
+                    let child_host = entry.path();
+                    match fs::canonicalize(&child_host) {
+                        Ok(canon) if path_is_within(&canon, &mount.canonical_root) => {
+                            match fs::metadata(&canon) {
+                                Ok(m) => EntryInfo {
+                                    is_dir: m.is_dir(),
+                                    is_file: m.is_file(),
+                                    is_symlink: true,
+                                },
+                                Err(_) => EntryInfo {
+                                    is_dir: false,
+                                    is_file: false,
+                                    is_symlink: true,
+                                },
+                            }
+                        }
+                        // Escaping or broken symlink/junction: mark non-dir/non-file so scan never descends.
+                        _ => EntryInfo {
+                            is_dir: false,
+                            is_file: false,
+                            is_symlink: true,
+                        },
+                    }
+                }
+                Ok(ft) => EntryInfo {
+                    is_dir: ft.is_dir(),
+                    is_file: ft.is_file(),
+                    is_symlink: false,
+                },
+                Err(_) => {
+                    // Fallback if `DirEntry::file_type()` fails on an unusual filesystem.
+                    let child_host = entry.path();
+                    let Ok(sym_meta) = fs::symlink_metadata(&child_host) else {
+                        continue;
+                    };
+                    if is_symlink_or_junction(&child_host, &sym_meta) {
+                        match fs::canonicalize(&child_host) {
+                            Ok(canon) if path_is_within(&canon, &mount.canonical_root) => {
+                                match fs::metadata(&canon) {
+                                    Ok(m) => EntryInfo {
+                                        is_dir: m.is_dir(),
+                                        is_file: m.is_file(),
+                                        is_symlink: true,
+                                    },
+                                    Err(_) => EntryInfo {
+                                        is_dir: false,
+                                        is_file: false,
+                                        is_symlink: true,
+                                    },
+                                }
+                            }
+                            _ => EntryInfo {
                                 is_dir: false,
                                 is_file: false,
                                 is_symlink: true,
                             },
                         }
+                    } else {
+                        EntryInfo {
+                            is_dir: sym_meta.is_dir(),
+                            is_file: sym_meta.is_file(),
+                            is_symlink: false,
+                        }
                     }
-                    // Escaping or broken symlink/junction: mark non-dir/non-file so scan never descends.
-                    _ => EntryInfo {
-                        is_dir: false,
-                        is_file: false,
-                        is_symlink: true,
-                    },
-                }
-            } else {
-                if is_reparse_point(&sym_meta)
-                    && let Ok(canon) = fs::canonicalize(&child_host)
-                    && !path_is_within(&canon, &mount.canonical_root)
-                {
-                    continue;
-                }
-                EntryInfo {
-                    is_dir: sym_meta.is_dir(),
-                    is_file: sym_meta.is_file(),
-                    is_symlink: false,
                 }
             };
             entries.push((name_str.to_owned(), info));
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
+        touch_progress(progress);
         Ok(Some(entries))
     }
 
@@ -1173,6 +1415,8 @@ struct ConfinedScanSource<'a> {
     root: &'a str,
     used_bytes: u64,
     visits: u64,
+    progress: Option<&'a SandboxProgress>,
+    cancel: Option<&'a SandboxCancel>,
 }
 
 impl ConfinedScanSource<'_> {
@@ -1200,7 +1444,12 @@ impl ScanSource for ConfinedScanSource<'_> {
 
     fn list(&mut self, dir: &str) -> Result<Option<Listing>, MountError> {
         let dir_vpath = self.vpath(dir);
-        let Some(entries) = self.mounts.list_scan_dir(&dir_vpath, dir.is_empty())? else {
+        let Some(entries) = self.mounts.list_scan_dir(
+            &dir_vpath,
+            dir.is_empty(),
+            self.progress,
+            self.cancel,
+        )? else {
             return Ok(None);
         };
         for (name, _) in &entries {
@@ -1213,6 +1462,10 @@ impl ScanSource for ConfinedScanSource<'_> {
 
     fn lookup(&mut self, path: &str) -> Result<Option<EntryInfo>, MountError> {
         let vpath = self.vpath(path);
+        if is_cancelled(self.cancel) {
+            return Err(cancelled_mount_error(&vpath));
+        }
+        touch_progress(self.progress);
         let Some(info) = self.mounts.lookup_scan_entry(&vpath) else {
             return Ok(None);
         };
@@ -1222,6 +1475,12 @@ impl ScanSource for ConfinedScanSource<'_> {
 
     fn visit(&mut self) -> Result<(), MountError> {
         self.visits += 1;
+        if self.visits.is_multiple_of(64) {
+            if is_cancelled(self.cancel) {
+                return Err(cancelled_mount_error(self.root));
+            }
+            touch_progress(self.progress);
+        }
         if self.visits > MAX_SCAN_VISITS {
             Err(MountError::ScanLimitExceeded(MAX_SCAN_VISITS))
         } else {
@@ -1837,6 +2096,39 @@ fn bytes_to_utf8(bytes: Vec<u8>) -> Result<String, MountError> {
             data: UnicodeErrorData::decode("utf-8", err.as_bytes(), start, end, reason),
         }
     })
+}
+
+#[inline]
+fn touch_progress(progress: Option<&SandboxProgress>) {
+    if let Some(p) = progress {
+        p.touch_activity();
+    }
+}
+
+#[inline]
+fn is_cancelled(cancel: Option<&SandboxCancel>) -> bool {
+    cancel.is_some_and(SandboxCancel::is_cancelled)
+}
+
+fn cancelled_guard_error() -> GuardError {
+    GuardError::new(HostExcType::RuntimeError, "operation cancelled")
+}
+
+fn cancelled_mount_error(vpath: &str) -> MountError {
+    MountError::Io(
+        io::Error::new(ErrorKind::Interrupted, "operation cancelled"),
+        vpath.to_owned(),
+    )
+}
+
+fn ext_filter_matches(name: &str, ext_filter: Option<&BTreeSet<String>>) -> bool {
+    let Some(allowed) = ext_filter else {
+        return true;
+    };
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => allowed.contains(&ext.to_ascii_lowercase()),
+        _ => false,
+    }
 }
 
 fn mount_io_err(kind: ErrorKind, msg: &str, vpath: &str) -> MountError {

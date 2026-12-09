@@ -1,56 +1,105 @@
 //! Headless sandbox worker runtime (`CELLAN.exe --sandbox-worker`).
 //!
-//! Runs Monty 1.7.0 inside an isolated subprocess with:
-//! - strictly read-only `MountTable` mounts (via `fs_guard::ReadOnlyMounts`)
-//! - disabled `os.getenv` / `os.environ` / `time.sleep` (`PermissionError`)
-//! - blocked unknown module imports (`ModuleNotFoundError`)
-//! - capped `PrintWriter::CollectString` output buffer
-//! - uncatchable suspension, recursion, memory, and feed-time limits
-//! - framed JSON-lines IPC for host function calls over stdin/stdout
+//! Runs Monty 1.7.0 (`MontyRepl`) inside an isolated zero-filesystem subprocess:
+//! - receives NO host mount paths and NEVER touches `std::fs`
+//! - delegates ALL `OsCall` operations to the parent host over framed stdio IPC
+//! - delegates ALL `HostCall` operations to the parent host over framed stdio IPC
+//! - preserves Python globals, functions, and imports across `ParentMsg::Exec` calls
+//!   inside a persistent warm session (`ParentMsg::StartSession` ... `ParentMsg::Shutdown`)
+//! - supports legacy single-shot `ParentMsg::Start` over the exact same `MontyRepl` loop
+//! - installs a panic hook emitting `WorkerMsg::Fatal` before unwinding
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, BufRead, Write};
-use std::time::{Instant, SystemTime};
+use std::mem;
+use std::panic;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
-use monty::{MontyRun, RunProgress};
-use monty_fs::MountCallOutcome;
+use monty::{MontyRepl, ReplProgress, ReplStartError};
 use monty_types::unstable::{self, MontyNode};
 use monty_types::{
-    CallArgs, CompileOptions, DateTimeSource, ExcType, ExtFunctionResult, IMPORT_CALL,
-    IMPORT_STUBS_CALL, MontyDate, MontyDateTime, MontyException, MontyObject, NameLookupResult,
-    ObjectRef, OsFunctionCall, OsPolicy, PrintWriter, ResourceTracker, SleepMode,
-    local_wall_clock,
+    CallArgs, CompileOptions, ExcType, ExtFunctionResult, MontyException, MontyObject,
+    NameLookupResult, ObjectRef, OsFunctionCall, OsPolicy, PrintWriter, ResourceTracker, SleepMode,
 };
 use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
 
-use super::fs_guard::ReadOnlyMounts;
 use super::protocol::{
-    DEFAULT_HOST_FUNCTIONS, HostRequest, HostResponse, ParentMsg, SandboxStats, WorkerMsg,
-    read_frame, write_frame,
+    DEFAULT_HOST_FUNCTIONS, ExecRequest, HostRequest, HostResponse, ParentMsg, SandboxStats,
+    WorkerMsg, read_frame, write_frame,
 };
 
 const MAX_CONVERT_DEPTH: usize = 64;
 const MAX_CONVERT_NODES: usize = 250_000;
 const DEFAULT_STDOUT_CAP_BYTES: usize = 64 * 1024;
+const MAX_FATAL_MESSAGE_BYTES: usize = 4 * 1024;
+
+static FATAL_FRAME_SENT: AtomicBool = AtomicBool::new(false);
+
+fn install_worker_panic_hook() {
+    FATAL_FRAME_SENT.store(false, Ordering::SeqCst);
+    panic::set_hook(Box::new(|info| {
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_owned()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "worker panicked".to_owned()
+        };
+        let raw_message = if let Some(loc) = info.location() {
+            format!(
+                "panic at {}:{}:{}: {payload}",
+                loc.file(),
+                loc.line(),
+                loc.column()
+            )
+        } else {
+            format!("panic: {payload}")
+        };
+        let message = truncate_utf8(&raw_message, MAX_FATAL_MESSAGE_BYTES);
+        let _ = writeln!(io::stderr(), "[sandbox-worker] {message}");
+        if !FATAL_FRAME_SENT.swap(true, Ordering::SeqCst) {
+            let mut stdout = io::stdout();
+            let _ = write_frame(&mut stdout, &WorkerMsg::Fatal { message });
+        }
+    }));
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = s[..end].to_owned();
+    out.push_str("...[truncated]");
+    out
+}
 
 /// Entry point invoked by `main.rs` when launched with `--sandbox-worker`.
 ///
-/// Never touches GUI, `%LOCALAPPDATA%`, or single-instance locks.
+/// Never touches GUI, `%LOCALAPPDATA%`, single-instance locks, or host filesystem.
 #[must_use]
 pub fn run_worker_stdio() -> i32 {
     suppress_crash_dialogs();
+    install_worker_panic_hook();
     let stdin = io::stdin();
     let stdout = io::stdout();
-    match run_worker_over_streams(stdin.lock(), stdout.lock()) {
-        Ok(()) => 0,
-        Err(err) => {
+    match panic::catch_unwind(panic::AssertUnwindSafe(|| {
+        run_worker_over_streams(stdin.lock(), stdout)
+    })) {
+        Ok(Ok(())) => 0,
+        Ok(Err(err)) => {
             let _ = writeln!(io::stderr(), "[sandbox-worker] fatal: {err}");
             1
         }
+        Err(_) => 101,
     }
 }
 
-/// Runs one complete sandbox execution session over arbitrary buffered streams.
+/// Runs a sandbox worker loop over arbitrary buffered streams.
 ///
 /// Used both by `run_worker_stdio()` (real subprocess stdin/stdout) and by
 /// `run_sandbox_in_process()` (in-memory pipe streams).
@@ -58,140 +107,199 @@ pub fn run_worker_over_streams<R: BufRead, W: Write>(
     mut reader: R,
     mut writer: W,
 ) -> Result<(), String> {
-    let start_req = match read_frame::<_, ParentMsg>(&mut reader, false)
-        .map_err(|e| format!("failed to read StartRequest: {e}"))?
-    {
-        Some(ParentMsg::Start(req)) => req,
-        Some(_) => return Err("expected ParentMsg::Start as first message".into()),
-        None => return Err("unexpected EOF before ParentMsg::Start".into()),
-    };
+    let first_msg = read_frame::<_, ParentMsg>(&mut reader, false)
+        .map_err(|e| format!("failed to read initial ParentMsg: {e}"))?;
 
     let pid = std::process::id();
-    write_frame(&mut writer, &WorkerMsg::Ready { pid })
-        .map_err(|e| format!("failed to write Ready frame: {e}"))?;
+    let os_policy = OsPolicy {
+        sleep: SleepMode::CallHost,
+        ..OsPolicy::default()
+    };
+    let mut repl = MontyRepl::new(
+        "cellan_script.py",
+        ResourceTracker::default(),
+        CompileOptions::default(),
+    )
+    .with_os_policy(os_policy);
+    let mut next_call_id = 1u64;
 
+    match first_msg {
+        Some(ParentMsg::StartSession) => {
+            write_frame(&mut writer, &WorkerMsg::Ready { pid })
+                .map_err(|e| format!("failed to write Ready frame: {e}"))?;
+
+            loop {
+                let next_msg = read_frame::<_, ParentMsg>(&mut reader, false)
+                    .map_err(|e| format!("failed to read session ParentMsg: {e}"))?;
+                match next_msg {
+                    Some(ParentMsg::Exec(req)) => {
+                        repl = execute_repl_request(
+                            repl,
+                            req,
+                            pid,
+                            &mut next_call_id,
+                            &mut reader,
+                            &mut writer,
+                        )?;
+                    }
+                    Some(ParentMsg::Shutdown) | None => {
+                        return Ok(());
+                    }
+                    Some(other) => {
+                        let msg = format!(
+                            "unexpected {} while worker session was idle",
+                            parent_msg_kind(&other)
+                        );
+                        let _ = write_frame(
+                            &mut writer,
+                            &WorkerMsg::Fatal {
+                                message: msg.clone(),
+                            },
+                        );
+                        return Err(msg);
+                    }
+                }
+            }
+        }
+        Some(ParentMsg::Start(start_req)) => {
+            write_frame(&mut writer, &WorkerMsg::Ready { pid })
+                .map_err(|e| format!("failed to write Ready frame: {e}"))?;
+            let exec_req = ExecRequest {
+                code: start_req.code,
+                limits: start_req.limits,
+                host_functions: start_req.host_functions,
+            };
+            let _repl = execute_repl_request(
+                repl,
+                exec_req,
+                pid,
+                &mut next_call_id,
+                &mut reader,
+                &mut writer,
+            )?;
+            Ok(())
+        }
+        Some(ParentMsg::Shutdown) | None => Ok(()),
+        Some(other) => {
+            let msg = format!(
+                "expected ParentMsg::StartSession or ParentMsg::Start as first message, got {}",
+                parent_msg_kind(&other)
+            );
+            let _ = write_frame(
+                &mut writer,
+                &WorkerMsg::Fatal {
+                    message: msg.clone(),
+                },
+            );
+            Err(msg)
+        }
+    }
+}
+
+fn parent_msg_kind(msg: &ParentMsg) -> &'static str {
+    match msg {
+        ParentMsg::StartSession => "StartSession",
+        ParentMsg::Exec(_) => "Exec",
+        ParentMsg::Shutdown => "Shutdown",
+        ParentMsg::Start(_) => "Start",
+        ParentMsg::HostReply { .. } => "HostReply",
+        ParentMsg::OsReply { .. } => "OsReply",
+    }
+}
+
+fn finish_abort(res: Result<ReplProgress, Box<ReplStartError>>) -> (MontyRepl, String) {
+    match res {
+        Err(err) => {
+            let ReplStartError { repl, error } = *err;
+            (repl, error.to_string())
+        }
+        Ok(progress) => (
+            progress.into_repl(),
+            "RuntimeError: execution aborted".to_owned(),
+        ),
+    }
+}
+
+fn execute_repl_request<R: BufRead, W: Write>(
+    mut repl: MontyRepl,
+    req: ExecRequest,
+    pid: u32,
+    next_call_id: &mut u64,
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<MontyRepl, String> {
     let started = Instant::now();
     let mut stats = SandboxStats {
         worker_pid: Some(pid),
         ..SandboxStats::default()
     };
 
-    let mut mounts = match ReadOnlyMounts::from_specs(&start_req.input_mounts) {
-        Ok(m) => m,
-        Err(err) => {
-            stats.elapsed_ms = started.elapsed().as_millis() as u64;
-            return send_finished(
-                &mut writer,
-                false,
-                JsonValue::Null,
-                String::new(),
-                Some(err.to_string()),
-                stats,
-            );
-        }
-    };
-
-    let allowed_functions: HashSet<String> = if start_req.host_functions.is_empty() {
+    let allowed_functions: HashSet<String> = if req.host_functions.is_empty() {
         DEFAULT_HOST_FUNCTIONS
             .iter()
             .map(|&name| name.to_owned())
             .collect()
     } else {
-        start_req.host_functions.into_iter().collect()
+        req.host_functions.into_iter().collect()
     };
 
-    let os_policy = OsPolicy {
-        sleep: SleepMode::CallHost,
-        ..OsPolicy::default()
-    };
-
-    let runner = match MontyRun::new(
-        start_req.code,
-        "cellan_script.py",
-        Vec::new(),
-        CompileOptions::default(),
-    ) {
-        Ok(r) => r.with_os_policy(os_policy),
-        Err(exc) => {
-            stats.elapsed_ms = started.elapsed().as_millis() as u64;
-            return send_finished(
-                &mut writer,
-                false,
-                JsonValue::Null,
-                String::new(),
-                Some(mounts.sanitize_error(&exc.to_string())),
-                stats,
-            );
-        }
-    };
-
-    let monty_limits = start_req.limits.to_monty_resource_limits();
+    let monty_limits = req.limits.to_monty_resource_limits();
     let max_suspensions = monty_limits.max_suspensions;
-    let stdout_cap = if start_req.limits.max_stdout_bytes == 0 {
+    let stdout_cap = if req.limits.max_stdout_bytes == 0 {
         DEFAULT_STDOUT_CAP_BYTES
     } else {
-        start_req.limits.max_stdout_bytes
+        req.limits.max_stdout_bytes
     };
 
+    *repl.tracker_mut() = ResourceTracker::new(monty_limits);
+
     let mut stdout = String::new();
-    let tracker = ResourceTracker::new(monty_limits);
-    let mut progress = match runner.start(
+    let mut progress = match repl.feed_start(
+        &req.code,
         Vec::new(),
-        tracker,
         PrintWriter::CollectString(&mut stdout, Some(stdout_cap)),
     ) {
         Ok(p) => p,
-        Err(exc) => {
+        Err(err) => {
+            let ReplStartError { repl, error } = *err;
             stats.elapsed_ms = started.elapsed().as_millis() as u64;
-            return send_finished(
-                &mut writer,
+            send_finished(
+                writer,
                 false,
                 JsonValue::Null,
-                mounts.sanitize_error(&stdout),
-                Some(mounts.sanitize_error(&exc.to_string())),
+                stdout,
+                Some(error.to_string()),
                 stats,
-            );
+            )?;
+            return Ok(repl);
         }
     };
 
-    let mut next_call_id = 1u64;
-
     loop {
         match progress {
-            RunProgress::Complete(value) => {
+            ReplProgress::Complete { repl, value } => {
                 stats.elapsed_ms = started.elapsed().as_millis() as u64;
                 let mut budget = MAX_CONVERT_NODES;
                 let value_json = object_ref_to_json(value.as_ref(), false, 0, &mut budget)
                     .unwrap_or_else(|_| JsonValue::String(value.py_repr()));
-                let sanitized_value = sanitize_json_strings(value_json, &mounts);
-                return send_finished(
-                    &mut writer,
-                    true,
-                    sanitized_value,
-                    mounts.sanitize_error(&stdout),
-                    None,
-                    stats,
-                );
+                send_finished(writer, true, value_json, stdout, None, stats)?;
+                return Ok(repl);
             }
-            RunProgress::NameLookup(lookup) => {
+            ReplProgress::NameLookup(lookup) => {
                 stats.suspensions += 1;
                 if stats.suspensions > max_suspensions {
                     let exc = suspension_limit_exc(max_suspensions);
-                    let err = lookup
-                        .abort(exc, PrintWriter::CollectString(&mut stdout, Some(stdout_cap)))
-                        .unwrap_err();
-                    stats.elapsed_ms = started.elapsed().as_millis() as u64;
-                    return send_finished(
-                        &mut writer,
-                        false,
-                        JsonValue::Null,
-                        mounts.sanitize_error(&stdout),
-                        Some(mounts.sanitize_error(&err.to_string())),
-                        stats,
+                    let (repl, err_msg) = finish_abort(
+                        lookup.abort(exc, PrintWriter::CollectString(&mut stdout, Some(stdout_cap))),
                     );
+                    stats.elapsed_ms = started.elapsed().as_millis() as u64;
+                    send_finished(writer, false, JsonValue::Null, stdout, Some(err_msg), stats)?;
+                    return Ok(repl);
                 }
 
-                let answer = if allowed_functions.contains(lookup.name.as_str()) {
+                let answer = if lookup.object_id().is_none()
+                    && allowed_functions.contains(lookup.name.as_str())
+                {
                     NameLookupResult::Value(MontyObject::function(lookup.name.clone(), None))
                 } else {
                     NameLookupResult::Undefined
@@ -202,42 +310,43 @@ pub fn run_worker_over_streams<R: BufRead, W: Write>(
                     PrintWriter::CollectString(&mut stdout, Some(stdout_cap)),
                 ) {
                     Ok(next) => next,
-                    Err(exc) => {
+                    Err(err) => {
+                        let ReplStartError { repl, error } = *err;
                         stats.elapsed_ms = started.elapsed().as_millis() as u64;
-                        return send_finished(
-                            &mut writer,
+                        send_finished(
+                            writer,
                             false,
                             JsonValue::Null,
-                            mounts.sanitize_error(&stdout),
-                            Some(mounts.sanitize_error(&exc.to_string())),
+                            stdout,
+                            Some(error.to_string()),
                             stats,
-                        );
+                        )?;
+                        return Ok(repl);
                     }
                 };
             }
-            RunProgress::FunctionCall(call) => {
+            ReplProgress::FunctionCall(call) => {
                 stats.suspensions += 1;
                 stats.host_calls += 1;
                 if stats.suspensions > max_suspensions {
                     let exc = suspension_limit_exc(max_suspensions);
-                    let err = call
-                        .abort(exc, PrintWriter::CollectString(&mut stdout, Some(stdout_cap)))
-                        .unwrap_err();
-                    stats.elapsed_ms = started.elapsed().as_millis() as u64;
-                    return send_finished(
-                        &mut writer,
-                        false,
-                        JsonValue::Null,
-                        mounts.sanitize_error(&stdout),
-                        Some(mounts.sanitize_error(&err.to_string())),
-                        stats,
+                    let (repl, err_msg) = finish_abort(
+                        call.abort(exc, PrintWriter::CollectString(&mut stdout, Some(stdout_cap))),
                     );
+                    stats.elapsed_ms = started.elapsed().as_millis() as u64;
+                    send_finished(writer, false, JsonValue::Null, stdout, Some(err_msg), stats)?;
+                    return Ok(repl);
                 }
 
                 let ext_res = if call.object_id.is_some() {
                     ExtFunctionResult::Error(MontyException::new(
                         ExcType::TypeError,
                         Some("host object methods are not supported in CELLAN sandbox".into()),
+                    ))
+                } else if !allowed_functions.contains(call.function_name.as_str()) {
+                    ExtFunctionResult::Error(MontyException::new(
+                        ExcType::NameError,
+                        Some(format!("name '{}' is not defined", call.function_name)),
                     ))
                 } else {
                     match call_args_to_host_request(&call.function_name, &call.args) {
@@ -246,34 +355,48 @@ pub fn run_worker_over_streams<R: BufRead, W: Write>(
                             Some(msg),
                         )),
                         Ok(op) => {
-                            let call_id = next_call_id;
-                            next_call_id += 1;
-                            write_frame(
-                                &mut writer,
-                                &WorkerMsg::HostCall { id: call_id, op },
-                            )
-                            .map_err(|e| format!("failed to send HostCall #{call_id}: {e}"))?;
-
-                            let reply = match read_frame::<_, ParentMsg>(&mut reader, false)
-                                .map_err(|e| format!("failed to read HostReply #{call_id}: {e}"))?
-                            {
-                                Some(ParentMsg::HostReply { id, result }) if id == call_id => {
-                                    result
+                            let call_id = *next_call_id;
+                            *next_call_id += 1;
+                            match write_frame(writer, &WorkerMsg::HostCall { id: call_id, op }) {
+                                Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                                    ExtFunctionResult::Error(MontyException::new(
+                                        ExcType::ValueError,
+                                        Some(format!("host call arguments exceed IPC limit: {e}")),
+                                    ))
                                 }
-                                Some(ParentMsg::HostReply { id, .. }) => {
-                                    return Err(format!(
-                                        "mismatched HostReply id: expected {call_id}, got {id}"
-                                    ));
+                                Err(e) => {
+                                    return Err(format!("failed to send HostCall #{call_id}: {e}"));
                                 }
-                                Some(_) => {
-                                    return Err("unexpected ParentMsg while waiting for HostReply".into());
+                                Ok(()) => {
+                                    let reply = match read_frame::<_, ParentMsg>(reader, false)
+                                        .map_err(|e| {
+                                            format!("failed to read HostReply #{call_id}: {e}")
+                                        })? {
+                                        Some(ParentMsg::HostReply { id, result })
+                                            if id == call_id =>
+                                        {
+                                            result
+                                        }
+                                        Some(ParentMsg::HostReply { id, .. }) => {
+                                            return Err(format!(
+                                                "mismatched HostReply id: expected {call_id}, got {id}"
+                                            ));
+                                        }
+                                        Some(other) => {
+                                            return Err(format!(
+                                                "unexpected {} while waiting for HostReply #{call_id}",
+                                                parent_msg_kind(&other)
+                                            ));
+                                        }
+                                        None => {
+                                            return Err(
+                                                "parent closed IPC pipe before HostReply".into(),
+                                            );
+                                        }
+                                    };
+                                    host_response_to_ext_result(reply)
                                 }
-                                None => {
-                                    return Err("parent closed IPC pipe before HostReply".into());
-                                }
-                            };
-
-                            host_response_to_ext_result(reply, &mounts)
+                            }
                         }
                     }
                 };
@@ -283,180 +406,113 @@ pub fn run_worker_over_streams<R: BufRead, W: Write>(
                     PrintWriter::CollectString(&mut stdout, Some(stdout_cap)),
                 ) {
                     Ok(next) => next,
-                    Err(exc) => {
+                    Err(err) => {
+                        let ReplStartError { repl, error } = *err;
                         stats.elapsed_ms = started.elapsed().as_millis() as u64;
-                        return send_finished(
-                            &mut writer,
+                        send_finished(
+                            writer,
                             false,
                             JsonValue::Null,
-                            mounts.sanitize_error(&stdout),
-                            Some(mounts.sanitize_error(&exc.to_string())),
+                            stdout,
+                            Some(error.to_string()),
                             stats,
-                        );
+                        )?;
+                        return Ok(repl);
                     }
                 };
             }
-            RunProgress::OsCall(call) => {
+            ReplProgress::OsCall(mut call) => {
                 stats.suspensions += 1;
                 stats.os_calls += 1;
                 if stats.suspensions > max_suspensions {
                     let exc = suspension_limit_exc(max_suspensions);
-                    let err = call
-                        .abort(exc, PrintWriter::CollectString(&mut stdout, Some(stdout_cap)))
-                        .unwrap_err();
-                    stats.elapsed_ms = started.elapsed().as_millis() as u64;
-                    return send_finished(
-                        &mut writer,
-                        false,
-                        JsonValue::Null,
-                        mounts.sanitize_error(&stdout),
-                        Some(mounts.sanitize_error(&err.to_string())),
-                        stats,
+                    let (repl, err_msg) = finish_abort(
+                        call.abort(exc, PrintWriter::CollectString(&mut stdout, Some(stdout_cap))),
                     );
+                    stats.elapsed_ms = started.elapsed().as_millis() as u64;
+                    send_finished(writer, false, JsonValue::Null, stdout, Some(err_msg), stats)?;
+                    return Ok(repl);
                 }
 
-                progress = match call.resume_with(
+                // Move `OsFunctionCall` out without cloning; `ReplOsCall::resume` only reads its snapshot.
+                let os_call = mem::replace(&mut call.function_call, OsFunctionCall::GetEnviron);
+                let call_id = *next_call_id;
+                *next_call_id += 1;
+
+                let ext_res = match write_frame(
+                    writer,
+                    &WorkerMsg::OsCall {
+                        id: call_id,
+                        call: os_call,
+                    },
+                ) {
+                    Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                        ExtFunctionResult::Error(MontyException::new(
+                            ExcType::ValueError,
+                            Some(format!("OS call cannot be serialized over sandbox IPC: {e}")),
+                        ))
+                    }
+                    Err(e) => {
+                        return Err(format!("failed to send OsCall #{call_id}: {e}"));
+                    }
+                    Ok(()) => {
+                        let reply = match read_frame::<_, ParentMsg>(reader, false)
+                            .map_err(|e| format!("failed to read OsReply #{call_id}: {e}"))?
+                        {
+                            Some(ParentMsg::OsReply { id, result }) if id == call_id => result,
+                            Some(ParentMsg::OsReply { id, .. }) => {
+                                return Err(format!(
+                                    "mismatched OsReply id: expected {call_id}, got {id}"
+                                ));
+                            }
+                            Some(other) => {
+                                return Err(format!(
+                                    "unexpected {} while waiting for OsReply #{call_id}",
+                                    parent_msg_kind(&other)
+                                ));
+                            }
+                            None => {
+                                return Err("parent closed IPC pipe before OsReply".into());
+                            }
+                        };
+                        reply.into_ext_result()
+                    }
+                };
+
+                progress = match call.resume(
+                    ext_res,
                     PrintWriter::CollectString(&mut stdout, Some(stdout_cap)),
-                    |os_call| handle_sandbox_os_call(os_call, &mut mounts),
                 ) {
                     Ok(next) => next,
-                    Err(exc) => {
+                    Err(err) => {
+                        let ReplStartError { repl, error } = *err;
                         stats.elapsed_ms = started.elapsed().as_millis() as u64;
-                        return send_finished(
-                            &mut writer,
+                        send_finished(
+                            writer,
                             false,
                             JsonValue::Null,
-                            mounts.sanitize_error(&stdout),
-                            Some(mounts.sanitize_error(&exc.to_string())),
+                            stdout,
+                            Some(error.to_string()),
                             stats,
-                        );
+                        )?;
+                        return Ok(repl);
                     }
                 };
             }
-            RunProgress::ResolveFutures(fut) => {
+            ReplProgress::ResolveFutures(fut) => {
                 let exc = MontyException::new(
                     ExcType::RuntimeError,
                     Some("async futures are not enabled in CELLAN sandbox".into()),
                 );
-                let err = fut
-                    .abort(exc, PrintWriter::CollectString(&mut stdout, Some(stdout_cap)))
-                    .unwrap_err();
-                stats.elapsed_ms = started.elapsed().as_millis() as u64;
-                return send_finished(
-                    &mut writer,
-                    false,
-                    JsonValue::Null,
-                    mounts.sanitize_error(&stdout),
-                    Some(mounts.sanitize_error(&err.to_string())),
-                    stats,
+                let (repl, err_msg) = finish_abort(
+                    fut.abort(exc, PrintWriter::CollectString(&mut stdout, Some(stdout_cap))),
                 );
+                stats.elapsed_ms = started.elapsed().as_millis() as u64;
+                send_finished(writer, false, JsonValue::Null, stdout, Some(err_msg), stats)?;
+                return Ok(repl);
             }
         }
     }
-}
-
-fn handle_sandbox_os_call(os_call: OsFunctionCall, mounts: &mut ReadOnlyMounts) -> ExtFunctionResult {
-    match os_call {
-        OsFunctionCall::Import(_) => ExtFunctionResult::NotFound(IMPORT_CALL.to_owned()),
-        OsFunctionCall::ImportStubs(_) => ExtFunctionResult::NotFound(IMPORT_STUBS_CALL.to_owned()),
-        OsFunctionCall::GetTypeHints(_) => ExtFunctionResult::Return(MontyObject::dict([])),
-        OsFunctionCall::Getenv(_) | OsFunctionCall::GetEnviron => {
-            ExtFunctionResult::Error(MontyException::new(
-                ExcType::PermissionError,
-                Some("environment access is disabled in CELLAN sandbox".into()),
-            ))
-        }
-        OsFunctionCall::Sleep(_)
-        | OsFunctionCall::SystemSleep(_)
-        | OsFunctionCall::AsyncSleep(_)
-        | OsFunctionCall::AsyncSystemSleep(_) => ExtFunctionResult::Error(MontyException::new(
-            ExcType::PermissionError,
-            Some("sleep is disabled in CELLAN sandbox".into()),
-        )),
-        OsFunctionCall::Urandom(args) => {
-            const MAX_URANDOM_BYTES: u64 = 65_536;
-            if args.size > MAX_URANDOM_BYTES {
-                return ExtFunctionResult::Error(MontyException::new(
-                    ExcType::ValueError,
-                    Some(format!(
-                        "os.urandom size ({}) exceeds sandbox limit ({MAX_URANDOM_BYTES} bytes)",
-                        args.size
-                    )),
-                ));
-            }
-            let mut buf = vec![0u8; args.size as usize];
-            match getrandom::fill(&mut buf) {
-                Ok(()) => ExtFunctionResult::Return(MontyObject::bytes(buf)),
-                Err(err) => ExtFunctionResult::Error(MontyException::new(
-                    ExcType::OSError,
-                    Some(format!("failed to read entropy: {err}")),
-                )),
-            }
-        }
-        OsFunctionCall::Time(_) => {
-            let secs = SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map_or(0.0, |d| d.as_secs_f64());
-            ExtFunctionResult::Return(MontyObject::float(secs))
-        }
-        OsFunctionCall::DateToday => match DateTimeSource::System.read() {
-            Some(dt) => ExtFunctionResult::Return(MontyObject::date(MontyDate {
-                year: i32::from(dt.year()),
-                month: dt.month().max(1) as u8,
-                day: dt.day().max(1) as u8,
-            })),
-            None => ExtFunctionResult::Error(MontyException::new(
-                ExcType::OSError,
-                Some("system clock unavailable".into()),
-            )),
-        },
-        OsFunctionCall::DateTimeNow(tz) => {
-            let Some(utc) = DateTimeSource::System.read() else {
-                return ExtFunctionResult::Error(MontyException::new(
-                    ExcType::OSError,
-                    Some("system clock unavailable".into()),
-                ));
-            };
-            let (offset_seconds, timezone_name) = match tz {
-                Some(z) => (Some(z.offset_seconds), z.name),
-                None => (None, None),
-            };
-            let Some(local) = local_wall_clock(utc, offset_seconds.unwrap_or(0)) else {
-                return ExtFunctionResult::Error(MontyException::new(
-                    ExcType::OverflowError,
-                    Some("datetime out of range".into()),
-                ));
-            };
-            ExtFunctionResult::Return(MontyObject::datetime(MontyDateTime {
-                year: i32::from(local.year()),
-                month: local.month().max(1) as u8,
-                day: local.day().max(1) as u8,
-                hour: local.hour().max(0) as u8,
-                minute: local.minute().max(0) as u8,
-                second: local.second().max(0) as u8,
-                microsecond: (local.subsec_nanosecond().max(0) as u32) / 1_000,
-                offset_seconds,
-                timezone_name,
-            }))
-        }
-        other => match mounts.handle_os_call(other) {
-            MountCallOutcome::Handled(Ok(obj)) => ExtFunctionResult::Return(obj),
-            MountCallOutcome::Handled(Err(err)) => {
-                ExtFunctionResult::Error(sanitize_monty_exception(err.into_exception(), mounts))
-            }
-            MountCallOutcome::NotHandled(unhandled) => match unhandled.no_handler_result() {
-                ExtFunctionResult::Error(exc) => {
-                    ExtFunctionResult::Error(sanitize_monty_exception(exc, mounts))
-                }
-                other_res => other_res,
-            },
-        },
-    }
-}
-
-fn sanitize_monty_exception(exc: MontyException, mounts: &ReadOnlyMounts) -> MontyException {
-    let sanitized_msg = exc.message().map(|m| mounts.sanitize_error(m));
-    MontyException::new(exc.exc_type(), sanitized_msg)
 }
 
 fn suspension_limit_exc(max_suspensions: usize) -> MontyException {
@@ -474,17 +530,30 @@ fn send_finished<W: Write>(
     error: Option<String>,
     stats: SandboxStats,
 ) -> Result<(), String> {
-    write_frame(
-        writer,
-        &WorkerMsg::Finished {
-            ok,
-            value_json,
-            stdout,
-            error,
-            stats,
-        },
-    )
-    .map_err(|e| format!("failed to write Finished frame: {e}"))
+    let msg = WorkerMsg::Finished {
+        ok,
+        value_json,
+        stdout: stdout.clone(),
+        error,
+        stats: stats.clone(),
+    };
+    match write_frame(writer, &msg) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+            let fallback = WorkerMsg::Finished {
+                ok: false,
+                value_json: JsonValue::Null,
+                stdout: truncate_utf8(&stdout, DEFAULT_STDOUT_CAP_BYTES),
+                error: Some(format!(
+                    "ValueError: script return value exceeded sandbox IPC frame limit ({e})"
+                )),
+                stats,
+            };
+            write_frame(writer, &fallback)
+                .map_err(|err| format!("failed to write fallback Finished frame: {err}"))
+        }
+        Err(e) => Err(format!("failed to write Finished frame: {e}")),
+    }
 }
 
 fn call_args_to_host_request(name: &str, args: &CallArgs) -> Result<HostRequest, String> {
@@ -508,13 +577,12 @@ fn call_args_to_host_request(name: &str, args: &CallArgs) -> Result<HostRequest,
     })
 }
 
-fn host_response_to_ext_result(resp: HostResponse, mounts: &ReadOnlyMounts) -> ExtFunctionResult {
+fn host_response_to_ext_result(resp: HostResponse) -> ExtFunctionResult {
     match resp {
         HostResponse::Ok { value } => ExtFunctionResult::Return(json_to_monty(&value, 0)),
-        HostResponse::Err { exc_type, message } => ExtFunctionResult::Error(MontyException::new(
-            exc_type.into_exc_type(),
-            Some(mounts.sanitize_error(&message)),
-        )),
+        HostResponse::Err { exc_type, message } => {
+            ExtFunctionResult::Error(MontyException::new(exc_type.into_exc_type(), Some(message)))
+        }
     }
 }
 
@@ -673,24 +741,6 @@ fn json_to_monty(val: &JsonValue, depth: usize) -> MontyObject {
             map.iter()
                 .map(|(k, v)| (MontyObject::string(k.clone()), json_to_monty(v, depth + 1))),
         ),
-    }
-}
-
-fn sanitize_json_strings(val: JsonValue, mounts: &ReadOnlyMounts) -> JsonValue {
-    match val {
-        JsonValue::String(s) => JsonValue::String(mounts.sanitize_error(&s)),
-        JsonValue::Array(items) => JsonValue::Array(
-            items
-                .into_iter()
-                .map(|v| sanitize_json_strings(v, mounts))
-                .collect(),
-        ),
-        JsonValue::Object(map) => JsonValue::Object(
-            map.into_iter()
-                .map(|(k, v)| (mounts.sanitize_error(&k), sanitize_json_strings(v, mounts)))
-                .collect(),
-        ),
-        other => other,
     }
 }
 

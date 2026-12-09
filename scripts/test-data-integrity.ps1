@@ -308,7 +308,10 @@ try {
         "biff8_shared_drive_parked_tab_host_save_and_parked_peer_failover",
         "biff8_shared_drive_failover_after_prejoin_row_ops_over_delta_and_full_snapshot_and_undo",
         "biff8_shared_drive_failover_save_then_unsaved_row_op_and_watermark_race",
-        "biff8_bottom_pinned_cf_formula_multisave_and_rich_structural_host_receipt_coverage")
+        "biff8_bottom_pinned_cf_formula_multisave_and_rich_structural_host_receipt_coverage",
+        "security_zero_fs_worker_parent_os_calls_heartbeats_junctions_and_unmounted_probes",
+        "warm_sandbox_session_persistence_error_recovery_timeouts_cancel_and_zero_orphans",
+        "wb_insert_images_parallel_batch_order_fits_limits_xlsx_roundtrip_and_undo")
     # Preserve individual assertions, even if an unrelated test was added in
     # the same commit. Check the tests actually executed, not the filter count.
     if ($env:CELLAN_ARCH_DIFF_BASE) {

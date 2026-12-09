@@ -7,15 +7,16 @@
 //! ever accepted from or leaked back to Python scripts.
 
 use std::collections::HashMap;
-use std::io::Cursor;
+use std::io::{BufReader, Cursor};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use image::ImageFormat;
 use serde_json::{Value as JsonValue, json};
 use sheetcore::model::{Cell, Sheet, Value, Workbook};
 
+use super::SandboxCancel;
 use super::fs_guard::{CreateOnlyOutputDir, CreatedOutputFile, GuardError, ReadOnlyMounts};
 use super::protocol::{HostExcType, SandboxProgress};
 
@@ -207,6 +208,22 @@ pub(crate) fn guard_err(exc_type: HostExcType, message: impl Into<String>) -> Gu
     }
 }
 
+#[inline]
+fn touch_progress(progress: Option<&SandboxProgress>) {
+    if let Some(p) = progress {
+        p.touch_activity();
+    }
+}
+
+#[inline]
+fn is_cancelled(cancel: Option<&SandboxCancel>) -> bool {
+    cancel.is_some_and(SandboxCancel::is_cancelled)
+}
+
+fn cancelled_guard_error() -> GuardError {
+    guard_err(HostExcType::RuntimeError, "operation cancelled")
+}
+
 /// Convert a spreadsheet `Value` into an exact JSON representation.
 pub(crate) fn cell_value_to_json(val: &Value) -> JsonValue {
     match val {
@@ -370,6 +387,7 @@ fn parse_target_image_format(ext: &str) -> Option<(ImageFormat, &'static str)> {
 
 /// List files (and optionally subdirectories when `include_dirs` is `true`) under a
 /// mounted virtual directory (`list_files`).
+#[allow(dead_code)]
 pub fn list_files_json(
     mounts: &mut ReadOnlyMounts,
     virtual_dir: &str,
@@ -377,18 +395,38 @@ pub fn list_files_json(
     exts: Option<&[String]>,
     include_dirs: bool,
 ) -> Result<JsonValue, GuardError> {
+    list_files_json_with_progress(mounts, virtual_dir, recursive, exts, include_dirs, None, None)
+}
+
+/// Same as [`list_files_json`], emitting activity heartbeats and checking cancellation.
+#[allow(clippy::too_many_arguments)]
+pub fn list_files_json_with_progress(
+    mounts: &mut ReadOnlyMounts,
+    virtual_dir: &str,
+    recursive: bool,
+    exts: Option<&[String]>,
+    include_dirs: bool,
+    progress: Option<&SandboxProgress>,
+    cancel: Option<&SandboxCancel>,
+) -> Result<JsonValue, GuardError> {
+    if is_cancelled(cancel) {
+        return Err(cancelled_guard_error());
+    }
+    touch_progress(progress);
     let normalized_exts: Option<Vec<String>> = exts.map(|list| {
         list.iter()
             .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
             .filter(|e| !e.is_empty())
             .collect()
     });
-    let mut entries = mounts.list_files_with_options(
+    let mut entries = mounts.list_files_with_progress(
         virtual_dir,
         recursive,
         normalized_exts.as_deref(),
         MAX_LIST_FILES_ENTRIES,
         include_dirs,
+        progress,
+        cancel,
     )?;
     if !include_dirs {
         entries.retain(|e| e.is_file);
@@ -408,15 +446,32 @@ pub fn list_files_json(
             })
         })
         .collect();
+    touch_progress(progress);
     Ok(JsonValue::Array(out))
 }
 
 /// Read text from a read-only mounted file with automatic UTF-8 / UTF-16 / GB18030(GBK) decoding.
+#[allow(dead_code)]
 pub fn read_text_str(
     mounts: &mut ReadOnlyMounts,
     virtual_path: &str,
     max_bytes: usize,
 ) -> Result<String, GuardError> {
+    read_text_str_with_progress(mounts, virtual_path, max_bytes, None, None)
+}
+
+/// Same as [`read_text_str`], emitting activity heartbeats and checking cancellation.
+pub fn read_text_str_with_progress(
+    mounts: &mut ReadOnlyMounts,
+    virtual_path: &str,
+    max_bytes: usize,
+    progress: Option<&SandboxProgress>,
+    cancel: Option<&SandboxCancel>,
+) -> Result<String, GuardError> {
+    if is_cancelled(cancel) {
+        return Err(cancelled_guard_error());
+    }
+    touch_progress(progress);
     if max_bytes == 0 || max_bytes > MAX_READ_TEXT_BYTES {
         return Err(guard_err(
             HostExcType::ValueError,
@@ -424,11 +479,17 @@ pub fn read_text_str(
         ));
     }
     let bytes = mounts.read_bytes(virtual_path, max_bytes)?;
+    if is_cancelled(cancel) {
+        return Err(cancelled_guard_error());
+    }
+    touch_progress(progress);
     let (cow, _enc, _had_errors) = sheetcore::csv::decode_cow(&bytes, None);
+    touch_progress(progress);
     Ok(cow.into_owned())
 }
 
 /// Read an `.xlsx`, `.xls`, `.xlsm`, `.xlsb`, `.ods`, `.csv`, or `.tsv` file from a read-only mount.
+#[allow(dead_code)]
 pub fn read_table_json(
     mounts: &mut ReadOnlyMounts,
     virtual_path: &str,
@@ -436,6 +497,25 @@ pub fn read_table_json(
     max_rows: usize,
     max_cols: usize,
 ) -> Result<JsonValue, GuardError> {
+    read_table_json_with_progress(mounts, virtual_path, sheet, max_rows, max_cols, None, None)
+}
+
+/// Same as [`read_table_json`], emitting activity heartbeats around file loading and
+/// row extraction while respecting `cancel`.
+#[allow(clippy::too_many_arguments)]
+pub fn read_table_json_with_progress(
+    mounts: &mut ReadOnlyMounts,
+    virtual_path: &str,
+    sheet: Option<&str>,
+    max_rows: usize,
+    max_cols: usize,
+    progress: Option<&SandboxProgress>,
+    cancel: Option<&SandboxCancel>,
+) -> Result<JsonValue, GuardError> {
+    if is_cancelled(cancel) {
+        return Err(cancelled_guard_error());
+    }
+    touch_progress(progress);
     if max_rows == 0 || max_rows > HARD_TABLE_MAX_ROWS {
         return Err(guard_err(
             HostExcType::ValueError,
@@ -453,6 +533,10 @@ pub fn read_table_json(
     match ext.as_str() {
         "csv" | "tsv" | "txt" => {
             let bytes = mounts.read_bytes(virtual_path, MAX_TABLE_FILE_BYTES)?;
+            if is_cancelled(cancel) {
+                return Err(cancelled_guard_error());
+            }
+            touch_progress(progress);
             let (text, _enc, _bad) = sheetcore::csv::decode_cow(&bytes, None);
             let delim = if ext == "tsv" {
                 '\t'
@@ -461,21 +545,29 @@ pub fn read_table_json(
             };
             let parsed = sheetcore::csv::records_strict(&text, delim)
                 .unwrap_or_else(|_| sheetcore::csv::parse(&text, delim));
+            if is_cancelled(cancel) {
+                return Err(cancelled_guard_error());
+            }
+            touch_progress(progress);
             let total_rows = parsed.len();
             let total_cols = parsed.iter().map(Vec::len).max().unwrap_or(0);
             let truncated = total_rows > max_rows || total_cols > max_cols;
-            let rows: Vec<JsonValue> = parsed
-                .into_iter()
-                .take(max_rows)
-                .map(|r| {
-                    JsonValue::Array(
-                        r.into_iter()
-                            .take(max_cols)
-                            .map(JsonValue::String)
-                            .collect(),
-                    )
-                })
-                .collect();
+            let mut rows = Vec::with_capacity(total_rows.min(max_rows));
+            for (idx, r) in parsed.into_iter().take(max_rows).enumerate() {
+                if idx.is_multiple_of(256) {
+                    if is_cancelled(cancel) {
+                        return Err(cancelled_guard_error());
+                    }
+                    touch_progress(progress);
+                }
+                rows.push(JsonValue::Array(
+                    r.into_iter()
+                        .take(max_cols)
+                        .map(JsonValue::String)
+                        .collect(),
+                ));
+            }
+            touch_progress(progress);
             let stem = virtual_stem(virtual_path);
             Ok(json!({
                 "sheet": stem,
@@ -488,7 +580,12 @@ pub fn read_table_json(
         }
         "xlsx" | "xls" | "xlsm" | "xlsb" | "ods" => {
             let bytes = mounts.read_bytes(virtual_path, MAX_TABLE_FILE_BYTES)?;
+            if is_cancelled(cancel) {
+                return Err(cancelled_guard_error());
+            }
+            touch_progress(progress);
             let tmp = TempFileGuard::create_with_bytes(&ext, &bytes)?;
+            touch_progress(progress);
             let wb = sheetcore::xlsx::load(tmp.path()).map_err(|e| {
                 let clean = tmp.sanitize(&mounts.sanitize_error(&e.to_string()), virtual_path);
                 guard_err(
@@ -496,6 +593,10 @@ pub fn read_table_json(
                     format!("failed to read workbook '{virtual_path}': {clean}"),
                 )
             })?;
+            if is_cancelled(cancel) {
+                return Err(cancelled_guard_error());
+            }
+            touch_progress(progress);
             let sheet_names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
             if wb.sheets.is_empty() {
                 return Err(guard_err(
@@ -537,6 +638,12 @@ pub fn read_table_json(
                     let truncated = total_rows > max_rows || total_cols > max_cols;
                     let mut rows = Vec::with_capacity(out_rows);
                     for dr in 0..out_rows {
+                        if dr.is_multiple_of(256) {
+                            if is_cancelled(cancel) {
+                                return Err(cancelled_guard_error());
+                            }
+                            touch_progress(progress);
+                        }
                         let r = start_r + dr as u32;
                         let mut row = Vec::with_capacity(out_cols);
                         for dc in 0..out_cols {
@@ -552,6 +659,7 @@ pub fn read_table_json(
                     (rows, total_rows, total_cols, truncated)
                 }
             };
+            touch_progress(progress);
             Ok(json!({
                 "sheet": sh.name,
                 "sheets": sheet_names,
@@ -570,13 +678,29 @@ pub fn read_table_json(
     }
 }
 
-/// Inspect image header metadata (`width`, `height`, `format`, `size`) without full pixel decode.
+/// Inspect image header metadata (`width`, `height`, `format`, `size`) without full file read or pixel decode.
+#[allow(dead_code)]
 pub fn image_info_json(
     mounts: &mut ReadOnlyMounts,
     virtual_path: &str,
 ) -> Result<JsonValue, GuardError> {
-    let bytes = mounts.read_bytes(virtual_path, MAX_IMAGE_FILE_BYTES)?;
-    let reader = image::ImageReader::new(Cursor::new(&bytes))
+    image_info_json_with_progress(mounts, virtual_path, None, None)
+}
+
+/// Same as [`image_info_json`], streaming only header bytes via `open_confined_file`
+/// and emitting activity heartbeats while respecting `cancel`.
+pub fn image_info_json_with_progress(
+    mounts: &mut ReadOnlyMounts,
+    virtual_path: &str,
+    progress: Option<&SandboxProgress>,
+    cancel: Option<&SandboxCancel>,
+) -> Result<JsonValue, GuardError> {
+    if is_cancelled(cancel) {
+        return Err(cancelled_guard_error());
+    }
+    touch_progress(progress);
+    let (file, file_size) = mounts.open_confined_file(virtual_path, MAX_IMAGE_FILE_BYTES)?;
+    let reader = image::ImageReader::new(BufReader::new(file))
         .with_guessed_format()
         .map_err(|_| {
             guard_err(
@@ -613,11 +737,12 @@ pub fn image_info_json(
             format!("image dimensions {w}x{h} exceed safety limit"),
         ));
     }
+    touch_progress(progress);
     Ok(json!({
         "width": w,
         "height": h,
         "format": fmt_str,
-        "size": bytes.len(),
+        "size": file_size,
     }))
 }
 
@@ -629,27 +754,26 @@ pub fn prepare_image_for_workbook(
     virtual_path: &str,
     max_dim_px: u32,
 ) -> Result<PreparedImage, GuardError> {
-    prepare_image_for_workbook_with_progress(mounts, virtual_path, max_dim_px, None)
+    prepare_image_for_workbook_with_progress(mounts, virtual_path, max_dim_px, None, None)
 }
 
-/// Same as [`prepare_image_for_workbook`], emitting activity heartbeats around slow
-/// decode, resize, and encode stages when `progress` is supplied.
-pub(crate) fn prepare_image_for_workbook_with_progress(
-    mounts: &mut ReadOnlyMounts,
+fn prepare_image_bytes(
     virtual_path: &str,
+    bytes: Vec<u8>,
     max_dim_px: u32,
     progress: Option<&SandboxProgress>,
+    cancel: Option<&SandboxCancel>,
 ) -> Result<PreparedImage, GuardError> {
-    if let Some(p) = progress {
-        p.touch_activity();
+    if is_cancelled(cancel) {
+        return Err(cancelled_guard_error());
     }
+    touch_progress(progress);
     if !(MIN_MAX_DIM_PX..=HARD_MAX_DIM_PX).contains(&max_dim_px) {
         return Err(guard_err(
             HostExcType::ValueError,
             format!("max_dim_px must be between {MIN_MAX_DIM_PX} and {HARD_MAX_DIM_PX}"),
         ));
     }
-    let bytes = mounts.read_bytes(virtual_path, MAX_IMAGE_FILE_BYTES)?;
     let reader = image::ImageReader::new(Cursor::new(&bytes))
         .with_guessed_format()
         .map_err(|_| {
@@ -688,9 +812,10 @@ pub(crate) fn prepare_image_for_workbook_with_progress(
         ));
     }
 
-    if let Some(p) = progress {
-        p.touch_activity();
+    if is_cancelled(cancel) {
+        return Err(cancelled_guard_error());
     }
+    touch_progress(progress);
     // Always decode to ensure the image payload is valid and non-corrupt.
     let decoded = image::ImageReader::new(Cursor::new(&bytes))
         .with_guessed_format()
@@ -707,9 +832,10 @@ pub(crate) fn prepare_image_for_workbook_with_progress(
                 format!("invalid or corrupt image data in '{virtual_path}'"),
             )
         })?;
-    if let Some(p) = progress {
-        p.touch_activity();
+    if is_cancelled(cancel) {
+        return Err(cancelled_guard_error());
     }
+    touch_progress(progress);
 
     let needs_resize = orig_width > max_dim_px || orig_height > max_dim_px;
     let is_ooxml_native = matches!(
@@ -729,13 +855,19 @@ pub(crate) fn prepare_image_for_workbook_with_progress(
     }
 
     let resized = if needs_resize {
-        decoded.resize(max_dim_px, max_dim_px, image::imageops::FilterType::CatmullRom)
+        let filter = if orig_width.max(orig_height) > 1600 {
+            image::imageops::FilterType::Triangle
+        } else {
+            image::imageops::FilterType::CatmullRom
+        };
+        decoded.resize(max_dim_px, max_dim_px, filter)
     } else {
         decoded
     };
-    if let Some(p) = progress {
-        p.touch_activity();
+    if is_cancelled(cancel) {
+        return Err(cancelled_guard_error());
     }
+    touch_progress(progress);
     let stored_width = resized.width().max(1);
     let stored_height = resized.height().max(1);
 
@@ -764,9 +896,7 @@ pub(crate) fn prepare_image_for_workbook_with_progress(
             })?;
         (cursor.into_inner(), "png".to_owned())
     };
-    if let Some(p) = progress {
-        p.touch_activity();
-    }
+    touch_progress(progress);
 
     Ok(PreparedImage {
         bytes: encoded_bytes,
@@ -776,6 +906,148 @@ pub(crate) fn prepare_image_for_workbook_with_progress(
         stored_width,
         stored_height,
     })
+}
+
+/// Same as [`prepare_image_for_workbook`], emitting activity heartbeats around slow
+/// decode, resize, and encode stages when `progress` is supplied and respecting `cancel`.
+pub(crate) fn prepare_image_for_workbook_with_progress(
+    mounts: &mut ReadOnlyMounts,
+    virtual_path: &str,
+    max_dim_px: u32,
+    progress: Option<&SandboxProgress>,
+    cancel: Option<&SandboxCancel>,
+) -> Result<PreparedImage, GuardError> {
+    if is_cancelled(cancel) {
+        return Err(cancelled_guard_error());
+    }
+    touch_progress(progress);
+    if !(MIN_MAX_DIM_PX..=HARD_MAX_DIM_PX).contains(&max_dim_px) {
+        return Err(guard_err(
+            HostExcType::ValueError,
+            format!("max_dim_px must be between {MIN_MAX_DIM_PX} and {HARD_MAX_DIM_PX}"),
+        ));
+    }
+    let bytes = mounts.read_bytes(virtual_path, MAX_IMAGE_FILE_BYTES)?;
+    prepare_image_bytes(virtual_path, bytes, max_dim_px, progress, cancel)
+}
+
+/// Sequentially reads raw bytes through `ReadOnlyMounts` (confined, bounded by
+/// `MAX_IMAGE_FILE_BYTES` & `cancel`), then decodes/validates/resizes/encodes images
+/// in parallel across up to 4 worker threads, returning [`PreparedImage`] values in
+/// exact input order.
+pub(crate) fn prepare_images_batch_parallel(
+    mounts: &mut ReadOnlyMounts,
+    items: &[(String, u32)],
+    progress: Option<&SandboxProgress>,
+    cancel: Option<&SandboxCancel>,
+) -> Result<Vec<PreparedImage>, GuardError> {
+    const MAX_PARALLEL_THREADS: usize = 4;
+    const PARALLEL_CHUNK_SIZE: usize = 32;
+
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    if is_cancelled(cancel) {
+        return Err(cancelled_guard_error());
+    }
+    touch_progress(progress);
+
+    for &(_, max_dim_px) in items {
+        if !(MIN_MAX_DIM_PX..=HARD_MAX_DIM_PX).contains(&max_dim_px) {
+            return Err(guard_err(
+                HostExcType::ValueError,
+                format!("max_dim_px must be between {MIN_MAX_DIM_PX} and {HARD_MAX_DIM_PX}"),
+            ));
+        }
+    }
+
+    let mut prepared_all = Vec::with_capacity(items.len());
+    for chunk in items.chunks(PARALLEL_CHUNK_SIZE) {
+        if is_cancelled(cancel) {
+            return Err(cancelled_guard_error());
+        }
+        touch_progress(progress);
+
+        // Phase 1: Sequentially read raw bytes strictly through confined `ReadOnlyMounts`.
+        let mut raw_slots: Vec<Mutex<Option<(String, Vec<u8>, u32)>>> =
+            Vec::with_capacity(chunk.len());
+        for (vpath, max_dim_px) in chunk {
+            if is_cancelled(cancel) {
+                return Err(cancelled_guard_error());
+            }
+            touch_progress(progress);
+            let bytes = mounts.read_bytes(vpath, MAX_IMAGE_FILE_BYTES)?;
+            raw_slots.push(Mutex::new(Some((vpath.clone(), bytes, *max_dim_px))));
+        }
+
+        if raw_slots.len() == 1 {
+            let (vpath, bytes, max_dim_px) = raw_slots[0]
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .expect("single raw slot present");
+            let img = prepare_image_bytes(&vpath, bytes, max_dim_px, progress, cancel)?;
+            prepared_all.push(img);
+            continue;
+        }
+
+        // Phase 2: Decode, validate, resize, and encode in parallel across up to 4 threads.
+        let out_slots: Vec<Mutex<Option<Result<PreparedImage, GuardError>>>> =
+            (0..raw_slots.len()).map(|_| Mutex::new(None)).collect();
+        let next_idx = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let thread_count = MAX_PARALLEL_THREADS.min(raw_slots.len());
+
+        std::thread::scope(|scope| {
+            for _ in 0..thread_count {
+                scope.spawn(|| {
+                    loop {
+                        if failed.load(Ordering::Acquire) || is_cancelled(cancel) {
+                            break;
+                        }
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= raw_slots.len() {
+                            break;
+                        }
+                        let Some((vpath, bytes, max_dim_px)) =
+                            raw_slots[idx].lock().unwrap_or_else(|e| e.into_inner()).take()
+                        else {
+                            continue;
+                        };
+                        let res = prepare_image_bytes(&vpath, bytes, max_dim_px, progress, cancel);
+                        if res.is_err() {
+                            failed.store(true, Ordering::Release);
+                        }
+                        *out_slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                    }
+                });
+            }
+        });
+
+        let mut first_err: Option<GuardError> = None;
+        let mut chunk_prepared = Vec::with_capacity(out_slots.len());
+        for slot in out_slots {
+            match slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                Some(Ok(img)) => chunk_prepared.push(img),
+                Some(Err(err)) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                None => {}
+            }
+        }
+        if is_cancelled(cancel) {
+            return Err(cancelled_guard_error());
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        prepared_all.extend(chunk_prepared);
+    }
+
+    touch_progress(progress);
+    Ok(prepared_all)
 }
 
 // =========================================================================
@@ -1534,6 +1806,7 @@ fn find_sheet_image_bytes(
     wb: &Workbook,
     sheet_idx: usize,
     index_or_cell: &JsonValue,
+    extra_pictures: &[&sheetcore::pic::Picture],
 ) -> Result<Vec<u8>, GuardError> {
     let sh = wb.sheet(sheet_idx);
     if let Some(idx) = index_or_cell.as_i64() {
@@ -1543,16 +1816,21 @@ fn find_sheet_image_bytes(
                 "image index must be >= 0",
             ));
         }
-        let pic = sh.pictures.get(idx as usize).ok_or_else(|| {
-            guard_err(
-                HostExcType::FileNotFoundError,
-                format!(
-                    "no image at index {idx} on sheet '{}' (count: {})",
-                    sh.name,
-                    sh.pictures.len()
-                ),
-            )
-        })?;
+        let pic = sh
+            .pictures
+            .iter()
+            .chain(extra_pictures.iter().copied())
+            .nth(idx as usize)
+            .ok_or_else(|| {
+                guard_err(
+                    HostExcType::FileNotFoundError,
+                    format!(
+                        "no image at index {idx} on sheet '{}' (count: {})",
+                        sh.name,
+                        sh.pictures.len() + extra_pictures.len()
+                    ),
+                )
+            })?;
         return load_picture_bytes(wb, pic).ok_or_else(|| {
             guard_err(
                 HostExcType::RuntimeError,
@@ -1595,6 +1873,7 @@ fn find_sheet_image_bytes(
     if let Some(pic) = sh
         .pictures
         .iter()
+        .chain(extra_pictures.iter().copied())
         .find(|p| p.rect.0 == r && p.rect.1 == c)
     {
         return load_picture_bytes(wb, pic).ok_or_else(|| {
@@ -1605,7 +1884,11 @@ fn find_sheet_image_bytes(
         });
     }
     // 2. Containing anchor rect match on floating pictures
-    if let Some(pic) = sh.pictures.iter().find(|p| {
+    if let Some(pic) = sh
+        .pictures
+        .iter()
+        .chain(extra_pictures.iter().copied())
+        .find(|p| {
         let r_in = if p.rect.2 == p.rect.0 || p.off[3] > 0 {
             r >= p.rect.0 && r <= p.rect.2
         } else {
@@ -1646,12 +1929,32 @@ fn find_sheet_image_bytes(
 }
 
 /// Export an anchored or embedded image from the current workbook into the Create-Only output dir.
+#[allow(dead_code)]
 pub fn export_sheet_image_file(
     output_dir: &mut CreateOnlyOutputDir,
     wb: &Workbook,
     sheet_idx: usize,
     rel_path: &str,
     index_or_cell: &JsonValue,
+) -> Result<(CreatedOutputFile, String), GuardError> {
+    export_sheet_image_file_with_extra_pictures(
+        output_dir,
+        wb,
+        sheet_idx,
+        rel_path,
+        index_or_cell,
+        &[],
+    )
+}
+
+/// Same as [`export_sheet_image_file`], also searching staged pictures not yet committed to `wb`.
+pub(crate) fn export_sheet_image_file_with_extra_pictures(
+    output_dir: &mut CreateOnlyOutputDir,
+    wb: &Workbook,
+    sheet_idx: usize,
+    rel_path: &str,
+    index_or_cell: &JsonValue,
+    extra_pictures: &[&sheetcore::pic::Picture],
 ) -> Result<(CreatedOutputFile, String), GuardError> {
     let norm_rel = output_dir.validate_new_path(rel_path)?;
     let ext = virtual_ext_lower(&norm_rel);
@@ -1664,7 +1967,7 @@ pub fn export_sheet_image_file(
         ));
     };
 
-    let raw_bytes = find_sheet_image_bytes(wb, sheet_idx, index_or_cell)?;
+    let raw_bytes = find_sheet_image_bytes(wb, sheet_idx, index_or_cell, extra_pictures)?;
     let reader = image::ImageReader::new(Cursor::new(&raw_bytes))
         .with_guessed_format()
         .map_err(|_| {

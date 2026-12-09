@@ -7,7 +7,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use monty_types::{ExcType, ResourceLimits};
+use monty_types::{
+    ExcType, ExtFunctionResult, IMPORT_CALL, MontyException, MontyObject, OsFunctionCall,
+    ResourceLimits,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -22,8 +25,8 @@ pub const SANDBOX_WORKER_FLAG: &str = "--sandbox-worker";
 /// before the worker sends `WorkerMsg::Ready`.
 pub const FRAME_PREFIX: &str = "\x1eCELLAN_SBX1 ";
 
-/// Hard upper bound for a single IPC JSON line (16 MiB).
-pub const MAX_IPC_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// Hard upper bound for a single IPC JSON line (32 MiB).
+pub const MAX_IPC_LINE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Maximum non-framed preamble bytes skipped before the initial `Ready` frame.
 pub const MAX_PREAMBLE_SKIP_BYTES: usize = 8 * 1024;
@@ -42,16 +45,24 @@ pub const DEFAULT_HOST_FUNCTIONS: &[&str] = &[
     "wb_set_col_width",
     "wb_manage_sheet",
     "wb_insert_image",
+    "wb_insert_images",
     "export_new_xlsx",
     "export_filtered_xlsx",
     "export_sheet_image",
 ];
 
 /// Default idle timeout in milliseconds when no worker IPC or host progress occurs.
-pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 20_000;
+pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 45_000;
+
+/// Default single-turn Python compute timeout in milliseconds (between two host/OS calls).
+pub const DEFAULT_TURN_TIMEOUT_MS: u64 = 30_000;
 
 fn default_idle_timeout_ms() -> u64 {
     DEFAULT_IDLE_TIMEOUT_MS
+}
+
+fn default_turn_timeout_ms() -> u64 {
+    DEFAULT_TURN_TIMEOUT_MS
 }
 
 /// Lock-free point-in-time snapshot of live sandbox execution progress.
@@ -170,6 +181,10 @@ pub struct MountSpec {
 /// process guard (Windows Job Object + wall-clock/idle watchdog).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxLimits {
+    /// Maximum Python execution duration per host turn (between two host/OS calls), in ms.
+    /// `0` disables the per-turn cap (feed and wall timeouts still apply).
+    #[serde(default = "default_turn_timeout_ms")]
+    pub max_turn_duration_ms: u64,
     /// Maximum Python execution duration per feed (excluding host wait), in ms.
     pub max_feed_duration_ms: u64,
     /// Maximum end-to-end wall-clock duration for the worker run, in ms.
@@ -193,13 +208,14 @@ pub struct SandboxLimits {
 impl Default for SandboxLimits {
     fn default() -> Self {
         Self {
-            max_feed_duration_ms: 20_000,
-            wall_timeout_ms: 120_000,
+            max_turn_duration_ms: DEFAULT_TURN_TIMEOUT_MS,
+            max_feed_duration_ms: 90_000,
+            wall_timeout_ms: 300_000,
             idle_timeout_ms: DEFAULT_IDLE_TIMEOUT_MS,
             max_memory_bytes: 64 * 1024 * 1024,
             max_process_memory_bytes: 192 * 1024 * 1024,
             max_recursion_depth: 256,
-            max_suspensions: 10_000,
+            max_suspensions: 50_000,
             max_stdout_bytes: 64 * 1024,
         }
     }
@@ -215,6 +231,9 @@ impl SandboxLimits {
         if self.max_feed_duration_ms > 0 {
             limits = limits.max_feed_duration(Duration::from_millis(self.max_feed_duration_ms));
         }
+        if self.max_turn_duration_ms > 0 {
+            limits = limits.max_turn_duration(Duration::from_millis(self.max_turn_duration_ms));
+        }
         if self.max_memory_bytes > 0 {
             limits = limits.max_memory(self.max_memory_bytes);
         }
@@ -222,12 +241,25 @@ impl SandboxLimits {
     }
 }
 
-/// Initial request sent from parent CELLAN process to the `--sandbox-worker`.
+/// Request to execute one Python snippet inside a persistent warm `MontyRepl` worker session.
+///
+/// Intentionally carries NO host filesystem paths; all `OsCall` filesystem operations
+/// are serviced on the parent host.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecRequest {
+    pub code: String,
+    pub limits: SandboxLimits,
+    #[serde(default)]
+    pub host_functions: Vec<String>,
+}
+
+/// Single-shot execution request sent from parent CELLAN process to `--sandbox-worker`.
+///
+/// Intentionally carries NO host filesystem paths; all `OsCall` filesystem operations
+/// are serviced on the parent host.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StartRequest {
     pub code: String,
-    pub input_mounts: Vec<MountSpec>,
-    pub has_output_dir: bool,
     pub limits: SandboxLimits,
     #[serde(default)]
     pub host_functions: Vec<String>,
@@ -392,12 +424,57 @@ pub struct SandboxStats {
     pub peak_process_memory_bytes: Option<usize>,
 }
 
+/// Serializable wire representation of `monty_types::ExtFunctionResult` for
+/// parent-serviced `OsCall` replies.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
+pub enum OsWireResult {
+    Return(MontyObject),
+    Error(MontyException),
+    NotFound(String),
+}
+
+impl OsWireResult {
+    #[must_use]
+    pub fn from_ext_result(res: ExtFunctionResult) -> Self {
+        match res {
+            ExtFunctionResult::Return(obj) => Self::Return(obj),
+            ExtFunctionResult::Error(exc) => Self::Error(exc),
+            ExtFunctionResult::NotFound(name) => Self::NotFound(name),
+            ExtFunctionResult::Future(_) => Self::Error(MontyException::new(
+                ExcType::RuntimeError,
+                Some("async futures are not enabled in CELLAN sandbox".into()),
+            )),
+            ExtFunctionResult::ModuleFile(_) => Self::NotFound(IMPORT_CALL.to_owned()),
+        }
+    }
+
+    #[must_use]
+    pub fn into_ext_result(self) -> ExtFunctionResult {
+        match self {
+            Self::Return(obj) => ExtFunctionResult::Return(obj),
+            Self::Error(exc) => ExtFunctionResult::Error(exc),
+            Self::NotFound(name) => ExtFunctionResult::NotFound(name),
+        }
+    }
+}
+
 /// Messages sent from parent CELLAN process to worker (`child.stdin`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ParentMsg {
+    /// Initializes a warm persistent `MontyRepl` worker session.
+    StartSession,
+    /// Executes one Python snippet inside the active `MontyRepl` session.
+    Exec(ExecRequest),
+    /// Cleanly terminates a warm `MontyRepl` worker session.
+    Shutdown,
+    /// Single-shot execution (starts, executes one snippet, and exits).
     Start(StartRequest),
+    /// Reply to a `WorkerMsg::HostCall`.
     HostReply { id: u64, result: HostResponse },
+    /// Reply to a `WorkerMsg::OsCall`.
+    OsReply { id: u64, result: OsWireResult },
 }
 
 /// Messages sent from worker subprocess to parent (`child.stdout`).
@@ -411,12 +488,19 @@ pub enum WorkerMsg {
         id: u64,
         op: HostRequest,
     },
+    OsCall {
+        id: u64,
+        call: OsFunctionCall,
+    },
     Finished {
         ok: bool,
         value_json: JsonValue,
         stdout: String,
         error: Option<String>,
         stats: SandboxStats,
+    },
+    Fatal {
+        message: String,
     },
 }
 

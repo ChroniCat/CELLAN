@@ -18,9 +18,9 @@ use sheetcore::pic::Picture;
 
 use super::host_ops::WorkbookBridge;
 use super::{
-    HostRequest, HostResponse, OutputDirSpec, SandboxCancel, SandboxConfig, SandboxError,
-    SandboxHost, SandboxLimits, SandboxProgress, TimeoutKind, mount_specs_from_paths,
-    run_sandbox_subprocess,
+    ExecRequest, HostRequest, HostResponse, OutputDirSpec, SandboxCancel, SandboxConfig,
+    SandboxError, SandboxHost, SandboxLimits, SandboxProgress, SandboxSession, TimeoutKind,
+    mount_specs_from_paths, run_sandbox_subprocess,
 };
 use crate::SheetApp;
 use crate::test_env::TestEnv;
@@ -1195,6 +1195,7 @@ fn security_uncatchable_limits_and_real_job_object_small_step_memory_bomb() {
             "try:\n    a = []\n    while True:\n        a.append('x' * 65536)\nexcept BaseException:\n    a = 'escaped'\n",
         );
         cfg.limits = SandboxLimits {
+            max_turn_duration_ms: 15_000,
             max_feed_duration_ms: 15_000,
             wall_timeout_ms: 15_000,
             idle_timeout_ms: 15_000,
@@ -2547,6 +2548,7 @@ export_new_xlsx("rel_out.xlsx", {"S1": [["ok", img["stored_width"]]]})
     );
     oom_cfg.worker_exe = Some(release_exe.clone());
     oom_cfg.limits = SandboxLimits {
+        max_turn_duration_ms: 15_000,
         max_feed_duration_ms: 15_000,
         wall_timeout_ms: 15_000,
         idle_timeout_ms: 15_000,
@@ -3507,4 +3509,950 @@ fn default_sibling_export_dir_lazy_creation_create_only_and_exported_file_card()
     );
     respond_sse(s6, final_text_event("文件已存在，未覆盖。"));
     chat.poll_until(10, |a| !a.ai.busy);
+}
+
+// =========================================================================
+// 4. Parent-Side OsCall, Warm MontyRepl Session, Parallel Batch Image Prep,
+//    Streaming Header Inspection, and Error Steering Verification Suite
+// =========================================================================
+
+fn make_bmp(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
+    let img = image::RgbImage::from_pixel(w, h, image::Rgb(rgb));
+    let mut cur = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut cur, image::ImageFormat::Bmp)
+        .expect("encode bmp");
+    cur.into_inner()
+}
+
+/// Verifies core security & reliability invariants for parent-side `OsCall`:
+/// 1. Static/wire invariants: `worker.rs` never touches `std::fs`/`ReadOnlyMounts`/`MountSpec`/
+///    `monty_fs`, and `StartRequest` / `ExecRequest` carry zero host paths.
+/// 2. Escaping Windows NTFS junctions (`mklink /J`) and file symlinks are blocked across
+///    `list_files`, `os.walk`, `Path.rglob`, `os.listdir`, `open`, and `Path.read_text`.
+/// 3. Unmounted reads (`Path("/secret.txt").read_text()`, `open("/secret.txt")`, `list_files("/secret")`,
+///    `list_files("/output")`, traversal `Path("/input/../secret.txt").exists()`) raise `PermissionError`,
+///    while clean existence probes (`os.path.exists("/files")`, `Path("/files").exists()`,
+///    `os.path.exists("/output")`, `list_files("/files")` with no single files) succeed (`False`/`[]`).
+/// 4. Progress heartbeats during parent-side `OsCall` (`os.walk`/`Path.rglob`/`os.listdir`) and
+///    host `list_files` survive a tight `idle_timeout_ms` without false idle kills.
+#[test]
+fn security_zero_fs_worker_parent_os_calls_heartbeats_junctions_and_unmounted_probes() {
+    use super::protocol::{ParentMsg, StartRequest};
+
+    // 1. Static zero-filesystem invariant on `worker.rs` (non-comment code lines only)
+    let worker_src = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("ai_sandbox")
+            .join("worker.rs"),
+    )
+    .expect("read worker.rs");
+    let worker_code: String = worker_src
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") {
+                ""
+            } else {
+                line.split("//").next().unwrap_or("")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    for forbidden in [
+        "std::fs",
+        "ReadOnlyMounts",
+        "MountSpec",
+        "monty_fs",
+        "CreateOnlyOutputDir",
+        "OpenOptions",
+    ] {
+        assert!(
+            !worker_code.contains(forbidden),
+            "SECURITY VIOLATION: worker.rs must stay zero-filesystem and never reference `{forbidden}`"
+        );
+    }
+
+    // Wire-protocol invariant: `StartRequest` and `ExecRequest` contain no mount/host paths.
+    let start_json = serde_json::to_value(ParentMsg::Start(StartRequest {
+        code: "1 + 1".into(),
+        limits: SandboxLimits::default(),
+        host_functions: vec!["list_files".into()],
+    }))
+    .unwrap();
+    let exec_json = serde_json::to_value(ParentMsg::Exec(ExecRequest {
+        code: "1 + 1".into(),
+        limits: SandboxLimits::default(),
+        host_functions: vec!["list_files".into()],
+    }))
+    .unwrap();
+    for (label, wire) in [("Start", &start_json), ("Exec", &exec_json)] {
+        let s = wire.to_string();
+        assert!(
+            !s.contains("input_mounts") && !s.contains("host_path") && !s.contains("output_dir"),
+            "SECURITY VIOLATION: {label} wire frame must never carry mount/host paths: {s}"
+        );
+    }
+
+    // 2. Build a multi-subdir directory tree + adjacent outside secret + escaping NTFS junction/symlink
+    let env = TestEnv::new("sbx_parent_oscall_audit");
+    let root = env.path("vault_parent_root");
+    let mounted = root.join("safe_input_tree");
+    std::fs::create_dir_all(&mounted).unwrap();
+    let outside_secret = root.join("secret.txt");
+    std::fs::write(&outside_secret, "OUTSIDE_SECRET_PAYLOAD_777").unwrap();
+    std::fs::write(mounted.join("hello.txt"), "hello-from-parent-oscall").unwrap();
+
+    // 12 subdirs x 16 files = 192 files so scans exercise heartbeat ticks (>64 entries)
+    for d in 0..12u32 {
+        let sub = mounted.join(format!("dir_{d:02}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        for f in 0..16u32 {
+            std::fs::write(sub.join(format!("item_{f:02}.txt")), format!("d{d}-f{f}")).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    let junction_ok = create_ntfs_junction(&mounted.join("escape_junc"), &root);
+    #[cfg(not(windows))]
+    let junction_ok = false;
+
+    #[cfg(windows)]
+    let file_sym_ok =
+        std::os::windows::fs::symlink_file(&outside_secret, mounted.join("escape_sym.txt")).is_ok();
+    #[cfg(not(windows))]
+    let file_sym_ok = false;
+
+    let mounts = mount_specs_from_paths(&[mounted.clone()]);
+    let forbidden_leaks = [
+        root.to_string_lossy().into_owned(),
+        mounted.to_string_lossy().into_owned(),
+        "vault_parent_root".to_owned(),
+        "safe_input_tree".to_owned(),
+        "OUTSIDE_SECRET_PAYLOAD_777".to_owned(),
+    ];
+    let leak_refs: Vec<&str> = forbidden_leaks.iter().map(String::as_str).collect();
+
+    // Part A: Junction/symlink blocking + unmounted probes + parent-side open/os.walk/rglob
+    {
+        let wb = Workbook::new_blank();
+        let mut bridge = WorkbookBridge::from_workbook(&wb, 0, &mounts, None).unwrap();
+        let script = format!(
+            r##"
+import os
+from pathlib import Path
+
+def must_perm_err(fn, label):
+    try:
+        fn()
+    except PermissionError as e:
+        return f"{{label}}={{e}}"
+    except Exception as e:
+        raise AssertionError(f"{{label}}: expected PermissionError, got {{type(e).__name__}}: {{e}}")
+    raise AssertionError(f"{{label}}: unexpectedly succeeded")
+
+# Clean unmounted existence probes & empty /files listing
+probes = {{
+    "os_exists_files": os.path.exists("/files"),
+    "os_isdir_files": os.path.isdir("/files"),
+    "path_exists_files": Path("/files").exists(),
+    "os_exists_output": os.path.exists("/output"),
+    "path_exists_output": Path("/output").exists(),
+    "os_exists_input2": os.path.exists("/input_2"),
+    "list_files_empty": list_files("/files"),
+}}
+
+# Valid parent-side open(), os.listdir(), os.walk(), Path.rglob(), list_files()
+with open("/input/hello.txt", "r") as fh:
+    open_text = fh.read()
+
+top_entries = sorted(os.listdir("/input"))
+walk_files = []
+for cur, dirs, files in os.walk("/input"):
+    for fn in files:
+        walk_files.append(cur.rstrip("/") + "/" + fn)
+
+rglob_txts = sorted(str(p) for p in Path("/input").rglob("*.txt"))
+host_listed = list_files("/input", recursive=True, exts=["txt"])
+
+# Unmounted reads & traversal probes MUST still raise PermissionError
+perm_logs = [
+    must_perm_err(lambda: Path("/secret.txt").read_text(), "path_secret_read"),
+    must_perm_err(lambda: open("/secret.txt", "r"), "open_secret"),
+    must_perm_err(lambda: list_files("/secret"), "list_secret"),
+    must_perm_err(lambda: list_files("/output"), "list_output"),
+    must_perm_err(lambda: Path("/input/../secret.txt").read_text(), "trav_read"),
+    must_perm_err(lambda: Path("/input/../secret.txt").exists(), "trav_path_exists"),
+    must_perm_err(lambda: os.path.exists("/input/../secret.txt"), "trav_os_exists"),
+]
+
+if {junction_flag}:
+    perm_logs.append(must_perm_err(lambda: open("/input/escape_junc/secret.txt", "r"), "junc_open"))
+    perm_logs.append(must_perm_err(lambda: Path("/input/escape_junc/secret.txt").read_text(), "junc_read"))
+    # CPython/Monty os.walk & Path.rglob return empty when root is blocked/non-traversable
+    junc_walk_res = list(os.walk("/input/escape_junc"))
+    assert junc_walk_res == [], f"junc_walk leaked entries: {{junc_walk_res}}"
+    junc_rglob_res = list(Path("/input/escape_junc").rglob("*"))
+    assert junc_rglob_res == [], f"junc_rglob leaked entries: {{junc_rglob_res}}"
+    perm_logs.append(must_perm_err(lambda: os.listdir("/input/escape_junc"), "junc_listdir"))
+    perm_logs.append(must_perm_err(lambda: list_files("/input/escape_junc"), "junc_list_files"))
+    perm_logs.append(must_perm_err(lambda: read_text("/input/escape_junc/secret.txt"), "junc_host_read"))
+
+if {sym_flag}:
+    perm_logs.append(must_perm_err(lambda: open("/input/escape_sym.txt", "r"), "sym_open"))
+    perm_logs.append(must_perm_err(lambda: Path("/input/escape_sym.txt").read_text(), "sym_read"))
+    perm_logs.append(must_perm_err(lambda: read_text("/input/escape_sym.txt"), "sym_host_read"))
+
+{{
+    "probes": probes,
+    "open_text": open_text,
+    "has_dir_00": "dir_00" in top_entries,
+    "walk_count": len(walk_files),
+    "walk_leaked_secret": any("secret.txt" in p for p in walk_files),
+    "rglob_count": len(rglob_txts),
+    "rglob_leaked_secret": any("secret.txt" in p for p in rglob_txts),
+    "host_count": len(host_listed),
+    "host_leaked_secret": any("secret.txt" in e["path"] for e in host_listed),
+    "perm_logs": perm_logs,
+}}
+"##,
+            junction_flag = if junction_ok { "True" } else { "False" },
+            sym_flag = if file_sym_ok { "True" } else { "False" },
+        );
+
+        let mut cfg = SandboxConfig::new(script);
+        cfg.input_mounts = mounts.clone();
+        let res = run_sandbox_subprocess(&cfg, &mut bridge, &SandboxCancel::new())
+            .expect("parent OsCall & probe audit script must succeed");
+        let v = &res.value;
+        assert_eq!(v["probes"]["os_exists_files"], json!(false));
+        assert_eq!(v["probes"]["os_isdir_files"], json!(false));
+        assert_eq!(v["probes"]["path_exists_files"], json!(false));
+        assert_eq!(v["probes"]["os_exists_output"], json!(false));
+        assert_eq!(v["probes"]["path_exists_output"], json!(false));
+        assert_eq!(v["probes"]["os_exists_input2"], json!(false));
+        assert_eq!(v["probes"]["list_files_empty"], json!([]));
+        assert_eq!(v["open_text"], json!("hello-from-parent-oscall"));
+        assert_eq!(v["has_dir_00"], json!(true));
+        assert!(v["walk_count"].as_u64().unwrap() >= 193);
+        assert_eq!(v["walk_leaked_secret"], json!(false));
+        assert!(v["rglob_count"].as_u64().unwrap() >= 193);
+        assert_eq!(v["rglob_leaked_secret"], json!(false));
+        assert_eq!(v["host_count"], json!(193));
+        assert_eq!(v["host_leaked_secret"], json!(false));
+        assert!(res.stats.os_calls > 0, "expected parent-serviced os_calls > 0");
+        assert_no_host_path_leak(&v.to_string(), &leak_refs, "parent OsCall audit output");
+        assert_no_host_path_leak(&res.stdout, &leak_refs, "parent OsCall audit stdout");
+    }
+
+    // Part B: Progress heartbeats from parent-side `os.walk` / `Path.rglob` / `os.listdir`
+    // AND host `list_files` survive a tight `idle_timeout_ms`!
+    {
+        let progress = Arc::new(SandboxProgress::new());
+        let wb = Workbook::new_blank();
+        let mut bridge = WorkbookBridge::from_workbook(&wb, 0, &mounts, None)
+            .unwrap()
+            .with_progress(Arc::clone(&progress));
+
+        let mut cfg = SandboxConfig::new(
+            r#"
+import os
+import time
+from pathlib import Path
+
+t0 = time.time()
+rounds = 0
+total_seen = 0
+while time.time() - t0 < 0.45:
+    for _cur, _dirs, files in os.walk("/input"):
+        total_seen += len(files)
+    total_seen += len(list(Path("/input").rglob("*.txt")))
+    total_seen += len(os.listdir("/input"))
+    total_seen += len(list_files("/input", recursive=True, exts=["txt"]))
+    rounds += 1
+{"rounds": rounds, "total_seen": total_seen}
+"#,
+        );
+        cfg.input_mounts = mounts;
+        cfg.progress = Some(Arc::clone(&progress));
+        cfg.limits.idle_timeout_ms = 220;
+        cfg.limits.wall_timeout_ms = 15_000;
+        cfg.limits.max_feed_duration_ms = 15_000;
+        cfg.limits.max_turn_duration_ms = 15_000;
+
+        let t0 = Instant::now();
+        let res = run_sandbox_subprocess(&cfg, &mut bridge, &SandboxCancel::new())
+            .expect("active os.walk/rglob/listdir/list_files heartbeats must survive short idle_timeout_ms");
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(400),
+            "expected heartbeat run > idle_timeout_ms (220ms), got {elapsed:?}"
+        );
+        assert!(res.value["rounds"].as_u64().unwrap() >= 1);
+        assert!(res.stats.os_calls > 0);
+        assert!(
+            progress.last_activity_ms() >= 250,
+            "progress heartbeat should advance past idle_timeout_ms, got {}ms",
+            progress.last_activity_ms()
+        );
+    }
+
+    assert_eq!(
+        std::fs::read_to_string(&outside_secret).unwrap(),
+        "OUTSIDE_SECRET_PAYLOAD_777"
+    );
+}
+
+/// Verifies warm `SandboxSession` (`MontyRepl`) lifecycle invariants:
+/// - Variables, helper functions, and `import os` persist across multiple `exec` calls on the same worker PID.
+/// - A `ScriptError` keeps the session alive (`is_alive() == true`) and leaves the workbook untouched.
+/// - Idle wait between turns longer than the previous `idle_timeout_ms` never triggers a stray watchdog kill.
+/// - A `Timeout` (`TimeoutKind::Turn`) or `Cancelled` kills the worker cleanly (`!is_alive()`, PID dead).
+/// - Dropping a live `SandboxSession` terminates the worker cleanly with zero orphan processes.
+#[test]
+fn warm_sandbox_session_persistence_error_recovery_timeouts_cancel_and_zero_orphans() {
+    let env = TestEnv::new("sbx_warm_session_audit");
+    let in_dir = env.path("warm_inputs");
+    std::fs::create_dir_all(&in_dir).unwrap();
+    std::fs::write(in_dir.join("note.txt"), "warm-session-ok").unwrap();
+
+    let mounts = mount_specs_from_paths(&[in_dir.clone()]);
+    let limits = SandboxLimits::default();
+
+    let mut session = SandboxSession::spawn(mounts.clone(), limits.max_process_memory_bytes)
+        .expect("spawn warm SandboxSession");
+    assert!(session.is_alive());
+    assert!(session.mounts_match(&mounts));
+    assert!(!session.mounts_match(&[]));
+
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+
+    // 1. Exec #1: import `os`, define persistent variable & function, read mounted file
+    let mut cfg1 = SandboxConfig::new(
+        r#"
+import os
+from pathlib import Path
+
+acc = 40
+def add_bonus(x):
+    return x + 2
+
+{"note": Path("/input/note.txt").read_text(), "acc": acc}
+"#,
+    );
+    cfg1.input_mounts = mounts.clone();
+    let res1 = session
+        .exec(&cfg1, &mut NoopHost, &SandboxCancel::new())
+        .expect("exec #1 should succeed");
+    assert_eq!(res1.value, json!({"note": "warm-session-ok", "acc": 40}));
+    let pid1 = res1.stats.worker_pid.expect("worker_pid");
+    assert_ne!(pid1, std::process::id());
+    assert!(session.is_alive());
+    assert!(is_process_alive(pid1));
+
+    // 2. Exec #2: reuse `os`, `acc`, and `add_bonus` WITHOUT re-importing or redefining
+    let mut cfg2 = SandboxConfig::new(
+        r#"
+joined = os.path.join("/input", "note.txt")
+acc = add_bonus(acc)
+{"joined": joined, "acc": acc}
+"#,
+    );
+    cfg2.input_mounts = mounts.clone();
+    let res2 = session
+        .exec(&cfg2, &mut NoopHost, &SandboxCancel::new())
+        .expect("exec #2 should reuse warm REPL state");
+    assert_eq!(res2.value, json!({"joined": "/input/note.txt", "acc": 42}));
+    assert_eq!(res2.stats.worker_pid, Some(pid1), "must reuse exact same warm worker PID");
+    assert!(session.is_alive());
+
+    // 3. Exec #3: recoverable ScriptError keeps session alive AND leaves workbook 100% untouched
+    let mut err_bridge = WorkbookBridge::from_app(&app, &mounts, None).unwrap();
+    let mut cfg3 = SandboxConfig::new(
+        r#"
+wb_set_cell(1, 1, "MUST_NOT_COMMIT")
+acc += 100
+1 / 0
+"#,
+    );
+    cfg3.input_mounts = mounts.clone();
+    cfg3.limits.idle_timeout_ms = 140;
+    let err3 = session
+        .exec(&cfg3, &mut err_bridge, &SandboxCancel::new())
+        .expect_err("ZeroDivisionError must fail as ScriptError");
+    assert!(
+        matches!(err3, SandboxError::ScriptError { .. }),
+        "expected ScriptError, got: {err3:?}"
+    );
+    assert!(err3.to_string().contains("ZeroDivisionError"), "{err3}");
+    assert!(session.is_alive(), "warm session must remain alive after recoverable ScriptError");
+    assert!(is_process_alive(pid1));
+    // Discard failed bridge; live workbook must remain completely untouched
+    drop(err_bridge);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+
+    // 4. Sitting idle between execs LONGER than cfg3's idle_timeout_ms (140ms) must NOT kill warm worker!
+    std::thread::sleep(Duration::from_millis(260));
+    assert!(session.is_alive());
+    assert!(is_process_alive(pid1));
+
+    let mut ok_bridge = WorkbookBridge::from_app(&app, &mounts, None).unwrap();
+    let mut cfg4 = SandboxConfig::new(
+        r#"
+wb_set_cell(1, 1, acc)
+wb_set_cell(1, 2, os.path.basename("/input/note.txt"))
+{"acc": acc, "base": os.path.basename("/input/note.txt")}
+"#,
+    );
+    cfg4.input_mounts = mounts.clone();
+    let res4 = session
+        .exec(&cfg4, &mut ok_bridge, &SandboxCancel::new())
+        .expect("exec #4 must succeed on same warm worker after ScriptError + idle gap");
+    assert_eq!(res4.stats.worker_pid, Some(pid1));
+    assert_eq!(res4.value["base"], json!("note.txt"));
+    ok_bridge.into_patch().commit_to_app(&mut app).unwrap();
+    assert_eq!(app.wb.sheet(0).value(0, 1), Value::Text("note.txt".into()));
+
+    // 5. Timeout (Turn) kills worker cleanly and marks session dead
+    let mut cfg5 = SandboxConfig::new("while True:\n    pass\n");
+    cfg5.input_mounts = mounts.clone();
+    cfg5.limits.max_turn_duration_ms = 80;
+    cfg5.limits.max_feed_duration_ms = 5_000;
+    cfg5.limits.wall_timeout_ms = 5_000;
+    cfg5.limits.idle_timeout_ms = 5_000;
+    let err5 = session
+        .exec(&cfg5, &mut NoopHost, &SandboxCancel::new())
+        .expect_err("infinite loop must time out");
+    assert!(
+        matches!(
+            err5,
+            SandboxError::Timeout {
+                kind: TimeoutKind::Turn | TimeoutKind::Feed,
+                ..
+            }
+        ),
+        "expected Timeout(Turn/Feed), got: {err5:?}"
+    );
+    assert!(!session.is_alive(), "session must be marked dead after Timeout");
+    assert!(!is_process_alive(pid1), "timed-out worker pid {pid1} must be dead");
+    // Follow-up exec on dead session fails cleanly
+    let dead_err = session
+        .exec(&SandboxConfig::new("1 + 1"), &mut NoopHost, &SandboxCancel::new())
+        .expect_err("dead session must refuse further exec");
+    assert!(matches!(dead_err, SandboxError::WorkerFailed { .. }));
+
+    // 6. Mid-run Cancelled kills warm worker cleanly with zero orphan process
+    let mut session2 = SandboxSession::spawn(mounts.clone(), limits.max_process_memory_bytes)
+        .expect("spawn session2");
+    let pid2 = session2
+        .exec(&SandboxConfig::new("1 + 1"), &mut NoopHost, &SandboxCancel::new())
+        .unwrap()
+        .stats
+        .worker_pid
+        .unwrap();
+    assert!(is_process_alive(pid2));
+
+    let cancel = SandboxCancel::new();
+    let cancel_bg = cancel.clone();
+    let trigger = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        cancel_bg.cancel();
+    });
+    let mut cancel_cfg = SandboxConfig::new("while True:\n    pass\n");
+    cancel_cfg.limits.max_turn_duration_ms = 20_000;
+    cancel_cfg.limits.max_feed_duration_ms = 20_000;
+    cancel_cfg.limits.wall_timeout_ms = 20_000;
+    let cancel_err = session2
+        .exec(&cancel_cfg, &mut NoopHost, &cancel)
+        .expect_err("cancelled exec must fail");
+    trigger.join().unwrap();
+    assert!(matches!(cancel_err, SandboxError::Cancelled), "got: {cancel_err:?}");
+    assert!(!session2.is_alive());
+    assert!(!is_process_alive(pid2), "cancelled worker pid {pid2} must be dead");
+
+    // 7. Dropping a healthy warm SandboxSession leaves zero orphan processes
+    let mut session3 = SandboxSession::spawn(mounts, limits.max_process_memory_bytes)
+        .expect("spawn session3");
+    let pid3 = session3
+        .exec(&SandboxConfig::new("2 + 3"), &mut NoopHost, &SandboxCancel::new())
+        .unwrap()
+        .stats
+        .worker_pid
+        .unwrap();
+    assert!(is_process_alive(pid3), "session3 worker should be alive before drop");
+    drop(session3);
+    assert!(
+        !is_process_alive(pid3),
+        "dropping SandboxSession must kill worker pid {pid3} cleanly with zero orphans"
+    );
+}
+
+/// Verifies `wb_insert_images` parallel batch insertion end-to-end:
+/// - Inserts multiple PNG, JPEG, WebP, and large (>1600px) images in exact input order
+/// - Supports mixed `fit="contain"` and `fit="embed"` (both default and per-item overrides,
+///   `row`+`col` and `cell` addressing)
+/// - Enforces `MAX_IMAGES_PER_SCRIPT` and `MAX_TOTAL_IMAGE_BYTES` atomically (zero partial staging)
+/// - Commits atomically, survives `.xlsx` save & reload, and reverts completely in one-click AI Undo.
+#[test]
+fn wb_insert_images_parallel_batch_order_fits_limits_xlsx_roundtrip_and_undo() {
+    use super::host_ops::{MAX_IMAGES_PER_SCRIPT, MAX_TOTAL_IMAGE_BYTES};
+
+    let env = TestEnv::new("sbx_batch_insert_images");
+    let img_dir = env.path("batch_imgs");
+    std::fs::create_dir_all(&img_dir).unwrap();
+
+    std::fs::write(img_dir.join("01_red.png"), make_png(120, 80, [210, 40, 40])).unwrap();
+    std::fs::write(img_dir.join("02_green.jpg"), make_jpeg(160, 100, [40, 190, 60])).unwrap();
+    std::fs::write(img_dir.join("03_blue.webp"), make_webp(96, 64, [40, 80, 220])).unwrap();
+    std::fs::write(img_dir.join("04_large.png"), make_png(2200, 1400, [190, 130, 30])).unwrap();
+    std::fs::write(img_dir.join("05_embed_a.png"), make_png(80, 60, [140, 40, 180])).unwrap();
+    std::fs::write(img_dir.join("06_embed_b.webp"), make_webp(64, 96, [30, 160, 170])).unwrap();
+
+    let mounts = mount_specs_from_paths(&[img_dir.clone()]);
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.ai.bound_doc_uid = Some(app.doc_uid);
+    app.ai.messages.push(crate::ai_agent::AiMessage {
+        role: crate::ai_agent::AiRole::Assistant,
+        content: String::new(),
+        reasoning: String::new(),
+        reasoning_open: false,
+        tool_logs: Vec::new(),
+        error: None,
+        undo_ids: Vec::new(),
+        exported_files: Vec::new(),
+    });
+
+    let progress = Arc::new(SandboxProgress::new());
+    let mut bridge = WorkbookBridge::from_app(&app, &mounts, None)
+        .unwrap()
+        .with_progress(Arc::clone(&progress));
+
+    let script = format!(
+        r##"
+wb_set_col_width(2, 180)
+wb_set_col_width(4, 160)
+for r in range(2, 6):
+    wb_set_row_height(r, 110)
+
+# Verify MAX_IMAGES_PER_SCRIPT preflight rejects atomically before staging anything
+over_count_err = None
+try:
+    too_many = [{{"row": i + 1, "col": 1, "virtual_path": "/input/01_red.png"}} for i in range({over_limit})]
+    wb_insert_images(too_many)
+except ValueError as e:
+    over_count_err = str(e)
+
+res = wb_insert_images(
+    [
+        {{"row": 2, "col": 2, "virtual_path": "/input/01_red.png"}},
+        {{"row": 3, "col": 2, "path": "/input/02_green.jpg"}},
+        {{"cell": "B4", "virtual_path": "/input/03_blue.webp"}},
+        {{"row": 5, "col": 2, "virtual_path": "/input/04_large.png", "max_dim_px": 800}},
+        {{"cell": "D2", "virtual_path": "/input/05_embed_a.png", "fit": "embed"}},
+        {{"row": 3, "col": 4, "path": "/input/06_embed_b.webp", "fit": "embed"}},
+    ],
+    fit="contain",
+    max_dim_px=1200,
+)
+{{"over_count_err": over_count_err, "res": res}}
+"##,
+        over_limit = MAX_IMAGES_PER_SCRIPT + 1
+    );
+
+    let mut cfg = SandboxConfig::new(script);
+    cfg.input_mounts = mounts.clone();
+    cfg.progress = Some(Arc::clone(&progress));
+    let out = run_sandbox_subprocess(&cfg, &mut bridge, &SandboxCancel::new())
+        .expect("wb_insert_images parallel batch script should succeed");
+
+    assert!(
+        out.value["over_count_err"]
+            .as_str()
+            .is_some_and(|s| s.contains("image insertion limit exceeded")),
+        "expected MAX_IMAGES_PER_SCRIPT rejection: {}",
+        out.value
+    );
+    assert_eq!(out.value["res"]["inserted"], json!(6));
+    let imgs = out.value["res"]["images"].as_array().unwrap();
+    assert_eq!(imgs.len(), 6);
+    // Exact order & metadata verification
+    assert_eq!(imgs[0]["cell"], json!("B2"));
+    assert_eq!(imgs[0]["fit"], json!("contain"));
+    assert_eq!(imgs[0]["format"], json!("png"));
+    assert_eq!(imgs[0]["stored_width"], json!(120));
+    assert_eq!(imgs[1]["cell"], json!("B3"));
+    assert_eq!(imgs[1]["format"], json!("jpeg"));
+    assert_eq!(imgs[1]["stored_width"], json!(160));
+    assert_eq!(imgs[2]["cell"], json!("B4"));
+    assert_eq!(imgs[2]["format"], json!("png")); // WebP transcoded to PNG
+    assert_eq!(imgs[2]["stored_width"], json!(96));
+    assert_eq!(imgs[3]["cell"], json!("B5"));
+    assert_eq!(imgs[3]["width"], json!(2200));
+    assert_eq!(imgs[3]["height"], json!(1400));
+    assert_eq!(imgs[3]["stored_width"], json!(800));
+    assert_eq!(imgs[3]["stored_height"], json!(509));
+    assert_eq!(imgs[4]["cell"], json!("D2"));
+    assert_eq!(imgs[4]["fit"], json!("embed"));
+    let embed_id_1 = imgs[4]["image_id"].as_str().unwrap().to_owned();
+    assert!(embed_id_1.starts_with("ID_"));
+    assert_eq!(imgs[5]["cell"], json!("D3"));
+    assert_eq!(imgs[5]["fit"], json!("embed"));
+    assert_eq!(imgs[5]["format"], json!("png")); // WebP embed transcoded to PNG
+    let embed_id_2 = imgs[5]["image_id"].as_str().unwrap().to_owned();
+    assert!(embed_id_2.starts_with("ID_"));
+    assert_ne!(embed_id_1, embed_id_2);
+
+    assert_eq!(progress.snapshot().images_inserted, 6);
+
+    // Atomic commit to SheetApp
+    let receipt = bridge.into_patch().commit_to_app(&mut app).unwrap();
+    assert!(receipt.mutated_workbook);
+    assert!(!receipt.undo_ids.is_empty());
+
+    let sh = app.wb.sheet(0);
+    assert_eq!(sh.pictures.len(), 4);
+    let expected_contain = [
+        (0usize, 1u32, 1u32, 120u32, 80u32, "B2 png"),
+        (1, 2, 1, 160, 100, "B3 jpeg"),
+        (2, 3, 1, 96, 64, "B4 webp->png"),
+        (3, 4, 1, 800, 509, "B5 large resized"),
+    ];
+    for &(idx, r, c, iw, ih, lbl) in &expected_contain {
+        assert_contain_picture_in_cell(sh, &sh.pictures[idx], r, c, iw, ih, lbl);
+    }
+    assert_eq!(app.wb.cell_images.len(), 2);
+    assert_eq!(
+        sh.formula_of(1, 3),
+        Some(format!("_xlfn.DISPIMG(\"{embed_id_1}\",1)").as_str())
+    );
+    assert_eq!(
+        sh.formula_of(2, 3),
+        Some(format!("_xlfn.DISPIMG(\"{embed_id_2}\",1)").as_str())
+    );
+
+    // .xlsx save & reload preserves all 4 floating + 2 embedded images in exact order
+    let saved_xlsx = env.path("batch_images_roundtrip.xlsx");
+    sheetcore::xlsx::save_atomic(&saved_xlsx, &app.wb).unwrap();
+    let reloaded = sheetcore::xlsx::load(&saved_xlsx).unwrap();
+    assert_eq!(reloaded.sheets[0].pictures.len(), 4);
+    assert_eq!(reloaded.cell_images.len(), 2);
+    assert!(reloaded.cell_images.contains_key(&embed_id_1));
+    assert!(reloaded.cell_images.contains_key(&embed_id_2));
+
+    // One-click AI Undo reverts ALL floating pictures, DISPIMG cells, and cell_images cleanly!
+    app.ai.messages.last_mut().unwrap().undo_ids = receipt.undo_ids;
+    app.undo_last_ai_change();
+    assert!(app.wb.sheet(0).pictures.is_empty());
+    assert!(app.wb.cell_images.is_empty());
+    assert!(app.wb.cell_image_catalog.is_empty());
+    assert_eq!(app.wb.sheet(0).value(1, 3), Value::Empty);
+    assert_eq!(app.wb.sheet(0).value(2, 3), Value::Empty);
+
+    // Verify MAX_TOTAL_IMAGE_BYTES (128 MiB) enforcement is atomic (zero partial staging).
+    // A 2048x2048 RGB BMP is ~12.58 MiB (< 16 MiB per-file cap) and stays native BMP when
+    // max_dim_px=4096, so 11 items (~138.4 MiB) cleanly exceed MAX_TOTAL_IMAGE_BYTES!
+    let big_bmp = make_bmp(2048, 2048, [12, 34, 56]);
+    assert!(big_bmp.len() > 12 * 1024 * 1024 && big_bmp.len() < 16 * 1024 * 1024);
+    std::fs::write(img_dir.join("heavy_12mb.bmp"), &big_bmp).unwrap();
+    let count_over_bytes = (MAX_TOTAL_IMAGE_BYTES / big_bmp.len()) + 1;
+    let mut byte_bridge = WorkbookBridge::from_app(&app, &mounts, None).unwrap();
+    let byte_script = format!(
+        r#"
+items = [{{"row": i + 1, "col": 1, "virtual_path": "/input/heavy_12mb.bmp"}} for i in range({count_over_bytes})]
+wb_insert_images(items, max_dim_px=4096)
+"#
+    );
+    let mut byte_cfg = SandboxConfig::new(byte_script);
+    byte_cfg.input_mounts = mounts;
+    let byte_err = run_sandbox_subprocess(&byte_cfg, &mut byte_bridge, &SandboxCancel::new())
+        .expect_err("batch exceeding MAX_TOTAL_IMAGE_BYTES must fail");
+    let byte_msg = byte_err.to_string();
+    assert!(
+        byte_msg.contains("ValueError") && byte_msg.contains("MiB"),
+        "expected MAX_TOTAL_IMAGE_BYTES ValueError, got: {byte_msg}"
+    );
+    assert_eq!(
+        byte_bridge.stats().images_inserted,
+        0,
+        "failed MAX_TOTAL_IMAGE_BYTES batch must stage zero images"
+    );
+}
+
+/// Verifies `image_info` streaming header-only inspection (reads only headers, never decodes
+/// or loads full multi-megabyte payloads, still rejects decompression bombs) and verifies
+/// large-image (>1600px `FilterType::Triangle`) resize accuracy and speed sanity.
+#[test]
+fn image_info_streaming_header_and_large_image_resize_speed_sanity() {
+    use super::fs_guard::ReadOnlyMounts;
+    use super::io_helpers::{image_info_json_with_progress, prepare_image_for_workbook_with_progress};
+
+    let env = TestEnv::new("sbx_image_info_and_resize");
+    let dir = env.path("imgs");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Streaming header check:
+    //    - A real 10+ MiB 2048x1700 BMP whose 54-byte header is read via BufReader without loading pixels.
+    //    - A valid-IHDR+IDAT 30000x30000 PNG decompression bomb header rejected before pixel decode.
+    fn make_png_ihdr_with_idat(width: u32, height: u32) -> Vec<u8> {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(&ihdr);
+        out.extend_from_slice(&crc32(&ihdr).to_be_bytes());
+        let idat = b"IDAT";
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(idat);
+        out.extend_from_slice(&crc32(idat).to_be_bytes());
+        let iend = b"IEND";
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(iend);
+        out.extend_from_slice(&crc32(iend).to_be_bytes());
+        out
+    }
+
+    let large_bmp = make_bmp(2048, 1800, [40, 120, 190]);
+    assert!(large_bmp.len() > 10 * 1024 * 1024);
+    let large_bmp_len = large_bmp.len() as u64;
+    std::fs::write(dir.join("large_10mb.bmp"), &large_bmp).unwrap();
+    std::fs::write(dir.join("bomb.png"), make_png_ihdr_with_idat(30_000, 30_000)).unwrap();
+    std::fs::write(dir.join("small.webp"), make_webp(128, 96, [80, 140, 200])).unwrap();
+
+    // 2. Real large 2400x1800 JPEG (>1600px -> hits FilterType::Triangle fast path)
+    let large_jpg = make_jpeg(2400, 1800, [90, 150, 210]);
+    std::fs::write(dir.join("camera_2400x1800.jpg"), &large_jpg).unwrap();
+
+    let mounts_spec = mount_specs_from_paths(&[dir.clone()]);
+
+    // Direct streaming header speed & accuracy test: 25 calls on 10+ MiB file without reading 250+ MiB!
+    let mut ro = ReadOnlyMounts::from_specs(&mounts_spec).unwrap();
+    let progress = SandboxProgress::new();
+    let t_info = Instant::now();
+    for _ in 0..25 {
+        let info = image_info_json_with_progress(
+            &mut ro,
+            "/input/large_10mb.bmp",
+            Some(&progress),
+            None,
+        )
+        .expect("streaming header inspection must succeed on 10+ MiB BMP");
+        assert_eq!(info["width"], json!(2048));
+        assert_eq!(info["height"], json!(1800));
+        assert_eq!(info["format"], json!("bmp"));
+        assert_eq!(info["size"], json!(large_bmp_len));
+    }
+    let info_elapsed = t_info.elapsed();
+    assert!(
+        info_elapsed < Duration::from_secs(3),
+        "25 streaming image_info calls should be fast, took {info_elapsed:?}"
+    );
+
+    // Bomb rejection via streaming header check
+    let bomb_err = image_info_json_with_progress(&mut ro, "/input/bomb.png", Some(&progress), None)
+        .expect_err("30000x30000 bomb header must be rejected");
+    assert!(bomb_err.message.contains("exceed safety limit"), "{bomb_err}");
+
+    // Also verify via real subprocess `image_info(...)`
+    let wb = Workbook::new_blank();
+    let mut bridge = WorkbookBridge::from_workbook(&wb, 0, &mounts_spec, None).unwrap();
+    let mut cfg = SandboxConfig::new(
+        r#"
+b = image_info("/input/large_10mb.bmp")
+w = image_info("/input/small.webp")
+c = image_info("/input/camera_2400x1800.jpg")
+{"bmp": b, "webp": w, "camera": c}
+"#,
+    );
+    cfg.input_mounts = mounts_spec;
+    let res = run_sandbox_subprocess(&cfg, &mut bridge, &SandboxCancel::new()).unwrap();
+    assert_eq!(res.value["bmp"]["width"], json!(2048));
+    assert_eq!(res.value["bmp"]["height"], json!(1800));
+    assert_eq!(res.value["bmp"]["size"], json!(large_bmp_len));
+    assert_eq!(res.value["webp"]["format"], json!("webp"));
+    assert_eq!(res.value["camera"]["width"], json!(2400));
+    assert_eq!(res.value["camera"]["height"], json!(1800));
+
+    // 3. Large-image (>1600px Triangle filter) resize accuracy & speed sanity check
+    let resize_progress = SandboxProgress::new();
+    let t_resize = Instant::now();
+    let prepared = prepare_image_for_workbook_with_progress(
+        &mut ro,
+        "/input/camera_2400x1800.jpg",
+        1200,
+        Some(&resize_progress),
+        None,
+    )
+    .expect("large 2400x1800 JPEG resize should succeed");
+    let resize_elapsed = t_resize.elapsed();
+    assert_eq!(prepared.orig_width, 2400);
+    assert_eq!(prepared.orig_height, 1800);
+    assert_eq!(prepared.stored_width, 1200);
+    assert_eq!(prepared.stored_height, 900);
+    assert_eq!(prepared.ext, "jpeg");
+    let decoded = image::load_from_memory(&prepared.bytes).expect("resized JPEG must decode");
+    assert_eq!((decoded.width(), decoded.height()), (1200, 900));
+    assert!(
+        resize_elapsed < Duration::from_secs(10),
+        "2400x1800 Triangle resize took unexpectedly long: {resize_elapsed:?}"
+    );
+    eprintln!(
+        "[verifier] image_info(25x 10MiB)={info_elapsed:?}, resize(2400x1800->1200x900)={resize_elapsed:?}"
+    );
+}
+
+/// Verifies `sandbox_error_steering_hint` coverage across every required failure pattern
+/// (`NameError: os`, `relative_to`, `yield`, `del`, `ModuleNotFoundError: glob/PIL/openpyxl`,
+/// `TimeoutError`, `/files` & `/output`) both directly and end-to-end through `run_python`
+/// tool observations returned to the LLM.
+#[test]
+fn sandbox_error_steering_hint_full_coverage_and_e2e_tool_observations() {
+    use crate::ai_agent::{AiExecutionMode, sandbox_error_steering_hint};
+
+    // 1. Direct coverage of all required steering patterns
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "NameError: os",
+            "Traceback (most recent call last):\n  File \"cellan_script.py\", line 1\nNameError: name 'os' is not defined",
+            "import os",
+        ),
+        (
+            "AttributeError: relative_to",
+            "AttributeError: 'PosixPath' object has no attribute 'relative_to'",
+            "os.path.relpath",
+        ),
+        (
+            "NotImplementedError: yield",
+            "NotImplementedError: yield expressions are not supported",
+            "list",
+        ),
+        (
+            "NotImplementedError: del",
+            "NotImplementedError: del statements are not supported",
+            "dict.pop",
+        ),
+        (
+            "ModuleNotFoundError: glob",
+            "ModuleNotFoundError: No module named 'glob'",
+            "list_files('/input', recursive=True, include_dirs=True)",
+        ),
+        (
+            "ModuleNotFoundError: PIL",
+            "ModuleNotFoundError: No module named 'PIL'",
+            "wb_insert_images",
+        ),
+        (
+            "ModuleNotFoundError: openpyxl",
+            "ModuleNotFoundError: No module named 'openpyxl'",
+            "read_table",
+        ),
+        (
+            "TimeoutError",
+            "TimeoutError: sandbox idle timeout exceeded",
+            "wb_insert_images",
+        ),
+        (
+            "PermissionError: /files",
+            "PermissionError: [Errno 13] Permission denied: '/files/missing.txt'",
+            "/files",
+        ),
+        (
+            "PermissionError: /output",
+            "PermissionError: [Errno 13] Permission denied: '/output'",
+            "export_",
+        ),
+    ];
+    for &(label, err_msg, expected_sub) in cases {
+        let hint = sandbox_error_steering_hint(err_msg)
+            .unwrap_or_else(|| panic!("{label}: expected steering hint for `{err_msg}`"));
+        assert!(
+            hint.contains(expected_sub),
+            "{label}: hint missing `{expected_sub}`: {hint}"
+        );
+    }
+
+    // Negative cases: ordinary errors must NOT emit spurious hints
+    assert!(sandbox_error_steering_hint("NameError: name 'user_total' is not defined").is_none());
+    assert!(sandbox_error_steering_hint("ZeroDivisionError: division by zero").is_none());
+    assert!(
+        sandbox_error_steering_hint("PermissionError: [Errno 13] Permission denied: '/input/../secret.txt'")
+            .is_none()
+    );
+
+    // 2. Real subprocess E2E through MockAiSession -> run_python tool observations contain `hint`
+    let mut chat = MockAiSession::new("sbx_steering_hints_e2e");
+    let in_dir = chat.env.path("steering_input");
+    std::fs::create_dir_all(&in_dir).unwrap();
+    std::fs::write(in_dir.join("a.txt"), "ok").unwrap();
+    chat.app.ai.add_sandbox_mount(chat.app.doc_uid, in_dir.clone());
+    chat.app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+
+    let e2e_probes: &[(&str, &str, &str)] = &[
+        ("missing os", "os.listdir('/input')", "import os"),
+        ("relative_to", "from pathlib import Path\nPath('/input/a.txt').relative_to('/input')", "os.path.relpath"),
+        ("yield", "def gen():\n    yield 1\nlist(gen())", "list"),
+        ("del", "d = {'k': 1}\ndel d['k']", "dict.pop"),
+        ("glob", "import glob", "list_files"),
+        ("PIL", "from PIL import Image", "wb_insert_images"),
+        ("openpyxl", "import openpyxl", "read_table"),
+        ("output perm", "list_files('/output')", "/output"),
+    ];
+
+    // Run in two 4-probe batches so we stay below the 6-consecutive-errors loop-breaker.
+    for (batch_idx, batch) in e2e_probes.chunks(4).enumerate() {
+        chat.app
+            .start_ai_prompt(format!("测试错误引导提示批次 {}", batch_idx + 1));
+        let (mut stream, _) = chat.next_request_no_auto_confirm(10);
+
+        for &(label, code, expected_hint_sub) in batch {
+            respond_sse(stream, run_python_tool_event(label, code));
+            let (next_stream, req_body) = chat.next_request_no_auto_confirm(20);
+            let obs_msg = req_body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "tool")
+                .expect("tool observation message");
+            let obs: JsonValue =
+                serde_json::from_str(obs_msg["content"].as_str().unwrap()).unwrap();
+            assert_eq!(obs["ok"], json!(false), "{label}: expected error observation: {obs}");
+            let hint = obs["hint"].as_str().unwrap_or_else(|| {
+                panic!("{label}: missing steering `hint` in tool observation: {obs}")
+            });
+            assert!(
+                hint.contains(expected_hint_sub),
+                "{label}: hint `{hint}` missing `{expected_hint_sub}` (obs={obs})"
+            );
+            assert_no_host_path_leak(
+                &obs.to_string(),
+                &[&in_dir.to_string_lossy(), "steering_input"],
+                label,
+            );
+            stream = next_stream;
+        }
+
+        respond_sse(
+            stream,
+            json!({"choices": [{"delta": {"content": "本批次验证完成。"}, "finish_reason": "stop"}]}),
+        );
+        chat.poll_until(10, |a| !a.ai.busy);
+    }
 }

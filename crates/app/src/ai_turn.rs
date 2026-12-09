@@ -581,8 +581,13 @@ type SandboxWorkerOutcome = Result<
     crate::ai_sandbox::SandboxError,
 >;
 
+struct SandboxJobResult {
+    outcome: SandboxWorkerOutcome,
+    session: Option<crate::ai_sandbox::SandboxSession>,
+}
+
 struct PendingSandboxJob {
-    rx: mpsc::Receiver<SandboxWorkerOutcome>,
+    rx: mpsc::Receiver<SandboxJobResult>,
     cancel: crate::ai_sandbox::SandboxCancel,
     progress: Arc<crate::ai_sandbox::SandboxProgress>,
 }
@@ -631,6 +636,196 @@ pub(crate) fn concise_sandbox_error_snippet(msg: &str) -> String {
     } else {
         snippet
     }
+}
+
+fn contains_ident(haystack: &str, ident: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let needle = ident.as_bytes();
+    if needle.is_empty() || needle.len() > bytes.len() {
+        return false;
+    }
+    let is_ident_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(ident) {
+        let abs = start + rel;
+        let before_ok = abs == 0 || !is_ident_char(bytes[abs - 1]);
+        let after = abs + needle.len();
+        let after_ok = after == bytes.len() || !is_ident_char(bytes[after]);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn contains_ident_ci(haystack_lower: &str, ident_lower: &str) -> bool {
+    contains_ident(haystack_lower, ident_lower)
+}
+
+fn error_line_for<'a>(err_msg: &'a str, marker: &str) -> Option<&'a str> {
+    err_msg.lines().rev().find(|line| line.contains(marker))
+}
+
+const STDLIB_NAME_ERROR_HINTS: &[(&str, &str)] = &[
+    (
+        "os",
+        "请在脚本顶部显式添加 `import os`（会话首次运行或超时/重置后需重新导入标准库）。",
+    ),
+    (
+        "pathlib",
+        "请在脚本顶部显式添加 `import pathlib` 或 `from pathlib import Path`（会话首次运行或超时/重置后需重新导入标准库）。",
+    ),
+    (
+        "Path",
+        "请在脚本顶部显式添加 `from pathlib import Path`（会话首次运行或超时/重置后需重新导入标准库）。",
+    ),
+    (
+        "re",
+        "请在脚本顶部显式添加 `import re`（会话首次运行或超时/重置后需重新导入标准库）。",
+    ),
+    (
+        "json",
+        "请在脚本顶部显式添加 `import json`（会话首次运行或超时/重置后需重新导入标准库）。",
+    ),
+    (
+        "csv",
+        "请在脚本顶部显式添加 `import csv`（会话首次运行或超时/重置后需重新导入标准库）。",
+    ),
+    (
+        "decimal",
+        "请在脚本顶部显式添加 `import decimal` 或 `from decimal import Decimal`（会话首次运行或超时/重置后需重新导入标准库）。",
+    ),
+    (
+        "Decimal",
+        "请在脚本顶部显式添加 `from decimal import Decimal`（会话首次运行或超时/重置后需重新导入标准库）。",
+    ),
+    (
+        "math",
+        "请在脚本顶部显式添加 `import math`（会话首次运行或超时/重置后需重新导入标准库）。",
+    ),
+    (
+        "datetime",
+        "请在脚本顶部显式添加 `import datetime`（会话首次运行或超时/重置后需重新导入标准库）。",
+    ),
+    (
+        "collections",
+        "请在脚本顶部显式添加 `import collections`（会话首次运行或超时/重置后需重新导入标准库）。",
+    ),
+    (
+        "itertools",
+        "请在脚本顶部显式添加 `import itertools`（会话首次运行或超时/重置后需重新导入标准库）。",
+    ),
+    (
+        "fnmatch",
+        "请在脚本顶部显式添加 `import fnmatch`（会话首次运行或超时/重置后需重新导入标准库）。",
+    ),
+    (
+        "statistics",
+        "请在脚本顶部显式添加 `import statistics`（会话首次运行或超时/重置后需重新导入标准库）。",
+    ),
+    (
+        "random",
+        "请在脚本顶部显式添加 `import random`（会话首次运行或超时/重置后需重新导入标准库）。",
+    ),
+    (
+        "time",
+        "请在脚本顶部显式添加 `import time`（会话首次运行或超时/重置后需重新导入标准库）。",
+    ),
+];
+
+/// Returns an actionable steering hint for the LLM when a `run_python` failure
+/// matches a known recoverable sandbox caveat (missing stdlib import, Monty 1.7.0
+/// syntax/API gap, missing third-party library, timeout, or virtual path rule).
+pub(crate) fn sandbox_error_steering_hint(err_msg: &str) -> Option<&'static str> {
+    if err_msg.contains("TimeoutError")
+        || err_msg.contains("超时")
+        || err_msg.contains("超过总时长上限")
+        || err_msg.contains("time limit exceeded")
+    {
+        return Some(
+            "脚本触发超时（沙箱会话已自动重置，下次需重新 import 标准库）。扫描多层目录请一次调用 list_files('/input', recursive=True, include_dirs=True)；批量插图请改用 wb_insert_images 每次分批 50~100 张，避免在大循环里逐张调用 wb_insert_image。",
+        );
+    }
+
+    if err_msg.contains("PermissionError")
+        && (err_msg.contains("/files") || err_msg.contains("/output"))
+    {
+        return Some(
+            "虚拟路径说明：/files 仅在用户附带了单个文件时包含对应文件（附带的文件夹挂载在 /input、/input_2…）；/output 为仅新建导出目录，只能通过 export_new_xlsx / export_filtered_xlsx / export_sheet_image 写入，不能通过 os/pathlib 直接读写或列举。",
+        );
+    }
+
+    if let Some(line) = error_line_for(err_msg, "ModuleNotFoundError")
+        .or_else(|| error_line_for(err_msg, "ImportError"))
+    {
+        let lower = line.to_ascii_lowercase();
+        if contains_ident_ci(&lower, "glob") {
+            return Some(
+                "沙箱未内置 glob 模块；遍历目录与筛选文件请优先一次调用 list_files('/input', recursive=True, include_dirs=True)，或使用 from pathlib import Path 后调用 Path('/input').rglob(...)。",
+            );
+        }
+        if ["pil", "pillow", "cv2", "imageio"]
+            .iter()
+            .any(|m| contains_ident_ci(&lower, m))
+        {
+            return Some(
+                "沙箱未安装 PIL/Pillow/cv2/imageio 等第三方图像库；请直接使用内置宿主函数 image_info(virtual_path) 读取图片尺寸，并用 wb_insert_images(items, ...) 或 wb_insert_image(...) 插入表格。",
+            );
+        }
+        if ["openpyxl", "pandas", "xlrd"]
+            .iter()
+            .any(|m| contains_ident_ci(&lower, m))
+        {
+            return Some(
+                "沙箱未安装 openpyxl/pandas/xlrd 等第三方表格库；请直接使用内置宿主函数 read_table 读取外部表格，用 wb_read_range / wb_set_cells 读写当前工作簿，用 export_new_xlsx / export_filtered_xlsx 导出到 /output。",
+            );
+        }
+        if ["io", "shutil", "mimetypes"]
+            .iter()
+            .any(|m| contains_ident_ci(&lower, m))
+        {
+            return Some(
+                "沙箱未内置 io/shutil/mimetypes 模块；请直接使用字符串/列表处理（如 csv.reader(text.splitlines())）并配合内置宿主函数 read_text / list_files（每项已含 ext 扩展名）。",
+            );
+        }
+    }
+
+    if let Some(line) = error_line_for(err_msg, "NotImplementedError") {
+        let lower = line.to_ascii_lowercase();
+        if contains_ident_ci(&lower, "yield") {
+            return Some(
+                "沙箱暂不支持生成器语法 yield；请改为先收集到 list（例如 items = []; items.append(...)）再返回或遍历。",
+            );
+        }
+        if contains_ident_ci(&lower, "del") || contains_ident_ci(&lower, "delete") {
+            return Some(
+                "沙箱暂不支持 del 语句；删除字典键请改用 dict.pop(k, None)，移除列表元素请改用切片或列表推导式。",
+            );
+        }
+    }
+
+    if let Some(line) = error_line_for(err_msg, "AttributeError") {
+        if ["relative_to", "is_relative_to", "parents"]
+            .iter()
+            .any(|attr| contains_ident(line, attr))
+        {
+            return Some(
+                "沙箱内 pathlib.Path 暂不支持 relative_to / is_relative_to / parents；请改用 os.path.relpath(str(p), '/input') 或 str(p).removeprefix('/input/')。",
+            );
+        }
+    }
+
+    if let Some(line) = error_line_for(err_msg, "NameError") {
+        let after = line.split_once("NameError").map_or(line, |(_, tail)| tail);
+        for &(ident, hint) in STDLIB_NAME_ERROR_HINTS {
+            if contains_ident(after, ident) {
+                return Some(hint);
+            }
+        }
+    }
+
+    None
 }
 
 impl Drop for PendingSandboxJob {
@@ -694,6 +889,9 @@ pub(super) struct ActiveTurn {
     guard: TurnGuard,
     pending_calls: VecDeque<WireToolCall>,
     calculation: Option<PendingCalculation>,
+    /// Warm persistent `MontyRepl` worker subprocess reused across `run_python`
+    /// calls in this turn; automatically killed when `ActiveTurn` drops.
+    sandbox_session: Option<crate::ai_sandbox::SandboxSession>,
     view: AiView,
     footprint: Vec<Footprint>,
     reads: Vec<ReadObservation>,
@@ -1074,6 +1272,7 @@ impl SheetApp {
             guard: TurnGuard::default(),
             pending_calls: VecDeque::new(),
             calculation: None,
+            sandbox_session: None,
             view: self.ai_view_now(),
             footprint: Vec::new(),
             reads: Vec::new(),
@@ -1347,6 +1546,9 @@ impl SheetApp {
             .and_then(|turn| turn.calculation.as_ref())
         {
             job.cancel.cancel();
+        }
+        if let Some(turn) = self.ai.active_round.as_mut() {
+            turn.sandbox_session = None;
         }
         self.ai.preview_revision = None;
         self.ai.diff_job = None;
@@ -1650,11 +1852,24 @@ impl SheetApp {
                         self.continue_ai_tools(ctx, false);
                         return;
                     }
-                    Ok(Err(crate::ai_sandbox::SandboxError::Cancelled)) => {
+                    Ok(SandboxJobResult {
+                        outcome: Err(crate::ai_sandbox::SandboxError::Cancelled),
+                        ..
+                    }) => {
                         self.stop_ai_generation();
                         return;
                     }
-                    Ok(Err(err)) => {
+                    Ok(SandboxJobResult {
+                        outcome: Err(err),
+                        session,
+                    }) => {
+                        if matches!(err, crate::ai_sandbox::SandboxError::ScriptError { .. })
+                            && let Some(sess) = session
+                            && sess.is_alive()
+                            && let Some(turn) = self.ai.active_round.as_mut()
+                        {
+                            turn.sandbox_session = Some(sess);
+                        }
                         let msg = err.user_message();
                         let stdout = err.stdout().to_owned();
                         let short_err = concise_sandbox_error_snippet(&msg);
@@ -1663,20 +1878,29 @@ impl SheetApp {
                         } else {
                             format!("Python 沙箱执行失败：{summary}（{short_err}）")
                         };
-                        self.record_ai_tool_result(
-                            &call,
-                            log_label,
-                            json!({
-                                "ok": false,
-                                "summary": summary,
-                                "error": msg,
-                                "stdout": stdout,
-                            }),
-                        );
+                        let mut payload = json!({
+                            "ok": false,
+                            "summary": summary,
+                            "error": msg,
+                            "stdout": stdout,
+                        });
+                        if let Some(hint) = sandbox_error_steering_hint(&msg) {
+                            payload["hint"] = json!(hint);
+                        }
+                        self.record_ai_tool_result(&call, log_label, payload);
                         self.continue_ai_tools(ctx, false);
                         return;
                     }
-                    Ok(Ok((sbx_res, patch))) => {
+                    Ok(SandboxJobResult {
+                        outcome: Ok((sbx_res, patch)),
+                        session,
+                    }) => {
+                        if let Some(sess) = session
+                            && sess.is_alive()
+                            && let Some(turn) = self.ai.active_round.as_mut()
+                        {
+                            turn.sandbox_session = Some(sess);
+                        }
                         let (label, result) =
                             self.commit_ai_python_patch(&summary, sbx_res, patch, true);
                         self.record_ai_tool_result(&call, label, result);
@@ -3205,30 +3429,74 @@ impl SheetApp {
             }
         };
 
+        let expected_revision = self.ai_calc_revision();
+        let cancel = crate::ai_sandbox::SandboxCancel::new();
+        let worker_cancel = cancel.clone();
         let progress = Arc::new(crate::ai_sandbox::SandboxProgress::new());
-        let bridge = bridge.with_progress(progress.clone());
+        let bridge = bridge
+            .with_progress(progress.clone())
+            .with_cancel(worker_cancel.clone());
         let mut config = crate::ai_sandbox::SandboxConfig::new(code);
         config.input_mounts = input_mounts;
         config.output_dir = output_dir;
         config.progress = Some(progress.clone());
 
-        let expected_revision = self.ai_calc_revision();
-        let cancel = crate::ai_sandbox::SandboxCancel::new();
-        let worker_cancel = cancel.clone();
+        let existing_session = self
+            .ai
+            .active_round
+            .as_mut()
+            .and_then(|turn| turn.sandbox_session.take());
         let wake = ctx.clone();
         let (tx, rx) = mpsc::channel();
 
         if let Err(err) = std::thread::Builder::new()
             .name("ai-python-sandbox".into())
             .spawn(move || {
+                // Validate/drop any stale warm session on the worker thread so the UI never blocks.
+                let reusable = match existing_session {
+                    Some(sess) if sess.is_alive() && sess.mounts_match(&config.input_mounts) => {
+                        Some(sess)
+                    }
+                    stale => {
+                        drop(stale);
+                        None
+                    }
+                };
                 let mut bridge = bridge;
-                let outcome = crate::ai_sandbox::run_sandbox_subprocess(
-                    &config,
-                    &mut bridge,
-                    &worker_cancel,
-                )
-                .map(|res| (res, bridge.into_patch()));
-                let _ = tx.send(outcome);
+                let (outcome, returned_session) = if worker_cancel.is_cancelled() {
+                    drop(reusable);
+                    (Err(crate::ai_sandbox::SandboxError::Cancelled), None)
+                } else {
+                    let active = match reusable {
+                        Some(sess) => Ok(sess),
+                        None => crate::ai_sandbox::SandboxSession::spawn(
+                            config.input_mounts.clone(),
+                            config.limits.max_process_memory_bytes,
+                        ),
+                    };
+                    match active {
+                        Ok(mut sess) => {
+                            let res = sess.exec(&config, &mut bridge, &worker_cancel);
+                            let keep = matches!(
+                                &res,
+                                Ok(_) | Err(crate::ai_sandbox::SandboxError::ScriptError { .. })
+                            ) && sess.is_alive()
+                                && !worker_cancel.is_cancelled();
+                            let outcome = res.map(|sbx_res| (sbx_res, bridge.into_patch()));
+                            if keep {
+                                (outcome, Some(sess))
+                            } else {
+                                drop(sess);
+                                (outcome, None)
+                            }
+                        }
+                        Err(err) => (Err(err), None),
+                    }
+                };
+                let _ = tx.send(SandboxJobResult {
+                    outcome,
+                    session: returned_session,
+                });
                 wake.request_repaint();
             })
         {
@@ -3414,6 +3682,7 @@ mod tests {
             guard: TurnGuard::default(),
             pending_calls: VecDeque::new(),
             calculation: None,
+            sandbox_session: None,
             view: app.ai_view_now(),
             footprint: Vec::new(),
             reads: Vec::new(),
@@ -4354,7 +4623,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = pending_app(&ctx);
         let progress = Arc::new(crate::ai_sandbox::SandboxProgress::new());
-        let (_tx, rx) = mpsc::channel::<SandboxWorkerOutcome>();
+        let (_tx, rx) = mpsc::channel::<SandboxJobResult>();
         let cancel = crate::ai_sandbox::SandboxCancel::new();
         let rev = app.ai_calc_revision();
         app.ai.active_round.as_mut().unwrap().calculation =
@@ -4387,6 +4656,311 @@ mod tests {
         assert!(app.ai.status_hint.contains("已导出 1 个文件"), "{}", app.ai.status_hint);
         app.stop_ai_generation();
     }
+
+    #[test]
+    fn ai_sandbox_error_steering_hint_covers_recoverable_patterns_without_false_positives() {
+        // 1) Stdlib NameError hints (including Path & Decimal)
+        for (ident, expected_import) in [
+            ("os", "import os"),
+            ("pathlib", "import pathlib"),
+            ("Path", "from pathlib import Path"),
+            ("re", "import re"),
+            ("json", "import json"),
+            ("csv", "import csv"),
+            ("decimal", "import decimal"),
+            ("Decimal", "from decimal import Decimal"),
+            ("math", "import math"),
+            ("datetime", "import datetime"),
+            ("collections", "import collections"),
+            ("itertools", "import itertools"),
+            ("fnmatch", "import fnmatch"),
+            ("statistics", "import statistics"),
+            ("random", "import random"),
+            ("time", "import time"),
+        ] {
+            let msg = format!("NameError: name '{ident}' is not defined");
+            let hint = sandbox_error_steering_hint(&msg)
+                .unwrap_or_else(|| panic!("expected steering hint for {msg}"));
+            assert!(
+                hint.contains(expected_import),
+                "hint for {msg} should mention `{expected_import}`: {hint}"
+            );
+        }
+
+        // 2) Path.relative_to / is_relative_to / parents AttributeError
+        for attr in ["relative_to", "is_relative_to", "parents"] {
+            let msg = format!("AttributeError: 'PosixPath' object has no attribute '{attr}'");
+            let hint = sandbox_error_steering_hint(&msg)
+                .unwrap_or_else(|| panic!("expected steering hint for {msg}"));
+            assert!(
+                hint.contains("os.path.relpath") && hint.contains("removeprefix"),
+                "hint for {msg}: {hint}"
+            );
+        }
+
+        // 3) Monty 1.7.0 NotImplementedError for yield & del
+        let yield_hint = sandbox_error_steering_hint(
+            "NotImplementedError: The monty syntax parser does not yet support yield expressions",
+        )
+        .expect("yield hint");
+        assert!(yield_hint.contains("list"), "{yield_hint}");
+
+        let del_hint = sandbox_error_steering_hint(
+            "NotImplementedError: The monty syntax parser does not yet support the 'del' statement",
+        )
+        .expect("del hint");
+        assert!(del_hint.contains("pop"), "{del_hint}");
+
+        // 4) ModuleNotFoundError for missing stdlib / 3rd-party packages
+        let glob_hint =
+            sandbox_error_steering_hint("ModuleNotFoundError: No module named 'glob'")
+                .expect("glob hint");
+        assert!(
+            glob_hint.contains("list_files('/input', recursive=True, include_dirs=True)")
+                && glob_hint.contains("rglob"),
+            "{glob_hint}"
+        );
+
+        for pkg in ["PIL", "PIL.Image", "Pillow", "cv2", "imageio"] {
+            let hint = sandbox_error_steering_hint(&format!(
+                "ModuleNotFoundError: No module named '{pkg}'"
+            ))
+            .unwrap_or_else(|| panic!("expected hint for {pkg}"));
+            assert!(
+                hint.contains("image_info") && hint.contains("wb_insert_images"),
+                "{pkg} -> {hint}"
+            );
+        }
+
+        for pkg in ["openpyxl", "pandas", "xlrd"] {
+            let hint = sandbox_error_steering_hint(&format!(
+                "ModuleNotFoundError: No module named '{pkg}'"
+            ))
+            .unwrap_or_else(|| panic!("expected hint for {pkg}"));
+            assert!(
+                hint.contains("read_table")
+                    && hint.contains("wb_set_cells")
+                    && hint.contains("export_filtered_xlsx"),
+                "{pkg} -> {hint}"
+            );
+        }
+
+        for pkg in ["io", "shutil", "mimetypes"] {
+            let hint = sandbox_error_steering_hint(&format!(
+                "ModuleNotFoundError: No module named '{pkg}'"
+            ))
+            .unwrap_or_else(|| panic!("expected hint for {pkg}"));
+            assert!(
+                hint.contains("read_text") && hint.contains("list_files"),
+                "{pkg} -> {hint}"
+            );
+        }
+
+        // 5) Timeout (English & Chinese user_message, including wall/idle/feed/turn variants)
+        for msg in [
+            "TimeoutError: sandbox wall-clock time limit exceeded (300000 ms)",
+            "Python 沙箱长时间无响应（空闲超时，总耗时 45000 ms），子进程已安全终止。",
+            "Python 沙箱执行超过总时长上限（已耗时 300000 ms），子进程已安全终止。",
+            "Python 沙箱单轮连续计算超时（已耗时 30000 ms），子进程已安全终止。",
+        ] {
+            let hint = sandbox_error_steering_hint(msg).expect("timeout hint");
+            assert!(
+                hint.contains("list_files('/input', recursive=True, include_dirs=True)")
+                    && hint.contains("wb_insert_images"),
+                "{msg} -> {hint}"
+            );
+        }
+
+        // 6) PermissionError on /files or /output
+        for msg in [
+            "PermissionError: path '/files/a.txt' is not mounted",
+            "PermissionError: '/output' is not readable",
+        ] {
+            let hint = sandbox_error_steering_hint(msg).expect("virtual path hint");
+            assert!(
+                hint.contains("/files") && hint.contains("/output") && hint.contains("export_"),
+                "{msg} -> {hint}"
+            );
+        }
+
+        // 7) Negative cases: no false positives on substring collisions or unrelated errors
+        for msg in [
+            "NameError: name 'score' is not defined",
+            "NameError: name 'cost' is not defined",
+            "Traceback:\n  import os\nNameError: name 'my_var' is not defined",
+            "ModuleNotFoundError: No module named 'asyncio'",
+            "PermissionError: '/secret.txt' is outside allowed mounts",
+            "ValueError: invalid literal for int() with base 10: 'abc'",
+        ] {
+            assert_eq!(
+                sandbox_error_steering_hint(msg),
+                None,
+                "unexpected hint for `{msg}`"
+            );
+        }
+    }
+
+    #[test]
+    fn ai_run_python_warm_session_persists_state_across_calls_and_recovers_after_script_error() {
+        let _env = crate::test_env::TestEnv::new("ai_run_python_warm_session");
+        let ctx = egui::Context::default();
+        let mut app = pending_app(&ctx);
+        app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+
+        // 1) First call imports `os` and defines `shared_val = 41`
+        app.finish_ai_round(
+            String::new(),
+            None,
+            Ok(vec![call(
+                "py_warm_1",
+                "run_python",
+                json!({
+                    "summary": "初始化会话变量",
+                    "code": "import os\nshared_val = 41\nwb_set_cell(1, 1, shared_val)\nshared_val\n"
+                }),
+            )]),
+            &ctx,
+        );
+        finish_calculations(&mut app, &ctx);
+        if let Some(c) = app.ai.cancel.take() {
+            c.cancel();
+        }
+        app.ai.rx = None;
+        assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(41.0));
+        assert!(
+            app.ai
+                .active_round
+                .as_ref()
+                .and_then(|t| t.sandbox_session.as_ref())
+                .is_some_and(crate::ai_sandbox::SandboxSession::is_alive),
+            "warm SandboxSession should remain alive on ActiveTurn after successful run_python"
+        );
+
+        // 2) Second call raises a recoverable ScriptError (missing `import re`)
+        //    -> workbook stays untouched, observation carries structured steering `hint`,
+        //       and the warm session stays alive!
+        app.finish_ai_round(
+            String::new(),
+            None,
+            Ok(vec![call(
+                "py_warm_err",
+                "run_python",
+                json!({
+                    "summary": "触发可恢复脚本错误",
+                    "code": "wb_set_cell(1, 2, 'must_not_commit')\nre.match('a', 'a')\n"
+                }),
+            )]),
+            &ctx,
+        );
+        finish_calculations(&mut app, &ctx);
+        if let Some(c) = app.ai.cancel.take() {
+            c.cancel();
+        }
+        app.ai.rx = None;
+        assert_eq!(app.wb.sheet(0).value(0, 1), Value::Empty);
+        let err_obs_text = app
+            .ai
+            .active_round
+            .as_ref()
+            .unwrap()
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == "py_warm_err")
+            .and_then(|m| m["content"].as_str())
+            .expect("error tool observation");
+        let err_obs: JsonValue = serde_json::from_str(err_obs_text).unwrap();
+        assert_eq!(err_obs["ok"], false, "{err_obs}");
+        assert!(
+            err_obs["hint"]
+                .as_str()
+                .is_some_and(|h| h.contains("import re")),
+            "expected steering hint for missing `re`: {err_obs}"
+        );
+        assert!(
+            app.ai
+                .active_round
+                .as_ref()
+                .and_then(|t| t.sandbox_session.as_ref())
+                .is_some_and(crate::ai_sandbox::SandboxSession::is_alive),
+            "warm SandboxSession should survive recoverable ScriptError"
+        );
+
+        // 3) Third call reuses `shared_val` and `os` from Call 1 without re-importing!
+        app.finish_ai_round(
+            String::new(),
+            None,
+            Ok(vec![call(
+                "py_warm_2",
+                "run_python",
+                json!({
+                    "summary": "复用热会话变量与导入",
+                    "code": "joined = os.path.join('/input', 'x')\nwb_set_cell(1, 2, shared_val + 1)\nwb_set_cell(1, 3, joined)\nshared_val + 1\n"
+                }),
+            )]),
+            &ctx,
+        );
+        finish_calculations(&mut app, &ctx);
+        if let Some(c) = app.ai.cancel.take() {
+            c.cancel();
+        }
+        app.ai.rx = None;
+        assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(42.0));
+        assert_eq!(
+            app.wb.sheet(0).value(0, 2),
+            Value::Text("/input/x".into())
+        );
+
+        // 4) Adding a mount invalidates the cached session (`mounts_match` == false)
+        //    so the next call transparently spawns a fresh session seeing `/input`.
+        let mount_dir = _env.path("new_mount_dir");
+        std::fs::create_dir_all(&mount_dir).unwrap();
+        std::fs::write(mount_dir.join("hello.txt"), "mounted_ok").unwrap();
+        app.ai.add_sandbox_mount(app.doc_uid, mount_dir);
+        app.finish_ai_round(
+            String::new(),
+            None,
+            Ok(vec![call(
+                "py_warm_remount",
+                "run_python",
+                json!({
+                    "summary": "挂载变更后重建热会话",
+                    "code": "from pathlib import Path\ntxt = Path('/input/hello.txt').read_text()\nwb_set_cell(1, 4, txt)\ntxt\n"
+                }),
+            )]),
+            &ctx,
+        );
+        finish_calculations(&mut app, &ctx);
+        assert_eq!(
+            app.wb.sheet(0).value(0, 3),
+            Value::Text("mounted_ok".into())
+        );
+
+        // 5) Ending the turn drops ActiveTurn and its SandboxSession cleanly
+        app.stop_ai_generation();
+        assert!(app.ai.active_round.is_none());
+
+        // 6) Sync `execute_ai_tool("run_python")` also attaches structured steering `hint`
+        let AiToolOutput::Ready(_, sync_err) = app.execute_ai_tool(
+            &ToolCallSpec {
+                name: "run_python".into(),
+                arguments: json!({
+                    "summary": "同步路径提示测试",
+                    "code": "import glob\n"
+                }),
+            },
+            &ctx,
+        ) else {
+            panic!("expected Ready from sync run_python");
+        };
+        assert_eq!(sync_err["ok"], false, "{sync_err}");
+        assert!(
+            sync_err["hint"]
+                .as_str()
+                .is_some_and(|h| h.contains("list_files('/input', recursive=True, include_dirs=True)")),
+            "sync run_python error should include steering hint: {sync_err}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -4411,6 +4985,7 @@ impl SheetApp {
             guard: TurnGuard::default(),
             pending_calls: VecDeque::new(),
             calculation: None,
+            sandbox_session: None,
             view: self.ai_view_now(),
             footprint: Vec::new(),
             reads: Vec::new(),

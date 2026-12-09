@@ -593,7 +593,7 @@ impl AiState {
                 icon: Icon::Image,
                 label: "把图片和文件名做成两列表格",
                 display_prompt: "请把附带目录里的图片和文件名整理成两列表格，并自动调整合适的行高与列宽。",
-                prompt: "请使用 run_python 列出 /input 目录中的所有图片并按文件名排序，在当前工作表生成两列表格：A 列填不含扩展名的文件名，B 列插入对应图片（使用 fit=\"contain\" 等比居中不变形），并设置合适的表头、行高与列宽。",
+                prompt: "请使用 run_python 列出 /input 目录中的所有图片（优先一次调用 list_files('/input', recursive=True, include_dirs=True)）并按文件名排序，在当前工作表生成两列表格：A 列填不含扩展名的文件名，B 列优先用 wb_insert_images 批量插入对应图片（使用 fit=\"contain\" 等比居中不变形），并设置合适的表头、行高与列宽。",
                 tip: "将附带目录中的图片和文件名整理为两列表格，并自动调整行高与列宽",
             });
         }
@@ -681,19 +681,23 @@ impl AiState {
         } else {
             if !dir_vpaths.is_empty() {
                 lines.push(format!(
-                    "已授权只读目录：{}（仅向模型暴露虚拟路径，绝不泄露宿主机绝对路径；可通过 run_python 使用 pathlib.Path / os 只读查询或 list_files(recursive=True)/read_text/read_table/image_info/wb_insert_image 读取）。",
+                    "已授权只读目录：{}（仅向模型暴露虚拟路径，绝不泄露宿主机绝对路径；扫描目录树请优先一次调用 list_files('/input', recursive=True, include_dirs=True)，配合 read_text / read_table / image_info / wb_insert_images / wb_insert_image 读取）。",
                     dir_vpaths.join("、")
                 ));
             }
             if !file_vpaths.is_empty() {
                 lines.push(format!(
-                    "已附带只读文件：{}（挂载于 /files，仅只读且绝不泄露宿主机目录路径；可通过 list_files('/files')、read_table、read_text、image_info、wb_insert_image 直接读取）。",
+                    "已附带只读文件：{}（仅当附带单个文件时挂载于 /files，绝不泄露宿主机目录路径；可通过 list_files('/files')、read_table、read_text、image_info、wb_insert_images、wb_insert_image 直接读取）。",
                     file_vpaths.join("、")
                 ));
             }
         }
         lines.push(
-            "已就绪新建导出目录：/output（默认指向当前工作簿同级导出目录，首次导出时自动创建；仅允许通过 export_new_xlsx / export_filtered_xlsx / export_sheet_image 新建文件，严禁覆盖或删除已有文件）。"
+            "已就绪新建导出目录：/output（默认指向当前工作簿同级导出目录，首次导出时自动创建；仅允许通过 export_new_xlsx / export_filtered_xlsx / export_sheet_image 新建文件，不可直接 os/pathlib 读写，严禁覆盖或删除已有文件）。"
+                .to_string(),
+        );
+        lines.push(
+            "Python 沙箱运行提示：同一任务内正常连续调用复用热 REPL 会话（保留变量与 import，超时/崩溃后重置；首次或重置后请显式 import 标准库）；超过 50 张图片请优先批量调用 wb_insert_images(items, sheet=None, fit=\"contain\", max_dim_px=1200)（150 张以上建议每批约 80~100 张）；Monty 1.7.0 禁止使用 yield、del、Path.relative_to（改用 os.path.relpath）及未内置库（glob/io/shutil/mimetypes/PIL/openpyxl/pandas）。"
                 .to_string(),
         );
         lines.join("\n")
@@ -830,6 +834,8 @@ pub(crate) use turn::concise_sandbox_error_snippet;
 use turn::ActiveTurn;
 #[allow(unused_imports)]
 pub(crate) use turn::format_sandbox_progress;
+#[allow(unused_imports)]
+pub(crate) use turn::sandbox_error_steering_hint;
 
 #[path = "ai_transport.rs"]
 mod transport;
@@ -884,7 +890,7 @@ fn system_prompt() -> &'static str {
         "需要当前数据时，调用 inspect_workbook 获取工作表列表、选区与样本，也可以直接调用 inspect_sheet 等读取工具。",
         "用提供的工具读取或修改工作簿。只支持文本调用的模型可以在正文使用 <tool_call> 包裹含 name、arguments 的 JSON 对象。",
         "计算需求优先使用 Excel 公式；涉及读取已挂载文件夹的图片/Excel/CSV、复杂批量清洗聚合或保留样式拆分导出新文件时，可调用 run_python 在隔离沙箱中执行脚本。",
-        "调用 run_python 时，请尽量把目录检查、数据解析与批量写入合并在尽可能少的脚本轮次内完成，多格写入优先批量使用 wb_set_cells，避免无谓拆成多轮让用户重复确认。",
+        "调用 run_python 时，请尽量把目录检查、数据解析与批量写入合并在尽可能少的脚本轮次内完成，目录遍历优先 list_files('/input', recursive=True, include_dirs=True)，多格写入优先批量使用 wb_set_cells，批量插图优先使用 wb_insert_images，避免无谓拆成多轮让用户重复确认。",
         "检查写入后的计算结果和公式错误，仅在用户要求的范围内修复。",
         "任务结束时用简明中文汇总操作和结果。"
     )
@@ -1265,25 +1271,31 @@ impl SheetApp {
             }
         };
         let progress = Arc::new(crate::ai_sandbox::SandboxProgress::new());
-        let mut bridge = bridge.with_progress(progress.clone());
+        let cancel = crate::ai_sandbox::SandboxCancel::new();
+        let mut bridge = bridge
+            .with_progress(progress.clone())
+            .with_cancel(cancel.clone());
         let mut config = crate::ai_sandbox::SandboxConfig::new(code);
         config.input_mounts = input_mounts;
         config.output_dir = output_dir;
         config.progress = Some(progress);
-        let cancel = crate::ai_sandbox::SandboxCancel::new();
         match crate::ai_sandbox::run_sandbox_subprocess(&config, &mut bridge, &cancel) {
             Ok(sbx_res) => {
                 self.commit_ai_python_patch(&summary, sbx_res, bridge.into_patch(), false)
             }
-            Err(err) => (
-                format!("Python 沙箱执行失败：{summary}"),
-                json!({
+            Err(err) => {
+                let msg = err.user_message();
+                let mut payload = json!({
                     "ok": false,
                     "summary": summary,
-                    "error": err.user_message(),
+                    "error": msg,
                     "stdout": err.stdout(),
-                }),
-            ),
+                });
+                if let Some(hint) = turn::sandbox_error_steering_hint(&msg) {
+                    payload["hint"] = json!(hint);
+                }
+                (format!("Python 沙箱执行失败：{summary}"), payload)
+            }
         }
     }
 

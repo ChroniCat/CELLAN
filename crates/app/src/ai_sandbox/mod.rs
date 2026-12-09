@@ -3,8 +3,11 @@
 //! Spawns `CELLAN.exe --sandbox-worker` (with `CREATE_NO_WINDOW` and a Windows
 //! Job Object enforcing `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` +
 //! `JOB_OBJECT_LIMIT_PROCESS_MEMORY` + `ActiveProcessLimit = 1`), communicates
-//! over bounded framed JSON-lines stdio pipes, and supports instant cancellation
-//! and wall-clock deadline enforcement with zero orphan processes.
+//! over bounded framed JSON-lines stdio pipes, services ALL `OsCall` and
+//! `HostCall` requests on the parent host (zero host paths or `std::fs` inside
+//! the worker), supports warm persistent `MontyRepl` sessions (`SandboxSession`),
+//! and guarantees instant cancellation and wall/idle deadline enforcement with
+//! zero orphan processes.
 
 mod filtered_formulas;
 pub mod fs_guard;
@@ -19,13 +22,18 @@ mod tests;
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, BufReader, Read, Write};
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use monty_fs::MountCallOutcome;
+use monty_types::{
+    DateTimeSource, ExcType, ExtFunctionResult, IMPORT_CALL, IMPORT_STUBS_CALL, MontyDate,
+    MontyDateTime, MontyException, MontyObject, OsFunctionCall, local_wall_clock,
+};
 use serde_json::Value as JsonValue;
 
 #[allow(unused_imports)]
@@ -35,9 +43,9 @@ pub use fs_guard::{
 };
 #[allow(unused_imports)]
 pub use protocol::{
-    DEFAULT_HOST_FUNCTIONS, DEFAULT_IDLE_TIMEOUT_MS, HostExcType, HostRequest, HostResponse,
-    MountSpec, SANDBOX_WORKER_FLAG, SandboxLimits, SandboxProgress, SandboxProgressSnapshot,
-    SandboxStats,
+    DEFAULT_HOST_FUNCTIONS, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_TURN_TIMEOUT_MS, ExecRequest,
+    HostExcType, HostRequest, HostResponse, MountSpec, OsWireResult, SANDBOX_WORKER_FLAG,
+    SandboxLimits, SandboxProgress, SandboxProgressSnapshot, SandboxStats,
 };
 pub use worker::run_worker_stdio;
 
@@ -46,6 +54,7 @@ use protocol::{ParentMsg, StartRequest, WorkerMsg, read_frame, write_frame};
 const MAX_CODE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_STDERR_CAPTURE_BYTES: usize = 16 * 1024;
 const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const STARTUP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 const KILL_NONE: u8 = 0;
 const KILL_CANCELLED: u8 = 1;
@@ -146,6 +155,8 @@ pub enum TimeoutKind {
     Idle,
     /// Single Python compute feed timeout (`max_feed_duration_ms`) exceeded.
     Feed,
+    /// Single Python compute turn timeout (`max_turn_duration_ms`, between two host/OS calls) exceeded.
+    Turn,
 }
 
 /// Failure outcomes of a sandboxed Python execution.
@@ -204,6 +215,9 @@ impl SandboxError {
                 TimeoutKind::Feed => format!(
                     "Python 沙箱单步计算超时（已耗时 {elapsed_ms} ms），子进程已安全终止。"
                 ),
+                TimeoutKind::Turn => format!(
+                    "Python 沙箱单轮连续计算超时（已耗时 {elapsed_ms} ms），子进程已安全终止。"
+                ),
             },
             Self::MemoryLimitExceeded { message, .. } => message.clone(),
             Self::ScriptError { message, .. } => message.clone(),
@@ -232,6 +246,10 @@ impl fmt::Display for SandboxError {
                     f,
                     "TimeoutError: Python feed execution time limit exceeded ({elapsed_ms} ms)"
                 ),
+                TimeoutKind::Turn => write!(
+                    f,
+                    "TimeoutError: Python single-turn compute time limit exceeded ({elapsed_ms} ms)"
+                ),
             },
             Self::MemoryLimitExceeded { message, .. } => write!(f, "{message}"),
             Self::ScriptError { message, .. } => write!(f, "{message}"),
@@ -242,6 +260,760 @@ impl fmt::Display for SandboxError {
 }
 
 impl std::error::Error for SandboxError {}
+
+/// Persistent warm `--sandbox-worker` subprocess backed by `MontyRepl`.
+///
+/// Variables, functions, and imports persist across normal `exec()` calls (and
+/// recoverable `ScriptError`s) while ALL `OsCall` filesystem operations stay
+/// strictly inside the parent process via `ReadOnlyMounts`. Dropping the session
+/// sends `Shutdown` and closes the Windows Job Object with zero orphan processes.
+pub struct SandboxSession {
+    input_mounts: Vec<MountSpec>,
+    mounts: ReadOnlyMounts,
+    max_process_memory_bytes: usize,
+    worker_pid: u32,
+    child: Option<Child>,
+    guard: Option<Arc<ProcessGuard>>,
+    child_stdin: Option<ChildStdin>,
+    child_stdout: Option<BufReader<ChildStdout>>,
+    stderr_handle: Option<thread::JoinHandle<String>>,
+    alive: bool,
+}
+
+#[allow(dead_code)]
+impl SandboxSession {
+    /// Spawns a warm persistent sandbox worker using the default executable/arguments.
+    pub fn spawn(
+        input_mounts: Vec<MountSpec>,
+        max_process_memory_bytes: usize,
+    ) -> Result<Self, SandboxError> {
+        Self::spawn_with_worker(input_mounts, max_process_memory_bytes, None, Vec::new())
+    }
+
+    /// Spawns a warm persistent sandbox worker with optional worker executable/arguments override.
+    pub fn spawn_with_worker(
+        input_mounts: Vec<MountSpec>,
+        max_process_memory_bytes: usize,
+        worker_exe: Option<PathBuf>,
+        worker_args: Vec<String>,
+    ) -> Result<Self, SandboxError> {
+        Self::spawn_internal(
+            input_mounts,
+            max_process_memory_bytes,
+            worker_exe.as_deref(),
+            &worker_args,
+            None,
+        )
+    }
+
+    fn spawn_internal(
+        input_mounts: Vec<MountSpec>,
+        max_process_memory_bytes: usize,
+        worker_exe: Option<&Path>,
+        worker_args: &[String],
+        cancel: Option<&SandboxCancel>,
+    ) -> Result<Self, SandboxError> {
+        if cancel.is_some_and(SandboxCancel::is_cancelled) {
+            return Err(SandboxError::Cancelled);
+        }
+
+        // Initialize and confine mounts strictly on the parent host; worker NEVER receives host paths.
+        let mounts = ReadOnlyMounts::from_specs(&input_mounts)
+            .map_err(|err| SandboxError::InvalidConfig(err.to_string()))?;
+
+        let (exe_path, resolved_args, is_test_trampoline) =
+            resolve_worker_command_parts(worker_exe, worker_args)?;
+
+        let mut cmd = Command::new(&exe_path);
+        cmd.args(&resolved_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        // Defense-in-depth: strip parent credentials / user profile env vars from the worker.
+        cmd.env_clear();
+        for safe_key in ["SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
+            if let Some(val) = std::env::var_os(safe_key) {
+                cmd.env(safe_key, val);
+            }
+        }
+        #[cfg(test)]
+        if is_test_trampoline {
+            cmd.env(TEST_WORKER_ENV, "1");
+        }
+        #[cfg(not(test))]
+        let _ = is_test_trampoline;
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd.spawn().map_err(|e| SandboxError::WorkerFailed {
+            message: format!("failed to spawn sandbox worker: {e}"),
+            stdout: String::new(),
+            stats: SandboxStats::default(),
+        })?;
+        let child_pid = child.id();
+
+        let guard = match ProcessGuard::attach(&child, max_process_memory_bytes) {
+            Ok(g) => Arc::new(g),
+            Err(msg) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(SandboxError::WorkerFailed {
+                    message: msg,
+                    stdout: String::new(),
+                    stats: SandboxStats {
+                        worker_pid: Some(child_pid),
+                        ..SandboxStats::default()
+                    },
+                });
+            }
+        };
+
+        let mut child_stdin = match child.stdin.take() {
+            Some(stdin) => stdin,
+            None => {
+                guard.terminate();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(SandboxError::WorkerFailed {
+                    message: "sandbox worker stdin pipe missing".into(),
+                    stdout: String::new(),
+                    stats: SandboxStats {
+                        worker_pid: Some(child_pid),
+                        ..SandboxStats::default()
+                    },
+                });
+            }
+        };
+        let child_stdout = match child.stdout.take() {
+            Some(stdout) => stdout,
+            None => {
+                drop(child_stdin);
+                guard.terminate();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(SandboxError::WorkerFailed {
+                    message: "sandbox worker stdout pipe missing".into(),
+                    stdout: String::new(),
+                    stats: SandboxStats {
+                        worker_pid: Some(child_pid),
+                        ..SandboxStats::default()
+                    },
+                });
+            }
+        };
+        let child_stderr = child.stderr.take();
+
+        // Drain stderr concurrently (bounded capture) so child can never block on stderr writes.
+        let stderr_handle = thread::Builder::new()
+            .name("ai-sandbox-stderr".into())
+            .spawn(move || capture_bounded_stderr(child_stderr))
+            .ok();
+
+        let mut reader = BufReader::new(child_stdout);
+        let started = Instant::now();
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let kill_reason = Arc::new(AtomicU8::new(KILL_NONE));
+        let startup_progress = Arc::new(SandboxProgress::new());
+        let startup_cancel = cancel.cloned().unwrap_or_default();
+        let watchdog_handle = spawn_watchdog(
+            Arc::clone(&guard),
+            startup_cancel.clone(),
+            started,
+            STARTUP_HANDSHAKE_TIMEOUT,
+            None,
+            startup_progress,
+            Arc::clone(&done_flag),
+            Arc::clone(&kill_reason),
+        );
+
+        let handshake: Result<u32, io::Error> = (|| {
+            write_frame(&mut child_stdin, &ParentMsg::StartSession)?;
+            match read_frame::<_, WorkerMsg>(&mut reader, true)? {
+                Some(WorkerMsg::Ready { pid }) => Ok(pid),
+                Some(WorkerMsg::Fatal { message }) => Err(io::Error::other(format!(
+                    "worker fatal during startup: {}",
+                    mounts.sanitize_error(&message)
+                ))),
+                Some(_) => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "expected WorkerMsg::Ready handshake",
+                )),
+                None => Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "worker exited before Ready",
+                )),
+            }
+        })();
+
+        stop_watchdog(&done_flag, &guard, watchdog_handle);
+        guard.drain_oom_events();
+
+        match handshake {
+            Ok(worker_pid)
+                if kill_reason.load(Ordering::SeqCst) == KILL_NONE && !guard.is_oom_violated() =>
+            {
+                Ok(Self {
+                    input_mounts,
+                    mounts,
+                    max_process_memory_bytes,
+                    worker_pid,
+                    child: Some(child),
+                    guard: Some(guard),
+                    child_stdin: Some(child_stdin),
+                    child_stdout: Some(reader),
+                    stderr_handle,
+                    alive: true,
+                })
+            }
+            handshake_res => {
+                drop(child_stdin);
+                drop(reader);
+                guard.terminate();
+                let oom_violated = guard.is_oom_violated();
+                let peak_mem = guard.peak_memory_bytes();
+                let exit_status = reap_child_immediate(&mut child, &guard);
+                let captured_stderr = stderr_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                drop(guard);
+
+                let reason = kill_reason.load(Ordering::SeqCst);
+                if reason == KILL_CANCELLED || startup_cancel.is_cancelled() {
+                    return Err(SandboxError::Cancelled);
+                }
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                if reason == KILL_WALL_TIMEOUT {
+                    return Err(SandboxError::Timeout {
+                        elapsed_ms,
+                        stdout: String::new(),
+                        kind: TimeoutKind::Wall,
+                    });
+                }
+
+                let stats = SandboxStats {
+                    elapsed_ms,
+                    worker_pid: Some(child_pid),
+                    peak_process_memory_bytes: peak_mem,
+                    ..SandboxStats::default()
+                };
+                let exit_code = exit_status.and_then(|s| s.code());
+                if reason == KILL_OOM
+                    || oom_violated
+                    || is_process_oom(
+                        exit_code,
+                        &captured_stderr,
+                        peak_mem,
+                        max_process_memory_bytes,
+                    )
+                {
+                    return Err(make_oom_error(
+                        max_process_memory_bytes,
+                        String::new(),
+                        stats,
+                    ));
+                }
+
+                let io_err = match handshake_res {
+                    Err(e) => e.to_string(),
+                    Ok(_) => "worker terminated during startup".into(),
+                };
+                let detail = format_worker_failure(
+                    &io_err,
+                    &captured_stderr,
+                    exit_code,
+                    &mounts,
+                );
+                Err(SandboxError::WorkerFailed {
+                    message: detail,
+                    stdout: String::new(),
+                    stats,
+                })
+            }
+        }
+    }
+
+    /// Returns `true` when this session's configured mounts exactly match `input_mounts`.
+    #[must_use]
+    pub fn mounts_match(&self, input_mounts: &[MountSpec]) -> bool {
+        self.input_mounts == input_mounts
+    }
+
+    /// Returns `true` if the warm worker subprocess is alive and ready for another `exec()`.
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.alive && self.child_stdin.is_some() && self.child_stdout.is_some()
+    }
+
+    /// Executes `config.code` inside this warm `MontyRepl` session.
+    ///
+    /// - On normal completion or recoverable `ScriptError`, the session stays alive (`is_alive() == true`)
+    ///   with variables and imports preserved for subsequent calls.
+    /// - On `Timeout`, `MemoryLimitExceeded`, `Cancelled`, `Fatal`, or IPC failure, the Job Object
+    ///   is immediately terminated and `is_alive()` becomes `false`.
+    pub fn exec(
+        &mut self,
+        config: &SandboxConfig,
+        host: &mut dyn SandboxHost,
+        cancel: &SandboxCancel,
+    ) -> Result<SandboxResult, SandboxError> {
+        validate_config(config)?;
+        if cancel.is_cancelled() {
+            let _ = self.teardown(true);
+            return Err(SandboxError::Cancelled);
+        }
+        if !self.is_alive() {
+            return Err(SandboxError::WorkerFailed {
+                message: "sandbox session is no longer alive".into(),
+                stdout: String::new(),
+                stats: SandboxStats {
+                    worker_pid: Some(self.worker_pid),
+                    ..SandboxStats::default()
+                },
+            });
+        }
+
+        let started = Instant::now();
+        let wall_timeout = Duration::from_millis(config.limits.wall_timeout_ms.max(50));
+        let idle_timeout_ms = if config.limits.idle_timeout_ms == 0 {
+            None
+        } else {
+            Some(config.limits.idle_timeout_ms.max(50))
+        };
+        let progress = config
+            .progress
+            .clone()
+            .unwrap_or_else(|| Arc::new(SandboxProgress::new()));
+        progress.touch_activity();
+
+        let effective_proc_mem_limit = self.effective_proc_mem_limit(config);
+        let guard = match self.guard.as_ref() {
+            Some(g) => Arc::clone(g),
+            None => {
+                self.alive = false;
+                return Err(SandboxError::WorkerFailed {
+                    message: "sandbox session process guard missing".into(),
+                    stdout: String::new(),
+                    stats: SandboxStats {
+                        worker_pid: Some(self.worker_pid),
+                        ..SandboxStats::default()
+                    },
+                });
+            }
+        };
+
+        // Drain any stale IOCP notifications before attaching the fresh per-exec watchdog.
+        guard.drain_oom_events();
+        if guard.is_oom_violated() {
+            let (_, peak_mem, _) = self.teardown(true);
+            let stats = SandboxStats {
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                worker_pid: Some(self.worker_pid),
+                peak_process_memory_bytes: peak_mem,
+                ..SandboxStats::default()
+            };
+            return Err(make_oom_error(effective_proc_mem_limit, String::new(), stats));
+        }
+
+        // Attach a fresh per-exec watchdog (stopped cleanly when `exec` finishes so an
+        // idle warm worker sitting between AI turns is NEVER killed by watchdog).
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let kill_reason = Arc::new(AtomicU8::new(KILL_NONE));
+        let watchdog_handle = spawn_watchdog(
+            Arc::clone(&guard),
+            cancel.clone(),
+            started,
+            wall_timeout,
+            idle_timeout_ms,
+            Arc::clone(&progress),
+            Arc::clone(&done_flag),
+            Arc::clone(&kill_reason),
+        );
+
+        let exec_req = build_exec_request(config, host);
+        let worker_pid = self.worker_pid;
+
+        let ipc_outcome: Result<Result<SandboxResult, SandboxError>, io::Error> = {
+            let child_stdin = self.child_stdin.as_mut().expect("checked alive");
+            let reader = self.child_stdout.as_mut().expect("checked alive");
+            let mounts = &mut self.mounts;
+
+            (|| {
+                write_frame(child_stdin, &ParentMsg::Exec(exec_req))?;
+
+                // Main lockstep HostCall / OsCall <-> Reply loop.
+                loop {
+                    if cancel.is_cancelled() {
+                        record_kill_reason(&kill_reason, KILL_CANCELLED);
+                        guard.terminate();
+                        return Ok(Err(SandboxError::Cancelled));
+                    }
+                    if started.elapsed() >= wall_timeout {
+                        record_kill_reason(&kill_reason, KILL_WALL_TIMEOUT);
+                        guard.terminate();
+                        return Ok(Err(SandboxError::Timeout {
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            stdout: String::new(),
+                            kind: TimeoutKind::Wall,
+                        }));
+                    }
+                    if idle_timeout_ms.is_some_and(|lim| progress.idle_elapsed_ms() >= lim) {
+                        record_kill_reason(&kill_reason, KILL_IDLE_TIMEOUT);
+                        guard.terminate();
+                        return Ok(Err(SandboxError::Timeout {
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            stdout: String::new(),
+                            kind: TimeoutKind::Idle,
+                        }));
+                    }
+
+                    let Some(msg) = read_frame::<_, WorkerMsg>(reader, false)? else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "worker terminated before sending Finished",
+                        ));
+                    };
+
+                    match msg {
+                        WorkerMsg::HostCall { id, op } => {
+                            progress.inc_host_calls();
+                            if cancel.is_cancelled() {
+                                record_kill_reason(&kill_reason, KILL_CANCELLED);
+                                guard.terminate();
+                                return Ok(Err(SandboxError::Cancelled));
+                            }
+                            let reply = host.handle_call(op);
+                            if cancel.is_cancelled() {
+                                record_kill_reason(&kill_reason, KILL_CANCELLED);
+                                guard.terminate();
+                                return Ok(Err(SandboxError::Cancelled));
+                            }
+                            let reason = kill_reason.load(Ordering::SeqCst);
+                            if reason == KILL_OOM || guard.is_oom_violated() {
+                                return Ok(Err(make_oom_error(
+                                    effective_proc_mem_limit,
+                                    String::new(),
+                                    SandboxStats {
+                                        elapsed_ms: started.elapsed().as_millis() as u64,
+                                        worker_pid: Some(worker_pid),
+                                        peak_process_memory_bytes: guard.peak_memory_bytes(),
+                                        ..SandboxStats::default()
+                                    },
+                                )));
+                            }
+                            if reason == KILL_IDLE_TIMEOUT {
+                                return Ok(Err(SandboxError::Timeout {
+                                    elapsed_ms: started.elapsed().as_millis() as u64,
+                                    stdout: String::new(),
+                                    kind: TimeoutKind::Idle,
+                                }));
+                            }
+                            if reason == KILL_WALL_TIMEOUT || started.elapsed() >= wall_timeout {
+                                record_kill_reason(&kill_reason, KILL_WALL_TIMEOUT);
+                                guard.terminate();
+                                return Ok(Err(SandboxError::Timeout {
+                                    elapsed_ms: started.elapsed().as_millis() as u64,
+                                    stdout: String::new(),
+                                    kind: TimeoutKind::Wall,
+                                }));
+                            }
+                            progress.touch_activity();
+                            send_host_reply(child_stdin, id, reply, mounts)?;
+                        }
+                        WorkerMsg::OsCall { id, call } => {
+                            progress.touch_activity();
+                            if cancel.is_cancelled() {
+                                record_kill_reason(&kill_reason, KILL_CANCELLED);
+                                guard.terminate();
+                                return Ok(Err(SandboxError::Cancelled));
+                            }
+                            let ext_res = handle_parent_os_call(call, mounts, &progress, cancel);
+                            if cancel.is_cancelled() {
+                                record_kill_reason(&kill_reason, KILL_CANCELLED);
+                                guard.terminate();
+                                return Ok(Err(SandboxError::Cancelled));
+                            }
+                            let reason = kill_reason.load(Ordering::SeqCst);
+                            if reason == KILL_OOM || guard.is_oom_violated() {
+                                return Ok(Err(make_oom_error(
+                                    effective_proc_mem_limit,
+                                    String::new(),
+                                    SandboxStats {
+                                        elapsed_ms: started.elapsed().as_millis() as u64,
+                                        worker_pid: Some(worker_pid),
+                                        peak_process_memory_bytes: guard.peak_memory_bytes(),
+                                        ..SandboxStats::default()
+                                    },
+                                )));
+                            }
+                            if reason == KILL_IDLE_TIMEOUT {
+                                return Ok(Err(SandboxError::Timeout {
+                                    elapsed_ms: started.elapsed().as_millis() as u64,
+                                    stdout: String::new(),
+                                    kind: TimeoutKind::Idle,
+                                }));
+                            }
+                            if reason == KILL_WALL_TIMEOUT || started.elapsed() >= wall_timeout {
+                                record_kill_reason(&kill_reason, KILL_WALL_TIMEOUT);
+                                guard.terminate();
+                                return Ok(Err(SandboxError::Timeout {
+                                    elapsed_ms: started.elapsed().as_millis() as u64,
+                                    stdout: String::new(),
+                                    kind: TimeoutKind::Wall,
+                                }));
+                            }
+                            progress.touch_activity();
+                            send_os_reply(child_stdin, id, ext_res)?;
+                        }
+                        WorkerMsg::Finished {
+                            ok,
+                            value_json,
+                            stdout,
+                            error,
+                            mut stats,
+                        } => {
+                            progress.touch_activity();
+                            stats.worker_pid = Some(worker_pid);
+                            stats.elapsed_ms = started.elapsed().as_millis() as u64;
+                            stats.peak_process_memory_bytes = guard.peak_memory_bytes();
+
+                            let sanitized_value = sanitize_json_strings(value_json, mounts);
+                            let sanitized_stdout = mounts.sanitize_error(&stdout);
+                            let sanitized_error = error.map(|e| mounts.sanitize_error(&e));
+
+                            // Check kernel Job Object OOM notifications even if Python tried to swallow
+                            // a catchable MemoryError via `try: ... except BaseException: pass`.
+                            guard.drain_oom_events();
+                            let hit_os_mem_limit = guard.is_oom_violated()
+                                || kill_reason.load(Ordering::SeqCst) == KILL_OOM
+                                || (effective_proc_mem_limit > 0
+                                    && stats
+                                        .peak_process_memory_bytes
+                                        .is_some_and(|peak| peak >= effective_proc_mem_limit));
+                            if hit_os_mem_limit {
+                                return Ok(Err(make_oom_error(
+                                    effective_proc_mem_limit,
+                                    sanitized_stdout,
+                                    stats,
+                                )));
+                            }
+                            return Ok(classify_finished(
+                                ok,
+                                sanitized_value,
+                                sanitized_stdout,
+                                sanitized_error,
+                                stats,
+                            ));
+                        }
+                        WorkerMsg::Fatal { message } => {
+                            let sanitized = mounts.sanitize_error(&message);
+                            let stats = SandboxStats {
+                                elapsed_ms: started.elapsed().as_millis() as u64,
+                                worker_pid: Some(worker_pid),
+                                peak_process_memory_bytes: guard.peak_memory_bytes(),
+                                ..SandboxStats::default()
+                            };
+                            return Ok(Err(SandboxError::WorkerFailed {
+                                message: format!("worker fatal: {sanitized}"),
+                                stdout: String::new(),
+                                stats,
+                            }));
+                        }
+                        WorkerMsg::Ready { .. } => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "unexpected duplicate WorkerMsg::Ready",
+                            ));
+                        }
+                    }
+                }
+            })()
+        };
+
+        // Always stop the per-exec watchdog BEFORE deciding whether to keep or tear down the session.
+        stop_watchdog(&done_flag, &guard, watchdog_handle);
+        guard.drain_oom_events();
+        let oom_violated = guard.is_oom_violated();
+        let reason = kill_reason.load(Ordering::SeqCst);
+
+        match ipc_outcome {
+            Ok(Ok(res)) => {
+                if oom_violated || reason == KILL_OOM {
+                    let (_, peak_mem, _) = self.teardown(true);
+                    let mut stats = res.stats;
+                    stats.peak_process_memory_bytes = peak_mem.or(stats.peak_process_memory_bytes);
+                    return Err(make_oom_error(effective_proc_mem_limit, res.stdout, stats));
+                }
+                if reason == KILL_CANCELLED {
+                    let _ = self.teardown(true);
+                    return Err(SandboxError::Cancelled);
+                }
+                if reason != KILL_NONE {
+                    // Watchdog fired right as `Finished` landed; worker was already terminated.
+                    let _ = self.teardown(true);
+                }
+                Ok(res)
+            }
+            Ok(Err(err)) => {
+                // Keep session alive ONLY on recoverable `ScriptError` when watchdog did not kill worker.
+                let keep_alive = matches!(err, SandboxError::ScriptError { .. })
+                    && reason == KILL_NONE
+                    && !oom_violated;
+                if !keep_alive {
+                    let (_, peak_mem, _) = self.teardown(true);
+                    if oom_violated || reason == KILL_OOM {
+                        let stats = SandboxStats {
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            worker_pid: Some(worker_pid),
+                            peak_process_memory_bytes: peak_mem,
+                            ..SandboxStats::default()
+                        };
+                        return Err(make_oom_error(
+                            effective_proc_mem_limit,
+                            err.stdout().to_owned(),
+                            stats,
+                        ));
+                    }
+                }
+                Err(err)
+            }
+            Err(io_err) => {
+                let (exit_status, peak_mem, captured_stderr) = self.teardown(true);
+                if reason == KILL_CANCELLED || cancel.is_cancelled() {
+                    return Err(SandboxError::Cancelled);
+                }
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                if reason == KILL_IDLE_TIMEOUT {
+                    return Err(SandboxError::Timeout {
+                        elapsed_ms,
+                        stdout: String::new(),
+                        kind: TimeoutKind::Idle,
+                    });
+                }
+                if reason == KILL_WALL_TIMEOUT
+                    || (reason != KILL_OOM && !oom_violated && started.elapsed() >= wall_timeout)
+                {
+                    return Err(SandboxError::Timeout {
+                        elapsed_ms,
+                        stdout: String::new(),
+                        kind: TimeoutKind::Wall,
+                    });
+                }
+
+                let stats = SandboxStats {
+                    elapsed_ms,
+                    worker_pid: Some(worker_pid),
+                    peak_process_memory_bytes: peak_mem,
+                    ..SandboxStats::default()
+                };
+                let exit_code = exit_status.and_then(|s| s.code());
+                if reason == KILL_OOM
+                    || oom_violated
+                    || is_process_oom(
+                        exit_code,
+                        &captured_stderr,
+                        peak_mem,
+                        effective_proc_mem_limit,
+                    )
+                {
+                    return Err(make_oom_error(
+                        effective_proc_mem_limit,
+                        String::new(),
+                        stats,
+                    ));
+                }
+
+                let detail = format_worker_failure(
+                    &io_err.to_string(),
+                    &captured_stderr,
+                    exit_code,
+                    &self.mounts,
+                );
+                Err(SandboxError::WorkerFailed {
+                    message: detail,
+                    stdout: String::new(),
+                    stats,
+                })
+            }
+        }
+    }
+
+    fn effective_proc_mem_limit(&self, config: &SandboxConfig) -> usize {
+        match (
+            self.max_process_memory_bytes,
+            config.limits.max_process_memory_bytes,
+        ) {
+            (a, b) if a > 0 && b > 0 => a.min(b),
+            (a, 0) => a,
+            (0, b) => b,
+            _ => 0,
+        }
+    }
+
+    /// Tears down the worker subprocess, closes pipes, reaps child, joins stderr, and drops Job Object.
+    ///
+    /// When `force_kill` is `false` and the session is still alive, sends `ParentMsg::Shutdown`
+    /// first and gives the worker a brief grace window to exit cleanly before forcing termination.
+    fn teardown(
+        &mut self,
+        force_kill: bool,
+    ) -> (Option<std::process::ExitStatus>, Option<usize>, String) {
+        if !force_kill && self.alive {
+            if let Some(stdin) = self.child_stdin.as_mut() {
+                let _ = write_frame(stdin, &ParentMsg::Shutdown);
+            }
+        }
+        self.alive = false;
+        drop(self.child_stdin.take());
+        drop(self.child_stdout.take());
+
+        let guard = self.guard.take();
+        let mut child = self.child.take();
+
+        if let Some(ref g) = guard {
+            g.drain_oom_events();
+            if force_kill {
+                g.terminate();
+            }
+        }
+        let peak_mem = guard.as_ref().and_then(|g| g.peak_memory_bytes());
+
+        let exit_status = match (child.as_mut(), guard.as_ref()) {
+            (Some(c), Some(g)) => {
+                if force_kill {
+                    reap_child_immediate(c, g)
+                } else {
+                    reap_child(c, g)
+                }
+            }
+            (Some(c), None) => {
+                let _ = c.kill();
+                c.wait().ok()
+            }
+            (None, _) => None,
+        };
+
+        let captured_stderr = self
+            .stderr_handle
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+
+        drop(guard);
+        (exit_status, peak_mem, captured_stderr)
+    }
+}
+
+impl Drop for SandboxSession {
+    fn drop(&mut self) {
+        let _ = self.teardown(false);
+    }
+}
 
 /// Executes `config.code` inside an isolated `--sandbox-worker` OS subprocess.
 ///
@@ -259,326 +1031,17 @@ pub fn run_sandbox_subprocess(
         return Err(SandboxError::Cancelled);
     }
 
-    let started = Instant::now();
-    let wall_timeout = Duration::from_millis(config.limits.wall_timeout_ms.max(50));
-    let idle_timeout_ms = if config.limits.idle_timeout_ms == 0 {
-        None
-    } else {
-        Some(config.limits.idle_timeout_ms.max(50))
-    };
-    let progress = config
-        .progress
-        .clone()
-        .unwrap_or_else(|| Arc::new(SandboxProgress::new()));
-    progress.touch_activity();
-    let (exe_path, worker_args, is_test_trampoline) = resolve_worker_command(config)?;
-
-    let mut cmd = Command::new(&exe_path);
-    cmd.args(&worker_args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    // Defense-in-depth: strip parent credentials / user profile env vars from the worker.
-    cmd.env_clear();
-    for safe_key in ["SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
-        if let Some(val) = std::env::var_os(safe_key) {
-            cmd.env(safe_key, val);
-        }
-    }
-    #[cfg(test)]
-    if is_test_trampoline {
-        cmd.env(TEST_WORKER_ENV, "1");
-    }
-    #[cfg(not(test))]
-    let _ = is_test_trampoline;
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    let mut child = cmd.spawn().map_err(|e| {
-        SandboxError::WorkerFailed {
-            message: format!("failed to spawn sandbox worker: {e}"),
-            stdout: String::new(),
-            stats: SandboxStats::default(),
-        }
-    })?;
-    let child_pid = child.id();
-
-    let guard = match ProcessGuard::attach(&child, config.limits.max_process_memory_bytes) {
-        Ok(g) => Arc::new(g),
-        Err(msg) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(SandboxError::WorkerFailed {
-                message: msg,
-                stdout: String::new(),
-                stats: SandboxStats {
-                    worker_pid: Some(child_pid),
-                    ..SandboxStats::default()
-                },
-            });
-        }
-    };
-
-    let mut child_stdin = child.stdin.take().ok_or_else(|| SandboxError::WorkerFailed {
-        message: "sandbox worker stdin pipe missing".into(),
-        stdout: String::new(),
-        stats: SandboxStats {
-            worker_pid: Some(child_pid),
-            ..SandboxStats::default()
-        },
-    })?;
-    let child_stdout = child.stdout.take().ok_or_else(|| SandboxError::WorkerFailed {
-        message: "sandbox worker stdout pipe missing".into(),
-        stdout: String::new(),
-        stats: SandboxStats {
-            worker_pid: Some(child_pid),
-            ..SandboxStats::default()
-        },
-    })?;
-    let child_stderr = child.stderr.take();
-
-    // Drain stderr concurrently (bounded capture) so child can never block on stderr writes.
-    let stderr_handle = thread::Builder::new()
-        .name("ai-sandbox-stderr".into())
-        .spawn(move || capture_bounded_stderr(child_stderr))
-        .ok();
-
-    // Start watchdog thread to immediately terminate the worker on cancel, wall-clock timeout,
-    // idle timeout, or OS kernel Job Object memory-limit violation (uncatchable even by
-    // `except BaseException`).
-    let done_flag = Arc::new(AtomicBool::new(false));
-    let kill_reason = Arc::new(AtomicU8::new(KILL_NONE));
-    progress.touch_activity();
-    let watchdog_handle = spawn_watchdog(
-        Arc::clone(&guard),
-        cancel.clone(),
-        started,
-        wall_timeout,
-        idle_timeout_ms,
-        Arc::clone(&progress),
-        Arc::clone(&done_flag),
-        Arc::clone(&kill_reason),
-    );
-
-    let start_req = build_start_request(config, host);
-    let mut reader = BufReader::new(child_stdout);
-
-    let ipc_outcome: Result<Result<SandboxResult, SandboxError>, io::Error> = (|| {
-        write_frame(&mut child_stdin, &ParentMsg::Start(start_req))?;
-
-        // Read initial Ready handshake (skipping any tiny preamble such as libtest header).
-        let worker_pid = match read_frame::<_, WorkerMsg>(&mut reader, true)? {
-            Some(WorkerMsg::Ready { pid }) => {
-                progress.touch_activity();
-                pid
-            }
-            Some(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "expected WorkerMsg::Ready handshake",
-                ));
-            }
-            None => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "worker exited before Ready")),
-        };
-
-        // Main lockstep HostCall <-> HostReply loop.
-        loop {
-            if cancel.is_cancelled() {
-                record_kill_reason(&kill_reason, KILL_CANCELLED);
-                guard.terminate();
-                return Ok(Err(SandboxError::Cancelled));
-            }
-            if started.elapsed() >= wall_timeout {
-                record_kill_reason(&kill_reason, KILL_WALL_TIMEOUT);
-                guard.terminate();
-                return Ok(Err(SandboxError::Timeout {
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                    stdout: String::new(),
-                    kind: TimeoutKind::Wall,
-                }));
-            }
-            if idle_timeout_ms.is_some_and(|lim| progress.idle_elapsed_ms() >= lim) {
-                record_kill_reason(&kill_reason, KILL_IDLE_TIMEOUT);
-                guard.terminate();
-                return Ok(Err(SandboxError::Timeout {
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                    stdout: String::new(),
-                    kind: TimeoutKind::Idle,
-                }));
-            }
-
-            let Some(msg) = read_frame::<_, WorkerMsg>(&mut reader, false)? else {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "worker terminated before sending Finished",
-                ));
-            };
-
-            match msg {
-                WorkerMsg::HostCall { id, op } => {
-                    progress.inc_host_calls();
-                    if cancel.is_cancelled() {
-                        record_kill_reason(&kill_reason, KILL_CANCELLED);
-                        guard.terminate();
-                        return Ok(Err(SandboxError::Cancelled));
-                    }
-                    let reply = host.handle_call(op);
-                    if cancel.is_cancelled() {
-                        record_kill_reason(&kill_reason, KILL_CANCELLED);
-                        guard.terminate();
-                        return Ok(Err(SandboxError::Cancelled));
-                    }
-                    let reason = kill_reason.load(Ordering::SeqCst);
-                    if reason == KILL_IDLE_TIMEOUT {
-                        return Ok(Err(SandboxError::Timeout {
-                            elapsed_ms: started.elapsed().as_millis() as u64,
-                            stdout: String::new(),
-                            kind: TimeoutKind::Idle,
-                        }));
-                    }
-                    if reason == KILL_WALL_TIMEOUT || started.elapsed() >= wall_timeout {
-                        record_kill_reason(&kill_reason, KILL_WALL_TIMEOUT);
-                        guard.terminate();
-                        return Ok(Err(SandboxError::Timeout {
-                            elapsed_ms: started.elapsed().as_millis() as u64,
-                            stdout: String::new(),
-                            kind: TimeoutKind::Wall,
-                        }));
-                    }
-                    progress.touch_activity();
-                    write_frame(&mut child_stdin, &ParentMsg::HostReply { id, result: reply })?;
-                }
-                WorkerMsg::Finished {
-                    ok,
-                    value_json,
-                    stdout,
-                    error,
-                    mut stats,
-                } => {
-                    progress.touch_activity();
-                    stats.worker_pid = Some(worker_pid);
-                    stats.elapsed_ms = started.elapsed().as_millis() as u64;
-                    stats.peak_process_memory_bytes = guard.peak_memory_bytes();
-                    // Check kernel Job Object OOM notifications even if Python tried to swallow
-                    // a catchable MemoryError via `try: ... except BaseException: pass`.
-                    guard.drain_oom_events();
-                    let mem_limit = config.limits.max_process_memory_bytes;
-                    let hit_os_mem_limit = guard.is_oom_violated()
-                        || kill_reason.load(Ordering::SeqCst) == KILL_OOM
-                        || (mem_limit > 0
-                            && stats
-                                .peak_process_memory_bytes
-                                .is_some_and(|peak| peak >= mem_limit));
-                    if hit_os_mem_limit {
-                        let limit_mb = (mem_limit / (1024 * 1024)).max(1);
-                        return Ok(Err(SandboxError::MemoryLimitExceeded {
-                            message: format!(
-                                "MemoryError: 沙箱子进程超出内存上限（{limit_mb} MB），已安全终止，不影响 CELLAN 主程序"
-                            ),
-                            stdout,
-                            stats,
-                        }));
-                    }
-                    return Ok(classify_finished(ok, value_json, stdout, error, stats));
-                }
-                WorkerMsg::Ready { .. } => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "unexpected duplicate WorkerMsg::Ready",
-                    ));
-                }
-            }
-        }
-    })();
-
-    // Close stdin so worker cannot block on reads, stop watchdog, and reap child cleanly.
-    drop(child_stdin);
-    drop(reader);
-    stop_watchdog(&done_flag, &guard, watchdog_handle);
-
-    guard.drain_oom_events();
-    let oom_violated = guard.is_oom_violated();
-    let peak_mem = guard.peak_memory_bytes();
-    let exit_status = reap_child(&mut child, &guard);
-    let captured_stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-
-    // Release Job Object handle after child has been reaped.
-    drop(guard);
-
-    match ipc_outcome {
-        Ok(res) => res,
-        Err(io_err) => {
-            let reason = kill_reason.load(Ordering::SeqCst);
-            if reason == KILL_CANCELLED || cancel.is_cancelled() {
-                return Err(SandboxError::Cancelled);
-            }
-            let elapsed_ms = started.elapsed().as_millis() as u64;
-            if reason == KILL_IDLE_TIMEOUT {
-                return Err(SandboxError::Timeout {
-                    elapsed_ms,
-                    stdout: String::new(),
-                    kind: TimeoutKind::Idle,
-                });
-            }
-            if reason == KILL_WALL_TIMEOUT
-                || (reason != KILL_OOM && !oom_violated && started.elapsed() >= wall_timeout)
-            {
-                return Err(SandboxError::Timeout {
-                    elapsed_ms,
-                    stdout: String::new(),
-                    kind: TimeoutKind::Wall,
-                });
-            }
-
-            let stats = SandboxStats {
-                elapsed_ms,
-                worker_pid: Some(child_pid),
-                peak_process_memory_bytes: peak_mem,
-                ..SandboxStats::default()
-            };
-
-            let exit_code = exit_status.and_then(|s| s.code());
-            if reason == KILL_OOM
-                || oom_violated
-                || is_process_oom(
-                    exit_code,
-                    &captured_stderr,
-                    peak_mem,
-                    config.limits.max_process_memory_bytes,
-                )
-            {
-                let limit_mb = (config.limits.max_process_memory_bytes / (1024 * 1024)).max(1);
-                return Err(SandboxError::MemoryLimitExceeded {
-                    message: format!(
-                        "MemoryError: 沙箱子进程超出内存上限（{limit_mb} MB），已安全终止，不影响 CELLAN 主程序"
-                    ),
-                    stdout: String::new(),
-                    stats,
-                });
-            }
-
-            let detail = if !captured_stderr.trim().is_empty() {
-                format!("{io_err}; stderr: {}", captured_stderr.trim())
-            } else if let Some(code) = exit_code {
-                format!("{io_err} (exit code {code})")
-            } else {
-                io_err.to_string()
-            };
-            Err(SandboxError::WorkerFailed {
-                message: detail,
-                stdout: String::new(),
-                stats,
-            })
-        }
-    }
+    let mut session = SandboxSession::spawn_internal(
+        config.input_mounts.clone(),
+        config.limits.max_process_memory_bytes,
+        config.worker_exe.as_deref(),
+        &config.worker_args,
+        Some(cancel),
+    )?;
+    let outcome = session.exec(config, host, cancel);
+    // Explicitly shut down & reap before returning so worker PID is guaranteed dead on return.
+    drop(session);
+    outcome
 }
 
 /// Runs the exact same worker + IPC protocol in-process over in-memory byte pipes
@@ -593,6 +1056,9 @@ pub fn run_sandbox_in_process(
     if cancel.is_cancelled() {
         return Err(SandboxError::Cancelled);
     }
+
+    let mut mounts = ReadOnlyMounts::from_specs(&config.input_mounts)
+        .map_err(|err| SandboxError::InvalidConfig(err.to_string()))?;
 
     let started = Instant::now();
     let wall_timeout = Duration::from_millis(config.limits.wall_timeout_ms.max(50));
@@ -634,6 +1100,13 @@ pub fn run_sandbox_in_process(
         match read_frame::<_, WorkerMsg>(&mut parent_reader, false) {
             Ok(Some(WorkerMsg::Ready { .. })) => {
                 progress.touch_activity();
+            }
+            Ok(Some(WorkerMsg::Fatal { message })) => {
+                return Err(SandboxError::WorkerFailed {
+                    message: format!("worker fatal: {}", mounts.sanitize_error(&message)),
+                    stdout: String::new(),
+                    stats: SandboxStats::default(),
+                });
             }
             Ok(_) => {
                 return Err(SandboxError::WorkerFailed {
@@ -693,12 +1166,25 @@ pub fn run_sandbox_in_process(
                     progress.inc_host_calls();
                     let reply = host.handle_call(op);
                     progress.touch_activity();
-                    write_frame(&mut parent_writer, &ParentMsg::HostReply { id, result: reply })
-                        .map_err(|e| SandboxError::WorkerFailed {
+                    send_host_reply(&mut parent_writer, id, reply, &mounts).map_err(|e| {
+                        SandboxError::WorkerFailed {
                             message: e.to_string(),
                             stdout: String::new(),
                             stats: SandboxStats::default(),
-                        })?;
+                        }
+                    })?;
+                }
+                WorkerMsg::OsCall { id, call } => {
+                    progress.touch_activity();
+                    let ext_res = handle_parent_os_call(call, &mut mounts, &progress, cancel);
+                    progress.touch_activity();
+                    send_os_reply(&mut parent_writer, id, ext_res).map_err(|e| {
+                        SandboxError::WorkerFailed {
+                            message: e.to_string(),
+                            stdout: String::new(),
+                            stats: SandboxStats::default(),
+                        }
+                    })?;
                 }
                 WorkerMsg::Finished {
                     ok,
@@ -709,7 +1195,23 @@ pub fn run_sandbox_in_process(
                 } => {
                     progress.touch_activity();
                     stats.elapsed_ms = started.elapsed().as_millis() as u64;
-                    return classify_finished(ok, value_json, stdout, error, stats);
+                    let sanitized_value = sanitize_json_strings(value_json, &mounts);
+                    let sanitized_stdout = mounts.sanitize_error(&stdout);
+                    let sanitized_error = error.map(|e| mounts.sanitize_error(&e));
+                    return classify_finished(
+                        ok,
+                        sanitized_value,
+                        sanitized_stdout,
+                        sanitized_error,
+                        stats,
+                    );
+                }
+                WorkerMsg::Fatal { message } => {
+                    return Err(SandboxError::WorkerFailed {
+                        message: format!("worker fatal: {}", mounts.sanitize_error(&message)),
+                        stdout: String::new(),
+                        stats: SandboxStats::default(),
+                    });
                 }
                 WorkerMsg::Ready { .. } => {
                     return Err(SandboxError::WorkerFailed {
@@ -728,6 +1230,238 @@ pub fn run_sandbox_in_process(
     outcome
 }
 
+fn handle_parent_os_call(
+    os_call: OsFunctionCall,
+    mounts: &mut ReadOnlyMounts,
+    progress: &SandboxProgress,
+    cancel: &SandboxCancel,
+) -> ExtFunctionResult {
+    progress.touch_activity();
+    if cancel.is_cancelled() {
+        return ExtFunctionResult::Error(MontyException::new(
+            ExcType::RuntimeError,
+            Some("sandbox execution cancelled".into()),
+        ));
+    }
+    match os_call {
+        OsFunctionCall::Import(_) => ExtFunctionResult::NotFound(IMPORT_CALL.to_owned()),
+        OsFunctionCall::ImportStubs(_) => ExtFunctionResult::NotFound(IMPORT_STUBS_CALL.to_owned()),
+        OsFunctionCall::GetTypeHints(_) => ExtFunctionResult::Return(MontyObject::dict([])),
+        OsFunctionCall::Getenv(_) | OsFunctionCall::GetEnviron => {
+            ExtFunctionResult::Error(MontyException::new(
+                ExcType::PermissionError,
+                Some("environment access is disabled in CELLAN sandbox".into()),
+            ))
+        }
+        OsFunctionCall::Sleep(_)
+        | OsFunctionCall::SystemSleep(_)
+        | OsFunctionCall::AsyncSleep(_)
+        | OsFunctionCall::AsyncSystemSleep(_) => ExtFunctionResult::Error(MontyException::new(
+            ExcType::PermissionError,
+            Some("sleep is disabled in CELLAN sandbox".into()),
+        )),
+        OsFunctionCall::Urandom(args) => {
+            const MAX_URANDOM_BYTES: u64 = 65_536;
+            if args.size > MAX_URANDOM_BYTES {
+                return ExtFunctionResult::Error(MontyException::new(
+                    ExcType::ValueError,
+                    Some(format!(
+                        "os.urandom size ({}) exceeds sandbox limit ({MAX_URANDOM_BYTES} bytes)",
+                        args.size
+                    )),
+                ));
+            }
+            let mut buf = vec![0u8; args.size as usize];
+            match getrandom::fill(&mut buf) {
+                Ok(()) => ExtFunctionResult::Return(MontyObject::bytes(buf)),
+                Err(err) => ExtFunctionResult::Error(MontyException::new(
+                    ExcType::OSError,
+                    Some(format!("failed to read entropy: {err}")),
+                )),
+            }
+        }
+        OsFunctionCall::Time(_) => {
+            let secs = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0.0, |d| d.as_secs_f64());
+            ExtFunctionResult::Return(MontyObject::float(secs))
+        }
+        OsFunctionCall::DateToday => match DateTimeSource::System.read() {
+            Some(dt) => ExtFunctionResult::Return(MontyObject::date(MontyDate {
+                year: i32::from(dt.year()),
+                month: dt.month().max(1) as u8,
+                day: dt.day().max(1) as u8,
+            })),
+            None => ExtFunctionResult::Error(MontyException::new(
+                ExcType::OSError,
+                Some("system clock unavailable".into()),
+            )),
+        },
+        OsFunctionCall::DateTimeNow(tz) => {
+            let Some(utc) = DateTimeSource::System.read() else {
+                return ExtFunctionResult::Error(MontyException::new(
+                    ExcType::OSError,
+                    Some("system clock unavailable".into()),
+                ));
+            };
+            let (offset_seconds, timezone_name) = match tz {
+                Some(z) => (Some(z.offset_seconds), z.name),
+                None => (None, None),
+            };
+            let Some(local) = local_wall_clock(utc, offset_seconds.unwrap_or(0)) else {
+                return ExtFunctionResult::Error(MontyException::new(
+                    ExcType::OverflowError,
+                    Some("datetime out of range".into()),
+                ));
+            };
+            ExtFunctionResult::Return(MontyObject::datetime(MontyDateTime {
+                year: i32::from(local.year()),
+                month: local.month().max(1) as u8,
+                day: local.day().max(1) as u8,
+                hour: local.hour().max(0) as u8,
+                minute: local.minute().max(0) as u8,
+                second: local.second().max(0) as u8,
+                microsecond: (local.subsec_nanosecond().max(0) as u32) / 1_000,
+                offset_seconds,
+                timezone_name,
+            }))
+        }
+        other => {
+            let res =
+                match mounts.handle_os_call_with_progress(other, Some(progress), Some(cancel)) {
+                    MountCallOutcome::Handled(Ok(obj)) => ExtFunctionResult::Return(obj),
+                    MountCallOutcome::Handled(Err(err)) => ExtFunctionResult::Error(
+                        sanitize_monty_exception(err.into_exception(), mounts),
+                    ),
+                    MountCallOutcome::NotHandled(unhandled) => {
+                        match unhandled.no_handler_result() {
+                            ExtFunctionResult::Error(exc) => {
+                                ExtFunctionResult::Error(sanitize_monty_exception(exc, mounts))
+                            }
+                            other_res => other_res,
+                        }
+                    }
+                };
+            progress.touch_activity();
+            res
+        }
+    }
+}
+
+fn sanitize_monty_exception(exc: MontyException, mounts: &ReadOnlyMounts) -> MontyException {
+    let sanitized_msg = exc.message().map(|m| mounts.sanitize_error(m));
+    MontyException::new(exc.exc_type(), sanitized_msg)
+}
+
+fn sanitize_json_strings(val: JsonValue, mounts: &ReadOnlyMounts) -> JsonValue {
+    match val {
+        JsonValue::String(s) => JsonValue::String(mounts.sanitize_error(&s)),
+        JsonValue::Array(items) => JsonValue::Array(
+            items
+                .into_iter()
+                .map(|v| sanitize_json_strings(v, mounts))
+                .collect(),
+        ),
+        JsonValue::Object(map) => JsonValue::Object(
+            map.into_iter()
+                .map(|(k, v)| (mounts.sanitize_error(&k), sanitize_json_strings(v, mounts)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn sanitize_host_response(resp: HostResponse, mounts: &ReadOnlyMounts) -> HostResponse {
+    match resp {
+        HostResponse::Ok { value } => HostResponse::Ok {
+            value: sanitize_json_strings(value, mounts),
+        },
+        HostResponse::Err { exc_type, message } => HostResponse::Err {
+            exc_type,
+            message: mounts.sanitize_error(&message),
+        },
+    }
+}
+
+fn send_host_reply<W: Write>(
+    writer: &mut W,
+    id: u64,
+    result: HostResponse,
+    mounts: &ReadOnlyMounts,
+) -> io::Result<()> {
+    let sanitized = sanitize_host_response(result, mounts);
+    match write_frame(
+        writer,
+        &ParentMsg::HostReply {
+            id,
+            result: sanitized,
+        },
+    ) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => write_frame(
+            writer,
+            &ParentMsg::HostReply {
+                id,
+                result: HostResponse::value_error(format!(
+                    "host call reply exceeded sandbox IPC frame limit ({e})"
+                )),
+            },
+        ),
+        Err(e) => Err(e),
+    }
+}
+
+fn send_os_reply<W: Write>(
+    writer: &mut W,
+    id: u64,
+    ext_res: ExtFunctionResult,
+) -> io::Result<()> {
+    let wire = OsWireResult::from_ext_result(ext_res);
+    match write_frame(writer, &ParentMsg::OsReply { id, result: wire }) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => write_frame(
+            writer,
+            &ParentMsg::OsReply {
+                id,
+                result: OsWireResult::Error(MontyException::new(
+                    ExcType::OSError,
+                    Some(format!(
+                        "OS call result exceeded sandbox IPC frame limit ({e}); use host helpers (read_text/read_table/image_info) for large files"
+                    )),
+                )),
+            },
+        ),
+        Err(e) => Err(e),
+    }
+}
+
+fn make_oom_error(mem_limit: usize, stdout: String, stats: SandboxStats) -> SandboxError {
+    let limit_mb = (mem_limit / (1024 * 1024)).max(1);
+    SandboxError::MemoryLimitExceeded {
+        message: format!(
+            "MemoryError: 沙箱子进程超出内存上限（{limit_mb} MB），已安全终止，不影响 CELLAN 主程序"
+        ),
+        stdout,
+        stats,
+    }
+}
+
+fn format_worker_failure(
+    io_err: &str,
+    captured_stderr: &str,
+    exit_code: Option<i32>,
+    mounts: &ReadOnlyMounts,
+) -> String {
+    let raw = if !captured_stderr.trim().is_empty() {
+        format!("{io_err}; stderr: {}", captured_stderr.trim())
+    } else if let Some(code) = exit_code {
+        format!("{io_err} (exit code {code})")
+    } else {
+        io_err.to_owned()
+    };
+    mounts.sanitize_error(&raw)
+}
+
 fn validate_config(config: &SandboxConfig) -> Result<(), SandboxError> {
     if config.code.len() > MAX_CODE_BYTES {
         return Err(SandboxError::InvalidConfig(format!(
@@ -737,11 +1471,17 @@ fn validate_config(config: &SandboxConfig) -> Result<(), SandboxError> {
     Ok(())
 }
 
+fn build_exec_request(config: &SandboxConfig, host: &dyn SandboxHost) -> ExecRequest {
+    ExecRequest {
+        code: config.code.clone(),
+        limits: config.limits.clone(),
+        host_functions: host.exported_functions(),
+    }
+}
+
 fn build_start_request(config: &SandboxConfig, host: &dyn SandboxHost) -> StartRequest {
     StartRequest {
         code: config.code.clone(),
-        input_mounts: config.input_mounts.clone(),
-        has_output_dir: config.output_dir.is_some(),
         limits: config.limits.clone(),
         host_functions: host.exported_functions(),
     }
@@ -768,6 +1508,12 @@ fn classify_finished(
             stdout,
             stats,
         })
+    } else if message.contains("turn time limit exceeded") {
+        Err(SandboxError::Timeout {
+            elapsed_ms: stats.elapsed_ms,
+            stdout,
+            kind: TimeoutKind::Turn,
+        })
     } else if message.contains("time limit exceeded") {
         Err(SandboxError::Timeout {
             elapsed_ms: stats.elapsed_ms,
@@ -783,14 +1529,17 @@ fn classify_finished(
     }
 }
 
-fn resolve_worker_command(config: &SandboxConfig) -> Result<(PathBuf, Vec<String>, bool), SandboxError> {
-    if let Some(exe) = &config.worker_exe {
-        let args = if config.worker_args.is_empty() {
+fn resolve_worker_command_parts(
+    worker_exe: Option<&Path>,
+    worker_args: &[String],
+) -> Result<(PathBuf, Vec<String>, bool), SandboxError> {
+    if let Some(exe) = worker_exe {
+        let args = if worker_args.is_empty() {
             vec![SANDBOX_WORKER_FLAG.to_owned()]
         } else {
-            config.worker_args.clone()
+            worker_args.to_vec()
         };
-        return Ok((exe.clone(), args, false));
+        return Ok((exe.to_path_buf(), args, false));
     }
 
     let current = std::env::current_exe().map_err(|e| SandboxError::WorkerFailed {
@@ -799,8 +1548,8 @@ fn resolve_worker_command(config: &SandboxConfig) -> Result<(PathBuf, Vec<String
         stats: SandboxStats::default(),
     })?;
 
-    if !config.worker_args.is_empty() {
-        return Ok((current, config.worker_args.clone(), false));
+    if !worker_args.is_empty() {
+        return Ok((current, worker_args.to_vec(), false));
     }
 
     #[cfg(test)]
@@ -859,7 +1608,13 @@ fn is_process_oom(
             }
             let is_abort_code = matches!(
                 exit_code,
-                Some(STATUS_STACK_BUFFER_OVERRUN | STATUS_STACK_OVERFLOW | STATUS_ACCESS_VIOLATION | 3 | 101)
+                Some(
+                    STATUS_STACK_BUFFER_OVERRUN
+                        | STATUS_STACK_OVERFLOW
+                        | STATUS_ACCESS_VIOLATION
+                        | 3
+                        | 101
+                )
             );
             if is_abort_code && peak.saturating_mul(100) >= limit_bytes.saturating_mul(45) {
                 return true;
@@ -937,7 +1692,12 @@ fn spawn_watchdog(
                         guard.terminate();
                         break;
                     }
-                    JobWaitOutcome::Stopped => break,
+                    JobWaitOutcome::Stopped => {
+                        // Guard against stale STOP packets left in the IOCP queue from a previous exec.
+                        if done_flag.load(Ordering::SeqCst) {
+                            break;
+                        }
+                    }
                     JobWaitOutcome::Timeout | JobWaitOutcome::Other => {}
                 }
             }
@@ -976,6 +1736,13 @@ fn reap_child(child: &mut Child, guard: &ProcessGuard) -> Option<std::process::E
             return Some(status);
         }
         thread::sleep(Duration::from_millis(5));
+    }
+    reap_child_immediate(child, guard)
+}
+
+fn reap_child_immediate(child: &mut Child, guard: &ProcessGuard) -> Option<std::process::ExitStatus> {
+    if let Ok(Some(status)) = child.try_wait() {
+        return Some(status);
     }
     guard.terminate();
     let _ = child.kill();
@@ -1397,6 +2164,8 @@ mod core_tests {
     use crate::test_env::TestEnv;
     use serde_json::json;
 
+    fn assert_send<T: Send>() {}
+
     struct EchoHost {
         calls: usize,
     }
@@ -1566,19 +2335,30 @@ except BaseException:
 
     #[test]
     fn core_protocol_defaults_progress_and_serde_compat() {
+        assert_send::<SandboxSession>();
         assert!(
             DEFAULT_HOST_FUNCTIONS.contains(&"export_filtered_xlsx"),
             "DEFAULT_HOST_FUNCTIONS must register export_filtered_xlsx"
         );
+        assert!(
+            DEFAULT_HOST_FUNCTIONS.contains(&"wb_insert_images"),
+            "DEFAULT_HOST_FUNCTIONS must register wb_insert_images"
+        );
 
         let limits = SandboxLimits::default();
-        assert_eq!(limits.wall_timeout_ms, 120_000);
+        assert_eq!(limits.wall_timeout_ms, 300_000);
         assert_eq!(limits.idle_timeout_ms, DEFAULT_IDLE_TIMEOUT_MS);
-        assert_eq!(limits.idle_timeout_ms, 20_000);
-        assert_eq!(limits.max_feed_duration_ms, 20_000);
-        assert_eq!(limits.max_suspensions, 10_000);
+        assert_eq!(limits.idle_timeout_ms, 45_000);
+        assert_eq!(limits.max_feed_duration_ms, 90_000);
+        assert_eq!(limits.max_turn_duration_ms, DEFAULT_TURN_TIMEOUT_MS);
+        assert_eq!(limits.max_turn_duration_ms, 30_000);
+        assert_eq!(limits.max_suspensions, 50_000);
 
-        // Serde backward compatibility: legacy payload without `idle_timeout_ms` defaults cleanly.
+        let monty_limits = limits.to_monty_resource_limits();
+        assert_eq!(monty_limits.max_feed_duration, Some(Duration::from_millis(90_000)));
+        assert_eq!(monty_limits.max_turn_duration, Some(Duration::from_millis(30_000)));
+
+        // Serde backward compatibility: legacy payload without `idle_timeout_ms` or `max_turn_duration_ms`.
         let legacy_json = r#"{
             "max_feed_duration_ms": 15000,
             "wall_timeout_ms": 60000,
@@ -1590,7 +2370,31 @@ except BaseException:
         }"#;
         let parsed: SandboxLimits = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(parsed.idle_timeout_ms, DEFAULT_IDLE_TIMEOUT_MS);
+        assert_eq!(parsed.max_turn_duration_ms, DEFAULT_TURN_TIMEOUT_MS);
         assert_eq!(parsed.wall_timeout_ms, 60_000);
+
+        // OsWireResult serde round-trip (bytes, dict, exception, not_found).
+        for wire in [
+            OsWireResult::Return(MontyObject::bytes(vec![1, 2, 3, 255])),
+            OsWireResult::Return(MontyObject::dict([(
+                MontyObject::string("ok"),
+                MontyObject::bool(true),
+            )])),
+            OsWireResult::Error(MontyException::new(
+                ExcType::PermissionError,
+                Some("denied".into()),
+            )),
+            OsWireResult::NotFound("import".into()),
+        ] {
+            let encoded = serde_json::to_string(&wire).unwrap();
+            let decoded: OsWireResult = serde_json::from_str(&encoded).unwrap();
+            match (wire, decoded) {
+                (OsWireResult::Return(a), OsWireResult::Return(b)) => assert_eq!(a, b),
+                (OsWireResult::Error(a), OsWireResult::Error(b)) => assert_eq!(a, b),
+                (OsWireResult::NotFound(a), OsWireResult::NotFound(b)) => assert_eq!(a, b),
+                _ => panic!("OsWireResult variant mismatch after serde round-trip"),
+            }
+        }
 
         // Lock-free SandboxProgress counters and monotonic activity heartbeat.
         let progress = SandboxProgress::new();
@@ -1609,6 +2413,85 @@ except BaseException:
     }
 
     #[test]
+    fn core_warm_session_persists_state_recovers_script_error_and_dies_on_timeout() {
+        let env = TestEnv::new("sbx_core_warm_session");
+        let dir = env.path("mounted");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hello.txt"), "warm-ok").unwrap();
+        let mounts = mount_specs_from_paths(&[dir]);
+
+        let mut sess = SandboxSession::spawn(mounts.clone(), 192 * 1024 * 1024)
+            .expect("warm session spawn");
+        assert!(sess.is_alive());
+        assert!(sess.mounts_match(&mounts));
+        assert!(!sess.mounts_match(&[]));
+
+        let mut host = EchoHost { calls: 0 };
+        let cancel = SandboxCancel::new();
+
+        // Exec 1: import os + bind variable + parent-serviced OsCall.
+        let r1 = sess
+            .exec(
+                &SandboxConfig::new(
+                    "import os\nfrom pathlib import Path\nbase = 40\nPath('/input/hello.txt').read_text()\n",
+                ),
+                &mut host,
+                &cancel,
+            )
+            .expect("exec 1");
+        assert_eq!(r1.value, json!("warm-ok"));
+        let pid1 = r1.stats.worker_pid.expect("pid1");
+        assert!(sess.is_alive());
+
+        // Exec 2: reuse `base` and `os` without re-importing, plus host call.
+        let r2 = sess
+            .exec(
+                &SandboxConfig::new("echo_add(base, 2)['sum'] if os.path.exists('/input/hello.txt') else 0"),
+                &mut host,
+                &cancel,
+            )
+            .expect("exec 2");
+        assert_eq!(r2.value, json!(42));
+        assert_eq!(r2.stats.worker_pid, Some(pid1));
+        assert!(sess.is_alive());
+
+        // Exec 3: recoverable ScriptError keeps session alive & preserves state.
+        let err3 = sess
+            .exec(&SandboxConfig::new("raise ValueError('recoverable')"), &mut host, &cancel)
+            .expect_err("exec 3 should raise ValueError");
+        assert!(matches!(err3, SandboxError::ScriptError { .. }));
+        assert!(sess.is_alive(), "ScriptError must keep warm session alive");
+
+        // Exec 4: state still intact after ScriptError.
+        let r4 = sess
+            .exec(&SandboxConfig::new("base + 1"), &mut host, &cancel)
+            .expect("exec 4");
+        assert_eq!(r4.value, json!(41));
+        assert_eq!(r4.stats.worker_pid, Some(pid1));
+
+        // Exec 5: per-turn timeout terminates session and marks it dead.
+        let mut timeout_cfg = SandboxConfig::new("while True:\n    pass\n");
+        timeout_cfg.limits.max_turn_duration_ms = 80;
+        timeout_cfg.limits.max_feed_duration_ms = 10_000;
+        timeout_cfg.limits.wall_timeout_ms = 10_000;
+        timeout_cfg.limits.idle_timeout_ms = 10_000;
+        let err5 = sess
+            .exec(&timeout_cfg, &mut host, &cancel)
+            .expect_err("exec 5 should trigger turn timeout");
+        assert!(
+            matches!(
+                err5,
+                SandboxError::Timeout {
+                    kind: TimeoutKind::Turn,
+                    ..
+                }
+            ),
+            "expected TimeoutKind::Turn, got: {err5:?}"
+        );
+        assert!(!sess.is_alive(), "Timeout must terminate warm session");
+    }
+
+    #[test]
     fn core_subprocess_idle_timeout_kills_hung_worker() {
         let _env = TestEnv::new("sbx_core_idle_timeout");
         // Complete one host call so subprocess startup is finished before measuring idle spin.
@@ -1616,6 +2499,7 @@ except BaseException:
         cfg.limits.idle_timeout_ms = 400;
         cfg.limits.wall_timeout_ms = 10_000;
         cfg.limits.max_feed_duration_ms = 10_000;
+        cfg.limits.max_turn_duration_ms = 10_000;
 
         let progress = Arc::new(SandboxProgress::new());
         cfg.progress = Some(Arc::clone(&progress));
