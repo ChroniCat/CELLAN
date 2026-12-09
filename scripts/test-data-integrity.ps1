@@ -307,7 +307,8 @@ try {
         "biff8_shared_drive_delta_sync_and_failover_after_single_and_double_host_save",
         "biff8_shared_drive_parked_tab_host_save_and_parked_peer_failover",
         "biff8_shared_drive_failover_after_prejoin_row_ops_over_delta_and_full_snapshot_and_undo",
-        "biff8_shared_drive_failover_save_then_unsaved_row_op_and_watermark_race")
+        "biff8_shared_drive_failover_save_then_unsaved_row_op_and_watermark_race",
+        "biff8_bottom_pinned_cf_formula_multisave_and_rich_structural_host_receipt_coverage")
     # Preserve individual assertions, even if an unrelated test was added in
     # the same commit. Check the tests actually executed, not the filter count.
     if ($env:CELLAN_ARCH_DIFF_BASE) {

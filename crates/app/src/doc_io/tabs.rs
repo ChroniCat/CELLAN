@@ -1504,6 +1504,18 @@ pub(crate) fn force_close_tab<H: DocIoHost>(host: &mut H, mut idx: usize) {
             .retain(|&(doc, _), _| doc != closing_uid);
         c.doc
             .collab
+            .synced_structural_meta
+            .retain(|&(doc, _), _| doc != closing_uid);
+        if c.doc
+            .collab
+            .synced_names
+            .as_ref()
+            .is_some_and(|(doc, _, _)| *doc == closing_uid)
+        {
+            c.doc.collab.synced_names = None;
+        }
+        c.doc
+            .collab
             .rejoin_pivot_outbox
             .retain(|e| e.doc_uid != closing_uid);
         a.xlink_stamps.retain(|&(doc, _), _| doc != closing_uid);

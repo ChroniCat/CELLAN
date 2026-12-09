@@ -455,7 +455,7 @@ pub(super) fn same_sheet_metadata(before: &Sheet, after: &Sheet) -> bool {
         && before.protected_ranges == after.protected_ranges
         && before.page == after.page
         && before.tables == after.tables
-        && before.dv == after.dv
+        && same_biff8_dv(&before.dv, &after.dv)
         && before.rows.default_size() == after.rows.default_size()
         && before.cols.default_size() == after.cols.default_size()
         && before
@@ -472,7 +472,6 @@ pub(super) fn same_sheet_metadata(before: &Sheet, after: &Sheet) -> bool {
         && effective_hidden_rows(before).intervals() == effective_hidden_rows(after).intervals()
         && before.charts.as_slice() == after.charts.as_slice()
         && before.pictures == after.pictures
-        && before.cf.dxfs == after.cf.dxfs
         && same_biff8_cf_sheet(&before.cf, &after.cf)
         && before.scenarios == after.scenarios
         && before.scenario_settings == after.scenario_settings
@@ -606,8 +605,8 @@ fn nodes_biff8_structural_equiv(expected_mem: &crate::formula::Node, actual_biff
                         && em.sheet2 == ab.sheet2
                         && em.row_abs == ab.row_abs
                         && em.col_abs == ab.col_abs
-                        && (em.row == ab.row || (ab.row == 65_535 && em.row >= 65_535))
-                        && (em.col == ab.col || (ab.col == 255 && em.col >= 255))
+                        && em.row.min(65_535) == ab.row.min(65_535)
+                        && em.col.min(255) == ab.col.min(255)
                 };
             ref_pinned_eq(a1, a2) && ref_pinned_eq(b1, b2)
         }
@@ -615,21 +614,30 @@ fn nodes_biff8_structural_equiv(expected_mem: &crate::formula::Node, actual_biff
     }
 }
 
-/// Directional BIFF8 structural formula equivalence: exact match except that a bottom-pinned
-/// BIFF8 range endpoint (`row == 65535` / `col == 255`) in `actual_biff8` matches `>= 65535`
-/// / `>= 255` in `expected_mem` (where `structural.rs` shifted `65535 -> 65535+n` using OOXML
-/// `MAX_ROWS`, while Excel/BIFF8 pins `65535`).
-fn formulas_biff8_structural_equiv(expected_mem: &str, actual_biff8: &str) -> bool {
-    if expected_mem == actual_biff8 {
+/// Symmetric BIFF8 structural formula equivalence: exact match except that bottom/right-pinned
+/// BIFF8 range endpoints (`row >= 65535` / `col >= 255`) are compared clamped to `(65535, 255)`.
+/// This handles both Save #1 roundtrip (`65536` vs `65535`) and Save #2+ / failover where
+/// in-memory `structural.rs` shifted `65535 -> 65535+n` while on-disk BIFF8 clamped at `65535`.
+fn formulas_biff8_structural_equiv(a: &str, b: &str) -> bool {
+    if a == b {
         return true;
     }
-    let ta = expected_mem.trim().trim_start_matches('=');
-    let tb = actual_biff8.trim().trim_start_matches('=');
+    let ta = a.trim().trim_start_matches('=');
+    let tb = b.trim().trim_start_matches('=');
     match (crate::formula::parse(ta), crate::formula::parse(tb)) {
         (Ok(na), Ok(nb)) => nodes_biff8_structural_equiv(
             &normalize_node_for_biff8_equiv(&na),
             &normalize_node_for_biff8_equiv(&nb),
         ),
+        _ => false,
+    }
+}
+
+#[inline]
+fn opt_formulas_biff8_structural_equiv(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(fa), Some(fb)) => fa == fb || formulas_biff8_structural_equiv(fa, fb),
+        (None, None) => true,
         _ => false,
     }
 }
@@ -796,6 +804,40 @@ fn same_biff8_cf_sheet(a: &crate::cf::CfSheet, b: &crate::cf::CfSheet) -> bool {
     cf_sheet_drift_detail(a, b).is_none()
 }
 
+fn same_biff8_dv(a: &[crate::dv::DataValidation], b: &[crate::dv::DataValidation]) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.len() != b.len() {
+        return false;
+    }
+    const BIFF8_MAX_ROW: u32 = u16::MAX as u32;
+    const BIFF8_MAX_COL: u32 = u8::MAX as u32;
+    a.iter().zip(b).all(|(da, db)| {
+        da.kind == db.kind
+            && da.op == db.op
+            && da.allow_blank == db.allow_blank
+            && da.show_dropdown == db.show_dropdown
+            && da.multi_select == db.multi_select
+            && da.error_style == db.error_style
+            && da.show_error == db.show_error
+            && da.show_prompt == db.show_prompt
+            && da.error_title == db.error_title
+            && da.error_msg == db.error_msg
+            && da.prompt_title == db.prompt_title
+            && da.prompt_msg == db.prompt_msg
+            && (da.f1 == db.f1 || formulas_biff8_structural_equiv(&da.f1, &db.f1))
+            && (da.f2 == db.f2 || formulas_biff8_structural_equiv(&da.f2, &db.f2))
+            && da.ranges.len() == db.ranges.len()
+            && da.ranges.iter().zip(&db.ranges).all(|(&(ar1, ac1, ar2, ac2), &(br1, bc1, br2, bc2))| {
+                ar1 == br1
+                    && ac1 == bc1
+                    && ar2.min(BIFF8_MAX_ROW) == br2.min(BIFF8_MAX_ROW)
+                    && ac2.min(BIFF8_MAX_COL) == bc2.min(BIFF8_MAX_COL)
+            })
+    })
+}
+
 fn same_biff8_unchanged_metadata(
     base_wb: &Workbook,
     wb: &Workbook,
@@ -830,12 +872,11 @@ fn same_biff8_unchanged_metadata(
         && before.protected_ranges == after.protected_ranges
         && before.page == after.page
         && before.tables == after.tables
-        && before.dv == after.dv
+        && same_biff8_dv(&before.dv, &after.dv)
         && before.rows.default_size() == after.rows.default_size()
         && before.cols.default_size() == after.cols.default_size()
         && before.charts.as_slice() == after.charts.as_slice()
         && before.pictures == after.pictures
-        && before.cf.dxfs == after.cf.dxfs
         && same_biff8_cf_sheet(&before.cf, &after.cf)
         && before.scenarios == after.scenarios
         && before.scenario_settings == after.scenario_settings
@@ -1080,7 +1121,7 @@ fn diff_sheet_incremental(
             Some(old) => {
                 let fa = c.formula();
                 let fb = old.formula();
-                if fa != fb {
+                if !opt_formulas_biff8_structural_equiv(fa, fb) {
                     if let Some(formula) = fa {
                         diff.has_formula_edits = true;
                         diff.has_value_or_formula_edits = true;
@@ -1412,7 +1453,7 @@ fn same_biff8_sheet_metadata(
         && before.protected_ranges == after.protected_ranges
         && before.page == after.page
         && before.tables == after.tables
-        && before.dv == after.dv
+        && same_biff8_dv(&before.dv, &after.dv)
         && before.rows.default_size() == after.rows.default_size()
         && before.cols.default_size() == after.cols.default_size()
         && same_biff8_row_heights(before, after, default_row_px)
@@ -1425,7 +1466,6 @@ fn same_biff8_sheet_metadata(
         && effective_hidden_rows(before).intervals() == effective_hidden_rows(after).intervals()
         && before.charts.as_slice() == after.charts.as_slice()
         && before.pictures == after.pictures
-        && before.cf.dxfs == after.cf.dxfs
         && same_biff8_cf_sheet(&before.cf, &after.cf)
         && before.scenarios == after.scenarios
         && before.scenario_settings == after.scenario_settings
@@ -1452,7 +1492,10 @@ fn changes(
     for (pos, c) in after.iter_views() {
         match before.get_view(pos.row, pos.col) {
             Some(old) => {
-                ensure!(c.formula() == old.formula(), "原包写回不改写公式");
+                ensure!(
+                    opt_formulas_biff8_structural_equiv(c.formula(), old.formula()),
+                    "原包写回不改写公式"
+                );
                 if c.formula().is_none() {
                     let cv = c.value();
                     let ov = old.value();
@@ -1587,7 +1630,10 @@ fn structural_changes(
         }
         match expected.get_view(pos.row, pos.col) {
             Some(old) => {
-                ensure!(c.formula() == old.formula(), "原包结构写回不改写已有行的公式");
+                ensure!(
+                    opt_formulas_biff8_structural_equiv(c.formula(), old.formula()),
+                    "原包结构写回不改写已有行的公式"
+                );
                 if c.formula().is_none() {
                     let cv = c.value();
                     let ov = old.value();
@@ -1622,13 +1668,107 @@ fn structural_changes(
     Ok(result)
 }
 
+fn lift_expected_biff8_bottom_pinned(expected: &mut Workbook, ops: &[BiffRowOp]) {
+    let mut del_counts = vec![0u32; expected.sheets.len()];
+    for &op in ops {
+        if let BiffRowOp::DeleteRows { sheet_idx, count, .. } = op
+            && sheet_idx < del_counts.len()
+            && count > 0
+        {
+            del_counts[sheet_idx] = del_counts[sheet_idx].saturating_add(count);
+        }
+    }
+    const BIFF8_MAX_ROW: u32 = u16::MAX as u32;
+    let sheet_names: Vec<String> = expected.sheets.iter().map(|s| s.name.clone()).collect();
+    for (target_si, &del_count) in del_counts.iter().enumerate() {
+        if del_count == 0 || del_count >= BIFF8_MAX_ROW + 1 {
+            continue;
+        }
+        let target_name = &sheet_names[target_si];
+        let lifted_row = BIFF8_MAX_ROW.saturating_add(del_count);
+        for (_, scope, text) in expected.names.iter_mut() {
+            if !text.contains("65536") {
+                continue;
+            }
+            let own = scope
+                .and_then(|i| sheet_names.get(i).map(String::as_str))
+                .unwrap_or("");
+            let nt = crate::refs::lift_biff8_bottom_ranges(text, own, target_name, del_count);
+            if nt != *text {
+                *text = nt;
+            }
+        }
+        for (si, sh) in expected.sheets.iter_mut().enumerate() {
+            let own_name = sheet_names[si].as_str();
+            let foreign = (!own_name.eq_ignore_ascii_case(target_name)).then_some(target_name.as_str());
+            let _ = sh.cells_mut().rewrite_formulas_parallel(foreign, |old| {
+                if !old.contains("65536") {
+                    return None;
+                }
+                let nt = crate::refs::lift_biff8_bottom_ranges(old, own_name, target_name, del_count);
+                (nt != old).then(|| nt.into())
+            });
+            for block in &mut sh.cf.blocks {
+                if si == target_si {
+                    for (_, _, r2, _) in &mut block.ranges {
+                        if *r2 == BIFF8_MAX_ROW {
+                            *r2 = lifted_row;
+                        }
+                    }
+                }
+                for rule in &mut block.rules {
+                    rule.kind.rewrite_formulas(|f| {
+                        if f.contains("65536") {
+                            crate::refs::lift_biff8_bottom_ranges(f, own_name, target_name, del_count)
+                        } else {
+                            f.to_owned()
+                        }
+                    });
+                }
+            }
+            for dv in &mut sh.dv {
+                if si == target_si {
+                    for (_, _, r2, _) in &mut dv.ranges {
+                        if *r2 == BIFF8_MAX_ROW {
+                            *r2 = lifted_row;
+                        }
+                    }
+                }
+                if dv.f1.contains("65536") {
+                    dv.f1 = crate::refs::lift_biff8_bottom_ranges(&dv.f1, own_name, target_name, del_count);
+                }
+                if dv.f2.contains("65536") {
+                    dv.f2 = crate::refs::lift_biff8_bottom_ranges(&dv.f2, own_name, target_name, del_count);
+                }
+            }
+            if si == target_si {
+                if let Some(f) = sh.filter.as_mut()
+                    && f.range.0 == 0
+                    && f.range.2 == BIFF8_MAX_ROW
+                {
+                    f.range.2 = lifted_row;
+                }
+                for m in &mut sh.merges {
+                    if m.0 == 0 && m.2 == BIFF8_MAX_ROW {
+                        m.2 = lifted_row;
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn replay_row_ops(
     base: &Workbook,
     ops: &[BiffRowOp],
+    pin_bottom_on_delete: bool,
 ) -> Result<(Workbook, Vec<HashSet<u32>>, Vec<HashMap<Pos, u16>>)> {
     let mut expected = base.clone();
     expected.biff8_source = None;
     expected.biff8_row_ops.clear();
+    if pin_bottom_on_delete {
+        lift_expected_biff8_bottom_pinned(&mut expected, ops);
+    }
     let mut inserted_rows: Vec<HashSet<u32>> = vec![HashSet::new(); expected.sheets.len()];
     let mut style_origins: Vec<HashMap<Pos, u16>> = vec![HashMap::new(); expected.sheets.len()];
     for (idx, &op) in ops.iter().enumerate() {
@@ -1914,7 +2054,7 @@ fn verify_structural_roundtrip_metadata(wb: &Workbook, roundtrip: &Workbook) -> 
         if a.name != b.name {
             drifted.push("name");
         }
-        if a.dv != b.dv {
+        if !same_biff8_dv(&a.dv, &b.dv) {
             drifted.push("dv");
         }
         if a.hyperlinks != b.hyperlinks {
@@ -2075,10 +2215,7 @@ fn verify_incremental_roundtrip(
                     pos.row + 1,
                     pos.col + 1
                 );
-            } else if verify_structural_meta
-                && c_wb.formula().is_some()
-                && c_rt.formula().is_some()
-            {
+            } else if c_wb.formula().is_some() && c_rt.formula().is_some() {
                 let (fa, fb) = (c_wb.formula().unwrap(), c_rt.formula().unwrap());
                 ensure!(
                     formulas_biff8_structural_equiv(fa, fb),
@@ -2412,7 +2549,7 @@ fn stage_structural_row_ops(
                 && wb.calc_iterate == expected_base.calc_iterate
                 && wb.calc_max_iterations == expected_base.calc_max_iterations
                 && wb.calc_max_change == expected_base.calc_max_change
-                && wb.names == expected_base.names
+                && same_biff8_defined_names(&wb.names, &expected_base.names)
                 && wb.has_vba == expected_base.has_vba
                 && wb.protection.is_none()
                 && !wb.protection_dirty
@@ -2452,91 +2589,10 @@ fn stage_structural_row_ops(
         },
     }
 
-    let build_plan = |candidate_base: &Workbook, candidate_diag: &LoadDiag| -> Result<StructuralPlan> {
-        let (mut expected_base, inserted_rows, style_origins) =
-            replay_row_ops(candidate_base, &wb.biff8_row_ops)?;
-        check_wb_struct_invariants(&expected_base, candidate_diag)?;
-        let restored = reconcile_restored_links(candidate_base, &mut expected_base, wb);
-
-        // Try pure M3 single-pass first.
-        let mut pure_edits = Vec::with_capacity(wb.sheets.len());
-        let mut pure_ok = true;
-        for (si, (s_exp, s_act)) in expected_base.sheets.iter().zip(&wb.sheets).enumerate() {
-            let def_row_px = layout
-                .sheet_by_name
-                .get(&s_act.name)
-                .and_then(|&idx| worksheet_default_row_px(data, layout.substreams[idx].range.start));
-            match structural_changes(s_exp, s_act, def_row_px, &inserted_rows[si]) {
-                Ok(m) => pure_edits.push(m),
-                Err(_) => {
-                    pure_ok = false;
-                    break;
-                }
-            }
-        }
-        if pure_ok {
-            return Ok(StructuralPlan::PureM3 {
-                sheet_edits: pure_edits,
-                style_origins,
-                restored,
-            });
-        }
-
-        // Compose Stage A (biff8_structural row ops + table-synthesized inserted-row cells)
-        // with Stage B (Phase 2 incremental patcher for styles, existing/new formulas, layout, merges, notes).
-        let mut phase2_diffs = Vec::with_capacity(wb.sheets.len());
-        let mut stage_a_edits: Vec<HashMap<Pos, StructuralCellEdit>> =
-            Vec::with_capacity(wb.sheets.len());
-        for (si, (s_exp, s_act)) in expected_base.sheets.iter().zip(&wb.sheets).enumerate() {
-            let def_row_px = layout
-                .sheet_by_name
-                .get(&s_act.name)
-                .and_then(|&idx| worksheet_default_row_px(data, layout.substreams[idx].range.start));
-            let diff = diff_sheet_incremental(&expected_base, wb, s_exp, s_act, def_row_px)?;
-            let mut synth = HashMap::new();
-            for (pos, c) in s_exp.iter_views() {
-                if inserted_rows[si].contains(&pos.row) {
-                    if let Some(formula) = c.formula() {
-                        synth.insert(
-                            (pos.row, pos.col),
-                            StructuralCellEdit::Formula {
-                                formula: formula.to_owned(),
-                                cached: c.value().into_owned(),
-                            },
-                        );
-                    } else if !matches!(c.value().as_ref(), Value::Empty) {
-                        synth.insert(
-                            (pos.row, pos.col),
-                            StructuralCellEdit::Constant(c.value().into_owned()),
-                        );
-                    }
-                }
-            }
-            stage_a_edits.push(synth);
-            phase2_diffs.push(diff);
-        }
-        Ok(StructuralPlan::ComposedPhase2 {
-            expected_base: Box::new(expected_base),
-            stage_a_edits,
-            style_origins,
-            restored,
-            phase2_diffs,
-        })
-    };
-
-    let (plan, used_fast_loader) = match build_plan(base, diag) {
-        Ok(p) => (p, used_fast_loader),
-        Err(primary_err) if used_fast_loader => {
-            if let Ok((fb_base, fb_diag)) = super::load_rust(staged, None)
-                && let Ok(p) = build_plan(&fb_base, &fb_diag)
-            {
-                (p, false)
-            } else {
-                return Err(primary_err);
-            }
-        }
-        Err(err) => return Err(err),
-    };
+    let has_delete_ops = wb
+        .biff8_row_ops
+        .iter()
+        .any(|op| matches!(op, BiffRowOp::DeleteRows { count, .. } if *count > 0));
 
     let sheet_names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
     let mut base_has_formulas = false;
@@ -2555,158 +2611,278 @@ fn stage_structural_row_ops(
         }
     }
 
-    match plan {
-        StructuralPlan::PureM3 {
-            sheet_edits,
-            style_origins,
-            restored,
-        } => {
-            let has_formulas = base_has_formulas
-                || sheet_edits.iter().any(|m| {
-                    m.values()
-                        .any(|e| matches!(e, StructuralCellEdit::Formula { .. }))
-                });
-            if has_formulas {
-                ensure!(auto_calc, "手动计算工作簿不能保证缓存更新");
-                ensure!(layout.recalc_field.is_some(), "缺少可验证的自动重算记录");
-            }
-            match crate::biff8_structural::apply_row_ops_to_stream_with_style_origins(
-                data,
-                &wb.biff8_row_ops,
-                &sheet_names,
-                &sheet_edits,
-                &style_origins,
-                has_formulas,
-            ) {
-                Ok(stream) => {
-                    let expected = patch_restored_links(stream, restored)?;
-                    replace_workbook_stream(staged, part, &expected)?;
-                    let empty_diffs = vec![SheetIncrementalDiff::default(); wb.sheets.len()];
-                    let empty_proj = vec![HashMap::new(); wb.sheets.len()];
-                    return verify_incremental_roundtrip(
-                        staged,
-                        &expected,
-                        wb,
-                        &empty_diffs,
-                        &empty_proj,
-                        used_fast_loader,
-                        in_memory_limit,
-                        true,
-                    );
+    let execute_with_pin = |pin_bottom_on_delete: bool| -> std::result::Result<[u8; 32], (anyhow::Error, bool)> {
+        let build_plan = |candidate_base: &Workbook, candidate_diag: &LoadDiag| -> Result<StructuralPlan> {
+            let (mut expected_base, inserted_rows, style_origins) =
+                replay_row_ops(candidate_base, &wb.biff8_row_ops, pin_bottom_on_delete)?;
+            check_wb_struct_invariants(&expected_base, candidate_diag)?;
+            let restored = reconcile_restored_links(candidate_base, &mut expected_base, wb);
+
+            // Try pure M3 single-pass first.
+            let mut pure_edits = Vec::with_capacity(wb.sheets.len());
+            let mut pure_ok = true;
+            for (si, (s_exp, s_act)) in expected_base.sheets.iter().zip(&wb.sheets).enumerate() {
+                let def_row_px = layout
+                    .sheet_by_name
+                    .get(&s_act.name)
+                    .and_then(|&idx| worksheet_default_row_px(data, layout.substreams[idx].range.start));
+                match structural_changes(s_exp, s_act, def_row_px, &inserted_rows[si]) {
+                    Ok(m) => pure_edits.push(m),
+                    Err(_) => {
+                        pure_ok = false;
+                        break;
+                    }
                 }
-                Err(m3_err) => {
-                    // If M3 failed only because an inserted-row formula needed a new EXTERNSHEET
-                    // or _xlfn.* stub, fall back to Stage A (empty user edits) + Stage B Phase 2!
-                    let (mut expected_base, inserted_rows, _) =
-                        replay_row_ops(base, &wb.biff8_row_ops)?;
-                    let restored2 = reconcile_restored_links(base, &mut expected_base, wb);
-                    let mut stage_a_edits = Vec::with_capacity(wb.sheets.len());
-                    let mut phase2_diffs = Vec::with_capacity(wb.sheets.len());
-                    for (si, (s_exp, s_act)) in
-                        expected_base.sheets.iter().zip(&wb.sheets).enumerate()
-                    {
-                        let def_row_px = layout.sheet_by_name.get(&s_act.name).and_then(|&idx| {
-                            worksheet_default_row_px(data, layout.substreams[idx].range.start)
-                        });
-                        let Ok(diff) =
-                            diff_sheet_incremental(&expected_base, wb, s_exp, s_act, def_row_px)
-                        else {
-                            return Err(m3_err);
-                        };
-                        let mut synth = HashMap::new();
-                        for (pos, c) in s_exp.iter_views() {
-                            if inserted_rows[si].contains(&pos.row) {
-                                if let Some(formula) = c.formula() {
-                                    synth.insert(
-                                        (pos.row, pos.col),
-                                        StructuralCellEdit::Formula {
-                                            formula: formula.to_owned(),
-                                            cached: c.value().into_owned(),
-                                        },
-                                    );
-                                } else if !matches!(c.value().as_ref(), Value::Empty) {
-                                    synth.insert(
-                                        (pos.row, pos.col),
-                                        StructuralCellEdit::Constant(c.value().into_owned()),
-                                    );
-                                }
-                            }
+            }
+            if pure_ok {
+                return Ok(StructuralPlan::PureM3 {
+                    sheet_edits: pure_edits,
+                    style_origins,
+                    restored,
+                });
+            }
+
+            // Compose Stage A (biff8_structural row ops + table-synthesized inserted-row cells)
+            // with Stage B (Phase 2 incremental patcher for styles, existing/new formulas, layout, merges, notes).
+            let mut phase2_diffs = Vec::with_capacity(wb.sheets.len());
+            let mut stage_a_edits: Vec<HashMap<Pos, StructuralCellEdit>> =
+                Vec::with_capacity(wb.sheets.len());
+            for (si, (s_exp, s_act)) in expected_base.sheets.iter().zip(&wb.sheets).enumerate() {
+                let def_row_px = layout
+                    .sheet_by_name
+                    .get(&s_act.name)
+                    .and_then(|&idx| worksheet_default_row_px(data, layout.substreams[idx].range.start));
+                let diff = diff_sheet_incremental(&expected_base, wb, s_exp, s_act, def_row_px)?;
+                let mut synth = HashMap::new();
+                for (pos, c) in s_exp.iter_views() {
+                    if inserted_rows[si].contains(&pos.row) {
+                        if let Some(formula) = c.formula() {
+                            synth.insert(
+                                (pos.row, pos.col),
+                                StructuralCellEdit::Formula {
+                                    formula: formula.to_owned(),
+                                    cached: c.value().into_owned(),
+                                },
+                            );
+                        } else if !matches!(c.value().as_ref(), Value::Empty) {
+                            synth.insert(
+                                (pos.row, pos.col),
+                                StructuralCellEdit::Constant(c.value().into_owned()),
+                            );
                         }
-                        stage_a_edits.push(synth);
-                        phase2_diffs.push(diff);
                     }
-                    if !phase2_diffs.iter().any(|d| d.has_formula_edits) {
-                        return Err(m3_err);
-                    }
-                    let post_struct =
-                        crate::biff8_structural::apply_row_ops_to_stream_with_style_origins(
-                            data,
-                            &wb.biff8_row_ops,
-                            &sheet_names,
-                            &stage_a_edits,
-                            &style_origins,
-                            has_formulas,
-                        )?;
-                    let post_struct = patch_restored_links(post_struct, restored2)?;
-                    let post_layout = WorkbookLayout::parse(&post_struct)?;
-                    return apply_phase2_incremental(
-                        staged,
-                        part,
-                        &post_struct,
-                        &post_layout,
-                        &expected_base,
-                        wb,
-                        &phase2_diffs,
-                        used_fast_loader,
-                        in_memory_limit,
-                        true,
-                        has_formulas,
-                    );
+                }
+                stage_a_edits.push(synth);
+                phase2_diffs.push(diff);
+            }
+            Ok(StructuralPlan::ComposedPhase2 {
+                expected_base: Box::new(expected_base),
+                stage_a_edits,
+                style_origins,
+                restored,
+                phase2_diffs,
+            })
+        };
+
+        let (plan, used_fast_loader) = match build_plan(base, diag) {
+            Ok(p) => (p, used_fast_loader),
+            Err(primary_err) if used_fast_loader => {
+                if let Ok((fb_base, fb_diag)) = super::load_rust(staged, None)
+                    && let Ok(p) = build_plan(&fb_base, &fb_diag)
+                {
+                    (p, false)
+                } else {
+                    return Err((primary_err, false));
                 }
             }
-        }
-        StructuralPlan::ComposedPhase2 {
-            expected_base,
-            stage_a_edits,
-            style_origins,
-            restored,
-            phase2_diffs,
-        } => {
-            let has_formulas = base_has_formulas
-                || phase2_diffs.iter().any(|d| d.has_formula_edits)
-                || stage_a_edits.iter().any(|m| {
-                    m.values()
-                        .any(|e| matches!(e, StructuralCellEdit::Formula { .. }))
-                });
-            if has_formulas {
-                ensure!(auto_calc, "手动计算工作簿不能保证缓存更新");
-                ensure!(layout.recalc_field.is_some(), "缺少可验证的自动重算记录");
-            }
-            let post_struct =
-                crate::biff8_structural::apply_row_ops_to_stream_with_style_origins(
+            Err(err) => return Err((err, false)),
+        };
+
+        match plan {
+            StructuralPlan::PureM3 {
+                sheet_edits,
+                style_origins,
+                restored,
+            } => {
+                let has_formulas = base_has_formulas
+                    || sheet_edits.iter().any(|m| {
+                        m.values()
+                            .any(|e| matches!(e, StructuralCellEdit::Formula { .. }))
+                    });
+                if has_formulas {
+                    if !auto_calc {
+                        return Err((anyhow::anyhow!("手动计算工作簿不能保证缓存更新"), false));
+                    }
+                    if layout.recalc_field.is_none() {
+                        return Err((anyhow::anyhow!("缺少可验证的自动重算记录"), false));
+                    }
+                }
+                match crate::biff8_structural::apply_row_ops_to_stream_with_style_origins(
                     data,
                     &wb.biff8_row_ops,
                     &sheet_names,
-                    &stage_a_edits,
+                    &sheet_edits,
                     &style_origins,
                     has_formulas,
-                )?;
-            let post_struct = patch_restored_links(post_struct, restored)?;
-            let post_layout = WorkbookLayout::parse(&post_struct)?;
-            apply_phase2_incremental(
-                staged,
-                part,
-                &post_struct,
-                &post_layout,
-                &expected_base,
-                wb,
-                &phase2_diffs,
-                used_fast_loader,
-                in_memory_limit,
-                true,
-                has_formulas,
-            )
+                    pin_bottom_on_delete,
+                ) {
+                    Ok(stream) => {
+                        let expected = patch_restored_links(stream, restored)
+                            .map_err(|e| (e, false))?;
+                        replace_workbook_stream(staged, part, &expected)
+                            .map_err(|e| (e, true))?;
+                        let empty_diffs = vec![SheetIncrementalDiff::default(); wb.sheets.len()];
+                        let empty_proj = vec![HashMap::new(); wb.sheets.len()];
+                        verify_incremental_roundtrip(
+                            staged,
+                            &expected,
+                            wb,
+                            &empty_diffs,
+                            &empty_proj,
+                            used_fast_loader,
+                            in_memory_limit,
+                            true,
+                        )
+                        .map_err(|e| (e, true))
+                    }
+                    Err(m3_err) => {
+                        // If M3 failed only because an inserted-row formula needed a new EXTERNSHEET
+                        // or _xlfn.* stub, fall back to Stage A (empty user edits) + Stage B Phase 2!
+                        let (mut expected_base, inserted_rows, _) =
+                            replay_row_ops(base, &wb.biff8_row_ops, pin_bottom_on_delete)
+                                .map_err(|e| (e, false))?;
+                        let restored2 = reconcile_restored_links(base, &mut expected_base, wb);
+                        let mut stage_a_edits = Vec::with_capacity(wb.sheets.len());
+                        let mut phase2_diffs = Vec::with_capacity(wb.sheets.len());
+                        for (si, (s_exp, s_act)) in
+                            expected_base.sheets.iter().zip(&wb.sheets).enumerate()
+                        {
+                            let def_row_px = layout.sheet_by_name.get(&s_act.name).and_then(|&idx| {
+                                worksheet_default_row_px(data, layout.substreams[idx].range.start)
+                            });
+                            let Ok(diff) =
+                                diff_sheet_incremental(&expected_base, wb, s_exp, s_act, def_row_px)
+                            else {
+                                return Err((m3_err, false));
+                            };
+                            let mut synth = HashMap::new();
+                            for (pos, c) in s_exp.iter_views() {
+                                if inserted_rows[si].contains(&pos.row) {
+                                    if let Some(formula) = c.formula() {
+                                        synth.insert(
+                                            (pos.row, pos.col),
+                                            StructuralCellEdit::Formula {
+                                                formula: formula.to_owned(),
+                                                cached: c.value().into_owned(),
+                                            },
+                                        );
+                                    } else if !matches!(c.value().as_ref(), Value::Empty) {
+                                        synth.insert(
+                                            (pos.row, pos.col),
+                                            StructuralCellEdit::Constant(c.value().into_owned()),
+                                        );
+                                    }
+                                }
+                            }
+                            stage_a_edits.push(synth);
+                            phase2_diffs.push(diff);
+                        }
+                        if !phase2_diffs.iter().any(|d| d.has_formula_edits) {
+                            return Err((m3_err, false));
+                        }
+                        let post_struct =
+                            crate::biff8_structural::apply_row_ops_to_stream_with_style_origins(
+                                data,
+                                &wb.biff8_row_ops,
+                                &sheet_names,
+                                &stage_a_edits,
+                                &style_origins,
+                                has_formulas,
+                                pin_bottom_on_delete,
+                            )
+                            .map_err(|e| (e, false))?;
+                        let post_struct = patch_restored_links(post_struct, restored2)
+                            .map_err(|e| (e, false))?;
+                        let post_layout = WorkbookLayout::parse(&post_struct)
+                            .map_err(|e| (e, false))?;
+                        apply_phase2_incremental(
+                            staged,
+                            part,
+                            &post_struct,
+                            &post_layout,
+                            &expected_base,
+                            wb,
+                            &phase2_diffs,
+                            used_fast_loader,
+                            in_memory_limit,
+                            true,
+                            has_formulas,
+                        )
+                        .map_err(|e| (e, true))
+                    }
+                }
+            }
+            StructuralPlan::ComposedPhase2 {
+                expected_base,
+                stage_a_edits,
+                style_origins,
+                restored,
+                phase2_diffs,
+            } => {
+                let has_formulas = base_has_formulas
+                    || phase2_diffs.iter().any(|d| d.has_formula_edits)
+                    || stage_a_edits.iter().any(|m| {
+                        m.values()
+                            .any(|e| matches!(e, StructuralCellEdit::Formula { .. }))
+                    });
+                if has_formulas {
+                    if !auto_calc {
+                        return Err((anyhow::anyhow!("手动计算工作簿不能保证缓存更新"), false));
+                    }
+                    if layout.recalc_field.is_none() {
+                        return Err((anyhow::anyhow!("缺少可验证的自动重算记录"), false));
+                    }
+                }
+                let post_struct =
+                    crate::biff8_structural::apply_row_ops_to_stream_with_style_origins(
+                        data,
+                        &wb.biff8_row_ops,
+                        &sheet_names,
+                        &stage_a_edits,
+                        &style_origins,
+                        has_formulas,
+                        pin_bottom_on_delete,
+                    )
+                    .map_err(|e| (e, false))?;
+                let post_struct = patch_restored_links(post_struct, restored)
+                    .map_err(|e| (e, false))?;
+                let post_layout = WorkbookLayout::parse(&post_struct)
+                    .map_err(|e| (e, false))?;
+                apply_phase2_incremental(
+                    staged,
+                    part,
+                    &post_struct,
+                    &post_layout,
+                    &expected_base,
+                    wb,
+                    &phase2_diffs,
+                    used_fast_loader,
+                    in_memory_limit,
+                    true,
+                    has_formulas,
+                )
+                .map_err(|e| (e, true))
+            }
         }
+    };
+
+    match execute_with_pin(false) {
+        Ok(digest) => Ok(digest),
+        Err((err, false)) if has_delete_ops => match execute_with_pin(true) {
+            Ok(digest) => Ok(digest),
+            Err(_) => Err(err),
+        },
+        Err((err, _)) => Err(err),
     }
 }
 
@@ -2752,7 +2928,7 @@ pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<[u8; 
                 && wb.calc_iterate == base.calc_iterate
                 && wb.calc_max_iterations == base.calc_max_iterations
                 && wb.calc_max_change == base.calc_max_change
-                && wb.names == base.names
+                && same_biff8_defined_names(&wb.names, &base.names)
                 && wb.has_vba == base.has_vba
                 && wb.protection.is_none()
                 && !wb.protection_dirty
@@ -3441,11 +3617,34 @@ mod structural_metadata_parity_tests {
             dxf: 0,
         };
         assert!(cf_kind_biff8_structural_equiv(&k_mem, &k_biff));
+        // Symmetric order (reloaded D1 baseline as `before`, shifted in-memory as `after`)
+        // AND multi-save double-shifted (`65537` vs `65538`, `65536` vs `65537`) must also match!
+        assert!(cf_kind_biff8_structural_equiv(&k_biff, &k_mem));
+        let k_mem2 = CfKind::Expr {
+            formula: "AND(COUNTIF($A$1:$A$11,A1)+COUNTIF($A$20:$A$65538,A1)>1,NOT(ISBLANK(A1)))".into(),
+            dxf: 0,
+        };
+        assert!(cf_kind_biff8_structural_equiv(&k_mem, &k_mem2));
+        assert!(cf_kind_biff8_structural_equiv(&k_mem2, &k_mem));
+        assert!(formulas_biff8_structural_equiv(
+            "=VLOOKUP(A4,货柜跟踪表!A$1:F$65536,6,0)",
+            "=VLOOKUP(A4,货柜跟踪表!A$1:F$65537,6,0)"
+        ));
+        assert!(formulas_biff8_structural_equiv(
+            "=VLOOKUP(A4,货柜跟踪表!A$1:F$65537,6,0)",
+            "=VLOOKUP(A4,货柜跟踪表!A$1:F$65538,6,0)"
+        ));
+        // Row 65535 (0-based 65534) vs 65536 (0-based 65535) must STILL be rejected in both directions!
+        assert!(!formulas_biff8_structural_equiv(
+            "=VLOOKUP(A4,货柜跟踪表!A$1:F$65536,6,0)",
+            "=VLOOKUP(A4,货柜跟踪表!A$1:F$65535,6,0)"
+        ));
         let k_bad = CfKind::Expr {
             formula: "AND(COUNTIF($A$1:$A$12,A1)+COUNTIF($A$20:$A$65536,A1)>1,NOT(ISBLANK(A1)))".into(),
             dxf: 0,
         };
         assert!(!cf_kind_biff8_structural_equiv(&k_mem, &k_bad));
+        assert!(!cf_kind_biff8_structural_equiv(&k_bad, &k_mem));
     }
 
     #[test]

@@ -199,9 +199,16 @@ pub(crate) fn doc_host_receipt_covers_workbook(
             && wb.pivots_removed_parts.is_empty()
             && wb.pivot_calc_fields.is_empty()
             && wb.pivot_shifts.is_empty());
+    let names_covered = !wb.names_dirty
+        || collab
+            .synced_names
+            .as_ref()
+            .is_some_and(|(uid, names, hidden)| {
+                *uid == doc_uid && *names == wb.names && *hidden == wb.hidden_names
+            });
     !wb.dirty
         || (doc_only_shared_cell_edits(doc_uid, doc_gen, wb, collab)
-            && !wb.names_dirty
+            && names_covered
             && pivots_covered
             && wb.chart_edits.is_empty()
             && !wb.links.iter().any(|l| l.refreshed)
@@ -227,19 +234,40 @@ pub(crate) fn doc_host_receipt_covers_workbook(
                         .synced_cf
                         .get(&(doc_uid, sh.identity))
                         .is_some_and(|cf| *cf == sh.cf);
-                sh.page_dirty
-                    || sh.pictures_dirty
-                    || sh.col_styles_dirty
-                    || sh.row_styles_dirty
+                let struct_meta = collab.synced_structural_meta.get(&(doc_uid, sh.identity));
+                let row_styles_synced = !sh.row_styles_dirty
+                    || struct_meta.is_some_and(|m| m.covers_row_styles(sh));
+                let col_styles_synced = !sh.col_styles_dirty
+                    || struct_meta.is_some_and(|m| m.covers_col_styles(sh));
+                let freeze_synced = !sh.freeze_dirty
+                    || struct_meta.is_some_and(|m| m.covers_freeze(sh));
+                let page_synced = !sh.page_dirty
+                    || struct_meta.is_some_and(|m| m.covers_page(sh));
+                let ignored_errors_synced = !sh.ignored_errors_dirty
+                    || struct_meta.is_some_and(|m| m.covers_ignored_errors(sh));
+                let charts_synced = !sh.charts_dirty
+                    || struct_meta.is_some_and(|m| m.covers_charts(sh));
+                let sparklines_synced = !sh.sparklines_dirty
+                    || struct_meta.is_some_and(|m| m.covers_sparklines(sh));
+                let pictures_synced = !sh.pictures_dirty
+                    || struct_meta.is_some_and(|m| m.covers_pictures(sh));
+                let textboxes_synced = !sh.textboxes_dirty
+                    || struct_meta.is_some_and(|m| m.covers_textboxes(sh));
+                let foreign_anchors_synced = !sh.foreign_anchors_dirty
+                    || struct_meta.is_some_and(|m| m.covers_foreign_anchors(sh));
+                !page_synced
+                    || !pictures_synced
+                    || !col_styles_synced
+                    || !row_styles_synced
                     || !cf_synced
                     || !dv_synced
-                    || sh.freeze_dirty
+                    || !freeze_synced
                     || (sh.layout_dirty && !layout_synced)
                     || sh.scenarios_dirty
-                    || sh.ignored_errors_dirty
+                    || !ignored_errors_synced
                     || sh.outline_pr_dirty
                     || !tables_synced
-                    || sh.charts_dirty
+                    || !charts_synced
                     || sh.tab_color_dirty
                     || sh.protect_dirty
                     || ((sh.notes_dirty || sh.rich_dirty || sh.hyperlinks_dirty)
@@ -247,9 +275,9 @@ pub(crate) fn doc_host_receipt_covers_workbook(
                             .synced_record_metadata
                             .get(&(doc_uid, sh.identity))
                             .is_some_and(|m| m.covers(sh)))
-                    || sh.sparklines_dirty
-                    || sh.textboxes_dirty
-                    || sh.foreign_anchors_dirty
+                    || !sparklines_synced
+                    || !textboxes_synced
+                    || !foreign_anchors_synced
                     || sh.hidden_dirty
             }))
 }

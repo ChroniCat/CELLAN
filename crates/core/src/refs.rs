@@ -206,6 +206,10 @@ enum AxisMapper<'a> {
         n: u32,
         at: u32,
     },
+    LiftBiff8Bottom {
+        shift: &'a Shift,
+        extra: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -268,7 +272,7 @@ impl std::ops::Deref for AxisMapper<'_> {
     fn deref(&self) -> &Shift {
         match self {
             AxisMapper::Mapped(ms) => ms.shift,
-            AxisMapper::Permute { shift, .. } => shift,
+            AxisMapper::Permute { shift, .. } | AxisMapper::LiftBiff8Bottom { shift, .. } => shift,
         }
     }
 }
@@ -278,6 +282,7 @@ impl AxisMapper<'_> {
         match self {
             AxisMapper::Mapped(ms) => ms.map_reference(index),
             AxisMapper::Permute { from, n, at, .. } => Some(permute_index(index, *from, *n, *at)),
+            AxisMapper::LiftBiff8Bottom { .. } => Some(index),
         }
     }
 
@@ -299,6 +304,15 @@ impl AxisMapper<'_> {
                 let na = permute_index(a, *from, *n, *at);
                 let nb = permute_index(b, *from, *n, *at);
                 Some((na.min(nb), na.max(nb)))
+            }
+            AxisMapper::LiftBiff8Bottom { extra, .. } => {
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                let nhi = if hi == u32::from(u16::MAX) {
+                    hi.saturating_add(*extra).min(crate::sync::MAX_ROWS - 1)
+                } else {
+                    hi
+                };
+                Some(if a <= b { (lo, nhi) } else { (nhi, lo) })
             }
         }
     }
@@ -630,6 +644,30 @@ pub fn permute_axis(
         ..Default::default()
     };
     rewrite_with(formula, &AxisMapper::Permute { shift: &sh, from, n, at })
+}
+
+/// Lift BIFF8 bottom-pinned range endpoints (`r2 == 65535`, Excel row `65536`)
+/// referencing `target_sheet` by `extra` rows before replaying `DeleteRows` in
+/// OOXML coordinates so `replay_row_ops` matches BIFF8 `pin_bottom_on_delete`.
+pub(crate) fn lift_biff8_bottom_ranges(
+    formula: &str,
+    own_sheet: &str,
+    target_sheet: &str,
+    extra: u32,
+) -> String {
+    if extra == 0 || !formula.contains("65536") {
+        return formula.to_string();
+    }
+    let sh = Shift {
+        axis: Axis::Row,
+        at: u32::from(u16::MAX),
+        n: extra,
+        delete: false,
+        target_sheet: target_sheet.to_string(),
+        own_sheet: own_sheet.to_string(),
+        ..Default::default()
+    };
+    rewrite_with(formula, &AxisMapper::LiftBiff8Bottom { shift: &sh, extra })
 }
 
 struct CopyReference {

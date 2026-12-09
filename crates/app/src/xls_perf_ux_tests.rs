@@ -753,6 +753,10 @@ fn biff8_shared_drive_delta_sync_and_failover_after_single_and_double_host_save(
         peer_b.doc.collab.snapshot_is_delta,
         "seamless BIFF8 peer opening same shared file must use fast delta-sync"
     );
+    assert!(
+        !peer_b.wb.dirty,
+        "clean shared-drive BIFF8 delta join must NOT spuriously set wb.dirty"
+    );
     assert_eq!(peer_b.wb.biff8_source, Some(d0));
 
     // 3. Host A edits and saves ONCE (D0 -> D1) -> Peer B receives updated biff8_source & wb_base_hash.
@@ -774,7 +778,8 @@ fn biff8_shared_drive_delta_sync_and_failover_after_single_and_double_host_save(
     assert_eq!(peer_b.doc.collab.wb_base_hash, hex::encode(d1));
 
     // 4. Host A inserts a row + edits and saves a SECOND time (D1 -> D2).
-    //    Verifies BOTH `biff8_row_ops` AND `pivot_shifts` drain cleanly on Peer B!
+    //    Verifies `host_receipt_covers_workbook() == true` after remote `InsertRows`,
+    //    AND `biff8_row_ops`, `pivot_shifts`, and `peer_b.wb.dirty` all clear cleanly on Save #2!
     host_a.structural(sheetcore::structural::Structural::InsertRows { at: 10, n: 1 });
     edit_cell_text(&mut host_a, 10, 0, "HOST-SAVE-2-ROW");
     pump_pair_until(&mut host_a, &mut peer_b, 10, "edit 2 + row op sync", |_, b| {
@@ -782,6 +787,10 @@ fn biff8_shared_drive_delta_sync_and_failover_after_single_and_double_host_save(
             && b.wb.biff8_row_ops.len() == 1
             && b.wb.pivot_shifts.len() == 1
     });
+    assert!(
+        peer_b.host_receipt_covers_workbook(),
+        "remote InsertRows + edit must stay covered by host_receipt_covers_workbook()"
+    );
     host_a.save(false);
     pump_pair_until(&mut host_a, &mut peer_b, 15, "save 2 receipt sync", |a, b| {
         !a.has_pending_save()
@@ -790,6 +799,7 @@ fn biff8_shared_drive_delta_sync_and_failover_after_single_and_double_host_save(
             && b.wb.biff8_source == a.wb.biff8_source
             && b.wb.biff8_row_ops.is_empty()
             && b.wb.pivot_shifts.is_empty()
+            && !b.wb.dirty
     });
     let d2 = host_a.wb.biff8_source.unwrap();
     assert_ne!(d2, d1);
@@ -1265,5 +1275,351 @@ fn biff8_shared_drive_failover_save_then_unsaved_row_op_and_watermark_race() {
             reopened.sheets[0].get(44, 7).and_then(|c| c.formula.as_deref().map(str::to_owned)),
             Some("=SUM(H5:H44)".to_owned())
         );
+    }
+}
+
+fn write_seamless_rich_biff8_xls(path: &std::path::Path, wb: &Workbook) {
+    use std::io::{Read, Write};
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    sheetcore::xls_write::write(path, wb).expect("xls_write rich fixture");
+    // Ensure RECALCID (0x01C1) exists in Workbook Globals (required by biff8_native when formulas exist)
+    // and attach an allowlisted sibling stream (`/\x01CompObj`) so load_diag binds `biff8_source`
+    // with `biff8_relocatable = true` (identical to real Office/WPS `.xls` seamless open).
+    let mut cf = cfb::open_rw(path).expect("open cfb rw");
+    let mut stream = Vec::new();
+    cf.open_stream("/Workbook")
+        .expect("open /Workbook")
+        .read_to_end(&mut stream)
+        .unwrap();
+    let mut boundsheets: Vec<(usize, usize)> = Vec::new();
+    let mut p = 0usize;
+    let mut has_recalc_id = false;
+    let mut globals_eof = None;
+    while p + 4 <= stream.len() {
+        let id = u16::from_le_bytes([stream[p], stream[p + 1]]);
+        let len = usize::from(u16::from_le_bytes([stream[p + 2], stream[p + 3]]));
+        if id == 0x0085 && len >= 8 {
+            boundsheets.push((
+                p + 4,
+                u32::from_le_bytes([stream[p + 4], stream[p + 5], stream[p + 6], stream[p + 7]])
+                    as usize,
+            ));
+        } else if id == 0x01C1 {
+            has_recalc_id = true;
+        } else if id == 0x000A {
+            globals_eof = Some(p);
+            break;
+        }
+        p += 4 + len;
+    }
+    if !has_recalc_id {
+        let eof_pos = globals_eof.expect("Globals EOF");
+        let mut rec = Vec::with_capacity(12);
+        rec.extend_from_slice(&0x01C1u16.to_le_bytes());
+        rec.extend_from_slice(&8u16.to_le_bytes());
+        rec.extend_from_slice(&0x01C1u16.to_le_bytes());
+        rec.extend_from_slice(&0u16.to_le_bytes());
+        rec.extend_from_slice(&1u32.to_le_bytes());
+        for &(off, old_pos) in &boundsheets {
+            let new_pos = (old_pos + rec.len()) as u32;
+            stream[off..off + 4].copy_from_slice(&new_pos.to_le_bytes());
+        }
+        stream.splice(eof_pos..eof_pos, rec);
+        let mut wb_s = cf.open_stream("/Workbook").unwrap();
+        wb_s.set_len(0).unwrap();
+        wb_s.write_all(&stream).unwrap();
+    }
+    {
+        let mut comp = cf.create_stream("/\u{1}CompObj").expect("create CompObj");
+        comp.write_all(&[0u8; 32]).unwrap();
+    }
+    cf.flush().expect("flush cfb");
+}
+
+fn build_bottom_pinned_rich_workbook() -> Workbook {
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].name = "货柜跟踪表".into();
+    let row_sid = wb.styles.intern(sheetcore::style::CellStyle {
+        bold: true,
+        ..Default::default()
+    });
+    wb.names.push((
+        "ALL_CONTAINERS".into(),
+        None,
+        "货柜跟踪表!$A$1:$A$65536".into(),
+    ));
+    {
+        let sh = &mut wb.sheets[0];
+        sh.set(0, 0, Cell { value: Value::Text("柜号".into()), formula: None });
+        sh.set(0, 1, Cell { value: Value::Text("重复检查".into()), formula: None });
+        for r in 1..=25u32 {
+            sh.set(r, 0, Cell { value: Value::Text(format!("MSKU-{r:04}").into()), formula: None });
+            sh.set(r, 2, Cell { value: Value::Number(f64::from(r) * 10.0), formula: None });
+        }
+        // Cell formula with bottom-pinned BIFF8 range ($A$20:$A$65536), matching 货柜跟踪表.xls!
+        sh.set(
+            1,
+            1,
+            Cell {
+                value: Value::Number(0.0),
+                formula: Some("=COUNTIF($A$20:$A$65536,A2)".into()),
+            },
+        );
+        // Bottom-pinned BIFF8 CF Expr formula (`$A$20:$A$65536`), exact pattern from 货柜跟踪表.xls!
+        sh.cf.dxfs.push(sheetcore::cf::Dxf {
+            fill: Some([255, 199, 206]),
+            color: Some([156, 0, 6]),
+            ..Default::default()
+        });
+        sh.cf.blocks.push(sheetcore::cf::CfBlock {
+            ranges: vec![(0, 0, 65_535, 0)],
+            rules: vec![sheetcore::cf::CfRule {
+                kind: sheetcore::cf::CfKind::Expr {
+                    formula: "AND(COUNTIF($A$1:$A$11,A1)+COUNTIF($A$20:$A$65536,A1)>1,NOT(ISBLANK(A1)))".into(),
+                    dxf: 0,
+                },
+                stop: false,
+                priority: 1,
+            }],
+            pivot: false,
+        });
+        // Rich metadata shifted by InsertRows: note, AutoFilter, freeze panes, row height, row style!
+        sh.notes.insert(
+            sheetcore::CellRef::new(15, 0),
+            sheetcore::notes::Note {
+                r: 15,
+                c: 0,
+                author: "财务".into(),
+                text: "已核对提单".into(),
+            },
+        );
+        sh.filter = Some(sheetcore::sort_filter::Filter {
+            range: (0, 0, 25, 1),
+            ..Default::default()
+        });
+        sh.freeze = Some((12, 0));
+        sh.rows.set(14, 28.0);
+        sh.row_styles.insert(14, row_sid);
+    }
+    sheetcore::formula::recalc_all_force(&mut wb);
+    wb.dirty = false;
+    wb
+}
+
+#[test]
+fn biff8_bottom_pinned_cf_formula_multisave_and_rich_structural_host_receipt_coverage() {
+    let env = TestEnv::new("biff8-bottom-pinned-and-rich-receipt");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+
+    // --- Part A: Bottom-pinned CF/cell/name formulas survive Save #1 -> Save #2 -> Save #3 -> Undo -> Save #4 ---
+    {
+        let xls = env.path("single_pinned/container.xls");
+        let seed = build_bottom_pinned_rich_workbook();
+        write_seamless_rich_biff8_xls(&xls, &seed);
+
+        let mut app = new_test_app("甲");
+        open_path_until_ready(&mut app, xls.clone());
+        assert!(app.wb.biff8_source.is_some(), "fixture must bind biff8_source");
+        assert!(
+            app.doc
+                .load
+                .load_diag
+                .as_ref()
+                .is_some_and(|d| doc_io::open::is_biff8_seamless_open(&app.wb, d)),
+            "fixture must open as seamless BIFF8"
+        );
+        assert!(!app.wb.dirty);
+
+        // Save #1 after InsertRows (in-memory bottom-pinned CF/cell/name shifts 65536 -> 65537 while disk clamps 65536!)
+        app.structural(sheetcore::structural::Structural::InsertRows { at: 5, n: 1 });
+        edit_cell_text(&mut app, 5, 0, "PINNED-SAVE-1");
+        app.save(false);
+        wait_for_saves_idle(&mut app);
+        assert!(!app.wb.dirty, "Save #1 failed: {:?}", app.doc.load.notice);
+
+        // Save #2 (pure cell edit while in-memory still holds $A$65537 vs disk D1 $A$65536!)
+        edit_cell_text(&mut app, 6, 2, "250");
+        app.save(false);
+        wait_for_saves_idle(&mut app);
+        assert!(
+            !app.wb.dirty,
+            "Save #2 after bottom-pinned InsertRows must NOT fail: {:?}",
+            app.doc.load.notice
+        );
+
+        // Save #3 (second InsertRows: both sides shifted >= 65536!)
+        app.structural(sheetcore::structural::Structural::InsertRows { at: 8, n: 1 });
+        edit_cell_text(&mut app, 8, 0, "PINNED-SAVE-3");
+        app.save(false);
+        wait_for_saves_idle(&mut app);
+        assert!(
+            !app.wb.dirty,
+            "Save #3 (double-shifted bottom-pinned) must NOT fail: {:?}",
+            app.doc.load.notice
+        );
+
+        // Undo edit + Undo InsertRows -> Save #4 (T12 single-user undo path)
+        app.do_undo(false);
+        app.do_undo(false);
+        app.save(false);
+        wait_for_saves_idle(&mut app);
+        assert!(
+            !app.wb.dirty,
+            "Save #4 after Undo of bottom-pinned InsertRows must NOT fail: {:?}",
+            app.doc.load.notice
+        );
+
+        // Save #5 + Undo + InsertRows(9, 2) -> Save #6 (T12 mixed [DeleteRows, InsertRows] batch!)
+        app.structural(sheetcore::structural::Structural::InsertRows { at: 7, n: 1 });
+        app.save(false);
+        wait_for_saves_idle(&mut app);
+        assert!(!app.wb.dirty, "Save #5 failed: {:?}", app.doc.load.notice);
+        app.do_undo(false);
+        app.structural(sheetcore::structural::Structural::InsertRows { at: 9, n: 2 });
+        edit_cell_text(&mut app, 9, 0, "T12-UNDO-PLUS-INS");
+        app.save(false);
+        wait_for_saves_idle(&mut app);
+        assert!(
+            !app.wb.dirty,
+            "Save #6 (T12 Undo + InsertRows mixed batch on bottom-pinned BIFF8) must NOT fail: {:?}",
+            app.doc.load.notice
+        );
+
+        let (reopened, _) = sheetcore::xlsx::load_diag(&xls).unwrap();
+        assert_eq!(reopened.sheets[0].value(5, 0), Value::Text("PINNED-SAVE-1".into()));
+        assert_eq!(reopened.sheets[0].value(6, 2), Value::Number(250.0));
+        assert_eq!(reopened.sheets[0].value(9, 0), Value::Text("T12-UNDO-PLUS-INS".into()));
+        // Bottom-pinned CF range must still reach row 65536 (0-based 65535) with ZERO row loss!
+        assert_eq!(reopened.sheets[0].cf.blocks[0].ranges[0], (0, 0, 65_535, 0));
+
+        // Direct DeleteRows on freshly opened bottom-pinned + whole-column `.xls` (pin_bottom_on_delete = false)
+        let xls_del = env.path("single_pinned/direct_delete.xls");
+        write_seamless_rich_biff8_xls(&xls_del, &seed);
+        let mut del_app = new_test_app("甲");
+        open_path_until_ready(&mut del_app, xls_del.clone());
+        del_app.structural(sheetcore::structural::Structural::DeleteRows { at: 5, n: 1 });
+        del_app.save(false);
+        wait_for_saves_idle(&mut del_app);
+        assert!(
+            !del_app.wb.dirty,
+            "Direct DeleteRows on bottom-pinned + whole-column BIFF8 must succeed: {:?}",
+            del_app.doc.load.notice
+        );
+    }
+
+    // --- Part B: Shared-drive clean delta join + rich remote InsertRows host_receipt_covers_workbook +
+    //     delegated Guest Ctrl+S + 4E bottom-pinned failover save + local-only edit protection ---
+    {
+        let xls = env.path("shared_pinned/container_shared.xls");
+        let seed = build_bottom_pinned_rich_workbook();
+        write_seamless_rich_biff8_xls(&xls, &seed);
+        session_lock::set_dir_marked_shared(&xls, true).unwrap();
+
+        let mut host_a = new_test_app("甲");
+        open_path_until_ready(&mut host_a, xls.clone());
+        let d0 = host_a.wb.biff8_source.unwrap();
+        assert!(host_a.net.as_ref().is_some_and(|n| n.hosting));
+
+        let mut peer_b = new_test_app("乙");
+        open_path_until_ready(&mut peer_b, xls.clone());
+        pump_pair_until(&mut host_a, &mut peer_b, 10, "rich clean delta join", |_, b| {
+            b.doc.collab.joined_doc
+        });
+        // Bug #3: Clean shared-drive delta join MUST NOT dirty Peer B!
+        assert!(peer_b.doc.collab.snapshot_is_delta);
+        assert!(
+            !peer_b.wb.dirty,
+            "clean rich BIFF8 delta join must keep peer_b.wb.dirty == false"
+        );
+
+        // Bug #2: Host A inserts a row on a rich sheet (CF + Note + AutoFilter + Freeze + Row Styles + Row Heights + Defined Name).
+        host_a.structural(sheetcore::structural::Structural::InsertRows { at: 5, n: 1 });
+        edit_cell_text(&mut host_a, 5, 0, "RICH-INS-1");
+        pump_pair_until(&mut host_a, &mut peer_b, 10, "rich remote InsertRows sync", |_, b| {
+            b.wb.sheet(0).value(5, 0) == Value::Text("RICH-INS-1".into())
+                && b.wb.biff8_row_ops.len() == 1
+        });
+        // Every shifted dirty flag stays true on Peer B before save (protecting pre-save failover),
+        // yet host_receipt_covers_workbook() MUST be true!
+        {
+            let sh = peer_b.wb.sheet(0);
+            assert!(sh.cf_dirty && sh.notes_dirty && sh.filter_dirty && sh.layout_dirty);
+            assert!(sh.row_styles_dirty && sh.freeze_dirty && peer_b.wb.names_dirty);
+        }
+        assert!(
+            peer_b.host_receipt_covers_workbook(),
+            "remote InsertRows on rich sheet must stay covered by host_receipt_covers_workbook()"
+        );
+
+        // Delegated Guest Ctrl+S MUST delegate to Host A (NOT error with "主持人无法确认"),
+        // and Host A's Save #1 MUST clear peer_b.wb.dirty AND all covered dirty flags!
+        peer_b.save(false);
+        assert!(
+            peer_b.doc.collab.delegated_save_pending.is_some(),
+            "delegated Guest Ctrl+S after remote InsertRows must queue host save, status={}",
+            peer_b.status
+        );
+        pump_pair_until(&mut host_a, &mut peer_b, 15, "delegated rich save receipt", |a, b| {
+            !a.has_pending_save()
+                && !a.wb.dirty
+                && a.wb.biff8_source.is_some_and(|d| d != d0)
+                && b.wb.biff8_source == a.wb.biff8_source
+                && !b.wb.dirty
+        });
+        let d1 = host_a.wb.biff8_source.unwrap();
+        assert_ne!(d1, d0);
+        {
+            let sh = peer_b.wb.sheet(0);
+            assert!(
+                !sh.cf_dirty
+                    && !sh.notes_dirty
+                    && !sh.filter_dirty
+                    && !sh.layout_dirty
+                    && !sh.row_styles_dirty
+                    && !sh.freeze_dirty
+                    && !peer_b.wb.names_dirty,
+                "delegated host save receipt must clear all covered structural dirty flags"
+            );
+        }
+
+        // Local-only edit protection: a subsequent local page.header edit MUST still fail coverage!
+        peer_b.wb.sheets[0].page.header = "本地页眉".into();
+        peer_b.wb.sheets[0].page_dirty = true;
+        peer_b.wb.dirty = true;
+        assert!(
+            !peer_b.host_receipt_covers_workbook(),
+            "local-only page_dirty must still block host_receipt_covers_workbook()"
+        );
+        peer_b.wb.sheets[0].page.header.clear();
+        peer_b.wb.sheets[0].page_dirty = false;
+        peer_b.wb.dirty = false;
+
+        // 4E failover on bottom-pinned rich `.xls`: Host A inserts unsaved row -> Host A closes ->
+        // Peer B promotes, inserts another row, and saves in-place cleanly!
+        host_a.structural(sheetcore::structural::Structural::InsertRows { at: 8, n: 1 });
+        edit_cell_text(&mut host_a, 8, 0, "RICH-INS-2-UNSAVED");
+        pump_pair_until(&mut host_a, &mut peer_b, 10, "4E unsaved op sync", |_, b| {
+            b.wb.sheet(0).value(8, 0) == Value::Text("RICH-INS-2-UNSAVED".into())
+                && b.wb.biff8_row_ops.len() == 1
+        });
+        host_a.leave_session();
+        promote_peer_to_host(&mut peer_b);
+        peer_b.structural(sheetcore::structural::Structural::InsertRows { at: 12, n: 1 });
+        edit_cell_text(&mut peer_b, 12, 0, "RICH-FAILOVER-B");
+        peer_b.save(false);
+        wait_for_saves_idle(&mut peer_b);
+        assert!(
+            !peer_b.wb.dirty,
+            "4E failover save on bottom-pinned rich BIFF8 must succeed: {:?}",
+            peer_b.doc.load.notice
+        );
+        peer_b.leave_session();
+
+        let (reopened, _) = sheetcore::xlsx::load_diag(&xls).unwrap();
+        assert_eq!(reopened.sheets[0].value(5, 0), Value::Text("RICH-INS-1".into()));
+        assert_eq!(reopened.sheets[0].value(8, 0), Value::Text("RICH-INS-2-UNSAVED".into()));
+        assert_eq!(reopened.sheets[0].value(12, 0), Value::Text("RICH-FAILOVER-B".into()));
     }
 }

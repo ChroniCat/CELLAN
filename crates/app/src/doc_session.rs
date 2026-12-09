@@ -344,7 +344,79 @@ impl DocCalcState {
     }
 }
 
-/// 单文档局域网协同会话、租约、文档/会话级发件箱、离线补发队列与同步基线状态（49 字段）。
+/// Per-sheet structural-shifted metadata snapshots that match the room's authoritative
+/// `NetEvent::Structural` or `CellShiftOverlay` state, so `host_receipt_covers_workbook`
+/// recognizes them as host-covered while keeping every `*_dirty` flag intact for failover
+/// and still blocking on any subsequent local-only edit.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SharedStructuralMetadata {
+    pub(crate) row_styles: Option<sheetcore::CellMetadata<u32, u16>>,
+    pub(crate) col_styles: Option<sheetcore::CellMetadata<u32, u16>>,
+    pub(crate) freeze: Option<Option<(u32, u32)>>,
+    pub(crate) page: Option<sheetcore::page::PageSetup>,
+    pub(crate) ignored_errors: Option<sheetcore::CellSet<(u32, u32)>>,
+    pub(crate) charts: Option<sheetcore::SharedList<sheetcore::charts::Chart>>,
+    pub(crate) sparklines: Option<Vec<sheetcore::sparkline::Sparkline>>,
+    pub(crate) pictures: Option<Vec<sheetcore::pic::Picture>>,
+    pub(crate) textboxes: Option<Vec<sheetcore::textbox::TextBox>>,
+    pub(crate) foreign_anchors: Option<Vec<sheetcore::textbox::ForeignAnchor>>,
+}
+
+impl SharedStructuralMetadata {
+    pub(crate) fn covers_row_styles(&self, sh: &sheetcore::Sheet) -> bool {
+        !sh.row_styles_dirty || self.row_styles.as_ref().is_some_and(|s| *s == sh.row_styles)
+    }
+
+    pub(crate) fn covers_col_styles(&self, sh: &sheetcore::Sheet) -> bool {
+        !sh.col_styles_dirty || self.col_styles.as_ref().is_some_and(|s| *s == sh.col_styles)
+    }
+
+    pub(crate) fn covers_freeze(&self, sh: &sheetcore::Sheet) -> bool {
+        !sh.freeze_dirty || self.freeze.is_some_and(|f| f == sh.freeze)
+    }
+
+    pub(crate) fn covers_page(&self, sh: &sheetcore::Sheet) -> bool {
+        !sh.page_dirty || self.page.as_ref().is_some_and(|p| *p == sh.page)
+    }
+
+    pub(crate) fn covers_ignored_errors(&self, sh: &sheetcore::Sheet) -> bool {
+        !sh.ignored_errors_dirty
+            || self
+                .ignored_errors
+                .as_ref()
+                .is_some_and(|e| *e == sh.ignored_errors)
+    }
+
+    pub(crate) fn covers_charts(&self, sh: &sheetcore::Sheet) -> bool {
+        !sh.charts_dirty || self.charts.as_ref().is_some_and(|c| *c == sh.charts)
+    }
+
+    pub(crate) fn covers_sparklines(&self, sh: &sheetcore::Sheet) -> bool {
+        !sh.sparklines_dirty
+            || self
+                .sparklines
+                .as_ref()
+                .is_some_and(|s| *s == sh.sparklines)
+    }
+
+    pub(crate) fn covers_pictures(&self, sh: &sheetcore::Sheet) -> bool {
+        !sh.pictures_dirty || self.pictures.as_ref().is_some_and(|p| *p == sh.pictures)
+    }
+
+    pub(crate) fn covers_textboxes(&self, sh: &sheetcore::Sheet) -> bool {
+        !sh.textboxes_dirty || self.textboxes.as_ref().is_some_and(|t| *t == sh.textboxes)
+    }
+
+    pub(crate) fn covers_foreign_anchors(&self, sh: &sheetcore::Sheet) -> bool {
+        !sh.foreign_anchors_dirty
+            || self
+                .foreign_anchors
+                .as_ref()
+                .is_some_and(|f| *f == sh.foreign_anchors)
+    }
+}
+
+/// 单文档局域网协同会话、租约、文档/会话级发件箱、离线补发队列与同步基线状态（51 字段）。
 pub(crate) struct DocCollabState {
     pub(crate) peer: Option<Peer>,
     /// 文档/会话级协作发件箱：提交点立即定序并按 `(doc_uid, session_id)` 严格 FIFO 排空
@@ -415,6 +487,12 @@ pub(crate) struct DocCollabState {
         HashMap<(u64, u64), (Vec<sheetcore::table::Table>, Option<sheetcore::sort_filter::Filter>)>,
     pub(crate) synced_validations: HashMap<(u64, u64), Vec<sheetcore::dv::DataValidation>>,
     pub(crate) synced_cf: HashMap<(u64, u64), sheetcore::cf::CfSheet>,
+    pub(crate) synced_structural_meta: HashMap<(u64, u64), SharedStructuralMetadata>,
+    pub(crate) synced_names: Option<(
+        u64,
+        Vec<(String, Option<usize>, String)>,
+        std::collections::BTreeSet<(String, Option<usize>)>,
+    )>,
     /// 断线重连前暂存的「我自己写的」单元格操作（所属文档 uid, 操作）
     pub(crate) rejoin_outbox: Option<(u64, Vec<sheetcore::sync::Op>)>,
     /// 与 `rejoin_outbox` 配对的房间号与统一坐标纪元 `(doc_uid, room_id, CoordEpoch)`
@@ -498,6 +576,8 @@ impl DocCollabState {
             synced_tables: HashMap::new(),
             synced_validations: HashMap::new(),
             synced_cf: HashMap::new(),
+            synced_structural_meta: HashMap::new(),
+            synced_names: None,
             rejoin_outbox: None,
             rejoin_outbox_meta: None,
             rejoin_style_baseline: None,

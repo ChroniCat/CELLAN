@@ -24,7 +24,188 @@ fn spawn_overlay_capture(
     }
 }
 
+struct PreStructSheetCoverage {
+    identity: u64,
+    layout_ok: bool,
+    tables_ok: bool,
+    dv_ok: bool,
+    cf_ok: bool,
+    record_ok: bool,
+    row_styles_ok: bool,
+    col_styles_ok: bool,
+    freeze_ok: bool,
+    page_ok: bool,
+    ignored_errors_ok: bool,
+    charts_ok: bool,
+    sparklines_ok: bool,
+    pictures_ok: bool,
+    textboxes_ok: bool,
+    foreign_anchors_ok: bool,
+}
+
+struct PreStructCoverage {
+    was_shared_only: bool,
+    was_names_covered: bool,
+    was_pivots_covered: bool,
+    sheets: Vec<PreStructSheetCoverage>,
+}
+
 impl SheetApp {
+    fn capture_pre_structural_coverage(&self) -> PreStructCoverage {
+        let doc_uid = self.doc_uid;
+        let wb = &self.wb;
+        let collab = &self.doc.collab;
+        let was_names_covered = !wb.names_dirty
+            || collab
+                .synced_names
+                .as_ref()
+                .is_some_and(|(uid, names, hidden)| {
+                    *uid == doc_uid && *names == wb.names && *hidden == wb.hidden_names
+                });
+        let was_pivots_covered = collab.shift_intro.synced_pivots_digest
+            == Some(sheetcore::pivot_sync::pivots_digest(wb))
+            || (!wb.pivots.iter().any(|p| p.needs_rebuild(wb))
+                && wb.pivots_removed_parts.is_empty()
+                && wb.pivot_calc_fields.is_empty()
+                && wb.pivot_shifts.is_empty());
+        let sheets = wb
+            .sheets
+            .iter()
+            .map(|sh| {
+                let sm = collab.synced_structural_meta.get(&(doc_uid, sh.identity));
+                PreStructSheetCoverage {
+                    identity: sh.identity,
+                    layout_ok: !sh.layout_dirty || self.sheet_layout_is_synced(sh),
+                    tables_ok: self.tables_and_filter_synced(sh),
+                    dv_ok: self.validations_synced(sh),
+                    cf_ok: self.cf_synced(sh),
+                    record_ok: (!sh.notes_dirty && !sh.rich_dirty && !sh.hyperlinks_dirty)
+                        || collab
+                            .synced_record_metadata
+                            .get(&(doc_uid, sh.identity))
+                            .is_some_and(|m| m.covers(sh)),
+                    row_styles_ok: !sh.row_styles_dirty
+                        || sm.is_some_and(|m| m.covers_row_styles(sh)),
+                    col_styles_ok: !sh.col_styles_dirty
+                        || sm.is_some_and(|m| m.covers_col_styles(sh)),
+                    freeze_ok: !sh.freeze_dirty || sm.is_some_and(|m| m.covers_freeze(sh)),
+                    page_ok: !sh.page_dirty || sm.is_some_and(|m| m.covers_page(sh)),
+                    ignored_errors_ok: !sh.ignored_errors_dirty
+                        || sm.is_some_and(|m| m.covers_ignored_errors(sh)),
+                    charts_ok: !sh.charts_dirty || sm.is_some_and(|m| m.covers_charts(sh)),
+                    sparklines_ok: !sh.sparklines_dirty
+                        || sm.is_some_and(|m| m.covers_sparklines(sh)),
+                    pictures_ok: !sh.pictures_dirty || sm.is_some_and(|m| m.covers_pictures(sh)),
+                    textboxes_ok: !sh.textboxes_dirty || sm.is_some_and(|m| m.covers_textboxes(sh)),
+                    foreign_anchors_ok: !sh.foreign_anchors_dirty
+                        || sm.is_some_and(|m| m.covers_foreign_anchors(sh)),
+                }
+            })
+            .collect();
+        PreStructCoverage {
+            was_shared_only: self.only_shared_cell_edits(),
+            was_names_covered,
+            was_pivots_covered,
+            sheets,
+        }
+    }
+
+    fn record_post_structural_coverage(&mut self, pre: PreStructCoverage) {
+        let doc_uid = self.doc_uid;
+        if pre.was_shared_only {
+            self.doc.collab.shared_cell_generation = Some((doc_uid, self.doc_gen));
+        }
+        if pre.was_names_covered && self.wb.names_dirty {
+            self.doc.collab.synced_names = Some((
+                doc_uid,
+                self.wb.names.clone(),
+                self.wb.hidden_names.clone(),
+            ));
+        }
+        if pre.was_pivots_covered {
+            let pd = sheetcore::pivot_sync::pivots_digest(&self.wb);
+            self.doc.collab.shift_intro.synced_pivots_digest = Some(pd);
+            self.doc.collab.shift_intro.last_known_pivots_digest = Some(pd);
+        }
+        for si in 0..self.wb.sheets.len() {
+            let id = self.wb.sheets[si].identity;
+            let Some(pre_sh) = pre.sheets.iter().find(|s| s.identity == id) else {
+                continue;
+            };
+            if pre_sh.layout_ok && self.wb.sheets[si].layout_dirty {
+                self.mark_sheet_layout_synced(si, true);
+            }
+            let sh = &self.wb.sheets[si];
+            let key = (doc_uid, id);
+            if pre_sh.tables_ok && (sh.tables_dirty || sh.filter_dirty) {
+                self.doc
+                    .collab
+                    .synced_tables
+                    .insert(key, (sh.tables.clone(), sh.filter.clone()));
+            }
+            if pre_sh.dv_ok && sh.dv_dirty {
+                self.doc.collab.synced_validations.insert(key, sh.dv.clone());
+            }
+            if pre_sh.cf_ok && sh.cf_dirty {
+                self.doc.collab.synced_cf.insert(key, sh.cf.clone());
+            }
+            if pre_sh.record_ok && (sh.notes_dirty || sh.rich_dirty || sh.hyperlinks_dirty) {
+                self.doc
+                    .collab
+                    .synced_record_metadata
+                    .insert(key, crate::data_reorder::SharedRecordMetadata::capture(sh));
+            }
+            let need_sm = (pre_sh.row_styles_ok && sh.row_styles_dirty)
+                || (pre_sh.col_styles_ok && sh.col_styles_dirty)
+                || (pre_sh.freeze_ok && sh.freeze_dirty)
+                || (pre_sh.page_ok && sh.page_dirty)
+                || (pre_sh.ignored_errors_ok && sh.ignored_errors_dirty)
+                || (pre_sh.charts_ok && sh.charts_dirty)
+                || (pre_sh.sparklines_ok && sh.sparklines_dirty)
+                || (pre_sh.pictures_ok && sh.pictures_dirty)
+                || (pre_sh.textboxes_ok && sh.textboxes_dirty)
+                || (pre_sh.foreign_anchors_ok && sh.foreign_anchors_dirty);
+            if need_sm {
+                let entry = self
+                    .doc
+                    .collab
+                    .synced_structural_meta
+                    .entry(key)
+                    .or_default();
+                if pre_sh.row_styles_ok && sh.row_styles_dirty {
+                    entry.row_styles = Some(sh.row_styles.clone());
+                }
+                if pre_sh.col_styles_ok && sh.col_styles_dirty {
+                    entry.col_styles = Some(sh.col_styles.clone());
+                }
+                if pre_sh.freeze_ok && sh.freeze_dirty {
+                    entry.freeze = Some(sh.freeze);
+                }
+                if pre_sh.page_ok && sh.page_dirty {
+                    entry.page = Some(sh.page.clone());
+                }
+                if pre_sh.ignored_errors_ok && sh.ignored_errors_dirty {
+                    entry.ignored_errors = Some(sh.ignored_errors.clone());
+                }
+                if pre_sh.charts_ok && sh.charts_dirty {
+                    entry.charts = Some(sh.charts.clone());
+                }
+                if pre_sh.sparklines_ok && sh.sparklines_dirty {
+                    entry.sparklines = Some(sh.sparklines.clone());
+                }
+                if pre_sh.pictures_ok && sh.pictures_dirty {
+                    entry.pictures = Some(sh.pictures.clone());
+                }
+                if pre_sh.textboxes_ok && sh.textboxes_dirty {
+                    entry.textboxes = Some(sh.textboxes.clone());
+                }
+                if pre_sh.foreign_anchors_ok && sh.foreign_anchors_dirty {
+                    entry.foreign_anchors = Some(sh.foreign_anchors.clone());
+                }
+            }
+        }
+    }
+
     /// 与指定后台 `DocSession` 交换 9 个冻结 `DocCore` 投影字段及 `DocState`（零 `wb_epoch` / 缓存 / AI 挂载变动）。
     fn swap_active_doc_with_parked(&mut self, parked: &mut DocSession) {
         let SheetApp {
@@ -480,12 +661,14 @@ impl SheetApp {
                     self.set_status_warn(reason);
                 }
                 crate::net::NetEvent::Structural { site, sheet, op } => {
+                    let is_guest = self.net.as_ref().is_some_and(|n| !n.hosting);
                     if let Some(net) = &self.net {
                         net.note_structure(1);
                         self.doc.collab.shift_intro.sync_struct_rev(net.structure_seen());
                         if !net.hosting && net.site == site {
                             net.finish_structure();
                             if sheet < self.wb.sheets.len() {
+                                let pre_cov = self.capture_pre_structural_coverage();
                                 let before = self.undo.checkpoint();
                                 self.apply_local_structural(sheet, op.clone());
                                 let ids = self.undo.ids_since(before);
@@ -494,6 +677,7 @@ impl SheetApp {
                                 }
                                 self.doc.collab.struct_history.push((sheet, op));
                                 self.retire_struct_history();
+                                self.record_post_structural_coverage(pre_cov);
                             } else if !self.workspace.polling_parked_collab {
                                 self.ai_structural_reply(None, Some("目标工作表已关闭"));
                             }
@@ -501,6 +685,7 @@ impl SheetApp {
                         }
                     }
                     if sheet < self.wb.sheets.len() {
+                        let pre_cov = is_guest.then(|| self.capture_pre_structural_coverage());
                         let updates = self.structural_updates(sheet, &op);
                         let label = op.label();
                         sheetcore::structural::apply_structural_wb(&mut self.wb, sheet, &op);
@@ -514,6 +699,9 @@ impl SheetApp {
                         self.tasks.last_edit = Some(std::time::Instant::now());
                         self.wb.dirty = true;
                         self.doc_gen = self.doc_gen.wrapping_add(1);
+                        if let Some(pre) = pre_cov {
+                            self.record_post_structural_coverage(pre);
+                        }
                         if self.workspace.polling_parked_collab {
                             self.doc.calc.last_seen_coord_epoch = self.wb.coord_epoch();
                         } else if !self.sync_coord_epoch_side_effects() {
@@ -1220,6 +1408,12 @@ impl SheetApp {
                             peer.apply_all_to_workbook(&mut self.wb);
                         }
                     }
+                    let pre_snap_shared_only = !adopt_host_sheets
+                        && self.net.as_ref().is_some_and(|n| !n.hosting)
+                        && self.only_shared_cell_edits();
+                    let pre_overlay_cov = (!adopt_host_sheets
+                        && self.net.as_ref().is_some_and(|n| !n.hosting))
+                        .then(|| self.capture_pre_structural_coverage());
                     let mut overlay_needs_full_recalc = false;
                     let mut overlay_applied = false;
                     if let Some((seq, overlay)) = pending_overlay {
@@ -1300,6 +1494,9 @@ impl SheetApp {
                                 }
                             }
                             self.doc.calc.manual_calc = self.wb.calc_manual;
+                            if let Some(pre_cov) = pre_overlay_cov {
+                                self.record_post_structural_coverage(pre_cov);
+                            }
                             if overlay.has_pivot_models() {
                                 let d = sheetcore::pivot_sync::pivots_digest(&self.wb);
                                 self.doc.collab.shift_intro.synced_pivots_digest = Some(d);
@@ -1451,6 +1648,10 @@ impl SheetApp {
                                 self.fast_recalc_cells(&delta_keys);
                             }
                             self.wb.dirty = true;
+                            if pre_snap_shared_only {
+                                self.doc.collab.shared_cell_generation =
+                                    Some((self.doc_uid, self.doc_gen));
+                            }
                         } else if overlay_needs_full_recalc {
                             self.wb.calc_manual |= self.doc.calc.manual_calc;
                             self.recalc_all_and_deps_adaptive();

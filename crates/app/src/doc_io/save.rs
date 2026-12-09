@@ -132,6 +132,72 @@ pub(crate) fn receive_host_save_with_watermark(
             {
                 sh.cf_dirty = false;
             }
+            if (sh.tables_dirty || sh.filter_dirty)
+                && c.doc
+                    .collab
+                    .synced_tables
+                    .get(&(doc_uid, sh.identity))
+                    .is_some_and(|(tables, filter)| *tables == sh.tables && *filter == sh.filter)
+            {
+                sh.tables_dirty = false;
+                sh.filter_dirty = false;
+            }
+            if (sh.notes_dirty || sh.rich_dirty || sh.hyperlinks_dirty)
+                && c.doc
+                    .collab
+                    .synced_record_metadata
+                    .get(&(doc_uid, sh.identity))
+                    .is_some_and(|m| m.covers(sh))
+            {
+                sh.notes_dirty = false;
+                sh.rich_dirty = false;
+                sh.hyperlinks_dirty = false;
+            }
+            if let Some(sm) = c.doc.collab.synced_structural_meta.get(&(doc_uid, sh.identity)) {
+                if sh.row_styles_dirty && sm.covers_row_styles(sh) {
+                    sh.row_styles_dirty = false;
+                }
+                if sh.col_styles_dirty && sm.covers_col_styles(sh) {
+                    sh.col_styles_dirty = false;
+                }
+                if sh.freeze_dirty && sm.covers_freeze(sh) {
+                    sh.freeze_dirty = false;
+                }
+                if sh.page_dirty && sm.covers_page(sh) {
+                    sh.page_dirty = false;
+                }
+                if sh.ignored_errors_dirty && sm.covers_ignored_errors(sh) {
+                    sh.ignored_errors_dirty = false;
+                }
+                if sh.charts_dirty && sm.covers_charts(sh) {
+                    sh.charts_dirty = false;
+                }
+                if sh.sparklines_dirty && sm.covers_sparklines(sh) {
+                    sh.sparklines_dirty = false;
+                }
+                if sh.pictures_dirty && sm.covers_pictures(sh) {
+                    sh.pictures_dirty = false;
+                }
+                if sh.textboxes_dirty && sm.covers_textboxes(sh) {
+                    sh.textboxes_dirty = false;
+                }
+                if sh.foreign_anchors_dirty && sm.covers_foreign_anchors(sh) {
+                    sh.foreign_anchors_dirty = false;
+                }
+            }
+        }
+        if c.wb.names_dirty
+            && c.doc
+                .collab
+                .synced_names
+                .as_ref()
+                .is_some_and(|(uid, names, hidden)| {
+                    *uid == doc_uid
+                        && *names == c.wb.names
+                        && *hidden == c.wb.hidden_names
+                })
+        {
+            c.wb.names_dirty = false;
         }
         c.doc
             .collab
@@ -145,6 +211,26 @@ pub(crate) fn receive_host_save_with_watermark(
             .collab
             .synced_cf
             .retain(|&(uid, _), _| uid != doc_uid);
+        c.doc
+            .collab
+            .synced_tables
+            .retain(|&(uid, _), _| uid != doc_uid);
+        c.doc
+            .collab
+            .synced_record_metadata
+            .retain(|&(uid, _), _| uid != doc_uid);
+        c.doc
+            .collab
+            .synced_structural_meta
+            .retain(|&(uid, _), _| uid != doc_uid);
+        if c.doc
+            .collab
+            .synced_names
+            .as_ref()
+            .is_some_and(|(uid, _, _)| *uid == doc_uid)
+        {
+            c.doc.collab.synced_names = None;
+        }
         c.wb.dirty = false;
         c.doc.collab.shared_cell_generation = Some((*c.doc_uid, *c.doc_gen));
         if was_waiting {

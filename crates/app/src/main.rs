@@ -3246,26 +3246,12 @@ impl SheetApp {
     }
 
     fn host_receipt_covers_workbook(&self) -> bool {
-        let wb = &self.wb;
-        let pivots_covered = self.doc.collab.shift_intro.synced_pivots_digest
-            == Some(sheetcore::pivot_sync::pivots_digest(wb))
-            || (!wb.pivots.iter().any(|p| p.needs_rebuild(wb))
-                && wb.pivots_removed_parts.is_empty()
-                && wb.pivot_calc_fields.is_empty()
-                && wb.pivot_shifts.is_empty());
-        !wb.dirty || (self.only_shared_cell_edits() && !wb.names_dirty
-            && pivots_covered
-            && wb.chart_edits.is_empty() && !wb.links.iter().any(|l| l.refreshed)
-            && wb.encryption.as_ref().map(|e| (&e.password, e.spin))
-                == wb.source_encryption.as_ref().map(|e| (&e.password, e.spin))
-            && !wb.sheets.iter().any(|sh| sh.page_dirty || sh.pictures_dirty
-                || sh.col_styles_dirty || sh.row_styles_dirty || !self.cf_synced(sh) || !self.validations_synced(sh)
-                || sh.freeze_dirty || (sh.layout_dirty && !self.sheet_layout_is_synced(sh))
-                || sh.scenarios_dirty || sh.ignored_errors_dirty
-                || sh.outline_pr_dirty || !self.tables_and_filter_synced(sh) || sh.charts_dirty || sh.tab_color_dirty
-                || sh.protect_dirty || ((sh.notes_dirty || sh.rich_dirty || sh.hyperlinks_dirty)
-                    && !self.doc.collab.synced_record_metadata.get(&(self.doc_uid,sh.identity)).is_some_and(|m| m.covers(sh)))
-                || sh.sparklines_dirty || sh.textboxes_dirty || sh.foreign_anchors_dirty || sh.hidden_dirty))
+        collab_session::doc_host_receipt_covers_workbook(
+            self.doc_uid,
+            self.doc_gen,
+            &self.wb,
+            &self.doc.collab,
+        )
     }
 
     #[cfg(test)]

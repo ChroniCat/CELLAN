@@ -450,7 +450,8 @@ impl OverlayLayout {
         }
     }
 
-    fn apply(&self, sh: &mut Sheet) {
+    fn apply(&self, sh: &mut Sheet) -> bool {
+        let mut changed = false;
         let mut layout_changed = false;
         let desired_rows = self.rows.to_axis();
         if sh.rows != desired_rows {
@@ -489,14 +490,17 @@ impl OverlayLayout {
         }
         if layout_changed {
             sh.layout_dirty = true;
+            changed = true;
         }
         if sh.freeze != self.freeze {
             sh.freeze = self.freeze;
             sh.freeze_dirty = true;
+            changed = true;
         }
-        if sh.page != self.page {
+        if sanitize_page_setup(&sh.page) != self.page {
             sh.page.clone_from(&self.page);
             sh.page_dirty = true;
+            changed = true;
         }
         if !self.pictures.is_empty() && sh.pictures.len() == self.pictures.len() {
             let mut pic_changed = false;
@@ -508,6 +512,7 @@ impl OverlayLayout {
                 }
             }
             sh.pictures_dirty |= pic_changed;
+            changed |= pic_changed;
         }
         if !self.textboxes.is_empty() && sh.textboxes.len() == self.textboxes.len() {
             let mut tb_changed = false;
@@ -519,7 +524,9 @@ impl OverlayLayout {
                 }
             }
             sh.textboxes_dirty |= tb_changed;
+            changed |= tb_changed;
         }
+        changed
     }
 }
 
@@ -864,7 +871,7 @@ impl PivotGeometry {
         &self,
         p: &mut crate::pivot_engine::PivotTableModel,
         sheets: &[Sheet],
-    ) {
+    ) -> bool {
         let mut changed = false;
         if p.source_sheet != self.source_sheet {
             p.source_sheet.clone_from(&self.source_sheet);
@@ -958,6 +965,7 @@ impl PivotGeometry {
         if changed {
             p.modified = true;
         }
+        changed
     }
 }
 
@@ -1174,7 +1182,26 @@ impl OverlayStyles {
                 .all(|&(c, i)| valid_point(0, c) && (i as usize) < palette)
     }
 
-    fn apply(&self, sh: &mut Sheet, ids: &[u16]) {
+    fn apply(&self, sh: &mut Sheet, ids: &[u16], styles: &crate::style::StyleTable) -> bool {
+        #[inline]
+        fn same_effective_style(styles: &crate::style::StyleTable, a: u16, b: u16) -> bool {
+            a == b
+                || (styles.get(a) == styles.get(b)
+                    && styles.theme_of(a) == styles.theme_of(b)
+                    && styles.pattern_of(a) == styles.pattern_of(b)
+                    && styles.quote_of(a) == styles.quote_of(b))
+        }
+        fn axis_semantically_same(
+            styles: &crate::style::StyleTable,
+            cur: &crate::model::CellMetadata<u32, u16>,
+            desired: &crate::model::CellMetadata<u32, u16>,
+        ) -> bool {
+            cur.iter()
+                .all(|(&k, &a)| same_effective_style(styles, a, desired.get(&k).copied().unwrap_or(0)))
+                && desired
+                    .iter()
+                    .all(|(&k, &b)| same_effective_style(styles, cur.get(&k).copied().unwrap_or(0), b))
+        }
         let mut desired = crate::store::CellStyles::default();
         for &(c, r1, r2, i) in &self.runs {
             desired.insert_rect(r1, c, r2, c, ids[i as usize]);
@@ -1191,16 +1218,38 @@ impl OverlayStyles {
             .collect::<crate::model::CellMetadata<_, _>>();
         let mut changed = false;
         if sh.styles != desired {
-            sh.styles.diff_into_journal(&desired, &mut sh.style_edits);
-            sh.styles = desired;
-            changed = true;
+            let mut diff = crate::CellJournal::default();
+            sh.styles.diff_into_journal(&desired, &mut diff);
+            let mut semantic_diff = false;
+            'scan: for (&(pi, c), &words) in diff.page_masks() {
+                let base_r = pi * crate::store::PAGE_ROWS;
+                for (wi, &word) in words.iter().enumerate() {
+                    let mut m = word;
+                    while m != 0 {
+                        let bit = m.trailing_zeros();
+                        m &= m - 1;
+                        let r = base_r + (wi as u32) * 64 + bit;
+                        let a = sh.style_of(r, c);
+                        let b = desired.get(&CellRef::new(r, c)).copied().unwrap_or(0);
+                        if !same_effective_style(styles, a, b) {
+                            semantic_diff = true;
+                            break 'scan;
+                        }
+                    }
+                }
+            }
+            if semantic_diff {
+                sh.styles.diff_into_journal(&desired, &mut sh.style_edits);
+                sh.styles = desired;
+                changed = true;
+            }
         }
-        if sh.row_styles != rows {
+        if sh.row_styles != rows && !axis_semantically_same(styles, &sh.row_styles, &rows) {
             sh.row_styles = rows;
             sh.row_styles_dirty = true;
             changed = true;
         }
-        if sh.col_styles != cols {
+        if sh.col_styles != cols && !axis_semantically_same(styles, &sh.col_styles, &cols) {
             sh.col_styles = cols;
             sh.col_styles_dirty = true;
             changed = true;
@@ -1209,6 +1258,7 @@ impl OverlayStyles {
             sh.styles_dirty = true;
             sh.bump_display_style_revision();
         }
+        changed
     }
 }
 
@@ -2077,7 +2127,11 @@ impl CellShiftOverlay {
         if !self.wire_valid() || self.sheets.is_empty() {
             return false;
         }
+        let mut changed = false;
         if adopt_sheets {
+            if wb.sheets.len() != self.sheets.len() {
+                changed = true;
+            }
             while wb.sheets.len() < self.sheets.len() {
                 let idx = wb.sheets.len();
                 wb.sheets.push(Sheet::new(self.sheets[idx].name.clone()));
@@ -2086,6 +2140,7 @@ impl CellShiftOverlay {
             for (src, dst) in self.sheets.iter().zip(&mut wb.sheets) {
                 if dst.name != src.name {
                     dst.name.clone_from(&src.name);
+                    changed = true;
                 }
             }
         } else if self.sheets.len() != wb.sheets.len()
@@ -2098,17 +2153,30 @@ impl CellShiftOverlay {
             return false;
         }
         if let Some(assets) = &self.cell_images {
-            wb.cell_image_catalog = assets.keys().cloned().collect();
-            wb.cell_images.clone_from(assets);
+            let desired_catalog: std::collections::BTreeSet<String> =
+                assets.keys().cloned().collect();
+            if wb.cell_images != *assets || wb.cell_image_catalog != desired_catalog {
+                wb.cell_image_catalog = desired_catalog;
+                wb.cell_images.clone_from(assets);
+                changed = true;
+            }
         }
-        if let Some(d1904) = self.date_system_1904 {
-            wb.date_system = if d1904 {
+        let target_ds = if let Some(d1904) = self.date_system_1904 {
+            Some(if d1904 {
                 crate::model::DateSystem::D1904
             } else {
                 crate::model::DateSystem::D1900
-            };
+            })
         } else if adopt_sheets {
-            wb.date_system = crate::model::DateSystem::D1900;
+            Some(crate::model::DateSystem::D1900)
+        } else {
+            None
+        };
+        if let Some(ds) = target_ds
+            && wb.date_system != ds
+        {
+            wb.date_system = ds;
+            changed = true;
         }
         let palette: Vec<_> = self
             .palette
@@ -2119,41 +2187,49 @@ impl CellShiftOverlay {
             })
             .collect();
         for participant in CoordParticipant::ALL {
-            self.apply_participant(participant, wb, &palette);
+            changed |= self.apply_participant(participant, wb, &palette);
         }
         for (src, dst) in self.sheets.iter().zip(&mut wb.sheets) {
+            let mut sheet_changed = false;
             if src.tab_color.is_some() || adopt_sheets {
                 if dst.tab_color != src.tab_color {
                     dst.tab_color = src.tab_color;
                     dst.tab_color_dirty = true;
+                    sheet_changed = true;
                 }
             }
             if let Some(grid) = src.show_gridlines {
                 if dst.show_gridlines != grid {
                     dst.show_gridlines = grid;
                     dst.view_dirty = true;
+                    sheet_changed = true;
                 }
             } else if adopt_sheets && !dst.show_gridlines {
                 dst.show_gridlines = true;
                 dst.view_dirty = true;
+                sheet_changed = true;
             }
             if let Some(head) = src.show_headings {
                 if dst.show_headings != head {
                     dst.show_headings = head;
                     dst.view_dirty = true;
+                    sheet_changed = true;
                 }
             } else if adopt_sheets && !dst.show_headings {
                 dst.show_headings = true;
                 dst.view_dirty = true;
+                sheet_changed = true;
             }
             if let Some(z) = src.zoom_scale {
                 if dst.zoom_scale != z {
                     dst.zoom_scale = z;
                     dst.view_dirty = true;
+                    sheet_changed = true;
                 }
             } else if adopt_sheets && dst.zoom_scale != 100 {
                 dst.zoom_scale = 100;
                 dst.view_dirty = true;
+                sheet_changed = true;
             }
             if let Some(vis) = src.sheet_visibility {
                 let (h, vh) = (vis >= 1, vis == 2);
@@ -2161,11 +2237,13 @@ impl CellShiftOverlay {
                     dst.hidden = h;
                     dst.very_hidden = vh;
                     dst.hidden_dirty = true;
+                    sheet_changed = true;
                 }
             } else if adopt_sheets && (dst.hidden || dst.very_hidden) {
                 dst.hidden = false;
                 dst.very_hidden = false;
                 dst.hidden_dirty = true;
+                sheet_changed = true;
             }
             if adopt_sheets && !src.picture_assets.is_empty() {
                 let decoded: Vec<_> = src
@@ -2176,52 +2254,84 @@ impl CellShiftOverlay {
                 if dst.pictures != decoded {
                     dst.pictures = decoded;
                     dst.pictures_dirty = true;
+                    sheet_changed = true;
                 }
             } else if adopt_sheets && !dst.pictures.is_empty() && src.picture_assets.is_empty() {
                 dst.pictures.clear();
                 dst.pictures_dirty = true;
+                sheet_changed = true;
             }
-            dst.coordinates_shifted();
+            changed |= sheet_changed;
         }
         // 仅当新版宿主显式携带计算模式字段（Some）时才覆盖；旧版 1.90 宿主省略字段（None）时，
         // 已有本地文件的访客必须保留其本地计算设置，仅空白单文件访客按默认初始化。
-        if let Some(manual) = self.calc_manual {
+        let target_manual = self.calc_manual.or_else(|| adopt_sheets.then_some(false));
+        if let Some(manual) = target_manual
+            && wb.calc_manual != manual
+        {
             wb.calc_manual = manual;
-        } else if adopt_sheets {
-            wb.calc_manual = false;
+            changed = true;
         }
-        if let Some(version) = self.compatibility_version {
+        if let Some(version) = self.compatibility_version
+            && wb.compatibility_version != version
+        {
             wb.compatibility_version = version;
+            changed = true;
         }
-        if let Some(displayed) = self.precision_as_displayed {
+        let target_disp = self
+            .precision_as_displayed
+            .or_else(|| adopt_sheets.then_some(false));
+        if let Some(displayed) = target_disp
+            && wb.precision_as_displayed != displayed
+        {
             wb.precision_as_displayed = displayed;
-        } else if adopt_sheets {
-            wb.precision_as_displayed = false;
+            changed = true;
         }
-        if let Some(iterate) = self.calc_iterate {
+        let target_iter = self.calc_iterate.or_else(|| adopt_sheets.then_some(false));
+        if let Some(iterate) = target_iter
+            && wb.calc_iterate != iterate
+        {
             wb.calc_iterate = iterate;
-        } else if adopt_sheets {
-            wb.calc_iterate = false;
+            changed = true;
         }
-        if let Some(max_iter) = self.calc_max_iterations {
+        let target_max_iter = self
+            .calc_max_iterations
+            .or_else(|| adopt_sheets.then_some(100));
+        if let Some(max_iter) = target_max_iter
+            && wb.calc_max_iterations != max_iter
+        {
             wb.calc_max_iterations = max_iter;
-        } else if adopt_sheets {
-            wb.calc_max_iterations = 100;
+            changed = true;
         }
-        if let Some(max_chg) = self.calc_max_change {
+        let target_max_chg = self
+            .calc_max_change
+            .or_else(|| adopt_sheets.then_some(0.001));
+        if let Some(max_chg) = target_max_chg
+            && wb.calc_max_change.to_bits() != max_chg.to_bits()
+        {
             wb.calc_max_change = max_chg;
-        } else if adopt_sheets {
-            wb.calc_max_change = 0.001;
+            changed = true;
         }
         if !adopt_sheets
             && wb.biff8_source.is_some()
             && let Some(host_biff8_source) = self.biff8_source
         {
-            wb.biff8_source = Some(host_biff8_source);
-            wb.biff8_row_ops.clone_from(&self.biff8_row_ops);
+            if wb.biff8_source != Some(host_biff8_source) {
+                wb.biff8_source = Some(host_biff8_source);
+                changed = true;
+            }
+            if wb.biff8_row_ops != self.biff8_row_ops {
+                wb.biff8_row_ops.clone_from(&self.biff8_row_ops);
+                changed = true;
+            }
+        }
+        for dst in &mut wb.sheets {
+            dst.coordinates_shifted();
         }
         wb.bump_coord_epoch();
-        wb.dirty = true;
+        if changed {
+            wb.dirty = true;
+        }
         true
     }
 
@@ -2231,25 +2341,33 @@ impl CellShiftOverlay {
         participant: crate::participant::CoordParticipant,
         wb: &mut Workbook,
         palette: &[u16],
-    ) {
+    ) -> bool {
         use crate::participant::CoordParticipant as P;
         let full = self.is_full_state();
+        let mut changed = false;
         match participant {
             P::CellsAndStyles => {
+                let styles = &wb.styles;
                 for (overlay, sh) in self.sheets.iter().zip(&mut wb.sheets) {
-                    overlay.styles.apply(sh, palette);
+                    changed |= overlay.styles.apply(sh, palette, styles);
                 }
             }
             P::CellNotesAndThreads => {
                 for (overlay, sh) in self.sheets.iter().zip(&mut wb.sheets) {
-                    sh.notes_dirty |= replace_entries(&mut sh.notes, &overlay.notes);
-                    sh.threads_dirty |= replace_entries(&mut sh.threads, &overlay.threads);
+                    let n = replace_entries(&mut sh.notes, &overlay.notes);
+                    let t = replace_entries(&mut sh.threads, &overlay.threads);
+                    sh.notes_dirty |= n;
+                    sh.threads_dirty |= t;
+                    changed |= n || t;
                 }
             }
             P::RichAndHyperlinks => {
                 for (overlay, sh) in self.sheets.iter().zip(&mut wb.sheets) {
-                    sh.rich_dirty |= replace_entries(&mut sh.rich, &overlay.rich);
-                    sh.hyperlinks_dirty |= replace_entries(&mut sh.hyperlinks, &overlay.links);
+                    let r = replace_entries(&mut sh.rich, &overlay.rich);
+                    let l = replace_entries(&mut sh.hyperlinks, &overlay.links);
+                    sh.rich_dirty |= r;
+                    sh.hyperlinks_dirty |= l;
+                    changed |= r || l;
                 }
             }
             P::Merges => {
@@ -2257,6 +2375,7 @@ impl CellShiftOverlay {
                     if sh.merges != overlay.merges {
                         sh.merges = overlay.merges.clone().into();
                         sh.merges_dirty = true;
+                        changed = true;
                     }
                 }
             }
@@ -2265,10 +2384,12 @@ impl CellShiftOverlay {
                     if sh.cf != overlay.cf {
                         sh.cf.clone_from(&overlay.cf);
                         sh.cf_dirty = true;
+                        changed = true;
                     }
                     if sh.dv != overlay.dv {
                         sh.dv.clone_from(&overlay.dv);
                         sh.dv_dirty = true;
+                        changed = true;
                     }
                 }
             }
@@ -2276,25 +2397,27 @@ impl CellShiftOverlay {
                 for (overlay, sh) in self.sheets.iter().zip(&mut wb.sheets) {
                     if !overlay.chart_refs.is_empty() && sh.charts.len() == overlay.chart_refs.len()
                     {
-                        let mut changed = false;
+                        let mut c = false;
                         for (snap, ch) in overlay.chart_refs.iter().zip(sh.charts.iter_mut()) {
-                            changed |= snap.apply_to_chart(ch);
+                            c |= snap.apply_to_chart(ch);
                         }
-                        sh.charts_dirty |= changed;
+                        sh.charts_dirty |= c;
+                        changed |= c;
                     }
                     if !overlay.chart_anchors.is_empty()
                         && sh.charts.len() == overlay.chart_anchors.len()
                     {
-                        let mut changed = false;
+                        let mut c = false;
                         for ((part, anchor), ch) in
                             overlay.chart_anchors.iter().zip(sh.charts.iter_mut())
                         {
                             if ch.part == *part && ch.anchor != *anchor {
                                 ch.anchor = *anchor;
-                                changed = true;
+                                c = true;
                             }
                         }
-                        sh.charts_dirty |= changed;
+                        sh.charts_dirty |= c;
+                        changed |= c;
                     }
                 }
             }
@@ -2305,6 +2428,7 @@ impl CellShiftOverlay {
                     if cur != overlay.sparklines {
                         sh.sparklines.clone_from(&overlay.sparklines);
                         sh.sparklines_dirty = true;
+                        changed = true;
                     }
                 }
             }
@@ -2318,12 +2442,16 @@ impl CellShiftOverlay {
                     wb.names.retain(|(n, _, _)| !shared_name(n));
                     wb.names.extend_from_slice(&self.names);
                     wb.names_dirty = true;
+                    changed = true;
                 }
             }
             P::ExternalSources => {
                 for (name, geo) in &self.sources {
                     if let Some(src) = wb.sources.iter_mut().find(|local| local.name == *name) {
-                        geo.write(src);
+                        if SourceGeometry::read(src) != *geo {
+                            geo.write(src);
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -2334,6 +2462,7 @@ impl CellShiftOverlay {
                     if cur != overlay.ignored_errors {
                         sh.ignored_errors = overlay.ignored_errors.iter().copied().collect();
                         sh.ignored_errors_dirty = true;
+                        changed = true;
                     }
                 }
             }
@@ -2342,6 +2471,7 @@ impl CellShiftOverlay {
                     if (full || !overlay.tables.is_empty()) && sh.tables != overlay.tables {
                         sh.tables.clone_from(&overlay.tables);
                         sh.tables_dirty = true;
+                        changed = true;
                     }
                 }
             }
@@ -2352,6 +2482,7 @@ impl CellShiftOverlay {
                         if sh.filter != desired {
                             sh.filter = desired;
                             sh.filter_dirty = true;
+                            changed = true;
                         }
                     }
                 }
@@ -2362,6 +2493,7 @@ impl CellShiftOverlay {
                         let declared = declarations.iter().map(|&(r, c)| CellRef::new(r, c)).collect();
                         if sh.declared_dynamic_formulas != declared {
                             sh.declared_dynamic_formulas = declared;
+                            changed = true;
                         }
                     }
                     let has_any = !overlay.arrays.is_empty()
@@ -2377,6 +2509,7 @@ impl CellShiftOverlay {
                         .collect();
                     if sh.arrays != desired_arrays {
                         sh.arrays = desired_arrays;
+                        changed = true;
                     }
                     let mut cur_spilled: Vec<(u32, u32)> =
                         sh.spilled.iter().map(|k| (k.row, k.col)).collect();
@@ -2387,8 +2520,9 @@ impl CellShiftOverlay {
                             .iter()
                             .map(|&(r, c)| CellRef::new(r, c))
                             .collect();
+                        changed = true;
                     }
-                    replace_entries(&mut sh.spill_shapes, &overlay.spill_shapes);
+                    changed |= replace_entries(&mut sh.spill_shapes, &overlay.spill_shapes);
                 }
             }
             P::ScenariosAndProtectedRanges => {
@@ -2404,6 +2538,7 @@ impl CellShiftOverlay {
                         if sh.scenarios != desired_scenarios {
                             sh.scenarios = desired_scenarios;
                             sh.scenarios_dirty = true;
+                            changed = true;
                         }
                         if sh.scenario_settings.current != overlay.scenario_settings.current
                             || sh.scenario_settings.show != overlay.scenario_settings.show
@@ -2415,6 +2550,7 @@ impl CellShiftOverlay {
                                 .sqref
                                 .clone_from(&overlay.scenario_settings.sqref);
                             sh.scenarios_dirty = true;
+                            changed = true;
                         }
                     }
                     if (self.has_protection_state || overlay.protection.is_some())
@@ -2422,36 +2558,53 @@ impl CellShiftOverlay {
                     {
                         sh.protection.clone_from(&overlay.protection);
                         sh.protect_dirty = true;
+                        changed = true;
                     }
                     if (full || !overlay.protected_ranges.is_empty())
                         && sh.protected_ranges != overlay.protected_ranges
                     {
                         sh.protected_ranges.clone_from(&overlay.protected_ranges);
                         sh.protected_ranges_dirty = true;
+                        changed = true;
                     }
                 }
             }
             P::LayoutAndPage => {
                 for (overlay, sh) in self.sheets.iter().zip(&mut wb.sheets) {
                     if full || !overlay.layout.is_default() {
-                        overlay.layout.apply(sh);
+                        changed |= overlay.layout.apply(sh);
                     }
                 }
             }
             P::Pivots => {
                 if let Some(models) = &self.pivot_models {
-                    wb.pivots = models.iter().map(|m| m.to_model(wb)).collect();
+                    let before_digest = if models.is_empty() && wb.pivots.is_empty() {
+                        None
+                    } else {
+                        Some(crate::pivot_sync::pivots_digest(wb))
+                    };
+                    if !models.is_empty() || !wb.pivots.is_empty() {
+                        wb.pivots = models.iter().map(|m| m.to_model(wb)).collect();
+                    }
                     if wb.pivots_removed_parts != self.pivots_removed_parts {
                         wb.pivots_removed_parts
                             .clone_from(&self.pivots_removed_parts);
+                        changed = true;
                     }
                     if wb.pivot_calc_fields != self.pivot_calc_fields {
                         wb.pivot_calc_fields.clone_from(&self.pivot_calc_fields);
+                        changed = true;
+                    }
+                    if let Some(before) = before_digest
+                        && crate::pivot_sync::pivots_digest(wb) != before
+                    {
+                        changed = true;
                     }
                 } else if full || !self.pivots.is_empty() {
                     let mut used = vec![false; self.pivots.len()];
                     let sheets_ref = &wb.sheets;
                     let removed_parts = &mut wb.pivots_removed_parts;
+                    let mut pivot_changed = false;
                     wb.pivots.retain_mut(|local| {
                         if let Some((idx, geo)) = self
                             .pivots
@@ -2460,7 +2613,7 @@ impl CellShiftOverlay {
                             .find(|(i, g)| !used[*i] && g.matches_local(local))
                         {
                             used[idx] = true;
-                            geo.apply_to(local, sheets_ref);
+                            pivot_changed |= geo.apply_to(local, sheets_ref);
                             true
                         } else if full {
                             if let Some(part) = local.imported_part.take()
@@ -2468,17 +2621,21 @@ impl CellShiftOverlay {
                             {
                                 removed_parts.push(part);
                             }
+                            pivot_changed = true;
                             false
                         } else {
                             true
                         }
                     });
+                    changed |= pivot_changed;
                 }
                 if (full || !self.pivot_shifts.is_empty()) && wb.pivot_shifts != self.pivot_shifts {
                     wb.pivot_shifts.clone_from(&self.pivot_shifts);
+                    changed = true;
                 }
             }
         }
+        changed
     }
 }
 
@@ -2690,6 +2847,19 @@ mod pivot_overlay_tests {
         let xlsx_json = serde_json::to_string(&xlsx_overlay).unwrap();
         assert!(!xlsx_json.contains("biff8_source"));
         assert!(!xlsx_json.contains("biff8_row_ops"));
+
+        // Clean identical shared-file BIFF8 overlay MUST be a strict no-op (dirty stays false).
+        let mut clean_host = make_sales_wb();
+        clean_host.biff8_source = Some([0xCD; 32]);
+        clean_host.dirty = false;
+        let clean_overlay = CellShiftOverlay::capture(&clean_host);
+        let mut clean_peer = clean_host.clone();
+        clean_peer.dirty = false;
+        assert!(clean_overlay.apply_to(&mut clean_peer));
+        assert!(
+            !clean_peer.dirty && !clean_peer.sheets[0].styles_dirty && !clean_peer.sheets[0].layout_dirty,
+            "clean identical overlay must not spuriously dirty shared peer"
+        );
 
         // Invalid biff8_row_ops without biff8_source or out-of-bounds sheet index is rejected.
         let mut bad = decoded.clone();

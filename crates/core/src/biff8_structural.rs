@@ -182,6 +182,10 @@ struct RowShift {
     at: u32,
     count: u32,
     delete: bool,
+    /// When `true` on `DeleteRows` (e.g., undoing or deleting after a saved `InsertRows`
+    /// where BIFF8 clamped `r2 >= 65535` to `65535` on disk), bottom-pinned ranges
+    /// (`r2 == 65535`) preserve `r2 = 65535` rather than shrinking to `65535 - count`.
+    pin_bottom_on_delete: bool,
 }
 
 impl RowShift {
@@ -230,10 +234,12 @@ impl RowShift {
     }
 
     /// Map an inclusive BIFF8 row range `[r1..=r2]` matching `refs::Shift::map_range_bounded`.
-    /// Whole-column spans `0..=65535` remain `0..=65535`.
+    /// Whole-column spans `0..=65535` remain `0..=65535` on `InsertRows` and on `DeleteRows`
+    /// with `pin_bottom_on_delete`; on direct `DeleteRows` they shrink consistently with
+    /// in-memory `structural.rs` (where explicit `0..=65535` is not OOXML `0..=1_048_575`).
     fn map_row_range(self, r1: u16, r2: u16) -> Result<Option<(u16, u16)>> {
         let (a, b) = if r1 <= r2 { (r1, r2) } else { (r2, r1) };
-        if a == 0 && b == u16::MAX {
+        if a == 0 && b == u16::MAX && (!self.delete || self.pin_bottom_on_delete) {
             return Ok(Some((0, u16::MAX)));
         }
         if !self.delete {
@@ -265,21 +271,45 @@ impl RowShift {
         Ok(Some((new_a as u16, new_b as u16)))
     }
 
-    /// Map a BIFF8 row range (`CONDFMT` / `CONDFMT12` / `CFEx` / `PtgArea*`) with Excel 16.0
-    /// bottom-pinned row-65536 semantics (`r2 == u16::MAX`, e.g. `A20:A65536` or `$A$20:$A$65536`
-    /// in real WPS/Excel `.xls` workbooks):
-    /// - Whole-column `0..=65535` stays `0..=65535` on both insert and delete.
-    /// - Bottom-pinned `r1..=65535` on `InsertRows` shifts `r1` (still failing closed if `r1`
+    /// Map a BIFF8 row range (`CONDFMT` / `CONDFMT12` / `CFEx` / `DV` / `PtgArea*`) with Excel
+    /// 16.0 bottom-pinned row-65536 semantics (`r2 == u16::MAX`, e.g. `A20:A65536` or
+    /// `$A$20:$A$65536` in real WPS/Excel `.xls` workbooks):
+    /// - Whole-column `0..=65535` stays `0..=65535` on insert and on pinned delete.
+    /// - Bottom-pinned `r1..=65535` on `InsertRows` shifts `r1` (failing closed if `r1`
     ///   itself overflows `65535`) and keeps `r2 = 65535`.
-    /// - Finite `r2 < 65535` on `InsertRows` and all `DeleteRows` delegate to `map_row_range`.
+    /// - On `DeleteRows` with `pin_bottom_on_delete = true` (e.g., Undo/Delete after a saved
+    ///   `InsertRows`), `r1..=65535` shifts `r1` and keeps `r2 = 65535` (unless all rows
+    ///   through `65535` are deleted).
+    /// - Finite `r2 < 65535` and direct `DeleteRows` (`pin_bottom_on_delete = false`) delegate
+    ///   to `map_row_range`.
     fn map_row_range_pin_bottom(self, r1: u16, r2: u16) -> Result<Option<(u16, u16)>> {
         let (a, b) = if r1 <= r2 { (r1, r2) } else { (r2, r1) };
-        if !self.delete && b == u16::MAX {
-            if a == 0 {
-                return Ok(Some((0, u16::MAX)));
+        if b == u16::MAX {
+            if !self.delete {
+                if a == 0 {
+                    return Ok(Some((0, u16::MAX)));
+                }
+                let na = self.map_row(a)?.unwrap();
+                return Ok(Some((na, u16::MAX)));
             }
-            let na = self.map_row(a)?.unwrap();
-            return Ok(Some((na, u16::MAX)));
+            if self.pin_bottom_on_delete {
+                let au = u32::from(a);
+                let de = self.del_end();
+                if de > MAX_BIFF8_ROW && au >= self.at {
+                    return Ok(None);
+                }
+                let new_a = if au < self.at {
+                    au
+                } else if au >= de {
+                    au - self.count
+                } else {
+                    self.at
+                };
+                if new_a > MAX_BIFF8_ROW {
+                    return Ok(None);
+                }
+                return Ok(Some((new_a as u16, u16::MAX)));
+            }
         }
         self.map_row_range(r1, r2)
     }
@@ -4378,7 +4408,7 @@ fn transform_target_non_cell_items(
                         let c1 = u16le(&body, at + 4)?;
                         let c2 = u16le(&body, at + 6)?;
                         let (nc1, nc2) = if c1 <= c2 { (c1, c2) } else { (c2, c1) };
-                        if let Some((nr1, nr2)) = shift.map_row_range(r1, r2)? {
+                        if let Some((nr1, nr2)) = shift.map_row_range_pin_bottom(r1, r2)? {
                             kept.push((u32::from(nr1), u32::from(nc1), u32::from(nr2), u32::from(nc2)));
                         }
                     }
@@ -5438,6 +5468,7 @@ fn apply_single_row_op(
     op: BiffRowOp,
     sheet_names: &[String],
     reset_recalc_id: bool,
+    pin_bottom_on_delete: bool,
 ) -> Result<Vec<u8>> {
     let (sheet_idx, shift) = match op {
         BiffRowOp::InsertRows {
@@ -5450,6 +5481,7 @@ fn apply_single_row_op(
                 at,
                 count,
                 delete: false,
+                pin_bottom_on_delete: false,
             },
         ),
         BiffRowOp::DeleteRows {
@@ -5462,6 +5494,7 @@ fn apply_single_row_op(
                 at,
                 count,
                 delete: true,
+                pin_bottom_on_delete,
             },
         ),
     };
@@ -5611,6 +5644,7 @@ pub(crate) fn apply_row_ops_to_stream_with_style_origins(
     sheet_edits: &[HashMap<(u32, u32), StructuralCellEdit>],
     sheet_style_origins: &[HashMap<(u32, u32), u16>],
     reset_recalc_id: bool,
+    pin_bottom_on_delete: bool,
 ) -> Result<Vec<u8>> {
     ensure!(
         sheet_edits.len() == sheet_names.len(),
@@ -5655,7 +5689,13 @@ pub(crate) fn apply_row_ops_to_stream_with_style_origins(
     let run_edits_pass = has_any_edits || has_any_style_origins;
     for (idx, op) in active_ops.iter().enumerate() {
         let is_final = idx + 1 == active_ops.len() && !run_edits_pass;
-        cur = apply_single_row_op(&cur, *op, sheet_names, is_final && reset_recalc_id)?;
+        cur = apply_single_row_op(
+            &cur,
+            *op,
+            sheet_names,
+            is_final && reset_recalc_id,
+            pin_bottom_on_delete,
+        )?;
     }
 
     if run_edits_pass {
@@ -5689,6 +5729,7 @@ pub(crate) fn apply_row_ops_to_stream(
         sheet_edits,
         &empty_origins,
         reset_recalc_id,
+        false,
     )
 }
 
@@ -6694,6 +6735,7 @@ mod tests {
             &edits,
             &style_origins,
             true,
+            false,
         )
         .expect("structural InsertRows with style_origins must succeed");
 
@@ -6835,6 +6877,7 @@ mod tests {
             at: 2,
             count: 1,
             delete: false,
+            pin_bottom_on_delete: false,
         };
         let encode_tm = |s: &str| -> Vec<u8> {
             let units: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
@@ -6951,6 +6994,7 @@ mod tests {
             at: 5,
             count: 1,
             delete: false,
+            pin_bottom_on_delete: false,
         };
         let items = vec![TopItem::Record {
             id: DV,
@@ -7051,6 +7095,7 @@ mod tests {
             at: 5,
             count: 2,
             delete: false,
+            pin_bottom_on_delete: false,
         };
         let items = vec![
             TopItem::Record {
@@ -7116,6 +7161,7 @@ mod tests {
                 at: 0,
                 count: 10,
                 delete: false,
+                pin_bottom_on_delete: false,
             },
             &[],
         )
@@ -7142,6 +7188,7 @@ mod tests {
                 at: 0,
                 count: 2,
                 delete: false,
+                pin_bottom_on_delete: false,
             },
             &[],
         )
@@ -7195,6 +7242,7 @@ mod tests {
                 at: 5,
                 count: 5,
                 delete: true,
+                pin_bottom_on_delete: false,
             },
             &[],
         )
@@ -7257,6 +7305,7 @@ mod tests {
                     at: 5,
                     count: 2,
                     delete: false,
+                    pin_bottom_on_delete: false,
                 },
                 &[],
             )
@@ -7325,6 +7374,7 @@ mod tests {
                     at: 5,
                     count: 2,
                     delete: true,
+                    pin_bottom_on_delete: false,
                 },
                 &[],
             )
