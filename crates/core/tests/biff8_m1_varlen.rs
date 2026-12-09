@@ -540,17 +540,39 @@ fn m1a_protection_and_safety_negative_cases_leave_original_untouched() {
     assert_eq!(re_prot.sheets[1].value(unlocked_cell.0.row, unlocked_cell.0.col), expected_val);
     assert!(re_prot.sheets[1].protection.as_ref().is_some_and(|p| p.sheet));
 
-    // 2. Formula cell edit rejection on wps_invoice_ledger.xls (F5 = row 4, col 5)
+    // 2. Phase 2: replacing a SHRFMLA master formula cell (F5 = row 4, col 5) with a constant
+    //    succeeds losslessly via pure Rust while materializing sibling SHRFMLA slaves; genuinely
+    //    unsupported modern dynamic-array formulas (LAMBDA) still fail closed leaving bytes untouched.
     let inv = dir.path().join("inv_formula.xls");
     std::fs::copy(FIXTURE_INVOICE, &inv).unwrap();
     let orig_inv = std::fs::read(&inv).unwrap();
     let (mut wb_f, _) = xlsx::load_diag(&inv).unwrap();
     assert!(wb_f.sheets[0].get(4, 5).is_some_and(|c| c.formula.is_some()));
-    wb_f.sheets[0].set(4, 5, num(12345.0));
-    let ferr = xlsx::save_atomic_with_receipt(&inv, &wb_f)
-        .expect_err("editing formula cell MUST fail");
-    assert!(format!("{ferr:#}").contains("公式"), "expected formula error, got: {ferr:#}");
+    let mut wb_bad_f = wb_f.clone();
+    wb_bad_f.sheets[0].set(
+        4,
+        5,
+        Cell {
+            value: Value::Number(6.0),
+            formula: Some("=LAMBDA(x,x+1)(5)".into()),
+        },
+    );
+    let ferr = xlsx::save_atomic_with_receipt(&inv, &wb_bad_f)
+        .expect_err("modern LAMBDA formula MUST fail closed on BIFF8");
+    assert!(
+        format!("{ferr:#}").contains("LAMBDA") || format!("{ferr:#}").contains("动态数组"),
+        "expected unsupported formula error, got: {ferr:#}"
+    );
     assert_eq!(std::fs::read(&inv).unwrap(), orig_inv);
+
+    let orig_f6 = wb_f.sheets[0].get(5, 5).and_then(|c| c.formula.clone());
+    wb_f.sheets[0].set(4, 5, num(12345.0));
+    xlsx::save_atomic_with_receipt(&inv, &wb_f)
+        .expect("Phase 2 replacing SHRFMLA master formula with constant should succeed");
+    let re_inv_f = xlsx::load(&inv).unwrap();
+    assert_eq!(re_inv_f.sheets[0].value(4, 5), Value::Number(12345.0));
+    assert!(re_inv_f.sheets[0].get(4, 5).and_then(|c| c.formula.clone()).is_none());
+    assert_eq!(re_inv_f.sheets[0].get(5, 5).and_then(|c| c.formula.clone()), orig_f6);
 
     // 3. Unknown opaque vendor CFB stream MUST block variable-length SST append
     let vendor = dir.path().join("vendor_opaque.xls");
@@ -828,21 +850,37 @@ fn m1b_negative_safety_formula_clear_add_locked_blank_and_out_of_bounds() {
     assert!(!sheetcore::office_compat::enabled());
     let dir = tempfile::tempdir().unwrap();
 
-    // 1. Clearing a formula cell or inserting a new formula cell MUST fail with original untouched
+    // 1. Phase 2: clearing a SHRFMLA master formula cell (F5) or inserting a valid BIFF8 formula
+    //    succeeds losslessly (materializing remaining slaves), while modern spill/dynamic formulas
+    //    still fail closed with original file bytes 100% untouched.
     let inv = dir.path().join("inv_m1b_neg.xls");
     std::fs::copy(FIXTURE_INVOICE, &inv).unwrap();
     let orig_inv = std::fs::read(&inv).unwrap();
     let (wb_base, _) = xlsx::load_diag(&inv).unwrap();
 
-    let mut wb_clear_f = wb_base.clone();
-    wb_clear_f.sheets[0].remove(4, 5); // F5 is FORMULA + SHRFMLA
-    let err1 = xlsx::save_atomic_with_receipt(&inv, &wb_clear_f)
-        .expect_err("clearing formula cell must fail");
-    assert!(format!("{err1:#}").contains("公式"), "{err1:#}");
-    assert_eq!(std::fs::read(&inv).unwrap(), orig_inv);
+    for bad_formula in ["=A1#", "=FILTER(A1:A5,A1:A5>0)"] {
+        let mut wb_bad_f = wb_base.clone();
+        wb_bad_f.sheets[0].set(
+            45,
+            0,
+            Cell {
+                value: Value::Number(1.0),
+                formula: Some(bad_formula.into()),
+            },
+        );
+        assert!(
+            xlsx::save_atomic_with_receipt(&inv, &wb_bad_f).is_err(),
+            "unsupported modern formula {bad_formula} must fail closed"
+        );
+        assert_eq!(std::fs::read(&inv).unwrap(), orig_inv);
+    }
 
-    let mut wb_add_f = wb_base.clone();
-    wb_add_f.sheets[0].set(
+    let inv_ok = dir.path().join("inv_phase2_formula_ok.xls");
+    std::fs::copy(FIXTURE_INVOICE, &inv_ok).unwrap();
+    let (mut wb_ok, _) = xlsx::load_diag(&inv_ok).unwrap();
+    let orig_f6 = wb_ok.sheets[0].get(5, 5).and_then(|c| c.formula.clone());
+    wb_ok.sheets[0].remove(4, 5); // clear SHRFMLA host F5
+    wb_ok.sheets[0].set(
         45,
         0,
         Cell {
@@ -850,10 +888,18 @@ fn m1b_negative_safety_formula_clear_add_locked_blank_and_out_of_bounds() {
             formula: Some("=1+1".into()),
         },
     );
-    let err2 = xlsx::save_atomic_with_receipt(&inv, &wb_add_f)
-        .expect_err("inserting new formula cell must fail");
-    assert!(format!("{err2:#}").contains("公式"), "{err2:#}");
-    assert_eq!(std::fs::read(&inv).unwrap(), orig_inv);
+    xlsx::save_atomic_with_receipt(&inv_ok, &wb_ok)
+        .expect("Phase 2 clearing SHRFMLA host + adding BIFF8 formula should succeed");
+    let re_ok = xlsx::load(&inv_ok).unwrap();
+    assert!(re_ok.sheets[0].get(4, 5).is_none());
+    assert_eq!(re_ok.sheets[0].get(5, 5).and_then(|c| c.formula.clone()), orig_f6);
+    assert_eq!(
+        re_ok.sheets[0]
+            .get(45, 0)
+            .and_then(|c| c.formula.clone())
+            .as_deref(),
+        Some("=1+1")
+    );
 
     // 2. Out-of-BIFF8-grid (row 65536 or col 256) and unsupported error (#SPILL!) must fail cleanly
     for (r, c, cell) in [

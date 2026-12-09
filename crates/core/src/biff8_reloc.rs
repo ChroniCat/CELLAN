@@ -25,7 +25,7 @@
 //! - Length-changing relocation is gated on verified MS-XLS BIFF8 records (including validating
 //!   `MSODRAWINGGROUP` `OfficeArtFBSE.foDelay == 0`) and known-safe CFB sibling streams.
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek};
 use std::ops::Range;
@@ -33,18 +33,31 @@ use std::path::Path;
 
 pub(crate) const BOF: u16 = 0x0809;
 pub(crate) const EOF: u16 = 0x000A;
+pub(crate) const EXTERNSHEET: u16 = 0x0017;
+pub(crate) const NAME_REC: u16 = 0x0018;
+pub(crate) const EXTERNNAME: u16 = 0x0023;
+pub(crate) const FONT: u16 = 0x0031;
 pub(crate) const CONTINUE: u16 = 0x003C;
+pub(crate) const XCT: u16 = 0x0059;
+pub(crate) const CRN: u16 = 0x005A;
 pub(crate) const BOUNDSHEET: u16 = 0x0085;
+pub(crate) const COUNTRY: u16 = 0x008C;
+pub(crate) const PALETTE: u16 = 0x0092;
 pub(crate) const SST: u16 = 0x00FC;
 pub(crate) const LABELSST: u16 = 0x00FD;
 pub(crate) const EXTSST: u16 = 0x00FF;
+pub(crate) const SUPBOOK: u16 = 0x01AE;
 pub(crate) const RECALCID: u16 = 0x01C1;
 pub(crate) const XF: u16 = 0x00E0;
+pub(crate) const FORMAT: u16 = 0x041E;
 pub(crate) const INDEX: u16 = 0x020B;
 pub(crate) const DEF_COL_WIDTH: u16 = 0x0055;
 pub(crate) const DBCELL: u16 = 0x00D7;
 pub(crate) const MSODRAWINGGROUP: u16 = 0x00EB;
+pub(crate) const XFCRC: u16 = 0x087C;
 pub(crate) const MAX_BIFF_BODY: usize = 8224;
+pub(crate) const MAX_BIFF8_XFS: usize = 4050;
+pub(crate) const MAX_BIFF8_FONT_INDEX: usize = 1022;
 const MIN_WORKBOOK_STREAM_LEN: usize = 4096;
 /// WPS 12.0 writes constant 1829 (0x0725) in INDEX[12..16] instead of DefColWidth stream offset.
 const WPS_INDEX_IBNM_CONST: u32 = 1829;
@@ -395,6 +408,36 @@ pub(crate) struct WorkbookLayout {
     pub(crate) recalc_field: Option<Range<usize>>,
     /// Per-XF `fLocked` bit (`body[4] & 1 != 0`) from Globals `XF` (`0x00E0`) records.
     pub(crate) xf_locked: Vec<bool>,
+    /// Physical count of `FONT` (`0x0031`) records in Globals.
+    pub(crate) font_count_phys: usize,
+    /// Byte offset of the first `FORMAT` (`0x041E`) record, if present.
+    pub(crate) first_format_start: Option<usize>,
+    /// Byte offset of the first `XF` (`0x00E0`) record, if present.
+    pub(crate) first_xf_start: Option<usize>,
+    /// Byte offset immediately after the last `FONT` (`0x0031`) record.
+    pub(crate) last_font_end: Option<usize>,
+    /// Byte offset immediately after the last `FORMAT` (`0x041E`) record.
+    pub(crate) last_format_end: Option<usize>,
+    /// Byte offset immediately after the last `XF` (`0x00E0`) record.
+    pub(crate) last_xf_end: Option<usize>,
+    /// Byte offset of the `XFCRC` (`0x087C`) record header, if present and well-formed.
+    pub(crate) xfcrc_pos: Option<usize>,
+    /// Byte offset immediately after the last `BOUNDSHEET` (`0x0085`) record.
+    pub(crate) last_boundsheet_end: Option<usize>,
+    /// Byte offset immediately after `COUNTRY` (`0x008C`), if present.
+    pub(crate) country_end: Option<usize>,
+    /// Byte offset immediately after the last `SUPBOOK` (+ trailing `EXTERNNAME`/`XCT`/`CRN`) group.
+    pub(crate) last_supbook_group_end: Option<usize>,
+    /// Byte range covering `EXTERNSHEET` (`0x0017`) + any trailing `CONTINUE` (`0x003C`) records.
+    pub(crate) externsheet_range: Option<Range<usize>>,
+    /// Byte offset of the first `NAME` (`0x0018`) record, if present.
+    pub(crate) first_name_start: Option<usize>,
+    /// Byte offset immediately after the last `NAME` (`0x0018`) + trailing `CONTINUE`s.
+    pub(crate) last_name_end: Option<usize>,
+    /// All `BOUNDSHEET` names in original file order (the index space of `EXTERNSHEET` and `NAME.itab`).
+    pub(crate) bof_sheet_names: Vec<String>,
+    /// Worksheet (`dt == 0`) name -> 0-based `BOUNDSHEET` index.
+    pub(crate) ws_bof_idx_by_name: HashMap<String, usize>,
     /// All `BOUNDSHEET` substreams ordered by original stream offset.
     pub(crate) substreams: Vec<SheetSubstreamInfo>,
     /// Worksheet (`dt == 0`) name -> index into `substreams`.
@@ -421,6 +464,22 @@ impl WorkbookLayout {
         let mut extsst_range: Option<Range<usize>> = None;
         let mut recalc_field: Option<Range<usize>> = None;
         let mut xf_locked = Vec::new();
+        let mut font_count_phys = 0usize;
+        let mut first_format_start: Option<usize> = None;
+        let mut first_xf_start: Option<usize> = None;
+        let mut last_font_end: Option<usize> = None;
+        let mut last_format_end: Option<usize> = None;
+        let mut last_xf_end: Option<usize> = None;
+        let mut xfcrc_pos: Option<usize> = None;
+        let mut last_boundsheet_end: Option<usize> = None;
+        let mut country_end: Option<usize> = None;
+        let mut last_supbook_group_end: Option<usize> = None;
+        let mut in_supbook_group = false;
+        let mut externsheet_range: Option<Range<usize>> = None;
+        let mut first_name_start: Option<usize> = None;
+        let mut last_name_end: Option<usize> = None;
+        let mut bof_sheet_names: Vec<String> = Vec::new();
+        let mut ws_bof_idx_by_name: HashMap<String, usize> = HashMap::new();
         let mut raw_sheets: Vec<(usize, usize, u8, String)> = Vec::new();
         let mut seen_offsets = HashSet::new();
         let mut seen_ws_names = HashSet::new();
@@ -437,6 +496,9 @@ impl WorkbookLayout {
         loop {
             let (rec_start, id, body_range) = next_record(data, &mut p)?;
             let b = &data[body_range.clone()];
+            if in_supbook_group && !matches!(id, SUPBOOK | EXTERNNAME | XCT | CRN | CONTINUE) {
+                in_supbook_group = false;
+            }
             match id {
                 EOF => {
                     ensure!(b.is_empty(), "全局 EOF 记录无效");
@@ -454,9 +516,65 @@ impl WorkbookLayout {
                 0x005B if b.len() < 6 || word(b, 0)? != 0 || word(b, 2)? != 0 => {
                     bail!("文件设置了修改权限")
                 }
+                FONT => {
+                    font_count_phys += 1;
+                    last_font_end = Some(p);
+                }
+                FORMAT => {
+                    first_format_start.get_or_insert(rec_start);
+                    last_format_end = Some(p);
+                }
                 XF => {
+                    first_xf_start.get_or_insert(rec_start);
                     let locked = b.len() >= 6 && (word(b, 4)? & 1) != 0;
                     xf_locked.push(locked);
+                    last_xf_end = Some(p);
+                }
+                XFCRC => {
+                    if b.len() == 20 && word(b, 0)? == XFCRC && xfcrc_pos.is_none() {
+                        xfcrc_pos = Some(rec_start);
+                    }
+                }
+                COUNTRY => {
+                    country_end = Some(p);
+                }
+                SUPBOOK => {
+                    let mut tail = p;
+                    while tail + 4 <= data.len() && word(data, tail)? == CONTINUE {
+                        let (_, _, _) = next_record(data, &mut tail)?;
+                    }
+                    p = tail;
+                    in_supbook_group = true;
+                    last_supbook_group_end = Some(p);
+                }
+                EXTERNNAME | XCT | CRN if in_supbook_group => {
+                    let mut tail = p;
+                    while tail + 4 <= data.len() && word(data, tail)? == CONTINUE {
+                        let (_, _, _) = next_record(data, &mut tail)?;
+                    }
+                    p = tail;
+                    last_supbook_group_end = Some(p);
+                }
+                EXTERNSHEET => {
+                    let mut tail = p;
+                    while tail + 4 <= data.len() && word(data, tail)? == CONTINUE {
+                        let (_, _, _) = next_record(data, &mut tail)?;
+                    }
+                    if externsheet_range.is_some() {
+                        record_issue("全局子流含重复 EXTERNSHEET 记录".into());
+                    } else {
+                        externsheet_range = Some(rec_start..tail);
+                    }
+                    p = tail;
+                }
+                NAME_REC => {
+                    let mut tail = p;
+                    while tail + 4 <= data.len() && word(data, tail)? == CONTINUE {
+                        let (_, _, _) = next_record(data, &mut tail)?;
+                    }
+                    first_name_start.get_or_insert(rec_start);
+                    last_name_end = Some(tail);
+                    p = tail;
                 }
                 BOUNDSHEET => {
                     let offset = usize::try_from(dword(b, 0)?)?;
@@ -472,10 +590,14 @@ impl WorkbookLayout {
                             .context("表名不完整")?,
                         wide,
                     )?;
+                    let bof_idx = bof_sheet_names.len();
+                    bof_sheet_names.push(name.clone());
                     if dt == 0 {
                         ensure!(seen_ws_names.insert(name.clone()), "表名重复");
+                        ws_bof_idx_by_name.insert(name.clone(), bof_idx);
                     }
                     raw_sheets.push((offset, body_range.start, dt, name));
+                    last_boundsheet_end = Some(p);
                 }
                 SST => {
                     ensure!(sst_range.is_none(), "多个共享字符串表");
@@ -492,10 +614,12 @@ impl WorkbookLayout {
                         || sst_range.as_ref().is_none_or(|r| r.end != rec_start)
                     {
                         record_issue("ExtSST 位置不在 SST 紧随其后".into());
+                    } else if b.len() < 2 || (b.len() - 2) % 8 != 0 {
+                        record_issue("ExtSST 记录长度无效".into());
                     } else {
-                        if let Err(e) = validate_extsst(data, sst_range.as_ref().unwrap(), b) {
-                            record_issue(format!("ExtSST 校验失败: {e}"));
-                        }
+                        // WPS-saved `.xls` files can carry stale `abs` offsets inside advisory
+                        // `ExtSST` buckets; `relocate_with_globals` rebuilds `ExtSST` from scratch
+                        // and strictly validates the emitted buckets via `validate_extsst`.
                         extsst_range = Some(rec_start..p);
                     }
                 }
@@ -572,6 +696,21 @@ impl WorkbookLayout {
             extsst_range,
             recalc_field,
             xf_locked,
+            font_count_phys,
+            first_format_start,
+            first_xf_start,
+            last_font_end,
+            last_format_end,
+            last_xf_end,
+            xfcrc_pos,
+            last_boundsheet_end,
+            country_end,
+            last_supbook_group_end,
+            externsheet_range,
+            first_name_start,
+            last_name_end,
+            bof_sheet_names,
+            ws_bof_idx_by_name,
             substreams,
             sheet_by_name,
             trailing_start: cursor,
@@ -1592,6 +1731,166 @@ pub(crate) struct RelocOptions {
     pub(crate) reset_recalc_id: bool,
 }
 
+/// Append-only Globals table extensions applied during relocation while preserving
+/// 100% of existing `FONT` / `FORMAT` / `XF` / `SUPBOOK` / `EXTERNSHEET` / `NAME` indices.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct GlobalsAppend {
+    /// New `FONT (0x0031)` record bodies appended after the last existing `FONT`.
+    pub(crate) new_fonts: Vec<Vec<u8>>,
+    /// New `FORMAT (0x041E)` record bodies appended after the last existing `FORMAT`.
+    pub(crate) new_formats: Vec<Vec<u8>>,
+    /// New 20-byte `XF (0x00E0)` record bodies appended after the last existing `XF`.
+    pub(crate) new_xfs: Vec<Vec<u8>>,
+    /// New `SUPBOOK (0x01AE)` record bodies appended after the last existing `SUPBOOK` group.
+    pub(crate) new_supbooks: Vec<Vec<u8>>,
+    /// Full `EXTERNSHEET (0x0017)` XTI list (existing + appended) when any new XTI was added.
+    pub(crate) updated_extern_sheets: Option<Vec<crate::xls_formula::DecodedExternSheet>>,
+    /// New `NAME (0x0018)` record bodies (e.g. `_xlfn.*` stubs) appended after the last `NAME`.
+    pub(crate) new_names: Vec<Vec<u8>>,
+}
+
+impl GlobalsAppend {
+    #[allow(dead_code)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.new_fonts.is_empty()
+            && self.new_formats.is_empty()
+            && self.new_xfs.is_empty()
+            && self.new_supbooks.is_empty()
+            && self.updated_extern_sheets.is_none()
+            && self.new_names.is_empty()
+    }
+}
+
+/// Output of `WorkbookLayout::relocate_with_globals`, exposing `(old_xf_count, new_xf_count)`
+/// so `biff8_native` can extend sibling `/ETExtData` XF metadata when new XFs are appended.
+#[derive(Clone, Debug)]
+pub(crate) struct RelocResult {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) old_xf_count: usize,
+    pub(crate) new_xf_count: usize,
+}
+
+/// Non-reflected MSB-first CRC-32 with MS-XLS §2.4.354 `XFCRC` polynomial `0x0000_00AF`.
+fn xfcrc_step(mut crc: u32, bytes: &[u8]) -> u32 {
+    for &byte in bytes {
+        crc ^= u32::from(byte) << 24;
+        for _ in 0..8 {
+            if (crc & 0x8000_0000) != 0 {
+                crc = (crc << 1) ^ 0x0000_00AF;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+/// Compute `(cxfs, crc)` over every `XF (0x00E0)` record body in the Globals substream of `data`.
+pub(crate) fn compute_globals_xfcrc(data: &[u8]) -> Result<(u16, u32)> {
+    let mut p = 0usize;
+    let mut count = 0usize;
+    let mut crc = 0u32;
+    while p < data.len() {
+        let (_, id, body_range) = next_record(data, &mut p)?;
+        if id == EOF {
+            break;
+        }
+        if id == XF {
+            crc = xfcrc_step(crc, &data[body_range]);
+            count += 1;
+        }
+    }
+    let cxfs = u16::try_from(count).context("XF 数量超出 u16")?;
+    Ok((cxfs, crc))
+}
+
+/// Serialize a complete `EXTERNSHEET (0x0017)` (+ `CONTINUE 0x003C` chunks when > 1370 entries)
+/// record sequence, splitting cleanly on 6-byte `XTI` boundaries.
+fn serialize_externsheet(xtis: &[crate::xls_formula::DecodedExternSheet]) -> Result<Vec<u8>> {
+    let count = u16::try_from(xtis.len()).context("EXTERNSHEET 条目数超出 u16")?;
+    let mut out = Vec::with_capacity(6 + xtis.len() * 6);
+    const MAX_XTIS_PER_REC: usize = (MAX_BIFF_BODY - 2) / 6; // 1370
+    let first_take = xtis.len().min(MAX_XTIS_PER_REC);
+    let mut body = Vec::with_capacity(2 + first_take * 6);
+    body.extend_from_slice(&count.to_le_bytes());
+    for xti in &xtis[..first_take] {
+        body.extend_from_slice(&xti.supbook.to_le_bytes());
+        body.extend_from_slice(&xti.first_sheet.to_le_bytes());
+        body.extend_from_slice(&xti.last_sheet.to_le_bytes());
+    }
+    append_record(&mut out, EXTERNSHEET, &body)?;
+    for chunk in xtis[first_take..].chunks(MAX_XTIS_PER_REC) {
+        let mut cbody = Vec::with_capacity(chunk.len() * 6);
+        for xti in chunk {
+            cbody.extend_from_slice(&xti.supbook.to_le_bytes());
+            cbody.extend_from_slice(&xti.first_sheet.to_le_bytes());
+            cbody.extend_from_slice(&xti.last_sheet.to_le_bytes());
+        }
+        append_record(&mut out, CONTINUE, &cbody)?;
+    }
+    Ok(out)
+}
+
+/// Byte length of the next BIFF8 RPN token in `rgce` (MS-XLS §2.5.198).
+pub(crate) fn ptg_token_len(rgce: &[u8]) -> Result<usize> {
+    let &ptg = rgce.first().context("BIFF8 RPN 记号流为空")?;
+    let need = match ptg {
+        0x01 | 0x02 => 5, // PtgExp, PtgTbl
+        0x03..=0x16 => 1, // binary/unary ops, PtgParen, PtgMissArg
+        0x17 => {
+            let cch = usize::from(*rgce.get(1).context("PtgStr 截断")?);
+            let flags = *rgce.get(2).context("PtgStr 标志截断")?;
+            ensure!(flags <= 1, "PtgStr 标志位无效: 0x{flags:02X}");
+            3 + cch * (1 + usize::from(flags))
+        }
+        0x18 => {
+            let etpg = *rgce.get(1).context("PtgExtend 截断")?;
+            match etpg {
+                0x19 => 13, // PtgList
+                0x1D => 5,  // PtgSxName
+                other => bail!("BIFF8 公式含未支持的扩展记号 PtgExtend(0x{other:02X})"),
+            }
+        }
+        0x19 => {
+            let grbit = *rgce.get(1).context("PtgAttr 截断")?;
+            let w_attr = usize::from(word(rgce, 2)?);
+            if grbit & 0x04 != 0 {
+                4 + (w_attr + 1) * 2
+            } else {
+                4
+            }
+        }
+        0x1C | 0x1D => 2, // PtgErr, PtgBool
+        0x1E => 3,        // PtgInt
+        0x1F => 9,        // PtgNum
+        0x20..=0x7F => {
+            let base = (ptg & 0x1F) | 0x20;
+            match base {
+                0x20 => 8,        // PtgArray
+                0x21 => 3,        // PtgFunc
+                0x22 => 4,        // PtgFuncVar
+                0x23 => 5,        // PtgName
+                0x24 => 5,        // PtgRef
+                0x25 => 9,        // PtgArea
+                0x26..=0x28 => 7, // PtgMemArea, PtgMemErr, PtgMemNoMem
+                0x29 => 3,        // PtgMemFunc
+                0x2A => 5,        // PtgRefErr
+                0x2B => 9,        // PtgAreaErr
+                0x2C => 5,        // PtgRefN
+                0x2D => 9,        // PtgAreaN
+                0x2E | 0x2F => 3, // PtgMemAreaN, PtgMemNoMemN
+                0x39 => 7,        // PtgNameX
+                0x3A | 0x3C => 7, // PtgRef3d, PtgRefErr3d
+                0x3B | 0x3D => 11, // PtgArea3d, PtgAreaErr3d
+                _ => bail!("未知 BIFF8 RPN 记号 0x{ptg:02X}"),
+            }
+        }
+        _ => bail!("未知 BIFF8 RPN 记号 0x{ptg:02X}"),
+    };
+    ensure!(need <= rgce.len(), "BIFF8 RPN 记号 0x{ptg:02X} 截断");
+    Ok(need)
+}
+
 fn build_extsst_body(new_sst_offset: usize, starts: &[(usize, usize)]) -> Result<Vec<u8>> {
     if starts.is_empty() {
         return Ok(8u16.to_le_bytes().to_vec());
@@ -1784,6 +2083,21 @@ impl WorkbookLayout {
         rewrites: &[SheetRewrite],
         opts: RelocOptions,
     ) -> Result<Vec<u8>> {
+        let res = self.relocate_with_globals(data, sst, &GlobalsAppend::default(), rewrites, opts)?;
+        Ok(res.bytes)
+    }
+
+    /// Relocate the BIFF8 `Workbook` stream while optionally appending new Globals table records
+    /// (`FONT`, `FORMAT`, `XF`, `SUPBOOK`, `EXTERNSHEET`, `NAME`), updating `XFCRC (0x087C)`,
+    /// rebuilding `SST`/`EXTSST`, and relocating every `BOUNDSHEET` and worksheet `INDEX`/`DBCELL`.
+    pub(crate) fn relocate_with_globals(
+        &self,
+        data: &[u8],
+        sst: &SstAppender,
+        globals_append: &GlobalsAppend,
+        rewrites: &[SheetRewrite],
+        opts: RelocOptions,
+    ) -> Result<RelocResult> {
         self.ensure_relocatable()?;
         ensure!(data.len() == self.original_len, "工作簿流长度已变化");
         ensure!(
@@ -1791,60 +2105,221 @@ impl WorkbookLayout {
             "工作表重写清单数量与工作簿子流数不符"
         );
 
-        let mut out = Vec::with_capacity(data.len() + 4096);
+        let old_xf_count = self.xf_locked.len();
+        let new_xf_count = old_xf_count
+            .checked_add(globals_append.new_xfs.len())
+            .context("XF 数量溢出")?;
+        ensure!(
+            new_xf_count <= MAX_BIFF8_XFS,
+            "工作簿样式数量 ({new_xf_count}) 超出 .xls 上限 {MAX_BIFF8_XFS}"
+        );
 
-        // 1. Rebuild Globals with updated SST + EXTSST (or synthesized SST + EXTSST before EOF),
-        //    scrubbing any SST slots newly orphaned by `rewrites` when complete accounting holds.
+        // 1. Prepare SST + EXTSST payload (scrubbing newly orphaned slots when complete accounting holds).
         let scrub_slots = self.newly_orphaned_sst_slots(data, sst, rewrites)?;
         let (sst_bytes, starts) = sst.build_sst_and_starts_with_scrub(&scrub_slots)?;
         let emit_extsst = self.extsst_range.is_some()
             || (self.sst_range.is_none() && !sst_bytes.is_empty());
-
         let old_sst_block = self.sst_and_extsst_range();
-        let new_sst_block_end;
 
-        if let Some(old_block) = &old_sst_block {
-            out.extend_from_slice(&data[..old_block.start]);
-            let new_sst_block_start = out.len();
-            out.extend_from_slice(&sst_bytes);
-            if emit_extsst {
-                let ext_body = build_extsst_body(new_sst_block_start, &starts)?;
-                append_record(&mut out, EXTSST, &ext_body)?;
+        // 2. Assemble ordered, non-overlapping Globals splices at spec-correct MS-XLS anchors.
+        enum SpliceKind {
+            Bytes(Vec<u8>),
+            SstBlock,
+        }
+        struct GlobalsSplice {
+            old_range: Range<usize>,
+            priority: u8,
+            kind: SpliceKind,
+        }
+        let mut splices: Vec<GlobalsSplice> = Vec::new();
+
+        if !globals_append.new_fonts.is_empty() {
+            let pos = self
+                .last_font_end
+                .or(self.first_format_start)
+                .or(self.first_xf_start)
+                .unwrap_or(self.globals_eof_pos);
+            let mut buf = Vec::new();
+            for body in &globals_append.new_fonts {
+                append_record(&mut buf, FONT, body)?;
             }
-            new_sst_block_end = out.len();
-            out.extend_from_slice(&data[old_block.end..self.globals_end]);
-        } else if !sst_bytes.is_empty() {
-            // Synthesize SST + EXTSST right before Globals EOF (0x000A)
-            out.extend_from_slice(&data[..self.globals_eof_pos]);
-            let new_sst_block_start = out.len();
-            out.extend_from_slice(&sst_bytes);
-            if emit_extsst {
-                let ext_body = build_extsst_body(new_sst_block_start, &starts)?;
-                append_record(&mut out, EXTSST, &ext_body)?;
-            }
-            new_sst_block_end = out.len();
-            out.extend_from_slice(&data[self.globals_eof_pos..self.globals_end]);
-        } else {
-            out.extend_from_slice(&data[..self.globals_end]);
-            new_sst_block_end = self.globals_eof_pos;
+            splices.push(GlobalsSplice {
+                old_range: pos..pos,
+                priority: 10,
+                kind: SpliceKind::Bytes(buf),
+            });
         }
 
-        // Helper to map an original Globals offset to its new offset inside `out`
+        if !globals_append.new_formats.is_empty() {
+            let pos = self
+                .last_format_end
+                .or(self.first_xf_start)
+                .or(self.last_font_end)
+                .unwrap_or(self.globals_eof_pos);
+            let mut buf = Vec::new();
+            for body in &globals_append.new_formats {
+                append_record(&mut buf, FORMAT, body)?;
+            }
+            splices.push(GlobalsSplice {
+                old_range: pos..pos,
+                priority: 20,
+                kind: SpliceKind::Bytes(buf),
+            });
+        }
+
+        if !globals_append.new_xfs.is_empty() {
+            let pos = self
+                .last_xf_end
+                .or(self.last_format_end)
+                .or(self.last_font_end)
+                .unwrap_or(self.globals_eof_pos);
+            let mut buf = Vec::new();
+            for body in &globals_append.new_xfs {
+                ensure!(body.len() == 20, "新增 XF 记录长度必须为 20 字节");
+                append_record(&mut buf, XF, body)?;
+            }
+            splices.push(GlobalsSplice {
+                old_range: pos..pos,
+                priority: 30,
+                kind: SpliceKind::Bytes(buf),
+            });
+        }
+
+        let supbook_anchor = self
+            .last_supbook_group_end
+            .or_else(|| self.externsheet_range.as_ref().map(|r| r.start))
+            .or(self.first_name_start)
+            .or_else(|| {
+                self.country_end
+                    .filter(|&e| e >= self.last_boundsheet_end.unwrap_or(0))
+            })
+            .or(self.last_boundsheet_end)
+            .unwrap_or(self.globals_eof_pos);
+
+        if !globals_append.new_supbooks.is_empty() {
+            if let Some(es_r) = &self.externsheet_range {
+                ensure!(
+                    supbook_anchor <= es_r.start,
+                    "原工作簿 SUPBOOK 位于 EXTERNSHEET 之后，无法安全追加外部簿记录"
+                );
+            }
+            let mut buf = Vec::new();
+            for body in &globals_append.new_supbooks {
+                append_record(&mut buf, SUPBOOK, body)?;
+            }
+            splices.push(GlobalsSplice {
+                old_range: supbook_anchor..supbook_anchor,
+                priority: 40,
+                kind: SpliceKind::Bytes(buf),
+            });
+        }
+
+        if let Some(all_xtis) = &globals_append.updated_extern_sheets {
+            let es_bytes = serialize_externsheet(all_xtis)?;
+            let old_range = self
+                .externsheet_range
+                .clone()
+                .unwrap_or(supbook_anchor..supbook_anchor);
+            splices.push(GlobalsSplice {
+                old_range,
+                priority: 50,
+                kind: SpliceKind::Bytes(es_bytes),
+            });
+        }
+
+        if !globals_append.new_names.is_empty() {
+            let pos = self
+                .last_name_end
+                .or_else(|| self.externsheet_range.as_ref().map(|r| r.end))
+                .unwrap_or(supbook_anchor);
+            let mut buf = Vec::new();
+            for body in &globals_append.new_names {
+                append_record(&mut buf, NAME_REC, body)?;
+            }
+            splices.push(GlobalsSplice {
+                old_range: pos..pos,
+                priority: 60,
+                kind: SpliceKind::Bytes(buf),
+            });
+        }
+
+        if let Some(old_block) = &old_sst_block {
+            splices.push(GlobalsSplice {
+                old_range: old_block.clone(),
+                priority: 70,
+                kind: SpliceKind::SstBlock,
+            });
+        } else if !sst_bytes.is_empty() {
+            splices.push(GlobalsSplice {
+                old_range: self.globals_eof_pos..self.globals_eof_pos,
+                priority: 70,
+                kind: SpliceKind::SstBlock,
+            });
+        }
+
+        splices.sort_by_key(|s| (s.old_range.start, s.priority));
+
+        let mut out = Vec::with_capacity(data.len() + 8192);
+        let mut applied_splices: Vec<(Range<usize>, Range<usize>)> =
+            Vec::with_capacity(splices.len());
+        let mut cursor = 0usize;
+        for splice in splices {
+            ensure!(
+                splice.old_range.start >= cursor && splice.old_range.end <= self.globals_end,
+                "Globals 追加区间重叠或越界 ({}..{}, cursor={cursor})",
+                splice.old_range.start,
+                splice.old_range.end
+            );
+            out.extend_from_slice(&data[cursor..splice.old_range.start]);
+            let new_start = out.len();
+            match splice.kind {
+                SpliceKind::Bytes(bytes) => out.extend_from_slice(&bytes),
+                SpliceKind::SstBlock => {
+                    out.extend_from_slice(&sst_bytes);
+                    if emit_extsst {
+                        let ext_body = build_extsst_body(new_start, &starts)?;
+                        append_record(&mut out, EXTSST, &ext_body)?;
+                    }
+                }
+            }
+            let new_end = out.len();
+            applied_splices.push((splice.old_range.clone(), new_start..new_end));
+            cursor = splice.old_range.end;
+        }
+        out.extend_from_slice(&data[cursor..self.globals_end]);
+        let new_globals_end = out.len();
+
+        // Map an original Globals byte offset into its relocated offset inside `out`.
         let map_global_offset = |old_pos: usize| -> Result<usize> {
             ensure!(old_pos < self.globals_end, "全局偏移越界");
-            if let Some(old_block) = &old_sst_block {
-                if old_pos < old_block.start {
-                    Ok(old_pos)
-                } else {
-                    ensure!(old_pos >= old_block.end, "目标偏移落在被替换的 SST 区间内");
-                    Ok(new_sst_block_end + (old_pos - old_block.end))
+            let mut shift: isize = 0;
+            for (old_r, new_r) in &applied_splices {
+                if old_pos < old_r.start {
+                    break;
                 }
-            } else if !sst_bytes.is_empty() && old_pos >= self.globals_eof_pos {
-                Ok(new_sst_block_end + (old_pos - self.globals_eof_pos))
-            } else {
-                Ok(old_pos)
+                if old_r.start < old_r.end {
+                    ensure!(old_pos >= old_r.end, "目标偏移落在被替换的全局区间内");
+                }
+                shift += new_r.len() as isize - old_r.len() as isize;
             }
+            usize::try_from(old_pos as isize + shift).context("全局偏移重定位下溢")
         };
+
+        // Update XFCRC (0x087C) whenever new XF records were appended so Excel/WPS keep XFExt valid.
+        if !globals_append.new_xfs.is_empty()
+            && let Some(orig_xfcrc_pos) = self.xfcrc_pos
+        {
+            let new_xfcrc_pos = map_global_offset(orig_xfcrc_pos)?;
+            let (cxfs, crc) = compute_globals_xfcrc(&out[..new_globals_end])?;
+            ensure!(
+                usize::from(cxfs) == new_xf_count,
+                "XFCRC 重算 XF 计数 ({cxfs}) 与预期 ({new_xf_count}) 不符"
+            );
+            out[new_xfcrc_pos + 4 + 14..new_xfcrc_pos + 4 + 16]
+                .copy_from_slice(&cxfs.to_le_bytes());
+            out[new_xfcrc_pos + 4 + 16..new_xfcrc_pos + 4 + 20]
+                .copy_from_slice(&crc.to_le_bytes());
+        }
 
         // Optional RECALCID reset in Globals
         if opts.reset_recalc_id {
@@ -1857,7 +2332,7 @@ impl WorkbookLayout {
             out[new_start..new_start + 4].copy_from_slice(&[0u8; 4]);
         }
 
-        // 2. Emit every substream in original stream order, relocating BOUNDSHEET + INDEX
+        // 3. Emit every substream in original stream order, relocating BOUNDSHEET + INDEX
         for (info, rewrite) in self.substreams.iter().zip(rewrites) {
             let new_sheet_bof = out.len();
             let bs_field = map_global_offset(info.boundsheet_pos_field)?;
@@ -1933,7 +2408,7 @@ impl WorkbookLayout {
             }
         }
 
-        // 3. Preserve CFB regular-sector (>= 4096 bytes) alignment so Workbook never moves into mini-stream
+        // 4. Preserve CFB regular-sector (>= 4096 bytes) alignment so Workbook never moves into mini-stream
         if out.len() < MIN_WORKBOOK_STREAM_LEN {
             out.resize(MIN_WORKBOOK_STREAM_LEN, 0);
         }
@@ -1943,8 +2418,16 @@ impl WorkbookLayout {
         verify
             .ensure_relocatable()
             .context("重定位后的工作簿流指针自检失败")?;
+        if let (Some(sr), Some(er)) = (&verify.sst_range, &verify.extsst_range) {
+            validate_extsst(&out, sr, &out[er.start + 4..er.end])
+                .context("重定位后的 ExtSST 指针自检失败")?;
+        }
 
-        Ok(out)
+        Ok(RelocResult {
+            bytes: out,
+            old_xf_count,
+            new_xf_count,
+        })
     }
 }
 
@@ -1971,6 +2454,1169 @@ fn relocate_unchanged_index(
         out[slot..slot + 4].copy_from_slice(&db_abs.to_le_bytes());
     }
     Ok(())
+}
+
+// ============================================================================
+// Incremental Globals Style Appender (PALETTE / FORMAT / FONT / XF)
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct StyleFontKey {
+    norm_name: String,
+    height_twips: u16,
+    bold: bool,
+    italic: bool,
+    strikethrough: bool,
+    vert_align: u8,
+    uls: u8,
+    color: [u8; 3],
+}
+
+fn biff_border_code(style: u8) -> u8 {
+    match style {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 5,
+        4 => 6,
+        5 => 3,
+        6 => 4,
+        7 | 12 | 13 => style,
+        8 => 9,
+        9 => 11,
+        10 => 8,
+        11 => 10,
+        _ => 1,
+    }
+}
+
+fn safe_builtin_format_id(code: &str) -> Option<u16> {
+    Some(match code {
+        "" => 0,
+        "0" => 1,
+        "0.00" => 2,
+        "#,##0" => 3,
+        "#,##0.00" => 4,
+        "0%" => 9,
+        "0.00%" => 10,
+        "0.00E+00" => 11,
+        "mm-dd-yy" => 14,
+        "d-mmm-yy" => 15,
+        "h:mm" => 20,
+        "h:mm:ss" => 21,
+        "yyyy-mm-dd h:mm" => 22,
+        "@" => 49,
+        _ => return None,
+    })
+}
+
+fn encode_format_body(id: u16, code: &str) -> Result<Vec<u8>> {
+    let wide = !code.is_ascii();
+    let mut b = Vec::with_capacity(5 + code.len() * if wide { 2 } else { 1 });
+    b.extend_from_slice(&id.to_le_bytes());
+    if wide {
+        let units: Vec<u16> = code.encode_utf16().collect();
+        ensure!(
+            units.len() <= (MAX_BIFF_BODY - 5) / 2,
+            "自定义数字格式过长，超出 BIFF8 记录上限"
+        );
+        b.extend_from_slice(&(units.len() as u16).to_le_bytes());
+        b.push(1);
+        for u in units {
+            b.extend_from_slice(&u.to_le_bytes());
+        }
+    } else {
+        ensure!(
+            code.len() <= MAX_BIFF_BODY - 5,
+            "自定义数字格式过长，超出 BIFF8 记录上限"
+        );
+        b.extend_from_slice(&(code.len() as u16).to_le_bytes());
+        b.push(0);
+        b.extend_from_slice(code.as_bytes());
+    }
+    Ok(b)
+}
+
+fn encode_font_body(
+    name: &str,
+    height_twips: u16,
+    bold: bool,
+    italic: bool,
+    strikethrough: bool,
+    vert_align: u8,
+    uls: u8,
+    icv: u16,
+) -> Result<Vec<u8>> {
+    let units: Vec<u16> = name.encode_utf16().collect();
+    ensure!(
+        !units.is_empty() && units.len() <= 31 && !name.contains('\0'),
+        "字体名称为空、含空字符或超过 31 个 UTF-16 码元"
+    );
+    let mut b = Vec::with_capacity(16 + units.len() * 2);
+    b.extend_from_slice(&height_twips.to_le_bytes());
+    let flags = u16::from(bold)
+        | (u16::from(italic) << 1)
+        | (u16::from(uls != 0) << 2)
+        | (u16::from(strikethrough) << 3);
+    b.extend_from_slice(&flags.to_le_bytes());
+    b.extend_from_slice(&icv.to_le_bytes());
+    b.extend_from_slice(&(if bold { 700u16 } else { 400u16 }).to_le_bytes());
+    b.extend_from_slice(&u16::from(vert_align).to_le_bytes());
+    b.push(uls);
+    b.push(crate::xls_style::FONT_FAMILY);
+    b.push(crate::xls_style::FONT_CHARSET);
+    b.push(0); // reserved
+    b.push(units.len() as u8);
+    b.push(1); // UTF-16LE
+    for u in units {
+        b.extend_from_slice(&u.to_le_bytes());
+    }
+    Ok(b)
+}
+
+/// Incremental Globals style table appender for pure-Rust BIFF8 patching.
+///
+/// Decodes the workbook's existing `PALETTE`, `FORMAT`, `FONT`, `XF`, and `XFExt` records using
+/// `crate::xls_style::BiffStyleBuilder`, reuses existing cell XFs whenever possible, and appends
+/// minimal new `FORMAT` / `FONT` / `XF` records while keeping every existing index unchanged.
+#[derive(Clone, Debug)]
+pub(crate) struct StyleAppender {
+    palette: [[u8; 3]; 64],
+    orig_phys_font_count: usize,
+    orig_xf_count: usize,
+    default_font_name: String,
+    default_font_twips: u16,
+    implicit_default: Option<(String, u16)>,
+    /// Existing/appended canonical font key -> BIFF8 logical font index (with index 4 skipped).
+    font_map: HashMap<StyleFontKey, u16>,
+    /// Existing explicit `FORMAT` records (id -> code).
+    explicit_formats: HashMap<u16, String>,
+    /// Existing/appended format code -> BIFF8 format ID.
+    format_map: HashMap<String, u16>,
+    next_custom_format_id: u16,
+    /// Per-XF decoded `Option<CellStyle>` matching `BiffStyleBuilder::finish()`.
+    decoded_xfs: Vec<Option<crate::style::CellStyle>>,
+    /// Per-XF `fStyle == 0` flag (only cell XFs may be assigned to cells).
+    xf_is_cell: Vec<bool>,
+    /// Per-XF `fLocked` bit (`body[4] & 1 != 0`).
+    xf_locked: Vec<bool>,
+    /// Default cell XF index (typically 15).
+    default_cell_xf: u16,
+    /// Newly appended Globals record bodies.
+    new_fonts: Vec<Vec<u8>>,
+    new_formats: Vec<Vec<u8>>,
+    new_xfs: Vec<Vec<u8>>,
+}
+
+#[allow(dead_code)]
+impl StyleAppender {
+    pub(crate) fn from_stream(data: &[u8], layout: &WorkbookLayout) -> Result<Self> {
+        let mut palette = crate::xls_style::DEFAULT_PALETTE;
+        let mut builder = crate::xls_style::BiffStyleBuilder::new();
+        let mut explicit_formats: HashMap<u16, String> = HashMap::new();
+        let mut xf_is_cell: Vec<bool> = Vec::new();
+        let mut xf_locked: Vec<bool> = Vec::new();
+        let mut orig_phys_font_count = 0usize;
+
+        let mut p = 0usize;
+        while p < layout.globals_eof_pos {
+            let (_, id, body_range) = next_record(data, &mut p)?;
+            let body = &data[body_range];
+            builder.feed_record(id, body);
+            match id {
+                PALETTE if body.len() >= 2 => {
+                    let ccv = usize::from(word(body, 0)?);
+                    for k in 0..ccv {
+                        let off = 2 + k * 4;
+                        if off + 3 <= body.len() && 8 + k < palette.len() {
+                            palette[8 + k] = [body[off], body[off + 1], body[off + 2]];
+                        }
+                    }
+                }
+                FONT => {
+                    orig_phys_font_count += 1;
+                }
+                FORMAT if body.len() >= 5 => {
+                    let fmt_id = word(body, 0)?;
+                    let cch = usize::from(word(body, 2)?);
+                    let wide = (body[4] & 1) != 0;
+                    let end = (5 + cch * if wide { 2 } else { 1 }).min(body.len());
+                    let s = if wide {
+                        let units: Vec<u16> = body[5..end]
+                            .chunks(2)
+                            .map(|c| u16::from_le_bytes([c[0], *c.get(1).unwrap_or(&0)]))
+                            .collect();
+                        String::from_utf16_lossy(&units)
+                    } else {
+                        body[5..end].iter().map(|&b| char::from(b)).collect()
+                    };
+                    explicit_formats.insert(fmt_id, s);
+                }
+                XF => {
+                    let flags = if body.len() >= 6 { word(body, 4)? } else { 0 };
+                    xf_is_cell.push((flags & 0x0004) == 0);
+                    xf_locked.push((flags & 0x0001) != 0);
+                }
+                _ => {}
+            }
+        }
+
+        let (decoded_xfs, resolved_fonts) = builder.finish();
+        let orig_xf_count = decoded_xfs.len();
+
+        let (default_font_name, default_font_twips, implicit_default) =
+            if orig_phys_font_count >= 4 && !resolved_fonts.is_empty() {
+                let f0 = &resolved_fonts[0];
+                let name = if f0.name.is_empty() {
+                    "宋体".to_string()
+                } else {
+                    f0.name.clone()
+                };
+                let tw = if f0.height_twips >= 20 {
+                    f0.height_twips
+                } else {
+                    220
+                };
+                (name, tw, Some((f0.norm_name.clone(), f0.height_twips)))
+            } else if !resolved_fonts.is_empty() {
+                let f0 = &resolved_fonts[0];
+                let name = if f0.name.is_empty() {
+                    "宋体".to_string()
+                } else {
+                    f0.name.clone()
+                };
+                let tw = if f0.height_twips >= 20 {
+                    f0.height_twips
+                } else {
+                    220
+                };
+                (name, tw, Some((f0.norm_name.clone(), f0.height_twips)))
+            } else {
+                ("宋体".to_string(), 220, None)
+            };
+
+        let mut font_map: HashMap<StyleFontKey, u16> = HashMap::new();
+        for (logical_idx, f) in resolved_fonts.iter().enumerate() {
+            // Skip the synthetic duplicate slot inserted at index 4 (when >=4 fonts) or 0 (when <4).
+            if orig_phys_font_count >= 4 && logical_idx == 4 {
+                continue;
+            }
+            if orig_phys_font_count < 4 && logical_idx == 0 {
+                continue;
+            }
+            let uls = if !f.underline {
+                0
+            } else {
+                (if f.double_underline { 2 } else { 1 })
+                    | (if f.accounting_underline { 0x20 } else { 0 })
+            };
+            let key = StyleFontKey {
+                norm_name: f.norm_name.clone(),
+                height_twips: f.height_twips,
+                bold: f.bold,
+                italic: f.italic,
+                strikethrough: f.strikethrough,
+                vert_align: f.vert_align,
+                uls,
+                color: f.color,
+            };
+            font_map.entry(key).or_insert(logical_idx as u16);
+        }
+
+        // Build format_map: first non-overridden built-ins, then explicit FORMAT records.
+        let mut format_map: HashMap<String, u16> = HashMap::new();
+        for id in [0u16, 1, 2, 3, 4, 9, 10, 11, 14, 15, 20, 21, 22, 49] {
+            if !explicit_formats.contains_key(&id)
+                && let Some(code) = crate::xls_style::builtin_format(id)
+            {
+                format_map.entry(code.to_string()).or_insert(id);
+            }
+        }
+        let mut explicit_sorted: Vec<(u16, &String)> =
+            explicit_formats.iter().map(|(&id, s)| (id, s)).collect();
+        explicit_sorted.sort_unstable_by_key(|(id, _)| *id);
+        for (id, code) in explicit_sorted {
+            format_map.entry(code.clone()).or_insert(id);
+        }
+        let next_custom_format_id = explicit_formats
+            .keys()
+            .copied()
+            .max()
+            .unwrap_or(163)
+            .saturating_add(1)
+            .max(164);
+
+        let default_cell_xf = if 15 < orig_xf_count && xf_is_cell[15] && decoded_xfs[15].is_none() {
+            15
+        } else if let Some(idx) = (0..orig_xf_count)
+            .find(|&i| xf_is_cell[i] && decoded_xfs[i].is_none())
+        {
+            idx as u16
+        } else if 15 < orig_xf_count && xf_is_cell[15] {
+            15
+        } else {
+            (0..orig_xf_count)
+                .find(|&i| xf_is_cell[i])
+                .map_or(0, |i| i as u16)
+        };
+
+        Ok(Self {
+            palette,
+            orig_phys_font_count,
+            orig_xf_count,
+            default_font_name,
+            default_font_twips,
+            implicit_default,
+            font_map,
+            explicit_formats,
+            format_map,
+            next_custom_format_id,
+            decoded_xfs,
+            xf_is_cell,
+            xf_locked,
+            default_cell_xf,
+            new_fonts: Vec::new(),
+            new_formats: Vec::new(),
+            new_xfs: Vec::new(),
+        })
+    }
+
+    pub(crate) fn orig_xf_count(&self) -> usize {
+        self.orig_xf_count
+    }
+
+    pub(crate) fn xf_count(&self) -> usize {
+        self.decoded_xfs.len()
+    }
+
+    pub(crate) fn default_cell_xf(&self) -> u16 {
+        self.default_cell_xf
+    }
+
+    pub(crate) fn xf_locked(&self) -> &[bool] {
+        &self.xf_locked
+    }
+
+    /// Exact `CellStyle` that `xls_style::BiffStyleBuilder` decodes for `ixfe`.
+    pub(crate) fn projected_style(&self, ixfe: u16) -> crate::style::CellStyle {
+        self.decoded_xfs
+            .get(usize::from(ixfe))
+            .and_then(|o| o.clone())
+            .unwrap_or_default()
+    }
+
+    fn nearest_palette_index(&self, rgb: [u8; 3]) -> (u16, [u8; 3]) {
+        for idx in 8..64 {
+            if self.palette[idx] == rgb {
+                return (idx as u16, rgb);
+            }
+        }
+        let mut best_idx = 8usize;
+        let mut best_dist = u32::MAX;
+        for idx in 8..64 {
+            let c = self.palette[idx];
+            let dr = i32::from(c[0]) - i32::from(rgb[0]);
+            let dg = i32::from(c[1]) - i32::from(rgb[1]);
+            let db = i32::from(c[2]) - i32::from(rgb[2]);
+            let dist = (dr * dr + dg * dg + db * db) as u32;
+            if dist < best_dist {
+                best_dist = dist;
+                best_idx = idx;
+            }
+        }
+        (best_idx as u16, self.palette[best_idx])
+    }
+
+    fn palette_for_font(&self, rgb: [u8; 3]) -> (u16, [u8; 3]) {
+        if rgb == [0, 0, 0] {
+            return (0x7FFF, [0, 0, 0]);
+        }
+        self.nearest_palette_index(rgb)
+    }
+
+    fn palette_for_border(&self, rgb: [u8; 3]) -> (u16, [u8; 3]) {
+        if rgb == [0, 0, 0] {
+            return (0x40, [0, 0, 0]);
+        }
+        self.nearest_palette_index(rgb)
+    }
+
+    fn palette_for_fill(&self, rgb: [u8; 3]) -> (u16, [u8; 3]) {
+        if rgb == [0, 0, 0] && !self.palette[8..64].contains(&[0, 0, 0]) {
+            return (0x40, [0, 0, 0]);
+        }
+        self.nearest_palette_index(rgb)
+    }
+
+    fn matches_implicit_default(&self, st: &crate::style::CellStyle) -> bool {
+        if *st == crate::style::CellStyle::default() {
+            return true;
+        }
+        let Some((norm_name, tw)) = &self.implicit_default else {
+            return false;
+        };
+        let font_ok = st.font.is_empty() || crate::style::normalize_font(&st.font) == *norm_name;
+        let size_ok = st.size == 0.0 || (st.size - (*tw as f32 / 20.0)).abs() < 0.01;
+        font_ok
+            && size_ok
+            && !st.bold
+            && !st.italic
+            && !st.underline
+            && !st.double_underline
+            && !st.strikethrough
+            && st.vert_align == 0
+            && !st.vertical_text
+            && st.rotation == 0
+            && !st.hidden
+            && st.color == [0, 0, 0]
+            && st.halign == 0
+            && st.valign == 0
+            && !st.wrap
+            && !st.shrink_to_fit
+            && st.indent == 0
+            && st.format.is_empty()
+            && st.locked
+            && st.fill.is_none()
+            && st.diagonal.is_none()
+            && st.border.iter().all(|b| b.style == 0)
+    }
+
+    fn normalize_for_match(&self, st: &crate::style::CellStyle) -> crate::style::CellStyle {
+        let mut out = st.clone();
+        if out.font.is_empty() {
+            out.font = crate::style::normalize_font(&self.default_font_name);
+        } else {
+            out.font = crate::style::normalize_font(&out.font);
+        }
+        let twips = if out.size > 0.0 {
+            (out.size * 20.0).round().clamp(20.0, 8191.0) as u16
+        } else {
+            self.default_font_twips
+        };
+        out.size = (twips as f32 / 20.0 * 4.0).round() / 4.0;
+        if !out.underline {
+            out.double_underline = false;
+            out.accounting_underline = false;
+        }
+        if out.vertical_text {
+            out.rotation = 0;
+        } else {
+            out.rotation = out.rotation.clamp(-90, 90);
+        }
+        out.indent = out.indent.min(15);
+        out.halign = out.halign.min(5);
+        out.valign = out.valign.min(3);
+        out.vert_align = out.vert_align.min(2);
+        for b in &mut out.border {
+            if b.style == 0 {
+                b.color = [0, 0, 0];
+            } else {
+                b.style = crate::xls_style::map_border(biff_border_code(b.style));
+            }
+        }
+        if let Some(d) = &mut out.diagonal {
+            let code = biff_border_code(crate::style::Border::from_ooxml_name(&d.style));
+            if (!d.up && !d.down) || code == 0 {
+                out.diagonal = None;
+            } else {
+                d.style = crate::style::Border::ooxml_name(crate::xls_style::map_border(code)).into();
+                d.color_theme = None;
+            }
+        }
+        out
+    }
+
+    fn find_matching_cell_xf(&self, target: &crate::style::CellStyle) -> Option<u16> {
+        for (i, decoded) in self.decoded_xfs.iter().enumerate() {
+            if self.xf_is_cell[i] && decoded.as_ref() == Some(target) {
+                return Some(i as u16);
+            }
+        }
+        None
+    }
+
+    fn resolve_or_append_format(&mut self, code: &str) -> Result<u16> {
+        if let Some(&id) = self.format_map.get(code) {
+            return Ok(id);
+        }
+        if let Some(id) = safe_builtin_format_id(code)
+            && !self.explicit_formats.contains_key(&id)
+        {
+            self.format_map.insert(code.to_string(), id);
+            return Ok(id);
+        }
+        let id = self.next_custom_format_id;
+        ensure!(id < u16::MAX, "自定义数字格式编号超出 BIFF8 u16 上限");
+        self.next_custom_format_id = id + 1;
+        let body = encode_format_body(id, code)?;
+        self.new_formats.push(body);
+        self.explicit_formats.insert(id, code.to_string());
+        self.format_map.insert(code.to_string(), id);
+        Ok(id)
+    }
+
+    fn resolve_or_append_font(&mut self, st: &crate::style::CellStyle) -> Result<(u16, [u8; 3])> {
+        let raw_name = if st.font.is_empty() {
+            self.default_font_name.clone()
+        } else {
+            st.font.clone()
+        };
+        let norm_name = crate::style::normalize_font(&raw_name);
+        let height_twips = if st.size > 0.0 {
+            (st.size * 20.0).round().clamp(20.0, 8191.0) as u16
+        } else {
+            self.default_font_twips
+        };
+        let uls = if !st.underline {
+            0
+        } else {
+            (if st.double_underline { 2 } else { 1 })
+                | (if st.accounting_underline { 0x20 } else { 0 })
+        };
+        let (icv, quant_color) = self.palette_for_font(st.color);
+        let key = StyleFontKey {
+            norm_name,
+            height_twips,
+            bold: st.bold,
+            italic: st.italic,
+            strikethrough: st.strikethrough,
+            vert_align: st.vert_align.min(2),
+            uls,
+            color: quant_color,
+        };
+        if let Some(&existing) = self.font_map.get(&key) {
+            return Ok((existing, quant_color));
+        }
+        ensure!(
+            self.orig_phys_font_count >= 4,
+            "原工作簿字体表少于 4 条，无法安全追加新 BIFF8 FONT 记录"
+        );
+        let phys_idx = self.orig_phys_font_count + self.new_fonts.len();
+        // MS-XLS §2.4.122: font index 4 is reserved and skipped.
+        let logical_idx = if phys_idx < 4 { phys_idx } else { phys_idx + 1 };
+        ensure!(
+            logical_idx <= MAX_BIFF8_FONT_INDEX,
+            "工作簿字体数量超出 .xls 上限 {MAX_BIFF8_FONT_INDEX}"
+        );
+        let body = encode_font_body(
+            &raw_name,
+            height_twips,
+            st.bold,
+            st.italic,
+            st.strikethrough,
+            key.vert_align,
+            uls,
+            icv,
+        )?;
+        self.new_fonts.push(body);
+        self.font_map.insert(key, logical_idx as u16);
+        Ok((logical_idx as u16, quant_color))
+    }
+
+    /// Resolve `style` to an existing matching cell `ixfe`, or append minimal new
+    /// `FORMAT` / `FONT` / `XF` records and return the new `ixfe`.
+    pub(crate) fn resolve_or_append(&mut self, style: &crate::style::CellStyle) -> Result<u16> {
+        if self.matches_implicit_default(style) {
+            if self.decoded_xfs.get(usize::from(self.default_cell_xf)) == Some(&None) {
+                return Ok(self.default_cell_xf);
+            }
+            if let Some(idx) = (0..self.decoded_xfs.len())
+                .find(|&i| self.xf_is_cell[i] && self.decoded_xfs[i].is_none())
+            {
+                return Ok(idx as u16);
+            }
+        }
+
+        // First try exact match (including existing XFExt true-color XFs).
+        let norm = self.normalize_for_match(style);
+        if let Some(ixfe) = self.find_matching_cell_xf(&norm) {
+            return Ok(ixfe);
+        }
+
+        // Quantize colors against the workbook's fixed 56-color palette (without mutating PALETTE)
+        // and check again before allocating any new records.
+        let mut quant = norm.clone();
+        let (_, font_rgb) = self.palette_for_font(quant.color);
+        quant.color = font_rgb;
+        let fill_resolved = quant.fill.map(|rgb| self.palette_for_fill(rgb));
+        quant.fill = fill_resolved.map(|(_, rgb)| rgb);
+        let mut border_codes = [0u8; 4];
+        let mut border_icvs = [0x40u16; 4];
+        for k in 0..4 {
+            let code = biff_border_code(quant.border[k].style);
+            border_codes[k] = code;
+            if code != 0 {
+                let (icv, rgb) = self.palette_for_border(quant.border[k].color);
+                border_icvs[k] = icv;
+                quant.border[k].color = rgb;
+            }
+        }
+        let diag_encoded = if let Some(d) = &mut quant.diagonal {
+            let code = biff_border_code(crate::style::Border::from_ooxml_name(&d.style));
+            let flags = u8::from(d.down) | (u8::from(d.up) << 1);
+            if code != 0 && flags != 0 {
+                let (icv, rgb) = self.palette_for_border(d.color);
+                d.color = rgb;
+                (flags, code, icv)
+            } else {
+                (0, 0, 0)
+            }
+        } else {
+            (0, 0, 0)
+        };
+
+        if self.matches_implicit_default(&quant)
+            && let Some(idx) = (0..self.decoded_xfs.len())
+                .find(|&i| self.xf_is_cell[i] && self.decoded_xfs[i].is_none())
+        {
+            return Ok(idx as u16);
+        }
+        if let Some(ixfe) = self.find_matching_cell_xf(&quant) {
+            return Ok(ixfe);
+        }
+
+        // Append minimal new FORMAT / FONT / XF records.
+        ensure!(
+            self.decoded_xfs.len() < MAX_BIFF8_XFS,
+            "工作簿样式数量已达 .xls 上限 {MAX_BIFF8_XFS}，无法追加新样式"
+        );
+        let ifmt = self.resolve_or_append_format(&quant.format)?;
+        let (ifnt, _) = self.resolve_or_append_font(style)?;
+
+        let mut b = [0u8; 20];
+        b[0..2].copy_from_slice(&ifnt.to_le_bytes());
+        b[2..4].copy_from_slice(&ifmt.to_le_bytes());
+        let prot = u16::from(quant.locked) | (u16::from(quant.hidden) << 1);
+        b[4..6].copy_from_slice(&prot.to_le_bytes());
+        let biff_halign = match quant.halign {
+            4 => 6,
+            5 => 7,
+            o => o.min(7),
+        };
+        let biff_valign = match quant.valign {
+            1 => 0,
+            2 => 1,
+            _ => 2,
+        };
+        b[6] = (biff_halign & 7) | (u8::from(quant.wrap) << 3) | (biff_valign << 4);
+        b[7] = if quant.vertical_text {
+            255
+        } else if quant.rotation < 0 {
+            (90 - quant.rotation.clamp(-90, 0)) as u8
+        } else {
+            quant.rotation.min(90) as u8
+        };
+        b[8] = quant.indent.min(15) | (u8::from(quant.shrink_to_fit) << 4);
+        // CRITICAL: xls_style.rs only decodes valign when bit 0x10 (fAtrAlc) is set!
+        b[9] = 0x04
+            | 0x08
+            | (if quant.valign != 0 { 0x10 } else { 0 })
+            | 0x20
+            | (if fill_resolved.is_some() { 0x40 } else { 0 })
+            | (if !quant.locked || quant.hidden { 0x80 } else { 0 });
+
+        let [left, right, top, bottom] = border_codes.map(u32::from);
+        let [lc, rc, tc, bc] = border_icvs.map(u32::from);
+        let (diag_flags, diag_kind, diag_icv) = diag_encoded;
+        let edges = left
+            | (right << 4)
+            | (top << 8)
+            | (bottom << 12)
+            | (lc << 16)
+            | (rc << 23)
+            | (u32::from(diag_flags) << 30);
+        let border_fill = tc
+            | (bc << 7)
+            | (u32::from(diag_icv) << 14)
+            | (u32::from(diag_kind) << 21)
+            | (u32::from(fill_resolved.is_some()) << 26);
+        b[10..14].copy_from_slice(&edges.to_le_bytes());
+        b[14..18].copy_from_slice(&border_fill.to_le_bytes());
+        let fill_fore = fill_resolved.map_or(0x40u16, |(icv, _)| icv);
+        let fill_colors = (fill_fore & 0x007F) | (0x41 << 7);
+        b[18..20].copy_from_slice(&fill_colors.to_le_bytes());
+
+        let new_ixfe = u16::try_from(self.decoded_xfs.len()).context("XF 索引超出 u16")?;
+        self.new_xfs.push(b.to_vec());
+        self.xf_is_cell.push(true);
+        self.xf_locked.push(quant.locked);
+        let decoded = if self.matches_implicit_default(&quant) {
+            None
+        } else {
+            Some(quant)
+        };
+        self.decoded_xfs.push(decoded);
+        Ok(new_ixfe)
+    }
+
+    pub(crate) fn apply_to_globals_append(&self, append: &mut GlobalsAppend) {
+        append.new_fonts.extend(self.new_fonts.iter().cloned());
+        append.new_formats.extend(self.new_formats.iter().cloned());
+        append.new_xfs.extend(self.new_xfs.iter().cloned());
+    }
+}
+
+// ============================================================================
+// Incremental Globals Formula Context Appender (SUPBOOK / EXTERNSHEET / NAME)
+// ============================================================================
+
+/// Reject Excel 365 dynamic-array / lambda functions and unsafe XLM/external-call functions
+/// that cannot be safely stored in BIFF8 `.xls` without breaking evaluation or security.
+fn validate_biff8_formula_ast(node: &crate::formula::Node) -> Result<()> {
+    use crate::formula::Node;
+    match node {
+        Node::Empty
+        | Node::Name(_)
+        | Node::Number(_)
+        | Node::Text(_)
+        | Node::Bool(_)
+        | Node::Err(_)
+        | Node::Ref(_)
+        | Node::Range(_, _)
+        | Node::Array(_, _, _) => Ok(()),
+        Node::Spill(_) => bail!("动态数组溢出引用 A1# 不能写入 .xls 原包"),
+        Node::Implicit(_) => bail!("隐式交集运算符 @ 不能写入 .xls 原包"),
+        Node::ScopedName { .. } => bail!("作用域限定名称暂不支持写入 .xls 原包"),
+        Node::DynRange(a, b) | Node::Intersect(a, b) | Node::Binary(_, a, b) => {
+            validate_biff8_formula_ast(a)?;
+            validate_biff8_formula_ast(b)
+        }
+        Node::Unary(_, a) | Node::Percent(a) => validate_biff8_formula_ast(a),
+        Node::Union(items) => {
+            for item in items {
+                validate_biff8_formula_ast(item)?;
+            }
+            Ok(())
+        }
+        Node::Func(name, args) => {
+            let upper = name.to_ascii_uppercase();
+            let bare = upper
+                .strip_prefix("_XLFN._XLWS.")
+                .or_else(|| upper.strip_prefix("_XLFN."))
+                .unwrap_or(&upper);
+            if matches!(
+                bare,
+                "LAMBDA"
+                    | "LET"
+                    | "FILTER"
+                    | "SORT"
+                    | "SORTBY"
+                    | "UNIQUE"
+                    | "SEQUENCE"
+                    | "RANDARRAY"
+                    | "MAP"
+                    | "REDUCE"
+                    | "SCAN"
+                    | "BYROW"
+                    | "BYCOL"
+                    | "MAKEARRAY"
+                    | "ISOMITTED"
+                    | "VSTACK"
+                    | "HSTACK"
+                    | "TOCOL"
+                    | "TOROW"
+                    | "TAKE"
+                    | "DROP"
+                    | "CHOOSEROWS"
+                    | "CHOOSECOLS"
+                    | "WRAPROWS"
+                    | "WRAPCOLS"
+                    | "EXPAND"
+                    | "TEXTSPLIT"
+                    | "GROUPBY"
+                    | "PIVOTBY"
+                    | "IMAGE"
+                    | "CALL"
+                    | "REGISTER"
+                    | "REGISTER.ID"
+                    | "EXEC"
+                    | "WEBSERVICE"
+                    | "RTD"
+                    | "SQL.REQUEST"
+                    | "RUN"
+                    | "EVALUATE"
+            ) {
+                bail!("BIFF8 (.xls) 原包不支持现代动态数组或外部调用函数 {bare}()");
+            }
+            for a in args {
+                validate_biff8_formula_ast(a)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Remap 1-based `PtgName` (`0x23 | 0x43 | 0x63`) indices inside compiled `rgce`.
+fn remap_ptg_names(rgce: &mut [u8], remap: &HashMap<u16, u16>) -> Result<()> {
+    if remap.is_empty() {
+        return Ok(());
+    }
+    let mut pos = 0usize;
+    while pos < rgce.len() {
+        let len = ptg_token_len(&rgce[pos..])?;
+        let ptg = rgce[pos];
+        if matches!(ptg, 0x23 | 0x43 | 0x63) {
+            let old_idx = word(rgce, pos + 1)?;
+            if let Some(&new_idx) = remap.get(&old_idx) {
+                rgce[pos + 1..pos + 3].copy_from_slice(&new_idx.to_le_bytes());
+            }
+        }
+        pos += len;
+    }
+    Ok(())
+}
+
+/// Incremental Globals formula context builder.
+///
+/// Parses the workbook's existing `SUPBOOK` / `EXTERNSHEET` / `NAME` records and compiles
+/// modified worksheet formulas against the exact existing index space. When a formula references
+/// another worksheet (or an existing external workbook's sheet) not yet in `EXTERNSHEET`, or
+/// uses a supported Excel 2007+ `_xlfn.*` function (`IFERROR`, `SUMIFS`, `COUNTIFS`, `XLOOKUP`,
+/// etc.), appends only the minimal new `SUPBOOK` / `EXTERNSHEET` / `NAME` entries without shifting
+/// any pre-existing index.
+#[derive(Clone, Debug)]
+pub(crate) struct FormulaGlobalsAppender {
+    bof_sheet_names: Vec<String>,
+    supbooks: Vec<crate::xls_formula::DecodedSupBook>,
+    self_supbook_idx: Option<u16>,
+    addin_supbook_idx: Option<u16>,
+    orig_extern_count: usize,
+    all_extern_sheets: Vec<crate::xls_formula::DecodedExternSheet>,
+    all_names: Vec<crate::xls_formula::DecodedName>,
+    new_supbooks: Vec<Vec<u8>>,
+    new_names: Vec<Vec<u8>>,
+}
+
+#[allow(dead_code)]
+impl FormulaGlobalsAppender {
+    pub(crate) fn from_stream(data: &[u8], layout: &WorkbookLayout) -> Result<Self> {
+        use crate::xls_formula::{
+            DecodedExternSheet, DecodedName, DecodedSupBook, parse_externsheet, parse_name_record,
+            parse_supbook,
+        };
+        let mut supbooks: Vec<DecodedSupBook> = Vec::new();
+        let mut all_extern_sheets: Vec<DecodedExternSheet> = Vec::new();
+        let mut all_names: Vec<DecodedName> = Vec::new();
+
+        let mut p = 0usize;
+        while p < layout.globals_eof_pos {
+            let (_, id, body_range) = next_record(data, &mut p)?;
+            let body = &data[body_range];
+            match id {
+                SUPBOOK => {
+                    let mut owned: Option<Vec<u8>> = None;
+                    let mut tail = p;
+                    while tail + 4 <= layout.globals_eof_pos && word(data, tail)? == CONTINUE {
+                        let (_, _, cr) = next_record(data, &mut tail)?;
+                        owned
+                            .get_or_insert_with(|| body.to_vec())
+                            .extend_from_slice(&data[cr]);
+                    }
+                    p = tail;
+                    supbooks.push(parse_supbook(owned.as_deref().unwrap_or(body)));
+                }
+                EXTERNSHEET => {
+                    let mut owned: Option<Vec<u8>> = None;
+                    let mut tail = p;
+                    while tail + 4 <= layout.globals_eof_pos && word(data, tail)? == CONTINUE {
+                        let (_, _, cr) = next_record(data, &mut tail)?;
+                        owned
+                            .get_or_insert_with(|| body.to_vec())
+                            .extend_from_slice(&data[cr]);
+                    }
+                    p = tail;
+                    parse_externsheet(owned.as_deref().unwrap_or(body), &mut all_extern_sheets);
+                }
+                NAME_REC => {
+                    let mut owned: Option<Vec<u8>> = None;
+                    let mut tail = p;
+                    while tail + 4 <= layout.globals_eof_pos && word(data, tail)? == CONTINUE {
+                        let (_, _, cr) = next_record(data, &mut tail)?;
+                        owned
+                            .get_or_insert_with(|| body.to_vec())
+                            .extend_from_slice(&data[cr]);
+                    }
+                    p = tail;
+                    let dn = parse_name_record(owned.as_deref().unwrap_or(body)).unwrap_or(
+                        DecodedName {
+                            name: String::new(),
+                            is_builtin: false,
+                            scope_sheet: 0,
+                        },
+                    );
+                    all_names.push(dn);
+                }
+                _ => {}
+            }
+        }
+
+        let self_supbook_idx = supbooks
+            .iter()
+            .position(|sb| matches!(sb, DecodedSupBook::SelfBook))
+            .map(|i| i as u16);
+        let addin_supbook_idx = supbooks
+            .iter()
+            .position(|sb| matches!(sb, DecodedSupBook::AddIn))
+            .map(|i| i as u16);
+        let orig_extern_count = all_extern_sheets.len();
+
+        Ok(Self {
+            bof_sheet_names: layout.bof_sheet_names.clone(),
+            supbooks,
+            self_supbook_idx,
+            addin_supbook_idx,
+            orig_extern_count,
+            all_extern_sheets,
+            all_names,
+            new_supbooks: Vec::new(),
+            new_names: Vec::new(),
+        })
+    }
+
+    /// Compile `formula` (with or without leading `=`) for worksheet at `BOUNDSHEET` index
+    /// `cur_bof_idx`, returning `(rgce, rgcb)`. Transactional: if compilation fails, no Globals
+    /// entries are mutated.
+    pub(crate) fn compile_formula(
+        &mut self,
+        cur_bof_idx: usize,
+        formula: &str,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        use crate::xls_formula::{
+            BookSheets, Compiler, DecodedExternSheet, DecodedName, DecodedSupBook, Externs,
+            NameSpace, future_rgce, name_record,
+        };
+        let trimmed = formula.trim().trim_start_matches('=');
+        let node = crate::formula::parse(trimmed)
+            .map_err(|e| anyhow!("BIFF8 公式 `{formula}` 解析失败: {e:?}"))?;
+        validate_biff8_formula_ast(&node)?;
+
+        // Seed Externs + Books with exact 1:1 alignment to `self.all_extern_sheets`.
+        let mut externs = Externs::default();
+        let mut books: Vec<BookSheets> = Vec::new();
+        let mut ext_sup_to_book_sup: HashMap<u16, u16> = HashMap::new();
+        let mut book_sup_to_orig_sup: HashMap<u16, u16> = HashMap::new();
+        for (si, sb) in self.supbooks.iter().enumerate() {
+            if let DecodedSupBook::External { file, sheets } = sb {
+                let bsup = externs.book(file, sheets.clone());
+                books.push(BookSheets {
+                    file: file.clone(),
+                    sheets: sheets.clone(),
+                });
+                ext_sup_to_book_sup.insert(si as u16, bsup);
+                book_sup_to_orig_sup.insert(bsup, si as u16);
+            }
+        }
+        let orig_books_len = externs.books.len();
+
+        for (k, xti) in self.all_extern_sheets.iter().enumerate() {
+            let mapped = if Some(xti.supbook) == self.self_supbook_idx
+                && xti.first_sheet >= 0
+                && xti.last_sheet >= 0
+            {
+                (0u16, xti.first_sheet as u16, xti.last_sheet as u16)
+            } else if Some(xti.supbook) == self.addin_supbook_idx
+                && xti.first_sheet == -2
+                && xti.last_sheet == -2
+            {
+                (Externs::ADDIN_SUPBOOK, 0xFFFE, 0xFFFE)
+            } else if let Some(&bsup) = ext_sup_to_book_sup.get(&xti.supbook)
+                && xti.first_sheet >= 0
+                && xti.last_sheet >= 0
+            {
+                (bsup, xti.first_sheet as u16, xti.last_sheet as u16)
+            } else {
+                (0xFFFDu16, k as u16, 0xFFFDu16)
+            };
+            let prev_len = externs.entries.len();
+            let _ = externs.add(mapped.0, mapped.1, mapped.2);
+            if externs.entries.len() == prev_len {
+                let _ = externs.add(0xFFFCu16, k as u16, 0xFFFCu16);
+            }
+        }
+        let cur_xti_count = externs.entries.len();
+
+        // Seed NameSpace preserving exact 1-based NAME indices (1..=self.all_names.len()).
+        let cur_scope = (cur_bof_idx + 1) as u16;
+        let sheet_local_names: HashSet<String> = self
+            .all_names
+            .iter()
+            .filter(|dn| !dn.is_builtin && !dn.name.is_empty() && dn.scope_sheet == cur_scope)
+            .map(|dn| dn.name.to_lowercase())
+            .collect();
+        let mut names = NameSpace::default();
+        for (idx, dn) in self.all_names.iter().enumerate() {
+            if dn.is_builtin || dn.name.is_empty() {
+                names.push_user(format!("\0builtin_{idx}"), None);
+            } else if dn.scope_sheet == cur_scope {
+                names.push_user(dn.name.clone(), Some(cur_bof_idx));
+            } else if dn.scope_sheet == 0 {
+                if sheet_local_names.contains(&dn.name.to_lowercase()) {
+                    names.push_user(format!("\0shadowed_global_{idx}"), None);
+                } else {
+                    names.push_user(dn.name.clone(), None);
+                }
+            } else {
+                names.push_user(format!("\0other_scope_{idx}"), None);
+            }
+        }
+        let cur_name_count = self.all_names.len();
+
+        let mut compiler = Compiler {
+            sheets: &self.bof_sheet_names,
+            cur_sheet: cur_bof_idx,
+            externs: &mut externs,
+            names: &mut names,
+            books: &books,
+            extra: Vec::new(),
+        };
+        let mut rgce = compiler
+            .compile(&node)
+            .with_context(|| format!("BIFF8 公式 `{formula}` 编译失败"))?;
+        let rgcb = compiler.extra;
+
+        ensure!(
+            externs.books.len() == orig_books_len,
+            "公式 `{formula}` 引用了工作簿中尚不存在的新外部文件链接，无法原包写入"
+        );
+        ensure!(
+            22usize
+                .checked_add(rgce.len())
+                .and_then(|v| v.checked_add(rgcb.len()))
+                .is_some_and(|n| n <= MAX_BIFF_BODY),
+            "公式 `{formula}` 编译后超出 BIFF8 8224 字节单记录上限"
+        );
+
+        // Stage new SUPBOOK / EXTERNSHEET / NAME additions transactionally.
+        let mut pending_supbooks: Vec<(DecodedSupBook, Vec<u8>)> = Vec::new();
+        let mut next_self_sup = self.self_supbook_idx;
+        let mut next_addin_sup = self.addin_supbook_idx;
+        let mut pending_xtis: Vec<DecodedExternSheet> = Vec::new();
+
+        for &(comp_sup, first, last) in &externs.entries[cur_xti_count..] {
+            if comp_sup == 0 {
+                let sup_idx = match next_self_sup {
+                    Some(idx) => idx,
+                    None => {
+                        let idx = u16::try_from(self.supbooks.len() + pending_supbooks.len())
+                            .context("SUPBOOK 数量超出 u16")?;
+                        let ctab = u16::try_from(self.bof_sheet_names.len())
+                            .context("工作表数量超出 u16")?;
+                        let mut body = Vec::with_capacity(4);
+                        body.extend_from_slice(&ctab.to_le_bytes());
+                        body.extend_from_slice(&0x0401u16.to_le_bytes());
+                        pending_supbooks.push((DecodedSupBook::SelfBook, body));
+                        next_self_sup = Some(idx);
+                        idx
+                    }
+                };
+                pending_xtis.push(DecodedExternSheet {
+                    supbook: sup_idx,
+                    first_sheet: first as i16,
+                    last_sheet: last as i16,
+                });
+            } else if comp_sup == Externs::ADDIN_SUPBOOK {
+                let sup_idx = match next_addin_sup {
+                    Some(idx) => idx,
+                    None => {
+                        let idx = u16::try_from(self.supbooks.len() + pending_supbooks.len())
+                            .context("SUPBOOK 数量超出 u16")?;
+                        let mut body = Vec::with_capacity(4);
+                        body.extend_from_slice(&1u16.to_le_bytes());
+                        body.extend_from_slice(&0x3A01u16.to_le_bytes());
+                        pending_supbooks.push((DecodedSupBook::AddIn, body));
+                        next_addin_sup = Some(idx);
+                        idx
+                    }
+                };
+                pending_xtis.push(DecodedExternSheet {
+                    supbook: sup_idx,
+                    first_sheet: -2,
+                    last_sheet: -2,
+                });
+            } else if let Some(&orig_sup) = book_sup_to_orig_sup.get(&comp_sup) {
+                pending_xtis.push(DecodedExternSheet {
+                    supbook: orig_sup,
+                    first_sheet: first as i16,
+                    last_sheet: last as i16,
+                });
+            } else {
+                bail!("公式 `{formula}` 生成了不支持的 EXTERNSHEET 引用 (supbook={comp_sup})");
+            }
+        }
+
+        ensure!(
+            self.all_extern_sheets.len() + pending_xtis.len() <= usize::from(u16::MAX),
+            "EXTERNSHEET 表项超出 BIFF8 u16 上限"
+        );
+
+        let mut pending_names: Vec<(DecodedName, Vec<u8>)> = Vec::new();
+        let mut name_remap: HashMap<u16, u16> = HashMap::new();
+        for (f_idx, tag) in names.future.iter().enumerate() {
+            let compiled_idx = u16::try_from(cur_name_count + 1 + f_idx)
+                .context("NAME 索引超出 u16")?;
+            let existing = self
+                .all_names
+                .iter()
+                .enumerate()
+                .find(|(_, dn)| {
+                    !dn.is_builtin && dn.scope_sheet == 0 && dn.name.eq_ignore_ascii_case(tag)
+                })
+                .map(|(i, _)| (i + 1) as u16)
+                .or_else(|| {
+                    pending_names
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (dn, _))| dn.name.eq_ignore_ascii_case(tag))
+                        .map(|(i, _)| (cur_name_count + 1 + i) as u16)
+                });
+            let target_idx = match existing {
+                Some(idx) => idx,
+                None => {
+                    let idx = u16::try_from(cur_name_count + 1 + pending_names.len())
+                        .context("NAME 数量超出 u16")?;
+                    let body = name_record(tag, None, &future_rgce(), true);
+                    pending_names.push((
+                        DecodedName {
+                            name: tag.clone(),
+                            is_builtin: false,
+                            scope_sheet: 0,
+                        },
+                        body,
+                    ));
+                    idx
+                }
+            };
+            if target_idx != compiled_idx {
+                name_remap.insert(compiled_idx, target_idx);
+            }
+        }
+        remap_ptg_names(&mut rgce, &name_remap)?;
+
+        // Commit staged Globals updates.
+        self.self_supbook_idx = next_self_sup;
+        self.addin_supbook_idx = next_addin_sup;
+        for (sb, body) in pending_supbooks {
+            self.supbooks.push(sb);
+            self.new_supbooks.push(body);
+        }
+        self.all_extern_sheets.extend(pending_xtis);
+        for (dn, body) in pending_names {
+            self.all_names.push(dn);
+            self.new_names.push(body);
+        }
+
+        Ok((rgce, rgcb))
+    }
+
+    pub(crate) fn apply_to_globals_append(&self, append: &mut GlobalsAppend) {
+        append
+            .new_supbooks
+            .extend(self.new_supbooks.iter().cloned());
+        if self.all_extern_sheets.len() > self.orig_extern_count {
+            append.updated_extern_sheets = Some(self.all_extern_sheets.clone());
+        }
+        append.new_names.extend(self.new_names.iter().cloned());
+    }
 }
 
 #[cfg(test)]
@@ -2342,5 +3988,155 @@ mod tests {
             RelocOptions::default(),
         ).unwrap();
         assert!(unchanged.windows(b"SECRET_0".len()).any(|w| w == b"SECRET_0"));
+    }
+
+    #[test]
+    fn xfcrc_matches_all_real_fixtures() {
+        for rel in [
+            "tests/fixtures/xls-m0/wps_invoice_ledger.xls",
+            "tests/fixtures/xls-m0/wps_recon_attendance.xls",
+            "tests/fixtures/qa01/formats/features.xls",
+            "tests/fixtures/real_excel.xls",
+            "tests/fixtures/office-compat/metadata.xls",
+        ] {
+            let stream = read_workbook_stream(rel);
+            let layout = WorkbookLayout::parse(&stream).unwrap();
+            let Some(pos) = layout.xfcrc_pos else {
+                continue;
+            };
+            let stored_cxfs = word(&stream, pos + 4 + 14).unwrap();
+            let stored_crc = dword(&stream, pos + 4 + 16).unwrap();
+            let (calc_cxfs, calc_crc) = compute_globals_xfcrc(&stream).unwrap();
+            assert_eq!(calc_cxfs, stored_cxfs, "{rel} XFCRC cxfs mismatch");
+            assert_eq!(calc_crc, stored_crc, "{rel} XFCRC crc mismatch");
+        }
+    }
+
+    #[test]
+    fn style_appender_reuses_and_appends_with_font_skip_and_valid_xfcrc() {
+        let stream0 = read_workbook_stream("tests/fixtures/office-compat/metadata.xls");
+        let layout0 = WorkbookLayout::parse(&stream0).unwrap();
+        let mut sa = StyleAppender::from_stream(&stream0, &layout0).unwrap();
+        let orig_xfs = sa.orig_xf_count();
+
+        // Default style reuses existing default cell XF (zero new XFs).
+        let def_ixfe = sa.resolve_or_append(&crate::style::CellStyle::default()).unwrap();
+        assert!(usize::from(def_ixfe) < orig_xfs);
+        assert_eq!(sa.xf_count(), orig_xfs);
+
+        // Append a brand new rich style (bold + italic + fill + custom format + thin border).
+        let mut custom = crate::style::CellStyle {
+            bold: true,
+            italic: true,
+            color: [255, 0, 0],
+            fill: Some([255, 255, 0]),
+            size: 14.0,
+            halign: 2,
+            valign: 2,
+            wrap: true,
+            format: "#,##0.000".into(),
+            ..Default::default()
+        };
+        custom.set_all_borders(1, [0, 0, 255]);
+        let ixfe1 = sa.resolve_or_append(&custom).unwrap();
+        assert_eq!(usize::from(ixfe1), orig_xfs);
+        // Resolving identical style reuses the just-appended XF!
+        assert_eq!(sa.resolve_or_append(&custom).unwrap(), ixfe1);
+
+        let mut ga = GlobalsAppend::default();
+        sa.apply_to_globals_append(&mut ga);
+        let sst0 = SstAppender::from_stream(&stream0, &layout0).unwrap();
+        let rewrites = vec![SheetRewrite::Unchanged; layout0.substreams.len()];
+        let reloc = layout0
+            .relocate_with_globals(&stream0, &sst0, &ga, &rewrites, RelocOptions::default())
+            .unwrap();
+        assert_eq!(reloc.old_xf_count, orig_xfs);
+        assert_eq!(reloc.new_xf_count, orig_xfs + 1);
+
+        // Verify XFCRC in relocated stream matches recomputed CRC!
+        let layout1 = WorkbookLayout::parse(&reloc.bytes).unwrap();
+        let xfcrc_pos = layout1.xfcrc_pos.expect("metadata.xls has XFCRC");
+        let stored_cxfs = word(&reloc.bytes, xfcrc_pos + 4 + 14).unwrap();
+        let stored_crc = dword(&reloc.bytes, xfcrc_pos + 4 + 16).unwrap();
+        let (calc_cxfs, calc_crc) = compute_globals_xfcrc(&reloc.bytes).unwrap();
+        assert_eq!(stored_cxfs, (orig_xfs + 1) as u16);
+        assert_eq!(stored_cxfs, calc_cxfs);
+        assert_eq!(stored_crc, calc_crc);
+
+        // Decode with xls_style::BiffStyleBuilder and confirm projected_style matches!
+        let sa1 = StyleAppender::from_stream(&reloc.bytes, &layout1).unwrap();
+        let decoded = sa1.projected_style(ixfe1);
+        assert_eq!(decoded, sa.projected_style(ixfe1));
+        assert!(decoded.bold && decoded.italic && decoded.wrap);
+        assert_eq!(decoded.format, "#,##0.000");
+        assert_eq!(decoded.halign, 2);
+        assert_eq!(decoded.valign, 2);
+        assert!((decoded.size - 14.0).abs() < 0.01);
+        assert_eq!(decoded.color, [255, 0, 0]);
+        assert_eq!(decoded.fill, Some([255, 255, 0]));
+        assert!(decoded.border.iter().all(|b| b.style == 1 && b.color == [0, 0, 255]));
+    }
+
+    #[test]
+    fn formula_globals_appender_appends_externsheet_and_xlfn_without_shifting_existing() {
+        let stream0 = read_workbook_stream("tests/fixtures/office-compat/metadata.xls");
+        let layout0 = WorkbookLayout::parse(&stream0).unwrap();
+        let mut fga = FormulaGlobalsAppender::from_stream(&stream0, &layout0).unwrap();
+        let orig_names_len = fga.all_names.len();
+        let orig_xtis_len = fga.all_extern_sheets.len();
+
+        // Modern dynamic array function rejected cleanly without mutating state.
+        assert!(fga.compile_formula(0, "=LAMBDA(x,x+1)(5)").is_err());
+        assert!(fga.compile_formula(0, "=A1#").is_err());
+        assert_eq!(fga.all_names.len(), orig_names_len);
+        assert_eq!(fga.all_extern_sheets.len(), orig_xtis_len);
+
+        // Supported Excel 2007+ _xlfn function + cross-sheet reference succeed and append!
+        let sheet_b = layout0.bof_sheet_names.last().unwrap().clone();
+        let f_expr = format!("=IFERROR(SUM('{sheet_b}'!A1:A5), 0)");
+        let (rgce, _rgcb) = fga.compile_formula(0, &f_expr).unwrap();
+        assert!(!rgce.is_empty());
+
+        let mut ga = GlobalsAppend::default();
+        fga.apply_to_globals_append(&mut ga);
+        let sst0 = SstAppender::from_stream(&stream0, &layout0).unwrap();
+        let rewrites = vec![SheetRewrite::Unchanged; layout0.substreams.len()];
+        let reloc = layout0
+            .relocate_with_globals(&stream0, &sst0, &ga, &rewrites, RelocOptions::default())
+            .unwrap();
+
+        let layout1 = WorkbookLayout::parse(&reloc.bytes).unwrap();
+        let fga1 = FormulaGlobalsAppender::from_stream(&reloc.bytes, &layout1).unwrap();
+        assert!(fga1.all_names.iter().any(|n| n.name.eq_ignore_ascii_case("_xlfn.IFERROR")));
+        assert!(fga1.all_extern_sheets.len() >= orig_xtis_len);
+        // Existing names prefix preserved verbatim!
+        assert_eq!(&fga1.all_names[..orig_names_len], &fga.all_names[..orig_names_len]);
+    }
+
+    #[test]
+    fn stale_wps_extsst_offsets_are_accepted_on_input_and_rebuilt_strictly_on_relocate() {
+        let mut stream = read_workbook_stream("tests/fixtures/xls-m0/wps_invoice_ledger.xls");
+        let layout0 = WorkbookLayout::parse(&stream).unwrap();
+        let extsst = layout0.extsst_range.clone().expect("has EXTSST");
+        // Corrupt the first EXTSST bucket's abs offset by +148104 bytes (simulating WPS stale EXTSST).
+        let first_abs_off = extsst.start + 4 + 2;
+        let orig_abs = dword(&stream, first_abs_off).unwrap();
+        stream[first_abs_off..first_abs_off + 4]
+            .copy_from_slice(&orig_abs.wrapping_add(148_104).to_le_bytes());
+
+        let layout_stale = WorkbookLayout::parse(&stream).unwrap();
+        layout_stale
+            .ensure_relocatable()
+            .expect("stale advisory EXTSST offsets must not block relocation");
+        let sst = SstAppender::from_stream(&stream, &layout_stale).unwrap();
+        let rewrites = vec![SheetRewrite::Unchanged; layout_stale.substreams.len()];
+        let out = layout_stale
+            .relocate(&stream, &sst, &rewrites, RelocOptions::default())
+            .expect("relocate rebuilds EXTSST strictly");
+        let layout1 = WorkbookLayout::parse(&out).unwrap();
+        let sr1 = layout1.sst_range.as_ref().unwrap();
+        let er1 = layout1.extsst_range.as_ref().unwrap();
+        validate_extsst(&out, sr1, &out[er1.start + 4..er1.end])
+            .expect("rebuilt EXTSST must pass strict pointer validation");
     }
 }

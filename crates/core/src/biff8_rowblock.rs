@@ -23,15 +23,24 @@
 use crate::formula::ErrKind;
 use crate::model::Value;
 use anyhow::{Context, Result, bail, ensure};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
 const BOF: u16 = 0x0809;
 const EOF: u16 = 0x000A;
+const NOTE: u16 = 0x001C;
+const SELECTION: u16 = 0x001D;
+const PANE: u16 = 0x0041;
+const DEF_COL_WIDTH: u16 = 0x0055;
+const OBJ: u16 = 0x005D;
 const INDEX: u16 = 0x020B;
 const DIMENSIONS: u16 = 0x0200;
 const DEFAULTROWHEIGHT: u16 = 0x0225;
 const COLINFO: u16 = 0x007D;
+const SCL: u16 = 0x00A0;
+const MERGEDCELLS: u16 = 0x00E5;
+const TXO: u16 = 0x01B6;
+const WINDOW2: u16 = 0x023E;
 const ROW: u16 = 0x0208;
 const DBCELL: u16 = 0x00D7;
 const BLANK: u16 = 0x0201;
@@ -53,6 +62,8 @@ const PROTECT: u16 = 0x0012;
 const PASSWORD: u16 = 0x0013;
 const FEAT: u16 = 0x0868;
 
+const MAX_BIFF_BODY: usize = 8224;
+const MAX_MERGES_PER_RECORD: usize = 1027;
 const DEFAULT_CELL_XF: u16 = 15;
 /// WPS 12.0 default row height (13.5 pt = 270 twips) used only when the worksheet lacks
 /// a `DEFAULTROWHEIGHT (0x0225)` record.
@@ -61,6 +72,92 @@ const FALLBACK_ROW_HEIGHT_TWIPS: u16 = 0x010E;
 const DEFAULT_ROW_GRBIT: u16 = 0x0100;
 const MAX_BIFF8_ROW: u32 = u16::MAX as u32;
 const MAX_BIFF8_COL: u32 = u8::MAX as u32;
+
+/// Value edit for a single cell inside `WorksheetPatch`.
+#[derive(Clone, Debug)]
+pub(crate) enum CellValuePatch {
+    /// Keep existing cell value/formula verbatim (used for style-only edits).
+    KeepValue,
+    /// Write a constant value (or clear when `Value::Empty`).
+    Constant(Value),
+    /// Write a compiled standalone `FORMULA (0x0006)` record (+ optional `STRING (0x0207)`).
+    Formula {
+        rgce: Vec<u8>,
+        rgcb: Vec<u8>,
+        cached: Value,
+    },
+}
+
+/// Combined value + optional style (`ixfe`) mutation for a single `(row, col)` cell.
+#[derive(Clone, Debug)]
+pub(crate) struct CellPatch {
+    pub(crate) value: CellValuePatch,
+    /// `Some(ixfe)` replaces the cell's `ixfe` (or inserts styled `BLANK` when empty).
+    pub(crate) ixfe: Option<u16>,
+}
+
+/// Row height and visibility mutation (`ROW 0x0208`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RowLayoutPatch {
+    /// `Some(Some(px))` sets explicit height in pixels; `Some(None)` resets to default height.
+    pub(crate) height_px: Option<Option<f32>>,
+    /// `Some(true)` hides the row (`fDyZero`); `Some(false)` unhides it.
+    pub(crate) hidden: Option<bool>,
+}
+
+/// Column width and visibility mutation (`COLINFO 0x007D`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ColLayoutPatch {
+    /// `Some(Some(px))` sets explicit width in pixels; `Some(None)` resets to default width.
+    pub(crate) width_px: Option<Option<f32>>,
+    /// `Some(true)` hides the column (`fHidden`); `Some(false)` unhides it.
+    pub(crate) hidden: Option<bool>,
+}
+
+/// Full Phase 2 incremental worksheet patch descriptor.
+#[derive(Clone, Debug)]
+pub(crate) struct WorksheetPatch {
+    pub(crate) cells: HashMap<(u32, u32), CellPatch>,
+    pub(crate) rows: HashMap<u32, RowLayoutPatch>,
+    pub(crate) cols: HashMap<u32, ColLayoutPatch>,
+    /// `Some(merges)` rewrites all `MERGEDCELLS (0x00E5)` records (chunked at `<= 1027` per record).
+    pub(crate) merges: Option<Vec<(u32, u32, u32, u32)>>,
+    /// `Some(None)` removes freeze panes; `Some(Some((r, c)))` sets freeze panes at `(r, c)`.
+    pub(crate) freeze: Option<Option<(u32, u32)>>,
+    /// `Some(scale)` updates `SCL (0x00A0)` after the primary `WINDOW2` (`10..=400`; `100` removes `SCL`).
+    pub(crate) zoom_scale: Option<u16>,
+    /// Existing cell note text updates `(row, col) -> new_text` (patches `TXO` + `CONTINUE` only).
+    pub(crate) note_texts: HashMap<(u32, u32), String>,
+    /// Default cell XF for newly inserted cells without an explicit/row/col style.
+    pub(crate) default_cell_xf: u16,
+}
+
+impl Default for WorksheetPatch {
+    fn default() -> Self {
+        Self {
+            cells: HashMap::new(),
+            rows: HashMap::new(),
+            cols: HashMap::new(),
+            merges: None,
+            freeze: None,
+            zoom_scale: None,
+            note_texts: HashMap::new(),
+            default_cell_xf: DEFAULT_CELL_XF,
+        }
+    }
+}
+
+impl WorksheetPatch {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+            && self.rows.is_empty()
+            && self.cols.is_empty()
+            && self.merges.is_none()
+            && self.freeze.is_none()
+            && self.zoom_scale.is_none()
+            && self.note_texts.is_empty()
+    }
+}
 
 /// Result of rewriting a single BIFF8 worksheet substream (`BOF`..=`EOF`).
 #[derive(Debug, Clone)]
@@ -248,6 +345,646 @@ fn emit_boolerr(out: &mut Vec<u8>, rw: u16, col: u16, ixfe: u16, val: u8, is_err
     out.push(is_err);
 }
 
+/// Encode BIFF8 `FORMULA (0x0006)` 8-byte cached result field (`Xnum` / special union).
+fn encode_formula_cached(val: &Value) -> Result<([u8; 8], Option<&str>)> {
+    let mut b = [0u8; 8];
+    match val {
+        Value::Number(n) => {
+            ensure!(n.is_finite(), "BIFF8 公式缓存值不支持 NaN 或无穷大");
+            b.copy_from_slice(&n.to_le_bytes());
+            Ok((b, None))
+        }
+        Value::Text(s) => {
+            ensure!(
+                s.encode_utf16().count() <= 32767,
+                "公式结果文本超出 BIFF8 32767 字符上限"
+            );
+            b[0] = 0;
+            b[6] = 0xFF;
+            b[7] = 0xFF;
+            Ok((b, Some(s.as_ref())))
+        }
+        Value::Bool(v) => {
+            b[0] = 1;
+            b[2] = u8::from(*v);
+            b[6] = 0xFF;
+            b[7] = 0xFF;
+            Ok((b, None))
+        }
+        Value::Error(e) => {
+            let code = biff_error_code(*e).context("BIFF8 公式缓存值不支持该错误类型")?;
+            b[0] = 2;
+            b[2] = code;
+            b[6] = 0xFF;
+            b[7] = 0xFF;
+            Ok((b, None))
+        }
+        Value::Empty => {
+            b[0] = 3;
+            b[6] = 0xFF;
+            b[7] = 0xFF;
+            Ok((b, None))
+        }
+    }
+}
+
+/// Emit `STRING (0x0207)` + optional `CONTINUE (0x003C)` chunks for a formula's cached text.
+fn emit_string_rec(out: &mut Vec<u8>, text: &str) -> Result<()> {
+    let wide = !text.is_ascii();
+    let encoded_utf16: Vec<u8>;
+    let (cch, mut rem): (usize, &[u8]) = if wide {
+        let mut buf = Vec::with_capacity(text.len() * 2);
+        let mut count = 0usize;
+        for u in text.encode_utf16() {
+            buf.extend_from_slice(&u.to_le_bytes());
+            count += 1;
+        }
+        encoded_utf16 = buf;
+        (count, encoded_utf16.as_slice())
+    } else {
+        (text.len(), text.as_bytes())
+    };
+    ensure!(cch <= 32767, "公式结果文本超出 BIFF8 32767 字符上限");
+
+    let mut body = Vec::with_capacity(3 + rem.len().min(MAX_BIFF_BODY - 3));
+    body.extend_from_slice(&(cch as u16).to_le_bytes());
+    body.push(u8::from(wide));
+    let mut take = rem.len().min(MAX_BIFF_BODY - 3);
+    if wide {
+        take -= take % 2;
+        if take >= 2 && take < rem.len() && (0xD8..=0xDB).contains(&rem[take - 1]) {
+            take -= 2;
+        }
+    }
+    body.extend_from_slice(&rem[..take]);
+    push_rec(out, STRING, &body)?;
+    rem = &rem[take..];
+
+    while !rem.is_empty() {
+        let mut ctake = rem.len().min(MAX_BIFF_BODY - 1);
+        if wide {
+            ctake -= ctake % 2;
+            if ctake >= 2 && ctake < rem.len() && (0xD8..=0xDB).contains(&rem[ctake - 1]) {
+                ctake -= 2;
+            }
+        }
+        ensure!(ctake > 0, "STRING CONTINUE 字符切分空间不足");
+        let mut cbody = Vec::with_capacity(1 + ctake);
+        cbody.push(u8::from(wide));
+        cbody.extend_from_slice(&rem[..ctake]);
+        push_rec(out, CONTINUE, &cbody)?;
+        rem = &rem[ctake..];
+    }
+    Ok(())
+}
+
+/// Emit a standalone `FORMULA (0x0006)` record plus trailing `STRING (0x0207)` when cached is Text.
+fn emit_formula_cell(
+    out: &mut Vec<u8>,
+    rw: u16,
+    col: u16,
+    ixfe: u16,
+    cached: &Value,
+    rgce: &[u8],
+    rgcb: &[u8],
+) -> Result<()> {
+    let (cached_8, text_opt) = encode_formula_cached(cached)?;
+    let total_len = 22usize
+        .checked_add(rgce.len())
+        .and_then(|v| v.checked_add(rgcb.len()))
+        .context("FORMULA 记录长度溢出")?;
+    ensure!(
+        total_len <= MAX_BIFF_BODY,
+        "FORMULA 记录体 ({total_len}) 超出 BIFF8 8224 字节上限"
+    );
+    let cce = u16::try_from(rgce.len()).context("FORMULA rgce 长度超出 u16")?;
+    let mut body = Vec::with_capacity(total_len);
+    body.extend_from_slice(&rw.to_le_bytes());
+    body.extend_from_slice(&col.to_le_bytes());
+    body.extend_from_slice(&ixfe.to_le_bytes());
+    body.extend_from_slice(&cached_8);
+    body.extend_from_slice(&0u16.to_le_bytes()); // grbit (fShrFmla = 0)
+    body.extend_from_slice(&0u32.to_le_bytes()); // chn
+    body.extend_from_slice(&cce.to_le_bytes());
+    body.extend_from_slice(rgce);
+    body.extend_from_slice(rgcb);
+    push_rec(out, FORMULA, &body)?;
+    if let Some(text) = text_opt {
+        emit_string_rec(out, text)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_materialized_formula_cell(
+    out: &mut Vec<u8>,
+    rw: u16,
+    col: u16,
+    ixfe: u16,
+    cached_8: &[u8; 8],
+    orig_grbit: u16,
+    rgce: &[u8],
+    rgcb: &[u8],
+    raw_string_tail: &[u8],
+) -> Result<()> {
+    let total_len = 22usize
+        .checked_add(rgce.len())
+        .and_then(|v| v.checked_add(rgcb.len()))
+        .context("物化公式记录长度溢出")?;
+    ensure!(
+        total_len <= MAX_BIFF_BODY,
+        "物化共享公式后记录体 ({total_len}) 超出 BIFF8 8224 字节上限"
+    );
+    let cce = u16::try_from(rgce.len()).context("物化公式 rgce 长度超出 u16")?;
+    let mut body = Vec::with_capacity(total_len);
+    body.extend_from_slice(&rw.to_le_bytes());
+    body.extend_from_slice(&col.to_le_bytes());
+    body.extend_from_slice(&ixfe.to_le_bytes());
+    body.extend_from_slice(cached_8);
+    // Clear fShrFmla (0x0008) because this cell is now standalone.
+    body.extend_from_slice(&(orig_grbit & !0x0008).to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    body.extend_from_slice(&cce.to_le_bytes());
+    body.extend_from_slice(rgce);
+    body.extend_from_slice(rgcb);
+    push_rec(out, FORMULA, &body)?;
+    out.extend_from_slice(raw_string_tail);
+    Ok(())
+}
+
+/// Convert `SHRFMLA` `rgce` (anchored at `origin`) into standalone `rgce` for `cell`.
+fn materialize_shrfmla_rgce(
+    shr_rgce: &[u8],
+    origin: (u16, u16),
+    cell: (u16, u16),
+) -> Result<Vec<u8>> {
+    let mut out = shr_rgce.to_vec();
+    let dr_origin = cell.0.wrapping_sub(origin.0);
+    let dc_origin = (cell.1 as u8).wrapping_sub(origin.1 as u8);
+    let mut i = 0usize;
+    while i < out.len() {
+        let len = crate::biff8_reloc::ptg_token_len(&out[i..])?;
+        let tok = &mut out[i..i + len];
+        let ptg = tok[0];
+        if (0x20..=0x7F).contains(&ptg) {
+            let class_bits = ptg & 0x60;
+            let base = (ptg & 0x1F) | 0x20;
+            match base {
+                0x2C => {
+                    // PtgRefN -> PtgRef (exact same 5 bytes)
+                    let rw = u16le(tok, 1)?;
+                    let cw = u16le(tok, 3)?;
+                    let abs_r = if (cw & 0x8000) != 0 {
+                        cell.0.wrapping_add(rw)
+                    } else {
+                        rw
+                    };
+                    let abs_c = if (cw & 0x4000) != 0 {
+                        u16::from((cell.1 as u8).wrapping_add(cw as u8))
+                    } else {
+                        cw & 0x00FF
+                    };
+                    tok[0] = class_bits | 0x04;
+                    tok[1..3].copy_from_slice(&abs_r.to_le_bytes());
+                    tok[3..5].copy_from_slice(&((cw & 0xC000) | abs_c).to_le_bytes());
+                }
+                0x2D => {
+                    // PtgAreaN -> PtgArea (exact same 9 bytes)
+                    let r1 = u16le(tok, 1)?;
+                    let r2 = u16le(tok, 3)?;
+                    let c1_w = u16le(tok, 5)?;
+                    let c2_w = u16le(tok, 7)?;
+                    let ar1 = if (c1_w & 0x8000) != 0 {
+                        cell.0.wrapping_add(r1)
+                    } else {
+                        r1
+                    };
+                    let ar2 = if (c2_w & 0x8000) != 0 {
+                        cell.0.wrapping_add(r2)
+                    } else {
+                        r2
+                    };
+                    let ac1 = if (c1_w & 0x4000) != 0 {
+                        u16::from((cell.1 as u8).wrapping_add(c1_w as u8))
+                    } else {
+                        c1_w & 0x00FF
+                    };
+                    let ac2 = if (c2_w & 0x4000) != 0 {
+                        u16::from((cell.1 as u8).wrapping_add(c2_w as u8))
+                    } else {
+                        c2_w & 0x00FF
+                    };
+                    tok[0] = class_bits | 0x05;
+                    tok[1..3].copy_from_slice(&ar1.to_le_bytes());
+                    tok[3..5].copy_from_slice(&ar2.to_le_bytes());
+                    tok[5..7].copy_from_slice(&((c1_w & 0xC000) | ac1).to_le_bytes());
+                    tok[7..9].copy_from_slice(&((c2_w & 0xC000) | ac2).to_le_bytes());
+                }
+                0x24 => {
+                    let rw = u16le(tok, 1)?;
+                    let cw = u16le(tok, 3)?;
+                    let abs_r = if (cw & 0x8000) != 0 {
+                        rw.wrapping_add(dr_origin)
+                    } else {
+                        rw
+                    };
+                    let abs_c = if (cw & 0x4000) != 0 {
+                        u16::from((cw as u8).wrapping_add(dc_origin))
+                    } else {
+                        cw & 0x00FF
+                    };
+                    tok[1..3].copy_from_slice(&abs_r.to_le_bytes());
+                    tok[3..5].copy_from_slice(&((cw & 0xC000) | abs_c).to_le_bytes());
+                }
+                0x25 => {
+                    let r1 = u16le(tok, 1)?;
+                    let r2 = u16le(tok, 3)?;
+                    let c1_w = u16le(tok, 5)?;
+                    let c2_w = u16le(tok, 7)?;
+                    let ar1 = if (c1_w & 0x8000) != 0 {
+                        r1.wrapping_add(dr_origin)
+                    } else {
+                        r1
+                    };
+                    let ar2 = if (c2_w & 0x8000) != 0 {
+                        r2.wrapping_add(dr_origin)
+                    } else {
+                        r2
+                    };
+                    let ac1 = if (c1_w & 0x4000) != 0 {
+                        u16::from((c1_w as u8).wrapping_add(dc_origin))
+                    } else {
+                        c1_w & 0x00FF
+                    };
+                    let ac2 = if (c2_w & 0x4000) != 0 {
+                        u16::from((c2_w as u8).wrapping_add(dc_origin))
+                    } else {
+                        c2_w & 0x00FF
+                    };
+                    tok[1..3].copy_from_slice(&ar1.to_le_bytes());
+                    tok[3..5].copy_from_slice(&ar2.to_le_bytes());
+                    tok[5..7].copy_from_slice(&((c1_w & 0xC000) | ac1).to_le_bytes());
+                    tok[7..9].copy_from_slice(&((c2_w & 0xC000) | ac2).to_le_bytes());
+                }
+                0x3A => {
+                    let rw = u16le(tok, 3)?;
+                    let cw = u16le(tok, 5)?;
+                    let abs_r = if (cw & 0x8000) != 0 {
+                        rw.wrapping_add(dr_origin)
+                    } else {
+                        rw
+                    };
+                    let abs_c = if (cw & 0x4000) != 0 {
+                        u16::from((cw as u8).wrapping_add(dc_origin))
+                    } else {
+                        cw & 0x00FF
+                    };
+                    tok[3..5].copy_from_slice(&abs_r.to_le_bytes());
+                    tok[5..7].copy_from_slice(&((cw & 0xC000) | abs_c).to_le_bytes());
+                }
+                0x3B => {
+                    let r1 = u16le(tok, 3)?;
+                    let r2 = u16le(tok, 5)?;
+                    let c1_w = u16le(tok, 7)?;
+                    let c2_w = u16le(tok, 9)?;
+                    let ar1 = if (c1_w & 0x8000) != 0 {
+                        r1.wrapping_add(dr_origin)
+                    } else {
+                        r1
+                    };
+                    let ar2 = if (c2_w & 0x8000) != 0 {
+                        r2.wrapping_add(dr_origin)
+                    } else {
+                        r2
+                    };
+                    let ac1 = if (c1_w & 0x4000) != 0 {
+                        u16::from((c1_w as u8).wrapping_add(dc_origin))
+                    } else {
+                        c1_w & 0x00FF
+                    };
+                    let ac2 = if (c2_w & 0x4000) != 0 {
+                        u16::from((c2_w as u8).wrapping_add(dc_origin))
+                    } else {
+                        c2_w & 0x00FF
+                    };
+                    tok[3..5].copy_from_slice(&ar1.to_le_bytes());
+                    tok[5..7].copy_from_slice(&ar2.to_le_bytes());
+                    tok[7..9].copy_from_slice(&((c1_w & 0xC000) | ac1).to_le_bytes());
+                    tok[9..11].copy_from_slice(&((c2_w & 0xC000) | ac2).to_le_bytes());
+                }
+                _ => {}
+            }
+        }
+        i += len;
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Debug)]
+struct ShrFmlaInfo {
+    origin: (u16, u16),
+    rect: (u16, u16, u16, u16), // r1, c1, r2, c2
+    rgce: Vec<u8>,
+    rgcb: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+struct FormulaBundleInfo {
+    ixfe: u16,
+    cached_8: [u8; 8],
+    grbit: u16,
+    ptg_exp: Option<(u16, u16)>,
+    ptg_tbl: Option<(u16, u16)>,
+    shrfmla: Option<ShrFmlaInfo>,
+    array_rect: Option<(u16, u16, u16, u16)>,
+    table_rect: Option<(u16, u16, u16, u16)>,
+    string_tail: Range<usize>,
+}
+
+fn inspect_formula_bundle(rw: u16, col: u16, raw: &[u8]) -> Result<FormulaBundleInfo> {
+    ensure!(raw.len() >= 26, "FORMULA 记录截断");
+    let fid = u16le(raw, 0)?;
+    let flen = usize::from(u16le(raw, 2)?);
+    ensure!(fid == FORMULA && flen >= 22 && 4 + flen <= raw.len(), "FORMULA 记录头无效");
+    let fbody = &raw[4..4 + flen];
+    let ixfe = u16le(fbody, 4)?;
+    let mut cached_8 = [0u8; 8];
+    cached_8.copy_from_slice(&fbody[6..14]);
+    let grbit = u16le(fbody, 14)?;
+    let cce = usize::from(u16le(fbody, 20)?);
+    let rgce_end = 22usize
+        .checked_add(cce)
+        .filter(|&e| e <= fbody.len())
+        .context("FORMULA rgce 长度越界")?;
+    let rgce = &fbody[22..rgce_end];
+    let ptg_exp = if rgce.len() == 5 && rgce[0] == 0x01 {
+        Some((u16le(rgce, 1)?, u16le(rgce, 3)?))
+    } else {
+        None
+    };
+    let ptg_tbl = if rgce.len() == 5 && rgce[0] == 0x02 {
+        Some((u16le(rgce, 1)?, u16le(rgce, 3)?))
+    } else {
+        None
+    };
+
+    let mut shrfmla = None;
+    let mut array_rect = None;
+    let mut table_rect = None;
+    let mut string_tail = raw.len()..raw.len();
+
+    let mut p = 4 + flen;
+    while p < raw.len() {
+        let rec_start = p;
+        let aid = u16le(raw, p)?;
+        let alen = usize::from(u16le(raw, p + 2)?);
+        let rec_end = p + 4 + alen;
+        ensure!(rec_end <= raw.len(), "FORMULA 辅助记录 0x{aid:04X} 截断");
+        let abody = &raw[p + 4..rec_end];
+        p = rec_end;
+
+        match aid {
+            SHRFMLA => {
+                let mut payload = abody.to_vec();
+                while p < raw.len() && u16le(raw, p)? == CONTINUE {
+                    let clen = usize::from(u16le(raw, p + 2)?);
+                    let cend = p + 4 + clen;
+                    ensure!(cend <= raw.len(), "SHRFMLA CONTINUE 截断");
+                    payload.extend_from_slice(&raw[p + 4..cend]);
+                    p = cend;
+                }
+                ensure!(payload.len() >= 10, "SHRFMLA 记录体过短");
+                let r1 = u16le(&payload, 0)?;
+                let r2 = u16le(&payload, 2)?;
+                let c1 = u16::from(payload[4]);
+                let c2 = u16::from(payload[5]);
+                let scce = usize::from(u16le(&payload, 8)?);
+                let s_end = 10usize
+                    .checked_add(scce)
+                    .filter(|&e| e <= payload.len())
+                    .context("SHRFMLA rgce 长度越界")?;
+                shrfmla = Some(ShrFmlaInfo {
+                    origin: (rw, col),
+                    rect: (r1, c1, r2, c2),
+                    rgce: payload[10..s_end].to_vec(),
+                    rgcb: payload[s_end..].to_vec(),
+                });
+            }
+            ARRAY_REC => {
+                ensure!(abody.len() >= 6, "ARRAY 记录体过短");
+                let r1 = u16le(abody, 0)?;
+                let r2 = u16le(abody, 2)?;
+                let c1 = u16::from(abody[4]);
+                let c2 = u16::from(abody[5]);
+                array_rect = Some((r1, c1, r2, c2));
+                while p < raw.len() && u16le(raw, p)? == CONTINUE {
+                    let clen = usize::from(u16le(raw, p + 2)?);
+                    p += 4 + clen;
+                }
+            }
+            TABLE_REC => {
+                ensure!(abody.len() >= 6, "TABLE 记录体过短");
+                let r1 = u16le(abody, 0)?;
+                let r2 = u16le(abody, 2)?;
+                let c1 = u16::from(abody[4]);
+                let c2 = u16::from(abody[5]);
+                table_rect = Some((r1, c1, r2, c2));
+            }
+            STRING => {
+                let mut tail_end = rec_end;
+                while p < raw.len() && u16le(raw, p)? == CONTINUE {
+                    let clen = usize::from(u16le(raw, p + 2)?);
+                    tail_end = p + 4 + clen;
+                    p = tail_end;
+                }
+                string_tail = rec_start..tail_end;
+            }
+            CONTINUE => {}
+            _ => {}
+        }
+    }
+
+    Ok(FormulaBundleInfo {
+        ixfe,
+        cached_8,
+        grbit,
+        ptg_exp,
+        ptg_tbl,
+        shrfmla,
+        array_rect,
+        table_rect,
+        string_tail,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ColState {
+    coldx: u16,
+    ixfe: u16,
+    grbit: u16,
+    reserved: u16,
+}
+
+fn px_to_row_twips(px: f32) -> u16 {
+    let mut tw = (px * 15.0).round().clamp(20.0, 8190.0) as u16;
+    // xls_layout.rs treats 0x00FF (255 twips) as Excel's default-height sentinel.
+    if tw == 0x00FF {
+        tw = 0x0100;
+    }
+    tw
+}
+
+fn default_coldx() -> u16 {
+    (((crate::layout::DEFAULT_COL_W - 5.0) / 8.0).max(0.0) * 256.0).round() as u16
+}
+
+fn px_to_coldx(px: f32) -> u16 {
+    let chars = ((px - 5.0) / 8.0).max(0.0);
+    (chars * 256.0).round().clamp(1.0, 65535.0) as u16
+}
+
+fn build_colinfo_bytes(
+    col_states: &[Option<ColState>; 256],
+    col256_marker: Option<ColState>,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut runs: Vec<(u16, u16, ColState)> = Vec::new();
+    let mut c = 0usize;
+    while c < 256 {
+        if let Some(st) = col_states[c] {
+            let start = c as u16;
+            let mut end = start;
+            while c + 1 < 256 && col_states[c + 1] == Some(st) {
+                c += 1;
+                end = c as u16;
+            }
+            runs.push((start, end, st));
+        }
+        c += 1;
+    }
+    let mut trailing_256 = col256_marker;
+    if let (Some(last_run), Some(m256)) = (runs.last_mut(), trailing_256)
+        && last_run.1 == 255
+        && last_run.2 == m256
+    {
+        last_run.1 = 256;
+        trailing_256 = None;
+    }
+    if let Some(m256) = trailing_256 {
+        runs.push((256, 256, m256));
+    }
+    for (c1, c2, st) in runs {
+        let mut body = [0u8; 12];
+        body[0..2].copy_from_slice(&c1.to_le_bytes());
+        body[2..4].copy_from_slice(&c2.to_le_bytes());
+        body[4..6].copy_from_slice(&st.coldx.to_le_bytes());
+        body[6..8].copy_from_slice(&st.ixfe.to_le_bytes());
+        body[8..10].copy_from_slice(&st.grbit.to_le_bytes());
+        body[10..12].copy_from_slice(&st.reserved.to_le_bytes());
+        push_rec(&mut out, COLINFO, &body)?;
+    }
+    Ok(out)
+}
+
+fn build_mergedcells_bytes(merges: &[(u32, u32, u32, u32)]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    for chunk in merges.chunks(MAX_MERGES_PER_RECORD) {
+        let mut body = Vec::with_capacity(2 + chunk.len() * 8);
+        body.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+        for &(r1, c1, r2, c2) in chunk {
+            ensure!(
+                r1 <= r2 && r2 <= MAX_BIFF8_ROW && c1 <= c2 && c2 <= MAX_BIFF8_COL,
+                "合并单元格区间 ({r1},{c1})..({r2},{c2}) 超出 BIFF8 范围"
+            );
+            body.extend_from_slice(&(r1 as u16).to_le_bytes());
+            body.extend_from_slice(&(r2 as u16).to_le_bytes());
+            body.extend_from_slice(&(c1 as u16).to_le_bytes());
+            body.extend_from_slice(&(c2 as u16).to_le_bytes());
+        }
+        push_rec(&mut out, MERGEDCELLS, &body)?;
+    }
+    Ok(out)
+}
+
+fn build_pane_record(r: u32, c: u32) -> Result<Vec<u8>> {
+    ensure!(r <= MAX_BIFF8_ROW && c <= MAX_BIFF8_COL, "冻结窗格超出 BIFF8 范围");
+    let pnn: u16 = if r == 0 {
+        1
+    } else if c == 0 {
+        2
+    } else {
+        0
+    };
+    let mut body = [0u8; 10];
+    body[0..2].copy_from_slice(&(c as u16).to_le_bytes());
+    body[2..4].copy_from_slice(&(r as u16).to_le_bytes());
+    body[4..6].copy_from_slice(&(r as u16).to_le_bytes());
+    body[6..8].copy_from_slice(&(c as u16).to_le_bytes());
+    body[8..10].copy_from_slice(&pnn.to_le_bytes());
+    let mut rec = Vec::with_capacity(14);
+    push_rec(&mut rec, PANE, &body)?;
+    Ok(rec)
+}
+
+fn build_scl_record(zoom: u16) -> Result<Vec<u8>> {
+    ensure!((10..=400).contains(&zoom), "工作表缩放比例 {zoom}% 超出 BIFF8 有效范围 10..=400");
+    let mut body = [0u8; 4];
+    body[0..2].copy_from_slice(&zoom.to_le_bytes());
+    body[2..4].copy_from_slice(&100u16.to_le_bytes());
+    let mut rec = Vec::with_capacity(8);
+    push_rec(&mut rec, SCL, &body)?;
+    Ok(rec)
+}
+
+fn build_patched_txo_bytes(orig_txo_body: &[u8], first_ifnt: u16, new_text: &str) -> Result<Vec<u8>> {
+    ensure!(orig_txo_body.len() >= 18, "TXO 记录长度无效");
+    let wide = !new_text.is_ascii();
+    let encoded_utf16: Vec<u8>;
+    let (units, mut rem): (usize, &[u8]) = if wide {
+        let mut buf = Vec::with_capacity(new_text.len() * 2);
+        let mut count = 0usize;
+        for u in new_text.encode_utf16() {
+            buf.extend_from_slice(&u.to_le_bytes());
+            count += 1;
+        }
+        encoded_utf16 = buf;
+        (count, encoded_utf16.as_slice())
+    } else {
+        (new_text.len(), new_text.as_bytes())
+    };
+    ensure!(units <= 32767, "批注文本超出 BIFF8 32767 个 UTF-16 码元上限");
+
+    let mut txo_body = orig_txo_body.to_vec();
+    txo_body[10..12].copy_from_slice(&(units as u16).to_le_bytes());
+    let cb_runs: u16 = if units == 0 { 0 } else { 16 };
+    txo_body[12..14].copy_from_slice(&cb_runs.to_le_bytes());
+
+    let mut out = Vec::with_capacity(22 + rem.len() + 32);
+    push_rec(&mut out, TXO, &txo_body)?;
+    if units > 0 {
+        while !rem.is_empty() {
+            let mut take = rem.len().min(MAX_BIFF_BODY - 1);
+            if wide {
+                take -= take % 2;
+                if take >= 2 && take < rem.len() && (0xD8..=0xDB).contains(&rem[take - 1]) {
+                    take -= 2;
+                }
+            }
+            ensure!(take > 0, "TXO CONTINUE 字符切分空间不足");
+            let mut cbody = Vec::with_capacity(1 + take);
+            cbody.push(u8::from(wide));
+            cbody.extend_from_slice(&rem[..take]);
+            push_rec(&mut out, CONTINUE, &cbody)?;
+            rem = &rem[take..];
+        }
+        let mut runs = [0u8; 16];
+        runs[2..4].copy_from_slice(&first_ifnt.to_le_bytes());
+        runs[8..10].copy_from_slice(&(units as u16).to_le_bytes());
+        push_rec(&mut out, CONTINUE, &runs)?;
+    }
+    Ok(out)
+}
+
 /// Emits a non-empty constant cell record. Returns `Ok(true)` iff a `LABELSST` record was emitted.
 fn emit_value_cell(
     out: &mut Vec<u8>,
@@ -314,11 +1051,12 @@ fn should_keep_blank_on_clear(
     ixfe: u16,
     row_default_xf: Option<u16>,
     col_default_xf: Option<u16>,
+    default_cell_xf: u16,
 ) -> bool {
-    let explicit_non_default = ixfe != 0 && ixfe != DEFAULT_CELL_XF;
+    let explicit_non_default = ixfe != 0 && ixfe != DEFAULT_CELL_XF && ixfe != default_cell_xf;
     let axis_xf = row_default_xf.or(col_default_xf);
-    let overrides_non_default_axis =
-        axis_xf.is_some_and(|ax| ax != 0 && ax != DEFAULT_CELL_XF && ax != ixfe);
+    let overrides_non_default_axis = axis_xf
+        .is_some_and(|ax| ax != 0 && ax != DEFAULT_CELL_XF && ax != default_cell_xf && ax != ixfe);
     explicit_non_default || overrides_non_default_axis
 }
 
@@ -380,7 +1118,7 @@ enum CellItem<'a> {
         raw: &'a [u8],
     },
     /// `FORMULA (0x0006)` plus all immediately attached auxiliary records (`SHRFMLA`,
-    /// `ARRAY`, `TABLE`, `STRING`, `CONTINUE`) preserved verbatim and never edited.
+    /// `ARRAY`, `TABLE`, `STRING`, `CONTINUE`).
     Formula { col: u16, raw: &'a [u8] },
 }
 
@@ -446,6 +1184,14 @@ impl<'a> RowEmitter<'a> {
     }
 
     #[inline]
+    fn push_raw_patched_ixfe(&mut self, col: u16, raw: &[u8], new_ixfe: u16) {
+        self.note_cols(col, col);
+        let start = self.out.len();
+        self.out.extend_from_slice(raw);
+        self.out[start + 8..start + 10].copy_from_slice(&new_ixfe.to_le_bytes());
+    }
+
+    #[inline]
     fn emit_blank(&mut self, rw: u16, col: u16, ixfe: u16) {
         self.note_cols(col, col);
         emit_blank(self.out, rw, col, ixfe);
@@ -480,9 +1226,48 @@ impl<'a> RowEmitter<'a> {
         self.note_cols(col, col);
         emit_value_cell(self.out, rw, col, ixfe, val, intern_sst)
     }
+
+    fn emit_formula(
+        &mut self,
+        rw: u16,
+        col: u16,
+        ixfe: u16,
+        cached: &Value,
+        rgce: &[u8],
+        rgcb: &[u8],
+    ) -> Result<()> {
+        self.note_cols(col, col);
+        emit_formula_cell(self.out, rw, col, ixfe, cached, rgce, rgcb)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_materialized_formula(
+        &mut self,
+        rw: u16,
+        col: u16,
+        ixfe: u16,
+        cached_8: &[u8; 8],
+        orig_grbit: u16,
+        rgce: &[u8],
+        rgcb: &[u8],
+        raw_string_tail: &[u8],
+    ) -> Result<()> {
+        self.note_cols(col, col);
+        emit_materialized_formula_cell(
+            self.out,
+            rw,
+            col,
+            ixfe,
+            cached_8,
+            orig_grbit,
+            rgce,
+            rgcb,
+            raw_string_tail,
+        )
+    }
 }
 
-/// Rewrite a single BIFF8 worksheet substream (`BOF`..=`EOF`) to apply constant-cell edits.
+/// Rewrite a single BIFF8 worksheet substream (`BOF`..=`EOF`) to apply constant-cell edits (M1b).
 pub(crate) fn rewrite_worksheet(
     sheet_bytes: &[u8],
     edits: &HashMap<(u32, u32), Value>,
@@ -499,33 +1284,116 @@ fn rewrite_worksheet_inner(
     intern_sst: &mut dyn FnMut(&str) -> Result<u32>,
     force_rebuild: bool,
 ) -> Result<RewrittenSheet> {
+    let mut patch = WorksheetPatch::default();
+    for (&coord, val) in edits {
+        patch.cells.insert(
+            coord,
+            CellPatch {
+                value: CellValuePatch::Constant(val.clone()),
+                ixfe: None,
+            },
+        );
+    }
+    rewrite_worksheet_patch_inner(sheet_bytes, &patch, xf_locked, intern_sst, false, force_rebuild)
+}
+
+/// Rewrite a single BIFF8 worksheet substream (`BOF`..=`EOF`) to apply full Phase 2 incremental
+/// edits: constants, formulas (with `SHRFMLA` master/slave materialization), cell styles (`ixfe`),
+/// row heights/hidden, col widths/hidden, merged cells, freeze panes, zoom, and existing note text.
+pub(crate) fn rewrite_worksheet_patch(
+    sheet_bytes: &[u8],
+    patch: &WorksheetPatch,
+    xf_locked: Option<&[bool]>,
+    intern_sst: &mut dyn FnMut(&str) -> Result<u32>,
+) -> Result<RewrittenSheet> {
+    rewrite_worksheet_patch_inner(sheet_bytes, patch, xf_locked, intern_sst, true, false)
+}
+
+fn rewrite_worksheet_patch_inner(
+    sheet_bytes: &[u8],
+    patch: &WorksheetPatch,
+    xf_locked: Option<&[bool]>,
+    intern_sst: &mut dyn FnMut(&str) -> Result<u32>,
+    allow_formula_edits: bool,
+    force_rebuild: bool,
+) -> Result<RewrittenSheet> {
     // 1. Validate edit coordinates and values upfront.
-    let mut edits_by_row: BTreeMap<u16, BTreeMap<u16, &Value>> = BTreeMap::new();
-    for (&(row, col), val) in edits {
+    let mut edits_by_row: BTreeMap<u16, BTreeMap<u16, &CellPatch>> = BTreeMap::new();
+    for (&(row, col), cp) in &patch.cells {
         ensure!(
             row <= MAX_BIFF8_ROW && col <= MAX_BIFF8_COL,
             "单元格坐标 ({}, {}) 超出 BIFF8 上限（65536 行 / 256 列）",
             row + 1,
             col + 1
         );
-        match val {
-            Value::Number(n) => ensure!(n.is_finite(), "BIFF8 不支持 NaN 或无穷大数值"),
-            Value::Text(s) => {
-                ensure!(!s.is_empty(), "BIFF8 原包写回不支持空字符串常量单元格");
+        match &cp.value {
+            CellValuePatch::KeepValue => {
+                ensure!(cp.ixfe.is_some(), "内部错误：空单元格补丁无值也无样式");
+            }
+            CellValuePatch::Constant(val) => match val {
+                Value::Number(n) => ensure!(n.is_finite(), "BIFF8 不支持 NaN 或无穷大数值"),
+                Value::Text(s) => {
+                    ensure!(!s.is_empty(), "BIFF8 原包写回不支持空字符串常量单元格");
+                    ensure!(
+                        s.encode_utf16().count() <= 32767,
+                        "文本超出 BIFF8 单元格 32767 字符上限"
+                    );
+                }
+                Value::Error(e) => {
+                    ensure!(biff_error_code(*e).is_some(), "BIFF8 原包写回不支持该错误类型");
+                }
+                Value::Bool(_) | Value::Empty => {}
+            },
+            CellValuePatch::Formula { rgce, rgcb, cached } => {
                 ensure!(
-                    s.encode_utf16().count() <= 32767,
-                    "文本超出 BIFF8 单元格 32767 字符上限"
+                    22usize
+                        .checked_add(rgce.len())
+                        .and_then(|v| v.checked_add(rgcb.len()))
+                        .is_some_and(|n| n <= MAX_BIFF_BODY),
+                    "FORMULA 记录体超出 BIFF8 8224 字节上限"
                 );
+                let _ = encode_formula_cached(cached)?;
             }
-            Value::Error(e) => {
-                ensure!(biff_error_code(*e).is_some(), "BIFF8 原包写回不支持该错误类型");
-            }
-            Value::Bool(_) | Value::Empty => {}
         }
         edits_by_row
             .entry(row as u16)
             .or_default()
-            .insert(col as u16, val);
+            .insert(col as u16, cp);
+    }
+
+    let mut row_layout_by_row: BTreeMap<u16, RowLayoutPatch> = BTreeMap::new();
+    for (&row, &rp) in &patch.rows {
+        ensure!(
+            row <= MAX_BIFF8_ROW,
+            "行号 {} 超出 BIFF8 65536 行上限",
+            row + 1
+        );
+        if rp.height_px.is_some() || rp.hidden.is_some() {
+            row_layout_by_row.insert(row as u16, rp);
+        }
+    }
+
+    for &col in patch.cols.keys() {
+        ensure!(
+            col <= MAX_BIFF8_COL,
+            "列号 {} 超出 BIFF8 256 列上限",
+            col + 1
+        );
+    }
+
+    if let Some(zoom) = patch.zoom_scale {
+        ensure!(
+            (10..=400).contains(&zoom),
+            "工作表缩放比例 {zoom}% 超出 BIFF8 有效范围 10..=400"
+        );
+    }
+    if let Some(Some((r, c))) = patch.freeze {
+        ensure!(
+            r <= MAX_BIFF8_ROW && c <= MAX_BIFF8_COL,
+            "冻结窗格 ({}, {}) 超出 BIFF8 范围",
+            r + 1,
+            c + 1
+        );
     }
 
     // 2. Parse top-level records of the worksheet substream, keeping nested substreams opaque.
@@ -557,7 +1425,6 @@ fn rewrite_worksheet_inner(
         pos = rec_end;
 
         if id == BOF {
-            // Nested substream (e.g., embedded Chart BOF..EOF): consume verbatim until matching EOF.
             let mut depth = 1usize;
             while depth > 0 {
                 let nid = u16le(sheet_bytes, pos)?;
@@ -595,10 +1462,13 @@ fn rewrite_worksheet_inner(
             span: rec_start..rec_end,
         });
     }
-    ensure!(saw_eof && pos == sheet_bytes.len(), "工作表子流缺少 EOF 或含多余尾部字节");
+    ensure!(
+        saw_eof && pos == sheet_bytes.len(),
+        "工作表子流缺少 EOF 或含多余尾部字节"
+    );
 
     // Fast path when no edits requested and rebuild not forced.
-    if edits_by_row.is_empty() && !force_rebuild {
+    if patch.is_empty() && !force_rebuild {
         let orig_dbcells = top_items
             .iter()
             .filter(|it| matches!(it, TopItem::Record { id: DBCELL, .. }))
@@ -610,11 +1480,15 @@ fn rewrite_worksheet_inner(
         });
     }
 
-    // 3. Scan top-level metadata and identify the contiguous cell-table record span.
+    // 3. Scan top-level metadata, header COLINFOs, cell-table span, and epilogue anchors.
     let mut index_item_idx: Option<usize> = None;
     let mut dimensions_item_idx: Option<usize> = None;
+    let mut defcolwidth_item_idx: Option<usize> = None;
+    let mut first_colinfo_item_idx: Option<usize> = None;
     let mut last_colinfo_item_idx: Option<usize> = None;
     let mut default_row_height: u16 = FALLBACK_ROW_HEIGHT_TWIPS;
+    let mut col_states: [Option<ColState>; 256] = [None; 256];
+    let mut col256_marker: Option<ColState> = None;
     let mut col_default_xfs = [None::<u16>; 256];
     let mut sheet_protected = false;
     let mut orig_dbcell_count = 0usize;
@@ -647,6 +1521,10 @@ fn rewrite_worksheet_inner(
                 );
                 prev_allows_ct_continue = false;
             }
+            DEF_COL_WIDTH => {
+                defcolwidth_item_idx.get_or_insert(idx);
+                prev_allows_ct_continue = false;
+            }
             DEFAULTROWHEIGHT => {
                 if body.len() >= 4 {
                     default_row_height = u16le(body, 2)?;
@@ -654,15 +1532,32 @@ fn rewrite_worksheet_inner(
                 prev_allows_ct_continue = false;
             }
             COLINFO => {
+                first_colinfo_item_idx.get_or_insert(idx);
                 last_colinfo_item_idx = Some(idx);
-                if body.len() >= 8 {
+                if body.len() >= 10 {
                     let c1 = usize::from(u16le(body, 0)?);
-                    let c2 = usize::from(u16le(body, 2)?).min(255);
+                    let c2 = usize::from(u16le(body, 2)?);
+                    let coldx = u16le(body, 4)?;
                     let ixfe = u16le(body, 6)?;
+                    let grbit = u16le(body, 8)?;
+                    let reserved = if body.len() >= 12 { u16le(body, 10)? } else { 0 };
+                    let st = ColState {
+                        coldx,
+                        ixfe,
+                        grbit,
+                        reserved,
+                    };
                     if c1 <= 255 && c1 <= c2 {
-                        for slot in &mut col_default_xfs[c1..=c2] {
-                            *slot = Some(ixfe);
+                        let phys_end = c2.min(255);
+                        for col_i in c1..=phys_end {
+                            col_states[col_i] = Some(st);
+                            col_default_xfs[col_i] = Some(ixfe);
                         }
+                        if c2 >= 256 {
+                            col256_marker = Some(st);
+                        }
+                    } else if c1 == 256 && c2 == 256 {
+                        col256_marker = Some(st);
                     }
                 }
                 prev_allows_ct_continue = false;
@@ -674,7 +1569,9 @@ fn rewrite_worksheet_inner(
                 prev_allows_ct_continue = false;
             }
             FEAT => {
-                if !edits_by_row.is_empty() && (body.len() < 14 || u16le(body, 12)? == 2) {
+                if (!edits_by_row.is_empty() || !row_layout_by_row.is_empty())
+                    && (body.len() < 14 || u16le(body, 12)? == 2)
+                {
                     bail!("工作表包含允许编辑的受保护区域");
                 }
                 prev_allows_ct_continue = false;
@@ -702,6 +1599,52 @@ fn rewrite_worksheet_inner(
         }
     }
 
+    // Protected-sheet guards for layout / formatting / merge / note mutations.
+    if sheet_protected {
+        ensure!(
+            row_layout_by_row.is_empty()
+                && patch.cols.is_empty()
+                && patch.merges.is_none()
+                && patch.note_texts.is_empty(),
+            "工作表已受保护，无法修改行列版式、合并单元格或批注"
+        );
+        ensure!(
+            patch.cells.values().all(|cp| cp.ixfe.is_none()),
+            "工作表已受保护，无法修改单元格样式"
+        );
+    }
+
+    // Apply COLINFO edits into `col_states` and build replacement bytes when `patch.cols` non-empty.
+    let rebuilt_colinfo_bytes = if !patch.cols.is_empty() {
+        let def_dx = default_coldx();
+        for (&col, &cp) in &patch.cols {
+            let ci = col as usize;
+            let state = col_states[ci].get_or_insert(ColState {
+                coldx: def_dx,
+                ixfe: patch.default_cell_xf,
+                grbit: 0,
+                reserved: 0,
+            });
+            if let Some(w_opt) = cp.width_px {
+                state.coldx = match w_opt {
+                    Some(px) => px_to_coldx(px),
+                    None => def_dx,
+                };
+            }
+            if let Some(hidden) = cp.hidden {
+                if hidden {
+                    state.grbit |= 1;
+                } else {
+                    state.grbit &= !1;
+                }
+            }
+            col_default_xfs[ci] = Some(state.ixfe);
+        }
+        Some(build_colinfo_bytes(&col_states, col256_marker)?)
+    } else {
+        None
+    };
+
     // Determine cell-table replacement range `[ct_start..ct_end)` in `top_items`.
     let (ct_start, ct_end) = match (ct_first_idx, ct_last_idx) {
         (Some(first), Some(last)) => {
@@ -714,8 +1657,6 @@ fn rewrite_worksheet_inner(
             (first, last + 1)
         }
         _ => {
-            // Empty worksheet (zero existing rows/cells): insert immediately after DIMENSIONS
-            // (or after trailing COLINFO if any COLINFO follows DIMENSIONS).
             let dim_idx = dimensions_item_idx.context("工作表缺少 DIMENSIONS 记录")?;
             let anchor = match last_colinfo_item_idx {
                 Some(ci) if ci > dim_idx => ci,
@@ -730,577 +1671,1177 @@ fn rewrite_worksheet_inner(
         "工作表 INDEX 或 DIMENSIONS 位于单元格区块之后，无法安全重写"
     );
 
-    // 4. Parse all existing ROW and cell records inside `top_items[ct_start..ct_end]`.
-    let mut rows: BTreeMap<u16, RowData<'_>> = BTreeMap::new();
-    let mut i = ct_start;
-    while i < ct_end {
-        let TopItem::Record { id, ref span } = top_items[i] else {
-            unreachable!();
-        };
-        let rec_start = span.start;
-        let rec_end = span.end;
-        let body = &sheet_bytes[rec_start + 4..rec_end];
+    // 4. Rebuild cell table only when cells/rows changed (or forced rebuild).
+    let cell_table_dirty =
+        !edits_by_row.is_empty() || !row_layout_by_row.is_empty() || force_rebuild;
 
-        match id {
-            ROW => {
-                ensure!(body.len() == 16, "ROW 记录长度无效");
-                let rw = u16le(body, 0)?;
-                let mut arr = [0u8; 16];
-                arr.copy_from_slice(body);
-                match rows.entry(rw) {
-                    std::collections::btree_map::Entry::Vacant(v) => {
-                        v.insert(RowData {
-                            body: arr,
-                            had_explicit_row_rec: true,
-                            items: Vec::new(),
-                        });
-                    }
-                    std::collections::btree_map::Entry::Occupied(mut o) => {
-                        ensure!(!o.get().had_explicit_row_rec, "工作表存在重复的 ROW 记录");
-                        o.get_mut().body = arr;
-                        o.get_mut().had_explicit_row_rec = true;
-                    }
-                }
-                i += 1;
-            }
-            DBCELL => {
-                ensure!(
-                    body.len() >= 4 && (body.len() - 4) % 2 == 0,
-                    "DBCELL 记录长度无效"
-                );
-                i += 1;
-            }
-            BLANK | RK | NUMBER | LABELSST | BOOLERR => {
-                let expected_len = match id {
-                    BLANK => 6,
-                    BOOLERR => 8,
-                    RK | LABELSST => 10,
-                    NUMBER => 14,
-                    _ => unreachable!(),
-                };
-                ensure!(body.len() == expected_len, "单元格记录 0x{id:04X} 长度无效");
-                let rw = u16le(body, 0)?;
-                let col = u16le(body, 2)?;
-                let ixfe = u16le(body, 4)?;
-                ensure!(col <= MAX_BIFF8_COL as u16, "单元格列号超出 BIFF8 范围");
-                rows.entry(rw)
-                    .or_insert_with(|| RowData {
-                        body: default_row_body(rw, default_row_height),
-                        had_explicit_row_rec: false,
-                        items: Vec::new(),
-                    })
-                    .items
-                    .push(CellItem::Single {
-                        col,
-                        id,
-                        ixfe,
-                        raw: &sheet_bytes[rec_start..rec_end],
-                    });
-                i += 1;
-            }
-            LABEL | RSTRING => {
-                ensure!(body.len() >= 8, "文本单元格记录 0x{id:04X} 长度无效");
-                let rw = u16le(body, 0)?;
-                let col = u16le(body, 2)?;
-                let ixfe = u16le(body, 4)?;
-                ensure!(col <= MAX_BIFF8_COL as u16, "单元格列号超出 BIFF8 范围");
-                let mut bundle_end = rec_end;
-                i += 1;
-                while i < ct_end {
-                    if let TopItem::Record {
-                        id: CONTINUE,
-                        span: ref cspan,
-                    } = top_items[i]
-                    {
-                        bundle_end = cspan.end;
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-                rows.entry(rw)
-                    .or_insert_with(|| RowData {
-                        body: default_row_body(rw, default_row_height),
-                        had_explicit_row_rec: false,
-                        items: Vec::new(),
-                    })
-                    .items
-                    .push(CellItem::Single {
-                        col,
-                        id,
-                        ixfe,
-                        raw: &sheet_bytes[rec_start..bundle_end],
-                    });
-            }
-            MULBLANK => {
-                ensure!(
-                    body.len() >= 8 && (body.len() - 6) % 2 == 0,
-                    "MULBLANK 记录长度无效"
-                );
-                let rw = u16le(body, 0)?;
-                let col_first = u16le(body, 2)?;
-                let col_last = u16le(body, body.len() - 2)?;
-                let count = (body.len() - 6) / 2;
-                ensure!(
-                    count >= 1
-                        && col_last <= MAX_BIFF8_COL as u16
-                        && usize::from(col_first) + count - 1 == usize::from(col_last),
-                    "MULBLANK 列范围无效"
-                );
-                rows.entry(rw)
-                    .or_insert_with(|| RowData {
-                        body: default_row_body(rw, default_row_height),
-                        had_explicit_row_rec: false,
-                        items: Vec::new(),
-                    })
-                    .items
-                    .push(CellItem::MulBlank {
-                        col_first,
-                        col_last,
-                        raw: &sheet_bytes[rec_start..rec_end],
-                    });
-                i += 1;
-            }
-            MULRK => {
-                ensure!(
-                    body.len() >= 12 && (body.len() - 6) % 6 == 0,
-                    "MULRK 记录长度无效"
-                );
-                let rw = u16le(body, 0)?;
-                let col_first = u16le(body, 2)?;
-                let col_last = u16le(body, body.len() - 2)?;
-                let count = (body.len() - 6) / 6;
-                ensure!(
-                    count >= 1
-                        && col_last <= MAX_BIFF8_COL as u16
-                        && usize::from(col_first) + count - 1 == usize::from(col_last),
-                    "MULRK 列范围无效"
-                );
-                rows.entry(rw)
-                    .or_insert_with(|| RowData {
-                        body: default_row_body(rw, default_row_height),
-                        had_explicit_row_rec: false,
-                        items: Vec::new(),
-                    })
-                    .items
-                    .push(CellItem::MulRk {
-                        col_first,
-                        col_last,
-                        raw: &sheet_bytes[rec_start..rec_end],
-                    });
-                i += 1;
-            }
-            FORMULA => {
-                ensure!(body.len() >= 22, "FORMULA 记录长度无效");
-                let rw = u16le(body, 0)?;
-                let col = u16le(body, 2)?;
-                ensure!(col <= MAX_BIFF8_COL as u16, "公式单元格列号超出 BIFF8 范围");
-                let mut bundle_end = rec_end;
-                i += 1;
-                while i < ct_end {
-                    if let TopItem::Record {
-                        id: aux_id,
-                        span: ref aspan,
-                    } = top_items[i]
-                        && matches!(
-                            aux_id,
-                            SHRFMLA | ARRAY_REC | TABLE_REC | STRING | CONTINUE
-                        )
-                    {
-                        bundle_end = aspan.end;
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-                rows.entry(rw)
-                    .or_insert_with(|| RowData {
-                        body: default_row_body(rw, default_row_height),
-                        had_explicit_row_rec: false,
-                        items: Vec::new(),
-                    })
-                    .items
-                    .push(CellItem::Formula {
-                        col,
-                        raw: &sheet_bytes[rec_start..bundle_end],
-                    });
-            }
-            STRING | SHRFMLA | ARRAY_REC | TABLE_REC | CONTINUE => {
-                bail!("工作表单元格区块存在未关联到主单元格的辅助记录 0x{id:04X}");
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    // 5. Ensure brand-new rows exist for any non-Empty edits targeting rows not yet in `rows`.
-    let emit_blocks = index_item_idx.is_some() || orig_dbcell_count > 0;
-    for (&rw, row_edits) in &edits_by_row {
-        if rows.contains_key(&rw) {
-            continue;
-        }
-        let has_non_empty = row_edits.values().any(|v| !matches!(v, Value::Empty));
-        if !has_non_empty {
-            continue;
-        }
-        rows.insert(
-            rw,
-            RowData {
-                body: default_row_body(rw, default_row_height),
-                had_explicit_row_rec: emit_blocks,
-                items: Vec::new(),
-            },
-        );
-    }
-
-    // 6. Rewrite each row's cells and compute updated ROW bodies and sheet bounds.
-    struct BuiltRow {
-        rw: u16,
-        body: [u8; 16],
-        emit_row_rec: bool,
-        cell_bytes: Vec<u8>,
-    }
-
-    let mut built_rows: Vec<BuiltRow> = Vec::with_capacity(rows.len());
+    let mut cell_table_bytes = Vec::new();
     let mut sst_ref_delta: i64 = 0;
-    let mut sheet_min_col: Option<u16> = None;
-    let mut sheet_max_col: Option<u16> = None;
+    let mut dbcell_count = orig_dbcell_count;
+    let mut updated_bounds: Option<(u32, u32, u16, u16)> = None;
 
-    for (rw, mut row_data) in rows {
-        let mut cell_bytes = Vec::new();
-        let mut emitter = RowEmitter::new(&mut cell_bytes);
-
-        if let Some(mut row_edits) = edits_by_row.remove(&rw) {
-            // Sort existing items by col_first and verify non-overlap before rewriting.
-            row_data.items.sort_by_key(CellItem::col_first);
-            let mut prev_end: Option<u16> = None;
-            for item in &row_data.items {
-                if let Some(pe) = prev_end {
-                    ensure!(
-                        item.col_first() >= pe,
-                        "工作表第 {} 行存在重叠单元格记录",
-                        rw + 1
-                    );
-                }
-                prev_end = Some(item.col_last() + 1);
-            }
-
-            let row_xf = row_default_xf(&row_data.body);
-
-            // Helper closure to drain pending brand-new inserts strictly before `limit_col`.
-            let emit_pending_before = |limit_col: Option<u16>,
-                                       row_edits: &mut BTreeMap<u16, &Value>,
-                                       emitter: &mut RowEmitter<'_>,
-                                       sst_ref_delta: &mut i64,
-                                       intern_sst: &mut dyn FnMut(&str) -> Result<u32>|
-             -> Result<()> {
-                let keys: Vec<u16> = match limit_col {
-                    Some(lim) => row_edits.range(..lim).map(|(&c, _)| c).collect(),
-                    None => row_edits.keys().copied().collect(),
-                };
-                for col in keys {
-                    let val = row_edits.remove(&col).unwrap();
-                    if matches!(val, Value::Empty) {
-                        continue;
-                    }
-                    let ixfe = row_xf
-                        .or(col_default_xfs[usize::from(col)])
-                        .unwrap_or(DEFAULT_CELL_XF);
-                    ensure_cell_unlocked(sheet_protected, xf_locked, ixfe)?;
-                    if emitter.emit_value(rw, col, ixfe, val, intern_sst)? {
-                        *sst_ref_delta += 1;
-                    }
-                }
-                Ok(())
+    if cell_table_dirty {
+        let mut rows: BTreeMap<u16, RowData<'_>> = BTreeMap::new();
+        let mut i = ct_start;
+        while i < ct_end {
+            let TopItem::Record { id, ref span } = top_items[i] else {
+                unreachable!();
             };
+            let rec_start = span.start;
+            let rec_end = span.end;
+            let body = &sheet_bytes[rec_start + 4..rec_end];
 
-            for item in &row_data.items {
+            match id {
+                ROW => {
+                    ensure!(body.len() == 16, "ROW 记录长度无效");
+                    let rw = u16le(body, 0)?;
+                    let mut arr = [0u8; 16];
+                    arr.copy_from_slice(body);
+                    match rows.entry(rw) {
+                        std::collections::btree_map::Entry::Vacant(v) => {
+                            v.insert(RowData {
+                                body: arr,
+                                had_explicit_row_rec: true,
+                                items: Vec::new(),
+                            });
+                        }
+                        std::collections::btree_map::Entry::Occupied(mut o) => {
+                            ensure!(!o.get().had_explicit_row_rec, "工作表存在重复的 ROW 记录");
+                            o.get_mut().body = arr;
+                            o.get_mut().had_explicit_row_rec = true;
+                        }
+                    }
+                    i += 1;
+                }
+                DBCELL => {
+                    ensure!(
+                        body.len() >= 4 && (body.len() - 4) % 2 == 0,
+                        "DBCELL 记录长度无效"
+                    );
+                    i += 1;
+                }
+                BLANK | RK | NUMBER | LABELSST | BOOLERR => {
+                    let expected_len = match id {
+                        BLANK => 6,
+                        BOOLERR => 8,
+                        RK | LABELSST => 10,
+                        NUMBER => 14,
+                        _ => unreachable!(),
+                    };
+                    ensure!(body.len() == expected_len, "单元格记录 0x{id:04X} 长度无效");
+                    let rw = u16le(body, 0)?;
+                    let col = u16le(body, 2)?;
+                    let ixfe = u16le(body, 4)?;
+                    ensure!(col <= MAX_BIFF8_COL as u16, "单元格列号超出 BIFF8 范围");
+                    rows.entry(rw)
+                        .or_insert_with(|| RowData {
+                            body: default_row_body(rw, default_row_height),
+                            had_explicit_row_rec: false,
+                            items: Vec::new(),
+                        })
+                        .items
+                        .push(CellItem::Single {
+                            col,
+                            id,
+                            ixfe,
+                            raw: &sheet_bytes[rec_start..rec_end],
+                        });
+                    i += 1;
+                }
+                LABEL | RSTRING => {
+                    ensure!(body.len() >= 8, "文本单元格记录 0x{id:04X} 长度无效");
+                    let rw = u16le(body, 0)?;
+                    let col = u16le(body, 2)?;
+                    let ixfe = u16le(body, 4)?;
+                    ensure!(col <= MAX_BIFF8_COL as u16, "单元格列号超出 BIFF8 范围");
+                    let mut bundle_end = rec_end;
+                    i += 1;
+                    while i < ct_end {
+                        if let TopItem::Record {
+                            id: CONTINUE,
+                            span: ref cspan,
+                        } = top_items[i]
+                        {
+                            bundle_end = cspan.end;
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    rows.entry(rw)
+                        .or_insert_with(|| RowData {
+                            body: default_row_body(rw, default_row_height),
+                            had_explicit_row_rec: false,
+                            items: Vec::new(),
+                        })
+                        .items
+                        .push(CellItem::Single {
+                            col,
+                            id,
+                            ixfe,
+                            raw: &sheet_bytes[rec_start..bundle_end],
+                        });
+                }
+                MULBLANK => {
+                    ensure!(
+                        body.len() >= 8 && (body.len() - 6) % 2 == 0,
+                        "MULBLANK 记录长度无效"
+                    );
+                    let rw = u16le(body, 0)?;
+                    let col_first = u16le(body, 2)?;
+                    let col_last = u16le(body, body.len() - 2)?;
+                    let count = (body.len() - 6) / 2;
+                    ensure!(
+                        count >= 1
+                            && col_last <= MAX_BIFF8_COL as u16
+                            && usize::from(col_first) + count - 1 == usize::from(col_last),
+                        "MULBLANK 列范围无效"
+                    );
+                    rows.entry(rw)
+                        .or_insert_with(|| RowData {
+                            body: default_row_body(rw, default_row_height),
+                            had_explicit_row_rec: false,
+                            items: Vec::new(),
+                        })
+                        .items
+                        .push(CellItem::MulBlank {
+                            col_first,
+                            col_last,
+                            raw: &sheet_bytes[rec_start..rec_end],
+                        });
+                    i += 1;
+                }
+                MULRK => {
+                    ensure!(
+                        body.len() >= 12 && (body.len() - 6) % 6 == 0,
+                        "MULRK 记录长度无效"
+                    );
+                    let rw = u16le(body, 0)?;
+                    let col_first = u16le(body, 2)?;
+                    let col_last = u16le(body, body.len() - 2)?;
+                    let count = (body.len() - 6) / 6;
+                    ensure!(
+                        count >= 1
+                            && col_last <= MAX_BIFF8_COL as u16
+                            && usize::from(col_first) + count - 1 == usize::from(col_last),
+                        "MULRK 列范围无效"
+                    );
+                    rows.entry(rw)
+                        .or_insert_with(|| RowData {
+                            body: default_row_body(rw, default_row_height),
+                            had_explicit_row_rec: false,
+                            items: Vec::new(),
+                        })
+                        .items
+                        .push(CellItem::MulRk {
+                            col_first,
+                            col_last,
+                            raw: &sheet_bytes[rec_start..rec_end],
+                        });
+                    i += 1;
+                }
+                FORMULA => {
+                    ensure!(body.len() >= 22, "FORMULA 记录长度无效");
+                    let rw = u16le(body, 0)?;
+                    let col = u16le(body, 2)?;
+                    ensure!(col <= MAX_BIFF8_COL as u16, "公式单元格列号超出 BIFF8 范围");
+                    let mut bundle_end = rec_end;
+                    i += 1;
+                    while i < ct_end {
+                        if let TopItem::Record {
+                            id: aux_id,
+                            span: ref aspan,
+                        } = top_items[i]
+                            && matches!(
+                                aux_id,
+                                SHRFMLA | ARRAY_REC | TABLE_REC | STRING | CONTINUE
+                            )
+                        {
+                            bundle_end = aspan.end;
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    rows.entry(rw)
+                        .or_insert_with(|| RowData {
+                            body: default_row_body(rw, default_row_height),
+                            had_explicit_row_rec: false,
+                            items: Vec::new(),
+                        })
+                        .items
+                        .push(CellItem::Formula {
+                            col,
+                            raw: &sheet_bytes[rec_start..bundle_end],
+                        });
+                }
+                STRING | SHRFMLA | ARRAY_REC | TABLE_REC | CONTINUE => {
+                    bail!("工作表单元格区块存在未关联到主单元格的辅助记录 0x{id:04X}");
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        // 4b. Pre-pass over all FORMULA bundles: map SHRFMLA / ARRAY / TABLE groups and detect
+        //     any SHRFMLA host modified/cleared so every remaining slave cell is materialized.
+        let mut shrfmla_by_host: HashMap<(u16, u16), ShrFmlaInfo> = HashMap::new();
+        let mut shrfmla_rects: Vec<((u16, u16, u16, u16), (u16, u16))> = Vec::new();
+        let mut array_hosts: HashSet<(u16, u16)> = HashSet::new();
+        let mut array_rects: Vec<(u16, u16, u16, u16)> = Vec::new();
+        let mut table_hosts: HashSet<(u16, u16)> = HashSet::new();
+        let mut table_rects: Vec<(u16, u16, u16, u16)> = Vec::new();
+        let mut formula_infos: HashMap<(u16, u16), FormulaBundleInfo> = HashMap::new();
+
+        if !edits_by_row.is_empty() {
+            for (&rw, row_data) in &rows {
+                for item in &row_data.items {
+                    if let CellItem::Formula { col, raw } = *item {
+                        let info = inspect_formula_bundle(rw, col, raw)?;
+                        if let Some(ref shr) = info.shrfmla {
+                            shrfmla_by_host.insert((rw, col), shr.clone());
+                            shrfmla_rects.push((shr.rect, (rw, col)));
+                        }
+                        if let Some(rect) = info.array_rect {
+                            array_hosts.insert((rw, col));
+                            array_rects.push(rect);
+                        }
+                        if let Some(rect) = info.table_rect {
+                            table_hosts.insert((rw, col));
+                            table_rects.push(rect);
+                        }
+                        formula_infos.insert((rw, col), info);
+                    }
+                }
+            }
+        }
+
+        let mut broken_shrfmla_hosts: HashSet<(u16, u16)> = HashSet::new();
+        for (&rw, row_edits) in &edits_by_row {
+            for (&col, cp) in row_edits {
+                if matches!(cp.value, CellValuePatch::KeepValue) {
+                    continue;
+                }
+                if let Some(finfo) = formula_infos.get(&(rw, col)) {
+                    ensure!(
+                        allow_formula_edits,
+                        "原包写回不改写公式单元格 ({}, {})",
+                        rw + 1,
+                        col + 1
+                    );
+                    let in_array = finfo.array_rect.is_some()
+                        || finfo.ptg_exp.is_some_and(|h| array_hosts.contains(&h))
+                        || array_rects
+                            .iter()
+                            .any(|&(r1, c1, r2, c2)| (r1..=r2).contains(&rw) && (c1..=c2).contains(&col));
+                    ensure!(
+                        !in_array,
+                        "原包写回暂不支持修改或清除数组公式单元格 ({}, {})",
+                        rw + 1,
+                        col + 1
+                    );
+                    let in_table = finfo.table_rect.is_some()
+                        || finfo.ptg_tbl.is_some()
+                        || finfo.ptg_exp.is_some_and(|h| table_hosts.contains(&h))
+                        || table_rects
+                            .iter()
+                            .any(|&(r1, c1, r2, c2)| (r1..=r2).contains(&rw) && (c1..=c2).contains(&col));
+                    ensure!(
+                        !in_table,
+                        "原包写回暂不支持修改或清除模拟运算表单元格 ({}, {})",
+                        rw + 1,
+                        col + 1
+                    );
+                    if finfo.shrfmla.is_some() {
+                        broken_shrfmla_hosts.insert((rw, col));
+                    }
+                }
+            }
+        }
+
+        // Map every remaining slave cell of a broken SHRFMLA host to its host coordinate.
+        let mut slaves_to_materialize: BTreeMap<u16, BTreeMap<u16, (u16, u16)>> = BTreeMap::new();
+        if !broken_shrfmla_hosts.is_empty() {
+            for (&(rw, col), finfo) in &formula_infos {
+                if let Some(target) = finfo.ptg_exp {
+                    let host = if shrfmla_by_host.contains_key(&target) {
+                        Some(target)
+                    } else {
+                        shrfmla_rects
+                            .iter()
+                            .find(|&&((r1, c1, r2, c2), _)| {
+                                (r1..=r2).contains(&target.0) && (c1..=c2).contains(&target.1)
+                            })
+                            .map(|&(_, h)| h)
+                    };
+                    if let Some(host_coord) = host
+                        && broken_shrfmla_hosts.contains(&host_coord)
+                        && (rw, col) != host_coord
+                    {
+                        let has_value_edit = edits_by_row
+                            .get(&rw)
+                            .and_then(|m| m.get(&col))
+                            .is_some_and(|cp| !matches!(cp.value, CellValuePatch::KeepValue));
+                        if !has_value_edit {
+                            slaves_to_materialize
+                                .entry(rw)
+                                .or_default()
+                                .insert(col, host_coord);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Ensure brand-new rows exist for any cell insert/style or row-layout patch.
+        let emit_blocks = index_item_idx.is_some() || orig_dbcell_count > 0;
+        for (&rw, row_edits) in &edits_by_row {
+            if rows.contains_key(&rw) {
+                continue;
+            }
+            let needs_row = row_edits.values().any(|cp| match &cp.value {
+                CellValuePatch::Formula { .. } => true,
+                CellValuePatch::Constant(v) => !matches!(v, Value::Empty) || cp.ixfe.is_some(),
+                CellValuePatch::KeepValue => cp.ixfe.is_some(),
+            });
+            if !needs_row {
+                continue;
+            }
+            rows.insert(
+                rw,
+                RowData {
+                    body: default_row_body(rw, default_row_height),
+                    had_explicit_row_rec: emit_blocks,
+                    items: Vec::new(),
+                },
+            );
+        }
+        for (&rw, &rp) in &row_layout_by_row {
+            let entry = rows.entry(rw).or_insert_with(|| RowData {
+                body: default_row_body(rw, default_row_height),
+                had_explicit_row_rec: true,
+                items: Vec::new(),
+            });
+            entry.had_explicit_row_rec = true;
+            let mut grbit = u16le(&entry.body, 12)? | DEFAULT_ROW_GRBIT;
+            if let Some(h_opt) = rp.height_px {
+                match h_opt {
+                    Some(px) => {
+                        let tw = px_to_row_twips(px);
+                        entry.body[6..8].copy_from_slice(&tw.to_le_bytes());
+                        grbit |= 0x0040; // fUnsynced
+                    }
+                    None => {
+                        let reset_tw = if (crate::layout::pt_to_px(default_row_height as f32 / 20.0)
+                            - crate::layout::DEFAULT_ROW_H)
+                            .abs()
+                            <= 0.5
+                        {
+                            default_row_height
+                        } else {
+                            0x00FF
+                        };
+                        entry.body[6..8].copy_from_slice(&reset_tw.to_le_bytes());
+                        grbit &= !0x0040;
+                    }
+                }
+            }
+            if let Some(hidden) = rp.hidden {
+                if hidden {
+                    grbit |= 0x0020; // fDyZero
+                } else {
+                    grbit &= !0x0020;
+                }
+            }
+            entry.body[12..14].copy_from_slice(&grbit.to_le_bytes());
+        }
+
+        // 6. Rewrite each row's cells and compute updated ROW bodies and sheet bounds.
+        struct BuiltRow {
+            rw: u16,
+            body: [u8; 16],
+            emit_row_rec: bool,
+            cell_bytes: Vec<u8>,
+        }
+
+        let mut built_rows: Vec<BuiltRow> = Vec::with_capacity(rows.len());
+        let mut sheet_min_col: Option<u16> = None;
+        let mut sheet_max_col: Option<u16> = None;
+        let def_cell_xf = patch.default_cell_xf;
+
+        for (rw, mut row_data) in rows {
+            let mut cell_bytes = Vec::new();
+            let mut emitter = RowEmitter::new(&mut cell_bytes);
+            let row_edits_opt = edits_by_row.remove(&rw);
+            let mut row_slaves = slaves_to_materialize.remove(&rw).unwrap_or_default();
+
+            if row_edits_opt.is_some() || !row_slaves.is_empty() {
+                let mut row_edits = row_edits_opt.unwrap_or_default();
+                row_data.items.sort_by_key(CellItem::col_first);
+                let mut prev_end: Option<u16> = None;
+                for item in &row_data.items {
+                    if let Some(pe) = prev_end {
+                        ensure!(
+                            item.col_first() >= pe,
+                            "工作表第 {} 行存在重叠单元格记录",
+                            rw + 1
+                        );
+                    }
+                    prev_end = Some(item.col_last() + 1);
+                }
+
+                let row_xf = row_default_xf(&row_data.body);
+
+                let emit_pending_before = |limit_col: Option<u16>,
+                                           row_edits: &mut BTreeMap<u16, &CellPatch>,
+                                           emitter: &mut RowEmitter<'_>,
+                                           sst_ref_delta: &mut i64,
+                                           intern_sst: &mut dyn FnMut(&str) -> Result<u32>|
+                 -> Result<()> {
+                    let keys: Vec<u16> = match limit_col {
+                        Some(lim) => row_edits.range(..lim).map(|(&c, _)| c).collect(),
+                        None => row_edits.keys().copied().collect(),
+                    };
+                    for col in keys {
+                        let cp = row_edits.remove(&col).unwrap();
+                        let base_xf = row_xf
+                            .or(col_default_xfs[usize::from(col)])
+                            .unwrap_or(def_cell_xf);
+                        let target_xf = cp.ixfe.unwrap_or(base_xf);
+                        match &cp.value {
+                            CellValuePatch::KeepValue | CellValuePatch::Constant(Value::Empty) => {
+                                if let Some(explicit_xf) = cp.ixfe {
+                                    ensure_cell_unlocked(sheet_protected, xf_locked, base_xf)?;
+                                    emitter.emit_blank(rw, col, explicit_xf);
+                                }
+                            }
+                            CellValuePatch::Constant(val) => {
+                                ensure_cell_unlocked(sheet_protected, xf_locked, base_xf)?;
+                                if emitter.emit_value(rw, col, target_xf, val, intern_sst)? {
+                                    *sst_ref_delta += 1;
+                                }
+                            }
+                            CellValuePatch::Formula { rgce, rgcb, cached } => {
+                                ensure_cell_unlocked(sheet_protected, xf_locked, base_xf)?;
+                                emitter.emit_formula(rw, col, target_xf, cached, rgce, rgcb)?;
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+
+                for item in &row_data.items {
+                    emit_pending_before(
+                        Some(item.col_first()),
+                        &mut row_edits,
+                        &mut emitter,
+                        &mut sst_ref_delta,
+                        intern_sst,
+                    )?;
+
+                    match *item {
+                        CellItem::Formula { col, raw } => {
+                            let slave_host = row_slaves.remove(&col);
+                            if let Some(cp) = row_edits.remove(&col) {
+                                let finfo = formula_infos
+                                    .get(&(rw, col))
+                                    .context("内部错误：缺少公式元数据")?;
+                                let orig_xf = finfo.ixfe;
+                                let target_xf = cp.ixfe.unwrap_or(orig_xf);
+                                match &cp.value {
+                                    CellValuePatch::KeepValue => {
+                                        if let Some(host_coord) = slave_host {
+                                            let shr = &shrfmla_by_host[&host_coord];
+                                            let mat_rgce = materialize_shrfmla_rgce(
+                                                &shr.rgce,
+                                                shr.origin,
+                                                (rw, col),
+                                            )?;
+                                            emitter.emit_materialized_formula(
+                                                rw,
+                                                col,
+                                                target_xf,
+                                                &finfo.cached_8,
+                                                finfo.grbit,
+                                                &mat_rgce,
+                                                &shr.rgcb,
+                                                &raw[finfo.string_tail.clone()],
+                                            )?;
+                                        } else {
+                                            emitter.push_raw_patched_ixfe(col, raw, target_xf);
+                                        }
+                                    }
+                                    CellValuePatch::Constant(val) => {
+                                        ensure!(
+                                            allow_formula_edits,
+                                            "原包写回不改写公式单元格 ({}, {})",
+                                            rw + 1,
+                                            col + 1
+                                        );
+                                        ensure_cell_unlocked(sheet_protected, xf_locked, orig_xf)?;
+                                        if matches!(val, Value::Empty) {
+                                            let col_xf = col_default_xfs[usize::from(col)];
+                                            if should_keep_blank_on_clear(
+                                                target_xf,
+                                                row_xf,
+                                                col_xf,
+                                                def_cell_xf,
+                                            ) || cp.ixfe.is_some()
+                                            {
+                                                emitter.emit_blank(rw, col, target_xf);
+                                            }
+                                        } else if emitter.emit_value(
+                                            rw,
+                                            col,
+                                            target_xf,
+                                            val,
+                                            intern_sst,
+                                        )? {
+                                            sst_ref_delta += 1;
+                                        }
+                                    }
+                                    CellValuePatch::Formula { rgce, rgcb, cached } => {
+                                        ensure!(
+                                            allow_formula_edits,
+                                            "原包写回不改写公式单元格 ({}, {})",
+                                            rw + 1,
+                                            col + 1
+                                        );
+                                        ensure_cell_unlocked(sheet_protected, xf_locked, orig_xf)?;
+                                        emitter.emit_formula(
+                                            rw, col, target_xf, cached, rgce, rgcb,
+                                        )?;
+                                    }
+                                }
+                            } else if let Some(host_coord) = slave_host {
+                                let finfo = formula_infos
+                                    .get(&(rw, col))
+                                    .context("内部错误：缺少共享公式从格元数据")?;
+                                let shr = &shrfmla_by_host[&host_coord];
+                                let mat_rgce =
+                                    materialize_shrfmla_rgce(&shr.rgce, shr.origin, (rw, col))?;
+                                emitter.emit_materialized_formula(
+                                    rw,
+                                    col,
+                                    finfo.ixfe,
+                                    &finfo.cached_8,
+                                    finfo.grbit,
+                                    &mat_rgce,
+                                    &shr.rgcb,
+                                    &raw[finfo.string_tail.clone()],
+                                )?;
+                            } else {
+                                emitter.push_raw(col, col, raw);
+                            }
+                        }
+                        CellItem::Single {
+                            col,
+                            id,
+                            ixfe,
+                            raw,
+                        } => {
+                            if let Some(cp) = row_edits.remove(&col) {
+                                let target_xf = cp.ixfe.unwrap_or(ixfe);
+                                match &cp.value {
+                                    CellValuePatch::KeepValue => {
+                                        emitter.push_raw_patched_ixfe(col, raw, target_xf);
+                                    }
+                                    CellValuePatch::Constant(val) => {
+                                        ensure!(id != RSTRING, "原包写回不改写富文本内联单元格");
+                                        ensure_cell_unlocked(sheet_protected, xf_locked, ixfe)?;
+                                        let was_labelsst = id == LABELSST;
+                                        if matches!(val, Value::Empty) {
+                                            if was_labelsst {
+                                                sst_ref_delta -= 1;
+                                            }
+                                            let col_xf = col_default_xfs[usize::from(col)];
+                                            if should_keep_blank_on_clear(
+                                                target_xf,
+                                                row_xf,
+                                                col_xf,
+                                                def_cell_xf,
+                                            ) || cp.ixfe.is_some()
+                                            {
+                                                emitter.emit_blank(rw, col, target_xf);
+                                            }
+                                        } else {
+                                            let is_labelsst = emitter.emit_value(
+                                                rw,
+                                                col,
+                                                target_xf,
+                                                val,
+                                                intern_sst,
+                                            )?;
+                                            sst_ref_delta +=
+                                                i64::from(is_labelsst) - i64::from(was_labelsst);
+                                        }
+                                    }
+                                    CellValuePatch::Formula { rgce, rgcb, cached } => {
+                                        ensure!(id != RSTRING, "原包写回不改写富文本内联单元格");
+                                        ensure_cell_unlocked(sheet_protected, xf_locked, ixfe)?;
+                                        if id == LABELSST {
+                                            sst_ref_delta -= 1;
+                                        }
+                                        emitter.emit_formula(
+                                            rw, col, target_xf, cached, rgce, rgcb,
+                                        )?;
+                                    }
+                                }
+                            } else {
+                                emitter.push_raw(col, col, raw);
+                            }
+                        }
+                        CellItem::MulBlank {
+                            col_first,
+                            col_last,
+                            raw,
+                        } => {
+                            let intersects =
+                                row_edits.range(col_first..=col_last).next().is_some();
+                            if !intersects {
+                                emitter.push_raw(col_first, col_last, raw);
+                            } else {
+                                let body = &raw[4..];
+                                let n = usize::from(col_last - col_first) + 1;
+                                let mut blank_run: Vec<u16> = Vec::new();
+                                let mut run_start_col = col_first;
+                                for k in 0..n {
+                                    let col = col_first + (k as u16);
+                                    let ixfe = u16le(body, 4 + k * 2)?;
+                                    if let Some(cp) = row_edits.remove(&col) {
+                                        let target_xf = cp.ixfe.unwrap_or(ixfe);
+                                        match &cp.value {
+                                            CellValuePatch::KeepValue => {
+                                                if blank_run.is_empty() {
+                                                    run_start_col = col;
+                                                }
+                                                blank_run.push(target_xf);
+                                            }
+                                            CellValuePatch::Constant(Value::Empty) => {
+                                                ensure_cell_unlocked(
+                                                    sheet_protected,
+                                                    xf_locked,
+                                                    ixfe,
+                                                )?;
+                                                let col_xf = col_default_xfs[usize::from(col)];
+                                                if should_keep_blank_on_clear(
+                                                    target_xf,
+                                                    row_xf,
+                                                    col_xf,
+                                                    def_cell_xf,
+                                                ) || cp.ixfe.is_some()
+                                                {
+                                                    if blank_run.is_empty() {
+                                                        run_start_col = col;
+                                                    }
+                                                    blank_run.push(target_xf);
+                                                } else if !blank_run.is_empty() {
+                                                    emitter.emit_mulblank(
+                                                        rw,
+                                                        run_start_col,
+                                                        &blank_run,
+                                                    );
+                                                    blank_run.clear();
+                                                }
+                                            }
+                                            CellValuePatch::Constant(val) => {
+                                                ensure_cell_unlocked(
+                                                    sheet_protected,
+                                                    xf_locked,
+                                                    ixfe,
+                                                )?;
+                                                if !blank_run.is_empty() {
+                                                    emitter.emit_mulblank(
+                                                        rw,
+                                                        run_start_col,
+                                                        &blank_run,
+                                                    );
+                                                    blank_run.clear();
+                                                }
+                                                if emitter.emit_value(
+                                                    rw,
+                                                    col,
+                                                    target_xf,
+                                                    val,
+                                                    intern_sst,
+                                                )? {
+                                                    sst_ref_delta += 1;
+                                                }
+                                            }
+                                            CellValuePatch::Formula { rgce, rgcb, cached } => {
+                                                ensure_cell_unlocked(
+                                                    sheet_protected,
+                                                    xf_locked,
+                                                    ixfe,
+                                                )?;
+                                                if !blank_run.is_empty() {
+                                                    emitter.emit_mulblank(
+                                                        rw,
+                                                        run_start_col,
+                                                        &blank_run,
+                                                    );
+                                                    blank_run.clear();
+                                                }
+                                                emitter.emit_formula(
+                                                    rw, col, target_xf, cached, rgce, rgcb,
+                                                )?;
+                                            }
+                                        }
+                                    } else {
+                                        if blank_run.is_empty() {
+                                            run_start_col = col;
+                                        }
+                                        blank_run.push(ixfe);
+                                    }
+                                }
+                                if !blank_run.is_empty() {
+                                    emitter.emit_mulblank(rw, run_start_col, &blank_run);
+                                }
+                            }
+                        }
+                        CellItem::MulRk {
+                            col_first,
+                            col_last,
+                            raw,
+                        } => {
+                            let intersects =
+                                row_edits.range(col_first..=col_last).next().is_some();
+                            if !intersects {
+                                emitter.push_raw(col_first, col_last, raw);
+                            } else {
+                                let body = &raw[4..];
+                                let n = usize::from(col_last - col_first) + 1;
+                                let mut rk_run: Vec<(u16, u32)> = Vec::new();
+                                let mut run_start_col = col_first;
+                                for k in 0..n {
+                                    let col = col_first + (k as u16);
+                                    let ixfe = u16le(body, 4 + k * 6)?;
+                                    let orig_rk = u32le(body, 6 + k * 6)?;
+                                    if let Some(cp) = row_edits.remove(&col) {
+                                        let target_xf = cp.ixfe.unwrap_or(ixfe);
+                                        match &cp.value {
+                                            CellValuePatch::KeepValue => {
+                                                if rk_run.is_empty() {
+                                                    run_start_col = col;
+                                                }
+                                                rk_run.push((target_xf, orig_rk));
+                                            }
+                                            CellValuePatch::Constant(Value::Number(num))
+                                                if encode_rk(*num).is_some() =>
+                                            {
+                                                ensure_cell_unlocked(
+                                                    sheet_protected,
+                                                    xf_locked,
+                                                    ixfe,
+                                                )?;
+                                                if rk_run.is_empty() {
+                                                    run_start_col = col;
+                                                }
+                                                rk_run
+                                                    .push((target_xf, encode_rk(*num).unwrap()));
+                                            }
+                                            CellValuePatch::Constant(val) => {
+                                                ensure_cell_unlocked(
+                                                    sheet_protected,
+                                                    xf_locked,
+                                                    ixfe,
+                                                )?;
+                                                if !rk_run.is_empty() {
+                                                    emitter.emit_mulrk(
+                                                        rw,
+                                                        run_start_col,
+                                                        &rk_run,
+                                                    );
+                                                    rk_run.clear();
+                                                }
+                                                if matches!(val, Value::Empty) {
+                                                    let col_xf = col_default_xfs[usize::from(col)];
+                                                    if should_keep_blank_on_clear(
+                                                        target_xf,
+                                                        row_xf,
+                                                        col_xf,
+                                                        def_cell_xf,
+                                                    ) || cp.ixfe.is_some()
+                                                    {
+                                                        emitter.emit_blank(rw, col, target_xf);
+                                                    }
+                                                } else if emitter.emit_value(
+                                                    rw,
+                                                    col,
+                                                    target_xf,
+                                                    val,
+                                                    intern_sst,
+                                                )? {
+                                                    sst_ref_delta += 1;
+                                                }
+                                            }
+                                            CellValuePatch::Formula { rgce, rgcb, cached } => {
+                                                ensure_cell_unlocked(
+                                                    sheet_protected,
+                                                    xf_locked,
+                                                    ixfe,
+                                                )?;
+                                                if !rk_run.is_empty() {
+                                                    emitter.emit_mulrk(
+                                                        rw,
+                                                        run_start_col,
+                                                        &rk_run,
+                                                    );
+                                                    rk_run.clear();
+                                                }
+                                                emitter.emit_formula(
+                                                    rw, col, target_xf, cached, rgce, rgcb,
+                                                )?;
+                                            }
+                                        }
+                                    } else {
+                                        if rk_run.is_empty() {
+                                            run_start_col = col;
+                                        }
+                                        rk_run.push((ixfe, orig_rk));
+                                    }
+                                }
+                                if !rk_run.is_empty() {
+                                    emitter.emit_mulrk(rw, run_start_col, &rk_run);
+                                }
+                            }
+                        }
+                    }
+                }
+
                 emit_pending_before(
-                    Some(item.col_first()),
+                    None,
                     &mut row_edits,
                     &mut emitter,
                     &mut sst_ref_delta,
                     intern_sst,
                 )?;
 
-                match *item {
-                    CellItem::Formula { col, raw } => {
-                        ensure!(
-                            !row_edits.contains_key(&col),
-                            "原包写回不改写公式单元格 ({}, {})",
-                            rw + 1,
-                            col + 1
-                        );
-                        emitter.push_raw(col, col, raw);
-                    }
-                    CellItem::Single {
-                        col,
-                        id,
-                        ixfe,
-                        raw,
-                    } => {
-                        if let Some(val) = row_edits.remove(&col) {
-                            ensure!(id != RSTRING, "原包写回不改写富文本内联单元格");
-                            ensure_cell_unlocked(sheet_protected, xf_locked, ixfe)?;
-                            let was_labelsst = id == LABELSST;
-                            if matches!(val, Value::Empty) {
-                                if was_labelsst {
-                                    sst_ref_delta -= 1;
-                                }
-                                let col_xf = col_default_xfs[usize::from(col)];
-                                if should_keep_blank_on_clear(ixfe, row_xf, col_xf) {
-                                    emitter.emit_blank(rw, col, ixfe);
-                                }
-                            } else {
-                                let is_labelsst =
-                                    emitter.emit_value(rw, col, ixfe, val, intern_sst)?;
-                                sst_ref_delta += i64::from(is_labelsst) - i64::from(was_labelsst);
-                            }
-                        } else {
-                            emitter.push_raw(col, col, raw);
-                        }
-                    }
-                    CellItem::MulBlank {
-                        col_first,
-                        col_last,
-                        raw,
-                    } => {
-                        let intersects = row_edits.range(col_first..=col_last).next().is_some();
-                        if !intersects {
-                            emitter.push_raw(col_first, col_last, raw);
-                        } else {
-                            let body = &raw[4..];
-                            let n = usize::from(col_last - col_first) + 1;
-                            let mut blank_run: Vec<u16> = Vec::new();
-                            let mut run_start_col = col_first;
-                            for k in 0..n {
-                                let col = col_first + (k as u16);
-                                let ixfe = u16le(body, 4 + k * 2)?;
-                                if let Some(val) = row_edits.remove(&col) {
-                                    ensure_cell_unlocked(sheet_protected, xf_locked, ixfe)?;
-                                    if matches!(val, Value::Empty) {
-                                        let col_xf = col_default_xfs[usize::from(col)];
-                                        if should_keep_blank_on_clear(ixfe, row_xf, col_xf) {
-                                            if blank_run.is_empty() {
-                                                run_start_col = col;
-                                            }
-                                            blank_run.push(ixfe);
-                                        } else if !blank_run.is_empty() {
-                                            emitter.emit_mulblank(rw, run_start_col, &blank_run);
-                                            blank_run.clear();
-                                        }
-                                    } else {
-                                        if !blank_run.is_empty() {
-                                            emitter.emit_mulblank(rw, run_start_col, &blank_run);
-                                            blank_run.clear();
-                                        }
-                                        if emitter.emit_value(rw, col, ixfe, val, intern_sst)? {
-                                            sst_ref_delta += 1;
-                                        }
-                                    }
-                                } else {
-                                    if blank_run.is_empty() {
-                                        run_start_col = col;
-                                    }
-                                    blank_run.push(ixfe);
-                                }
-                            }
-                            if !blank_run.is_empty() {
-                                emitter.emit_mulblank(rw, run_start_col, &blank_run);
-                            }
-                        }
-                    }
-                    CellItem::MulRk {
-                        col_first,
-                        col_last,
-                        raw,
-                    } => {
-                        let intersects = row_edits.range(col_first..=col_last).next().is_some();
-                        if !intersects {
-                            emitter.push_raw(col_first, col_last, raw);
-                        } else {
-                            let body = &raw[4..];
-                            let n = usize::from(col_last - col_first) + 1;
-                            let mut rk_run: Vec<(u16, u32)> = Vec::new();
-                            let mut run_start_col = col_first;
-                            for k in 0..n {
-                                let col = col_first + (k as u16);
-                                let ixfe = u16le(body, 4 + k * 6)?;
-                                let orig_rk = u32le(body, 6 + k * 6)?;
-                                if let Some(val) = row_edits.remove(&col) {
-                                    ensure_cell_unlocked(sheet_protected, xf_locked, ixfe)?;
-                                    if let Value::Number(num) = val
-                                        && let Some(new_rk) = encode_rk(*num)
-                                    {
-                                        if rk_run.is_empty() {
-                                            run_start_col = col;
-                                        }
-                                        rk_run.push((ixfe, new_rk));
-                                    } else {
-                                        if !rk_run.is_empty() {
-                                            emitter.emit_mulrk(rw, run_start_col, &rk_run);
-                                            rk_run.clear();
-                                        }
-                                        if matches!(val, Value::Empty) {
-                                            let col_xf = col_default_xfs[usize::from(col)];
-                                            if should_keep_blank_on_clear(ixfe, row_xf, col_xf) {
-                                                emitter.emit_blank(rw, col, ixfe);
-                                            }
-                                        } else if emitter
-                                            .emit_value(rw, col, ixfe, val, intern_sst)?
-                                        {
-                                            sst_ref_delta += 1;
-                                        }
-                                    }
-                                } else {
-                                    if rk_run.is_empty() {
-                                        run_start_col = col;
-                                    }
-                                    rk_run.push((ixfe, orig_rk));
-                                }
-                            }
-                            if !rk_run.is_empty() {
-                                emitter.emit_mulrk(rw, run_start_col, &rk_run);
-                            }
-                        }
-                    }
+                let col_mic = emitter.min_col.unwrap_or(0);
+                let col_mac = emitter.max_col.map_or(0, |m| m + 1);
+                row_data.body[2..4].copy_from_slice(&col_mic.to_le_bytes());
+                row_data.body[4..6].copy_from_slice(&col_mac.to_le_bytes());
+            } else {
+                for item in &row_data.items {
+                    emitter.push_raw(item.col_first(), item.col_last(), item.raw());
                 }
             }
 
-            // Drain any remaining brand-new inserts after the last existing column in this row.
-            emit_pending_before(
-                None,
-                &mut row_edits,
-                &mut emitter,
-                &mut sst_ref_delta,
-                intern_sst,
-            )?;
-
-            // Update `ROW.colMic` and `ROW.colMac` for modified/new rows, keeping bytes 6..16 intact.
-            let col_mic = emitter.min_col.unwrap_or(0);
-            let col_mac = emitter.max_col.map_or(0, |m| m + 1);
-            row_data.body[2..4].copy_from_slice(&col_mic.to_le_bytes());
-            row_data.body[4..6].copy_from_slice(&col_mac.to_le_bytes());
-        } else {
-            // Untouched row: copy every cell item verbatim and preserve original ROW header verbatim.
-            for item in &row_data.items {
-                emitter.push_raw(item.col_first(), item.col_last(), item.raw());
+            if let Some(c) = emitter.min_col {
+                sheet_min_col = Some(sheet_min_col.map_or(c, |m| m.min(c)));
             }
-        }
-
-        if let Some(c) = emitter.min_col {
-            sheet_min_col = Some(sheet_min_col.map_or(c, |m| m.min(c)));
-        }
-        if let Some(c) = emitter.max_col {
-            sheet_max_col = Some(sheet_max_col.map_or(c, |m| m.max(c)));
-        }
-
-        built_rows.push(BuiltRow {
-            rw,
-            body: row_data.body,
-            emit_row_rec: emit_blocks || row_data.had_explicit_row_rec,
-            cell_bytes,
-        });
-    }
-
-    // 7. Serialize the cell table into `rwMic`-anchored 32-row blocks (MS-XLS §2.4.144 / Excel 16.0 /
-    //    WPS 12.0: `block_idx(rw) = (rw - rwMic) / 32`, total slots = `(rwMac - rwMic).div_ceil(32)`,
-    //    emitting an empty 4-byte `DBCELL` (`dbRtrw=0`) for empty intermediate blocks) when indexed,
-    //    or flat ROW* + cell records when the original file had neither INDEX nor DBCELL.
-    let mut cell_table_bytes = Vec::new();
-    let mut dbcell_count = 0usize;
-
-    if emit_blocks && !built_rows.is_empty() {
-        let first_rw = built_rows[0].rw;
-        let last_rw = built_rows[built_rows.len() - 1].rw;
-        let num_blocks = usize::from(last_rw - first_rw) / 32 + 1;
-        let mut cursor = 0usize;
-        for blk in 0..num_blocks {
-            let start_idx = cursor;
-            while cursor < built_rows.len()
-                && usize::from(built_rows[cursor].rw - first_rw) / 32 == blk
-            {
-                cursor += 1;
+            if let Some(c) = emitter.max_col {
+                sheet_max_col = Some(sheet_max_col.map_or(c, |m| m.max(c)));
             }
-            if start_idx == cursor {
-                // Empty intermediate 32-row block: emit 4-byte empty DBCELL (`dbRtrw = 0, rgwOff = []`).
-                push_rec(&mut cell_table_bytes, DBCELL, &[0u8; 4])?;
+
+            built_rows.push(BuiltRow {
+                rw,
+                body: row_data.body,
+                emit_row_rec: emit_blocks || row_data.had_explicit_row_rec,
+                cell_bytes,
+            });
+        }
+
+        // 7. Serialize the cell table into rwMic-anchored 32-row blocks when indexed.
+        dbcell_count = 0;
+        if emit_blocks && !built_rows.is_empty() {
+            let first_rw = built_rows[0].rw;
+            let last_rw = built_rows[built_rows.len() - 1].rw;
+            let num_blocks = usize::from(last_rw - first_rw) / 32 + 1;
+            let mut cursor = 0usize;
+            for blk in 0..num_blocks {
+                let start_idx = cursor;
+                while cursor < built_rows.len()
+                    && usize::from(built_rows[cursor].rw - first_rw) / 32 == blk
+                {
+                    cursor += 1;
+                }
+                if start_idx == cursor {
+                    push_rec(&mut cell_table_bytes, DBCELL, &[0u8; 4])?;
+                    dbcell_count += 1;
+                    continue;
+                }
+                let block = &built_rows[start_idx..cursor];
+                let k = block.len();
+                let block_start = cell_table_bytes.len();
+
+                for row in block {
+                    push_rec(&mut cell_table_bytes, ROW, &row.body)?;
+                }
+
+                let mut row_cell_lens = Vec::with_capacity(k);
+                for row in block {
+                    let before = cell_table_bytes.len();
+                    cell_table_bytes.extend_from_slice(&row.cell_bytes);
+                    row_cell_lens.push(cell_table_bytes.len() - before);
+                }
+
+                let db_rtrw = u32::try_from(cell_table_bytes.len() - block_start)
+                    .context("DBCELL 回溯偏移超出 u32 范围")?;
+                let mut db_body = Vec::with_capacity(4 + 2 * k);
+                db_body.extend_from_slice(&db_rtrw.to_le_bytes());
+                let first_off = u16::try_from(20 * (k - 1))
+                    .context("DBCELL 首行偏移超出 u16 范围")?;
+                db_body.extend_from_slice(&first_off.to_le_bytes());
+                for &prev_len in &row_cell_lens[..k - 1] {
+                    let off = u16::try_from(prev_len)
+                        .context("单行 BIFF8 单元格记录超出 DBCELL 65535 字节偏移上限")?;
+                    db_body.extend_from_slice(&off.to_le_bytes());
+                }
+                push_rec(&mut cell_table_bytes, DBCELL, &db_body)?;
                 dbcell_count += 1;
-                continue;
             }
-            let block = &built_rows[start_idx..cursor];
-            let k = block.len();
-            let block_start = cell_table_bytes.len();
-
-            for row in block {
-                push_rec(&mut cell_table_bytes, ROW, &row.body)?;
+            debug_assert_eq!(cursor, built_rows.len());
+        } else if !emit_blocks {
+            for row in &built_rows {
+                if row.emit_row_rec {
+                    push_rec(&mut cell_table_bytes, ROW, &row.body)?;
+                }
             }
-
-            let mut row_cell_lens = Vec::with_capacity(k);
-            for row in block {
-                let before = cell_table_bytes.len();
+            for row in &built_rows {
                 cell_table_bytes.extend_from_slice(&row.cell_bytes);
-                row_cell_lens.push(cell_table_bytes.len() - before);
             }
+        }
 
-            // MS-XLS §2.4.77 DBCell:
-            // - dbRtrw: bytes from start of DBCell back to start of first ROW in this block.
-            // - rgwOff[0]: offset from end of first ROW (`first_row + 20`) to first row's cell
-            //   stream position (`20 * (k - 1)`).
-            // - rgwOff[j] (j >= 1): offset from start of row `j-1`'s cell stream position to
-            //   start of row `j`'s cell stream position (`row_cell_lens[j - 1]`).
-            let db_rtrw = u32::try_from(cell_table_bytes.len() - block_start)
-                .context("DBCELL 回溯偏移超出 u32 范围")?;
-            let mut db_body = Vec::with_capacity(4 + 2 * k);
-            db_body.extend_from_slice(&db_rtrw.to_le_bytes());
-            let first_off = u16::try_from(20 * (k - 1))
-                .context("DBCELL 首行偏移超出 u16 范围")?;
-            db_body.extend_from_slice(&first_off.to_le_bytes());
-            for &prev_len in &row_cell_lens[..k - 1] {
-                let off = u16::try_from(prev_len)
-                    .context("单行 BIFF8 单元格记录超出 DBCELL 65535 字节偏移上限")?;
-                db_body.extend_from_slice(&off.to_le_bytes());
+        let (rw_mic, rw_mac) = match (built_rows.first(), built_rows.last()) {
+            (Some(first), Some(last)) => (u32::from(first.rw), u32::from(last.rw) + 1),
+            _ => (0, 0),
+        };
+        let (col_mic, col_mac) = match (sheet_min_col, sheet_max_col) {
+            (Some(c1), Some(c2)) => (c1, c2 + 1),
+            _ => (0, 0),
+        };
+        updated_bounds = Some((rw_mic, rw_mac, col_mic, col_mac));
+    }
+
+    // 8. Scan epilogue (`ct_end..`) for MERGEDCELLS, primary WINDOW2/SCL/PANE/SELECTION, and NOTE/OBJ/TXO.
+    let mut first_merge_idx: Option<usize> = None;
+    let mut primary_w2_idx: Option<usize> = None;
+    let mut primary_scl_idx: Option<usize> = None;
+    let mut primary_pane_idx: Option<usize> = None;
+    let mut primary_sel_indices: Vec<usize> = Vec::new();
+    let mut first_protect_or_eof_idx: Option<usize> = None;
+    let mut in_primary_view = false;
+
+    let mut note_id_by_cell: HashMap<(u32, u32), u16> = HashMap::new();
+    let mut txo_by_obj_id: HashMap<u16, (usize, usize, u16)> = HashMap::new();
+    let mut last_comment_obj: Option<u16> = None;
+
+    let mut ei = ct_end;
+    while ei < top_items.len() {
+        let TopItem::Record { id, ref span } = top_items[ei] else {
+            last_comment_obj = None;
+            ei += 1;
+            continue;
+        };
+        let body = &sheet_bytes[span.start + 4..span.end];
+        match id {
+            MERGEDCELLS => {
+                first_merge_idx.get_or_insert(ei);
+                ei += 1;
             }
-            push_rec(&mut cell_table_bytes, DBCELL, &db_body)?;
-            dbcell_count += 1;
-        }
-        debug_assert_eq!(cursor, built_rows.len());
-    } else if !emit_blocks {
-        for row in &built_rows {
-            if row.emit_row_rec {
-                push_rec(&mut cell_table_bytes, ROW, &row.body)?;
+            WINDOW2 => {
+                if primary_w2_idx.is_none() {
+                    primary_w2_idx = Some(ei);
+                    in_primary_view = true;
+                } else {
+                    in_primary_view = false;
+                }
+                ei += 1;
             }
-        }
-        for row in &built_rows {
-            cell_table_bytes.extend_from_slice(&row.cell_bytes);
+            SCL if in_primary_view => {
+                primary_scl_idx.get_or_insert(ei);
+                ei += 1;
+            }
+            PANE if in_primary_view => {
+                primary_pane_idx.get_or_insert(ei);
+                ei += 1;
+            }
+            SELECTION if in_primary_view => {
+                primary_sel_indices.push(ei);
+                ei += 1;
+            }
+            PROTECT | PASSWORD | EOF => {
+                first_protect_or_eof_idx.get_or_insert(ei);
+                ei += 1;
+            }
+            NOTE if body.len() >= 8 => {
+                let rw = u32::from(u16le(body, 0)?);
+                let col = u32::from(u16le(body, 2)?);
+                let id_obj = u16le(body, 6)?;
+                if id_obj != 0 {
+                    note_id_by_cell.insert((rw, col), id_obj);
+                }
+                ei += 1;
+            }
+            OBJ if body.len() >= 8 => {
+                let ft = u16le(body, 0)?;
+                let ot = u16le(body, 4)?;
+                let oid = u16le(body, 6)?;
+                if ft == 0x0015 && ot == 0x0019 {
+                    last_comment_obj = Some(oid);
+                } else {
+                    last_comment_obj = None;
+                }
+                ei += 1;
+            }
+            TXO if body.len() >= 18 => {
+                let start_idx = ei;
+                let orig_cch = usize::from(u16le(body, 10)?);
+                let orig_cb_runs = usize::from(u16le(body, 12)?);
+                ei += 1;
+                let mut rem_chars = orig_cch;
+                while rem_chars > 0 && ei < top_items.len() {
+                    let TopItem::Record {
+                        id: CONTINUE,
+                        span: ref cspan,
+                    } = top_items[ei]
+                    else {
+                        break;
+                    };
+                    let cbody = &sheet_bytes[cspan.start + 4..cspan.end];
+                    if let Some((&flags, raw)) = cbody.split_first() {
+                        let step = if flags & 1 != 0 {
+                            raw.len() / 2
+                        } else {
+                            raw.len()
+                        };
+                        rem_chars = rem_chars.saturating_sub(step);
+                    } else {
+                        break;
+                    }
+                    ei += 1;
+                }
+                let mut rem_runs = orig_cb_runs;
+                let mut runs_buf = Vec::new();
+                while rem_runs > 0 && ei < top_items.len() {
+                    let TopItem::Record {
+                        id: CONTINUE,
+                        span: ref cspan,
+                    } = top_items[ei]
+                    else {
+                        break;
+                    };
+                    let cbody = &sheet_bytes[cspan.start + 4..cspan.end];
+                    if runs_buf.len() < 4 {
+                        runs_buf.extend_from_slice(cbody);
+                    }
+                    rem_runs = rem_runs.saturating_sub(cbody.len());
+                    ei += 1;
+                }
+                let first_ifnt = if runs_buf.len() >= 4 {
+                    u16le(&runs_buf, 2)?
+                } else {
+                    0
+                };
+                if let Some(oid) = last_comment_obj.take() {
+                    txo_by_obj_id.insert(oid, (start_idx, ei, first_ifnt));
+                }
+            }
+            _ => {
+                ei += 1;
+            }
         }
     }
 
-    // 8. Compute updated DIMENSIONS / INDEX bounds and assemble the final worksheet substream.
-    let (rw_mic, rw_mac) = match (built_rows.first(), built_rows.last()) {
-        (Some(first), Some(last)) => (u32::from(first.rw), u32::from(last.rw) + 1),
-        _ => (0, 0),
-    };
-    let (col_mic, col_mac) = match (sheet_min_col, sheet_max_col) {
-        (Some(c1), Some(c2)) => (c1, c2 + 1),
-        _ => (0, 0),
+    // Build TXO replacements for existing note text edits (zero MSODRAWING/OBJ/NOTE mutation).
+    let mut txo_replacements: HashMap<usize, (usize, Vec<u8>)> = HashMap::new();
+    for (&(r, c), new_text) in &patch.note_texts {
+        let oid = *note_id_by_cell.get(&(r, c)).with_context(|| {
+            format!(
+                "工作表未找到 ({}, {}) 对应的原 BIFF8 批注对象，不能原地修改批注",
+                r + 1,
+                c + 1
+            )
+        })?;
+        let &(txo_start_idx, txo_end_idx, first_ifnt) =
+            txo_by_obj_id.get(&oid).with_context(|| {
+                format!(
+                    "工作表批注 ({}, {}) 缺少可匹配的 TXO 文本框记录 (idObj={oid})",
+                    r + 1,
+                    c + 1
+                )
+            })?;
+        let txo_span = top_items[txo_start_idx].span();
+        let orig_txo_body = &sheet_bytes[txo_span.start + 4..txo_span.end];
+        let patched_bytes = build_patched_txo_bytes(orig_txo_body, first_ifnt, new_text)?;
+        txo_replacements.insert(txo_start_idx, (txo_end_idx, patched_bytes));
+    }
+
+    let rebuilt_merges_bytes = match &patch.merges {
+        Some(merges) => Some(build_mergedcells_bytes(merges)?),
+        None => None,
     };
 
-    let mut out = Vec::with_capacity(sheet_bytes.len() + 64);
+    let norm_freeze: Option<Option<(u32, u32)>> = patch
+        .freeze
+        .map(|f| f.filter(|&(r, c)| r != 0 || c != 0));
+    let new_pane_bytes: Option<Vec<u8>> = match norm_freeze {
+        Some(Some((r, c))) => Some(build_pane_record(r, c)?),
+        _ => None,
+    };
+    let new_scl_bytes: Option<Vec<u8>> = match patch.zoom_scale {
+        Some(z) if z != 100 => Some(build_scl_record(z)?),
+        _ => None,
+    };
+    let target_sel_pnn: Option<u8> = norm_freeze.map(|f| match f {
+        None => 3,
+        Some((0, _)) => 1,
+        Some((_, 0)) => 2,
+        Some(_) => 0,
+    });
+    let need_view_patch = norm_freeze.is_some() || patch.zoom_scale.is_some();
+
+    // Determine insertion anchor when adding MERGEDCELLS to a sheet that had none.
+    let merge_insert_after_idx: Option<usize> = if rebuilt_merges_bytes.is_some()
+        && first_merge_idx.is_none()
+    {
+        primary_sel_indices
+            .last()
+            .copied()
+            .or(primary_pane_idx)
+            .or(primary_scl_idx)
+            .or(primary_w2_idx)
+    } else {
+        None
+    };
+
+    // 9. Assemble the final worksheet substream (`BOF`..=`EOF`).
+    let mut out = Vec::with_capacity(sheet_bytes.len() + 256);
+    let mut emitted_colinfo = false;
 
     for (idx, item) in top_items[..ct_start].iter().enumerate() {
-        if Some(idx) == index_item_idx {
+        if let Some(ref ci_bytes) = rebuilt_colinfo_bytes {
+            if matches!(item, TopItem::Record { id: COLINFO, .. }) {
+                if !emitted_colinfo {
+                    out.extend_from_slice(ci_bytes);
+                    emitted_colinfo = true;
+                }
+                continue;
+            }
+            if !emitted_colinfo
+                && first_colinfo_item_idx.is_none()
+                && Some(idx) == dimensions_item_idx
+            {
+                out.extend_from_slice(ci_bytes);
+                emitted_colinfo = true;
+            }
+        }
+
+        if Some(idx) == index_item_idx
+            && let Some((rw_mic, rw_mac, _, _)) = updated_bounds
+        {
             let span = item.span();
             let orig_body = &sheet_bytes[span.start + 4..span.end];
             let mut body = Vec::with_capacity(16 + 4 * dbcell_count);
-            body.extend_from_slice(&orig_body[0..4]); // reserved1
+            body.extend_from_slice(&orig_body[0..4]);
             body.extend_from_slice(&rw_mic.to_le_bytes());
             body.extend_from_slice(&rw_mac.to_le_bytes());
-            // Preserve original [12..16] verbatim (WPS ibnm=1829 or Excel DefColWidth slot).
             body.extend_from_slice(&orig_body[12..16]);
-            // Placeholder zeroed DBCell pointers; biff8_reloc populates exact stream offsets.
             body.resize(16 + 4 * dbcell_count, 0);
             push_rec(&mut out, INDEX, &body)?;
-        } else if Some(idx) == dimensions_item_idx {
+        } else if Some(idx) == dimensions_item_idx
+            && let Some((rw_mic, rw_mac, col_mic, col_mac)) = updated_bounds
+        {
             let span = item.span();
             let orig_body = &sheet_bytes[span.start + 4..span.end];
             let mut body = [0u8; 14];
@@ -1308,17 +2849,158 @@ fn rewrite_worksheet_inner(
             body[4..8].copy_from_slice(&rw_mac.to_le_bytes());
             body[8..10].copy_from_slice(&col_mic.to_le_bytes());
             body[10..12].copy_from_slice(&col_mac.to_le_bytes());
-            body[12..14].copy_from_slice(&orig_body[12..14]); // reserved
+            body[12..14].copy_from_slice(&orig_body[12..14]);
             push_rec(&mut out, DIMENSIONS, &body)?;
         } else {
             out.extend_from_slice(&sheet_bytes[item.span()]);
         }
+        let _ = defcolwidth_item_idx;
     }
 
-    out.extend_from_slice(&cell_table_bytes);
+    if let Some(ref ci_bytes) = rebuilt_colinfo_bytes
+        && !emitted_colinfo
+    {
+        out.extend_from_slice(ci_bytes);
+    }
 
-    for item in &top_items[ct_end..] {
-        out.extend_from_slice(&sheet_bytes[item.span()]);
+    if cell_table_dirty {
+        out.extend_from_slice(&cell_table_bytes);
+    } else {
+        for item in &top_items[ct_start..ct_end] {
+            out.extend_from_slice(&sheet_bytes[item.span()]);
+        }
+    }
+
+    let mut emitted_merges = false;
+    let mut emitted_synth_view = false;
+    let eof_idx = top_items.len() - 1;
+    let synth_view_before_idx = first_protect_or_eof_idx.unwrap_or(eof_idx);
+
+    let mut idx = ct_end;
+    while idx < top_items.len() {
+        // Synthesize primary WINDOW2 (+ SCL + PANE) before PROTECT/EOF if the original sheet had none.
+        if need_view_patch
+            && primary_w2_idx.is_none()
+            && !emitted_synth_view
+            && idx == synth_view_before_idx
+        {
+            let mut flags = 0x00B6u16;
+            if matches!(norm_freeze, Some(Some(_))) {
+                flags |= 0x0108;
+            }
+            let mut w2 = [0u8; 18];
+            w2[0..2].copy_from_slice(&flags.to_le_bytes());
+            w2[6] = 0x40;
+            push_rec(&mut out, WINDOW2, &w2)?;
+            if let Some(ref scl) = new_scl_bytes {
+                out.extend_from_slice(scl);
+            }
+            if let Some(ref pane) = new_pane_bytes {
+                out.extend_from_slice(pane);
+            }
+            emitted_synth_view = true;
+        }
+
+        // Emit MERGEDCELLS before PROTECT/EOF if no earlier anchor existed.
+        if let Some(ref mb) = rebuilt_merges_bytes
+            && !emitted_merges
+            && first_merge_idx.is_none()
+            && merge_insert_after_idx.is_none()
+            && idx == synth_view_before_idx
+        {
+            out.extend_from_slice(mb);
+            emitted_merges = true;
+        }
+
+        // TXO note text replacement (skips original TXO + its text/runs CONTINUEs).
+        if let Some((end_idx, repl_bytes)) = txo_replacements.get(&idx) {
+            out.extend_from_slice(repl_bytes);
+            idx = *end_idx;
+            continue;
+        }
+
+        let item = &top_items[idx];
+        let mut emit_merge_after = merge_insert_after_idx == Some(idx);
+
+        if Some(idx) == primary_w2_idx && need_view_patch {
+            let span = item.span();
+            let mut body = sheet_bytes[span.start + 4..span.end].to_vec();
+            ensure!(body.len() >= 10, "WINDOW2 记录长度无效");
+            if let Some(f_opt) = norm_freeze {
+                let mut opts = u16le(&body, 0)?;
+                if f_opt.is_some() {
+                    opts |= 0x0108;
+                } else {
+                    opts &= !0x0108;
+                }
+                body[0..2].copy_from_slice(&opts.to_le_bytes());
+            }
+            push_rec(&mut out, WINDOW2, &body)?;
+            if primary_scl_idx.is_none()
+                && let Some(ref scl) = new_scl_bytes
+            {
+                out.extend_from_slice(scl);
+            }
+            if primary_pane_idx.is_none()
+                && primary_scl_idx.is_none()
+                && let Some(ref pane) = new_pane_bytes
+            {
+                out.extend_from_slice(pane);
+            }
+        } else if Some(idx) == primary_scl_idx && need_view_patch {
+            match patch.zoom_scale {
+                Some(100) => { /* remove SCL */ }
+                Some(_) => {
+                    if let Some(ref scl) = new_scl_bytes {
+                        out.extend_from_slice(scl);
+                    }
+                }
+                None => {
+                    out.extend_from_slice(&sheet_bytes[item.span()]);
+                }
+            }
+            if primary_pane_idx.is_none()
+                && let Some(ref pane) = new_pane_bytes
+            {
+                out.extend_from_slice(pane);
+            }
+        } else if Some(idx) == primary_pane_idx && norm_freeze.is_some() {
+            if let Some(ref pane) = new_pane_bytes {
+                out.extend_from_slice(pane);
+            }
+        } else if let Some(pnn) = target_sel_pnn
+            && primary_sel_indices.contains(&idx)
+        {
+            if primary_sel_indices.first() == Some(&idx) {
+                let span = item.span();
+                let mut body = sheet_bytes[span.start + 4..span.end].to_vec();
+                if !body.is_empty() {
+                    body[0] = pnn;
+                }
+                push_rec(&mut out, SELECTION, &body)?;
+            }
+            // Drop extra stale pane SELECTION records; emit merges after the last original SELECTION slot.
+        } else if rebuilt_merges_bytes.is_some()
+            && matches!(item, TopItem::Record { id: MERGEDCELLS, .. })
+        {
+            if !emitted_merges {
+                out.extend_from_slice(rebuilt_merges_bytes.as_ref().unwrap());
+                emitted_merges = true;
+            }
+            emit_merge_after = false;
+        } else {
+            out.extend_from_slice(&sheet_bytes[item.span()]);
+        }
+
+        if emit_merge_after
+            && !emitted_merges
+            && let Some(ref mb) = rebuilt_merges_bytes
+        {
+            out.extend_from_slice(mb);
+            emitted_merges = true;
+        }
+
+        idx += 1;
     }
 
     Ok(RewrittenSheet {
@@ -2416,5 +4098,159 @@ mod tests {
         assert_eq!(dbcells.len(), 2);
         assert_eq!(dbcells[0].len(), 6, "block 0 holds row 39");
         assert_eq!(dbcells[1].len(), 6, "block 1 holds row 99");
+    }
+
+    #[test]
+    fn phase2_shrfmla_master_edit_materializes_all_slaves_and_slave_edit_keeps_host() {
+        let stream = read_workbook_stream(FIXTURE_INVOICE);
+        let (sheets, _) = extract_worksheets(&stream);
+        let (_, _, sheet) = &sheets[0]; // 发票明细: F5 (4,5) is SHRFMLA host with slaves F6..F42
+
+        // 1. Editing a slave cell (5,5) leaves host (4,5) SHRFMLA intact and replaces only (5,5).
+        let mut p_slave = WorksheetPatch::default();
+        p_slave.cells.insert(
+            (5, 5),
+            CellPatch {
+                value: CellValuePatch::Formula {
+                    rgce: vec![0x1E, 0x2A, 0x00], // =42
+                    rgcb: Vec::new(),
+                    cached: Value::Number(42.0),
+                },
+                ixfe: None,
+            },
+        );
+        let res_slave = rewrite_worksheet_patch(sheet, &p_slave, None, &mut |_| Ok(0)).unwrap();
+        assert_valid_biff8_worksheet(&res_slave.bytes);
+        let recs_slave = parse_top_records(&res_slave.bytes);
+        assert!(
+            recs_slave.iter().any(|(_, id, _)| *id == SHRFMLA),
+            "editing slave must keep host SHRFMLA intact"
+        );
+
+        // 2. Editing the SHRFMLA host (4,5) must materialize all remaining slaves (5..=41, 5)
+        //    so zero dangling PtgExp references to (4,5) remain!
+        let mut p_master = WorksheetPatch::default();
+        p_master.cells.insert(
+            (4, 5),
+            CellPatch {
+                value: CellValuePatch::Formula {
+                    rgce: vec![0x1E, 0x63, 0x00], // =99
+                    rgcb: Vec::new(),
+                    cached: Value::Number(99.0),
+                },
+                ixfe: None,
+            },
+        );
+        let res_master = rewrite_worksheet_patch(sheet, &p_master, None, &mut |_| Ok(0)).unwrap();
+        assert_valid_biff8_worksheet(&res_master.bytes);
+        let recs_master = parse_top_records(&res_master.bytes);
+        for (_, id, body) in &recs_master {
+            if *id == FORMULA && body.len() >= 27 {
+                let rw = u16::from_le_bytes([body[0], body[1]]);
+                let col = u16::from_le_bytes([body[2], body[3]]);
+                let cce = usize::from(u16::from_le_bytes([body[20], body[21]]));
+                let rgce = &body[22..22 + cce];
+                if col == 5 && (5..=41).contains(&rw) {
+                    assert_ne!(
+                        rgce.first().copied(),
+                        Some(0x01),
+                        "slave ({rw},{col}) must be materialized without PtgExp"
+                    );
+                    let grbit = u16::from_le_bytes([body[14], body[15]]);
+                    assert_eq!(grbit & 0x0008, 0, "materialized slave must clear fShrFmla");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn phase2_layout_merges_freeze_zoom_and_note_text_patch_keep_msodrawing_verbatim() {
+        let stream = read_workbook_stream("tests/fixtures/office-compat/metadata.xls");
+        let (sheets, _) = extract_worksheets(&stream);
+        let (_, _, sheet) = &sheets[0];
+
+        let orig_recs = parse_top_records(sheet);
+        let orig_msodrawings: Vec<Vec<u8>> = orig_recs
+            .iter()
+            .filter(|(_, id, _)| *id == 0x00EC)
+            .map(|(_, _, b)| b.clone())
+            .collect();
+        let orig_objs: Vec<Vec<u8>> = orig_recs
+            .iter()
+            .filter(|(_, id, _)| *id == OBJ)
+            .map(|(_, _, b)| b.clone())
+            .collect();
+        let first_note = orig_recs
+            .iter()
+            .find(|(_, id, _)| *id == NOTE)
+            .expect("metadata.xls has NOTE");
+        let note_r = u32::from(u16::from_le_bytes([first_note.2[0], first_note.2[1]]));
+        let note_c = u32::from(u16::from_le_bytes([first_note.2[2], first_note.2[3]]));
+
+        let mut patch = WorksheetPatch::default();
+        patch.rows.insert(
+            2,
+            RowLayoutPatch {
+                height_px: Some(Some(36.0)),
+                hidden: Some(true),
+            },
+        );
+        patch.cols.insert(
+            1,
+            ColLayoutPatch {
+                width_px: Some(Some(140.0)),
+                hidden: Some(true),
+            },
+        );
+        patch.merges = Some(vec![(10, 0, 11, 2), (12, 0, 12, 3)]);
+        patch.freeze = Some(Some((2, 1)));
+        patch.zoom_scale = Some(85);
+        patch
+            .note_texts
+            .insert((note_r, note_c), "已更新的中文批注内容-Phase2".into());
+
+        let res = rewrite_worksheet_patch(sheet, &patch, None, &mut |_| Ok(0)).unwrap();
+        assert_valid_biff8_worksheet(&res.bytes);
+        let new_recs = parse_top_records(&res.bytes);
+
+        // MSODRAWING and OBJ must remain 100% byte-for-byte untouched!
+        let new_msodrawings: Vec<Vec<u8>> = new_recs
+            .iter()
+            .filter(|(_, id, _)| *id == 0x00EC)
+            .map(|(_, _, b)| b.clone())
+            .collect();
+        let new_objs: Vec<Vec<u8>> = new_recs
+            .iter()
+            .filter(|(_, id, _)| *id == OBJ)
+            .map(|(_, _, b)| b.clone())
+            .collect();
+        assert_eq!(new_msodrawings, orig_msodrawings);
+        assert_eq!(new_objs, orig_objs);
+
+        // Verify note text decodes via XlsSheetNoteState!
+        let mut ns = crate::notes::XlsSheetNoteState::default();
+        for (_, id, b) in &new_recs {
+            if matches!(*id, OBJ | TXO | CONTINUE | NOTE) {
+                ns.feed(*id, b);
+            }
+        }
+        let notes = ns.flush();
+        let updated = notes
+            .iter()
+            .find(|n| n.r == note_r && n.c == note_c)
+            .expect("updated note");
+        assert_eq!(updated.text, "已更新的中文批注内容-Phase2");
+
+        // Verify MERGEDCELLS chunking (> 1027 ranges splits into 2 records).
+        let many: Vec<(u32, u32, u32, u32)> = (0..1100u32).map(|r| (r, 0, r, 1)).collect();
+        let mut p_many = WorksheetPatch::default();
+        p_many.merges = Some(many);
+        let res_many = rewrite_worksheet_patch(sheet, &p_many, None, &mut |_| Ok(0)).unwrap();
+        let merge_recs: Vec<usize> = parse_top_records(&res_many.bytes)
+            .into_iter()
+            .filter(|(_, id, _)| *id == MERGEDCELLS)
+            .map(|(_, _, b)| usize::from(u16::from_le_bytes([b[0], b[1]])))
+            .collect();
+        assert_eq!(merge_recs, vec![1027, 73]);
     }
 }
