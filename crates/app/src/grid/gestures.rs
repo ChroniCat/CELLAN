@@ -474,13 +474,7 @@ impl SheetApp {
                             before_extra,
                             before_rects,
                         } => {
-                            let mut cut = normalize_cell_rect(anchor, (r, c));
-                            if let Some((mr1, mc1, mr2, mc2)) = self.caches.cf_inputs.merges.at(anchor.0, anchor.1) {
-                                cut = (cut.0.min(mr1), cut.1.min(mc1), cut.2.max(mr2), cut.3.max(mc2));
-                            }
-                            if let Some((mr1, mc1, mr2, mc2)) = self.caches.cf_inputs.merges.at(r, c) {
-                                cut = (cut.0.min(mr1), cut.1.min(mc1), cut.2.max(mr2), cut.3.max(mc2));
-                            }
+                            let cut = self.expand_merge_closure_rect(normalize_cell_rect(anchor, (r, c)));
                             self.apply_deselect_from_snapshot(
                                 &before_rects,
                                 cut,
@@ -491,23 +485,31 @@ impl SheetApp {
                             );
                             ctx.request_repaint();
                         }
-                        GridPressMode::ShiftExtend => {
-                            if self.rect_sel_blocked(self.sel_end, (r, c)) {
-                                self.block_selection();
-                            } else if self.sel != (r, c) {
-                                self.sel = (r, c);
+                        GridPressMode::ShiftExtend { anchor } => {
+                            let prev = (self.sel, self.sel_end, self.interaction.nav_rect);
+                            if self.apply_selection_span(anchor, (r, c), true)
+                                && (self.sel, self.sel_end, self.interaction.nav_rect) != prev
+                            {
                                 ctx.request_repaint();
                             }
                         }
-                        GridPressMode::Replace
-                        | GridPressMode::CtrlAdd
-                        | GridPressMode::CtrlShiftExtend
-                        | GridPressMode::None => {
-                            // 拖选按整块检查：起点和终点都允许不代表中间没有禁选格
-                            if self.rect_sel_blocked(self.sel, (r, c)) {
-                                self.block_selection();
-                            } else if self.sel_end != (r, c) {
-                                self.sel_end = (r, c);
+                        GridPressMode::Replace { anchor }
+                        | GridPressMode::CtrlAdd { anchor }
+                        | GridPressMode::CtrlShiftExtend { anchor } => {
+                            // 拖选按完整合并闭包检查：既防中间禁选格，又保证跨合并单元格时自动包住最后一块完整合并区域
+                            let prev = (self.sel, self.sel_end, self.interaction.nav_rect);
+                            if self.apply_selection_span(anchor, (r, c), false)
+                                && (self.sel, self.sel_end, self.interaction.nav_rect) != prev
+                            {
+                                ctx.request_repaint();
+                            }
+                        }
+                        GridPressMode::None => {
+                            let anchor = self.sel;
+                            let prev = (self.sel, self.sel_end, self.interaction.nav_rect);
+                            if self.apply_selection_span(anchor, (r, c), false)
+                                && (self.sel, self.sel_end, self.interaction.nav_rect) != prev
+                            {
                                 ctx.request_repaint();
                             }
                         }
@@ -1090,6 +1092,7 @@ impl SheetApp {
         grid_input_enabled: bool, chart_ui_consumed: bool, tb_rects: &[(usize, Rect)], active: (f32,f32,f32,f32),
         editor_hit_rect: Option<Rect>,
         hit_zones: &SelectionHitZones, sel_visual_rect: (u32, u32, u32, u32),
+        fill_handle_clicked_pos: Option<egui::Pos2>,
     ) {
         let painter = surface.painter;
         let view = surface.view;
@@ -1134,11 +1137,21 @@ impl SheetApp {
                         && p.x > origin.x + head_w
                         && p.y > origin.y + hh
                         && resp.rect.contains(p);
-                    // 选区边框（移动单元格）、填充柄、外部下拉触发按钮、文本框、图表、图片：都不抢按下事件
+                    // 选区边框（移动单元格）、填充柄、外部下拉触发按钮、文本框、图表、图片：都不抢按下事件；
+                    // 按住 Ctrl/Shift 点击相邻单元格时，旧选区外延边框/填充柄热区不得吞掉新单元格的点选。
+                    let (press_shift, press_ctrl) =
+                        ui.input(|i| (i.modifiers.shift, i.modifiers.command || i.modifiers.ctrl));
+                    let in_outer_fringe = (press_shift || press_ctrl) && !sel_box.contains(p);
                     let on_dropdown_btn = dv_btn_rect.is_some_and(|r| r.contains(p))
                         || totals_btn_rect.is_some_and(|r| r.contains(p));
-                    let on_border = self.editing.is_none() && !on_dropdown_btn && hit_zones.hit_selection_border(p);
-                    let on_handle = self.editing.is_none() && !on_dropdown_btn && hit_zones.hit_fill_handle(p);
+                    let on_border = self.editing.is_none()
+                        && !on_dropdown_btn
+                        && !in_outer_fringe
+                        && hit_zones.hit_selection_border(p);
+                    let on_handle = self.editing.is_none()
+                        && !on_dropdown_btn
+                        && !in_outer_fringe
+                        && hit_zones.hit_fill_handle(p);
                     let on_canvas_object = self.pointer_over_canvas_object(view, tb_rects, p);
                     // 正在编辑的格子（内联编辑器浮在格子上，可能向右延展）：点进去是放光标，不能改选区或继续拖选引用；
                     // 跨表点选引用时（edit_sheet != sheet_idx）`editor_hit_rect` 为 None，目标表当前格正常拾取引用。
@@ -1269,10 +1282,17 @@ impl SheetApp {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let sh = self.wb.sheet(self.sheet_idx);
                 let hit = view.top_object(sh,pos);
-                let found_chart = hit.and_then(|(chart,i)| chart.then(||(i,sh.charts[i].title.clone())));
-                if let Some((i, title)) = found_chart {
+                let found_chart = hit.and_then(|(chart,i)| {
+                    chart.then(|| (i, sh.charts[i].title.clone(), !sh.charts[i].pivot_source.is_empty()))
+                });
+                if let Some((i, title, is_pivot_chart)) = found_chart {
                     chart_hit = true;
                     self.interaction.chart_sel = Some(i);
+                    if matches!(self.chrome.ribbon_tab, 100 | 102 | 104)
+                        || (self.chrome.ribbon_tab == 103 && !is_pivot_chart)
+                    {
+                        self.chrome.ribbon_tab = 101;
+                    }
                     self.status = format!(
                         "已选中图表：{}（点击右上角「设计」可打开 Chart Studio，Delete 可删除）",
                         if title.is_empty() { "未命名图表" } else { title.as_str() }
@@ -1310,24 +1330,27 @@ impl SheetApp {
             }
         }
 
-        // 点击选中
+        // 点击选中（含 Ctrl/Shift 落在填充柄上但未拖动/未双击时的回落点击）
+        let cell_click_pos = if resp.clicked() {
+            resp.interact_pointer_pos()
+        } else {
+            fill_handle_clicked_pos
+        };
         if grid_input_enabled
-            && resp.clicked()
+            && cell_click_pos.is_some()
             && !chart_hit
             && !pic_hit
-            && !resp
-                .interact_pointer_pos()
+            && !cell_click_pos
                 .is_some_and(|p| editor_hit_rect.is_some_and(|r| r.contains(p)))
             && !(self.editing.is_some()
-                && resp
-                    .interact_pointer_pos()
+                && cell_click_pos
                     .is_some_and(|p| pointer_over_formula_help(ctx, p)))
         {
             // UI-11.3：编辑公式点选引用 → 不抢编辑器焦点、不提交、不搬选区（Excel 的取引用模式）
             let ref_pick = self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('='));
             if !ref_pick {
                 // 点到别人正在编辑的格子，直接告诉他
-                if let Some(pos) = resp.interact_pointer_pos() {
+                if let Some(pos) = cell_click_pos {
                     if pos.x > origin.x + head_w && pos.y > origin.y + hh {
                         if let Some(id) = ctx.memory(|m| m.focused()) {
                             ctx.memory_mut(|m| m.surrender_focus(id));
@@ -1345,7 +1368,7 @@ impl SheetApp {
                     }
                 }
             }
-            if let Some(pos) = resp.interact_pointer_pos().filter(|_| !ref_pick) {
+            if let Some(pos) = cell_click_pos.filter(|_| !ref_pick) {
                 let dx = pos.x - (origin.x + head_w);
                 let dy = pos.y - (origin.y + hh);
                 if dx >= 0.0 && dy >= 0.0 {
@@ -1397,10 +1420,10 @@ impl SheetApp {
                         || shift
                         || matches!(
                             press_mode_at_release,
-                            GridPressMode::CtrlAdd
+                            GridPressMode::CtrlAdd { .. }
                                 | GridPressMode::CtrlDeselect { .. }
-                                | GridPressMode::ShiftExtend
-                                | GridPressMode::CtrlShiftExtend
+                                | GridPressMode::ShiftExtend { .. }
+                                | GridPressMode::CtrlShiftExtend { .. }
                                 | GridPressMode::Hyperlink
                         );
                     let body_double = resp.double_clicked()
@@ -1541,29 +1564,25 @@ impl SheetApp {
             self.sel = hit;
             self.sel_end = hit;
             self.status = format!("已选 {} 块区域", self.doc.view.extra_sel.len() + 1);
-            return Some(GridPressMode::CtrlAdd);
+            return Some(GridPressMode::CtrlAdd { anchor: hit });
         }
         if ctrl && shift {
-            if self.rect_sel_blocked(self.sel, hit) {
-                self.block_selection();
+            let anchor = self.sel;
+            if !self.apply_selection_span(anchor, hit, false) {
                 return None;
             }
-            self.interaction.nav_rect = None;
-            self.sel_end = hit;
             if !self.doc.view.extra_sel.is_empty() {
                 self.status = format!("已选 {} 块区域", self.doc.view.extra_sel.len() + 1);
             }
-            return Some(GridPressMode::CtrlShiftExtend);
+            return Some(GridPressMode::CtrlShiftExtend { anchor });
         }
         if shift {
-            if self.rect_sel_blocked(self.sel_end, hit) {
-                self.block_selection();
+            let anchor = self.sel_end;
+            if !self.apply_selection_span(anchor, hit, true) {
                 return None;
             }
             self.doc.view.extra_sel.clear();
-            self.interaction.nav_rect = None;
-            self.sel = hit;
-            return Some(GridPressMode::ShiftExtend);
+            return Some(GridPressMode::ShiftExtend { anchor });
         }
         if self.sel_blocked_at(hit.0, hit.1) {
             self.block_selection();
@@ -1573,6 +1592,6 @@ impl SheetApp {
         self.interaction.nav_rect = None;
         self.sel = hit;
         self.sel_end = hit;
-        Some(GridPressMode::Replace)
+        Some(GridPressMode::Replace { anchor: hit })
     }
 }

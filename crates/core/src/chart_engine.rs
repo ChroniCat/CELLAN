@@ -2236,14 +2236,431 @@ pub fn build_smart_chart(
     if kind == ChartKind::Doughnut {
         ch.analytics.show_center_kpi = true;
         ch.analytics.center_kpi_title = "总计".into();
-        ch.label_opts.show_pct = true;
-    } else if kind == ChartKind::Pie {
+        ch.label_opts.show_cat = true;
         ch.label_opts.show_pct = true;
         ch.label_opts.leader_lines = true;
-    } else if kind == ChartKind::Waterfall || kind == ChartKind::Funnel {
+    } else if kind == ChartKind::Pie {
+        ch.label_opts.show_cat = true;
+        ch.label_opts.show_pct = true;
+        ch.label_opts.leader_lines = true;
+    } else if kind == ChartKind::Waterfall {
         ch.show_labels = true;
+    } else if kind == ChartKind::Funnel || kind == ChartKind::Treemap {
+        ch.show_labels = true;
+        ch.label_opts.show_cat = true;
+        ch.label_opts.show_pct = true;
     }
     ch
+}
+
+// =============================================================================
+// 8. 统一数据标签与图例能力矩阵（供画布、侧边栏设计器、SVG 导出、打印共享）
+// =============================================================================
+
+/// 某张图表当前真实支持并会产生可见渲染变化的图例与数据标签能力。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChartLabelCapabilities {
+    pub supports_legend: bool,
+    pub legend_is_series_interactive: bool,
+    pub supports_value: bool,
+    pub supports_category: bool,
+    pub supports_series: bool,
+    pub supports_percent: bool,
+    pub supports_leader_lines: bool,
+    /// 支持的 `label_opts.position` 代码列表（每项均产生可见位置差异；空数组表示不可调位置）
+    pub allowed_positions: &'static [&'static str],
+}
+
+const POS_BAR_CLUSTERED: &[&str] = &["outEnd", "inEnd", "ctr", "inBase"];
+const POS_BAR_STACKED: &[&str] = &["ctr", "inEnd", "inBase"];
+const POS_POINT_AROUND: &[&str] = &["t", "b", "l", "r", "ctr"];
+const POS_RADAR: &[&str] = &["", "t", "b", "l", "r", "ctr"];
+const POS_PIE: &[&str] = &["outEnd", "ctr", "inEnd"];
+const POS_FUNNEL: &[&str] = &["ctr", "outEnd"];
+const POS_TREEMAP: &[&str] = &["ctr", "inEnd", "inBase"];
+
+/// 判断箱线图是否处于「单系列按重复分类分组」模式（与 `compute_box_whisker` 完全一致）。
+pub fn box_whisker_is_category_grouped(chart: &Chart) -> bool {
+    let vis: Vec<&Series> = chart.series.iter().filter(|s| !s.hidden).collect();
+    if vis.len() != 1 || vis[0].cats.is_empty() {
+        return false;
+    }
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for i in 0..vis[0].vals.len() {
+        let key = vis[0].cats.get(i).map(String::as_str).unwrap_or("全部");
+        seen.insert(key);
+    }
+    seen.len() < vis[0].vals.len() && seen.len() >= 2
+}
+
+/// 计算图表在当前类型与数据下真实可用的图例与数据标签能力。
+pub fn chart_label_capabilities(chart: &Chart) -> ChartLabelCapabilities {
+    let empty = ChartLabelCapabilities {
+        supports_legend: false,
+        legend_is_series_interactive: false,
+        supports_value: false,
+        supports_category: false,
+        supports_series: false,
+        supports_percent: false,
+        supports_leader_lines: false,
+        allowed_positions: &[],
+    };
+    if matches!(chart.kind, ChartKind::Unknown) || chart.series.is_empty() {
+        return empty;
+    }
+    let vis: Vec<&Series> = chart.series.iter().filter(|s| !s.hidden).collect();
+    if vis.is_empty() {
+        return ChartLabelCapabilities {
+            supports_legend: !matches!(
+                chart.kind,
+                ChartKind::Pie
+                    | ChartKind::Doughnut
+                    | ChartKind::Waterfall
+                    | ChartKind::Funnel
+                    | ChartKind::Treemap
+                    | ChartKind::Histogram
+            ),
+            legend_is_series_interactive: !matches!(
+                chart.kind,
+                ChartKind::Pie
+                    | ChartKind::Doughnut
+                    | ChartKind::Waterfall
+                    | ChartKind::Funnel
+                    | ChartKind::Treemap
+                    | ChartKind::Histogram
+            ),
+            ..empty
+        };
+    }
+    let has_points = vis.iter().any(|s| s.vals.iter().any(|v| v.is_finite()));
+    let has_pos_first = vis
+        .first()
+        .is_some_and(|s| s.vals.iter().any(|v| v.is_finite() && *v > 0.0));
+    let has_pos_any = vis
+        .iter()
+        .any(|s| s.vals.iter().any(|v| v.is_finite() && *v > 0.0));
+    let has_finite_first = vis
+        .first()
+        .is_some_and(|s| s.vals.iter().any(|v| v.is_finite()));
+
+    match chart.kind {
+        ChartKind::Column | ChartKind::Bar => ChartLabelCapabilities {
+            supports_legend: true,
+            legend_is_series_interactive: true,
+            supports_value: has_points,
+            supports_category: has_points,
+            supports_series: has_points,
+            supports_percent: false,
+            supports_leader_lines: false,
+            allowed_positions: if has_points { POS_BAR_CLUSTERED } else { &[] },
+        },
+        ChartKind::ColumnStacked
+        | ChartKind::ColumnStacked100
+        | ChartKind::BarStacked
+        | ChartKind::BarStacked100 => ChartLabelCapabilities {
+            supports_legend: true,
+            legend_is_series_interactive: true,
+            supports_value: has_points,
+            supports_category: has_points,
+            supports_series: has_points,
+            supports_percent: has_points,
+            supports_leader_lines: false,
+            allowed_positions: if has_points { POS_BAR_STACKED } else { &[] },
+        },
+        ChartKind::Line | ChartKind::Area => ChartLabelCapabilities {
+            supports_legend: true,
+            legend_is_series_interactive: true,
+            supports_value: has_points,
+            supports_category: has_points,
+            supports_series: has_points,
+            supports_percent: false,
+            supports_leader_lines: false,
+            allowed_positions: if has_points { POS_POINT_AROUND } else { &[] },
+        },
+        ChartKind::LineStacked | ChartKind::AreaStacked | ChartKind::AreaStacked100 => {
+            ChartLabelCapabilities {
+                supports_legend: true,
+                legend_is_series_interactive: true,
+                supports_value: has_points,
+                supports_category: has_points,
+                supports_series: has_points,
+                supports_percent: has_points,
+                supports_leader_lines: false,
+                allowed_positions: if has_points { POS_POINT_AROUND } else { &[] },
+            }
+        }
+        ChartKind::Combo => {
+            let has_stacked = vis
+                .iter()
+                .any(|s| s.effective_kind(chart.kind).is_stacked());
+            ChartLabelCapabilities {
+                supports_legend: true,
+                legend_is_series_interactive: true,
+                supports_value: has_points,
+                supports_category: has_points,
+                supports_series: has_points,
+                supports_percent: has_points && has_stacked,
+                supports_leader_lines: false,
+                allowed_positions: if has_points { POS_BAR_CLUSTERED } else { &[] },
+            }
+        }
+        ChartKind::Pie | ChartKind::Doughnut => {
+            let ok = if chart.kind == ChartKind::Doughnut {
+                has_pos_any
+            } else {
+                has_pos_first
+            };
+            ChartLabelCapabilities {
+                supports_legend: ok,
+                legend_is_series_interactive: false,
+                supports_value: ok,
+                supports_category: ok,
+                supports_series: ok,
+                supports_percent: ok,
+                supports_leader_lines: ok,
+                allowed_positions: if ok { POS_PIE } else { &[] },
+            }
+        }
+        ChartKind::Waterfall => ChartLabelCapabilities {
+            supports_legend: has_finite_first,
+            legend_is_series_interactive: false,
+            supports_value: has_finite_first,
+            supports_category: has_finite_first,
+            supports_series: has_finite_first,
+            supports_percent: false,
+            supports_leader_lines: false,
+            allowed_positions: if has_finite_first {
+                POS_BAR_CLUSTERED
+            } else {
+                &[]
+            },
+        },
+        ChartKind::Funnel => ChartLabelCapabilities {
+            supports_legend: has_pos_first,
+            legend_is_series_interactive: false,
+            supports_value: has_pos_first,
+            supports_category: has_pos_first,
+            supports_series: has_pos_first,
+            supports_percent: has_pos_first,
+            supports_leader_lines: false,
+            allowed_positions: if has_pos_first { POS_FUNNEL } else { &[] },
+        },
+        ChartKind::Treemap => ChartLabelCapabilities {
+            supports_legend: has_pos_first,
+            legend_is_series_interactive: false,
+            supports_value: has_pos_first,
+            supports_category: has_pos_first,
+            supports_series: has_pos_first,
+            supports_percent: has_pos_first,
+            supports_leader_lines: false,
+            allowed_positions: if has_pos_first { POS_TREEMAP } else { &[] },
+        },
+        ChartKind::Histogram => ChartLabelCapabilities {
+            supports_legend: has_finite_first,
+            legend_is_series_interactive: false,
+            supports_value: has_finite_first,
+            supports_category: has_finite_first,
+            supports_series: has_finite_first,
+            supports_percent: has_finite_first,
+            supports_leader_lines: false,
+            allowed_positions: if has_finite_first {
+                POS_BAR_CLUSTERED
+            } else {
+                &[]
+            },
+        },
+        ChartKind::BoxWhisker => {
+            let grouped = box_whisker_is_category_grouped(chart);
+            ChartLabelCapabilities {
+                supports_legend: has_points,
+                legend_is_series_interactive: !grouped,
+                supports_value: has_points,
+                supports_category: has_points && grouped,
+                supports_series: has_points,
+                supports_percent: false,
+                supports_leader_lines: false,
+                allowed_positions: if has_points { POS_POINT_AROUND } else { &[] },
+            }
+        }
+        ChartKind::Scatter | ChartKind::Bubble => ChartLabelCapabilities {
+            supports_legend: true,
+            legend_is_series_interactive: true,
+            supports_value: has_points,
+            supports_category: has_points,
+            supports_series: has_points,
+            supports_percent: false,
+            supports_leader_lines: false,
+            allowed_positions: if has_points { POS_POINT_AROUND } else { &[] },
+        },
+        ChartKind::Radar => {
+            let spokes = vis
+                .iter()
+                .map(|s| s.vals.len().max(s.cats.len()))
+                .max()
+                .unwrap_or(0);
+            let ok = spokes >= 3 && has_points;
+            ChartLabelCapabilities {
+                supports_legend: true,
+                legend_is_series_interactive: true,
+                supports_value: ok,
+                supports_category: ok,
+                supports_series: ok,
+                supports_percent: false,
+                supports_leader_lines: false,
+                allowed_positions: if ok { POS_RADAR } else { &[] },
+            }
+        }
+        ChartKind::Unknown => empty,
+    }
+}
+
+/// 判断图表当前是否开启了至少一项对其真实生效的数据标签内容。
+pub fn chart_has_visible_data_labels(chart: &Chart) -> bool {
+    let caps = chart_label_capabilities(chart);
+    (caps.supports_value && chart.show_labels)
+        || (caps.supports_category && chart.label_opts.show_cat)
+        || (caps.supports_series && chart.label_opts.show_ser)
+        || (caps.supports_percent && chart.label_opts.show_pct)
+}
+
+/// 将任意存储的 `label_opts.position` 规范映射到指定图型实际生效的位置代码。
+pub fn effective_label_position(kind: ChartKind, raw: &str) -> &'static str {
+    match kind {
+        ChartKind::Column
+        | ChartKind::Bar
+        | ChartKind::Waterfall
+        | ChartKind::Histogram
+        | ChartKind::Combo => match raw {
+            "ctr" => "ctr",
+            "inEnd" => "inEnd",
+            "inBase" | "b" | "l" => "inBase",
+            _ => "outEnd",
+        },
+        ChartKind::ColumnStacked
+        | ChartKind::ColumnStacked100
+        | ChartKind::BarStacked
+        | ChartKind::BarStacked100 => match raw {
+            "inEnd" | "outEnd" | "t" | "r" => "inEnd",
+            "inBase" | "b" | "l" => "inBase",
+            _ => "ctr",
+        },
+        ChartKind::Line
+        | ChartKind::LineStacked
+        | ChartKind::Area
+        | ChartKind::AreaStacked
+        | ChartKind::AreaStacked100
+        | ChartKind::Scatter
+        | ChartKind::Bubble
+        | ChartKind::BoxWhisker => match raw {
+            "b" | "inBase" => "b",
+            "l" => "l",
+            "r" => "r",
+            "ctr" => "ctr",
+            _ => "t",
+        },
+        ChartKind::Radar => match raw {
+            "t" | "outEnd" | "inEnd" => "t",
+            "b" | "inBase" => "b",
+            "l" => "l",
+            "r" => "r",
+            "ctr" => "ctr",
+            _ => "",
+        },
+        ChartKind::Pie | ChartKind::Doughnut => match raw {
+            "ctr" => "ctr",
+            "inEnd" | "inBase" => "inEnd",
+            _ => "outEnd",
+        },
+        ChartKind::Funnel => match raw {
+            "outEnd" | "r" | "l" => "outEnd",
+            _ => "ctr",
+        },
+        ChartKind::Treemap => match raw {
+            "inEnd" | "t" | "outEnd" => "inEnd",
+            "inBase" | "b" => "inBase",
+            _ => "ctr",
+        },
+        ChartKind::Unknown => "",
+    }
+}
+
+/// 饼图 / 圆环图当前是否使用外侧牵引标签（仅此时引导线开关产生可见效果）。
+pub fn pie_labels_use_callout(chart: &Chart) -> bool {
+    matches!(chart.kind, ChartKind::Pie | ChartKind::Doughnut)
+        && chart_has_visible_data_labels(chart)
+        && !matches!(
+            effective_label_position(chart.kind, &chart.label_opts.position),
+            "ctr" | "inEnd"
+        )
+}
+
+/// 统一按系列名 / 类别名 / 数值 / 百分比顺序组装单个数据点的标签文本。
+pub fn compose_data_label(
+    chart: &Chart,
+    caps: ChartLabelCapabilities,
+    ser: Option<&str>,
+    cat: Option<&str>,
+    val: Option<&str>,
+    pct: Option<&str>,
+    sep: &str,
+) -> String {
+    let mut parts: Vec<&str> = Vec::with_capacity(4);
+    if caps.supports_series
+        && chart.label_opts.show_ser
+        && let Some(s) = ser
+        && !s.is_empty()
+    {
+        parts.push(s);
+    }
+    if caps.supports_category
+        && chart.label_opts.show_cat
+        && let Some(c) = cat
+        && !c.is_empty()
+    {
+        parts.push(c);
+    }
+    if caps.supports_value
+        && chart.show_labels
+        && let Some(v) = val
+        && !v.is_empty()
+    {
+        parts.push(v);
+    }
+    if caps.supports_percent
+        && chart.label_opts.show_pct
+        && let Some(p) = pct
+        && !p.is_empty()
+    {
+        parts.push(p);
+    }
+    parts.join(sep)
+}
+
+/// 为快捷「开启标签」或切换为天然带标签的图型启用该图型的推荐默认标签组合。
+pub fn enable_default_data_labels(chart: &mut Chart) {
+    match chart.kind {
+        ChartKind::Pie | ChartKind::Doughnut => {
+            chart.label_opts.show_cat = true;
+            chart.label_opts.show_pct = true;
+            chart.label_opts.leader_lines = true;
+        }
+        ChartKind::Funnel | ChartKind::Treemap => {
+            chart.show_labels = true;
+            chart.label_opts.show_cat = true;
+            chart.label_opts.show_pct = true;
+        }
+        _ => {
+            chart.show_labels = true;
+        }
+    }
+}
+
+/// 一键清除图表的全部数据标签内容勾选。
+pub fn clear_all_data_labels(chart: &mut Chart) {
+    chart.show_labels = false;
+    chart.label_opts.show_cat = false;
+    chart.label_opts.show_ser = false;
+    chart.label_opts.show_pct = false;
 }
 
 /// 一键行列互换（Switch Row / Column）：基于 `source_range` 或首个系列推算的矩形重新切片，保留全部标题/主题/分析配置

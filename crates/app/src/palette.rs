@@ -56,14 +56,7 @@ pub fn entries(app: &SheetApp) -> Vec<Entry> {
         }
     }
     for ctx_tab in &app.chrome.ribbon.context {
-        let active = match ctx_tab.set_id.as_str() {
-            "TabSetTableTools" => app.table_at_sel().is_some(),
-            "TabSetChartTools" => app.chart_at_sel().is_some(),
-            "TabSetSparklineTools" => app.spark_at_sel().is_some(),
-            "TabSetPivotAnalyze" | "TabSetPivotDesign" => app.active_pivot().is_some(),
-            _ => false,
-        };
-        if !active {
+        if !crate::ribbon::ui::context_tab_visible(app, ctx_tab.set_id.as_str()) {
             continue;
         }
         let t_lbl = crate::i18n::tr_ribbon_label(&ctx_tab.tab.id, &ctx_tab.tab.label, false);
