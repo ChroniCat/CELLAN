@@ -27,9 +27,7 @@
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{Read, Seek};
 use std::ops::Range;
-use std::path::Path;
 
 pub(crate) const BOF: u16 = 0x0809;
 pub(crate) const EOF: u16 = 0x000A;
@@ -130,139 +128,8 @@ fn decode_biff_str(bytes: &[u8], wide: bool) -> Result<String> {
     }
 }
 
-/// Verified CFB sibling stream/storage allowlist for length-changing `/Workbook` relocation.
-/// Unknown vendor streams (e.g. `/VendorObjects/attachment`) are rejected for length-changing
-/// relocation because we cannot prove they do not hold byte offsets into `/Workbook`.
-pub(crate) fn is_relocatable_cfb_path(path: &Path) -> bool {
-    let mut comps = path.components().filter_map(|c| match c {
-        std::path::Component::Normal(s) => s.to_str(),
-        _ => None,
-    });
-    let Some(first) = comps.next() else {
-        return true; // Root storage "/"
-    };
-    let is_root_entry = comps.next().is_none();
-    if is_root_entry {
-        let lower = first.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "workbook"
-                | "book"
-                | "etextdata"
-                | "\u{1}compobj"
-                | "\u{5}summaryinformation"
-                | "\u{5}documentsummaryinformation"
-        ) {
-            return true;
-        }
-    }
-    let first_lower = first.to_ascii_lowercase();
-    matches!(
-        first_lower.as_str(),
-        "_sx_db_cur" | "msodatastore" | "_vba_project_cur"
-    )
-}
-
-/// Validate WPS `/ETExtData` stream structure (BOF 0x0809 -> 0x0FFB [+ 0x003C CONTINUE]
-/// per-XF extended attributes -> 0x0FF7 per-sheet paper metadata -> EOF 0x000A).
-/// Confirms zero SST indices, zero Workbook stream offsets, and matching XF/sheet counts.
-fn validate_wps_etextdata(
-    bytes: &[u8],
-    expected_xf_count: usize,
-    expected_sheet_count: usize,
-) -> Result<()> {
-    let mut pos = 0usize;
-    let mut stage = 0u8;
-    let mut ffb_expected = 0usize;
-    let mut ffb_seen = 0usize;
-    let mut xf_count = 0usize;
-    let mut sheet_count = 0usize;
-
-    while pos < bytes.len() {
-        let (_, tag, body_r) = next_record(bytes, &mut pos)?;
-        let size = body_r.len();
-        let body = &bytes[body_r];
-        match (stage, tag) {
-            (0, BOF) if size == 16 => stage = 1,
-            (1, 0x0FFB) if (6..=MAX_BIFF_BODY).contains(&size) => {
-                xf_count = usize::from(word(body, 4)?);
-                ffb_expected = 6usize
-                    .checked_add(xf_count.checked_mul(8).context("ETExtData XF 溢出")?)
-                    .context("ETExtData 长度溢出")?;
-                ensure!(size <= ffb_expected, "ETExtData 0x0FFB 长度超过声明 XF 数");
-                ffb_seen = size;
-                stage = 2;
-            }
-            (2, CONTINUE)
-                if size > 0
-                    && size <= MAX_BIFF_BODY
-                    && ffb_seen < ffb_expected
-                    && ffb_seen.checked_add(size).is_some_and(|n| n <= ffb_expected) =>
-            {
-                ffb_seen += size;
-            }
-            (2 | 3, 0x0FF7) if size == 12 && ffb_seen == ffb_expected => {
-                let idx = usize::from(word(body, 0)?);
-                ensure!(idx == sheet_count, "ETExtData 0x0FF7 工作表索引不连续");
-                sheet_count += 1;
-                stage = 3;
-            }
-            (2 | 3, EOF) if size == 0 && ffb_seen == ffb_expected => stage = 4,
-            _ => bail!("ETExtData 含未核验记录 0x{tag:04X} (len={size})"),
-        }
-    }
-    ensure!(stage == 4 && ffb_seen == ffb_expected, "ETExtData 结构不完整");
-    ensure!(
-        xf_count == expected_xf_count
-            && (sheet_count == 0 || sheet_count == expected_sheet_count),
-        "ETExtData XF({xf_count}!={expected_xf_count}) 或工作表数({sheet_count}!={expected_sheet_count})不匹配"
-    );
-    Ok(())
-}
-
-/// Verify that a CFB container has no digital signatures, no encryption/DRM streams,
-/// and only known-safe sibling streams/storages so `/Workbook` stream relocation is safe.
-/// If `/ETExtData` is present, validates its record structure against `xf_count` and `sheet_count`.
-pub(crate) fn check_relocatable_cfb<F: Read + Seek>(
-    cf: &mut cfb::CompoundFile<F>,
-    expected_xf_count: Option<usize>,
-    expected_sheet_count: Option<usize>,
-) -> Result<()> {
-    ensure!(
-        !cf.exists("/_signatures") && !cf.exists("/_xmlsignatures"),
-        "工作簿含整份文档数字签名，不能重定位流"
-    );
-    ensure!(
-        !cf.exists("/\u{6}DataSpaces") && !cf.exists("/EncryptedPackage"),
-        "文件含访问控制或加密，不能重定位流"
-    );
-    let mut et_ext_path = None;
-    for entry in cf.walk() {
-        let p = entry.path();
-        if p == Path::new("/") {
-            continue;
-        }
-        ensure!(
-            is_relocatable_cfb_path(p),
-            "容器含未核验的私有流 {}，不能改变工作簿流长度",
-            p.display()
-        );
-        if entry.is_stream()
-            && p.parent() == Some(Path::new("/"))
-            && entry.name().eq_ignore_ascii_case("ETExtData")
-        {
-            et_ext_path = Some(p.to_path_buf());
-        }
-    }
-    if let (Some(et_path), Some(xfs), Some(sheets)) =
-        (et_ext_path, expected_xf_count, expected_sheet_count)
-    {
-        let mut raw = Vec::new();
-        cf.open_stream(&et_path)?.read_to_end(&mut raw)?;
-        validate_wps_etextdata(&raw, xfs, sheets)?;
-    }
-    Ok(())
-}
+// Single source of truth for CFB relocatability & WPS `/ETExtData` / `/Revision Log` validation.
+pub(crate) use crate::biff8_cfb::check_relocatable_cfb;
 
 /// Standard MS-XLS BIFF8 record IDs whose payloads are known not to store unmanaged absolute
 /// offsets into the `/Workbook` stream (absolute-offset records `BOUNDSHEET`, `INDEX`, `EXTSST`,
@@ -3622,7 +3489,9 @@ impl FormulaGlobalsAppender {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::biff8_cfb::is_relocatable_cfb_path;
     use std::io::Read;
+    use std::path::Path;
 
     fn read_workbook_stream(fixture_rel: &str) -> Vec<u8> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture_rel);

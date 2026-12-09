@@ -280,7 +280,7 @@ fn excel_biff8_original_with_unmodeled_objects_is_never_overwritten() {
         "https://example.com/"
     );
 
-    // Unsupported edits (e.g. adding a formula or changing worksheet metadata) MUST still
+    // Unsupported edits (e.g. modern-only LAMBDA dynamic-array formula or sheet rename) MUST still
     // reject and NEVER fall back to lossy full-file overwrite.
     let saved_after_m1b = std::fs::read(&path).unwrap();
     assert_ne!(saved_after_m1b, original);
@@ -289,14 +289,14 @@ fn excel_biff8_original_with_unmodeled_objects_is_never_overwritten() {
         0,
         0,
         Cell {
-            value: Value::Number(2.),
-            formula: Some("=1+1".into()),
+            value: Value::Number(6.),
+            formula: Some("=LAMBDA(x,x+1)(5)".into()),
         },
     );
     assert!(xlsx::save_atomic(&path, &wb_formula).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), saved_after_m1b);
 
-    wb.sheet_mut(0).freeze = None;
+    wb.sheet_mut(0).name = "RenamedSheet".into();
     assert!(xlsx::save_atomic(&path, &wb).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), saved_after_m1b);
 }

@@ -679,8 +679,7 @@ pub(crate) fn is_biff8_compat_inplace_open(wb: &Workbook, diag: &sheetcore::xlsx
 /// 纯 Rust BIFF8 无缝打开判定：原件完整可读且支持纯 Rust 增量原位写回时，
 /// 按 `.xlsx` 同等体验无感打开（不弹诊断窗、不挂顶部琥珀色兼容横幅、不在状态栏显示兼容告警）。
 pub(crate) fn is_biff8_seamless_open(wb: &Workbook, diag: &sheetcore::xlsx::LoadDiag) -> bool {
-    // INTEGRATION HOOK: delegate to sheetcore::xlsx::is_biff8_seamless_open(wb, diag)
-    is_biff8_compat_inplace_open(wb, diag)
+    sheetcore::xlsx::is_biff8_seamless_open(wb, diag)
 }
 
 pub(crate) fn is_compat_inplace_load(wb: &Workbook, diag: &sheetcore::xlsx::LoadDiag) -> bool {

@@ -768,3 +768,424 @@ fn fail_closed_guards_leave_original_sha256_unchanged() {
         );
     }
 }
+
+fn etextdata_crc_and_xf_count(path: &Path) -> Option<(u32, usize)> {
+    let streams = read_cfb_streams(path);
+    let et = streams
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("/ETExtData"))?
+        .1
+        .as_slice();
+    let mut pos = 0usize;
+    while pos + 4 <= et.len() {
+        let tag = u16::from_le_bytes([et[pos], et[pos + 1]]);
+        let len = usize::from(u16::from_le_bytes([et[pos + 2], et[pos + 3]]));
+        let body = &et[pos + 4..pos + 4 + len];
+        pos += 4 + len;
+        if tag == 0x0FFB && body.len() >= 6 {
+            let crc = u32::from_le_bytes(body[0..4].try_into().unwrap());
+            let xfs = usize::from(u16::from_le_bytes([body[4], body[5]]));
+            return Some((crc, xfs));
+        }
+    }
+    None
+}
+
+fn read_revision_log_stream(path: &Path) -> Option<Vec<u8>> {
+    let streams = read_cfb_streams(path);
+    streams
+        .into_iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("/Revision Log"))
+        .map(|(_, v)| v)
+}
+
+/// Real-file end-to-end acceptance test on D: drive copies of local WPS 12 business `.xls`
+/// workbooks (`F:\两机共享\汇总附表.xls` and `F:\两机共享\货柜跟踪表.xls`).
+///
+/// Run in an isolated process (`--ignored`) because it turns on `office_compat::enable()` to
+/// prove pure-Rust BIFF8 open + incremental/CF12 save NEVER spawns Office COM even when
+/// Office compatibility mode is enabled.
+#[test]
+#[ignore = "real-file E2E acceptance test copying local WPS 12 workbooks to D:\\cellan-tmp\\xls-e2e-verify"]
+fn real_wps12_business_workbooks_seamless_open_and_e2e_incremental_save() {
+    use sheetcore::office_compat;
+    use sheetcore::office_compat::biff8_cfb_inspect;
+
+    office_compat::enable();
+    assert!(office_compat::enabled());
+
+    let out_dir = Path::new(r"D:\cellan-tmp\xls-e2e-verify");
+    std::fs::create_dir_all(out_dir).expect("create D:\\cellan-tmp\\xls-e2e-verify");
+
+    // ── Part A: 汇总附表.xls ───────────────────────────────────────────────────────
+    {
+        let src = Path::new(r"F:\两机共享\汇总附表.xls");
+        assert!(src.is_file(), "missing local real workbook: {}", src.display());
+        let dst = out_dir.join("huizong_e2e.xls");
+        std::fs::copy(src, &dst).expect("copy 汇总附表.xls to D:");
+
+        let orig_revlog = read_revision_log_stream(&dst);
+        let (orig_xfs, _) = globals_xf_count_and_xfcrc(&read_workbook_stream(&dst));
+        let orig_et = etextdata_crc_and_xf_count(&dst);
+        if let Some((_, et_xfs)) = orig_et {
+            assert_eq!(et_xfs, orig_xfs);
+        }
+
+        let (mut wb, diag) = xlsx::load_diag(&dst).expect("load 汇总附表.xls");
+        assert!(
+            wb.office_source.is_none(),
+            "汇总附表.xls must open in pure Rust without spawning Office COM"
+        );
+        assert!(wb.biff8_source.is_some());
+        assert!(
+            xlsx::is_biff8_seamless_open(&wb, &diag),
+            "汇总附表.xls must qualify for seamless open (zero banner/modal): {diag:?}"
+        );
+        let orig_sheet_count = wb.sheets.len();
+        let orig_total_notes: usize = wb.sheets.iter().map(|s| s.notes.len()).sum();
+
+        let target_si = wb
+            .sheets
+            .iter()
+            .position(|s| s.protection.is_none())
+            .expect("expected an unprotected sheet in 汇总附表.xls");
+        let max_row = wb.sheets[target_si]
+            .iter_views()
+            .map(|(p, _)| p.row)
+            .max()
+            .unwrap_or(10);
+        let edit_row = (max_row + 3).min(60_000);
+        let excel_row = edit_row + 1;
+
+        let mut custom_st = CellStyle {
+            bold: true,
+            italic: true,
+            color: [255, 0, 0],
+            fill: Some([255, 255, 0]),
+            format: "#,##0.000".into(),
+            ..Default::default()
+        };
+        custom_st.set_all_borders(1, [0, 0, 255]);
+        let sid = wb.styles.intern(custom_st);
+
+        wb.sheets[target_si].set(
+            edit_row,
+            0,
+            Cell {
+                value: Value::Number(8888.5),
+                formula: None,
+            },
+        );
+        wb.sheets[target_si].set(
+            edit_row,
+            1,
+            Cell {
+                value: Value::Text("汇总附表-纯Rust增量原位写回超长中文验证文本2026Q4".into()),
+                formula: None,
+            },
+        );
+        wb.sheets[target_si].set(
+            edit_row,
+            2,
+            Cell {
+                value: Value::Number(10044.01),
+                formula: Some(format!("=ROUND(A{excel_row}*1.13,2)").into()),
+            },
+        );
+        wb.sheets[target_si].set_style(edit_row, 0, sid);
+        wb.sheets[target_si].set_style(edit_row, 2, sid);
+        wb.sheets[target_si].rows.set(edit_row, 34.0);
+
+        let edited_note = wb
+            .sheets
+            .iter()
+            .enumerate()
+            .find_map(|(si, s)| {
+                if s.protection.is_none() {
+                    s.notes.keys().next().copied().map(|k| (si, k))
+                } else {
+                    None
+                }
+            });
+        if let Some((nsi, nkey)) = edited_note {
+            wb.sheets[nsi].notes.get_mut(&nkey).unwrap().text =
+                "汇总附表-既有批注纯Rust原位更新验证".into();
+        }
+
+        let r1 = xlsx::save_atomic_with_receipt(&dst, &wb)
+            .expect("汇总附表.xls pure-Rust incremental save must succeed");
+        r1.apply_to(&mut wb);
+
+        let new_wb_stream = read_workbook_stream(&dst);
+        let (new_xfs, xfcrc) = globals_xf_count_and_xfcrc(&new_wb_stream);
+        assert!(new_xfs > orig_xfs, "new style must append XF");
+        if let Some((cxfs, _)) = xfcrc {
+            assert_eq!(usize::from(cxfs), new_xfs);
+        }
+        biff8_cfb_inspect::check_relocatable_cfb_file(&dst, Some(new_xfs), Some(orig_sheet_count))
+            .expect("汇总附表.xls post-save CFB/ETExtData/Revision Log must remain strictly valid");
+        if orig_et.is_some() {
+            let (et_crc, et_xfs) =
+                etextdata_crc_and_xf_count(&dst).expect("ETExtData must survive");
+            assert_eq!(et_xfs, new_xfs);
+            assert_eq!(
+                et_crc,
+                biff8_cfb_inspect::compute_wps_style_checksum(&new_wb_stream).unwrap(),
+                "ETExtData 0x0FFB[0..4] JamCRC must match updated Globals style tables"
+            );
+        }
+        assert_eq!(
+            read_revision_log_stream(&dst),
+            orig_revlog,
+            "/Revision Log must stay byte-identical"
+        );
+
+        let (re, re_diag) = xlsx::load_diag(&dst).expect("reopen saved 汇总附表.xls");
+        assert!(xlsx::is_biff8_seamless_open(&re, &re_diag));
+        assert_eq!(re.sheets.len(), orig_sheet_count);
+        assert_eq!(
+            re.sheets.iter().map(|s| s.notes.len()).sum::<usize>(),
+            orig_total_notes
+        );
+        assert_eq!(re.sheets[target_si].value(edit_row, 0), Value::Number(8888.5));
+        assert_eq!(
+            re.sheets[target_si].value(edit_row, 1),
+            Value::Text("汇总附表-纯Rust增量原位写回超长中文验证文本2026Q4".into())
+        );
+        assert_eq!(
+            re.sheets[target_si]
+                .get(edit_row, 2)
+                .and_then(|c| c.formula.clone())
+                .as_deref(),
+            Some(format!("=ROUND(A{excel_row}*1.13,2)").as_str())
+        );
+        let st = re.styles.get(re.sheets[target_si].style_of(edit_row, 2));
+        assert!(st.bold && st.italic && st.color == [255, 0, 0] && st.fill == Some([255, 255, 0]));
+        assert_eq!(st.format, "#,##0.000");
+        assert!((re.sheets[target_si].rows.size(edit_row) - 34.0).abs() <= 1.5);
+        if let Some((nsi, nkey)) = edited_note {
+            assert_eq!(
+                re.sheets[nsi].notes.get(&nkey).unwrap().text,
+                "汇总附表-既有批注纯Rust原位更新验证"
+            );
+        }
+    }
+
+    // ── Part B: 货柜跟踪表.xls (10 sheets, ~7229 notes, CF12 on Sheet 0, Revision Log, WPS 12) ──
+    {
+        let src = Path::new(r"F:\两机共享\货柜跟踪表.xls");
+        assert!(src.is_file(), "missing local real workbook: {}", src.display());
+        let dst = out_dir.join("huogui_e2e.xls");
+        std::fs::copy(src, &dst).expect("copy 货柜跟踪表.xls to D:");
+
+        let orig_revlog = read_revision_log_stream(&dst).expect("货柜跟踪表.xls has /Revision Log");
+        let (orig_xfs, _) = globals_xf_count_and_xfcrc(&read_workbook_stream(&dst));
+        let (_, orig_et_xfs) = etextdata_crc_and_xf_count(&dst).expect("货柜跟踪表.xls has /ETExtData");
+        assert_eq!(orig_et_xfs, orig_xfs);
+
+        let (mut wb, diag) = xlsx::load_diag(&dst).expect("load 货柜跟踪表.xls");
+        assert!(
+            wb.office_source.is_none(),
+            "货柜跟踪表.xls must open in pure Rust without spawning Office COM"
+        );
+        assert!(wb.biff8_source.is_some());
+        assert!(
+            xlsx::is_biff8_seamless_open(&wb, &diag),
+            "货柜跟踪表.xls must qualify for seamless open (zero banner/modal): {diag:?}"
+        );
+        assert_eq!(wb.sheets.len(), 10, "货柜跟踪表.xls must have 10 sheets");
+        let orig_total_notes: usize = wb.sheets.iter().map(|s| s.notes.len()).sum();
+        assert!(
+            orig_total_notes >= 7000,
+            "expected >=7000 notes in 货柜跟踪表.xls, got {orig_total_notes}"
+        );
+
+        // Save #1: constant, long text, formula (_xlfn.IFERROR), new cell style (XF + ETExtData JamCRC),
+        // row height, and existing note text edit.
+        let s0_max_row = wb.sheets[0]
+            .iter_views()
+            .map(|(p, _)| p.row)
+            .max()
+            .unwrap_or(100);
+        let edit_row = (s0_max_row + 3).min(60_000);
+        let excel_row = edit_row + 1;
+
+        let new_st = CellStyle {
+            bold: true,
+            color: [255, 0, 0],
+            fill: Some([255, 255, 0]),
+            format: "#,##0.000".into(),
+            ..Default::default()
+        };
+        let sid = wb.styles.intern(new_st);
+
+        wb.sheets[0].set(
+            edit_row,
+            0,
+            Cell {
+                value: Value::Number(12345.67),
+                formula: None,
+            },
+        );
+        wb.sheets[0].set(
+            edit_row,
+            1,
+            Cell {
+                value: Value::Text("货柜跟踪表-Phase2纯Rust原位增量写回超长中文测试文本2026".into()),
+                formula: None,
+            },
+        );
+        wb.sheets[0].set(
+            edit_row,
+            2,
+            Cell {
+                value: Value::Number(24691.34),
+                formula: Some(format!("=IFERROR(A{excel_row}*2,0)").into()),
+            },
+        );
+        wb.sheets[0].set_style(edit_row, 0, sid);
+        wb.sheets[0].set_style(edit_row, 2, sid);
+        wb.sheets[0].rows.set(edit_row, 36.0);
+
+        let (note_si, note_key) = wb
+            .sheets
+            .iter()
+            .enumerate()
+            .find_map(|(si, s)| {
+                if s.protection.is_none() {
+                    s.notes.keys().next().copied().map(|k| (si, k))
+                } else {
+                    None
+                }
+            })
+            .expect("expected an existing note on an unprotected sheet of 货柜跟踪表.xls");
+        let orig_note_author = wb.sheets[note_si].notes.get(&note_key).unwrap().author.clone();
+        wb.sheets[note_si].notes.get_mut(&note_key).unwrap().text =
+            "货柜跟踪表-既有批注纯Rust无损更新验证-不改Escher锚点".into();
+
+        let r1 = xlsx::save_atomic_with_receipt(&dst, &wb)
+            .expect("货柜跟踪表.xls Save #1 (Phase 2 incremental) must succeed");
+        r1.apply_to(&mut wb);
+
+        let wb_stream1 = read_workbook_stream(&dst);
+        let (xfs1, xfcrc1) = globals_xf_count_and_xfcrc(&wb_stream1);
+        assert!(xfs1 > orig_xfs, "Save #1 must append XF");
+        if let Some((cxfs, _)) = xfcrc1 {
+            assert_eq!(usize::from(cxfs), xfs1);
+        }
+        let (et_crc1, et_xfs1) = etextdata_crc_and_xf_count(&dst).expect("ETExtData survived");
+        assert_eq!(et_xfs1, xfs1);
+        assert_eq!(
+            et_crc1,
+            biff8_cfb_inspect::compute_wps_style_checksum(&wb_stream1).unwrap(),
+            "货柜跟踪表.xls ETExtData JamCRC must match updated style tables"
+        );
+        biff8_cfb_inspect::check_relocatable_cfb_file(&dst, Some(xfs1), Some(10))
+            .expect("货柜跟踪表.xls Save #1 CFB/Revision Log/ETExtData must stay strictly valid");
+        assert_eq!(
+            read_revision_log_stream(&dst).as_deref(),
+            Some(orig_revlog.as_slice()),
+            "/Revision Log must remain byte-for-byte identical"
+        );
+
+        let (mut wb2, diag2) = xlsx::load_diag(&dst).expect("reopen 货柜跟踪表.xls after Save #1");
+        assert!(xlsx::is_biff8_seamless_open(&wb2, &diag2));
+        assert_eq!(wb2.sheets.len(), 10);
+        assert_eq!(
+            wb2.sheets.iter().map(|s| s.notes.len()).sum::<usize>(),
+            orig_total_notes
+        );
+        assert_eq!(wb2.sheets[0].value(edit_row, 0), Value::Number(12345.67));
+        assert_eq!(
+            wb2.sheets[0].value(edit_row, 1),
+            Value::Text("货柜跟踪表-Phase2纯Rust原位增量写回超长中文测试文本2026".into())
+        );
+        assert_eq!(
+            wb2.sheets[0]
+                .get(edit_row, 2)
+                .and_then(|c| c.formula.clone())
+                .as_deref(),
+            Some(format!("=IFERROR(A{excel_row}*2,0)").as_str())
+        );
+        let st1 = wb2.styles.get(wb2.sheets[0].style_of(edit_row, 2));
+        assert!(st1.bold && st1.color == [255, 0, 0] && st1.fill == Some([255, 255, 0]));
+        assert_eq!(st1.format, "#,##0.000");
+        assert!((wb2.sheets[0].rows.size(edit_row) - 36.0).abs() <= 1.5);
+        let n1 = wb2.sheets[note_si].notes.get(&note_key).expect("edited note survived");
+        assert_eq!(n1.author, orig_note_author);
+        assert_eq!(n1.text, "货柜跟踪表-既有批注纯Rust无损更新验证-不改Escher锚点");
+
+        // Save #2: Structural InsertRows on Sheet 0 (which has CF12 + bottom-pinned r2==65535 CONDFMT!).
+        let ins_at = (25..edit_row)
+            .find(|&r| {
+                !wb2.sheets[0]
+                    .merges
+                    .iter()
+                    .any(|&(r1, _, r2, _)| r1 < r && r <= r2)
+            })
+            .expect("expected a non-merge-splitting row inside Sheet 0 CF12 band");
+        apply_structural_wb(&mut wb2, 0, &Structural::InsertRows { at: ins_at, n: 1 });
+        let ins_excel_row = ins_at + 1;
+        wb2.sheets[0].set(
+            ins_at,
+            0,
+            Cell {
+                value: Value::Number(42.0),
+                formula: None,
+            },
+        );
+        wb2.sheets[0].set(
+            ins_at,
+            1,
+            Cell {
+                value: Value::Text("CF12表插行纯Rust验证".into()),
+                formula: None,
+            },
+        );
+        wb2.sheets[0].set(
+            ins_at,
+            2,
+            Cell {
+                value: Value::Number(84.0),
+                formula: Some(format!("=A{ins_excel_row}*2").into()),
+            },
+        );
+        let r2 = xlsx::save_atomic_with_receipt(&dst, &wb2)
+            .expect("货柜跟踪表.xls Save #2 (CF12 Sheet 0 InsertRows) must succeed");
+        r2.apply_to(&mut wb2);
+
+        let (xfs2, _) = globals_xf_count_and_xfcrc(&read_workbook_stream(&dst));
+        biff8_cfb_inspect::check_relocatable_cfb_file(&dst, Some(xfs2), Some(10))
+            .expect("货柜跟踪表.xls Save #2 CFB/Revision Log/ETExtData must stay strictly valid");
+        assert_eq!(
+            read_revision_log_stream(&dst).as_deref(),
+            Some(orig_revlog.as_slice())
+        );
+
+        let (re2, diag3) = xlsx::load_diag(&dst).expect("reopen 货柜跟踪表.xls after Save #2");
+        assert!(xlsx::is_biff8_seamless_open(&re2, &diag3));
+        assert_eq!(re2.sheets.len(), 10);
+        assert_eq!(
+            re2.sheets.iter().map(|s| s.notes.len()).sum::<usize>(),
+            orig_total_notes
+        );
+        assert_eq!(re2.sheets[0].value(ins_at, 0), Value::Number(42.0));
+        assert_eq!(
+            re2.sheets[0].value(ins_at, 1),
+            Value::Text("CF12表插行纯Rust验证".into())
+        );
+        assert_eq!(
+            re2.sheets[0]
+                .get(ins_at, 2)
+                .and_then(|c| c.formula.clone())
+                .as_deref(),
+            Some(format!("=A{ins_excel_row}*2").as_str())
+        );
+        // Save #1 edits shifted down by +1 row cleanly!
+        assert_eq!(re2.sheets[0].value(edit_row + 1, 0), Value::Number(12345.67));
+        assert_eq!(
+            re2.sheets[0].value(edit_row + 1, 1),
+            Value::Text("货柜跟踪表-Phase2纯Rust原位增量写回超长中文测试文本2026".into())
+        );
+    }
+}

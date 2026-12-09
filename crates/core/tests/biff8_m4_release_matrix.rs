@@ -666,11 +666,23 @@ fn m4_offline_all_11_corpus_fixtures_matrix() {
         assert_eq!(reloaded.sheets[0].hyperlinks.get(&(0, 2)).unwrap().target, "https://example.com/");
         assert!(rdiag.problems.iter().any(|pr| pr.detail.contains("图表")));
 
-        // Refusal guard: mutating freeze on unmodeled-object BIFF8 must reject & keep bytes untouched.
+        // Phase 2 supports lossless freeze mutation on BIFF8, while genuinely unsupported
+        // edits (sheet rename, modern LAMBDA formula) MUST still reject & keep bytes untouched.
+        let mut freeze_wb = wb.clone();
+        freeze_wb.sheets[0].freeze = None;
+        let r3 = xlsx::save_atomic_with_receipt(&p, &freeze_wb).unwrap();
+        r3.apply_to(&mut freeze_wb);
+        assert_eq!(xlsx::load(&p).unwrap().sheets[0].freeze, None);
+
         let before = sha256_file(&p);
-        let mut tampered = wb.clone();
-        tampered.sheets[0].freeze = None;
-        assert!(xlsx::save_atomic(&p, &tampered).is_err());
+        let mut tampered_rename = freeze_wb.clone();
+        tampered_rename.sheets[0].name = "RenamedSheet".into();
+        assert!(xlsx::save_atomic(&p, &tampered_rename).is_err());
+        assert_eq!(sha256_file(&p), before);
+
+        let mut tampered_lambda = freeze_wb.clone();
+        tampered_lambda.sheets[0].set(0, 0, fml("=LAMBDA(x,x+1)(5)"));
+        assert!(xlsx::save_atomic(&p, &tampered_lambda).is_err());
         assert_eq!(sha256_file(&p), before);
     }
 
@@ -697,11 +709,22 @@ fn m4_offline_all_11_corpus_fixtures_matrix() {
         assert!(reloaded.sheets[0].cf.unknown_ext);
         assert!(!reloaded.sheets[0].dv.is_empty());
 
-        // Refusal guard: InsertRows on CF12 worksheet must reject & keep bytes untouched.
-        let before = sha256_file(&p);
+        // Phase 2 CF12 relocation: InsertRows on CF12 ColorScale worksheet now succeeds losslessly.
         let mut structural_wb = wb.clone();
         apply_structural_wb(&mut structural_wb, 0, &Structural::InsertRows { at: 2, n: 1 });
-        assert!(xlsx::save_atomic(&p, &structural_wb).is_err());
+        let r3 = xlsx::save_atomic_with_receipt(&p, &structural_wb).unwrap();
+        r3.apply_to(&mut structural_wb);
+        let reloaded_cf12 = xlsx::load(&p).unwrap();
+        assert_eq!(reloaded_cf12.sheets[0].tables.len(), 1);
+        assert_eq!(reloaded_cf12.sheets[0].tables[0].name, "T1");
+        assert!(reloaded_cf12.sheets[0].cf.unknown_ext);
+        assert!(!reloaded_cf12.sheets[0].dv.is_empty());
+
+        // Refusal guard: genuinely unsupported metadata change (sheet rename) still rejects cleanly.
+        let before = sha256_file(&p);
+        let mut bad_rename = structural_wb.clone();
+        bad_rename.sheets[0].name = "RenamedFeatures".into();
+        assert!(xlsx::save_atomic(&p, &bad_rename).is_err());
         assert_eq!(sha256_file(&p), before);
     }
 
@@ -929,10 +952,10 @@ fn m4_offline_isolated_vba_xls_preserves_vba_project_cur_byte_for_byte() {
     );
     assert_eq!(reloaded.sheets[0].value(15, 1), Value::Number(98765.4321));
 
-    // Refusal guard: unsupported metadata change on VBA .xls must reject & preserve bytes untouched.
+    // Refusal guard: unsupported metadata change (sheet rename) on VBA .xls must reject & preserve bytes untouched.
     let before = sha256_file(&p);
     let mut bad = reloaded;
-    bad.sheets[0].freeze = Some((1, 0));
+    bad.sheets[0].name = "RenamedVBA".into();
     assert!(xlsx::save_atomic(&p, &bad).is_err());
     assert_eq!(sha256_file(&p), before);
 }
@@ -2365,7 +2388,7 @@ fn m4_live_wps_and_excel_release_matrix() {
         std::fs::copy(fixture("qa01/formats/features.xls"), &p_feat).unwrap();
         let feat_sha = sha256_file(&p_feat);
         let mut wb_feat = xlsx::load_diag(&p_feat).unwrap().0;
-        apply_structural_wb(&mut wb_feat, 0, &Structural::InsertRows { at: 2, n: 1 });
+        apply_structural_wb(&mut wb_feat, 0, &Structural::InsertRows { at: 2, n: 65_530 });
         assert!(xlsx::save_atomic(&p_feat, &wb_feat).is_err());
         assert_eq!(sha256_file(&p_feat), feat_sha);
 
@@ -2373,7 +2396,7 @@ fn m4_live_wps_and_excel_release_matrix() {
             id: "M4-12".into(),
             category: "guard_refusal".into(),
             fixture: "wps_invoice_ledger + wps_recon_attendance + features.xls".into(),
-            scenario: "Protected sheet, SXVIEW pivot, CF12 InsertRows, DeleteRows on NOTE/Picture/Merge guards".into(),
+            scenario: "Protected sheet, SXVIEW pivot, BIFF8 row-overflow, DeleteRows on NOTE/Picture/Merge guards".into(),
             pure_cellan: "PROTECTED_REFUSE_PASS".into(),
             office_com: "NA".into(),
             wps12: "NA".into(),

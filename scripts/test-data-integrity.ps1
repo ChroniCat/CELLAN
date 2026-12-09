@@ -78,6 +78,25 @@ try {
         "cat3_biff8_grid_text_note_formula_and_protection_limits_preserve_original_bytes",
         "cat3_biff8_lossy_overwrite_incomplete_stream_and_inplace_guard_preserve_original_bytes",
         "cat2_xlsx_imported_pivot_structural_location_sync_and_page_fields_s0_s1_s2_s3")
+    Invoke-RequiredTests @("-p", "sheetcore", "--test", "biff8_cfb_wps_compat") @(
+        "relocatable_cfb_path_allowlist_and_denylist",
+        "revision_log_validator_accepts_empty_headers_and_rejects_active_changes",
+        "wps_etextdata_validates_wps12_tail_and_rejects_malformed_records",
+        "wps_style_checksum_matches_all_repo_wps_fixtures_and_extends_xfs_cleanly",
+        "xls_read_classifies_modeled_notes_and_autofilter_objs_vs_unmodeled_shapes",
+        "cfb_relocatability_and_seamless_open_gate_for_revision_log_wps12_and_opaque_streams")
+    Invoke-RequiredTests @("-p", "sheetcore", "--test", "biff8_cf12_structural") @(
+        "condfmt12_and_cf12_all_types_insert_and_delete_rows_roundtrip",
+        "cross_sheet_cf12_3d_refs_shift_when_target_sheet_inserts_or_deletes_rows",
+        "cf12_and_condfmt12_with_continue_records_relocate_cleanly",
+        "cf12_fail_closed_guards_reject_malformed_overflow_and_continue_frt",
+        "features_xls_cf12_colorscale_insert_and_delete_rows_end_to_end")
+    Invoke-RequiredTests @("-p", "sheetcore", "--test", "biff8_incremental_patch") @(
+        "formula_edits_shrfmla_master_slave_split_cross_sheet_and_xlfn_roundtrip",
+        "style_edits_append_xfs_sync_xfcrc_and_etextdata_preserve_streams_and_save_twice",
+        "layout_merges_freeze_zoom_and_existing_note_text_roundtrip",
+        "combined_insert_rows_with_formula_style_and_layout_in_one_save",
+        "fail_closed_guards_leave_original_sha256_unchanged")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "m41_integrity") @(
         "m41_ordinary_spill_clear_all_restores_tail_style",
         "m41_spill_style_history_ignores_recalc_but_respects_literal_conflicts",

@@ -564,6 +564,89 @@ fn normalize_node_for_biff8_equiv(node: &crate::formula::Node) -> crate::formula
     }
 }
 
+fn nodes_biff8_structural_equiv(expected_mem: &crate::formula::Node, actual_biff8: &crate::formula::Node) -> bool {
+    use crate::formula::Node;
+    if expected_mem == actual_biff8 {
+        return true;
+    }
+    match (expected_mem, actual_biff8) {
+        (Node::Binary(op1, a1, b1), Node::Binary(op2, a2, b2)) => {
+            op1 == op2
+                && nodes_biff8_structural_equiv(a1, a2)
+                && nodes_biff8_structural_equiv(b1, b2)
+        }
+        (Node::Unary(n1, x1), Node::Unary(n2, x2)) => {
+            n1 == n2 && nodes_biff8_structural_equiv(x1, x2)
+        }
+        (Node::Percent(x1), Node::Percent(x2)) => nodes_biff8_structural_equiv(x1, x2),
+        (Node::DynRange(a1, b1), Node::DynRange(a2, b2))
+        | (Node::Intersect(a1, b1), Node::Intersect(a2, b2)) => {
+            nodes_biff8_structural_equiv(a1, a2) && nodes_biff8_structural_equiv(b1, b2)
+        }
+        (Node::Union(v1), Node::Union(v2)) => {
+            v1.len() == v2.len()
+                && v1
+                    .iter()
+                    .zip(v2)
+                    .all(|(x, y)| nodes_biff8_structural_equiv(x, y))
+        }
+        (Node::Func(f1, a1), Node::Func(f2, a2)) => {
+            f1 == f2
+                && a1.len() == a2.len()
+                && a1
+                    .iter()
+                    .zip(a2)
+                    .all(|(x, y)| nodes_biff8_structural_equiv(x, y))
+        }
+        (Node::Range(a1, b1), Node::Range(a2, b2)) => {
+            let ref_pinned_eq =
+                |em: &crate::formula::RefExpr, ab: &crate::formula::RefExpr| -> bool {
+                    em.book == ab.book
+                        && em.sheet == ab.sheet
+                        && em.sheet2 == ab.sheet2
+                        && em.row_abs == ab.row_abs
+                        && em.col_abs == ab.col_abs
+                        && (em.row == ab.row || (ab.row == 65_535 && em.row >= 65_535))
+                        && (em.col == ab.col || (ab.col == 255 && em.col >= 255))
+                };
+            ref_pinned_eq(a1, a2) && ref_pinned_eq(b1, b2)
+        }
+        _ => false,
+    }
+}
+
+/// Directional BIFF8 structural formula equivalence: exact match except that a bottom-pinned
+/// BIFF8 range endpoint (`row == 65535` / `col == 255`) in `actual_biff8` matches `>= 65535`
+/// / `>= 255` in `expected_mem` (where `structural.rs` shifted `65535 -> 65535+n` using OOXML
+/// `MAX_ROWS`, while Excel/BIFF8 pins `65535`).
+fn formulas_biff8_structural_equiv(expected_mem: &str, actual_biff8: &str) -> bool {
+    if expected_mem == actual_biff8 {
+        return true;
+    }
+    let ta = expected_mem.trim().trim_start_matches('=');
+    let tb = actual_biff8.trim().trim_start_matches('=');
+    match (crate::formula::parse(ta), crate::formula::parse(tb)) {
+        (Ok(na), Ok(nb)) => nodes_biff8_structural_equiv(
+            &normalize_node_for_biff8_equiv(&na),
+            &normalize_node_for_biff8_equiv(&nb),
+        ),
+        _ => false,
+    }
+}
+
+fn same_biff8_defined_names(
+    expected_mem: &[(String, Option<usize>, String)],
+    actual_biff8: &[(String, Option<usize>, String)],
+) -> bool {
+    if expected_mem == actual_biff8 {
+        return true;
+    }
+    expected_mem.len() == actual_biff8.len()
+        && expected_mem.iter().zip(actual_biff8).all(|(a, b)| {
+            a.0 == b.0 && a.1 == b.1 && formulas_biff8_structural_equiv(&a.2, &b.2)
+        })
+}
+
 fn formulas_biff8_equiv(a: &str, b: &str) -> bool {
     if a == b {
         return true;
@@ -603,42 +686,93 @@ fn same_axis_styles(
 ///    `structural.rs` shifting `r2=65535 -> 65535+n` matches Excel/BIFF8 pinning at `65535`.
 /// 2. Compares each rule's resolved `Dxf` style (rather than raw `dxf` indices or un-GC'd
 ///    orphaned entries left in `cf.dxfs` when `DeleteRows` wipes a `CfBlock`).
-fn same_biff8_cf_sheet(a: &crate::cf::CfSheet, b: &crate::cf::CfSheet) -> bool {
-    if a == b {
+fn cf_kind_biff8_structural_equiv(ka: &crate::cf::CfKind, kb: &crate::cf::CfKind) -> bool {
+    if ka == kb {
         return true;
     }
-    if a.unknown_ext != b.unknown_ext
-        || a.dxf_unsupported != b.dxf_unsupported
-        || a.blocks.len() != b.blocks.len()
-    {
+    let mut fa = Vec::new();
+    let mut fb = Vec::new();
+    ka.visit_formulas(|slot, s| fa.push((slot, s.to_owned())));
+    kb.visit_formulas(|slot, s| fb.push((slot, s.to_owned())));
+    if fa.len() != fb.len() || fa.is_empty() {
         return false;
+    }
+    for ((sa, ta), (sb, tb)) in fa.iter().zip(&fb) {
+        if sa != sb || !formulas_biff8_structural_equiv(ta, tb) {
+            return false;
+        }
+    }
+    let mut ka_stripped = ka.clone();
+    let mut kb_stripped = kb.clone();
+    ka_stripped.rewrite_formulas(|_| String::new());
+    kb_stripped.rewrite_formulas(|_| String::new());
+    ka_stripped == kb_stripped
+}
+
+fn cf_sheet_drift_detail(a: &crate::cf::CfSheet, b: &crate::cf::CfSheet) -> Option<String> {
+    if a == b {
+        return None;
+    }
+    if a.unknown_ext != b.unknown_ext {
+        return Some(format!("unknown_ext {}!={}", a.unknown_ext, b.unknown_ext));
+    }
+    if a.dxf_unsupported != b.dxf_unsupported {
+        return Some(format!(
+            "dxf_unsupported {}!={}",
+            a.dxf_unsupported, b.dxf_unsupported
+        ));
+    }
+    if a.blocks.len() != b.blocks.len() {
+        return Some(format!("blocks.len {}!={}", a.blocks.len(), b.blocks.len()));
     }
     const BIFF8_MAX_ROW: u32 = u16::MAX as u32;
     const BIFF8_MAX_COL: u32 = u8::MAX as u32;
-    for (ba, bb) in a.blocks.iter().zip(&b.blocks) {
-        if ba.pivot != bb.pivot
-            || ba.ranges.len() != bb.ranges.len()
-            || ba.rules.len() != bb.rules.len()
-        {
-            return false;
+    for (bi, (ba, bb)) in a.blocks.iter().zip(&b.blocks).enumerate() {
+        if ba.pivot != bb.pivot {
+            return Some(format!("block[{bi}].pivot {}!={}", ba.pivot, bb.pivot));
         }
-        for (&(ar1, ac1, ar2, ac2), &(br1, bc1, br2, bc2)) in ba.ranges.iter().zip(&bb.ranges) {
+        if ba.ranges.len() != bb.ranges.len() {
+            return Some(format!(
+                "block[{bi}].ranges.len {}!={}",
+                ba.ranges.len(),
+                bb.ranges.len()
+            ));
+        }
+        if ba.rules.len() != bb.rules.len() {
+            return Some(format!(
+                "block[{bi}].rules.len {}!={}",
+                ba.rules.len(),
+                bb.rules.len()
+            ));
+        }
+        for (ri, (&(ar1, ac1, ar2, ac2), &(br1, bc1, br2, bc2))) in
+            ba.ranges.iter().zip(&bb.ranges).enumerate()
+        {
             if ar1 != br1
                 || ac1 != bc1
                 || ar2.min(BIFF8_MAX_ROW) != br2.min(BIFF8_MAX_ROW)
                 || ac2.min(BIFF8_MAX_COL) != bc2.min(BIFF8_MAX_COL)
             {
-                return false;
+                return Some(format!(
+                    "block[{bi}].range[{ri}] {:?}!={:?}",
+                    (ar1, ac1, ar2, ac2),
+                    (br1, bc1, br2, bc2)
+                ));
             }
         }
-        for (ra, rb) in ba.rules.iter().zip(&bb.rules) {
+        for (ri, (ra, rb)) in ba.rules.iter().zip(&bb.rules).enumerate() {
             if ra.stop != rb.stop || ra.priority != rb.priority {
-                return false;
+                return Some(format!(
+                    "block[{bi}].rule[{ri}] stop/prio ({},{})!=({},{})",
+                    ra.stop, ra.priority, rb.stop, rb.priority
+                ));
             }
             let dxf_a = ra.kind.dxf_id().and_then(|idx| a.dxfs.get(idx));
             let dxf_b = rb.kind.dxf_id().and_then(|idx| b.dxfs.get(idx));
             if dxf_a != dxf_b {
-                return false;
+                return Some(format!(
+                    "block[{bi}].rule[{ri}] dxf {dxf_a:?}!={dxf_b:?}"
+                ));
             }
             let mut ka = ra.kind.clone();
             let mut kb = rb.kind.clone();
@@ -650,12 +784,16 @@ fn same_biff8_cf_sheet(a: &crate::cf::CfSheet, b: &crate::cf::CfSheet) -> bool {
                 let map = vec![0usize; ib + 1];
                 kb.remap_dxf(&map);
             }
-            if ka != kb {
-                return false;
+            if !cf_kind_biff8_structural_equiv(&ka, &kb) {
+                return Some(format!("block[{bi}].rule[{ri}] kind {ka:?}!={kb:?}"));
             }
         }
     }
-    true
+    None
+}
+
+fn same_biff8_cf_sheet(a: &crate::cf::CfSheet, b: &crate::cf::CfSheet) -> bool {
+    cf_sheet_drift_detail(a, b).is_none()
 }
 
 fn same_biff8_unchanged_metadata(
@@ -1113,93 +1251,10 @@ fn ensure_outside_pivot_rects(
     Ok(())
 }
 
-fn wps_jam_crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
-    for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    crc
-}
-
-/// Compute WPS's 32-bit `0x0FFB[0..4]` style-table checksum (raw IEEE JamCRC, init `0xFFFFFFFF`,
-/// no final XOR) over globals `FONT (0x0031)`, `FORMAT (0x041E)`, and `XF (0x00E0)`.
-///
-/// INTEGRATION HOOK: delegate to `crate::biff8_cfb::compute_wps_style_checksum`.
-fn wps_style_checksum(workbook_stream: &[u8]) -> Result<u32> {
-    let mut pos = 0usize;
-    let mut crc = 0xFFFF_FFFFu32;
-    let mut saw_bof = false;
-    while pos < workbook_stream.len() {
-        let (tag, range) = record(workbook_stream, &mut pos)?;
-        let body = &workbook_stream[range];
-        if !saw_bof {
-            ensure!(tag == 0x0809, "Workbook 流起始记录不是 BOF");
-            saw_bof = true;
-            continue;
-        }
-        match tag {
-            0x000A => return Ok(crc),
-            0x0031 => {
-                ensure!(body.len() >= 16, "FONT 记录截断");
-                let cch = usize::from(body[14]);
-                let wide = (body[15] & 1) != 0;
-                crc = wps_jam_crc32_update(crc, &body[..15]);
-                if wide {
-                    let end = 16usize
-                        .checked_add(cch.checked_mul(2).context("FONT 名称长度溢出")?)
-                        .filter(|&e| e <= body.len())
-                        .context("FONT 名称截断")?;
-                    crc = wps_jam_crc32_update(crc, &body[16..end]);
-                } else {
-                    let end = 16usize
-                        .checked_add(cch)
-                        .filter(|&e| e <= body.len())
-                        .context("FONT 名称截断")?;
-                    for &ch in &body[16..end] {
-                        crc = wps_jam_crc32_update(crc, &[ch, 0]);
-                    }
-                }
-            }
-            0x041E => {
-                ensure!(body.len() >= 5, "FORMAT 记录截断");
-                let cch = usize::from(word(body, 2)?);
-                let wide = (body[4] & 1) != 0;
-                if wide {
-                    let end = 5usize
-                        .checked_add(cch.checked_mul(2).context("FORMAT 字符串长度溢出")?)
-                        .filter(|&e| e <= body.len())
-                        .context("FORMAT 字符串截断")?;
-                    crc = wps_jam_crc32_update(crc, &body[5..end]);
-                } else {
-                    let end = 5usize
-                        .checked_add(cch)
-                        .filter(|&e| e <= body.len())
-                        .context("FORMAT 字符串截断")?;
-                    for &ch in &body[5..end] {
-                        crc = wps_jam_crc32_update(crc, &[ch, 0]);
-                    }
-                }
-            }
-            0x00E0 => {
-                ensure!(body.len() == 20, "XF 记录长度异常 ({})", body.len());
-                crc = wps_jam_crc32_update(crc, body);
-            }
-            _ => {}
-        }
-    }
-    bail!("Workbook 全局子流缺少 EOF")
-}
-
 /// Sync WPS `/ETExtData` stream's `0x0FFB` XF extended-attribute table (and `0x0FFB[0..4]`
 /// JamCRC style checksum) whenever new Globals `XF` records are appended
 /// (`new_xf_count > old_xf_count`). Preserves `/ETExtData` byte-for-byte whenever no new XFs
 /// were appended.
-///
-/// INTEGRATION HOOK: delegate to `crate::biff8_cfb::extend_wps_etextdata_xfs_with_checksum`
-/// with `Some(crate::biff8_cfb::compute_wps_style_checksum(new_workbook_stream)?)`.
 fn sync_wps_etextdata_xfs(
     staged: &Path,
     new_workbook_stream: &[u8],
@@ -1225,51 +1280,13 @@ fn sync_wps_etextdata_xfs(
     let mut orig = Vec::new();
     cf.open_stream(&et_path)?.read_to_end(&mut orig)?;
 
-    let mut pos = 0usize;
-    let (bof_id, bof_r) = record(&orig, &mut pos)?;
-    ensure!(bof_id == 0x0809 && bof_r.len() == 16, "ETExtData BOF 记录无效");
-    let bof_raw = &orig[0..pos];
-
-    let (ffb_id, ffb_r) = record(&orig, &mut pos)?;
-    ensure!(ffb_id == 0x0FFB && ffb_r.len() >= 6, "ETExtData 0x0FFB 记录无效");
-    let stored_xfs = usize::from(word(&orig, ffb_r.start + 4)?);
-    ensure!(
-        stored_xfs == old_xf_count,
-        "ETExtData XF 计数 ({stored_xfs}) 与原工作簿 XF 数 ({old_xf_count}) 不匹配"
-    );
-    let expected_len = 6usize
-        .checked_add(stored_xfs.checked_mul(8).context("ETExtData XF 长度溢出")?)
-        .context("ETExtData 长度溢出")?;
-    let mut payload = Vec::with_capacity(expected_len + (new_xf_count - old_xf_count) * 8);
-    payload.extend_from_slice(&orig[ffb_r]);
-    while payload.len() < expected_len && pos < orig.len() {
-        let (cid, cr) = record(&orig, &mut pos)?;
-        ensure!(cid == 0x003C, "ETExtData 0x0FFB 续接记录不是 CONTINUE");
-        payload.extend_from_slice(&orig[cr]);
-    }
-    ensure!(
-        payload.len() == expected_len,
-        "ETExtData 0x0FFB 负载长度 ({}) 与声明 XF 数不匹配",
-        payload.len()
-    );
-    let tail = &orig[pos..];
-
-    let new_crc = wps_style_checksum(new_workbook_stream)?;
-    payload[0..4].copy_from_slice(&new_crc.to_le_bytes());
-    let new_xf_u16 = u16::try_from(new_xf_count).context("ETExtData XF 数量超出 u16")?;
-    payload[4..6].copy_from_slice(&new_xf_u16.to_le_bytes());
-    payload.resize(6 + new_xf_count * 8, 0);
-
-    const MAX_REC: usize = 8224;
-    let mut rebuilt = Vec::with_capacity(bof_raw.len() + payload.len() + tail.len() + 32);
-    rebuilt.extend_from_slice(bof_raw);
-    for (idx, chunk) in payload.chunks(MAX_REC).enumerate() {
-        let tag: u16 = if idx == 0 { 0x0FFB } else { 0x003C };
-        rebuilt.extend_from_slice(&tag.to_le_bytes());
-        rebuilt.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
-        rebuilt.extend_from_slice(chunk);
-    }
-    rebuilt.extend_from_slice(tail);
+    let new_crc = crate::biff8_cfb::compute_wps_style_checksum(new_workbook_stream)?;
+    let rebuilt = crate::biff8_cfb::extend_wps_etextdata_xfs_with_checksum(
+        &orig,
+        old_xf_count,
+        new_xf_count,
+        Some(new_crc),
+    )?;
 
     {
         let mut stream = cf.open_stream(&et_path)?;
@@ -1884,7 +1901,10 @@ fn patch_restored_links(data: Vec<u8>, restored: RestoredLinks) -> Result<Vec<u8
 }
 
 fn verify_structural_roundtrip_metadata(wb: &Workbook, roundtrip: &Workbook) -> Result<()> {
-    ensure!(wb.names == roundtrip.names, "复开后定义名称不一致");
+    ensure!(
+        same_biff8_defined_names(&wb.names, &roundtrip.names),
+        "复开后定义名称不一致"
+    );
     ensure!(
         wb.sheets.len() == roundtrip.sheets.len(),
         "复开后工作表数量不一致"
@@ -1906,8 +1926,10 @@ fn verify_structural_roundtrip_metadata(wb: &Workbook, roundtrip: &Workbook) -> 
         if a.merges.as_slice() != b.merges.as_slice() {
             drifted.push("merges");
         }
-        if !same_biff8_cf_sheet(&a.cf, &b.cf) {
+        let mut cf_detail: Option<String> = None;
+        if let Some(detail) = cf_sheet_drift_detail(&a.cf, &b.cf) {
             drifted.push("cf");
+            cf_detail = Some(detail);
         }
         if a.filter != b.filter {
             drifted.push("filter");
@@ -1929,9 +1951,12 @@ fn verify_structural_roundtrip_metadata(wb: &Workbook, roundtrip: &Workbook) -> 
         }
         ensure!(
             drifted.is_empty(),
-            "复开后工作表 {} 结构元数据不一致（{}）",
+            "复开后工作表 {} 结构元数据不一致（{}）{}",
             a.name,
-            drifted.join(", ")
+            drifted.join(", "),
+            cf_detail
+                .map(|d| format!(" [cf: {d}]"))
+                .unwrap_or_default()
         );
     }
     Ok(())
@@ -2050,13 +2075,29 @@ fn verify_incremental_roundtrip(
                     pos.row + 1,
                     pos.col + 1
                 );
-            } else {
+            } else if verify_structural_meta
+                && c_wb.formula().is_some()
+                && c_rt.formula().is_some()
+            {
+                let (fa, fb) = (c_wb.formula().unwrap(), c_rt.formula().unwrap());
                 ensure!(
-                    views_same_input(&c_rt, &c_wb),
-                    "复开后工作表「{}」单元格 ({}, {}) 内容不一致",
+                    formulas_biff8_structural_equiv(fa, fb),
+                    "复开后工作表「{}」单元格 ({}, {}) 公式不一致 (expected=`{fa}`, actual=`{fb}`)",
                     s_wb.name,
                     pos.row + 1,
                     pos.col + 1
+                );
+            } else {
+                ensure!(
+                    views_same_input(&c_rt, &c_wb),
+                    "复开后工作表「{}」单元格 ({}, {}) 内容不一致 (expected={:?}/{:?}, actual={:?}/{:?})",
+                    s_wb.name,
+                    pos.row + 1,
+                    pos.col + 1,
+                    c_wb.formula(),
+                    c_wb.value(),
+                    c_rt.formula(),
+                    c_rt.value()
                 );
             }
         }
@@ -3377,6 +3418,34 @@ mod structural_metadata_parity_tests {
             dxf: 0,
         };
         assert!(!same_biff8_cf_sheet(&mem, &bad_op));
+
+        // Directional BIFF8 bottom-pinned range equivalence in formulas & CF Expr rules:
+        assert!(formulas_biff8_structural_equiv(
+            "=VLOOKUP(A4,货柜跟踪表!A$1:F$65537,6,0)",
+            "=VLOOKUP(A4,货柜跟踪表!A$1:F$65536,6,0)"
+        ));
+        assert!(!formulas_biff8_structural_equiv(
+            "=VLOOKUP(A4,货柜跟踪表!A$1:F$65535,6,0)",
+            "=VLOOKUP(A4,货柜跟踪表!A$1:F$65536,6,0)"
+        ));
+        assert!(!formulas_biff8_structural_equiv(
+            "=VLOOKUP(A4,货柜跟踪表!A$1:F$51,6,0)",
+            "=VLOOKUP(A4,货柜跟踪表!A$1:F$50,6,0)"
+        ));
+        let k_mem = CfKind::Expr {
+            formula: "AND(COUNTIF($A$1:$A$11,A1)+COUNTIF($A$20:$A$65537,A1)>1,NOT(ISBLANK(A1)))".into(),
+            dxf: 0,
+        };
+        let k_biff = CfKind::Expr {
+            formula: "AND(COUNTIF($A$1:$A$11,A1)+COUNTIF($A$20:$A$65536,A1)>1,NOT(ISBLANK(A1)))".into(),
+            dxf: 0,
+        };
+        assert!(cf_kind_biff8_structural_equiv(&k_mem, &k_biff));
+        let k_bad = CfKind::Expr {
+            formula: "AND(COUNTIF($A$1:$A$12,A1)+COUNTIF($A$20:$A$65536,A1)>1,NOT(ISBLANK(A1)))".into(),
+            dxf: 0,
+        };
+        assert!(!cf_kind_biff8_structural_equiv(&k_mem, &k_bad));
     }
 
     #[test]
@@ -3397,7 +3466,7 @@ mod structural_metadata_parity_tests {
             let (ffb_id, ffb_r) = record(&et, &mut p).unwrap();
             assert_eq!(ffb_id, 0x0FFB);
             let stored = u32::from_le_bytes(et[ffb_r.start..ffb_r.start + 4].try_into().unwrap());
-            let computed = wps_style_checksum(&wb).unwrap();
+            let computed = crate::biff8_cfb::compute_wps_style_checksum(&wb).unwrap();
             assert_eq!(computed, stored, "JamCRC mismatch on {rel}");
         }
     }
