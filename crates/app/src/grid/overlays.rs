@@ -247,7 +247,7 @@ impl SheetApp {
             let fill_col = grid_pal.accent.gamma_multiply(0.12);
             let stroke = Stroke::new(1.5_f32, grid_pal.accent);
             for &raw_rect in &self.doc.view.extra_sel {
-                let (er1, ec1, er2, ec2) = self.expand_single_merge_rect(raw_rect);
+                let (er1, ec1, er2, ec2) = self.expand_merge_closure_rect(self.expand_single_merge_rect(raw_rect));
                 let row_bands: [(bool, Option<(u32, u32)>); 2] = if fy > 0 && er1 < fy && er2 >= fy {
                     [(true, Some((er1, fy - 1))), (false, Some((fy, er2)))]
                 } else {

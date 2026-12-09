@@ -85,6 +85,8 @@ mod grid;
 mod cell_edit;
 mod cell_edit_ops;
 mod canvas_objects;
+mod shape_geometry;
+mod shape_ui;
 mod app_dialogs;
 mod collaboration;
 mod grid_render_cache;
@@ -1083,15 +1085,23 @@ pub(crate) struct ConsDlg {
     msg: String,
 }
 
-/// 文本框拖动/缩放：记下按下时的矩形与动作前的模型（松手时进撤销栈）
+/// 文本框/矢量形状拖动、缩放、旋转、变形控制点与拖拽绘制会话（松手时统一进撤销栈）
 #[derive(Clone)]
 pub(crate) struct TbDrag {
-    idx: usize,
-    /// 0 = 移动，1..8 = 八个手柄（顺序同 chart_handle_at）
-    mode: u8,
-    start: egui::Pos2,
-    rect: (f32, f32, f32, f32),
-    before: Vec<sheetcore::textbox::TextBox>,
+    pub(crate) idx: usize,
+    /// 0 = 移动，1..=8 = 八向缩放，10 = 旋转，11 = 黄点变形(0)，12 = 黄点变形(1)，13 = 线起点，14 = 线终点，20 = 拖拽绘制新形状
+    pub(crate) mode: u8,
+    pub(crate) start: egui::Pos2,
+    pub(crate) rect: (f32, f32, f32, f32),
+    pub(crate) before: Vec<sheetcore::textbox::TextBox>,
+    pub(crate) multi_rects: Vec<(usize, (f32, f32, f32, f32))>,
+    pub(crate) orig_rot_deg: f32,
+    pub(crate) orig_flip_h: bool,
+    pub(crate) orig_flip_v: bool,
+    pub(crate) ctrl_copy_idx: Option<usize>,
+    pub(crate) draw_kind: Option<sheetcore::textbox::ShapeKind>,
+    pub(crate) hud_text: String,
+    pub(crate) screen_space: bool,
 }
 
 #[derive(Clone)]
@@ -2582,6 +2592,7 @@ impl SheetApp {
                 clip_runs: Default::default(),
                 clip_pic: None,
                 pic_clip_obj: None,
+                tb_clip_objs: Vec::new(),
                 eager_cut_source: None,
                 clip_stamp: None,
                 clip_generation: 0,
@@ -2624,8 +2635,16 @@ impl SheetApp {
                 layout_drag_target: None,
                 split_drag: None,
                 tb_sel: None,
+                tb_multi_sel: Vec::new(),
                 tb_drag: None,
                 tb_insert: false,
+                tb_insert_kind: None,
+                tb_lock_draw_mode: false,
+                tb_inline_edit: None,
+                tb_recent_shapes: sheetcore::textbox::ShapeKind::DEFAULT_RECENT.to_vec(),
+                tb_align_guides: Vec::new(),
+                tb_ctx_menu: None,
+                tb_change_picker: None,
                 chart_sel: None,
                 chart_drag: None,
                 pic_sel: None,
@@ -2939,6 +2958,9 @@ impl SheetApp {
                     chart_reload_src: false,
                     chart_mgr: false,
                     tb_dlg: None,
+                    shape_studio_open: false,
+                    shape_studio_tab: 0,
+                    shape_studio_pending_undo: None,
                     pic_crop_dlg: None,
                     macro_win: None,
                     macro_run_dlg: None,
@@ -7305,6 +7327,11 @@ impl SheetApp {
             KeyTipsOutcome, KeyTipsState, PostKeyTipsIntent, PreModalAction,
         };
 
+        // 画布形状原地文字编辑态期间，所有按键直接交给内联 TextEdit（Esc/Ctrl+Enter 由其自身处理）
+        if self.interaction.tb_inline_edit.is_some() {
+            return;
+        }
+
         let mut dispatch_ctx = KeyDispatchContext {
             editing: self.editing.is_some(),
             editing_is_formula: self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('=')),
@@ -7321,7 +7348,8 @@ impl SheetApp {
             has_active_drag: self.interaction.cell_move.is_some()
                 || self.interaction.cell_move_armed.is_some()
                 || self.interaction.fill_drag.is_some()
-                || self.interaction.header_move.is_some(),
+                || self.interaction.header_move.is_some()
+                || self.interaction.tb_drag.is_some(),
             has_painter_or_merge_pending: self.clipboard.format_painter.is_some()
                 || self.editor.merge_pending.is_some()
                 || self.dialogs.format.fmt_merge_pending.is_some(),
@@ -7408,6 +7436,16 @@ impl SheetApp {
             }
             PreModalAction::BlockForContextMenu | PreModalAction::YieldToFocusedWidget => return,
             PreModalAction::CancelActiveDrag => {
+                if let Some(d) = self.interaction.tb_drag.take() {
+                    self.wb.preview_sheet_textboxes(self.sheet_idx, d.before);
+                    self.interaction.tb_align_guides.clear();
+                    self.clear_grid_press();
+                    if ctx.input(|i| i.pointer.any_down()) {
+                        self.interaction.drag_cancelled_until_release = true;
+                    }
+                    self.status = "已取消形状调整".into();
+                    return;
+                }
                 let msg = if self.interaction.cell_move.is_some() || self.interaction.cell_move_armed.is_some() {
                     "已取消移动单元格"
                 } else if self.interaction.fill_drag.is_some() {
@@ -7751,8 +7789,8 @@ impl SheetApp {
                 return;
             }
             GridShortcutIntent::DeleteSelectedTextbox => {
-                if let Some(i) = self.interaction.tb_sel {
-                    self.tb_delete(i);
+                if self.interaction.tb_sel.is_some() {
+                    self.tb_delete_selected();
                     return;
                 }
             }
@@ -7794,6 +7832,24 @@ impl SheetApp {
             );
         }
 
+        // Esc 优先退出形状绘制模式 / 关闭形状浮层 / 取消形状选中
+        if !self.chrome.dialog_modal && self.editing.is_none() && snap.key_pressed(Key::Escape) {
+            if self.interaction.tb_insert {
+                self.tb_cancel_draw_mode();
+                self.status = "已退出绘图模式".into();
+                return;
+            }
+            if self.interaction.tb_ctx_menu.is_some() || self.interaction.tb_change_picker.is_some() {
+                self.interaction.tb_ctx_menu = None;
+                self.interaction.tb_change_picker = None;
+                return;
+            }
+            if self.interaction.tb_sel.is_some() {
+                self.tb_select_single(None);
+                return;
+            }
+        }
+
         // 阶段 4：剪贴板、查找、整页/边缘跳转与填充快捷键
         let post = key_dispatch::classify_post_keytips(&snap);
         if post.toggle_show_formulas {
@@ -7810,25 +7866,37 @@ impl SheetApp {
         }
         match post.intent {
             PostKeyTipsIntent::Copy => {
+                if self.interaction.tb_sel.is_some() && self.tb_copy_selected(false) {
+                    return;
+                }
                 if let Some(pi) = self.interaction.pic_sel {
                     if let Some(pic) = self.wb.sheet(self.sheet_idx).pictures.get(pi).cloned() {
                         self.clipboard.pic_clip_obj = Some(pic);
+                        self.clipboard.tb_clip_objs.clear();
                         self.clear_internal_clip();
                         self.status = "已复制图片（Ctrl+V 可粘贴到当前单元格）".into();
                         return;
                     }
                 }
                 self.clipboard.pic_clip_obj = None;
+                self.clipboard.tb_clip_objs.clear();
                 self.clip_copy(false, ctx);
                 return;
             }
             PostKeyTipsIntent::Cut => {
+                if self.interaction.tb_sel.is_some() && self.tb_copy_selected(true) {
+                    return;
+                }
                 self.clipboard.pic_clip_obj = None;
+                self.clipboard.tb_clip_objs.clear();
                 self.clip_copy(true, ctx);
                 return;
             }
             PostKeyTipsIntent::Paste { values_only } => {
                 if !values_only && self.clipboard.clip.is_none() {
+                    if !self.clipboard.tb_clip_objs.is_empty() && self.tb_paste_clipboard() {
+                        return;
+                    }
                     if let Some(mut pic) = self.clipboard.pic_clip_obj.clone() {
                         if !self.prot_denied(sheetcore::protection::ProtOp::EditObjects, "粘贴图片")
                             && !self.block_unsynced_guest_edit("粘贴图片")
@@ -7938,17 +8006,19 @@ impl SheetApp {
                     self.jump_edge_from(from, dr, dc)
                 };
                 if extend {
-                    if self.rect_sel_blocked(self.sel, (r, c)) {
-                        self.block_selection();
-                    } else {
-                        self.sel_end = (r, c);
-                        if whole_rows {
-                            self.ensure_row_visible(r);
-                        } else if whole_cols {
-                            self.ensure_col_visible(c);
+                    if whole_rows || whole_cols {
+                        if self.rect_sel_blocked(self.sel, (r, c)) {
+                            self.block_selection();
                         } else {
-                            self.ensure_cell_visible(r, c);
+                            self.sel_end = (r, c);
+                            if whole_rows {
+                                self.ensure_row_visible(r);
+                            } else {
+                                self.ensure_col_visible(c);
+                            }
                         }
+                    } else if self.apply_selection_span(self.sel, (r, c), false) {
+                        self.ensure_cell_visible(r, c);
                     }
                 } else if self.sel_blocked_at(r, c) {
                     self.block_selection();
@@ -7969,6 +8039,10 @@ impl SheetApp {
                 return;
             }
             PostKeyTipsIntent::FillCmd { down } => {
+                if down && self.interaction.tb_sel.is_some() {
+                    self.tb_duplicate_selected();
+                    return;
+                }
                 self.fill_cmd(down);
                 return;
             }
@@ -7977,6 +8051,30 @@ impl SheetApp {
                 return;
             }
             PostKeyTipsIntent::None => {}
+        }
+
+        // 阶段 5：选中形状时的方向键微调与 F2/Enter 原地文字编辑（对标 WPS 键盘体验）
+        if let Some(sel_i) = self.interaction.tb_sel {
+            let (ctrl_mod, shift_mod) = ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
+            let motion_tb = key_dispatch::classify_grid_motion(&snap);
+            if motion_tb.start_edit || (motion_tb.commit && motion_tb.dr == 1 && motion_tb.dc == 0) {
+                ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, Key::F2);
+                });
+                self.tb_begin_inline_edit(sel_i);
+                return;
+            }
+            if !motion_tb.commit && (motion_tb.dr != 0 || motion_tb.dc != 0) {
+                let step = if ctrl_mod {
+                    1.0
+                } else if shift_mod {
+                    16.0
+                } else {
+                    4.0
+                };
+                self.tb_nudge_selected(motion_tb.dc as f32 * step, motion_tb.dr as f32 * step);
+                return;
+            }
         }
 
         // 阶段 5：网格方向键 / Enter / Tab / Delete / Backspace / F2 与直接键入
@@ -8001,7 +8099,6 @@ impl SheetApp {
             if motion.commit {
                 self.advance_active(motion.dr as i32, motion.dc as i32);
             } else {
-                self.interaction.nav_rect = None;
                 let extend = motion.extend;
                 let whole_rows = extend
                     && self.sel.1 == 0
@@ -8013,7 +8110,7 @@ impl SheetApp {
                     || (whole_cols && motion.dc == 0 && motion.dr != 0);
                 if !whole_axis_noop {
                     let origin_cell = if extend { self.sel_end } else { self.sel };
-                    let cur_merge = (!extend)
+                    let cur_merge = (!whole_rows && !whole_cols)
                         .then(|| self.merge_rect_at(origin_cell.0, origin_cell.1))
                         .flatten();
                     let mut nr = if motion.dr > 0 && !whole_cols {
@@ -8037,23 +8134,26 @@ impl SheetApp {
                     if !extend {
                         (nr, nc) = self.merge_anchor_at(nr, nc);
                     }
-                    let blocked = if extend {
-                        self.rect_sel_blocked(self.sel, (nr, nc))
-                    } else {
-                        self.sel_blocked_at(nr, nc)
-                    };
-                    if blocked {
-                        self.block_selection();
-                    } else if extend {
-                        self.sel_end = (nr, nc);
-                        if whole_rows {
-                            self.ensure_row_visible(nr);
-                        } else if whole_cols {
-                            self.ensure_col_visible(nc);
-                        } else {
+                    if extend {
+                        if whole_rows || whole_cols {
+                            self.interaction.nav_rect = None;
+                            if self.rect_sel_blocked(self.sel, (nr, nc)) {
+                                self.block_selection();
+                            } else {
+                                self.sel_end = (nr, nc);
+                                if whole_rows {
+                                    self.ensure_row_visible(nr);
+                                } else {
+                                    self.ensure_col_visible(nc);
+                                }
+                            }
+                        } else if self.apply_selection_span(self.sel, (nr, nc), false) {
                             self.ensure_cell_visible(nr, nc);
                         }
+                    } else if self.sel_blocked_at(nr, nc) {
+                        self.block_selection();
                     } else {
+                        self.interaction.nav_rect = None;
                         self.sel = (nr, nc);
                         self.sel_end = (nr, nc);
                         self.doc.view.extra_sel.clear();
@@ -8123,6 +8223,110 @@ impl SheetApp {
         structural_ops::expand_single_merge_rect(self, &self.wb, self.sheet_idx, rect)
     }
 
+    /// 计算矩形选区覆盖到的合并单元格最小闭包（整行/整列选区保持不外扩）。
+    pub(crate) fn expand_merge_closure_rect(&self, rect: grid::CellRect) -> grid::CellRect {
+        if (rect.0 == 0 && rect.2 == sheetcore::sync::MAX_ROWS - 1)
+            || (rect.1 == 0 && rect.3 == sheetcore::sync::MAX_COLS - 1)
+        {
+            return rect;
+        }
+        let sh = self.wb.sheet(self.sheet_idx);
+        if sh.merges.is_empty() {
+            return rect;
+        }
+        if self.caches.cf_inputs.merges.matches(sh) {
+            return self.caches.cf_inputs.merges.expand_rect_closure(rect);
+        }
+        let (mut r1, mut c1, mut r2, mut c2) = rect;
+        loop {
+            let mut changed = false;
+            for &(mr1, mc1, mr2, mc2) in &sh.merges {
+                if mr1 <= r2 && mr2 >= r1 && mc1 <= c2 && mc2 >= c1 {
+                    if mr1 < r1 {
+                        r1 = mr1;
+                        changed = true;
+                    }
+                    if mc1 < c1 {
+                        c1 = mc1;
+                        changed = true;
+                    }
+                    if mr2 > r2 {
+                        r2 = mr2;
+                        changed = true;
+                    }
+                    if mc2 > c2 {
+                        c2 = mc2;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        (r1, c1, r2, c2)
+    }
+
+    /// 将交互选区从 `anchor` 扩展到 `target` 并自动合入跨边界合并单元格的完整闭包。
+    /// - 若闭包仍仅为 `anchor` 所在的单个单元格/合并块，收敛回单格锚点避免点击微抖撕裂合并块；
+    /// - 反向跨越合并块导致锚点落入闭包内部时，通过 `nav_rect` 保持完整选区且活动格留在锚点。
+    pub(crate) fn apply_selection_span(
+        &mut self,
+        anchor: (u32, u32),
+        target: (u32, u32),
+        shift_swap: bool,
+    ) -> bool {
+        let raw = grid::normalize_cell_rect(anchor, target);
+        let closed = self.expand_merge_closure_rect(raw);
+        if self.rect_sel_blocked((closed.0, closed.1), (closed.2, closed.3)) {
+            self.block_selection();
+            return false;
+        }
+        let anchor_single = self.expand_single_merge_rect((anchor.0, anchor.1, anchor.0, anchor.1));
+        if closed == anchor_single {
+            self.interaction.nav_rect = None;
+            let anchor_cell = (anchor_single.0, anchor_single.1);
+            self.sel = anchor_cell;
+            self.sel_end = anchor_cell;
+            return true;
+        }
+        if shift_swap {
+            let target_anchor = self.merge_anchor_at(target.0, target.1);
+            if grid::normalize_cell_rect(anchor, target_anchor) == closed {
+                self.interaction.nav_rect = None;
+                self.sel = target_anchor;
+                self.sel_end = anchor;
+            } else {
+                self.sel = target_anchor;
+                self.sel_end = anchor;
+                self.interaction.nav_rect = Some(closed);
+            }
+        } else {
+            let anchor_cell = (anchor_single.0, anchor_single.1);
+            let end_r = if target.0 >= anchor_cell.0 {
+                closed.2
+            } else {
+                closed.0
+            };
+            let end_c = if target.1 >= anchor_cell.1 {
+                closed.3
+            } else {
+                closed.1
+            };
+            let far = (end_r, end_c);
+            if grid::normalize_cell_rect(anchor_cell, far) == closed {
+                self.interaction.nav_rect = None;
+                self.sel = anchor_cell;
+                self.sel_end = far;
+            } else {
+                self.sel = anchor_cell;
+                self.sel_end = far;
+                self.interaction.nav_rect = Some(closed);
+            }
+        }
+        true
+    }
+
     pub(crate) fn expanded_sel_rects(&self) -> Vec<grid::CellRect> {
         structural_ops::expanded_sel_rects(self, &self.wb, self.sheet_idx)
     }
@@ -8158,7 +8362,7 @@ impl SheetApp {
 
     fn sel_rects(&self) -> Vec<(u32, u32, u32, u32)> {
         let mut v: Vec<(u32, u32, u32, u32)> = self.doc.view.extra_sel.clone();
-        v.push(self.sel_rect());
+        v.push(self.expand_single_merge_rect(self.sel_rect()));
         v
     }
 
@@ -11995,7 +12199,12 @@ fn elide(s: &str, max_chars: usize) -> String {
                 .interaction
                 .chart_sel
                 .is_some_and(|ci| ci < self.wb.sheet(self.sheet_idx).charts.len());
-        let mut open_non_ai = Vec::with_capacity(6);
+        let shape_open = self.dialogs.collab_chart_app.shape_studio_open
+            && self
+                .interaction
+                .tb_sel
+                .is_some_and(|ti| ti < self.wb.sheet(self.sheet_idx).textboxes.len());
+        let mut open_non_ai = Vec::with_capacity(7);
         if self.app.tree_open {
             open_non_ai.push(NonAiSidebar::Files);
         }
@@ -12004,6 +12213,9 @@ fn elide(s: &str, max_chars: usize) -> String {
         }
         if chart_open {
             open_non_ai.push(NonAiSidebar::ChartStudio);
+        }
+        if shape_open {
+            open_non_ai.push(NonAiSidebar::ShapeStudio);
         }
         if pivot_open {
             open_non_ai.push(NonAiSidebar::PivotFields);
@@ -12033,6 +12245,9 @@ fn elide(s: &str, max_chars: usize) -> String {
                 }
                 if chosen != NonAiSidebar::ChartStudio {
                     self.chart_studio.sidebar_open = false;
+                }
+                if chosen != NonAiSidebar::ShapeStudio {
+                    self.dialogs.collab_chart_app.shape_studio_open = false;
                 }
                 if chosen != NonAiSidebar::PivotFields {
                     if self.pivot_ui.sidebar_open {
@@ -13104,6 +13319,10 @@ impl SheetApp {
             || self.dialogs.data.adv_filter_dlg.is_some()
             || self.dialogs.cell_sheet.spark_dlg.is_some()
             || self.dialogs.collab_chart_app.tb_dlg.is_some()
+            || self.dialogs.collab_chart_app.shape_studio_open
+            || self.interaction.tb_inline_edit.is_some()
+            || self.interaction.tb_ctx_menu.is_some()
+            || self.interaction.tb_change_picker.is_some()
             || self.dialogs.data.fc_dlg.is_some()
             || self.dialogs.data.st_dlg.is_some()
             || self.dialogs.data.ff_dlg.is_some()
@@ -13265,7 +13484,11 @@ impl SheetApp {
             | ((self.dialogs.collab_chart_app.delete_sheet_confirm.is_some() as u64) << 54)
             | ((self.dialogs.collab_chart_app.name_onboarding.is_some() as u64) << 55)
             | ((self.app.status_history_open as u64) << 56)
-            | ((self.dialogs.collab_chart_app.macro_result_dlg.is_some() as u64) << 57);
+            | ((self.dialogs.collab_chart_app.macro_result_dlg.is_some() as u64) << 57)
+            | ((self.dialogs.collab_chart_app.shape_studio_open as u64) << 58)
+            | ((self.interaction.tb_inline_edit.is_some() as u64) << 59)
+            | ((self.interaction.tb_ctx_menu.is_some() as u64) << 60)
+            | ((self.interaction.tb_change_picker.is_some() as u64) << 61);
         mix(bits2);
         mix(self.find.tab as u64);
         mix(self.app.backstage_page as u64);
@@ -13642,6 +13865,7 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
     fn draw_comments_panel(&mut self, ctx: &egui::Context) { SheetApp::draw_comments_panel(self, ctx); }
     fn draw_pivot_sidebar(&mut self, ctx: &egui::Context) { SheetApp::draw_pivot_sidebar(self, ctx); }
     fn draw_chart_studio_sidebar(&mut self, ctx: &egui::Context) { SheetApp::draw_chart_studio_sidebar(self, ctx); }
+    fn draw_shape_studio_sidebar(&mut self, ctx: &egui::Context) { SheetApp::draw_shape_studio_sidebar(self, ctx); }
 
     fn has_any_non_grid_overlay(&self) -> bool { SheetApp::has_any_non_grid_overlay(self) }
     fn center_chrome_key(&self) -> CenterChromeKey { SheetApp::center_chrome_key(self) }

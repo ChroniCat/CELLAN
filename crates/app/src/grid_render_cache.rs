@@ -237,6 +237,46 @@ impl MergeCache {
         false
     }
 
+    /// 计算矩形选区的合并单元格最小闭包（整行/整列选区按 Excel/WPS 语义保持不外扩）。
+    pub fn expand_rect_closure(&self, rect: MergeRect) -> MergeRect {
+        if self.sorted_by_top.is_empty()
+            || (rect.0 == 0 && rect.2 == sheetcore::sync::MAX_ROWS - 1)
+            || (rect.1 == 0 && rect.3 == sheetcore::sync::MAX_COLS - 1)
+        {
+            return rect;
+        }
+        let (mut r1, mut c1, mut r2, mut c2) = rect;
+        loop {
+            let mut changed = false;
+            let start = self.prefix_max_bottom.partition_point(|&end| end < r1);
+            let end = self.sorted_by_top.partition_point(|m| m.0 <= r2);
+            for &(mr1, mc1, mr2, mc2) in &self.sorted_by_top[start..end] {
+                if mr1 <= r2 && mr2 >= r1 && mc1 <= c2 && mc2 >= c1 {
+                    if mr1 < r1 {
+                        r1 = mr1;
+                        changed = true;
+                    }
+                    if mc1 < c1 {
+                        c1 = mc1;
+                        changed = true;
+                    }
+                    if mr2 > r2 {
+                        r2 = mr2;
+                        changed = true;
+                    }
+                    if mc2 > c2 {
+                        c2 = mc2;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        (r1, c1, r2, c2)
+    }
+
     /// 用行区间二分替代全表 `sheet.merges.iter().filter(...)` 线性扫描，提取当前视口可见合并块。
     pub fn collect_visible(
         &self,
