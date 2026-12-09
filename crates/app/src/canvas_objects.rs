@@ -351,9 +351,7 @@ impl SheetApp {
         self.sel = first_anchor;
         self.sel_end = first_anchor;
         self.doc.view.extra_sel.clear();
-        self.interaction.chart_sel = None;
-        self.interaction.tb_sel = None;
-        self.interaction.pic_sel = Some(last_idx);
+        self.set_canvas_focus(crate::app_state::CanvasFocus::Picture(last_idx));
         self.pic_commit(&label, before);
 
         let failed = paths.len().saturating_sub(inserted);
@@ -510,7 +508,7 @@ impl SheetApp {
 
         self.wb.cell_images.insert(id.clone(), asset.clone());
         self.wb.retired_cell_images.remove(&id);
-        self.interaction.pic_sel = None;
+        self.clear_canvas_focus();
         if self.dialogs.collab_chart_app.pic_crop_dlg == Some(i) {
             self.dialogs.collab_chart_app.pic_crop_dlg = None;
         }
@@ -584,7 +582,7 @@ impl SheetApp {
             sh.charts_dirty |= !depths.is_empty();
             depths
         };
-        self.interaction.pic_sel = None;
+        self.clear_canvas_focus();
         if self.dialogs.collab_chart_app.pic_crop_dlg == Some(i) {
             self.dialogs.collab_chart_app.pic_crop_dlg = None;
         }
@@ -637,7 +635,7 @@ impl SheetApp {
             let pic = sh.pictures.remove(i);
             sh.pictures.insert(target, pic);
         }
-        self.interaction.pic_sel = Some(target);
+        self.set_canvas_focus(crate::app_state::CanvasFocus::Picture(target));
         if self.dialogs.collab_chart_app.pic_crop_dlg == Some(i) {
             self.dialogs.collab_chart_app.pic_crop_dlg = Some(target);
         }
@@ -665,7 +663,7 @@ impl SheetApp {
             sh.pictures.push(dup);
             sh.pictures.len() - 1
         };
-        self.interaction.pic_sel = Some(new_idx);
+        self.set_canvas_focus(crate::app_state::CanvasFocus::Picture(new_idx));
         self.pic_commit("复制图片", before);
         self.status = "已复制图片副本（可撤销）".into();
     }
@@ -865,45 +863,19 @@ impl SheetApp {
     /// 返回当前全部有效选中的形状索引（有序去重）。
     pub(crate) fn tb_selected_indices(&self) -> Vec<usize> {
         let len = self.wb.sheet(self.sheet_idx).textboxes.len();
-        let mut out: Vec<usize> = self
-            .interaction
-            .tb_multi_sel
+        self.interaction
+            .selected_shapes()
             .iter()
             .copied()
             .filter(|&i| i < len)
-            .collect();
-        if let Some(i) = self.interaction.tb_sel
-            && i < len
-            && !out.contains(&i)
-        {
-            out.push(i);
-        }
-        out.sort_unstable();
-        out.dedup();
-        out
+            .collect()
     }
 
-    /// 单选/取消选中形状，并清理冲突的对象选区与浮层。
+    /// 单选/取消选中形状，并经由单一画布焦点入口清理冲突对象与浮层。
     pub(crate) fn tb_select_single(&mut self, idx: Option<usize>) {
-        if self.interaction.tb_inline_edit.is_some()
-            && self
-                .interaction
-                .tb_inline_edit
-                .as_ref()
-                .is_some_and(|(i, _, _)| Some(*i) != idx)
-        {
-            self.tb_commit_inline_edit();
-        }
-        self.interaction.tb_sel = idx;
-        self.interaction.tb_multi_sel.clear();
-        if let Some(i) = idx {
-            self.interaction.tb_multi_sel.push(i);
-            self.interaction.pic_sel = None;
-            self.interaction.chart_sel = None;
-            self.chart_studio.sidebar_open = false;
-        } else {
-            self.dialogs.collab_chart_app.shape_studio_open = false;
-            self.dialogs.collab_chart_app.shape_studio_pending_undo = None;
+        match idx {
+            Some(i) => self.set_canvas_focus(crate::app_state::CanvasFocus::shape_single(i)),
+            None => self.clear_canvas_focus(),
         }
         self.interaction.tb_ctx_menu = None;
         self.interaction.tb_change_picker = None;
@@ -918,18 +890,12 @@ impl SheetApp {
         if let Some(pos) = cur.iter().position(|&k| k == idx) {
             if cur.len() > 1 {
                 cur.remove(pos);
-                self.interaction.tb_multi_sel = cur;
-                self.interaction.tb_sel = self.interaction.tb_multi_sel.last().copied();
+                let next_primary = cur.last().copied();
+                self.focus_shape_multi(next_primary, cur);
             }
         } else {
             cur.push(idx);
-            cur.sort_unstable();
-            cur.dedup();
-            self.interaction.tb_multi_sel = cur;
-            self.interaction.tb_sel = Some(idx);
-            self.interaction.pic_sel = None;
-            self.interaction.chart_sel = None;
-            self.chart_studio.sidebar_open = false;
+            self.focus_shape_multi(Some(idx), cur);
         }
         self.interaction.tb_ctx_menu = None;
         self.interaction.tb_change_picker = None;
@@ -1121,17 +1087,32 @@ impl SheetApp {
         }
     }
 
+    /// 收口右侧「设置对象格式」连续滑块修改的待提交撤销快照。
+    pub(crate) fn flush_shape_studio_pending_undo(&mut self) {
+        if let Some((si, lbl, before)) = self
+            .dialogs
+            .collab_chart_app
+            .shape_studio_pending_undo
+            .take()
+            && si == self.sheet_idx
+        {
+            let after = self.wb.sheet(self.sheet_idx).textboxes.clone();
+            self.tb_commit_shapes_vec(&lbl, before, after, None);
+        }
+    }
+
     /// 切换右侧「设置对象格式」设计侧边栏。
     pub(crate) fn tb_toggle_shape_studio(&mut self) {
-        if self.interaction.tb_sel.is_none() {
-            self.dialogs.collab_chart_app.shape_studio_open = false;
+        use crate::app_state::{CloseReason, RightSidebarSlot};
+        if self.shape_at_sel().is_none() {
+            self.close_non_ai_sidebar(RightSidebarSlot::ShapeStudio, CloseReason::Preempted);
             self.status = "请先选中一个形状或文本框".into();
             return;
         }
-        self.dialogs.collab_chart_app.shape_studio_open =
-            !self.dialogs.collab_chart_app.shape_studio_open;
-        if self.dialogs.collab_chart_app.shape_studio_open {
-            self.enforce_sidebar_slots();
+        if self.is_non_ai_sidebar_open(RightSidebarSlot::ShapeStudio) {
+            self.close_non_ai_sidebar(RightSidebarSlot::ShapeStudio, CloseReason::UserDismiss);
+        } else {
+            self.open_non_ai_sidebar(RightSidebarSlot::ShapeStudio);
         }
     }
 
@@ -1157,12 +1138,12 @@ impl SheetApp {
         use crate::shape_ui::ShapeQuickAction;
         match act {
             ShapeQuickAction::EditText => {
-                if let Some(i) = self.interaction.tb_sel {
+                if let Some(i) = self.interaction.selected_shape() {
                     self.tb_begin_inline_edit(i);
                 }
             }
             ShapeQuickAction::OpenChangeShapePicker(pos) => {
-                if let Some(i) = self.interaction.tb_sel {
+                if let Some(i) = self.interaction.selected_shape() {
                     self.interaction.tb_change_picker = Some((i, pos));
                 }
             }
@@ -1302,7 +1283,7 @@ impl SheetApp {
                 self.tb_toggle_shape_studio();
             }
             ShapeQuickAction::ResizePx(w, h) => {
-                if let Some(i) = self.interaction.tb_sel {
+                if let Some(i) = self.interaction.selected_shape() {
                     if !self.object_edit_allowed("调整形状大小") {
                         return;
                     }
@@ -1387,7 +1368,7 @@ impl SheetApp {
                 }
             }
         }
-        let primary_orig = self.interaction.tb_sel;
+        let primary_orig = self.interaction.selected_shape();
         let mut new_multi = Vec::new();
         let mut new_primary = None;
         let mut after = Vec::with_capacity(len);
@@ -1401,8 +1382,8 @@ impl SheetApp {
             after.push(tb);
         }
         if self.tb_commit_shapes_vec(label, before, after, Some(format!("已{label}"))) {
-            self.interaction.tb_multi_sel = new_multi;
-            self.interaction.tb_sel = new_primary.or_else(|| self.interaction.tb_multi_sel.last().copied());
+            let next_primary = new_primary.or_else(|| new_multi.last().copied());
+            self.focus_shape_multi(next_primary, new_multi);
         }
     }
 
@@ -1623,8 +1604,8 @@ impl SheetApp {
             }
         }
         if self.tb_commit_shapes_vec("复制形状", before, after, Some("已复制选中形状".into())) {
-            self.interaction.tb_sel = new_indices.last().copied();
-            self.interaction.tb_multi_sel = new_indices;
+            let primary = new_indices.last().copied();
+            self.focus_shape_multi(primary, new_indices);
         }
     }
 
@@ -1679,8 +1660,8 @@ impl SheetApp {
             pasted_indices.push(after.len() - 1);
         }
         if self.tb_commit_shapes_vec("粘贴形状", before, after, Some("已粘贴形状（可撤销）".into())) {
-            self.interaction.tb_sel = pasted_indices.last().copied();
-            self.interaction.tb_multi_sel = pasted_indices;
+            let primary = pasted_indices.last().copied();
+            self.focus_shape_multi(primary, pasted_indices);
         }
         true
     }
@@ -1707,7 +1688,7 @@ impl SheetApp {
             hud_text: String::new(),
             screen_space: false,
         };
-        if let Some(i) = self.interaction.tb_sel {
+        if let Some(i) = self.interaction.selected_shape() {
             if let Some((_, (x, y, w, h))) = rects.iter().find(|(k, _)| *k == i) {
                 let r = Rect::from_min_size(egui::pos2(*x, *y), Vec2::new(*w, *h));
                 if let Some(mode) = chart_handle_at(r, pos) {
@@ -1887,15 +1868,16 @@ impl SheetApp {
 
     /// 右侧停靠「设置对象格式」实时面板（对标 WPS 右侧对象属性面板，滑块拖动自动合并为单条撤销）。
     pub(crate) fn draw_shape_studio_sidebar(&mut self, ctx: &egui::Context) {
-        if !self.dialogs.collab_chart_app.shape_studio_open {
+        use crate::app_state::{CloseReason, RightSidebarSlot};
+        if !self.is_non_ai_sidebar_open(RightSidebarSlot::ShapeStudio) {
             return;
         }
-        let Some(idx) = self.interaction.tb_sel else {
-            self.dialogs.collab_chart_app.shape_studio_open = false;
+        let Some(idx) = self.interaction.selected_shape() else {
+            self.close_non_ai_sidebar(RightSidebarSlot::ShapeStudio, CloseReason::Preempted);
             return;
         };
         let Some(mut tb_draft) = self.wb.sheet(self.sheet_idx).textboxes.get(idx).cloned() else {
-            self.dialogs.collab_chart_app.shape_studio_open = false;
+            self.close_non_ai_sidebar(RightSidebarSlot::ShapeStudio, CloseReason::Preempted);
             return;
         };
         let size_px = {
@@ -1912,13 +1894,7 @@ impl SheetApp {
             multi_count,
         );
         if out.close_requested {
-            if let Some((si, lbl, before)) = self.dialogs.collab_chart_app.shape_studio_pending_undo.take()
-                && si == self.sheet_idx
-            {
-                let after = self.wb.sheet(self.sheet_idx).textboxes.clone();
-                self.tb_commit_shapes_vec(&lbl, before, after, None);
-            }
-            self.dialogs.collab_chart_app.shape_studio_open = false;
+            self.close_non_ai_sidebar(RightSidebarSlot::ShapeStudio, CloseReason::UserDismiss);
             return;
         }
         if out.changed {
@@ -1999,20 +1975,11 @@ impl SheetApp {
                 self.wb.preview_sheet_textboxes(self.sheet_idx, next);
             }
         }
-        if out.commit_now
-            && let Some((si, lbl, before)) = self.dialogs.collab_chart_app.shape_studio_pending_undo.take()
-            && si == self.sheet_idx
-        {
-            let after = self.wb.sheet(self.sheet_idx).textboxes.clone();
-            self.tb_commit_shapes_vec(&lbl, before, after, None);
+        if out.commit_now {
+            self.flush_shape_studio_pending_undo();
         }
         if let Some(act) = out.action {
-            if let Some((si, lbl, before)) = self.dialogs.collab_chart_app.shape_studio_pending_undo.take()
-                && si == self.sheet_idx
-            {
-                let after = self.wb.sheet(self.sheet_idx).textboxes.clone();
-                self.tb_commit_shapes_vec(&lbl, before, after, None);
-            }
+            self.flush_shape_studio_pending_undo();
             self.tb_apply_quick_action(act);
         }
     }
@@ -2187,8 +2154,7 @@ impl SheetApp {
             self.tb_commit(idx, d);
             self.dialogs.collab_chart_app.tb_dlg = None;
             self.tb_select_single(Some(idx));
-            self.dialogs.collab_chart_app.shape_studio_open = true;
-            self.enforce_sidebar_slots();
+            self.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::ShapeStudio);
             return;
         }
         if ok {
@@ -2290,7 +2256,7 @@ mod drag_drop_image_tests {
 
         assert!(!app.status.contains("无法作为工作簿打开"), "{}", app.status);
         assert_eq!(app.sel, (3, 2), "drop should focus target cell C4");
-        assert_eq!(app.interaction.pic_sel, Some(0));
+        assert_eq!(app.interaction.selected_picture(), Some(0));
         let sh = app.wb.sheet(0);
         assert_eq!(sh.pictures.len(), 1);
         let pic = &sh.pictures[0];
@@ -2953,10 +2919,10 @@ mod drag_drop_image_tests {
 
         // 右侧「设置对象格式」侧边栏与上下文页签状态
         app.ribbon_action("DrawFormatPanel", &ctx);
-        assert!(app.dialogs.collab_chart_app.shape_studio_open);
+        assert!(app.is_non_ai_sidebar_open(crate::app_state::RightSidebarSlot::ShapeStudio));
         assert_eq!(
-            app.app.active_non_ai_sidebar,
-            Some(crate::app_state::NonAiSidebar::ShapeStudio)
+            app.active_non_ai_sidebar(),
+            Some(crate::app_state::RightSidebarSlot::ShapeStudio)
         );
         let _ = run_app_frame(&mut app, &ctx, egui::RawInput::default());
         let st = app.ctl_state("DrawFormatPanel");

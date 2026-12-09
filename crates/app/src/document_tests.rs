@@ -5420,9 +5420,12 @@ fn tab_switch_resets_object_selection_and_repeat_actions() {
     app.workspace.has_open_workbook = true;
     put(&mut app.wb, 10.0);
     app.doc_gen = 5;
-    app.interaction.chart_sel = Some(0);
-    app.interaction.pic_sel = Some(0);
-    app.interaction.tb_sel = Some(0);
+    app.set_canvas_focus(app_state::CanvasFocus::Chart(0));
+    assert_eq!(app.interaction.selected_chart(), Some(0));
+    app.set_canvas_focus(app_state::CanvasFocus::Picture(0));
+    assert_eq!(app.interaction.selected_picture(), Some(0));
+    app.set_canvas_focus(app_state::CanvasFocus::shape_single(0));
+    assert_eq!(app.interaction.selected_shape(), Some(0));
     app.clipboard.border_brush = Some(BorderBrush::Outline);
     app.interaction.scroll_target = Some(Vec2::new(100.0, 200.0));
     app.editor.last_fill = Some(LastFillState {
@@ -5445,9 +5448,10 @@ fn tab_switch_resets_object_selection_and_repeat_actions() {
     put(&mut app.wb, 20.0);
     // 即使新标签手工同步到相同 doc_gen，也不能误重放标签 A 的 F4 动作
     app.doc_gen = 5;
-    assert_eq!(app.interaction.chart_sel, None);
-    assert_eq!(app.interaction.pic_sel, None);
-    assert_eq!(app.interaction.tb_sel, None);
+    assert_eq!(app.canvas_focus(), &app_state::CanvasFocus::Grid);
+    assert_eq!(app.interaction.selected_chart(), None);
+    assert_eq!(app.interaction.selected_picture(), None);
+    assert_eq!(app.interaction.selected_shape(), None);
     assert!(app.clipboard.border_brush.is_none());
     assert!(app.interaction.scroll_target.is_none());
     assert!(app.editor.last_fill.is_none());
@@ -6753,7 +6757,7 @@ fn multitab_p2_parked_coord_epoch_and_snapshot_shield_active_pivot_sidebar_cache
     win.wb = sheetcore::xlsx::load(&doc_b).unwrap();
     assert_eq!(win.workspace.active_tab, 1);
 
-    win.pivot_ui.sidebar_open = true;
+    win.open_non_ai_sidebar(app_state::RightSidebarSlot::PivotFields);
     win.pivot_ui.active_pivot_id = Some(42);
     win.pivot_ui.field_search = "销售额".into();
     win.caches.cf_stats_gen = 7;
@@ -6801,7 +6805,10 @@ fn multitab_p2_parked_coord_epoch_and_snapshot_shield_active_pivot_sidebar_cache
     assert_eq!(parked(&win, 0).core.sheet_idx, 1);
 
     // 校验活动 Tab 1 的透视表侧边栏、渲染缓存、DV/导航弹层与列宽拖拽毫发无损
-    assert!(win.pivot_ui.sidebar_open, "后台轮询不得关闭活动标签透视表侧边栏");
+    assert!(
+        win.is_non_ai_sidebar_open(app_state::RightSidebarSlot::PivotFields),
+        "后台轮询不得关闭活动标签透视表侧边栏"
+    );
     assert_eq!(
         win.pivot_ui.active_pivot_id,
         Some(42),
@@ -6831,4 +6838,95 @@ fn multitab_p2_parked_coord_epoch_and_snapshot_shield_active_pivot_sidebar_cache
 
     guest_a.leave_session();
     win.force_close_tab(0);
+}
+
+#[test]
+fn closing_tab_with_studio_pending_undo_does_not_contaminate_new_blank_workbook() {
+    use crate::app_state::{CanvasFocus, RightSidebarSlot};
+
+    let _env = crate::test_env::TestEnv::new("close-tab-studio-pending-undo");
+
+    // 1) 文档 A 处于 ChartStudio 滑块拖动中（持有 chart_studio.pending_undo），
+    //    关闭唯一标签替换为空白工作簿 B 时不得把旧图表快照误提交进 B 的撤销栈或置脏 B。
+    let mut app_chart = app();
+    app_chart.workspace.has_open_workbook = true;
+    app_chart.workspace.show_start = false;
+    let mut ch = sheetcore::charts::Chart::default();
+    ch.title = "旧文档利润趋势".into();
+    app_chart.wb.sheet_mut(0).charts.push(ch);
+    let before_charts = app_chart.wb.sheet(0).charts.clone();
+    app_chart.set_canvas_focus(CanvasFocus::Chart(0));
+    app_chart.open_non_ai_sidebar(RightSidebarSlot::ChartStudio);
+    app_chart.chart_studio.pending_undo =
+        Some((0, "调整图表样式".into(), before_charts, Vec::new()));
+
+    app_chart.force_close_tab(0);
+    assert!(
+        !app_chart.wb.dirty,
+        "关闭含 ChartStudio pending_undo 的唯一标签后，新空白工作簿绝不能被置脏"
+    );
+    assert_eq!(
+        app_chart.undo.depth(),
+        (0, 0),
+        "关闭含 ChartStudio pending_undo 的唯一标签后，新空白工作簿撤销栈必须为空"
+    );
+    assert_eq!(app_chart.active_non_ai_sidebar(), None);
+    assert_eq!(app_chart.canvas_focus(), &CanvasFocus::Grid);
+    assert!(app_chart.chart_studio.pending_undo.is_none());
+    assert!(app_chart.wb.sheet(0).charts.is_empty());
+    assert!(
+        !app_chart.apply_undo(false),
+        "在新空白工作簿按 Ctrl+Z 不得恢复已关闭旧文档的图表"
+    );
+    assert!(app_chart.wb.sheet(0).charts.is_empty());
+
+    // 2) 文档 A 处于 ShapeStudio 滑块拖动中（持有 shape_studio_pending_undo），
+    //    执行 close_tab 与 new_from_template 均不得污染新工作簿的撤销栈与对象列表。
+    let mut app_shape = app();
+    app_shape.workspace.has_open_workbook = true;
+    app_shape.workspace.show_start = false;
+    app_shape.tb_create_kind(40.0, 40.0, 120.0, 48.0, sheetcore::textbox::ShapeKind::Rect);
+    let before_shapes = app_shape.wb.sheet(0).textboxes.clone();
+    app_shape.set_canvas_focus(CanvasFocus::shape_single(0));
+    app_shape.open_non_ai_sidebar(RightSidebarSlot::ShapeStudio);
+    app_shape.dialogs.collab_chart_app.shape_studio_pending_undo =
+        Some((0, "调整形状圆角".into(), before_shapes));
+
+    app_shape.force_close_tab(0);
+    assert!(
+        !app_shape.wb.dirty,
+        "关闭含 ShapeStudio pending_undo 的唯一标签后，新空白工作簿绝不能被置脏"
+    );
+    assert_eq!(
+        app_shape.undo.depth(),
+        (0, 0),
+        "关闭含 ShapeStudio pending_undo 的唯一标签后，新空白工作簿撤销栈必须为空"
+    );
+    assert_eq!(app_shape.active_non_ai_sidebar(), None);
+    assert_eq!(app_shape.canvas_focus(), &CanvasFocus::Grid);
+    assert!(app_shape.dialogs.collab_chart_app.shape_studio_pending_undo.is_none());
+    assert!(app_shape.wb.sheet(0).textboxes.is_empty());
+    assert!(
+        !app_shape.apply_undo(false),
+        "在新空白工作簿按 Ctrl+Z 不得恢复已关闭旧文档的形状"
+    );
+    assert!(app_shape.wb.sheet(0).textboxes.is_empty());
+
+    // 3) 通过 new_from_template(0) 替换工作簿也同样必须零污染
+    app_shape.workspace.has_open_workbook = true;
+    app_shape.workspace.show_start = false;
+    app_shape.tb_create_kind(20.0, 20.0, 90.0, 36.0, sheetcore::textbox::ShapeKind::Ellipse);
+    let before_shapes2 = app_shape.wb.sheet(0).textboxes.clone();
+    app_shape.set_canvas_focus(CanvasFocus::shape_single(0));
+    app_shape.open_non_ai_sidebar(RightSidebarSlot::ShapeStudio);
+    app_shape.dialogs.collab_chart_app.shape_studio_pending_undo =
+        Some((0, "调整形状边框".into(), before_shapes2));
+
+    app_shape.create_from_template(0);
+    assert!(!app_shape.wb.dirty);
+    assert_eq!(app_shape.undo.depth(), (0, 0));
+    assert_eq!(app_shape.active_non_ai_sidebar(), None);
+    assert_eq!(app_shape.canvas_focus(), &CanvasFocus::Grid);
+    assert!(app_shape.dialogs.collab_chart_app.shape_studio_pending_undo.is_none());
+    assert!(app_shape.wb.sheet(0).textboxes.is_empty());
 }

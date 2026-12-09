@@ -3305,7 +3305,7 @@ fn comments_phase2_sidebar_filter_reply_batch_ops_and_render() {
     // 通过 Ribbon 按钮打开批注管理侧边栏并渲染验证
     assert!(!app.ctl_state("CommentsPanel").checked);
     app.ribbon_action("CommentsPanel", &ctx);
-    assert!(app.comments_panel.open);
+    assert!(app.is_non_ai_sidebar_open(crate::app_state::RightSidebarSlot::Comments));
     assert!(app.ctl_state("CommentsPanel").checked);
 
     let out = ctx.run(
@@ -3689,7 +3689,7 @@ fn comments_editor_window_width_stable_and_sidebar_close_no_tofu() {
 
     // 3) 关闭批注窗口并打开右侧批注管理侧边栏：不得渲染缺字方框字符 ✕，且矢量关闭按钮可点击关闭
     app.dialogs.note.note_edit = None;
-    app.comments_panel.open = true;
+    app.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::Comments);
     let _ = run_frame(&mut app, &ctx, &mut frame, vec![]);
     let out = run_frame(&mut app, &ctx, &mut frame, vec![]);
     let mut items = Vec::new();
@@ -3754,7 +3754,10 @@ fn comments_editor_window_width_stable_and_sidebar_close_no_tofu() {
             },
         ],
     );
-    assert!(!app.comments_panel.open, "点击批注侧边栏矢量关闭按钮应关闭面板");
+    assert!(
+        !app.is_non_ai_sidebar_open(crate::app_state::RightSidebarSlot::Comments),
+        "点击批注侧边栏矢量关闭按钮应关闭面板"
+    );
 }
 
 #[test]
@@ -4053,7 +4056,7 @@ fn long_comment_callout_card_scrolls_isolates_wheel_and_sidebar_collapses() {
     );
 
     // 验证侧边栏中 60 行超长批注默认折叠，展开后切换为收起提示
-    app.comments_panel.open = true;
+    app.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::Comments);
     let _ = run_frame(&mut app, &ctx, &mut frame, vec![]);
     let out_sb1 = run_frame(&mut app, &ctx, &mut frame, vec![]);
     let mut sb1_items = Vec::new();

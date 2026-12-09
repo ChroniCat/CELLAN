@@ -173,7 +173,6 @@ pub(crate) fn collapsed_comment_preview(text: &str) -> String {
 
 /// 批注侧边栏与常用语模板状态
 pub(crate) struct CommentsPanelState {
-    pub(crate) open: bool,
     pub(crate) scope_all_sheets: bool,
     pub(crate) query: String,
     pub(crate) status_filter: CommentStatusFilter,
@@ -193,7 +192,6 @@ pub(crate) struct CommentsPanelState {
 impl Default for CommentsPanelState {
     fn default() -> Self {
         Self {
-            open: false,
             scope_all_sheets: false,
             query: String::new(),
             status_filter: CommentStatusFilter::All,
@@ -386,14 +384,13 @@ impl SheetApp {
     }
 
     pub(crate) fn toggle_comments_panel(&mut self) {
-        self.comments_panel.open = !self.comments_panel.open;
-        self.comments_panel.confirm_batch_delete = false;
-        self.comments_panel.confirm_delete_one = None;
-        if self.comments_panel.open {
-            self.comments_panel.ensure_phrases_loaded();
-            self.status = "已打开批注管理面板".into();
-        } else {
+        use crate::app_state::{CloseReason, RightSidebarSlot};
+        if self.is_non_ai_sidebar_open(RightSidebarSlot::Comments) {
+            self.close_non_ai_sidebar(RightSidebarSlot::Comments, CloseReason::UserDismiss);
             self.status = "已关闭批注管理面板".into();
+        } else {
+            self.open_non_ai_sidebar(RightSidebarSlot::Comments);
+            self.status = "已打开批注管理面板".into();
         }
     }
 
@@ -1628,7 +1625,8 @@ impl SheetApp {
 
     /// 右侧「批注管理」悬浮卡片侧边栏（搜索、按状态/作者筛选、点击跳转、行内快速回复、批量解决/删除、导出汇总表）
     pub(crate) fn draw_comments_panel(&mut self, ctx: &egui::Context) {
-        if !self.comments_panel.open {
+        use crate::app_state::{CloseReason, RightSidebarSlot};
+        if !self.is_non_ai_sidebar_open(RightSidebarSlot::Comments) {
             return;
         }
         self.comments_panel.ensure_phrases_loaded();
@@ -2755,9 +2753,7 @@ impl SheetApp {
         for act in actions {
             match act {
                 PanelAction::Close => {
-                    self.comments_panel.open = false;
-                    self.comments_panel.confirm_batch_delete = false;
-                    self.comments_panel.confirm_delete_one = None;
+                    self.close_non_ai_sidebar(RightSidebarSlot::Comments, CloseReason::UserDismiss);
                 }
                 PanelAction::Jump(si, r, c) => {
                     if si != self.sheet_idx {

@@ -63,7 +63,6 @@ pub(crate) struct ChartCreateWizard {
 
 pub(crate) struct ChartStudioState {
     pub wizard: Option<ChartCreateWizard>,
-    pub sidebar_open: bool,
     pub active_tab: ChartStudioTab,
     pub axis_tab: ChartAxisTab,
     pub selected_series: usize,
@@ -97,7 +96,6 @@ impl Default for ChartStudioState {
     fn default() -> Self {
         Self {
             wizard: None,
-            sidebar_open: false,
             active_tab: ChartStudioTab::Style,
             axis_tab: ChartAxisTab::YPrimary,
             selected_series: 0,
@@ -992,18 +990,17 @@ impl SheetApp {
         w.preview_chart = ch;
     }
 
-    /// 打开右侧 Chart Studio 设计器（自动关闭透视表侧边栏避免抢占空间）
+    /// 打开右侧 Chart Studio 设计器（经由单一非 AI 侧边栏槽位以 Preempted 顶掉原占槽面板）
     pub(crate) fn open_chart_studio_for_selected(&mut self) {
         if self.chart_at_sel().is_none() {
             if !self.wb.sheet(self.sheet_idx).charts.is_empty() {
-                self.interaction.chart_sel = Some(0);
+                self.set_canvas_focus(crate::app_state::CanvasFocus::Chart(0));
             } else {
                 self.status = pick("当前工作表没有可设计的图表", "No charts to edit on this worksheet").into();
                 return;
             }
         }
-        self.pivot_ui.sidebar_open = false;
-        self.chart_studio.sidebar_open = true;
+        self.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::ChartStudio);
     }
 
     pub(super) fn object_edit_allowed(&mut self, action: &str) -> bool {
@@ -1093,11 +1090,8 @@ impl SheetApp {
                 deleted_after,
             },
         );
-        self.interaction.chart_sel = Some(new_idx);
-        self.interaction.pic_sel = None;
-        self.interaction.tb_sel = None;
-        self.pivot_ui.sidebar_open = false;
-        self.chart_studio.sidebar_open = true;
+        self.set_canvas_focus(crate::app_state::CanvasFocus::Chart(new_idx));
+        self.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::ChartStudio);
         self.chart_studio.selected_series = 0;
         self.chrome.ribbon_tab = 101;
         if self.net.is_some() {
@@ -1192,7 +1186,7 @@ impl SheetApp {
         label: &str,
         f: impl FnOnce(&mut Chart) -> bool,
     ) -> bool {
-        let Some(ci) = self.interaction.chart_sel else {
+        let Some(ci) = self.interaction.selected_chart() else {
             return false;
         };
         self.mutate_chart_at(ci, label, f)
@@ -1263,7 +1257,7 @@ impl SheetApp {
             sheet: si, charts_before: before, charts_after: sh.charts.clone(),
             deleted_before: sh.deleted_charts.clone(), deleted_after: sh.deleted_charts.clone(),
         };
-        self.interaction.chart_sel = Some(target);
+        self.set_canvas_focus(crate::app_state::CanvasFocus::Chart(target));
         self.commit_chart_tx("调整图表层级", (si, self.sel.0, self.sel.1), edit);
     }
 
@@ -1300,13 +1294,12 @@ impl SheetApp {
                 deleted_after,
             },
         );
-        if self.interaction.chart_sel == Some(idx) {
-            self.interaction.chart_sel = None;
-            self.chart_studio.sidebar_open = false;
-        } else if let Some(sel) = self.interaction.chart_sel
+        if self.interaction.selected_chart() == Some(idx) {
+            self.clear_canvas_focus();
+        } else if let Some(sel) = self.interaction.selected_chart()
             && sel > idx
         {
-            self.interaction.chart_sel = Some(sel - 1);
+            self.set_canvas_focus(crate::app_state::CanvasFocus::Chart(sel - 1));
         }
         let name = if removed.title.is_empty() {
             chart_kind_label(removed.kind)
@@ -1329,7 +1322,7 @@ impl SheetApp {
     }
 
     pub(crate) fn delete_selected_chart(&mut self) {
-        if let Some(ci) = self.interaction.chart_sel {
+        if let Some(ci) = self.interaction.selected_chart() {
             self.delete_chart_at(ci);
         }
     }
@@ -1364,7 +1357,7 @@ impl SheetApp {
 
     /// 一键行列互换（Switch Row / Column）
     pub(crate) fn switch_selected_chart_row_col(&mut self) {
-        let Some(ci) = self.interaction.chart_sel else {
+        let Some(ci) = self.interaction.selected_chart() else {
             return;
         };
         if let Some(reason) = self.chart_content_readonly_reason(ci) {
@@ -1589,15 +1582,20 @@ impl SheetApp {
                 self.set_status_warn(reason);
                 return;
             }
-            if let Some(ch) = self.wb.sheet(self.sheet_idx).charts.get(ci) {
-                self.interaction.chart_sel = Some(ci);
-                self.chart_studio.inline_title_modal =
-                    Some((ci, ch.title.clone(), ch.subtitle.clone()));
+            if let Some((title, subtitle)) = self
+                .wb
+                .sheet(self.sheet_idx)
+                .charts
+                .get(ci)
+                .map(|ch| (ch.title.clone(), ch.subtitle.clone()))
+            {
+                self.set_canvas_focus(crate::app_state::CanvasFocus::Chart(ci));
+                self.chart_studio.inline_title_modal = Some((ci, title, subtitle));
             }
             return;
         }
         if let Some(act) = out.quick_action {
-            self.interaction.chart_sel = Some(ci);
+            self.set_canvas_focus(crate::app_state::CanvasFocus::Chart(ci));
             match act {
                 chart_view::ChartQuickAction::CycleTheme => self.cycle_selected_chart_theme(),
                 chart_view::ChartQuickAction::SwitchRowCol => self.switch_selected_chart_row_col(),
@@ -2106,19 +2104,18 @@ impl SheetApp {
     // 2. 右侧可停靠「Chart Studio 设计器」—— 实时所见即所得，全操作可撤销
     // =========================================================================
     pub(crate) fn draw_chart_studio_sidebar(&mut self, ctx: &egui::Context) {
-        if !self.chart_studio.sidebar_open {
+        use crate::app_state::{CloseReason, RightSidebarSlot};
+        if !self.is_non_ai_sidebar_open(RightSidebarSlot::ChartStudio) {
             self.flush_chart_pending_undo();
             return;
         }
-        let Some(ci) = self.interaction.chart_sel else {
-            self.chart_studio.sidebar_open = false;
-            self.flush_chart_pending_undo();
+        let Some(ci) = self.interaction.selected_chart() else {
+            self.close_non_ai_sidebar(RightSidebarSlot::ChartStudio, CloseReason::Preempted);
             return;
         };
         if ci >= self.wb.sheet(self.sheet_idx).charts.len() {
-            self.interaction.chart_sel = None;
-            self.chart_studio.sidebar_open = false;
-            self.flush_chart_pending_undo();
+            self.clear_canvas_focus();
+            self.close_non_ai_sidebar(RightSidebarSlot::ChartStudio, CloseReason::Preempted);
             return;
         }
         // 当鼠标松开且没有输入焦点时，收口连续控件的待提交撤销快照
@@ -2487,8 +2484,7 @@ impl SheetApp {
             self.delete_chart_at(ci);
         }
         if close_panel {
-            self.flush_chart_pending_undo();
-            self.chart_studio.sidebar_open = false;
+            self.close_non_ai_sidebar(RightSidebarSlot::ChartStudio, CloseReason::UserDismiss);
         }
     }
 
@@ -4484,7 +4480,7 @@ impl SheetApp {
             };
         }
         if let Some(i) = open_studio {
-            self.interaction.chart_sel = Some(i);
+            self.set_canvas_focus(crate::app_state::CanvasFocus::Chart(i));
             self.open_chart_studio_for_selected();
         }
         if let Some(i) = svg {
@@ -4558,8 +4554,8 @@ mod tests {
         let idx = app.insert_chart_in_memory(wiz.preview_chart);
         assert_eq!(idx, Some(0));
         assert_eq!(app.wb.sheet(0).charts.len(), 1);
-        assert_eq!(app.interaction.chart_sel, Some(0));
-        assert!(app.chart_studio.sidebar_open);
+        assert_eq!(app.interaction.selected_chart(), Some(0));
+        assert!(app.is_non_ai_sidebar_open(crate::app_state::RightSidebarSlot::ChartStudio));
 
         // 切换主题 + 行列互换 + 趋势线 + 删除 → 全程一步一撤销
         let orig_theme = app.wb.sheet(0).charts[0].style.theme;
@@ -4811,7 +4807,7 @@ mod tests {
         };
         cx.content_dirty = false;
         app.wb.sheets[0].charts = SharedList::from(vec![cx]);
-        app.interaction.chart_sel = Some(0);
+        app.set_canvas_focus(crate::app_state::CanvasFocus::Chart(0));
 
         // 1) All content mutations on is_chartex chart must be blocked without dirtying content
         assert!(
@@ -5075,7 +5071,7 @@ mod tests {
         assert_eq!(snapshot_pivot_visuals(&app), baseline_pivot);
 
         // 取消选中图表后，光标仍在透视表内，应恢复「透视表设计」与「透视表分析」页签
-        app.interaction.chart_sel = None;
+        app.clear_canvas_focus();
         assert!(crate::ribbon::ui::context_tab_visible(&app, "TabSetPivotDesign"));
         assert!(crate::ribbon::ui::context_tab_visible(&app, "TabSetPivotAnalyze"));
         assert!(!crate::ribbon::ui::context_tab_visible(&app, "TabSetChartTools"));
@@ -5158,7 +5154,7 @@ mod tests {
         assert!(app.wb.sheet(0).charts[0].label_opts.show_pct);
 
         // 2) 遍历全部 22 种图型渲染「标签」页签，并覆盖空图、扇区内部位置与分类箱线图
-        app.chart_studio.sidebar_open = true;
+        app.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::ChartStudio);
         app.chart_studio.active_tab = ChartStudioTab::Labels;
         for &kind in ChartKind::all_creatable() {
             app.mutate_chart_at(0, "切换图型测试", |ch| {

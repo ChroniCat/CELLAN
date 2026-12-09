@@ -1200,7 +1200,6 @@ pub(crate) struct NoteDialogMutationCtx<'a> {
     pub(crate) sheet_idx: usize,
     pub(crate) status: &'a mut String,
     pub(crate) my_name: &'a str,
-    pub(crate) comments_panel_open: &'a mut bool,
     pub(crate) note_edit: &'a mut Option<(u32, u32, String)>,
     pub(crate) note_focus_requested: &'a mut bool,
     pub(crate) note_reply_buf: &'a mut String,
@@ -1215,6 +1214,7 @@ pub(crate) trait NoteDialogHost {
     fn ctx_mut(&mut self) -> NoteDialogMutationCtx<'_>;
 
     fn write_preflight_on(&mut self, sheet: usize, keys: &[(u32, u32)], what: &str) -> bool;
+    fn open_comments_sidebar(&mut self);
     fn thread_change_allowed(&mut self, needed: bool) -> bool;
     fn validate_thread_limits(
         &self,
@@ -1310,7 +1310,7 @@ pub(crate) fn apply_note_dialog_actions(
                 *host.ctx_mut().status = status;
             }
             NoteDialogAction::OpenSidebar => {
-                *host.ctx_mut().comments_panel_open = true;
+                host.open_comments_sidebar();
             }
             NoteDialogAction::ToggleResolved { text } => {
                 let cur_resolved = {
@@ -1820,7 +1820,6 @@ mod tests {
                 sheet_idx: self.sheet_idx,
                 status: &mut self.status,
                 my_name: &self.my_name,
-                comments_panel_open: &mut self.comments_panel_open,
                 note_edit: &mut self.note_edit,
                 note_focus_requested: &mut self.note_focus_requested,
                 note_reply_buf: &mut self.note_reply_buf,
@@ -1833,6 +1832,10 @@ mod tests {
 
         fn write_preflight_on(&mut self, _sheet: usize, _keys: &[(u32, u32)], _what: &str) -> bool {
             true
+        }
+
+        fn open_comments_sidebar(&mut self) {
+            self.comments_panel_open = true;
         }
 
         fn thread_change_allowed(&mut self, _needed: bool) -> bool {

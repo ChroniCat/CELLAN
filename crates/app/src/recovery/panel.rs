@@ -354,7 +354,7 @@ impl SheetApp {
         match result {
             Ok(RestoreOutcome::Password(reason)) => {
                 self.app.recovery_pw = Some((entry.token, String::new(), reason));
-                self.app.recovery_dlg_open = true;
+                self.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::Recovery);
             }
             Err(error) => self.status = format!("无法读取恢复副本（已保留草稿）：{error:#}"),
             Ok(RestoreOutcome::Ready(wb)) => {
@@ -386,7 +386,8 @@ impl SheetApp {
     }
 
     pub(crate) fn recovery_dialog(&mut self, ctx: &egui::Context) {
-        if !self.app.recovery_dlg_open {
+        use crate::app_state::{CloseReason, RightSidebarSlot};
+        if !self.is_non_ai_sidebar_open(RightSidebarSlot::Recovery) {
             return;
         }
         let pal = theme::palette();
@@ -1105,7 +1106,9 @@ impl SheetApp {
                 }
             }
         });
-        self.app.recovery_dlg_open = open;
+        if !open {
+            self.close_non_ai_sidebar(RightSidebarSlot::Recovery, CloseReason::UserDismiss);
+        }
     }
 }
 

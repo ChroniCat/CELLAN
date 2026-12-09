@@ -1269,12 +1269,10 @@ impl SheetApp {
                         && !on_editor
                         && (self.editing.is_none() || self.editor.wiz_pick.is_some())
                     {
-                        // 按下在网格正文（非画布对象）上时立即取消图表/图片选中并收起 Chart Studio，
+                        // 按下在网格正文（非画布对象）上时经由统一入口清掉图表/图片/形状焦点并收起对象侧边栏，
                         // 避免轻微手抖未触发 `clicked()` 或同帧侧栏槽位竞争导致透视表侧边栏不弹出。
                         if self.editor.wiz_pick.is_none() {
-                            self.interaction.chart_sel = None;
-                            self.chart_studio.sidebar_open = false;
-                            self.interaction.pic_sel = None;
+                            self.clear_canvas_focus();
                         }
                         let c = view.x.index_at(p.x);
                         let r = view.y.index_at(p.y);
@@ -1330,27 +1328,18 @@ impl SheetApp {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let sh = self.wb.sheet(self.sheet_idx);
                 let hit = view.top_object(sh,pos);
-                let found_chart = hit.and_then(|(chart,i)| {
-                    chart.then(|| (i, sh.charts[i].title.clone(), !sh.charts[i].pivot_source.is_empty()))
+                let found_chart = hit.and_then(|(chart, i)| {
+                    chart.then(|| (i, sh.charts[i].title.clone()))
                 });
-                if let Some((i, title, is_pivot_chart)) = found_chart {
+                if let Some((i, title)) = found_chart {
                     chart_hit = true;
-                    self.interaction.chart_sel = Some(i);
-                    self.tb_select_single(None);
-                    if matches!(self.chrome.ribbon_tab, 100 | 102 | 104 | 105)
-                        || (self.chrome.ribbon_tab == 103 && !is_pivot_chart)
-                    {
-                        self.chrome.ribbon_tab = 101;
-                    }
+                    self.set_canvas_focus(crate::app_state::CanvasFocus::Chart(i));
                     self.status = format!(
                         "已选中图表：{}（点击右上角「设计」可打开 Chart Studio，Delete 可删除）",
                         if title.is_empty() { "未命名图表" } else { title.as_str() }
                     );
-                    self.interaction.pic_sel=None;
                     if resp.double_clicked() { self.open_chart_studio_for_selected(); }
                 } else {
-                    self.interaction.chart_sel = None;
-                    self.chart_studio.sidebar_open = false;
                     let found_pic = self
                         .wb
                         .sheet(self.sheet_idx)
@@ -1370,15 +1359,13 @@ impl SheetApp {
                         });
                     if let Some((i, name)) = found_pic {
                         pic_hit = true;
-                        self.tb_select_single(None);
-                        self.interaction.pic_sel = Some(i);
+                        self.set_canvas_focus(crate::app_state::CanvasFocus::Picture(i));
                         self.status = format!("已选中{name}（Delete 删除，拖动移动，右下角缩放）");
                     } else {
-                        self.interaction.pic_sel = None;
                         // 命中可编辑矢量形状/文本框：支持单选与 Shift/Ctrl 多选
                         let found_tb = {
                             let tbs = &self.wb.sheet(self.sheet_idx).textboxes;
-                            let handle_hit = self.interaction.tb_sel.and_then(|si| {
+                            let handle_hit = self.interaction.selected_shape().and_then(|si| {
                                 tb_rects.iter().find(|(k, _)| *k == si).and_then(|&(_, r)| {
                                     tbs.get(si)
                                         .filter(|tb| {
@@ -1402,7 +1389,7 @@ impl SheetApp {
                             let mod_multi = ui.input(|inp| {
                                 inp.modifiers.shift || inp.modifiers.ctrl || inp.modifiers.command
                             });
-                            if mod_multi && self.interaction.tb_sel.is_some() {
+                            if mod_multi && self.interaction.selected_shape().is_some() {
                                 self.tb_toggle_multi_select(i);
                             } else {
                                 self.tb_select_single(Some(i));
@@ -1418,8 +1405,8 @@ impl SheetApp {
                                     );
                                 }
                             }
-                        } else if self.interaction.tb_sel.is_some() {
-                            self.tb_select_single(None);
+                        } else if !self.interaction.canvas_focus().is_grid() {
+                            self.clear_canvas_focus();
                         }
                     }
                 }

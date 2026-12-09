@@ -217,7 +217,7 @@ impl SheetApp {
                     tb_rects.iter().find(|(k, _)| *k == idx),
                     tbs.get(idx),
                 ) {
-                    let primary = self.interaction.tb_sel == Some(idx);
+                    let primary = self.interaction.selected_shape() == Some(idx);
                     let r = *r;
                     let pad = (r.width().hypot(r.height()) * 0.5 + 36.0).max(36.0);
                     if r.expand(pad).intersects(grid_body_clip) {
@@ -466,7 +466,7 @@ impl SheetApp {
                 egui::pos2(origin.x + head_w, origin.y + hh),
                 egui::pos2(origin.x + avail.x, origin.y + avail.y),
             );
-            if !dumping && self.interaction.chart_sel.is_some() {
+            if !dumping && self.interaction.selected_chart().is_some() {
                 self.paint_selected_chart_source_highlight(&painter, clip, &|i| view.x.position(i), &|i| view.y.position(i));
             }
             let fonts_gen = system_fonts::generation();
@@ -523,7 +523,7 @@ impl SheetApp {
                         );
                         grid_render_cache::paint_translated_shapes(&p2, &shapes, rect.min.to_vec2());
                     }
-                    if self.interaction.chart_sel == Some(ci) {
+                    if self.interaction.selected_chart() == Some(ci) {
                         p2.rect_stroke(
                             rect,
                             4.0,
@@ -683,7 +683,7 @@ impl SheetApp {
                             }
                         }
                     }
-                    if !dumping && self.interaction.chart_drag.is_none() && (hovered_object == Some((true,ci)) || self.interaction.chart_sel == Some(ci)) {
+                    if !dumping && self.interaction.chart_drag.is_none() && (hovered_object == Some((true,ci)) || self.interaction.selected_chart() == Some(ci)) {
                         let ch = &self.wb.sheets[self.sheet_idx].charts[ci];
                         let out = chart_view::paint_chart_interactive_overlay(
                             &p2,
@@ -692,7 +692,7 @@ impl SheetApp {
                             ptr_pos.filter(|_| hovered_object == Some((true,ci))),
                             click_pos.filter(|_| hovered_object == Some((true,ci))),
                             dbl_pos.filter(|_| hovered_object == Some((true,ci))),
-                            self.interaction.chart_sel == Some(ci),
+                            self.interaction.selected_chart() == Some(ci),
                             date_sys,
                         );
                         if out.hovered {
@@ -713,7 +713,7 @@ impl SheetApp {
         for pi in painted_pictures..pic_count { paint_picture_idx(self, pi, dump); }
         // 选中的图片：8 向缩放手柄（严格裁剪在网格正文区）+ 悬浮快捷工具条（旋转/裁剪/置顶/置底/复制/删除）
         let mut pic_bar_act: Option<(usize, u8)> = None;
-        if let Some(i) = self.interaction.pic_sel {
+        if let Some(i) = self.interaction.selected_picture() {
             if let Some(rect) = pic_rect_for(self.wb.sheet(self.sheet_idx), i) {
                 let pic_clip = Rect::from_min_max(
                     egui::pos2(origin.x + head_w, origin.y + hh),
@@ -796,7 +796,7 @@ impl SheetApp {
         );
         if !readonly && !dumping {
             // A) 选中形状上方悬浮快捷工具条
-            if let Some(sel_i) = self.interaction.tb_sel
+            if let Some(sel_i) = self.interaction.selected_shape()
                 && !self.chrome.dialog_modal
                 && self.interaction.tb_drag.is_none()
                 && self.interaction.tb_inline_edit.is_none()
@@ -813,7 +813,7 @@ impl SheetApp {
                     grid_body_bounds,
                     &tb_snap,
                     multi_cnt,
-                    self.dialogs.collab_chart_app.shape_studio_open,
+                    self.is_non_ai_sidebar_open(crate::app_state::RightSidebarSlot::ShapeStudio),
                 ) {
                     chart_ui_consumed = true;
                     self.tb_apply_quick_action(act);
@@ -1038,7 +1038,7 @@ impl SheetApp {
                         }
                     } else {
                         // 2b) 优先命中主选中形状的交互手柄（黄色变形点 / 线条端点 / 旋转柄 / 8 向旋转缩放柄）
-                        if let Some(sel_i) = self.interaction.tb_sel
+                        if let Some(sel_i) = self.interaction.selected_shape()
                             && let Some((_, r)) = tb_rects.iter().find(|(k, _)| *k == sel_i)
                             && let Some(tb) = tbs.get(sel_i)
                             && let Some(handle) =
@@ -1491,7 +1491,7 @@ impl SheetApp {
                     && !matches!(view.top_object(self.wb.sheet(self.sheet_idx),pos), Some((false,_))) {
                     let sh = self.wb.sheet(self.sheet_idx);
                     let mut started: Option<ChartDrag> = None;
-                    if let Some(i) = self.interaction.chart_sel {
+                    if let Some(i) = self.interaction.selected_chart() {
                         if let Some(ch) = sh.charts.get(i) {
                             let r = view.chart_rect(ch);
                             if let Some(mode) = chart_handle_at(r, pos) {
@@ -1531,7 +1531,7 @@ impl SheetApp {
                                 })
                             });
                         if let Some((i, drag)) = hit {
-                            self.interaction.chart_sel = Some(i);
+                            self.set_canvas_focus(crate::app_state::CanvasFocus::Chart(i));
                             started = Some(drag);
                         }
                     }
@@ -1605,7 +1605,7 @@ impl SheetApp {
                 if let Some(pos) = ctx.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()) {
                     let pics = self.wb.sheet(self.sheet_idx).pictures.clone();
                     let mut started: Option<PicDrag> = None;
-                    if let Some(i) = self.interaction.pic_sel {
+                    if let Some(i) = self.interaction.selected_picture() {
                         if let Some(pic) = pics.get(i) {
                             let r = view.picture_rect(pic);
                             if let Some(mode) = chart_handle_at(r, pos) {
@@ -1624,7 +1624,7 @@ impl SheetApp {
                         for (i, pic) in pics.iter().enumerate().rev() {
                             let r = view.picture_rect(pic);
                             if r.contains(pos) {
-                                self.interaction.pic_sel = Some(i);
+                                self.set_canvas_focus(crate::app_state::CanvasFocus::Picture(i));
                                 started = Some(PicDrag {
                                     idx: i,
                                     mode: 0,
@@ -1710,7 +1710,7 @@ impl SheetApp {
                 if let Some(pos) = resp.hover_pos() {
                     let sh = self.wb.sheet(self.sheet_idx);
                     let mut shape_cursor_set = false;
-                    if let Some(ti) = self.interaction.tb_sel
+                    if let Some(ti) = self.interaction.selected_shape()
                         && let Some((_, tr)) = tb_rects.iter().find(|(k, _)| *k == ti)
                         && let Some(tb) = sh.textboxes.get(ti)
                         && let Some(h) = crate::shape_geometry::hit_test_handles(*tr, tb, pos)
@@ -1730,12 +1730,12 @@ impl SheetApp {
                         }
                     }
                     if !shape_cursor_set {
-                        if let Some(ci) = self.interaction.chart_sel
+                        if let Some(ci) = self.interaction.selected_chart()
                             && let Some(ch) = sh.charts.get(ci)
                             && let Some(m) = chart_handle_at(view.chart_rect(ch), pos)
                         {
                             ctx.set_cursor_icon(handle_cursor(m));
-                        } else if let Some(pi) = self.interaction.pic_sel
+                        } else if let Some(pi) = self.interaction.selected_picture()
                             && let Some(pic) = sh.pictures.get(pi)
                             && let Some(m) = chart_handle_at(view.picture_rect(pic), pos)
                         {

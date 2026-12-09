@@ -90,9 +90,9 @@ pub(crate) struct AppWorkspaceState {
     pub(crate) polling_parked_collab: bool,
 }
 
-/// 非 AI 侧边栏标识（全应用仅允许「AI 助手」与最多 1 个此类侧边栏同时打开）。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum NonAiSidebar {
+/// 非 AI 侧边栏唯一槽位标识（全应用仅允许「AI 助手」与最多 1 个此类侧边栏同时打开）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub(crate) enum RightSidebarSlot {
     Files,
     Comments,
     ChartStudio,
@@ -100,6 +100,185 @@ pub(crate) enum NonAiSidebar {
     PivotFields,
     VersionHistory,
     Recovery,
+}
+
+impl RightSidebarSlot {
+    /// 供 `overlay_state_fingerprint` 使用的稳定槽位编码（0 保留给 `None`）。
+    pub(crate) fn fingerprint_code(self) -> u64 {
+        match self {
+            Self::Files => 1,
+            Self::Comments => 2,
+            Self::ChartStudio => 3,
+            Self::ShapeStudio => 4,
+            Self::PivotFields => 5,
+            Self::VersionHistory => 6,
+            Self::Recovery => 7,
+        }
+    }
+
+    /// 绑定当前活动文档对象的侧边栏：切文档时自动以 `CloseReason::Preempted` 收起。
+    pub(crate) fn is_doc_bound(self) -> bool {
+        matches!(
+            self,
+            Self::ChartStudio | Self::ShapeStudio | Self::PivotFields
+        )
+    }
+}
+
+/// 非 AI 侧边栏显式关闭原因（彻底区分用户手动关闭与被动让位）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CloseReason {
+    /// 用户主动点 `×` 或功能区开关关闭：透视表记录单次抑制，离开该透视表或切文档后自动清除。
+    UserDismiss,
+    /// 被其它侧边栏、画布对象焦点切换、离开目标区域或切表/切文档顶掉：绝不写入 `sidebar_dismissed_id` / `dismissed_table`。
+    Preempted,
+}
+
+/// 单一非 AI 侧边栏槽位容器（内部私有，强制通过 `open_non_ai_sidebar` / `close_non_ai_sidebar` 变更）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NonAiSidebarSlot(Option<RightSidebarSlot>);
+
+impl NonAiSidebarSlot {
+    #[inline]
+    pub(crate) fn get(self) -> Option<RightSidebarSlot> {
+        self.0
+    }
+
+    #[inline]
+    pub(crate) fn is_open(self, slot: RightSidebarSlot) -> bool {
+        self.0 == Some(slot)
+    }
+
+    #[inline]
+    pub(crate) fn set_raw(&mut self, slot: Option<RightSidebarSlot>) -> Option<RightSidebarSlot> {
+        std::mem::replace(&mut self.0, slot)
+    }
+}
+
+/// 画布浮层对象唯一焦点真源（全工作表互斥：网格 / 图表 / 图片 / 矢量形状，杜绝多 Option 串扰）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CanvasFocus {
+    /// 无浮层对象选中（焦点在单元格网格上）。
+    #[default]
+    Grid,
+    /// 选中单个图表（当前工作表 `charts` 索引）。
+    Chart(usize),
+    /// 选中单张浮动图片（当前工作表 `pictures` 索引）。
+    Picture(usize),
+    /// 选中一个或多个矢量形状/文本框（不变量：`selected` 有序去重非空，且恒包含 `primary`）。
+    Shape {
+        primary: usize,
+        selected: Vec<usize>,
+    },
+}
+
+/// 供 `CenterChromeKey` 零分配比对的紧凑画布焦点快照。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CanvasFocusKey {
+    #[default]
+    Grid,
+    Chart(usize),
+    Picture(usize),
+    Shape {
+        primary: usize,
+        count: usize,
+    },
+}
+
+impl CanvasFocus {
+    pub(crate) fn shape_single(idx: usize) -> Self {
+        Self::Shape {
+            primary: idx,
+            selected: vec![idx],
+        }
+    }
+
+    /// 规范化多选形状集合：排序去重并保证 `primary` 恒在集合内；空集自动回退为 `CanvasFocus::Grid`。
+    pub(crate) fn from_shape_selection(primary: Option<usize>, mut selected: Vec<usize>) -> Self {
+        if let Some(p) = primary
+            && selected.is_empty()
+        {
+            selected.push(p);
+        }
+        selected.sort_unstable();
+        selected.dedup();
+        let chosen_primary = primary
+            .filter(|p| selected.contains(p))
+            .or_else(|| selected.last().copied());
+        match chosen_primary {
+            Some(p) => Self::Shape {
+                primary: p,
+                selected,
+            },
+            None => Self::Grid,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_grid(&self) -> bool {
+        matches!(self, Self::Grid)
+    }
+
+    #[inline]
+    pub(crate) fn chart(&self) -> Option<usize> {
+        match *self {
+            Self::Chart(i) => Some(i),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn picture(&self) -> Option<usize> {
+        match *self {
+            Self::Picture(i) => Some(i),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn shape_primary(&self) -> Option<usize> {
+        match *self {
+            Self::Shape { primary, .. } => Some(primary),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn shape_indices(&self) -> &[usize] {
+        match self {
+            Self::Shape { selected, .. } => selected.as_slice(),
+            _ => &[],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn key(&self) -> CanvasFocusKey {
+        match self {
+            Self::Grid => CanvasFocusKey::Grid,
+            Self::Chart(i) => CanvasFocusKey::Chart(*i),
+            Self::Picture(i) => CanvasFocusKey::Picture(*i),
+            Self::Shape { primary, selected } => CanvasFocusKey::Shape {
+                primary: *primary,
+                count: selected.len(),
+            },
+        }
+    }
+}
+
+/// 单一画布焦点容器（内部私有，强制通过统一焦点切换入口变更）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CanvasFocusSlot(CanvasFocus);
+
+impl CanvasFocusSlot {
+    #[inline]
+    pub(crate) fn get(&self) -> &CanvasFocus {
+        &self.0
+    }
+
+    #[inline]
+    pub(crate) fn replace(&mut self, next: CanvasFocus) -> CanvasFocus {
+        std::mem::replace(&mut self.0, next)
+    }
 }
 
 /// 状态栏消息历史最大留存条数（环形缓冲）。
@@ -338,8 +517,6 @@ pub(crate) struct AppRuntimeState {
     pub(crate) backstage: bool,
     pub(crate) backstage_page: u8,
     pub(crate) tree: FileTree,
-    /// 文件列表（左侧）
-    pub(crate) tree_open: bool,
     /// 开始页搜索框
     pub(crate) home_query: String,
     /// 最近文件的真实缩略图
@@ -357,7 +534,6 @@ pub(crate) struct AppRuntimeState {
     pub(crate) recovery_saved_gen: HashMap<u64, u64>,
     pub(crate) recovery_inflight_gen: HashMap<u64, u64>,
     pub(crate) recovery_orphans: Vec<recovery::RecoveryEntry>,
-    pub(crate) recovery_dlg_open: bool,
     /// 恢复加密草稿时的内联密码输入：(token, password, err)
     pub(crate) recovery_pw: Option<(String, String, String)>,
     pub(crate) recovery_open: Option<recovery::PendingRestore>,
@@ -377,11 +553,28 @@ pub(crate) struct AppRuntimeState {
     pub(crate) csv_job: Option<csv_import::PendingImport>,
     /// 最近一次活动文档主动退出协作会话的结构化交付诊断报告。
     pub(crate) last_collab_exit: Option<crate::collab_outbox::SessionExitReport>,
-    /// 当前占据单槽位的非 AI 侧边栏（用于双开互斥仲裁：仅允许 AI 助手 + 1 个其他侧边栏）。
-    pub(crate) active_non_ai_sidebar: Option<NonAiSidebar>,
+    /// 当前占据单槽位的非 AI 侧边栏单一真源（仅允许 AI 助手 + 最多 1 个非 AI 侧边栏）。
+    pub(crate) active_non_ai_sidebar: NonAiSidebarSlot,
 }
 
 impl AppRuntimeState {
+    #[inline]
+    pub(crate) fn non_ai_sidebar(&self) -> Option<RightSidebarSlot> {
+        self.active_non_ai_sidebar.get()
+    }
+
+    #[inline]
+    pub(crate) fn is_non_ai_sidebar_open(&self, slot: RightSidebarSlot) -> bool {
+        self.active_non_ai_sidebar.is_open(slot)
+    }
+
+    #[inline]
+    pub(crate) fn set_non_ai_sidebar_raw(
+        &mut self,
+        slot: Option<RightSidebarSlot>,
+    ) -> Option<RightSidebarSlot> {
+        self.active_non_ai_sidebar.set_raw(slot)
+    }
     pub(crate) fn record_status_history(&mut self, level: StatusLevel, text: &str) {
         let trimmed = text.trim();
         if trimmed.is_empty() || trimmed == "就绪" {
@@ -611,9 +804,8 @@ pub(crate) struct GridInteractionState {
     pub(crate) row_drag: Option<AxisDrag>,
     pub(crate) layout_drag_target: Option<sheet_edit_target::SheetEditTarget>,
     pub(crate) split_drag: Option<u8>,
-    pub(crate) tb_sel: Option<usize>,
-    /// 多选形状索引列表（含主选中项，Shift/Ctrl 点击增删）
-    pub(crate) tb_multi_sel: Vec<usize>,
+    /// 画布浮层对象唯一焦点真源（互斥承载网格 / 图表 / 图片 / 矢量形状多选）。
+    pub(crate) canvas_focus: CanvasFocusSlot,
     pub(crate) tb_drag: Option<TbDrag>,
     pub(crate) tb_insert: bool,
     /// 当前拖拽绘制模式对应的目标形状类型（WPS 点击形状库后进入十字绘制模式）
@@ -630,9 +822,7 @@ pub(crate) struct GridInteractionState {
     pub(crate) tb_ctx_menu: Option<(usize, Pos2)>,
     /// 浮动「更改形状」选择器弹窗 `(shape_idx, screen_pos)`
     pub(crate) tb_change_picker: Option<(usize, Pos2)>,
-    pub(crate) chart_sel: Option<usize>,
     pub(crate) chart_drag: Option<ChartDrag>,
-    pub(crate) pic_sel: Option<usize>,
     pub(crate) pic_drag: Option<PicDrag>,
     pub(crate) ctx_menu: Option<CtxMenuState>,
     pub(crate) ctx_rects: Vec<Rect>,
@@ -651,25 +841,101 @@ pub(crate) struct GridInteractionState {
 }
 
 impl GridInteractionState {
+    #[inline]
+    pub(crate) fn canvas_focus(&self) -> &CanvasFocus {
+        self.canvas_focus.get()
+    }
+
+    #[inline]
+    pub(crate) fn canvas_focus_key(&self) -> CanvasFocusKey {
+        self.canvas_focus.get().key()
+    }
+
+    #[inline]
+    pub(crate) fn selected_chart(&self) -> Option<usize> {
+        self.canvas_focus.get().chart()
+    }
+
+    #[inline]
+    pub(crate) fn selected_picture(&self) -> Option<usize> {
+        self.canvas_focus.get().picture()
+    }
+
+    #[inline]
+    pub(crate) fn selected_shape(&self) -> Option<usize> {
+        self.canvas_focus.get().shape_primary()
+    }
+
+    #[inline]
+    pub(crate) fn selected_shapes(&self) -> &[usize] {
+        self.canvas_focus.get().shape_indices()
+    }
+
+    /// 原子替换单一画布焦点真源，并自动清理非目标对象类型的拖拽态与浮层菜单。
+    pub(crate) fn replace_canvas_focus(&mut self, next: CanvasFocus) -> CanvasFocus {
+        let prev = self.canvas_focus.replace(next);
+        match self.canvas_focus.get() {
+            CanvasFocus::Grid => {
+                self.chart_drag = None;
+                self.pic_drag = None;
+                self.tb_drag = None;
+                self.tb_align_guides.clear();
+                self.tb_ctx_menu = None;
+                self.tb_change_picker = None;
+            }
+            CanvasFocus::Chart(ci) => {
+                if self.chart_drag.as_ref().is_some_and(|d| d.idx != *ci) {
+                    self.chart_drag = None;
+                }
+                self.pic_drag = None;
+                self.tb_drag = None;
+                self.tb_align_guides.clear();
+                self.tb_ctx_menu = None;
+                self.tb_change_picker = None;
+            }
+            CanvasFocus::Picture(pi) => {
+                self.chart_drag = None;
+                if self.pic_drag.as_ref().is_some_and(|d| d.idx != *pi) {
+                    self.pic_drag = None;
+                }
+                self.tb_drag = None;
+                self.tb_align_guides.clear();
+                self.tb_ctx_menu = None;
+                self.tb_change_picker = None;
+            }
+            CanvasFocus::Shape { primary, selected } => {
+                self.chart_drag = None;
+                self.pic_drag = None;
+                if self.tb_drag.as_ref().is_some_and(|d| {
+                    d.idx != *primary && !selected.contains(&d.idx) && d.idx != usize::MAX
+                }) {
+                    self.tb_drag = None;
+                    self.tb_align_guides.clear();
+                }
+                if self.tb_ctx_menu.is_some_and(|(i, _)| !selected.contains(&i)) {
+                    self.tb_ctx_menu = None;
+                }
+                if self
+                    .tb_change_picker
+                    .is_some_and(|(i, _)| !selected.contains(&i))
+                {
+                    self.tb_change_picker = None;
+                }
+            }
+        }
+        prev
+    }
+
     pub(crate) fn on_doc_switch_reset(&mut self) {
         self.selected_sheets.clear();
         self.nav_rect = None;
         self.dv_open = None;
         self.dv_query.clear();
         self.dv_hilite = 0;
-        self.tb_sel = None;
-        self.tb_multi_sel.clear();
-        self.tb_drag = None;
+        let _ = self.replace_canvas_focus(CanvasFocus::Grid);
         self.tb_insert = false;
         self.tb_insert_kind = None;
         self.tb_inline_edit = None;
-        self.tb_align_guides.clear();
-        self.tb_ctx_menu = None;
-        self.tb_change_picker = None;
-        self.chart_sel = None;
-        self.chart_drag = None;
-        self.pic_sel = None;
-        self.pic_drag = None;
         self.ctx_menu = None;
         self.ctx_rects.clear();
         self.grid_press = None;
@@ -721,6 +987,9 @@ pub(crate) struct ChromeState {
 
 impl ChromeState {
     pub(crate) fn on_doc_switch_reset(&mut self) {
+        if self.ribbon_tab >= 100 {
+            self.ribbon_tab = 1;
+        }
         self.ribbon_popup = None;
         self.ribbon_sub = None;
         self.color_popup = None;
@@ -935,7 +1204,6 @@ pub(crate) struct CollabChartAppDialogsState {
     pub(crate) chart_reload_src: bool,
     pub(crate) chart_mgr: bool,
     pub(crate) tb_dlg: Option<(usize, sheetcore::textbox::TextBox)>,
-    pub(crate) shape_studio_open: bool,
     pub(crate) shape_studio_tab: u8,
     pub(crate) shape_studio_pending_undo: Option<(usize, String, Vec<sheetcore::textbox::TextBox>)>,
     pub(crate) pic_crop_dlg: Option<usize>,
@@ -1062,7 +1330,6 @@ impl DialogsState {
         self.security.enc_dlg = None;
 
         self.collab_chart_app.tb_dlg = None;
-        self.collab_chart_app.shape_studio_open = false;
         self.collab_chart_app.shape_studio_pending_undo = None;
         self.collab_chart_app.pic_crop_dlg = None;
         self.collab_chart_app.chart_edit = None;

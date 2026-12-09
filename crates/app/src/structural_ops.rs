@@ -292,6 +292,7 @@ pub(crate) trait StructuralOpsHost {
     fn switch_sheet_for_ref(&mut self, idx: usize) -> bool;
     fn drop_merge_confirmation(&mut self);
     fn cancel_layout_drags(&mut self);
+    fn clear_canvas_focus_on_sheet_switch(&mut self);
     fn clear_internal_clip(&mut self);
     fn clear_notice_tag(&mut self, tag: &str);
     fn set_status_level(&mut self, level: crate::app_state::StatusLevel, msg: String);
@@ -4836,6 +4837,7 @@ pub(crate) fn switch_sheet_view(host: &mut impl StructuralOpsHost, idx: usize) -
 pub(crate) fn load_sheet_view(host: &mut impl StructuralOpsHost, idx: usize) {
     if idx != *host.ctx_mut().sheet_idx {
         host.cancel_layout_drags();
+        host.clear_canvas_focus_on_sheet_switch();
     }
     let ctx = host.ctx_mut();
     *ctx.sheet_idx = idx;
@@ -5640,6 +5642,7 @@ mod tests {
 
         fn drop_merge_confirmation(&mut self) {}
         fn cancel_layout_drags(&mut self) {}
+        fn clear_canvas_focus_on_sheet_switch(&mut self) {}
         fn clear_internal_clip(&mut self) {}
         fn clear_notice_tag(&mut self, _tag: &str) {}
         fn set_status_level(&mut self, level: crate::app_state::StatusLevel, msg: String) {

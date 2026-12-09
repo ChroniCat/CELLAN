@@ -963,7 +963,7 @@ impl SheetApp {
     }
 
     pub(crate) fn copy_selection_as_picture(&mut self, _ctx: &egui::Context) {
-        if let Some(i) = self.interaction.chart_sel {
+        if let Some(i) = self.interaction.selected_chart() {
             self.copy_chart_as_picture(i);
             return;
         }
@@ -3151,17 +3151,14 @@ impl SheetApp {
                     self.status = tr("当前工作表未找到任何对象", "No objects found on this worksheet").into();
                     return;
                 }
-                self.interaction.pic_sel = None;
-                self.interaction.tb_sel = None;
-                self.interaction.chart_sel = None;
                 let picked = if np > 0 {
-                    self.interaction.pic_sel = Some(0);
+                    self.set_canvas_focus(crate::app_state::CanvasFocus::Picture(0));
                     tr("图片", "picture")
                 } else if nt > 0 {
-                    self.interaction.tb_sel = Some(0);
+                    self.set_canvas_focus(crate::app_state::CanvasFocus::shape_single(0));
                     tr("文本框", "text box")
                 } else {
-                    self.interaction.chart_sel = Some(0);
+                    self.set_canvas_focus(crate::app_state::CanvasFocus::Chart(0));
                     tr("图表", "chart")
                 };
                 self.status = if en {
@@ -5446,11 +5443,15 @@ impl SheetApp {
             }
         }
         if !removed_pic_indices.is_empty() {
-            self.interaction.pic_sel = None;
+            if self.interaction.selected_picture().is_some() {
+                self.clear_canvas_focus();
+            }
             self.dialogs.collab_chart_app.pic_crop_dlg = None;
         }
         if !removed_tb_indices.is_empty() {
-            self.interaction.tb_sel = None;
+            if self.interaction.selected_shape().is_some() {
+                self.clear_canvas_focus();
+            }
             self.dialogs.collab_chart_app.tb_dlg = None;
         }
         let after_pics = self.wb.sheet(si).pictures.clone();
