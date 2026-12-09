@@ -676,6 +676,13 @@ pub(crate) fn is_biff8_compat_inplace_open(wb: &Workbook, diag: &sheetcore::xlsx
         && sheetcore::xlsx::can_save_compat_diagnostics(wb, diag)
 }
 
+/// 纯 Rust BIFF8 无缝打开判定：原件完整可读且支持纯 Rust 增量原位写回时，
+/// 按 `.xlsx` 同等体验无感打开（不弹诊断窗、不挂顶部琥珀色兼容横幅、不在状态栏显示兼容告警）。
+pub(crate) fn is_biff8_seamless_open(wb: &Workbook, diag: &sheetcore::xlsx::LoadDiag) -> bool {
+    // INTEGRATION HOOK: delegate to sheetcore::xlsx::is_biff8_seamless_open(wb, diag)
+    is_biff8_compat_inplace_open(wb, diag)
+}
+
 pub(crate) fn is_compat_inplace_load(wb: &Workbook, diag: &sheetcore::xlsx::LoadDiag) -> bool {
     if wb.biff8_source.is_some() {
         is_biff8_compat_inplace_open(wb, diag)
@@ -685,6 +692,9 @@ pub(crate) fn is_compat_inplace_load(wb: &Workbook, diag: &sheetcore::xlsx::Load
 }
 
 pub(crate) fn should_open_load_diag(wb: &Workbook, diag: &sheetcore::xlsx::LoadDiag) -> bool {
+    if is_biff8_seamless_open(wb, diag) {
+        return false;
+    }
     if diag.has_fatal() {
         return !sheetcore::xlsx::is_preserved_biff_reference_warning(wb, diag)
             && !is_biff8_compat_inplace_open(wb, diag);
@@ -697,7 +707,24 @@ pub(crate) fn build_load_incomplete_notice(
     diag: &sheetcore::xlsx::LoadDiag,
     doc_uid: u64,
 ) -> Option<NoticeBanner> {
-    if !diag.has_fatal() || sheetcore::xlsx::is_preserved_biff_reference_warning(wb, diag) {
+    build_load_incomplete_notice_with_policy(
+        wb,
+        diag,
+        doc_uid,
+        is_biff8_seamless_open(wb, diag),
+    )
+}
+
+pub(crate) fn build_load_incomplete_notice_with_policy(
+    wb: &Workbook,
+    diag: &sheetcore::xlsx::LoadDiag,
+    doc_uid: u64,
+    biff8_seamless: bool,
+) -> Option<NoticeBanner> {
+    if !diag.has_fatal()
+        || sheetcore::xlsx::is_preserved_biff_reference_warning(wb, diag)
+        || biff8_seamless
+    {
         return None;
     }
     let compat_inplace = is_compat_inplace_load(wb, diag);
@@ -903,7 +930,7 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                             }
                         })
                     });
-                    // 不完整或原格式受限兼容时必须压过普通提示：挂上持久分级横幅，用户可随时点击「查看详情」
+                    // 不完整或非无缝受限兼容打开时必须压过普通提示：挂上持久分级横幅，用户可随时点击「查看详情」
                     let incomplete_notice = c
                         .doc
                         .load
@@ -1268,6 +1295,7 @@ pub(crate) fn poll_open<H: DocIoHost>(host: &mut H) {
                                     && !sheetcore::xlsx::is_preserved_biff_reference_warning(
                                         c.wb, d,
                                     )
+                                    && !is_biff8_seamless_open(c.wb, d)
                                     && !is_biff8_compat_inplace_open(c.wb, d)
                             }) {
                                 diag.summary()

@@ -812,6 +812,10 @@ mod tests {
                 "{label}: pseudo-.xls must not pass can_save_compat_diagnostics"
             );
             assert!(
+                !open::is_biff8_seamless_open(&wb, &diag),
+                "{label}: pseudo-.xls must not be treated as seamless pure-Rust BIFF8"
+            );
+            assert!(
                 !open::is_compat_inplace_load(&wb, &diag),
                 "{label}: pseudo-.xls must not be treated as compat-inplace BIFF8"
             );
