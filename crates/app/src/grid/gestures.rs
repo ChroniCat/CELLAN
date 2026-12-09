@@ -568,7 +568,7 @@ impl SheetApp {
                 .is_some_and(|ed| ed.buf.starts_with('='));
         // 表头边界拖拽：列宽 / 行高（含隐藏双线展开与拉到最小隐藏）；表头本体：点选 / Shift+点连续多选 / Ctrl+点追加 / 拖选 / Shift+拖已选整行整列移动
         if grid_input_enabled {
-            let edge_zone = 3.5;
+            let edge_zone = 4.5;
             let (cur_sr1, cur_sc1, cur_sr2, cur_sc2) = self.sel_rect();
             let whole_cols_sel = cur_sr1 == 0 && cur_sr2 == sheetcore::sync::MAX_ROWS - 1;
             let whole_rows_sel = cur_sc1 == 0 && cur_sc2 == sheetcore::sync::MAX_COLS - 1;
@@ -651,7 +651,7 @@ impl SheetApp {
                     let in_row_head = view.in_row_header(p);
                     if in_col_head {
                         let gaps = hidden_gaps.col_gaps_at(view, p.x);
-                        match headers::hit_header_divider(p.x, gaps, &view.x, origin.x + head_w, edge_zone + 2.0) {
+                        match headers::hit_header_divider(p.x, gaps, &view.x, origin.x + head_w, edge_zone + 1.0) {
                             Some(headers::HeaderDividerHit::HiddenGap(gap)) => {
                                 if !self.edit_blocked()
                                     && !self.prot_denied(sheetcore::protection::ProtOp::FormatColumns, "调整列宽")
@@ -736,7 +736,7 @@ impl SheetApp {
                         }
                     } else if in_row_head {
                         let gaps = hidden_gaps.row_gaps_at(view, p.y);
-                        match headers::hit_header_divider(p.y, gaps, &view.y, origin.y + hh, edge_zone + 2.0) {
+                        match headers::hit_header_divider(p.y, gaps, &view.y, origin.y + hh, edge_zone + 1.0) {
                             Some(headers::HeaderDividerHit::HiddenGap(gap)) => {
                                 if !self.edit_blocked()
                                     && !self.prot_denied(sheetcore::protection::ProtOp::FormatRows, "调整行高")
@@ -957,9 +957,10 @@ impl SheetApp {
                     }
                 } else if view.in_col_header(pos) {
                     let gaps = hidden_gaps.col_gaps_at(view, pos.x);
-                    match headers::hit_header_divider(pos.x, gaps, &view.x, origin.x + head_w, 5.0) {
+                    match headers::hit_header_divider(pos.x, gaps, &view.x, origin.x + head_w, 5.5) {
                         Some(headers::HeaderDividerHit::HiddenGap(gap)) => {
                             if resp.double_clicked() {
+                                self.interaction.col_drag = None;
                                 self.unhide_header_gap(true, gap.start, gap.end);
                             }
                             return true;
@@ -977,8 +978,18 @@ impl SheetApp {
                                 );
                             }
                             if resp.double_clicked() {
-                                let (sr1, sc1, sr2, sc2) = self.sel_rect();
-                                if sc2 > sc1 && c >= sc1 && c <= sc2 && sr1 == 0 && sr2 >= 1_000_000 {
+                                self.interaction.col_drag = None;
+                                let rects = self.sel_rects();
+                                let whole_col_spans: Vec<(u32, u32)> = rects
+                                    .iter()
+                                    .filter(|&&(r1, _, r2, _)| r1 == 0 && r2 >= 1_000_000)
+                                    .map(|&(_, c1, _, c2)| (c1, c2))
+                                    .collect();
+                                let multi_whole_cols = whole_col_spans.len() > 1
+                                    || whole_col_spans.iter().any(|&(c1, c2)| c2 > c1);
+                                if multi_whole_cols
+                                    && whole_col_spans.iter().any(|&(c1, c2)| c >= c1 && c <= c2)
+                                {
                                     self.autofit_sel_cols(ui.ctx());
                                 } else {
                                     self.autofit_col(ui.ctx(), c);
@@ -995,9 +1006,10 @@ impl SheetApp {
                     }
                 } else if view.in_row_header(pos) {
                     let gaps = hidden_gaps.row_gaps_at(view, pos.y);
-                    match headers::hit_header_divider(pos.y, gaps, &view.y, origin.y + hh, 5.0) {
+                    match headers::hit_header_divider(pos.y, gaps, &view.y, origin.y + hh, 5.5) {
                         Some(headers::HeaderDividerHit::HiddenGap(gap)) => {
                             if resp.double_clicked() {
+                                self.interaction.row_drag = None;
                                 self.unhide_header_gap(false, gap.start, gap.end);
                             }
                             return true;
@@ -1015,6 +1027,7 @@ impl SheetApp {
                                 );
                             }
                             if resp.double_clicked() {
+                                self.interaction.row_drag = None;
                                 let (sr1, sc1, sr2, sc2) = self.sel_rect();
                                 if sr2 > sr1 && r >= sr1 && r <= sr2 && sc1 == 0 && sc2 >= 16_383 {
                                     self.autofit_sel_rows(ui.ctx());

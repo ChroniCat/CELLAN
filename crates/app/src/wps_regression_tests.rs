@@ -5305,3 +5305,221 @@ fn format_cells_wps_enhanced_all_six_tabs_roundtrip_and_undo() {
     assert_eq!(app.undo.top_undo_id(), undo_id_before, "受保护表拒写不得压入撤销");
     assert_eq!(app.wb.display_cell(0, 0, 0), "0.01亿元");
 }
+
+#[test]
+fn general_long_decimal_auto_rounds_without_hashes_and_col_divider_dblclick_autofits() {
+    let _env = crate::test_env::TestEnv::new("general_decimal_and_col_dblclick_autofit");
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    let mut app = wps_app(&ctx);
+    let mut frame = eframe::Frame::_new_kittest();
+
+    let s_big_gen = app.wb.styles.intern(sheetcore::style::CellStyle {
+        size: 14.0,
+        bold: true,
+        ..Default::default()
+    });
+    let s_multi_gen = app.wb.styles.intern(sheetcore::style::CellStyle {
+        size: 14.0,
+        bold: true,
+        format: "General;General;General;@".into(),
+        ..Default::default()
+    });
+    let s_explicit_wide = app.wb.styles.intern(sheetcore::style::CellStyle {
+        size: 14.0,
+        bold: true,
+        indent: 1,
+        format: "#,##0.00000000".into(),
+        ..Default::default()
+    });
+    let s_vmerge_num = app.wb.styles.intern(sheetcore::style::CellStyle {
+        size: 12.0,
+        bold: true,
+        format: "#,##0.000000".into(),
+        ..Default::default()
+    });
+    {
+        let sh = app.wb.sheet_mut(0);
+        // 列 A（72px 默认宽，14pt 粗体）：常规长小数绝不应出现 ###，必须自动收起小数
+        sh.set(0, 0, Cell { value: Value::Number(10.0 / 3.0), formula: Some("=10/3".into()) });
+        sh.set_style(0, 0, s_big_gen);
+        sh.set(1, 0, Cell { value: Value::Number(100.0 / 7.0), formula: None });
+        sh.set_style(1, 0, s_multi_gen);
+        sh.set(2, 0, Cell { value: Value::Number(-123_456_789_012.0), formula: None });
+        sh.set_style(2, 0, s_big_gen);
+
+        // 列 B（45px 窄列 + 显式 8 位小数 + 缩进 1 + 14pt 粗体）：窄列时应显示 ###，双击分隔线后完整展开无 ###
+        sh.cols.set(1, 45.0);
+        sh.set(0, 1, Cell { value: Value::Text("金额".into()), formula: None });
+        sh.set(1, 1, Cell { value: Value::Number(1_234_567.89012345), formula: None });
+        sh.set_style(1, 1, s_explicit_wide);
+
+        // 列 C（50px 窄列 + 单列纵向合并 C2:C4）：纵向合并格必须参与列宽自适应
+        sh.cols.set(2, 50.0);
+        sh.set(1, 2, Cell { value: Value::Number(987_654_321.123456), formula: None });
+        sh.set_style(1, 2, s_vmerge_num);
+        sh.merges.push((1, 2, 3, 2));
+
+        // 列 D（280px 宽列 + 14pt 粗体）：常规长小数最多 15 位有效数字且绝不溢出为超长 ###
+        sh.cols.set(3, 280.0);
+        sh.set(0, 3, Cell { value: Value::Number(10.0 / 3.0), formula: Some("=10/3".into()) });
+        sh.set_style(0, 3, s_big_gen);
+    }
+
+    let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+    let mut t_sec = 0.0f64;
+    let mut render = |app: &mut SheetApp, events: Vec<egui::Event>| -> Vec<(String, egui::Pos2)> {
+        t_sec += 0.05;
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t_sec),
+                events,
+                ..Default::default()
+            },
+            |ctx| eframe::App::update(app, ctx, &mut frame),
+        );
+        let mut items = Vec::new();
+        for cs in &out.shapes {
+            collect_shape_texts_with_pos(std::slice::from_ref(&cs.shape), &mut items);
+        }
+        items
+    };
+
+    // 首帧渲染：列 A（窄）与列 D（宽）的常规长小数都不得变成 ###；列 B（窄显式格式）应显示 ###
+    let _ = render(&mut app, vec![]);
+    let texts_before = render(&mut app, vec![]);
+    let (grid_x0, body_y0, col_hdr_mid_y) = {
+        let snap = app
+            .interaction
+            .last_grid_hit
+            .as_ref()
+            .expect("首帧渲染后应写入 GridHitSnapshot");
+        (snap.body.x, snap.body.y, (snap.rect.min.y + snap.body.y) * 0.5)
+    };
+    let col_a_end = grid_x0 + app.wb.sheet(0).cols.size(0);
+    let col_b_end = col_a_end + app.wb.sheet(0).cols.size(1);
+    let col_c_end = col_b_end + app.wb.sheet(0).cols.size(2);
+
+    // 校验列 A 常规长小数自动收起，无 ###（14pt 粗体在默认 20px 首行中垂直居中顶边可略高于 body_y0 ~1px）
+    let col_a_texts: Vec<&str> = texts_before
+        .iter()
+        .filter(|(_, p)| p.x >= grid_x0 && p.x < col_a_end && p.y >= body_y0 - 4.0)
+        .map(|(t, _)| t.as_str())
+        .collect();
+    assert!(
+        col_a_texts.iter().any(|t| t.starts_with("3.33")),
+        "列 A 14pt 粗体常规长小数应自动收起小数而非显示 ###: {col_a_texts:?}"
+    );
+    assert!(
+        col_a_texts.iter().any(|t| t.starts_with("14.2")),
+        "列 A 多段常规格式应自动收起小数: {col_a_texts:?}"
+    );
+    assert!(
+        !col_a_texts.iter().any(|t| t.contains('#')),
+        "列 A 常规格式不得出现 ###: {col_a_texts:?}"
+    );
+
+    // 校验列 D 宽列常规长小数精确保留 15 位有效数字且无 ###
+    let col_d_texts: Vec<&str> = texts_before
+        .iter()
+        .filter(|(_, p)| p.x >= col_c_end && p.y >= body_y0 - 4.0)
+        .map(|(t, _)| t.as_str())
+        .collect();
+    assert!(
+        col_d_texts.iter().any(|t| *t == "3.33333333333333"),
+        "列 D 宽列应精确显示 15 位有效数字且无浮点尾噪/井号: {col_d_texts:?}"
+    );
+    assert!(
+        !col_d_texts.iter().any(|t| t.contains('#')),
+        "列 D 宽列不得出现超长井号: {col_d_texts:?}"
+    );
+
+    // 校验列 B 窄列在自适应前确实出现 ###
+    let col_b_before: Vec<&str> = texts_before
+        .iter()
+        .filter(|(_, p)| p.x >= col_a_end && p.x < col_b_end && p.y >= body_y0 - 4.0)
+        .map(|(t, _)| t.as_str())
+        .collect();
+    assert!(
+        col_b_before.iter().any(|t| t.starts_with('#')),
+        "列 B 显式 8 位小数窄列自适应前应显示 ###: {col_b_before:?}"
+    );
+
+    // 模拟真实鼠标双击列 B 右侧分隔线偏右 2px（此前该区域是死区，双击无反应）
+    let dbl_pos = egui::pos2(col_b_end + 2.0, col_hdr_mid_y);
+    for _click in 0..2 {
+        let _ = render(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(dbl_pos),
+                egui::Event::PointerButton {
+                    pos: dbl_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = render(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(dbl_pos),
+                egui::Event::PointerButton {
+                    pos: dbl_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    let col_b_w_after = app.wb.sheet(0).cols.size(1);
+    assert!(
+        col_b_w_after > 150.0,
+        "双击列 B 分隔线偏右 2px 必须触发自适应扩宽，实际宽度={col_b_w_after}"
+    );
+
+    // 扩宽后重新渲染：列 B 必须完整显示 1,234,567.89012345 且不再出现 ###
+    let texts_after = render(&mut app, vec![]);
+    let col_b_end_after = col_a_end + col_b_w_after;
+    let col_b_after: Vec<&str> = texts_after
+        .iter()
+        .filter(|(_, p)| p.x >= col_a_end && p.x < col_b_end_after && p.y >= body_y0 - 4.0)
+        .map(|(t, _)| t.as_str())
+        .collect();
+    assert!(
+        col_b_after.iter().any(|t| *t == "1,234,567.89012345"),
+        "列 B 双击自适应后应完整显示显式小数: {col_b_after:?}"
+    );
+    assert!(
+        !col_b_after.iter().any(|t| t.contains('#')),
+        "列 B 双击自适应后不得残留 ###: {col_b_after:?}"
+    );
+
+    // 校验单列纵向合并 C2:C4 自适应扩宽并消除 ###
+    app.autofit_col(&ctx, 2);
+    assert!(
+        app.wb.sheet(0).cols.size(2) > 130.0,
+        "单列纵向合并的显式数值必须参与列宽自适应，实际={}",
+        app.wb.sheet(0).cols.size(2)
+    );
+    let texts_c = render(&mut app, vec![]);
+    let col_c_start = col_a_end + app.wb.sheet(0).cols.size(1);
+    let col_c_end_after = col_c_start + app.wb.sheet(0).cols.size(2);
+    let col_c_after: Vec<&str> = texts_c
+        .iter()
+        .filter(|(_, p)| p.x >= col_c_start && p.x < col_c_end_after && p.y >= body_y0 - 4.0)
+        .map(|(t, _)| t.as_str())
+        .collect();
+    assert!(
+        col_c_after.iter().any(|t| *t == "987,654,321.123456"),
+        "列 C 纵向合并数值自适应后应完整显示: {col_c_after:?}"
+    );
+    assert!(!col_c_after.iter().any(|t| t.contains('#')));
+
+    // 撤销列 C、列 B 自适应：列 B 必须恢复原宽 45px
+    assert!(app.apply_undo(false));
+    assert!(app.apply_undo(false));
+    assert!((app.wb.sheet(0).cols.size(1) - 45.0).abs() < 0.1);
+}

@@ -192,11 +192,9 @@ impl SheetApp {
             if d.down { border_lines::paint(painter, rect.left_top(), rect.right_bottom(), kind, color, 1.0); }
         }
         if let Some(cell) = self.wb.sheet(self.sheet_idx).get(r, c) {
-            // UI-14.3：常规格式按当前列宽决定显示（放不下就科学计数），
-            // 宽度换算回字符数：px = 字符×8+5，再按缩放折回逻辑像素。
-            let cap = (((rect.width() / self.doc.view.zoom.max(0.01)) - 5.0) / 8.0)
-                .floor()
-                .max(1.0) as usize;
+            // UI-14.3：常规格式按当前列宽、缩放与字号估算字符上限（放不下时在排版后自动收起小数或切科学计数）
+            let zoom_scale = self.doc.view.zoom * self.interaction.paint_scale;
+            let cap = Self::estimate_general_fit_cap(rect.width(), zoom_scale, st.size);
             let hide_for_icon = ov
                 .and_then(|o| o.icon.as_ref())
                 .is_some_and(|m| !m.show_value)
@@ -528,6 +526,22 @@ impl SheetApp {
                     }
                     if is_num_display && !st.vertical_text && st.rotation == 0 && st.halign != 4 {
                         let available = (rect.width() - right_pad - icon_shift - indent_px).max(0.0);
+                        if g.size().x > available {
+                            Self::fit_general_number_galley(
+                                painter,
+                                self.wb.date_system,
+                                &cell.value,
+                                &st.format,
+                                cap,
+                                available,
+                                &eff_font,
+                                color,
+                                italic,
+                                st.vert_align,
+                                &mut txt,
+                                &mut g,
+                            );
+                        }
                         if g.size().x > available {
                             g = Self::overflow_hashes(
                                 painter, available, eff_font.clone(), color, italic, st.vert_align,

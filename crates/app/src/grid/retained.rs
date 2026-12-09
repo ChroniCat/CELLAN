@@ -132,7 +132,7 @@ pub(super) fn theme_table_fill(
 }
 
 #[inline]
-pub(super) fn has_filter_button_at(
+pub(crate) fn has_filter_button_at(
     sh: &sheetcore::Sheet,
     merges: &grid_render_cache::MergeCache,
     r: u32,
@@ -414,6 +414,72 @@ impl SheetApp {
         painter.layout_job(job)
     }
 
+    /// 估算单元格当前宽度能容纳的「常规」格式字符上限（综合逻辑缩放、`paint_scale` 与字号）。
+    #[inline]
+    pub(crate) fn estimate_general_fit_cap(
+        cell_w_px: f32,
+        zoom_scale: f32,
+        font_pt: f32,
+    ) -> usize {
+        let logical_w = cell_w_px / zoom_scale.max(0.01);
+        let char_w = (8.0 * (font_pt.max(6.0) / 11.0)).max(4.5);
+        ((logical_w - 5.0) / char_w).floor().clamp(1.0, 20.0) as usize
+    }
+
+    /// 对标 WPS/Excel：常规格式数字的真实字形宽度超过单元格可用宽度时，自动收起多余小数位
+    /// （或切科学计数）直至放入格内；仅当连最短形式也放不下时才回退为 `###`。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fit_general_number_galley(
+        painter: &egui::Painter,
+        date_system: sheetcore::model::DateSystem,
+        val: &Value,
+        fmt: &str,
+        initial_cap: usize,
+        available: f32,
+        font: &FontId,
+        color: Color32,
+        italic: bool,
+        vert_align: u8,
+        txt: &mut String,
+        g: &mut std::sync::Arc<egui::Galley>,
+    ) {
+        let Value::Number(n) = *val else {
+            return;
+        };
+        if !n.is_finite() || !sheetcore::style::format_uses_general_for_number(fmt, n) {
+            return;
+        }
+        let cur_chars = txt.chars().count();
+        let mut try_cap = initial_cap.min(cur_chars).saturating_sub(1);
+        let mut steps = 0u8;
+        while try_cap >= 1 && g.size().x > available && steps < 12 {
+            steps += 1;
+            let shrunk = sheetcore::style::format_value_in_fit(date_system, val, fmt, try_cap);
+            if shrunk != *txt {
+                *txt = shrunk;
+                *g = Self::layout_cell_galley(
+                    painter,
+                    txt.clone(),
+                    font.clone(),
+                    color,
+                    italic,
+                    vert_align,
+                    None,
+                    egui::Align::Min,
+                );
+            }
+            if g.size().x <= available {
+                break;
+            }
+            let est = ((try_cap as f32) * (available / g.size().x.max(1.0))).floor() as usize;
+            let next_cap = est.min(try_cap.saturating_sub(1));
+            if next_cap == try_cap {
+                break;
+            }
+            try_cap = next_cap;
+        }
+    }
+
     pub(crate) fn overflow_hashes(
         painter: &egui::Painter,
         available: f32,
@@ -649,9 +715,7 @@ impl SheetApp {
 
         let mut accounting_line = None;
         let text = if let Some(cell) = cell_opt.as_deref() {
-            let cap = (((w_rect / rc.layout_zoom.max(0.01)) - 5.0) / 8.0)
-                .floor()
-                .max(1.0) as usize;
+            let cap = Self::estimate_general_fit_cap(w_rect, zoom_scale, st.size);
             let hide_for_icon = ov
                 .and_then(|o| o.icon.as_ref())
                 .is_some_and(|m| !m.show_value)
@@ -1074,6 +1138,22 @@ impl SheetApp {
                     }
                     if is_num_display && !st.vertical_text && st.rotation == 0 && st.halign != 4 {
                         let available = (w_rect - right_pad - icon_shift - indent_px).max(0.0);
+                        if g.size().x > available {
+                            Self::fit_general_number_galley(
+                                rc.painter,
+                                rc.wb.date_system,
+                                &cell.value,
+                                &st.format,
+                                cap,
+                                available,
+                                &eff_font,
+                                color,
+                                italic,
+                                st.vert_align,
+                                &mut txt,
+                                &mut g,
+                            );
+                        }
                         if g.size().x > available {
                             g = Self::overflow_hashes(
                                 rc.painter, available, eff_font.clone(), color, italic, st.vert_align,

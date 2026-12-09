@@ -820,7 +820,7 @@ pub fn format_for_text_fn(
     } else {
         crate::model::DateSystem::D1900
     };
-    crate::formula::with_date_system(sys, || format_value_core(val, fmt, false, true))
+    crate::formula::with_date_system(sys, || format_value_core(val, fmt, false, true, None))
 }
 
 /// 按字面格式串格式化（供 `TEXT()` 使用，不把 `mm-dd-yy` 改写成本机区域短日期）。
@@ -855,9 +855,11 @@ pub(crate) fn format_i64_into(v: i64, buf: &mut [u8; 24]) -> &str {
     unsafe { std::str::from_utf8_unchecked(&buf[pos..24]) }
 }
 
-/// Excel「常规」在列宽放不下时的显示规则（实测 Excel 16.0）：
-/// 最多 11 个字符；整数 11 位以内原样、12 位起科学计数；小数按可用宽度
-/// 四舍五入并去掉尾零；有效位不足 3 位时改科学计数；科学计数尾零同样去掉。
+/// Excel / WPS「常规」在列宽放不下时的显示规则（实测 Excel 16.0）：
+/// 整数 11 位以内原样、12 位起科学计数；小数最多保留 15 位有效数字并按可用宽度
+/// 自动四舍五入、去掉尾零（不会在宽列输出 15 位之后的二进制浮点噪声）；
+/// 有效位不足 3 位时改科学计数（极窄列若科学计数本身放不下且能显示 `0.x` 则优先定点数）；
+/// 科学计数尾零同样去掉。
 pub fn general_display(n: f64, cap: usize) -> String {
     use std::fmt::Write;
     if n == 0.0 {
@@ -866,9 +868,12 @@ pub fn general_display(n: f64, cap: usize) -> String {
     if !n.is_finite() {
         return n.to_string();
     }
-    let cap = cap.max(4);
+    let cap = cap.max(1);
     let neg = n < 0.0;
-    let a = n.abs();
+    let a = crate::formula::functions::round_sig15(n.abs());
+    if a == 0.0 {
+        return "0".into();
+    }
     let avail = cap.saturating_sub(usize::from(neg));
 
     // Fast stack path for exact integers up to 11 digits (covers >80% of IDs/counts/amounts).
@@ -888,14 +893,18 @@ pub fn general_display(n: f64, cap: usize) -> String {
 
     // 用 15 位有效数字定指数，避免 log10 在 1eN 边界上的浮点误差（栈缓冲零堆分配）
     let mut sci_buf = StackFmt::<48>::new();
-    let _ = write!(sci_buf, "{a:.15e}");
+    let _ = write!(sci_buf, "{a:.14e}");
     let sci = sci_buf.as_str();
     let (_, exp_s) = sci.split_once('e').unwrap_or((sci, "0"));
     let exp: i32 = exp_s.parse().unwrap_or(0);
     let exp_chars = if exp.abs() >= 100 { 5 } else { 4 }; // E+11 / E+100
     // 列够宽时 Excel 的 11 字符上限只算数字主体，负号另占一格；
     // 窄列（默认 8.43）则连负号一起算进总宽。
-    let sci_avail = if neg && cap < 11 { cap - 1 } else { cap };
+    let sci_avail = if neg && cap < 11 {
+        cap.saturating_sub(1)
+    } else {
+        cap
+    };
     let mut out_buf = StackFmt::<64>::new();
     if neg {
         let _ = out_buf.write_str("-");
@@ -914,13 +923,15 @@ pub fn general_display(n: f64, cap: usize) -> String {
                     return fb;
                 }
             } else {
-                let decimals = avail.saturating_sub(int_digits + 1);
+                // 限制总有效数字 <= 15（Excel/WPS 精度上限），避免宽列出现二进制浮点尾噪
+                let max_sig_dec = 15usize.saturating_sub(int_digits);
+                let decimals = avail.saturating_sub(int_digits + 1).min(max_sig_dec);
                 if write!(out_buf, "{a:.decimals$}").is_err() {
                     let mut fb = trim_zeros(format!("{a:.decimals$}"));
                     if fb.is_empty() {
                         fb = "0".into();
                     }
-                    if neg {
+                    if neg && fb != "0" {
                         fb.insert(0, '-');
                     }
                     return fb;
@@ -928,6 +939,13 @@ pub fn general_display(n: f64, cap: usize) -> String {
                 out_buf.trim_decimal_zeros_from(body_start);
                 if out_buf.len == body_start {
                     let _ = out_buf.write_str("0");
+                }
+                // 四舍五入进位导致整数位数超出可用宽度（如 99999.6 在 cap=5 进位成 100000）：
+                // 若科学计数更短则切换科学计数。
+                if out_buf.len - body_start > avail && sci_avail >= 1 + exp_chars {
+                    out_buf.len = body_start;
+                    let sci_dec = sci_avail.saturating_sub(1 + 1 + exp_chars).min(5);
+                    write_sci_into(&mut out_buf, a, exp, sci_dec);
                 }
             }
         } else {
@@ -937,8 +955,11 @@ pub fn general_display(n: f64, cap: usize) -> String {
     } else {
         let decimals_avail = avail.saturating_sub(2);
         let leading = (-exp - 1) as usize;
-        // 固定小数至少能写出 3 位有效数字，否则 Excel 改科学计数
-        if leading + 3 <= decimals_avail {
+        // 固定小数至少能写出 3 位有效数字，否则 Excel 改科学计数；
+        // 极窄列（连最短科学计数 1E-01 都放不下）若能显示 `0.x` 则优先保留定点数。
+        let narrow_fixed_ok =
+            leading == 0 && decimals_avail >= 1 && sci_avail < 1 + exp_chars;
+        if leading + 3 <= decimals_avail || narrow_fixed_ok {
             let decimals = decimals_avail.min(15);
             let _ = write!(out_buf, "{a:.decimals$}");
             out_buf.trim_decimal_zeros_from(body_start);
@@ -949,6 +970,9 @@ pub fn general_display(n: f64, cap: usize) -> String {
             let decimals = sci_avail.saturating_sub(1 + 1 + exp_chars).min(5);
             write_sci_into(&mut out_buf, a, exp, decimals);
         }
+    }
+    if out_buf.as_str() == "-0" {
+        return "0".into();
     }
     out_buf.as_str().to_owned()
 }
@@ -1000,8 +1024,31 @@ pub fn format_value_in_fit(
 }
 
 #[inline]
-fn is_general_format_code(s: &str) -> bool {
+pub fn is_general_format_code(s: &str) -> bool {
     s.eq_ignore_ascii_case("general") || s.eq_ignore_ascii_case("g/通用格式")
+}
+
+/// 判断给定格式串对数值 `n` 是否走「常规」自适应小数/科学计数渲染（含空格式、`General`、`G/通用格式` 及多段格式中命中的常规段）。
+pub fn format_uses_general_for_number(fmt: &str, n: f64) -> bool {
+    let trimmed = fmt.trim();
+    if trimmed.is_empty() || is_general_format_code(trimmed) {
+        return true;
+    }
+    if !trimmed.contains("General")
+        && !trimmed.contains("general")
+        && !trimmed.contains("通用格式")
+        && !trimmed.contains('@')
+    {
+        return false;
+    }
+    let sections = format_sections(trimmed);
+    let Some((sec, _, _)) = select_numeric_section(&sections, n) else {
+        return true;
+    };
+    matches!(sec.kind, SectionKind::General)
+        || (matches!(sec.kind, SectionKind::Fallback)
+            && has_unquoted_at(&sec.raw)
+            && !sec.renders_number())
 }
 
 pub fn format_value_fit(v: &crate::model::Value, fmt: &str, cap: usize) -> String {
@@ -1013,7 +1060,7 @@ pub fn format_value_fit(v: &crate::model::Value, fmt: &str, cap: usize) -> Strin
             other => other.display(),
         };
     }
-    format_value(v, fmt)
+    format_value_core(v, fmt, true, false, Some(cap)).unwrap_or_else(|()| "###".to_string())
 }
 
 // Rendered values vary by cell. The format sections, signs, date token programs,
@@ -2042,7 +2089,7 @@ fn has_unquoted_at(sec: &str) -> bool {
 }
 
 pub fn format_value(v: &crate::model::Value, fmt: &str) -> String {
-    format_value_core(v, fmt, true, false).unwrap_or_else(|()| "###".to_string())
+    format_value_core(v, fmt, true, false, None).unwrap_or_else(|()| "###".to_string())
 }
 
 fn format_value_core(
@@ -2050,6 +2097,7 @@ fn format_value_core(
     fmt: &str,
     localize_short_date: bool,
     text_fn_mode: bool,
+    general_cap: Option<usize>,
 ) -> Result<String, ()> {
     use crate::model::Value;
     if text_fn_mode {
@@ -2077,7 +2125,7 @@ fn format_value_core(
         }
     } else if fmt.trim().is_empty() || is_general_format_code(fmt.trim()) {
         return Ok(match v {
-            Value::Number(n) => general_display(*n, 11),
+            Value::Number(n) => general_display(*n, general_cap.unwrap_or(11)),
             other => other.display(),
         });
     }
@@ -2090,13 +2138,14 @@ fn format_value_core(
     };
     let fmt: &str = localized.as_deref().unwrap_or(fmt);
     let sections = format_sections(fmt);
-    format_value_sections(v, &sections, text_fn_mode)
+    format_value_sections(v, &sections, text_fn_mode, general_cap)
 }
 
 fn format_value_sections(
     v: &crate::model::Value,
     sections: &[FormatSection],
     text_fn_mode: bool,
+    general_cap: Option<usize>,
 ) -> Result<String, ()> {
     use crate::model::Value;
     let coerced: Option<Value> = if text_fn_mode {
@@ -2112,7 +2161,11 @@ fn format_value_sections(
     match eff_v {
         Value::Number(n) => {
             let Some((sec, val, need_minus)) = select_numeric_section(sections, *n) else {
-                return Ok(general_number(*n));
+                return Ok(if text_fn_mode {
+                    general_number(*n)
+                } else {
+                    general_display(*n, general_cap.unwrap_or(11))
+                });
             };
             if matches!(sec.kind, SectionKind::Fallback)
                 && has_unquoted_at(&sec.raw)
@@ -2121,13 +2174,21 @@ fn format_value_sections(
                 return Ok(if text_fn_mode {
                     general_number(*n)
                 } else {
-                    general_display(*n, 11)
+                    general_display(*n, general_cap.unwrap_or(11))
                 });
             }
             let mut need_minus = need_minus;
             let mut out = match &sec.kind {
                 SectionKind::Hidden => String::new(),
-                SectionKind::General => general_number(val),
+                SectionKind::General => {
+                    if text_fn_mode {
+                        general_number(val)
+                    } else {
+                        let signed = if need_minus { -val } else { val };
+                        need_minus = false;
+                        general_display(signed, general_cap.unwrap_or(11))
+                    }
+                }
                 SectionKind::Date(date) => {
                     let sys = crate::formula::current_date_system();
                     if !sys.is_1904() && *n < 0.0 {
@@ -2472,7 +2533,7 @@ pub(crate) fn format_display_parts(
         format_value_in_fit(sys, v, fmt, c)
     } else {
         crate::formula::with_date_system(sys, || {
-            format_value_sections(v, &sections, false).unwrap_or_else(|()| "###".to_string())
+            format_value_sections(v, &sections, false, None).unwrap_or_else(|()| "###".to_string())
         })
     };
     let accounting = if need_accounting && !text.is_empty() && fmt.contains('*') {
@@ -3789,6 +3850,48 @@ mod tests {
         assert_eq!(format_value_fit(&n(1234.5), "0.00", 8), "1234.50");
         assert_eq!(format_value_fit(&n(123456789012.0), "", 8), "1.23E+11");
         assert_eq!(format_value_fit(&n(123456789012.0), "General", 11), "1.23457E+11");
+    }
+
+    #[test]
+    fn general_display_caps_wide_precision_and_shortens_decimals_for_narrow_cols() {
+        let n = |v: f64| Value::Number(v);
+        // 1) 宽列下常规格式最多保留 15 位有效数字，绝不输出二进制浮点尾噪
+        assert_eq!(general_display(10.0 / 3.0, 40), "3.33333333333333");
+        assert_eq!(general_display(10.0 / 3.0, 80), "3.33333333333333");
+        assert_eq!(general_display(1.0 / 3.0, 40), "0.333333333333333");
+        assert_eq!(general_display(0.1 + 0.2, 40), "0.3");
+        assert_eq!(general_display(-100.0 / 7.0, 40), "-14.2857142857143");
+
+        // 2) 窄列下逐步自动收起小数位，不溢成 ###
+        assert_eq!(general_display(10.0 / 3.0, 8), "3.333333");
+        assert_eq!(general_display(10.0 / 3.0, 5), "3.333");
+        assert_eq!(general_display(10.0 / 3.0, 4), "3.33");
+        assert_eq!(general_display(10.0 / 3.0, 3), "3.3");
+        assert_eq!(general_display(10.0 / 3.0, 2), "3");
+        assert_eq!(general_display(0.5, 4), "0.5");
+        assert_eq!(general_display(0.3333333, 4), "0.33");
+        // 四舍五入进位导致超宽时自动改科学计数
+        assert_eq!(general_display(99999.6, 5), "1E+05");
+
+        // 3) 多段常规格式（WPS 模板常见）同样按列宽收起小数；显式数值格式不受影响
+        for gen_fmt in ["", "General", "G/通用格式", "General;General;General;@", "[Red]G/通用格式"] {
+            assert!(
+                format_uses_general_for_number(gen_fmt, 10.0 / 3.0),
+                "should treat {gen_fmt:?} as General"
+            );
+            assert_eq!(
+                format_value_fit(&n(10.0 / 3.0), gen_fmt, 6),
+                "3.3333",
+                "fmt={gen_fmt:?}"
+            );
+        }
+        for explicit in ["0.00000000", "#,##0.00", "0!.0,\"万元\""] {
+            assert!(
+                !format_uses_general_for_number(explicit, 10.0 / 3.0),
+                "explicit {explicit:?} must not be treated as General"
+            );
+        }
+        assert_eq!(format_value_fit(&n(10.0 / 3.0), "0.000000", 4), "3.333333");
     }
 
     #[test]

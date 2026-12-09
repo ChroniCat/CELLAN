@@ -118,42 +118,73 @@ impl SheetApp {
         self.apply_row_heights_undoable(updates, msg);
     }
 
-    /// 选中列自动调整列宽（批量：共享二分 `MergeIndex` + O(1) 数值格式宽度上界粗筛 + 并行扫描 + Undo）
+    /// 选中列自动调整列宽（批量：共享二分 `MergeIndex` + O(1) 数值格式宽度上界粗筛 + 真实字形宽度校准 + 并行扫描 + Undo）
     pub(super) fn autofit_sel_cols(&mut self, ctx: &egui::Context) {
         if self.prot_denied(sheetcore::protection::ProtOp::FormatColumns, "调整列宽") {
             return;
         }
-        let (_, c1, _, mut c2) = self.sel_rect();
-        if c2 - c1 > 500 {
-            if let Some((_, _, _, uc2)) = self.wb.sheet(self.sheet_idx).used_bounds() {
-                if uc2 >= c1 {
-                    c2 = c2.min(uc2);
-                } else {
-                    c2 = c1;
+        let used_c2 = self.wb.sheet(self.sheet_idx).used_bounds().map(|(_, _, _, uc2)| uc2);
+        let mut ranges: Vec<(u32, u32)> = self
+            .sel_rects()
+            .into_iter()
+            .map(|(_, c1, _, mut c2)| {
+                if c2 - c1 > 500 {
+                    if let Some(uc2) = used_c2 {
+                        if uc2 >= c1 {
+                            c2 = c2.min(uc2);
+                        } else {
+                            c2 = c1;
+                        }
+                    } else {
+                        c2 = c1;
+                    }
                 }
+                (c1, c2.min(16_383))
+            })
+            .collect();
+        ranges.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+        for (c1, c2) in ranges {
+            if let Some(last) = merged.last_mut()
+                && c1 <= last.1.saturating_add(1)
+            {
+                last.1 = last.1.max(c2);
             } else {
-                c2 = c1;
+                merged.push((c1, c2));
             }
         }
-        if c2 - c1 > 2_048 {
+        let total_cols: u64 = merged
+            .iter()
+            .map(|&(c1, c2)| u64::from(c2.saturating_sub(c1)) + 1)
+            .sum();
+        if total_cols > 2_049 {
             self.status = "选中非空列数过多，请缩小范围后再自适应列宽".into();
             return;
         }
-        if c1 == c2 {
-            self.autofit_col(ctx, c1);
+        if merged.len() == 1 && merged[0].0 == merged[0].1 {
+            self.autofit_col(ctx, merged[0].0);
             return;
         }
-        let updates = self.compute_autofit_cols(c1, c2);
-        let msg = format!(
-            "{}–{} 列宽已自适应",
-            cell_name(0, c1).trim_end_matches('1'),
-            cell_name(0, c2).trim_end_matches('1')
-        );
+        let mut updates = Vec::new();
+        for &(c1, c2) in &merged {
+            updates.extend(self.compute_autofit_cols(ctx, c1, c2));
+        }
+        let first_c = merged.first().map_or(0, |r| r.0);
+        let last_c = merged.last().map_or(0, |r| r.1);
+        let msg = if merged.len() == 1 {
+            format!(
+                "{}–{} 列宽已自适应",
+                cell_name(0, first_c).trim_end_matches('1'),
+                cell_name(0, last_c).trim_end_matches('1')
+            )
+        } else {
+            format!("已自适应 {} 列宽", total_cols)
+        };
         self.apply_col_widths_undoable(updates, msg);
     }
 
-    /// 批量计算列区间自适应宽度（全列稀疏扫描 + O(log M) 合并格跳过 + 格式化数值/日期精确字符上界 + 多列并行扫描）。
-    fn compute_autofit_cols(&mut self, c1: u32, c2: u32) -> Vec<(u32, f32)> {
+    /// 批量计算列区间自适应宽度（全列稀疏扫描 + O(log M) 跨列合并跳过 + 格式化数值精确字形宽度校准 + 多列并行扫描）。
+    fn compute_autofit_cols(&mut self, ctx: &egui::Context, c1: u32, c2: u32) -> Vec<(u32, f32)> {
         let c2 = c2.min(16_383);
         if c1 > c2 {
             return Vec::new();
@@ -172,12 +203,33 @@ impl SheetApp {
         let sc_log = std::env::var_os("SC_AUTOFIT").is_some();
 
         let has_merges = !sh.merges.is_empty();
+        let has_filters = sh.filter.is_some() || !sh.tables.is_empty();
         let style_table_len = styles.len();
 
-        let scan_band = |band_r1: u32, band_r2: u32, band_c1: u32, band_c2: u32| -> (Vec<f32>, Vec<bool>) {
+        type NumCand = (u16, f32, f64, f32); // (sid, score_px, val, extra_pad)
+        let record_num_cand = |cands: &mut Vec<NumCand>, sid: u16, score: f32, n: f64, extra_pad: f32| {
+            if let Some(slot) = cands.iter_mut().find(|c| c.0 == sid) {
+                if score > slot.1 {
+                    *slot = (sid, score, n, extra_pad);
+                }
+                return;
+            }
+            if cands.len() < 4 {
+                cands.push((sid, score, n, extra_pad));
+            } else if let Some(min_slot) = cands
+                .iter_mut()
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                && score > min_slot.1
+            {
+                *min_slot = (sid, score, n, extra_pad);
+            }
+        };
+
+        let scan_band = |band_r1: u32, band_r2: u32, band_c1: u32, band_c2: u32| -> (Vec<f32>, Vec<bool>, Vec<Vec<NumCand>>) {
             let n_cols = (band_c2 - band_c1 + 1) as usize;
             let mut widths = vec![17.0f32; n_cols];
             let mut saw_text = vec![false; n_cols];
+            let mut num_cands: Vec<Vec<NumCand>> = (0..n_cols).map(|_| Vec::new()).collect();
             let mut style_bounds: Vec<Option<Box<AutofitStyleBound>>> =
                 (0..style_table_len).map(|_| None).collect();
             let mut text_px_cache: HashMap<(usize, u16), f32> = HashMap::new();
@@ -186,14 +238,21 @@ impl SheetApp {
                     continue;
                 }
                 let (r, col) = (key.row, key.col);
-                // Excel 的 AutoFit 不参与合并格：合并区宽度由用户/列宽决定。
-                if has_merges && merges.at(r, col).is_some() {
+                // Excel 的 AutoFit 跳过跨多列合并格；仅跨行的单列纵向合并（mc1 == mc2）仍由本列承担宽度。
+                if has_merges && merges.at(r, col).is_some_and(|(_, mc1, _, mc2)| mc2 > mc1) {
                     continue;
                 }
                 let idx = (col - band_c1) as usize;
                 let sid = sh.style_of(r, col);
                 let sid_idx = sid as usize;
                 let val = cell.value();
+                let filter_extra = if has_filters
+                    && crate::grid::has_filter_button_at(sh, merges, r, col)
+                {
+                    14.0f32
+                } else {
+                    0.0f32
+                };
                 if !sc_log {
                     if sid_idx >= style_bounds.len() {
                         style_bounds.resize_with(sid_idx + 1, || None);
@@ -211,13 +270,13 @@ impl SheetApp {
                                 && s.is_ascii()
                                 && s.len() < AUTOFIT_ASCII_LEN_CAP
                             {
-                                let exact_px = meta.ascii_px[s.len()];
+                                let exact_px = meta.ascii_px[s.len()] + filter_extra;
                                 widths[idx] = widths[idx].max(exact_px);
                                 continue;
                             }
                             let ptr_key = (std::sync::Arc::as_ptr(s) as *const () as usize, sid);
                             if let Some(&cached_px) = text_px_cache.get(&ptr_key) {
-                                widths[idx] = widths[idx].max(cached_px);
+                                widths[idx] = widths[idx].max(cached_px + filter_extra);
                                 continue;
                             }
                             let ub = sheetcore::display::autofit_chars_upper_bound(
@@ -226,7 +285,8 @@ impl SheetApp {
                                 meta.indent,
                                 meta.font_size,
                             ) * 8.0
-                                + 5.0;
+                                + 5.0
+                                + filter_extra;
                             if ub <= widths[idx] {
                                 continue;
                             }
@@ -244,15 +304,21 @@ impl SheetApp {
                             if text_px_cache.len() < 4096 {
                                 text_px_cache.insert(ptr_key, px);
                             }
-                            widths[idx] = widths[idx].max(px);
+                            widths[idx] = widths[idx].max(px + filter_extra);
                             continue;
                         }
                         Value::Number(n) if n.is_finite() => {
+                            let extra_pad = 6.0
+                                + filter_extra
+                                + meta.indent as f32 * meta.font_size * (4.0 / 3.0) * 2.0
+                                + if meta.accounting { 6.0 } else { 0.0 }
+                                + 4.0;
                             if let Some(max_chars) = meta.fmt.max_ascii_chars(*n)
                                 && max_chars < AUTOFIT_ASCII_LEN_CAP
                             {
                                 saw_text[idx] = true;
-                                let ub_px = meta.ascii_px[max_chars];
+                                let ub_px = meta.ascii_px[max_chars] + filter_extra;
+                                record_num_cand(&mut num_cands[idx], sid, ub_px + extra_pad, *n, extra_pad);
                                 if ub_px <= widths[idx] {
                                     continue;
                                 }
@@ -261,7 +327,7 @@ impl SheetApp {
                         Value::Bool(b) if meta.empty_format => {
                             saw_text[idx] = true;
                             let len = if *b { 4 } else { 5 };
-                            widths[idx] = widths[idx].max(meta.ascii_px[len]);
+                            widths[idx] = widths[idx].max(meta.ascii_px[len] + filter_extra);
                             continue;
                         }
                         _ => {}
@@ -282,7 +348,17 @@ impl SheetApp {
                 let chars = sheetcore::display::excel_autofit_chars_wrapped_at_size_font(
                     &txt, st.bold, st.indent, st.wrap, font_size, font,
                 );
-                let w = chars * 8.0 + 5.0;
+                let w = chars * 8.0 + 5.0 + filter_extra;
+                if let Value::Number(n) = val.as_ref()
+                    && n.is_finite()
+                {
+                    let extra_pad = 6.0
+                        + filter_extra
+                        + st.indent as f32 * font_size * (4.0 / 3.0) * 2.0
+                        + if st.format.contains('*') { 6.0 } else { 0.0 }
+                        + 4.0;
+                    record_num_cand(&mut num_cands[idx], sid, w + extra_pad, *n, extra_pad);
+                }
                 if sc_log {
                     let size = font_size * 4.0 / 3.0;
                     eprintln!(
@@ -297,10 +373,98 @@ impl SheetApp {
                 }
                 widths[idx] = widths[idx].max(w);
             }
-            (widths, saw_text)
+            (widths, saw_text, num_cands)
         };
 
-        let finish = |band_c1: u32, band_c2: u32, widths: Vec<f32>, saw_text: Vec<bool>| -> Vec<(u32, f32)> {
+        let fonts_ready =
+            ctx.cumulative_pass_nr() > 0 || ctx.input(|i| i.raw.screen_rect.is_some());
+        let finish = |band_c1: u32,
+                      band_c2: u32,
+                      mut widths: Vec<f32>,
+                      mut saw_text: Vec<bool>,
+                      num_cands: Vec<Vec<NumCand>>|
+         -> Vec<(u32, f32)> {
+            if fonts_ready {
+                let measure = |text: String,
+                               font_id: egui::FontId,
+                               italic: bool,
+                               vert_align: u8|
+                 -> f32 {
+                    let mut job = egui::text::LayoutJob::default();
+                    job.append(
+                        &text,
+                        0.0,
+                        egui::TextFormat {
+                            font_id,
+                            color: egui::Color32::BLACK,
+                            italics: italic,
+                            valign: match vert_align {
+                                1 => egui::Align::TOP,
+                                2 => egui::Align::BOTTOM,
+                                _ => egui::Align::Center,
+                            },
+                            ..Default::default()
+                        },
+                    );
+                    ctx.fonts(|f| f.layout_job(job).size().x)
+                };
+                for (i, cands) in num_cands.into_iter().enumerate() {
+                    for (sid, _score, n, extra_pad) in cands {
+                        let st = styles.get(sid);
+                        if st.vertical_text || st.rotation != 0 {
+                            continue;
+                        }
+                        let font_size = if st.size > 0.0 { st.size } else { 11.0 };
+                        let base_fs = (font_size * 4.0 / 3.0).max(5.0);
+                        let eff_fs = if st.vert_align != 0 {
+                            (base_fs * 0.70).max(5.0)
+                        } else {
+                            base_fs
+                        };
+                        let fname = if st.font.trim().is_empty() {
+                            ""
+                        } else {
+                            st.font.as_str()
+                        };
+                        let (family, fs_bold, _) = if st.bold {
+                            bold_font(fname, eff_fs)
+                        } else {
+                            (cell_family(fname), eff_fs, false)
+                        };
+                        let font_id = egui::FontId::new(fs_bold, family);
+                        let val = Value::Number(n);
+                        let measured_w = if st.format.contains('*')
+                            && let Some((left_txt, _rep, right_txt)) =
+                                sheetcore::style::format_accounting_split(
+                                    date_system,
+                                    &val,
+                                    &st.format,
+                                )
+                        {
+                            let lw = if left_txt.is_empty() {
+                                0.0
+                            } else {
+                                measure(left_txt, font_id.clone(), st.italic, st.vert_align)
+                            };
+                            let rw = if right_txt.is_empty() {
+                                0.0
+                            } else {
+                                measure(right_txt, font_id, st.italic, st.vert_align)
+                            };
+                            lw + rw + 6.0
+                        } else {
+                            let txt =
+                                sheetcore::style::format_value_in(date_system, &val, &st.format);
+                            if txt.is_empty() || txt == "###" {
+                                continue;
+                            }
+                            measure(txt, font_id, st.italic, st.vert_align)
+                        };
+                        saw_text[i] = true;
+                        widths[i] = widths[i].max((measured_w + extra_pad).ceil());
+                    }
+                }
+            }
             (band_c1..=band_c2)
                 .enumerate()
                 .map(|(i, col)| {
@@ -326,6 +490,7 @@ impl SheetApp {
             let pages_per = (total_pages as usize).div_ceil(workers) as u32;
             let mut widths = vec![17.0f32; count];
             let mut saw_text = vec![false; count];
+            let mut num_cands: Vec<Vec<NumCand>> = (0..count).map(|_| Vec::new()).collect();
             std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(workers);
                 let mut p = 0u32;
@@ -336,48 +501,55 @@ impl SheetApp {
                     p += pages_per;
                 }
                 for h in handles {
-                    if let Ok((pw, psaw)) = h.join() {
+                    if let Ok((pw, psaw, pcands)) = h.join() {
                         for i in 0..count {
                             widths[i] = widths[i].max(pw[i]);
                             saw_text[i] |= psaw[i];
+                            for (sid, score, n, extra_pad) in &pcands[i] {
+                                record_num_cand(&mut num_cands[i], *sid, *score, *n, *extra_pad);
+                            }
                         }
                     }
                 }
             });
-            finish(c1, c2, widths, saw_text)
+            finish(c1, c2, widths, saw_text, num_cands)
         } else if !sc_log && sh.len() >= 32_768 && count >= max_workers {
             // 单页宽表回退按列并行切分。
             let workers = max_workers.min(count);
             let chunk = count.div_ceil(workers) as u32;
-            let mut results: Vec<Vec<(u32, f32)>> = Vec::with_capacity(workers);
+            let mut raw_parts: Vec<(u32, u32, Vec<f32>, Vec<bool>, Vec<Vec<NumCand>>)> =
+                Vec::with_capacity(workers);
             std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(workers);
                 let mut cur = c1;
                 while cur <= c2 {
                     let end = (cur + chunk - 1).min(c2);
                     handles.push(s.spawn(move || {
-                        let (w, saw) = scan_band(0, r2, cur, end);
-                        finish(cur, end, w, saw)
+                        let (w, saw, cands) = scan_band(0, r2, cur, end);
+                        (cur, end, w, saw, cands)
                     }));
                     cur = end + 1;
                 }
                 for h in handles {
                     if let Ok(part) = h.join() {
-                        results.push(part);
+                        raw_parts.push(part);
                     }
                 }
             });
-            results.into_iter().flatten().collect()
+            raw_parts
+                .into_iter()
+                .flat_map(|(cur, end, w, saw, cands)| finish(cur, end, w, saw, cands))
+                .collect()
         } else {
-            let (w, saw) = scan_band(0, r2, c1, c2);
-            finish(c1, c2, w, saw)
+            let (w, saw, cands) = scan_band(0, r2, c1, c2);
+            finish(c1, c2, w, saw, cands)
         }
     }
 
     /// 按内容自适应列宽
-    pub(super) fn autofit_col(&mut self, _ctx: &egui::Context, col: u32) {
+    pub(super) fn autofit_col(&mut self, ctx: &egui::Context, col: u32) {
         let width = self
-            .compute_autofit_cols(col, col)
+            .compute_autofit_cols(ctx, col, col)
             .first()
             .map(|&(_, w)| w)
             .unwrap_or(72.0);
@@ -622,7 +794,7 @@ impl AutofitNumericFmt {
                     let digits = Self::u64_digits(a.floor() as u64);
                     Some(digits + 5 + usize::from(n < 0.0))
                 } else {
-                    Some(22)
+                    Some(12)
                 }
             }
             Self::DateFixed { max_chars } => {
@@ -666,6 +838,7 @@ struct AutofitStyleBound {
     ascii_px: [f32; AUTOFIT_ASCII_LEN_CAP],
     text_passthrough: bool,
     empty_format: bool,
+    accounting: bool,
     wrap: bool,
     bold: bool,
     indent: u8,
@@ -673,7 +846,7 @@ struct AutofitStyleBound {
 }
 
 fn classify_autofit_numeric_fmt(fmt: &str) -> AutofitNumericFmt {
-    if fmt.is_empty() || fmt.eq_ignore_ascii_case("General") {
+    if fmt.is_empty() || sheetcore::style::is_general_format_code(fmt.trim()) {
         return AutofitNumericFmt::General;
     }
     if fmt.contains('\n')
@@ -841,7 +1014,7 @@ fn classify_autofit_numeric_fmt(fmt: &str) -> AutofitNumericFmt {
                         i += 1;
                     }
                 }
-                '\\' | '_' => {
+                '\\' | '!' | '_' => {
                     literals = literals.saturating_add(2);
                     i += 1;
                 }
@@ -935,12 +1108,13 @@ fn build_one_autofit_style_bound(st: &sheetcore::style::CellStyle) -> AutofitSty
     }
     let text_passthrough = st.format.is_empty()
         || st.format == "@"
-        || st.format.eq_ignore_ascii_case("General");
+        || sheetcore::style::is_general_format_code(st.format.trim());
     AutofitStyleBound {
         fmt,
         ascii_px,
         text_passthrough,
         empty_format: st.format.is_empty(),
+        accounting: st.format.contains('*'),
         wrap: st.wrap,
         bold: st.bold,
         indent: st.indent,

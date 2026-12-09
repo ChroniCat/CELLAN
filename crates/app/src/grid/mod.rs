@@ -3,7 +3,7 @@
 mod geometry;
 mod frozen;
 mod retained;
-pub(crate) use retained::CellRenderCtx;
+pub(crate) use retained::{CellRenderCtx, has_filter_button_at};
 use cells::effective_borders;
 mod headers;
 pub(crate) mod page_view;

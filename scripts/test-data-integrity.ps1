@@ -55,7 +55,8 @@ try {
         "overlay_propagates_biff8_source_and_row_ops_to_shared_peer_but_not_blank_guest",
         "wps_unit_scaling_and_bang_escape_formats",
         "all_catalog_presets_format_and_inspect_cleanly",
-        "simple_fill_pattern_xlsx_fresh_delta_and_biff8_roundtrip")
+        "simple_fill_pattern_xlsx_fresh_delta_and_biff8_roundtrip",
+        "general_display_caps_wide_precision_and_shortens_decimals_for_narrow_cols")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "audit_extra_dist") @(
         "dated_cash_flows_keep_amounts_and_dates_on_the_same_row",
         "ols_limits_scratch_and_work_before_solving",
@@ -315,7 +316,8 @@ try {
         "security_zero_fs_worker_parent_os_calls_heartbeats_junctions_and_unmounted_probes",
         "warm_sandbox_session_persistence_error_recovery_timeouts_cancel_and_zero_orphans",
         "wb_insert_images_parallel_batch_order_fits_limits_xlsx_roundtrip_and_undo",
-        "format_cells_wps_enhanced_all_six_tabs_roundtrip_and_undo")
+        "format_cells_wps_enhanced_all_six_tabs_roundtrip_and_undo",
+        "general_long_decimal_auto_rounds_without_hashes_and_col_divider_dblclick_autofits")
     # Preserve individual assertions, even if an unrelated test was added in
     # the same commit. Check the tests actually executed, not the filter count.
     if ($env:CELLAN_ARCH_DIFF_BASE) {

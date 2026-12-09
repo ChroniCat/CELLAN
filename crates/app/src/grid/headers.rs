@@ -411,9 +411,26 @@ pub(super) fn hit_header_divider(
         }
     }
     let idx = view_axis.index_at((p_coord - 1.0).max(header_start));
-    let edge = view_axis.position(idx) + view_axis.axis.size(idx);
-    if (p_coord - edge).abs() <= edge_zone {
-        return Some(HeaderDividerHit::ResizeVisible { index: idx, edge });
+    let right_edge = view_axis.position(idx) + view_axis.axis.size(idx);
+    if (p_coord - right_edge).abs() <= edge_zone {
+        return Some(HeaderDividerHit::ResizeVisible {
+            index: idx,
+            edge: right_edge,
+        });
+    }
+    // 同步命中分隔线右侧（邻列/邻行左边界）±edge_zone，避免鼠标偏右 1.1..edge_zone px 时双击无反应。
+    let left_edge = view_axis.position(idx);
+    if left_edge > header_start + 0.5 && (p_coord - left_edge).abs() <= edge_zone {
+        let prev = view_axis.index_at((left_edge - 0.5).max(header_start));
+        if prev < idx {
+            let prev_edge = view_axis.position(prev) + view_axis.axis.size(prev);
+            if (left_edge - prev_edge).abs() <= 1.5 {
+                return Some(HeaderDividerHit::ResizeVisible {
+                    index: prev,
+                    edge: prev_edge,
+                });
+            }
+        }
     }
     None
 }
