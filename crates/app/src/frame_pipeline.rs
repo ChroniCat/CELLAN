@@ -405,13 +405,7 @@ pub(crate) trait FramePipelineHost {
 
     // Phase 4 hooks
     fn sel_rects(&self) -> Vec<(u32, u32, u32, u32)>;
-    fn selection_stats_label(
-        &mut self,
-        ctx: &egui::Context,
-        rects: &[(u32, u32, u32, u32)],
-        area: u64,
-        mask: u8,
-    ) -> String;
+    fn selection_stats_label_cached(&mut self, ctx: &egui::Context, mask: u8) -> String;
     fn set_zoom_interactive(&mut self, zoom: f32, ctx: &egui::Context);
     fn toggle_spotlight(&mut self);
     fn draw_audit_status_pill(&mut self, ui: &mut egui::Ui);
@@ -3509,18 +3503,12 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                 bar.top() + sb_hairline * 0.5,
                 Stroke::new(sb_hairline, status_pal.chrome_separator()),
             );
-            let rects = host.sel_rects();
-            let area: u64 = rects
-                .iter()
-                .map(|&(r1, c1, r2, c2)| {
-                    (r2.saturating_sub(r1) + 1) as u64 * (c2.saturating_sub(c1) + 1) as u64
-                })
-                .sum();
             let mut stat_mask = host.ctx().app.prefs.stat_mask;
-            let stat = host.selection_stats_label(ui.ctx(), &rects, area, stat_mask);
+            let stat = host.selection_stats_label_cached(ui.ctx(), stat_mask);
             // UI-25 证据：无界面验收时把状态栏这一帧的统计文本、选区与隐藏标记落盘，
             // 用于对照 Excel UIA 实测口径（截图在 RDP 下不可用）。
             if let Some(path) = debug_flags::var("SC_STAT_DUMP") {
+                let rects = host.sel_rects();
                 let rd = host.ctx();
                 let sh = rd.wb.sheet(rd.sheet_idx);
                 let hidden = stats_hidden_rows(sh);

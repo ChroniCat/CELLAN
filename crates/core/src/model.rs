@@ -2491,6 +2491,36 @@ impl Sheet {
         self.merges.max_col()
     }
 
+    /// Spatial range overlap check against merged regions (`O(pages_hit * log M_page + |tall|)`).
+    #[inline]
+    pub fn any_merge_overlapping_rect(&self, r1: u32, c1: u32, r2: u32, c2: u32) -> bool {
+        self.merges.any_overlapping_rect(r1, c1, r2, c2)
+    }
+
+    /// Return all merged regions overlapping `(r1, c1, r2, c2)` in merge-list order.
+    pub fn merges_overlapping_rect(&self, r1: u32, c1: u32, r2: u32, c2: u32) -> Vec<(u32, u32, u32, u32)> {
+        self.merges.overlapping_rect(r1, c1, r2, c2)
+    }
+
+    /// Sparse blank-rectangle finder in `(r1, c1, r2, c2)` returning `(coalesced_rects, blank_cell_count)`.
+    ///
+    /// Semantics match Go To Blanks:
+    /// - Formula cells (even evaluating to `""` or empty cache) and non-empty value cells are NOT blank.
+    /// - Formatted empty cells (no value, no formula) ARE blank.
+    /// - Merge interior cells `(r, c) != (mr1, mc1)` are NOT blank; merge anchors `(mr1, mc1)` are
+    ///   blank iff the anchor cell has no value and no formula.
+    /// - Returned rects are pairwise disjoint, sorted in reading order `(r1, c1, r2, c2)`, and
+    ///   horizontally+vertically coalesced; empty/inverted input returns `(Vec::new(), 0)`.
+    pub fn blank_rects_in_rect(
+        &self,
+        r1: u32,
+        c1: u32,
+        r2: u32,
+        c2: u32,
+    ) -> (Vec<(u32, u32, u32, u32)>, usize) {
+        self.cells.blank_rects_in_rect(r1, c1, r2, c2, &self.merges)
+    }
+
     /// 批量写入矩形区域样式：整页全覆盖时自动压缩为 `Uniform(id)` 共享页；
     /// `id == 0` 走页级 `remove_rect_recording`，仅对命中整行/整列样式的行列写回显式 `0`，
     /// 避免全选清除样式时遍历 1.7×10¹⁰ 个空坐标。
@@ -4204,6 +4234,221 @@ mod tests {
         assert!(!sh.spilled.contains(&CellRef::new(1, 0)));
         assert!(sh.spill_tail_overwritten);
         assert!(sh.edited);
+    }
+
+    /// Reference brute-force oracle matching `wps_menus.rs:3536-3597` cell-for-cell & rect-for-rect.
+    fn brute_force_blank_rects(
+        sh: &Sheet,
+        r1: u32,
+        c1: u32,
+        r2: u32,
+        c2: u32,
+    ) -> (Vec<(u32, u32, u32, u32)>, usize) {
+        if r1 > r2 || c1 > c2 {
+            return (Vec::new(), 0);
+        }
+        let has_merges = !sh.merges.is_empty();
+        let mut count = 0usize;
+        let mut rects: Vec<(u32, u32, u32, u32)> = Vec::new();
+        for r in r1..=r2 {
+            let mut run_start: Option<u32> = None;
+            for c in c1..=c2 {
+                let is_merge_interior = has_merges
+                    && sh
+                        .merges
+                        .at(r, c)
+                        .is_some_and(|(mr1, mc1, _, _)| (r, c) != (mr1, mc1));
+                let hit = if is_merge_interior {
+                    false
+                } else {
+                    sh.get(r, c)
+                        .is_none_or(|x| x.formula.is_none() && matches!(x.value, Value::Empty))
+                };
+                if hit {
+                    count += 1;
+                    if run_start.is_none() {
+                        run_start = Some(c);
+                    }
+                } else if let Some(cs) = run_start.take() {
+                    rects.push((r, cs, r, c - 1));
+                }
+            }
+            if let Some(cs) = run_start {
+                rects.push((r, cs, r, c2));
+            }
+        }
+        rects.sort_unstable_by_key(|&(a, b, c, d)| (b, d, a, c));
+        let mut merged: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(rects.len());
+        for rect in rects {
+            if let Some(last) = merged.last_mut()
+                && last.1 == rect.1
+                && last.3 == rect.3
+                && last.2.saturating_add(1) >= rect.0
+            {
+                last.2 = last.2.max(rect.2);
+                continue;
+            }
+            merged.push(rect);
+        }
+        merged.sort_unstable_by_key(|&(a, b, c, d)| (a, b, c, d));
+        (merged, count)
+    }
+
+    #[test]
+    fn blank_rects_semantics_formulas_styles_merges_and_dirty_mut() {
+        let mut sh = Sheet::new("S");
+        // Non-blank: value, formula returning "", formula with empty cache, literal "".
+        sh.set(0, 0, Cell { value: Value::Number(1.0), formula: None });
+        sh.set(1, 0, Cell { value: Value::text(""), formula: Some("=IF(1,\"\",\"x\")".into()) });
+        sh.set(2, 0, Cell { value: Value::Empty, formula: Some("=A99".into()) });
+        sh.set(3, 0, Cell { value: Value::text(""), formula: None });
+        // Formatted empty cell at (4, 0) + row style + col style -> MUST remain blank!
+        sh.set_style(4, 0, 7);
+        sh.set_row_style(5, 8);
+        sh.set_col_style(1, 9);
+
+        // Merges:
+        // (1) Empty anchor at (1, 1) covering B2:C4 -> anchor (1,1) IS blank; interiors NOT blank.
+        sh.merge_range(1, 1, 3, 2);
+        // (2) Non-empty anchor at (4, 1) covering B5:C5 -> neither anchor nor interior is blank.
+        sh.merge_range(4, 1, 4, 2);
+        sh.set(4, 1, Cell { value: Value::text("hdr"), formula: None });
+        // (3) Horizontal merge A7:C7 with empty anchor -> (6,0) blank, (6,1..=2) interior blocked.
+        sh.merge_range(6, 0, 6, 2);
+        // (4) Vertical merge D1:D3 with empty anchor -> (0,3) blank, (1..=2,3) interior blocked.
+        sh.merge_range(0, 3, 2, 3);
+
+        // Single-col checks across all 4 columns + sub-ranges clipping merge anchors out.
+        for c in 0..=3 {
+            for (ra, rb) in [(0, 7), (1, 6), (2, 5), (4, 4)] {
+                assert_eq!(
+                    sh.blank_rects_in_rect(ra, c, rb, c),
+                    brute_force_blank_rects(&sh, ra, c, rb, c),
+                    "single-col mismatch col={c} rows={ra}..={rb}"
+                );
+            }
+        }
+        // Multi-col checks including partial clips excluding merge anchors.
+        for rect in [
+            (0, 0, 7, 3),
+            (1, 1, 4, 2),
+            (2, 1, 4, 2), // clips out anchor (1,1)
+            (1, 2, 4, 3), // clips out anchor (1,1)
+            (0, 0, 0, 3),
+            (6, 0, 6, 3),
+            (5, 2, 4, 3), // inverted r1 > r2
+            (0, 3, 5, 2), // inverted c1 > c2
+        ] {
+            let got = sh.blank_rects_in_rect(rect.0, rect.1, rect.2, rect.3);
+            let want = brute_force_blank_rects(&sh, rect.0, rect.1, rect.2, rect.3);
+            assert_eq!(got, want, "multi-col mismatch rect={rect:?}");
+        }
+
+        // Verify `cells.get_mut` turning a cell blank (dirty_mut path without finish_cell_edit).
+        if let Some(cell) = sh.cells.get_mut(0, 0) {
+            cell.value = Value::Empty;
+            cell.formula = None;
+        }
+        assert_eq!(
+            sh.blank_rects_in_rect(0, 0, 7, 0),
+            brute_force_blank_rects(&sh, 0, 0, 7, 0)
+        );
+        assert_eq!(
+            sh.blank_rects_in_rect(0, 0, 7, 3),
+            brute_force_blank_rects(&sh, 0, 0, 7, 3)
+        );
+    }
+
+    #[test]
+    fn blank_rects_sparse_11738_col_full_column_and_perf() {
+        // 1) Alternating blanks in 11,738-row single column (K = 5,869 disjoint 1x1 rects).
+        let mut sh = Sheet::new("Perf11738");
+        for r in (0..11_738u32).step_by(2) {
+            sh.set(r, 0, Cell { value: Value::Number(r as f64), formula: None });
+        }
+        let t0 = std::time::Instant::now();
+        let (rects, count) = sh.blank_rects_in_rect(0, 0, 11_737, 0);
+        let elapsed = t0.elapsed();
+        assert_eq!(count, 5_869);
+        assert_eq!(rects.len(), 5_869);
+        assert_eq!(rects[0], (1, 0, 1, 0));
+        assert_eq!(rects[5_868], (11_737, 0, 11_737, 0));
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "11,738-row alternating blank scan should be sub-millisecond, took {elapsed:?}"
+        );
+
+        // 2) Full-column 1,048,576-row range (sparse pages) — must never touch empty pages!
+        let mut sparse = Sheet::new("FullCol");
+        sparse.set(0, 0, Cell { value: Value::text("hdr"), formula: None });
+        sparse.set(500_000, 0, Cell { value: Value::Number(1.0), formula: None });
+        sparse.merge_range(10, 0, 6_000, 2); // tall merge spanning >16 pages (empty anchor at (10,0))
+        let t1 = std::time::Instant::now();
+        let (col0_rects, col0_cnt) = sparse.blank_rects_in_rect(0, 0, 1_048_575, 0);
+        let (wide_rects, wide_cnt) = sparse.blank_rects_in_rect(0, 0, 1_048_575, 5);
+        let full_elapsed = t1.elapsed();
+        // Col 0: row 0 occupied, rows 1..=10 blank (including empty anchor 10),
+        // rows 11..=6000 merge interior blocked (5990 cells), row 500_000 occupied.
+        assert_eq!(
+            col0_rects,
+            vec![(1, 0, 10, 0), (6_001, 0, 499_999, 0), (500_001, 0, 1_048_575, 0)]
+        );
+        assert_eq!(col0_cnt, 1_048_576 - 2 - 5_990);
+        // Multi-col 0..=5: 6 * 1,048,576 cells - 2 occupied - (5991 * 3 - 1) merge interiors.
+        let merge_interiors = (6_000 - 10 + 1) * 3 - 1;
+        assert_eq!(wide_cnt, 6 * 1_048_576 - 2 - merge_interiors);
+        assert!(!wide_rects.is_empty());
+        // Verify pairwise disjointness, reading order, and exact sum of areas.
+        let area_sum: usize = wide_rects
+            .iter()
+            .map(|&(a, b, c, d)| (c - a + 1) as usize * (d - b + 1) as usize)
+            .sum();
+        assert_eq!(area_sum, wide_cnt);
+        assert!(wide_rects.windows(2).all(|w| w[0] < w[1]));
+        assert!(
+            full_elapsed < std::time::Duration::from_millis(200),
+            "full-column sparse blank scan took {full_elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn blank_rects_wide_csr_far_pages_and_overlapping_merges_match_oracle() {
+        // Exercise >32 occupied columns on a page (CSR scatter path) + far column (>256 Sparse PageCols)
+        // + page boundaries (255/256) + malformed overlapping merges.
+        let mut sh = Sheet::new("Wide");
+        for c in 0..40u32 {
+            sh.set(c * 7 % 300, c, Cell { value: Value::Number(c as f64), formula: None });
+            if c % 3 == 0 {
+                sh.set(255, c, Cell { value: Value::text("b"), formula: None });
+                sh.set(256, c, Cell { value: Value::Bool(true), formula: None });
+            }
+        }
+        // Add a cell in sparse far column (col 300) and a merge spanning page 0..1.
+        sh.set(10, 300, Cell { value: Value::Number(9.0), formula: None });
+        sh.merges = crate::merges::Merges::from(vec![
+            (5, 2, 8, 5),     // earlier overlapping merge (wins at (6,3))
+            (6, 3, 10, 6),    // overlaps previous
+            (254, 0, 258, 2), // crosses 256-row page boundary
+            (20, 1, 22, 3),   // earlier anchor wins at (20,1)
+            (19, 0, 21, 2),   // later merge overlaps earlier anchor (20,1)
+        ]);
+        // Compare against brute-force oracle on the 0..=300 x 0..=45 slice + single cols.
+        assert_eq!(
+            sh.blank_rects_in_rect(0, 0, 300, 45),
+            brute_force_blank_rects(&sh, 0, 0, 300, 45)
+        );
+        for c in [0u32, 1, 2, 3, 5, 6, 39] {
+            assert_eq!(
+                sh.blank_rects_in_rect(0, c, 300, c),
+                brute_force_blank_rects(&sh, 0, c, 300, c),
+                "overlapping-merge single-col mismatch c={c}"
+            );
+        }
+        // Check far sparse column (0..=20 x 295..=305) matches brute force too.
+        assert_eq!(
+            sh.blank_rects_in_rect(0, 295, 20, 305),
+            brute_force_blank_rects(&sh, 0, 295, 20, 305)
+        );
     }
 }
 

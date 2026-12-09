@@ -7323,6 +7323,264 @@ impl Store {
         self.iter_rect_views(rect).map(|(k, v)| (k, v.to_cow()))
     }
 
+    /// Sparse blank-rectangle finder for `(r1, c1, r2, c2)`:
+    /// uses `ColSlab::row_mask()` + `Merges` spatial overlap without cloning `Cell`s or touching
+    /// empty 256-row pages. Returns `(coalesced_blank_rects, blank_cell_count)` where rects are
+    /// pairwise disjoint, sorted in reading order `(r1, c1, r2, c2)`, and coalesced identically
+    /// to horizontal run packing + vertical same-column-span merging.
+    pub(crate) fn blank_rects_in_rect(
+        &self,
+        r1: u32,
+        c1: u32,
+        r2: u32,
+        c2: u32,
+        merges: &crate::merges::Merges,
+    ) -> (Vec<(u32, u32, u32, u32)>, usize) {
+        if r1 > r2 || c1 > c2 {
+            return (Vec::new(), 0);
+        }
+        if c1 == c2 {
+            return self.blank_rects_in_col(r1, r2, c1, merges);
+        }
+        self.blank_rects_in_rect_multi(r1, c1, r2, c2, merges)
+    }
+
+    fn blank_rects_in_col(
+        &self,
+        r1: u32,
+        r2: u32,
+        col: u32,
+        merges: &crate::merges::Merges,
+    ) -> (Vec<(u32, u32, u32, u32)>, usize) {
+        let blocked_merges = collect_col_merge_blocked_rows(r1, r2, col, merges);
+        let mut out: Vec<(u32, u32, u32, u32)> = Vec::new();
+        let mut count = 0usize;
+        let mut m_idx = 0usize;
+        if self.len == 0 {
+            emit_col_gap(r1, r2, col, &blocked_merges, &mut m_idx, &mut out, &mut count);
+            return (out, count);
+        }
+
+        let p1 = r1 / PAGE_ROWS;
+        let p2 = r2 / PAGE_ROWS;
+        let mut next_r: Option<u32> = Some(r1);
+
+        for (pi, page) in self.iter_pages_in(p1, p2) {
+            let Some(slab) = page.cols.get(col) else {
+                continue;
+            };
+            let base = pi * PAGE_ROWS;
+            let lo = r1.saturating_sub(base);
+            let hi = (r2 - base).min(PAGE_ROWS - 1);
+            let range_mask = row_range_mask(lo, hi);
+            let occ = slab.row_mask();
+            if (occ[0] & range_mask[0]) == 0
+                && (occ[1] & range_mask[1]) == 0
+                && (occ[2] & range_mask[2]) == 0
+                && (occ[3] & range_mask[3]) == 0
+            {
+                continue;
+            }
+            let page_lo = base + lo;
+            let page_hi = base + hi;
+            if let Some(cur) = next_r
+                && cur < page_lo
+            {
+                emit_col_gap(
+                    cur,
+                    page_lo - 1,
+                    col,
+                    &blocked_merges,
+                    &mut m_idx,
+                    &mut out,
+                    &mut count,
+                );
+            }
+            let mut blank_mask = [
+                range_mask[0] & !occ[0],
+                range_mask[1] & !occ[1],
+                range_mask[2] & !occ[2],
+                range_mask[3] & !occ[3],
+            ];
+            while m_idx < blocked_merges.len() && blocked_merges[m_idx].1 < page_lo {
+                m_idx += 1;
+            }
+            let mut idx = m_idx;
+            while idx < blocked_merges.len() {
+                let (mlo, mhi) = blocked_merges[idx];
+                if mlo > page_hi {
+                    break;
+                }
+                let clr_lo = mlo.max(page_lo) - base;
+                let clr_hi = mhi.min(page_hi) - base;
+                let cm = row_range_mask(clr_lo, clr_hi);
+                for w in 0..4 {
+                    blank_mask[w] &= !cm[w];
+                }
+                if mhi <= page_hi {
+                    idx += 1;
+                    m_idx = idx;
+                } else {
+                    break;
+                }
+            }
+            emit_col_mask_runs(base, blank_mask, col, &mut out, &mut count);
+            next_r = page_hi.checked_add(1).filter(|&n| n <= r2);
+        }
+
+        if let Some(cur) = next_r {
+            emit_col_gap(cur, r2, col, &blocked_merges, &mut m_idx, &mut out, &mut count);
+        }
+        (out, count)
+    }
+
+    fn blank_rects_in_rect_multi(
+        &self,
+        r1: u32,
+        c1: u32,
+        r2: u32,
+        c2: u32,
+        merges: &crate::merges::Merges,
+    ) -> (Vec<(u32, u32, u32, u32)>, usize) {
+        let blocked_merge_rects = collect_rect_merge_blocked(r1, c1, r2, c2, merges);
+        if self.len == 0 && blocked_merge_rects.is_empty() {
+            return (vec![(r1, c1, r2, c2)], rect_cell_count(r1, c1, r2, c2));
+        }
+
+        let mut sweep = MergeColSweep::new(c1, c2, r2, blocked_merge_rects);
+        let mut coalescer = RectCoalescer::default();
+        let mut next_r: Option<u32> = Some(r1);
+
+        if self.len > 0 {
+            let p1 = r1 / PAGE_ROWS;
+            let p2 = r2 / PAGE_ROWS;
+            let mut page_cols: Vec<(u32, [u64; 4])> = Vec::new();
+            let mut occ_row_scratch: Vec<u32> = Vec::new();
+            let mut csr_flat: Vec<u32> = Vec::new();
+            let mut row_blanks: Vec<(u32, u32)> = Vec::new();
+
+            for (pi, page) in self.iter_pages_in(p1, p2) {
+                let base = pi * PAGE_ROWS;
+                let lo = r1.saturating_sub(base);
+                let hi = (r2 - base).min(PAGE_ROWS - 1);
+                let range_mask = row_range_mask(lo, hi);
+
+                page_cols.clear();
+                let mut page_occ_rows = [0u64; 4];
+                for (col, slab) in page.cols.iter_entries_in(c1, c2) {
+                    let raw = slab.row_mask();
+                    let m = [
+                        raw[0] & range_mask[0],
+                        raw[1] & range_mask[1],
+                        raw[2] & range_mask[2],
+                        raw[3] & range_mask[3],
+                    ];
+                    if m != [0; 4] {
+                        for w in 0..4 {
+                            page_occ_rows[w] |= m[w];
+                        }
+                        page_cols.push((col, m));
+                    }
+                }
+                if page_occ_rows == [0; 4] {
+                    continue;
+                }
+
+                if page_cols.len() <= 32 {
+                    for (w, mut bits) in page_occ_rows.into_iter().enumerate() {
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros();
+                            let bit = 1u64 << tz;
+                            bits &= bits - 1;
+                            let ro = (w as u32) * 64 + tz;
+                            let r = base + ro;
+                            if let Some(cur) = next_r
+                                && cur < r
+                            {
+                                sweep.flush_uniform_band(cur, r - 1, &mut coalescer);
+                            }
+                            sweep.advance_to(r);
+                            occ_row_scratch.clear();
+                            for &(col, m) in &page_cols {
+                                if (m[w] & bit) != 0 {
+                                    occ_row_scratch.push(col);
+                                }
+                            }
+                            complement_cols(
+                                c1,
+                                c2,
+                                &occ_row_scratch,
+                                &sweep.merge_blocked,
+                                &mut row_blanks,
+                            );
+                            coalescer.push_band(r, &row_blanks);
+                            next_r = r.checked_add(1).filter(|&n| n <= r2);
+                        }
+                    }
+                } else {
+                    let mut counts = [0u32; PAGE_ROWS as usize];
+                    for &(_, m) in &page_cols {
+                        for (w, mut bits) in m.into_iter().enumerate() {
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros();
+                                bits &= bits - 1;
+                                counts[w * 64 + tz as usize] += 1;
+                            }
+                        }
+                    }
+                    let mut offsets = [0usize; PAGE_ROWS as usize + 1];
+                    for i in 0..PAGE_ROWS as usize {
+                        offsets[i + 1] = offsets[i] + counts[i] as usize;
+                    }
+                    let total = offsets[PAGE_ROWS as usize];
+                    csr_flat.resize(total, 0);
+                    let mut write_pos = [0usize; PAGE_ROWS as usize];
+                    write_pos.copy_from_slice(&offsets[..PAGE_ROWS as usize]);
+                    for &(col, m) in &page_cols {
+                        for (w, mut bits) in m.into_iter().enumerate() {
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros();
+                                bits &= bits - 1;
+                                let ro = w * 64 + tz as usize;
+                                csr_flat[write_pos[ro]] = col;
+                                write_pos[ro] += 1;
+                            }
+                        }
+                    }
+                    for (w, mut bits) in page_occ_rows.into_iter().enumerate() {
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros();
+                            bits &= bits - 1;
+                            let ro = w * 64 + tz as usize;
+                            let r = base + ro as u32;
+                            if let Some(cur) = next_r
+                                && cur < r
+                            {
+                                sweep.flush_uniform_band(cur, r - 1, &mut coalescer);
+                            }
+                            sweep.advance_to(r);
+                            let occ_slice = &csr_flat[offsets[ro]..offsets[ro + 1]];
+                            complement_cols(
+                                c1,
+                                c2,
+                                occ_slice,
+                                &sweep.merge_blocked,
+                                &mut row_blanks,
+                            );
+                            coalescer.push_band(r, &row_blanks);
+                            next_r = r.checked_add(1).filter(|&n| n <= r2);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(cur) = next_r {
+            sweep.flush_uniform_band(cur, r2, &mut coalescer);
+        }
+        coalescer.finish(r2)
+    }
+
     /// Stream occupied cells in `(row, col)` order paired with their explicit style ID,
     /// fetching each `(page, col)` style slab once per page directly from `CellStyles` page directory
     /// with ZERO per-row Vec cloning and ZERO `Arc<str>` cloning.
@@ -9595,6 +9853,429 @@ impl Store {
             .map(|(_, p)| p.cols.iter_entries().map(|(_, c)| c.len()).sum::<usize>())
             .sum();
         (used, alloc)
+    }
+}
+
+#[inline]
+fn rect_cell_count(r1: u32, c1: u32, r2: u32, c2: u32) -> usize {
+    let rows = u64::from(r2 - r1) + 1;
+    let cols = u64::from(c2 - c1) + 1;
+    usize::try_from(rows.saturating_mul(cols)).unwrap_or(usize::MAX)
+}
+
+#[inline]
+fn push_col_run(
+    out: &mut Vec<(u32, u32, u32, u32)>,
+    count: &mut usize,
+    col: u32,
+    r1: u32,
+    r2: u32,
+) {
+    if r1 > r2 {
+        return;
+    }
+    *count = count.saturating_add(rect_cell_count(r1, col, r2, col));
+    if let Some(last) = out.last_mut()
+        && last.1 == col
+        && last.3 == col
+        && last.2.checked_add(1) == Some(r1)
+    {
+        last.2 = r2;
+    } else {
+        out.push((r1, col, r2, col));
+    }
+}
+
+fn emit_col_mask_runs(
+    base: u32,
+    mask: [u64; 4],
+    col: u32,
+    out: &mut Vec<(u32, u32, u32, u32)>,
+    count: &mut usize,
+) {
+    for (w, mut word) in mask.into_iter().enumerate() {
+        if word == 0 {
+            continue;
+        }
+        let w_base = base + (w as u32) * 64;
+        if word == u64::MAX {
+            push_col_run(out, count, col, w_base, w_base + 63);
+            continue;
+        }
+        let mut bit = 0u32;
+        while word != 0 {
+            let skip = word.trailing_zeros();
+            bit += skip;
+            word >>= skip;
+            let run = word.trailing_ones();
+            push_col_run(out, count, col, w_base + bit, w_base + bit + run - 1);
+            if run == 64 {
+                break;
+            }
+            bit += run;
+            word >>= run;
+        }
+    }
+}
+
+fn emit_col_gap(
+    gap_lo: u32,
+    gap_hi: u32,
+    col: u32,
+    blocked_merges: &[(u32, u32)],
+    m_idx: &mut usize,
+    out: &mut Vec<(u32, u32, u32, u32)>,
+    count: &mut usize,
+) {
+    if gap_lo > gap_hi {
+        return;
+    }
+    while *m_idx < blocked_merges.len() && blocked_merges[*m_idx].1 < gap_lo {
+        *m_idx += 1;
+    }
+    let mut cur = gap_lo;
+    let mut idx = *m_idx;
+    while idx < blocked_merges.len() {
+        let (mlo, mhi) = blocked_merges[idx];
+        if mlo > gap_hi {
+            break;
+        }
+        if cur < mlo {
+            push_col_run(out, count, col, cur, mlo - 1);
+        }
+        let Some(next) = mhi.checked_add(1) else {
+            *m_idx = idx;
+            return;
+        };
+        cur = cur.max(next);
+        if mhi <= gap_hi {
+            idx += 1;
+            *m_idx = idx;
+        } else {
+            break;
+        }
+        if cur > gap_hi {
+            return;
+        }
+    }
+    if cur <= gap_hi {
+        push_col_run(out, count, col, cur, gap_hi);
+    }
+}
+
+fn collect_col_merge_blocked_rows(
+    r1: u32,
+    r2: u32,
+    col: u32,
+    merges: &crate::merges::Merges,
+) -> Vec<(u32, u32)> {
+    if !merges.any_overlapping_rect(r1, col, r2, col) {
+        return Vec::new();
+    }
+    let overlaps = merges.overlapping_rect(r1, col, r2, col);
+    let mut raw: Vec<(u32, u32)> = Vec::with_capacity(overlaps.len());
+    for &(mr1, mc1, mr2, _) in &overlaps {
+        if col != mc1 {
+            raw.push((mr1.max(r1), mr2.min(r2)));
+        } else if mr1 < mr2 {
+            let lo = (mr1 + 1).max(r1);
+            let hi = mr2.min(r2);
+            if lo <= hi {
+                raw.push((lo, hi));
+            }
+        }
+    }
+    // Malformed overlapping imported merges: preserve winning-anchor precedence of `merges.at`.
+    if overlaps.len() > 1 && !crate::merges::are_disjoint(&overlaps) {
+        for &m in &overlaps {
+            let (mr1, mc1, _, _) = m;
+            if mc1 == col && mr1 >= r1 && mr1 <= r2 && merges.at(mr1, col) == Some(m) {
+                let mut punched = Vec::with_capacity(raw.len() + 1);
+                for (blo, bhi) in raw {
+                    if blo <= mr1 && mr1 <= bhi {
+                        if blo < mr1 {
+                            punched.push((blo, mr1 - 1));
+                        }
+                        if mr1 < bhi {
+                            punched.push((mr1 + 1, bhi));
+                        }
+                    } else {
+                        punched.push((blo, bhi));
+                    }
+                }
+                raw = punched;
+            }
+        }
+    }
+    if raw.is_empty() {
+        return raw;
+    }
+    raw.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(raw.len());
+    for (lo, hi) in raw {
+        if let Some(last) = merged.last_mut()
+            && lo <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(hi);
+        } else {
+            merged.push((lo, hi));
+        }
+    }
+    merged
+}
+
+fn collect_rect_merge_blocked(
+    r1: u32,
+    c1: u32,
+    r2: u32,
+    c2: u32,
+    merges: &crate::merges::Merges,
+) -> Vec<(u32, u32, u32, u32)> {
+    if !merges.any_overlapping_rect(r1, c1, r2, c2) {
+        return Vec::new();
+    }
+    let overlaps = merges.overlapping_rect(r1, c1, r2, c2);
+    let mut blocked: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(overlaps.len().saturating_mul(2));
+    for &(mr1, mc1, mr2, mc2) in &overlaps {
+        let ir1 = mr1.max(r1);
+        let ic1 = mc1.max(c1);
+        let ir2 = mr2.min(r2);
+        let ic2 = mc2.min(c2);
+        if ir1 == mr1 && ic1 == mc1 {
+            if mc1 < ic2 {
+                blocked.push((mr1, mc1 + 1, mr1, ic2));
+            }
+            if mr1 < ir2 {
+                blocked.push((mr1 + 1, ic1, ir2, ic2));
+            }
+        } else {
+            blocked.push((ir1, ic1, ir2, ic2));
+        }
+    }
+    // Malformed overlapping imported merges: punch out any anchor that wins `merges.at`.
+    if overlaps.len() > 1 && !crate::merges::are_disjoint(&overlaps) {
+        for &m in &overlaps {
+            let (mr1, mc1, _, _) = m;
+            if mr1 >= r1 && mr1 <= r2 && mc1 >= c1 && mc1 <= c2 && merges.at(mr1, mc1) == Some(m) {
+                let mut punched = Vec::with_capacity(blocked.len() + 3);
+                for (br1, bc1, br2, bc2) in blocked {
+                    if br1 <= mr1 && mr1 <= br2 && bc1 <= mc1 && mc1 <= bc2 {
+                        if br1 < mr1 {
+                            punched.push((br1, bc1, mr1 - 1, bc2));
+                        }
+                        if mr1 < br2 {
+                            punched.push((mr1 + 1, bc1, br2, bc2));
+                        }
+                        if bc1 < mc1 {
+                            punched.push((mr1, bc1, mr1, mc1 - 1));
+                        }
+                        if mc1 < bc2 {
+                            punched.push((mr1, mc1 + 1, mr1, bc2));
+                        }
+                    } else {
+                        punched.push((br1, bc1, br2, bc2));
+                    }
+                }
+                blocked = punched;
+            }
+        }
+    }
+    blocked
+}
+
+fn complement_cols(
+    c1: u32,
+    c2: u32,
+    occ_cols: &[u32],
+    merge_blocked: &[(u32, u32)],
+    out: &mut Vec<(u32, u32)>,
+) {
+    out.clear();
+    let mut cur: Option<u32> = Some(c1);
+    let mut oi = 0usize;
+    let mut mi = 0usize;
+    while let Some(c) = cur {
+        let next_block = match (occ_cols.get(oi).copied(), merge_blocked.get(mi).copied()) {
+            (Some(oc), Some((mlo, mhi))) => {
+                if oc <= mlo {
+                    oi += 1;
+                    (oc, oc)
+                } else {
+                    mi += 1;
+                    (mlo, mhi)
+                }
+            }
+            (Some(oc), None) => {
+                oi += 1;
+                (oc, oc)
+            }
+            (None, Some((mlo, mhi))) => {
+                mi += 1;
+                (mlo, mhi)
+            }
+            (None, None) => break,
+        };
+        let (blo, bhi) = next_block;
+        if blo > c {
+            out.push((c, blo - 1));
+        }
+        if bhi >= c {
+            cur = bhi.checked_add(1).filter(|&n| n <= c2);
+        }
+    }
+    if let Some(c) = cur {
+        out.push((c, c2));
+    }
+}
+
+struct MergeEvent {
+    row: u32,
+    add: bool,
+    c1: u32,
+    c2: u32,
+}
+
+struct MergeColSweep {
+    c1: u32,
+    c2: u32,
+    events: Vec<MergeEvent>,
+    ev_idx: usize,
+    active_counts: BTreeMap<(u32, u32), u32>,
+    merge_blocked: Vec<(u32, u32)>,
+    uniform_blanks: Vec<(u32, u32)>,
+}
+
+impl MergeColSweep {
+    fn new(c1: u32, c2: u32, r2: u32, blocked_rects: Vec<(u32, u32, u32, u32)>) -> Self {
+        let mut events = Vec::with_capacity(blocked_rects.len().saturating_mul(2));
+        for (br1, bc1, br2, bc2) in blocked_rects {
+            events.push(MergeEvent { row: br1, add: true, c1: bc1, c2: bc2 });
+            if br2 < r2 {
+                events.push(MergeEvent { row: br2 + 1, add: false, c1: bc1, c2: bc2 });
+            }
+        }
+        events.sort_unstable_by_key(|e| (e.row, !e.add));
+        Self {
+            c1,
+            c2,
+            events,
+            ev_idx: 0,
+            active_counts: BTreeMap::new(),
+            merge_blocked: Vec::new(),
+            uniform_blanks: vec![(c1, c2)],
+        }
+    }
+
+    fn advance_to(&mut self, row: u32) {
+        let mut changed = false;
+        while self.ev_idx < self.events.len() && self.events[self.ev_idx].row <= row {
+            let ev = &self.events[self.ev_idx];
+            let key = (ev.c1, ev.c2);
+            if ev.add {
+                *self.active_counts.entry(key).or_insert(0) += 1;
+            } else if let Some(cnt) = self.active_counts.get_mut(&key) {
+                if *cnt <= 1 {
+                    self.active_counts.remove(&key);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+            self.ev_idx += 1;
+            changed = true;
+        }
+        if changed {
+            self.merge_blocked.clear();
+            for &(lo, hi) in self.active_counts.keys() {
+                if let Some(last) = self.merge_blocked.last_mut()
+                    && lo <= last.1.saturating_add(1)
+                {
+                    last.1 = last.1.max(hi);
+                } else {
+                    self.merge_blocked.push((lo, hi));
+                }
+            }
+            complement_cols(self.c1, self.c2, &[], &self.merge_blocked, &mut self.uniform_blanks);
+        }
+    }
+
+    fn flush_uniform_band(&mut self, from_r: u32, to_r: u32, coalescer: &mut RectCoalescer) {
+        let mut cur_r = from_r;
+        while cur_r <= to_r {
+            self.advance_to(cur_r);
+            let band_end = match self.events.get(self.ev_idx) {
+                Some(ev) if ev.row <= to_r => ev.row - 1,
+                _ => to_r,
+            };
+            coalescer.push_band(cur_r, &self.uniform_blanks);
+            if band_end == to_r {
+                break;
+            }
+            cur_r = band_end + 1;
+        }
+    }
+}
+
+#[derive(Default)]
+struct RectCoalescer {
+    active: Vec<(u32, u32, u32)>,
+    next_active: Vec<(u32, u32, u32)>,
+    out: Vec<(u32, u32, u32, u32)>,
+    count: usize,
+}
+
+impl RectCoalescer {
+    fn push_band(&mut self, band_r1: u32, blank_cols: &[(u32, u32)]) {
+        if self.active.len() == blank_cols.len()
+            && self
+                .active
+                .iter()
+                .zip(blank_cols)
+                .all(|(&(_, ac1, ac2), &(bc1, bc2))| ac1 == bc1 && ac2 == bc2)
+        {
+            return;
+        }
+        self.next_active.clear();
+        let mut ai = 0usize;
+        let mut bi = 0usize;
+        while ai < self.active.len() && bi < blank_cols.len() {
+            let (sr, ac1, ac2) = self.active[ai];
+            let (bc1, bc2) = blank_cols[bi];
+            if ac1 == bc1 && ac2 == bc2 {
+                self.next_active.push((sr, ac1, ac2));
+                ai += 1;
+                bi += 1;
+            } else if (ac1, ac2) < (bc1, bc2) {
+                let end_r = band_r1 - 1;
+                self.count = self.count.saturating_add(rect_cell_count(sr, ac1, end_r, ac2));
+                self.out.push((sr, ac1, end_r, ac2));
+                ai += 1;
+            } else {
+                self.next_active.push((band_r1, bc1, bc2));
+                bi += 1;
+            }
+        }
+        while ai < self.active.len() {
+            let (sr, ac1, ac2) = self.active[ai];
+            let end_r = band_r1 - 1;
+            self.count = self.count.saturating_add(rect_cell_count(sr, ac1, end_r, ac2));
+            self.out.push((sr, ac1, end_r, ac2));
+            ai += 1;
+        }
+        while bi < blank_cols.len() {
+            let (bc1, bc2) = blank_cols[bi];
+            self.next_active.push((band_r1, bc1, bc2));
+            bi += 1;
+        }
+        std::mem::swap(&mut self.active, &mut self.next_active);
+    }
+
+    fn finish(mut self, last_r: u32) -> (Vec<(u32, u32, u32, u32)>, usize) {
+        for (sr, ac1, ac2) in self.active {
+            self.count = self.count.saturating_add(rect_cell_count(sr, ac1, last_r, ac2));
+            self.out.push((sr, ac1, last_r, ac2));
+        }
+        self.out.sort_unstable_by_key(|&(a, b, c, d)| (a, b, c, d));
+        (self.out, self.count)
     }
 }
 

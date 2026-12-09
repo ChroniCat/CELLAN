@@ -268,6 +268,9 @@ pub(crate) trait StructuralOpsHost {
     fn sel_rects(&self) -> Vec<(u32, u32, u32, u32)>;
     fn view_axes(&self) -> (Arc<Axis>, Arc<Axis>);
     fn cf_merge_at(&self, r: u32, c: u32) -> Option<(u32, u32, u32, u32)>;
+    fn cf_merge_matches(&self, _sh: &Sheet) -> bool {
+        false
+    }
     fn merge_rect_at(&self, r: u32, c: u32) -> Option<(u32, u32, u32, u32)>;
     fn merge_anchor_at(&self, r: u32, c: u32) -> (u32, u32);
     fn clamp_rect_to_used(&self, rect: (u32, u32, u32, u32)) -> Option<(u32, u32, u32, u32)>;
@@ -4284,6 +4287,7 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
         let ctx = host.ctx_mut();
         // 目标表自己的多选区不能带进这次撤销的落点；否则后续清除/格式会误伤远端区域。
         ctx.view.extra_sel.clear();
+        ctx.view.bump_extra_sel_rev();
         *ctx.sel = (row, col);
         *ctx.sel_end = (row, col);
         *ctx.nav_rect = None;
@@ -4448,7 +4452,7 @@ pub(crate) fn jump_edge_from(
     let sheet = wb.sheet(sheet_idx);
     let (mut r, mut c) = from;
     let occupied =
-        |rr: u32, cc: u32| -> bool { sheet.get(rr, cc).is_some_and(|x| !x.is_blank()) };
+        |rr: u32, cc: u32| -> bool { sheet.get_view(rr, cc).is_some_and(|x| !x.is_blank()) };
 
     if dr != 0 {
         let down = dr > 0;
@@ -4463,7 +4467,7 @@ pub(crate) fn jump_edge_from(
             if occupied(r, c) && occupied(n1, c) {
                 if down {
                     let mut cells = sheet
-                        .iter_rect((n1, c, 1_048_575, c))
+                        .iter_rect_views((n1, c, 1_048_575, c))
                         .filter(|(_, cell)| !cell.is_blank())
                         .peekable();
                     let mut last = n1;
@@ -4492,7 +4496,7 @@ pub(crate) fn jump_edge_from(
                 }
             } else if down {
                 r = sheet
-                    .iter_rect((n1, c, 1_048_575, c))
+                    .iter_rect_views((n1, c, 1_048_575, c))
                     .find(|(k, cell)| !cell.is_blank() && rows.size(k.row) > 0.0)
                     .map(|(k, _)| k.row)
                     .unwrap_or_else(|| axis_prev_visible(rows, 1_048_576).unwrap_or(r));
@@ -4502,7 +4506,7 @@ pub(crate) fn jump_edge_from(
                 let mut span = 256u32;
                 loop {
                     let lo = hi.saturating_sub(span - 1);
-                    for (k, cell) in sheet.iter_rect((lo, c, hi, c)) {
+                    for (k, cell) in sheet.iter_rect_views((lo, c, hi, c)) {
                         if !cell.is_blank() && rows.size(k.row) > 0.0 {
                             found = Some(k.row);
                         }
@@ -4537,7 +4541,7 @@ pub(crate) fn jump_edge_from(
             if occupied(r, c) && occupied(r, n1) {
                 if right {
                     let mut cells = sheet
-                        .iter_rect((r, n1, r, 16_383))
+                        .iter_rect_views((r, n1, r, 16_383))
                         .filter(|(_, cell)| !cell.is_blank())
                         .peekable();
                     let mut last = n1;
@@ -4566,13 +4570,13 @@ pub(crate) fn jump_edge_from(
                 }
             } else if right {
                 c = sheet
-                    .iter_rect((r, n1, r, 16_383))
+                    .iter_rect_views((r, n1, r, 16_383))
                     .find(|(k, cell)| !cell.is_blank() && cols.size(k.col) > 0.0)
                     .map(|(k, _)| k.col)
                     .unwrap_or_else(|| axis_prev_visible(cols, 16_384).unwrap_or(c));
             } else {
                 let mut found = None;
-                for (k, cell) in sheet.iter_rect((r, 0, r, n1)) {
+                for (k, cell) in sheet.iter_rect_views((r, 0, r, n1)) {
                     if !cell.is_blank() && cols.size(k.col) > 0.0 {
                         found = Some(k.col);
                     }
@@ -4765,6 +4769,7 @@ pub(crate) fn page_move(host: &mut impl StructuralOpsHost, down: bool, extend: b
             *ctx.sel = (r, c);
             *ctx.sel_end = (r, c);
             ctx.view.extra_sel.clear();
+            ctx.view.bump_extra_sel_rev();
         }
     }
     if extend {
@@ -4855,6 +4860,7 @@ pub(crate) fn load_sheet_view(host: &mut impl StructuralOpsHost, idx: usize) {
     *ctx.sel = view.sel;
     *ctx.sel_end = view.sel_end;
     ctx.view.extra_sel = view.extra_sel;
+    ctx.view.bump_extra_sel_rev();
     ctx.view.scroll = view.scroll;
     ctx.view.zoom = view.zoom.clamp(0.1, 4.0);
     ctx.view.view_mode = view.view_mode;
@@ -5066,6 +5072,7 @@ pub(crate) fn advance_active(host: &mut impl StructuralOpsHost, dr: i32, dc: i32
         *ctx.sel = (nr, nc);
         *ctx.sel_end = (nr, nc);
         ctx.view.extra_sel.clear();
+        ctx.view.bump_extra_sel_rev();
     }
     ensure_visible(host);
 }
@@ -5099,6 +5106,7 @@ pub(crate) fn select_region_or_all(host: &mut impl StructuralOpsHost) {
         });
         let already = cur == (r1, c1, r2, c2);
         ctx.view.extra_sel.clear();
+        ctx.view.bump_extra_sel_rev();
         *ctx.nav_rect = None;
         if already {
             *ctx.sel = (0, 0);
@@ -5127,6 +5135,7 @@ pub(crate) fn select_whole_row(host: &mut impl StructuralOpsHost) {
     {
         let ctx = host.ctx_mut();
         ctx.view.extra_sel.clear();
+        ctx.view.bump_extra_sel_rev();
         *ctx.nav_rect = None;
         *ctx.sel = (r1, 0);
         *ctx.sel_end = (r2, 16_383);
@@ -5144,6 +5153,7 @@ pub(crate) fn select_whole_col(host: &mut impl StructuralOpsHost) {
     {
         let ctx = host.ctx_mut();
         ctx.view.extra_sel.clear();
+        ctx.view.bump_extra_sel_rev();
         *ctx.nav_rect = None;
         *ctx.sel = (0, c1);
         *ctx.sel_end = (1_048_575, c2);
@@ -5162,12 +5172,17 @@ pub(crate) fn expand_single_merge_rect(
     sheet_idx: usize,
     rect: grid::CellRect,
 ) -> grid::CellRect {
-    if rect.0 == rect.2 && rect.1 == rect.3 {
-        host.cf_merge_at(rect.0, rect.1)
-            .or_else(|| wb.sheet(sheet_idx).merge_at(rect.0, rect.1))
-            .unwrap_or(rect)
+    if rect.0 != rect.2 || rect.1 != rect.3 {
+        return rect;
+    }
+    let sh = wb.sheet(sheet_idx);
+    if sh.merges.is_empty() {
+        return rect;
+    }
+    if host.cf_merge_matches(sh) {
+        host.cf_merge_at(rect.0, rect.1).unwrap_or(rect)
     } else {
-        rect
+        sh.merge_at(rect.0, rect.1).unwrap_or(rect)
     }
 }
 
@@ -5199,6 +5214,7 @@ pub(crate) fn apply_deselect_from_snapshot(
         *ctx.sel = before_sel;
         *ctx.sel_end = before_sel_end;
         ctx.view.extra_sel = before_extra.to_vec();
+        ctx.view.bump_extra_sel_rev();
         return;
     }
     if remaining.len() <= 64 {
@@ -5233,6 +5249,7 @@ pub(crate) fn apply_deselect_from_snapshot(
         *ctx.sel_end = (r2, c2);
     }
     ctx.view.extra_sel = remaining;
+    ctx.view.bump_extra_sel_rev();
     if !ctx.view.extra_sel.is_empty() {
         *ctx.status = format!("已选 {} 块区域", ctx.view.extra_sel.len() + 1);
     }
@@ -5321,9 +5338,12 @@ pub(crate) fn select_axis_header(
         let ctx = host.ctx_mut();
         if !ctx.view.extra_sel.contains(&previous) {
             ctx.view.extra_sel.push(previous);
+            ctx.view.bump_extra_sel_rev();
         }
     } else if !add {
-        host.ctx_mut().view.extra_sel.clear();
+        let view = &mut host.ctx_mut().view;
+        view.extra_sel.clear();
+        view.bump_extra_sel_rev();
     }
     let ctx = host.ctx_mut();
     *ctx.nav_rect = None;

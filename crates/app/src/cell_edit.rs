@@ -1093,15 +1093,122 @@ impl SheetApp {
         // 批量填充数据验证：
         // 1) 在写时复制预览工作簿上先一次性写入整批目标格并求值（覆盖组内互相引用的链式公式，如 B2=B1+1、B3=B2+1）；
         // 2) 停止型规则拥有最高优先级，即使 `force == true`（确认了其他格警告）也绝不允许绕过任何格的停止型校验。
-        let dv_targets: Vec<(u32, u32)> = if self.wb.sheet(si).dv.is_empty() {
-            Vec::new()
-        } else {
+        let (mut dv_targets, dv_index): (Vec<(u32, u32)>, Option<sheetcore::dv::DvIndex>) =
+            if self.wb.sheet(si).dv.is_empty() {
+                (Vec::new(), None)
+            } else {
+                let dv_list = &self.wb.sheet(si).dv;
+                let mut min_r = u32::MAX;
+                let mut min_c = u32::MAX;
+                let mut max_r = 0u32;
+                let mut max_c = 0u32;
+                for &(r, c) in &keys {
+                    min_r = min_r.min(r);
+                    min_c = min_c.min(c);
+                    max_r = max_r.max(r);
+                    max_c = max_c.max(c);
+                }
+                let any_overlap = dv_list.iter().any(|d| {
+                    d.ranges.iter().any(|&(a, b, c2, d2)| {
+                        let (ra1, ra2) = (a.min(c2), a.max(c2));
+                        let (ca1, ca2) = (b.min(d2), b.max(d2));
+                        ra1 <= max_r && ra2 >= min_r && ca1 <= max_c && ca2 >= min_c
+                    })
+                });
+                if !any_overlap {
+                    (Vec::new(), None)
+                } else {
+                    let dv_index = sheetcore::dv::DvIndex::new(dv_list);
+                    let targets = keys
+                        .iter()
+                        .copied()
+                        .filter(|&(r, c)| dv_index.find(dv_list, r, c).is_some())
+                        .collect();
+                    (targets, Some(dv_index))
+                }
+            };
+        // Fast literal DV path: when filling a non-formula literal across cells whose matching
+        // DV rules require neither formula evaluation nor list range lookup, validate each unique
+        // `(dv_rule, number_format)` once directly against `&self.wb` without cloning the whole workbook.
+        if !dv_targets.is_empty()
+            && normalized_formula.is_none()
+            && let Some(dv_index) = dv_index.as_ref()
+        {
             let dv_list = &self.wb.sheet(si).dv;
-            keys.iter()
-                .copied()
-                .filter(|&(r, c)| sheetcore::dv::find(dv_list, r, c).is_some())
-                .collect()
-        };
+            let can_skip_preview = dv_targets.iter().all(|&(r, c)| {
+                dv_index.find(dv_list, r, c).is_none_or(|dv| {
+                    dv.kind != sheetcore::dv::DvKind::List
+                        && !dv.needs_formula_eval(self.wb.date_system)
+                })
+            });
+            if can_skip_preview {
+                let mut seen_rule_fmt: std::collections::HashSet<(usize, u16)> =
+                    std::collections::HashSet::new();
+                let mut first_alert: Option<DvAlert> = None;
+                let mut status_note: Option<String> = None;
+                let mut rejected_msg: Option<String> = None;
+                for &(r, c) in &dv_targets {
+                    let Some(dv_id) = dv_index.find_idx(r, c) else {
+                        continue;
+                    };
+                    let sid = self.wb.sheet(si).style_of(r, c);
+                    if !seen_rule_fmt.insert((dv_id, sid)) {
+                        continue;
+                    }
+                    let existing_fmt = &self.wb.styles.get(sid).format;
+                    let parsed = sheetcore::input_parse::parse_cell_input(
+                        &ed.buf,
+                        existing_fmt,
+                        self.wb.date_system,
+                    );
+                    let probe = if fill_runs.is_some() && !matches!(parsed.value, Value::Text(_)) {
+                        Value::Text(ed.buf.as_str().into())
+                    } else {
+                        parsed.value
+                    };
+                    if let Err((rejected, pending_alert)) = Self::check_dv_for_cell_in(
+                        &self.wb,
+                        si,
+                        r,
+                        c,
+                        &ed.buf,
+                        true,
+                        Some(probe),
+                        &mut status_note,
+                    ) {
+                        if let Some(msg) = rejected {
+                            rejected_msg = Some(msg);
+                            break;
+                        }
+                        if !force && first_alert.is_none() {
+                            if let Some(mut alert) = pending_alert {
+                                alert.buf = ed.buf.clone();
+                                first_alert = Some(alert);
+                            }
+                        }
+                    }
+                }
+                if let Some(msg) = rejected_msg {
+                    self.status = msg.clone();
+                    let mut again = ed;
+                    again.dv_error = Some(msg);
+                    again.focus_requested = true;
+                    self.editing = Some(again);
+                    self.restore_edit_origin_markers();
+                    return false;
+                }
+                if let Some(note) = status_note {
+                    self.status = note;
+                }
+                if let Some(mut alert) = first_alert {
+                    alert.draft = Some(ed);
+                    self.editor.dv_alert = Some(alert);
+                    self.editing = None;
+                    return false;
+                }
+                dv_targets.clear();
+            }
+        }
         if !dv_targets.is_empty() {
             let mut preview_wb = self.wb.clone();
             let mut preview_formulas = sheetcore::refs::FillFormulas::default();
@@ -1291,7 +1398,7 @@ impl SheetApp {
                 self.restore_edit_origin_markers();
                 return false;
             }
-            for wr in wrap_rows {
+            for wr in wrap_rows.into_iter().take(256) {
                 self.autofit_row_for_wrap(wr);
             }
             self.caches.cf_inputs.grid.mark_cells_dirty(keys.iter().copied());
@@ -1368,7 +1475,7 @@ impl SheetApp {
             self.release_lock();
             return true;
         }
-        for wr in wrap_rows {
+        for wr in wrap_rows.into_iter().take(256) {
             self.autofit_row_for_wrap(wr);
         }
         let _ = &mut base_formula;
@@ -1455,6 +1562,7 @@ impl SheetApp {
         self.sel = sel;
         self.sel_end = rc("SC_SEL2").unwrap_or(sel);
         self.doc.view.extra_sel.clear();
+        self.doc.view.bump_extra_sel_rev();
         self.sheet_idx = 0;
         self.doc.view.scroll = Vec2::ZERO;
         self.cancel_edit();

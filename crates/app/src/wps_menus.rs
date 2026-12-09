@@ -3068,6 +3068,7 @@ impl SheetApp {
                 self.sel = (r1, c1);
                 self.sel_end = (r2, c2);
                 self.doc.view.extra_sel.clear();
+                self.doc.view.bump_extra_sel_rev();
                 self.ensure_visible();
                 self.status = if en {
                     format!("Selected current region {}:{}", cell_name(r1, c1), cell_name(r2, c2))
@@ -3079,9 +3080,11 @@ impl SheetApp {
             SpecialTarget::LastCell => {
                 let sh = self.wb.sheet(si);
                 let (mut mr, mut mc) = self.used_end();
-                for &(_, _, er, ec) in sh.merges.iter() {
-                    mr = mr.max(er);
-                    mc = mc.max(ec);
+                if let Some(emr) = sh.max_merge_row() {
+                    mr = mr.max(emr);
+                }
+                if let Some(emc) = sh.max_merge_col() {
+                    mc = mc.max(emc);
                 }
                 for k in sh.notes.keys() {
                     mr = mr.max(k.row);
@@ -3091,6 +3094,7 @@ impl SheetApp {
                 self.sel = (mr, mc);
                 self.sel_end = (mr, mc);
                 self.doc.view.extra_sel.clear();
+                self.doc.view.bump_extra_sel_rev();
                 self.ensure_visible();
                 self.status = if en {
                     format!("Moved to last cell {}", cell_name(mr, mc))
@@ -3121,6 +3125,7 @@ impl SheetApp {
                     self.sel = (r1, c1);
                     self.sel_end = (r2, c2);
                     self.doc.view.extra_sel.clear();
+                    self.doc.view.bump_extra_sel_rev();
                     self.ensure_visible();
                     self.status = if en {
                         format!("Selected current array {}:{}", cell_name(r1, c1), cell_name(r2, c2))
@@ -3202,9 +3207,11 @@ impl SheetApp {
                 .first()
                 .is_some_and(|&(r1, c1, r2, c2)| r1 != r2 || c1 != c2);
         let (mut used_mr, mut used_mc) = self.used_end();
-        for &(_, _, er, ec) in sh.merges.iter() {
-            used_mr = used_mr.max(er);
-            used_mc = used_mc.max(ec);
+        if let Some(emr) = sh.max_merge_row() {
+            used_mr = used_mr.max(emr);
+        }
+        if let Some(emc) = sh.max_merge_col() {
+            used_mc = used_mc.max(emc);
         }
         let mut search_rects: Vec<(u32, u32, u32, u32)> = if multi {
             sel_rects
@@ -3229,8 +3236,8 @@ impl SheetApp {
             vec![(0, 0, mr, mc)]
         };
 
-        // 对「空值 / 行差异 / 列差异」，若用户点了整列（如 A:A）或整行（如 1:1），
-        // 按 Excel/WPS 惯例自动裁剪到工作表已用边界，避免 104 万行直接超限报错。
+        // 对「空值 / 行差异 / 列差异」，若用户选了整列（如 A:A）、直到底部的半列（如 A2:A1048576）
+        // 或整行/直至右端的半行，按 Excel/WPS 惯例自动裁剪到工作表已用边界，避免 104 万行直接超限报错。
         if multi
             && matches!(
                 target,
@@ -3241,8 +3248,10 @@ impl SheetApp {
         {
             let mut clipped = Vec::with_capacity(search_rects.len());
             for (r1, c1, r2, c2) in search_rects {
-                let full_col = r1 == 0 && r2 >= 1_048_000;
-                let full_row = c1 == 0 && c2 >= 16_000;
+                let (r1, r2) = (r1.min(r2), r1.max(r2));
+                let (c1, c2) = (c1.min(c2), c1.max(c2));
+                let full_col = r2 >= 1_048_000;
+                let full_row = c2 >= 16_000;
                 let nr2 = if full_col { r2.min(used_mr) } else { r2 };
                 let nc2 = if full_row { c2.min(used_mc) } else { c2 };
                 if r1 <= nr2 && c1 <= nc2 {
@@ -3251,6 +3260,9 @@ impl SheetApp {
             }
             search_rects = clipped;
         }
+        if search_rects.len() > 1 {
+            search_rects = normalize_disjoint_search_rects(search_rects);
+        }
 
         let total_area: u64 = search_rects
             .iter()
@@ -3258,7 +3270,8 @@ impl SheetApp {
             .fold(0u64, u64::saturating_add);
         let supports_sparse = matches!(
             target,
-            SpecialTarget::VisibleCells
+            SpecialTarget::Blanks
+                | SpecialTarget::VisibleCells
                 | SpecialTarget::Formulas
                 | SpecialTarget::Constants
                 | SpecialTarget::Errors
@@ -3326,10 +3339,12 @@ impl SheetApp {
             }
             let merge_cnt = rects.len();
             self.push_goto_history(si, active_r, active_c);
-            let first = rects.remove(0);
+            let rest = rects.split_off(1);
+            let first = rects[0];
             self.sel = (first.0, first.1);
             self.sel_end = (first.2, first.3);
-            self.doc.view.extra_sel = rects;
+            self.doc.view.extra_sel = rest;
+            self.doc.view.bump_extra_sel_rev();
             self.ensure_visible();
             self.status = if en {
                 format!("Selected {merge_cnt} merged cell area(s)")
@@ -3485,6 +3500,16 @@ impl SheetApp {
                 }
             }
             rects = raw_rects;
+        } else if target == SpecialTarget::Blanks {
+            for &(r1, c1, r2, c2) in &search_rects {
+                let (part, part_count) = sh.blank_rects_in_rect(r1, c1, r2, c2);
+                count = count.saturating_add(part_count);
+                if rects.is_empty() {
+                    rects = part;
+                } else {
+                    rects.extend(part);
+                }
+            }
         } else {
             let has_merges = !sh.merges.is_empty();
             let mut fill_formulas = sheetcore::refs::FillFormulas::default();
@@ -3544,11 +3569,7 @@ impl SheetApp {
                         let hit = if is_merge_interior {
                             false
                         } else {
-                            let cell = sh.get(r, c);
                             match target {
-                                SpecialTarget::Blanks => cell.is_none_or(|x| {
-                                    x.formula.is_none() && matches!(x.value, Value::Empty)
-                                }),
                                 SpecialTarget::RowDifferences => {
                                     c != cmp_c && !cells_same(r, c, r, cmp_c, &mut fill_formulas)
                                 }
@@ -3582,24 +3603,36 @@ impl SheetApp {
             };
             return;
         }
-        // 按同列区段垂直合并相邻矩形，大幅减少多选区碎片；再按行列顺序排好使活动格落在最左上命中处
-        rects.sort_unstable_by_key(|&(r1, c1, r2, c2)| (c1, c2, r1, r2));
-        let mut merged: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(rects.len());
-        for rect in rects {
-            if let Some(last) = merged.last_mut() {
-                if last.1 == rect.1 && last.3 == rect.3 && last.2.saturating_add(1) >= rect.0 {
-                    last.2 = last.2.max(rect.2);
-                    continue;
+        // 按同列区段垂直合并相邻矩形，大幅减少多选区碎片；再按行列顺序排好使活动格落在最左上命中处。
+        // 单矩形 `SpecialTarget::Blanks` 已由 `Sheet::blank_rects_in_rect` 稀疏归并并按行列排好序，直接复用。
+        let mut merged: Vec<(u32, u32, u32, u32)> =
+            if target == SpecialTarget::Blanks && search_rects.len() == 1 {
+                rects
+            } else {
+                rects.sort_unstable_by_key(|&(r1, c1, r2, c2)| (c1, c2, r1, r2));
+                let mut out: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(rects.len());
+                for rect in rects {
+                    if let Some(last) = out.last_mut() {
+                        if last.1 == rect.1
+                            && last.3 == rect.3
+                            && last.2.saturating_add(1) >= rect.0
+                        {
+                            last.2 = last.2.max(rect.2);
+                            continue;
+                        }
+                    }
+                    out.push(rect);
                 }
-            }
-            merged.push(rect);
-        }
-        merged.sort_unstable_by_key(|&(r1, c1, r2, c2)| (r1, c1, r2, c2));
+                out.sort_unstable_by_key(|&(r1, c1, r2, c2)| (r1, c1, r2, c2));
+                out
+            };
         self.push_goto_history(si, active_r, active_c);
-        let first = merged.remove(0);
+        let rest = merged.split_off(1);
+        let first = merged[0];
         self.sel = (first.0, first.1);
         self.sel_end = (first.2, first.3);
-        self.doc.view.extra_sel = merged;
+        self.doc.view.extra_sel = rest;
+        self.doc.view.bump_extra_sel_rev();
         self.ensure_visible();
         self.status = if en {
             format!("Selected {count} \"{}\" cell(s)", target.label())
@@ -4815,25 +4848,27 @@ impl SheetApp {
     // ========================================================================
 
     pub(crate) fn selection_has_dv(&self) -> bool {
-        let rects = self.sel_rects();
         let sh = self.wb.sheet(self.sheet_idx);
+        if sh.dv.is_empty() {
+            return false;
+        }
+        let idx = self.selection_index();
         sh.dv.iter().any(|d| {
-            d.ranges.iter().any(|&(a, b, c, d2)| {
-                rects
-                    .iter()
-                    .any(|&(r1, c1, r2, c2)| a <= r2 && c >= r1 && b <= c2 && d2 >= c1)
-            })
+            d.ranges
+                .iter()
+                .any(|&(a, b, c, d2)| idx.overlaps_rect(a, b, c, d2))
         })
     }
 
     pub(crate) fn selection_has_hyperlink(&self) -> bool {
-        let rects = self.sel_rects();
         let sh = self.wb.sheet(self.sheet_idx);
+        if sh.hyperlinks.is_empty() {
+            return false;
+        }
+        let idx = self.selection_index();
         sh.hyperlinks.iter().any(|(&pos, link)| {
             let (lr1, lc1, lr2, lc2) = link.rect(pos);
-            rects
-                .iter()
-                .any(|&(r1, c1, r2, c2)| lr1 <= r2 && lr2 >= r1 && lc1 <= c2 && lc2 >= c1)
+            idx.overlaps_rect(lr1, lc1, lr2, lc2)
         })
     }
 
@@ -4842,24 +4877,22 @@ impl SheetApp {
         if sh.pictures.is_empty() && sh.textboxes.is_empty() {
             return false;
         }
-        let rects = self.sel_rects();
-        if rects.len() == 1 && rects[0].0 == rects[0].2 && rects[0].1 == rects[0].3 {
-            return true;
+        if self.doc.view.extra_sel.is_empty() {
+            let (r1, c1, r2, c2) = self.sel_rect();
+            if r1 == r2 && c1 == c2 {
+                return true;
+            }
         }
-        let overlaps = |or1: u32, oc1: u32, or2: u32, oc2: u32| -> bool {
-            rects
-                .iter()
-                .any(|&(r1, c1, r2, c2)| or1 <= r2 && or2 >= r1 && oc1 <= c2 && oc2 >= c1)
-        };
+        let idx = self.selection_index();
         sh.pictures
             .iter()
-            .any(|p| overlaps(p.rect.0, p.rect.1, p.rect.2, p.rect.3))
+            .any(|p| idx.overlaps_rect(p.rect.0, p.rect.1, p.rect.2, p.rect.3))
             || sh.textboxes.iter().any(|tb| {
                 let r1 = tb.from.2.min(tb.to.2);
                 let c1 = tb.from.0.min(tb.to.0);
                 let r2 = tb.from.2.max(tb.to.2);
                 let c2 = tb.from.0.max(tb.to.0);
-                overlaps(r1, c1, r2, c2)
+                idx.overlaps_rect(r1, c1, r2, c2)
             })
     }
 
@@ -4872,23 +4905,29 @@ impl SheetApp {
             return;
         }
         let si = self.sheet_idx;
-        let rects = self.sel_rects();
-        if rects.iter().any(|&r| self.rect_overlaps_any_pivot(si, r)) {
+        let idx = self.selection_index();
+        if self
+            .excluded_pivot_rects_on_sheet(si)
+            .into_iter()
+            .any(|(pr1, pc1, pr2, pc2)| idx.overlaps_rect(pr1, pc1, pr2, pc2))
+        {
             self.status = "不能直接修改数据透视表区域的超链接".into();
             return;
         }
         let mut matched: Vec<((u32, u32), sheetcore::hyperlinks::Hyperlink)> = {
             let sh = self.wb.sheet(si);
-            sh.hyperlinks
-                .iter()
-                .filter_map(|(&pos, link)| {
-                    let (lr1, lc1, lr2, lc2) = link.rect(pos);
-                    let hit = rects
-                        .iter()
-                        .any(|&(r1, c1, r2, c2)| lr1 <= r2 && lr2 >= r1 && lc1 <= c2 && lc2 >= c1);
-                    hit.then(|| (pos, link.clone()))
-                })
-                .collect()
+            if sh.hyperlinks.is_empty() {
+                Vec::new()
+            } else {
+                sh.hyperlinks
+                    .iter()
+                    .filter_map(|(&pos, link)| {
+                        let (lr1, lc1, lr2, lc2) = link.rect(pos);
+                        idx.overlaps_rect(lr1, lc1, lr2, lc2)
+                            .then(|| (pos, link.clone()))
+                    })
+                    .collect()
+            }
         };
         if matched.is_empty() {
             self.status = "所选区域没有超链接".into();
@@ -5514,4 +5553,45 @@ fn advance_months_serial(base_serial: f64, delta_months: i64) -> f64 {
     let cdoe = cyoe * 365 + cyoe / 4 - cyoe / 100 + cdoy;
     let new_unix_days = cera * 146097 + cdoe - 719468;
     (new_unix_days + 25569) as f64
+}
+
+/// Normalize `(r1, c1, r2, c2)` search rects and eliminate overlaps so sparse Go To Special
+/// scans never double-count or emit duplicate blank cells. O(K log K) when already disjoint.
+fn normalize_disjoint_search_rects(
+    raw: Vec<(u32, u32, u32, u32)>,
+) -> Vec<(u32, u32, u32, u32)> {
+    if raw.is_empty() {
+        return raw;
+    }
+    let mut rects: Vec<(u32, u32, u32, u32)> = raw
+        .into_iter()
+        .map(|(r1, c1, r2, c2)| (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)))
+        .collect();
+    if rects.len() == 1 {
+        return rects;
+    }
+    rects.sort_unstable();
+    rects.dedup();
+    if crate::selection_index::rects_are_pairwise_disjoint(&rects) {
+        return rects;
+    }
+    let mut disjoint: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(rects.len());
+    for rect in rects {
+        let mut pieces = vec![rect];
+        for &existing in &disjoint {
+            if pieces.is_empty() {
+                break;
+            }
+            if existing.2 < rect.0
+                || existing.0 > rect.2
+                || existing.3 < rect.1
+                || existing.1 > rect.3
+            {
+                continue;
+            }
+            pieces = crate::grid::subtract_rect_from_all(&pieces, existing);
+        }
+        disjoint.extend(pieces);
+    }
+    disjoint
 }

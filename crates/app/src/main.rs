@@ -95,6 +95,7 @@ mod debug_flags;
 mod i18n;
 mod diagnostic_cache;
 mod filter_choices;
+mod selection_index;
 mod selection_stats;
 #[cfg(test)]
 use selection_stats::{StatsAcc, collect_stats_values, status_stats_rects, status_stats_text};
@@ -1366,6 +1367,10 @@ impl structural_ops::StructuralOpsHost for SheetApp {
 
     fn cf_merge_at(&self, r: u32, c: u32) -> Option<(u32, u32, u32, u32)> {
         self.caches.cf_inputs.merges.at(r, c)
+    }
+
+    fn cf_merge_matches(&self, sh: &sheetcore::Sheet) -> bool {
+        self.caches.cf_inputs.merges.matches(sh)
     }
 
     fn merge_rect_at(&self, r: u32, c: u32) -> Option<(u32, u32, u32, u32)> {
@@ -3729,13 +3734,43 @@ impl SheetApp {
         if self.doc.calc.deps_pending || self.net.as_ref().is_some_and(net::Net::pending_structure) {
             return true;
         }
-        if self.wb.sheet(self.sheet_idx).protection.is_some() {
-            let rects = self.sel_rects();
-            if self.rects_have_locked(&rects) {
-                return true;
-            }
+        let sh = self.wb.sheet(self.sheet_idx);
+        if sh.protection.is_none() {
+            return false;
         }
-        false
+        let sel_idx = self.selection_index();
+        let cache_key = selection_index::EditBlockedCacheKey {
+            sel_key: sel_idx.key(),
+            doc_uid: self.doc_uid,
+            wb_epoch: self.workspace.wb_epoch,
+            doc_gen: self.doc_gen,
+            style_rev: sh.display_style_revision(),
+            styles_len: self.wb.styles.len(),
+            row_styles_len: sh.row_styles.len(),
+            col_styles_len: sh.col_styles.len(),
+            prot_ranges_len: sh.protected_ranges.len(),
+            prot_ranges_ptr: if sh.protected_ranges.is_empty() {
+                0
+            } else {
+                sh.protected_ranges.as_ptr() as usize
+            },
+            range_grants_len: self.doc.analysis.range_grants.len(),
+            range_grants_ptr: if self.doc.analysis.range_grants.is_empty() {
+                0
+            } else {
+                self.doc.analysis.range_grants.as_ptr() as usize
+            },
+            has_net: self.net.is_some(),
+            room_lost: self.doc.collab.room_lost,
+        };
+        if let Some((prev_key, val)) = self.caches.cf_inputs.selection_preds.borrow().edit_blocked
+            && prev_key == cache_key
+        {
+            return val;
+        }
+        let blocked = self.rects_have_locked(sel_idx.all_sorted_raw());
+        self.caches.cf_inputs.selection_preds.borrow_mut().edit_blocked = Some((cache_key, blocked));
+        blocked
     }
 
     fn waiting_for_shared_snapshot(&mut self) -> bool {
@@ -3839,7 +3874,9 @@ impl SheetApp {
     /// 选区里是否含锁定单元格；走稀疏样式分层索引精确判定，消除 200k 逐格扫描与大区域误报。
     fn rects_have_locked(&self, rects: &[(u32, u32, u32, u32)]) -> bool {
         let sh = self.wb.sheet(self.sheet_idx);
-        rects.iter().any(|&r| self.local_has_any_locked(sh, r))
+        column_clip::rects_have_any_locked_with_ranges(&self.wb, sh, rects, |pr| {
+            self.range_edit_allowed(sh.identity, pr)
+        })
     }
 
     /// 受保护表是否允许这项操作（未受保护一律允许）
@@ -3951,12 +3988,7 @@ impl SheetApp {
     }
 
     fn merge_rect_at(&self, r: u32, c: u32) -> Option<(u32, u32, u32, u32)> {
-        self.wb
-            .sheet(self.sheet_idx)
-            .merges
-            .iter()
-            .copied()
-            .find(|&(r1, c1, r2, c2)| r >= r1 && r <= r2 && c >= c1 && c <= c2)
+        self.merge_at_fast(r, c)
     }
 
     fn merge_anchor_at(&self, r: u32, c: u32) -> (u32, u32) {
@@ -6451,6 +6483,7 @@ impl SheetApp {
             .skip(1)
             .map(|&(a, b)| (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)))
             .collect();
+        self.doc.view.bump_extra_sel_rev();
         self.ensure_visible();
         Ok(())
     }
@@ -7429,6 +7462,7 @@ impl SheetApp {
                 }
                 if had_extra {
                     self.doc.view.extra_sel.clear();
+                    self.doc.view.bump_extra_sel_rev();
                 }
                 self.status = if had_clip {
                     "已退出复制/剪切状态".into()
@@ -7865,6 +7899,7 @@ impl SheetApp {
                     self.sel = (r, c);
                     self.sel_end = (r, c);
                     self.doc.view.extra_sel.clear();
+                    self.doc.view.bump_extra_sel_rev();
                     self.ensure_visible();
                 }
                 return;
@@ -7883,6 +7918,7 @@ impl SheetApp {
                     self.sel = (r, 0);
                     self.sel_end = (r, 0);
                     self.doc.view.extra_sel.clear();
+                    self.doc.view.bump_extra_sel_rev();
                     self.ensure_visible();
                 }
                 return;
@@ -7936,6 +7972,7 @@ impl SheetApp {
                     self.sel = (r, c);
                     self.sel_end = (r, c);
                     self.doc.view.extra_sel.clear();
+                    self.doc.view.bump_extra_sel_rev();
                     self.ensure_visible();
                 }
                 return;
@@ -8037,6 +8074,7 @@ impl SheetApp {
                         self.sel = (nr, nc);
                         self.sel_end = (nr, nc);
                         self.doc.view.extra_sel.clear();
+                        self.doc.view.bump_extra_sel_rev();
                         self.ensure_visible();
                     }
                 }
@@ -8134,6 +8172,76 @@ impl SheetApp {
         columns: bool,
     ) -> Option<std::sync::Arc<[(u32, f32)]>> {
         structural_ops::axis_drag_targets(self, anchor, columns)
+    }
+
+    pub(crate) fn selection_index(&self) -> std::sync::Arc<selection_index::SelectionIndex> {
+        let sh = self.wb.sheet(self.sheet_idx);
+        let key = selection_index::SelectionIndexKey::compute(
+            sh.identity,
+            sh.merges_revision(),
+            self.sel_rect(),
+            self.doc.view.extra_sel_rev,
+            &self.doc.view.extra_sel,
+        );
+        {
+            let guard = self.caches.cf_inputs.selection_index.borrow();
+            if let Some(cached) = guard.as_ref()
+                && cached.key() == key
+            {
+                return std::sync::Arc::clone(cached);
+            }
+        }
+        let has_merges = !sh.merges.is_empty();
+        let merges_cached = has_merges && self.caches.cf_inputs.merges.matches(sh);
+        let built = std::sync::Arc::new(selection_index::SelectionIndex::build(
+            key,
+            &self.doc.view.extra_sel,
+            has_merges,
+            |r, c| {
+                if merges_cached {
+                    self.caches.cf_inputs.merges.at(r, c)
+                } else {
+                    sh.merge_at(r, c)
+                }
+            },
+        ));
+        *self.caches.cf_inputs.selection_index.borrow_mut() = Some(std::sync::Arc::clone(&built));
+        built
+    }
+
+    pub(crate) fn dv_find_cached<'a>(
+        &self,
+        sh: &'a sheetcore::Sheet,
+        r: u32,
+        c: u32,
+    ) -> Option<&'a sheetcore::dv::DataValidation> {
+        if sh.dv.is_empty() {
+            return None;
+        }
+        if sh.dv.len() <= 4 {
+            return sheetcore::dv::find(&sh.dv, r, c);
+        }
+        let key = selection_index::DvIndexCacheKey::compute(
+            sh.identity,
+            self.workspace.wb_epoch,
+            self.doc_gen,
+            &sh.dv,
+        );
+        {
+            let guard = self.caches.cf_inputs.dv_index.borrow();
+            if let Some(cached) = guard.as_ref()
+                && cached.key == key
+            {
+                return cached.index.find(&sh.dv, r, c);
+            }
+        }
+        let index = sheetcore::dv::DvIndex::new(&sh.dv);
+        let found = index.find(&sh.dv, r, c);
+        *self.caches.cf_inputs.dv_index.borrow_mut() = Some(selection_index::DvIndexCache {
+            key,
+            index,
+        });
+        found
     }
 
     fn sel_rects(&self) -> Vec<(u32, u32, u32, u32)> {
@@ -9418,25 +9526,23 @@ impl SheetApp {
 
     /// 收集当前选区（含交集的合并区域锚点）内所有批注与线程会话坐标
     pub(crate) fn comment_keys_in_sel(&self) -> Vec<sheetcore::model::CellRef> {
-        let rects = self.sel_rects();
         let sh = self.wb.sheet(self.sheet_idx);
+        if sh.notes.is_empty() && sh.threads.is_empty() {
+            return Vec::new();
+        }
+        let sel_idx = self.selection_index();
         let mut out: Vec<sheetcore::model::CellRef> = sh
             .notes
             .keys()
             .chain(sh.threads.keys())
             .copied()
             .filter(|k| {
-                if rects
-                    .iter()
-                    .any(|&(r1, c1, r2, c2)| k.row >= r1 && k.row <= r2 && k.col >= c1 && k.col <= c2)
-                {
+                if sel_idx.contains_cell(k.row, k.col) {
                     return true;
                 }
-                if let Some((mr1, mc1, mr2, mc2)) = sh.merge_at(k.row, k.col) {
+                if let Some((mr1, mc1, mr2, mc2)) = self.merge_at_fast(k.row, k.col) {
                     if (k.row, k.col) == (mr1, mc1) {
-                        return rects
-                            .iter()
-                            .any(|&(r1, c1, r2, c2)| mr1 <= r2 && mr2 >= r1 && mc1 <= c2 && mc2 >= c1);
+                        return sel_idx.overlaps_rect(mr1, mc1, mr2, mc2);
                     }
                 }
                 false
@@ -9453,8 +9559,7 @@ impl SheetApp {
             return false;
         }
         let primary = self.sel_rect();
-        let extra = &self.doc.view.extra_sel;
-        if extra.is_empty() && primary.0 == primary.2 && primary.1 == primary.3 {
+        if self.doc.view.extra_sel.is_empty() && primary.0 == primary.2 && primary.1 == primary.3 {
             let direct = sheetcore::model::CellRef::new(primary.0, primary.1);
             if sh.notes.contains_key(&direct) || sh.threads.contains_key(&direct) {
                 return true;
@@ -9465,31 +9570,35 @@ impl SheetApp {
             }
             return false;
         }
-        let rect_contains = |r: u32, c: u32| {
-            extra
-                .iter()
-                .copied()
-                .chain(std::iter::once(primary))
-                .any(|(r1, c1, r2, c2)| r >= r1 && r <= r2 && c >= c1 && c <= c2)
+        let sel_idx = self.selection_index();
+        let cache_key = selection_index::CommentSelCacheKey {
+            sel_key: sel_idx.key(),
+            doc_gen: self.doc_gen,
+            wb_epoch: self.workspace.wb_epoch,
+            style_rev: sh.display_style_revision(),
+            notes_len: sh.notes.len(),
+            threads_len: sh.threads.len(),
+            notes_dirty: sh.notes_dirty,
+            threads_dirty: sh.threads_dirty,
         };
-        let rect_overlaps = |mr1: u32, mc1: u32, mr2: u32, mc2: u32| {
-            extra
-                .iter()
-                .copied()
-                .chain(std::iter::once(primary))
-                .any(|(r1, c1, r2, c2)| mr1 <= r2 && mr2 >= r1 && mc1 <= c2 && mc2 >= c1)
-        };
-        sh.notes.keys().chain(sh.threads.keys()).any(|&k| {
-            if rect_contains(k.row, k.col) {
+        if let Some((prev_key, val)) = self.caches.cf_inputs.selection_preds.borrow().has_comment
+            && prev_key == cache_key
+        {
+            return val;
+        }
+        let found = sh.notes.keys().chain(sh.threads.keys()).any(|&k| {
+            if sel_idx.contains_cell(k.row, k.col) {
                 return true;
             }
             if let Some((mr1, mc1, mr2, mc2)) = self.merge_at_fast(k.row, k.col) {
                 if (k.row, k.col) == (mr1, mc1) {
-                    return rect_overlaps(mr1, mc1, mr2, mc2);
+                    return sel_idx.overlaps_rect(mr1, mc1, mr2, mc2);
                 }
             }
             false
-        })
+        });
+        self.caches.cf_inputs.selection_preds.borrow_mut().has_comment = Some((cache_key, found));
+        found
     }
 
     pub(crate) fn merge_at_fast(&self, r: u32, c: u32) -> Option<(u32, u32, u32, u32)> {
@@ -9509,17 +9618,27 @@ impl SheetApp {
         if sh.merges.is_empty() {
             return false;
         }
-        let rects = self.sel_rects();
-        if self.caches.cf_inputs.merges.matches(sh) {
-            return rects
-                .iter()
-                .any(|&(sr1, sc1, sr2, sc2)| self.caches.cf_inputs.merges.has_overlap(sr1, sc1, sr2, sc2));
+        let sel_idx = self.selection_index();
+        let sel_key = sel_idx.key();
+        if let Some((prev_key, val)) = self.caches.cf_inputs.selection_preds.borrow().has_merge
+            && prev_key == sel_key
+        {
+            return val;
         }
-        sh.merges.iter().any(|&(mr1, mc1, mr2, mc2)| {
-            rects
+        let found = if self.caches.cf_inputs.merges.matches(sh)
+            && sel_idx.rect_count() <= sh.merges.len()
+        {
+            sel_idx
+                .all_sorted_raw()
                 .iter()
-                .any(|&(sr1, sc1, sr2, sc2)| mr1 <= sr2 && mr2 >= sr1 && mc1 <= sc2 && mc2 >= sc1)
-        })
+                .any(|&(sr1, sc1, sr2, sc2)| self.caches.cf_inputs.merges.has_overlap(sr1, sc1, sr2, sc2))
+        } else {
+            sh.merges
+                .iter()
+                .any(|&(mr1, mc1, mr2, mc2)| sel_idx.overlaps_rect(mr1, mc1, mr2, mc2))
+        };
+        self.caches.cf_inputs.selection_preds.borrow_mut().has_merge = Some((sel_key, found));
+        found
     }
 
     pub(crate) fn can_merge_selection(&self) -> bool {
@@ -13598,8 +13717,8 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
     fn draw_notice_banner(&mut self, ctx: &egui::Context) { SheetApp::draw_notice_banner(self, ctx); }
 
     fn sel_rects(&self) -> Vec<(u32, u32, u32, u32)> { SheetApp::sel_rects(self) }
-    fn selection_stats_label(&mut self, ctx: &egui::Context, rects: &[(u32, u32, u32, u32)], area: u64, mask: u8) -> String {
-        SheetApp::selection_stats_label(self, ctx, rects, area, mask)
+    fn selection_stats_label_cached(&mut self, ctx: &egui::Context, mask: u8) -> String {
+        SheetApp::selection_stats_label_cached(self, ctx, mask)
     }
     fn set_zoom_interactive(&mut self, zoom: f32, ctx: &egui::Context) { SheetApp::set_zoom_interactive(self, zoom, ctx); }
     fn toggle_spotlight(&mut self) { SheetApp::toggle_spotlight(self); }
