@@ -642,8 +642,11 @@ impl SheetApp {
         let pivot_hover_pos = ui.input(|i| i.pointer.hover_pos());
         let over_pivot_filter = self.pivot_ui.grid_filter.is_some()
             && pivot_hover_pos.is_some_and(|p| {
-                ctx.memory(|m| m.area_rect(egui::Id::new("pivot_grid_filter_popup")))
-                    .is_some_and(|r| r.contains(p))
+                ctx.memory(|m| {
+                    ["pivot_grid_filter_popup", "pivot_grid_filter_submenu", "pivot_grid_filter_sub2"]
+                        .iter()
+                        .any(|id| m.area_rect(egui::Id::new(*id)).is_some_and(|r| r.contains(p)))
+                })
             });
         let over_formula_help = self.editing.is_some()
             && pivot_hover_pos.is_some_and(|p| pointer_over_formula_help(ctx, p));

@@ -67,11 +67,22 @@ pub(crate) struct PivotMoreSortDialog {
     pub is_row: bool,
     pub field_idx: usize,
     pub field_name: String,
-    /// 0 = 手动，1 = 升序，2 = 降序
+    /// 0 = 手动，1 = 升序，2 = 降序，3 = 数据源顺序
     pub direction: u8,
-    /// `None` = 按字段标签本身，`Some(vi)` = 按第 vi 个值字段汇总
-    pub sort_by_value: Option<usize>,
+    /// 升序依据：`None` = 按字段标签本身，`Some(vi)` = 按第 vi 个值字段汇总
+    pub asc_by_value: Option<usize>,
+    /// 降序依据：`None` = 按字段标签本身，`Some(vi)` = 按第 vi 个值字段汇总
+    pub desc_by_value: Option<usize>,
     pub value_captions: Vec<String>,
+    /// 手动排序项目列表 `(member_key, display_label)`，按当前视觉顺序初始化
+    pub manual_items: Vec<(String, String)>,
+    pub selected_manual_idx: Option<usize>,
+    pub drag_from_idx: Option<usize>,
+    pub manual_search: String,
+    pub use_custom_lists: bool,
+    pub orig_sort: FieldSortMode,
+    pub orig_manual_order: Vec<String>,
+    pub orig_use_custom_lists: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -906,7 +917,7 @@ impl SheetApp {
         self.recompute_pivot_by_id(pid, "清除字段筛选", true);
     }
 
-    pub(crate) fn pivot_open_filter_popup_for_sel(&mut self, _mode: u8) {
+    pub(crate) fn pivot_open_filter_popup_for_sel(&mut self, mode: u8) {
         let Some(pidx) = self.active_pivot_index() else {
             return;
         };
@@ -946,7 +957,7 @@ impl SheetApp {
             .as_ref()
             .map(|m| m.pos)
             .unwrap_or(egui::pos2(260.0, 220.0));
-        self.open_pivot_grid_filter(pid, target, pos);
+        self.open_pivot_grid_filter_mode(pid, target, pos, mode);
     }
 
     pub(crate) fn pivot_expand_or_collapse_at_sel(&mut self, collapse: bool, entire_field: bool) {
@@ -1222,7 +1233,7 @@ impl SheetApp {
     }
 
     // =========================================================================
-    // 其他排序选项对话框（WPS 对齐：手动 / 升序按… / 降序按…）
+    // 其他排序选项对话框（WPS 对齐 + 对话框内可视化拖拽手动排序）
     // =========================================================================
 
     pub(crate) fn pivot_open_more_sort_dialog(&mut self) {
@@ -1237,38 +1248,131 @@ impl SheetApp {
             .into();
             return;
         };
-        let model = &self.wb.pivots[pidx];
-        let ext = if is_row {
-            model.options.row_ext.get(field_idx)
-        } else {
-            model.options.col_ext.get(field_idx)
+        let pid = self.wb.pivots[pidx].id;
+        self.pivot_open_more_sort_dialog_for_target(pid, is_row, field_idx);
+    }
+
+    pub(crate) fn pivot_open_more_sort_dialog_for_target(
+        &mut self,
+        pivot_id: u64,
+        is_row: bool,
+        field_idx: usize,
+    ) {
+        if self.edit_blocked() {
+            return;
+        }
+        let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pivot_id) else {
+            return;
         };
-        let sort = ext.map(|e| e.sort).unwrap_or_default();
-        let (direction, sort_by_value) = match sort {
-            FieldSortMode::Manual | FieldSortMode::Source => (0, None),
-            FieldSortMode::PinyinAsc => (1, None),
-            FieldSortMode::PinyinDesc => (2, None),
-            FieldSortMode::ValueAsc(vi) => (1, Some(vi)),
-            FieldSortMode::ValueDesc(vi) => (2, Some(vi)),
+        let model_snap = Self::clone_pivot_light(&self.wb.pivots[pidx]);
+        let axis_field = if is_row {
+            model_snap.spec.rows.get(field_idx).cloned()
+        } else {
+            model_snap.spec.cols.get(field_idx).cloned()
+        };
+        let Some(axis_field) = axis_field else {
+            return;
+        };
+        let ext = if is_row {
+            model_snap.options.row_ext.get(field_idx).cloned()
+        } else {
+            model_snap.options.col_ext.get(field_idx).cloned()
+        }
+        .unwrap_or_default();
+        let sort = ext.sort;
+        let (direction, asc_by_value, desc_by_value) = match sort {
+            FieldSortMode::Manual => (0, None, None),
+            FieldSortMode::PinyinAsc => (1, None, None),
+            FieldSortMode::PinyinDesc => (2, None, None),
+            FieldSortMode::ValueAsc(vi) => (1, Some(vi), Some(vi)),
+            FieldSortMode::ValueDesc(vi) => (2, Some(vi), Some(vi)),
+            FieldSortMode::Source => (3, None, None),
         };
         let value_captions = self
-            .source_sheet_index_of(model)
-            .map(|si| {
-                let mut caps = model.value_captions(&self.wb.sheets[si]);
-                for (cname, _) in &model.options.calc_fields {
-                    caps.push(cname.clone());
-                }
-                caps
-            })
+            .source_sheet_index_of(&model_snap)
+            .map(|si| model_snap.all_value_captions(&self.wb.sheets[si]))
             .unwrap_or_default();
+
+        // 收集当前字段的全部不重复项，按：已有 manual_order（若当前为手动）或当前透视表视觉展示顺序优先排列
+        let distinct = self.distinct_items_for_col(&model_snap, axis_field.col, &axis_field.group);
+        let label_by_key: std::collections::HashMap<String, String> = distinct
+            .iter()
+            .map(|it| {
+                let disp = ext
+                    .item_captions
+                    .get(&it.key)
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| it.label.clone());
+                (it.key.clone(), disp)
+            })
+            .collect();
+
+        let mut ordered_keys: Vec<String> = Vec::with_capacity(distinct.len());
+        let mut seen: HashSet<String> = HashSet::new();
+        if sort == FieldSortMode::Manual && !ext.manual_order.is_empty() {
+            for k in &ext.manual_order {
+                if label_by_key.contains_key(k) && seen.insert(k.clone()) {
+                    ordered_keys.push(k.clone());
+                }
+            }
+        }
+        // 其次按当前透视表渲染出的真实视觉顺序填充（切到手动排序时保持所见即所得，不跳乱顺序）
+        let live_model = &self.wb.pivots[pidx];
+        if is_row {
+            for p in live_model.last_meta.row_paths_by_grid_row.iter().flatten() {
+                if let Some(k) = p.get(field_idx)
+                    && label_by_key.contains_key(k)
+                    && seen.insert(k.clone())
+                {
+                    ordered_keys.push(k.clone());
+                }
+            }
+        } else {
+            for p in live_model.last_meta.col_paths_by_grid_col.iter().flatten() {
+                if let Some(k) = p.get(field_idx)
+                    && label_by_key.contains_key(k)
+                    && seen.insert(k.clone())
+                {
+                    ordered_keys.push(k.clone());
+                }
+            }
+        }
+        for it in &distinct {
+            if seen.insert(it.key.clone()) {
+                ordered_keys.push(it.key.clone());
+            }
+        }
+        let manual_items: Vec<(String, String)> = ordered_keys
+            .into_iter()
+            .map(|k| {
+                let lbl = label_by_key
+                    .get(&k)
+                    .cloned()
+                    .unwrap_or_else(|| member_caption(&k).into_owned());
+                (k, lbl)
+            })
+            .collect();
+
+        let field_name = self.pivot_axis_field_display_name(&model_snap, is_row, field_idx);
+        let use_custom_lists = model_snap.options.use_custom_lists;
         self.pivot_ui.more_sort = Some(PivotMoreSortDialog {
-            pivot_id: model.id,
+            pivot_id: model_snap.id,
             is_row,
             field_idx,
-            field_name: self.pivot_axis_field_display_name(model, is_row, field_idx),
+            field_name,
             direction,
-            sort_by_value,
+            asc_by_value,
+            desc_by_value,
             value_captions,
+            manual_items,
+            selected_manual_idx: None,
+            drag_from_idx: None,
+            manual_search: String::new(),
+            use_custom_lists,
+            orig_sort: sort,
+            orig_manual_order: ext.manual_order,
+            orig_use_custom_lists: use_custom_lists,
         });
     }
 
@@ -1277,6 +1381,7 @@ impl SheetApp {
             return;
         };
         let en = crate::i18n::is_en();
+        let pal = crate::theme::palette();
         let mut open = true;
         let mut apply = false;
         let mut cancel = false;
@@ -1285,7 +1390,72 @@ impl SheetApp {
         } else {
             format!("排序（{}）", dlg.field_name)
         };
-        ui_kit::window(ctx, win_title, if en { 400.0_f32 } else { 340.0_f32 })
+        let win_w = if en { 420.0_f32 } else { 376.0_f32 };
+        let combo_w = win_w - 50.0;
+        let draw_sort_key_combo =
+            |ui: &mut egui::Ui,
+             id_salt: &str,
+             enabled: bool,
+             field_name: &str,
+             value_captions: &[String],
+             selected: &mut Option<usize>| {
+                ui.horizontal(|ui| {
+                    ui.add_space(22.0);
+                    ui.add_enabled_ui(enabled, |ui| {
+                        let cur_label = match *selected {
+                            None => field_name.to_owned(),
+                            Some(vi) => value_captions
+                                .get(vi)
+                                .cloned()
+                                .unwrap_or_else(|| {
+                                    if en {
+                                        format!("Value Field {}", vi + 1)
+                                    } else {
+                                        format!("值字段 {}", vi + 1)
+                                    }
+                                }),
+                        };
+                        let mut picked: Option<Option<usize>> = None;
+                        ui_kit::combo_box_custom(
+                            ui,
+                            id_salt,
+                            &cur_label,
+                            combo_w,
+                            |ui, close| {
+                                if ui_kit::combo_option_row(
+                                    ui,
+                                    field_name,
+                                    selected.is_none(),
+                                    combo_w - 12.0,
+                                )
+                                .clicked()
+                                {
+                                    picked = Some(None);
+                                    *close = true;
+                                }
+                                for (vi, cap) in value_captions.iter().enumerate() {
+                                    if ui_kit::combo_option_row(
+                                        ui,
+                                        cap,
+                                        *selected == Some(vi),
+                                        combo_w - 12.0,
+                                    )
+                                    .clicked()
+                                    {
+                                        picked = Some(Some(vi));
+                                        *close = true;
+                                    }
+                                }
+                            },
+                        );
+                        if let Some(p) = picked {
+                            *selected = p;
+                        }
+                    });
+                });
+            };
+
+        ui_kit::window(ctx, win_title, win_w)
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -1294,81 +1464,336 @@ impl SheetApp {
                 ui.label(
                     egui::RichText::new(crate::i18n::pick("排序选项", "Sort Options"))
                         .strong()
-                        .size(12.0),
+                        .size(12.5),
                 );
-                ui.add_space(4.0);
+                ui.add_space(6.0);
+
+                // 1. 手动排序（WPS 红框项 + 内置可视化拖拽重排面板）
                 ui.radio_value(
                     &mut dlg.direction,
                     0,
                     crate::i18n::pick(
-                        "手动（可拖拽或右键上下移动项目）",
-                        "Manual (you can drag or move items manually)",
+                        "手动(可以拖动项目以重新编排)(M)",
+                        "Manual (you can drag items to rearrange them)",
                     ),
                 );
+                if dlg.direction == 0 && !dlg.manual_items.is_empty() {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(22.0);
+                        ui.vertical(|ui| {
+                            let panel_w = combo_w;
+                            ui.set_width(panel_w);
+                            // 顶部操作工具栏：移至顶部/上移/下移/移至底部 + 倒序 + A→Z 重置
+                            let sel = dlg
+                                .selected_manual_idx
+                                .filter(|&i| i < dlg.manual_items.len());
+                            let total_n = dlg.manual_items.len();
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if ui
+                                    .add_enabled(
+                                        sel.is_some_and(|i| i > 0),
+                                        egui::Button::new(crate::i18n::pick("置顶", "Top")).small(),
+                                    )
+                                    .clicked()
+                                    && let Some(i) = sel
+                                {
+                                    let it = dlg.manual_items.remove(i);
+                                    dlg.manual_items.insert(0, it);
+                                    dlg.selected_manual_idx = Some(0);
+                                }
+                                if ui
+                                    .add_enabled(
+                                        sel.is_some_and(|i| i > 0),
+                                        egui::Button::new(crate::i18n::pick("上移", "Up")).small(),
+                                    )
+                                    .clicked()
+                                    && let Some(i) = sel
+                                {
+                                    dlg.manual_items.swap(i, i - 1);
+                                    dlg.selected_manual_idx = Some(i - 1);
+                                }
+                                if ui
+                                    .add_enabled(
+                                        sel.is_some_and(|i| i + 1 < total_n),
+                                        egui::Button::new(crate::i18n::pick("下移", "Down")).small(),
+                                    )
+                                    .clicked()
+                                    && let Some(i) = sel
+                                {
+                                    dlg.manual_items.swap(i, i + 1);
+                                    dlg.selected_manual_idx = Some(i + 1);
+                                }
+                                if ui
+                                    .add_enabled(
+                                        sel.is_some_and(|i| i + 1 < total_n),
+                                        egui::Button::new(crate::i18n::pick("置底", "End")).small(),
+                                    )
+                                    .clicked()
+                                    && let Some(i) = sel
+                                {
+                                    let it = dlg.manual_items.remove(i);
+                                    dlg.manual_items.push(it);
+                                    dlg.selected_manual_idx = Some(dlg.manual_items.len() - 1);
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .small_button(crate::i18n::pick("A→Z", "A→Z"))
+                                            .on_hover_text(crate::i18n::pick(
+                                                "按 A→Z 重置列表顺序",
+                                                "Reset list order A to Z",
+                                            ))
+                                            .clicked()
+                                        {
+                                            let use_cl = dlg.use_custom_lists;
+                                            dlg.manual_items.sort_by(|a, b| {
+                                                if use_cl
+                                                    && let (Some((la, ra)), Some((lb, rb))) = (
+                                                        sheetcore::pivot_engine::custom_list_rank(&a.1),
+                                                        sheetcore::pivot_engine::custom_list_rank(&b.1),
+                                                    )
+                                                    && la == lb
+                                                {
+                                                    return ra.cmp(&rb);
+                                                }
+                                                sheetcore::collate::cmp_pinyin(&a.1, &b.1)
+                                            });
+                                            dlg.selected_manual_idx = None;
+                                        }
+                                        if ui
+                                            .small_button(crate::i18n::pick("倒序", "Rev"))
+                                            .on_hover_text(crate::i18n::pick(
+                                                "反转当前排列顺序",
+                                                "Reverse current order",
+                                            ))
+                                            .clicked()
+                                        {
+                                            dlg.manual_items.reverse();
+                                            if let Some(i) = sel {
+                                                dlg.selected_manual_idx =
+                                                    Some(total_n.saturating_sub(1 + i));
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+                            if total_n > 10 {
+                                ui.add_space(3.0);
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut dlg.manual_search)
+                                        .desired_width(panel_w)
+                                        .hint_text(crate::i18n::pick(
+                                            "定位项目…",
+                                            "Find item…",
+                                        )),
+                                );
+                            }
+                            ui.add_space(3.0);
+                            let q = dlg.manual_search.trim().to_lowercase();
+                            let ptr = ui
+                                .ctx()
+                                .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
+                            let released = ui.ctx().input(|i| {
+                                i.pointer.primary_released() || !i.pointer.primary_down()
+                            });
+                            let mut swap_req: Option<(usize, usize)> = None;
+                            let mut drop_target: Option<usize> = None;
+
+                            egui::Frame::NONE
+                                .fill(pal.page_bg)
+                                .stroke(egui::Stroke::new(1.0_f32, pal.card_border))
+                                .corner_radius(4.0)
+                                .inner_margin(egui::Margin::same(4))
+                                .show(ui, |ui| {
+                                    let inner_w = (panel_w - 10.0).max(140.0);
+                                    ui.set_min_width(inner_w);
+                                    ui.set_max_width(inner_w);
+                                    ui_kit::style_list_scrollbar(ui);
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("pivot_more_sort_manual_list")
+                                        .max_height(180.0)
+                                        .min_scrolled_height(96.0)
+                                        .auto_shrink([false, false])
+                                        .scroll_bar_visibility(
+                                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                                        )
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(inner_w);
+                                            ui.spacing_mut().item_spacing.y = 1.0;
+                                            for idx in 0..dlg.manual_items.len() {
+                                                let lbl = &dlg.manual_items[idx].1;
+                                                if !q.is_empty()
+                                                    && !lbl.to_lowercase().contains(&q)
+                                                {
+                                                    continue;
+                                                }
+                                                let is_sel = dlg.selected_manual_idx == Some(idx);
+                                                let is_dragging_me = dlg.drag_from_idx == Some(idx);
+                                                let (rect, resp) = ui.allocate_exact_size(
+                                                    egui::vec2(ui.available_width(), 22.0),
+                                                    egui::Sense::click_and_drag(),
+                                                );
+                                                if resp.drag_started() {
+                                                    dlg.drag_from_idx = Some(idx);
+                                                    dlg.selected_manual_idx = Some(idx);
+                                                }
+                                                if resp.clicked() {
+                                                    dlg.selected_manual_idx = Some(idx);
+                                                }
+                                                if let Some(p) = ptr
+                                                    && dlg.drag_from_idx.is_some()
+                                                    && rect.contains(p)
+                                                {
+                                                    drop_target = Some(idx);
+                                                }
+                                                let bg = if is_dragging_me {
+                                                    pal.accent.gamma_multiply(0.18)
+                                                } else if is_sel {
+                                                    pal.accent_tint
+                                                } else if resp.hovered() {
+                                                    pal.hover
+                                                } else {
+                                                    egui::Color32::TRANSPARENT
+                                                };
+                                                if bg != egui::Color32::TRANSPARENT {
+                                                    ui.painter().rect_filled(rect, 3.0, bg);
+                                                }
+                                                if resp.hovered() {
+                                                    ui.ctx().set_cursor_icon(
+                                                        if dlg.drag_from_idx.is_some() {
+                                                            egui::CursorIcon::Grabbing
+                                                        } else {
+                                                            egui::CursorIcon::Grab
+                                                        },
+                                                    );
+                                                }
+                                                // 拖拽手柄 ⋮⋮ + 序号 + 项名称
+                                                ui.painter().text(
+                                                    egui::pos2(rect.left() + 8.0, rect.center().y),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    "⋮⋮",
+                                                    egui::FontId::proportional(11.0),
+                                                    pal.text_muted,
+                                                );
+                                                ui.painter().text(
+                                                    egui::pos2(rect.left() + 26.0, rect.center().y),
+                                                    egui::Align2::RIGHT_CENTER,
+                                                    format!("{}.", idx + 1),
+                                                    egui::FontId::proportional(10.5),
+                                                    pal.text_weak,
+                                                );
+                                                let wt: egui::WidgetText = egui::RichText::new(lbl)
+                                                    .size(12.0)
+                                                    .color(if is_sel { pal.accent } else { pal.text })
+                                                    .into();
+                                                let galley = wt.into_galley(
+                                                    ui,
+                                                    Some(egui::TextWrapMode::Truncate),
+                                                    (rect.width() - 42.0).max(40.0),
+                                                    egui::TextStyle::Body,
+                                                );
+                                                ui.painter().galley(
+                                                    egui::pos2(
+                                                        rect.left() + 32.0,
+                                                        rect.center().y - galley.size().y * 0.5,
+                                                    ),
+                                                    galley,
+                                                    if is_sel { pal.accent } else { pal.text },
+                                                );
+                                                // 拖放插入预览线
+                                                if let Some(from) = dlg.drag_from_idx
+                                                    && drop_target == Some(idx)
+                                                    && from != idx
+                                                {
+                                                    let line_y = if idx < from {
+                                                        rect.top()
+                                                    } else {
+                                                        rect.bottom()
+                                                    };
+                                                    ui.painter().line_segment(
+                                                        [
+                                                            egui::pos2(rect.left() + 4.0, line_y),
+                                                            egui::pos2(rect.right() - 4.0, line_y),
+                                                        ],
+                                                        egui::Stroke::new(2.0_f32, pal.accent),
+                                                    );
+                                                }
+                                            }
+                                        });
+                                });
+                            if let Some(from) = dlg.drag_from_idx {
+                                if released {
+                                    if let Some(to) = drop_target
+                                        && from != to
+                                    {
+                                        swap_req = Some((from, to));
+                                    }
+                                    dlg.drag_from_idx = None;
+                                }
+                            }
+                            if let Some((from, to)) = swap_req {
+                                let moved = dlg.manual_items.remove(from);
+                                let dest = to.min(dlg.manual_items.len());
+                                dlg.manual_items.insert(dest, moved);
+                                dlg.selected_manual_idx = Some(dest);
+                            }
+                        });
+                    });
+                }
+
+                ui.add_space(6.0);
+                // 2. 升序排序(A 到 Z)依据 + 专属下拉框（严格对齐 WPS 截图 2）
                 ui.radio_value(
                     &mut dlg.direction,
                     1,
-                    crate::i18n::pick("升序 (A→Z) 排序依据：", "Ascending (A to Z) by:"),
+                    crate::i18n::pick("升序排序(A 到 Z)依据(A)", "Ascending (A to Z) by:"),
                 );
+                draw_sort_key_combo(
+                    ui,
+                    "pivot_more_sort_asc_key",
+                    dlg.direction == 1,
+                    &dlg.field_name,
+                    &dlg.value_captions,
+                    &mut dlg.asc_by_value,
+                );
+
+                ui.add_space(6.0);
+                // 3. 降序排序(Z 到 A)依据 + 专属下拉框（严格对齐 WPS 截图 2）
                 ui.radio_value(
                     &mut dlg.direction,
                     2,
-                    crate::i18n::pick("降序 (Z→A) 排序依据：", "Descending (Z to A) by:"),
+                    crate::i18n::pick("降序排序(Z 到 A)依据(D)", "Descending (Z to A) by:"),
                 );
-                ui.add_space(4.0);
-                ui.add_enabled_ui(dlg.direction != 0, |ui| {
-                    let cur_label = match dlg.sort_by_value {
-                        None => dlg.field_name.clone(),
-                        Some(vi) => dlg
-                            .value_captions
-                            .get(vi)
-                            .cloned()
-                            .unwrap_or_else(|| {
-                                if en {
-                                    format!("Value Field {}", vi + 1)
-                                } else {
-                                    format!("值字段 {}", vi + 1)
-                                }
-                            }),
-                    };
-                    let mut picked: Option<Option<usize>> = None;
-                    let combo_w = if en { 340.0_f32 } else { 280.0_f32 };
-                    ui_kit::combo_box_custom(
-                        ui,
-                        "pivot_more_sort_key",
-                        &cur_label,
-                        combo_w,
-                        |ui, close| {
-                            if ui_kit::combo_option_row(
-                                ui,
-                                &dlg.field_name,
-                                dlg.sort_by_value.is_none(),
-                                combo_w - 12.0_f32,
-                            )
-                            .clicked()
-                            {
-                                picked = Some(None);
-                                *close = true;
-                            }
-                            for (vi, cap) in dlg.value_captions.iter().enumerate() {
-                                if ui_kit::combo_option_row(
-                                    ui,
-                                    cap,
-                                    dlg.sort_by_value == Some(vi),
-                                    combo_w - 12.0_f32,
-                                )
-                                .clicked()
-                                {
-                                    picked = Some(Some(vi));
-                                    *close = true;
-                                }
-                            }
-                        },
-                    );
-                    if let Some(p) = picked {
-                        dlg.sort_by_value = p;
-                    }
-                });
+                draw_sort_key_combo(
+                    ui,
+                    "pivot_more_sort_desc_key",
+                    dlg.direction == 2,
+                    &dlg.field_name,
+                    &dlg.value_captions,
+                    &mut dlg.desc_by_value,
+                );
+
+                ui.add_space(6.0);
+                // 4. 数据源原始顺序
+                ui.radio_value(
+                    &mut dlg.direction,
+                    3,
+                    crate::i18n::pick("按数据源原始顺序", "Data Source Order"),
+                );
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.checkbox(
+                    &mut dlg.use_custom_lists,
+                    crate::i18n::pick(
+                        "排序时使用自定义序列（月份 / 季度 / 星期 / 年月周次）",
+                        "Use Custom Lists when sorting (months/quarters/weekdays/year-month)",
+                    ),
+                );
+
                 let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
                     ui,
                     crate::i18n::pick("确定", "OK"),
@@ -1378,6 +1803,11 @@ impl SheetApp {
                 apply = ok_clicked;
                 cancel = cancel_clicked;
             });
+        if !ctx.memory(|m| m.any_popup_open())
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            cancel = true;
+        }
         if cancel || !open {
             self.pivot_ui.more_sort = None;
             return;
@@ -1385,15 +1815,32 @@ impl SheetApp {
         if apply {
             self.pivot_ui.more_sort = None;
             if let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == dlg.pivot_id) {
-                let mode = match (dlg.direction, dlg.sort_by_value) {
-                    (0, _) => FieldSortMode::Manual,
-                    (1, None) => FieldSortMode::PinyinAsc,
-                    (_, None) => FieldSortMode::PinyinDesc,
-                    (1, Some(vi)) => FieldSortMode::ValueAsc(vi),
-                    (_, Some(vi)) => FieldSortMode::ValueDesc(vi),
+                let mode = match dlg.direction {
+                    0 => FieldSortMode::Manual,
+                    1 => match dlg.asc_by_value {
+                        None => FieldSortMode::PinyinAsc,
+                        Some(vi) => FieldSortMode::ValueAsc(vi),
+                    },
+                    2 => match dlg.desc_by_value {
+                        None => FieldSortMode::PinyinDesc,
+                        Some(vi) => FieldSortMode::ValueDesc(vi),
+                    },
+                    _ => FieldSortMode::Source,
                 };
+                let new_manual: Vec<String> = if mode == FieldSortMode::Manual {
+                    dlg.manual_items.iter().map(|(k, _)| k.clone()).collect()
+                } else {
+                    dlg.orig_manual_order.clone()
+                };
+                let changed = mode != dlg.orig_sort
+                    || (mode == FieldSortMode::Manual && new_manual != dlg.orig_manual_order)
+                    || dlg.use_custom_lists != dlg.orig_use_custom_lists;
+                if !changed {
+                    return;
+                }
                 self.capture_pivot_undo_before();
                 self.wb.pivots[pidx].ensure_ext_synced();
+                self.wb.pivots[pidx].options.use_custom_lists = dlg.use_custom_lists;
                 let ext = if dlg.is_row {
                     self.wb.pivots[pidx].options.row_ext.get_mut(dlg.field_idx)
                 } else {
@@ -1401,6 +1848,9 @@ impl SheetApp {
                 };
                 if let Some(ext) = ext {
                     ext.sort = mode;
+                    if mode == FieldSortMode::Manual {
+                        ext.manual_order = new_manual;
+                    }
                 }
                 self.recompute_pivot_by_id(
                     dlg.pivot_id,

@@ -491,3 +491,114 @@ fn manual_numeric_and_calendar_members_sharing_a_serial_roundtrip_on_each_axis()
         }
     }
 }
+
+#[test]
+fn custom_list_sort_wildcard_search_counts_and_calc_field_value_sort_filter() {
+    use sheetcore::pivot::GroupBy;
+    use sheetcore::pivot_engine::{
+        DistinctFieldItem, FieldSortMode, TopNFilter, TopNKind, distinct_field_item_counts,
+        pivot_item_matches_query,
+    };
+
+    let mut wb = Workbook::new_blank();
+    let sh = wb.sheet_mut(0);
+    sh.name = "收款".into();
+    for (c, h) in ["月份", "周数", "晨辉OCBC", "豪朗泰OCBC"].into_iter().enumerate() {
+        sh.set(0, c as u32, Cell { value: Value::text(h), formula: None });
+    }
+    let rows_data = [
+        ("2025-10月", "10周", 100.0, 40.0),
+        ("2025-2月", "2周", 300.0, 20.0),
+        ("2025-1月", "1周", 50.0, 10.0),
+        ("2025-12月", "30周", 200.0, 80.0),
+        ("2025-9月", "9周", 150.0, 15.0),
+        ("2025-12月", "30周", 50.0, 20.0),
+    ];
+    for (i, (m, w, a, b)) in rows_data.into_iter().enumerate() {
+        let r = i as u32 + 1;
+        sh.set(r, 0, Cell { value: Value::text(m), formula: None });
+        sh.set(r, 1, Cell { value: Value::text(w), formula: None });
+        sh.set(r, 2, Cell { value: Value::Number(a), formula: None });
+        sh.set(r, 3, Cell { value: Value::Number(b), formula: None });
+    }
+    let id = sh.identity;
+    wb.sheets.push(Sheet::new("透视"));
+    let mut model = PivotTableModel::new(
+        "收款透视".into(),
+        "收款".into(),
+        Some(id),
+        1,
+        (0, 0),
+        PivotSpec2 {
+            source: (0, 0, 6, 3),
+            rows: vec![AxisField::plain(0)],
+            cols: vec![],
+            values: vec![
+                ValueField { col: 2, agg: Agg::Sum, label: None, show_as: Default::default(), base: None },
+                ValueField { col: 3, agg: Agg::Sum, label: None, show_as: Default::default(), base: None },
+            ],
+            filters: vec![],
+            layout: Default::default(),
+        },
+    );
+    model.options.calc_fields.push(("小计".into(), "=晨辉OCBC+豪朗泰OCBC".into()));
+    model.options.use_custom_lists = true;
+    model.ensure_ext_synced();
+
+    // 1. all_value_captions includes calculated field at slot 2
+    let caps = model.all_value_captions(wb.sheet(0));
+    assert_eq!(caps, ["求和项:晨辉OCBC", "求和项:豪朗泰OCBC", "小计"]);
+
+    // 2. Chronological Year-Month sort (2025-1月 < 2025-2月 < 2025-9月 < 2025-10月 < 2025-12月)
+    let extract_row_labels = |m: &PivotTableModel| -> Vec<String> {
+        let c = compute_table(wb.sheet(0), m);
+        c.meta
+            .row_paths_by_grid_row
+            .iter()
+            .flatten()
+            .filter_map(|p| p.first().cloned())
+            .collect()
+    };
+    assert_eq!(
+        extract_row_labels(&model),
+        ["2025-1月", "2025-2月", "2025-9月", "2025-10月", "2025-12月"]
+    );
+    model.options.row_ext[0].sort = FieldSortMode::PinyinDesc;
+    assert_eq!(
+        extract_row_labels(&model),
+        ["2025-12月", "2025-10月", "2025-9月", "2025-2月", "2025-1月"]
+    );
+
+    // 3. Week numbers also sort naturally when use_custom_lists is true
+    model.spec.rows = vec![AxisField::plain(1)];
+    model.options.row_ext[0].sort = FieldSortMode::PinyinAsc;
+    assert_eq!(extract_row_labels(&model), ["1周", "2周", "9周", "10周", "30周"]);
+
+    // 4. Sort and Top-N filter by calculated field (slot 2 = 小计)
+    model.spec.rows = vec![AxisField::plain(0)];
+    model.options.row_ext[0].sort = FieldSortMode::ValueDesc(2);
+    // 小计 totals: 2025-12月=350, 2025-2月=320, 2025-9月=165, 2025-10月=140, 2025-1月=60
+    assert_eq!(
+        extract_row_labels(&model),
+        ["2025-12月", "2025-2月", "2025-9月", "2025-10月", "2025-1月"]
+    );
+    model.options.row_ext[0].top_n = Some(TopNFilter::items(TopNKind::Top, 2, 2));
+    assert_eq!(extract_row_labels(&model), ["2025-12月", "2025-2月"]);
+
+    // 5. Wildcard search and distinct item counts
+    let item = DistinctFieldItem { key: "2025-12月".into(), label: "2025-12月".into() };
+    assert!(pivot_item_matches_query(&item, "2025-1?月"));
+    assert!(pivot_item_matches_query(&item, "*12*"));
+    assert!(!pivot_item_matches_query(&item, "2025-2*"));
+
+    let counts = distinct_field_item_counts(
+        wb.sheet(0),
+        Some(&wb.styles),
+        (0, 0, 6, 3),
+        0,
+        &GroupBy::None,
+        10_000,
+    );
+    assert_eq!(counts.get("2025-12月"), Some(&2));
+    assert_eq!(counts.get("2025-1月"), Some(&1));
+}

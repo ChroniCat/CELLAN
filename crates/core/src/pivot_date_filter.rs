@@ -73,6 +73,58 @@ pub const CHOICES: &[(DateFilterKind, &str, &str)] = &[
     (K::InMonth(12), "每年12月", "M12"),
 ];
 
+pub fn choice_label(kind: DateFilterKind, en: bool) -> &'static str {
+    if !en {
+        return CHOICES
+            .iter()
+            .find(|e| e.0 == kind)
+            .map_or("", |e| e.1);
+    }
+    match kind {
+        K::Equal => "Equals",
+        K::NotEqual => "Does Not Equal",
+        K::Before => "Before",
+        K::OnOrBefore => "On or Before",
+        K::After => "After",
+        K::OnOrAfter => "On or After",
+        K::Between => "Between",
+        K::NotBetween => "Not Between",
+        K::Relative(U::Day, -1) => "Yesterday",
+        K::Relative(U::Day, 0) => "Today",
+        K::Relative(U::Day, 1) => "Tomorrow",
+        K::Relative(U::Week, -1) => "Last Week",
+        K::Relative(U::Week, 0) => "This Week",
+        K::Relative(U::Week, 1) => "Next Week",
+        K::Relative(U::Month, -1) => "Last Month",
+        K::Relative(U::Month, 0) => "This Month",
+        K::Relative(U::Month, 1) => "Next Month",
+        K::Relative(U::Quarter, -1) => "Last Quarter",
+        K::Relative(U::Quarter, 0) => "This Quarter",
+        K::Relative(U::Quarter, 1) => "Next Quarter",
+        K::Relative(U::Year, -1) => "Last Year",
+        K::Relative(U::Year, 0) => "This Year",
+        K::Relative(U::Year, 1) => "Next Year",
+        K::YearToDate => "Year to Date",
+        K::InQuarter(1) => "Quarter 1",
+        K::InQuarter(2) => "Quarter 2",
+        K::InQuarter(3) => "Quarter 3",
+        K::InQuarter(4) => "Quarter 4",
+        K::InMonth(1) => "January",
+        K::InMonth(2) => "February",
+        K::InMonth(3) => "March",
+        K::InMonth(4) => "April",
+        K::InMonth(5) => "May",
+        K::InMonth(6) => "June",
+        K::InMonth(7) => "July",
+        K::InMonth(8) => "August",
+        K::InMonth(9) => "September",
+        K::InMonth(10) => "October",
+        K::InMonth(11) => "November",
+        K::InMonth(12) => "December",
+        _ => "",
+    }
+}
+
 impl DateFilterKind {
     pub fn operands(self) -> usize {
         match self {

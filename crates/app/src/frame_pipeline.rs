@@ -438,6 +438,7 @@ pub(crate) trait FramePipelineHost {
     fn home_page(&mut self, ui: &mut egui::Ui);
     fn handle_keys(&mut self, ctx: &egui::Context);
     fn draw_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context);
+    fn sync_pivot_sidebar_selection(&mut self);
     fn backstage_ui(&mut self, ctx: &egui::Context);
 
     // Phase 6 hooks
@@ -4559,6 +4560,11 @@ pub(crate) fn update_phase5_central_grid_and_chrome_sync(
         });
     }
 
+    // 网格指针点击与键盘导航可能改变活动单元格或切入/切出透视表，
+    // 在计算 `post_center_chrome` 前立即同步透视表侧边栏状态，确保 `overlay_fp` 当帧翻转并零滞后重排。
+    if !show_start_panel {
+        host.sync_pivot_sidebar_selection();
+    }
     let post_center_chrome = host.center_chrome_key();
     let (post_editing_some, nav_streak) = {
         let r = host.ctx();

@@ -1362,6 +1362,23 @@ impl PivotTableModel {
         }).collect()
     }
 
+    /// All displayed measure captions in engine slot order: regular `ValueField`s followed by
+    /// valid compiled calculated fields (matching `compute_table_inner` value indices 1:1).
+    pub fn all_value_captions(&self, source: &Sheet) -> Vec<String> {
+        let mut caps = self.value_captions(source);
+        if !self.options.calc_fields.is_empty() {
+            let src_headers = source_field_names(source, self.spec.source);
+            let mut prev_calc_names: Vec<String> = Vec::new();
+            for (cname, cformula) in &self.options.calc_fields {
+                if is_valid_calc_formula_with_calcs(cformula, &src_headers, &prev_calc_names) {
+                    caps.push(cname.clone());
+                    prev_calc_names.push(cname.clone());
+                }
+            }
+        }
+        caps
+    }
+
     pub fn contains_cell(&self, sheet_idx: usize, r: u32, c: u32) -> bool {
         self.target_sheet == sheet_idx
             && r >= self.rect.0
@@ -2238,8 +2255,8 @@ fn eval_compiled_calc_field(
     }
 }
 
-/// WPS / Excel 自定义序列排序识别（月份、星期、季度）
-fn custom_list_rank(caption: &str) -> Option<(usize, usize)> {
+/// WPS / Excel 自定义序列排序识别（月份、星期、季度，以及常见中文/ISO 年月、年季、周次序）
+pub fn custom_list_rank(caption: &str) -> Option<(usize, i64)> {
     const LISTS: &[&[&str]] = &[
         &["一月", "二月", "三月", "四月", "五月", "六月", "七月", "八月", "九月", "十月", "十一月", "十二月"],
         &["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月"],
@@ -2259,10 +2276,114 @@ fn custom_list_rank(caption: &str) -> Option<(usize, usize)> {
     let low = t.to_ascii_lowercase();
     for (li, list) in LISTS.iter().enumerate() {
         if let Some(pos) = list.iter().position(|&item| item == t || item == low) {
-            return Some((li, pos));
+            return Some((li, pos as i64));
         }
     }
+    // 10: 年-月 / 年/月 / 年月（如 `2025-1月`..`2025-12月`, `2025年1月`, `2025-01`, `2025/1`）
+    if let Some((y, m)) = parse_year_month_label(t) {
+        return Some((10, i64::from(y) * 12 + i64::from(m - 1)));
+    }
+    // 11: 年-季度（如 `2025-Q1`, `2025年Q2`, `2025年第3季度`）
+    if let Some((y, q)) = parse_year_quarter_label(t) {
+        return Some((11, i64::from(y) * 4 + i64::from(q - 1)));
+    }
+    // 12: 周次（如 `1周`..`53周`, `第1周`, `W1`, `Week 1`）
+    if let Some(w) = parse_week_only_label(t) {
+        return Some((12, i64::from(w)));
+    }
+    // 13: 年-周次（如 `2025-1周`, `2025年第12周`, `2025-W09`）
+    if let Some((y, w)) = parse_year_week_label(t) {
+        return Some((13, i64::from(y) * 64 + i64::from(w)));
+    }
     None
+}
+
+fn parse_year_month_label(s: &str) -> Option<(i32, u32)> {
+    let body = s.strip_suffix('月').unwrap_or(s);
+    let (y_part, m_part) = if let Some((y, m)) = body.split_once('年') {
+        (y, m)
+    } else if let Some((y, m)) = body.split_once('-') {
+        (y, m)
+    } else if let Some((y, m)) = body.split_once('/') {
+        (y, m)
+    } else {
+        return None;
+    };
+    if y_part.len() != 4 || !y_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if m_part.is_empty() || m_part.len() > 2 || !m_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let y = y_part.parse::<i32>().ok()?;
+    let m = m_part.parse::<u32>().ok()?;
+    ((1900..=2999).contains(&y) && (1..=12).contains(&m)).then_some((y, m))
+}
+
+fn parse_year_quarter_label(s: &str) -> Option<(i32, u32)> {
+    let (y_part, rest) = if let Some((y, r)) = s.split_once('年') {
+        (y, r)
+    } else if let Some((y, r)) = s.split_once('-') {
+        (y, r)
+    } else if let Some((y, r)) = s.split_once('/') {
+        (y, r)
+    } else {
+        return None;
+    };
+    if y_part.len() != 4 || !y_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let y = y_part.parse::<i32>().ok()?;
+    if !(1900..=2999).contains(&y) {
+        return None;
+    }
+    let r = rest.trim();
+    let q = match r.to_ascii_lowercase().as_str() {
+        "q1" | "第一季度" | "第1季度" | "1季度" => 1,
+        "q2" | "第二季度" | "第2季度" | "2季度" => 2,
+        "q3" | "第三季度" | "第3季度" | "3季度" => 3,
+        "q4" | "第四季度" | "第4季度" | "4季度" => 4,
+        _ => return None,
+    };
+    Some((y, q))
+}
+
+fn parse_week_only_label(s: &str) -> Option<u32> {
+    let num_str = if let Some(inner) = s.strip_suffix('周') {
+        inner.strip_prefix('第').unwrap_or(inner).trim()
+    } else if let Some(rest) = s.strip_prefix('W').or_else(|| s.strip_prefix('w')) {
+        rest.trim()
+    } else if let Some(rest) = s.strip_prefix("Week").or_else(|| s.strip_prefix("week")) {
+        rest.trim()
+    } else {
+        return None;
+    };
+    if num_str.is_empty() || num_str.len() > 2 || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let w = num_str.parse::<u32>().ok()?;
+    (1..=53).contains(&w).then_some(w)
+}
+
+fn parse_year_week_label(s: &str) -> Option<(i32, u32)> {
+    let (y_part, rest) = if let Some((y, r)) = s.split_once('年') {
+        (y, r)
+    } else if let Some((y, r)) = s.split_once('-') {
+        (y, r)
+    } else if let Some((y, r)) = s.split_once('/') {
+        (y, r)
+    } else {
+        return None;
+    };
+    if y_part.len() != 4 || !y_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let y = y_part.parse::<i32>().ok()?;
+    if !(1900..=2999).contains(&y) {
+        return None;
+    }
+    let w = parse_week_only_label(rest.trim())?;
+    Some((y, w))
 }
 
 fn parse_calc_formula(expr: &str, col_names: &[String]) -> Option<CalcExpr> {
@@ -3392,12 +3513,21 @@ pub fn is_date_formatted_col(
     is_date_formatted_col_with_ds(sheet, &ds, source, col)
 }
 
-/// 透视筛选搜索匹配：兼容展示标签、原始键以及 `2025/5/1` 与 `2025-05-01` / `2025/05` 等常见日期写法。
+/// 透视筛选搜索匹配：兼容展示标签、原始键、通配符 `*`/`?` 以及 `2025/5/1` 与 `2025-05-01` / `2025/05` 等常见日期写法。
 pub fn pivot_item_matches_query(item: &DistinctFieldItem, query: &str) -> bool {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
+    let raw_q = query.trim();
+    if raw_q.is_empty() {
         return true;
     }
+    if raw_q.contains('*') || raw_q.contains('?') {
+        let cap = member_caption(&item.key);
+        if crate::sort_filter::wildcard_match_ci(&item.label, raw_q)
+            || crate::sort_filter::wildcard_match_ci(&cap, raw_q)
+        {
+            return true;
+        }
+    }
+    let q = raw_q.to_lowercase();
     let lbl = item.label.to_lowercase();
     if lbl.contains(&q) || member_caption(&item.key).to_lowercase().contains(&q) {
         return true;
@@ -3424,6 +3554,50 @@ pub fn pivot_item_matches_query(item: &DistinctFieldItem, query: &str) -> bool {
         }
     }
     false
+}
+
+/// 统计源表某列各去重透视项的记录行数（超出 `max_rows` 行时跳过以保证超大数据表瞬时弹出）。
+pub fn distinct_field_item_counts(
+    sheet: &Sheet,
+    styles: Option<&StyleTable>,
+    source: (u32, u32, u32, u32),
+    col: u32,
+    group: &GroupBy,
+    max_rows: usize,
+) -> HashMap<String, u32> {
+    let (r1, _, r2, _) = source;
+    let first = r1.saturating_add(1);
+    if first > r2 {
+        return HashMap::new();
+    }
+    let scan_r2 = sheet
+        .used_bounds()
+        .map_or(r1, |(_, _, ur2, _)| ur2.min(r2));
+    if first > scan_r2 {
+        return HashMap::new();
+    }
+    let populated_rows = (scan_r2 - first + 1) as usize;
+    if populated_rows > max_rows {
+        return HashMap::new();
+    }
+    let date_styles = styles.map(crate::pivot_field_filter::date::DateStyles::new);
+    let mut counts: HashMap<String, u32> = HashMap::new();
+    let mut non_empty = 0usize;
+    for r in first..=scan_r2 {
+        let v = sheet.value_ref(r, col);
+        if matches!(v.as_ref(), Value::Empty) {
+            continue;
+        }
+        non_empty += 1;
+        let k = cached_source_key(sheet, date_styles.as_ref(), r, col, group);
+        *counts.entry(k).or_insert(0) += 1;
+    }
+    let blank_rows = populated_rows.saturating_sub(non_empty);
+    if blank_rows > 0 {
+        let blank_key = member_key(&Value::Empty, group);
+        *counts.entry(blank_key).or_insert(0) += blank_rows.min(u32::MAX as usize) as u32;
+    }
+    counts
 }
 
 /// 返回源表某列按分组方式归一后的所有去重项（带日期格式化展示标签与按时间/拼音排序，供筛选器与切片器使用）。
