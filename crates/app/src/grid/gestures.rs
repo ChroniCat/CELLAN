@@ -1269,10 +1269,17 @@ impl SheetApp {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let sh = self.wb.sheet(self.sheet_idx);
                 let hit = view.top_object(sh,pos);
-                let found_chart = hit.and_then(|(chart,i)| chart.then(||(i,sh.charts[i].title.clone())));
-                if let Some((i, title)) = found_chart {
+                let found_chart = hit.and_then(|(chart,i)| {
+                    chart.then(|| (i, sh.charts[i].title.clone(), !sh.charts[i].pivot_source.is_empty()))
+                });
+                if let Some((i, title, is_pivot_chart)) = found_chart {
                     chart_hit = true;
                     self.interaction.chart_sel = Some(i);
+                    if matches!(self.chrome.ribbon_tab, 100 | 102 | 104)
+                        || (self.chrome.ribbon_tab == 103 && !is_pivot_chart)
+                    {
+                        self.chrome.ribbon_tab = 101;
+                    }
                     self.status = format!(
                         "已选中图表：{}（点击右上角「设计」可打开 Chart Studio，Delete 可删除）",
                         if title.is_empty() { "未命名图表" } else { title.as_str() }
