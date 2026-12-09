@@ -81,6 +81,8 @@ const CONDFMT12: u16 = 0x0879;
 const CF12: u16 = 0x087A;
 const CFEX: u16 = 0x087B;
 const AUTOFILTER12: u16 = 0x087E;
+const CONTINUE_FRT: u16 = 0x0812;
+const CONTINUE_FRT12: u16 = 0x087F;
 const BRAI: u16 = 0x1051;
 
 const MAX_BIFF_BODY: usize = 8224;
@@ -261,6 +263,25 @@ impl RowShift {
             return Ok(None);
         }
         Ok(Some((new_a as u16, new_b as u16)))
+    }
+
+    /// Map a BIFF8 row range (`CONDFMT` / `CONDFMT12` / `CFEx` / `PtgArea*`) with Excel 16.0
+    /// bottom-pinned row-65536 semantics (`r2 == u16::MAX`, e.g. `A20:A65536` or `$A$20:$A$65536`
+    /// in real WPS/Excel `.xls` workbooks):
+    /// - Whole-column `0..=65535` stays `0..=65535` on both insert and delete.
+    /// - Bottom-pinned `r1..=65535` on `InsertRows` shifts `r1` (still failing closed if `r1`
+    ///   itself overflows `65535`) and keeps `r2 = 65535`.
+    /// - Finite `r2 < 65535` on `InsertRows` and all `DeleteRows` delegate to `map_row_range`.
+    fn map_row_range_pin_bottom(self, r1: u16, r2: u16) -> Result<Option<(u16, u16)>> {
+        let (a, b) = if r1 <= r2 { (r1, r2) } else { (r2, r1) };
+        if !self.delete && b == u16::MAX {
+            if a == 0 {
+                return Ok(Some((0, u16::MAX)));
+            }
+            let na = self.map_row(a)?.unwrap();
+            return Ok(Some((na, u16::MAX)));
+        }
+        self.map_row_range(r1, r2)
     }
 
     /// Map a worksheet table (`Feature11`/`Feature12`) row range matching
@@ -637,6 +658,20 @@ fn skip_ptg_extra_array(rgcb: &[u8], pos: &mut usize) -> Result<()> {
     Ok(())
 }
 
+/// Relative-row anchoring strategy for `shift_rgce_in_place_with_mode`.
+#[derive(Clone, Copy, Debug)]
+enum RelAnchorMode {
+    /// Standard cell/NAME/BRAI/CFVO formula: `PtgRef`/`PtgArea` hold absolute rows.
+    None,
+    /// Classic `CF`/`DV` formula: `PtgRef`/`PtgArea` hold absolute rows; `PtgRefN`/`PtgAreaN`
+    /// with `rowRelative=1` hold offsets relative to `(old_r, new_r)`.
+    RefNOnly { old_r: u16, new_r: u16 },
+    /// `CF12` (`CFParsedFormulaNoCCE`/`CFParsedFormula`): both `PtgRefN`/`PtgAreaN` and
+    /// WPS-emitted `PtgRef`/`PtgArea` with `rowRelative=1` hold offsets relative to
+    /// `(old_r, new_r)`. Absolute rows (`rowRelative=0`) shift as absolute coordinates.
+    Cf12Relative { old_r: u16, new_r: u16 },
+}
+
 /// Shift BIFF8 RPN `rgce` (and optional trailing `rgcb` `PtgExtraMem`) in-place.
 ///
 /// - `own_sheet_is_target`: whether 2D tokens (`PtgRef`, `PtgArea`, `PtgRefN`, `PtgAreaN`)
@@ -646,12 +681,36 @@ fn skip_ptg_extra_array(rgcb: &[u8], pos: &mut usize) -> Result<()> {
 ///   Returns `Ok(true)` iff at least one byte was modified.
 fn shift_rgce_in_place(
     rgce: &mut [u8],
-    mut rgcb: Option<&mut [u8]>,
+    rgcb: Option<&mut [u8]>,
     globals: &GlobalsContext,
     target_bof_idx: usize,
     shift: RowShift,
     own_sheet_is_target: bool,
     rel_anchor: Option<(u16, u16)>,
+) -> Result<bool> {
+    let mode = match rel_anchor {
+        Some((old_r, new_r)) => RelAnchorMode::RefNOnly { old_r, new_r },
+        None => RelAnchorMode::None,
+    };
+    shift_rgce_in_place_with_mode(
+        rgce,
+        rgcb,
+        globals,
+        target_bof_idx,
+        shift,
+        own_sheet_is_target,
+        mode,
+    )
+}
+
+fn shift_rgce_in_place_with_mode(
+    rgce: &mut [u8],
+    mut rgcb: Option<&mut [u8]>,
+    globals: &GlobalsContext,
+    target_bof_idx: usize,
+    shift: RowShift,
+    own_sheet_is_target: bool,
+    rel_anchor: RelAnchorMode,
 ) -> Result<bool> {
     let mut i = 0usize;
     let mut rgcb_pos = 0usize;
@@ -709,18 +768,41 @@ fn shift_rgce_in_place(
                 0x24 if own_sheet_is_target => {
                     // PtgRef: op(1), rw(2), col_word(2)
                     let rw = u16le(tok, 1)?;
-                    match shift.map_row(rw)? {
-                        Some(nrw) => {
-                            if nrw != rw {
-                                write_u16le(tok, 1, nrw);
+                    let cw = u16le(tok, 3)?;
+                    let row_rel = (cw & 0x8000) != 0;
+                    if row_rel
+                        && let RelAnchorMode::Cf12Relative { old_r, new_r } = rel_anchor
+                    {
+                        let old_t = old_r.wrapping_add(rw);
+                        match shift.map_row(old_t)? {
+                            Some(new_t) => {
+                                let new_dr = new_t.wrapping_sub(new_r);
+                                if new_dr != rw {
+                                    write_u16le(tok, 1, new_dr);
+                                    changed = true;
+                                }
+                            }
+                            None => {
+                                // Convert to PtgRefErr (same 5 bytes)
+                                tok[0] = class_bits | 0x0A;
+                                tok[1..5].fill(0);
                                 changed = true;
                             }
                         }
-                        None => {
-                            // Convert to PtgRefErr (same 5 bytes)
-                            tok[0] = class_bits | 0x0A;
-                            tok[1..5].fill(0);
-                            changed = true;
+                    } else {
+                        match shift.map_row(rw)? {
+                            Some(nrw) => {
+                                if nrw != rw {
+                                    write_u16le(tok, 1, nrw);
+                                    changed = true;
+                                }
+                            }
+                            None => {
+                                // Convert to PtgRefErr (same 5 bytes)
+                                tok[0] = class_bits | 0x0A;
+                                tok[1..5].fill(0);
+                                changed = true;
+                            }
                         }
                     }
                 }
@@ -728,19 +810,47 @@ fn shift_rgce_in_place(
                     // PtgArea: op(1), r1(2), r2(2), c1_w(2), c2_w(2)
                     let r1 = u16le(tok, 1)?;
                     let r2 = u16le(tok, 3)?;
-                    match shift.map_row_range(r1, r2)? {
-                        Some((nr1, nr2)) => {
-                            if (nr1, nr2) != (r1, r2) {
-                                write_u16le(tok, 1, nr1);
-                                write_u16le(tok, 3, nr2);
+                    let c1_w = u16le(tok, 5)?;
+                    let c2_w = u16le(tok, 7)?;
+                    let r1_rel = (c1_w & 0x8000) != 0;
+                    let r2_rel = (c2_w & 0x8000) != 0;
+                    if (r1_rel || r2_rel)
+                        && let RelAnchorMode::Cf12Relative { old_r, new_r } = rel_anchor
+                    {
+                        let old_t1 = if r1_rel { old_r.wrapping_add(r1) } else { r1 };
+                        let old_t2 = if r2_rel { old_r.wrapping_add(r2) } else { r2 };
+                        match shift.map_row_range_pin_bottom(old_t1, old_t2)? {
+                            Some((nt1, nt2)) => {
+                                let nr1 = if r1_rel { nt1.wrapping_sub(new_r) } else { nt1 };
+                                let nr2 = if r2_rel { nt2.wrapping_sub(new_r) } else { nt2 };
+                                if (nr1, nr2) != (r1, r2) {
+                                    write_u16le(tok, 1, nr1);
+                                    write_u16le(tok, 3, nr2);
+                                    changed = true;
+                                }
+                            }
+                            None => {
+                                // Convert to PtgAreaErr (same 9 bytes)
+                                tok[0] = class_bits | 0x0B;
+                                tok[1..9].fill(0);
                                 changed = true;
                             }
                         }
-                        None => {
-                            // Convert to PtgAreaErr (same 9 bytes)
-                            tok[0] = class_bits | 0x0B;
-                            tok[1..9].fill(0);
-                            changed = true;
+                    } else {
+                        match shift.map_row_range_pin_bottom(r1, r2)? {
+                            Some((nr1, nr2)) => {
+                                if (nr1, nr2) != (r1, r2) {
+                                    write_u16le(tok, 1, nr1);
+                                    write_u16le(tok, 3, nr2);
+                                    changed = true;
+                                }
+                            }
+                            None => {
+                                // Convert to PtgAreaErr (same 9 bytes)
+                                tok[0] = class_bits | 0x0B;
+                                tok[1..9].fill(0);
+                                changed = true;
+                            }
                         }
                     }
                 }
@@ -763,11 +873,13 @@ fn shift_rgce_in_place(
                                 changed = true;
                             }
                         }
-                    } else if let Some((old_a, new_a)) = rel_anchor {
-                        let old_t = old_a.wrapping_add(rw);
+                    } else if let RelAnchorMode::RefNOnly { old_r, new_r }
+                    | RelAnchorMode::Cf12Relative { old_r, new_r } = rel_anchor
+                    {
+                        let old_t = old_r.wrapping_add(rw);
                         match shift.map_row(old_t)? {
                             Some(new_t) => {
-                                let new_dr = new_t.wrapping_sub(new_a);
+                                let new_dr = new_t.wrapping_sub(new_r);
                                 if new_dr != rw {
                                     write_u16le(tok, 1, new_dr);
                                     changed = true;
@@ -790,7 +902,7 @@ fn shift_rgce_in_place(
                     let r1_rel = (c1_w & 0x8000) != 0;
                     let r2_rel = (c2_w & 0x8000) != 0;
                     if !r1_rel && !r2_rel {
-                        match shift.map_row_range(r1, r2)? {
+                        match shift.map_row_range_pin_bottom(r1, r2)? {
                             Some((nr1, nr2)) => {
                                 if (nr1, nr2) != (r1, r2) {
                                     write_u16le(tok, 1, nr1);
@@ -804,13 +916,15 @@ fn shift_rgce_in_place(
                                 changed = true;
                             }
                         }
-                    } else if let Some((old_a, new_a)) = rel_anchor {
-                        let old_t1 = if r1_rel { old_a.wrapping_add(r1) } else { r1 };
-                        let old_t2 = if r2_rel { old_a.wrapping_add(r2) } else { r2 };
-                        match shift.map_row_range(old_t1, old_t2)? {
+                    } else if let RelAnchorMode::RefNOnly { old_r, new_r }
+                    | RelAnchorMode::Cf12Relative { old_r, new_r } = rel_anchor
+                    {
+                        let old_t1 = if r1_rel { old_r.wrapping_add(r1) } else { r1 };
+                        let old_t2 = if r2_rel { old_r.wrapping_add(r2) } else { r2 };
+                        match shift.map_row_range_pin_bottom(old_t1, old_t2)? {
                             Some((nt1, nt2)) => {
-                                let nr1 = if r1_rel { nt1.wrapping_sub(new_a) } else { nt1 };
-                                let nr2 = if r2_rel { nt2.wrapping_sub(new_a) } else { nt2 };
+                                let nr1 = if r1_rel { nt1.wrapping_sub(new_r) } else { nt1 };
+                                let nr2 = if r2_rel { nt2.wrapping_sub(new_r) } else { nt2 };
                                 if (nr1, nr2) != (r1, r2) {
                                     write_u16le(tok, 1, nr1);
                                     write_u16le(tok, 3, nr2);
@@ -856,7 +970,7 @@ fn shift_rgce_in_place(
                         ExternTargetKind::TargetSingleSheet => {
                             let r1 = u16le(tok, 3)?;
                             let r2 = u16le(tok, 5)?;
-                            match shift.map_row_range(r1, r2)? {
+                            match shift.map_row_range_pin_bottom(r1, r2)? {
                                 Some((nr1, nr2)) => {
                                     if (nr1, nr2) != (r1, r2) {
                                         write_u16le(tok, 3, nr1);
@@ -1411,6 +1525,312 @@ fn cf_formula_ranges(body: &[u8]) -> Result<(Range<usize>, Range<usize>)> {
     Ok((f1_start..f2_start, f2_start..end))
 }
 
+/// Validate the optional `XFExtNoFRT` (`XFProps`) tail inside `DXFN12` (MS-XLS §2.5.94 / §2.5.169).
+fn validate_dxfn12_xfext(tail: &[u8]) -> Result<()> {
+    if tail.is_empty() {
+        return Ok(());
+    }
+    ensure!(tail.len() >= 8, "CF12 DXFN12 XFProps 头截断");
+    let cprops = usize::from(u16le(tail, 6)?);
+    let mut at = 8usize;
+    for _ in 0..cprops {
+        ensure!(at + 4 <= tail.len(), "CF12 DXFN12 XFProp 头截断");
+        let cb = usize::from(u16le(tail, at + 2)?);
+        ensure!(
+            cb >= 4 && at.checked_add(cb).is_some_and(|e| e <= tail.len()),
+            "CF12 DXFN12 XFProp 长度越界"
+        );
+        at += cb;
+    }
+    ensure!(at == tail.len(), "CF12 DXFN12 XFProps 尾长度不匹配");
+    Ok(())
+}
+
+/// Validate that a `CF12` RPN token slice (`CFParsedFormulaNoCCE` / `CFParsedFormula` /
+/// `CFVOParsedFormula`) decodes cleanly and contains no `rgcb`-dependent tokens.
+fn validate_cf12_rgce(rgce: &[u8]) -> Result<()> {
+    let mut i = 0usize;
+    while i < rgce.len() {
+        let len = ptg_token_len(&rgce[i..])?;
+        let ptg = rgce[i];
+        ensure!(
+            !matches!(ptg, 0x01 | 0x02),
+            "CF12 公式含不支持的 PtgExp/PtgTbl 记号 0x{ptg:02X}"
+        );
+        if (0x20..=0x7F).contains(&ptg) {
+            let base = (ptg & 0x1F) | 0x20;
+            ensure!(
+                !matches!(base, 0x20 | 0x26),
+                "CF12 公式含不支持的 PtgArray/PtgMemArea 记号 0x{ptg:02X}"
+            );
+        }
+        i += len;
+    }
+    Ok(())
+}
+
+/// Parse one `CFVO` (MS-XLS §2.5.41) starting at `*pos` inside a `CF12` body, advancing `*pos`
+/// and returning `Some(rgce_range)` when its embedded `CFVOParsedFormula` is non-empty.
+fn parse_cfvo_formula_range(data: &[u8], pos: &mut usize) -> Result<Option<Range<usize>>> {
+    let cfvo_type = *data.get(*pos).context("CF12 CFVO 类型截断")?;
+    *pos += 1;
+    ensure!(
+        matches!(cfvo_type, 0x01 | 0x02 | 0x03 | 0x04 | 0x05 | 0x07),
+        "CF12 CFVO 未知类型 0x{cfvo_type:02X}"
+    );
+    let cce = usize::from(u16le(data, *pos)?);
+    *pos += 2;
+    let rgce_start = *pos;
+    let rgce_end = rgce_start
+        .checked_add(cce)
+        .filter(|&e| e <= data.len())
+        .context("CF12 CFVO 公式截断")?;
+    *pos = rgce_end;
+    if cfvo_type == 0x07 {
+        ensure!(cce > 0, "CF12 Formula CFVO 缺少公式");
+    }
+    if matches!(cfvo_type, 0x02 | 0x03) {
+        ensure!(cce == 0, "CF12 Min/Max CFVO 不应含公式");
+    }
+    // MS-XLS §2.5.41: `numValue` (8-byte Xnum) is omitted when `fmla.cce > 0` or `cfvoType` is
+    // `0x02` (Min), `0x03` (Max), or `0x07` (Formula).
+    let has_num_value = cce == 0 && !matches!(cfvo_type, 0x02 | 0x03 | 0x07);
+    if has_num_value {
+        *pos = pos
+            .checked_add(8)
+            .filter(|&e| e <= data.len())
+            .context("CF12 CFVO numValue 截断")?;
+    }
+    Ok((cce > 0).then_some(rgce_start..rgce_end))
+}
+
+struct Cf12FormulaRanges {
+    /// `rgce1`, `rgce2`, `rgce3` (`CFParsedFormulaNoCCE` / `CFParsedFormula`).
+    cf_formulas: Vec<Range<usize>>,
+    /// Embedded `CFVO` formulas (`CFVOParsedFormula`, no relative cell refs).
+    cfvo_formulas: Vec<Range<usize>>,
+}
+
+/// Strictly validate a `CF12 (0x087A)` logical body per MS-XLS §2.4.43 and locate all
+/// relocatable RPN formula byte ranges (`rgce1`, `rgce2`, `rgce3`, and `CFVO` formulas).
+fn parse_cf12_formula_ranges(body: &[u8]) -> Result<Cf12FormulaRanges> {
+    ensure!(body.len() >= 24, "CF12 记录截断");
+    ensure!(u16le(body, 0)? == CF12, "CF12 FRT 记录号不匹配");
+    let ct = body[12];
+    let cce1 = usize::from(u16le(body, 14)?);
+    let cce2 = usize::from(u16le(body, 16)?);
+    let cb_dxf = usize::try_from(u32le(body, 18)?).context("CF12 cbDxf 溢出")?;
+
+    // MS-XLS §2.5.94 DXFN12:
+    // - cbDxf == 0 -> cbDxf(4) + reserved(2) = 6 bytes.
+    // - cbDxf > 0  -> cbDxf(4) + dxfn + optional xfext = 4 + cbDxf bytes.
+    let mut pos = if cb_dxf == 0 {
+        24usize
+    } else {
+        let dxf_end = 22usize
+            .checked_add(cb_dxf)
+            .filter(|&e| e <= body.len())
+            .context("CF12 DXFN12 越界")?;
+        let dxf_slice = &body[22..dxf_end];
+        let dxfn_len = dxfn_byte_len(dxf_slice)?;
+        validate_dxfn12_xfext(&dxf_slice[dxfn_len..])?;
+        dxf_end
+    };
+
+    let f1_start = pos;
+    let f1_end = f1_start
+        .checked_add(cce1)
+        .filter(|&e| e <= body.len())
+        .context("CF12 rgce1 截断")?;
+    let f2_start = f1_end;
+    let f2_end = f2_start
+        .checked_add(cce2)
+        .filter(|&e| e <= body.len())
+        .context("CF12 rgce2 截断")?;
+    pos = f2_end;
+
+    // fmlaActive (`CFParsedFormula`): cce3(2) + rgce3(cce3)
+    let cce3 = usize::from(u16le(body, pos)?);
+    pos += 2;
+    let f3_start = pos;
+    let f3_end = f3_start
+        .checked_add(cce3)
+        .filter(|&e| e <= body.len())
+        .context("CF12 rgce3 截断")?;
+    pos = f3_end;
+
+    // flags(1) + ipriority(2) + icfTemplate(2) + cbTemplateParm(1) + rgbTemplateParms(16)
+    ensure!(
+        pos.checked_add(6).is_some_and(|e| e <= body.len()),
+        "CF12 规则属性头截断"
+    );
+    let cb_tp = usize::from(body[pos + 5]);
+    ensure!(cb_tp == 16, "CF12 cbTemplateParm 非标准长度 ({cb_tp})");
+    pos = pos
+        .checked_add(6 + cb_tp)
+        .filter(|&e| e <= body.len())
+        .context("CF12 rgbTemplateParms 截断")?;
+
+    let mut cf_formulas = Vec::new();
+    if cce1 > 0 {
+        validate_cf12_rgce(&body[f1_start..f1_end])?;
+        cf_formulas.push(f1_start..f1_end);
+    }
+    if cce2 > 0 {
+        validate_cf12_rgce(&body[f2_start..f2_end])?;
+        cf_formulas.push(f2_start..f2_end);
+    }
+    if cce3 > 0 {
+        validate_cf12_rgce(&body[f3_start..f3_end])?;
+        cf_formulas.push(f3_start..f3_end);
+    }
+
+    let mut cfvo_formulas = Vec::new();
+    match ct {
+        1 | 2 => {
+            ensure!(pos == body.len(), "CF12(ct={ct}) 含未预期尾字节");
+        }
+        3 => {
+            // MS-XLS §2.5.30 CFGradient (ColorScale)
+            ensure!(cce1 == 0 && cce2 == 0, "CF12 ColorScale 不应含 rgce1/rgce2");
+            ensure!(
+                pos.checked_add(6).is_some_and(|e| e <= body.len()),
+                "CF12 CFGradient 头截断"
+            );
+            let c_interp = usize::from(body[pos + 3]);
+            let c_grad = usize::from(body[pos + 4]);
+            ensure!(
+                (2..=3).contains(&c_interp) && (2..=3).contains(&c_grad),
+                "CF12 CFGradient 控制点数量无效 ({c_interp}, {c_grad})"
+            );
+            pos += 6;
+            for _ in 0..c_interp {
+                if let Some(r) = parse_cfvo_formula_range(body, &mut pos)? {
+                    validate_cf12_rgce(&body[r.clone()])?;
+                    cfvo_formulas.push(r);
+                }
+                // numDomain (8-byte Xnum)
+                pos = pos
+                    .checked_add(8)
+                    .filter(|&e| e <= body.len())
+                    .context("CF12 CFGradientInterpItem numDomain 截断")?;
+            }
+            // rgCurve: c_grad * CFGradientItem (numGrange(8) + CFColor(16) = 24 bytes each)
+            let curve_bytes = c_grad
+                .checked_mul(24)
+                .context("CF12 CFGradientItem 长度溢出")?;
+            pos = pos
+                .checked_add(curve_bytes)
+                .filter(|&e| e <= body.len())
+                .context("CF12 CFGradientItem 截断")?;
+            ensure!(pos == body.len(), "CF12 CFGradient 尾长度不匹配");
+        }
+        4 => {
+            // MS-XLS §2.5.27 CFDatabar: unused(2)+reserved(1)+flags(1)+min(1)+max(1)+color(16)=22B
+            ensure!(cce1 == 0 && cce2 == 0, "CF12 DataBar 不应含 rgce1/rgce2");
+            pos = pos
+                .checked_add(22)
+                .filter(|&e| e <= body.len())
+                .context("CF12 CFDatabar 头截断")?;
+            for _ in 0..2 {
+                if let Some(r) = parse_cfvo_formula_range(body, &mut pos)? {
+                    validate_cf12_rgce(&body[r.clone()])?;
+                    cfvo_formulas.push(r);
+                }
+            }
+            ensure!(pos == body.len(), "CF12 CFDatabar 尾长度不匹配");
+        }
+        5 => {
+            // MS-XLS §2.5.29 CFFilter (Top/Bottom N): unused(2)+reserved(1)+flags(1)+iParam(2)=6B
+            ensure!(cce1 == 0 && cce2 == 0, "CF12 CFFilter 不应含 rgce1/rgce2");
+            pos = pos
+                .checked_add(6)
+                .filter(|&e| e <= body.len())
+                .context("CF12 CFFilter 截断")?;
+            ensure!(pos == body.len(), "CF12 CFFilter 尾长度不匹配");
+        }
+        6 => {
+            // MS-XLS §2.5.33 CFMultistate (IconSet): unused(2)+reserved(1)+cStates(1)+iIconSet(1)+flags(1)=6B
+            ensure!(cce1 == 0 && cce2 == 0, "CF12 IconSet 不应含 rgce1/rgce2");
+            ensure!(
+                pos.checked_add(6).is_some_and(|e| e <= body.len()),
+                "CF12 CFMultistate 头截断"
+            );
+            let c_states = usize::from(body[pos + 3]);
+            ensure!(
+                (3..=5).contains(&c_states),
+                "CF12 CFMultistate 状态数无效 ({c_states})"
+            );
+            pos += 6;
+            for _ in 0..c_states {
+                if let Some(r) = parse_cfvo_formula_range(body, &mut pos)? {
+                    validate_cf12_rgce(&body[r.clone()])?;
+                    cfvo_formulas.push(r);
+                }
+                // CFMStateItem tail: fEqual(1) + unused(4) = 5B
+                pos = pos
+                    .checked_add(5)
+                    .filter(|&e| e <= body.len())
+                    .context("CF12 CFMStateItem 尾截断")?;
+            }
+            ensure!(pos == body.len(), "CF12 CFMultistate 尾长度不匹配");
+        }
+        other => bail!("CF12 未知条件类型 ct={other}"),
+    }
+
+    Ok(Cf12FormulaRanges {
+        cf_formulas,
+        cfvo_formulas,
+    })
+}
+
+/// Relocate every formula token stream inside a `CF12 (0x087A)` body in-place.
+fn shift_cf12_body_in_place(
+    body: &mut [u8],
+    globals: &GlobalsContext,
+    target_bof_idx: usize,
+    shift: RowShift,
+    own_sheet_is_target: bool,
+    rel_anchor: RelAnchorMode,
+) -> Result<bool> {
+    let ranges = parse_cf12_formula_ranges(body)?;
+    let mut changed = false;
+    for r in ranges.cf_formulas {
+        changed |= shift_rgce_in_place_with_mode(
+            &mut body[r],
+            None,
+            globals,
+            target_bof_idx,
+            shift,
+            own_sheet_is_target,
+            rel_anchor,
+        )?;
+    }
+    for r in ranges.cfvo_formulas {
+        changed |= shift_rgce_in_place_with_mode(
+            &mut body[r],
+            None,
+            globals,
+            target_bof_idx,
+            shift,
+            own_sheet_is_target,
+            RelAnchorMode::None,
+        )?;
+    }
+    Ok(changed)
+}
+
+/// Given the pre-shift start row `r1` of a range that survived `shift.map_row_range(r1, r2)`,
+/// return the pre-shift row index of the first surviving row.
+#[inline]
+fn first_surviving_old_row(r1: u16, shift: RowShift) -> u16 {
+    if shift.delete && shift.contains_deleted(r1) && shift.del_end() <= MAX_BIFF8_ROW {
+        shift.del_end() as u16
+    } else {
+        r1
+    }
+}
+
 /// Locate `(f1_range, f2_range, sqref_count_off)` inside a `DV (0x01BE)` record body.
 fn dv_section_offsets(body: &[u8]) -> Result<(Range<usize>, Range<usize>, usize)> {
     ensure!(body.len() >= 4, "DV 记录截断");
@@ -1898,6 +2318,40 @@ fn rewrite_non_target_substream(
                         if shift_rgce_in_place(&mut f2, None, globals, target_bof_idx, shift, false, None)? {
                             patches.push((body_range.start + f2_r.start, f2));
                         }
+                    }
+                }
+            }
+            CF12 => {
+                let mut full_body = sheet_bytes[body_range.clone()].to_vec();
+                let mut chunks: Vec<(usize, usize)> = vec![(body_range.start, body_range.len())];
+                while p + 4 <= sheet_bytes.len() {
+                    let next_id = u16le(sheet_bytes, p)?;
+                    if next_id == CONTINUE {
+                        let (_, _, cr) = next_rec(sheet_bytes, &mut p)?;
+                        full_body.extend_from_slice(&sheet_bytes[cr.clone()]);
+                        chunks.push((cr.start, cr.len()));
+                    } else if matches!(next_id, CONTINUE_FRT | CONTINUE_FRT12) {
+                        bail!("跨表 CF12 记录含 ContinueFrt/ContinueFrt12，不支持原位改写");
+                    } else {
+                        break;
+                    }
+                }
+                let changed = shift_cf12_body_in_place(
+                    &mut full_body,
+                    globals,
+                    target_bof_idx,
+                    shift,
+                    false,
+                    RelAnchorMode::None,
+                )?;
+                if changed {
+                    let mut off = 0usize;
+                    for (chunk_start, chunk_len) in chunks {
+                        let new_slice = &full_body[off..off + chunk_len];
+                        if new_slice != &sheet_bytes[chunk_start..chunk_start + chunk_len] {
+                            patches.push((chunk_start, new_slice.to_vec()));
+                        }
+                        off += chunk_len;
                     }
                 }
             }
@@ -3040,12 +3494,6 @@ fn preflight_target_sheet_for_row_op(items: &[TopItem], shift: RowShift) -> Resu
             FEAT if body.len() >= 14 && u16le(body, 12)? == 2 => {
                 bail!("目标工作表含增强保护（FEAT isf=2），不支持 BIFF8 原包插删行");
             }
-            CONDFMT12 | CF12 => {
-                bail!("目标工作表含现代条件格式（CF12/CondFmt12），不支持 BIFF8 原包插删行");
-            }
-            CFEX if body.len() >= 16 && u32le(body, 12)? != 0 => {
-                bail!("目标工作表含 CF12 扩展条件格式（CFEx fIsCF12!=0），不支持 BIFF8 原包插删行");
-            }
             AUTOFILTER12 => {
                 bail!("目标工作表含现代筛选（AUTOFILTER12），不支持 BIFF8 原包插删行");
             }
@@ -3303,8 +3751,8 @@ fn extend_biff8_dv_for_table_row_insert(
 }
 
 /// Transform non-cell-table coordinate records (`HPageBreaks`, `NOTE`, `PANE`, `SELECTION`,
-/// `MERGEDCELLS`, `CONDFMT`/`CF`/`CFEx`, `DVAL`/`DV`, `HLINK`/`HLinkTooltip`,
-/// `Feature11`/`Feature12`, and nested Chart `BRAI`).
+/// `MERGEDCELLS`, `CONDFMT`/`CF`/`CONDFMT12`/`CF12`/`CFEx`, `DVAL`/`DV`,
+/// `HLINK`/`HLinkTooltip`, `Feature11`/`Feature12`, and nested Chart `BRAI`).
 fn transform_target_non_cell_items(
     items: Vec<TopItem>,
     globals: &GlobalsContext,
@@ -3324,10 +3772,44 @@ fn transform_target_non_cell_items(
         },
     }
 
+    #[derive(Clone, Copy)]
+    struct CondFmtRelocInfo {
+        br1: u16,
+        br2: u16,
+        bc1: u16,
+        bc2: u16,
+        old_anchor_r: u16,
+        new_anchor_r: u16,
+    }
+
+    fn drain_cf12_continuations(
+        iter: &mut std::iter::Peekable<std::vec::IntoIter<TopItem>>,
+        first_body: Vec<u8>,
+    ) -> Result<(Vec<u8>, Vec<usize>)> {
+        let mut full = first_body;
+        let mut lens = vec![full.len()];
+        while let Some(next) = iter.peek() {
+            match next {
+                TopItem::Record { id, .. } if *id == CONTINUE => {
+                    if let Some(TopItem::Record { body: cb, .. }) = iter.next() {
+                        lens.push(cb.len());
+                        full.extend_from_slice(&cb);
+                    }
+                }
+                TopItem::Record { id, .. } if matches!(*id, CONTINUE_FRT | CONTINUE_FRT12) => {
+                    bail!("CONDFMT12/CF12 含 ContinueFrt/ContinueFrt12，暂不支持 BIFF8 原包插删行");
+                }
+                _ => break,
+            }
+        }
+        Ok((full, lens))
+    }
+
     let mut out = Vec::with_capacity(items.len());
     let mut window_frozen = false;
     let mut active_cf: Option<ActiveCf> = None;
-    let mut condfmt_bounds_by_nid: HashMap<u16, Option<(u16, u16, u16, u16)>> = HashMap::new();
+    let mut active_cf12: Option<ActiveCf> = None;
+    let mut condfmt_info_by_nid: HashMap<u16, Option<CondFmtRelocInfo>> = HashMap::new();
     let mut dropped_hlinks: HashSet<(u16, u16, u16, u16)> = HashSet::new();
     // Pending DVAL buffer: (dval_body, surviving_dv_(prefix, ranges))
     let mut pending_dval: Option<(Vec<u8>, Vec<(Vec<u8>, Vec<(u32, u32, u32, u32)>)>)> = None;
@@ -3359,10 +3841,14 @@ fn transform_target_non_cell_items(
         }
     };
 
-    for item in items {
+    let mut iter = items.into_iter().peekable();
+    while let Some(item) = iter.next() {
         let is_dv = matches!(&item, TopItem::Record { id, .. } if *id == DV);
         if !is_dv && pending_dval.is_some() {
             flush_dval(&mut pending_dval, &mut out, &mut emitted_dvs);
+        }
+        if active_cf12.is_some() && !matches!(&item, TopItem::Record { id, .. } if *id == CF12) {
+            bail!("CONDFMT12/CFEx(fIsCF12!=0) 缺少对应的 CF12 记录");
         }
 
         match item {
@@ -3526,22 +4012,28 @@ fn transform_target_non_cell_items(
                     let nid = flags >> 1;
                     let cref = usize::from(u16le(&body, 12)?);
                     ensure!(cref >= 1 && body.len() == 14 + cref * 8, "CONDFMT sqref 长度无效");
-                    let old_anchor_r = u16le(&body, 14)?;
+                    let orig_anchor_r = u16le(&body, 14)?;
                     let mut kept: Vec<(u16, u16, u16, u16)> = Vec::with_capacity(cref);
+                    let mut first_kept_old_r: Option<u16> = None;
                     for k in 0..cref {
                         let at = 14 + k * 8;
                         let r1 = u16le(&body, at)?;
                         let r2 = u16le(&body, at + 2)?;
                         let c1 = u16le(&body, at + 4)?;
                         let c2 = u16le(&body, at + 6)?;
-                        if let Some((nr1, nr2)) = shift.map_row_range(r1, r2)? {
+                        if let Some((nr1, nr2)) = shift.map_row_range_pin_bottom(r1, r2)? {
+                            if first_kept_old_r.is_none() {
+                                first_kept_old_r = Some(first_surviving_old_row(r1, shift));
+                            }
                             kept.push((nr1, nr2, c1, c2));
                         }
                     }
                     if kept.is_empty() {
-                        condfmt_bounds_by_nid.insert(nid, None);
+                        condfmt_info_by_nid.insert(nid, None);
                         active_cf = Some(ActiveCf::Drop { remaining: ccf });
                     } else {
+                        let cf12_old_anchor_r = first_kept_old_r.unwrap();
+                        let new_anchor_r = kept[0].0;
                         let mut br1 = u16::MAX;
                         let mut br2 = 0u16;
                         let mut bc1 = u16::MAX;
@@ -3565,11 +4057,21 @@ fn transform_target_non_cell_items(
                             nb.extend_from_slice(&c1.to_le_bytes());
                             nb.extend_from_slice(&c2.to_le_bytes());
                         }
-                        condfmt_bounds_by_nid.insert(nid, Some((br1, br2, bc1, bc2)));
+                        condfmt_info_by_nid.insert(
+                            nid,
+                            Some(CondFmtRelocInfo {
+                                br1,
+                                br2,
+                                bc1,
+                                bc2,
+                                old_anchor_r: cf12_old_anchor_r,
+                                new_anchor_r,
+                            }),
+                        );
                         active_cf = Some(ActiveCf::Keep {
                             remaining: ccf,
-                            old_anchor_r,
-                            new_anchor_r: kept[0].0,
+                            old_anchor_r: orig_anchor_r,
+                            new_anchor_r,
                         });
                         out.push(TopItem::Record { id, body: nb });
                     }
@@ -3620,27 +4122,241 @@ fn transform_target_non_cell_items(
                         bail!("遇到未归属 CONDFMT 的孤立 CF 记录");
                     }
                 },
-                CFEX => {
-                    ensure!(body.len() >= 18, "CFEx 记录截断");
-                    let nid = u16le(&body, 16)?;
-                    match condfmt_bounds_by_nid.get(&nid) {
-                        Some(Some((r1, r2, c1, c2))) => {
-                            write_u16le(&mut body, 4, *r1);
-                            write_u16le(&mut body, 6, *r2);
-                            write_u16le(&mut body, 8, *c1);
-                            write_u16le(&mut body, 10, *c2);
-                            out.push(TopItem::Record { id, body });
+                CONDFMT12 => {
+                    let (full_body, _) = drain_cf12_continuations(&mut iter, body)?;
+                    ensure!(full_body.len() >= 26, "CONDFMT12 截断");
+                    ensure!(u16le(&full_body, 0)? == CONDFMT12, "CONDFMT12 FRT 记录号不匹配");
+                    let ccf = usize::from(u16le(&full_body, 12)?);
+                    ensure!(ccf >= 1, "CONDFMT12 ccf 为 0");
+                    let grbit = u16le(&full_body, 14)?;
+                    let nid = grbit >> 1;
+                    let cref = usize::from(u16le(&full_body, 24)?);
+                    ensure!(
+                        cref >= 1
+                            && cref
+                                .checked_mul(8)
+                                .and_then(|n| n.checked_add(26))
+                                == Some(full_body.len()),
+                        "CONDFMT12 sqref 长度无效"
+                    );
+                    let mut kept: Vec<(u16, u16, u16, u16)> = Vec::with_capacity(cref);
+                    let mut first_kept_old_r: Option<u16> = None;
+                    for k in 0..cref {
+                        let at = 26 + k * 8;
+                        let r1 = u16le(&full_body, at)?;
+                        let r2 = u16le(&full_body, at + 2)?;
+                        let c1 = u16le(&full_body, at + 4)?;
+                        let c2 = u16le(&full_body, at + 6)?;
+                        ensure!(
+                            r1 <= r2 && c1 <= c2 && u32::from(c2) <= MAX_BIFF8_COL,
+                            "CONDFMT12 sqref 范围无效"
+                        );
+                        if let Some((nr1, nr2)) = shift.map_row_range_pin_bottom(r1, r2)? {
+                            if first_kept_old_r.is_none() {
+                                first_kept_old_r = Some(first_surviving_old_row(r1, shift));
+                            }
+                            kept.push((nr1, nr2, c1, c2));
                         }
-                        Some(None) => {
-                            // Companion CONDFMT was completely deleted; drop CFEx too.
+                    }
+                    if kept.is_empty() {
+                        condfmt_info_by_nid.insert(nid, None);
+                        active_cf12 = Some(ActiveCf::Drop { remaining: ccf });
+                    } else {
+                        let old_anchor_r = first_kept_old_r.unwrap();
+                        let new_anchor_r = kept[0].0;
+                        let mut br1 = u16::MAX;
+                        let mut br2 = 0u16;
+                        let mut bc1 = u16::MAX;
+                        let mut bc2 = 0u16;
+                        for &(r1, r2, c1, c2) in &kept {
+                            br1 = br1.min(r1);
+                            br2 = br2.max(r2);
+                            bc1 = bc1.min(c1);
+                            bc2 = bc2.max(c2);
+                        }
+                        let mut nb = Vec::with_capacity(26 + kept.len() * 8);
+                        nb.extend_from_slice(&full_body[0..4]);
+                        nb.extend_from_slice(&br1.to_le_bytes());
+                        nb.extend_from_slice(&br2.to_le_bytes());
+                        nb.extend_from_slice(&bc1.to_le_bytes());
+                        nb.extend_from_slice(&bc2.to_le_bytes());
+                        nb.extend_from_slice(&full_body[12..16]);
+                        nb.extend_from_slice(&br1.to_le_bytes());
+                        nb.extend_from_slice(&br2.to_le_bytes());
+                        nb.extend_from_slice(&bc1.to_le_bytes());
+                        nb.extend_from_slice(&bc2.to_le_bytes());
+                        nb.extend_from_slice(&(kept.len() as u16).to_le_bytes());
+                        for &(r1, r2, c1, c2) in &kept {
+                            nb.extend_from_slice(&r1.to_le_bytes());
+                            nb.extend_from_slice(&r2.to_le_bytes());
+                            nb.extend_from_slice(&c1.to_le_bytes());
+                            nb.extend_from_slice(&c2.to_le_bytes());
+                        }
+                        condfmt_info_by_nid.insert(
+                            nid,
+                            Some(CondFmtRelocInfo {
+                                br1,
+                                br2,
+                                bc1,
+                                bc2,
+                                old_anchor_r,
+                                new_anchor_r,
+                            }),
+                        );
+                        active_cf12 = Some(ActiveCf::Keep {
+                            remaining: ccf,
+                            old_anchor_r,
+                            new_anchor_r,
+                        });
+                        if nb.len() <= MAX_BIFF_BODY {
+                            out.push(TopItem::Record { id, body: nb });
+                        } else {
+                            // Keep every 8-byte Ref8U intact across CONTINUE chunks:
+                            // first chunk holds header(26) + 1024 * 8 = 8218 <= 8224,
+                            // each CONTINUE chunk holds up to 1028 * 8 = 8224.
+                            let first_end = 26 + 1024 * 8;
+                            out.push(TopItem::Record {
+                                id,
+                                body: nb[..first_end].to_vec(),
+                            });
+                            let mut off = first_end;
+                            while off < nb.len() {
+                                let end = (off + MAX_BIFF_BODY).min(nb.len());
+                                out.push(TopItem::Record {
+                                    id: CONTINUE,
+                                    body: nb[off..end].to_vec(),
+                                });
+                                off = end;
+                            }
+                        }
+                    }
+                }
+                CF12 => {
+                    let (mut full_body, chunk_lens) = drain_cf12_continuations(&mut iter, body)?;
+                    match active_cf12.as_mut() {
+                        Some(ActiveCf::Drop { remaining }) => {
+                            // Validate strictly even when dropping so malformed CF12 fails closed.
+                            let _ = parse_cf12_formula_ranges(&full_body)?;
+                            *remaining = remaining.saturating_sub(1);
+                            if *remaining == 0 {
+                                active_cf12 = None;
+                            }
+                        }
+                        Some(ActiveCf::Keep {
+                            remaining,
+                            old_anchor_r,
+                            new_anchor_r,
+                        }) => {
+                            let _ = shift_cf12_body_in_place(
+                                &mut full_body,
+                                globals,
+                                target_bof_idx,
+                                shift,
+                                true,
+                                RelAnchorMode::Cf12Relative {
+                                    old_r: *old_anchor_r,
+                                    new_r: *new_anchor_r,
+                                },
+                            )?;
+                            *remaining = remaining.saturating_sub(1);
+                            if *remaining == 0 {
+                                active_cf12 = None;
+                            }
+                            let mut off = 0usize;
+                            for (k, clen) in chunk_lens.into_iter().enumerate() {
+                                out.push(TopItem::Record {
+                                    id: if k == 0 { CF12 } else { CONTINUE },
+                                    body: full_body[off..off + clen].to_vec(),
+                                });
+                                off += clen;
+                            }
+                            debug_assert_eq!(off, full_body.len());
                         }
                         None => {
-                            let r1 = u16le(&body, 4)?;
-                            let r2 = u16le(&body, 6)?;
-                            if let Some((nr1, nr2)) = shift.map_row_range(r1, r2)? {
-                                write_u16le(&mut body, 4, nr1);
-                                write_u16le(&mut body, 6, nr2);
+                            bail!("遇到未归属 CONDFMT12/CFEx 的孤立 CF12 记录");
+                        }
+                    }
+                }
+                CFEX => {
+                    ensure!(body.len() >= 18, "CFEx 记录截断");
+                    let f_is_cf12 = u32le(&body, 12)?;
+                    let nid = u16le(&body, 16)?;
+                    if f_is_cf12 != 0 {
+                        ensure!(u16le(&body, 0)? == CFEX, "CFEx FRT 记录号不匹配");
+                        ensure!(
+                            body.len() == 18,
+                            "CFEx(fIsCF12!=0) 记录长度无效: {}",
+                            body.len()
+                        );
+                        if matches!(
+                            iter.peek(),
+                            Some(TopItem::Record {
+                                id: CONTINUE | CONTINUE_FRT | CONTINUE_FRT12,
+                                ..
+                            })
+                        ) {
+                            bail!("CFEx(fIsCF12!=0) 含非预期 CONTINUE 记录");
+                        }
+                        match condfmt_info_by_nid.get(&nid) {
+                            Some(Some(info)) => {
+                                write_u16le(&mut body, 4, info.br1);
+                                write_u16le(&mut body, 6, info.br2);
+                                write_u16le(&mut body, 8, info.bc1);
+                                write_u16le(&mut body, 10, info.bc2);
                                 out.push(TopItem::Record { id, body });
+                                active_cf12 = Some(ActiveCf::Keep {
+                                    remaining: 1,
+                                    old_anchor_r: info.old_anchor_r,
+                                    new_anchor_r: info.new_anchor_r,
+                                });
+                            }
+                            Some(None) => {
+                                // Companion CONDFMT was completely deleted; drop CFEx and its CF12.
+                                active_cf12 = Some(ActiveCf::Drop { remaining: 1 });
+                            }
+                            None => {
+                                let r1 = u16le(&body, 4)?;
+                                let r2 = u16le(&body, 6)?;
+                                let c1 = u16le(&body, 8)?;
+                                let c2 = u16le(&body, 10)?;
+                                ensure!(
+                                    r1 <= r2 && c1 <= c2 && u32::from(c2) <= MAX_BIFF8_COL,
+                                    "CFEx(fIsCF12!=0) ref8 范围无效"
+                                );
+                                if let Some((nr1, nr2)) = shift.map_row_range_pin_bottom(r1, r2)? {
+                                    write_u16le(&mut body, 4, nr1);
+                                    write_u16le(&mut body, 6, nr2);
+                                    out.push(TopItem::Record { id, body });
+                                    active_cf12 = Some(ActiveCf::Keep {
+                                        remaining: 1,
+                                        old_anchor_r: first_surviving_old_row(r1, shift),
+                                        new_anchor_r: nr1,
+                                    });
+                                } else {
+                                    active_cf12 = Some(ActiveCf::Drop { remaining: 1 });
+                                }
+                            }
+                        }
+                    } else {
+                        match condfmt_info_by_nid.get(&nid) {
+                            Some(Some(info)) => {
+                                write_u16le(&mut body, 4, info.br1);
+                                write_u16le(&mut body, 6, info.br2);
+                                write_u16le(&mut body, 8, info.bc1);
+                                write_u16le(&mut body, 10, info.bc2);
+                                out.push(TopItem::Record { id, body });
+                            }
+                            Some(None) => {
+                                // Companion CONDFMT was completely deleted; drop CFEx too.
+                            }
+                            None => {
+                                let r1 = u16le(&body, 4)?;
+                                let r2 = u16le(&body, 6)?;
+                                if let Some((nr1, nr2)) = shift.map_row_range_pin_bottom(r1, r2)? {
+                                    write_u16le(&mut body, 4, nr1);
+                                    write_u16le(&mut body, 6, nr2);
+                                    out.push(TopItem::Record { id, body });
+                                }
                             }
                         }
                     }
@@ -3780,6 +4496,10 @@ fn transform_target_non_cell_items(
         }
     }
 
+    ensure!(
+        active_cf12.is_none(),
+        "工作表结尾处存在未闭合的 CONDFMT12/CFEx(fIsCF12!=0) 记录"
+    );
     flush_dval(&mut pending_dval, &mut out, &mut emitted_dvs);
 
     if !shift.delete && !table_dv_spans.is_empty() && !emitted_dvs.is_empty() {
@@ -5671,7 +6391,8 @@ mod tests {
             "DeleteRows hitting Feature11 table header must be rejected"
         );
 
-        // 10. CF12 sheet (features.xls Sheet 0)
+        // 10. CF12 sheet (features.xls Sheet 0): valid ColorScale CF12 now relocates cleanly,
+        //     while a malformed/unrecognized CF12 payload MUST still fail closed!
         let feat_raw = read_fixture_stream("tests/fixtures/qa01/formats/features.xls");
         let feat_names: Vec<String> = load_stream(&feat_raw)
             .workbook
@@ -5680,16 +6401,67 @@ mod tests {
             .map(|s| s.name.clone())
             .collect();
         let feat_empty = vec![HashMap::new(); feat_names.len()];
+        let feat_out = apply_row_ops_to_stream(
+            &feat_raw,
+            &[BiffRowOp::InsertRows { sheet_idx: 0, at: 2, count: 1 }],
+            &feat_names,
+            &feat_empty,
+            true,
+        )
+        .expect("valid CF12 ColorScale worksheet (features.xls) must relocate cleanly");
+        let feat_layout = WorkbookLayout::parse(&feat_out).unwrap();
+        let feat_items = parse_top_items(&feat_out[feat_layout.substreams[0].range.clone()]).unwrap();
+        let cfex_cf12_refs: Vec<(u16, u16, u16, u16)> = feat_items
+            .iter()
+            .filter_map(|it| match it {
+                TopItem::Record { id, body }
+                    if *id == CFEX && body.len() == 18 && u32le(body, 12).ok() == Some(1) =>
+                {
+                    Some((
+                        u16le(body, 4).unwrap(),
+                        u16le(body, 6).unwrap(),
+                        u16le(body, 8).unwrap(),
+                        u16le(body, 10).unwrap(),
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            cfex_cf12_refs,
+            vec![(1, 5, 1, 1)],
+            "features.xls CFEx(fIsCF12=1) ref8 must shift from (1..4,1..1) to (1..5,1..1)"
+        );
+        assert!(
+            feat_items.iter().any(|it| matches!(it, TopItem::Record { id, .. } if *id == CF12)),
+            "features.xls CF12 ColorScale record must be preserved"
+        );
+
+        // Corrupt CF12 (unknown ct = 0x7F) on features.xls must still fail closed!
+        let mut bad_feat = feat_raw.clone();
+        let bad_layout = WorkbookLayout::parse(&bad_feat).unwrap();
+        let s0_range = bad_layout.substreams[0].range.clone();
+        let mut q = s0_range.start;
+        let mut corrupted = false;
+        while q < s0_range.end {
+            let (_, rid, br) = next_rec(&bad_feat, &mut q).unwrap();
+            if rid == CF12 {
+                bad_feat[br.start + 12] = 0x7F;
+                corrupted = true;
+                break;
+            }
+        }
+        assert!(corrupted);
         assert!(
             apply_row_ops_to_stream(
-                &feat_raw,
+                &bad_feat,
                 &[BiffRowOp::InsertRows { sheet_idx: 0, at: 2, count: 1 }],
                 &feat_names,
                 &feat_empty,
                 true,
             )
             .is_err(),
-            "CF12 worksheet must reject InsertRows"
+            "malformed CF12 (unknown ct=0x7F) must still fail closed on InsertRows"
         );
     }
 
@@ -6198,5 +6970,372 @@ mod tests {
             format!("{err:#}").contains("8224"),
             "unexpected error: {err:#}"
         );
+    }
+
+    #[test]
+    fn cf12_bottom_pinned_65535_ranges_and_full_condfmt_wipe() {
+        let globals = GlobalsContext {
+            bound_sheets: Vec::new(),
+            ws_to_bof: Vec::new(),
+            ws_to_stream: Vec::new(),
+            bof_sheet_names: Vec::new(),
+            supbooks: Vec::new(),
+            extern_sheets: Vec::new(),
+            names: Vec::new(),
+            self_supbook_idx: None,
+        };
+
+        let make_condfmt = |nid: u16, r1: u16, r2: u16, c: u16| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&1u16.to_le_bytes()); // ccf = 1
+            b.extend_from_slice(&((nid << 1) | 1).to_le_bytes());
+            for v in [r1, r2, c, c, 1u16, r1, r2, c, c] {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            b
+        };
+        let make_cf = || -> Vec<u8> {
+            let mut b = Vec::new();
+            b.push(1); // CellIs
+            b.push(5); // >
+            b.extend_from_slice(&3u16.to_le_bytes()); // cbf1
+            b.extend_from_slice(&0u16.to_le_bytes()); // cbf2
+            b.extend_from_slice(&0x803F_FFFFu32.to_le_bytes());
+            b.extend_from_slice(&0x8002u16.to_le_bytes());
+            b.extend_from_slice(&[0x1E, 0x00, 0x00]); // PtgInt(0)
+            b
+        };
+        let make_condfmt12 = |nid: u16, r1: u16, r2: u16, c: u16| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&CONDFMT12.to_le_bytes());
+            b.extend_from_slice(&0u16.to_le_bytes());
+            for v in [r1, r2, c, c, 1u16, (nid << 1) | 1, r1, r2, c, c, 1u16, r1, r2, c, c] {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            b
+        };
+        let make_cfex12 = |nid: u16, r1: u16, r2: u16, c: u16| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&CFEX.to_le_bytes());
+            b.extend_from_slice(&0u16.to_le_bytes());
+            for v in [r1, r2, c, c] {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            b.extend_from_slice(&1u32.to_le_bytes());
+            b.extend_from_slice(&nid.to_le_bytes());
+            b
+        };
+        let make_cf12_expr = || -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&CF12.to_le_bytes());
+            b.extend_from_slice(&[0u8; 10]); // FrtHeader rest
+            b.push(2); // ct = Expression
+            b.push(0); // cp
+            b.extend_from_slice(&5u16.to_le_bytes()); // cce1
+            b.extend_from_slice(&0u16.to_le_bytes()); // cce2
+            b.extend_from_slice(&0u32.to_le_bytes()); // cbDxf = 0
+            b.extend_from_slice(&0u16.to_le_bytes()); // reserved (6B empty DXFN12)
+            b.extend_from_slice(&[0x44, 0x00, 0x00, 0x00, 0xC0]); // WPS PtgRef relative (0,0)
+            b.extend_from_slice(&0u16.to_le_bytes()); // cce3 = 0
+            b.push(0); // flags
+            b.extend_from_slice(&1u16.to_le_bytes()); // priority
+            b.extend_from_slice(&1u16.to_le_bytes()); // iTemplate
+            b.push(16); // cbTemplateParm
+            b.extend_from_slice(&[0u8; 16]);
+            b
+        };
+
+        // 1. Bottom-pinned A20:A65536 (19..=65535) in CONDFMT + CFEx(fIsCF12=1) + CONDFMT12
+        //    shifts cleanly on InsertRows { at: 5, count: 2 } -> (21, 65535), matching Excel 16.0.
+        let ins_shift = RowShift {
+            at: 5,
+            count: 2,
+            delete: false,
+        };
+        let items = vec![
+            TopItem::Record {
+                id: CONDFMT,
+                body: make_condfmt(52, 19, 65535, 13),
+            },
+            TopItem::Record {
+                id: CF,
+                body: make_cf(),
+            },
+            TopItem::Record {
+                id: CONDFMT12,
+                body: make_condfmt12(60, 19, 65535, 14),
+            },
+            TopItem::Record {
+                id: CF12,
+                body: make_cf12_expr(),
+            },
+            TopItem::Record {
+                id: CFEX,
+                body: make_cfex12(52, 0, 0, 0),
+            },
+            TopItem::Record {
+                id: CF12,
+                body: make_cf12_expr(),
+            },
+        ];
+        let out = transform_target_non_cell_items(items, &globals, 0, "S1", ins_shift, &[])
+            .expect("bottom-pinned 19..=65535 InsertRows must succeed");
+        let check_rec = |rid: u16, r1_off: usize, r2_off: usize| -> (u16, u16) {
+            out.iter()
+                .find_map(|it| match it {
+                    TopItem::Record { id, body } if *id == rid => {
+                        Some((u16le(body, r1_off).unwrap(), u16le(body, r2_off).unwrap()))
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(check_rec(CONDFMT, 4, 6), (21, 65535));
+        assert_eq!(check_rec(CONDFMT, 14, 16), (21, 65535));
+        assert_eq!(check_rec(CONDFMT12, 4, 6), (21, 65535));
+        assert_eq!(check_rec(CONDFMT12, 26, 28), (21, 65535));
+        assert_eq!(check_rec(CFEX, 4, 6), (21, 65535));
+
+        // 2. Genuine overflow STILL fails closed:
+        //    (a) r1 itself overflows 65535 on bottom-pinned range
+        let err_r1 = transform_target_non_cell_items(
+            vec![
+                TopItem::Record {
+                    id: CONDFMT12,
+                    body: make_condfmt12(61, 65530, 65535, 0),
+                },
+                TopItem::Record {
+                    id: CF12,
+                    body: make_cf12_expr(),
+                },
+            ],
+            &globals,
+            0,
+            "S1",
+            RowShift {
+                at: 0,
+                count: 10,
+                delete: false,
+            },
+            &[],
+        )
+        .err()
+        .expect("r1 overflow on bottom-pinned CONDFMT12 must fail closed");
+        assert!(format!("{err_r1:#}").contains("65536"));
+
+        //    (b) finite r2 < 65535 overflowing 65535
+        let err_r2 = transform_target_non_cell_items(
+            vec![
+                TopItem::Record {
+                    id: CONDFMT12,
+                    body: make_condfmt12(62, 65530, 65534, 0),
+                },
+                TopItem::Record {
+                    id: CF12,
+                    body: make_cf12_expr(),
+                },
+            ],
+            &globals,
+            0,
+            "S1",
+            RowShift {
+                at: 0,
+                count: 2,
+                delete: false,
+            },
+            &[],
+        )
+        .err()
+        .expect("finite r2 overflow on CONDFMT12 must fail closed");
+        assert!(format!("{err_r2:#}").contains("65536"));
+
+        // 3. Full DeleteRows wipe of classic CONDFMT(nid=15) + CF + CFEx(0) + CFEx(fIsCF12=1) + CF12
+        //    drops ALL five records cleanly while keeping unrelated surviving CONDFMT12 + CF12 intact.
+        let mut cfex0 = vec![0u8; 27];
+        write_u16le(&mut cfex0, 0, CFEX);
+        write_u16le(&mut cfex0, 4, 5);
+        write_u16le(&mut cfex0, 6, 9);
+        write_u16le(&mut cfex0, 16, 15); // nid = 15
+        let wipe_items = vec![
+            TopItem::Record {
+                id: CONDFMT,
+                body: make_condfmt(15, 5, 9, 1),
+            },
+            TopItem::Record {
+                id: CF,
+                body: make_cf(),
+            },
+            TopItem::Record {
+                id: CONDFMT12,
+                body: make_condfmt12(20, 12, 14, 0),
+            },
+            TopItem::Record {
+                id: CF12,
+                body: make_cf12_expr(),
+            },
+            TopItem::Record {
+                id: CFEX,
+                body: cfex0,
+            },
+            TopItem::Record {
+                id: CFEX,
+                body: make_cfex12(15, 0, 0, 0),
+            },
+            TopItem::Record {
+                id: CF12,
+                body: make_cf12_expr(),
+            },
+        ];
+        let wiped = transform_target_non_cell_items(
+            wipe_items,
+            &globals,
+            0,
+            "S1",
+            RowShift {
+                at: 5,
+                count: 5,
+                delete: true,
+            },
+            &[],
+        )
+        .expect("full CONDFMT+CFEx(fIsCF12=1)+CF12 wipe must succeed");
+        assert_eq!(wiped.len(), 2, "only surviving CONDFMT12 + CF12 must remain");
+        match &wiped[0] {
+            TopItem::Record { id, body } => {
+                assert_eq!(*id, CONDFMT12);
+                assert_eq!((u16le(body, 4).unwrap(), u16le(body, 6).unwrap()), (7, 9));
+            }
+            _ => panic!("expected CONDFMT12"),
+        }
+        assert!(matches!(&wiped[1], TopItem::Record { id, .. } if *id == CF12));
+    }
+
+    #[test]
+    fn real_huogui_cf12_and_bottom_pinned_condfmt_stream_insert_delete() {
+        let real_path = Path::new(r"F:\两机共享\货柜跟踪表.xls");
+        if !real_path.exists() {
+            return;
+        }
+        let mut cf = cfb::open(real_path).expect("open real workbook read-only");
+        let part = if cf.is_stream("/Workbook") {
+            "/Workbook"
+        } else {
+            "/Book"
+        };
+        let mut real_stream = Vec::new();
+        cf.open_stream(part)
+            .unwrap()
+            .read_to_end(&mut real_stream)
+            .unwrap();
+        let layout = WorkbookLayout::parse(&real_stream).expect("parse real layout");
+        let globals = GlobalsContext::parse(&real_stream, &layout).expect("parse real globals");
+
+        // Run transform_target_non_cell_items directly on the real Sheet 0 (1 CONDFMT12 + 9 CF12
+        // + 8 CFEx(1) + 4 bottom-pinned 19..=65535 CONDFMT) and Sheet 5 (866 CF12 + 866 CFEx(1)
+        // + 4 bottom-pinned 6825..=65535 CONDFMT) verbatim!
+        for (ws_idx, exp_cm12, exp_cf12, pinned_nid, orig_r1) in [
+            (0usize, 1usize, 9usize, 52u16, 19u16),
+            (5usize, 0usize, 866usize, 5197u16, 6825u16),
+        ] {
+            let sub = &layout.substreams[globals.ws_to_stream[ws_idx]];
+            let orig_items = parse_top_items(&real_stream[sub.range.clone()]).unwrap();
+            let cf_items: Vec<TopItem> = orig_items
+                .into_iter()
+                .filter(|it| match it {
+                    TopItem::Record { id, .. } => {
+                        matches!(*id, CONDFMT | CF | CONDFMT12 | CF12 | CFEX)
+                    }
+                    _ => false,
+                })
+                .collect();
+            let ins_out = transform_target_non_cell_items(
+                cf_items.clone(),
+                &globals,
+                globals.ws_to_bof[ws_idx],
+                &globals.bound_sheets[globals.ws_to_bof[ws_idx]].name,
+                RowShift {
+                    at: 5,
+                    count: 2,
+                    delete: false,
+                },
+                &[],
+            )
+            .unwrap_or_else(|e| panic!("Sheet {ws_idx} InsertRows failed: {e:#}"));
+
+            let cm12_cnt = ins_out
+                .iter()
+                .filter(|it| matches!(it, TopItem::Record { id, .. } if *id == CONDFMT12))
+                .count();
+            let cf12_cnt = ins_out
+                .iter()
+                .filter(|it| matches!(it, TopItem::Record { id, .. } if *id == CF12))
+                .count();
+            assert_eq!(cm12_cnt, exp_cm12);
+            assert_eq!(cf12_cnt, exp_cf12);
+
+            // Verify bottom-pinned CONDFMT last sqref range shifted (orig_r1, 65535) -> (orig_r1+2, 65535)
+            // and its paired CFEX(fIsCF12=1) updated from WPS (0,0,0,0) to bbox (0, 65535, 13, 13)!
+            let pinned_last_sqref: (u16, u16) = ins_out
+                .iter()
+                .find_map(|it| match it {
+                    TopItem::Record { id, body }
+                        if *id == CONDFMT && (u16le(body, 2).ok()? >> 1) == pinned_nid =>
+                    {
+                        let cref = usize::from(u16le(body, 12).ok()?);
+                        let off = 14 + (cref - 1) * 8;
+                        Some((u16le(body, off).ok()?, u16le(body, off + 2).ok()?))
+                    }
+                    _ => None,
+                })
+                .expect("pinned CONDFMT must survive");
+            assert_eq!(pinned_last_sqref, (orig_r1 + 2, 65535));
+
+            let pinned_cfex_hits: Vec<(u16, u16, u16, u16)> = ins_out
+                .iter()
+                .filter_map(|it| match it {
+                    TopItem::Record { id, body }
+                        if *id == CFEX
+                            && body.len() == 18
+                            && u32le(body, 12).ok() == Some(1)
+                            && u16le(body, 16).ok() == Some(pinned_nid) =>
+                    {
+                        Some((
+                            u16le(body, 4).unwrap(),
+                            u16le(body, 6).unwrap(),
+                            u16le(body, 8).unwrap(),
+                            u16le(body, 10).unwrap(),
+                        ))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                pinned_cfex_hits,
+                vec![(0, 65535, 13, 13), (0, 65535, 13, 13)],
+                "Sheet {ws_idx} bottom-pinned nid={pinned_nid} CFEX(fIsCF12=1) bbox must match CONDFMT"
+            );
+
+            // Also test DeleteRows { at: 5, count: 2 } on all verbatim CF records!
+            let del_out = transform_target_non_cell_items(
+                cf_items,
+                &globals,
+                globals.ws_to_bof[ws_idx],
+                &globals.bound_sheets[globals.ws_to_bof[ws_idx]].name,
+                RowShift {
+                    at: 5,
+                    count: 2,
+                    delete: true,
+                },
+                &[],
+            )
+            .unwrap_or_else(|e| panic!("Sheet {ws_idx} DeleteRows failed: {e:#}"));
+            assert_eq!(
+                del_out
+                    .iter()
+                    .filter(|it| matches!(it, TopItem::Record { id, .. } if *id == CF12))
+                    .count(),
+                exp_cf12
+            );
+        }
     }
 }
