@@ -32,8 +32,9 @@ use crate::formula_edit::{
 use crate::net::Net;
 use crate::pivot_ui::PivotUiState;
 use crate::selection_stats::{
-    cached_status_stat_items, copy_status_bar_text, draw_status_bar_stats,
-    draw_status_stat_copy_toast, stats_hidden_rows, stats_mask_menu,
+    StatNumberSep, StatusStatsSnapshot, cached_status_stats, close_status_stats_popup,
+    copy_status_bar_text, draw_status_bar_stats, draw_status_stat_copy_toast,
+    draw_status_stats_popup, stats_hidden_rows, stats_mask_menu, status_stats_popup_open,
 };
 use crate::ui_icons::Icon;
 use crate::{
@@ -3489,6 +3490,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
     // 悬浮卡片外壳：状态栏不再是一条带上边线的灰带，直接坐在页面底色上。
     let status_pal = theme::palette();
     let show_start = host.ctx().workspace.show_start;
+    let mut stat_popup_payload: Option<(u8, StatNumberSep, StatusStatsSnapshot)> = None;
     egui::TopBottomPanel::bottom("statusbar")
         .show_separator_line(false)
         .exact_height(if show_start {
@@ -3520,8 +3522,16 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                 })
                 .sum();
             let mut stat_mask = host.ctx().app.prefs.stat_mask;
-            let stat = host.selection_stats_label(ui.ctx(), &rects, area, stat_mask);
-            let stat_items = cached_status_stat_items(host.ctx().caches, &stat, stat_mask);
+            let mut stat_sep = StatNumberSep::from_u8(host.ctx().app.prefs.stat_num_sep);
+            let query_mask = if stat_mask == 0 && status_stats_popup_open(ui.ctx()) {
+                0b11_1111
+            } else {
+                stat_mask
+            };
+            let stat = host.selection_stats_label(ui.ctx(), &rects, area, query_mask);
+            let stat_for_dump = if stat_mask == 0 { "" } else { stat.as_str() };
+            let stat_snapshot =
+                cached_status_stats(host.ctx().caches, &stat, stat_mask, stat_sep, area);
             let mut stat_copy_text: Option<String> = None;
             // UI-25 证据：无界面验收时把状态栏这一帧的统计文本、选区与隐藏标记落盘，
             // 用于对照 Excel UIA 实测口径（截图在 RDP 下不可用）。
@@ -3538,7 +3548,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                 }
                 let body = format!(
                     "sheet={}\nrects={:?}\nmask={}\nhidden_rows_user={:?}\nhidden_rows={:?}\nhidden_cols={:?}\nhidden_for_stats={:?}\nstat={}\n",
-                    sh.name, rects, stat_mask, hr, hf, hc, hs, stat
+                    sh.name, rects, stat_mask, hr, hf, hc, hs, stat_for_dump
                 );
                 let _ = std::fs::write(path, body);
             }
@@ -3911,13 +3921,14 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                             host.ctx_mut().doc.load.show_load_diag = true;
                         }
                     }
-                    // 选区统计放在视图按钮左侧（与 Excel 一致），支持逐项左键单击直接复制数值
+                    // 选区统计放在视图按钮左侧（与 Excel / WPS 一致），支持统计菜单弹窗与逐项左键单击复制
                     if let Some(copied) = draw_status_bar_stats(
                         ui,
                         status_pal,
                         &mut stat_mask,
+                        &mut stat_sep,
                         &stat,
-                        &stat_items,
+                        &stat_snapshot,
                     ) {
                         stat_copy_text = Some(copied);
                     }
@@ -3962,7 +3973,9 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                         )
                         .on_hover_text(status_hover)
                         .context_menu(|ui| {
-                            if let Some(copied) = stats_mask_menu(ui, &mut stat_mask, &stat) {
+                            if let Some(copied) =
+                                stats_mask_menu(ui, &mut stat_mask, &mut stat_sep, &stat_snapshot)
+                            {
                                 stat_copy_text = Some(copied);
                             }
                         });
@@ -4312,14 +4325,31 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
             if let Some(text) = stat_copy_text {
                 copy_status_bar_text(ui.ctx(), host.ctx_mut().clipboard, &text);
             }
-            if stat_mask != host.ctx().app.prefs.stat_mask {
-                let st = host.ctx_mut();
-                st.app.prefs.stat_mask = stat_mask;
-                st.app.prefs.save();
-            }
+            stat_popup_payload = Some((stat_mask, stat_sep, stat_snapshot));
         });
-    if !show_start {
+    if show_start {
+        close_status_stats_popup(ctx);
+    } else if let Some((mut stat_mask, mut stat_sep, stat_snapshot)) = stat_popup_payload {
+        let popup_active = draw_status_stats_popup(
+            ctx,
+            status_pal,
+            &mut stat_mask,
+            &mut stat_sep,
+            &stat_snapshot,
+        );
+        if popup_active {
+            host.ctx_mut().chrome.dialog_modal = true;
+        }
         draw_status_stat_copy_toast(ctx, status_pal);
+        let cur_mask = host.ctx().app.prefs.stat_mask;
+        let cur_sep = host.ctx().app.prefs.stat_num_sep;
+        if stat_mask != cur_mask || (stat_sep as u8) != cur_sep {
+            let st = host.ctx_mut();
+            st.app.prefs.stat_mask = stat_mask;
+            st.app.prefs.stat_num_sep = stat_sep as u8;
+            st.app.prefs.save();
+            ctx.request_repaint();
+        }
     }
 
     // ---- WPS 32px 单行合体底栏（工作表标签 + 分割条 + 横向滚动条） ----

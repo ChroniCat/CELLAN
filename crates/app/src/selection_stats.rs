@@ -3,17 +3,109 @@
 use super::{SheetApp, filter_choices};
 use eframe::egui;
 
+/// 状态栏统计数值分隔方式（对齐 WPS 状态栏统计菜单）：
+/// - `0` (`None`): 普通数字（如 `30429.64`）
+/// - `1` (`ChineseUnit`): 带中文单位分隔（如 `3万0429.64`、`1亿2345万6789`）
+/// - `2` (`Thousands`): 使用千位分隔符（如 `30,429.64`、`123,456,789`）
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum StatNumberSep {
+    #[default]
+    None = 0,
+    ChineseUnit = 1,
+    Thousands = 2,
+}
+
+impl StatNumberSep {
+    pub(crate) fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::ChineseUnit,
+            2 => Self::Thousands,
+            _ => Self::None,
+        }
+    }
+
+    pub(crate) fn toggle(self, target: Self) -> Self {
+        if self == target {
+            Self::None
+        } else {
+            target
+        }
+    }
+}
+
+/// 按所选分隔方式格式化状态栏统计数值（保留小数与负号；非纯十进制数字原样透传）。
+pub(crate) fn format_stat_display_value(raw: &str, sep: StatNumberSep) -> String {
+    if sep == StatNumberSep::None || raw.is_empty() {
+        return raw.to_string();
+    }
+    let (neg, unsigned) = match raw.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, raw),
+    };
+    let (int_part, frac_part) = match unsigned.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (unsigned, None),
+    };
+    if int_part.is_empty() || !int_part.bytes().all(|b| b.is_ascii_digit()) {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len() + 12);
+    if neg {
+        out.push('-');
+    }
+    match sep {
+        StatNumberSep::None => out.push_str(int_part),
+        StatNumberSep::Thousands => {
+            let n = int_part.len();
+            for (idx, ch) in int_part.bytes().enumerate() {
+                if idx > 0 && (n - idx) % 3 == 0 {
+                    out.push(',');
+                }
+                out.push(ch as char);
+            }
+        }
+        StatNumberSep::ChineseUnit => {
+            let n = int_part.len();
+            if n <= 4 {
+                out.push_str(int_part);
+            } else {
+                let first = if n % 4 == 0 { 4 } else { n % 4 };
+                let groups = 1 + (n - first) / 4;
+                let mut pos = 0usize;
+                for g in 0..groups {
+                    let len = if g == 0 { first } else { 4 };
+                    out.push_str(&int_part[pos..pos + len]);
+                    pos += len;
+                    let rem = groups - 1 - g;
+                    if rem > 0 {
+                        out.push(if rem % 2 == 1 { '万' } else { '亿' });
+                    }
+                }
+            }
+        }
+    }
+    if let Some(frac) = frac_part {
+        out.push('.');
+        out.push_str(frac);
+    }
+    out
+}
+
 /// 状态栏统计单项：供状态栏渲染与单击左键直接复制。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StatusStatItem {
     pub(crate) bit: u8,
     pub(crate) label: &'static str,
-    pub(crate) value: String,
+    /// 按当前分隔方式格式化后的界面展示文本（如 `3万0429.64` / `30,429.64` / `30429.64`）
+    pub(crate) display_value: String,
+    /// 左键单击复制时的纯净数值文本（不含「万/亿」与逗号，便于直接粘贴参与计算）
+    pub(crate) copy_value: String,
 }
 
 impl StatusStatItem {
     pub(crate) fn display_text(&self) -> String {
-        format!("{}: {}", self.label, self.value)
+        format!("{}: {}", self.label, self.display_value)
     }
 }
 
@@ -72,60 +164,100 @@ impl StatsAcc {
         }
     }
 
-    pub(crate) fn items(&self, mask: u8) -> Vec<StatusStatItem> {
+    pub(crate) fn items_with_sep(&self, mask: u8, sep: StatNumberSep) -> Vec<StatusStatItem> {
         let mut out: Vec<StatusStatItem> = Vec::with_capacity(6);
         let en = crate::i18n::is_en();
-        if mask & 1 != 0 && self.nums > 0 {
+        let mut push_item = |bit: u8, label: &'static str, raw: String| {
+            let display_value = format_stat_display_value(&raw, sep);
             out.push(StatusStatItem {
-                bit: 1,
-                label: if en { "Average" } else { "平均值" },
-                value: format_stat_num(self.sum / self.nums as f64),
+                bit,
+                label,
+                display_value,
+                copy_value: raw,
             });
+        };
+        if mask & 1 != 0 && self.nums > 0 {
+            push_item(
+                1,
+                if en { "Average" } else { "平均值" },
+                format_stat_num(self.sum / self.nums as f64),
+            );
         }
         if mask & 2 != 0 && self.count > 0 {
-            out.push(StatusStatItem {
-                bit: 2,
-                label: if en { "Count" } else { "计数" },
-                value: self.count.to_string(),
-            });
+            push_item(2, if en { "Count" } else { "计数" }, self.count.to_string());
         }
         if mask & 4 != 0 && self.nums > 0 {
-            out.push(StatusStatItem {
-                bit: 4,
-                label: if en { "Numerical Count" } else { "数值计数" },
-                value: self.nums.to_string(),
-            });
+            push_item(
+                4,
+                if en { "Numerical Count" } else { "数值计数" },
+                self.nums.to_string(),
+            );
         }
         if mask & 8 != 0 && self.nums > 0 {
-            out.push(StatusStatItem {
-                bit: 8,
-                label: if en { "Sum" } else { "求和" },
-                value: format_stat_num(self.sum),
-            });
+            push_item(8, if en { "Sum" } else { "求和" }, format_stat_num(self.sum));
         }
         if mask & 16 != 0 && self.nums > 0 {
-            out.push(StatusStatItem {
-                bit: 16,
-                label: if en { "Min" } else { "最小值" },
-                value: format_stat_num(self.min),
-            });
+            push_item(16, if en { "Min" } else { "最小值" }, format_stat_num(self.min));
         }
         if mask & 32 != 0 && self.nums > 0 {
-            out.push(StatusStatItem {
-                bit: 32,
-                label: if en { "Max" } else { "最大值" },
-                value: format_stat_num(self.max),
-            });
+            push_item(32, if en { "Max" } else { "最大值" }, format_stat_num(self.max));
         }
         out
     }
 
-    pub(super) fn text(&self, mask: u8) -> String {
-        self.items(mask)
+    #[cfg(test)]
+    pub(crate) fn items(&self, mask: u8) -> Vec<StatusStatItem> {
+        self.items_with_sep(mask, StatNumberSep::None)
+    }
+
+    pub(crate) fn summary_with_sep(&self, mask: u8, sep: StatNumberSep) -> String {
+        self.items_with_sep(mask, sep)
             .into_iter()
             .map(|item| item.display_text())
             .collect::<Vec<_>>()
             .join("    ")
+    }
+
+    pub(super) fn text(&self, mask: u8) -> String {
+        self.summary_with_sep(mask, StatNumberSep::None)
+    }
+
+    /// 返回统计菜单内任意一项的实时展示值（无数值时按 WPS 习惯展示 `0`）。
+    pub(crate) fn popup_value(&self, bit: u8, sep: StatNumberSep) -> String {
+        let raw = match bit {
+            1 => {
+                if self.nums > 0 {
+                    format_stat_num(self.sum / self.nums as f64)
+                } else {
+                    "0".into()
+                }
+            }
+            2 => self.count.to_string(),
+            4 => self.nums.to_string(),
+            8 => {
+                if self.nums > 0 {
+                    format_stat_num(self.sum)
+                } else {
+                    "0".into()
+                }
+            }
+            16 => {
+                if self.nums > 0 {
+                    format_stat_num(self.min)
+                } else {
+                    "0".into()
+                }
+            }
+            32 => {
+                if self.nums > 0 {
+                    format_stat_num(self.max)
+                } else {
+                    "0".into()
+                }
+            }
+            _ => "0".into(),
+        };
+        format_stat_display_value(&raw, sep)
     }
 }
 
@@ -658,25 +790,60 @@ pub(crate) fn is_calculating_stat_label(stat: &str) -> bool {
     stat == "计算中…" || stat == "Calculating…"
 }
 
-/// 读取当前帧与 `selection_stats_label` 对齐的状态栏统计项列表；
-/// 空白或异步计算中返回空切片（此时状态栏不提供单项点击复制）。
-pub(crate) fn cached_status_stat_items(
+/// 当前帧状态栏统计快照：供状态栏逐项渲染、浮动统计菜单与右键菜单复用。
+pub(crate) struct StatusStatsSnapshot {
+    pub(crate) acc: Option<StatsAcc>,
+    pub(crate) calculating: bool,
+    pub(crate) items: Vec<StatusStatItem>,
+    pub(crate) copy_summary: String,
+}
+
+/// 读取当前帧与 `selection_stats_label` 对齐的状态栏统计快照。
+pub(crate) fn cached_status_stats(
     caches: &crate::app_state::RenderCacheState,
     stat: &str,
     mask: u8,
-) -> Vec<StatusStatItem> {
-    if mask == 0
-        || stat.is_empty()
-        || caches.stats_job.is_some()
-        || is_calculating_stat_label(stat)
-    {
-        return Vec::new();
+    sep: StatNumberSep,
+    area: u64,
+) -> StatusStatsSnapshot {
+    let calculating = caches.stats_job.is_some() || is_calculating_stat_label(stat);
+    if calculating {
+        return StatusStatsSnapshot {
+            acc: None,
+            calculating: true,
+            items: Vec::new(),
+            copy_summary: String::new(),
+        };
     }
-    caches
-        .stat_cache
-        .as_ref()
-        .map(|(_, acc, _)| acc.items(mask))
-        .unwrap_or_default()
+    if area == 0 {
+        return StatusStatsSnapshot {
+            acc: Some(StatsAcc::default()),
+            calculating: false,
+            items: Vec::new(),
+            copy_summary: String::new(),
+        };
+    }
+    let acc = caches.stat_cache.as_ref().map(|(_, acc, _)| *acc);
+    if mask == 0 {
+        return StatusStatsSnapshot {
+            acc,
+            calculating: false,
+            items: Vec::new(),
+            copy_summary: String::new(),
+        };
+    }
+    let items = acc
+        .map(|a| a.items_with_sep(mask, sep))
+        .unwrap_or_default();
+    let copy_summary = acc
+        .map(|a| a.summary_with_sep(mask, sep))
+        .unwrap_or_default();
+    StatusStatsSnapshot {
+        acc,
+        calculating: false,
+        items,
+        copy_summary,
+    }
 }
 
 /// 将状态栏统计纯文本写入系统剪贴板，并退场旧的内部单元格/图片剪贴板。
@@ -710,6 +877,29 @@ fn stat_copy_toast_id() -> egui::Id {
     egui::Id::new("status_stat_copy_toast")
 }
 
+fn stat_menu_popup_id() -> egui::Id {
+    egui::Id::new("status_stats_menu_popup")
+}
+
+fn stat_menu_pass_id() -> egui::Id {
+    stat_menu_popup_id().with("dismiss_pass")
+}
+
+fn stat_menu_trigger_rect_id() -> egui::Id {
+    stat_menu_popup_id().with("trigger_rect")
+}
+
+pub(crate) fn status_stats_popup_open(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.is_popup_open(stat_menu_popup_id()))
+}
+
+pub(crate) fn close_status_stats_popup(ctx: &egui::Context) {
+    if status_stats_popup_open(ctx) {
+        ctx.memory_mut(|m| m.close_popup());
+    }
+    crate::ui_kit::clear_popup_dismiss_pass(ctx, stat_menu_pass_id());
+}
+
 fn stat_copy_toast_alpha(elapsed: f64) -> Option<f32> {
     if elapsed < 0.0 || elapsed >= STAT_COPY_TOAST_TOTAL_SECS {
         return None;
@@ -721,53 +911,64 @@ fn stat_copy_toast_alpha(elapsed: f64) -> Option<f32> {
     }
 }
 
-/// 在状态栏右侧（`right_to_left` 布局内）绘制可逐项左键单击复制的统计项。
+/// 绘制状态栏统计项配置按钮矢量图标（对齐 WPS 状态栏 `[≡` 统计图标）。
+fn draw_status_stats_icon(painter: &egui::Painter, rect: egui::Rect, col: egui::Color32) {
+    let s = egui::Stroke::new(1.25_f32, col);
+    let l = rect.left() + 1.5;
+    let r = rect.right() - 1.5;
+    let t = rect.top() + 1.5;
+    let b = rect.bottom() - 1.5;
+    let mid_y = (t + b) * 0.5;
+    let spine_cap = l + 3.2;
+    // 左侧卡片边框 `[`
+    painter.line_segment([egui::pos2(spine_cap, t), egui::pos2(l, t)], s);
+    painter.line_segment([egui::pos2(l, t), egui::pos2(l, b)], s);
+    painter.line_segment([egui::pos2(l, b), egui::pos2(spine_cap, b)], s);
+    // 右侧三条统计列表线 `≡`
+    let line_l = l + 4.8;
+    painter.line_segment([egui::pos2(line_l, t + 1.2), egui::pos2(r, t + 1.2)], s);
+    painter.line_segment([egui::pos2(line_l, mid_y), egui::pos2(r - 1.6, mid_y)], s);
+    painter.line_segment([egui::pos2(line_l, b - 1.2), egui::pos2(r, b - 1.2)], s);
+}
+
+const POPUP_STAT_ROWS: [(u8, &str, &str, egui::Key, char); 6] = [
+    (1, "平均值(A)", "Average (A)", egui::Key::A, 'a'),
+    (2, "计数(C)", "Count (C)", egui::Key::C, 'c'),
+    (4, "数值计数(O)", "Numerical Count (O)", egui::Key::O, 'o'),
+    (16, "最小值(I)", "Min (I)", egui::Key::I, 'i'),
+    (32, "最大值(M)", "Max (M)", egui::Key::M, 'm'),
+    (8, "求和(S)", "Sum (S)", egui::Key::S, 's'),
+];
+
+/// 在状态栏右侧（`right_to_left` 布局内）绘制统计项配置图标按钮与可逐项左键单击复制的统计项。
 /// 返回本次点击（或右键“复制统计结果”）触发的待复制纯文本。
 pub(crate) fn draw_status_bar_stats(
     ui: &mut egui::Ui,
     status_pal: crate::theme::ThemePalette,
     stat_mask: &mut u8,
+    stat_sep: &mut StatNumberSep,
     stat: &str,
-    items: &[StatusStatItem],
+    snapshot: &StatusStatsSnapshot,
 ) -> Option<String> {
-    if stat.is_empty() {
-        return None;
-    }
-    let mut copied_text: Option<String> = None;
-    if items.is_empty() {
-        ui.add_space(8.0);
-        let (sep_r, _) = ui.allocate_exact_size(egui::Vec2::new(1.0, 12.0), egui::Sense::hover());
-        ui.painter().rect_filled(sep_r, 0.0, status_pal.card_border);
-        ui.add_space(8.0);
-        let resp = ui.add(
-            egui::Label::new(
-                egui::RichText::new(stat)
-                    .size(11.0)
-                    .color(status_pal.text_weak),
-            )
-            .truncate(),
-        );
-        let stat_tip = if crate::i18n::is_en() {
-            format!("{stat}\nRight-click to choose stats or copy")
-        } else {
-            format!("{stat}\n右键选择统计项或复制结果")
-        };
-        resp.clone().on_hover_text(stat_tip);
-        resp.context_menu(|ui| {
-            if let Some(summary) = stats_mask_menu(ui, stat_mask, stat) {
-                copied_text = Some(summary);
-            }
-        });
-        return copied_text;
-    }
-
     if ui.available_width() < 36.0 {
         return None;
     }
+    let mut copied_text: Option<String> = None;
+    let popup_id = stat_menu_popup_id();
+    let pass_id = stat_menu_pass_id();
+    let popup_open = ui.memory(|m| m.is_popup_open(popup_id));
+
     ui.add_space(8.0);
     let (sep_r, _) = ui.allocate_exact_size(egui::Vec2::new(1.0, 12.0), egui::Sense::hover());
     ui.painter().rect_filled(sep_r, 0.0, status_pal.card_border);
     ui.add_space(6.0);
+
+    let prev_spacing = ui.spacing().item_spacing.x;
+    ui.spacing_mut().item_spacing.x = if ui.max_rect().width() < 760.0 { 2.0 } else { 4.0 };
+
+    // 为左侧 `[≡` 统计菜单按钮预留 28px，确保窄窗下仍可点击打开菜单
+    const TRIGGER_BTN_W: f32 = 22.0;
+    const TRIGGER_RESERVE_W: f32 = TRIGGER_BTN_W + 6.0;
 
     let now = ui.ctx().input(|i| i.time);
     let toast_id = stat_copy_toast_id();
@@ -777,96 +978,173 @@ pub(crate) fn draw_status_bar_stats(
         .filter(|t| stat_copy_toast_alpha(now - t.copied_at).is_some());
     let mut new_toast: Option<StatCopyToast> = None;
 
-    let prev_spacing = ui.spacing().item_spacing.x;
-    ui.spacing_mut().item_spacing.x = if ui.max_rect().width() < 760.0 { 2.0 } else { 4.0 };
-
-    let pad_x = 6.0_f32;
-    let font_id = egui::FontId::proportional(11.0);
-    // 父容器使用 right_to_left 布局，逆序绘制以保持从左到右为「平均值 / 计数 / 数值计数 / 求和 / 最小值 / 最大值」
-    for item in items.iter().rev() {
-        let avail = ui.available_width();
-        if avail < 28.0 {
-            break;
-        }
-        let display = item.display_text();
-        let full_w = ui
-            .painter()
-            .layout_no_wrap(display.clone(), font_id.clone(), status_pal.text_weak)
-            .size()
-            .x;
-        let btn_w = (full_w + pad_x * 2.0).min(avail);
-        let (_, rect) = ui.allocate_space(egui::Vec2::new(btn_w, 18.0));
-        let id = ui.make_persistent_id(("status_stat_item", item.bit));
-        let resp = ui.interact(rect, id, egui::Sense::click());
-
-        let toast_alpha_here = active_toast
-            .as_ref()
-            .filter(|t| t.bit == item.bit)
-            .and_then(|t| stat_copy_toast_alpha(now - t.copied_at))
-            .unwrap_or(0.0);
-        if toast_alpha_here > 0.0
-            && let Some(t) = active_toast.as_mut()
-        {
-            t.anchor_x = rect.center().x;
-            t.anchor_top = rect.top();
-        }
-
-        let clicked = resp.clicked();
-        if clicked {
-            copied_text = Some(item.value.clone());
-            new_toast = Some(StatCopyToast {
-                bit: item.bit,
-                anchor_x: rect.center().x,
-                anchor_top: rect.top(),
-                copied_at: now,
+    if snapshot.calculating && !stat.is_empty() {
+        let item_avail = (ui.available_width() - TRIGGER_RESERVE_W).max(0.0);
+        if item_avail >= 28.0 {
+            let resp = ui.add(
+                egui::Label::new(
+                    egui::RichText::new(stat)
+                        .size(11.0)
+                        .color(status_pal.text_weak),
+                )
+                .truncate(),
+            );
+            let stat_tip = if crate::i18n::is_en() {
+                format!("{stat}\nRight-click to choose stats")
+            } else {
+                format!("{stat}\n右键选择统计项")
+            };
+            resp.clone().on_hover_text(stat_tip);
+            resp.context_menu(|ui| {
+                if let Some(summary) = stats_mask_menu(ui, stat_mask, stat_sep, snapshot) {
+                    copied_text = Some(summary);
+                }
             });
         }
+    } else if !snapshot.items.is_empty() {
+        let pad_x = 6.0_f32;
+        let font_id = egui::FontId::proportional(11.0);
+        // 父容器使用 right_to_left 布局，逆序绘制以保持从左到右为「平均值 / 计数 / 数值计数 / 求和 / 最小值 / 最大值」
+        for item in snapshot.items.iter().rev() {
+            let avail = (ui.available_width() - TRIGGER_RESERVE_W).max(0.0);
+            if avail < 28.0 {
+                break;
+            }
+            let display = item.display_text();
+            let full_w = ui
+                .painter()
+                .layout_no_wrap(display.clone(), font_id.clone(), status_pal.text_weak)
+                .size()
+                .x;
+            let btn_w = (full_w + pad_x * 2.0).min(avail);
+            let (_, rect) = ui.allocate_space(egui::Vec2::new(btn_w, 18.0));
+            let id = ui.make_persistent_id(("status_stat_item", item.bit));
+            let resp = ui.interact(rect, id, egui::Sense::click());
 
-        let hov = crate::ui_kit::anim_hover(ui.ctx(), resp.id.with("hov"), resp.hovered());
-        let hi = hov.max(if clicked { 1.0 } else { toast_alpha_here });
-        let bg = if resp.is_pointer_button_down_on() {
-            status_pal.pressed
-        } else {
-            crate::ui_kit::lerp_color(egui::Color32::TRANSPARENT, status_pal.hover_on_page, hi)
-        };
-        if bg != egui::Color32::TRANSPARENT {
-            ui.painter().rect_filled(rect, 3.0, bg);
+            let toast_alpha_here = active_toast
+                .as_ref()
+                .filter(|t| t.bit == item.bit)
+                .and_then(|t| stat_copy_toast_alpha(now - t.copied_at))
+                .unwrap_or(0.0);
+            if toast_alpha_here > 0.0
+                && let Some(t) = active_toast.as_mut()
+            {
+                t.anchor_x = rect.center().x;
+                t.anchor_top = rect.top();
+            }
+
+            let clicked = resp.clicked();
+            if clicked {
+                copied_text = Some(item.copy_value.clone());
+                new_toast = Some(StatCopyToast {
+                    bit: item.bit,
+                    anchor_x: rect.center().x,
+                    anchor_top: rect.top(),
+                    copied_at: now,
+                });
+            }
+
+            let hov = crate::ui_kit::anim_hover(ui.ctx(), resp.id.with("hov"), resp.hovered());
+            let hi = hov.max(if clicked { 1.0 } else { toast_alpha_here });
+            let bg = if resp.is_pointer_button_down_on() {
+                status_pal.pressed
+            } else {
+                crate::ui_kit::lerp_color(egui::Color32::TRANSPARENT, status_pal.hover_on_page, hi)
+            };
+            if bg != egui::Color32::TRANSPARENT {
+                ui.painter().rect_filled(rect, 3.0, bg);
+            }
+            let text_col = crate::ui_kit::lerp_color(status_pal.text_weak, status_pal.text, hi);
+            let inner_w = (btn_w - pad_x * 2.0).max(0.0);
+            let mut job = egui::text::LayoutJob::simple_singleline(
+                display.clone(),
+                font_id.clone(),
+                text_col,
+            );
+            job.wrap = egui::text::TextWrapping::truncate_at_width(inner_w);
+            let galley = ui.painter().layout_job(job);
+            let text_pos = egui::pos2(
+                rect.left() + pad_x,
+                rect.center().y - galley.size().y * 0.5,
+            );
+            ui.painter().galley(text_pos, galley, text_col);
+
+            crate::ui_kit::a11y_name(&resp, &display, true, None);
+            crate::ui_kit::focus_ring(ui, &resp, rect, 3.0);
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+
+            let showing_toast_here = clicked || toast_alpha_here > 0.0;
+            if !showing_toast_here && !popup_open {
+                let tip = if crate::i18n::is_en() {
+                    format!(
+                        "{display}\nClick to copy {}\nRight-click to choose stats",
+                        item.copy_value
+                    )
+                } else {
+                    format!(
+                        "{display}\n单击左键复制 {}\n右键选择统计项",
+                        item.copy_value
+                    )
+                };
+                resp.clone().on_hover_text(tip);
+            }
+            resp.context_menu(|ui| {
+                if let Some(summary) = stats_mask_menu(ui, stat_mask, stat_sep, snapshot) {
+                    copied_text = Some(summary);
+                }
+            });
         }
-        let text_col = crate::ui_kit::lerp_color(status_pal.text_weak, status_pal.text, hi);
-        let inner_w = (btn_w - pad_x * 2.0).max(0.0);
-        let mut job = egui::text::LayoutJob::simple_singleline(
-            display.clone(),
-            font_id.clone(),
-            text_col,
-        );
-        job.wrap = egui::text::TextWrapping::truncate_at_width(inner_w);
-        let galley = ui.painter().layout_job(job);
-        let text_pos = egui::pos2(
-            rect.left() + pad_x,
-            rect.center().y - galley.size().y * 0.5,
-        );
-        ui.painter().galley(text_pos, galley, text_col);
+    }
 
-        crate::ui_kit::a11y_name(&resp, &display, true, None);
-        crate::ui_kit::focus_ring(ui, &resp, rect, 3.0);
-        if resp.hovered() {
+    // 紧靠统计项最左侧的 `[≡` 统计配置按钮（对齐 WPS 状态栏），点击弹出实时统计与分隔格式面板
+    if ui.available_width() >= TRIGGER_BTN_W {
+        let (_, trig_rect) = ui.allocate_space(egui::Vec2::new(TRIGGER_BTN_W, 18.0));
+        let trig_id = ui.make_persistent_id("status_stats_menu_btn");
+        let trig_resp = ui.interact(trig_rect, trig_id, egui::Sense::click());
+        let trig_hov = crate::ui_kit::anim_hover(
+            ui.ctx(),
+            trig_resp.id.with("hov"),
+            !popup_open && trig_resp.hovered(),
+        );
+        let trig_bg = if trig_resp.is_pointer_button_down_on() {
+            status_pal.pressed
+        } else if popup_open {
+            status_pal.hover_on_page
+        } else {
+            crate::ui_kit::lerp_color(egui::Color32::TRANSPARENT, status_pal.hover_on_page, trig_hov)
+        };
+        if trig_bg != egui::Color32::TRANSPARENT {
+            ui.painter().rect_filled(trig_rect, 3.0, trig_bg);
+        }
+        let icon_col = if popup_open {
+            status_pal.text
+        } else {
+            crate::ui_kit::lerp_color(status_pal.text_weak, status_pal.text, trig_hov)
+        };
+        let icon_rect = egui::Rect::from_center_size(trig_rect.center(), egui::Vec2::splat(13.0));
+        draw_status_stats_icon(ui.painter(), icon_rect, icon_col);
+        let btn_label = crate::i18n::pick("自定义状态栏统计", "Customize Status Bar Statistics");
+        crate::ui_kit::a11y_name(&trig_resp, btn_label, true, Some(popup_open));
+        crate::ui_kit::focus_ring(ui, &trig_resp, trig_rect, 3.0);
+        if trig_resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-
-        let showing_toast_here = clicked || toast_alpha_here > 0.0;
-        if !showing_toast_here {
-            let tip = if crate::i18n::is_en() {
-                format!("{display}\nClick to copy {}\nRight-click to choose stats", item.value)
-            } else {
-                format!("{display}\n单击左键复制 {}\n右键选择统计项", item.value)
-            };
-            resp.clone().on_hover_text(tip);
-        }
-        resp.context_menu(|ui| {
-            if let Some(summary) = stats_mask_menu(ui, stat_mask, stat) {
-                copied_text = Some(summary);
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(stat_menu_trigger_rect_id(), trig_rect));
+        if trig_resp.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(popup_id));
+            if !popup_open {
+                crate::ui_kit::clear_popup_dismiss_pass(ui.ctx(), pass_id);
             }
-        });
+        }
+        if !popup_open {
+            trig_resp.on_hover_text(crate::i18n::pick(
+                "自定义状态栏统计与分隔格式",
+                "Customize status bar statistics & number grouping",
+            ));
+        }
     }
 
     ui.spacing_mut().item_spacing.x = prev_spacing;
@@ -876,6 +1154,257 @@ pub(crate) fn draw_status_bar_stats(
     }
 
     copied_text
+}
+
+/// 在状态栏统计按钮正上方绘制 WPS 风格浮动统计配置卡片：
+/// 6 项统计（带勾选标记与当前实时值）+ 分隔线 +「带中文单位分隔(H)」/「使用千位分隔符(T)」。
+/// 返回 `true` 表示当前弹窗保持打开或本帧刚消费了键盘按键（调用方应阻止按键穿透到网格）。
+pub(crate) fn draw_status_stats_popup(
+    ctx: &egui::Context,
+    pal: crate::theme::ThemePalette,
+    stat_mask: &mut u8,
+    stat_sep: &mut StatNumberSep,
+    snapshot: &StatusStatsSnapshot,
+) -> bool {
+    let popup_id = stat_menu_popup_id();
+    let pass_id = stat_menu_pass_id();
+    if !ctx.memory(|m| m.is_popup_open(popup_id)) {
+        crate::ui_kit::clear_popup_dismiss_pass(ctx, pass_id);
+        return false;
+    }
+
+    let screen = ctx.screen_rect();
+    let trigger_rect = ctx
+        .data(|d| d.get_temp::<egui::Rect>(stat_menu_trigger_rect_id()))
+        .unwrap_or_else(|| {
+            egui::Rect::from_min_size(
+                egui::pos2((screen.right() - 280.0).max(screen.left() + 8.0), screen.bottom() - 22.0),
+                egui::vec2(22.0, 18.0),
+            )
+        });
+
+    // 键盘助记符（A/C/O/I/M/S/H/T），在未聚焦文本框时响应并消费事件
+    let mut consumed_key = false;
+    if !ctx.wants_keyboard_input() {
+        let mut strip_chars: Vec<char> = Vec::new();
+        ctx.input_mut(|i| {
+            for &(bit, _, _, key, ch) in &POPUP_STAT_ROWS {
+                if i.consume_key(egui::Modifiers::NONE, key) {
+                    *stat_mask ^= bit;
+                    strip_chars.push(ch);
+                    consumed_key = true;
+                }
+            }
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::H) {
+                *stat_sep = stat_sep.toggle(StatNumberSep::ChineseUnit);
+                strip_chars.push('h');
+                consumed_key = true;
+            }
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::T) {
+                *stat_sep = stat_sep.toggle(StatNumberSep::Thousands);
+                strip_chars.push('t');
+                consumed_key = true;
+            }
+            if !strip_chars.is_empty() {
+                i.events.retain(|ev| {
+                    !matches!(ev, egui::Event::Text(t) if t.chars().all(|c| strip_chars.contains(&c.to_ascii_lowercase())))
+                });
+            }
+        });
+    }
+
+    let en = crate::i18n::is_en();
+    let acc = snapshot.acc.unwrap_or_default();
+    let font = egui::FontId::proportional(12.5);
+    let zh_sep_label = if en {
+        "Chinese Unit Grouping (H)"
+    } else {
+        "带中文单位分隔(H)"
+    };
+    let thou_sep_label = if en {
+        "Use Thousands Separator (T)"
+    } else {
+        "使用千位分隔符(T)"
+    };
+
+    let row_values: Vec<String> = POPUP_STAT_ROWS
+        .iter()
+        .map(|&(bit, _, _, _, _)| {
+            if snapshot.calculating {
+                "…".to_string()
+            } else {
+                acc.popup_value(bit, *stat_sep)
+            }
+        })
+        .collect();
+
+    // 预先测算卡片精确尺寸，使首帧弹出即精准贴合按钮正上方且不抖动
+    let measure_painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        popup_id.with("measure"),
+    ));
+    let mut max_content_w = 0.0_f32;
+    for (idx, &(_, zh, en_lbl, _, _)) in POPUP_STAT_ROWS.iter().enumerate() {
+        let lbl = if en { en_lbl } else { zh };
+        let lw = measure_painter
+            .layout_no_wrap(lbl.to_owned(), font.clone(), pal.text)
+            .size()
+            .x;
+        let vw = measure_painter
+            .layout_no_wrap(row_values[idx].clone(), font.clone(), pal.text)
+            .size()
+            .x;
+        max_content_w = max_content_w.max(lw + 28.0 + vw);
+    }
+    for lbl in [zh_sep_label, thou_sep_label] {
+        let lw = measure_painter
+            .layout_no_wrap(lbl.to_owned(), font.clone(), pal.text)
+            .size()
+            .x;
+        max_content_w = max_content_w.max(lw + 8.0);
+    }
+    let check_col_w = 28.0_f32;
+    let right_pad = 14.0_f32;
+    let inner_w = (check_col_w + max_content_w + right_pad)
+        .max(210.0)
+        .min((screen.width() - 24.0).max(180.0));
+    let pop_w = inner_w + 12.0; // popup_frame 两侧各 6px 内边距
+
+    let row_h = 28.0_f32;
+    let row_gap = 2.0_f32;
+    let sep_block_h = 11.0_f32;
+    let est_h = 12.0 + 8.0 * row_h + 7.0 * row_gap + sep_block_h;
+    let last_h = ctx
+        .data(|d| d.get_temp::<f32>(popup_id.with("h")))
+        .unwrap_or(est_h);
+    let pos_x = trigger_rect.left().clamp(
+        screen.left() + 6.0,
+        (screen.right() - pop_w - 6.0).max(screen.left() + 6.0),
+    );
+    let pos_y = (trigger_rect.top() - last_h - 4.0).max(screen.top() + 6.0);
+
+    let draw_popup_row = |ui: &mut egui::Ui,
+                          id_salt: &str,
+                          checked: bool,
+                          label: &str,
+                          value: Option<&str>|
+     -> egui::Response {
+        let (_, rect) = ui.allocate_space(egui::Vec2::new(inner_w, row_h));
+        let resp = ui.interact(rect, ui.make_persistent_id(id_salt), egui::Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let hov = crate::ui_kit::anim_hover(ui.ctx(), resp.id.with("hov"), resp.hovered());
+        let bg = if resp.is_pointer_button_down_on() {
+            pal.pressed
+        } else {
+            crate::ui_kit::lerp_color(egui::Color32::TRANSPARENT, pal.hover, hov)
+        };
+        if bg != egui::Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, 5.0, bg);
+        }
+        if checked {
+            crate::ui_kit::paint_check(
+                ui.painter(),
+                egui::pos2(rect.left() + 14.0, rect.center().y),
+                10.5,
+                if pal.theme == crate::theme::AppTheme::HighContrast {
+                    pal.text
+                } else {
+                    pal.text_weak
+                },
+            );
+        }
+        ui.painter().text(
+            egui::pos2(rect.left() + check_col_w, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            font.clone(),
+            pal.text,
+        );
+        if let Some(val) = value {
+            ui.painter().text(
+                egui::pos2(rect.right() - right_pad, rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                val,
+                font.clone(),
+                pal.text,
+            );
+        }
+        crate::ui_kit::a11y_name(&resp, label, true, Some(checked));
+        crate::ui_kit::focus_ring(ui, &resp, rect, 5.0);
+        resp
+    };
+
+    let area = egui::Area::new(popup_id)
+        .order(egui::Order::Tooltip)
+        .movable(false)
+        .fade_in(false)
+        .fixed_pos(egui::pos2(pos_x, pos_y))
+        .default_size(egui::vec2(pop_w, est_h))
+        .show(ctx, |ui| {
+            crate::ui_kit::popup_frame(ui.style()).show(ui, |ui| {
+                ui.set_width(inner_w);
+                ui.spacing_mut().item_spacing.y = row_gap;
+                for (idx, &(bit, zh, en_lbl, _, _)) in POPUP_STAT_ROWS.iter().enumerate() {
+                    let lbl = if en { en_lbl } else { zh };
+                    let checked = *stat_mask & bit != 0;
+                    if draw_popup_row(
+                        ui,
+                        zh,
+                        checked,
+                        lbl,
+                        Some(row_values[idx].as_str()),
+                    )
+                    .clicked()
+                    {
+                        *stat_mask ^= bit;
+                    }
+                }
+                let (_, sep_rect) = ui.allocate_space(egui::Vec2::new(inner_w, sep_block_h));
+                ui.painter().hline(
+                    (sep_rect.left() + 8.0)..=(sep_rect.right() - 8.0),
+                    sep_rect.center().y,
+                    egui::Stroke::new(1.0_f32, pal.card_border),
+                );
+                if draw_popup_row(
+                    ui,
+                    "stat_sep_zh",
+                    *stat_sep == StatNumberSep::ChineseUnit,
+                    zh_sep_label,
+                    None,
+                )
+                .clicked()
+                {
+                    *stat_sep = stat_sep.toggle(StatNumberSep::ChineseUnit);
+                }
+                if draw_popup_row(
+                    ui,
+                    "stat_sep_thou",
+                    *stat_sep == StatNumberSep::Thousands,
+                    thou_sep_label,
+                    None,
+                )
+                .clicked()
+                {
+                    *stat_sep = stat_sep.toggle(StatNumberSep::Thousands);
+                }
+            });
+        });
+
+    ctx.data_mut(|d| d.insert_temp(popup_id.with("h"), area.response.rect.height()));
+
+    let esc_dismiss = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    if crate::ui_kit::should_dismiss_popup(ctx, pass_id, &[trigger_rect, area.response.rect]) {
+        if esc_dismiss {
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            consumed_key = true;
+        }
+        close_status_stats_popup(ctx);
+        return consumed_key;
+    }
+
+    true
 }
 
 /// 在全局 Tooltip 浮层绘制状态栏统计项点击后的“复制成功”气泡提示（带向下小三角，自动淡出）。
@@ -980,19 +1509,39 @@ pub(crate) fn draw_status_stat_copy_toast(
     true
 }
 
-/// UI-25 状态栏统计菜单：六项开关 + 复制当前结果。
-pub(super) fn stats_mask_menu(ui: &mut egui::Ui, mask: &mut u8, stat: &str) -> Option<String> {
+/// UI-25 状态栏右键统计菜单：六项实时统计开关 + 中文单位/千位分隔格式 + 复制当前结果。
+pub(super) fn stats_mask_menu(
+    ui: &mut egui::Ui,
+    mask: &mut u8,
+    sep: &mut StatNumberSep,
+    snapshot: &StatusStatsSnapshot,
+) -> Option<String> {
     let mut copied = None;
-    for (bit, name) in [
-        (1u8, crate::i18n::pick("平均值", "Average")),
-        (2, crate::i18n::pick("计数", "Count")),
-        (4, crate::i18n::pick("数值计数", "Numerical Count")),
-        (8, crate::i18n::pick("求和", "Sum")),
-        (16, crate::i18n::pick("最小值", "Min")),
-        (32, crate::i18n::pick("最大值", "Max")),
-    ] {
+    let en = crate::i18n::is_en();
+    let acc = snapshot.acc.unwrap_or_default();
+    ui.set_min_width(204.0);
+    for &(bit, zh, en_lbl, _, _) in &POPUP_STAT_ROWS {
+        let name = if en { en_lbl } else { zh };
+        let val = if snapshot.calculating {
+            "…".to_string()
+        } else {
+            acc.popup_value(bit, *sep)
+        };
         let mut on = *mask & bit != 0;
-        if ui.checkbox(&mut on, name).changed() {
+        let changed = ui
+            .horizontal(|ui| {
+                let c = ui.checkbox(&mut on, name).changed();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(val)
+                            .size(12.0)
+                            .color(crate::theme::palette().text_weak),
+                    );
+                });
+                c
+            })
+            .inner;
+        if changed {
             if on {
                 *mask |= bit;
             } else {
@@ -1001,14 +1550,35 @@ pub(super) fn stats_mask_menu(ui: &mut egui::Ui, mask: &mut u8, stat: &str) -> O
         }
     }
     ui.separator();
+    let mut zh_on = *sep == StatNumberSep::ChineseUnit;
+    if ui
+        .checkbox(
+            &mut zh_on,
+            crate::i18n::pick("带中文单位分隔(H)", "Chinese Unit Grouping (H)"),
+        )
+        .changed()
+    {
+        *sep = sep.toggle(StatNumberSep::ChineseUnit);
+    }
+    let mut thou_on = *sep == StatNumberSep::Thousands;
+    if ui
+        .checkbox(
+            &mut thou_on,
+            crate::i18n::pick("使用千位分隔符(T)", "Use Thousands Separator (T)"),
+        )
+        .changed()
+    {
+        *sep = sep.toggle(StatNumberSep::Thousands);
+    }
+    ui.separator();
     if ui
         .add_enabled(
-            !stat.is_empty() && !is_calculating_stat_label(stat),
+            !snapshot.copy_summary.is_empty() && !snapshot.calculating,
             egui::Button::new(crate::i18n::pick("复制统计结果", "Copy Summary")),
         )
         .clicked()
     {
-        copied = Some(stat.to_string());
+        copied = Some(snapshot.copy_summary.clone());
         ui.close_menu();
     }
     copied
@@ -1016,7 +1586,10 @@ pub(super) fn stats_mask_menu(ui: &mut egui::Ui, mask: &mut u8, stat: &str) -> O
 
 #[cfg(test)]
 mod perf_tests {
-    use super::{StatsAcc, StatusStatItem, zero_size_diff_overlaps};
+    use super::{
+        StatNumberSep, StatsAcc, StatusStatItem, format_stat_display_value,
+        stat_menu_trigger_rect_id, status_stats_popup_open, zero_size_diff_overlaps,
+    };
     use crate::SheetApp;
     use eframe::egui;
     use sheetcore::layout::Span;
@@ -1106,20 +1679,26 @@ mod perf_tests {
         acc.add(None); // non-empty text cell
         acc.add(Some(30.5));
 
+        let mk_item = |bit: u8, label: &'static str, v: &str| StatusStatItem {
+            bit,
+            label,
+            display_value: v.into(),
+            copy_value: v.into(),
+        };
         let default_items = acc.items(0b00_1011);
         assert_eq!(
             default_items,
             vec![
-                StatusStatItem { bit: 1, label: "平均值", value: "20.1667".into() },
-                StatusStatItem { bit: 2, label: "计数", value: "4".into() },
-                StatusStatItem { bit: 8, label: "求和", value: "60.5".into() },
+                mk_item(1, "平均值", "20.1667"),
+                mk_item(2, "计数", "4"),
+                mk_item(8, "求和", "60.5"),
             ]
         );
         let all_items = acc.items(0b11_1111);
         assert_eq!(all_items.len(), 6);
-        assert_eq!(all_items[2], StatusStatItem { bit: 4, label: "数值计数", value: "3".into() });
-        assert_eq!(all_items[4], StatusStatItem { bit: 16, label: "最小值", value: "10".into() });
-        assert_eq!(all_items[5], StatusStatItem { bit: 32, label: "最大值", value: "30.5".into() });
+        assert_eq!(all_items[2], mk_item(4, "数值计数", "3"));
+        assert_eq!(all_items[4], mk_item(16, "最小值", "10"));
+        assert_eq!(all_items[5], mk_item(32, "最大值", "30.5"));
         assert_eq!(
             acc.text(0b11_1111),
             "平均值: 20.1667    计数: 4    数值计数: 3    求和: 60.5    最小值: 10    最大值: 30.5"
@@ -1127,22 +1706,19 @@ mod perf_tests {
 
         let mut neg_zero = StatsAcc::default();
         neg_zero.add(Some(-0.0));
-        assert_eq!(neg_zero.items(8)[0].value, "0");
+        assert_eq!(neg_zero.items(8)[0].copy_value, "0");
 
         let mut text_only = StatsAcc::default();
         text_only.add(None);
-        assert_eq!(
-            text_only.items(0b11_1111),
-            vec![StatusStatItem { bit: 2, label: "计数", value: "1".into() }]
-        );
+        assert_eq!(text_only.items(0b11_1111), vec![mk_item(2, "计数", "1")]);
 
         let _ = crate::i18n::sync_current_lang(crate::i18n::AppLang::EnUs);
         assert_eq!(
             acc.items(0b00_1011),
             vec![
-                StatusStatItem { bit: 1, label: "Average", value: "20.1667".into() },
-                StatusStatItem { bit: 2, label: "Count", value: "4".into() },
-                StatusStatItem { bit: 8, label: "Sum", value: "60.5".into() },
+                mk_item(1, "Average", "20.1667"),
+                mk_item(2, "Count", "4"),
+                mk_item(8, "Sum", "60.5"),
             ]
         );
         let _ = crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
@@ -1322,5 +1898,191 @@ mod perf_tests {
                 "计算中占位文本不可被单击复制"
             );
         }
+    }
+
+    #[test]
+    fn stat_number_sep_formats_chinese_units_and_thousands_cleanly() {
+        let _env = crate::test_env::TestEnv::new("stat-number-sep-format");
+        let _ = crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+
+        // 带中文单位分隔：每 4 位插入万/亿，小于 10000 不插单位，保留小数与负号
+        assert_eq!(format_stat_display_value("0", StatNumberSep::ChineseUnit), "0");
+        assert_eq!(format_stat_display_value("9999", StatNumberSep::ChineseUnit), "9999");
+        assert_eq!(format_stat_display_value("10000", StatNumberSep::ChineseUnit), "1万0000");
+        assert_eq!(format_stat_display_value("30429.64", StatNumberSep::ChineseUnit), "3万0429.64");
+        assert_eq!(format_stat_display_value("-30429.64", StatNumberSep::ChineseUnit), "-3万0429.64");
+        assert_eq!(
+            format_stat_display_value("123456789", StatNumberSep::ChineseUnit),
+            "1亿2345万6789"
+        );
+        assert_eq!(
+            format_stat_display_value("100000000", StatNumberSep::ChineseUnit),
+            "1亿0000万0000"
+        );
+        assert_eq!(
+            format_stat_display_value("1234567890123.5", StatNumberSep::ChineseUnit),
+            "1万2345亿6789万0123.5"
+        );
+
+        // 使用千位分隔符：每 3 位插入逗号
+        assert_eq!(format_stat_display_value("999", StatNumberSep::Thousands), "999");
+        assert_eq!(format_stat_display_value("1000", StatNumberSep::Thousands), "1,000");
+        assert_eq!(format_stat_display_value("18937.3664", StatNumberSep::Thousands), "18,937.3664");
+        assert_eq!(format_stat_display_value("-123456789.5", StatNumberSep::Thousands), "-123,456,789.5");
+        assert_eq!(format_stat_display_value("NaN", StatNumberSep::Thousands), "NaN");
+
+        // 互斥切换与取消勾选
+        assert_eq!(StatNumberSep::None.toggle(StatNumberSep::ChineseUnit), StatNumberSep::ChineseUnit);
+        assert_eq!(StatNumberSep::ChineseUnit.toggle(StatNumberSep::Thousands), StatNumberSep::Thousands);
+        assert_eq!(StatNumberSep::Thousands.toggle(StatNumberSep::Thousands), StatNumberSep::None);
+
+        // 展示值带分隔，但 copy_value 始终保持可计算纯数值
+        let mut acc = StatsAcc::default();
+        acc.add(Some(15000.32));
+        acc.add(Some(15429.32));
+        let zh_items = acc.items_with_sep(8, StatNumberSep::ChineseUnit);
+        assert_eq!(zh_items[0].display_value, "3万0429.64");
+        assert_eq!(zh_items[0].copy_value, "30429.64");
+        let thou_items = acc.items_with_sep(8, StatNumberSep::Thousands);
+        assert_eq!(thou_items[0].display_value, "30,429.64");
+        assert_eq!(thou_items[0].copy_value, "30429.64");
+
+        // 纯文本选区在统计菜单里显示 计数=5、其余数值统计为 0（对齐 WPS 截图）
+        let mut text_acc = StatsAcc::default();
+        for _ in 0..5 {
+            text_acc.add(None);
+        }
+        assert_eq!(text_acc.popup_value(1, StatNumberSep::ChineseUnit), "0");
+        assert_eq!(text_acc.popup_value(2, StatNumberSep::ChineseUnit), "5");
+        assert_eq!(text_acc.popup_value(4, StatNumberSep::ChineseUnit), "0");
+        assert_eq!(text_acc.popup_value(16, StatNumberSep::ChineseUnit), "0");
+        assert_eq!(text_acc.popup_value(32, StatNumberSep::ChineseUnit), "0");
+        assert_eq!(text_acc.popup_value(8, StatNumberSep::ChineseUnit), "0");
+    }
+
+    #[test]
+    fn status_bar_wps_popup_toggles_stats_and_number_separators_with_live_values() {
+        let _env = crate::test_env::TestEnv::new("status-bar-wps-popup");
+        let _ = crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        crate::clipboard::clear_test_clipboard();
+
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.app.prefs.stat_mask = 0b00_1011;
+        app.app.prefs.stat_num_sep = 0;
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.set(0, 0, Cell { value: Value::Number(15000.32), formula: None });
+            sh.set(1, 0, Cell { value: Value::Number(15429.32), formula: None });
+        }
+        app.sel = (0, 0);
+        app.sel_end = (1, 0);
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let out0 = run_status_bar_frame(&mut app, &ctx, screen, 1.0, Vec::new());
+        let avg_rect = find_text_rect(&out0.shapes, "平均值: 15214.82").expect("应渲染初始平均值");
+        let trig_rect = ctx
+            .data(|d| d.get_temp::<egui::Rect>(stat_menu_trigger_rect_id()))
+            .expect("状态栏应渲染统计菜单图标按钮");
+        assert!(
+            trig_rect.right() <= avg_rect.left() + 1.0,
+            "统计配置图标按钮应位于平均值左侧: trig={trig_rect:?} avg={avg_rect:?}"
+        );
+        assert!(!status_stats_popup_open(&ctx));
+
+        // 1) 点击图标按钮弹出 WPS 风格实时统计面板（首个 Area sizing pass 后下一帧立即绘制）
+        let _ = run_status_bar_frame(&mut app, &ctx, screen, 1.2, click_events(trig_rect.center()));
+        assert!(status_stats_popup_open(&ctx), "点击状态栏统计图标按钮应打开浮动菜单");
+        assert!(app.chrome.dialog_modal, "菜单打开时应屏蔽网格键盘穿透");
+        let out_open = run_status_bar_frame(&mut app, &ctx, screen, 1.25, Vec::new());
+        assert!(status_stats_popup_open(&ctx), "浮动菜单在次帧应保持打开");
+        for lbl in [
+            "平均值(A)",
+            "计数(C)",
+            "数值计数(O)",
+            "最小值(I)",
+            "最大值(M)",
+            "求和(S)",
+            "带中文单位分隔(H)",
+            "使用千位分隔符(T)",
+        ] {
+            assert!(
+                find_text_rect(&out_open.shapes, lbl).is_some(),
+                "浮动菜单应显示「{lbl}」"
+            );
+        }
+        // 验证实时数值列已显示（含未勾选的最小值/最大值/数值计数）
+        assert!(find_text_rect(&out_open.shapes, "15000.32").is_some());
+        assert!(find_text_rect(&out_open.shapes, "15429.32").is_some());
+        assert!(find_text_rect(&out_open.shapes, "30429.64").is_some());
+
+        // 2) 点击「带中文单位分隔(H)」：切换为中文单位分隔且保持面板打开
+        let zh_rect = find_text_rect(&out_open.shapes, "带中文单位分隔(H)").unwrap();
+        let _ = run_status_bar_frame(&mut app, &ctx, screen, 1.4, click_events(zh_rect.center()));
+        assert_eq!(app.app.prefs.stat_num_sep, StatNumberSep::ChineseUnit as u8);
+        assert!(status_stats_popup_open(&ctx), "点击分隔选项后菜单应保持开启便于连续调整");
+        let out_zh = run_status_bar_frame(&mut app, &ctx, screen, 1.5, Vec::new());
+        assert!(find_text_rect(&out_zh.shapes, "平均值: 1万5214.82").is_some());
+        assert!(find_text_rect(&out_zh.shapes, "求和: 3万0429.64").is_some());
+
+        // 3) 点击「使用千位分隔符(T)」：互斥切换到千位分隔符
+        let thou_rect = find_text_rect(&out_zh.shapes, "使用千位分隔符(T)").unwrap();
+        let _ = run_status_bar_frame(&mut app, &ctx, screen, 1.7, click_events(thou_rect.center()));
+        assert_eq!(app.app.prefs.stat_num_sep, StatNumberSep::Thousands as u8);
+        let out_thou = run_status_bar_frame(&mut app, &ctx, screen, 1.8, Vec::new());
+        assert!(find_text_rect(&out_thou.shapes, "平均值: 15,214.82").is_some());
+        assert!(find_text_rect(&out_thou.shapes, "求和: 30,429.64").is_some());
+
+        // 4) 按助记符 H 切回中文单位分隔，点击「最大值(M)」开启最大值显示
+        let out_h = run_status_bar_frame(
+            &mut app,
+            &ctx,
+            screen,
+            2.0,
+            vec![
+                egui::Event::Key {
+                    key: egui::Key::H,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Text("h".into()),
+            ],
+        );
+        assert_eq!(app.app.prefs.stat_num_sep, StatNumberSep::ChineseUnit as u8);
+        let max_row = find_text_rect(&out_h.shapes, "最大值(M)").unwrap();
+        let _ = run_status_bar_frame(&mut app, &ctx, screen, 2.1, click_events(max_row.center()));
+        assert_ne!(app.app.prefs.stat_mask & 32, 0);
+
+        // 5) 按 Escape 关闭弹窗
+        let _ = run_status_bar_frame(
+            &mut app,
+            &ctx,
+            screen,
+            2.2,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(!status_stats_popup_open(&ctx), "按 Esc 应关闭状态栏统计菜单");
+
+        // 6) 在中文单位分隔显示状态下，左键单击「求和: 3万0429.64」仍复制纯净数值 "30429.64"
+        let out_bar = run_status_bar_frame(&mut app, &ctx, screen, 2.3, Vec::new());
+        assert!(find_text_rect(&out_bar.shapes, "最大值: 1万5429.32").is_some());
+        let sum_zh = find_text_rect(&out_bar.shapes, "求和: 3万0429.64")
+            .expect("状态栏应以中文单位分隔显示求和");
+        let out_copy = run_status_bar_frame(&mut app, &ctx, screen, 2.4, click_events(sum_zh.center()));
+        assert_eq!(copied_commands(&out_copy), vec!["30429.64".to_string()]);
+        assert!(find_text_rect(&out_copy.shapes, "复制成功").is_some());
+        app.sel = (0, 1);
+        app.sel_end = (0, 1);
+        app.clip_paste(false, None);
+        assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(30429.64));
     }
 }

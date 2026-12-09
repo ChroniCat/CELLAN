@@ -37,6 +37,8 @@ pub struct UiPrefs {
     pub proof_group: bool,
     /// 状态栏统计项位掩码：1 平均、2 计数、4 数值计数、8 求和、16 最小、32 最大
     pub stat_mask: u8,
+    /// 状态栏统计数值分隔方式：0 普通 / 1 带中文单位分隔（万、亿）/ 2 使用千位分隔符（,）
+    pub stat_num_sep: u8,
     /// 本机在协作/修订里显示的名字；空表示用系统默认名
     pub user_name: String,
     /// WPS 聚光灯（阅读模式）开关
@@ -83,6 +85,7 @@ impl Default for UiPrefs {
             zh_variant: 0,
             proof_group: true,
             stat_mask: 0b00_1011,
+            stat_num_sep: 0,
             user_name: String::new(),
             spotlight: false,
             autosave: false,
@@ -388,6 +391,11 @@ impl UiPrefs {
                         me.stat_mask = n & 0b11_1111;
                     }
                 }
+                "stat_num_sep" => {
+                    if let Ok(n) = v.parse::<u8>() {
+                        me.stat_num_sep = if n <= 2 { n } else { 0 };
+                    }
+                }
                 "user_name" => me.user_name = v.to_string(),
                 "spotlight" => me.spotlight = v == "1",
                 "autosave" => me.autosave = v == "1",
@@ -485,6 +493,7 @@ impl UiPrefs {
         text.push_str(if self.generate_getpivotdata { "generate_getpivotdata=1\n" } else { "generate_getpivotdata=0\n" });
         text.push_str(if self.name_onboarded { "name_onboarded=1\n" } else { "name_onboarded=0\n" });
         text.push_str(&format!("lang={}\n", self.lang.min(2)));
+        text.push_str(&format!("stat_num_sep={}\n", if self.stat_num_sep <= 2 { self.stat_num_sep } else { 0 }));
         let _ = std::fs::write(p, text);
     }
 
@@ -516,6 +525,7 @@ mod tests {
             zh_variant: 2,
             proof_group: false,
             stat_mask: 0b10_1000,
+            stat_num_sep: 1,
             user_name: "张三".into(),
             spotlight: true,
             autosave: true,
@@ -531,6 +541,7 @@ mod tests {
         assert_eq!(got.zh_variant, 2);
         assert!(!got.proof_group);
         assert_eq!(got.stat_mask, 0b10_1000);
+        assert_eq!(got.stat_num_sep, 1);
         assert_eq!(got.user_name, "张三");
         assert!(got.spotlight);
         assert!(got.autosave);
