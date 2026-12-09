@@ -116,25 +116,30 @@ impl Drop for RibbonGuard<'_> {
     }
 }
 
-/// 上下文功能区页签的统一可见性判定（功能区标签栏、命令主体与命令搜索面板共用）。
+/// 上下文功能区页签的统一可见性判定（功能区标签栏、命令主体与命令搜索面板共用，与单一 `CanvasFocus` 真源完全对齐）。
 ///
-/// 当画布上已选中图表时，必须隐藏「透视表设计」（避免其中透视表样式色块被误点并改色原透视表）
-/// 及单元格表/迷你图设计页签；若当前选中的不是联动透视图，也一并隐藏「透视表分析」。
+/// 当画布上已选中浮层对象（图表 / 形状 / 图片）时，必须隐藏单元格级上下文页签（表工具、迷你图、透视表设计）；
+/// 仅当选中的是联动透视图且处于透视表上下文时保留「透视表分析」。
 pub(crate) fn context_tab_visible(app: &SheetApp, set_id: &str) -> bool {
     let chart_sel = app.chart_at_sel();
     let chart_selected = chart_sel.is_some();
     let pivot_chart_selected = chart_sel.is_some_and(|ch| !ch.pivot_source.is_empty());
-    let shape_selected = app.interaction.tb_sel.is_some();
+    let shape_selected = app.shape_at_sel().is_some();
+    let pic_selected = app.picture_at_sel().is_some();
+    let object_selected = chart_selected || shape_selected || pic_selected;
     let pivot = app.active_pivot().is_some();
     let ext_pivot = !pivot && app.external_pivot_at(app.sel).is_some();
     match set_id {
-        "TabSetTableTools" => !chart_selected && !shape_selected && app.table_at_sel().is_some(),
+        "TabSetTableTools" => !object_selected && app.table_at_sel().is_some(),
         "TabSetChartTools" => chart_selected,
-        "TabSetSparklineTools" => !chart_selected && !shape_selected && app.spark_at_sel().is_some(),
+        "TabSetSparklineTools" => !object_selected && app.spark_at_sel().is_some(),
         "TabSetPivotAnalyze" => {
-            (pivot || ext_pivot) && !shape_selected && (!chart_selected || pivot_chart_selected)
+            (pivot || ext_pivot)
+                && !shape_selected
+                && !pic_selected
+                && (!chart_selected || pivot_chart_selected)
         }
-        "TabSetPivotDesign" => !chart_selected && !shape_selected && pivot,
+        "TabSetPivotDesign" => !object_selected && pivot,
         "TabSetDrawingTools" => shape_selected,
         _ => false,
     }
@@ -353,7 +358,7 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
             }
             app.chrome.ribbon_tab = if app.chart_at_sel().is_some() {
                 101
-            } else if app.interaction.tb_sel.is_some() {
+            } else if app.shape_at_sel().is_some() {
                 105
             } else {
                 1
@@ -2573,11 +2578,7 @@ fn popup(app: &mut SheetApp, ui: &mut egui::Ui) {
                                     }
                                 }
                                 "DrawChangeShapeMenu" => {
-                                    let cur_kind = app
-                                        .interaction
-                                        .tb_sel
-                                        .and_then(|i| app.wb.sheet(app.sheet_idx).textboxes.get(i))
-                                        .map(|tb| tb.kind);
+                                    let cur_kind = app.shape_at_sel().map(|tb| tb.kind);
                                     if let Some(crate::shape_ui::ShapeGalleryOutcome::PickShape(k)) =
                                         crate::shape_ui::draw_shapes_gallery(
                                             ui,
@@ -2592,10 +2593,7 @@ fn popup(app: &mut SheetApp, ui: &mut egui::Ui) {
                                     }
                                 }
                                 "DrawShapeStylesMenu" => {
-                                    let cur_tb = app
-                                        .interaction
-                                        .tb_sel
-                                        .and_then(|i| app.wb.sheet(app.sheet_idx).textboxes.get(i));
+                                    let cur_tb = app.shape_at_sel();
                                     ui.add_space(2.0);
                                     if let Some(pidx) =
                                         crate::shape_ui::draw_shape_style_presets_grid(ui, cur_tb)
@@ -2605,11 +2603,7 @@ fn popup(app: &mut SheetApp, ui: &mut egui::Ui) {
                                     }
                                 }
                                 "DrawShapeFillMenu" => {
-                                    let cur_fill = app
-                                        .interaction
-                                        .tb_sel
-                                        .and_then(|i| app.wb.sheet(app.sheet_idx).textboxes.get(i))
-                                        .and_then(|tb| tb.fill);
+                                    let cur_fill = app.shape_at_sel().and_then(|tb| tb.fill);
                                     if let Some(choice) = crate::shape_ui::draw_color_palette(
                                         ui,
                                         cur_fill,
@@ -2624,11 +2618,7 @@ fn popup(app: &mut SheetApp, ui: &mut egui::Ui) {
                                     }
                                 }
                                 "DrawShapeOutlineMenu" => {
-                                    let cur_line = app
-                                        .interaction
-                                        .tb_sel
-                                        .and_then(|i| app.wb.sheet(app.sheet_idx).textboxes.get(i))
-                                        .and_then(|tb| tb.line);
+                                    let cur_line = app.shape_at_sel().and_then(|tb| tb.line);
                                     if let Some(choice) = crate::shape_ui::draw_color_palette(
                                         ui,
                                         cur_line,
@@ -2658,11 +2648,7 @@ fn popup(app: &mut SheetApp, ui: &mut egui::Ui) {
                                     );
                                 }
                                 "DrawTextColorMenu" => {
-                                    let cur_col = app
-                                        .interaction
-                                        .tb_sel
-                                        .and_then(|i| app.wb.sheet(app.sheet_idx).textboxes.get(i))
-                                        .map(|tb| tb.color);
+                                    let cur_col = app.shape_at_sel().map(|tb| tb.color);
                                     if let Some(Some(c)) =
                                         crate::shape_ui::draw_color_palette(ui, cur_col, false, "")
                                     {

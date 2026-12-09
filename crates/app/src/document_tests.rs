@@ -5420,9 +5420,12 @@ fn tab_switch_resets_object_selection_and_repeat_actions() {
     app.workspace.has_open_workbook = true;
     put(&mut app.wb, 10.0);
     app.doc_gen = 5;
-    app.interaction.chart_sel = Some(0);
-    app.interaction.pic_sel = Some(0);
-    app.interaction.tb_sel = Some(0);
+    app.set_canvas_focus(app_state::CanvasFocus::Chart(0));
+    assert_eq!(app.interaction.selected_chart(), Some(0));
+    app.set_canvas_focus(app_state::CanvasFocus::Picture(0));
+    assert_eq!(app.interaction.selected_picture(), Some(0));
+    app.set_canvas_focus(app_state::CanvasFocus::shape_single(0));
+    assert_eq!(app.interaction.selected_shape(), Some(0));
     app.clipboard.border_brush = Some(BorderBrush::Outline);
     app.interaction.scroll_target = Some(Vec2::new(100.0, 200.0));
     app.editor.last_fill = Some(LastFillState {
@@ -5445,9 +5448,10 @@ fn tab_switch_resets_object_selection_and_repeat_actions() {
     put(&mut app.wb, 20.0);
     // 即使新标签手工同步到相同 doc_gen，也不能误重放标签 A 的 F4 动作
     app.doc_gen = 5;
-    assert_eq!(app.interaction.chart_sel, None);
-    assert_eq!(app.interaction.pic_sel, None);
-    assert_eq!(app.interaction.tb_sel, None);
+    assert_eq!(app.canvas_focus(), &app_state::CanvasFocus::Grid);
+    assert_eq!(app.interaction.selected_chart(), None);
+    assert_eq!(app.interaction.selected_picture(), None);
+    assert_eq!(app.interaction.selected_shape(), None);
     assert!(app.clipboard.border_brush.is_none());
     assert!(app.interaction.scroll_target.is_none());
     assert!(app.editor.last_fill.is_none());
@@ -6753,7 +6757,7 @@ fn multitab_p2_parked_coord_epoch_and_snapshot_shield_active_pivot_sidebar_cache
     win.wb = sheetcore::xlsx::load(&doc_b).unwrap();
     assert_eq!(win.workspace.active_tab, 1);
 
-    win.pivot_ui.sidebar_open = true;
+    win.open_non_ai_sidebar(app_state::RightSidebarSlot::PivotFields);
     win.pivot_ui.active_pivot_id = Some(42);
     win.pivot_ui.field_search = "销售额".into();
     win.caches.cf_stats_gen = 7;
@@ -6801,7 +6805,10 @@ fn multitab_p2_parked_coord_epoch_and_snapshot_shield_active_pivot_sidebar_cache
     assert_eq!(parked(&win, 0).core.sheet_idx, 1);
 
     // 校验活动 Tab 1 的透视表侧边栏、渲染缓存、DV/导航弹层与列宽拖拽毫发无损
-    assert!(win.pivot_ui.sidebar_open, "后台轮询不得关闭活动标签透视表侧边栏");
+    assert!(
+        win.is_non_ai_sidebar_open(app_state::RightSidebarSlot::PivotFields),
+        "后台轮询不得关闭活动标签透视表侧边栏"
+    );
     assert_eq!(
         win.pivot_ui.active_pivot_id,
         Some(42),

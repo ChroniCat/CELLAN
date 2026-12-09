@@ -346,9 +346,7 @@ impl SheetApp {
             self.sel = first_target;
             self.sel_end = first_target;
             self.doc.view.extra_sel.clear();
-            self.interaction.pic_sel = None;
-            self.interaction.chart_sel = None;
-            self.interaction.tb_sel = None;
+            self.clear_canvas_focus();
             self.status = if count == 1 && failed == 0 {
                 format!(
                     "已将图片嵌入单元格 {}",
@@ -386,9 +384,7 @@ impl SheetApp {
             self.sel = first_target;
             self.sel_end = first_target;
             self.doc.view.extra_sel.clear();
-            self.interaction.pic_sel = None;
-            self.interaction.chart_sel = None;
-            self.interaction.tb_sel = None;
+            self.clear_canvas_focus();
             let total_failed = paths.len().saturating_sub(inserted);
             self.status = if inserted == 1 && total_failed == 0 {
                 format!(

@@ -199,7 +199,10 @@ impl SheetApp {
             "TextSpill" => st.checked = self.app.text_spill,
             "ShowFormulas" => st.checked = self.doc.view.show_formulas,
             "ShowAllComments" => st.checked = self.app.show_all_comments,
-            "CommentsPanel" => st.checked = self.comments_panel.open,
+            "CommentsPanel" => {
+                st.checked =
+                    self.is_non_ai_sidebar_open(crate::app_state::RightSidebarSlot::Comments);
+            }
             "ExportCommentsSheet" => {
                 let has_any = self
                     .wb
@@ -353,11 +356,13 @@ impl SheetApp {
                 st.text = Some(format!("{:.0}%", self.doc.view.zoom * 100.0))
             }
             "ToggleFileTree" => {
-                st.label = Some(if self.app.tree_open {
-                    "隐藏文件列表".into()
-                } else {
-                    "显示文件列表".into()
-                })
+                st.label = Some(
+                    if self.is_non_ai_sidebar_open(crate::app_state::RightSidebarSlot::Files) {
+                        "隐藏文件列表".into()
+                    } else {
+                        "显示文件列表".into()
+                    },
+                )
             }
             "InsertWorkbookLinks" | "DataWorkbookLinks" => {
                 let n = self.wb.links.len();
@@ -393,7 +398,9 @@ impl SheetApp {
                 }
             }
             "ChartStudioToggle" => {
-                st.checked = self.chart_studio.sidebar_open && self.chart_at_sel().is_some();
+                st.checked = self
+                    .is_non_ai_sidebar_open(crate::app_state::RightSidebarSlot::ChartStudio)
+                    && self.chart_at_sel().is_some();
             }
             "ChartToggleLabels" => {
                 let ch = self.chart_at_sel();
@@ -446,63 +453,45 @@ impl SheetApp {
             | "DrawAlignVMenu" | "DrawBringFront" | "DrawBringForward" | "DrawSendBackward"
             | "DrawSendBack" | "DrawAlignMenu" | "DrawRotateMenu" | "DrawDuplicate"
             | "DrawResetAdj" | "DrawDelete" => {
-                st.enabled = self.interaction.tb_sel.is_some();
+                st.enabled = self.shape_at_sel().is_some();
             }
             "DrawLockMode" => {
                 st.checked = self.interaction.tb_lock_draw_mode;
             }
             "DrawFormatPanel" => {
-                st.enabled = self.interaction.tb_sel.is_some();
-                st.checked = self.dialogs.collab_chart_app.shape_studio_open
-                    && self.interaction.tb_sel.is_some();
+                st.enabled = self.shape_at_sel().is_some();
+                st.checked = self
+                    .is_non_ai_sidebar_open(crate::app_state::RightSidebarSlot::ShapeStudio)
+                    && self.shape_at_sel().is_some();
             }
             "DrawShapeShadow" => {
-                let tb = self
-                    .interaction
-                    .tb_sel
-                    .and_then(|i| self.wb.sheet(self.sheet_idx).textboxes.get(i));
+                let tb = self.shape_at_sel();
                 st.enabled = tb.is_some();
                 st.checked = tb.is_some_and(|t| t.shadow);
             }
             "DrawTextBold" => {
-                let tb = self
-                    .interaction
-                    .tb_sel
-                    .and_then(|i| self.wb.sheet(self.sheet_idx).textboxes.get(i));
+                let tb = self.shape_at_sel();
                 st.enabled = tb.is_some();
                 st.checked = tb.is_some_and(|t| t.bold);
             }
             "DrawTextItalic" => {
-                let tb = self
-                    .interaction
-                    .tb_sel
-                    .and_then(|i| self.wb.sheet(self.sheet_idx).textboxes.get(i));
+                let tb = self.shape_at_sel();
                 st.enabled = tb.is_some();
                 st.checked = tb.is_some_and(|t| t.italic);
             }
             "DrawTextUnderline" => {
-                let tb = self
-                    .interaction
-                    .tb_sel
-                    .and_then(|i| self.wb.sheet(self.sheet_idx).textboxes.get(i));
+                let tb = self.shape_at_sel();
                 st.enabled = tb.is_some();
                 st.checked = tb.is_some_and(|t| t.underline);
             }
             "DrawTextWrap" => {
-                let tb = self
-                    .interaction
-                    .tb_sel
-                    .and_then(|i| self.wb.sheet(self.sheet_idx).textboxes.get(i));
+                let tb = self.shape_at_sel();
                 st.enabled = tb.is_some();
                 st.checked = tb.is_some_and(|t| t.wrap);
             }
             "DrawShapeMeta" => {
                 let cnt = self.tb_selected_indices().len();
-                if let Some(tb) = self
-                    .interaction
-                    .tb_sel
-                    .and_then(|i| self.wb.sheet(self.sheet_idx).textboxes.get(i))
-                {
+                if let Some(tb) = self.shape_at_sel() {
                     st.text = Some(if cnt > 1 {
                         format!("已选 {cnt} 个形状")
                     } else {
@@ -513,11 +502,7 @@ impl SheetApp {
                 }
             }
             "DrawShapeSize" => {
-                if let Some(tb) = self
-                    .interaction
-                    .tb_sel
-                    .and_then(|i| self.wb.sheet(self.sheet_idx).textboxes.get(i))
-                {
+                if let Some(tb) = self.shape_at_sel() {
                     let sh = self.wb.sheet(self.sheet_idx);
                     let (_, _, w, h) = tb.rect_px(&sh.cols, &sh.rows);
                     st.text = Some(format!("{:.0}×{:.0}px · {:.0}°", w, h, tb.rot_deg));
@@ -555,11 +540,8 @@ impl SheetApp {
                 }
             }
             "PivotFieldList" => {
-                st.checked = if self.active_pivot().is_some() {
-                    self.pivot_ui.sidebar_open
-                } else {
-                    self.pivot_ui.desktop_sidebar_open()
-                };
+                st.checked =
+                    self.is_non_ai_sidebar_open(crate::app_state::RightSidebarSlot::PivotFields);
             }
             "PivotToggleGenerateGetPivotData" => {
                 st.checked = self.app.prefs.generate_getpivotdata;
@@ -1333,7 +1315,7 @@ impl SheetApp {
                 let x = cols.pos(c) + 4.0;
                 let y = rows.pos(r) + 2.0;
                 self.tb_create(x, y, 180.0, 64.0);
-                if let Some(i) = self.interaction.tb_sel {
+                if let Some(i) = self.interaction.selected_shape() {
                     self.tb_begin_inline_edit(i);
                 }
             }
@@ -1496,11 +1478,11 @@ impl SheetApp {
             "DrawTextBox" => {
                 self.tb_start_draw_mode(sheetcore::textbox::ShapeKind::TextBox);
             }
-            "EditTextBox" => match self.interaction.tb_sel {
+            "EditTextBox" => match self.interaction.selected_shape() {
                 Some(i) => self.tb_open_edit(i),
                 None => self.status = "先选中一个文本框".into(),
             },
-            "DeleteTextBox" => match self.interaction.tb_sel {
+            "DeleteTextBox" => match self.interaction.selected_shape() {
                 Some(_) => self.tb_delete_selected(),
                 None => self.status = "先选中一个文本框".into(),
             },
@@ -1770,7 +1752,14 @@ impl SheetApp {
             "ShowFormulaBar" => self.app.show_formula_bar = !self.app.show_formula_bar,
             "TextSpill" => self.app.text_spill = !self.app.text_spill,
             "Zoom100" => self.set_zoom(1.0),
-            "ToggleFileTree" => self.app.tree_open = !self.app.tree_open,
+            "ToggleFileTree" => {
+                use crate::app_state::{CloseReason, RightSidebarSlot};
+                if self.is_non_ai_sidebar_open(RightSidebarSlot::Files) {
+                    self.close_non_ai_sidebar(RightSidebarSlot::Files, CloseReason::UserDismiss);
+                } else {
+                    self.open_non_ai_sidebar(RightSidebarSlot::Files);
+                }
+            }
             "ZoomIn" => self.set_zoom(self.doc.view.zoom + 0.1),
             "ZoomOut" => self.set_zoom(self.doc.view.zoom - 0.1),
             "FreezeTopRow" => {
@@ -2028,8 +2017,12 @@ impl SheetApp {
             // ---------------------------------------------------- 图表工具
             "ChartEdit" => self.open_chart_studio_for_selected(),
             "ChartStudioToggle" => {
-                if self.chart_studio.sidebar_open {
-                    self.chart_studio.sidebar_open = false;
+                use crate::app_state::{CloseReason, RightSidebarSlot};
+                if self.is_non_ai_sidebar_open(RightSidebarSlot::ChartStudio) {
+                    self.close_non_ai_sidebar(
+                        RightSidebarSlot::ChartStudio,
+                        CloseReason::UserDismiss,
+                    );
                 } else {
                     self.open_chart_studio_for_selected();
                 }
@@ -2039,12 +2032,12 @@ impl SheetApp {
             "ChartToggleLabels" => self.toggle_selected_chart_labels(),
             "ChartToggleTrendline" => self.toggle_selected_chart_trendline(),
             "ChartExportSvg" => {
-                if let Some(ci) = self.interaction.chart_sel {
+                if let Some(ci) = self.interaction.selected_chart() {
                     self.export_chart_svg_dialog(ci);
                 }
             }
             "ChartDuplicate" => {
-                if let Some(ci) = self.interaction.chart_sel {
+                if let Some(ci) = self.interaction.selected_chart() {
                     self.duplicate_chart_at(ci);
                 }
             }

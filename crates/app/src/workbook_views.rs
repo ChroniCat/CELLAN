@@ -984,7 +984,7 @@ mod window_and_object_review {
             (rect.left_bottom(), [true, false, false, true]),
             (rect.left_center(), [true, false, false, false]),
         ] {
-            app.interaction.pic_sel = Some(0);
+            app.set_canvas_focus(crate::app_state::CanvasFocus::Picture(0));
             frame(&mut app, vec![egui::Event::PointerMoved(handle)]);
             frame(&mut app, pointer(handle, true));
             let end = handle + Vec2::new(13., 11.);

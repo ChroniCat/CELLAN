@@ -820,11 +820,13 @@ fn pivot_chart_compact_layout_unlink_on_delete_cross_sheet_auto_refresh_and_ext_
             (20, 0, 22, 2),
         ),
     );
+    app.clear_canvas_focus();
     app.sel = (20, 0);
     app.sel_end = (20, 0);
-    assert!(app.pivot_ui.desktop_sidebar_open());
+    app.sync_pivot_sidebar_selection();
+    assert!(app.is_external_pivot_sidebar_open());
     assert!(app.run_pivot_command("PivotFieldList"));
-    assert!(!app.pivot_ui.desktop_sidebar_open());
+    assert!(!app.is_external_pivot_sidebar_open());
     assert!(app.run_pivot_command("PivotDelete"));
     assert!(app.wb.external_pivots.is_empty());
     assert_eq!(app.wb.sheet(1).value(20, 0), Value::Empty);

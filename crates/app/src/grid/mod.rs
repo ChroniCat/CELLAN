@@ -3158,7 +3158,7 @@ impl SheetApp {
             return true;
         }
         let sh = self.wb.sheet(self.sheet_idx);
-        if let Some(ti) = self.interaction.tb_sel
+        if let Some(ti) = self.interaction.selected_shape()
             && let Some((_, tr)) = tb_rects.iter().find(|(k, _)| *k == ti)
             && let Some(tb) = sh.textboxes.get(ti)
             && crate::shape_geometry::hit_test_handles(*tr, tb, p).is_some()
@@ -3175,13 +3175,13 @@ impl SheetApp {
         if view.top_object(sh, p).is_some() {
             return true;
         }
-        if let Some(ci) = self.interaction.chart_sel
+        if let Some(ci) = self.interaction.selected_chart()
             && let Some(ch) = sh.charts.get(ci)
             && chart_handle_at(view.chart_rect(ch), p).is_some()
         {
             return true;
         }
-        if let Some(pi) = self.interaction.pic_sel
+        if let Some(pi) = self.interaction.selected_picture()
             && let Some(pic) = sh.pictures.get(pi)
             && chart_handle_at(view.picture_rect(pic), p).is_some()
         {

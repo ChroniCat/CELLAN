@@ -1288,6 +1288,8 @@ struct CenterChromeKey {
     show_formulas: bool,
     backstage: bool,
     dialog_modal: bool,
+    canvas_focus: app_state::CanvasFocusKey,
+    non_ai_sidebar: Option<app_state::RightSidebarSlot>,
     overlay_fp: u64,
 }
 
@@ -1462,6 +1464,10 @@ impl structural_ops::StructuralOpsHost for SheetApp {
 
     fn cancel_layout_drags(&mut self) {
         SheetApp::cancel_layout_drags(self);
+    }
+
+    fn clear_canvas_focus_on_sheet_switch(&mut self) {
+        SheetApp::clear_canvas_focus_on_sheet_switch(self);
     }
 
     fn clear_internal_clip(&mut self) {
@@ -2526,7 +2532,6 @@ impl SheetApp {
                 t.set_recent(recent::load());
                 t
             },
-                tree_open: false,
                 home_query: String::new(),
                 home_thumbs: std::collections::HashMap::new(),
                 recent_cache: None,
@@ -2538,7 +2543,6 @@ impl SheetApp {
                 recovery_saved_gen: std::collections::HashMap::new(),
                 recovery_inflight_gen: std::collections::HashMap::new(),
                 recovery_orphans: Vec::new(),
-                recovery_dlg_open: false,
                 recovery_pw: None,
                 recovery_open: None,
                 version_history: Default::default(),
@@ -2554,7 +2558,7 @@ impl SheetApp {
                 macro_run_rx: None,
                 csv_job: None,
                 last_collab_exit: None,
-                active_non_ai_sidebar: None,
+                active_non_ai_sidebar: app_state::NonAiSidebarSlot::default(),
             },
             editor: EditorSessionState {
                 edit_doc_uid: None,
@@ -2639,8 +2643,7 @@ impl SheetApp {
                 row_drag: None,
                 layout_drag_target: None,
                 split_drag: None,
-                tb_sel: None,
-                tb_multi_sel: Vec::new(),
+                canvas_focus: app_state::CanvasFocusSlot::default(),
                 tb_drag: None,
                 tb_insert: false,
                 tb_insert_kind: None,
@@ -2650,9 +2653,7 @@ impl SheetApp {
                 tb_align_guides: Vec::new(),
                 tb_ctx_menu: None,
                 tb_change_picker: None,
-                chart_sel: None,
                 chart_drag: None,
-                pic_sel: None,
                 pic_drag: None,
                 ctx_menu: None,
                 ctx_rects: Vec::new(),
@@ -2963,7 +2964,6 @@ impl SheetApp {
                     chart_reload_src: false,
                     chart_mgr: false,
                     tb_dlg: None,
-                    shape_studio_open: false,
                     shape_studio_tab: 0,
                     shape_studio_pending_undo: None,
                     pic_crop_dlg: None,
@@ -2995,7 +2995,7 @@ impl SheetApp {
             if !orphans.is_empty() {
                 let count = orphans.len();
                 app.app.recovery_orphans = orphans;
-                app.app.recovery_dlg_open = true;
+                app.open_non_ai_sidebar(app_state::RightSidebarSlot::Recovery);
                 app.set_notice(NoticeBanner {
                     level: NoticeLevel::Warn,
                     title: format!("检测到 {count} 份未正常保存的自动恢复草稿"),
@@ -3103,7 +3103,7 @@ impl SheetApp {
                             ext: "xlsx".into(),
                         },
                     ];
-                    app.app.recovery_dlg_open = true;
+                    app.open_non_ai_sidebar(app_state::RightSidebarSlot::Recovery);
                     app.set_notice(NoticeBanner {
                         level: NoticeLevel::Warn,
                         title: "检测到 2 份未正常保存的自动恢复草稿".into(),
@@ -3116,7 +3116,7 @@ impl SheetApp {
                 "files" => {
                     app.workspace.has_open_workbook = true;
                     app.workspace.show_start = false;
-                    app.app.tree_open = true;
+                    app.open_non_ai_sidebar(app_state::RightSidebarSlot::Files);
                 }
                 "pivot_wizard" => {
                     app.workspace.has_open_workbook = true;
@@ -3624,7 +3624,7 @@ impl SheetApp {
                     }
                 }
                 NoticeAction::OpenRecovery => {
-                    self.app.recovery_dlg_open = true;
+                    self.open_non_ai_sidebar(app_state::RightSidebarSlot::Recovery);
                 }
                 NoticeAction::RestartForUpdate => {
                     if doc_io::tabs::can_manual_restart_after_update(self) {
@@ -7388,7 +7388,7 @@ impl SheetApp {
                 || self.dialogs.format.fmt_merge_pending.is_some(),
             has_extra_sel: !self.doc.view.extra_sel.is_empty(),
             has_clip: self.clipboard.clip.is_some(),
-            has_tb_sel: self.interaction.tb_sel.is_some(),
+            has_tb_sel: self.interaction.selected_shape().is_some(),
             tabs_len: self.workspace.tabs.len(),
             wants_keyboard_input: ctx.wants_keyboard_input(),
         };
@@ -7823,7 +7823,7 @@ impl SheetApp {
                 return;
             }
             GridShortcutIntent::DeleteSelectedTextbox => {
-                if self.interaction.tb_sel.is_some() {
+                if self.interaction.selected_shape().is_some() {
                     self.tb_delete_selected();
                     return;
                 }
@@ -7878,7 +7878,7 @@ impl SheetApp {
                 self.interaction.tb_change_picker = None;
                 return;
             }
-            if self.interaction.tb_sel.is_some() {
+            if self.interaction.selected_shape().is_some() {
                 self.tb_select_single(None);
                 return;
             }
@@ -7900,10 +7900,10 @@ impl SheetApp {
         }
         match post.intent {
             PostKeyTipsIntent::Copy => {
-                if self.interaction.tb_sel.is_some() && self.tb_copy_selected(false) {
+                if self.interaction.selected_shape().is_some() && self.tb_copy_selected(false) {
                     return;
                 }
-                if let Some(pi) = self.interaction.pic_sel {
+                if let Some(pi) = self.interaction.selected_picture() {
                     if let Some(pic) = self.wb.sheet(self.sheet_idx).pictures.get(pi).cloned() {
                         self.clipboard.pic_clip_obj = Some(pic);
                         self.clipboard.tb_clip_objs.clear();
@@ -7918,7 +7918,7 @@ impl SheetApp {
                 return;
             }
             PostKeyTipsIntent::Cut => {
-                if self.interaction.tb_sel.is_some() && self.tb_copy_selected(true) {
+                if self.interaction.selected_shape().is_some() && self.tb_copy_selected(true) {
                     return;
                 }
                 self.clipboard.pic_clip_obj = None;
@@ -7946,7 +7946,7 @@ impl SheetApp {
                                 sh.pictures.push(pic);
                                 sh.pictures.len() - 1
                             };
-                            self.interaction.pic_sel = Some(new_idx);
+                            self.set_canvas_focus(app_state::CanvasFocus::Picture(new_idx));
                             self.pic_commit("粘贴图片", before);
                             self.status = "已粘贴图片（可撤销）".into();
                         }
@@ -8076,7 +8076,7 @@ impl SheetApp {
                 return;
             }
             PostKeyTipsIntent::FillCmd { down } => {
-                if down && self.interaction.tb_sel.is_some() {
+                if down && self.interaction.selected_shape().is_some() {
                     self.tb_duplicate_selected();
                     return;
                 }
@@ -8091,7 +8091,7 @@ impl SheetApp {
         }
 
         // 阶段 5：选中形状时的方向键微调与 F2/Enter 原地文字编辑（对标 WPS 键盘体验）
-        if let Some(sel_i) = self.interaction.tb_sel {
+        if let Some(sel_i) = self.interaction.selected_shape() {
             let (ctrl_mod, shift_mod) = ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
             let motion_tb = key_dispatch::classify_grid_motion(&snap);
             if motion_tb.start_edit || (motion_tb.commit && motion_tb.dr == 1 && motion_tb.dc == 0) {
@@ -8117,9 +8117,9 @@ impl SheetApp {
         // 阶段 5：网格方向键 / Enter / Tab / Delete / Backspace / F2 与直接键入
         let motion = key_dispatch::classify_grid_motion(&snap);
         if motion.del_clear || motion.bksp_edit {
-            if motion.del_clear && self.interaction.chart_sel.is_some() {
+            if motion.del_clear && self.interaction.selected_chart().is_some() {
                 self.delete_selected_chart();
-            } else if let Some(i) = self.interaction.pic_sel {
+            } else if let Some(i) = self.interaction.selected_picture() {
                 self.pic_delete(i);
             } else {
                 let had_pivot = self.cell_in_any_pivot(self.sheet_idx, self.sel.0, self.sel.1);
@@ -10797,13 +10797,13 @@ impl SheetApp {
                     close = true;
                 }
                 backstage_ui::BackstageAction::OpenVersionHistory => {
-                    if let Some(path) = self.wb.path.as_deref() {
-                        self.app.version_history.open(ctx, path);
+                    if let Some(path) = self.wb.path.clone() {
+                        self.open_version_history_sidebar(ctx, &path);
                     }
                 }
                 backstage_ui::BackstageAction::OpenRecovery => {
                     self.app.recovery_orphans = recovery::scan_orphaned_entries();
-                    self.app.recovery_dlg_open = true;
+                    self.open_non_ai_sidebar(app_state::RightSidebarSlot::Recovery);
                 }
                 backstage_ui::BackstageAction::SaveAs => self.save(true),
                 backstage_ui::BackstageAction::ExportPdf => self.export_pdf_dialog(),
@@ -10907,11 +10907,11 @@ impl SheetApp {
                 }
                 backstage_ui::OptionsAction::OpenRecovery => {
                     self.app.recovery_orphans = recovery::scan_orphaned_entries();
-                    self.app.recovery_dlg_open = true;
+                    self.open_non_ai_sidebar(app_state::RightSidebarSlot::Recovery);
                 }
                 backstage_ui::OptionsAction::OpenVersionHistory => {
-                    if let Some(path) = self.wb.path.as_deref() {
-                        self.app.version_history.open(ctx, path);
+                    if let Some(path) = self.wb.path.clone() {
+                        self.open_version_history_sidebar(ctx, &path);
                     }
                 }
                 backstage_ui::OptionsAction::OpenProfileDialog => {
@@ -10947,8 +10947,135 @@ impl SheetApp {
 
 
     fn chart_at_sel(&self) -> Option<&sheetcore::charts::Chart> {
-        let i = self.interaction.chart_sel?;
+        let i = self.interaction.selected_chart()?;
         self.wb.sheet(self.sheet_idx).charts.get(i)
+    }
+
+    fn picture_at_sel(&self) -> Option<&sheetcore::pic::Picture> {
+        let i = self.interaction.selected_picture()?;
+        self.wb.sheet(self.sheet_idx).pictures.get(i)
+    }
+
+    fn shape_at_sel(&self) -> Option<&sheetcore::textbox::TextBox> {
+        let i = self.interaction.selected_shape()?;
+        self.wb.sheet(self.sheet_idx).textboxes.get(i)
+    }
+
+    /// 读取当前唯一画布对象焦点真源。
+    pub(crate) fn canvas_focus(&self) -> &app_state::CanvasFocus {
+        self.interaction.canvas_focus()
+    }
+
+    /// 唯一画布对象焦点切换入口：自动收口旧对象的原地编辑/待提交撤销/拖拽态/冲突侧边栏，
+    /// 并同步失效的上下文功能区页签，确保不留任何残余状态。
+    pub(crate) fn set_canvas_focus(&mut self, next: app_state::CanvasFocus) {
+        use crate::app_state::{CanvasFocus, CloseReason, RightSidebarSlot};
+
+        let keep_inline = matches!(
+            (&self.interaction.tb_inline_edit, &next),
+            (Some((edit_idx, _, _)), CanvasFocus::Shape { primary, selected })
+                if primary == edit_idx && selected.len() == 1
+        );
+        if self.interaction.tb_inline_edit.is_some() && !keep_inline {
+            self.tb_commit_inline_edit();
+        }
+
+        if let Some(prev_ci) = self.interaction.selected_chart()
+            && next.chart() != Some(prev_ci)
+        {
+            self.flush_chart_pending_undo();
+            self.chart_studio.inline_title_modal = None;
+        }
+        if let Some(prev_ti) = self.interaction.selected_shape()
+            && next.shape_primary() != Some(prev_ti)
+        {
+            self.flush_shape_studio_pending_undo();
+        }
+
+        if next.chart().is_none() {
+            self.close_non_ai_sidebar(RightSidebarSlot::ChartStudio, CloseReason::Preempted);
+        }
+        if next.shape_primary().is_none() {
+            self.close_non_ai_sidebar(RightSidebarSlot::ShapeStudio, CloseReason::Preempted);
+        }
+        if !next.is_grid() {
+            // 画布对象（图表 / 形状 / 图片）接管焦点时，若透视表字段侧栏处于展开态，以 Preempted 让位，
+            // 绝不写入 sidebar_dismissed_id / dismissed_table，确保点回透视表可零滞后恢复展开。
+            self.close_non_ai_sidebar(RightSidebarSlot::PivotFields, CloseReason::Preempted);
+        }
+
+        let _ = self.interaction.replace_canvas_focus(next);
+        self.sync_contextual_ribbon_tab();
+    }
+
+    /// 清空画布浮层对象焦点，回到单元格网格。
+    pub(crate) fn clear_canvas_focus(&mut self) {
+        self.set_canvas_focus(app_state::CanvasFocus::Grid);
+    }
+
+    /// 多选形状统一焦点入口：自动排序去重并保证 `primary` 恒在集合内，空集自动回退为 `Grid`。
+    pub(crate) fn focus_shape_multi(&mut self, primary: Option<usize>, selected: Vec<usize>) {
+        let next = app_state::CanvasFocus::from_shape_selection(primary, selected);
+        self.set_canvas_focus(next);
+    }
+
+    /// 校验画布焦点索引未因撤销/删除/远端同步越界；越界时收敛回有效集合或 `Grid`。
+    pub(crate) fn sanitize_canvas_focus(&mut self) {
+        use crate::app_state::CanvasFocus;
+        let sh = self.wb.sheet(self.sheet_idx);
+        let stale = match self.interaction.canvas_focus() {
+            CanvasFocus::Grid => None,
+            CanvasFocus::Chart(ci) => (*ci >= sh.charts.len()).then_some(CanvasFocus::Grid),
+            CanvasFocus::Picture(pi) => (*pi >= sh.pictures.len()).then_some(CanvasFocus::Grid),
+            CanvasFocus::Shape { primary, selected } => {
+                let len = sh.textboxes.len();
+                let valid: Vec<usize> = selected.iter().copied().filter(|&i| i < len).collect();
+                if valid.len() != selected.len() || *primary >= len {
+                    let next_primary = (*primary < len).then_some(*primary);
+                    Some(CanvasFocus::from_shape_selection(next_primary, valid))
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(next) = stale {
+            self.set_canvas_focus(next);
+        }
+    }
+
+    /// 切工作表时清理旧表上的画布对象焦点与对象专属侧边栏（后台协作轮询停放标签时保持隔离不动）。
+    pub(crate) fn clear_canvas_focus_on_sheet_switch(&mut self) {
+        if self.workspace.polling_parked_collab {
+            return;
+        }
+        self.clear_canvas_focus();
+    }
+
+    /// 当焦点/选区变化使当前停留的上下文页签（100..=105）失效时，立即切回合法页签（消除 1 帧滞后）。
+    pub(crate) fn sync_contextual_ribbon_tab(&mut self) {
+        if self.tasks.open_rx.is_some() {
+            return;
+        }
+        let ctx_set = match self.chrome.ribbon_tab {
+            100 => Some("TabSetTableTools"),
+            101 => Some("TabSetChartTools"),
+            102 => Some("TabSetSparklineTools"),
+            103 => Some("TabSetPivotAnalyze"),
+            104 => Some("TabSetPivotDesign"),
+            105 => Some("TabSetDrawingTools"),
+            _ => None,
+        };
+        if let Some(set_id) = ctx_set
+            && !crate::ribbon::ui::context_tab_visible(self, set_id)
+        {
+            self.chrome.ribbon_tab = if self.chart_at_sel().is_some() {
+                101
+            } else if self.shape_at_sel().is_some() {
+                105
+            } else {
+                1
+            };
+        }
     }
 
     /// 给选区加一条条件格式规则（支持完整 Undo/Redo 与权限保护）
@@ -11221,7 +11348,6 @@ impl note_editor_dialog::NoteDialogHost for SheetApp {
             sheet_idx: self.sheet_idx,
             status: &mut self.status,
             my_name: &self.app.my_name,
-            comments_panel_open: &mut self.comments_panel.open,
             note_edit: &mut self.dialogs.note.note_edit,
             note_focus_requested: &mut self.dialogs.note.note_focus_requested,
             note_reply_buf: &mut self.dialogs.note.note_reply_buf,
@@ -11234,6 +11360,10 @@ impl note_editor_dialog::NoteDialogHost for SheetApp {
 
     fn write_preflight_on(&mut self, sheet: usize, keys: &[(u32, u32)], what: &str) -> bool {
         SheetApp::write_preflight_on(self, sheet, keys, what)
+    }
+
+    fn open_comments_sidebar(&mut self) {
+        self.open_non_ai_sidebar(app_state::RightSidebarSlot::Comments);
     }
 
     fn thread_change_allowed(&mut self, needed: bool) -> bool {
@@ -12138,7 +12268,7 @@ impl SheetApp {
             del_obj_ok: self.selection_has_pictures_or_textboxes() && !blocked,
             is_native_pivot,
             is_ext_pivot: !is_native_pivot && self.external_pivot_at(self.sel).is_some(),
-            pivot_sidebar_open: self.pivot_ui.desktop_sidebar_open(),
+            pivot_sidebar_open: self.is_external_pivot_sidebar_open(),
             audit_active: self.doc.audit.audit_state.tracking_active(&self.wb),
         };
         let native_rows = is_native_pivot.then(|| self.pivot_ctx_menu_rows());
@@ -12301,94 +12431,128 @@ fn elide(s: &str, max_chars: usize) -> String {
     fn can_manual_restart_after_update(&self) -> bool { doc_io::tabs::can_manual_restart_after_update(self) }
     fn restore_restart_session(&mut self) -> bool { doc_io::tabs::restore_restart_session(self) }
     fn save_restart_session(&self) -> bool { doc_io::tabs::save_restart_session(self) }
-    /// 侧边栏双开互斥策略：全应用仅允许「AI 助手」与最多 1 个其他侧边栏同时打开。
-    /// 打开任意新的非 AI 侧边栏（文件树/批注/图表设计/透视表字段/版本历史/自动恢复）时，
-    /// 自动关闭之前打开的非 AI 侧边栏；返回是否处于「AI + 另一个侧边栏」双开状态。
+    /// 当前占据单一非 AI 侧边栏槽位的面板标识。
+    pub(crate) fn active_non_ai_sidebar(&self) -> Option<app_state::RightSidebarSlot> {
+        self.app.non_ai_sidebar()
+    }
+
+    /// 判断指定非 AI 侧边栏是否处于当前单一槽位中。
+    pub(crate) fn is_non_ai_sidebar_open(&self, slot: app_state::RightSidebarSlot) -> bool {
+        self.app.is_non_ai_sidebar_open(slot)
+    }
+
+    /// 唯一打开非 AI 侧边栏入口：自动以 `CloseReason::Preempted` 顶掉原有占槽侧边栏，
+    /// 绝不将被动让位的透视表写入 `sidebar_dismissed_id` / `dismissed_table`。
+    pub(crate) fn open_non_ai_sidebar(&mut self, slot: app_state::RightSidebarSlot) {
+        use crate::app_state::{CloseReason, RightSidebarSlot};
+        if let Some(prev) = self.app.non_ai_sidebar()
+            && prev != slot
+        {
+            self.close_non_ai_sidebar(prev, CloseReason::Preempted);
+        }
+        match slot {
+            RightSidebarSlot::Comments => {
+                self.comments_panel.confirm_batch_delete = false;
+                self.comments_panel.confirm_delete_one = None;
+                self.comments_panel.ensure_phrases_loaded();
+            }
+            RightSidebarSlot::PivotFields => {
+                if let Some(pid) = self
+                    .pivot_ui
+                    .active_pivot_id
+                    .or_else(|| self.active_pivot().map(|p| p.id))
+                    && self.pivot_ui.sidebar_dismissed_id == Some(pid)
+                {
+                    self.pivot_ui.sidebar_dismissed_id = None;
+                }
+                if let Some(ext) = self.external_pivot_at(self.sel) {
+                    let key = (self.doc_uid, ext.part.clone());
+                    self.pivot_ui.clear_desktop_dismissed_if(&key);
+                }
+            }
+            RightSidebarSlot::Files
+            | RightSidebarSlot::ChartStudio
+            | RightSidebarSlot::ShapeStudio
+            | RightSidebarSlot::VersionHistory
+            | RightSidebarSlot::Recovery => {}
+        }
+        self.app.set_non_ai_sidebar_raw(Some(slot));
+    }
+
+    /// 唯一关闭非 AI 侧边栏入口，显式区分 `CloseReason::UserDismiss` 与 `CloseReason::Preempted`：
+    /// - `UserDismiss`（用户手动点 `×` 或切换关闭）：记录透视表单次抑制，离开透视表或切文档后清除；
+    /// - `Preempted`（被其他侧边栏、画布对象、离开目标区域或切文档顶掉）：绝不写入抑制标记。
+    pub(crate) fn close_non_ai_sidebar(
+        &mut self,
+        slot: app_state::RightSidebarSlot,
+        reason: app_state::CloseReason,
+    ) {
+        use crate::app_state::{CloseReason, RightSidebarSlot};
+        if self.app.non_ai_sidebar() != Some(slot) {
+            return;
+        }
+        self.app.set_non_ai_sidebar_raw(None);
+        match slot {
+            RightSidebarSlot::Files
+            | RightSidebarSlot::VersionHistory
+            | RightSidebarSlot::Recovery => {}
+            RightSidebarSlot::Comments => {
+                self.comments_panel.confirm_batch_delete = false;
+                self.comments_panel.confirm_delete_one = None;
+            }
+            RightSidebarSlot::ChartStudio => {
+                self.flush_chart_pending_undo();
+            }
+            RightSidebarSlot::ShapeStudio => {
+                self.flush_shape_studio_pending_undo();
+            }
+            RightSidebarSlot::PivotFields => {
+                self.pivot_ui.sidebar_pinned = false;
+                if reason == CloseReason::UserDismiss {
+                    if let Some(pid) = self
+                        .pivot_ui
+                        .active_pivot_id
+                        .or_else(|| self.active_pivot().map(|p| p.id))
+                    {
+                        self.pivot_ui.sidebar_dismissed_id = Some(pid);
+                    } else {
+                        let fallback = self
+                            .external_pivot_at(self.sel)
+                            .map(|ext| (self.doc_uid, ext.part.clone()));
+                        self.pivot_ui.dismiss_desktop_table(fallback);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 校验单一非 AI 侧边栏槽位的目标有效性（清理因撤销/删对象失效的侧边栏），
+    /// 并返回当前是否处于「AI 助手 + 1 个非 AI 侧边栏」双开状态。
     pub(crate) fn enforce_sidebar_slots(&mut self) -> bool {
-        use crate::app_state::NonAiSidebar;
+        use crate::app_state::{CloseReason, RightSidebarSlot};
         if self.workspace.show_start || self.app.backstage {
             return false;
         }
-        let has_ext_pivot = self.active_pivot().is_none() && self.external_pivot_at(self.sel).is_some();
-        let pivot_open = (self.pivot_ui.sidebar_open && self.active_pivot_index().is_some())
-            || (has_ext_pivot && self.pivot_ui.desktop_sidebar_open());
-        let chart_open = self.chart_studio.sidebar_open
-            && self
-                .interaction
-                .chart_sel
-                .is_some_and(|ci| ci < self.wb.sheet(self.sheet_idx).charts.len());
-        let shape_open = self.dialogs.collab_chart_app.shape_studio_open
-            && self
-                .interaction
-                .tb_sel
-                .is_some_and(|ti| ti < self.wb.sheet(self.sheet_idx).textboxes.len());
-        let mut open_non_ai = Vec::with_capacity(7);
-        if self.app.tree_open {
-            open_non_ai.push(NonAiSidebar::Files);
-        }
-        if self.comments_panel.open {
-            open_non_ai.push(NonAiSidebar::Comments);
-        }
-        if chart_open {
-            open_non_ai.push(NonAiSidebar::ChartStudio);
-        }
-        if shape_open {
-            open_non_ai.push(NonAiSidebar::ShapeStudio);
-        }
-        if pivot_open {
-            open_non_ai.push(NonAiSidebar::PivotFields);
-        }
-        if self.app.version_history.open {
-            open_non_ai.push(NonAiSidebar::VersionHistory);
-        }
-        if self.app.recovery_dlg_open {
-            open_non_ai.push(NonAiSidebar::Recovery);
-        }
-        let winner = match open_non_ai.len() {
-            0 => None,
-            1 => Some(open_non_ai[0]),
-            _ => {
-                let prev = self.app.active_non_ai_sidebar;
-                let chosen = open_non_ai
-                    .iter()
-                    .copied()
-                    .rev()
-                    .find(|s| Some(*s) != prev)
-                    .unwrap_or(open_non_ai[0]);
-                if chosen != NonAiSidebar::Files {
-                    self.app.tree_open = false;
+        self.sanitize_canvas_focus();
+        if let Some(slot) = self.app.non_ai_sidebar() {
+            let target_valid = match slot {
+                RightSidebarSlot::ChartStudio => self.chart_at_sel().is_some(),
+                RightSidebarSlot::ShapeStudio => self.shape_at_sel().is_some(),
+                RightSidebarSlot::PivotFields => {
+                    let has_native = self.active_pivot_index().is_some();
+                    let has_ext = !has_native && self.external_pivot_at(self.sel).is_some();
+                    has_native || has_ext
                 }
-                if chosen != NonAiSidebar::Comments {
-                    self.comments_panel.open = false;
-                }
-                if chosen != NonAiSidebar::ChartStudio {
-                    self.chart_studio.sidebar_open = false;
-                }
-                if chosen != NonAiSidebar::ShapeStudio {
-                    self.dialogs.collab_chart_app.shape_studio_open = false;
-                }
-                if chosen != NonAiSidebar::PivotFields {
-                    if self.pivot_ui.sidebar_open {
-                        // 被其它非 AI 侧边栏互斥收起并非用户手动点击 ×，不写入 sidebar_dismissed_id，
-                        // 以便再次点击透视表单元格或离开再进入时侧边栏能够稳定重新展开。
-                        self.pivot_ui.sidebar_open = false;
-                        self.pivot_ui.sidebar_pinned = false;
-                    }
-                    if has_ext_pivot {
-                        self.pivot_ui.close_desktop_sidebar();
-                    }
-                }
-                if chosen != NonAiSidebar::VersionHistory {
-                    self.app.version_history.open = false;
-                }
-                if chosen != NonAiSidebar::Recovery {
-                    self.app.recovery_dlg_open = false;
-                }
-                Some(chosen)
+                RightSidebarSlot::Files
+                | RightSidebarSlot::Comments
+                | RightSidebarSlot::VersionHistory
+                | RightSidebarSlot::Recovery => true,
+            };
+            if !target_valid {
+                self.close_non_ai_sidebar(slot, CloseReason::Preempted);
             }
-        };
-        self.app.active_non_ai_sidebar = winner;
-        self.ai.open && winner.is_some()
+        }
+        self.ai.open && self.app.non_ai_sidebar().is_some()
     }
 
     fn restart_for_update_now(&mut self, ctx: &egui::Context) { doc_io::tabs::restart_for_update_now(self, ctx); }
@@ -12403,7 +12567,14 @@ fn elide(s: &str, max_chars: usize) -> String {
     /// 切换文档或重置工作簿时统一清理全部单文档瞬态 UI、对象选区、重复动作、对话框与查找任务。
     /// `preserve_edit == true` 用于跨工作簿公式点选 / 函数向导区域拾取，必须保留 `editing`、`edit_*` 与 `fn_wizard`/`wiz_pick*`。
     pub(crate) fn clear_transient_state_on_doc_switch(&mut self, preserve_edit: bool) {
+        if let Some(slot) = self.app.non_ai_sidebar()
+            && slot.is_doc_bound()
+        {
+            self.close_non_ai_sidebar(slot, app_state::CloseReason::Preempted);
+        }
         self.pivot_ui.clear_transient_on_doc_switch();
+        self.chart_studio.pending_undo = None;
+        self.chart_studio.inline_title_modal = None;
         self.cancel_layout_drags();
         self.drop_merge_confirmation();
         self.interaction.on_doc_switch_reset();
@@ -13363,9 +13534,7 @@ impl SheetApp {
             || self.find.open
             || self.find.find_all_open
             || self.ai.open
-            || self.comments_panel.open
-            || self.app.tree_open
-            || self.pivot_ui.sidebar_open
+            || self.app.non_ai_sidebar().is_some()
             || self.pivot_ui.grid_filter.is_some()
             || self.pivot_ui.create_wizard.is_some()
             || self.pivot_ui.change_source.is_some()
@@ -13379,7 +13548,6 @@ impl SheetApp {
             || self.pivot_ui.slicer_settings_dialog.is_some()
             || self.pivot_ui.report_connections_dialog.is_some()
             || self.pivot_ui.slicer_picker_pivot_id.is_some()
-            || self.chart_studio.sidebar_open
             || self.chart_studio.wizard.is_some()
             || self.dialogs.collab_chart_app.chart_edit.is_some()
             || self.dialogs.collab_chart_app.chart_mgr
@@ -13401,7 +13569,6 @@ impl SheetApp {
             || self.dialogs.collab_chart_app.about_open
             || self.dialogs.collab_chart_app.help_open
             || self.dialogs.collab_chart_app.profile_open
-            || self.app.recovery_dlg_open
             || self.app.recovery_pw.is_some()
             || self.doc.load.show_load_diag
             || self.dialogs.formula.xlink_dlg
@@ -13438,7 +13605,6 @@ impl SheetApp {
             || self.dialogs.data.adv_filter_dlg.is_some()
             || self.dialogs.cell_sheet.spark_dlg.is_some()
             || self.dialogs.collab_chart_app.tb_dlg.is_some()
-            || self.dialogs.collab_chart_app.shape_studio_open
             || self.interaction.tb_inline_edit.is_some()
             || self.interaction.tb_ctx_menu.is_some()
             || self.interaction.tb_change_picker.is_some()
@@ -13501,9 +13667,6 @@ impl SheetApp {
             | ((self.find.open as u64) << 17)
             | ((self.find.find_all_open as u64) << 18)
             | ((self.ai.open as u64) << 19)
-            | ((self.comments_panel.open as u64) << 20)
-            | ((self.app.tree_open as u64) << 21)
-            | ((self.pivot_ui.sidebar_open as u64) << 22)
             | ((self.pivot_ui.grid_filter.is_some() as u64) << 23)
             | ((self.pivot_ui.create_wizard.is_some() as u64) << 24)
             | ((self.pivot_ui.change_source.is_some() as u64) << 25)
@@ -13517,7 +13680,6 @@ impl SheetApp {
             | ((self.pivot_ui.slicer_settings_dialog.is_some() as u64) << 33)
             | ((self.pivot_ui.report_connections_dialog.is_some() as u64) << 34)
             | ((self.pivot_ui.slicer_picker_pivot_id.is_some() as u64) << 35)
-            | ((self.chart_studio.sidebar_open as u64) << 36)
             | ((self.chart_studio.wizard.is_some() as u64) << 37)
             | ((self.dialogs.collab_chart_app.chart_edit.is_some() as u64) << 38)
             | ((self.dialogs.collab_chart_app.chart_mgr as u64) << 39)
@@ -13539,7 +13701,6 @@ impl SheetApp {
             | ((self.dialogs.collab_chart_app.about_open as u64) << 55)
             | ((self.dialogs.collab_chart_app.help_open as u64) << 56)
             | ((self.dialogs.collab_chart_app.profile_open as u64) << 57)
-            | ((self.app.recovery_dlg_open as u64) << 58)
             | ((self.app.recovery_pw.is_some() as u64) << 59)
             | ((self.doc.load.show_load_diag as u64) << 60)
             | ((self.dialogs.formula.xlink_dlg as u64) << 61)
@@ -13604,14 +13765,14 @@ impl SheetApp {
             | ((self.dialogs.collab_chart_app.name_onboarding.is_some() as u64) << 55)
             | ((self.app.status_history_open as u64) << 56)
             | ((self.dialogs.collab_chart_app.macro_result_dlg.is_some() as u64) << 57)
-            | ((self.dialogs.collab_chart_app.shape_studio_open as u64) << 58)
             | ((self.interaction.tb_inline_edit.is_some() as u64) << 59)
             | ((self.interaction.tb_ctx_menu.is_some() as u64) << 60)
-            | ((self.interaction.tb_change_picker.is_some() as u64) << 61)
-            | (((self.pivot_ui.desktop_sidebar_open() && self.external_pivot_at(self.sel).is_some())
-                as u64)
-                << 62);
+            | ((self.interaction.tb_change_picker.is_some() as u64) << 61);
         mix(bits2);
+        mix(self
+            .app
+            .non_ai_sidebar()
+            .map_or(0, |slot| slot.fingerprint_code()));
         mix(self.pivot_ui.active_pivot_id.unwrap_or(0));
         mix(self.find.tab as u64);
         mix(self.app.backstage_page as u64);
@@ -13642,6 +13803,8 @@ impl SheetApp {
             show_formulas: self.doc.view.show_formulas,
             backstage: self.app.backstage,
             dialog_modal: self.chrome.dialog_modal,
+            canvas_focus: self.interaction.canvas_focus_key(),
+            non_ai_sidebar: self.app.non_ai_sidebar(),
             overlay_fp: self.overlay_state_fingerprint(),
         }
     }
@@ -13688,7 +13851,6 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
             status: &self.status,
             editing: &self.editing,
             ai: &self.ai,
-            comments_panel: &self.comments_panel,
             workspace: &self.workspace,
             app: &self.app,
             editor: &self.editor,
@@ -13984,6 +14146,10 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
     fn open_any(&mut self, path: PathBuf) { SheetApp::open_any(self, path); }
     fn recovery_dialog(&mut self, ctx: &egui::Context) { SheetApp::recovery_dialog(self, ctx); }
     fn enforce_sidebar_slots(&mut self) -> bool { SheetApp::enforce_sidebar_slots(self) }
+    fn set_canvas_focus(&mut self, focus: app_state::CanvasFocus) { SheetApp::set_canvas_focus(self, focus); }
+    fn close_non_ai_sidebar(&mut self, slot: app_state::RightSidebarSlot, reason: app_state::CloseReason) { SheetApp::close_non_ai_sidebar(self, slot, reason); }
+    fn draw_version_history_sidebar(&mut self, ctx: &egui::Context) { SheetApp::draw_version_history_sidebar(self, ctx); }
+    fn poll_external_pivot_pending(&mut self, ctx: &egui::Context) { SheetApp::poll_external_pivot_pending(self, ctx); }
     fn draw_ai_panel(&mut self, ctx: &egui::Context) { SheetApp::draw_ai_panel(self, ctx); }
     fn draw_comments_panel(&mut self, ctx: &egui::Context) { SheetApp::draw_comments_panel(self, ctx); }
     fn draw_pivot_sidebar(&mut self, ctx: &egui::Context) { SheetApp::draw_pivot_sidebar(self, ctx); }
@@ -15203,14 +15369,21 @@ impl headless_probes::HeadlessProbeHost for SheetApp {
         &mut self.probes
     }
 
-    fn interaction_sel_mut(
-        &mut self,
-    ) -> (&mut Option<usize>, &mut Option<usize>, &mut Option<usize>) {
-        (
-            &mut self.interaction.tb_sel,
-            &mut self.interaction.pic_sel,
-            &mut self.interaction.chart_sel,
-        )
+    fn ensure_textbox_focus(&mut self) -> usize {
+        if let Some(i) = self.interaction.selected_shape() {
+            i
+        } else {
+            self.set_canvas_focus(app_state::CanvasFocus::shape_single(0));
+            0
+        }
+    }
+
+    fn canvas_focus(&self) -> &app_state::CanvasFocus {
+        SheetApp::canvas_focus(self)
+    }
+
+    fn set_canvas_focus(&mut self, focus: app_state::CanvasFocus) {
+        SheetApp::set_canvas_focus(self, focus);
     }
 
     fn workspace_tabs_mut(&mut self) -> (&mut Option<usize>, usize, usize) {

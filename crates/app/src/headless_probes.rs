@@ -13,7 +13,7 @@ use std::time::Instant;
 use eframe::egui;
 use sheetcore::{Cell, Value, Workbook, cell_name};
 
-use crate::app_state::ProbeState;
+use crate::app_state::{CanvasFocus, ProbeState};
 use crate::clipboard::Clip;
 use crate::debug_flags;
 use crate::doc_session::DocState;
@@ -112,10 +112,10 @@ pub(crate) trait HeadlessProbeHost {
     fn doc_mut(&mut self) -> &mut DocState;
     fn probes_mut(&mut self) -> &mut ProbeState;
 
-    /// 返回 `(tb_sel, pic_sel, chart_sel)` 可变引用。
-    fn interaction_sel_mut(
-        &mut self,
-    ) -> (&mut Option<usize>, &mut Option<usize>, &mut Option<usize>);
+    /// 若当前尚未选中形状则将焦点切到形状 0 并返回主选中索引。
+    fn ensure_textbox_focus(&mut self) -> usize;
+    fn canvas_focus(&self) -> &CanvasFocus;
+    fn set_canvas_focus(&mut self, focus: CanvasFocus);
 
     /// 返回 `(pending_tab_switch, active_tab, tab_count)`。
     fn workspace_tabs_mut(&mut self) -> (&mut Option<usize>, usize, usize);
@@ -384,7 +384,7 @@ pub(crate) fn run_post_load_probes(host: &mut impl HeadlessProbeHost) {
             .collect();
         if v.len() == 4 {
             host.tb_create(v[0], v[1], v[2], v[3]);
-            let idx = host.interaction_sel_mut().0.unwrap_or(0);
+            let idx = host.canvas_focus().shape_primary().unwrap_or(0);
             if let Ok(t) = std::env::var("SC_TB_TEXT") {
                 let mut tb = {
                     let c = host.core_mut();
@@ -408,7 +408,7 @@ pub(crate) fn run_post_load_probes(host: &mut impl HeadlessProbeHost) {
 
     if let Ok(v) = std::env::var("SC_PIC_SEL") {
         if let Ok(i) = v.parse::<usize>() {
-            *host.interaction_sel_mut().1 = Some(i);
+            host.set_canvas_focus(CanvasFocus::Picture(i));
             eprintln!("[pic] 选中 {i}");
         }
     }
@@ -444,7 +444,7 @@ pub(crate) fn run_post_load_probes(host: &mut impl HeadlessProbeHost) {
 
     if let Ok(v) = std::env::var("SC_TB_SEL") {
         if let Ok(i) = v.parse::<usize>() {
-            *host.interaction_sel_mut().0 = Some(i);
+            host.set_canvas_focus(CanvasFocus::shape_single(i));
             eprintln!("[tb] 选中 {i}");
         }
     }
@@ -456,7 +456,7 @@ pub(crate) fn run_post_load_probes(host: &mut impl HeadlessProbeHost) {
             .filter_map(|x| x.trim().parse::<f32>().ok())
             .collect();
         if v.len() == 4 {
-            if let Some(i) = *host.interaction_sel_mut().0 {
+            if let Some(i) = host.canvas_focus().shape_primary() {
                 let (cols, rows) = host.view_axes();
                 let c = host.core_mut();
                 let si = *c.sheet_idx;
@@ -726,13 +726,7 @@ pub(crate) fn run_post_load_probes(host: &mut impl HeadlessProbeHost) {
             );
         }
         Ok("textbox") => {
-            let idx = {
-                let tb_sel = host.interaction_sel_mut().0;
-                if tb_sel.is_none() {
-                    *tb_sel = Some(0);
-                }
-                tb_sel.unwrap_or(0)
-            };
+            let idx = host.ensure_textbox_focus();
             host.tb_open_edit(idx);
         }
         Ok("symbol") => host.set_symbol_dlg(true),
@@ -1864,7 +1858,7 @@ pub(crate) fn ribbon_probe(host: &mut impl HeadlessProbeHost, ctx: &egui::Contex
         };
         if let Some(i) = found {
             *host.core_mut().sheet_idx = i;
-            *host.interaction_sel_mut().2 = Some(0);
+            host.set_canvas_focus(CanvasFocus::Chart(0));
             host.set_ribbon_tab(101);
         } else {
             eprintln!("[ribbon] 整簿没有图表");
@@ -2134,6 +2128,7 @@ mod tests {
         tb_sel: Option<usize>,
         pic_sel: Option<usize>,
         chart_sel: Option<usize>,
+        canvas_focus: CanvasFocus,
         pending_tab_switch: Option<usize>,
         active_tab: usize,
         tab_count: usize,
@@ -2199,6 +2194,7 @@ mod tests {
                 tb_sel: None,
                 pic_sel: None,
                 chart_sel: None,
+                canvas_focus: CanvasFocus::Grid,
                 pending_tab_switch: None,
                 active_tab: 0,
                 tab_count: 2,
@@ -2231,8 +2227,22 @@ mod tests {
         }
         fn doc_mut(&mut self) -> &mut DocState { &mut self.doc }
         fn probes_mut(&mut self) -> &mut ProbeState { &mut self.probes }
-        fn interaction_sel_mut(&mut self) -> (&mut Option<usize>, &mut Option<usize>, &mut Option<usize>) {
-            (&mut self.tb_sel, &mut self.pic_sel, &mut self.chart_sel)
+        fn ensure_textbox_focus(&mut self) -> usize {
+            if let Some(i) = self.canvas_focus.shape_primary() {
+                i
+            } else {
+                self.set_canvas_focus(CanvasFocus::shape_single(0));
+                0
+            }
+        }
+        fn canvas_focus(&self) -> &CanvasFocus {
+            &self.canvas_focus
+        }
+        fn set_canvas_focus(&mut self, focus: CanvasFocus) {
+            self.tb_sel = focus.shape_primary();
+            self.pic_sel = focus.picture();
+            self.chart_sel = focus.chart();
+            self.canvas_focus = focus;
         }
         fn workspace_tabs_mut(&mut self) -> (&mut Option<usize>, usize, usize) {
             (&mut self.pending_tab_switch, self.active_tab, self.tab_count)

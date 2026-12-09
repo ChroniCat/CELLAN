@@ -129,7 +129,7 @@ fn perf_wave_app_suite() {
         ..Default::default()
     };
     app.wb.sheet_mut(0).charts = (0..5).map(|_| base_chart.clone()).collect();
-    app.interaction.chart_sel = Some(0);
+    app.set_canvas_focus(crate::app_state::CanvasFocus::Chart(0));
 
     let mut chart_shapes_ms = 0.0;
     let mut chart_sel_ms = 0.0;
@@ -173,7 +173,7 @@ fn perf_wave_app_suite() {
         });
     });
     app.wb.sheet_mut(0).charts.clear();
-    app.interaction.chart_sel = None;
+    app.clear_canvas_focus();
 
     emit(
         "app_chart_scroll_50frames",

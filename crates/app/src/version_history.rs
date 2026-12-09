@@ -28,7 +28,6 @@ struct SheetPreview {
 #[derive(Default)]
 pub(super) struct HistoryPanel {
     source: PathBuf,
-    pub(crate) open: bool,
     versions: Vec<timeline::Version>,
     password: Option<(timeline::Version, String)>,
     preview: Vec<SheetPreview>,
@@ -133,21 +132,21 @@ impl HistoryPanel {
         });
     }
 
-    pub fn open(&mut self, ctx: &egui::Context, original: &Path) {
-        let Some(root) = storage_root() else { return };
+    pub fn begin_load(&mut self, ctx: &egui::Context, original: &Path) -> bool {
+        let Some(root) = storage_root() else { return false };
         *self = Self {
             source: original.to_owned(),
-            open: true,
             ..Default::default()
         };
         let path = original.to_owned();
         self.background(ctx, move || {
             Ok(Response::List(timeline::list(&root, &path)?))
         });
+        true
     }
 
-    pub(crate) fn sync_source_path(&mut self, active_path: Option<&Path>) {
-        if !self.open {
+    pub(crate) fn sync_source_path(&mut self, is_open: bool, active_path: Option<&Path>) {
+        if !is_open {
             return;
         }
         let changed = match active_path {
@@ -261,10 +260,8 @@ impl HistoryPanel {
         }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context) {
-        if !self.open {
-            return;
-        }
+    /// 渲染本地版本历史侧边栏；若用户点击关闭 `×` 则返回 `true`。
+    pub fn show(&mut self, ctx: &egui::Context) -> bool {
         if self.needs_reload && !self.source.as_os_str().is_empty() {
             self.needs_reload = false;
             if let Some(root) = storage_root() {
@@ -818,11 +815,9 @@ impl HistoryPanel {
                             });
                     });
             });
-        if close_panel {
-            self.open = false;
-        }
         if refresh {
-            self.open(ctx, &self.source.clone());
+            let src = self.source.clone();
+            let _ = self.begin_load(ctx, &src);
         } else if let Some((v, pw)) = preview {
             self.preview(ctx, v, pw);
         } else if let Some(version) = export {
@@ -846,6 +841,7 @@ impl HistoryPanel {
                 });
             }
         }
+        close_panel
     }
 }
 
@@ -873,10 +869,27 @@ fn warning(uid: u64, tasks: &mut crate::DocumentTasks) -> Option<NoticeBanner> {
 }
 
 impl SheetApp {
+    pub(crate) fn open_version_history_sidebar(&mut self, ctx: &egui::Context, original: &Path) {
+        if self.app.version_history.begin_load(ctx, original) {
+            self.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::VersionHistory);
+        }
+    }
+
+    pub(crate) fn draw_version_history_sidebar(&mut self, ctx: &egui::Context) {
+        use crate::app_state::{CloseReason, RightSidebarSlot};
+        if !self.is_non_ai_sidebar_open(RightSidebarSlot::VersionHistory) {
+            return;
+        }
+        if self.app.version_history.show(ctx) {
+            self.close_non_ai_sidebar(RightSidebarSlot::VersionHistory, CloseReason::UserDismiss);
+        }
+    }
+
     pub(super) fn poll_history_warnings(&mut self) {
+        let is_open = self.is_non_ai_sidebar_open(crate::app_state::RightSidebarSlot::VersionHistory);
         self.app
             .version_history
-            .sync_source_path(self.wb.path.as_deref());
+            .sync_source_path(is_open, self.wb.path.as_deref());
         if let Some(notice) = warning(self.doc_uid, &mut self.tasks) {
             self.set_notice(notice);
         }

@@ -1716,9 +1716,9 @@ fn chart_selection_exposes_the_chart_tools_tab() {
     };
     app.wb.sheet_mut(0).charts.push(ch);
     assert!(app.chart_at_sel().is_none(), "没选中时没有图表工具");
-    app.interaction.chart_sel = Some(0);
+    app.set_canvas_focus(crate::app_state::CanvasFocus::Chart(0));
     assert!(app.chart_at_sel().is_some(), "选中后应有图表工具");
-    app.interaction.chart_sel = Some(9);
+    app.set_canvas_focus(crate::app_state::CanvasFocus::Chart(9));
     assert!(app.chart_at_sel().is_none(), "越界索引不应崩");
 }
 
@@ -3627,7 +3627,7 @@ fn deleting_a_picture_is_one_undo_step_and_restores_its_anchor() {
         ..Default::default()
     });
     let depth = app.undo.depth();
-    app.interaction.pic_sel = Some(0);
+    app.set_canvas_focus(crate::app_state::CanvasFocus::Picture(0));
     app.pic_delete(0);
     assert!(app.wb.sheet(0).pictures.is_empty(), "Delete 应删掉图片");
     assert!(app.wb.sheet(0).pictures_dirty, "删图要标脏，保存时才写回");
@@ -17876,7 +17876,7 @@ fn switching_sheet_or_document_cancels_pending_layout_drags_before_release() {
                 _ => egui::pos2(HEAD_W / 2., HEAD_H + sh.rows.size(0)),
             };
             if kind == "chart" {
-                app.interaction.chart_sel = Some(0);
+                app.set_canvas_focus(crate::app_state::CanvasFocus::Chart(0));
             }
             let end = pos + egui::vec2(70., 40.);
             for events in [

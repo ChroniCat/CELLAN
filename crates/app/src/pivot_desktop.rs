@@ -36,11 +36,10 @@ impl Operation {
 }
 
 pub(super) struct DesktopState {
-    pub(super) open: bool,
     op: Operation,
     field: String,
     orientation: i32,
-    table: Option<(u64, String)>,
+    pub(super) table: Option<(u64, String)>,
     pub(super) dismissed_table: Option<(u64, String)>,
     pending: Option<Receiver<Result<DesktopResult, String>>>,
     preview: Option<(u64, u64)>,
@@ -53,7 +52,6 @@ pub(super) struct DesktopState {
 impl Default for DesktopState {
     fn default() -> Self {
         Self {
-            open: true,
             op: Operation::default(),
             field: String::new(),
             orientation: 0,
@@ -71,10 +69,14 @@ impl Default for DesktopState {
 
 impl DesktopState {
     pub(super) fn reset_on_doc_switch(&mut self) {
-        self.open = true;
         self.table = None;
         self.dismissed_table = None;
     }
+}
+
+struct DesktopPanelOutput {
+    run: bool,
+    close_requested: bool,
 }
 
 struct DesktopResult {
@@ -98,15 +100,13 @@ impl SheetApp {
             return false;
         };
         if action == "PivotFieldList" {
+            use crate::app_state::{CloseReason, RightSidebarSlot};
             self.select_external_pivot();
-            self.pivot_ui.desktop.open = !self.pivot_ui.desktop.open;
-            self.pivot_ui.desktop.dismissed_table = if self.pivot_ui.desktop.open {
-                None
+            if self.is_non_ai_sidebar_open(RightSidebarSlot::PivotFields) {
+                self.close_non_ai_sidebar(RightSidebarSlot::PivotFields, CloseReason::UserDismiss);
             } else {
-                self.pivot_ui.desktop.table.clone()
-            };
-            if self.pivot_ui.desktop.open {
                 self.pivot_ui.desktop.op = Operation::Layout;
+                self.open_non_ai_sidebar(RightSidebarSlot::PivotFields);
             }
             return true;
         }
@@ -155,6 +155,10 @@ impl SheetApp {
             }
             self.pivot_ui.desktop.table = None;
             self.pivot_ui.desktop.dismissed_table = None;
+            self.close_non_ai_sidebar(
+                crate::app_state::RightSidebarSlot::PivotFields,
+                crate::app_state::CloseReason::Preempted,
+            );
             self.wb.dirty = true;
             self.doc_gen = self.doc_gen.wrapping_add(1);
             self.recalc_all_and_deps_adaptive();
@@ -207,20 +211,25 @@ impl SheetApp {
             _ => return false,
         };
         self.select_external_pivot();
-        self.pivot_ui.desktop.open = true;
         self.pivot_ui.desktop.dismissed_table = None;
         self.pivot_ui.desktop.op = op;
+        self.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::PivotFields);
         true
     }
 
     pub(super) fn select_external_pivot(&mut self) {
+        use crate::app_state::{CloseReason, RightSidebarSlot};
         let Some(p) = self.external_pivot_at(self.sel) else {
             // 离开外部透视表区域时清空当前表键与关闭抑制，确保再次点入时侧边栏可靠恢复展开
+            if self.pivot_ui.desktop.table.is_some() && self.active_pivot_index().is_none() {
+                self.close_non_ai_sidebar(RightSidebarSlot::PivotFields, CloseReason::Preempted);
+            }
             self.pivot_ui.desktop.table = None;
             self.pivot_ui.desktop.dismissed_table = None;
             return;
         };
         let key = (self.doc_uid, p.part.clone());
+        let grid_focused = self.interaction.canvas_focus().is_grid();
         if self.pivot_ui.desktop.table.as_ref() != Some(&key) {
             let field = p
                 .cache
@@ -228,20 +237,24 @@ impl SheetApp {
                 .first()
                 .map(|f| f.name.clone())
                 .unwrap_or_default();
+            let should_open =
+                grid_focused && self.pivot_ui.desktop.dismissed_table.as_ref() != Some(&key);
             let state = &mut self.pivot_ui.desktop;
-            if state.dismissed_table.as_ref() != Some(&key) {
+            if should_open {
                 state.dismissed_table = None;
-                state.open = true;
             }
             state.table = Some(key);
             state.op = Operation::Refresh;
             state.orientation = 1;
             state.field = field;
             state.control.clear();
+            if should_open {
+                self.open_non_ai_sidebar(RightSidebarSlot::PivotFields);
+            }
         }
     }
 
-    pub(super) fn draw_external_pivot(&mut self, ctx: &egui::Context) -> bool {
+    pub(crate) fn poll_external_pivot_pending(&mut self, ctx: &egui::Context) -> bool {
         let state = &mut self.pivot_ui.desktop;
         if self.editing.is_none()
             && let Some(rx) = &state.pending
@@ -266,17 +279,28 @@ impl SheetApp {
                 }
             }
         }
+        false
+    }
+
+    pub(super) fn draw_external_pivot(&mut self, ctx: &egui::Context) -> bool {
+        use crate::app_state::{CloseReason, RightSidebarSlot};
+        if self.poll_external_pivot_pending(ctx) {
+            return true;
+        }
         self.select_external_pivot();
-        if !self.pivot_ui.desktop.open {
+        if !self.is_non_ai_sidebar_open(RightSidebarSlot::PivotFields) {
             return false;
         }
         let Some(p) = self.external_pivot_at(self.sel).cloned() else {
             return false;
         };
-        let run = crate::ui_kit::side_panel_card("pivot_external_fields", 340.0, 260.0..=520.0)
+        let out = crate::ui_kit::side_panel_card("pivot_external_fields", 340.0, 260.0..=520.0)
             .show(ctx, |ui, _inner_w| self.pivot_ui.desktop.show(ui, &p))
             .inner;
-        if run {
+        if out.close_requested {
+            self.close_non_ai_sidebar(RightSidebarSlot::PivotFields, CloseReason::UserDismiss);
+        }
+        if out.run {
             self.start_desktop_pivot(p);
         }
         true
@@ -696,13 +720,13 @@ mod tests {
     }
 }
 impl DesktopState {
-    fn show(&mut self, ui: &mut egui::Ui, pivot: &ExternalPivot) -> bool {
+    fn show(&mut self, ui: &mut egui::Ui, pivot: &ExternalPivot) -> DesktopPanelOutput {
+        let mut close_requested = false;
         ui.horizontal(|ui| {
             ui.heading("数据透视表字段");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if crate::ui_kit::close_icon_button(ui, "关闭字段列表").clicked() {
-                    self.open = false;
-                    self.dismissed_table = self.table.clone();
+                    close_requested = true;
                 }
             });
         });
@@ -805,8 +829,13 @@ impl DesktopState {
             ui.spinner();
         }
         let enabled = self.pending.is_none() && (!self.op.needs_field() || !self.field.is_empty());
-        ui.add_enabled(enabled, egui::Button::new("允许访问数据源并应用到透视副本"))
-            .clicked()
+        let run = ui
+            .add_enabled(enabled, egui::Button::new("允许访问数据源并应用到透视副本"))
+            .clicked();
+        DesktopPanelOutput {
+            run,
+            close_requested,
+        }
     }
 
     fn show_filter(&mut self, ui: &mut egui::Ui, pivot: &ExternalPivot) {

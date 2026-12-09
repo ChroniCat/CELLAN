@@ -13,11 +13,11 @@ use sheetcore::{Cell, Value, cell_name};
 
 use crate::ai_agent::AiState;
 use crate::app_state::{
-    AppRuntimeState, AppWorkspaceState, ChromeState, ClipboardState, DialogsState,
-    EditorSessionState, FindJobsState, GridInteractionState, ProbeState, RenderCacheState,
+    AppRuntimeState, AppWorkspaceState, CanvasFocus, ChromeState, ClipboardState,
+    CloseReason, DialogsState, EditorSessionState, FindJobsState, GridInteractionState, ProbeState,
+    RenderCacheState, RightSidebarSlot,
 };
 use crate::clipboard::current_os_clipboard_seq;
-use crate::comments_panel::CommentsPanelState;
 use crate::ctx_menu_ops::{CtxKind, CtxMenuState};
 use crate::doc_session::{DocState, TabSlot};
 use crate::document_tasks::DocumentTasks;
@@ -149,6 +149,8 @@ pub(crate) fn decide_chrome_sync(
     let immediate_sync = pre_editing_some != post_editing_some
         || pre.edit_spot != post.edit_spot
         || pre.edit_mode != post.edit_mode
+        || pre.canvas_focus != post.canvas_focus
+        || pre.non_ai_sidebar != post.non_ai_sidebar
         || pre.overlay_fp != post.overlay_fp
         || pre.backstage != post.backstage
         || pre.show_start != post.show_start
@@ -282,7 +284,6 @@ pub(crate) struct FramePipelineRef<'a> {
     pub(crate) status: &'a str,
     pub(crate) editing: &'a Option<EditState>,
     pub(crate) ai: &'a AiState,
-    pub(crate) comments_panel: &'a CommentsPanelState,
     pub(crate) workspace: &'a AppWorkspaceState,
     pub(crate) app: &'a AppRuntimeState,
     pub(crate) editor: &'a EditorSessionState,
@@ -425,6 +426,10 @@ pub(crate) trait FramePipelineHost {
     fn open_any(&mut self, path: PathBuf);
     fn recovery_dialog(&mut self, ctx: &egui::Context);
     fn enforce_sidebar_slots(&mut self) -> bool;
+    fn set_canvas_focus(&mut self, focus: CanvasFocus);
+    fn close_non_ai_sidebar(&mut self, slot: RightSidebarSlot, reason: CloseReason);
+    fn draw_version_history_sidebar(&mut self, ctx: &egui::Context);
+    fn poll_external_pivot_pending(&mut self, ctx: &egui::Context);
     fn draw_ai_panel(&mut self, ctx: &egui::Context);
     fn draw_comments_panel(&mut self, ctx: &egui::Context);
     fn draw_pivot_sidebar(&mut self, ctx: &egui::Context);
@@ -1406,7 +1411,7 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
             static DRAGGED: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
             if !DRAGGED.load(std::sync::atomic::Ordering::Relaxed) {
-                if let Some(i) = host.ctx().interaction.tb_sel {
+                if let Some(i) = host.ctx().interaction.selected_shape() {
                     let v: Vec<f32> = spec
                         .split(',')
                         .filter_map(|x| x.trim().parse().ok())
@@ -1475,13 +1480,21 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
             }
         }
     }
-    {
+    let trigger_chart_auto = {
         let st = host.ctx_mut();
         if st.probes.chart_auto && !st.wb.sheet(*st.sheet_idx).charts.is_empty() {
-            st.interaction.chart_sel = Some(0);
             st.chrome.ribbon_tab = 101;
             st.probes.chart_auto = false;
+            true
+        } else {
+            false
         }
+    };
+    if trigger_chart_auto {
+        host.set_canvas_focus(CanvasFocus::Chart(0));
+    }
+    {
+        let st = host.ctx_mut();
         if let Some(net) = st.net.as_ref() {
             net.set_wake_ctx(ctx);
         }
@@ -2017,7 +2030,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                 "Toggle Comments panel (Shift+F2 to edit active cell comment)",
                             ),
                         );
-                        if host.ctx().comments_panel.open {
+                        if host.ctx().app.is_non_ai_sidebar_open(RightSidebarSlot::Comments) {
                             ui.painter().set(
                                 cmt_bg,
                                 egui::Shape::rect_filled(
@@ -4372,59 +4385,80 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
             }
         }
     }
-    // 侧边栏双开互斥仲裁：全应用仅允许「AI 助手」+ 最多 1 个其他侧边栏同时展开
+    let show_workspace_sidebars = {
+        let r = host.ctx();
+        !r.workspace.show_start && !r.app.backstage
+    };
+    if show_workspace_sidebars {
+        host.poll_external_pivot_pending(ctx);
+        host.sync_pivot_sidebar_selection();
+    }
+    // 单一非 AI 侧边栏槽位校验：全应用仅允许「AI 助手」+ 最多 1 个非 AI 侧边栏同时展开
     let dual_sidebars_open = host.enforce_sidebar_slots();
     ui_kit::set_side_panel_dual_open(ctx, dual_sidebars_open);
-    let mut to_open: Option<PathBuf> = None;
-    let mut close_tree = false;
-    let show_tree = {
-        let r = host.ctx();
-        r.app.tree_open && !r.workspace.show_start && !r.app.backstage
+    let active_slot = if show_workspace_sidebars {
+        host.ctx().app.non_ai_sidebar()
+    } else {
+        None
     };
-    if show_tree {
-        let tree_pal = theme::palette();
-        ui_kit::left_side_panel_card("files", 252.0, 200.0..=420.0)
-            .fill(tree_pal.surface_subtle())
-            .show(ctx, |ui, _inner_w| {
-                let (picked, closed) = host.ctx_mut().app.tree.ui_in_card(ui, true);
-                to_open = picked;
-                close_tree = closed;
-            });
+    match active_slot {
+        Some(RightSidebarSlot::Files) => {
+            let mut to_open: Option<PathBuf> = None;
+            let mut close_tree = false;
+            let tree_pal = theme::palette();
+            ui_kit::left_side_panel_card("files", 252.0, 200.0..=420.0)
+                .fill(tree_pal.surface_subtle())
+                .show(ctx, |ui, _inner_w| {
+                    let (picked, closed) = host.ctx_mut().app.tree.ui_in_card(ui, true);
+                    to_open = picked;
+                    close_tree = closed;
+                });
+            if close_tree {
+                host.close_non_ai_sidebar(RightSidebarSlot::Files, CloseReason::UserDismiss);
+            }
+            if let Some(p) = to_open {
+                host.open_any(p);
+            }
+        }
+        Some(RightSidebarSlot::Recovery) => host.recovery_dialog(ctx),
+        Some(RightSidebarSlot::VersionHistory) => host.draw_version_history_sidebar(ctx),
+        Some(
+            RightSidebarSlot::Comments
+            | RightSidebarSlot::ChartStudio
+            | RightSidebarSlot::ShapeStudio
+            | RightSidebarSlot::PivotFields,
+        )
+        | None => {}
     }
-    if close_tree {
-        host.ctx_mut().app.tree_open = false;
-    }
-    if let Some(p) = to_open {
-        host.open_any(p);
-    }
-    if !host.ctx().workspace.show_start && !host.ctx().app.backstage {
-        host.recovery_dialog(ctx);
-        host.ctx_mut().app.version_history.show(ctx);
-    }
-    let show_ai = {
-        let r = host.ctx();
-        !r.workspace.show_start && !r.app.backstage && r.ai.open
-    };
+    let show_ai = show_workspace_sidebars && host.ctx().ai.open;
     if show_ai {
         host.draw_ai_panel(ctx);
     } else {
         host.ctx_mut().ai.ai_panel_rect = None;
     }
-    let show_comments = {
-        let r = host.ctx();
-        !r.workspace.show_start && !r.app.backstage && r.comments_panel.open
-    };
-    if show_comments {
-        host.draw_comments_panel(ctx);
+    match active_slot {
+        Some(RightSidebarSlot::Comments) => host.draw_comments_panel(ctx),
+        Some(RightSidebarSlot::PivotFields) => host.draw_pivot_sidebar(ctx),
+        Some(RightSidebarSlot::ChartStudio) => host.draw_chart_studio_sidebar(ctx),
+        Some(RightSidebarSlot::ShapeStudio) => host.draw_shape_studio_sidebar(ctx),
+        Some(
+            RightSidebarSlot::Files
+            | RightSidebarSlot::Recovery
+            | RightSidebarSlot::VersionHistory,
+        )
+        | None => {}
     }
-    let show_sidebars = {
-        let r = host.ctx();
-        !r.workspace.show_start && !r.app.backstage
+    // 阶段 4 渲染侧边栏期间（例如点击任意非 AI/AI 侧边栏右上角 × 关闭或切换槽位）若改变了侧栏占槽，
+    // 立即丢弃本 pass 并当帧重排，避免已关闭的侧边栏残影 1 帧。
+    let post_slot = if show_workspace_sidebars {
+        host.ctx().app.non_ai_sidebar()
+    } else {
+        None
     };
-    if show_sidebars {
-        host.draw_pivot_sidebar(ctx);
-        host.draw_chart_studio_sidebar(ctx);
-        host.draw_shape_studio_sidebar(ctx);
+    let post_ai = show_workspace_sidebars && host.ctx().ai.open;
+    if post_slot != active_slot || post_ai != show_ai {
+        host.ctx_mut().app.multipass_nav_streak = 0;
+        ctx.request_discard("sidebar_slot_transition");
     }
 }
 
@@ -4564,6 +4598,7 @@ pub(crate) fn update_phase5_central_grid_and_chrome_sync(
     // 在计算 `post_center_chrome` 前立即同步透视表侧边栏状态，确保 `overlay_fp` 当帧翻转并零滞后重排。
     if !show_start_panel {
         host.sync_pivot_sidebar_selection();
+        let _ = host.enforce_sidebar_slots();
     }
     let post_center_chrome = host.center_chrome_key();
     let (post_editing_some, nav_streak) = {
@@ -5103,6 +5138,7 @@ pub(crate) fn update_phase6_overlays_probes_and_repaint_schedule(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_state::CanvasFocusKey;
 
     fn sample_chrome_key() -> CenterChromeKey {
         CenterChromeKey {
@@ -5120,6 +5156,8 @@ mod tests {
             show_formulas: false,
             backstage: false,
             dialog_modal: false,
+            canvas_focus: CanvasFocusKey::Grid,
+            non_ai_sidebar: None,
             overlay_fp: 0,
         }
     }
@@ -5185,6 +5223,18 @@ mod tests {
         collapsed.ribbon_collapsed = true;
         assert_eq!(
             decide_chrome_sync(&pre, &collapsed, false, false, 4),
+            ChromeSyncAction::ImmediateDiscard("edit_transition_sync")
+        );
+        let mut focus_flip = pre;
+        focus_flip.canvas_focus = CanvasFocusKey::Chart(0);
+        assert_eq!(
+            decide_chrome_sync(&pre, &focus_flip, false, false, 5),
+            ChromeSyncAction::ImmediateDiscard("edit_transition_sync")
+        );
+        let mut sidebar_flip = pre;
+        sidebar_flip.non_ai_sidebar = Some(RightSidebarSlot::PivotFields);
+        assert_eq!(
+            decide_chrome_sync(&pre, &sidebar_flip, false, false, 5),
             ChromeSyncAction::ImmediateDiscard("edit_transition_sync")
         );
     }

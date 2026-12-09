@@ -438,7 +438,7 @@ impl SheetApp {
         };
         let model = &self.wb.pivots[pidx];
         let ctx = self.pivot_cell_context_at(pidx, self.sel.0, self.sel.1);
-        let field_list_label = if self.pivot_ui.sidebar_open {
+        let field_list_label = if self.is_native_pivot_sidebar_open() {
             crate::i18n::pick("隐藏字段列表", "Hide Field List")
         } else {
             crate::i18n::pick("显示字段列表", "Show Field List")

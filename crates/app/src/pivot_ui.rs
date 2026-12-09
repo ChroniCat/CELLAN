@@ -636,7 +636,6 @@ pub(crate) type DistinctItemsCacheKey = (
 #[derive(Default)]
 pub(crate) struct PivotUiState {
     desktop: desktop::DesktopState,
-    pub sidebar_open: bool,
     pub sidebar_pinned: bool,
     pub sidebar_dismissed_id: Option<u64>,
     /// WPS 字段面板 5 种布局：0=上下堆叠, 1=左右并排, 2=仅字段, 3=仅区域2×2, 4=仅区域1×4
@@ -698,18 +697,21 @@ pub(crate) struct PivotUiState {
 }
 
 impl PivotUiState {
-    pub(crate) fn desktop_sidebar_open(&self) -> bool {
-        self.desktop.open
+    pub(crate) fn clear_desktop_dismissed_if(&mut self, key: &(u64, String)) {
+        if self.desktop.dismissed_table.as_ref() == Some(key) {
+            self.desktop.dismissed_table = None;
+        }
     }
 
-    pub(crate) fn close_desktop_sidebar(&mut self) {
-        self.desktop.open = false;
+    pub(crate) fn dismiss_desktop_table(&mut self, fallback: Option<(u64, String)>) {
+        if let Some(key) = self.desktop.table.clone().or(fallback) {
+            self.desktop.dismissed_table = Some(key);
+        }
     }
 
     /// 切换工作簿标签页或打开新文档时清理所有跨文档临时透视表弹窗、草稿与缓存。
     pub(crate) fn clear_transient_on_doc_switch(&mut self) {
         self.desktop.reset_on_doc_switch();
-        self.sidebar_open = false;
         self.sidebar_pinned = false;
         self.sidebar_dismissed_id = None;
         self.active_pivot_id = None;
@@ -1325,8 +1327,8 @@ impl SheetApp {
         self.doc.view.extra_sel.clear();
         self.ensure_visible();
         self.pivot_ui.active_pivot_id = Some(new_id);
-        self.pivot_ui.sidebar_open = true;
         self.pivot_ui.sidebar_dismissed_id = None;
+        self.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::PivotFields);
         self.chrome.ribbon_tab = 103; // 自动切到「透视表分析」上下文页签
         self.status = format!(
             "已创建数据透视表「{pivot_name}」（可在右侧拖拽字段实时调整，支持 Ctrl+Z 撤销）"
@@ -1647,8 +1649,8 @@ impl SheetApp {
             return Err(self.status.clone());
         }
         self.pivot_ui.active_pivot_id = Some(pivot_id);
-        self.pivot_ui.sidebar_open = true;
         self.pivot_ui.sidebar_dismissed_id = None;
+        self.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::PivotFields);
         if self.pivot_ui.bg_rx.is_none() {
             let mut msg = format!("已将透视表「{pivot_name}」数据源更改为 {src_label}");
             if pruned > 0 {
@@ -2131,8 +2133,11 @@ impl SheetApp {
         );
         if self.pivot_ui.active_pivot_id == Some(pivot_id) {
             self.pivot_ui.active_pivot_id = None;
-            self.pivot_ui.sidebar_open = false;
             self.pivot_ui.sidebar_pinned = false;
+            self.close_non_ai_sidebar(
+                crate::app_state::RightSidebarSlot::PivotFields,
+                crate::app_state::CloseReason::Preempted,
+            );
         }
         if self.pivot_ui.sidebar_dismissed_id == Some(pivot_id) {
             self.pivot_ui.sidebar_dismissed_id = None;
@@ -2790,14 +2795,17 @@ impl SheetApp {
                 true
             }
             "PivotFieldList" => {
+                use crate::app_state::{CloseReason, RightSidebarSlot};
                 if let Some(pid) = pid_opt {
                     self.pivot_ui.active_pivot_id = Some(pid);
-                    self.pivot_ui.sidebar_open = !self.pivot_ui.sidebar_open;
-                    self.pivot_ui.sidebar_dismissed_id = if self.pivot_ui.sidebar_open {
-                        None
+                    if self.is_non_ai_sidebar_open(RightSidebarSlot::PivotFields) {
+                        self.close_non_ai_sidebar(
+                            RightSidebarSlot::PivotFields,
+                            CloseReason::UserDismiss,
+                        );
                     } else {
-                        Some(pid)
-                    };
+                        self.open_non_ai_sidebar(RightSidebarSlot::PivotFields);
+                    }
                 } else {
                     self.status = "请先选中一个数据透视表".into();
                 }
@@ -3972,6 +3980,8 @@ impl SheetApp {
     // =========================================================================
 
     pub(crate) fn sync_pivot_sidebar_selection(&mut self) {
+        use crate::app_state::{CloseReason, RightSidebarSlot};
+        let grid_focused = self.interaction.canvas_focus().is_grid();
         if let Some(pidx) = self.pivot_at_sel() {
             let pid = self.wb.pivots[pidx].id;
             if self.pivot_ui.active_pivot_id != Some(pid) {
@@ -3980,9 +3990,9 @@ impl SheetApp {
                 self.pivot_ui.field_settings = None;
                 self.pivot_ui.grid_filter = None;
                 self.pivot_ui.field_search.clear();
-                if self.pivot_ui.sidebar_dismissed_id != Some(pid) {
+                if grid_focused && self.pivot_ui.sidebar_dismissed_id != Some(pid) {
                     self.pivot_ui.sidebar_dismissed_id = None;
-                    self.pivot_ui.sidebar_open = true;
+                    self.open_non_ai_sidebar(RightSidebarSlot::PivotFields);
                 }
             }
         } else if !self.pivot_ui.sidebar_pinned {
@@ -3992,7 +4002,9 @@ impl SheetApp {
                 self.pivot_ui.field_settings = None;
                 self.pivot_ui.grid_filter = None;
             }
-            self.pivot_ui.sidebar_open = false;
+            if self.external_pivot_at(self.sel).is_none() {
+                self.close_non_ai_sidebar(RightSidebarSlot::PivotFields, CloseReason::Preempted);
+            }
             self.pivot_ui.active_pivot_id = None;
             // 离开透视表后解除单次关闭抑制，确保再次点击透视表时侧边栏稳定弹出
             self.pivot_ui.sidebar_dismissed_id = None;
@@ -4002,29 +4014,47 @@ impl SheetApp {
                 && !self.wb.pivots.iter().any(|p| p.id == aid)
             {
                 self.pivot_ui.sidebar_pinned = false;
-                self.pivot_ui.sidebar_open = false;
+                self.close_non_ai_sidebar(RightSidebarSlot::PivotFields, CloseReason::Preempted);
                 self.pivot_ui.active_pivot_id = None;
             }
         }
         self.select_external_pivot();
+        self.sync_contextual_ribbon_tab();
     }
 
     /// 显式点击表格单元格落入透视表时的侧边栏同步：
-    /// 若侧边栏此前仅因图表设计器或其它侧边栏互斥而被收起（非用户在该透视表内手动点 `×`），
+    /// 若侧边栏此前仅因图表设计器、画布对象或其它侧边栏互斥而被 `Preempted` 收起（非用户手动点 `×`），
     /// 即使光标仍停留在同一透视表内（含重复点击同一单元格），也应立即恢复展开。
     pub(crate) fn on_pivot_cell_clicked(&mut self) {
+        use crate::app_state::RightSidebarSlot;
         self.sync_pivot_sidebar_selection();
+        if !self.interaction.canvas_focus().is_grid() {
+            return;
+        }
         if let Some(pidx) = self.pivot_at_sel() {
             let pid = self.wb.pivots[pidx].id;
             if self.pivot_ui.sidebar_dismissed_id != Some(pid) {
-                self.pivot_ui.sidebar_open = true;
+                self.open_non_ai_sidebar(RightSidebarSlot::PivotFields);
             }
         } else if let Some(ext) = self.external_pivot_at(self.sel) {
             let key = (self.doc_uid, ext.part.clone());
             if self.pivot_ui.desktop.dismissed_table.as_ref() != Some(&key) {
-                self.pivot_ui.desktop.open = true;
+                self.open_non_ai_sidebar(RightSidebarSlot::PivotFields);
             }
         }
+    }
+
+    /// 判断当前是否为原生透视表占据字段侧边栏。
+    pub(crate) fn is_native_pivot_sidebar_open(&self) -> bool {
+        self.is_non_ai_sidebar_open(crate::app_state::RightSidebarSlot::PivotFields)
+            && self.active_pivot_index().is_some()
+    }
+
+    /// 判断当前是否为外部数据模型透视表占据字段侧边栏。
+    pub(crate) fn is_external_pivot_sidebar_open(&self) -> bool {
+        self.is_non_ai_sidebar_open(crate::app_state::RightSidebarSlot::PivotFields)
+            && self.active_pivot_index().is_none()
+            && self.external_pivot_at(self.sel).is_some()
     }
 
     /// Lightweight clone of a pivot table for per-frame sidebar/slicer UI without
@@ -4055,12 +4085,16 @@ impl SheetApp {
     }
 
     pub(crate) fn draw_pivot_sidebar(&mut self, ctx: &egui::Context) {
-        if self.draw_external_pivot(ctx) { return }
+        use crate::app_state::{CloseReason, RightSidebarSlot};
+        self.poll_external_pivot_pending(ctx);
         self.sync_pivot_sidebar_selection();
-        if !self.pivot_ui.sidebar_open {
+        if !self.is_non_ai_sidebar_open(RightSidebarSlot::PivotFields) {
             return;
         }
         let Some(pidx) = self.active_pivot_index() else {
+            if !self.draw_external_pivot(ctx) {
+                self.close_non_ai_sidebar(RightSidebarSlot::PivotFields, CloseReason::Preempted);
+            }
             return;
         };
         self.discard_stale_field_layout(pidx);
@@ -4841,9 +4875,7 @@ impl SheetApp {
                 }
             });
         if close_clicked {
-            self.pivot_ui.sidebar_open = false;
-            self.pivot_ui.sidebar_pinned = false;
-            self.pivot_ui.sidebar_dismissed_id = Some(pid);
+            self.close_non_ai_sidebar(RightSidebarSlot::PivotFields, CloseReason::UserDismiss);
         }
         if let Some(defer) = defer_toggled {
             if !self.pivot_fields_edit_blocked(pidx)
@@ -9357,7 +9389,7 @@ impl SheetApp {
                 self.sel = (r1 + 4, c1 + p2.last_meta.row_label_cols);
                 self.sel_end = self.sel;
                 self.pivot_ui.active_pivot_id = Some(pid);
-                self.pivot_ui.sidebar_open = true;
+                self.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::PivotFields);
                 self.chrome.ribbon_tab = 103;
             }
         }
@@ -9413,7 +9445,10 @@ mod tests {
         assert_eq!(app.wb.pivots[0].target_sheet, 0);
         assert_eq!(app.wb.pivots[0].anchor, (0, 9));
         assert_eq!(app.chrome.ribbon_tab, 103, "创建后应自动激活「透视表分析」上下文页签");
-        assert!(app.pivot_ui.sidebar_open, "右侧字段面板应自动展开");
+        assert!(
+            app.is_native_pivot_sidebar_open(),
+            "右侧字段面板应自动展开"
+        );
         assert!(app.active_pivot().is_some());
         assert!(app.ctl_state("PivotFieldList").checked);
         assert!(app.ctl_state("PivotStyleBlue").checked);
@@ -9818,7 +9853,7 @@ mod tests {
                 formula: None,
             },
         );
-        app.pivot_ui.sidebar_open = true;
+        app.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::PivotFields);
         app.pivot_ui.sidebar_pinned = true;
 
         let panel_id = egui::Id::new("pivot_field_sidebar");
@@ -10881,7 +10916,7 @@ mod tests {
         app.open_pivot_create_wizard(None);
         let wiz = app.pivot_ui.create_wizard.take().unwrap();
         app.create_pivot_from_wizard(wiz);
-        app.pivot_ui.sidebar_open = true;
+        app.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::PivotFields);
         app.pivot_ui.sidebar_pinned = true;
 
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
@@ -11430,18 +11465,22 @@ mod tests {
 
         // 1) 手动关闭侧边栏（等同点击 × / 字段列表开关）：同透视表内点其他格保持收起；
         //    点到表外后清除抑制，再点回透视表（即便 nav_streak >= 2）必须当帧立即重新弹出！
+        use crate::app_state::{CanvasFocus, RightSidebarSlot};
         click_cell(&mut app, &mut run_full_frame, piv_cell_a.0, piv_cell_a.1, Vec2::ZERO);
         assert_eq!(app.sel, piv_cell_a);
-        assert!(app.pivot_ui.sidebar_open, "点入透视表后侧边栏应打开");
+        assert!(
+            app.is_native_pivot_sidebar_open(),
+            "点入透视表后侧边栏应打开"
+        );
         assert!(app.run_pivot_command("PivotFieldList"));
-        assert!(!app.pivot_ui.sidebar_open);
+        assert!(!app.is_non_ai_sidebar_open(RightSidebarSlot::PivotFields));
         assert_eq!(app.pivot_ui.sidebar_dismissed_id, Some(pid));
         run_full_frame(&mut app, vec![]);
 
         click_cell(&mut app, &mut run_full_frame, piv_cell_b.0, piv_cell_b.1, Vec2::ZERO);
         assert_eq!(app.sel, piv_cell_b);
         assert!(
-            !app.pivot_ui.sidebar_open,
+            !app.is_non_ai_sidebar_open(RightSidebarSlot::PivotFields),
             "手动关闭后停留在同一透视表内切换单元格应尊重用户的关闭意图"
         );
 
@@ -11456,7 +11495,7 @@ mod tests {
         click_cell(&mut app, &mut run_full_frame, piv_cell_a.0, piv_cell_a.1, Vec2::ZERO);
         assert_eq!(app.sel, piv_cell_a);
         assert!(
-            app.pivot_ui.sidebar_open,
+            app.is_native_pivot_sidebar_open(),
             "离开透视表后再次点击透视表，侧边栏必须重新弹出"
         );
         assert_eq!(
@@ -11466,21 +11505,24 @@ mod tests {
 
         // 2) 被其他非 AI 侧边栏（文件树）互斥收起：不写入 dismissed；
         //    直接点击“同一个透视表单元格”即可立刻恢复透视表侧边栏并收起文件树！
-        app.app.tree_open = true;
+        app.open_non_ai_sidebar(RightSidebarSlot::Files);
         run_full_frame(&mut app, vec![]);
-        assert!(app.app.tree_open);
-        assert!(!app.pivot_ui.sidebar_open, "打开文件树时透视表侧边栏应让位收起");
+        assert!(app.is_non_ai_sidebar_open(RightSidebarSlot::Files));
+        assert!(
+            !app.is_non_ai_sidebar_open(RightSidebarSlot::PivotFields),
+            "打开文件树时透视表侧边栏应让位收起"
+        );
         assert_eq!(
             app.pivot_ui.sidebar_dismissed_id, None,
             "侧边栏槽位互斥让位绝不能写入 sidebar_dismissed_id"
         );
         click_cell(&mut app, &mut run_full_frame, piv_cell_a.0, piv_cell_a.1, Vec2::ZERO);
         assert!(
-            app.pivot_ui.sidebar_open,
+            app.is_native_pivot_sidebar_open(),
             "文件树占槽后直接重点同一透视表单元格应重新弹出透视表侧边栏"
         );
         assert!(
-            !app.app.tree_open,
+            !app.is_non_ai_sidebar_open(RightSidebarSlot::Files),
             "重新点击透视表单元格时应通过槽位仲裁关闭文件树"
         );
 
@@ -11489,11 +11531,11 @@ mod tests {
         let mut chart = sheetcore::charts::Chart::default();
         chart.anchor = (prect.2 + 5, 8, prect.2 + 12, 12);
         app.wb.sheet_mut(0).charts.push(chart);
-        app.interaction.chart_sel = Some(0);
+        app.set_canvas_focus(CanvasFocus::Chart(0));
         app.open_chart_studio_for_selected();
         run_full_frame(&mut app, vec![]);
-        assert!(app.chart_studio.sidebar_open);
-        assert!(!app.pivot_ui.sidebar_open);
+        assert!(app.is_non_ai_sidebar_open(RightSidebarSlot::ChartStudio));
+        assert!(!app.is_non_ai_sidebar_open(RightSidebarSlot::PivotFields));
 
         click_cell(
             &mut app,
@@ -11503,17 +11545,20 @@ mod tests {
             Vec2::new(8.0, 2.0),
         );
         assert_eq!(app.sel, piv_cell_b);
-        assert!(!app.chart_studio.sidebar_open, "点回透视表（含轻微抖动）应立即关闭 Chart Studio");
-        assert!(app.interaction.chart_sel.is_none());
         assert!(
-            app.pivot_ui.sidebar_open,
+            !app.is_non_ai_sidebar_open(RightSidebarSlot::ChartStudio),
+            "点回透视表（含轻微抖动）应立即关闭 Chart Studio"
+        );
+        assert_eq!(app.canvas_focus(), &CanvasFocus::Grid);
+        assert!(
+            app.is_native_pivot_sidebar_open(),
             "Chart Studio 让位后带轻微抖动点回透视表单元格必须重新弹出透视表侧边栏"
         );
 
         // 4) 在透视表外普通格处于非公式编辑态时，带轻微 8px 鼠标抖动点击透视表单元格：
         //    应立即提交编辑、选区落到透视表格并打开侧边栏！
         click_cell(&mut app, &mut run_full_frame, outside_cell.0, outside_cell.1, Vec2::ZERO);
-        assert!(!app.pivot_ui.sidebar_open);
+        assert!(!app.is_non_ai_sidebar_open(RightSidebarSlot::PivotFields));
         app.begin_edit(Some("hello".into()));
         run_full_frame(&mut app, vec![]);
         assert!(app.editing.is_some());
@@ -11530,11 +11575,14 @@ mod tests {
             Value::Text("hello".into())
         );
         assert_eq!(app.sel, piv_cell_a, "提交编辑并带轻微抖动后选区应落到被点透视表格");
-        assert!(app.pivot_ui.sidebar_open, "提交普通格编辑并点入透视表后侧边栏应立即弹出");
+        assert!(
+            app.is_native_pivot_sidebar_open(),
+            "提交普通格编辑并点入透视表后侧边栏应立即弹出"
+        );
 
         // 5) 切换工作表离开再切回：手动关闭的抑制标记被清除，切回透视表工作表时正常弹出侧边栏
         assert!(app.run_pivot_command("PivotFieldList"));
-        assert!(!app.pivot_ui.sidebar_open);
+        assert!(!app.is_non_ai_sidebar_open(RightSidebarSlot::PivotFields));
         assert_eq!(app.pivot_ui.sidebar_dismissed_id, Some(pid));
         app.wb.sheets.push(Sheet::new("Sheet2"));
         assert!(app.switch_sheet_view(1));
@@ -11543,7 +11591,7 @@ mod tests {
         assert!(app.switch_sheet_view(0));
         run_full_frame(&mut app, vec![]);
         assert!(
-            app.pivot_ui.sidebar_open,
+            app.is_native_pivot_sidebar_open(),
             "切表离开再切回光标仍在透视表上的工作表时，侧边栏应可靠恢复打开"
         );
 
@@ -11561,28 +11609,553 @@ mod tests {
         run_full_frame(&mut app, vec![]);
         click_cell(&mut app, &mut run_full_frame, 3, 3, Vec2::ZERO);
         assert_eq!(app.sel, (3, 3));
-        assert!(app.pivot_ui.desktop_sidebar_open(), "点入外部透视表应展开外部透视侧边栏");
+        assert!(
+            app.is_external_pivot_sidebar_open(),
+            "点入外部透视表应展开外部透视侧边栏"
+        );
 
-        app.app.tree_open = true;
+        app.open_non_ai_sidebar(RightSidebarSlot::Files);
         run_full_frame(&mut app, vec![]);
-        assert!(app.app.tree_open);
-        assert!(!app.pivot_ui.desktop_sidebar_open(), "文件树展开时外部透视侧边栏应让位");
+        assert!(app.is_non_ai_sidebar_open(RightSidebarSlot::Files));
+        assert!(
+            !app.is_external_pivot_sidebar_open(),
+            "文件树展开时外部透视侧边栏应让位"
+        );
 
         click_cell(&mut app, &mut run_full_frame, 3, 3, Vec2::ZERO);
         assert!(
-            app.pivot_ui.desktop_sidebar_open(),
+            app.is_external_pivot_sidebar_open(),
             "直接重点同一外部透视表单元格应恢复外部透视侧边栏"
         );
-        assert!(!app.app.tree_open, "外部透视侧边栏恢复后应关闭文件树");
+        assert!(
+            !app.is_non_ai_sidebar_open(RightSidebarSlot::Files),
+            "外部透视侧边栏恢复后应关闭文件树"
+        );
 
         assert!(app.run_pivot_command("PivotFieldList"));
-        assert!(!app.pivot_ui.desktop_sidebar_open());
+        assert!(!app.is_external_pivot_sidebar_open());
         click_cell(&mut app, &mut run_full_frame, 8, 1, Vec2::ZERO);
         run_full_frame(&mut app, vec![]);
         click_cell(&mut app, &mut run_full_frame, 3, 3, Vec2::ZERO);
         assert!(
-            app.pivot_ui.desktop_sidebar_open(),
+            app.is_external_pivot_sidebar_open(),
             "关闭外部透视侧边栏并离开区域后，再次点入必须重新打开"
+        );
+    }
+
+    /// 完整 Headless `egui` 统一焦点与单一非 AI 右侧栏状态机行为契约测试：
+    /// 普通格 -> 编辑中(含微抖点击) -> 透视表 -> 图表 -> 形状 -> 空白格 -> 回到透视表 ->
+    /// 手动点 × 关闭 -> 离开并重进透视表 -> 切文档。
+    /// 每一步均断言焦点唯一、上下文 Ribbon 与命令面板对齐、右侧栏唯一、关闭原因准确且零滞后重绘。
+    #[test]
+    fn unified_canvas_focus_and_right_sidebar_slot_state_machine_contract() {
+        use crate::app_state::{CanvasFocus, RightSidebarSlot};
+
+        let _env = TestEnv::new("unified-focus-sidebar-contract");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = new_test_app(&ctx);
+        app.seed_pivot_demo_data();
+        app.open_pivot_create_wizard(None);
+        let mut wiz = app.pivot_ui.create_wizard.take().unwrap();
+        wiz.dest_new_sheet = false;
+        wiz.selected_preset = Some(0);
+        app.create_pivot_from_wizard(wiz);
+        assert_eq!(app.wb.pivots.len(), 1);
+        let pid = app.wb.pivots[0].id;
+        let prect = app.wb.pivots[0].rect;
+
+        // 放置一张普通图表和两个矢量形状在透视表下方互不重叠且在 1440×900 视口内（即便右侧栏展开也完全可见）的区域
+        let chart_anchor = (prect.2 + 4, prect.1, prect.2 + 9, prect.1 + 3);
+        let mut chart = sheetcore::charts::Chart::default();
+        chart.title = "趋势图".into();
+        chart.anchor = chart_anchor;
+        app.wb.sheet_mut(0).charts.push(chart);
+
+        let (shape0_x, shape0_y) = {
+            let sh = app.wb.sheet(0);
+            (sh.cols.pos(prect.1) + 4.0, sh.rows.pos(prect.2 + 11) + 4.0)
+        };
+        app.tb_create_kind(
+            shape0_x,
+            shape0_y,
+            96.0,
+            40.0,
+            sheetcore::textbox::ShapeKind::Rect,
+        );
+        app.tb_create_kind(
+            shape0_x + 112.0,
+            shape0_y,
+            96.0,
+            40.0,
+            sheetcore::textbox::ShapeKind::Ellipse,
+        );
+        app.clear_canvas_focus();
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut t = 0.0_f64;
+        let mut run_full_frame = |app: &mut SheetApp,
+                                  events: Vec<egui::Event>,
+                                  modifiers: egui::Modifiers|
+         -> egui::FullOutput {
+            t += 0.05;
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    modifiers,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    eframe::App::update(app, ctx, &mut frame);
+                },
+            )
+        };
+
+        fn collect_texts(shapes: &[eframe::epaint::ClippedShape], out: &mut Vec<(String, Pos2)>) {
+            fn walk(s: &egui::Shape, out: &mut Vec<(String, Pos2)>) {
+                match s {
+                    egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.pos)),
+                    egui::Shape::Vec(v) => {
+                        for inner in v {
+                            walk(inner, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for cs in shapes {
+                walk(&cs.shape, out);
+            }
+        }
+
+        let all_slots = [
+            RightSidebarSlot::Files,
+            RightSidebarSlot::Comments,
+            RightSidebarSlot::ChartStudio,
+            RightSidebarSlot::ShapeStudio,
+            RightSidebarSlot::PivotFields,
+            RightSidebarSlot::VersionHistory,
+            RightSidebarSlot::Recovery,
+        ];
+        let all_ctx_tabs = [
+            "TabSetTableTools",
+            "TabSetChartTools",
+            "TabSetSparklineTools",
+            "TabSetPivotAnalyze",
+            "TabSetPivotDesign",
+            "TabSetDrawingTools",
+        ];
+
+        let assert_invariants = |app: &SheetApp,
+                                 step: &str,
+                                 expected_focus: &CanvasFocus,
+                                 expected_sidebar: Option<RightSidebarSlot>,
+                                 expected_tabs: &[&str]| {
+            // 1) 单一画布焦点真源 + 互斥不变量
+            assert_eq!(app.canvas_focus(), expected_focus, "[{step}] canvas_focus 不匹配");
+            let active_obj_kinds = usize::from(app.interaction.selected_chart().is_some())
+                + usize::from(app.interaction.selected_picture().is_some())
+                + usize::from(app.interaction.selected_shape().is_some());
+            assert!(
+                active_obj_kinds <= 1,
+                "[{step}] 画布对象焦点必须互斥，实际同时激活 {active_obj_kinds} 类"
+            );
+
+            // 2) 单一非 AI 侧边栏槽位不变量
+            assert_eq!(
+                app.active_non_ai_sidebar(),
+                expected_sidebar,
+                "[{step}] active_non_ai_sidebar 不匹配"
+            );
+            let open_slots: Vec<RightSidebarSlot> = all_slots
+                .iter()
+                .copied()
+                .filter(|&s| app.is_non_ai_sidebar_open(s))
+                .collect();
+            assert_eq!(
+                open_slots,
+                expected_sidebar.into_iter().collect::<Vec<_>>(),
+                "[{step}] 全部 7 类侧边栏开关必须与单一槽位 1:1 对齐"
+            );
+
+            // 3) CenterChromeKey 完整同步焦点与侧边栏槽位
+            let ck = app.center_chrome_key();
+            assert_eq!(ck.canvas_focus, expected_focus.key(), "[{step}] CenterChromeKey.canvas_focus 脱节");
+            assert_eq!(ck.non_ai_sidebar, expected_sidebar, "[{step}] CenterChromeKey.non_ai_sidebar 脱节");
+
+            // 4) 上下文 Ribbon 可见性与当前激活页签合法性
+            let visible_tabs: Vec<&str> = all_ctx_tabs
+                .iter()
+                .copied()
+                .filter(|&id| crate::ribbon::ui::context_tab_visible(app, id))
+                .collect();
+            assert_eq!(visible_tabs, expected_tabs, "[{step}] 上下文 Ribbon 页签可见性不匹配");
+            if app.chrome.ribbon_tab >= 100 {
+                let cur_set = match app.chrome.ribbon_tab {
+                    100 => "TabSetTableTools",
+                    101 => "TabSetChartTools",
+                    102 => "TabSetSparklineTools",
+                    103 => "TabSetPivotAnalyze",
+                    104 => "TabSetPivotDesign",
+                    105 => "TabSetDrawingTools",
+                    other => panic!("[{step}] 非法上下文页签编号 {other}"),
+                };
+                assert!(
+                    crate::ribbon::ui::context_tab_visible(app, cur_set),
+                    "[{step}] 当前激活上下文页签 {cur_set} 不可见"
+                );
+            }
+        };
+
+        let click_pos = |app: &mut SheetApp,
+                         run_frame: &mut dyn FnMut(
+                             &mut SheetApp,
+                             Vec<egui::Event>,
+                             egui::Modifiers,
+                         ) -> egui::FullOutput,
+                         pt: Pos2,
+                         jitter: Vec2,
+                         modifiers: egui::Modifiers|
+         -> egui::FullOutput {
+            let _ = run_frame(app, vec![egui::Event::PointerMoved(pt)], modifiers);
+            let _ = run_frame(
+                app,
+                vec![egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers,
+                }],
+                modifiers,
+            );
+            let rel_pt = pt + jitter;
+            if jitter.length_sq() > 0.0 {
+                let _ = run_frame(app, vec![egui::Event::PointerMoved(rel_pt)], modifiers);
+            }
+            run_frame(
+                app,
+                vec![egui::Event::PointerButton {
+                    pos: rel_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                }],
+                modifiers,
+            )
+        };
+
+        let cell_center = |app: &SheetApp, r: u32, c: u32| -> Pos2 {
+            let (gx0, gy0, scale, _) = app
+                .pivot_ui
+                .last_grid_origin
+                .expect("运行完整帧后应记录网格原点");
+            let sh = app.wb.sheet(app.sheet_idx);
+            let x = gx0 + (sh.cols.pos(c) + sh.cols.size(c) * 0.5) * scale;
+            let y = gy0 + (sh.rows.pos(r) + sh.rows.size(r) * 0.5) * scale;
+            egui::pos2(x, y)
+        };
+
+        // 预热帧以稳定网格坐标系
+        let _ = run_full_frame(&mut app, vec![], egui::Modifiers::NONE);
+        let _ = run_full_frame(&mut app, vec![], egui::Modifiers::NONE);
+
+        let blank_cell = (prect.2 + 2, prect.1);
+        let piv_cell_a = (prect.0 + 1, prect.1);
+        let piv_cell_b = (prect.2, prect.1);
+
+        // 步骤 1：普通空白格
+        let pt = cell_center(&app, blank_cell.0, blank_cell.1);
+        let _ = click_pos(
+            &mut app,
+            &mut run_full_frame,
+            pt,
+            Vec2::ZERO,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(app.sel, blank_cell);
+        assert_invariants(&app, "普通格", &CanvasFocus::Grid, None, &[]);
+
+        // 步骤 2：普通格编辑中 -> 带 6px 微抖点击透视表单元格（提交编辑 + 进透视表 + 零滞后弹出字段侧栏）
+        app.begin_edit(Some("财务核对".into()));
+        let _ = run_full_frame(&mut app, vec![], egui::Modifiers::NONE);
+        assert!(app.editing.is_some());
+        app.app.multipass_nav_streak = 5;
+        let pt = cell_center(&app, piv_cell_a.0, piv_cell_a.1);
+        let out_pivot = click_pos(
+            &mut app,
+            &mut run_full_frame,
+            pt,
+            Vec2::new(6.0, 1.5),
+            egui::Modifiers::NONE,
+        );
+        assert!(app.editing.is_none(), "微抖点击透视表应先提交普通格编辑");
+        assert_eq!(
+            app.wb.sheet(0).value(blank_cell.0, blank_cell.1),
+            Value::Text("财务核对".into())
+        );
+        assert_eq!(app.sel, piv_cell_a);
+        assert_eq!(
+            app.app.multipass_nav_streak, 0,
+            "进入透视表打开侧边栏必须触发 ImmediateDiscard 零滞后同步"
+        );
+        assert_eq!(app.pivot_ui.sidebar_dismissed_id, None);
+        assert_invariants(
+            &app,
+            "编辑中微抖进透视表",
+            &CanvasFocus::Grid,
+            Some(RightSidebarSlot::PivotFields),
+            &["TabSetPivotAnalyze", "TabSetPivotDesign"],
+        );
+        let mut pivot_texts = Vec::new();
+        collect_texts(&out_pivot.shapes, &mut pivot_texts);
+        assert!(
+            pivot_texts.iter().any(|(t, _)| t.contains("透视表字段")),
+            "透视表字段侧边栏必须在当帧零滞后渲染出标题"
+        );
+
+        // 步骤 3：透视表 -> 点击图表（Preempted 顶掉透视表侧栏且不写 dismissed）-> 打开 Chart Studio
+        let chart_pt = {
+            let (gx0, gy0, scale, _) = app
+                .pivot_ui
+                .last_grid_origin
+                .expect("运行完整帧后应记录网格原点");
+            let sh = app.wb.sheet(0);
+            let x0 = gx0 + sh.cols.pos(chart_anchor.1) * scale;
+            let x1 = gx0 + sh.cols.pos(chart_anchor.3) * scale;
+            let y0 = gy0 + sh.rows.pos(chart_anchor.0) * scale;
+            let y1 = gy0 + sh.rows.pos(chart_anchor.2) * scale;
+            egui::pos2((x0 + x1) * 0.5, (y0 + y1) * 0.5)
+        };
+        app.chrome.ribbon_tab = 104; // 停在「透视表设计」时切到图表，应自动跳至 101
+        app.app.multipass_nav_streak = 5;
+        let _ = click_pos(
+            &mut app,
+            &mut run_full_frame,
+            chart_pt,
+            Vec2::ZERO,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(app.app.multipass_nav_streak, 0, "切入图表焦点必须零滞后重绘");
+        assert_eq!(app.chrome.ribbon_tab, 101, "离开透视表设计选中图表应立刻切换至图表工具");
+        assert_eq!(
+            app.pivot_ui.sidebar_dismissed_id, None,
+            "图表对象顶掉透视表侧栏属于 Preempted，绝不能写入 sidebar_dismissed_id"
+        );
+        assert_invariants(
+            &app,
+            "透视表->图表",
+            &CanvasFocus::Chart(0),
+            None,
+            &["TabSetChartTools"],
+        );
+        app.open_chart_studio_for_selected();
+        let _ = run_full_frame(&mut app, vec![], egui::Modifiers::NONE);
+        assert_invariants(
+            &app,
+            "图表->ChartStudio",
+            &CanvasFocus::Chart(0),
+            Some(RightSidebarSlot::ChartStudio),
+            &["TabSetChartTools"],
+        );
+
+        // 步骤 4：图表 -> 点击形状（Preempted 顶掉 Chart Studio、自动切绘图工具）-> 打开 Shape Studio -> Shift 多选第二个形状
+        let shape_center = |app: &SheetApp, idx: usize| -> Pos2 {
+            let (gx0, gy0, scale, _) = app
+                .pivot_ui
+                .last_grid_origin
+                .expect("运行完整帧后应记录网格原点");
+            let sh = app.wb.sheet(0);
+            let (x, y, w, h) = sh.textboxes[idx].rect_px(&sh.cols, &sh.rows);
+            egui::pos2(gx0 + (x + w * 0.5) * scale, gy0 + (y + h * 0.5) * scale)
+        };
+        app.app.multipass_nav_streak = 5;
+        let pt = shape_center(&app, 0);
+        let _ = click_pos(
+            &mut app,
+            &mut run_full_frame,
+            pt,
+            Vec2::ZERO,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(app.app.multipass_nav_streak, 0, "图表切到形状必须零滞后重绘");
+        assert_eq!(app.chrome.ribbon_tab, 105, "图表页签下选中形状应立刻切换至绘图工具");
+        assert_invariants(
+            &app,
+            "图表->形状",
+            &CanvasFocus::shape_single(0),
+            None,
+            &["TabSetDrawingTools"],
+        );
+        app.tb_toggle_shape_studio();
+        let _ = run_full_frame(&mut app, vec![], egui::Modifiers::NONE);
+        assert_invariants(
+            &app,
+            "形状->ShapeStudio",
+            &CanvasFocus::shape_single(0),
+            Some(RightSidebarSlot::ShapeStudio),
+            &["TabSetDrawingTools"],
+        );
+        // Shift+点击第二个形状：保留 ShapeStudio，单一焦点真源原子记录多选集合
+        let pt = shape_center(&app, 1);
+        let _ = click_pos(
+            &mut app,
+            &mut run_full_frame,
+            pt,
+            Vec2::ZERO,
+            egui::Modifiers::SHIFT,
+        );
+        assert_invariants(
+            &app,
+            "形状多选",
+            &CanvasFocus::Shape {
+                primary: 1,
+                selected: vec![0, 1],
+            },
+            Some(RightSidebarSlot::ShapeStudio),
+            &["TabSetDrawingTools"],
+        );
+
+        // 步骤 5：形状 -> 空白格（含 4px 微抖）：必须清掉多选形状与 ShapeStudio，页签回退开始页
+        app.app.multipass_nav_streak = 5;
+        let pt = cell_center(&app, blank_cell.0, blank_cell.1);
+        let _ = click_pos(
+            &mut app,
+            &mut run_full_frame,
+            pt,
+            Vec2::new(4.0, 1.0),
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(app.sel, blank_cell);
+        assert_eq!(app.app.multipass_nav_streak, 0, "形状切回空白格必须零滞后重绘");
+        assert_eq!(app.chrome.ribbon_tab, 1, "离开形状后绘图工具上下文页签应自动回退至开始");
+        assert_invariants(&app, "形状->空白格", &CanvasFocus::Grid, None, &[]);
+
+        // 步骤 6：空白格 -> 回到透视表：侧边栏零滞后重新弹出
+        app.app.multipass_nav_streak = 5;
+        let pt = cell_center(&app, piv_cell_a.0, piv_cell_a.1);
+        let out_reenter = click_pos(
+            &mut app,
+            &mut run_full_frame,
+            pt,
+            Vec2::ZERO,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(app.sel, piv_cell_a);
+        assert_eq!(app.app.multipass_nav_streak, 0);
+        assert_invariants(
+            &app,
+            "空白格->回到透视表",
+            &CanvasFocus::Grid,
+            Some(RightSidebarSlot::PivotFields),
+            &["TabSetPivotAnalyze", "TabSetPivotDesign"],
+        );
+
+        // 步骤 7：在渲染画面中真实定位并点击透视表侧边栏右上角 `×` 按钮（UserDismiss + 当帧零滞后消失）
+        let mut reenter_texts = Vec::new();
+        collect_texts(&out_reenter.shapes, &mut reenter_texts);
+        let hdr_pos = reenter_texts
+            .iter()
+            .find(|(t, _)| t.contains("透视表字段"))
+            .map(|(_, p)| *p)
+            .expect("透视表侧边栏标题应已渲染");
+        // 面板贴右侧（outer right=8，header inner_margin.x=12，右侧 24×24 关闭按钮中心在 1440 - 8 - 12 - 12 = 1408）
+        let close_x_pt = egui::pos2(1408.0, hdr_pos.y + 8.0);
+        let out_close = click_pos(
+            &mut app,
+            &mut run_full_frame,
+            close_x_pt,
+            Vec2::ZERO,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(app.sel, piv_cell_a, "点击侧边栏 × 关闭不得穿透到底层网格改选区");
+        assert_eq!(
+            app.pivot_ui.sidebar_dismissed_id,
+            Some(pid),
+            "手动点击透视表侧边栏 × 必须以 UserDismiss 写入单次抑制"
+        );
+        let mut close_texts = Vec::new();
+        collect_texts(&out_close.shapes, &mut close_texts);
+        assert!(
+            !close_texts.iter().any(|(t, _)| t.contains("透视表字段")),
+            "点击透视表侧边栏 × 必须在当帧通过 request_discard 零滞后消失，不得残影 1 帧"
+        );
+        assert_invariants(
+            &app,
+            "手动点×关闭透视表侧栏",
+            &CanvasFocus::Grid,
+            None,
+            &["TabSetPivotAnalyze", "TabSetPivotDesign"],
+        );
+        // 留在同一透视表内点其他格：保持收起（尊重 UserDismiss）
+        let pt = cell_center(&app, piv_cell_b.0, piv_cell_b.1);
+        let _ = click_pos(
+            &mut app,
+            &mut run_full_frame,
+            pt,
+            Vec2::ZERO,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(app.sel, piv_cell_b);
+        assert_eq!(app.pivot_ui.sidebar_dismissed_id, Some(pid));
+        assert_invariants(
+            &app,
+            "同透视表内切格保持抑制",
+            &CanvasFocus::Grid,
+            None,
+            &["TabSetPivotAnalyze", "TabSetPivotDesign"],
+        );
+
+        // 步骤 8：离开透视表清除 UserDismiss，再重进透视表自动零滞后重新弹出
+        let pt = cell_center(&app, blank_cell.0, blank_cell.1);
+        let _ = click_pos(
+            &mut app,
+            &mut run_full_frame,
+            pt,
+            Vec2::ZERO,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(app.pivot_ui.sidebar_dismissed_id, None, "离开透视表必须清除单次抑制");
+        assert_invariants(&app, "离开透视表", &CanvasFocus::Grid, None, &[]);
+
+        app.app.multipass_nav_streak = 5;
+        let pt = cell_center(&app, piv_cell_a.0, piv_cell_a.1);
+        let _ = click_pos(
+            &mut app,
+            &mut run_full_frame,
+            pt,
+            Vec2::ZERO,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(app.app.multipass_nav_streak, 0);
+        assert_invariants(
+            &app,
+            "离开后重进透视表",
+            &CanvasFocus::Grid,
+            Some(RightSidebarSlot::PivotFields),
+            &["TabSetPivotAnalyze", "TabSetPivotDesign"],
+        );
+
+        // 步骤 9：切文档（打开新空白标签页）：彻底清空文档绑定侧边栏、焦点、透视抑制与上下文页签，零残留
+        app.chrome.ribbon_tab = 103;
+        app.open_in_new_tab(std::path::PathBuf::new());
+        let _ = run_full_frame(&mut app, vec![], egui::Modifiers::NONE);
+        assert_eq!(app.chrome.ribbon_tab, 1, "切到空白文档后上下文页签必须重置为开始");
+        assert_eq!(app.pivot_ui.active_pivot_id, None);
+        assert_eq!(app.pivot_ui.sidebar_dismissed_id, None);
+        assert_invariants(&app, "切到新文档", &CanvasFocus::Grid, None, &[]);
+
+        // 切回文档 0：光标仍在透视表上，应平滑恢复 PivotFields 且零残留旧图表/形状焦点
+        app.switch_tab(0);
+        let _ = run_full_frame(&mut app, vec![], egui::Modifiers::NONE);
+        assert_invariants(
+            &app,
+            "切回原文档透视表",
+            &CanvasFocus::Grid,
+            Some(RightSidebarSlot::PivotFields),
+            &["TabSetPivotAnalyze", "TabSetPivotDesign"],
         );
     }
 }
