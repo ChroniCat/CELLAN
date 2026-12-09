@@ -2976,6 +2976,190 @@ pub fn text_edit_context_menu(
     }
 }
 
+/// 供 `ui_kit` 输入框统一复用的中文 IME 组字状态缓存（按 widget `Id` 隔离）。
+#[derive(Clone, Copy, Debug, Default)]
+struct TextEditImeState {
+    composing: bool,
+    busy_pass: Option<u64>,
+}
+
+/// 检查指定输入框在本帧是否处于中文 IME 组字/上屏保护态（用于阻止 Enter 误提交）。
+pub fn text_edit_ime_busy(ctx: &egui::Context, id: egui::Id) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| {
+        d.get_temp::<TextEditImeState>(id.with("ui_kit_text_edit_ime"))
+            .is_some_and(|st| st.composing || st.busy_pass == Some(pass))
+    })
+}
+
+/// 在渲染 `TextEdit` 前执行统一的中文 IME 组字/上屏保护：
+/// - 规避 egui 0.31 首帧获焦且同帧收到 `Enabled + Preedit` 丢字；
+/// - 跟踪 `Preedit`/`Commit`/`Disabled` 并在普通 `Event::Text` 到达时自动解锁卡死的组字态；
+/// - 组字期或上屏同帧剥离 `Enter` 及候选框导航控制键，防止单行框失焦误提交或多行框误插换行。
+fn guard_text_edit_ime(ui: &mut egui::Ui, id: egui::Id) -> bool {
+    let ctx = ui.ctx();
+    let key = id.with("ui_kit_text_edit_ime");
+    let pass = ctx.cumulative_pass_nr();
+    let had_focus = ctx.memory(|m| m.has_focus(id));
+    let mut state = ctx.data(|d| d.get_temp::<TextEditImeState>(key).unwrap_or_default());
+    if !had_focus {
+        if state.composing {
+            state.composing = false;
+            ctx.data_mut(|d| d.insert_temp(key, state));
+        }
+        return false;
+    }
+    if !ctx.memory(|m| m.had_focus_last_frame(id)) {
+        ui.input_mut(|input| {
+            let has_preedit = input.events.iter().any(|e| {
+                matches!(e, egui::Event::Ime(egui::ImeEvent::Preedit(t)) if !t.is_empty())
+            });
+            if has_preedit {
+                input
+                    .events
+                    .retain(|e| !matches!(e, egui::Event::Ime(egui::ImeEvent::Enabled)));
+            }
+        });
+    }
+    let was_composing = state.composing;
+    let mut ime_event_this_frame = false;
+    let mut saw_preedit = false;
+    let mut saw_plain_text = false;
+    ui.input(|i| {
+        for ev in &i.events {
+            match ev {
+                egui::Event::Ime(ime_ev) => match ime_ev {
+                    egui::ImeEvent::Preedit(s) => {
+                        if !s.is_empty() {
+                            saw_preedit = true;
+                            state.composing = true;
+                            ime_event_this_frame = true;
+                        } else {
+                            if was_composing {
+                                ime_event_this_frame = true;
+                            }
+                            state.composing = false;
+                        }
+                    }
+                    egui::ImeEvent::Commit(_) => {
+                        ime_event_this_frame = true;
+                        state.composing = false;
+                    }
+                    egui::ImeEvent::Disabled => {
+                        state.composing = false;
+                    }
+                    egui::ImeEvent::Enabled => {}
+                },
+                egui::Event::Text(text) if !text.is_empty() => {
+                    saw_plain_text = true;
+                }
+                _ => {}
+            }
+        }
+    });
+    let mut ime_busy = was_composing || state.composing || ime_event_this_frame;
+    if saw_plain_text && !saw_preedit && state.composing {
+        state.composing = false;
+        ime_busy = false;
+    }
+    if ime_busy {
+        state.busy_pass = Some(pass);
+        ui.input_mut(|i| {
+            i.events.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::Enter
+                            | egui::Key::Escape
+                            | egui::Key::Tab
+                            | egui::Key::Backspace
+                            | egui::Key::ArrowUp
+                            | egui::Key::ArrowDown
+                            | egui::Key::ArrowLeft
+                            | egui::Key::ArrowRight,
+                        ..
+                    } | egui::Event::Key { repeat: true, .. }
+                )
+            });
+        });
+    }
+    ctx.data_mut(|d| d.insert_temp(key, state));
+    ime_busy
+}
+
+/// 判断单行输入框是否收到非 IME 态的 `Enter` 提交按键（并消费该按键防止穿透到底层网格）。
+pub fn text_edit_enter_submitted(ui: &mut egui::Ui, response: &Response) -> bool {
+    if text_edit_ime_busy(ui.ctx(), response.id)
+        || text_edit_context_menu_open(ui.ctx(), response.id)
+    {
+        return false;
+    }
+    if !(response.has_focus() || response.lost_focus()) {
+        return false;
+    }
+    ui.ctx()
+        .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+}
+
+/// 统一单行输入框（自带 Fluent 右键剪切/复制/粘贴/全选菜单 + 中文 IME 组字守卫）。
+///
+/// 可通过 `configure` 按需配置 `.desired_width(...)`、`.hint_text(...)`、`.font(...)`、`.frame(...)` 等属性。
+pub fn singleline_edit<T: egui::TextBuffer>(
+    ui: &mut egui::Ui,
+    buf: &mut T,
+    configure: impl for<'a> FnOnce(egui::TextEdit<'a>) -> egui::TextEdit<'a>,
+) -> Response {
+    let edit_id = ui.next_auto_id();
+    guard_text_edit_ime(ui, edit_id);
+    let mut response = ui.add(configure(egui::TextEdit::singleline(buf).id(edit_id)));
+    text_edit_context_menu(ui, &mut response, buf, false, false);
+    response
+}
+
+/// 便捷单行输入框：指定宽度与占位提示（自带右键编辑菜单 + 中文 IME 守卫）。
+pub fn singleline_input<T: egui::TextBuffer>(
+    ui: &mut egui::Ui,
+    buf: &mut T,
+    desired_width: f32,
+    hint: impl Into<egui::WidgetText>,
+) -> Response {
+    let hint = hint.into();
+    singleline_edit(ui, buf, move |te| {
+        te.desired_width(desired_width).hint_text(hint)
+    })
+}
+
+/// 统一多行输入框（自带 Fluent 右键剪切/复制/粘贴/全选菜单 + 中文 IME 组字守卫）。
+#[allow(dead_code)]
+pub fn multiline_edit<T: egui::TextBuffer>(
+    ui: &mut egui::Ui,
+    buf: &mut T,
+    configure: impl for<'a> FnOnce(egui::TextEdit<'a>) -> egui::TextEdit<'a>,
+) -> Response {
+    let edit_id = ui.next_auto_id();
+    guard_text_edit_ime(ui, edit_id);
+    let mut response = ui.add(configure(egui::TextEdit::multiline(buf).id(edit_id)));
+    text_edit_context_menu(ui, &mut response, buf, true, false);
+    response
+}
+
+/// 便捷多行输入框：指定宽度、行数与占位提示（自带右键编辑菜单 + 中文 IME 守卫）。
+#[allow(dead_code)]
+pub fn multiline_input<T: egui::TextBuffer>(
+    ui: &mut egui::Ui,
+    buf: &mut T,
+    desired_width: f32,
+    desired_rows: usize,
+    hint: impl Into<egui::WidgetText>,
+) -> Response {
+    let hint = hint.into();
+    multiline_edit(ui, buf, move |te| {
+        te.desired_width(desired_width)
+            .desired_rows(desired_rows)
+            .hint_text(hint)
+    })
+}
+
 /// 统一 Fluent 密码输入框（与 `text_input` 外观完全一致，内置明文/密文切换眼睛按钮）。
 pub fn password_input(
     ui: &mut egui::Ui,
@@ -2993,8 +3177,11 @@ pub fn password_input(
         bottom: 4,
     };
     let shape = ui.painter().add(egui::Shape::Noop);
+    let edit_id = ui.next_auto_id();
+    guard_text_edit_ime(ui, edit_id);
     let mut response = ui.add(
         egui::TextEdit::singleline(buf)
+            .id(edit_id)
             .password(!visible)
             .frame(false)
             .margin(margin)
@@ -3631,8 +3818,20 @@ pub fn primary_button(ui: &mut egui::Ui, label: &str) -> BtnResp {
         .inner;
     button_focus_ring(ui, &resp);
     let in_modal = CURRENT_DLG_MODAL.with(|c| c.get());
+    let ime_active_this_frame = ui.input(|i| {
+        i.events.iter().any(|ev| {
+            matches!(
+                ev,
+                egui::Event::Ime(egui::ImeEvent::Commit(_))
+            ) || matches!(
+                ev,
+                egui::Event::Ime(egui::ImeEvent::Preedit(s)) if !s.is_empty()
+            )
+        })
+    });
     let enter = enabled
         && in_modal
+        && !ime_active_this_frame
         && ui.input(|i| i.key_pressed(egui::Key::Enter))
         && ui.ctx().memory(|m| m.focused().is_none())
         && !ui.ctx().memory(|m| m.any_popup_open());
@@ -3693,8 +3892,11 @@ pub fn text_input(ui: &mut egui::Ui, buf: &mut String, hint: &str) -> Response {
     let pal = crate::theme::palette();
     let margin = egui::Margin::symmetric(10, 4);
     let shape = ui.painter().add(egui::Shape::Noop);
+    let edit_id = ui.next_auto_id();
+    guard_text_edit_ime(ui, edit_id);
     let mut response = ui.add(
         egui::TextEdit::singleline(buf)
+            .id(edit_id)
             .frame(false)
             .margin(margin)
             .min_size(Vec2::new(0.0, 34.0))
@@ -5523,9 +5725,14 @@ pub fn filter_list_box<T, S: std::hash::Hash>(
                 search.clear();
             }
             let edit_w = ui.available_width().max(80.0);
+            let edit_id = ui
+                .make_persistent_id(&cfg.scroll_salt)
+                .with("filter_search_edit");
+            guard_text_edit_ime(ui, edit_id);
             let mut search_resp = ui.add_sized(
                 [edit_w, 24.0],
                 egui::TextEdit::singleline(search)
+                    .id(edit_id)
                     .desired_width(edit_w)
                     .hint_text(cfg.search_hint),
             );
@@ -6845,5 +7052,397 @@ mod state_tests {
         }
         assert_eq!(api_key, "sk-replaced-key");
         crate::clipboard::clear_test_clipboard();
+    }
+
+    #[test]
+    fn singleline_and_multiline_inputs_guard_ime_enter_and_expose_context_menu() {
+        let ctx = egui::Context::default();
+        let mut s1 = String::new();
+        let mut s2 = String::new();
+        let mut multi = "首行".to_string();
+        let mut id1 = egui::Id::NULL;
+        let mut id2 = egui::Id::NULL;
+        let mut id_multi = egui::Id::NULL;
+        let mut rect1 = Rect::NOTHING;
+        let mut rect_multi = Rect::NOTHING;
+
+        let enter_down = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let enter_up = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        let run_step = |events: Vec<egui::Event>,
+                        s1: &mut String,
+                        s2: &mut String,
+                        multi: &mut String,
+                        id1: &mut egui::Id,
+                        id2: &mut egui::Id,
+                        id_multi: &mut egui::Id,
+                        rect1: &mut Rect,
+                        rect_multi: &mut Rect|
+         -> (egui::FullOutput, bool, bool) {
+            let mut sub1 = false;
+            let mut sub2 = false;
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(640.0, 420.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let r1 = singleline_input(ui, s1, 180.0, "第一项");
+                        *id1 = r1.id;
+                        *rect1 = r1.rect;
+                        sub1 = text_edit_enter_submitted(ui, &r1);
+
+                        let r2 = singleline_input(ui, s2, 180.0, "第二项");
+                        *id2 = r2.id;
+                        sub2 = text_edit_enter_submitted(ui, &r2);
+
+                        let rm = multiline_input(ui, multi, 220.0, 3, "多行备注");
+                        *id_multi = rm.id;
+                        *rect_multi = rm.rect;
+                    });
+                },
+            );
+            (out, sub1, sub2)
+        };
+
+        // 0) 两个连续 singleline_input 必须拥有独立 Id
+        let _ = run_step(
+            vec![],
+            &mut s1,
+            &mut s2,
+            &mut multi,
+            &mut id1,
+            &mut id2,
+            &mut id_multi,
+            &mut rect1,
+            &mut rect_multi,
+        );
+        assert_ne!(id1, id2, "连续调用 singleline_input 不得发生 Id 碰撞");
+        assert_ne!(id1, id_multi);
+
+        // 1) 单行输入框获焦后：中文 IME Preedit + Enter 与 Commit + Enter 均不得误提交或失焦
+        ctx.memory_mut(|m| m.request_focus(id1));
+        let (_, sub1, sub2) = run_step(
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Enabled),
+                egui::Event::Ime(egui::ImeEvent::Preedit("caiwu".into())),
+                enter_down.clone(),
+                enter_up.clone(),
+            ],
+            &mut s1,
+            &mut s2,
+            &mut multi,
+            &mut id1,
+            &mut id2,
+            &mut id_multi,
+            &mut rect1,
+            &mut rect_multi,
+        );
+        assert!(!sub1 && !sub2, "IME Preedit 期间 Enter 不得触发提交");
+        assert!(ctx.memory(|m| m.has_focus(id1)), "IME Preedit 期间 Enter 不得让单行框失焦");
+
+        let (_, sub1, _) = run_step(
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Commit("财务".into())),
+                enter_down.clone(),
+                enter_up.clone(),
+            ],
+            &mut s1,
+            &mut s2,
+            &mut multi,
+            &mut id1,
+            &mut id2,
+            &mut id_multi,
+            &mut rect1,
+            &mut rect_multi,
+        );
+        assert!(!sub1, "IME Commit 同帧 Enter 不得提前提交对话框");
+        assert_eq!(s1, "财务");
+        assert!(ctx.memory(|m| m.has_focus(id1)), "IME Commit 同帧 Enter 不得让单行框失焦");
+
+        // 非 IME 态按 Enter 应正常提交
+        let (_, sub1, sub2) = run_step(
+            vec![enter_down.clone(), enter_up.clone()],
+            &mut s1,
+            &mut s2,
+            &mut multi,
+            &mut id1,
+            &mut id2,
+            &mut id_multi,
+            &mut rect1,
+            &mut rect_multi,
+        );
+        assert!(sub1 && !sub2, "非 IME 态按 Enter 应触发当前聚焦输入框提交");
+
+        // 2) 多行输入框：IME Commit + Enter 不得插入换行；右键粘贴保留多行
+        ctx.memory_mut(|m| m.request_focus(id_multi));
+        let _ = run_step(
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Preedit("huizong".into())),
+                enter_down.clone(),
+                enter_up.clone(),
+            ],
+            &mut s1,
+            &mut s2,
+            &mut multi,
+            &mut id1,
+            &mut id2,
+            &mut id_multi,
+            &mut rect1,
+            &mut rect_multi,
+        );
+        let _ = run_step(
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Commit("汇总".into())),
+                enter_down,
+                enter_up,
+            ],
+            &mut s1,
+            &mut s2,
+            &mut multi,
+            &mut id1,
+            &mut id2,
+            &mut id_multi,
+            &mut rect1,
+            &mut rect_multi,
+        );
+        assert!(
+            !multi.contains('\n'),
+            "多行框中文 IME 上屏同帧 Enter 不得误插换行：{multi:?}"
+        );
+
+        // 3) 右键菜单粘贴：单行框自动剥离换行，多行框保留换行
+        fn find_text_center(shapes: &[egui::epaint::Shape], target: &str, out: &mut Option<egui::Pos2>) {
+            for s in shapes {
+                match s {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == target => {
+                        *out = Some(t.visual_bounding_rect().center());
+                    }
+                    egui::epaint::Shape::Vec(v) => find_text_center(v, target, out),
+                    _ => {}
+                }
+            }
+        }
+        crate::clipboard::set_test_clipboard("A\r\nB");
+        let mut menu_out = None;
+        for pressed in [true, false] {
+            let (out, _, _) = run_step(
+                vec![
+                    egui::Event::PointerMoved(rect1.center()),
+                    egui::Event::PointerButton {
+                        pos: rect1.center(),
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut s1,
+                &mut s2,
+                &mut multi,
+                &mut id1,
+                &mut id2,
+                &mut id_multi,
+                &mut rect1,
+                &mut rect_multi,
+            );
+            menu_out = Some(out);
+        }
+        let mut paste_pos = None;
+        for cs in &menu_out.unwrap().shapes {
+            find_text_center(std::slice::from_ref(&cs.shape), "粘贴", &mut paste_pos);
+        }
+        let paste_pos = paste_pos.expect("singleline_input 必须自带右键粘贴菜单");
+        for pressed in [true, false] {
+            let _ = run_step(
+                vec![
+                    egui::Event::PointerMoved(paste_pos),
+                    egui::Event::PointerButton {
+                        pos: paste_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut s1,
+                &mut s2,
+                &mut multi,
+                &mut id1,
+                &mut id2,
+                &mut id_multi,
+                &mut rect1,
+                &mut rect_multi,
+            );
+        }
+        assert!(!s1.contains('\n') && s1.contains("AB"), "单行框粘贴应剥离换行：{s1:?}");
+
+        // 多行框右键粘贴保留换行
+        let _ = run_step(
+            vec![],
+            &mut s1,
+            &mut s2,
+            &mut multi,
+            &mut id1,
+            &mut id2,
+            &mut id_multi,
+            &mut rect1,
+            &mut rect_multi,
+        );
+        let mut menu_out = None;
+        for pressed in [true, false] {
+            let (out, _, _) = run_step(
+                vec![
+                    egui::Event::PointerMoved(rect_multi.center()),
+                    egui::Event::PointerButton {
+                        pos: rect_multi.center(),
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut s1,
+                &mut s2,
+                &mut multi,
+                &mut id1,
+                &mut id2,
+                &mut id_multi,
+                &mut rect1,
+                &mut rect_multi,
+            );
+            menu_out = Some(out);
+        }
+        let mut multi_paste = None;
+        for cs in &menu_out.unwrap().shapes {
+            find_text_center(std::slice::from_ref(&cs.shape), "粘贴", &mut multi_paste);
+        }
+        let multi_paste = multi_paste.expect("multiline_input 必须自带右键粘贴菜单");
+        for pressed in [true, false] {
+            let _ = run_step(
+                vec![
+                    egui::Event::PointerMoved(multi_paste),
+                    egui::Event::PointerButton {
+                        pos: multi_paste,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut s1,
+                &mut s2,
+                &mut multi,
+                &mut id1,
+                &mut id2,
+                &mut id_multi,
+                &mut rect1,
+                &mut rect_multi,
+            );
+        }
+        assert!(multi.contains("A\nB"), "多行框粘贴应保留换行：{multi:?}");
+        crate::clipboard::clear_test_clipboard();
+    }
+
+    #[test]
+    fn modal_window_text_input_ime_enter_does_not_blur_or_trigger_primary_button() {
+        let ctx = egui::Context::default();
+        let mut buf = String::new();
+        let mut input_id = egui::Id::NULL;
+        let enter_down = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let enter_up = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        let step = |events: Vec<egui::Event>, buf: &mut String, input_id: &mut egui::Id| -> bool {
+            let mut primary_clicked = false;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(640.0, 420.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    window(ctx, "IME 测试弹窗", 360.0).show(ctx, |ui| {
+                        let resp = text_input(ui, buf, "输入内容");
+                        *input_id = resp.id;
+                        footer(ui, |ui| {
+                            if primary_button(ui, "确定").clicked() {
+                                primary_clicked = true;
+                            }
+                        });
+                    });
+                },
+            );
+            primary_clicked
+        };
+
+        // 第 0 帧创建弹窗并聚焦 text_input
+        assert!(!step(vec![], &mut buf, &mut input_id));
+        ctx.memory_mut(|m| m.request_focus(input_id));
+
+        // 第 1 帧：IME Enabled + Preedit + Enter 不得失焦，也不得误触 primary_button
+        assert!(
+            !step(
+                vec![
+                    egui::Event::Ime(egui::ImeEvent::Enabled),
+                    egui::Event::Ime(egui::ImeEvent::Preedit("caiwu".into())),
+                    enter_down.clone(),
+                    enter_up.clone(),
+                ],
+                &mut buf,
+                &mut input_id,
+            ),
+            "IME 组字期按 Enter 不得误触弹窗主确定按钮"
+        );
+        assert!(
+            ctx.memory(|m| m.has_focus(input_id)),
+            "IME 组字期按 Enter 不得令 ui_kit::text_input 失焦"
+        );
+
+        // 第 2 帧：IME Commit + Enter 仅上屏文本，不得误触 primary_button 或失焦
+        assert!(
+            !step(
+                vec![
+                    egui::Event::Ime(egui::ImeEvent::Commit("财务".into())),
+                    enter_down.clone(),
+                    enter_up.clone(),
+                ],
+                &mut buf,
+                &mut input_id,
+            ),
+            "IME 上屏同帧 Enter 不得误触弹窗主确定按钮"
+        );
+        assert_eq!(buf, "财务");
+        assert!(
+            ctx.memory(|m| m.has_focus(input_id)),
+            "IME 上屏同帧 Enter 不得令 ui_kit::text_input 失焦"
+        );
+
+        // 第 3 帧：非 IME 态按 Enter 应正常提交弹窗
+        assert!(
+            step(vec![enter_down, enter_up], &mut buf, &mut input_id),
+            "非 IME 态按 Enter 应正常触发弹窗主确定按钮"
+        );
     }
 }

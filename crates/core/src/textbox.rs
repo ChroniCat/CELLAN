@@ -487,7 +487,7 @@ impl ShapeKind {
     }
 
     /// 是否为线条/连接符类型（使用起止双端点手柄、不强制最小填充盒宽高、默认无填充）。
-    pub fn is_line_like(self) -> bool {
+    pub const fn is_line_like(self) -> bool {
         matches!(
             self,
             Self::Line
@@ -500,8 +500,146 @@ impl ShapeKind {
     }
 
     /// 是否为开放轮廓形状（仅描边无封闭填充，例如线条与大括号）。
-    pub fn is_open_stroke(self) -> bool {
+    pub const fn is_open_stroke(self) -> bool {
         self.is_line_like() || matches!(self, Self::LeftBrace | Self::RightBrace)
+    }
+
+    /// 查询该形状类型的单一真源能力矩阵（与几何渲染、交互手柄及 OOXML 序列化严格一致）。
+    pub const fn capabilities(self) -> ShapeCapabilities {
+        const fn closed_plain() -> ShapeCapabilities {
+            ShapeCapabilities {
+                supports_fill: true,
+                supports_no_outline: true,
+                supports_text: true,
+                supports_arrows: false,
+                supports_rotation: true,
+                uses_line_endpoints: false,
+                supports_adj1: false,
+                supports_adj2: false,
+                adj_handle_count: 0,
+                adj1_range: None,
+                adj2_range: None,
+            }
+        }
+        const fn closed_adj1(range: (f32, f32)) -> ShapeCapabilities {
+            ShapeCapabilities {
+                supports_fill: true,
+                supports_no_outline: true,
+                supports_text: true,
+                supports_arrows: false,
+                supports_rotation: true,
+                uses_line_endpoints: false,
+                supports_adj1: true,
+                supports_adj2: false,
+                adj_handle_count: 1,
+                adj1_range: Some(range),
+                adj2_range: None,
+            }
+        }
+        const fn closed_adj2(
+            r1: (f32, f32),
+            r2: (f32, f32),
+            handle_count: u8,
+        ) -> ShapeCapabilities {
+            ShapeCapabilities {
+                supports_fill: true,
+                supports_no_outline: true,
+                supports_text: true,
+                supports_arrows: false,
+                supports_rotation: true,
+                uses_line_endpoints: false,
+                supports_adj1: true,
+                supports_adj2: true,
+                adj_handle_count: handle_count,
+                adj1_range: Some(r1),
+                adj2_range: Some(r2),
+            }
+        }
+
+        match self {
+            // 1. 直线类（开放描边、双端点手柄、支持端点箭头、不支持填充/正文/旋转/黄点）
+            Self::Line | Self::ArrowLine | Self::DoubleArrowLine => ShapeCapabilities {
+                supports_fill: false,
+                supports_no_outline: false,
+                supports_text: false,
+                supports_arrows: true,
+                supports_rotation: false,
+                uses_line_endpoints: true,
+                supports_adj1: false,
+                supports_adj2: false,
+                adj_handle_count: 0,
+                adj1_range: None,
+                adj2_range: None,
+            },
+            // 2. 可调折线/曲线连接符（开放描边、双端点手柄、支持端点箭头与单黄点 adj1）
+            Self::ElbowConnector | Self::ElbowArrowConnector | Self::CurvedConnector => {
+                ShapeCapabilities {
+                    supports_fill: false,
+                    supports_no_outline: false,
+                    supports_text: false,
+                    supports_arrows: true,
+                    supports_rotation: false,
+                    uses_line_endpoints: true,
+                    supports_adj1: true,
+                    supports_adj2: false,
+                    adj_handle_count: 1,
+                    adj1_range: Some((0.05, 0.95)),
+                    adj2_range: None,
+                }
+            }
+            // 3. 开放轮廓基本形状（大括号：无填充、不可去轮廓、支持正文与旋转、无端点箭头与黄点）
+            Self::LeftBrace | Self::RightBrace => ShapeCapabilities {
+                supports_fill: false,
+                supports_no_outline: false,
+                supports_text: true,
+                supports_arrows: false,
+                supports_rotation: true,
+                uses_line_endpoints: false,
+                supports_adj1: false,
+                supports_adj2: false,
+                adj_handle_count: 0,
+                adj1_range: None,
+                adj2_range: None,
+            },
+            // 4. 闭合无黄点变形形状
+            Self::TextBox
+            | Self::Rect
+            | Self::Ellipse
+            | Self::RightTriangle
+            | Self::Diamond
+            | Self::Pentagon
+            | Self::Heart
+            | Self::LightningBolt
+            | Self::Cloud
+            | Self::QuadArrow
+            | Self::FlowProcess
+            | Self::FlowDecision
+            | Self::FlowTerminator
+            | Self::FlowDocument
+            | Self::FlowDatabase
+            | Self::RibbonBanner => closed_plain(),
+            // 5. 闭合单黄点变形形状（adj1）
+            Self::RoundedRect
+            | Self::RoundSingleCornerRect
+            | Self::SnipSingleCornerRect
+            | Self::SnipSameSideRect => closed_adj1((0.0, 0.5)),
+            Self::Triangle => closed_adj1((0.0, 1.0)),
+            Self::Parallelogram | Self::FlowData => closed_adj1((0.0, 0.48)),
+            Self::Trapezoid | Self::Hexagon | Self::Octagon => closed_adj1((0.05, 0.45)),
+            Self::Plus => closed_adj1((0.10, 0.85)),
+            Self::Donut => closed_adj1((0.08, 0.46)),
+            Self::Star4 | Self::Star5 | Self::Star6 | Self::Star8 => closed_adj1((0.12, 0.85)),
+            Self::Chevron | Self::PentagonArrow => closed_adj1((0.06, 0.60)),
+            // 6. 闭合双独立黄点块状箭头（adj1 杆厚 + adj2 箭头长）
+            Self::RightArrow | Self::LeftArrow | Self::UpArrow | Self::DownArrow => {
+                closed_adj2((0.15, 0.92), (0.10, 0.88), 2)
+            }
+            Self::LeftRightArrow | Self::UpDownArrow => closed_adj2((0.15, 0.92), (0.10, 0.48), 2),
+            // 7. 闭合双轴尖端标注（单个黄点同时拖控 adj1 / adj2）
+            Self::Callout | Self::RectCallout | Self::OvalCallout | Self::CloudCallout => {
+                closed_adj2((-2.5, 2.5), (-2.5, 2.5), 1)
+            }
+        }
     }
 
     /// 默认端点箭头 `(head_arrow, tail_arrow)`。
@@ -888,6 +1026,33 @@ impl ShapeKind {
     }
 }
 
+/// 某类矢量形状当前真实支持并会产生可见渲染/交互变化的属性能力矩阵（单一真源，防止 UI 出现无效果的“假按钮”）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShapeCapabilities {
+    /// 是否闭合可填充（支持填充色与填充不透明度；线条与大括号为开放轮廓，不支持填充）。
+    pub supports_fill: bool,
+    /// 是否允许“无轮廓”（开放轮廓无填充，去除轮廓后对象会不可见，不允许置空轮廓）。
+    pub supports_no_outline: bool,
+    /// 是否支持形状内文本内容、双击原地编辑与文本样式选项（线条/连接符不支持正文）。
+    pub supports_text: bool,
+    /// 是否支持起止端点箭头样式（`head_arrow` / `tail_arrow`，仅线条/连接符支持）。
+    pub supports_arrows: bool,
+    /// 是否支持包围盒旋转角度（`rot_deg` / 顶部旋转手柄 / 90° 旋转按钮；线条类通过双端点调节方向）。
+    pub supports_rotation: bool,
+    /// 画布交互是否采用起止双端点手柄而非 8 向缩放框（允许零宽/零高纯水平或垂直线）。
+    pub uses_line_endpoints: bool,
+    /// 是否支持黄色菱形调节点 1（`adj1` / OOXML `adj` 或 `adj1`）。
+    pub supports_adj1: bool,
+    /// 是否支持黄色菱形调节点 2（`adj2` / OOXML `adj2`）。
+    pub supports_adj2: bool,
+    /// 画布上显示的黄色菱形手柄数量（`0` / `1` / `2`；标注类单个手柄同时拖控 `adj1` 与 `adj2`）。
+    pub adj_handle_count: u8,
+    /// `adj1` 合法调节范围 `(min, max)`；不支持时为 `None`。
+    pub adj1_range: Option<(f32, f32)>,
+    /// `adj2` 合法调节范围 `(min, max)`；不支持时为 `None`。
+    pub adj2_range: Option<(f32, f32)>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextBox {
     /// cNvPr 的 id（写回时保持稳定，Excel 用它做对象标识）
@@ -1011,6 +1176,11 @@ impl TextBox {
             self.to.2 = self.from.2;
             self.to.3 = self.from.3;
         }
+    }
+
+    /// 返回当前形状的单一真源能力矩阵（委托至 `self.kind.capabilities()`）。
+    pub const fn capabilities(&self) -> ShapeCapabilities {
+        self.kind.capabilities()
     }
 
     /// 当前形状的生效变形参数 1（优先取显式值，否则回退形状默认值）。
@@ -2301,19 +2471,11 @@ fn parse_av_lst(av_xml: &str) -> (Option<f32>, Option<f32>) {
 }
 
 fn av_lst_xml(kind: ShapeKind, adj1: Option<f32>, adj2: Option<f32>) -> String {
-    let two_adj = matches!(
-        kind,
-        ShapeKind::RightArrow
-            | ShapeKind::LeftArrow
-            | ShapeKind::UpArrow
-            | ShapeKind::DownArrow
-            | ShapeKind::LeftRightArrow
-            | ShapeKind::UpDownArrow
-            | ShapeKind::Callout
-            | ShapeKind::RectCallout
-            | ShapeKind::OvalCallout
-            | ShapeKind::CloudCallout
-    );
+    let caps = kind.capabilities();
+    if !caps.supports_adj1 {
+        return "<a:avLst/>".to_string();
+    }
+    let two_adj = caps.supports_adj2;
     let mut inner = String::new();
     if let Some(v1) = adj1 {
         let name = if two_adj { "adj1" } else { "adj" };
@@ -3594,5 +3756,183 @@ mod tests {
         assert!((y - 60.0).abs() < 1.5, "y={y}");
         assert!((w - 180.0).abs() < 2.0, "w={w}");
         assert!((h - 90.0).abs() < 2.0, "h={h}");
+    }
+
+    #[test]
+    fn shape_capabilities_cover_all_52_shapes_and_match_geometry_and_ooxml() {
+        use std::collections::HashSet;
+
+        assert_eq!(ShapeKind::ALL.len(), 52);
+        let unique: HashSet<ShapeKind> = ShapeKind::ALL.iter().copied().collect();
+        assert_eq!(unique.len(), 52, "ShapeKind::ALL must contain 52 distinct variants");
+
+        let mut fill_count = 0usize;
+        let mut arrow_count = 0usize;
+        let mut text_count = 0usize;
+        let mut rot_count = 0usize;
+        let mut adj1_count = 0usize;
+        let mut adj2_count = 0usize;
+        let mut handles_0 = 0usize;
+        let mut handles_1 = 0usize;
+        let mut handles_2 = 0usize;
+
+        for &kind in &ShapeKind::ALL {
+            let caps = kind.capabilities();
+            let tb = TextBox {
+                kind,
+                ..Default::default()
+            };
+            assert_eq!(tb.capabilities(), caps, "TextBox::capabilities mismatch for {kind:?}");
+
+            // 1) 与开放轮廓 / 线条定义严格一致
+            assert_eq!(
+                caps.supports_fill,
+                !kind.is_open_stroke(),
+                "supports_fill mismatch for {kind:?}"
+            );
+            assert_eq!(
+                caps.supports_no_outline,
+                !kind.is_open_stroke(),
+                "supports_no_outline mismatch for {kind:?}"
+            );
+            assert_eq!(
+                caps.supports_arrows,
+                kind.is_line_like(),
+                "supports_arrows mismatch for {kind:?}"
+            );
+            assert_eq!(
+                caps.uses_line_endpoints,
+                kind.is_line_like(),
+                "uses_line_endpoints mismatch for {kind:?}"
+            );
+            assert_eq!(
+                caps.supports_text,
+                !kind.is_line_like(),
+                "supports_text mismatch for {kind:?}"
+            );
+            assert_eq!(
+                caps.supports_rotation,
+                !kind.is_line_like(),
+                "supports_rotation mismatch for {kind:?}"
+            );
+            if kind.default_arrows() != (ShapeArrowEnd::None, ShapeArrowEnd::None) {
+                assert!(
+                    caps.supports_arrows,
+                    "shape with default arrows must declare supports_arrows: {kind:?}"
+                );
+            }
+
+            // 2) 与 default_adjs / 合法取值区间 / 黄点手柄数量严格一致
+            let (def1, def2) = kind.default_adjs();
+            assert_eq!(caps.supports_adj1, def1.is_some(), "supports_adj1 mismatch for {kind:?}");
+            assert_eq!(caps.supports_adj2, def2.is_some(), "supports_adj2 mismatch for {kind:?}");
+            if caps.supports_adj2 {
+                assert!(caps.supports_adj1, "supports_adj2 implies supports_adj1 for {kind:?}");
+            }
+            assert_eq!(caps.adj1_range.is_some(), caps.supports_adj1, "adj1_range mismatch for {kind:?}");
+            assert_eq!(caps.adj2_range.is_some(), caps.supports_adj2, "adj2_range mismatch for {kind:?}");
+            if let (Some(d1), Some((lo, hi))) = (def1, caps.adj1_range) {
+                assert!(lo < hi, "adj1_range invalid for {kind:?}: ({lo}, {hi})");
+                assert!(
+                    (lo..=hi).contains(&d1),
+                    "default adj1={d1} out of adj1_range=({lo}, {hi}) for {kind:?}"
+                );
+            }
+            if let (Some(d2), Some((lo, hi))) = (def2, caps.adj2_range) {
+                assert!(lo < hi, "adj2_range invalid for {kind:?}: ({lo}, {hi})");
+                assert!(
+                    (lo..=hi).contains(&d2),
+                    "default adj2={d2} out of adj2_range=({lo}, {hi}) for {kind:?}"
+                );
+            }
+            let expected_handles = if !caps.supports_adj1 {
+                0
+            } else if caps.supports_adj2 && kind.category() != ShapeCategory::Callouts {
+                2
+            } else {
+                1
+            };
+            assert_eq!(
+                caps.adj_handle_count, expected_handles,
+                "adj_handle_count mismatch for {kind:?}"
+            );
+
+            // 3) 与 OOXML `<a:avLst>` 序列化与回读严格一致
+            if !caps.supports_adj1 {
+                assert_eq!(
+                    av_lst_xml(kind, Some(0.25), Some(0.35)),
+                    "<a:avLst/>",
+                    "non-adjustable shape {kind:?} must not emit spurious avLst guides"
+                );
+            } else if !caps.supports_adj2 {
+                let xml = av_lst_xml(kind, def1, Some(0.99));
+                assert!(xml.contains("name=\"adj\""), "1-adj shape {kind:?} must emit name=\"adj\": {xml}");
+                assert!(!xml.contains("name=\"adj2\""), "1-adj shape {kind:?} must not emit adj2: {xml}");
+                let (p1, p2) = parse_av_lst(&xml);
+                assert!((p1.unwrap() - def1.unwrap()).abs() < 0.001, "adj1 parse mismatch for {kind:?}");
+                assert!(p2.is_none(), "1-adj shape {kind:?} parsed unexpected adj2");
+            } else {
+                let xml = av_lst_xml(kind, def1, def2);
+                assert!(xml.contains("name=\"adj1\""), "2-adj shape {kind:?} must emit adj1: {xml}");
+                assert!(xml.contains("name=\"adj2\""), "2-adj shape {kind:?} must emit adj2: {xml}");
+                let (p1, p2) = parse_av_lst(&xml);
+                assert!((p1.unwrap() - def1.unwrap()).abs() < 0.001, "adj1 parse mismatch for {kind:?}");
+                assert!((p2.unwrap() - def2.unwrap()).abs() < 0.001, "adj2 parse mismatch for {kind:?}");
+            }
+
+            // 4) 能力区间边界值的 OOXML 完整往返（确保区间端点可无损序列化与反序列化）
+            if let Some((lo1, hi1)) = caps.adj1_range {
+                for &edge1 in &[lo1, hi1] {
+                    let edge2 = caps.adj2_range.map(|(lo2, _)| lo2);
+                    let mut sample = TextBox {
+                        kind,
+                        adj1: Some(edge1),
+                        adj2: edge2,
+                        ..Default::default()
+                    };
+                    let (ha, ta) = kind.default_arrows();
+                    sample.head_arrow = ha;
+                    sample.tail_arrow = ta;
+                    let xml = new_drawing_xml(std::slice::from_ref(&sample));
+                    let back = parse_drawing(&xml);
+                    assert_eq!(back.len(), 1);
+                    assert_eq!(back[0].kind, kind);
+                    assert!(
+                        (back[0].adj1.unwrap() - edge1).abs() < 0.001,
+                        "boundary adj1={edge1} roundtrip mismatch for {kind:?}: {:?}",
+                        back[0].adj1
+                    );
+                    if let Some(e2) = edge2 {
+                        assert!(
+                            (back[0].adj2.unwrap() - e2).abs() < 0.001,
+                            "boundary adj2={e2} roundtrip mismatch for {kind:?}: {:?}",
+                            back[0].adj2
+                        );
+                    }
+                }
+            }
+
+            if caps.supports_fill { fill_count += 1; }
+            if caps.supports_arrows { arrow_count += 1; }
+            if caps.supports_text { text_count += 1; }
+            if caps.supports_rotation { rot_count += 1; }
+            if caps.supports_adj1 { adj1_count += 1; }
+            if caps.supports_adj2 { adj2_count += 1; }
+            match caps.adj_handle_count {
+                0 => handles_0 += 1,
+                1 => handles_1 += 1,
+                2 => handles_2 += 1,
+                other => panic!("unexpected adj_handle_count={other} for {kind:?}"),
+            }
+        }
+
+        // 5) 52 种形状分类统计精确锁定
+        assert_eq!(fill_count, 44, "expected 44 fillable closed shapes (52 - 6 lines - 2 braces)");
+        assert_eq!(arrow_count, 6, "expected 6 arrow-capable line/connector shapes");
+        assert_eq!(text_count, 46, "expected 46 text-capable shapes (52 - 6 lines)");
+        assert_eq!(rot_count, 46, "expected 46 rotation-capable shapes (52 - 6 lines)");
+        assert_eq!(adj1_count, 31, "expected 31 shapes with adj1");
+        assert_eq!(adj2_count, 10, "expected 10 shapes with adj2 (6 block arrows + 4 callouts)");
+        assert_eq!((handles_0, handles_1, handles_2), (21, 25, 6));
     }
 }

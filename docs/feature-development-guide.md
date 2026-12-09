@@ -35,6 +35,17 @@
 
 验收成功路径时比较编辑前、编辑后、撤销、重做、保存重开和真实 TCP 对端。拒绝与无变化路径应保留重做分支，不新增历史、不改工作簿、不推进版本或协作时钟。分别验证锁定、允许格式、协作租约、数组/透视表和多选重叠。涉及分块或算法切换时覆盖阈值前一项、阈值本身和后一项。
 
+## 交互层准入自检（6 条）
+
+除数据事务边界外，任何新增或改动的 UI 控件、画布手势、侧边栏或弹窗在提测前必须逐项通过以下 6 条交互准入自检：
+
+1. **`ui_kit` 输入框与中文 IME 守卫**：所有单行/多行文本输入统一走 [ui_kit.rs](../crates/app/src/ui_kit.rs)（`singleline_input` / `singleline_edit` / `multiline_input` / `multiline_edit` / `text_input` / `password_input`）并使用 `text_edit_enter_submitted` 处理回车确认，自动获得 Fluent 右键菜单（剪切/复制/粘贴/全选）与中文 IME 组字/上屏保护（杜绝候选词上屏按 `Enter` 误提交或插入换行）。禁止在生产代码绕过 `ui_kit` 新增裸 `egui::TextEdit::singleline` / `multiline` 或 `.text_edit_{singleline,multiline}(`，由 [arch_guard_tests.rs](../crates/app/src/arch_guard_tests.rs) 的 `bare_text_edit_must_use_ui_kit` 棘轮自动拦截。
+2. **指针点击、微抖、缩放与冻结命中**：画布及表头命中测试（参见 [grid/gestures.rs](../crates/app/src/grid/gestures.rs)）必须基于真实物理/逻辑坐标统一处理缩放（如 100% / 125% / 150%）与冻结窗格分象限裁剪；按下与松开存在 `2px` 级微抖时仍按点击语义收敛（不得误触发拖选或吞掉提交），表头分隔线双击命中须对左右两侧对称生效。
+3. **多选区 `sel_rects()` 与 `SelectionIndex` 缩放性**：所有面向选区的渲染、统计、右键预检、复制与批填路径禁止只看主矩形 `(sel, sel_end)` 而忽略 `extra_sel`，也禁止对上千离散矩形做 `O(N²)` 全量扫描或按格逐一提交；须统一遍历 `sel_rects()` 并借助 [selection_index.rs](../crates/app/src/selection_index.rs) 的 `SelectionIndex` 走视口裁剪与快路径，确保万行级定位空值（约 5,000 个离散矩形）下多帧渲染、状态栏统计与 `Ctrl+Enter` 批填不卡顿。
+4. **统一画布焦点与单一非 AI 右侧栏槽位**：画布对象（普通格、透视表、图表、形状/文本框、图片）的选中、上下文功能区页签可见性与右侧属性侧边栏必须由单一焦点/槽位真源驱动（参见 [app_state.rs](../crates/app/src/app_state.rs) 与 [main.rs](../crates/app/src/main.rs) 的侧栏槽位管理，面板外壳一律走 `ui_kit::side_panel_card`）。切换焦点或切文档时自动清理旧对象拖拽与编辑态；被其他侧边栏或画布对象顶掉（`Preempted`）不得写入用户手动关闭抑制标记，仅用户主动点 `×`（`UserDismiss`）才单次抑制且离开对象后自动恢复；重绘脏键须覆盖统一槽位与焦点状态以消除一帧滞后。
+5. **多变体能力矩阵防“假按钮”**：面对多类型对象（图表多图型、形状 52 种变体等），UI 控件的显隐、启用态与合法取值范围必须直接查询核心层的单一真源能力矩阵——图表查询 [chart_engine.rs](../crates/core/src/chart_engine.rs) 的 `ChartLabelCapabilities`（`chart_label_capabilities`），矢量形状查询 [textbox.rs](../crates/core/src/textbox.rs) 的 `ShapeCapabilities`（`ShapeKind::capabilities` / `TextBox::capabilities`）。对某变体不产生真实渲染或模型变化的开关（如线条对象的填充/文本/旋转、非饼图的引导线）禁止裸露为可点空壳控件。
+6. **WPS 高频入口与共享交互夹具核对**：凡改动财务高频工作流（合并标题+冻结+整列复制、万行定位空值+批填、透视表/图表/形状切换、窄列常规数字+双击自适应、状态栏统计单击复制与中文万/亿分隔），须对照 [ACCEPTANCE_CHECKLIST.md](./ACCEPTANCE_CHECKLIST.md) 的「复合交互场景回归矩阵」逐项核对，并优先复用 Headless `egui` 共享交互契约夹具（`DirtyFinanceSheetFixture` 真实财务脏表底座与 `FragmentedSelectionFixture` 万行碎片化选区底座，位于 `interaction_contract_tests`）以真实 `RawInput` 驱动多帧验证并接入 `scripts/test-data-integrity.ps1`；客户端测试一律使用 `TestEnv::new(...)` 隔离临时与配置目录。
+
 ## 各阶段怎么验证
 
 在任务 worktree 根目录使用 Windows MSVC 工具链。首次使用先执行 `cargo fetch --locked --target x86_64-pc-windows-msvc`。本地开发可指定一组关联测试，每个过滤名都必须匹配并通过。

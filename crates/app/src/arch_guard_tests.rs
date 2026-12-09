@@ -12,6 +12,7 @@
 //!    - 右侧侧边栏统一走 `ui_kit::side_panel_card`（禁止散装 `SidePanel::right(`）；
 //!    - 所有 `egui::ScrollArea` 必须显式配置 `.auto_shrink(...)`；
 //!    - 面向用户的 UI 展示模块禁止对单元格值裸调 `Value::display()`；
+//!    - 文本输入框统一走 `ui_kit`（`singleline_input` / `singleline_edit` / `multiline_input` / `multiline_edit` / `text_input` / `password_input`，自带右键菜单与中文 IME 守卫），裸 `TextEdit::singleline` / `TextEdit::multiline` / `.text_edit_{singleline,multiline}(` 按文件棘轮锁死存量、零新增；
 //!    - 已退场的旧 1 代 / 2 代透视表模块、字段与弹窗入口不得回流。
 //! 2. **核心与 App 层写入/事务收敛门禁**（全局 0 容忍 + 按文件粒度棘轮基线）：
 //!    - `Sheet::get_mut(r, c)` 双参数生产调用（扫描 `crates/core/src` 与 `crates/app/src`）；
@@ -2201,6 +2202,49 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/wps_tools.rs", 19),
 ];
 
+/// `crates/app/src` 中绕过 `ui_kit` 的裸 `egui::TextEdit::singleline` / `multiline` 及
+/// `.text_edit_singleline(` / `.text_edit_multiline(` 存量基线（豁免 `ui_kit.rs`；共 35 文件 / 156 处）。
+///
+/// 未登记的新文件与已完成迁移的高频 WPS 模块（`wps_dialogs.rs`、`pivot_ui/grid_filter.rs`、
+/// `pivot_ui/grid_filter/dialogs.rs` 等）默认上限为 `0`，确保零新增裸输入框。
+const BARE_TEXT_EDIT_BASELINE: &[(&str, usize)] = &[
+    ("crates/app/src/ai_agent.rs", 1),
+    ("crates/app/src/app_dialogs/data.rs", 16),
+    ("crates/app/src/app_dialogs/formulas.rs", 2),
+    ("crates/app/src/app_dialogs/objects.rs", 7),
+    ("crates/app/src/audit_ui.rs", 1),
+    ("crates/app/src/canvas_objects.rs", 1),
+    ("crates/app/src/chart_ui.rs", 22),
+    ("crates/app/src/command_palette.rs", 1),
+    ("crates/app/src/comments_panel.rs", 2),
+    ("crates/app/src/context_menu.rs", 1),
+    ("crates/app/src/data_dialogs_ui.rs", 7),
+    ("crates/app/src/doc_io/dialogs.rs", 2),
+    ("crates/app/src/files.rs", 1),
+    ("crates/app/src/frame_pipeline.rs", 3),
+    ("crates/app/src/grid/canvas.rs", 1),
+    ("crates/app/src/grid/editor.rs", 3),
+    ("crates/app/src/home_page.rs", 1),
+    ("crates/app/src/note_editor_dialog.rs", 4),
+    ("crates/app/src/page_setup.rs", 2),
+    ("crates/app/src/pivot_desktop.rs", 2),
+    ("crates/app/src/pivot_ui.rs", 8),
+    ("crates/app/src/pivot_ui/calc_dialogs.rs", 4),
+    ("crates/app/src/pivot_ui/options_dialog.rs", 6),
+    ("crates/app/src/pivot_ui/slicer_ui.rs", 1),
+    ("crates/app/src/pivot_ui/wps_interact.rs", 6),
+    ("crates/app/src/print_studio.rs", 4),
+    ("crates/app/src/ribbon/ui.rs", 3),
+    ("crates/app/src/shape_ui.rs", 1),
+    ("crates/app/src/small_dialogs/cell_sheet.rs", 11),
+    ("crates/app/src/small_dialogs/review_security.rs", 1),
+    ("crates/app/src/small_dialogs/what_if_formula.rs", 14),
+    ("crates/app/src/solver.rs", 4),
+    ("crates/app/src/spark_edit.rs", 2),
+    ("crates/app/src/workbook_views.rs", 2),
+    ("crates/app/src/wps_menus.rs", 9),
+];
+
 // ============================================================================
 // 7. Existing UI & Legacy Guardrails (Unified onto Token Engine)
 // ============================================================================
@@ -2475,6 +2519,95 @@ fn ui_modules_must_not_call_bare_value_display() {
         "检测到 UI 展示模块对单元格值裸调 `Value::display()`（请改用 `Workbook::display_cell` 或 `sheetcore::style::format_cell_display`）：\n{}",
         violations.join("\n")
     );
+}
+
+/// 检出生产代码中绕过 `ui_kit` 的裸输入框构造（`TextEdit::singleline` / `TextEdit::multiline`
+/// 与 `ui.text_edit_singleline(` / `ui.text_edit_multiline(`，支持跨行写法；
+/// 仅读写光标状态的 `TextEdit::load_state` / `TextEdit::store_state` 不误报）。
+fn find_bare_text_edit_hits(parsed: &ParsedSource<'_>) -> Vec<Hit> {
+    let tokens = &parsed.tokens;
+    let mut hits = Vec::new();
+    for i in 0..tokens.len() {
+        // Pattern 1: `[egui::]TextEdit::singleline` / `TextEdit::multiline`
+        if i + 2 < tokens.len()
+            && tokens[i].kind == TokenKind::Ident("TextEdit")
+            && tokens[i + 1].kind == TokenKind::ColonColon
+            && let TokenKind::Ident(ctor @ ("singleline" | "multiline")) = tokens[i + 2].kind
+        {
+            hits.push(Hit {
+                line: tokens[i].line,
+                end_line: tokens[i + 2].line,
+                detail: format!("TextEdit::{ctor}"),
+            });
+            continue;
+        }
+        // Pattern 2: `.text_edit_singleline(` / `.text_edit_multiline(`
+        if i + 2 < tokens.len()
+            && tokens[i].kind == TokenKind::Dot
+            && let TokenKind::Ident(method @ ("text_edit_singleline" | "text_edit_multiline")) =
+                tokens[i + 1].kind
+            && tokens[i + 2].kind == TokenKind::Open(Delim::Paren)
+        {
+            hits.push(Hit {
+                line: tokens[i + 1].line,
+                end_line: tokens[i + 2].line,
+                detail: format!(".{method}("),
+            });
+        }
+    }
+    hits
+}
+
+#[test]
+fn bare_text_edit_must_use_ui_kit() {
+    let root = repo_root();
+    let app_src = root.join("crates/app/src");
+    let mut files = Vec::new();
+    collect_rs_files(&app_src, &mut files);
+    assert!(
+        !files.is_empty(),
+        "expected Rust sources under {}",
+        app_src.display()
+    );
+
+    let mut observed = Vec::new();
+    for path in files {
+        let rel = rel_posix(&root, &path);
+        if is_test_only_file(&rel) || rel == "crates/app/src/ui_kit.rs" {
+            continue;
+        }
+        let content = fs::read_to_string(&path).expect("read app rs file");
+        if !content.contains("TextEdit") && !content.contains("text_edit_") {
+            continue;
+        }
+        let parsed = parse_production_source(&content);
+        let hits = find_bare_text_edit_hits(&parsed);
+        if !hits.is_empty() {
+            observed.push(FileHits {
+                rel,
+                entries: hits
+                    .into_iter()
+                    .map(|h| {
+                        let snip = parsed.snippet(h.line).to_owned();
+                        (h.line, h.detail, snip)
+                    })
+                    .collect(),
+            });
+        }
+    }
+
+    for migrated in [
+        "crates/app/src/wps_dialogs.rs",
+        "crates/app/src/pivot_ui/grid_filter.rs",
+        "crates/app/src/pivot_ui/grid_filter/dialogs.rs",
+    ] {
+        assert!(
+            !BARE_TEXT_EDIT_BASELINE.iter().any(|&(f, _)| f == migrated),
+            "防回流失败：已迁移至 `ui_kit` 的 `{migrated}` 不得重新加入 BARE_TEXT_EDIT_BASELINE"
+        );
+    }
+
+    enforce_ratchet("bare_text_edit_must_use_ui_kit", BARE_TEXT_EDIT_BASELINE, &observed);
 }
 
 #[test]
@@ -4541,4 +4674,49 @@ pub enum Msg {
         .filter_map(|&(name, ty)| (ty == Some("bool")).then_some(name))
         .collect();
     assert_eq!(bools, vec!["cell_shifts", "binary_v3"]);
+}
+
+#[test]
+fn guard_engine_bare_text_edit_matcher_covers_singleline_multiline_and_ui_shorthands() {
+    let src = r##"
+// egui::TextEdit::singleline(&mut s) ui.text_edit_singleline(&mut s)
+const DOC: &str = "TextEdit::multiline(&mut s) ui.text_edit_multiline(&mut s)";
+
+fn sample_ui(ui: &mut egui::Ui, ctx: &egui::Context, id: egui::Id, buf: &mut String) {
+    let _st = egui::TextEdit::load_state(ctx, id);
+    egui::TextEdit::store_state(ctx, id, _st.unwrap_or_default());
+    let _ok1 = ui_kit::singleline_input(ui, buf, 180.0, "提示");
+    let _ok2 = ui_kit::multiline_input(ui, buf, 220.0, 3, "多行");
+
+    let _bad1 = ui.add(egui::TextEdit::singleline(buf));
+    let _bad2 = ui.add(
+        egui::TextEdit
+            ::multiline(buf)
+    );
+    let _bad3 = ui.add(TextEdit::singleline(buf));
+    let _bad4 = ui.text_edit_singleline(buf);
+    let _bad5 = ui
+        .text_edit_multiline(buf);
+}
+
+#[cfg(test)]
+fn test_only(ui: &mut egui::Ui, buf: &mut String) {
+    let _ = ui.add(egui::TextEdit::singleline(buf));
+    let _ = ui.text_edit_singleline(buf);
+}
+"##;
+    let parsed = parse_production_source(src);
+    let hits = find_bare_text_edit_hits(&parsed);
+    let details: Vec<&str> = hits.iter().map(|h| h.detail.as_str()).collect();
+    assert_eq!(
+        details,
+        vec![
+            "TextEdit::singleline",
+            "TextEdit::multiline",
+            "TextEdit::singleline",
+            ".text_edit_singleline(",
+            ".text_edit_multiline(",
+        ],
+        "unexpected bare TextEdit hits: {hits:?}"
+    );
 }
