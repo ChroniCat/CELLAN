@@ -528,31 +528,163 @@ fn visible_rects_for_filter(
     out
 }
 
-fn dv_intersects_rects(sh: &sheetcore::Sheet, rects: &[(u32, u32, u32, u32)]) -> bool {
-    sh.dv.iter().any(|rule| {
-        rule.ranges.iter().any(|&(ar1, ac1, ar2, ac2)| {
-            rects.iter().any(|&(br1, bc1, br2, bc2)| {
-                ar1 <= br2 && br1 <= ar2 && ac1 <= bc2 && bc1 <= ac2
-            })
+/// Read-only bbox + two-tier row-interval binary-search index over selection rects for O(log K) clear preflights.
+/// Splits short (`<= 64` rows) and tall (`> 64` rows) rects so combining a whole-column selection
+/// with thousands of single-row selections never saturates the short tier's `prefix_max_r2`.
+struct ClearRectIndex {
+    bbox: (u32, u32, u32, u32),
+    short: Vec<(u32, u32, u32, u32)>,
+    short_prefix_max_r2: Vec<u32>,
+    tall: Vec<(u32, u32, u32, u32)>,
+    tall_prefix_max_r2: Vec<u32>,
+}
+
+impl ClearRectIndex {
+    const SHORT_MAX_SPAN: u32 = 64;
+
+    fn build_tier(rects: &mut [(u32, u32, u32, u32)]) -> Vec<u32> {
+        rects.sort_unstable_by_key(|&(r1, c1, r2, c2)| (r1, c1, r2, c2));
+        let mut prefix_max_r2 = Vec::with_capacity(rects.len());
+        let mut cur_max_r2 = 0u32;
+        for &(_, _, r2, _) in rects.iter() {
+            cur_max_r2 = cur_max_r2.max(r2);
+            prefix_max_r2.push(cur_max_r2);
+        }
+        prefix_max_r2
+    }
+
+    #[inline]
+    fn tier_any<F: FnMut((u32, u32, u32, u32)) -> bool>(
+        sorted: &[(u32, u32, u32, u32)],
+        prefix_max_r2: &[u32],
+        ar1: u32,
+        ar2: u32,
+        mut pred: F,
+    ) -> bool {
+        if sorted.is_empty() {
+            return false;
+        }
+        let start = prefix_max_r2.partition_point(|&end| end < ar1);
+        let end = sorted.partition_point(|r| r.0 <= ar2);
+        if start >= end {
+            return false;
+        }
+        sorted[start..end].iter().copied().any(&mut pred)
+    }
+
+    fn new(rects: &[(u32, u32, u32, u32)]) -> Option<Self> {
+        if rects.is_empty() {
+            return None;
+        }
+        let mut min_r = u32::MAX;
+        let mut min_c = u32::MAX;
+        let mut max_r = 0u32;
+        let mut max_c = 0u32;
+        let mut short = Vec::new();
+        let mut tall = Vec::new();
+        for &(a, b, c, d) in rects {
+            let (r1, r2) = (a.min(c), a.max(c));
+            let (c1, c2) = (b.min(d), b.max(d));
+            min_r = min_r.min(r1);
+            min_c = min_c.min(c1);
+            max_r = max_r.max(r2);
+            max_c = max_c.max(c2);
+            if r2 - r1 <= Self::SHORT_MAX_SPAN {
+                short.push((r1, c1, r2, c2));
+            } else {
+                tall.push((r1, c1, r2, c2));
+            }
+        }
+        let short_prefix_max_r2 = Self::build_tier(&mut short);
+        let tall_prefix_max_r2 = Self::build_tier(&mut tall);
+        Some(Self {
+            bbox: (min_r, min_c, max_r, max_c),
+            short,
+            short_prefix_max_r2,
+            tall,
+            tall_prefix_max_r2,
         })
+    }
+
+    #[inline]
+    fn overlaps_rect(&self, ar1: u32, ac1: u32, ar2: u32, ac2: u32) -> bool {
+        let (ar1, ar2) = (ar1.min(ar2), ar1.max(ar2));
+        let (ac1, ac2) = (ac1.min(ac2), ac1.max(ac2));
+        if ar1 > self.bbox.2 || ar2 < self.bbox.0 || ac1 > self.bbox.3 || ac2 < self.bbox.1 {
+            return false;
+        }
+        let hits = |(br1, bc1, br2, bc2)| ar1 <= br2 && br1 <= ar2 && ac1 <= bc2 && bc1 <= ac2;
+        Self::tier_any(&self.short, &self.short_prefix_max_r2, ar1, ar2, hits)
+            || Self::tier_any(&self.tall, &self.tall_prefix_max_r2, ar1, ar2, hits)
+    }
+
+    #[inline]
+    fn contains_point(&self, r: u32, c: u32) -> bool {
+        self.overlaps_rect(r, c, r, c)
+    }
+
+    fn any_rect_overlaps_partial_array(&self, sh: &sheetcore::Sheet) -> bool {
+        if sh.arrays.is_empty() {
+            return false;
+        }
+        sh.arrays.iter().any(|&(_, (a, b, c, d))| {
+            let (ar1, ar2) = (a.min(c), a.max(c));
+            let (ac1, ac2) = (b.min(d), b.max(d));
+            if ar1 > self.bbox.2 || ar2 < self.bbox.0 || ac1 > self.bbox.3 || ac2 < self.bbox.1 {
+                return false;
+            }
+            let partial = |(r1, c1, r2, c2)| {
+                let overlaps = ar1 <= r2 && r1 <= ar2 && ac1 <= c2 && c1 <= ac2;
+                let contains = r1 <= ar1 && c1 <= ac1 && r2 >= ar2 && c2 >= ac2;
+                overlaps && !contains
+            };
+            Self::tier_any(&self.short, &self.short_prefix_max_r2, ar1, ar2, partial)
+                || Self::tier_any(&self.tall, &self.tall_prefix_max_r2, ar1, ar2, partial)
+        })
+    }
+}
+
+fn dv_intersects_rects(sh: &sheetcore::Sheet, rects: &[(u32, u32, u32, u32)]) -> bool {
+    if sh.dv.is_empty() {
+        return false;
+    }
+    let Some(idx) = ClearRectIndex::new(rects) else {
+        return false;
+    };
+    sh.dv.iter().any(|rule| {
+        rule.ranges
+            .iter()
+            .any(|&(ar1, ac1, ar2, ac2)| idx.overlaps_rect(ar1, ac1, ar2, ac2))
     })
 }
 
-fn cell_ref_hits_clear_rects(
+fn cell_ref_hits_clear_index(
     sh: &sheetcore::Sheet,
-    rects: &[(u32, u32, u32, u32)],
+    idx: &ClearRectIndex,
     k: &CellRef,
 ) -> bool {
-    rects.iter().any(|&(r1, c1, r2, c2)| {
-        (k.row >= r1 && k.row <= r2 && k.col >= c1 && k.col <= c2)
-            || sh.merge_at(k.row, k.col).is_some_and(|(mr1, mc1, mr2, mc2)| {
-                (k.row, k.col) == (mr1, mc1)
-                    && mr1 <= r2
-                    && mr2 >= r1
-                    && mc1 <= c2
-                    && mc2 >= c1
-            })
+    if idx.contains_point(k.row, k.col) {
+        return true;
+    }
+    sh.merge_at(k.row, k.col).is_some_and(|(mr1, mc1, mr2, mc2)| {
+        (k.row, k.col) == (mr1, mc1) && idx.overlaps_rect(mr1, mc1, mr2, mc2)
     })
+}
+
+fn rects_overlap_any_pivot_indexed(
+    host: &mut impl FillOpHost,
+    si: usize,
+    idx: &ClearRectIndex,
+) -> bool {
+    let ctx = host.ctx_mut();
+    let sid = ctx.wb.sheet(si).identity;
+    ctx.wb
+        .pivots
+        .iter()
+        .any(|p| p.target_sheet == si && idx.overlaps_rect(p.rect.0, p.rect.1, p.rect.2, p.rect.3))
+        || ctx.wb.external_pivots.iter().any(|ep| {
+            ep.sheet_id == sid && idx.overlaps_rect(ep.rect.0, ep.rect.1, ep.rect.2, ep.rect.3)
+        })
 }
 
 /// 选区附属批注/评论快照（为 M3a `CellTransferPolicy` 统一载荷迁移做准备）。
@@ -2086,7 +2218,8 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
     }
     // 数据透视表保护：全选单张原生透视表按 Delete/清除内容或全部时整体删除（可撤销）；
     // 禁止局部清除透视表单元格破坏报表结构。
-    if rects.iter().any(|&r| host.rect_overlaps_any_pivot(si_cur, r)) {
+    let cur_rect_idx = ClearRectIndex::new(&rects).expect("non-empty rects");
+    if rects_overlap_any_pivot_indexed(host, si_cur, &cur_rect_idx) {
         let delete_pid = if policy.writes_cells() && rects.len() == 1 {
             let ctx = host.ctx_mut();
             let (sr1, sc1, sr2, sc2) = rects[0];
@@ -2179,7 +2312,13 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
     }
     let mut change_runs = false;
     for (si, ranges) in &targets {
-        if *si != si_cur && ranges.iter().any(|&rect| host.rect_overlaps_any_pivot(*si, rect)) {
+        let target_idx = if *si == si_cur {
+            None
+        } else {
+            ClearRectIndex::new(ranges)
+        };
+        let idx_ref = target_idx.as_ref().unwrap_or(&cur_rect_idx);
+        if *si != si_cur && rects_overlap_any_pivot_indexed(host, *si, idx_ref) {
             *host.ctx_mut().status = "不能清除成组工作表中的数据透视表区域".into();
             return;
         }
@@ -2191,9 +2330,8 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
             req.content_rects.clone_from(ranges);
             let ctx = host.ctx_mut();
             let sh = ctx.wb.sheet(*si);
-            let has_runs = sh.rich.keys().any(|&(r, c)| {
-                ranges.iter().any(|&(a, l, b, h)| a <= r && r <= b && l <= c && c <= h)
-            });
+            let has_runs = !sh.rich.is_empty()
+                && sh.rich.keys().any(|&(r, c)| idx_ref.contains_point(r, c));
             change_runs |= has_runs;
             req.format_cells = has_runs;
         }
@@ -2214,7 +2352,7 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
             && {
                 let ctx = host.ctx_mut();
                 let sh = ctx.wb.sheet(si);
-                rects.iter().any(|&rect| rect_overlaps_partial_array(sh, rect))
+                cur_rect_idx.any_rect_overlaps_partial_array(sh)
             }
         {
             *host.ctx_mut().status = format!("不能只修改数组公式的一部分，不能{what}");
@@ -2254,24 +2392,30 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
                     }
                 }
                 if policy.writes_comments() {
-                    let nks: Vec<_> = sh
-                        .notes
-                        .keys()
-                        .copied()
-                        .filter(|k| cell_ref_hits_clear_rects(sh, &rects, k))
-                        .collect();
+                    let nks: Vec<_> = if sh.notes.is_empty() {
+                        Vec::new()
+                    } else {
+                        sh.notes
+                            .keys()
+                            .copied()
+                            .filter(|k| cell_ref_hits_clear_index(sh, &cur_rect_idx, k))
+                            .collect()
+                    };
                     for k in &nks {
                         sh.notes.remove(k);
                     }
                     if !nks.is_empty() {
                         sh.notes_dirty = true;
                     }
-                    let tks: Vec<_> = sh
-                        .threads
-                        .keys()
-                        .copied()
-                        .filter(|k| cell_ref_hits_clear_rects(sh, &rects, k))
-                        .collect();
+                    let tks: Vec<_> = if sh.threads.is_empty() {
+                        Vec::new()
+                    } else {
+                        sh.threads
+                            .keys()
+                            .copied()
+                            .filter(|k| cell_ref_hits_clear_index(sh, &cur_rect_idx, k))
+                            .collect()
+                    };
                     for k in &tks {
                         sh.threads.remove(k);
                     }
@@ -2384,13 +2528,22 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
                 }
             }
             all_deltas.extend(sheetcore::undo::finish(before, sh));
-            if policy.writes_comments() {
-                let mut nks: Vec<_> = sh
-                    .notes
-                    .keys()
-                    .copied()
-                    .filter(|k| cell_ref_hits_clear_rects(sh, &rects, k))
-                    .collect();
+            if policy.writes_comments() && (!sh.notes.is_empty() || !sh.threads.is_empty()) {
+                let comment_idx = if target_si == si_cur {
+                    None
+                } else {
+                    ClearRectIndex::new(&rects)
+                };
+                let cidx = comment_idx.as_ref().unwrap_or(&cur_rect_idx);
+                let mut nks: Vec<_> = if sh.notes.is_empty() {
+                    Vec::new()
+                } else {
+                    sh.notes
+                        .keys()
+                        .copied()
+                        .filter(|k| cell_ref_hits_clear_index(sh, cidx, k))
+                        .collect()
+                };
                 nks.sort_unstable_by_key(|k| (k.row, k.col));
                 for k in nks {
                     if let Some(old) = sh.notes.remove(&k) {
@@ -2400,12 +2553,15 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
                         sh.notes_dirty = true;
                     }
                 }
-                let mut tks: Vec<_> = sh
-                    .threads
-                    .keys()
-                    .copied()
-                    .filter(|k| cell_ref_hits_clear_rects(sh, &rects, k))
-                    .collect();
+                let mut tks: Vec<_> = if sh.threads.is_empty() {
+                    Vec::new()
+                } else {
+                    sh.threads
+                        .keys()
+                        .copied()
+                        .filter(|k| cell_ref_hits_clear_index(sh, cidx, k))
+                        .collect()
+                };
                 tks.sort_unstable_by_key(|k| (k.row, k.col));
                 for k in tks {
                     if let Some(old) = sh.threads.remove(&k) {
@@ -4929,5 +5085,33 @@ mod tests {
         assert!(!local.wb.dirty, "CoW fill_cmd on empty 30k range must be strict no-op");
         assert_eq!(local.undo.depth(), l_undo0);
         assert_eq!(local.doc_gen, l_gen0);
+    }
+
+    #[test]
+    fn clear_rect_index_handles_inverted_and_mixed_tall_short_rects() {
+        let mut rects = vec![(10_000, 4, 0, 4), (12, 0, 10, 0), (22, 0, 20, 0)];
+        for r in (100..500).step_by(2) {
+            rects.push((r, 1, r, 1));
+        }
+        let idx = ClearRectIndex::new(&rects).expect("non-empty clear index");
+        // Inverted query strictly in gap (must not panic)
+        assert!(!idx.overlaps_rect(18, 0, 14, 0));
+        // Inverted query hitting short rect
+        assert!(idx.overlaps_rect(15, 0, 11, 0));
+        // Point queries across short and tall tiers
+        assert!(idx.contains_point(11, 0));
+        assert!(!idx.contains_point(15, 0));
+        assert!(idx.contains_point(7_777, 4));
+        assert!(!idx.contains_point(7_777, 2));
+        assert!(idx.contains_point(200, 1));
+        assert!(!idx.contains_point(201, 1));
+
+        // Partial array overlap with inverted array coords
+        let mut sh = sheetcore::Sheet::new("S");
+        sh.arrays.push((sheetcore::CellRef::new(10, 0), (15, 0, 10, 0)));
+        assert!(idx.any_rect_overlaps_partial_array(&sh));
+        sh.arrays.clear();
+        sh.arrays.push((sheetcore::CellRef::new(10, 0), (12, 0, 10, 0)));
+        assert!(!idx.any_rect_overlaps_partial_array(&sh));
     }
 }

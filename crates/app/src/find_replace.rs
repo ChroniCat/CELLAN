@@ -215,11 +215,19 @@ pub(crate) fn has_multi_cell_selection(
 ) -> bool {
     use sheetcore::sync::{MAX_COLS, MAX_ROWS};
     if !extra_sel.is_empty() {
-        let mut rects = extra_sel.to_vec();
-        rects.push(main_rect);
-        rects.sort_unstable();
-        rects.dedup();
-        return rects.len() > 1 || rects.iter().any(|&(r1, c1, r2, c2)| r1 != r2 || c1 != c2);
+        let m = (
+            main_rect.0.min(main_rect.2),
+            main_rect.1.min(main_rect.3),
+            main_rect.0.max(main_rect.2),
+            main_rect.1.max(main_rect.3),
+        );
+        if m.0 != m.2 || m.1 != m.3 {
+            return true;
+        }
+        return extra_sel.iter().any(|&(r1, c1, r2, c2)| {
+            let r = (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2));
+            r != m || r.0 != r.2 || r.1 != r.3
+        });
     }
     let (r1, c1, r2, c2) = main_rect;
     if r1 == r2 && c1 == c2 {
@@ -246,16 +254,15 @@ pub(crate) fn sync_find_scope_with_grid_selection(
     main_rect: (u32, u32, u32, u32),
     extra_sel: &[(u32, u32, u32, u32)],
 ) {
-    let cur = (sheet_idx, main_rect, extra_sel.to_vec());
     let Some(prev) = find.observed_sel.as_ref() else {
-        find.observed_sel = Some(cur);
+        find.observed_sel = Some((sheet_idx, main_rect, extra_sel.to_vec()));
         return;
     };
-    if prev == &cur {
+    if prev.0 == sheet_idx && prev.1 == main_rect && prev.2.as_slice() == extra_sel {
         return;
     }
-    let sheet_changed = prev.0 != cur.0;
-    find.observed_sel = Some(cur);
+    let sheet_changed = prev.0 != sheet_idx;
+    find.observed_sel = Some((sheet_idx, main_rect, extra_sel.to_vec()));
     find.dialog_kb_active = false;
     let has_query = find.has_query();
     if has_multi_cell_selection(wb, sheet_idx, main_rect, extra_sel) {

@@ -226,7 +226,13 @@ impl SheetApp {
         }
     }
 
-    pub(super) fn draw_audit_and_selection_overlays(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, surface: &GridSurface) {
+    pub(super) fn draw_audit_and_selection_overlays(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        surface: &GridSurface,
+        visible: VisibleCells<'_>,
+    ) {
         let view = surface.view;
         let origin = surface.view.rect.min;
         let head_w = surface.view.header.x;
@@ -237,7 +243,8 @@ impl SheetApp {
         let resp = surface.response;
         let readonly = surface.readonly;
         let grid_pal = theme::palette();
-        // Ctrl+点击追加的选区：同样的浅绿底 + 边框（按冻结区与正文区分区裁剪，并展开单格合并块）
+        // Ctrl+点击追加的选区：通过缓存的 SelectionIndex 按当前可视行带二分裁剪，
+        // 并把各象限可见矩形合批到单个 egui::Mesh，彻底消除数千碎片选区每帧 O(K) 全扫与大量 Shape 细分。
         if !self.doc.view.extra_sel.is_empty() {
             let fx = if view.split { 0 } else { view.x.frozen_index };
             let fy = if view.split { 0 } else { view.y.frozen_index };
@@ -245,9 +252,36 @@ impl SheetApp {
             let body_y = if fy > 0 { view.y.body_start } else { origin.y + hh };
             let root_clip = painter.clip_rect();
             let fill_col = grid_pal.accent.gamma_multiply(0.12);
-            let stroke = Stroke::new(1.5_f32, grid_pal.accent);
-            for &raw_rect in &self.doc.view.extra_sel {
-                let (er1, ec1, er2, ec2) = self.expand_merge_closure_rect(self.expand_single_merge_rect(raw_rect));
+            let stroke_col = grid_pal.accent;
+            let border_t = 1.5_f32;
+
+            let body_row_lo = visible.body_rows.first().copied().map(|r| r.saturating_sub(1));
+            let body_row_hi = visible.body_rows.last().copied().map(|r| r.saturating_add(1));
+            let body_col_lo = visible.body_cols.first().copied().map(|c| c.saturating_sub(1));
+            let body_col_hi = visible.body_cols.last().copied().map(|c| c.saturating_add(1));
+
+            let row_band_a = if view.split {
+                visible
+                    .frozen_rows
+                    .first()
+                    .zip(visible.frozen_rows.last())
+                    .map(|(&a, &b)| (a.saturating_sub(1), b.saturating_add(1)))
+            } else if fy > 0 {
+                Some((0, fy - 1))
+            } else {
+                None
+            };
+            let row_band_b = body_row_lo.zip(body_row_hi);
+
+            let sel_idx = self.selection_index();
+            let mut quad_meshes: [(Option<Rect>, egui::Mesh); 4] = [
+                (None, egui::Mesh::default()),
+                (None, egui::Mesh::default()),
+                (None, egui::Mesh::default()),
+                (None, egui::Mesh::default()),
+            ];
+
+            sel_idx.visit_extra_in_row_bands(row_band_a, row_band_b, |(er1, ec1, er2, ec2)| {
                 let row_bands: [(bool, Option<(u32, u32)>); 2] = if fy > 0 && er1 < fy && er2 >= fy {
                     [(true, Some((er1, fy - 1))), (false, Some((fy, er2)))]
                 } else {
@@ -260,6 +294,13 @@ impl SheetApp {
                 };
                 for &(r_frozen, r_opt) in &row_bands {
                     let Some((br1, br2)) = r_opt else { continue };
+                    if !r_frozen
+                        && !view.split
+                        && (body_row_hi.is_none_or(|hi| br1 > hi)
+                            || body_row_lo.is_none_or(|lo| br2 < lo))
+                    {
+                        continue;
+                    }
                     let (clip_y0, clip_y1) = if r_frozen {
                         (origin.y + hh, body_y.min(resp.rect.max.y))
                     } else {
@@ -284,6 +325,13 @@ impl SheetApp {
                     };
                     for &(c_frozen, c_opt) in &col_bands {
                         let Some((bc1, bc2)) = c_opt else { continue };
+                        if !c_frozen
+                            && !view.split
+                            && (body_col_hi.is_none_or(|hi| bc1 > hi)
+                                || body_col_lo.is_none_or(|lo| bc2 < lo))
+                        {
+                            continue;
+                        }
                         let (clip_x0, clip_x1) = if c_frozen {
                             (origin.x + head_w, body_x.min(resp.rect.max.x))
                         } else {
@@ -319,10 +367,50 @@ impl SheetApp {
                             continue;
                         }
                         let r = raw.intersect(band_clip.expand(4.0));
-                        let extra_painter = painter.with_clip_rect(band_clip);
-                        extra_painter.rect_filled(r, 0.0, fill_col);
-                        extra_painter.rect_stroke(r, 0.0, stroke, egui::StrokeKind::Inside);
+                        if r.width() <= 0.0 || r.height() <= 0.0 {
+                            continue;
+                        }
+                        let qid = (usize::from(r_frozen) << 1) | usize::from(c_frozen);
+                        let (clip_slot, mesh) = &mut quad_meshes[qid];
+                        *clip_slot = Some(band_clip);
+                        mesh.add_colored_rect(r, fill_col);
+                        let ty = border_t.min(r.height() * 0.5);
+                        let tx = border_t.min(r.width() * 0.5);
+                        mesh.add_colored_rect(
+                            Rect::from_min_max(r.min, egui::pos2(r.max.x, r.min.y + ty)),
+                            stroke_col,
+                        );
+                        mesh.add_colored_rect(
+                            Rect::from_min_max(egui::pos2(r.min.x, r.max.y - ty), r.max),
+                            stroke_col,
+                        );
+                        if r.height() > ty * 2.0 {
+                            mesh.add_colored_rect(
+                                Rect::from_min_max(
+                                    egui::pos2(r.min.x, r.min.y + ty),
+                                    egui::pos2(r.min.x + tx, r.max.y - ty),
+                                ),
+                                stroke_col,
+                            );
+                            mesh.add_colored_rect(
+                                Rect::from_min_max(
+                                    egui::pos2(r.max.x - tx, r.min.y + ty),
+                                    egui::pos2(r.max.x, r.max.y - ty),
+                                ),
+                                stroke_col,
+                            );
+                        }
                     }
+                }
+            });
+
+            for (clip_opt, mesh) in quad_meshes {
+                if let Some(band_clip) = clip_opt
+                    && !mesh.is_empty()
+                {
+                    painter
+                        .with_clip_rect(band_clip)
+                        .add(egui::Shape::mesh(mesh));
                 }
             }
         }

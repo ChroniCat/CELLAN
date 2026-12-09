@@ -276,8 +276,8 @@ pub(crate) fn open_format_dialog_on_cat(host: &mut impl CellStyleHost, cat: u8) 
     }
 }
 
-/// 比较选中矩形内各格样式，供格式对话框显示“混合”。最多采样 20000 格，
-/// 避免整表选区拖住 UI；采样范围内有任何差异就标记对应字段。
+/// 比较选中矩形内各格样式，供格式对话框显示“混合”。
+/// 优先走稀疏样式存储与去重样式 ID 快路径，避免大选区（如整列/万行）逐格遍历空单元格。
 pub(crate) fn fmt_mixed_for_rect(
     wb: &sheetcore::Workbook,
     sheet_idx: usize,
@@ -286,12 +286,130 @@ pub(crate) fn fmt_mixed_for_rect(
     r2: u32,
     c2: u32,
 ) -> FmtMixed {
+    let (r1, r2) = (r1.min(r2), r1.max(r2));
+    let (c1, c2) = (c1.min(c2), c1.max(c2));
     let sh = wb.sheet(sheet_idx);
     let first_id = sh.style_of(r1, c1);
-    let first = wb.styles.get(first_id).clone();
+    let first = wb.styles.get(first_id);
     let (first_fill, first_pat_style, first_pat_color) =
         resolve_fill_and_pattern(&wb.styles, first_id);
     let mut m = FmtMixed::default();
+    let area = (u64::from(r2 - r1) + 1) * (u64::from(c2 - c1) + 1);
+    if area <= 1
+        || (sh.styles.is_empty() && sh.row_styles.is_empty() && sh.col_styles.is_empty())
+    {
+        return m;
+    }
+    let mut seen_ids: HashSet<u16> = HashSet::with_capacity(16);
+    seen_ids.insert(first_id);
+    let mut record_id = |id: u16, m: &mut FmtMixed| -> bool {
+        if !seen_ids.insert(id) {
+            return false;
+        }
+        let s = wb.styles.get(id);
+        let (cur_fill, cur_pat_style, cur_pat_color) =
+            resolve_fill_and_pattern(&wb.styles, id);
+        m.font |= s.font != first.font;
+        m.size |= (s.size - first.size).abs() > f32::EPSILON;
+        m.bold |= s.bold != first.bold;
+        m.italic |= s.italic != first.italic;
+        m.underline |= s.underline != first.underline;
+        m.accounting_underline |= s.accounting_underline != first.accounting_underline;
+        m.double_underline |= s.double_underline != first.double_underline;
+        m.vertical_text |= s.vertical_text != first.vertical_text;
+        m.strikethrough |= s.strikethrough != first.strikethrough;
+        m.vert_align |= s.vert_align != first.vert_align;
+        m.rotation |= s.rotation != first.rotation;
+        m.color |= s.color != first.color;
+        m.fill |= cur_fill != first_fill;
+        m.pattern_style |= cur_pat_style != first_pat_style;
+        m.pattern_color |= cur_pat_color != first_pat_color;
+        m.halign |= s.halign != first.halign;
+        m.valign |= s.valign != first.valign;
+        m.wrap |= s.wrap != first.wrap;
+        m.shrink_to_fit |= s.shrink_to_fit != first.shrink_to_fit;
+        m.indent |= s.indent != first.indent;
+        m.format |= s.format != first.format;
+        for i in 0..4 {
+            m.border[i] |= s.border[i] != first.border[i];
+        }
+        m.locked |= s.locked != first.locked;
+        m.hidden |= s.hidden != first.hidden;
+        m.font
+            && m.size
+            && m.bold
+            && m.italic
+            && m.underline
+            && m.accounting_underline
+            && m.double_underline
+            && m.vertical_text
+            && m.strikethrough
+            && m.vert_align
+            && m.rotation
+            && m.color
+            && m.fill
+            && m.pattern_style
+            && m.pattern_color
+            && m.halign
+            && m.valign
+            && m.wrap
+            && m.shrink_to_fit
+            && m.indent
+            && m.format
+            && m.border.iter().all(|&b| b)
+            && m.locked
+            && m.hidden
+    };
+
+    if area > 256 {
+        let mut explicit_cells: u64 = 0;
+        let mut all_mixed = false;
+        sh.styles
+            .visit_rect_style_runs((r1, c1, r2, c2), |_col, run_r1, run_r2, id| {
+                explicit_cells = explicit_cells.saturating_add(u64::from(run_r2 - run_r1) + 1);
+                if record_id(id, &mut m) {
+                    all_mixed = true;
+                    return std::ops::ControlFlow::Break(());
+                }
+                std::ops::ControlFlow::Continue(())
+            });
+        if all_mixed || explicit_cells >= area {
+            return m;
+        }
+        if sh.row_styles.is_empty() && sh.col_styles.is_empty() {
+            let _ = record_id(0, &mut m);
+            return m;
+        }
+        if explicit_cells == 0 {
+            let total_rows = u64::from(r2 - r1) + 1;
+            let total_cols = u64::from(c2 - c1) + 1;
+            let mut styled_rows: u64 = 0;
+            for (&r, &id) in &sh.row_styles {
+                if r >= r1 && r <= r2 {
+                    styled_rows += 1;
+                    if record_id(id, &mut m) {
+                        return m;
+                    }
+                }
+            }
+            if styled_rows < total_rows {
+                let mut styled_cols: u64 = 0;
+                for (&c, &id) in &sh.col_styles {
+                    if c >= c1 && c <= c2 {
+                        styled_cols += 1;
+                        if record_id(id, &mut m) {
+                            return m;
+                        }
+                    }
+                }
+                if styled_cols < total_cols {
+                    let _ = record_id(0, &mut m);
+                }
+            }
+            return m;
+        }
+    }
+
     let mut seen: u32 = 0;
     'outer: for r in r1..=r2 {
         for c in c1..=c2 {
@@ -300,38 +418,9 @@ pub(crate) fn fmt_mixed_for_rect(
             }
             seen += 1;
             let id = sh.style_of(r, c);
-            if id == first_id {
-                continue;
+            if id != first_id && record_id(id, &mut m) {
+                break 'outer;
             }
-            let s = wb.styles.get(id);
-            let (cur_fill, cur_pat_style, cur_pat_color) =
-                resolve_fill_and_pattern(&wb.styles, id);
-            m.font |= s.font != first.font;
-            m.size |= (s.size - first.size).abs() > f32::EPSILON;
-            m.bold |= s.bold != first.bold;
-            m.italic |= s.italic != first.italic;
-            m.underline |= s.underline != first.underline;
-            m.accounting_underline |= s.accounting_underline != first.accounting_underline;
-            m.double_underline |= s.double_underline != first.double_underline;
-            m.vertical_text |= s.vertical_text != first.vertical_text;
-            m.strikethrough |= s.strikethrough != first.strikethrough;
-            m.vert_align |= s.vert_align != first.vert_align;
-            m.rotation |= s.rotation != first.rotation;
-            m.color |= s.color != first.color;
-            m.fill |= cur_fill != first_fill;
-            m.pattern_style |= cur_pat_style != first_pat_style;
-            m.pattern_color |= cur_pat_color != first_pat_color;
-            m.halign |= s.halign != first.halign;
-            m.valign |= s.valign != first.valign;
-            m.wrap |= s.wrap != first.wrap;
-            m.shrink_to_fit |= s.shrink_to_fit != first.shrink_to_fit;
-            m.indent |= s.indent != first.indent;
-            m.format |= s.format != first.format;
-            for i in 0..4 {
-                m.border[i] |= s.border[i] != first.border[i];
-            }
-            m.locked |= s.locked != first.locked;
-            m.hidden |= s.hidden != first.hidden;
         }
     }
     m
@@ -1014,6 +1103,98 @@ pub(crate) fn apply_style<F: Fn(&mut sheetcore::style::CellStyle)>(
     let _ = apply_style_cached(host, f);
 }
 
+/// Compact read-only two-tier row-interval index over selection rects for O(log K) overlap queries.
+/// Splits short (`<= 64` rows) and tall (`> 64` rows) rects so combining a whole-column selection
+/// with thousands of single-row selections never saturates the short tier's `prefix_max_r2`.
+struct SelRectLookup {
+    bbox: (u32, u32, u32, u32),
+    short: Vec<(u32, u32, u32, u32)>,
+    short_prefix_max_r2: Vec<u32>,
+    tall: Vec<(u32, u32, u32, u32)>,
+    tall_prefix_max_r2: Vec<u32>,
+}
+
+impl SelRectLookup {
+    const SHORT_MAX_SPAN: u32 = 64;
+
+    fn build_tier(rects: &mut [(u32, u32, u32, u32)]) -> Vec<u32> {
+        rects.sort_unstable_by_key(|&(r1, c1, r2, c2)| (r1, c1, r2, c2));
+        let mut prefix_max_r2 = Vec::with_capacity(rects.len());
+        let mut cur_max_r2 = 0u32;
+        for &(_, _, r2, _) in rects.iter() {
+            cur_max_r2 = cur_max_r2.max(r2);
+            prefix_max_r2.push(cur_max_r2);
+        }
+        prefix_max_r2
+    }
+
+    #[inline]
+    fn tier_overlaps(
+        sorted: &[(u32, u32, u32, u32)],
+        prefix_max_r2: &[u32],
+        mr1: u32,
+        mc1: u32,
+        mr2: u32,
+        mc2: u32,
+    ) -> bool {
+        if sorted.is_empty() {
+            return false;
+        }
+        let start = prefix_max_r2.partition_point(|&end| end < mr1);
+        let end = sorted.partition_point(|r| r.0 <= mr2);
+        if start >= end {
+            return false;
+        }
+        sorted[start..end]
+            .iter()
+            .any(|&(sr1, sc1, sr2, sc2)| mr1 <= sr2 && mr2 >= sr1 && mc1 <= sc2 && mc2 >= sc1)
+    }
+
+    fn new(rects: &[(u32, u32, u32, u32)]) -> Option<Self> {
+        if rects.is_empty() {
+            return None;
+        }
+        let mut min_r = u32::MAX;
+        let mut min_c = u32::MAX;
+        let mut max_r = 0u32;
+        let mut max_c = 0u32;
+        let mut short = Vec::new();
+        let mut tall = Vec::new();
+        for &(a, b, c, d) in rects {
+            let (r1, r2) = (a.min(c), a.max(c));
+            let (c1, c2) = (b.min(d), b.max(d));
+            min_r = min_r.min(r1);
+            min_c = min_c.min(c1);
+            max_r = max_r.max(r2);
+            max_c = max_c.max(c2);
+            if r2 - r1 <= Self::SHORT_MAX_SPAN {
+                short.push((r1, c1, r2, c2));
+            } else {
+                tall.push((r1, c1, r2, c2));
+            }
+        }
+        let short_prefix_max_r2 = Self::build_tier(&mut short);
+        let tall_prefix_max_r2 = Self::build_tier(&mut tall);
+        Some(Self {
+            bbox: (min_r, min_c, max_r, max_c),
+            short,
+            short_prefix_max_r2,
+            tall,
+            tall_prefix_max_r2,
+        })
+    }
+
+    fn overlaps(&self, mr1: u32, mc1: u32, mr2: u32, mc2: u32) -> bool {
+        let (mr1, mr2) = (mr1.min(mr2), mr1.max(mr2));
+        let (mc1, mc2) = (mc1.min(mc2), mc1.max(mc2));
+        if mr1 > self.bbox.2 || mr2 < self.bbox.0 || mc1 > self.bbox.3 || mc2 < self.bbox.1 {
+            return false;
+        }
+        Self::tier_overlaps(&self.short, &self.short_prefix_max_r2, mr1, mc1, mr2, mc2)
+            || Self::tier_overlaps(&self.tall, &self.tall_prefix_max_r2, mr1, mc1, mr2, mc2)
+    }
+}
+
 fn apply_style_cached<F: Fn(&mut sheetcore::style::CellStyle)>(
     host: &mut impl CellStyleHost,
     mut f: F,
@@ -1054,14 +1235,7 @@ fn apply_style_cached<F: Fn(&mut sheetcore::style::CellStyle)>(
         .iter()
         .map(|&(r1, c1, r2, c2)| u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1))
         .fold(0u64, |a, b| a.saturating_add(b));
-    let pairwise_disjoint = rects.len() <= 1
-        || (0..rects.len()).all(|i| {
-            ((i + 1)..rects.len()).all(|j| {
-                let (a1, b1, a2, b2) = rects[i];
-                let (c1, d1, c2, d2) = rects[j];
-                a2 < c1 || c2 < a1 || b2 < d1 || d2 < b1
-            })
-        });
+    let pairwise_disjoint = crate::selection_index::rects_are_pairwise_disjoint(&rects);
     if !host.has_net() && pairwise_disjoint && total > 1_024 {
         let si = host.ctx_mut().sheet_idx;
         for &rect in &rects {
@@ -1512,18 +1686,18 @@ pub(crate) fn toggle_merge(host: &mut impl CellStyleHost, on: bool) {
         let (si, matching_merges) = {
             let ctx = host.ctx_mut();
             let si = ctx.sheet_idx;
-            let matching_merges: Vec<(u32, u32, u32, u32)> = ctx
-                .wb
-                .sheet(si)
-                .merges
-                .iter()
-                .copied()
-                .filter(|&(mr1, mc1, mr2, mc2)| {
-                    rects.iter().any(|&(sr1, sc1, sr2, sc2)| {
-                        mr1 <= sr2 && mr2 >= sr1 && mc1 <= sc2 && mc2 >= sc1
-                    })
-                })
-                .collect();
+            let sh = ctx.wb.sheet(si);
+            let matching_merges: Vec<(u32, u32, u32, u32)> = if sh.merges.is_empty() {
+                Vec::new()
+            } else if let Some(lookup) = SelRectLookup::new(&rects) {
+                sh.merges
+                    .iter()
+                    .copied()
+                    .filter(|&(mr1, mc1, mr2, mc2)| lookup.overlaps(mr1, mc1, mr2, mc2))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             (si, matching_merges)
         };
         if matching_merges.is_empty() {
@@ -3788,5 +3962,35 @@ mod tests {
         assert!(host.wb.sheet(0).merges.contains(&(2, 0, 2, 1)));
         assert_eq!(host.wb.sheet(0).value(2, 0), Value::Text("行1左".into()));
         assert!(host.wb.sheet(0).value(2, 1).is_empty());
+    }
+
+    #[test]
+    fn sel_rect_lookup_and_fmt_mixed_handle_inverted_and_mixed_tall_short_rects() {
+        // Inverted input rects + whole-column tall rect combined with short rects
+        let mut rects = vec![(10_000, 3, 0, 3), (12, 0, 10, 0), (22, 0, 20, 0)];
+        for r in (100..500).step_by(2) {
+            rects.push((r, 1, r, 1));
+        }
+        let idx = SelRectLookup::new(&rects).expect("non-empty lookup");
+        // Inverted query strictly inside gap (would panic if start > end wasn't guarded/normalized)
+        assert!(!idx.overlaps(18, 0, 14, 0));
+        // Inverted query overlapping short rect (10..=12, col 0)
+        assert!(idx.overlaps(15, 0, 11, 0));
+        // Query hitting whole-column tall rect (col 3)
+        assert!(idx.overlaps(5_000, 3, 5_002, 3));
+        assert!(!idx.overlaps(5_000, 2, 5_002, 2));
+        // Short tier unaffected by tall rect saturation
+        assert!(idx.overlaps(200, 1, 200, 1));
+        assert!(!idx.overlaps(201, 1, 201, 1));
+
+        // fmt_mixed_for_rect with inverted coordinates over large sparse rect (>256 cells)
+        let mut wb = sheetcore::Workbook::new_blank();
+        let mut bold = sheetcore::style::CellStyle::default();
+        bold.bold = true;
+        let bold_id = wb.styles.intern(bold);
+        wb.sheets[0].row_styles.insert(5, bold_id);
+        let mixed = fmt_mixed_for_rect(&wb, 0, 500, 2, 0, 0);
+        assert!(mixed.bold, "inverted large rect should detect mixed row_styles");
+        assert!(!mixed.italic);
     }
 }

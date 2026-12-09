@@ -1338,9 +1338,21 @@ impl SheetApp {
                 }
                 let in_frozen = fx > 0 && p.x < body_x;
                 let (pmin, pmax, clo, chi) = col_pane_bounds(in_frozen);
+                let pane_cols = if in_frozen { frozen_cols } else { body_cols };
+                let Some((&vis_min, &vis_max)) = pane_cols.first().zip(pane_cols.last()) else {
+                    return None;
+                };
                 // 优先命中按钮，再命中括号线（倒序确保嵌套更深层优先）
                 for &(gs, ge, glv) in outline.cols.iter().rev() {
-                    let all_hidden = (gs..=ge).all(|c| sh.hidden_cols.contains(&c));
+                    let sum_idx = if sum_right {
+                        ge.saturating_add(1).min(16_383)
+                    } else {
+                        gs.saturating_sub(1)
+                    };
+                    if (ge < vis_min || gs > vis_max) && (sum_idx < vis_min || sum_idx > vis_max) {
+                        continue;
+                    }
+                    let all_hidden = sh.hidden_cols.covers_range(gs, ge);
                     let ty = outline_metrics.col_track_y(origin.y, glv);
                     let span = compute_outline_group_span(
                         gs,
@@ -1397,8 +1409,20 @@ impl SheetApp {
                 }
                 let in_frozen = fy > 0 && p.y < body_y;
                 let (pmin, pmax, clo, chi) = row_pane_bounds(in_frozen);
+                let pane_rows = if in_frozen { frozen_rows } else { body_rows };
+                let Some((&vis_min, &vis_max)) = pane_rows.first().zip(pane_rows.last()) else {
+                    return None;
+                };
                 for &(gs, ge, glv) in outline.rows.iter().rev() {
-                    let all_hidden = (gs..=ge).all(|r| sh.hidden_rows_user.contains(&r));
+                    let sum_idx = if sum_below {
+                        ge.saturating_add(1).min(1_048_575)
+                    } else {
+                        gs.saturating_sub(1)
+                    };
+                    if (ge < vis_min || gs > vis_max) && (sum_idx < vis_min || sum_idx > vis_max) {
+                        continue;
+                    }
+                    let all_hidden = sh.hidden_rows_user.covers_range(gs, ge);
                     let tx = outline_metrics.row_track_x(origin.x, glv);
                     let span = compute_outline_group_span(
                         gs,
@@ -1474,69 +1498,25 @@ impl SheetApp {
         // 列标题
         // Excel：选区覆盖到的列在列头上整块加深（不是只有活动格那一列）。
         let (sr1, sc1, sr2, sc2) = self.expand_single_merge_rect(self.sel_rect());
-        // 合并 extra_sel 的行/列区间再二分查询，避免 Ctrl+G 定位出数万碎片区域时每帧 O(表头数 × N) 卡顿
-        let merge_intervals = |mut raw: Vec<(u32, u32)>| -> Vec<(u32, u32)> {
-            if raw.len() <= 1 {
-                return raw;
-            }
-            raw.sort_unstable();
-            let mut out: Vec<(u32, u32)> = Vec::with_capacity(raw.len().min(256));
-            for (a, b) in raw {
-                if let Some(last) = out.last_mut() {
-                    if a <= last.1.saturating_add(1) {
-                        last.1 = last.1.max(b);
-                        continue;
-                    }
-                }
-                out.push((a, b));
-            }
-            out
-        };
-        let extra_col_intervals: Vec<(u32, u32)> = if self.doc.view.extra_sel.is_empty() {
-            Vec::new()
-        } else {
-            merge_intervals(
-                self.doc.view.extra_sel
-                    .iter()
-                    .map(|&rect| {
-                        let (_, c1, _, c2) = self.expand_single_merge_rect(rect);
-                        (c1, c2)
-                    })
-                    .collect(),
-            )
-        };
-        let extra_row_intervals: Vec<(u32, u32)> = if self.doc.view.extra_sel.is_empty() {
-            Vec::new()
-        } else {
-            merge_intervals(
-                self.doc.view.extra_sel
-                    .iter()
-                    .map(|&rect| {
-                        let (r1, _, r2, _) = self.expand_single_merge_rect(rect);
-                        (r1, r2)
-                    })
-                    .collect(),
-            )
-        };
-        let interval_contains = |ivs: &[(u32, u32)], x: u32| -> bool {
-            let idx = ivs.partition_point(|&(a, _)| a <= x);
-            idx > 0 && x <= ivs[idx - 1].1
-        };
-        let interval_overlaps = |ivs: &[(u32, u32)], lo: u32, hi: u32| -> bool {
-            let idx = ivs.partition_point(|&(_, b)| b < lo);
-            idx < ivs.len() && ivs[idx].0 <= hi
-        };
+        // 复用缓存的 SelectionIndex 行/列合并区间，O(1)/帧避免数千碎片选区每帧 2× O(K log K) 重建
+        let sel_idx = (!self.doc.view.extra_sel.is_empty()).then(|| self.selection_index());
+        let extra_col_intervals: &[(u32, u32)] = sel_idx
+            .as_deref()
+            .map_or(&[], |idx| idx.extra_col_intervals());
+        let extra_row_intervals: &[(u32, u32)] = sel_idx
+            .as_deref()
+            .map_or(&[], |idx| idx.extra_row_intervals());
         let col_selected = |c: u32| -> bool {
-            (sc1..=sc2).contains(&c) || interval_contains(&extra_col_intervals, c)
+            (sc1..=sc2).contains(&c) || crate::selection_index::interval_contains(extra_col_intervals, c)
         };
         let row_selected = |r: u32| -> bool {
-            (sr1..=sr2).contains(&r) || interval_contains(&extra_row_intervals, r)
+            (sr1..=sr2).contains(&r) || crate::selection_index::interval_contains(extra_row_intervals, r)
         };
         let col_range_selected = |lo: u32, hi: u32| -> bool {
-            (sc1 <= hi && sc2 >= lo) || interval_overlaps(&extra_col_intervals, lo, hi)
+            (sc1 <= hi && sc2 >= lo) || crate::selection_index::interval_overlaps(extra_col_intervals, lo, hi)
         };
         let row_range_selected = |lo: u32, hi: u32| -> bool {
-            (sr1 <= hi && sr2 >= lo) || interval_overlaps(&extra_row_intervals, lo, hi)
+            (sr1 <= hi && sr2 >= lo) || crate::selection_index::interval_overlaps(extra_row_intervals, lo, hi)
         };
         // 列标底色与独立分级大纲轨道底色分层铺设，使大纲括号区与列标/行号区视觉边界清晰
         if outline_metrics.col_gutter_h > 0.0 {
@@ -1987,8 +1967,23 @@ impl SheetApp {
                     let pos_of = |c: u32| if frozen { view.x.frozen(c) } else { view.x.body(c) };
                     let size_of = |c: u32| cols.size(c) * size_scale;
 
+                    let vis_col_bounds = pane_cols.first().copied().zip(pane_cols.last().copied());
                     for &(gs, ge, glv) in &outline.cols {
-                        let all_hidden = (gs..=ge).all(|c| sh.hidden_cols.contains(&c));
+                        if let Some((vis_min, vis_max)) = vis_col_bounds {
+                            let sum_idx = if sum_right {
+                                ge.saturating_add(1).min(16_383)
+                            } else {
+                                gs.saturating_sub(1)
+                            };
+                            if (ge < vis_min || gs > vis_max)
+                                && (sum_idx < vis_min || sum_idx > vis_max)
+                            {
+                                continue;
+                            }
+                        } else {
+                            continue;
+                        }
+                        let all_hidden = sh.hidden_cols.covers_range(gs, ge);
                         let span = compute_outline_group_span(
                             gs, ge, sum_right, 16_383, all_hidden, pmin, pmax, clo, chi, pos_of, size_of,
                         );
@@ -2095,8 +2090,23 @@ impl SheetApp {
                     let pos_of = |r: u32| if frozen { view.y.frozen(r) } else { view.y.body(r) };
                     let size_of = |r: u32| rows.size(r) * size_scale;
 
+                    let vis_row_bounds = pane_rows.first().copied().zip(pane_rows.last().copied());
                     for &(gs, ge, glv) in &outline.rows {
-                        let all_hidden = (gs..=ge).all(|r| sh.hidden_rows_user.contains(&r));
+                        if let Some((vis_min, vis_max)) = vis_row_bounds {
+                            let sum_idx = if sum_below {
+                                ge.saturating_add(1).min(1_048_575)
+                            } else {
+                                gs.saturating_sub(1)
+                            };
+                            if (ge < vis_min || gs > vis_max)
+                                && (sum_idx < vis_min || sum_idx > vis_max)
+                            {
+                                continue;
+                            }
+                        } else {
+                            continue;
+                        }
+                        let all_hidden = sh.hidden_rows_user.covers_range(gs, ge);
                         let span = compute_outline_group_span(
                             gs, ge, sum_below, 1_048_575, all_hidden, pmin, pmax, clo, chi, pos_of, size_of,
                         );

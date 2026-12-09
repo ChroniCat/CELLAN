@@ -5523,3 +5523,235 @@ fn general_long_decimal_auto_rounds_without_hashes_and_col_divider_dblclick_auto
     assert!(app.apply_undo(false));
     assert!((app.wb.sheet(0).cols.size(1) - 45.0).abs() < 0.1);
 }
+
+#[test]
+fn goto_blanks_11738_col_semantics_edge_cases_and_partial_column_clip() {
+    let _env = crate::test_env::TestEnv::new("goto-blanks-11738-semantics");
+    let ctx = egui::Context::default();
+    let mut app = wps_app(&ctx);
+
+    // 1) 11,738-row x 1-col alternating blanks (even rows populated, odd rows blank) -> 5,869 disjoint blank rects
+    {
+        let sh = app.wb.sheet_mut(0);
+        for r in (0..11_738u32).step_by(2) {
+            sh.set(
+                r,
+                0,
+                Cell {
+                    value: Value::Text(format!("G{}", r / 2).into()),
+                    formula: None,
+                },
+            );
+        }
+    }
+    let rev_before = app.doc.view.extra_sel_rev;
+    app.sel = (0, 0);
+    app.sel_end = (11_737, 0);
+    app.doc.view.extra_sel.clear();
+    let t0 = std::time::Instant::now();
+    app.select_special(crate::wps_menus::SpecialTarget::Blanks);
+    let elapsed = t0.elapsed();
+    assert_eq!(app.sel, (1, 0), "first blank should be A2");
+    assert_eq!(app.sel_end, (1, 0));
+    assert_eq!(app.doc.view.extra_sel.len(), 5_868, "remaining 5,868 disjoint blank rects");
+    assert_eq!(app.doc.view.extra_sel.last(), Some(&(11_737, 0, 11_737, 0)));
+    assert!(app.doc.view.extra_sel_rev > rev_before, "extra_sel_rev must bump");
+    assert!(
+        app.status.contains("5869"),
+        "status should report exact 5869 blanks: {}",
+        app.status
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "sparse Go To Blanks on 11,738 rows took too long: {elapsed:?}"
+    );
+
+    // 2) Partial-column selection A2:A1048576 (r1 > 0, r2 == MAX_ROWS - 1) must clip to used_mr (11,736) instead of failing 500k cap
+    app.sel = (1, 0);
+    app.sel_end = (1_048_575, 0);
+    app.doc.view.extra_sel.clear();
+    app.select_special(crate::wps_menus::SpecialTarget::Blanks);
+    assert_eq!(app.sel, (1, 0));
+    assert_eq!(app.doc.view.extra_sel.len(), 5_867, "odd rows 1..=11,735 = 5,868 blanks (1 + 5,867 extra)");
+    assert_eq!(app.doc.view.extra_sel.last(), Some(&(11_735, 0, 11_735, 0)));
+    assert!(app.status.contains("5868"), "partial-column clip failed: {}", app.status);
+
+    // 3) Overlapping multi-selection search_rects must deduplicate without double-counting blanks
+    app.sel = (0, 0);
+    app.sel_end = (9, 0);
+    app.doc.view.extra_sel = vec![(4, 0, 13, 0)];
+    app.select_special(crate::wps_menus::SpecialTarget::Blanks);
+    assert_eq!(app.sel_rects().len(), 7, "rows 1,3,5,7,9,11,13 = 7 unique blanks");
+    assert!(app.status.contains("7"), "overlapping search rects must not double-count: {}", app.status);
+
+    // 4) Formula returning "", formatted empty cell, non-empty merge, and empty merge semantics on column B
+    let bold_sid = {
+        let mut st = app.wb.styles.get(0).clone();
+        st.bold = true;
+        app.wb.styles.intern(st)
+    };
+    {
+        let sh = app.wb.sheet_mut(0);
+        // B1: formula returning "" -> NOT blank
+        sh.set(
+            0,
+            1,
+            Cell {
+                value: Value::Text("".into()),
+                formula: Some("=\"\"".into()),
+            },
+        );
+        // B2: formatted empty cell -> IS blank
+        sh.set_style(1, 1, bold_sid);
+        // B3:B4: non-empty merge -> neither anchor nor interior is blank
+        sh.set(2, 1, Cell { value: Value::Text("M".into()), formula: None });
+        sh.merges.merge_range(2, 1, 3, 1);
+        // B5:B6: empty merge -> anchor B5 IS blank, interior B6 is NOT blank
+        sh.merges.merge_range(4, 1, 5, 1);
+        // B7: plain blank -> IS blank
+        // B8: number -> NOT blank
+        sh.set(7, 1, Cell { value: Value::Number(42.0), formula: None });
+    }
+    app.sel = (0, 1);
+    app.sel_end = (7, 1);
+    app.doc.view.extra_sel.clear();
+    app.select_special(crate::wps_menus::SpecialTarget::Blanks);
+    let mut got = app.sel_rects();
+    got.sort_unstable();
+    assert_eq!(
+        got,
+        vec![(1, 1, 1, 1), (4, 1, 4, 1), (6, 1, 6, 1)],
+        "expected formatted empty B2, empty merge anchor B5, and blank B7 only"
+    );
+    assert!(app.status.contains("3"), "expected 3 blanks: {}", app.status);
+}
+
+#[test]
+fn goto_blanks_11738_post_locate_ctrl_enter_style_delete_and_predicates() {
+    let _env = crate::test_env::TestEnv::new("goto-blanks-11738-post-locate");
+    let ctx = egui::Context::default();
+    let mut app = wps_app(&ctx);
+
+    {
+        let sh = app.wb.sheet_mut(0);
+        for r in (0..11_738u32).step_by(2) {
+            sh.set(
+                r,
+                0,
+                Cell {
+                    value: Value::Number(f64::from(r + 1)),
+                    formula: None,
+                },
+            );
+        }
+        // Unrelated DV / hyperlink / merge in column D so selection predicates exercise non-empty collections
+        sh.dv.push(sheetcore::dv::DataValidation {
+            ranges: vec![(0, 3, 11_737, 3)],
+            kind: sheetcore::dv::DvKind::Whole,
+            op: sheetcore::dv::DvOp::Between,
+            f1: "1".into(),
+            f2: "100".into(),
+            ..Default::default()
+        });
+        sh.hyperlinks.insert(
+            (10, 3),
+            sheetcore::hyperlinks::Hyperlink {
+                target: "https://example.com".into(),
+                external: true,
+                ..Default::default()
+            },
+        );
+        sh.merges.merge_range(10, 3, 11, 3);
+    }
+
+    // Select A1:A11738 -> Go To Blanks (5,869 disjoint rects)
+    app.sel = (0, 0);
+    app.sel_end = (11_737, 0);
+    app.doc.view.extra_sel.clear();
+    app.select_special(crate::wps_menus::SpecialTarget::Blanks);
+    assert_eq!(app.sel_rects().len(), 5_869);
+
+    // Predicates on K=5,869 disjoint rects must return exact answers quickly via SelectionIndex
+    let t_pred = std::time::Instant::now();
+    assert!(!app.selection_has_dv());
+    assert!(!app.selection_has_hyperlink());
+    assert!(!app.selection_has_merge());
+    assert!(!app.selection_has_pictures_or_textboxes());
+    assert!(
+        t_pred.elapsed() < std::time::Duration::from_secs(1),
+        "selection predicates on 5,869 rects too slow: {:?}",
+        t_pred.elapsed()
+    );
+
+    // Classic finance flow: type =A1 and Ctrl+Enter to fill all 5,869 blank rects
+    let (ar, ac) = app.sel;
+    let prev = sheetcore::cell_name(ar.saturating_sub(1), ac);
+    app.begin_edit(Some(format!("={prev}")));
+    let t_fill = std::time::Instant::now();
+    assert!(app.commit_edit_fill_selection(), "Ctrl+Enter formula fill failed: {}", app.status);
+    assert!(
+        t_fill.elapsed() < std::time::Duration::from_secs(5),
+        "Ctrl+Enter fill across 5,869 blanks too slow: {:?}",
+        t_fill.elapsed()
+    );
+    assert_eq!(app.wb.sheet(0).formula_of(1, 0), Some("=A1"));
+    assert_eq!(app.wb.sheet(0).formula_of(5_001, 0), Some("=A5001"));
+    assert_eq!(app.wb.sheet(0).formula_of(11_737, 0), Some("=A11737"));
+    assert_eq!(app.doc.view.extra_sel.len(), 5_868, "Ctrl+Enter must preserve multi-selection");
+
+    // Bold styling across all 5,869 disjoint rects (O(K log K) disjoint fast-path in apply_style_cached)
+    let t_style = std::time::Instant::now();
+    app.apply_style(|s| s.bold = true);
+    assert!(
+        t_style.elapsed() < std::time::Duration::from_secs(2),
+        "apply_style across 5,869 rects too slow: {:?}",
+        t_style.elapsed()
+    );
+    assert!(app.wb.styles.get(app.wb.sheet(0).style_of(1, 0)).bold);
+    assert!(app.wb.styles.get(app.wb.sheet(0).style_of(5_001, 0)).bold);
+    assert!(app.wb.styles.get(app.wb.sheet(0).style_of(11_737, 0)).bold);
+    assert!(!app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).bold);
+
+    // fmt_mixed_for_rect on 11,738-row column detects mixed bold cleanly
+    let mixed = crate::cell_edit_ops::fmt_mixed_for_rect(&app.wb, 0, 0, 0, 11_737, 0);
+    assert!(mixed.bold, "column A has mixed bold after styling blanks");
+    let uniform = crate::cell_edit_ops::fmt_mixed_for_rect(&app.wb, 0, 0, 1, 11_737, 1);
+    assert!(!uniform.bold, "column B is uniformly unstyled");
+
+    // Fast literal DV check on 5,869 rects without whole-workbook clone
+    app.wb.sheet_mut(0).dv.push(sheetcore::dv::DataValidation {
+        ranges: vec![(0, 0, 11_737, 0)],
+        kind: sheetcore::dv::DvKind::Whole,
+        op: sheetcore::dv::DvOp::Between,
+        f1: "1".into(),
+        f2: "100".into(),
+        error_style: sheetcore::dv::DvStyle::Stop,
+        ..Default::default()
+    });
+    assert!(app.selection_has_dv());
+    app.begin_edit(Some("999".into()));
+    assert!(!app.commit_edit_fill_selection(), "Stop DV must reject 999");
+    app.cancel_edit();
+    app.begin_edit(Some("50".into()));
+    let t_dv = std::time::Instant::now();
+    assert!(app.commit_edit_fill_selection(), "valid literal 50 must pass DV: {}", app.status);
+    assert!(
+        t_dv.elapsed() < std::time::Duration::from_secs(3),
+        "literal Ctrl+Enter with DV across 5,869 rects too slow: {:?}",
+        t_dv.elapsed()
+    );
+    assert_eq!(app.wb.sheet(0).value(1, 0), Value::Number(50.0));
+    assert_eq!(app.wb.sheet(0).value(11_737, 0), Value::Number(50.0));
+
+    // Delete / ClearContents across all 5,869 disjoint rects
+    let t_del = std::time::Instant::now();
+    app.clear_rects(ClearPart::Contents);
+    assert!(
+        t_del.elapsed() < std::time::Duration::from_secs(2),
+        "clear_rects across 5,869 rects too slow: {:?}",
+        t_del.elapsed()
+    );
+    assert_eq!(app.wb.sheet(0).value(1, 0), Value::Empty);
+    assert_eq!(app.wb.sheet(0).value(11_737, 0), Value::Empty);
+    assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(1.0), "non-blank even rows preserved");
+}

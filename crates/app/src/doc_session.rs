@@ -238,10 +238,12 @@ pub(crate) struct DocCore {
     pub(crate) net: Option<net::Net>,
 }
 
-/// 单文档视图与选区状态（12 字段）。
+/// 单文档视图与选区状态（13 字段）。
 pub(crate) struct DocViewState {
     /// Ctrl+点击追加的多块选区
     pub(crate) extra_sel: Vec<(u32, u32, u32, u32)>,
+    /// 单调递增的多选区变更版本号，供 `SelectionIndex` 等派生缓存 O(1) 判定命中
+    pub(crate) extra_sel_rev: u64,
     pub(crate) scroll: Vec2,
     /// 缩放
     pub(crate) zoom: f32,
@@ -262,9 +264,15 @@ pub(crate) struct DocViewState {
 }
 
 impl DocViewState {
+    #[inline]
+    pub(crate) fn bump_extra_sel_rev(&mut self) {
+        self.extra_sel_rev = self.extra_sel_rev.wrapping_add(1);
+    }
+
     pub(crate) fn new_blank() -> Self {
         Self {
             extra_sel: Vec::new(),
+            extra_sel_rev: 0,
             scroll: Vec2::ZERO,
             zoom: opening_zoom(100),
             view_mode: 0,

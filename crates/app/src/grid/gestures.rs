@@ -465,7 +465,8 @@ impl SheetApp {
                     );
                     let c = view.x.index_at(cp.x);
                     let r = view.y.index_at(cp.y);
-                    match self.interaction.grid_press_mode.clone() {
+                    let press_mode = std::mem::replace(&mut self.interaction.grid_press_mode, GridPressMode::None);
+                    match &press_mode {
                         GridPressMode::CtrlDeselect {
                             anchor,
                             before_sel,
@@ -474,20 +475,20 @@ impl SheetApp {
                             before_extra,
                             before_rects,
                         } => {
-                            let cut = self.expand_merge_closure_rect(normalize_cell_rect(anchor, (r, c)));
+                            let cut = self.expand_merge_closure_rect(normalize_cell_rect(*anchor, (r, c)));
                             self.apply_deselect_from_snapshot(
-                                &before_rects,
+                                before_rects,
                                 cut,
-                                before_sel,
-                                before_sel_end,
-                                before_nav_rect,
-                                &before_extra,
+                                *before_sel,
+                                *before_sel_end,
+                                *before_nav_rect,
+                                before_extra,
                             );
                             ctx.request_repaint();
                         }
                         GridPressMode::ShiftExtend { anchor } => {
                             let prev = (self.sel, self.sel_end, self.interaction.nav_rect);
-                            if self.apply_selection_span(anchor, (r, c), true)
+                            if self.apply_selection_span(*anchor, (r, c), true)
                                 && (self.sel, self.sel_end, self.interaction.nav_rect) != prev
                             {
                                 ctx.request_repaint();
@@ -498,7 +499,7 @@ impl SheetApp {
                         | GridPressMode::CtrlShiftExtend { anchor } => {
                             // 拖选按完整合并闭包检查：既防中间禁选格，又保证跨合并单元格时自动包住最后一块完整合并区域
                             let prev = (self.sel, self.sel_end, self.interaction.nav_rect);
-                            if self.apply_selection_span(anchor, (r, c), false)
+                            if self.apply_selection_span(*anchor, (r, c), false)
                                 && (self.sel, self.sel_end, self.interaction.nav_rect) != prev
                             {
                                 ctx.request_repaint();
@@ -515,6 +516,7 @@ impl SheetApp {
                         }
                         GridPressMode::Hyperlink => {}
                     }
+                    self.interaction.grid_press_mode = press_mode;
                 }
             }
         }
@@ -951,6 +953,7 @@ impl SheetApp {
                         self.block_selection();
                     } else {
                         self.doc.view.extra_sel.clear();
+                        self.doc.view.bump_extra_sel_rev();
                         self.interaction.nav_rect = None;
                         self.sel = (0, 0);
                         self.sel_end = (1_048_575, 16_383);
@@ -1059,9 +1062,7 @@ impl SheetApp {
                 // Excel：右击不在任意选区（含 Ctrl 多选区）里的格子时，才把选区挪过去再弹菜单
                 if p.x > origin.x + head_w && p.y > origin.y + hh {
                     let (cr, cc) = (view.y.index_at(p.y), view.x.index_at(p.x));
-                    let in_selection = self.expanded_sel_rects().into_iter().any(|rect| {
-                        rect_contains_cell(rect, (cr, cc))
-                    });
+                    let in_selection = self.selection_index().expanded_contains_cell(cr, cc);
                     if !in_selection {
                         let hit = match self.caches.cf_inputs.merges.at(cr, cc) {
                             Some((mr1, mc1, _, _)) => (mr1, mc1),
@@ -1070,6 +1071,7 @@ impl SheetApp {
                         self.sel = hit;
                         self.sel_end = hit;
                         self.doc.view.extra_sel.clear();
+                        self.doc.view.bump_extra_sel_rev();
                         self.interaction.nav_rect = None;
                     }
                 }
@@ -1277,7 +1279,16 @@ impl SheetApp {
                 }
             }
         }
-        let press_mode_at_release = self.interaction.grid_press_mode.clone();
+        let was_press_hyperlink = matches!(self.interaction.grid_press_mode, GridPressMode::Hyperlink);
+        let was_press_none = matches!(self.interaction.grid_press_mode, GridPressMode::None);
+        let was_press_modifier = matches!(
+            self.interaction.grid_press_mode,
+            GridPressMode::CtrlAdd { .. }
+                | GridPressMode::CtrlDeselect { .. }
+                | GridPressMode::ShiftExtend { .. }
+                | GridPressMode::CtrlShiftExtend { .. }
+                | GridPressMode::Hyperlink
+        );
         let armed_ctrl_copy = self.interaction.cell_move_armed.is_some_and(|a| a.copy);
         if ui.input(|i| i.pointer.any_released()) {
             self.clear_grid_press();
@@ -1453,11 +1464,11 @@ impl SheetApp {
                     let shift = ui.input(|i| i.modifiers.shift);
                     if hit_dropdown_btn {
                         // 点击外部数据验证或表格汇总下拉按钮时保留当前选区，由对应下拉组件响应
-                    } else if matches!(press_mode_at_release, GridPressMode::Hyperlink) {
+                    } else if was_press_hyperlink {
                         if let Some(link) = self.hyperlink_at_cell(hit) {
                             self.open_hyperlink(&link);
                         }
-                    } else if matches!(press_mode_at_release, GridPressMode::None)
+                    } else if was_press_none
                         && !self.interaction.drag_cancelled_until_release
                     {
                         // 单帧合成点击测试、边框/填充柄未拖动点按、或提交非公式编辑后的首次落点：
@@ -1479,16 +1490,7 @@ impl SheetApp {
                     }
                     // 双击单元格：透视表可折叠行/列标签先切换展开/折叠，数据格下钻明细，其余可重命名标题进入原地编辑。
                     // Ctrl/Shift 修饰点击（如连续 Ctrl 点选/反选同一格）绝不误触发格内编辑。
-                    let modifier_click = ctrl_click
-                        || shift
-                        || matches!(
-                            press_mode_at_release,
-                            GridPressMode::CtrlAdd { .. }
-                                | GridPressMode::CtrlDeselect { .. }
-                                | GridPressMode::ShiftExtend { .. }
-                                | GridPressMode::CtrlShiftExtend { .. }
-                                | GridPressMode::Hyperlink
-                        );
+                    let modifier_click = ctrl_click || shift || was_press_modifier;
                     let body_double = resp.double_clicked()
                         && !hit_dropdown_btn
                         && !modifier_click
@@ -1593,10 +1595,10 @@ impl SheetApp {
             if self.editor.wiz_pick.is_none() && self.hyperlink_at_cell(hit).is_some() {
                 return Some(GridPressMode::Hyperlink);
             }
-            let before_rects = self.expanded_sel_rects();
             let already_selected = self.editor.wiz_pick.is_none()
-                && before_rects.iter().any(|&rect| rect_contains_cell(rect, hit));
+                && self.selection_index().expanded_contains_cell(hit.0, hit.1);
             if already_selected {
+                let before_rects = self.expanded_sel_rects();
                 let before_sel = self.sel;
                 let before_sel_end = self.sel_end;
                 let before_nav_rect = self.interaction.nav_rect;
@@ -1622,6 +1624,7 @@ impl SheetApp {
             let previous = self.expand_single_merge_rect(self.sel_rect());
             if !self.doc.view.extra_sel.contains(&previous) {
                 self.doc.view.extra_sel.push(previous);
+                self.doc.view.bump_extra_sel_rev();
             }
             self.interaction.nav_rect = None;
             self.sel = hit;
@@ -1645,6 +1648,7 @@ impl SheetApp {
                 return None;
             }
             self.doc.view.extra_sel.clear();
+            self.doc.view.bump_extra_sel_rev();
             return Some(GridPressMode::ShiftExtend { anchor });
         }
         if self.sel_blocked_at(hit.0, hit.1) {
@@ -1652,6 +1656,7 @@ impl SheetApp {
             return None;
         }
         self.doc.view.extra_sel.clear();
+        self.doc.view.bump_extra_sel_rev();
         self.interaction.nav_rect = None;
         self.sel = hit;
         self.sel_end = hit;
