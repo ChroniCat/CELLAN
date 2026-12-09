@@ -214,16 +214,186 @@ fn rk_value(rk: u32) -> f64 {
     v
 }
 
+/// 判断 BIFF8 `NOTE (0x001C)` 记录是否为可完整建模的标准纯文本单元格批注：
+/// `grbit == 0`（非固定显示/特殊标志）、非零 `idObj`（BIFF8 OBJ/TXO 批注，非旧 BIFF5 内联批注），
+/// 且 `stAuthor` 长度在 MS-XLS 规定的 1..=54 UTF-16 码元范围内且未截断。
+fn is_modeled_note_record(body: &[u8]) -> bool {
+    if body.len() < 11 {
+        return false;
+    }
+    let grbit = u16::from_le_bytes([body[4], body[5]]);
+    let id_obj = u16::from_le_bytes([body[6], body[7]]);
+    let cch = usize::from(u16::from_le_bytes([body[8], body[9]]));
+    let str_flags = body[10];
+    if grbit != 0 || id_obj == 0 || !(1..=54).contains(&cch) || str_flags > 1 {
+        return false;
+    }
+    let wide = (str_flags & 1) != 0;
+    let Some(author_bytes) = cch.checked_mul(if wide { 2 } else { 1 }) else {
+        return false;
+    };
+    11usize
+        .checked_add(author_bytes)
+        .is_some_and(|end| end <= body.len())
+}
+
+/// 判断 BIFF8 `OBJ (0x005D)` 记录是否为已建模的批注框（`ot=25`）或自动筛选/数据验证下拉按钮（`ot=20`）。
+/// 其余所有对象（图表 `ot=5`、文本框 `ot=6`、图片 `ot=8`、自选图形 `ot=30`、带宏/单元格链接的窗体控件等）
+/// 均视为未建模图形/图表对象。
+fn is_modeled_obj_record(body: &[u8]) -> bool {
+    // MS-XLS §2.4.181 Obj 必须以 FtCmo (ft=0x0015, cb=18 -> 22 字节) 起始。
+    if body.len() < 26 || body[..4] != [0x15, 0x00, 0x12, 0x00] {
+        return false;
+    }
+    let ot = u16::from_le_bytes([body[4], body[5]]);
+    match ot {
+        // ot = 25 (0x0019): 单元格批注框，仅允许 FtNts (0x000D, cb=22) 与 FtEnd (0x0000)
+        0x0019 => {
+            let mut p = 22usize;
+            while p + 4 <= body.len() {
+                let ft = u16::from_le_bytes([body[p], body[p + 1]]);
+                let cb = usize::from(u16::from_le_bytes([body[p + 2], body[p + 3]]));
+                match ft {
+                    0x0000 => return cb == 0 && p + 4 == body.len(),
+                    0x000D if cb == 22 => {
+                        let Some(next) = p.checked_add(4 + cb) else {
+                            return false;
+                        };
+                        if next > body.len() {
+                            return false;
+                        }
+                        p = next;
+                    }
+                    _ => return false,
+                }
+            }
+            false
+        }
+        // ot = 20 (0x0014): 自动筛选/数据验证下拉 ComboBox，仅允许 FtSbs (0x000C) +
+        // 被动 FtLbsData (0x0013, cbFmla == 0, lct in AutoFilter(3) | DV(5)) 或纯 FtEnd
+        0x0014 => {
+            let mut p = 22usize;
+            while p + 4 <= body.len() {
+                let ft = u16::from_le_bytes([body[p], body[p + 1]]);
+                let cb = usize::from(u16::from_le_bytes([body[p + 2], body[p + 3]]));
+                match ft {
+                    0x0000 => return cb == 0 && p + 4 == body.len(),
+                    0x000C => {
+                        let Some(next) = p.checked_add(4 + cb) else {
+                            return false;
+                        };
+                        if next > body.len() {
+                            return false;
+                        }
+                        p = next;
+                    }
+                    0x0013 => {
+                        if p + 12 > body.len() {
+                            return false;
+                        }
+                        let cb_fmla = u16::from_le_bytes([body[p + 4], body[p + 5]]);
+                        let lct = body[p + 11];
+                        return cb_fmla == 0 && matches!(lct, 0x03 | 0x05);
+                    }
+                    _ => return false,
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// 返回 `MSODRAWING (0x00EC)` 若仅承载已建模批注/筛选下拉的 Escher 包装时，期望紧随其后的 BIFF8 记录标签
+/// (`Some(0x005D)` 对应 `ClientData`，`Some(0x01B6)` 对应 `ClientTextbox`)；否则返回 `None`（视为未建模图形）。
+fn modeled_msodrawing_expected_follow(body: &[u8]) -> Option<u16> {
+    const MAX_ESCHER_DEPTH: usize = 16;
+    if body.len() < 8 {
+        return None;
+    }
+    fn walk(buf: &[u8], off: usize, end: usize, depth: usize, last_atom: &mut Option<u16>) -> bool {
+        if depth > MAX_ESCHER_DEPTH {
+            return false;
+        }
+        let mut p = off;
+        while p < end {
+            if p + 8 > end {
+                return false;
+            }
+            let ver_inst = u16::from_le_bytes([buf[p], buf[p + 1]]);
+            let rtype = u16::from_le_bytes([buf[p + 2], buf[p + 3]]);
+            let rlen = u32::from_le_bytes([buf[p + 4], buf[p + 5], buf[p + 6], buf[p + 7]]) as usize;
+            let ver = ver_inst & 0x0F;
+            let inst = ver_inst >> 4;
+            if ver == 0x0F {
+                if !matches!(rtype, 0xF002 | 0xF003 | 0xF004) {
+                    return false;
+                }
+                let Some(full_end) = p.checked_add(8).and_then(|v| v.checked_add(rlen)) else {
+                    return false;
+                };
+                let sub_end = full_end.min(end);
+                if !walk(buf, p + 8, sub_end, depth + 1, last_atom) {
+                    return false;
+                }
+                if full_end > end {
+                    // Escher 容器跨多条 BIFF MSODRAWING 记录延续
+                    return true;
+                }
+                p = sub_end;
+            } else {
+                let Some(atom_end) = p.checked_add(8).and_then(|v| v.checked_add(rlen)) else {
+                    return false;
+                };
+                if atom_end > end {
+                    return false;
+                }
+                match rtype {
+                    // OfficeArtFSP: 0=组父节点, 201=HostControl(AutoFilter/DV), 202=TextBox(批注/文本框，由后续 OBJ 区分)
+                    0xF00A => {
+                        if !matches!(inst, 0 | 201 | 202) {
+                            return false;
+                        }
+                    }
+                    0xF011 | 0xF00D => {
+                        if rlen != 0 {
+                            return false;
+                        }
+                    }
+                    0xF008 | 0xF009 | 0xF00B | 0xF122 | 0xF010 | 0xF012 | 0xF11F | 0xF121 => {}
+                    _ => return false,
+                }
+                *last_atom = Some(rtype);
+                p = atom_end;
+            }
+        }
+        true
+    }
+    let mut last_atom = None;
+    if !walk(body, 0, body.len(), 0, &mut last_atom) {
+        return None;
+    }
+    match last_atom {
+        Some(0xF011) => Some(0x005D),
+        Some(0xF00D) => Some(0x01B6),
+        _ => None,
+    }
+}
+
 /// 将单条 BIFF8 记录映射到原生写入器无法完整重建的特性标签（与 `xlsx_binary::diagnose_biff` 单源一致）。
-/// 跳过被动 `_xlfn.*` 未来函数存根 `NAME (0x0018)`，使 `SUMIFS`/`COUNTIFS`/`IFERROR`/`XLOOKUP` 可走快速原生路径。
+/// 跳过被动 `_xlfn.*` 未来函数存根 `NAME (0x0018)`，并区分已建模的标准批注 `NOTE (0x001C)`、
+/// 批注框 `OBJ (ot=25)`、自动筛选/数据验证下拉 `OBJ (ot=20)` 及其配套 `MSODRAWING (0x00EC)` 与真正的图形/图表/嵌入对象。
 pub(crate) fn biff_unmodeled_feature(id: u16, body: &[u8]) -> Option<&'static str> {
     match id {
         0x01B0 | 0x01B1 | 0x0879 | 0x087A | 0x087B => Some("条件格式"),
         // Compatibility readers do not populate Sheet::dv. Only the full native
         // reader below may clear this diagnostic after decoding the collection.
         DVAL | DV => Some("数据验证"),
-        0x00EC | 0x005D => Some("图形、图表或嵌入对象"),
-        0x001C => Some("批注"),
+        0x00EC => modeled_msodrawing_expected_follow(body)
+            .is_none()
+            .then_some("图形、图表或嵌入对象"),
+        0x005D => (!is_modeled_obj_record(body)).then_some("图形、图表或嵌入对象"),
+        0x001C => (!is_modeled_note_record(body)).then_some("批注"),
         RSTRING => Some("RSTRING 分段格式"),
         0x00B0 => Some("数据透视表"),
         0x0871 | 0x0872 | 0x0877 | 0x0878 => Some("表格对象"),
@@ -381,6 +551,7 @@ pub fn preflight_biff_stream(stream: &[u8]) -> BiffPreflight {
     let mut stream_depth = 0u32;
     let mut validations = crate::xls_validation::Collection::default();
     let mut worksheet = false;
+    let mut expected_drawing_follow: Option<u16> = None;
     let mut i = 0usize;
     while i + 4 <= stream.len() {
         let typ = u16le(stream, i).unwrap();
@@ -394,12 +565,33 @@ pub fn preflight_biff_stream(stream: &[u8]) -> BiffPreflight {
         };
         let body = &stream[body_start..body_end];
 
+        if let Some(expected) = expected_drawing_follow.take() {
+            if typ != expected {
+                missing.insert("图形、图表或嵌入对象");
+            }
+        }
         if !validations.observe(typ, body) {
             missing.insert("数据验证");
         }
         if matches!(typ, DVAL | DV) {
             if !worksheet || stream_depth != 1 || !crate::xls_validation::modeled_record(typ, body) {
                 missing.insert("数据验证");
+            }
+        } else if typ == 0x00EC {
+            if !worksheet || stream_depth != 1 {
+                missing.insert("图形、图表或嵌入对象");
+            } else if let Some(follow) = modeled_msodrawing_expected_follow(body) {
+                expected_drawing_follow = Some(follow);
+            } else {
+                missing.insert("图形、图表或嵌入对象");
+            }
+        } else if typ == 0x005D {
+            if !worksheet || stream_depth != 1 || !is_modeled_obj_record(body) {
+                missing.insert("图形、图表或嵌入对象");
+            }
+        } else if typ == 0x001C {
+            if !worksheet || stream_depth != 1 || !is_modeled_note_record(body) {
+                missing.insert("批注");
             }
         } else if let Some(item) = biff_unmodeled_feature(typ, body) {
             missing.insert(item);
@@ -478,6 +670,9 @@ pub fn preflight_biff_stream(stream: &[u8]) -> BiffPreflight {
         i = body_end;
     }
 
+    if expected_drawing_follow.is_some() {
+        missing.insert("图形、图表或嵌入对象");
+    }
     if !validations.observe(EOF, &[]) {
         missing.insert("数据验证");
     }
@@ -1079,6 +1274,7 @@ fn parse_biff_worksheet_slot(
     let mut saw_worksheet_eof = false;
     let mut validations = crate::xls_validation::Collection::default();
     let mut saw_dval = false;
+    let mut expected_drawing_follow: Option<u16> = None;
     let mut col_widths: Vec<(u32, f32)> = Vec::new();
     let mut row_heights: Vec<(u32, f32)> = Vec::new();
     let mut hidden_cols: Vec<(u32, u32)> = Vec::new();
@@ -1138,6 +1334,11 @@ fn parse_biff_worksheet_slot(
         } else {
             true
         };
+        if let Some(expected) = expected_drawing_follow.take() {
+            if typ != expected {
+                missing.insert("图形、图表或嵌入对象");
+            }
+        }
         if !is_hot_cell {
             if matches!(typ, DVAL | DV) {
                 if stream_depth != 1 {
@@ -1177,6 +1378,22 @@ fn parse_biff_worksheet_slot(
             } else if typ == RSTRING {
                 if stream_depth != 1 || body.len() < 8 {
                     text_issues.insert("RSTRING 分段格式");
+                }
+            } else if typ == 0x00EC {
+                if stream_depth != 1 {
+                    missing.insert("图形、图表或嵌入对象");
+                } else if let Some(follow) = modeled_msodrawing_expected_follow(body) {
+                    expected_drawing_follow = Some(follow);
+                } else {
+                    missing.insert("图形、图表或嵌入对象");
+                }
+            } else if typ == 0x005D {
+                if stream_depth != 1 || !is_modeled_obj_record(body) {
+                    missing.insert("图形、图表或嵌入对象");
+                }
+            } else if typ == 0x001C {
+                if stream_depth != 1 || !is_modeled_note_record(body) {
+                    missing.insert("批注");
                 }
             } else if let Some(item) = biff_unmodeled_feature(typ, body) {
                 missing.insert(item);
@@ -2111,6 +2328,10 @@ fn read_biff8(
             text_issues.insert("RSTRING 分段格式");
         } else if matches!(typ, DVAL | DV) {
             missing.insert("数据验证");
+        } else if matches!(typ, 0x00EC | 0x005D) {
+            missing.insert("图形、图表或嵌入对象");
+        } else if typ == 0x001C {
+            missing.insert("批注");
         } else if typ == NAME_REC {
             // Defer NAME_REC classification until Pass 1 finishes so Print_Area / Print_Titles
             // and _FilterDatabase can be decoded with full EXTERNSHEET/SUPBOOK/BOUNDSHEET context.
@@ -2454,6 +2675,10 @@ fn read_biff8(
                     text_issues.insert("RSTRING 分段格式");
                 } else if matches!(typ, DVAL | DV) {
                     missing.insert("数据验证");
+                } else if matches!(typ, 0x00EC | 0x005D) {
+                    missing.insert("图形、图表或嵌入对象");
+                } else if typ == 0x001C {
+                    missing.insert("批注");
                 } else if let Some(item) = biff_unmodeled_feature(typ, body) {
                     missing.insert(item);
                 }

@@ -31,8 +31,6 @@ fn biff12(tag: u16) -> bool {
     )
 }
 
-const MAX_BIFF8_RECORD: usize = 8224;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct WpsExtension {
     pub(super) xf_count: usize,
@@ -42,90 +40,22 @@ pub(super) struct WpsExtension {
 // WPS writes an extra BIFF-framed root stream alongside the Workbook stream:
 // - 0x0809 (16 bytes): BOF
 // - 0x0FFB (+ optional 0x003C CONTINUE chunks when > 8224 bytes):
-//   u32 checksum + u16 xf_count + xf_count * 8-byte per-XF extended attributes
+//   u32 style JamCRC + u16 xf_count + xf_count * 8-byte per-XF extended attributes
 // - 0x0FF7 (12 bytes each, 0..sheet_count): per-sheet paper size metadata
+// - Optional WPS 12 trailing metadata: 0x0FF6, 0x0FF5 (4B), 0x0FF4 (2B), 0x0FF3 (4B)
 // - 0x000A (0 bytes): EOF
-// None of these validated records carry cell coordinates; unrecognized records
-// or malformed lengths are still rejected.
+// Delegated to `crate::biff8_cfb::validate_wps_etextdata` so preflight and relocation
+// enforce the exact same strict validation.
 pub(super) fn inspect_wps_extension(input: &mut impl Read) -> Result<WpsExtension> {
-    let mut input = io::BufReader::new(input);
-    let mut header = [0u8; 4];
-    let mut stage = 0u8;
-    let mut xf_count = 0usize;
-    let mut ffb_expected = 0usize;
-    let mut ffb_seen = 0usize;
-    let mut sheet_count = 0usize;
-
-    while input.read(&mut header[..1])? != 0 {
-        input.read_exact(&mut header[1..])?;
-        let tag = u16::from_le_bytes([header[0], header[1]]);
-        let size = u16::from_le_bytes([header[2], header[3]]);
-        let size_usize = usize::from(size);
-        let bail_unrecognized = || {
-            anyhow::anyhow!(
-                "WPS 扩展流含未识别的记录 0x{tag:04X} 或长度 {size}，无法验证其中的位置引用"
-            )
-        };
-
-        match (stage, tag) {
-            (0, 0x0809) if size_usize == 16 => {
-                ensure!(
-                    io::copy(&mut input.by_ref().take(16), &mut io::sink())? == 16,
-                    "WPS 扩展流不完整"
-                );
-                stage = 1;
-            }
-            (1, 0x0ffb) if (6..=MAX_BIFF8_RECORD).contains(&size_usize) => {
-                let mut ffb_head = [0u8; 6];
-                input.read_exact(&mut ffb_head).map_err(|_| anyhow::anyhow!("WPS 扩展流不完整"))?;
-                xf_count = usize::from(u16::from_le_bytes([ffb_head[4], ffb_head[5]]));
-                ffb_expected = 6usize
-                    .checked_add(xf_count.checked_mul(8).ok_or_else(bail_unrecognized)?)
-                    .ok_or_else(bail_unrecognized)?;
-                if size_usize > ffb_expected {
-                    return Err(bail_unrecognized());
-                }
-                let rem = (size_usize - 6) as u64;
-                ensure!(
-                    io::copy(&mut input.by_ref().take(rem), &mut io::sink())? == rem,
-                    "WPS 扩展流不完整"
-                );
-                ffb_seen = size_usize;
-                stage = 2;
-            }
-            (2, 0x003c)
-                if size_usize > 0
-                    && size_usize <= MAX_BIFF8_RECORD
-                    && ffb_seen < ffb_expected
-                    && ffb_seen.checked_add(size_usize).is_some_and(|n| n <= ffb_expected) =>
-            {
-                let take = u64::from(size);
-                ensure!(
-                    io::copy(&mut input.by_ref().take(take), &mut io::sink())? == take,
-                    "WPS 扩展流不完整"
-                );
-                ffb_seen += size_usize;
-            }
-            (2 | 3, 0x0ff7) if size_usize == 12 && ffb_seen == ffb_expected => {
-                let mut body = [0u8; 12];
-                input.read_exact(&mut body).map_err(|_| anyhow::anyhow!("WPS 扩展流不完整"))?;
-                let idx = usize::from(u16::from_le_bytes([body[0], body[1]]));
-                if idx != sheet_count {
-                    return Err(bail_unrecognized());
-                }
-                sheet_count += 1;
-                stage = 3;
-            }
-            (2 | 3, 0x000a) if size_usize == 0 && ffb_seen == ffb_expected => {
-                stage = 4;
-            }
-            _ => return Err(bail_unrecognized()),
-        }
-    }
-    ensure!(stage == 4 && ffb_seen == ffb_expected, "WPS 扩展流不完整");
+    let buf = crate::biff8_cfb::read_bounded_stream(
+        input,
+        crate::biff8_cfb::MAX_ETEXTDATA_BYTES,
+        "WPS 扩展流",
+    )?;
+    let info = crate::biff8_cfb::validate_wps_etextdata(&buf, None, None)?;
     Ok(WpsExtension {
-        xf_count,
-        sheet_count,
+        xf_count: info.xf_count,
+        sheet_count: info.sheet_count,
     })
 }
 
@@ -186,6 +116,8 @@ pub(super) fn inspect_biff12(input: &mut impl Read, part: &str) -> Result<Vec<[u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MAX_BIFF8_RECORD: usize = 8224;
 
     fn push_rec(out: &mut Vec<u8>, tag: u16, body: &[u8]) {
         out.extend_from_slice(&tag.to_le_bytes());
