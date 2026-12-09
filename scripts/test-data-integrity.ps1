@@ -53,6 +53,7 @@ try {
         "tx_commit_contract_is_exact_across_noop_style_value_mixed_rich_and_remote",
         "biff8_saved_receipt_and_row_op_rebase_roundtrip_and_compat",
         "overlay_propagates_biff8_source_and_row_ops_to_shared_peer_but_not_blank_guest",
+        "skips_straddling_merges_and_retains_the_full_extent_of_empty_columns",
         "wps_all_52_shapes_and_rich_properties_roundtrip_ooxml")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "audit_extra_dist") @(
         "dated_cash_flows_keep_amounts_and_dates_on_the_same_row",
@@ -313,6 +314,9 @@ try {
         "security_zero_fs_worker_parent_os_calls_heartbeats_junctions_and_unmounted_probes",
         "warm_sandbox_session_persistence_error_recovery_timeouts_cancel_and_zero_orphans",
         "wb_insert_images_parallel_batch_order_fits_limits_xlsx_roundtrip_and_undo",
+        "merged_cell_multi_select_drag_shift_ctrl_and_arrow_include_last_merge",
+        "frozen_pane_selection_tint_and_border_render_above_frozen_bg_including_with_merges_and_scroll",
+        "full_columns_copy_and_paste_succeed_with_straddling_and_contained_merges",
         "wps_shapes_all_52_insert_change_style_undo_redo_and_xlsx_roundtrip",
         "wps_shapes_zoom_frozen_coords_draw_mode_and_esc_cancel",
         "wps_shapes_multiselect_align_zorder_clipboard_nudge_inline_edit_and_studio",

@@ -396,7 +396,19 @@ impl SheetApp {
                 st.checked = self.chart_studio.sidebar_open && self.chart_at_sel().is_some();
             }
             "ChartToggleLabels" => {
-                st.checked = self.chart_at_sel().is_some_and(|c| c.show_labels);
+                let ch = self.chart_at_sel();
+                st.checked =
+                    ch.is_some_and(sheetcore::chart_engine::chart_has_visible_data_labels);
+                st.enabled = ch.is_some_and(|c| {
+                    if c.is_chartex || matches!(c.kind, sheetcore::charts::ChartKind::Unknown) {
+                        return false;
+                    }
+                    let caps = sheetcore::chart_engine::chart_label_capabilities(c);
+                    caps.supports_value
+                        || caps.supports_category
+                        || caps.supports_series
+                        || caps.supports_percent
+                });
             }
             "ChartToggleTrendline" => {
                 st.checked = self

@@ -116,23 +116,45 @@ impl Drop for RibbonGuard<'_> {
     }
 }
 
+/// 上下文功能区页签的统一可见性判定（功能区标签栏、命令主体与命令搜索面板共用）。
+///
+/// 当画布上已选中图表时，必须隐藏「透视表设计」（避免其中透视表样式色块被误点并改色原透视表）
+/// 及单元格表/迷你图设计页签；若当前选中的不是联动透视图，也一并隐藏「透视表分析」。
+pub(crate) fn context_tab_visible(app: &SheetApp, set_id: &str) -> bool {
+    let chart_sel = app.chart_at_sel();
+    let chart_selected = chart_sel.is_some();
+    let pivot_chart_selected = chart_sel.is_some_and(|ch| !ch.pivot_source.is_empty());
+    let shape_selected = app.interaction.tb_sel.is_some();
+    let pivot = app.active_pivot().is_some();
+    let ext_pivot = !pivot && app.external_pivot_at(app.sel).is_some();
+    match set_id {
+        "TabSetTableTools" => !chart_selected && !shape_selected && app.table_at_sel().is_some(),
+        "TabSetChartTools" => chart_selected,
+        "TabSetSparklineTools" => !chart_selected && !shape_selected && app.spark_at_sel().is_some(),
+        "TabSetPivotAnalyze" => {
+            (pivot || ext_pivot) && !shape_selected && (!chart_selected || pivot_chart_selected)
+        }
+        "TabSetPivotDesign" => !chart_selected && !shape_selected && pivot,
+        "TabSetDrawingTools" => shape_selected,
+        _ => false,
+    }
+}
+
 /// Lay out ordinary and contextual tabs in the space left by the two toolbars.
 pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
     let guard = RibbonGuard::new(app);
     let ribbon = &guard.ribbon;
     let app = &mut *guard.app;
     let mut tabs: Vec<_> = ribbon.tabs.iter().enumerate().skip(1).collect();
-    let pivot = app.active_pivot().is_some();
-    let ext_pivot = !pivot && app.external_pivot_at(app.sel).is_some();
-    for (id, index, present) in [
-        ("TabSetTableTools", 100, app.table_at_sel().is_some()),
-        ("TabSetChartTools", 101, app.chart_at_sel().is_some()),
-        ("TabSetSparklineTools", 102, app.spark_at_sel().is_some()),
-        ("TabSetPivotAnalyze", 103, pivot || ext_pivot),
-        ("TabSetPivotDesign", 104, pivot),
-        ("TabSetDrawingTools", 105, app.interaction.tb_sel.is_some()),
+    for (id, index) in [
+        ("TabSetTableTools", 100),
+        ("TabSetChartTools", 101),
+        ("TabSetSparklineTools", 102),
+        ("TabSetPivotAnalyze", 103),
+        ("TabSetPivotDesign", 104),
+        ("TabSetDrawingTools", 105),
     ] {
-        if present {
+        if context_tab_visible(app, id) {
             if let Some(context) = ribbon.context.iter().find(|c| c.set_id == id) {
                 tabs.push((index, &context.tab));
             }
@@ -310,29 +332,32 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
     // 上下文页签的宿主对象没了就退回「开始」（和 Excel 一样）
     // 文件还在后台打开时，选区/表格都还没就位，先别把上下文页签踢掉
     if app.tasks.open_rx.is_none() {
-        if app.chrome.ribbon_tab == 100 && app.table_at_sel().is_none() {
-            if crate::debug_flags::ribbon_log() {
+        let ctx_set = match app.chrome.ribbon_tab {
+            100 => Some("TabSetTableTools"),
+            101 => Some("TabSetChartTools"),
+            102 => Some("TabSetSparklineTools"),
+            103 => Some("TabSetPivotAnalyze"),
+            104 => Some("TabSetPivotDesign"),
+            105 => Some("TabSetDrawingTools"),
+            _ => None,
+        };
+        if let Some(set_id) = ctx_set
+            && !context_tab_visible(app, set_id)
+        {
+            if app.chrome.ribbon_tab == 100 && crate::debug_flags::ribbon_log() {
                 eprintln!(
                     "[ribbon] 上下文页签退回开始 sel={:?} 表={}",
                     app.sel,
                     app.wb.sheet(app.sheet_idx).tables.len()
                 );
             }
-            app.chrome.ribbon_tab = 1;
-        }
-        if app.chrome.ribbon_tab == 101 && app.chart_at_sel().is_none() {
-            app.chrome.ribbon_tab = 1;
-        }
-        if app.chrome.ribbon_tab == 102 && app.spark_at_sel().is_none() {
-            app.chrome.ribbon_tab = 1;
-        }
-        if (app.chrome.ribbon_tab == 103 && app.active_pivot().is_none() && app.external_pivot_at(app.sel).is_none())
-            || (app.chrome.ribbon_tab == 104 && app.active_pivot().is_none())
-        {
-            app.chrome.ribbon_tab = 1;
-        }
-        if app.chrome.ribbon_tab == 105 && app.interaction.tb_sel.is_none() {
-            app.chrome.ribbon_tab = 1;
+            app.chrome.ribbon_tab = if app.chart_at_sel().is_some() {
+                101
+            } else if app.interaction.tb_sel.is_some() {
+                105
+            } else {
+                1
+            };
         }
     }
     let cur_style = app.current_style();

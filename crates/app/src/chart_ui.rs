@@ -9,8 +9,10 @@ use crate::i18n::{is_en, pick};
 use crate::{cell_name, chart_view, ui_kit, SheetApp};
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use sheetcore::chart_engine::{
-    analyze_selection, build_smart_chart, infer_source_rect, series_rgb, switch_row_column,
-    theme_spec, ChartRecommendation, SelectionProfile,
+    analyze_selection, build_smart_chart, chart_has_visible_data_labels, chart_label_capabilities,
+    clear_all_data_labels, effective_label_position, enable_default_data_labels, infer_source_rect,
+    pie_labels_use_callout, series_rgb, switch_row_column, theme_spec, ChartRecommendation,
+    SelectionProfile,
 };
 use sheetcore::charts::{
     AxisConfig, BlankPolicy, Chart, ChartKind, ChartThemeId, ErrorBar, ErrorBarDir, ErrorBarKind,
@@ -177,6 +179,18 @@ const AXIS_NUM_FMT_PRESETS: &[(&str, &str)] = &[
     ("千位", "#,##0,\"千\""),
     ("科学计数", "0.00E+00"),
 ];
+
+const CHART_SOURCE_CAT_COLOR: Color32 = Color32::from_rgb(139, 92, 246);
+const CHART_SOURCE_NAME_COLOR: Color32 = Color32::from_rgb(16, 185, 129);
+const CHART_SOURCE_VAL_COLOR: Color32 = Color32::from_rgb(37, 99, 235);
+const CHART_SOURCE_SIZE_COLOR: Color32 = Color32::from_rgb(245, 158, 11);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChartSourceHighlightBox {
+    pub(crate) rect: (u32, u32, u32, u32),
+    pub(crate) color: Color32,
+    pub(crate) fill_alpha: u8,
+}
 
 #[inline]
 fn rgb(c: [u8; 3]) -> Color32 {
@@ -388,6 +402,44 @@ fn rec_reason_text(rec: &ChartRecommendation, profile: &SelectionProfile) -> Str
             ),
             _ => rec.reason.clone(),
         },
+    }
+}
+
+fn label_position_display(kind: ChartKind, code: &str) -> &'static str {
+    match code {
+        "outEnd" => match kind {
+            ChartKind::Pie | ChartKind::Doughnut => pick("外侧牵引", "Outside End"),
+            ChartKind::Funnel => pick("外侧右侧", "Outside Right"),
+            ChartKind::Bar | ChartKind::BarStacked | ChartKind::BarStacked100 => {
+                pick("外侧末端", "Outside End")
+            }
+            _ => pick("外侧顶端", "Outside End"),
+        },
+        "ctr" => match kind {
+            ChartKind::Pie | ChartKind::Doughnut => pick("扇区居中", "Center"),
+            _ => pick("居中", "Center"),
+        },
+        "inEnd" => match kind {
+            ChartKind::Pie | ChartKind::Doughnut => pick("扇区靠外", "Inside End"),
+            ChartKind::Treemap => pick("顶部对齐", "Top Inside"),
+            ChartKind::Bar | ChartKind::BarStacked | ChartKind::BarStacked100 => {
+                pick("内侧末端", "Inside End")
+            }
+            _ => pick("内侧顶端", "Inside End"),
+        },
+        "inBase" => match kind {
+            ChartKind::Treemap => pick("底部对齐", "Bottom Inside"),
+            ChartKind::Bar | ChartKind::BarStacked | ChartKind::BarStacked100 => {
+                pick("内侧基端", "Inside Base")
+            }
+            _ => pick("内侧底端", "Inside Base"),
+        },
+        "t" => pick("上方", "Above"),
+        "b" => pick("下方", "Below"),
+        "l" => pick("左侧", "Left"),
+        "r" => pick("右侧", "Right"),
+        "" if kind == ChartKind::Radar => pick("沿辐射方向", "Radial"),
+        _ => pick("自动", "Auto"),
     }
 }
 
@@ -1047,6 +1099,7 @@ impl SheetApp {
         self.pivot_ui.sidebar_open = false;
         self.chart_studio.sidebar_open = true;
         self.chart_studio.selected_series = 0;
+        self.chrome.ribbon_tab = 101;
         if self.net.is_some() {
             self.set_status_info(if is_en() {
                 format!(
@@ -1381,8 +1434,21 @@ impl SheetApp {
     pub(crate) fn toggle_selected_chart_labels(&mut self) {
         let mut now_on = false;
         let ok = self.mutate_selected_chart("切换数据标签", |ch| {
-            ch.show_labels = !ch.show_labels;
-            now_on = ch.show_labels;
+            let caps = chart_label_capabilities(ch);
+            if !caps.supports_value
+                && !caps.supports_category
+                && !caps.supports_series
+                && !caps.supports_percent
+            {
+                return false;
+            }
+            if chart_has_visible_data_labels(ch) {
+                clear_all_data_labels(ch);
+                now_on = false;
+            } else {
+                enable_default_data_labels(ch);
+                now_on = true;
+            }
             true
         });
         if ok {
@@ -1556,7 +1622,88 @@ impl SheetApp {
         }
     }
 
-    /// 选中图表时，在工作表网格上用彩色边框与轻透填充高亮其分类、系列名、数值与气泡源区域（对齐并超越 Excel）。
+    /// 计算当前选中图表在工作表网格上需要绘制的源区域高亮框。
+    ///
+    /// 设计约束：
+    /// - 源区域高亮严格使用固定语义色，**绝不读取图表的配色主题或系列颜色（`series_rgb`）**，
+    ///   因此切换图表套色/主题或修改系列颜色时，工作表上的原数据区与透视表绝不会跟着变色。
+    /// - 联动数据透视图（`!ch.pivot_source.is_empty()`）对齐 Excel：不在透视表单元格上叠加高亮框。
+    /// - 普通图表若引用了（原生或外部）透视表内的局部单元格，仅绘制固定语义色的细外框（`fill_alpha = 0`），
+    ///   不叠加半透明底色遮罩，避免染变原透视表配色。
+    pub(crate) fn collect_selected_chart_source_highlights(&self) -> Vec<ChartSourceHighlightBox> {
+        let Some(ch) = self.chart_at_sel() else {
+            return Vec::new();
+        };
+        if matches!(ch.kind, ChartKind::Unknown) || !ch.pivot_source.is_empty() {
+            return Vec::new();
+        }
+        let cur_sheet = &self.wb.sheet(self.sheet_idx).name;
+        let pivot_rects = self.excluded_pivot_rects_on_sheet(self.sheet_idx);
+        let fill_alpha_for = |rect: (u32, u32, u32, u32), base_alpha: u8| -> u8 {
+            if pivot_rects
+                .iter()
+                .any(|&pr| crate::pivot_ui::rect_overlaps(rect, pr))
+            {
+                0
+            } else {
+                base_alpha
+            }
+        };
+
+        let mut out = Vec::new();
+        let mut drawn_cats = std::collections::HashSet::new();
+        let mut drawn_names = std::collections::HashSet::new();
+        let mut drawn_vals = std::collections::HashSet::new();
+        let mut drawn_sizes = std::collections::HashSet::new();
+        for s in &ch.series {
+            if s.hidden {
+                continue;
+            }
+            if let Some((sh_opt, rect)) = sheetcore::charts::parse_ref_rect(&s.cat_ref)
+                && sh_opt.as_deref().is_none_or(|n| n.eq_ignore_ascii_case(cur_sheet))
+                && drawn_cats.insert(rect)
+            {
+                out.push(ChartSourceHighlightBox {
+                    rect,
+                    color: CHART_SOURCE_CAT_COLOR,
+                    fill_alpha: fill_alpha_for(rect, 18),
+                });
+            }
+            if let Some((sh_opt, rect)) = sheetcore::charts::parse_ref_rect(&s.name_ref)
+                && sh_opt.as_deref().is_none_or(|n| n.eq_ignore_ascii_case(cur_sheet))
+                && drawn_names.insert(rect)
+            {
+                out.push(ChartSourceHighlightBox {
+                    rect,
+                    color: CHART_SOURCE_NAME_COLOR,
+                    fill_alpha: fill_alpha_for(rect, 22),
+                });
+            }
+            if let Some((sh_opt, rect)) = sheetcore::charts::parse_ref_rect(&s.val_ref)
+                && sh_opt.as_deref().is_none_or(|n| n.eq_ignore_ascii_case(cur_sheet))
+                && drawn_vals.insert(rect)
+            {
+                out.push(ChartSourceHighlightBox {
+                    rect,
+                    color: CHART_SOURCE_VAL_COLOR,
+                    fill_alpha: fill_alpha_for(rect, 20),
+                });
+            }
+            if let Some((sh_opt, rect)) = sheetcore::charts::parse_ref_rect(&s.size_ref)
+                && sh_opt.as_deref().is_none_or(|n| n.eq_ignore_ascii_case(cur_sheet))
+                && drawn_sizes.insert(rect)
+            {
+                out.push(ChartSourceHighlightBox {
+                    rect,
+                    color: CHART_SOURCE_SIZE_COLOR,
+                    fill_alpha: fill_alpha_for(rect, 20),
+                });
+            }
+        }
+        out
+    }
+
+    /// 选中图表时，在工作表网格上用固定语义色框出其源区域（与图表自身外观配色完全解耦）。
     pub(crate) fn paint_selected_chart_source_highlight(
         &self,
         painter: &egui::Painter,
@@ -1564,58 +1711,35 @@ impl SheetApp {
         px_of: &dyn Fn(u32) -> f32,
         py_of: &dyn Fn(u32) -> f32,
     ) {
-        let Some(ch) = self.chart_at_sel() else {
-            return;
-        };
-        if matches!(ch.kind, ChartKind::Unknown) {
+        let boxes = self.collect_selected_chart_source_highlights();
+        if boxes.is_empty() {
             return;
         }
-        let cur_sheet = &self.wb.sheet(self.sheet_idx).name;
         let p = painter.with_clip_rect(clip);
-        let draw_box = |r1: u32, c1: u32, r2: u32, c2: u32, color: Color32, fill_alpha: u8| {
+        for item in boxes {
+            let (r1, c1, r2, c2) = item.rect;
             let rect = Rect::from_min_max(
                 Pos2::new(px_of(c1), py_of(r1)),
                 Pos2::new(px_of(c2 + 1), py_of(r2 + 1)),
             );
             if !rect.intersects(clip) {
-                return;
-            }
-            let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), fill_alpha);
-            p.rect_filled(rect, 0.0, fill);
-            p.rect_stroke(rect, 0.0, Stroke::new(1.75_f32, color), egui::StrokeKind::Inside);
-        };
-
-        let mut drawn_cats = std::collections::HashSet::new();
-        for (si, s) in ch.series.iter().enumerate() {
-            if s.hidden {
                 continue;
             }
-            let sc = rgb(series_rgb(ch, si));
-            if let Some((sh_opt, (r1, c1, r2, c2))) =
-                sheetcore::charts::parse_ref_rect(&s.cat_ref)
-                && sh_opt.as_deref().is_none_or(|n| n.eq_ignore_ascii_case(cur_sheet))
-                && drawn_cats.insert((r1, c1, r2, c2))
-            {
-                draw_box(r1, c1, r2, c2, Color32::from_rgb(139, 92, 246), 18);
+            if item.fill_alpha > 0 {
+                let fill = Color32::from_rgba_unmultiplied(
+                    item.color.r(),
+                    item.color.g(),
+                    item.color.b(),
+                    item.fill_alpha,
+                );
+                p.rect_filled(rect, 0.0, fill);
             }
-            if let Some((sh_opt, (r1, c1, r2, c2))) =
-                sheetcore::charts::parse_ref_rect(&s.name_ref)
-                && sh_opt.as_deref().is_none_or(|n| n.eq_ignore_ascii_case(cur_sheet))
-            {
-                draw_box(r1, c1, r2, c2, Color32::from_rgb(16, 185, 129), 22);
-            }
-            if let Some((sh_opt, (r1, c1, r2, c2))) =
-                sheetcore::charts::parse_ref_rect(&s.val_ref)
-                && sh_opt.as_deref().is_none_or(|n| n.eq_ignore_ascii_case(cur_sheet))
-            {
-                draw_box(r1, c1, r2, c2, sc, 24);
-            }
-            if let Some((sh_opt, (r1, c1, r2, c2))) =
-                sheetcore::charts::parse_ref_rect(&s.size_ref)
-                && sh_opt.as_deref().is_none_or(|n| n.eq_ignore_ascii_case(cur_sheet))
-            {
-                draw_box(r1, c1, r2, c2, Color32::from_rgb(245, 158, 11), 20);
-            }
+            p.rect_stroke(
+                rect,
+                0.0,
+                Stroke::new(1.75_f32, item.color),
+                egui::StrokeKind::Inside,
+            );
         }
     }
 
@@ -2457,8 +2581,16 @@ impl SheetApp {
                             if k == ChartKind::Doughnut {
                                 ch.analytics.show_center_kpi = true;
                             }
-                            if matches!(k, ChartKind::Waterfall | ChartKind::Funnel) {
-                                ch.show_labels = true;
+                            if matches!(
+                                k,
+                                ChartKind::Waterfall
+                                    | ChartKind::Funnel
+                                    | ChartKind::Treemap
+                                    | ChartKind::Pie
+                                    | ChartKind::Doughnut
+                            ) && !chart_has_visible_data_labels(ch)
+                            {
+                                enable_default_data_labels(ch);
                             }
                             true
                         });
@@ -3334,17 +3466,43 @@ impl SheetApp {
     fn draw_studio_tab_labels(&mut self, ui: &mut egui::Ui, ci: usize, snap: &Chart) {
         let pal = crate::theme::palette();
         let en = is_en();
+        let caps = chart_label_capabilities(snap);
+        let any_label = chart_has_visible_data_labels(snap);
+
         ui.label(egui::RichText::new(pick("图例设置", "Legend")).strong().size(12.0));
-        ui.label(
-            egui::RichText::new(pick(
+        let legend_tip = if caps.legend_is_series_interactive {
+            pick(
                 "提示：画布上单击图例项可显隐该系列，双击可单独聚焦",
                 "Tip: Click a legend item to toggle visibility, or double-click to isolate.",
-            ))
-            .size(11.0)
-            .color(pal.text_weak),
+            )
+        } else if caps.supports_legend {
+            pick(
+                "提示：图例展示各分类或语义项对应的配色说明",
+                "Tip: Legend displays color keys for categories or chart items.",
+            )
+        } else {
+            pick(
+                "当前图表暂无可显示的图例数据",
+                "No legend items available for the current chart data.",
+            )
+        };
+        ui.label(
+            egui::RichText::new(legend_tip)
+                .size(11.0)
+                .color(pal.text_weak),
         );
-        let mut show_leg = snap.legend;
-        if ui.checkbox(&mut show_leg, pick("显示图例", "Show Legend")).changed() {
+        let mut show_leg = caps.supports_legend && snap.legend;
+        if ui
+            .add_enabled(
+                caps.supports_legend,
+                egui::Checkbox::new(&mut show_leg, pick("显示图例", "Show Legend")),
+            )
+            .on_disabled_hover_text(pick(
+                "当前图表无可用图例项",
+                "No legend items available for this chart.",
+            ))
+            .changed()
+        {
             self.mutate_chart_at(ci, "切换图例显示", |ch| {
                 ch.legend = show_leg;
                 if show_leg && ch.legend_pos.is_empty() {
@@ -3353,7 +3511,12 @@ impl SheetApp {
                 true
             });
         }
-        if show_leg {
+        if caps.supports_legend && show_leg {
+            let cur_leg_pos = if snap.legend_pos.is_empty() {
+                "b"
+            } else {
+                snap.legend_pos.as_str()
+            };
             ui.horizontal(|ui| {
                 for (code, lbl) in [
                     ("t", pick("顶部", "Top")),
@@ -3361,7 +3524,7 @@ impl SheetApp {
                     ("l", pick("左侧", "Left")),
                     ("r", pick("右侧", "Right")),
                 ] {
-                    if ui.selectable_label(snap.legend_pos == code, lbl).clicked() {
+                    if ui.selectable_label(cur_leg_pos == code, lbl).clicked() {
                         self.mutate_chart_at(ci, "修改图例位置", |ch| {
                             ch.legend_pos = code.to_string();
                             ch.legend = true;
@@ -3376,33 +3539,81 @@ impl SheetApp {
         ui.separator();
         ui.add_space(6.0);
         ui.label(egui::RichText::new(pick("数据标签", "Data Labels")).strong().size(12.0));
-        let mut show_val = snap.show_labels;
-        if ui.checkbox(&mut show_val, pick("显示数值标签", "Value")).changed() {
+
+        let mut show_val = caps.supports_value && snap.show_labels;
+        if ui
+            .add_enabled(
+                caps.supports_value,
+                egui::Checkbox::new(&mut show_val, pick("显示数值标签", "Value")),
+            )
+            .on_disabled_hover_text(pick(
+                "当前图表无可用数值数据",
+                "No numeric values available for this chart.",
+            ))
+            .changed()
+        {
             self.mutate_chart_at(ci, "切换数值标签", |ch| {
                 ch.show_labels = show_val;
                 true
             });
         }
-        let mut show_cat = snap.label_opts.show_cat;
-        if ui.checkbox(&mut show_cat, pick("显示类别名称", "Category Name")).changed() {
+
+        let mut show_cat = caps.supports_category && snap.label_opts.show_cat;
+        let cat_lbl = if matches!(snap.kind, ChartKind::Scatter | ChartKind::Bubble) {
+            pick("显示类别 / X 值", "Category / X Value")
+        } else {
+            pick("显示类别名称", "Category Name")
+        };
+        let cat_disabled_tip = if snap.kind == ChartKind::BoxWhisker {
+            pick(
+                "当前箱线图按系列分箱，请勾选「显示系列名称」",
+                "This Box & Whisker chart groups by series; use Series Name instead.",
+            )
+        } else {
+            pick(
+                "当前图表无可用类别标签",
+                "Category labels are unavailable for this chart.",
+            )
+        };
+        if ui
+            .add_enabled(caps.supports_category, egui::Checkbox::new(&mut show_cat, cat_lbl))
+            .on_disabled_hover_text(cat_disabled_tip)
+            .changed()
+        {
             self.mutate_chart_at(ci, "切换类别标签", |ch| {
                 ch.label_opts.show_cat = show_cat;
                 true
             });
         }
-        let mut show_ser = snap.label_opts.show_ser;
-        if ui.checkbox(&mut show_ser, pick("显示系列名称", "Series Name")).changed() {
+
+        let mut show_ser = caps.supports_series && snap.label_opts.show_ser;
+        if ui
+            .add_enabled(
+                caps.supports_series,
+                egui::Checkbox::new(&mut show_ser, pick("显示系列名称", "Series Name")),
+            )
+            .on_disabled_hover_text(pick(
+                "当前图表无可用系列标签",
+                "Series labels are unavailable for this chart.",
+            ))
+            .changed()
+        {
             self.mutate_chart_at(ci, "切换系列标签", |ch| {
                 ch.label_opts.show_ser = show_ser;
                 true
             });
         }
-        let mut show_pct = snap.label_opts.show_pct;
+
+        let mut show_pct = caps.supports_percent && snap.label_opts.show_pct;
         if ui
-            .checkbox(
-                &mut show_pct,
-                pick("显示占比百分比（饼/环/漏斗/树图）", "Percentage (Pie / Doughnut / Funnel / Treemap)"),
+            .add_enabled(
+                caps.supports_percent,
+                egui::Checkbox::new(&mut show_pct, pick("显示占比百分比", "Percentage")),
             )
+            .on_disabled_hover_text(pick(
+                "占比百分比仅适用于饼图、圆环图、堆积图、漏斗图、矩形树图与直方图",
+                "Percentage labels apply to Pie, Doughnut, Stacked, Funnel, Treemap, and Histogram charts.",
+            ))
             .changed()
         {
             self.mutate_chart_at(ci, "切换百分比标签", |ch| {
@@ -3410,41 +3621,93 @@ impl SheetApp {
                 true
             });
         }
-        let mut leader = snap.label_opts.leader_lines;
-        if ui.checkbox(&mut leader, pick("显示防撞引导线", "Show leader lines")).changed() {
+
+        let leader_enabled = caps.supports_leader_lines && pie_labels_use_callout(snap);
+        let mut leader = leader_enabled && snap.label_opts.leader_lines;
+        let leader_disabled_tip = if !caps.supports_leader_lines {
+            pick(
+                "防撞引导线仅适用于饼图与圆环图的外侧标签",
+                "Leader lines apply only to outside labels on Pie and Doughnut charts.",
+            )
+        } else if !any_label {
+            pick(
+                "请先勾选至少一项数据标签后再启用引导线",
+                "Enable at least one data label before showing leader lines.",
+            )
+        } else {
+            pick(
+                "当前标签位于扇区内部，切换位置为「外侧牵引」后可显示引导线",
+                "Labels are inside slices; switch position to Outside End to show leader lines.",
+            )
+        };
+        if ui
+            .add_enabled(
+                leader_enabled,
+                egui::Checkbox::new(&mut leader, pick("显示防撞引导线", "Show leader lines")),
+            )
+            .on_disabled_hover_text(leader_disabled_tip)
+            .changed()
+        {
             self.mutate_chart_at(ci, "切换标签引导线", |ch| {
                 ch.label_opts.leader_lines = leader;
                 true
             });
         }
+
+        let pos_enabled = !caps.allowed_positions.is_empty() && any_label;
+        let pos_disabled_tip = if caps.allowed_positions.is_empty() {
+            pick(
+                "当前图表不支持调整标签位置",
+                "Label position cannot be adjusted for this chart.",
+            )
+        } else {
+            pick(
+                "请先勾选至少一项数据标签后再调整位置",
+                "Enable at least one data label before changing position.",
+            )
+        };
         ui.horizontal(|ui| {
             ui.label(pick("标签位置", "Label Position"));
-            let mut lp = match snap.label_opts.position.as_str() {
-                "outEnd" => "outEnd",
-                "ctr" => "ctr",
-                "inEnd" => "inEnd",
-                "inBase" => "inBase",
-                _ => "",
+            let mut lp = effective_label_position(snap.kind, &snap.label_opts.position);
+            let options: Vec<(&str, &str)> = if caps.allowed_positions.is_empty() {
+                vec![("", pick("自动", "Auto"))]
+            } else {
+                caps.allowed_positions
+                    .iter()
+                    .map(|&code| (code, label_position_display(snap.kind, code)))
+                    .collect()
             };
-            if ui_kit::combo_box(
-                ui,
-                "studio_lbl_pos",
-                &mut lp,
-                &[
-                    ("", pick("自动", "Auto")),
-                    ("outEnd", pick("外侧顶端", "Outside End")),
-                    ("ctr", pick("居中", "Center")),
-                    ("inEnd", pick("内侧顶端", "Inside End")),
-                    ("inBase", pick("内侧底端", "Inside Base")),
-                ],
-                if en { 132.0_f32 } else { 120.0_f32 },
-            ) {
-                self.mutate_chart_at(ci, "修改标签位置", |ch| {
-                    ch.label_opts.position = lp.to_string();
-                    true
-                });
+            let resp = ui
+                .add_enabled_ui(pos_enabled, |ui| {
+                    if ui_kit::combo_box(
+                        ui,
+                        "studio_lbl_pos",
+                        &mut lp,
+                        &options,
+                        if en { 132.0_f32 } else { 120.0_f32 },
+                    ) {
+                        self.mutate_chart_at(ci, "修改标签位置", |ch| {
+                            ch.label_opts.position = lp.to_string();
+                            true
+                        });
+                    }
+                })
+                .response;
+            if !pos_enabled {
+                resp.on_disabled_hover_text(pos_disabled_tip);
             }
         });
+        if !any_label && !caps.allowed_positions.is_empty() {
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new(pick(
+                    "提示：请先勾选上方至少一项数据标签内容，再调整引导线或位置",
+                    "Tip: Enable at least one data label option above to adjust leader lines or position.",
+                ))
+                .size(11.0)
+                .color(pal.text_weak),
+            );
+        }
     }
 
     fn draw_studio_tab_analytics(
@@ -4197,6 +4460,20 @@ impl SheetApp {
         if let Some((i, k)) = retype
             && self.mutate_chart_at(i, "切换图表类型", |ch| {
                 ch.kind = k;
+                if k == ChartKind::Doughnut {
+                    ch.analytics.show_center_kpi = true;
+                }
+                if matches!(
+                    k,
+                    ChartKind::Waterfall
+                        | ChartKind::Funnel
+                        | ChartKind::Treemap
+                        | ChartKind::Pie
+                        | ChartKind::Doughnut
+                ) && !chart_has_visible_data_labels(ch)
+                {
+                    enable_default_data_labels(ch);
+                }
                 true
             })
         {
@@ -4580,5 +4857,337 @@ mod tests {
         app.delete_chart_at(0);
         assert_eq!(app.wb.sheet(0).charts.len(), 1);
         assert_eq!(app.wb.sheet(0).charts[0].title, "可编辑瀑布图");
+    }
+
+    #[test]
+    fn chart_theme_and_series_color_never_recolor_source_or_pivot_table() {
+        let _env = TestEnv::new("chart-theme-pivot-no-recolor");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.seed_pivot_demo_workbook();
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+
+        let p0 = app.wb.pivots[0].clone();
+        let pivot_sheet = p0.target_sheet;
+        let (pr1, pc1, pr2, pc2) = p0.rect;
+        assert_eq!(app.sheet_idx, pivot_sheet);
+
+        let snapshot_pivot_visuals = |a: &SheetApp| {
+            let p = &a.wb.pivots[0];
+            let sh = a.wb.sheet(pivot_sheet);
+            let mut cells = Vec::new();
+            for r in pr1..=pr2 {
+                for c in pc1..=pc2 {
+                    cells.push((r, c, sh.style_of(r, c), p.render_cell_style(r, c)));
+                }
+            }
+            (p.options.style_theme, p.options.style_name.clone(), cells)
+        };
+        let baseline_pivot = snapshot_pivot_visuals(&app);
+
+        // 1) 选中透视表的一部分数据生成图表（联动透视图路径）：
+        //    插入后自动切到「图表工具」、隐藏「透视表设计」，且不在透视表上叠加彩色源区遮罩。
+        app.sel = (pr1 + 2, pc1);
+        app.sel_end = ((pr1 + 4).min(pr2), (pc1 + 2).min(pc2));
+        app.chrome.ribbon_tab = 104; // 模拟此前停留在「透视表设计」
+        app.open_chart_create_wizard(None);
+        let wiz = app.chart_studio.wizard.take().expect("wizard opened on pivot subset");
+        assert!(!wiz.pivot_source.is_empty());
+        let linked_ci = app
+            .insert_chart_in_memory(wiz.preview_chart)
+            .expect("insert linked pivot chart");
+        assert_eq!(app.chrome.ribbon_tab, 101, "插入图表后应切换到图表工具");
+        assert!(crate::ribbon::ui::context_tab_visible(&app, "TabSetChartTools"));
+        assert!(
+            !crate::ribbon::ui::context_tab_visible(&app, "TabSetPivotDesign"),
+            "选中图表时不得显示透视表设计页签，防止误改原透视表配色"
+        );
+        assert!(
+            !crate::palette::entries(&app)
+                .iter()
+                .any(|e| e.action.starts_with("PivotStyle") || e.action.starts_with("PivotApplyStyle:")),
+            "选中图表时命令面板也不应暴露透视表配色动作"
+        );
+        assert!(
+            app.collect_selected_chart_source_highlights().is_empty(),
+            "联动透视图选中时不应在原透视表上叠加彩色遮罩"
+        );
+
+        // 依次切换全部 8 套出版配色主题并修改系列自定义色：透视表样式与高亮输出均零变化
+        for &tid in ChartThemeId::all() {
+            app.mutate_chart_at(linked_ci, "切换图表主题", |ch| {
+                ch.style.theme = tid;
+                true
+            });
+            assert!(app.collect_selected_chart_source_highlights().is_empty());
+            assert_eq!(
+                snapshot_pivot_visuals(&app),
+                baseline_pivot,
+                "切换图表主题 {:?} 不得改变原透视表配色",
+                tid
+            );
+        }
+        app.mutate_chart_at(linked_ci, "修改系列颜色", |ch| {
+            if let Some(s) = ch.series.first_mut() {
+                s.color = Some([220, 38, 38]);
+            }
+            true
+        });
+        assert!(app.collect_selected_chart_source_highlights().is_empty());
+        assert_eq!(snapshot_pivot_visuals(&app), baseline_pivot);
+
+        // 1b) 实际渲染网格验证：把图表放到透视表右侧，切换图表主题时透视表区域的绘制矩形色值必须逐项一致
+        app.mutate_chart_at(linked_ci, "移开透视图以便验证网格绘制", |ch| {
+            ch.anchor = (1, pc2 + 3, 14, pc2 + 10);
+            ch.style.theme = ChartThemeId::CellanModern;
+            for s in &mut ch.series {
+                s.color = None;
+            }
+            true
+        });
+        let capture_pivot_area_rects = |a: &mut SheetApp| -> Vec<(Color32, Color32)> {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        a.draw_grid_pane(ui, ctx, false);
+                    });
+                },
+            );
+            // 取透视表所在左侧区域（远小于图表所在列 pc2 + 3）的全部矩形填充/描边颜色
+            let mut rects = Vec::new();
+            let visit = |s: &egui::Shape, out_vec: &mut Vec<(Color32, Color32)>| {
+                if let egui::Shape::Rect(r) = s
+                    && r.rect.max.x < 460.0
+                    && r.rect.min.y > 24.0
+                {
+                    out_vec.push((r.fill, r.stroke.color));
+                }
+            };
+            for clipped in &out.shapes {
+                match &clipped.shape {
+                    egui::Shape::Vec(v) => {
+                        for inner in v {
+                            visit(inner, &mut rects);
+                        }
+                    }
+                    other => visit(other, &mut rects),
+                }
+            }
+            rects
+        };
+        let rendered_modern = capture_pivot_area_rects(&mut app);
+        assert!(!rendered_modern.is_empty(), "应采集到透视表区域的绘制矩形");
+        for &tid in &[
+            ChartThemeId::Financial,
+            ChartThemeId::DarkBi,
+            ChartThemeId::OfficeClassic,
+        ] {
+            app.mutate_chart_at(linked_ci, "切换图表主题", |ch| {
+                ch.style.theme = tid;
+                true
+            });
+            let rendered_after = capture_pivot_area_rects(&mut app);
+            assert_eq!(
+                rendered_after, rendered_modern,
+                "切换图表主题 {:?} 后，网格上透视表区域的实际绘制颜色必须完全一致",
+                tid
+            );
+        }
+
+        // 若外部把 ribbon_tab 拨到 104（透视表设计），渲染功能区主体时应自动弹回 101（图表工具）
+        app.chrome.ribbon_tab = 104;
+        let run_raw = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(run_raw(), |ctx| {
+            egui::TopBottomPanel::top("test_ribbon_pivot_guard").show(ctx, |ui| {
+                crate::ribbon::ui::body(&mut app, ui);
+            });
+        });
+        assert_eq!(app.chrome.ribbon_tab, 101, "选中图表时不得停留在透视表设计页签");
+
+        // 2) 非联动普通图表直接引用透视表的一部分单元格：
+        //    仅绘制固定语义色细边框（fill_alpha == 0，不染原透视表底色），且切换 8 套主题/系列色时零变化。
+        let sh_name = app.wb.sheet(pivot_sheet).name.clone();
+        let sub_rect = (pr1 + 2, pc1, (pr1 + 4).min(pr2), (pc1 + 2).min(pc2));
+        let mut unlinked = build_smart_chart(
+            app.wb.sheet(pivot_sheet),
+            &sh_name,
+            sub_rect,
+            "局部透视数据图",
+            ChartKind::Column,
+            false,
+            Some(&app.wb.styles),
+            app.wb.date_system,
+        );
+        unlinked.pivot_source.clear();
+        assert!(!unlinked.series.is_empty(), "应从局部透视数据构建出系列");
+        let unlinked_ci = app
+            .insert_chart_in_memory(unlinked)
+            .expect("insert unlinked chart referencing pivot subset");
+        assert!(
+            !crate::ribbon::ui::context_tab_visible(&app, "TabSetPivotDesign")
+                && !crate::ribbon::ui::context_tab_visible(&app, "TabSetPivotAnalyze"),
+            "选中普通图表时应隐藏所有透视表上下文页签"
+        );
+        let unlinked_hl = app.collect_selected_chart_source_highlights();
+        assert!(!unlinked_hl.is_empty());
+        assert!(
+            unlinked_hl.iter().all(|b| b.fill_alpha == 0),
+            "引用透视表局部单元格时不得叠加半透明底色填充: {:?}",
+            unlinked_hl
+        );
+        assert!(
+            unlinked_hl.iter().any(|b| b.color == CHART_SOURCE_VAL_COLOR),
+            "数值源区应使用固定参考蓝色，而非图表套色"
+        );
+        for &tid in ChartThemeId::all() {
+            app.mutate_chart_at(unlinked_ci, "切换图表主题", |ch| {
+                ch.style.theme = tid;
+                true
+            });
+            assert_eq!(
+                app.collect_selected_chart_source_highlights(),
+                unlinked_hl,
+                "切换图表主题 {:?} 不得改变透视表局部源区高亮颜色",
+                tid
+            );
+            assert_eq!(snapshot_pivot_visuals(&app), baseline_pivot);
+        }
+        app.mutate_chart_at(unlinked_ci, "修改系列颜色", |ch| {
+            for s in &mut ch.series {
+                s.color = Some([239, 68, 68]);
+            }
+            true
+        });
+        assert_eq!(
+            app.collect_selected_chart_source_highlights(),
+            unlinked_hl,
+            "修改系列自定义色不得改变透视表局部源区高亮颜色"
+        );
+        assert_eq!(snapshot_pivot_visuals(&app), baseline_pivot);
+
+        // 取消选中图表后，光标仍在透视表内，应恢复「透视表设计」与「透视表分析」页签
+        app.interaction.chart_sel = None;
+        assert!(crate::ribbon::ui::context_tab_visible(&app, "TabSetPivotDesign"));
+        assert!(crate::ribbon::ui::context_tab_visible(&app, "TabSetPivotAnalyze"));
+        assert!(!crate::ribbon::ui::context_tab_visible(&app, "TabSetChartTools"));
+
+        // 3) 普通非透视表数据区图表：源区高亮保持固定语义色，切换 8 套主题与系列颜色时高亮色不变
+        let mut plain_app = SheetApp::new_with_context(&ctx, None);
+        seed_sales_sheet(&mut plain_app);
+        plain_app.sel = (0, 0);
+        plain_app.sel_end = (4, 2);
+        plain_app.open_chart_create_wizard(Some(ChartKind::Column));
+        let pwiz = plain_app.chart_studio.wizard.take().unwrap();
+        let plain_ci = plain_app.insert_chart_in_memory(pwiz.preview_chart).unwrap();
+        let plain_hl = plain_app.collect_selected_chart_source_highlights();
+        assert!(!plain_hl.is_empty());
+        assert!(plain_hl.iter().any(|b| b.color == CHART_SOURCE_VAL_COLOR && b.fill_alpha > 0));
+        for &tid in ChartThemeId::all() {
+            plain_app.mutate_chart_at(plain_ci, "切换图表主题", |ch| {
+                ch.style.theme = tid;
+                true
+            });
+            assert_eq!(
+                plain_app.collect_selected_chart_source_highlights(),
+                plain_hl,
+                "普通数据表源区高亮颜色不得随图表主题 {:?} 变化",
+                tid
+            );
+        }
+        plain_app.mutate_chart_at(plain_ci, "修改系列颜色", |ch| {
+            ch.series[0].color = Some([12, 200, 90]);
+            true
+        });
+        assert_eq!(
+            plain_app.collect_selected_chart_source_highlights(),
+            plain_hl,
+            "普通数据表源区高亮颜色不得随系列自定义色变化"
+        );
+    }
+
+    #[test]
+    fn chart_labels_toggle_ribbon_state_and_studio_panel_cover_all_22_kinds() {
+        let _env = TestEnv::new("chart-labels-ui-contract");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        seed_sales_sheet(&mut app);
+
+        let run_raw = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        };
+
+        // 1) 插入饼图：默认开启类别+百分比+引导线；快捷/功能区标签切换可完整关掉并撤销恢复
+        app.sel = (0, 0);
+        app.sel_end = (4, 1);
+        app.open_chart_create_wizard(Some(ChartKind::Pie));
+        let wiz = app.chart_studio.wizard.take().unwrap();
+        assert!(wiz.preview_chart.label_opts.show_cat);
+        assert!(wiz.preview_chart.label_opts.show_pct);
+        assert!(wiz.preview_chart.label_opts.leader_lines);
+        app.insert_chart_in_memory(wiz.preview_chart);
+
+        let st_on = app.ctl_state("ChartToggleLabels");
+        assert!(st_on.enabled && st_on.checked, "Pie defaults should mark ChartToggleLabels checked");
+
+        app.toggle_selected_chart_labels();
+        assert!(!chart_has_visible_data_labels(&app.wb.sheet(0).charts[0]));
+        assert!(!app.ctl_state("ChartToggleLabels").checked);
+
+        // 撤销应恢复默认标签组合
+        assert!(app.apply_undo(false));
+        assert!(chart_has_visible_data_labels(&app.wb.sheet(0).charts[0]));
+        assert!(app.wb.sheet(0).charts[0].label_opts.show_cat);
+        assert!(app.wb.sheet(0).charts[0].label_opts.show_pct);
+
+        // 再次切换关闭后再开启，应恢复饼图默认组合
+        app.toggle_selected_chart_labels();
+        assert!(!chart_has_visible_data_labels(&app.wb.sheet(0).charts[0]));
+        app.toggle_selected_chart_labels();
+        assert!(app.wb.sheet(0).charts[0].label_opts.show_cat);
+        assert!(app.wb.sheet(0).charts[0].label_opts.show_pct);
+
+        // 2) 遍历全部 22 种图型渲染「标签」页签，并覆盖空图、扇区内部位置与分类箱线图
+        app.chart_studio.sidebar_open = true;
+        app.chart_studio.active_tab = ChartStudioTab::Labels;
+        for &kind in ChartKind::all_creatable() {
+            app.mutate_chart_at(0, "切换图型测试", |ch| {
+                ch.kind = kind;
+                if kind == ChartKind::Pie {
+                    ch.label_opts.position = "ctr".into();
+                } else {
+                    ch.label_opts.position.clear();
+                }
+                true
+            });
+            let _ = ctx.run(run_raw(), |ctx| {
+                app.draw_chart_studio_sidebar(ctx);
+            });
+        }
+
+        // 3) 无有效数据图表应禁用功能区标签开关，且 toggle 不改变状态也不写入撤销栈
+        app.mutate_chart_at(0, "清空数据测试", |ch| {
+            ch.kind = ChartKind::Column;
+            ch.series.clear();
+            true
+        });
+        let st_empty = app.ctl_state("ChartToggleLabels");
+        assert!(!st_empty.enabled, "empty-data chart must disable ChartToggleLabels");
+        let gen_before = app.doc_gen;
+        app.toggle_selected_chart_labels();
+        assert_eq!(app.doc_gen, gen_before, "toggle on empty-data chart must be a no-op");
+        let _ = ctx.run(run_raw(), |ctx| {
+            app.draw_chart_studio_sidebar(ctx);
+        });
     }
 }

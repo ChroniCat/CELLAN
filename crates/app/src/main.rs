@@ -7986,17 +7986,19 @@ impl SheetApp {
                     self.jump_edge_from(from, dr, dc)
                 };
                 if extend {
-                    if self.rect_sel_blocked(self.sel, (r, c)) {
-                        self.block_selection();
-                    } else {
-                        self.sel_end = (r, c);
-                        if whole_rows {
-                            self.ensure_row_visible(r);
-                        } else if whole_cols {
-                            self.ensure_col_visible(c);
+                    if whole_rows || whole_cols {
+                        if self.rect_sel_blocked(self.sel, (r, c)) {
+                            self.block_selection();
                         } else {
-                            self.ensure_cell_visible(r, c);
+                            self.sel_end = (r, c);
+                            if whole_rows {
+                                self.ensure_row_visible(r);
+                            } else {
+                                self.ensure_col_visible(c);
+                            }
                         }
+                    } else if self.apply_selection_span(self.sel, (r, c), false) {
+                        self.ensure_cell_visible(r, c);
                     }
                 } else if self.sel_blocked_at(r, c) {
                     self.block_selection();
@@ -8077,7 +8079,6 @@ impl SheetApp {
             if motion.commit {
                 self.advance_active(motion.dr as i32, motion.dc as i32);
             } else {
-                self.interaction.nav_rect = None;
                 let extend = motion.extend;
                 let whole_rows = extend
                     && self.sel.1 == 0
@@ -8089,7 +8090,7 @@ impl SheetApp {
                     || (whole_cols && motion.dc == 0 && motion.dr != 0);
                 if !whole_axis_noop {
                     let origin_cell = if extend { self.sel_end } else { self.sel };
-                    let cur_merge = (!extend)
+                    let cur_merge = (!whole_rows && !whole_cols)
                         .then(|| self.merge_rect_at(origin_cell.0, origin_cell.1))
                         .flatten();
                     let mut nr = if motion.dr > 0 && !whole_cols {
@@ -8113,23 +8114,26 @@ impl SheetApp {
                     if !extend {
                         (nr, nc) = self.merge_anchor_at(nr, nc);
                     }
-                    let blocked = if extend {
-                        self.rect_sel_blocked(self.sel, (nr, nc))
-                    } else {
-                        self.sel_blocked_at(nr, nc)
-                    };
-                    if blocked {
-                        self.block_selection();
-                    } else if extend {
-                        self.sel_end = (nr, nc);
-                        if whole_rows {
-                            self.ensure_row_visible(nr);
-                        } else if whole_cols {
-                            self.ensure_col_visible(nc);
-                        } else {
+                    if extend {
+                        if whole_rows || whole_cols {
+                            self.interaction.nav_rect = None;
+                            if self.rect_sel_blocked(self.sel, (nr, nc)) {
+                                self.block_selection();
+                            } else {
+                                self.sel_end = (nr, nc);
+                                if whole_rows {
+                                    self.ensure_row_visible(nr);
+                                } else {
+                                    self.ensure_col_visible(nc);
+                                }
+                            }
+                        } else if self.apply_selection_span(self.sel, (nr, nc), false) {
                             self.ensure_cell_visible(nr, nc);
                         }
+                    } else if self.sel_blocked_at(nr, nc) {
+                        self.block_selection();
                     } else {
+                        self.interaction.nav_rect = None;
                         self.sel = (nr, nc);
                         self.sel_end = (nr, nc);
                         self.doc.view.extra_sel.clear();
@@ -8199,6 +8203,110 @@ impl SheetApp {
         structural_ops::expand_single_merge_rect(self, &self.wb, self.sheet_idx, rect)
     }
 
+    /// 计算矩形选区覆盖到的合并单元格最小闭包（整行/整列选区保持不外扩）。
+    pub(crate) fn expand_merge_closure_rect(&self, rect: grid::CellRect) -> grid::CellRect {
+        if (rect.0 == 0 && rect.2 == sheetcore::sync::MAX_ROWS - 1)
+            || (rect.1 == 0 && rect.3 == sheetcore::sync::MAX_COLS - 1)
+        {
+            return rect;
+        }
+        let sh = self.wb.sheet(self.sheet_idx);
+        if sh.merges.is_empty() {
+            return rect;
+        }
+        if self.caches.cf_inputs.merges.matches(sh) {
+            return self.caches.cf_inputs.merges.expand_rect_closure(rect);
+        }
+        let (mut r1, mut c1, mut r2, mut c2) = rect;
+        loop {
+            let mut changed = false;
+            for &(mr1, mc1, mr2, mc2) in &sh.merges {
+                if mr1 <= r2 && mr2 >= r1 && mc1 <= c2 && mc2 >= c1 {
+                    if mr1 < r1 {
+                        r1 = mr1;
+                        changed = true;
+                    }
+                    if mc1 < c1 {
+                        c1 = mc1;
+                        changed = true;
+                    }
+                    if mr2 > r2 {
+                        r2 = mr2;
+                        changed = true;
+                    }
+                    if mc2 > c2 {
+                        c2 = mc2;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        (r1, c1, r2, c2)
+    }
+
+    /// 将交互选区从 `anchor` 扩展到 `target` 并自动合入跨边界合并单元格的完整闭包。
+    /// - 若闭包仍仅为 `anchor` 所在的单个单元格/合并块，收敛回单格锚点避免点击微抖撕裂合并块；
+    /// - 反向跨越合并块导致锚点落入闭包内部时，通过 `nav_rect` 保持完整选区且活动格留在锚点。
+    pub(crate) fn apply_selection_span(
+        &mut self,
+        anchor: (u32, u32),
+        target: (u32, u32),
+        shift_swap: bool,
+    ) -> bool {
+        let raw = grid::normalize_cell_rect(anchor, target);
+        let closed = self.expand_merge_closure_rect(raw);
+        if self.rect_sel_blocked((closed.0, closed.1), (closed.2, closed.3)) {
+            self.block_selection();
+            return false;
+        }
+        let anchor_single = self.expand_single_merge_rect((anchor.0, anchor.1, anchor.0, anchor.1));
+        if closed == anchor_single {
+            self.interaction.nav_rect = None;
+            let anchor_cell = (anchor_single.0, anchor_single.1);
+            self.sel = anchor_cell;
+            self.sel_end = anchor_cell;
+            return true;
+        }
+        if shift_swap {
+            let target_anchor = self.merge_anchor_at(target.0, target.1);
+            if grid::normalize_cell_rect(anchor, target_anchor) == closed {
+                self.interaction.nav_rect = None;
+                self.sel = target_anchor;
+                self.sel_end = anchor;
+            } else {
+                self.sel = target_anchor;
+                self.sel_end = anchor;
+                self.interaction.nav_rect = Some(closed);
+            }
+        } else {
+            let anchor_cell = (anchor_single.0, anchor_single.1);
+            let end_r = if target.0 >= anchor_cell.0 {
+                closed.2
+            } else {
+                closed.0
+            };
+            let end_c = if target.1 >= anchor_cell.1 {
+                closed.3
+            } else {
+                closed.1
+            };
+            let far = (end_r, end_c);
+            if grid::normalize_cell_rect(anchor_cell, far) == closed {
+                self.interaction.nav_rect = None;
+                self.sel = anchor_cell;
+                self.sel_end = far;
+            } else {
+                self.sel = anchor_cell;
+                self.sel_end = far;
+                self.interaction.nav_rect = Some(closed);
+            }
+        }
+        true
+    }
+
     pub(crate) fn expanded_sel_rects(&self) -> Vec<grid::CellRect> {
         structural_ops::expanded_sel_rects(self, &self.wb, self.sheet_idx)
     }
@@ -8234,7 +8342,7 @@ impl SheetApp {
 
     fn sel_rects(&self) -> Vec<(u32, u32, u32, u32)> {
         let mut v: Vec<(u32, u32, u32, u32)> = self.doc.view.extra_sel.clone();
-        v.push(self.sel_rect());
+        v.push(self.expand_single_merge_rect(self.sel_rect()));
         v
     }
 
