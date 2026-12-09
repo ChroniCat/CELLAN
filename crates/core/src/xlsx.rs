@@ -162,6 +162,8 @@ pub struct LoadDiag {
     pub open_formula_cache: OpenFormulaCache,
     // Set only by the complete native BIFF8 decode, before attaching the validated original.
     preserved_biff_references: bool,
+    /// True when the BIFF8 source CFB container passed `biff8_cfb::check_relocatable_cfb`.
+    pub biff8_relocatable: bool,
 }
 
 impl LoadDiag {
@@ -496,6 +498,7 @@ pub fn load_diag_with_control(
     }
     wb.path = Some(path.to_owned());
     wb.document_signature_source = Some(digest);
+    diag.biff8_relocatable = false;
     if let Some(s) = wb.office_source.as_mut() {
         let s = std::sync::Arc::make_mut(s);
         s.original_digest = digest;
@@ -531,6 +534,7 @@ fn load_biff_native_stream(
             set_load_kind(LOAD_KIND_BIFF_CALAMINE);
             let mut wb = res.workbook;
             let mut diag = LoadDiag::default();
+            diag.biff8_relocatable = pf.biff8_relocatable;
             binary::apply_biff_missing_features(&res.missing_features, &mut diag);
             diag.preserved_biff_references = pf.preserved_references_only
                 && res.formulas_complete
@@ -571,6 +575,7 @@ fn load_biff_native_stream(
         return load_rust(path, ctrl).map(|(wb, diag)| (wb, diag, true));
     }
     let mut diag = LoadDiag::default();
+    diag.biff8_relocatable = pf.biff8_relocatable;
     let mut reader = match open_workbook_auto(path) {
         Ok(r) => r,
         Err(e) => {
@@ -667,9 +672,11 @@ fn load_document_contents(
             let mut office_attempted = false;
             let mut office_error: Option<anyhow::Error> = None;
 
-            // Complex BIFF8 (.xls with rich objects/VBA/attachments/ETExtData, or .et/.ett):
-            // route straight into preflighted pure-Rust COM without a throwaway `load_rust`.
-            if office_enabled && pf.can_use_office_directly() && !pf.is_clean_native_xls() {
+            // Pure Rust FIRST for BIFF8 `.xls` (format == 56): never spawn fragile Office COM
+            // on open for `.xls` by default. Only `.et`/`.ett` (or non-BIFF8 legacy containers)
+            // route through preflighted Office COM on open.
+            let is_biff8_xls = pf.format == 56 && pf.is_biff8;
+            if office_enabled && pf.can_use_office_directly() && !is_biff8_xls {
                 crate::xls_read::validate_biff8_for_fallback(&pf.wb_stream)?;
                 office_attempted = true;
                 match office::load_preflighted(path, &pf, ctrl.clone()) {
@@ -696,7 +703,7 @@ fn load_document_contents(
             // Without a converter, a fully modeled validation workbook may still
             // have passive CFB properties. Retain its original container so that
             // native writes replace only Workbook, including on later Save As.
-            if (!office_enabled || office_attempted) && pf.native_validation_properties && cells_complete
+            if (!office_enabled || office_attempted || is_biff8_xls) && pf.native_validation_properties && cells_complete
                 && !diag.has_fatal() && wb.protection.is_none() && wb.file_sharing.is_none()
                 && wb.sheets.iter().all(|s| s.protection.is_none())
                 && wb.names.is_empty() && wb.links.is_empty() && wb.sources.is_empty() && wb.external_pivots.is_empty()
@@ -739,7 +746,7 @@ fn load_document_contents(
                     wb.load_incomplete = false;
                     return Ok((wb, diag));
                 }
-                if pf.inspect_stream.is_ok() {
+                if pf.inspect_stream.is_ok() && !is_biff8_xls {
                     match office::load(path, &wb, ctrl.clone()) {
                         Ok(result) => return Ok(result),
                         Err(e) if is_load_cancelled_err(&e) => return Err(e),
@@ -765,7 +772,12 @@ fn load_document_contents(
                 binary::native::digest(path)? == pf.digest,
                 "打开期间来源已变化，请重新打开"
             );
-            if (opaque || wb.has_vba || diag.has_fatal()) && biff8::known_diagnostics(&diag) {
+            let needs_biff8_source = opaque
+                || wb.has_vba
+                || diag.has_fatal()
+                || (is_biff8_xls
+                    && (pf.has_wps_ext || pf.has_extra_streams || pf.needs_office));
+            if needs_biff8_source && biff8::known_diagnostics(&diag) {
                 match biff8::check_source_bytes(raw_arc.as_deref().map(Vec::as_slice), &pf.wb_stream, path) {
                     Ok(()) => {
                         wb.biff8_source = Some(pf.digest);
@@ -783,7 +795,10 @@ fn load_document_contents(
                                 biff_reference_cache::covered_reference_inputs(&mut wb, &pf.wb_stream);
                         }
                     }
-                    Err(e) => diag.push(None, "Workbook", "原格式写回受限", e.to_string(), true),
+                    Err(e) => {
+                        diag.biff8_relocatable = false;
+                        diag.push(None, "Workbook", "原格式写回受限", e.to_string(), true);
+                    }
                 }
             }
             if wb.biff8_source.is_none()
@@ -822,7 +837,7 @@ fn load_document_contents(
     let (mut wb, mut diag) = load_rust(path, ctrl.clone())?;
     let inspection = biff.then(|| crate::office_compat::inspect(path));
     let opaque = inspection.as_ref().is_some_and(Result::is_err);
-    if office_enabled && crate::office_compat::format(path).is_some() {
+    if office_enabled && crate::office_compat::format(path).is_some_and(|f| f != 56) {
         match office::load(path,&wb,ctrl) {
             Ok(result) => return Ok(result),
             Err(e) if is_load_cancelled_err(&e) => return Err(e),
@@ -844,10 +859,16 @@ fn load_document_contents(
             match biff8::check_source(path) {
                 Ok(()) => {
                     wb.biff8_source = Some(digest);
+                    diag.biff8_relocatable = cfb::open(path).ok().is_some_and(|mut cf| {
+                        crate::biff8_cfb::check_relocatable_cfb(&mut cf, None, None).is_ok()
+                    });
                     diag.push(None, "Workbook", "BIFF8 原包写回",
                         "已保留原文件。普通工作表中可原位修改数值、布尔值、错误值、任意长度文本、清空单元格，并支持未保护工作表的整行增删；其他复杂编辑请另存副本。".into(), false);
                 }
-                Err(e) => diag.push(None, "Workbook", "原格式写回受限", e.to_string(), true),
+                Err(e) => {
+                    diag.biff8_relocatable = false;
+                    diag.push(None, "Workbook", "原格式写回受限", e.to_string(), true);
+                }
             }
         }
     }
@@ -5108,6 +5129,7 @@ pub fn load_with_password_diag_with_control(
         wb.document_signature_source = Some(encrypted_digest);
     }
     wb.biff8_source = None;
+    diag.biff8_relocatable = false;
     wb.biff8_row_ops.clear();
     wb.xlsb_source = None;
     if let Some(src)=wb.office_source.as_mut().and_then(std::sync::Arc::get_mut) {
@@ -5215,6 +5237,17 @@ pub fn can_save_compat_diagnostics(wb:&Workbook,d:&LoadDiag)->bool{
     wb.biff8_source.is_some() && biff8::known_diagnostics(d) ||
         wb.office_source.is_some() && !d.has_fatal() ||
         wb.xlsb_source.is_some() && d.problems.iter().all(|p|p.what=="XLSB 兼容导入")
+}
+
+/// True when a BIFF8 `.xls` opened via the pure-Rust original-container path is unsigned,
+/// unencrypted, passes compat-save diagnostics, and has a verified relocatable CFB container.
+pub fn is_biff8_seamless_open(wb: &Workbook, diag: &LoadDiag) -> bool {
+    wb.biff8_source.is_some()
+        && wb.document_signature_source.is_none()
+        && wb.source_encryption.is_none()
+        && wb.encryption.is_none()
+        && can_save_compat_diagnostics(wb, diag)
+        && diag.biff8_relocatable
 }
 
 /// Show the restricted-save banner without interrupting a verified BIFF8 open.

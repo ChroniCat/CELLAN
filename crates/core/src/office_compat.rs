@@ -51,6 +51,69 @@ pub(crate) fn has_wps_extension(path: &Path) -> bool {
     format(path) == Some(56) && cfb::open(path).is_ok_and(|cf| cf.is_stream("ETExtData"))
 }
 
+/// Internal/test-only bridge exposing `biff8_cfb` validators and extender to integration tests.
+#[doc(hidden)]
+pub mod biff8_cfb_inspect {
+    use anyhow::Result;
+    use std::path::Path;
+
+    pub fn is_relocatable_cfb_path(path: &Path) -> bool {
+        crate::biff8_cfb::is_relocatable_cfb_path(path)
+    }
+
+    pub fn validate_empty_revision_log(bytes: &[u8]) -> Result<()> {
+        crate::biff8_cfb::validate_empty_revision_log(bytes)
+    }
+
+    pub fn validate_wps_etextdata(
+        bytes: &[u8],
+        expected_xf_count: Option<usize>,
+        expected_sheet_count: Option<usize>,
+    ) -> Result<(usize, usize)> {
+        let info = crate::biff8_cfb::validate_wps_etextdata(
+            bytes,
+            expected_xf_count,
+            expected_sheet_count,
+        )?;
+        Ok((info.xf_count, info.sheet_count))
+    }
+
+    pub fn compute_wps_style_checksum(workbook_stream: &[u8]) -> Result<u32> {
+        crate::biff8_cfb::compute_wps_style_checksum(workbook_stream)
+    }
+
+    pub fn extend_wps_etextdata_xfs(
+        bytes: &[u8],
+        old_xf_count: usize,
+        new_xf_count: usize,
+    ) -> Result<Vec<u8>> {
+        crate::biff8_cfb::extend_wps_etextdata_xfs(bytes, old_xf_count, new_xf_count)
+    }
+
+    pub fn extend_wps_etextdata_xfs_with_checksum(
+        bytes: &[u8],
+        old_xf_count: usize,
+        new_xf_count: usize,
+        new_checksum: Option<u32>,
+    ) -> Result<Vec<u8>> {
+        crate::biff8_cfb::extend_wps_etextdata_xfs_with_checksum(
+            bytes,
+            old_xf_count,
+            new_xf_count,
+            new_checksum,
+        )
+    }
+
+    pub fn check_relocatable_cfb_file(
+        path: &Path,
+        expected_xf_count: Option<usize>,
+        expected_sheet_count: Option<usize>,
+    ) -> Result<()> {
+        let mut cf = cfb::open(path)?;
+        crate::biff8_cfb::check_relocatable_cfb(&mut cf, expected_xf_count, expected_sheet_count)
+    }
+}
+
 impl Source {
     /// The original container carries private attachments or an unchanged VBA project.
     pub fn has_private_parts(&self) -> bool {
@@ -369,23 +432,55 @@ pub(crate) fn inspect_project(path: &Path, project: bool) -> Result<()> {
     } else {
         let mut cf = cfb::CompoundFile::open(file)?;
         crate::xlsx::ensure_unsigned_biff(&cf)?;
-        for e in cf.walk().filter(|e| e.is_stream()) {
+        let mut et_ext_path: Option<PathBuf> = None;
+        let mut rev_log_path: Option<PathBuf> = None;
+        for e in cf.walk() {
+            if e.path() == Path::new("/") {
+                continue;
+            }
             let name = e.name().to_ascii_lowercase();
-            ensure!(
-                matches!(
-                    name.as_str(),
-                    "workbook"
-                        | "book"
-                        | "\u{1}compobj"
-                        | "etextdata"
-                        | "\u{5}summaryinformation"
-                        | "\u{5}documentsummaryinformation"
-                ) && e.path().parent() == Some(Path::new("/")) || (project && attachments::project_path(e.path())),
-                "文件含额外嵌入流，无法核验转换"
-            );
+            let is_root = e.path().parent() == Some(Path::new("/"));
+            if e.is_stream() {
+                let is_known_root = is_root
+                    && matches!(
+                        name.as_str(),
+                        "workbook"
+                            | "book"
+                            | "\u{1}compobj"
+                            | "etextdata"
+                            | "revision log"
+                            | "\u{5}summaryinformation"
+                            | "\u{5}documentsummaryinformation"
+                    );
+                ensure!(
+                    is_known_root || (project && attachments::project_path(e.path())),
+                    "文件含额外嵌入流，无法核验转换"
+                );
+                if is_root && name == "etextdata" {
+                    et_ext_path = Some(e.path().to_path_buf());
+                } else if is_root && name == "revision log" {
+                    rev_log_path = Some(e.path().to_path_buf());
+                }
+            } else if is_root && matches!(name.as_str(), "etextdata" | "revision log") {
+                anyhow::bail!("文件含额外嵌入流，无法核验转换");
+            }
         }
-        let wps_ext = if cf.is_stream("ETExtData") {
-            Some(records::inspect_wps_extension(&mut cf.open_stream("ETExtData")?)?)
+        if let Some(rev_path) = rev_log_path {
+            let rev_bytes = crate::biff8_cfb::read_bounded_stream(
+                cf.open_stream(&rev_path)?,
+                crate::biff8_cfb::MAX_REVISION_LOG_BYTES,
+                "Revision Log",
+            )?;
+            crate::biff8_cfb::validate_empty_revision_log(&rev_bytes)?;
+        }
+        let et_ext_bytes = if let Some(et_path) = et_ext_path {
+            let raw = crate::biff8_cfb::read_bounded_stream(
+                cf.open_stream(&et_path)?,
+                crate::biff8_cfb::MAX_ETEXTDATA_BYTES,
+                "WPS 扩展流",
+            )?;
+            let _ = records::inspect_wps_extension(&mut raw.as_slice())?;
+            Some(raw)
         } else {
             None
         };
@@ -439,12 +534,11 @@ pub(crate) fn inspect_project(path: &Path, project: bool) -> Result<()> {
             }
             offset = end;
         }
-        if let Some(ext) = wps_ext {
-            ensure!(
-                ext.xf_count == xf_count
-                    && (ext.sheet_count == 0 || ext.sheet_count == sheet_count),
-                "WPS 扩展流与工作簿样式或工作表数量不匹配，无法验证其中的位置引用"
-            );
+        if let Some(et_bytes) = et_ext_bytes {
+            crate::biff8_cfb::validate_wps_etextdata(&et_bytes, Some(xf_count), Some(sheet_count))
+                .map_err(|_| {
+                    anyhow::anyhow!("WPS 扩展流与工作簿样式或工作表数量不匹配，无法验证其中的位置引用")
+                })?;
         }
     }
     Ok(())
@@ -552,6 +646,10 @@ pub(crate) struct BiffPreflight {
     /// True if any BIFF8 formula contained an unrecognized Ptg token so we must
     /// fall back to `load_rust` + `check_project_model` before invoking Office.
     pub(crate) formula_scan_incomplete: bool,
+    /// True when the BIFF8 source CFB container passed `biff8_cfb::check_relocatable_cfb`
+    /// (verified sibling allowlist, empty `/Revision Log` if present, valid `/ETExtData` if present,
+    /// unsigned and unencrypted).
+    pub(crate) biff8_relocatable: bool,
     /// Equivalent to `office_compat::inspect(path)` (before stripping extra streams / VBA).
     pub(crate) inspect_raw: Result<()>,
     /// Equivalent to `office_compat::inspect_project(projected, has_vba)` on the workbook stream.
@@ -785,6 +883,8 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
         let mut property_container_only = true;
         let mut workbook_stream_count = 0;
         let mut unknown_stream_err: Option<anyhow::Error> = None;
+        let mut et_ext_path: Option<PathBuf> = None;
+        let mut rev_log_path: Option<PathBuf> = None;
 
         for e in cf.walk() {
             if e.path() == Path::new("/") {
@@ -806,28 +906,70 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
             {
                 has_extra_streams = true;
             }
+            let is_root = e.path().parent() == Some(Path::new("/"));
+            let name = e.name().to_ascii_lowercase();
             if e.is_stream() {
                 has_document_properties |= e.len() > 0 && attachments::document_property_stream(e.path());
-                let name = e.name().to_ascii_lowercase();
                 let is_core = matches!(
                     name.as_str(),
                     "workbook"
                         | "book"
                         | "\u{1}compobj"
                         | "etextdata"
+                        | "revision log"
                         | "\u{5}summaryinformation"
                         | "\u{5}documentsummaryinformation"
-                ) && e.path().parent() == Some(Path::new("/"));
+                ) && is_root;
+                if is_root && name == "etextdata" {
+                    et_ext_path = Some(e.path().to_path_buf());
+                } else if is_root && name == "revision log" {
+                    rev_log_path = Some(e.path().to_path_buf());
+                }
                 if !is_core && unknown_stream_err.is_none() {
+                    unknown_stream_err = Some(anyhow::anyhow!("文件含额外嵌入流，无法核验转换"));
+                }
+            } else if is_root && matches!(name.as_str(), "etextdata" | "revision log") {
+                if unknown_stream_err.is_none() {
                     unknown_stream_err = Some(anyhow::anyhow!("文件含额外嵌入流，无法核验转换"));
                 }
             }
         }
 
-        let has_wps_ext = cf.is_stream("ETExtData");
-        let wps_ext_res = if has_wps_ext {
-            match cf.open_stream("ETExtData") {
-                Ok(mut s) => Some(records::inspect_wps_extension(&mut s)),
+        if let Some(rev_path) = rev_log_path {
+            let rev_res = cf
+                .open_stream(&rev_path)
+                .map_err(anyhow::Error::from)
+                .and_then(|s| {
+                    let buf = crate::biff8_cfb::read_bounded_stream(
+                        s,
+                        crate::biff8_cfb::MAX_REVISION_LOG_BYTES,
+                        "Revision Log",
+                    )?;
+                    crate::biff8_cfb::validate_empty_revision_log(&buf)
+                });
+            if let Err(e) = rev_res {
+                if unknown_stream_err.is_none() {
+                    unknown_stream_err = Some(e);
+                }
+            }
+        }
+
+        let has_wps_ext = et_ext_path.is_some();
+        let mut et_ext_bytes: Option<Vec<u8>> = None;
+        let wps_ext_res = if let Some(et_path) = et_ext_path {
+            match cf.open_stream(&et_path) {
+                Ok(s) => match crate::biff8_cfb::read_bounded_stream(
+                    s,
+                    crate::biff8_cfb::MAX_ETEXTDATA_BYTES,
+                    "WPS 扩展流",
+                ) {
+                    Ok(raw) => {
+                        let res = records::inspect_wps_extension(&mut raw.as_slice());
+                        et_ext_bytes = Some(raw);
+                        Some(res)
+                    }
+                    Err(e) => Some(Err(e)),
+                },
                 Err(e) => Some(Err(e.into())),
             }
         } else {
@@ -857,6 +999,7 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                 native_validation_properties: false,
                 has_unsafe_formula: false,
                 formula_scan_incomplete: false,
+                biff8_relocatable: false,
                 inspect_raw: Err(anyhow::anyhow!("工作簿已加密")),
                 inspect_stream: Err(anyhow::anyhow!("工作簿已加密")),
             });
@@ -889,6 +1032,7 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                 native_validation_properties: false,
                 has_unsafe_formula: false,
                 formula_scan_incomplete: false,
+                biff8_relocatable: false,
                 inspect_raw: Err(anyhow::anyhow!("缺少 Workbook 流")),
                 inspect_stream: Err(anyhow::anyhow!("缺少 Workbook 流")),
             });
@@ -1246,9 +1390,11 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                 offset = end;
             }
 
-            if let Some(ext) = wps_ext_info {
-                if !(ext.xf_count == xf_count
-                    && (ext.sheet_count == 0 || ext.sheet_count == sheet_count))
+            if wps_ext_info.is_some()
+                && let Some(raw) = et_ext_bytes.as_deref()
+            {
+                if crate::biff8_cfb::validate_wps_etextdata(raw, Some(xf_count), Some(sheet_count))
+                    .is_err()
                 {
                     if stream_err.is_none() {
                         stream_err = Some(anyhow::anyhow!(
@@ -1258,6 +1404,12 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
                 }
             }
         }
+
+        let biff8_relocatable = is_biff8
+            && !is_password_encrypted
+            && !uses_default_password
+            && crate::biff8_cfb::check_relocatable_cfb(cf, Some(xf_count), Some(sheet_count))
+                .is_ok();
 
         let preserved_references_only = has_preservable_reference
             && is_biff8
@@ -1321,6 +1473,7 @@ pub(crate) fn preflight_biff(path: &Path) -> Result<Option<BiffPreflight>> {
             has_character_resources,
             has_unsafe_formula,
             formula_scan_incomplete,
+            biff8_relocatable,
             inspect_raw,
             inspect_stream,
         })

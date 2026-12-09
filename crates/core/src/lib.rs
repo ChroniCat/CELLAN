@@ -110,6 +110,7 @@ pub mod sync;
 pub mod xlsx;
 pub(crate) use xlsx::biff8_reloc;
 pub(crate) use xlsx::biff8_rowblock;
+pub(crate) mod biff8_cfb;
 pub(crate) mod biff8_structural;
 pub mod office_compat;
 pub mod document_sign;
