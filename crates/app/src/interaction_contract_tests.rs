@@ -1,0 +1,2572 @@
+#![cfg(test)]
+//! Shared Headless Interaction Contract Fixtures & End-to-End UI Regression Suite.
+//!
+//! Provides two reusable headless `egui` test fixtures built on realistic financial spreadsheets:
+//! - [`DirtyFinanceSheetFixture`]: composite finance report with merged title `A1:F1`, frozen row 1,
+//!   AutoFilter header arrows on row 2, vertical category merges `A3:A5`/`A6:A8`, General decimals /
+//!   wide formatted numbers / WPS 万元 format, a native PivotTable, a linked Chart, and a WPS Shape.
+//! - [`FragmentedSelectionFixture`]: 11,738-row alternating ledger producing 5,869 disjoint
+//!   `extra_sel` rectangles through the real Go To Blanks path.
+
+use super::*;
+use crate::app_state::NonAiSidebar;
+use crate::selection_stats::StatNumberSep;
+use eframe::egui::{self, Color32, Key, Modifiers, PointerButton, Pos2, Rect, Stroke, Vec2};
+use sheetcore::chart_engine::build_smart_chart;
+use sheetcore::charts::ChartKind;
+use sheetcore::model::Sheet;
+use sheetcore::sort_filter::Filter;
+use sheetcore::style::CellStyle;
+use sheetcore::sync::MAX_ROWS;
+use sheetcore::textbox::ShapeKind;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+fn cell_num(v: f64) -> Cell {
+    Cell {
+        value: Value::Number(v),
+        formula: None,
+    }
+}
+
+fn cell_text(s: &str) -> Cell {
+    Cell {
+        value: Value::Text(s.into()),
+        formula: None,
+    }
+}
+
+fn cell_formula(f: &str) -> Cell {
+    Cell {
+        value: Value::Empty,
+        formula: Some(f.into()),
+    }
+}
+
+fn key_ev(key: Key, pressed: bool, modifiers: Modifiers) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers,
+    }
+}
+
+/// Recursively collect `(text, bounding_rect)` from all rendered `ClippedShape`s.
+fn collect_text_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, Rect)> {
+    fn walk(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            egui::Shape::Text(t) => out.push((t.galley.text().to_owned(), t.visual_bounding_rect())),
+            egui::Shape::Vec(v) => {
+                for inner in v {
+                    walk(inner, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for cs in shapes {
+        walk(&cs.shape, &mut out);
+    }
+    out
+}
+
+/// Find the bounding rect of rendered text (exact match or substring).
+fn find_text_rect(
+    shapes: &[egui::epaint::ClippedShape],
+    needle: &str,
+    exact: bool,
+) -> Option<Rect> {
+    collect_text_rects(shapes).into_iter().find_map(|(t, r)| {
+        let matched = if exact {
+            t == needle
+        } else {
+            t.contains(needle)
+        };
+        matched.then_some(r)
+    })
+}
+
+/// Find the AccessKit bounds of a labeled UI control (e.g. close icon button `"关闭字段列表"`).
+fn find_a11y_rect(out: &egui::FullOutput, label: &str) -> Option<Rect> {
+    let update = out.platform_output.accesskit_update.as_ref()?;
+    update.nodes.iter().find_map(|(_, node)| {
+        if node.label() == Some(label) {
+            let b = node.bounds()?;
+            Some(Rect::from_min_max(
+                egui::pos2(b.x0 as f32, b.y0 as f32),
+                egui::pos2(b.x1 as f32, b.y1 as f32),
+            ))
+        } else {
+            None
+        }
+    })
+}
+
+fn copied_texts(out: &egui::FullOutput) -> Vec<String> {
+    out.platform_output
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            egui::OutputCommand::CopyText(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Collect `(clip_rect, shape_rect, fill, stroke)` for all rectangular/mesh primitives.
+fn collect_clipped_rects(
+    shapes: &[egui::epaint::ClippedShape],
+) -> Vec<(Rect, Rect, Color32, Stroke)> {
+    fn walk(clip: Rect, shape: &egui::Shape, acc: &mut Vec<(Rect, Rect, Color32, Stroke)>) {
+        match shape {
+            egui::Shape::Rect(rs) => acc.push((clip, rs.rect, rs.fill, rs.stroke)),
+            egui::Shape::Mesh(m) => {
+                if let Some(first) = m.vertices.first() {
+                    acc.push((clip, m.calc_bounds(), first.color, Stroke::NONE));
+                }
+            }
+            egui::Shape::Vec(v) => {
+                for inner in v {
+                    walk(clip, inner, acc);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut acc = Vec::new();
+    for cs in shapes {
+        walk(cs.clip_rect, &cs.shape, &mut acc);
+    }
+    acc
+}
+
+/// Structural digest of all painted primitives overlapping a target canvas region.
+/// Used to verify that capability/visibility switches genuinely change rendered output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RegionRenderDigest {
+    primitive_count: usize,
+    texts: Vec<String>,
+    colors: Vec<[u8; 4]>,
+    geom_hash: u64,
+}
+
+fn snapshot_region_render(
+    shapes: &[egui::epaint::ClippedShape],
+    region: Rect,
+) -> RegionRenderDigest {
+    use std::hash::{Hash, Hasher};
+
+    let mut texts = Vec::new();
+    let mut colors = Vec::new();
+    let mut primitive_count = 0usize;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+
+    let quant = |v: f32| (v * 2.0).round() as i32;
+    let hash_pos = |h: &mut std::collections::hash_map::DefaultHasher, p: Pos2| {
+        quant(p.x).hash(h);
+        quant(p.y).hash(h);
+    };
+    let hash_col = |h: &mut std::collections::hash_map::DefaultHasher, c: Color32, cols: &mut Vec<[u8; 4]>| {
+        let arr = c.to_array();
+        arr.hash(h);
+        if arr[3] > 0 {
+            cols.push(arr);
+        }
+    };
+
+    fn walk(
+        shape: &egui::Shape,
+        region: Rect,
+        texts: &mut Vec<String>,
+        colors: &mut Vec<[u8; 4]>,
+        primitive_count: &mut usize,
+        hasher: &mut std::collections::hash_map::DefaultHasher,
+        hash_pos: &dyn Fn(&mut std::collections::hash_map::DefaultHasher, Pos2),
+        hash_col: &dyn Fn(&mut std::collections::hash_map::DefaultHasher, Color32, &mut Vec<[u8; 4]>),
+    ) {
+        let bounds = shape.visual_bounding_rect();
+        if !matches!(shape, egui::Shape::Vec(_)) && !bounds.intersects(region) {
+            return;
+        }
+        match shape {
+            egui::Shape::Noop => {}
+            egui::Shape::Vec(v) => {
+                for inner in v {
+                    walk(
+                        inner,
+                        region,
+                        texts,
+                        colors,
+                        primitive_count,
+                        hasher,
+                        hash_pos,
+                        hash_col,
+                    );
+                }
+            }
+            egui::Shape::Text(t) => {
+                *primitive_count += 1;
+                let txt = t.galley.text().to_owned();
+                1u8.hash(hasher);
+                txt.hash(hasher);
+                hash_pos(hasher, t.pos);
+                texts.push(txt);
+            }
+            egui::Shape::Rect(r) => {
+                *primitive_count += 1;
+                2u8.hash(hasher);
+                hash_pos(hasher, r.rect.min);
+                hash_pos(hasher, r.rect.max);
+                hash_col(hasher, r.fill, colors);
+                hash_col(hasher, r.stroke.color, colors);
+                ((r.stroke.width * 10.0).round() as i32).hash(hasher);
+            }
+            egui::Shape::LineSegment { points, stroke } => {
+                *primitive_count += 1;
+                3u8.hash(hasher);
+                hash_pos(hasher, points[0]);
+                hash_pos(hasher, points[1]);
+                hash_col(hasher, stroke.color, colors);
+                ((stroke.width * 10.0).round() as i32).hash(hasher);
+            }
+            egui::Shape::Path(p) => {
+                *primitive_count += 1;
+                4u8.hash(hasher);
+                p.closed.hash(hasher);
+                p.points.len().hash(hasher);
+                for &pt in &p.points {
+                    hash_pos(hasher, pt);
+                }
+                hash_col(hasher, p.fill, colors);
+                match p.stroke.color {
+                    egui::epaint::ColorMode::Solid(c) => hash_col(hasher, c, colors),
+                    egui::epaint::ColorMode::UV(_) => 99u8.hash(hasher),
+                }
+                ((p.stroke.width * 10.0).round() as i32).hash(hasher);
+            }
+            egui::Shape::Circle(c) => {
+                *primitive_count += 1;
+                5u8.hash(hasher);
+                hash_pos(hasher, c.center);
+                ((c.radius * 4.0).round() as i32).hash(hasher);
+                hash_col(hasher, c.fill, colors);
+                hash_col(hasher, c.stroke.color, colors);
+            }
+            egui::Shape::Mesh(m) => {
+                *primitive_count += 1;
+                6u8.hash(hasher);
+                m.vertices.len().hash(hasher);
+                m.indices.len().hash(hasher);
+                for v in &m.vertices {
+                    hash_pos(hasher, v.pos);
+                    hash_col(hasher, v.color, colors);
+                }
+            }
+            _ => {
+                *primitive_count += 1;
+                7u8.hash(hasher);
+                hash_pos(hasher, bounds.min);
+                hash_pos(hasher, bounds.max);
+            }
+        }
+    }
+
+    for cs in shapes {
+        if cs.clip_rect.intersects(region) {
+            walk(
+                &cs.shape,
+                region,
+                &mut texts,
+                &mut colors,
+                &mut primitive_count,
+                &mut hasher,
+                &hash_pos,
+                &hash_col,
+            );
+        }
+    }
+    colors.sort_unstable();
+    colors.dedup();
+    RegionRenderDigest {
+        primitive_count,
+        texts,
+        colors,
+        geom_hash: hasher.finish(),
+    }
+}
+
+/// Shared Fixture A: realistic dirty finance report combining merged title + frozen row +
+/// vertical category merges + AutoFilter header arrows + General/explicit/WPS-万元 numbers +
+/// native PivotTable + linked Chart + WPS Shape, driven by real headless `egui::RawInput`.
+struct DirtyFinanceSheetFixture {
+    ctx: egui::Context,
+    app: SheetApp,
+    frame: eframe::Frame,
+    screen: Rect,
+    time: f64,
+    pivot_id: u64,
+    pivot_rect: (u32, u32, u32, u32),
+    chart_idx: usize,
+    shape_idx: usize,
+    ordinary_cell: (u32, u32),
+    blank_cell: (u32, u32),
+    title_fill_sid: u16,
+    /// Must stay the LAST field: Rust drops fields in declaration order, so `app`/`ctx`
+    /// drop while `TestEnv` still holds `ENV_LOCK` and isolates `LOCALAPPDATA`/`TEMP`.
+    _env: crate::test_env::TestEnv,
+}
+
+impl DirtyFinanceSheetFixture {
+    fn new(tag: &str, zoom: f32) -> Self {
+        let env = crate::test_env::TestEnv::new(tag);
+        let _ = crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        crate::clear_test_clipboard();
+
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        ctx.enable_accesskit();
+
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.app.prefs.name_onboarded = true;
+        app.app.autosave = false;
+
+        // Styles for realistic financial report columns
+        let title_fill_sid = app.wb.styles.intern(CellStyle {
+            bold: true,
+            size: 12.0,
+            fill: Some([220, 235, 250]),
+            ..CellStyle::default()
+        });
+        let hdr_sid = app.wb.styles.intern(CellStyle {
+            bold: true,
+            fill: Some([238, 242, 248]),
+            ..CellStyle::default()
+        });
+        let general_14_bold = app.wb.styles.intern(CellStyle {
+            size: 14.0,
+            bold: true,
+            ..CellStyle::default()
+        });
+        let general_multi_14_bold = app.wb.styles.intern(CellStyle {
+            size: 14.0,
+            bold: true,
+            format: "General;General;General;@".into(),
+            ..CellStyle::default()
+        });
+        let explicit_wide_sid = app.wb.styles.intern(CellStyle {
+            size: 14.0,
+            bold: true,
+            indent: 1,
+            format: "#,##0.000000".into(),
+            ..CellStyle::default()
+        });
+        let wan_sid = app.wb.styles.intern(CellStyle {
+            format: "0!.0,\"万元\"".into(),
+            ..CellStyle::default()
+        });
+
+        // Sheet 0: Composite finance summary sheet
+        {
+            let sh = &mut app.wb.sheets[0];
+            sh.name = "财务汇总".into();
+
+            // Row 0: Cross-column merged title A1:F1 + freeze row 1
+            sh.set(0, 0, cell_text("2026年度财务经营汇总"));
+            for c in 0..=5u32 {
+                sh.set_style(0, c, title_fill_sid);
+            }
+            sh.merge_range(0, 0, 0, 5);
+            sh.freeze = Some((1, 0));
+
+            // Row 1: AutoFilter header row A2:F2
+            for (c, hdr) in [
+                "大区分类",
+                "业务部门",
+                "常规小数",
+                "大额指标",
+                "万元口径",
+                "核对备注",
+            ]
+            .iter()
+            .enumerate()
+            {
+                sh.set(1, c as u32, cell_text(hdr));
+                sh.set_style(1, c as u32, hdr_sid);
+            }
+            sh.filter = Some(Filter::new(1, 0, 7, 5));
+
+            // Vertical category merges in Col A: A3:A5 and A6:A8
+            sh.set(2, 0, cell_text("华东区"));
+            sh.merge_range(2, 0, 4, 0);
+            sh.set(5, 0, cell_text("华南区"));
+            sh.merge_range(5, 0, 7, 0);
+
+            // Extra numeric + formula cells in Col A (A9, A10) to validate whole-column copy formula translation
+            sh.set(8, 0, cell_num(120.0));
+            sh.set(9, 0, cell_formula("=A9*3"));
+
+            // Rows 2..=7 data across B..F
+            let rows_data: [(&str, Option<&str>, f64, f64, f64, &str); 6] = [
+                ("零售部", Some("=10/3"), 10.0 / 3.0, 1_234_567.890123, 123_456.0, "华东零售一季度核对完成"),
+                ("政企部", None, 100.0 / 7.0, 987_654.321098, 567_890.0, "政企合同回款周期跟踪"),
+                ("电商部", Some("=0.1+0.2"), 0.1 + 0.2, 456_789.123456, 234_500.0, "电商大促毛利复核明细"),
+                ("渠道部", None, -123_456_789_012.0, 321_654.987654, 890_120.0, "华南渠道返利核算表"),
+                ("大客户", None, 1.0 / 6.0, 765_432.555555, 412_300.0, "重点战略客户应收账款"),
+                ("海外部", None, 250.5, 654_321.111111, 998_700.0, "跨境结算汇兑损益确认"),
+            ];
+            for (idx, &(dept, c_fmla, c_val, d_val, e_val, note)) in rows_data.iter().enumerate() {
+                let r = 2 + idx as u32;
+                sh.set(r, 1, cell_text(dept));
+                sh.set(
+                    r,
+                    2,
+                    Cell {
+                        value: Value::Number(c_val),
+                        formula: c_fmla.map(Into::into),
+                    },
+                );
+                sh.set_style(r, 2, if idx == 1 { general_multi_14_bold } else { general_14_bold });
+                sh.set(r, 3, cell_num(d_val));
+                sh.set_style(r, 3, explicit_wide_sid);
+                sh.set(r, 4, cell_num(e_val));
+                sh.set_style(r, 4, wan_sid);
+                sh.set(r, 5, cell_text(note));
+            }
+
+            // Wide General column G (col 6) to verify exact 15-sig-digit precision without noise or ###
+            sh.set(1, 6, cell_text("高精度对照"));
+            sh.set_style(1, 6, hdr_sid);
+            sh.set(
+                2,
+                6,
+                Cell {
+                    value: Value::Number(10.0 / 3.0),
+                    formula: Some("=10/3".into()),
+                },
+            );
+            sh.set_style(2, 6, general_14_bold);
+            sh.set(3, 6, cell_num(0.1 + 0.2));
+            sh.set_style(3, 6, general_14_bold);
+        }
+
+        // Sheet 1: Clean detail data source for the native PivotTable on Sheet 0
+        let mut src_sheet = Sheet::new("明细源数据");
+        for (c, h) in ["大区", "部门", "收入", "单量"].iter().enumerate() {
+            src_sheet.set(0, c as u32, cell_text(h));
+        }
+        let pivot_seed: [(&str, &str, f64, f64); 6] = [
+            ("华东", "零售", 320_000.0, 42.0),
+            ("华东", "政企", 480_000.0, 18.0),
+            ("华东", "电商", 260_000.0, 65.0),
+            ("华南", "渠道", 290_000.0, 31.0),
+            ("华南", "大客户", 510_000.0, 14.0),
+            ("华南", "海外", 390_000.0, 22.0),
+        ];
+        for (i, &(reg, dept, rev, cnt)) in pivot_seed.iter().enumerate() {
+            let r = 1 + i as u32;
+            src_sheet.set(r, 0, cell_text(reg));
+            src_sheet.set(r, 1, cell_text(dept));
+            src_sheet.set(r, 2, cell_num(rev));
+            src_sheet.set(r, 3, cell_num(cnt));
+        }
+        app.wb.sheets.push(src_sheet);
+        sheetcore::formula::recalc_all(&mut app.wb);
+
+        // Create native PivotTable on Sheet 0 at A13 (row 12, col 0) backed by Sheet 1 A1:D7
+        assert!(app.switch_sheet_view(1));
+        app.sel = (0, 0);
+        app.sel_end = (6, 3);
+        app.open_pivot_create_wizard(None);
+        let mut wiz = app
+            .pivot_ui
+            .create_wizard
+            .take()
+            .expect("pivot create wizard should open on clean detail sheet");
+        wiz.dest_new_sheet = false;
+        wiz.dest_sheet_idx = 0;
+        wiz.dest_cell_text = "A13".into();
+        wiz.selected_preset = Some(0);
+        app.create_pivot_from_wizard(wiz);
+        assert_eq!(app.sheet_idx, 0, "creating pivot targeting Sheet 0 should activate Sheet 0");
+        assert_eq!(app.wb.pivots.len(), 1, "expected 1 native pivot table");
+        let pivot_id = app.wb.pivots[0].id;
+        let pivot_rect = app.wb.pivots[0].rect;
+        assert!(
+            pivot_rect.2 > pivot_rect.0,
+            "pivot table should span at least 2 rows: {pivot_rect:?}"
+        );
+
+        // Re-apply deliberate column widths AFTER pivot creation so narrow/wide test cols stay exact:
+        // Col C (72px) = narrow General, Col D (48px) = narrow explicit wide format (shows ###),
+        // Col E (84px) = WPS 万元, Col F (48px) = narrow text for non-contiguous multi-col autofit,
+        // Col G (200px) = wide General.
+        {
+            let sh = &mut app.wb.sheets[0];
+            sh.cols.set(0, 72.0);
+            sh.cols.set(1, 72.0);
+            sh.cols.set(2, 72.0);
+            sh.cols.set(3, 48.0);
+            sh.cols.set(4, 84.0);
+            sh.cols.set(5, 48.0);
+            sh.cols.set(6, 200.0);
+            sh.layout_dirty = true;
+        }
+
+        // Insert 1 linked Chart referencing Sheet 0's numeric table (B2:E8), anchored at H2:L11
+        let mut chart = build_smart_chart(
+            app.wb.sheet(0),
+            "财务汇总",
+            (1, 1, 7, 4),
+            "部门财务表现",
+            ChartKind::Column,
+            false,
+            Some(&app.wb.styles),
+            app.wb.date_system,
+        );
+        chart.anchor = (1, 7, 11, 11);
+        chart.legend = true;
+        chart.show_labels = false;
+        assert!(!chart.series.is_empty(), "linked chart must extract live series");
+        let chart_idx = app
+            .insert_chart_in_memory(chart)
+            .expect("linked chart insertion must succeed");
+
+        // Insert 1 WPS Shape (RoundedRect) below the chart at H13:K17 (non-overlapping)
+        let (cols_ax, rows_ax) = app.view_axes();
+        let sx = cols_ax.pos(7) + 4.0;
+        let sy = rows_ax.pos(13) + 4.0;
+        app.tb_create_kind(sx, sy, 210.0, 88.0, ShapeKind::RoundedRect);
+        let shape_idx = app.wb.sheet(0).textboxes.len() - 1;
+        {
+            let tb = &mut app.wb.sheets[0].textboxes[shape_idx];
+            tb.text = "审批要点".into();
+            tb.shadow = false;
+            tb.fill = Some([0xDE, 0xEB, 0xF7]);
+            tb.line = Some([0x2F, 0x55, 0x97]);
+            tb.line_width_pt = 1.5;
+        }
+
+        // Reset focus cleanly to an ordinary cell below the pivot table with no object/sidebar active
+        let ordinary_cell = (pivot_rect.2 + 2, 1);
+        let blank_cell = (pivot_rect.2 + 2, 0);
+        app.interaction.chart_sel = None;
+        app.chart_studio.sidebar_open = false;
+        app.tb_select_single(None);
+        app.pivot_ui.sidebar_open = false;
+        app.pivot_ui.sidebar_dismissed_id = None;
+        app.pivot_ui.active_pivot_id = None;
+        app.sel = ordinary_cell;
+        app.sel_end = ordinary_cell;
+        app.doc.view.extra_sel.clear();
+        app.doc.view.bump_extra_sel_rev();
+        app.chrome.ribbon_tab = 1;
+        app.set_zoom(zoom);
+
+        let mut fx = Self {
+            ctx,
+            app,
+            frame: eframe::Frame::_new_kittest(),
+            screen: Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 920.0)),
+            time: 1.0,
+            pivot_id,
+            pivot_rect,
+            chart_idx,
+            shape_idx,
+            ordinary_cell,
+            blank_cell,
+            title_fill_sid,
+            _env: env,
+        };
+        // Settle 2 full frames to populate `last_grid_hit` and `last_grid_origin`
+        let _ = fx.settle(2);
+        fx
+    }
+
+    fn run_full_frame(
+        &mut self,
+        events: Vec<egui::Event>,
+        modifiers: Modifiers,
+    ) -> egui::FullOutput {
+        self.time += 0.05;
+        let raw = egui::RawInput {
+            screen_rect: Some(self.screen),
+            time: Some(self.time),
+            modifiers,
+            events,
+            ..Default::default()
+        };
+        let app = &mut self.app;
+        let frame = &mut self.frame;
+        self.ctx
+            .run(raw, |ctx| eframe::App::update(app, ctx, frame))
+    }
+
+    fn run_grid_frame(
+        &mut self,
+        events: Vec<egui::Event>,
+        modifiers: Modifiers,
+    ) -> egui::FullOutput {
+        self.time += 0.04;
+        let raw = egui::RawInput {
+            screen_rect: Some(self.screen),
+            time: Some(self.time),
+            modifiers,
+            events,
+            ..Default::default()
+        };
+        let app = &mut self.app;
+        self.ctx.run(raw, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+        })
+    }
+
+    fn settle(&mut self, frames: usize) -> egui::FullOutput {
+        let mut last = self.run_full_frame(vec![], Modifiers::NONE);
+        for _ in 1..frames {
+            last = self.run_full_frame(vec![], Modifiers::NONE);
+        }
+        last
+    }
+
+    fn grid_hit_origin(&self) -> (Pos2, Vec2, Pos2) {
+        let snap = self
+            .app
+            .interaction
+            .last_grid_hit
+            .as_ref()
+            .expect("full frame must record last_grid_hit");
+        (snap.rect.min, snap.header, snap.rect.min + snap.header)
+    }
+
+    fn cell_center(&self, r: u32, c: u32) -> Pos2 {
+        let (_, _, cell_origin) = self.grid_hit_origin();
+        let (cols, rows) = self.app.view_axes();
+        let (fr, fc) = self.app.wb.sheet(self.app.sheet_idx).freeze.unwrap_or((0, 0));
+        let scroll = self.app.doc.view.scroll;
+        let x =
+            cell_origin.x + cols.pos(c) + cols.size(c) * 0.5 - if c >= fc { scroll.x } else { 0.0 };
+        let y =
+            cell_origin.y + rows.pos(r) + rows.size(r) * 0.5 - if r >= fr { scroll.y } else { 0.0 };
+        egui::pos2(x, y)
+    }
+
+    fn col_header_center(&self, c: u32) -> Pos2 {
+        let (rect_min, header, cell_origin) = self.grid_hit_origin();
+        let (cols, _) = self.app.view_axes();
+        let (_, fc) = self.app.wb.sheet(self.app.sheet_idx).freeze.unwrap_or((0, 0));
+        let scroll_x = if c >= fc { self.app.doc.view.scroll.x } else { 0.0 };
+        egui::pos2(
+            cell_origin.x + cols.pos(c) + cols.size(c) * 0.5 - scroll_x,
+            rect_min.y + header.y * 0.5,
+        )
+    }
+
+    fn col_header_divider_pt(&self, c: u32, dx: f32) -> Pos2 {
+        let (rect_min, header, cell_origin) = self.grid_hit_origin();
+        let (cols, _) = self.app.view_axes();
+        let (_, fc) = self.app.wb.sheet(self.app.sheet_idx).freeze.unwrap_or((0, 0));
+        let scroll_x = if c >= fc { self.app.doc.view.scroll.x } else { 0.0 };
+        egui::pos2(
+            cell_origin.x + cols.pos(c) + cols.size(c) - scroll_x + dx,
+            rect_min.y + header.y * 0.5,
+        )
+    }
+
+    fn chart_rect(&self, idx: usize) -> Rect {
+        let (_, _, cell_origin) = self.grid_hit_origin();
+        let (cols, rows) = self.app.view_axes();
+        let (r1, c1, r2, c2) = self.app.wb.sheet(self.app.sheet_idx).charts[idx].anchor;
+        let scroll = self.app.doc.view.scroll;
+        let (fr, fc) = self.app.wb.sheet(self.app.sheet_idx).freeze.unwrap_or((0, 0));
+        let x0 = cell_origin.x + cols.pos(c1) - if c1 >= fc { scroll.x } else { 0.0 };
+        let y0 = cell_origin.y + rows.pos(r1) - if r1 >= fr { scroll.y } else { 0.0 };
+        let x1 = cell_origin.x + cols.pos(c2) - if c2 >= fc { scroll.x } else { 0.0 };
+        let y1 = cell_origin.y + rows.pos(r2) - if r2 >= fr { scroll.y } else { 0.0 };
+        Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1))
+    }
+
+    fn shape_rect(&self, idx: usize) -> Rect {
+        let (_, _, cell_origin) = self.grid_hit_origin();
+        let tb = &self.app.wb.sheet(self.app.sheet_idx).textboxes[idx];
+        let (x, y, w, h) = self.app.tb_rect_px(tb);
+        let scroll = self.app.doc.view.scroll;
+        Rect::from_min_size(
+            egui::pos2(cell_origin.x + x - scroll.x, cell_origin.y + y - scroll.y),
+            Vec2::new(w, h),
+        )
+    }
+
+    fn park_pointer(&mut self) {
+        let _ = self.run_full_frame(
+            vec![egui::Event::PointerMoved(egui::pos2(4.0, 4.0))],
+            Modifiers::NONE,
+        );
+    }
+
+    fn click_pos(&mut self, pos: Pos2, mods: Modifiers) -> egui::FullOutput {
+        // Space out distinct single clicks so egui never coalesces consecutive single clicks into a double-click.
+        self.time += 0.45;
+        let _ = self.run_full_frame(vec![egui::Event::PointerMoved(pos)], mods);
+        let _ = self.run_full_frame(
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: mods,
+                },
+            ],
+            mods,
+        );
+        self.run_full_frame(
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: mods,
+                },
+            ],
+            mods,
+        )
+    }
+
+    fn click_pos_with_jitter(
+        &mut self,
+        pos: Pos2,
+        jitter: Vec2,
+        mods: Modifiers,
+    ) -> egui::FullOutput {
+        self.time += 0.45;
+        let _ = self.run_full_frame(vec![egui::Event::PointerMoved(pos)], mods);
+        let _ = self.run_full_frame(
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: mods,
+                },
+            ],
+            mods,
+        );
+        let rel = pos + jitter;
+        let _ = self.run_full_frame(vec![egui::Event::PointerMoved(rel)], mods);
+        self.run_full_frame(
+            vec![
+                egui::Event::PointerMoved(rel),
+                egui::Event::PointerButton {
+                    pos: rel,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: mods,
+                },
+            ],
+            mods,
+        )
+    }
+
+    fn double_click_pos(&mut self, pos: Pos2, mods: Modifiers) -> egui::FullOutput {
+        // Gap > double-click timeout before click #1; fast interval (0.04s) between click #1 and click #2.
+        self.time += 0.50;
+        let mut last = self.run_full_frame(vec![egui::Event::PointerMoved(pos)], mods);
+        for _ in 0..2 {
+            let _ = self.run_full_frame(
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: mods,
+                    },
+                ],
+                mods,
+            );
+            last = self.run_full_frame(
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        modifiers: mods,
+                    },
+                ],
+                mods,
+            );
+        }
+        last
+    }
+
+    fn drag_full(&mut self, from: Pos2, to: Pos2, mods: Modifiers) -> egui::FullOutput {
+        self.time += 0.45;
+        let mid = egui::pos2((from.x + to.x) * 0.5, (from.y + to.y) * 0.5);
+        let _ = self.run_full_frame(vec![egui::Event::PointerMoved(from)], mods);
+        let _ = self.run_full_frame(
+            vec![
+                egui::Event::PointerMoved(from),
+                egui::Event::PointerButton {
+                    pos: from,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: mods,
+                },
+            ],
+            mods,
+        );
+        let _ = self.run_full_frame(vec![egui::Event::PointerMoved(mid)], mods);
+        let _ = self.run_full_frame(vec![egui::Event::PointerMoved(to)], mods);
+        self.run_full_frame(
+            vec![
+                egui::Event::PointerMoved(to),
+                egui::Event::PointerButton {
+                    pos: to,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: mods,
+                },
+            ],
+            mods,
+        )
+    }
+
+    fn press_key(&mut self, key: Key, mods: Modifiers) -> egui::FullOutput {
+        // Pair press + release so egui `keys_down` never stays stuck and turns later presses into `repeat: true`.
+        self.run_full_frame(vec![key_ev(key, true, mods), key_ev(key, false, mods)], mods)
+    }
+
+    /// Count how many non-AI right sidebars are simultaneously open.
+    fn open_non_ai_sidebars(&self) -> Vec<NonAiSidebar> {
+        let mut out = Vec::new();
+        if self.app.app.tree_open {
+            out.push(NonAiSidebar::Files);
+        }
+        if self.app.comments_panel.open {
+            out.push(NonAiSidebar::Comments);
+        }
+        if self.app.chart_studio.sidebar_open {
+            out.push(NonAiSidebar::ChartStudio);
+        }
+        if self.app.dialogs.collab_chart_app.shape_studio_open {
+            out.push(NonAiSidebar::ShapeStudio);
+        }
+        let has_ext_pivot = self.app.active_pivot().is_none()
+            && self.app.external_pivot_at(self.app.sel).is_some();
+        if self.app.pivot_ui.sidebar_open
+            || (has_ext_pivot && self.app.pivot_ui.desktop_sidebar_open())
+        {
+            out.push(NonAiSidebar::PivotFields);
+        }
+        if self.app.app.version_history.open {
+            out.push(NonAiSidebar::VersionHistory);
+        }
+        if self.app.app.recovery_dlg_open {
+            out.push(NonAiSidebar::Recovery);
+        }
+        out
+    }
+
+    fn assert_single_sidebar_slot(&self, expected: Option<NonAiSidebar>, step: &str) {
+        let open = self.open_non_ai_sidebars();
+        assert!(
+            open.len() <= 1,
+            "[{step}] 同一时刻至多只能有一个非 AI 右侧栏处于打开态: open={open:?}"
+        );
+        assert_eq!(
+            open.first().copied(),
+            expected,
+            "[{step}] 右侧栏实际打开集合不符合预期: open={open:?}, expected={expected:?}"
+        );
+        assert_eq!(
+            self.app.app.active_non_ai_sidebar, expected,
+            "[{step}] active_non_ai_sidebar 必须与实际打开槽位一致"
+        );
+    }
+
+    fn assert_context_tabs(
+        &self,
+        chart: bool,
+        pivot_analyze: bool,
+        pivot_design: bool,
+        drawing: bool,
+        step: &str,
+    ) {
+        use crate::ribbon::ui::context_tab_visible;
+        assert_eq!(
+            context_tab_visible(&self.app, "TabSetChartTools"),
+            chart,
+            "[{step}] TabSetChartTools"
+        );
+        assert_eq!(
+            context_tab_visible(&self.app, "TabSetPivotAnalyze"),
+            pivot_analyze,
+            "[{step}] TabSetPivotAnalyze"
+        );
+        assert_eq!(
+            context_tab_visible(&self.app, "TabSetPivotDesign"),
+            pivot_design,
+            "[{step}] TabSetPivotDesign"
+        );
+        assert_eq!(
+            context_tab_visible(&self.app, "TabSetDrawingTools"),
+            drawing,
+            "[{step}] TabSetDrawingTools"
+        );
+        assert!(
+            !context_tab_visible(&self.app, "TabSetTableTools"),
+            "[{step}] TabSetTableTools"
+        );
+        assert!(
+            !context_tab_visible(&self.app, "TabSetSparklineTools"),
+            "[{step}] TabSetSparklineTools"
+        );
+    }
+}
+
+/// Shared Fixture B: 11,738-row alternating financial ledger producing 5,869 disjoint blank
+/// selection rectangles via the real Go To Blanks (`SpecialTarget::Blanks`) path.
+struct FragmentedSelectionFixture {
+    ctx: egui::Context,
+    app: SheetApp,
+    frame: eframe::Frame,
+    screen: Rect,
+    time: f64,
+    total_rows: u32,
+    expected_blanks: usize,
+    row_amount: f64,
+    /// Must stay the LAST field so `app`/`ctx` drop before `TestEnv` releases `ENV_LOCK`.
+    _env: crate::test_env::TestEnv,
+}
+
+impl FragmentedSelectionFixture {
+    fn new(tag: &str) -> Self {
+        let env = crate::test_env::TestEnv::new(tag);
+        let _ = crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        crate::clear_test_clipboard();
+
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.app.prefs.name_onboarded = true;
+        app.app.autosave = false;
+
+        // 11,738 rows alternating populated/blank (exact real-world financial ledger scale):
+        // even rows hold 20,000.25 -> 5,869 blanks filled with `=A1` sum to 117,381,467.25
+        // ("1亿1738万1467.25" with Chinese unit separators).
+        let total_rows = 11_738u32;
+        let expected_blanks = (total_rows / 2) as usize;
+        let row_amount = 20_000.25_f64;
+        {
+            let sh = app.wb.sheet_mut(0);
+            sh.name = "万行总账明细".into();
+            for r in (0..total_rows).step_by(2) {
+                sh.set(r, 0, cell_num(row_amount));
+                sh.set(r, 1, cell_text("已对账"));
+            }
+            // Non-overlapping DV / hyperlink / merge in column D so predicate queries exercise
+            // real non-empty collections via SelectionIndex.
+            sh.dv.push(sheetcore::dv::DataValidation {
+                ranges: vec![(0, 3, total_rows - 1, 3)],
+                kind: sheetcore::dv::DvKind::Whole,
+                op: sheetcore::dv::DvOp::Between,
+                f1: "1".into(),
+                f2: "100".into(),
+                ..Default::default()
+            });
+            sh.hyperlinks.insert(
+                (10, 3),
+                sheetcore::hyperlinks::Hyperlink {
+                    target: "https://example.com".into(),
+                    external: true,
+                    ..Default::default()
+                },
+            );
+            sh.merges.merge_range(10, 3, 11, 3);
+        }
+
+        // Real Go To Blanks on A1:A11738 -> 5,869 disjoint rects (primary + 5,868 extra_sel)
+        app.sel = (0, 0);
+        app.sel_end = (total_rows - 1, 0);
+        app.doc.view.extra_sel.clear();
+        app.select_special(crate::wps_menus::SpecialTarget::Blanks);
+        assert_eq!(app.sel, (1, 0), "Go To Blanks first target must be A2");
+        assert_eq!(app.sel_end, (1, 0));
+        assert_eq!(
+            app.doc.view.extra_sel.len(),
+            expected_blanks - 1,
+            "Go To Blanks must populate 5,868 disjoint extra_sel rects"
+        );
+
+        let mut fx = Self {
+            ctx,
+            app,
+            frame: eframe::Frame::_new_kittest(),
+            screen: Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0)),
+            time: 1.0,
+            total_rows,
+            expected_blanks,
+            row_amount,
+            _env: env,
+        };
+        let _ = fx.run_full_frame(vec![], Modifiers::NONE);
+        fx
+    }
+
+    fn run_full_frame(
+        &mut self,
+        events: Vec<egui::Event>,
+        modifiers: Modifiers,
+    ) -> egui::FullOutput {
+        self.time += 0.05;
+        let raw = egui::RawInput {
+            screen_rect: Some(self.screen),
+            time: Some(self.time),
+            modifiers,
+            events,
+            ..Default::default()
+        };
+        let app = &mut self.app;
+        let frame = &mut self.frame;
+        self.ctx
+            .run(raw, |ctx| eframe::App::update(app, ctx, frame))
+    }
+
+    fn cell_center(&self, r: u32, c: u32) -> Pos2 {
+        let snap = self
+            .app
+            .interaction
+            .last_grid_hit
+            .as_ref()
+            .expect("full frame must record last_grid_hit");
+        let (cols, rows) = self.app.view_axes();
+        let scroll = self.app.doc.view.scroll;
+        egui::pos2(
+            snap.body.x + cols.pos(c) + cols.size(c) * 0.5 - scroll.x,
+            snap.body.y + rows.pos(r) + rows.size(r) * 0.5 - scroll.y,
+        )
+    }
+
+    fn click_pos(&mut self, pos: Pos2, button: PointerButton) -> egui::FullOutput {
+        self.time += 0.45;
+        let _ = self.run_full_frame(vec![egui::Event::PointerMoved(pos)], Modifiers::NONE);
+        let _ = self.run_full_frame(
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            Modifiers::NONE,
+        );
+        self.run_full_frame(
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            Modifiers::NONE,
+        )
+    }
+}
+
+// ============================================================================
+// Contract Test 1: Merged selection closure + frozen highlight + whole-col copy
+// ============================================================================
+
+#[test]
+fn interaction_contract_dirty_sheet_merge_freeze_and_whole_col_copy() {
+    let mut fx = DirtyFinanceSheetFixture::new("contract-merge-freeze-col-copy", 1.0);
+    let shift = Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+
+    // 1) Drag selection across vertical merges A3:A5 -> A6:A8 must enclose full merge closure (2..=7)
+    let a3 = fx.cell_center(2, 0);
+    let a6_top = fx.cell_center(5, 0);
+    let _ = fx.drag_full(a3, a6_top, Modifiers::NONE);
+    assert_eq!(
+        fx.app.sel_rect(),
+        (2, 0, 7, 0),
+        "拖选跨入末尾纵向合并格 A6:A8 首行时必须完整闭合到 A3:A8"
+    );
+
+    // 2) Shift+Click from A3:A5 to an interior cell A7 (row 6, col 0) of A6:A8 closes cleanly
+    let _ = fx.click_pos(a3, Modifiers::NONE);
+    assert_eq!(fx.app.sel_rects(), vec![(2, 0, 4, 0)]);
+    let a7 = fx.cell_center(6, 0);
+    let _ = fx.click_pos(a7, shift);
+    assert_eq!(
+        fx.app.sel_rect(),
+        (2, 0, 7, 0),
+        "Shift+点击合并格内部子格 A7 应完整包住 A3:A8"
+    );
+
+    // 3) Shift+ArrowDown / Shift+ArrowUp across vertical merges A3:A5 <-> A6:A8
+    let _ = fx.click_pos(a3, Modifiers::NONE);
+    let _ = fx.press_key(Key::ArrowDown, shift);
+    assert_eq!(
+        fx.app.sel_rect(),
+        (2, 0, 7, 0),
+        "Shift+Down 应一次完整跨入下方合并块 A6:A8"
+    );
+    let _ = fx.press_key(Key::ArrowUp, shift);
+    assert_eq!(
+        fx.app.sel_rects(),
+        vec![(2, 0, 4, 0)],
+        "Shift+Up 应平滑回缩回起始合并块 A3:A5"
+    );
+
+    // 4) Frozen row 1 (containing merged title A1:F1 with colored fill) selection tint & border
+    //    must render ABOVE frozen pane background even after vertical scroll!
+    let pal = theme::palette();
+    let accent = pal.accent;
+    let grid_bg = pal.grid_bg;
+    let expected_tint = accent.gamma_multiply(match pal.theme {
+        theme::AppTheme::HighContrast => 0.22,
+        theme::AppTheme::Dark => 0.18,
+        _ => 0.13,
+    });
+    assert!(fx.app.select_axis_header(0, false, false, false));
+    fx.app.doc.view.scroll.y = 260.0;
+    let out_frozen_row = fx.run_grid_frame(vec![], Modifiers::NONE);
+    let (_, rows_ax) = fx.app.view_axes();
+    let body_y = HEAD_H + rows_ax.pos(1);
+    let rects = collect_clipped_rects(&out_frozen_row.shapes);
+    let last_frozen_bg = rects
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, (clip, r, fill, _))| {
+            *fill == grid_bg
+                && clip.top() >= HEAD_H - 0.5
+                && clip.bottom() <= body_y + 0.5
+                && r.height() >= 10.0
+        })
+        .map(|(i, _)| i)
+        .expect("冻结首行必须绘制冻结底色");
+    let frozen_tint = rects
+        .iter()
+        .enumerate()
+        .find(|(_, (clip, _, fill, _))| {
+            *fill == expected_tint
+                && clip.top() >= HEAD_H - 0.5
+                && clip.bottom() <= body_y + 0.5
+        })
+        .map(|(i, _)| i);
+    assert!(
+        frozen_tint.is_some_and(|i| i > last_frozen_bg),
+        "冻结首行选中高亮必须绘制在冻结底色之后（bg={last_frozen_bg}, tint={frozen_tint:?}）"
+    );
+    assert!(
+        rects.iter().any(|(clip, r, fill, stroke)| {
+            let is_border = (*fill == accent && (r.width() <= 2.5 || r.height() <= 2.5))
+                || (stroke.color == accent && stroke.width >= 1.5);
+            is_border && clip.top() >= HEAD_H - 0.5 && clip.bottom() <= body_y + 0.5
+        }),
+        "深度滚动后冻结首行的绿色选区外框必须仍可见"
+    );
+    fx.app.doc.view.scroll.y = 0.0;
+
+    // 5) Whole-column A copy/paste (containing straddling title merge A1:F1 + contained vertical
+    //    merges A3:A5, A6:A8 + formula A10=`=A9*3`) to free column N (col 13), with Undo/Redo
+    let _ = fx.settle(1);
+    let col_a_hdr = fx.col_header_center(0);
+    let _ = fx.click_pos(col_a_hdr, Modifiers::NONE);
+    assert_eq!(
+        fx.app.sel_rect(),
+        (0, 0, MAX_ROWS - 1, 0),
+        "点击 A 列头选中整列不得被跨列标题 A1:F1 横向外扩"
+    );
+    fx.app.clip_copy(false, &fx.ctx);
+    let clip = fx
+        .app
+        .clipboard
+        .clip
+        .as_ref()
+        .expect("含跨列合并 A1:F1 与列内合并的整列复制必须成功");
+    assert_eq!(
+        clip.merges,
+        vec![(2, 0, 4, 0), (5, 0, 7, 0)],
+        "整列剪贴板应仅保留列内完整合并 A3:A5 与 A6:A8，跳过跨列合并 A1:F1"
+    );
+
+    fx.app.sel = (0, 13);
+    fx.app.sel_end = (MAX_ROWS - 1, 13);
+    fx.app.clip_paste(false, None);
+    assert_eq!(
+        fx.app.wb.sheet(0).value(0, 13),
+        Value::Text("2026年度财务经营汇总".into())
+    );
+    assert_eq!(fx.app.wb.sheet(0).style_of(0, 13), fx.title_fill_sid);
+    assert!(
+        fx.app.wb.sheet(0).merge_at(0, 13).is_none(),
+        "跨列标题合并不得在目标列 N 生成畸形合并"
+    );
+    assert_eq!(fx.app.wb.sheet(0).value(2, 13), Value::Text("华东区".into()));
+    assert_eq!(
+        fx.app.wb.sheet(0).merge_at(2, 13),
+        Some((2, 13, 4, 13)),
+        "列内合并 A3:A5 应完整粘贴为 N3:N5"
+    );
+    assert_eq!(
+        fx.app.wb.sheet(0).merge_at(5, 13),
+        Some((5, 13, 7, 13)),
+        "列内合并 A6:A8 应完整粘贴为 N6:N8"
+    );
+    assert_eq!(fx.app.wb.sheet(0).value(8, 13), Value::Number(120.0));
+    assert_eq!(
+        fx.app.wb.sheet(0).formula_of(9, 13),
+        Some("=N9*3"),
+        "整列粘贴应正确平移公式引用"
+    );
+    assert_eq!(fx.app.wb.sheet(0).value(9, 13), Value::Number(360.0));
+    assert_eq!(
+        fx.app.wb.sheet(0).merge_at(0, 0),
+        Some((0, 0, 0, 5)),
+        "源跨列合并 A1:F1 必须保持完好"
+    );
+
+    // Undo / Redo roundtrip
+    fx.app.do_undo(false);
+    assert_eq!(fx.app.wb.sheet(0).value(0, 13), Value::Empty);
+    assert!(fx.app.wb.sheet(0).merge_at(2, 13).is_none());
+    fx.app.do_undo(true);
+    assert_eq!(
+        fx.app.wb.sheet(0).value(0, 13),
+        Value::Text("2026年度财务经营汇总".into())
+    );
+    assert_eq!(fx.app.wb.sheet(0).merge_at(2, 13), Some((2, 13, 4, 13)));
+}
+
+// ============================================================================
+// Contract Test 2: 125% zoom symmetric ±4px divider dblclick autofit + General display
+// ============================================================================
+
+#[test]
+fn interaction_contract_dirty_sheet_zoom_divider_autofit_and_general_display() {
+    let mut fx = DirtyFinanceSheetFixture::new("contract-zoom-divider-general", 1.25);
+    assert!((fx.app.doc.view.zoom - 1.25).abs() < 1e-4);
+
+    let out_before = fx.settle(2);
+    let (_, _, cell_origin) = fx.grid_hit_origin();
+    let (cols_z, _) = fx.app.view_axes();
+    let col_x = |c: u32| cell_origin.x + cols_z.pos(c);
+    let col_end = |c: u32| cell_origin.x + cols_z.pos(c) + cols_z.size(c);
+
+    let all_texts = collect_text_rects(&out_before.shapes);
+    let texts_in_col = |texts: &[(String, Rect)], x0: f32, x1: f32| -> Vec<String> {
+        texts
+            .iter()
+            .filter(|(_, r)| {
+                r.center().x >= x0 && r.center().x <= x1 && r.top() >= cell_origin.y - 4.0
+            })
+            .map(|(t, _)| t.clone())
+            .collect()
+    };
+
+    // 1) Narrow General column C at 125% zoom: exact rounding without ### and without float tail noise
+    let col_c_texts = texts_in_col(&all_texts, col_x(2), col_end(2));
+    assert!(
+        col_c_texts.iter().any(|t| t.starts_with("3.33")),
+        "125% 缩放下窄列常规小数 10/3 应自动收起而非显示 ###: {col_c_texts:?}"
+    );
+    assert!(
+        col_c_texts.iter().any(|t| t.starts_with("14.2")),
+        "125% 缩放下多段常规格式 100/7 应自动收起: {col_c_texts:?}"
+    );
+    assert!(
+        col_c_texts.iter().any(|t| t == "0.3"),
+        "0.1+0.2 必须精确渲染为 0.3 而非浮点尾噪 0.30000000000000004: {col_c_texts:?}"
+    );
+    assert!(
+        !col_c_texts.iter().any(|t| t.contains('#')),
+        "常规格式数字列不得出现 ###: {col_c_texts:?}"
+    );
+    assert!(
+        !col_c_texts.iter().any(|t| t.contains("00000000000") || t.ends_with("3335")),
+        "常规格式不得泄漏浮点尾噪: {col_c_texts:?}"
+    );
+
+    // Wide General column G: exact 15 significant digits without ### or float noise
+    let col_g_texts = texts_in_col(&all_texts, col_x(6), col_end(6));
+    assert!(
+        col_g_texts.iter().any(|t| t == "3.33333333333333"),
+        "宽列常规 10/3 应精确保留 15 位有效数字: {col_g_texts:?}"
+    );
+    assert!(
+        col_g_texts.iter().any(|t| t == "0.3"),
+        "宽列 0.1+0.2 应显示 0.3: {col_g_texts:?}"
+    );
+    assert!(!col_g_texts.iter().any(|t| t.contains('#')));
+
+    // WPS 万元 format column E renders formatted 万元 values cleanly
+    let col_e_texts = texts_in_col(&all_texts, col_x(4), col_end(4));
+    assert!(
+        col_e_texts.iter().any(|t| t == "12.3万元"),
+        "WPS 万元格式应正确渲染 12.3万元: {col_e_texts:?}"
+    );
+
+    // Narrow explicit-format column D initially displays ###
+    let col_d_before = texts_in_col(&all_texts, col_x(3), col_end(3));
+    assert!(
+        col_d_before.iter().any(|t| t.starts_with('#')),
+        "窄列显式 6 位小数自适应前应显示 ###: {col_d_before:?}"
+    );
+
+    // 2) At 125% zoom, double-click Col D's divider on the LEFT side (-4px) -> autofits Col D
+    let w_d_orig = fx.app.wb.sheet(0).cols.size(3);
+    let div_d_left = fx.col_header_divider_pt(3, -4.0);
+    let _ = fx.double_click_pos(div_d_left, Modifiers::NONE);
+    let w_d_left_fit = fx.app.wb.sheet(0).cols.size(3);
+    assert!(
+        w_d_left_fit > 140.0,
+        "125% 缩放下双击列 D 分隔线左侧 -4px 必须触发自适应扩宽，实际={w_d_left_fit}"
+    );
+    let out_d_fit = fx.settle(1);
+    let (cols_after_d, _) = fx.app.view_axes();
+    let d_x0 = cell_origin.x + cols_after_d.pos(3);
+    let d_x1 = d_x0 + cols_after_d.size(3);
+    let col_d_after = texts_in_col(&collect_text_rects(&out_d_fit.shapes), d_x0, d_x1);
+    assert!(
+        col_d_after.iter().any(|t| t == "1,234,567.890123"),
+        "列 D 左侧 -4px 双击自适应后应完整展示显式大数: {col_d_after:?}"
+    );
+    assert!(!col_d_after.iter().any(|t| t.contains('#')));
+
+    // Undo restores Col D back to original narrow width 48px
+    assert!(fx.app.apply_undo(false));
+    assert!((fx.app.wb.sheet(0).cols.size(3) - w_d_orig).abs() < 0.2);
+    let _ = fx.settle(1);
+
+    // 3) At 125% zoom, double-click Col D's divider on the RIGHT side (+4px) -> symmetric autofit!
+    let div_d_right = fx.col_header_divider_pt(3, 4.0);
+    let _ = fx.double_click_pos(div_d_right, Modifiers::NONE);
+    let w_d_right_fit = fx.app.wb.sheet(0).cols.size(3);
+    assert!(
+        (w_d_right_fit - w_d_left_fit).abs() < 1.0 && w_d_right_fit > 140.0,
+        "125% 缩放下双击分隔线右侧 +4px 必须与左侧 -4px 对称生效（left={w_d_left_fit}, right={w_d_right_fit}）"
+    );
+
+    // Undo again to test non-contiguous multi-column autofit at 125% zoom
+    assert!(fx.app.apply_undo(false));
+    assert!((fx.app.wb.sheet(0).cols.size(3) - w_d_orig).abs() < 0.2);
+    let _ = fx.settle(1);
+
+    // 4) Non-contiguous multi-column selection {Col D (3), Col F (5)} via real header Ctrl+Click,
+    //    then double-click Col D's divider at +4px -> BOTH Col D and Col F autofit while Col E stays unchanged!
+    let ctrl = Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    };
+    let w_e_before = fx.app.wb.sheet(0).cols.size(4);
+    let w_f_before = fx.app.wb.sheet(0).cols.size(5);
+    let hdr_d = fx.col_header_center(3);
+    let hdr_f = fx.col_header_center(5);
+    let _ = fx.click_pos(hdr_d, Modifiers::NONE);
+    let _ = fx.click_pos(hdr_f, ctrl);
+    let mut sel_cols: Vec<u32> = fx
+        .app
+        .sel_rects()
+        .into_iter()
+        .filter(|&(r1, _, r2, _)| r1 == 0 && r2 >= 1_000_000)
+        .map(|(_, c1, _, _)| c1)
+        .collect();
+    sel_cols.sort_unstable();
+    assert_eq!(sel_cols, vec![3, 5], "Ctrl+点列头应选中非连续整列 D 与 F");
+
+    let div_d_multi = fx.col_header_divider_pt(3, 4.0);
+    let _ = fx.double_click_pos(div_d_multi, Modifiers::NONE);
+    assert!(
+        fx.app.wb.sheet(0).cols.size(3) > 140.0,
+        "非连续多列自适应应扩宽列 D: {}",
+        fx.app.wb.sheet(0).cols.size(3)
+    );
+    assert!(
+        fx.app.wb.sheet(0).cols.size(5) > w_f_before + 40.0,
+        "非连续多列自适应应同步扩宽列 F: before={w_f_before}, after={}",
+        fx.app.wb.sheet(0).cols.size(5)
+    );
+    assert!(
+        (fx.app.wb.sheet(0).cols.size(4) - w_e_before).abs() < 0.2,
+        "未选中的中间列 E 宽度必须保持不变: before={w_e_before}, after={}",
+        fx.app.wb.sheet(0).cols.size(4)
+    );
+}
+
+// ============================================================================
+// Contract Test 3: Focus / Contextual Ribbon / Single Right Sidebar Roundtrip
+// ============================================================================
+
+#[test]
+fn interaction_contract_dirty_sheet_focus_ribbon_sidebar_roundtrip() {
+    let mut fx = DirtyFinanceSheetFixture::new("contract-focus-ribbon-sidebar", 1.0);
+    let pid = fx.pivot_id;
+    let piv_a = (fx.pivot_rect.0 + 1, fx.pivot_rect.1);
+    let piv_b = (fx.pivot_rect.2, fx.pivot_rect.1);
+    let ordinary = fx.ordinary_cell;
+    let blank = fx.blank_cell;
+
+    // Step 1: 普通格
+    let _ = fx.click_pos(fx.cell_center(ordinary.0, ordinary.1), Modifiers::NONE);
+    assert_eq!(fx.app.sel, ordinary);
+    assert!(fx.app.active_pivot().is_none());
+    assert!(fx.app.interaction.chart_sel.is_none());
+    assert!(fx.app.interaction.tb_sel.is_none());
+    assert!(fx.app.interaction.pic_sel.is_none());
+    fx.assert_context_tabs(false, false, false, false, "Step1: 普通格");
+    fx.assert_single_sidebar_slot(None, "Step1: 普通格");
+
+    // Step 2: 编辑中 -> 2px 手抖点透视表（立即提交编辑、落选区、开透视表侧边栏且零滞后渲染）
+    fx.app.begin_edit(Some("季度复核".into()));
+    let _ = fx.run_full_frame(vec![], Modifiers::NONE);
+    assert!(fx.app.editing.is_some());
+    let out_piv = fx.click_pos_with_jitter(
+        fx.cell_center(piv_a.0, piv_a.1),
+        Vec2::new(2.0, 1.5),
+        Modifiers::NONE,
+    );
+    assert!(fx.app.editing.is_none(), "手抖点击透视表应立即提交普通格编辑");
+    assert_eq!(
+        fx.app.wb.sheet(0).value(ordinary.0, ordinary.1),
+        Value::Text("季度复核".into())
+    );
+    assert_eq!(fx.app.sel, piv_a);
+    assert!(fx.app.active_pivot().is_some());
+    assert!(fx.app.interaction.chart_sel.is_none());
+    assert!(fx.app.interaction.tb_sel.is_none());
+    fx.assert_context_tabs(false, true, true, false, "Step2: 编辑中2px手抖点透视表");
+    fx.assert_single_sidebar_slot(Some(NonAiSidebar::PivotFields), "Step2: 透视表");
+    assert!(
+        find_text_rect(&out_piv.shapes, "透视表字段", false).is_some(),
+        "Step2: 透视表字段侧边栏必须同帧/零滞后渲染可见"
+    );
+
+    // Step 3: 透视表 -> 图表（双击图表打开 Chart Studio，互斥顶掉透视表侧栏但不写 dismissed）
+    let chart_pos = fx.chart_rect(fx.chart_idx).center();
+    let out_chart = fx.double_click_pos(chart_pos, Modifiers::NONE);
+    assert_eq!(fx.app.interaction.chart_sel, Some(fx.chart_idx));
+    assert!(fx.app.interaction.tb_sel.is_none());
+    assert!(fx.app.interaction.pic_sel.is_none());
+    fx.assert_context_tabs(true, false, false, false, "Step3: 图表");
+    fx.assert_single_sidebar_slot(Some(NonAiSidebar::ChartStudio), "Step3: 图表");
+    assert_eq!(
+        fx.app.pivot_ui.sidebar_dismissed_id, None,
+        "Step3: 透视表侧栏被 Chart Studio 顶掉绝不能写入 sidebar_dismissed_id"
+    );
+    assert!(
+        find_text_rect(&out_chart.shapes, "透视表字段", false).is_none(),
+        "Step3: 切到图表后透视表字段侧边栏不得残留渲染"
+    );
+
+    // Step 4: 图表 -> 形状（点击形状自动清图表与 Chart Studio，开启 Shape Studio 占唯一右侧栏槽位）
+    let shape_pos = fx.shape_rect(fx.shape_idx).center();
+    let _ = fx.click_pos(shape_pos, Modifiers::NONE);
+    assert_eq!(fx.app.interaction.tb_sel, Some(fx.shape_idx));
+    assert!(fx.app.interaction.chart_sel.is_none());
+    assert!(fx.app.interaction.pic_sel.is_none());
+    fx.assert_context_tabs(false, false, false, true, "Step4: 形状单击");
+    fx.assert_single_sidebar_slot(None, "Step4: 形状单击后 Chart Studio 应已收起");
+    fx.app.ribbon_action("DrawFormatPanel", &fx.ctx);
+    let out_shape = fx.run_full_frame(vec![], Modifiers::NONE);
+    assert_eq!(fx.app.interaction.tb_sel, Some(fx.shape_idx));
+    fx.assert_context_tabs(false, false, false, true, "Step4: 形状+格式侧栏");
+    fx.assert_single_sidebar_slot(Some(NonAiSidebar::ShapeStudio), "Step4: 形状格式侧栏");
+    assert!(
+        find_text_rect(&out_shape.shapes, "设置对象格式", false).is_some()
+            || find_text_rect(&out_shape.shapes, "填充与线条", false).is_some(),
+        "Step4: 形状格式侧栏必须无滞后渲染"
+    );
+
+    // Step 5: 形状 -> 空白格（清形状焦点、收形状侧栏、退所有上下文页签）
+    let _ = fx.click_pos(fx.cell_center(blank.0, blank.1), Modifiers::NONE);
+    assert_eq!(fx.app.sel, blank);
+    assert!(fx.app.interaction.tb_sel.is_none());
+    assert!(fx.app.interaction.chart_sel.is_none());
+    assert!(fx.app.interaction.pic_sel.is_none());
+    assert!(fx.app.active_pivot().is_none());
+    fx.assert_context_tabs(false, false, false, false, "Step5: 空白格");
+    fx.assert_single_sidebar_slot(None, "Step5: 空白格");
+
+    // Step 6: 空白格 -> 回到透视表（立即重开透视表字段侧栏，零滞后）
+    let out_back_piv = fx.click_pos(fx.cell_center(piv_a.0, piv_a.1), Modifiers::NONE);
+    assert_eq!(fx.app.sel, piv_a);
+    assert!(fx.app.active_pivot().is_some());
+    fx.assert_context_tabs(false, true, true, false, "Step6: 回到透视表");
+    fx.assert_single_sidebar_slot(Some(NonAiSidebar::PivotFields), "Step6: 回到透视表");
+    assert!(
+        find_text_rect(&out_back_piv.shapes, "透视表字段", false).is_some(),
+        "Step6: 回到透视表后侧栏必须零滞后渲染"
+    );
+
+    // Step 7: 真实点击侧边栏右上角 × 关闭按钮 -> 写入 UserDismiss 抑制，同透视表内换格保持收起
+    let close_btn = find_a11y_rect(&out_back_piv, "关闭字段列表")
+        .expect("Step7: 透视表字段侧边栏必须暴露「关闭字段列表」× 按钮");
+    let out_closed = fx.click_pos(close_btn.center(), Modifiers::NONE);
+    assert_eq!(
+        fx.app.pivot_ui.sidebar_dismissed_id,
+        Some(pid),
+        "Step7: 手动点 × 关闭必须记录当前透视表的单次关闭抑制"
+    );
+    fx.assert_single_sidebar_slot(None, "Step7: 点 × 关闭后");
+    assert!(
+        find_text_rect(&out_closed.shapes, "透视表字段", false).is_none(),
+        "Step7: 点 × 后同帧/零滞后停止渲染透视表字段面板"
+    );
+    let _ = fx.click_pos(fx.cell_center(piv_b.0, piv_b.1), Modifiers::NONE);
+    assert_eq!(fx.app.sel, piv_b);
+    fx.assert_single_sidebar_slot(None, "Step7b: 同透视表内换格保持收起");
+
+    // Step 8: 离开重进（点空白格清除抑制 -> 再点透视表立即重新弹出）
+    let _ = fx.click_pos(fx.cell_center(blank.0, blank.1), Modifiers::NONE);
+    assert_eq!(
+        fx.app.pivot_ui.sidebar_dismissed_id, None,
+        "Step8a: 离开透视表必须清除 sidebar_dismissed_id"
+    );
+    fx.assert_single_sidebar_slot(None, "Step8a: 离开透视表");
+    let out_reenter = fx.click_pos(fx.cell_center(piv_a.0, piv_a.1), Modifiers::NONE);
+    assert_eq!(fx.app.sel, piv_a);
+    fx.assert_context_tabs(false, true, true, false, "Step8b: 离开重进透视表");
+    fx.assert_single_sidebar_slot(Some(NonAiSidebar::PivotFields), "Step8b: 离开重进透视表");
+    assert!(
+        find_text_rect(&out_reenter.shapes, "透视表字段", false).is_some(),
+        "Step8b: 离开重进透视表侧栏必须零滞后弹出"
+    );
+
+    // Step 9: 切文档（新建空白标签页 -> 零残留焦点/侧栏/上下文页签 -> 切回原文档恢复干净）
+    fx.app.open_in_new_tab(PathBuf::new());
+    let out_doc2 = fx.run_full_frame(vec![], Modifiers::NONE);
+    assert!(fx.app.active_pivot().is_none());
+    assert!(fx.app.interaction.chart_sel.is_none());
+    assert!(fx.app.interaction.tb_sel.is_none());
+    assert!(fx.app.interaction.pic_sel.is_none());
+    assert_eq!(fx.app.pivot_ui.sidebar_dismissed_id, None);
+    fx.assert_context_tabs(false, false, false, false, "Step9: 切到新文档");
+    fx.assert_single_sidebar_slot(None, "Step9: 切到新文档");
+    assert!(
+        find_text_rect(&out_doc2.shapes, "透视表字段", false).is_none(),
+        "Step9: 切到新文档后旧透视表侧栏不得残留渲染"
+    );
+
+    // Switch back to Document 0 and verify pivot state re-syncs cleanly without ghost sidebars
+    fx.app.switch_tab(0);
+    let _ = fx.settle(2);
+    assert_eq!(fx.app.sel, piv_a);
+    assert!(fx.app.active_pivot().is_some());
+    fx.assert_context_tabs(false, true, true, false, "Step9b: 切回原文档");
+    fx.assert_single_sidebar_slot(Some(NonAiSidebar::PivotFields), "Step9b: 切回原文档");
+}
+
+// ============================================================================
+// Contract Test 4: Shared ui_kit TextEdit Context Menu + Chinese IME Enter Guard
+// ============================================================================
+
+#[test]
+fn interaction_contract_dirty_sheet_ui_kit_textedit_ime_and_context_menu() {
+    let mut fx = DirtyFinanceSheetFixture::new("contract-textedit-ime-ctx-menu", 1.0);
+    let ctx = fx.ctx.clone();
+
+    // ------------------------------------------------------------------
+    // Part A: Shared ui_kit::text_input & ui_kit::password_input right-click menu
+    //         (Paste / Select All / Copy / Cut + password mask copy guard)
+    // ------------------------------------------------------------------
+    let mut draft = String::new();
+    let mut secret = String::new();
+    let mut input_rect = Rect::NOTHING;
+    let mut pw_rect = Rect::NOTHING;
+    let mut input_focused = false;
+    let mut input_changed = false;
+    let mut submitted_by_primary = false;
+    let mut modal_open = true;
+
+    let run_dialog = |events: Vec<egui::Event>,
+                      draft: &mut String,
+                      secret: &mut String,
+                      input_rect: &mut Rect,
+                      pw_rect: &mut Rect,
+                      input_focused: &mut bool,
+                      input_changed: &mut bool,
+                      submitted_by_primary: &mut bool,
+                      modal_open: &mut bool,
+                      t: &mut f64|
+     -> egui::FullOutput {
+        *t += 0.05;
+        *input_focused = false;
+        let mut body_ran = false;
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 620.0))),
+                time: Some(*t),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                ui_kit::window(ctx, "财务参数输入测试", 420.0)
+                    .id_salt("interaction_contract_ui_kit_textedit_dlg")
+                    .open(modal_open)
+                    .show(ctx, |ui| {
+                        body_ran = true;
+                        let r1 = ui_kit::text_input(ui, draft, "请输入科目备注");
+                        *input_rect = r1.rect;
+                        *input_focused = r1.has_focus();
+                        if r1.changed() {
+                            *input_changed = true;
+                        }
+                        ui.add_space(8.0);
+                        let r2 = ui_kit::password_input(ui, "contract_pw", secret, "请输入密钥");
+                        *pw_rect = r2.rect;
+                        ui.add_space(12.0);
+                        if ui_kit::primary_button(ui, "确定").clicked() {
+                            *submitted_by_primary = true;
+                        }
+                    });
+            },
+        );
+        assert!(body_ran && *modal_open, "测试弹窗体必须保持打开渲染态");
+        out
+    };
+
+    let click_in_dlg = |pos: Pos2,
+                        button: PointerButton,
+                        draft: &mut String,
+                        secret: &mut String,
+                        input_rect: &mut Rect,
+                        pw_rect: &mut Rect,
+                        input_focused: &mut bool,
+                        input_changed: &mut bool,
+                        submitted_by_primary: &mut bool,
+                        modal_open: &mut bool,
+                        t: &mut f64|
+     -> egui::FullOutput {
+        let mut last = run_dialog(
+            vec![egui::Event::PointerMoved(pos)],
+            draft,
+            secret,
+            input_rect,
+            pw_rect,
+            input_focused,
+            input_changed,
+            submitted_by_primary,
+            modal_open,
+            t,
+        );
+        for pressed in [true, false] {
+            last = run_dialog(
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                draft,
+                secret,
+                input_rect,
+                pw_rect,
+                input_focused,
+                input_changed,
+                submitted_by_primary,
+                modal_open,
+                t,
+            );
+        }
+        last
+    };
+
+    for _ in 0..3 {
+        let _ = run_dialog(
+            vec![],
+            &mut draft,
+            &mut secret,
+            &mut input_rect,
+            &mut pw_rect,
+            &mut input_focused,
+            &mut input_changed,
+            &mut submitted_by_primary,
+            &mut modal_open,
+            &mut fx.time,
+        );
+    }
+
+    // 1) Right-click -> Paste (strips \r\n for singleline input)
+    crate::set_test_clipboard("2026Q1财务复核\r\n");
+    let menu_paste = click_in_dlg(
+        input_rect.center(),
+        PointerButton::Secondary,
+        &mut draft,
+        &mut secret,
+        &mut input_rect,
+        &mut pw_rect,
+        &mut input_focused,
+        &mut input_changed,
+        &mut submitted_by_primary,
+        &mut modal_open,
+        &mut fx.time,
+    );
+    let paste_btn = find_text_rect(&menu_paste.shapes, "粘贴", true)
+        .expect("共享输入框右键菜单必须包含「粘贴」");
+    assert!(find_text_rect(&menu_paste.shapes, "剪切", true).is_some());
+    assert!(find_text_rect(&menu_paste.shapes, "复制", true).is_some());
+    assert!(find_text_rect(&menu_paste.shapes, "全选", true).is_some());
+    let _ = click_in_dlg(
+        paste_btn.center(),
+        PointerButton::Primary,
+        &mut draft,
+        &mut secret,
+        &mut input_rect,
+        &mut pw_rect,
+        &mut input_focused,
+        &mut input_changed,
+        &mut submitted_by_primary,
+        &mut modal_open,
+        &mut fx.time,
+    );
+    assert_eq!(draft, "2026Q1财务复核");
+    assert!(input_changed, "右键粘贴必须触发 response.changed()");
+
+    // 2) Right-click -> Select All -> Right-click -> Copy -> verify CopyText command
+    let _ = run_dialog(
+        vec![],
+        &mut draft,
+        &mut secret,
+        &mut input_rect,
+        &mut pw_rect,
+        &mut input_focused,
+        &mut input_changed,
+        &mut submitted_by_primary,
+        &mut modal_open,
+        &mut fx.time,
+    );
+    let menu_sa = click_in_dlg(
+        input_rect.center(),
+        PointerButton::Secondary,
+        &mut draft,
+        &mut secret,
+        &mut input_rect,
+        &mut pw_rect,
+        &mut input_focused,
+        &mut input_changed,
+        &mut submitted_by_primary,
+        &mut modal_open,
+        &mut fx.time,
+    );
+    let sa_btn = find_text_rect(&menu_sa.shapes, "全选", true).expect("应显示「全选」");
+    let _ = click_in_dlg(
+        sa_btn.center(),
+        PointerButton::Primary,
+        &mut draft,
+        &mut secret,
+        &mut input_rect,
+        &mut pw_rect,
+        &mut input_focused,
+        &mut input_changed,
+        &mut submitted_by_primary,
+        &mut modal_open,
+        &mut fx.time,
+    );
+    let _ = run_dialog(
+        vec![],
+        &mut draft,
+        &mut secret,
+        &mut input_rect,
+        &mut pw_rect,
+        &mut input_focused,
+        &mut input_changed,
+        &mut submitted_by_primary,
+        &mut modal_open,
+        &mut fx.time,
+    );
+    let menu_copy = click_in_dlg(
+        input_rect.center(),
+        PointerButton::Secondary,
+        &mut draft,
+        &mut secret,
+        &mut input_rect,
+        &mut pw_rect,
+        &mut input_focused,
+        &mut input_changed,
+        &mut submitted_by_primary,
+        &mut modal_open,
+        &mut fx.time,
+    );
+    let copy_btn = find_text_rect(&menu_copy.shapes, "复制", true).expect("应显示「复制」");
+    let out_copy = click_in_dlg(
+        copy_btn.center(),
+        PointerButton::Primary,
+        &mut draft,
+        &mut secret,
+        &mut input_rect,
+        &mut pw_rect,
+        &mut input_focused,
+        &mut input_changed,
+        &mut submitted_by_primary,
+        &mut modal_open,
+        &mut fx.time,
+    );
+    assert_eq!(copied_texts(&out_copy), vec!["2026Q1财务复核".to_string()]);
+    assert_eq!(draft, "2026Q1财务复核", "右键复制不应清空输入框内容");
+
+    // 3) Right-click -> Select All -> Right-click -> Cut -> verify CopyText and cleared buffer
+    let _ = run_dialog(
+        vec![],
+        &mut draft,
+        &mut secret,
+        &mut input_rect,
+        &mut pw_rect,
+        &mut input_focused,
+        &mut input_changed,
+        &mut submitted_by_primary,
+        &mut modal_open,
+        &mut fx.time,
+    );
+    let menu_sa2 = click_in_dlg(
+        input_rect.center(),
+        PointerButton::Secondary,
+        &mut draft,
+        &mut secret,
+        &mut input_rect,
+        &mut pw_rect,
+        &mut input_focused,
+        &mut input_changed,
+        &mut submitted_by_primary,
+        &mut modal_open,
+        &mut fx.time,
+    );
+    let sa_btn2 = find_text_rect(&menu_sa2.shapes, "全选", true).expect("应显示「全选」");
+    let _ = click_in_dlg(
+        sa_btn2.center(),
+        PointerButton::Primary,
+        &mut draft,
+        &mut secret,
+        &mut input_rect,
+        &mut pw_rect,
+        &mut input_focused,
+        &mut input_changed,
+        &mut submitted_by_primary,
+        &mut modal_open,
+        &mut fx.time,
+    );
+    let _ = run_dialog(
+        vec![],
+        &mut draft,
+        &mut secret,
+        &mut input_rect,
+        &mut pw_rect,
+        &mut input_focused,
+        &mut input_changed,
+        &mut submitted_by_primary,
+        &mut modal_open,
+        &mut fx.time,
+    );
+    let menu_cut = click_in_dlg(
+        input_rect.center(),
+        PointerButton::Secondary,
+        &mut draft,
+        &mut secret,
+        &mut input_rect,
+        &mut pw_rect,
+        &mut input_focused,
+        &mut input_changed,
+        &mut submitted_by_primary,
+        &mut modal_open,
+        &mut fx.time,
+    );
+    let cut_btn = find_text_rect(&menu_cut.shapes, "剪切", true).expect("应显示「剪切」");
+    let out_cut = click_in_dlg(
+        cut_btn.center(),
+        PointerButton::Primary,
+        &mut draft,
+        &mut secret,
+        &mut input_rect,
+        &mut pw_rect,
+        &mut input_focused,
+        &mut input_changed,
+        &mut submitted_by_primary,
+        &mut modal_open,
+        &mut fx.time,
+    );
+    assert_eq!(copied_texts(&out_cut), vec!["2026Q1财务复核".to_string()]);
+    assert!(draft.is_empty(), "全选后右键剪切应清空输入框");
+
+    // 3b) Masked password_input right-click paste works, while Copy & Cut must NEVER leak secrets
+    let _ = run_dialog(
+        vec![],
+        &mut draft,
+        &mut secret,
+        &mut input_rect,
+        &mut pw_rect,
+        &mut input_focused,
+        &mut input_changed,
+        &mut submitted_by_primary,
+        &mut modal_open,
+        &mut fx.time,
+    );
+    crate::set_test_clipboard("sk-finance-secret\r\n");
+    let pw_click = egui::pos2(pw_rect.left() + 40.0, pw_rect.center().y);
+    let menu_pw_paste = click_in_dlg(
+        pw_click,
+        PointerButton::Secondary,
+        &mut draft,
+        &mut secret,
+        &mut input_rect,
+        &mut pw_rect,
+        &mut input_focused,
+        &mut input_changed,
+        &mut submitted_by_primary,
+        &mut modal_open,
+        &mut fx.time,
+    );
+    let pw_paste_btn = find_text_rect(&menu_pw_paste.shapes, "粘贴", true)
+        .expect("密文输入框右键菜单应包含「粘贴」");
+    let _ = click_in_dlg(
+        pw_paste_btn.center(),
+        PointerButton::Primary,
+        &mut draft,
+        &mut secret,
+        &mut input_rect,
+        &mut pw_rect,
+        &mut input_focused,
+        &mut input_changed,
+        &mut submitted_by_primary,
+        &mut modal_open,
+        &mut fx.time,
+    );
+    assert_eq!(
+        secret, "sk-finance-secret",
+        "密文框右键粘贴应写入文本并剔除换行"
+    );
+    for act_label in ["复制", "剪切"] {
+        let _ = run_dialog(
+            vec![],
+            &mut draft,
+            &mut secret,
+            &mut input_rect,
+            &mut pw_rect,
+            &mut input_focused,
+            &mut input_changed,
+            &mut submitted_by_primary,
+            &mut modal_open,
+            &mut fx.time,
+        );
+        let menu_pw_sa = click_in_dlg(
+            pw_click,
+            PointerButton::Secondary,
+            &mut draft,
+            &mut secret,
+            &mut input_rect,
+            &mut pw_rect,
+            &mut input_focused,
+            &mut input_changed,
+            &mut submitted_by_primary,
+            &mut modal_open,
+            &mut fx.time,
+        );
+        let pw_sa_btn = find_text_rect(&menu_pw_sa.shapes, "全选", true).expect("应显示「全选」");
+        let _ = click_in_dlg(
+            pw_sa_btn.center(),
+            PointerButton::Primary,
+            &mut draft,
+            &mut secret,
+            &mut input_rect,
+            &mut pw_rect,
+            &mut input_focused,
+            &mut input_changed,
+            &mut submitted_by_primary,
+            &mut modal_open,
+            &mut fx.time,
+        );
+        let _ = run_dialog(
+            vec![],
+            &mut draft,
+            &mut secret,
+            &mut input_rect,
+            &mut pw_rect,
+            &mut input_focused,
+            &mut input_changed,
+            &mut submitted_by_primary,
+            &mut modal_open,
+            &mut fx.time,
+        );
+        let menu_pw_guard = click_in_dlg(
+            pw_click,
+            PointerButton::Secondary,
+            &mut draft,
+            &mut secret,
+            &mut input_rect,
+            &mut pw_rect,
+            &mut input_focused,
+            &mut input_changed,
+            &mut submitted_by_primary,
+            &mut modal_open,
+            &mut fx.time,
+        );
+        let guard_btn = find_text_rect(&menu_pw_guard.shapes, act_label, true)
+            .unwrap_or_else(|| panic!("密文框右键菜单应渲染「{act_label}」项"));
+        let out_guard = click_in_dlg(
+            guard_btn.center(),
+            PointerButton::Primary,
+            &mut draft,
+            &mut secret,
+            &mut input_rect,
+            &mut pw_rect,
+            &mut input_focused,
+            &mut input_changed,
+            &mut submitted_by_primary,
+            &mut modal_open,
+            &mut fx.time,
+        );
+        assert!(
+            copied_texts(&out_guard).is_empty(),
+            "密文状态下右键「{act_label}」绝不得向剪贴板泄露密钥"
+        );
+        assert_eq!(
+            secret, "sk-finance-secret",
+            "密文状态下右键「{act_label}」不得篡改或清空密钥"
+        );
+        // Dismiss context menu cleanly without pressing Escape (which closes ui_kit::window).
+        let after_dismiss = click_in_dlg(
+            input_rect.center(),
+            PointerButton::Primary,
+            &mut draft,
+            &mut secret,
+            &mut input_rect,
+            &mut pw_rect,
+            &mut input_focused,
+            &mut input_changed,
+            &mut submitted_by_primary,
+            &mut modal_open,
+            &mut fx.time,
+        );
+        assert!(
+            find_text_rect(&after_dismiss.shapes, "全选", true).is_none(),
+            "点击弹窗内空白/其他输入框应关闭密文右键菜单"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Part B: Chinese IME Enter guard & post-commit plain Enter submit on
+    //         DirtyFinanceSheetFixture grid & formula bar editors
+    // ------------------------------------------------------------------
+    for (idx, spot) in [EditSpot::Grid, EditSpot::FormulaBar].into_iter().enumerate() {
+        let target = (fx.ordinary_cell.0 + 1 + idx as u32, fx.ordinary_cell.1);
+        fx.app.sel = target;
+        fx.app.sel_end = target;
+
+        // B1) Formula input: Preedit + Enter must NOT accept formula autocomplete or commit cell
+        fx.app.begin_edit_at(Some("=SU".into()), spot);
+        let _ = fx.run_full_frame(vec![], Modifiers::NONE);
+        let _ = fx.run_full_frame(
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Enabled),
+                egui::Event::Ime(egui::ImeEvent::Preedit("caiwu".into())),
+                key_ev(Key::Enter, true, Modifiers::NONE),
+                key_ev(Key::Enter, false, Modifiers::NONE),
+            ],
+            Modifiers::NONE,
+        );
+        assert!(
+            fx.app.editing.is_some(),
+            "[{spot:?}] 公式中文 IME 组字期按 Enter 不得提前提交单元格编辑"
+        );
+        assert!(
+            !fx.app.editing.as_ref().unwrap().buf.contains('('),
+            "[{spot:?}] 中文 IME 候选期 Enter 不得误选中公式补全"
+        );
+        fx.app.cancel_edit();
+
+        // B2) Plain text input: Preedit + Enter is guarded; after Commit + Disabled,
+        //     a subsequent plain Enter MUST unlock and commit the Chinese text into the sheet!
+        fx.app.sel = target;
+        fx.app.sel_end = target;
+        fx.app.begin_edit_at(Some(String::new()), spot);
+        let _ = fx.run_full_frame(vec![], Modifiers::NONE);
+        let _ = fx.run_full_frame(
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Enabled),
+                egui::Event::Ime(egui::ImeEvent::Preedit("caiwu".into())),
+                key_ev(Key::Enter, true, Modifiers::NONE),
+                key_ev(Key::Enter, false, Modifiers::NONE),
+            ],
+            Modifiers::NONE,
+        );
+        assert!(
+            fx.app.editing.is_some(),
+            "[{spot:?}] 文本中文 IME 组字期按 Enter 不得提前提交"
+        );
+        let _ = fx.run_full_frame(
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Preedit(String::new())),
+                egui::Event::Ime(egui::ImeEvent::Commit("财务".into())),
+                egui::Event::Ime(egui::ImeEvent::Disabled),
+            ],
+            Modifiers::NONE,
+        );
+        assert!(
+            fx.app.editing.is_some(),
+            "[{spot:?}] 候选词上屏后应仍保持编辑态等待继续输入或回车提交"
+        );
+        assert_eq!(
+            fx.app.editing.as_ref().map(|e| e.buf.as_str()),
+            Some("财务"),
+            "[{spot:?}] 候选词上屏内容应精确为「财务」"
+        );
+        // Subsequent plain Enter must NOT remain wedged by the IME guard; it must commit to sheet
+        let _ = fx.run_full_frame(
+            vec![
+                key_ev(Key::Enter, true, Modifiers::NONE),
+                key_ev(Key::Enter, false, Modifiers::NONE),
+            ],
+            Modifiers::NONE,
+        );
+        assert!(
+            fx.app.editing.is_none(),
+            "[{spot:?}] IME 提交解除后的普通 Enter 必须正常提交并退出编辑态"
+        );
+        assert_eq!(
+            fx.app.wb.sheet(0).value(target.0, target.1),
+            Value::Text("财务".into()),
+            "[{spot:?}] 普通 Enter 提交后单元格必须落盘「财务」"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Part C: Chinese IME Enter guard in shared ui_kit::text_input inside modal dialog:
+    //         Enter while composing Chinese pinyin MUST NOT surrender focus or trigger
+    //         the dialog's primary submit button!
+    // ------------------------------------------------------------------
+    let _ = run_dialog(
+        vec![],
+        &mut draft,
+        &mut secret,
+        &mut input_rect,
+        &mut pw_rect,
+        &mut input_focused,
+        &mut input_changed,
+        &mut submitted_by_primary,
+        &mut modal_open,
+        &mut fx.time,
+    );
+    let _ = click_in_dlg(
+        input_rect.center(),
+        PointerButton::Primary,
+        &mut draft,
+        &mut secret,
+        &mut input_rect,
+        &mut pw_rect,
+        &mut input_focused,
+        &mut input_changed,
+        &mut submitted_by_primary,
+        &mut modal_open,
+        &mut fx.time,
+    );
+    assert!(input_focused, "点击共享输入框后应获得焦点");
+    submitted_by_primary = false;
+    let _ = run_dialog(
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Enabled),
+            egui::Event::Ime(egui::ImeEvent::Preedit("caiwu".into())),
+        ],
+        &mut draft,
+        &mut secret,
+        &mut input_rect,
+        &mut pw_rect,
+        &mut input_focused,
+        &mut input_changed,
+        &mut submitted_by_primary,
+        &mut modal_open,
+        &mut fx.time,
+    );
+    assert!(input_focused, "IME 组字期间共享输入框应保持焦点");
+    let _ = run_dialog(
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Preedit("caiwu".into())),
+            key_ev(Key::Enter, true, Modifiers::NONE),
+            key_ev(Key::Enter, false, Modifiers::NONE),
+        ],
+        &mut draft,
+        &mut secret,
+        &mut input_rect,
+        &mut pw_rect,
+        &mut input_focused,
+        &mut input_changed,
+        &mut submitted_by_primary,
+        &mut modal_open,
+        &mut fx.time,
+    );
+    assert!(
+        input_focused,
+        "共享输入框 ui_kit::text_input 在中文 IME 组字期间按 Enter 确认候选词不得失焦退出编辑"
+    );
+    assert!(
+        !submitted_by_primary,
+        "中文 IME 组字期间按 Enter 不得误触弹窗主确定按钮提前提交"
+    );
+}
+
+// ============================================================================
+// Contract Test 5: Capability-to-Render (No Dead / Shell Controls)
+// ============================================================================
+
+#[test]
+fn interaction_contract_dirty_sheet_capability_to_render_no_dead_controls() {
+    let mut fx = DirtyFinanceSheetFixture::new("contract-capability-no-dead-controls", 1.0);
+    let _ = fx.settle(2);
+
+    // ------------------------------------------------------------------
+    // 1) Chart visible toggles must genuinely change rendered Chart shapes
+    // ------------------------------------------------------------------
+    let ci = fx.chart_idx;
+    let chart_rect = fx.chart_rect(ci);
+    let _ = fx.click_pos(chart_rect.center(), Modifiers::NONE);
+    assert_eq!(fx.app.interaction.chart_sel, Some(ci));
+    // Park pointer outside chart so hover quick-bar/tooltip state stays identical across snapshots
+    fx.park_pointer();
+
+    let baseline_chart = snapshot_region_render(&fx.settle(2).shapes, chart_rect);
+    assert!(
+        baseline_chart.primitive_count > 10,
+        "图表区域应渲染真实矢量图元: count={}",
+        baseline_chart.primitive_count
+    );
+
+    // 1a) Toggle data labels ON via real ribbon action `ChartToggleLabels`
+    assert!(fx.app.ctl_state("ChartToggleLabels").enabled);
+    assert!(!fx.app.ctl_state("ChartToggleLabels").checked);
+    fx.app.ribbon_action("ChartToggleLabels", &fx.ctx);
+    assert!(fx.app.ctl_state("ChartToggleLabels").checked);
+    let after_labels_on = snapshot_region_render(&fx.settle(1).shapes, chart_rect);
+    assert_ne!(
+        after_labels_on, baseline_chart,
+        "开启图表数据标签（ChartToggleLabels）后，真实渲染输出必须发生变化"
+    );
+    assert!(
+        after_labels_on.texts.len() > baseline_chart.texts.len(),
+        "开启图表数据标签后渲染文本图元数量应增加: before={}, after={}",
+        baseline_chart.texts.len(),
+        after_labels_on.texts.len()
+    );
+    // Toggle data labels OFF -> restores baseline
+    fx.app.ribbon_action("ChartToggleLabels", &fx.ctx);
+    let after_labels_off = snapshot_region_render(&fx.settle(1).shapes, chart_rect);
+    assert_eq!(
+        after_labels_off, baseline_chart,
+        "关闭图表数据标签后应还原回基线渲染输出"
+    );
+
+    // 1b) Toggle legend OFF via chart mutation (same path as Chart Studio legend checkbox)
+    assert!(fx.app.wb.sheet(0).charts[ci].legend);
+    fx.app.mutate_chart_at(ci, "隐藏图例", |ch| {
+        ch.legend = false;
+        true
+    });
+    let after_legend_off = snapshot_region_render(&fx.settle(1).shapes, chart_rect);
+    assert_ne!(
+        after_legend_off, baseline_chart,
+        "关闭图表图例后，真实渲染输出必须发生变化"
+    );
+
+    // 1c) Toggle trendline ON via real ribbon action `ChartToggleTrendline`
+    let before_trend = after_legend_off;
+    fx.app.ribbon_action("ChartToggleTrendline", &fx.ctx);
+    assert!(fx.app.ctl_state("ChartToggleTrendline").checked);
+    let after_trend_on = snapshot_region_render(&fx.settle(1).shapes, chart_rect);
+    assert_ne!(
+        after_trend_on, before_trend,
+        "开启趋势线（ChartToggleTrendline）后，真实渲染输出必须发生变化"
+    );
+
+    // ------------------------------------------------------------------
+    // 2) WPS Shape visible toggles must genuinely change rendered Shape shapes
+    // ------------------------------------------------------------------
+    let si = fx.shape_idx;
+    let shape_rect = fx.shape_rect(si).expand(16.0);
+    let _ = fx.click_pos(fx.shape_rect(si).center(), Modifiers::NONE);
+    assert_eq!(fx.app.interaction.tb_sel, Some(si));
+    fx.park_pointer();
+
+    let baseline_shape = snapshot_region_render(&fx.settle(2).shapes, shape_rect);
+    assert!(
+        baseline_shape.texts.iter().any(|t| t.contains("审批要点")),
+        "形状区域应真实渲染形状内文字: {:?}",
+        baseline_shape.texts
+    );
+
+    // 2a) Toggle shadow ON (`DrawShapeShadow`)
+    assert!(!fx.app.ctl_state("DrawShapeShadow").checked);
+    fx.app.ribbon_action("DrawShapeShadow", &fx.ctx);
+    assert!(fx.app.ctl_state("DrawShapeShadow").checked);
+    let after_shadow = snapshot_region_render(&fx.settle(1).shapes, shape_rect);
+    assert_ne!(
+        after_shadow, baseline_shape,
+        "开启形状阴影（DrawShapeShadow）后，真实渲染输出必须发生变化"
+    );
+    assert!(
+        after_shadow.primitive_count > baseline_shape.primitive_count,
+        "开启阴影应增加阴影图元: before={}, after={}",
+        baseline_shape.primitive_count,
+        after_shadow.primitive_count
+    );
+
+    // 2b) Change fill color (`ShapeFill:ED7D31`)
+    fx.app.ribbon_action("ShapeFill:ED7D31", &fx.ctx);
+    let after_fill = snapshot_region_render(&fx.settle(1).shapes, shape_rect);
+    assert_ne!(
+        after_fill, after_shadow,
+        "切换形状填充色（ShapeFill:ED7D31）后，真实渲染输出必须发生变化"
+    );
+    assert!(
+        after_fill
+            .colors
+            .iter()
+            .any(|c| c[0] == 0xED && c[1] == 0x7D && c[2] == 0x31),
+        "填充色 #ED7D31 必须实际出现在渲染输出色板中: {:?}",
+        after_fill.colors
+    );
+
+    // 2c) Change outline dash style (`ShapeLineDash:dash`)
+    fx.app.ribbon_action("ShapeLineDash:dash", &fx.ctx);
+    let after_dash = snapshot_region_render(&fx.settle(1).shapes, shape_rect);
+    assert_ne!(
+        after_dash, after_fill,
+        "切换形状虚线轮廓（ShapeLineDash:dash）后，真实渲染输出必须发生变化"
+    );
+
+    // 2d) Change shape geometry kind (`ChangeShape:Diamond`)
+    fx.app.ribbon_action("ChangeShape:Diamond", &fx.ctx);
+    let after_kind = snapshot_region_render(&fx.settle(1).shapes, shape_rect);
+    assert_ne!(
+        after_kind, after_dash,
+        "更改形状几何类型（ChangeShape:Diamond）后，真实渲染输出必须发生变化"
+    );
+
+    // 2e) Arrow-line endpoint toggle (`InsertShape:ArrowLine` -> `ShapeArrows:triangle:triangle` vs `none:none`)
+    fx.app.sel = (18, 7);
+    fx.app.sel_end = (18, 7);
+    fx.app.ribbon_action("InsertShape:ArrowLine", &fx.ctx);
+    let line_idx = fx.app.wb.sheet(0).textboxes.len() - 1;
+    let line_rect = fx.shape_rect(line_idx).expand(20.0);
+    fx.app.ribbon_action("ShapeArrows:none:none", &fx.ctx);
+    let line_no_arrows = snapshot_region_render(&fx.settle(1).shapes, line_rect);
+    fx.app.ribbon_action("ShapeArrows:triangle:triangle", &fx.ctx);
+    let line_both_arrows = snapshot_region_render(&fx.settle(1).shapes, line_rect);
+    assert_ne!(
+        line_both_arrows, line_no_arrows,
+        "切换连接线起止箭头开关（ShapeArrows）后，真实渲染输出必须发生变化"
+    );
+}
+
+// ============================================================================
+// Contract Test 6: Fragmented 5,869-Rect Selection Budget (Render, Stats+Copy, CtxMenu, Ctrl+Enter)
+// ============================================================================
+
+#[test]
+fn interaction_contract_fragmented_selection_render_stats_menu_and_fill_budget() {
+    let mut fx = FragmentedSelectionFixture::new("contract-fragmented-selection-budget");
+
+    // 1) Algorithmic fast-path + steady-state multi-frame rendering budget on 5,869 disjoint rects
+    let idx_before = fx.app.selection_index();
+    assert_eq!(idx_before.rect_count(), fx.expected_blanks);
+    assert!(
+        idx_before.known_disjoint(),
+        "Go To Blanks 产生的 5,869 个离散选区必须命中 SelectionIndex::known_disjoint 快路径"
+    );
+    // Verify viewport row-band culling visits O(visible_rows), NOT O(5,869)
+    let mut visited_in_viewport = 0usize;
+    idx_before.visit_extra_in_row_bands(None, Some((0, 45)), |_| {
+        visited_in_viewport += 1;
+    });
+    assert!(
+        visited_in_viewport <= 30,
+        "视口行带裁剪应只访问可见行内的离散选区，不应全扫 5,868 块: visited={visited_in_viewport}"
+    );
+
+    let t_render = Instant::now();
+    let mut max_shapes = 0usize;
+    for _ in 0..5 {
+        let out = fx.run_full_frame(vec![], Modifiers::NONE);
+        max_shapes = max_shapes.max(out.shapes.len());
+    }
+    let render_elapsed = t_render.elapsed();
+    let idx_after = fx.app.selection_index();
+    assert!(
+        Arc::ptr_eq(&idx_before, &idx_after),
+        "稳态多帧渲染期间 SelectionIndex 必须保持 O(1) 缓存命中零重建"
+    );
+    assert!(
+        max_shapes < 1_500,
+        "5,869 离散选区经视口裁剪+Mesh 合批后，整帧 shape 总数应保持远低于选区数: max_shapes={max_shapes}"
+    );
+    assert!(
+        render_elapsed < Duration::from_secs(10),
+        "5 帧稳态渲染总耗时超出 CI 安全上限: {render_elapsed:?}"
+    );
+
+    // 2) Right-click context menu preflight on a selected blank cell preserves all 5,869 rects
+    let target_cell_pt = fx.cell_center(1, 0);
+    let t_menu = Instant::now();
+    let _ = fx.click_pos(target_cell_pt, PointerButton::Secondary);
+    let out_menu = fx.run_full_frame(vec![], Modifiers::NONE);
+    let menu_elapsed = t_menu.elapsed();
+    let menu = fx
+        .app
+        .interaction
+        .ctx_menu
+        .as_ref()
+        .expect("右键选中区内的空值格应打开单元格右键菜单");
+    assert_eq!(menu.kind, CtxKind::Cell);
+    assert_eq!(
+        fx.app.doc.view.extra_sel.len(),
+        fx.expected_blanks - 1,
+        "右键选中区内的空值格不得破坏 5,869 个离散选区"
+    );
+    assert!(
+        !fx.app.selection_has_dv()
+            && !fx.app.selection_has_hyperlink()
+            && !fx.app.selection_has_merge()
+            && !fx.app.selection_has_pictures_or_textboxes(),
+        "SelectionIndex 预检谓词应对 D 列无关元素精准返回 false"
+    );
+    assert!(
+        find_text_rect(&out_menu.shapes, "清除内容", false).is_some()
+            || find_text_rect(&out_menu.shapes, "设置单元格格式", false).is_some(),
+        "右键菜单面板应真实渲染单元格菜单项"
+    );
+    assert!(
+        menu_elapsed < Duration::from_secs(5),
+        "5,869 离散选区打开右键菜单预检耗时过长: {menu_elapsed:?}"
+    );
+    // Dismiss context menu via Escape
+    let _ = fx.run_full_frame(
+        vec![
+            key_ev(Key::Escape, true, Modifiers::NONE),
+            key_ev(Key::Escape, false, Modifiers::NONE),
+        ],
+        Modifiers::NONE,
+    );
+    assert!(fx.app.interaction.ctx_menu.is_none());
+
+    // 3) Real Ctrl+Enter batch fill (`=A1`) across all 5,869 disjoint blank rects
+    fx.app.begin_edit(Some("=A1".into()));
+    let _ = fx.run_full_frame(vec![], Modifiers::NONE);
+    let ctrl = Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    };
+    let t_fill = Instant::now();
+    let _ = fx.run_full_frame(
+        vec![
+            key_ev(Key::Enter, true, ctrl),
+            key_ev(Key::Enter, false, ctrl),
+        ],
+        ctrl,
+    );
+    let fill_elapsed = t_fill.elapsed();
+    assert!(
+        fx.app.editing.is_none(),
+        "Ctrl+Enter 应提交并退出编辑态: status={}",
+        fx.app.status
+    );
+    assert!(
+        fill_elapsed < Duration::from_secs(10),
+        "Ctrl+Enter 批量填充 5,869 离散空值格耗时超出 CI 安全上限: {fill_elapsed:?}"
+    );
+    assert_eq!(
+        fx.app.doc.view.extra_sel.len(),
+        fx.expected_blanks - 1,
+        "Ctrl+Enter 批量填充后必须保留全部 5,869 个离散选区"
+    );
+    assert_eq!(fx.app.wb.sheet(0).formula_of(1, 0), Some("=A1"));
+    assert_eq!(fx.app.wb.sheet(0).formula_of(5_001, 0), Some("=A5001"));
+    assert_eq!(
+        fx.app.wb.sheet(0).formula_of(fx.total_rows - 1, 0),
+        Some("=A11737")
+    );
+    // Wait briefly if async recalc is running, or verify recalculated numeric values
+    let recalc_deadline = Instant::now() + Duration::from_secs(10);
+    while fx.app.wb.sheet(0).value(fx.total_rows - 1, 0) != Value::Number(fx.row_amount)
+        && Instant::now() < recalc_deadline
+    {
+        let _ = fx.run_full_frame(vec![], Modifiers::NONE);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(fx.app.wb.sheet(0).value(1, 0), Value::Number(fx.row_amount));
+    assert_eq!(
+        fx.app.wb.sheet(0).value(fx.total_rows - 1, 0),
+        Value::Number(fx.row_amount)
+    );
+
+    // 4) Status bar statistics (with Chinese 万/亿 unit separator) + left-click copy pure numeric text
+    fx.app.app.prefs.stat_mask = 0b00_1011; // Average, Count, Sum
+    fx.app.app.prefs.stat_num_sep = StatNumberSep::ChineseUnit as u8;
+    let expected_sum_display = "求和: 1亿1738万1467.25";
+    let expected_avg_display = "平均值: 2万0000.25";
+    let expected_cnt_display = "计数: 5869";
+
+    let t_stats = Instant::now();
+    let mut sum_rect = None;
+    let mut settled_out = None;
+    let stats_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < stats_deadline {
+        let out = fx.run_full_frame(vec![], Modifiers::NONE);
+        if let Some(r) = find_text_rect(&out.shapes, expected_sum_display, true) {
+            sum_rect = Some(r);
+            settled_out = Some(out);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let stats_elapsed = t_stats.elapsed();
+    let sum_rect = sum_rect.expect("5,869 个离散数值选区应在状态栏渲染中文万/亿分隔求和");
+    let settled_out = settled_out.unwrap();
+    assert!(
+        find_text_rect(&settled_out.shapes, expected_avg_display, true).is_some(),
+        "状态栏应显示中文万/亿分隔平均值「{expected_avg_display}」"
+    );
+    assert!(
+        find_text_rect(&settled_out.shapes, expected_cnt_display, true).is_some(),
+        "状态栏应显示精确计数「{expected_cnt_display}」"
+    );
+    assert!(
+        stats_elapsed < Duration::from_secs(10),
+        "5,869 离散选区状态栏统计耗时超出 CI 安全上限: {stats_elapsed:?}"
+    );
+
+    // Left-click the rendered Chinese-unit Sum pill -> copies pure numeric "117381467.25" + toast
+    let out_copy = fx.click_pos(sum_rect.center(), PointerButton::Primary);
+    assert_eq!(
+        copied_texts(&out_copy),
+        vec!["117381467.25".to_string()],
+        "单击状态栏中文万/亿分隔求和项应复制纯净可计算数值（不含万/亿）"
+    );
+    assert_eq!(crate::clipboard::read_text().as_deref(), Some("117381467.25"));
+    assert!(
+        find_text_rect(&out_copy.shapes, "复制成功", false).is_some(),
+        "左键单击状态栏统计项后应弹出「复制成功」提示"
+    );
+}

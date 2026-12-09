@@ -347,7 +347,13 @@ try {
         "format_cells_mixed_pattern_edits_preserve_untouched_dimensions",
         "format_cells_imported_pattern_colors_survive_independent_edits",
         "format_cells_wps_enhanced_all_six_tabs_roundtrip_and_undo",
-        "general_long_decimal_auto_rounds_without_hashes_and_col_divider_dblclick_autofits")
+        "general_long_decimal_auto_rounds_without_hashes_and_col_divider_dblclick_autofits",
+        "interaction_contract_dirty_sheet_merge_freeze_and_whole_col_copy",
+        "interaction_contract_dirty_sheet_zoom_divider_autofit_and_general_display",
+        "interaction_contract_dirty_sheet_focus_ribbon_sidebar_roundtrip",
+        "interaction_contract_dirty_sheet_ui_kit_textedit_ime_and_context_menu",
+        "interaction_contract_dirty_sheet_capability_to_render_no_dead_controls",
+        "interaction_contract_fragmented_selection_render_stats_menu_and_fill_budget")
     # Preserve individual assertions, even if an unrelated test was added in
     # the same commit. Check the tests actually executed, not the filter count.
     if ($env:CELLAN_ARCH_DIFF_BASE) {
