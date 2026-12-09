@@ -1456,16 +1456,7 @@ impl SheetApp {
         };
         // 列标题
         // Excel：选区覆盖到的列在列头上整块加深（不是只有活动格那一列）。
-        let (mut sr1, mut sc1, mut sr2, mut sc2) = self.sel_rect();
-        // 单格活动格落在合并区里时，Excel 会把整块合并区覆盖的行/列都高亮；多格/多行/多列选区不能被缩回单块合并区
-        if sr1 == sr2 && sc1 == sc2 {
-            if let Some((mr1, mc1, mr2, mc2)) = self.caches.cf_inputs.merges.at(self.sel.0, self.sel.1) {
-                sr1 = mr1;
-                sc1 = mc1;
-                sr2 = mr2;
-                sc2 = mc2;
-            }
-        }
+        let (sr1, sc1, sr2, sc2) = self.expand_single_merge_rect(self.sel_rect());
         // 合并 extra_sel 的行/列区间再二分查询，避免 Ctrl+G 定位出数万碎片区域时每帧 O(表头数 × N) 卡顿
         let merge_intervals = |mut raw: Vec<(u32, u32)>| -> Vec<(u32, u32)> {
             if raw.len() <= 1 {

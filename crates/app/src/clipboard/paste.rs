@@ -128,11 +128,42 @@ impl SheetApp {
     /// values_only=true 时只贴值（不贴公式和格式）
     pub(crate) fn clip_paste(&mut self, values_only: bool, text: Option<String>) {
         let owns_range = self.deferred_clip_current() == Some(true);
-        if let Some(clip) = self.clipboard.clip.as_ref().filter(|clip| owns_range && office_clipboard::delayed::is_full_columns(clip.rect)) {
-            if let Some(range) = clip.deferred.clone() {
-                self.paste_full_columns(range.book(), clip.rect.1, clip.rect.3, values_only);
-                return;
+        if let Some((range, sc1, sc2, clip_has_merges)) = self
+            .clipboard
+            .clip
+            .as_ref()
+            .filter(|clip| owns_range && office_clipboard::delayed::is_full_columns(clip.rect))
+            .and_then(|clip| {
+                clip.deferred
+                    .clone()
+                    .map(|r| (r, clip.rect.1, clip.rect.3, !clip.merges.is_empty()))
+            })
+        {
+            let (r, dest) = self.sel;
+            let cols_fit = r == 0
+                && sc1 <= sc2
+                && sc2 < sheetcore::sync::MAX_COLS
+                && dest < sheetcore::sync::MAX_COLS
+                && sc2 - sc1 < sheetcore::sync::MAX_COLS - dest;
+            if !values_only && cols_fit {
+                let dest_last = dest + (sc2 - sc1);
+                let target = self.wb.sheet(self.sheet_idx);
+                let target_has_merges = target
+                    .merges
+                    .iter()
+                    .any(|&(_, mc1, _, mc2)| mc1 <= dest_last && dest <= mc2);
+                let target_has_arrays =
+                    crate::column_clip::intersects_array(target, dest, dest_last);
+                if (clip_has_merges || target_has_merges) && !target_has_arrays {
+                    if self.edit_blocked() {
+                        return;
+                    }
+                    self.paste_deferred_sparse(values_only);
+                    return;
+                }
             }
+            self.paste_full_columns(range.book(), sc1, sc2, values_only);
+            return;
         }
         if self.edit_blocked() {
             return;

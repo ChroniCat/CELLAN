@@ -396,7 +396,19 @@ impl SheetApp {
                 st.checked = self.chart_studio.sidebar_open && self.chart_at_sel().is_some();
             }
             "ChartToggleLabels" => {
-                st.checked = self.chart_at_sel().is_some_and(|c| c.show_labels);
+                let ch = self.chart_at_sel();
+                st.checked =
+                    ch.is_some_and(sheetcore::chart_engine::chart_has_visible_data_labels);
+                st.enabled = ch.is_some_and(|c| {
+                    if c.is_chartex || matches!(c.kind, sheetcore::charts::ChartKind::Unknown) {
+                        return false;
+                    }
+                    let caps = sheetcore::chart_engine::chart_label_capabilities(c);
+                    caps.supports_value
+                        || caps.supports_category
+                        || caps.supports_series
+                        || caps.supports_percent
+                });
             }
             "ChartToggleTrendline" => {
                 st.checked = self
@@ -427,8 +439,92 @@ impl SheetApp {
                 st.checked = self.spark_at_sel().map(|s| s.negative).unwrap_or(false)
             }
             "SparkAxis" => st.checked = self.spark_at_sel().map(|s| s.axis).unwrap_or(false),
-            // 没有选中文本框时，编辑/删除不可用（和 Excel 一样）
-            "EditTextBox" | "DeleteTextBox" => st.enabled = self.interaction.tb_sel.is_some(),
+            // 没有选中文本框/形状时，编辑/删除与绘图工具命令不可用
+            "EditTextBox" | "DeleteTextBox" | "DrawEditText" | "DrawChangeShapeMenu"
+            | "DrawShapeStylesMenu" | "DrawShapeFillMenu" | "DrawShapeOutlineMenu"
+            | "DrawTextColorMenu" | "DrawTextSizeUp" | "DrawTextSizeDown" | "DrawAlignHMenu"
+            | "DrawAlignVMenu" | "DrawBringFront" | "DrawBringForward" | "DrawSendBackward"
+            | "DrawSendBack" | "DrawAlignMenu" | "DrawRotateMenu" | "DrawDuplicate"
+            | "DrawResetAdj" | "DrawDelete" => {
+                st.enabled = self.interaction.tb_sel.is_some();
+            }
+            "DrawLockMode" => {
+                st.checked = self.interaction.tb_lock_draw_mode;
+            }
+            "DrawFormatPanel" => {
+                st.enabled = self.interaction.tb_sel.is_some();
+                st.checked = self.dialogs.collab_chart_app.shape_studio_open
+                    && self.interaction.tb_sel.is_some();
+            }
+            "DrawShapeShadow" => {
+                let tb = self
+                    .interaction
+                    .tb_sel
+                    .and_then(|i| self.wb.sheet(self.sheet_idx).textboxes.get(i));
+                st.enabled = tb.is_some();
+                st.checked = tb.is_some_and(|t| t.shadow);
+            }
+            "DrawTextBold" => {
+                let tb = self
+                    .interaction
+                    .tb_sel
+                    .and_then(|i| self.wb.sheet(self.sheet_idx).textboxes.get(i));
+                st.enabled = tb.is_some();
+                st.checked = tb.is_some_and(|t| t.bold);
+            }
+            "DrawTextItalic" => {
+                let tb = self
+                    .interaction
+                    .tb_sel
+                    .and_then(|i| self.wb.sheet(self.sheet_idx).textboxes.get(i));
+                st.enabled = tb.is_some();
+                st.checked = tb.is_some_and(|t| t.italic);
+            }
+            "DrawTextUnderline" => {
+                let tb = self
+                    .interaction
+                    .tb_sel
+                    .and_then(|i| self.wb.sheet(self.sheet_idx).textboxes.get(i));
+                st.enabled = tb.is_some();
+                st.checked = tb.is_some_and(|t| t.underline);
+            }
+            "DrawTextWrap" => {
+                let tb = self
+                    .interaction
+                    .tb_sel
+                    .and_then(|i| self.wb.sheet(self.sheet_idx).textboxes.get(i));
+                st.enabled = tb.is_some();
+                st.checked = tb.is_some_and(|t| t.wrap);
+            }
+            "DrawShapeMeta" => {
+                let cnt = self.tb_selected_indices().len();
+                if let Some(tb) = self
+                    .interaction
+                    .tb_sel
+                    .and_then(|i| self.wb.sheet(self.sheet_idx).textboxes.get(i))
+                {
+                    st.text = Some(if cnt > 1 {
+                        format!("已选 {cnt} 个形状")
+                    } else {
+                        tb.kind.label().to_string()
+                    });
+                } else {
+                    st.visible = false;
+                }
+            }
+            "DrawShapeSize" => {
+                if let Some(tb) = self
+                    .interaction
+                    .tb_sel
+                    .and_then(|i| self.wb.sheet(self.sheet_idx).textboxes.get(i))
+                {
+                    let sh = self.wb.sheet(self.sheet_idx);
+                    let (_, _, w, h) = tb.rect_px(&sh.cols, &sh.rows);
+                    st.text = Some(format!("{:.0}×{:.0}px · {:.0}°", w, h, tb.rot_deg));
+                } else {
+                    st.visible = false;
+                }
+            }
             "InsertSlicer" => st.enabled = self.active_pivot().is_some() || self.external_pivot_at(self.sel).is_some(),
             "PivotName" => {
                 if let Some(p) = self.active_pivot() {
@@ -1229,49 +1325,183 @@ impl SheetApp {
                 self.open_adv_filter_dialog();
             }
             "HeaderFooter" => self.dialogs.page_setup.hf_dlg = true,
-            // ---------------------------------------------------- 文本框
+            // ---------------------------------------------------- 文本框与 WPS 绘图工具
             "InsertTextBox" => {
-                // 放在当前选区左上角，默认 200×60，插完直接打开编辑框
+                // 放在当前选区左上角，默认 180×64，插完直接进入原地编辑
                 let (r, c) = self.sel;
                 let (cols, rows) = self.view_axes();
                 let x = cols.pos(c) + 4.0;
                 let y = rows.pos(r) + 2.0;
-                self.tb_create(x, y, 200.0, 60.0);
+                self.tb_create(x, y, 180.0, 64.0);
                 if let Some(i) = self.interaction.tb_sel {
-                    self.tb_open_edit(i);
+                    self.tb_begin_inline_edit(i);
                 }
+            }
+            a if a.starts_with("DrawShape:") => {
+                let tag = &a["DrawShape:".len()..];
+                let kind = sheetcore::textbox::ShapeKind::from_tag(tag)
+                    .unwrap_or(sheetcore::textbox::ShapeKind::Rect);
+                self.tb_start_draw_mode(kind);
             }
             a if a.starts_with("InsertShape:") => {
                 let tag = &a["InsertShape:".len()..];
-                let kind = match tag {
-                    "Rect" => sheetcore::textbox::ShapeKind::Rect,
-                    "RoundedRect" => sheetcore::textbox::ShapeKind::RoundedRect,
-                    "RightArrow" => sheetcore::textbox::ShapeKind::RightArrow,
-                    "Line" => sheetcore::textbox::ShapeKind::Line,
-                    "Ellipse" => sheetcore::textbox::ShapeKind::Ellipse,
-                    "Diamond" => sheetcore::textbox::ShapeKind::Diamond,
-                    "Callout" => sheetcore::textbox::ShapeKind::Callout,
-                    _ => sheetcore::textbox::ShapeKind::TextBox,
-                };
+                let kind = sheetcore::textbox::ShapeKind::from_tag(tag)
+                    .unwrap_or(sheetcore::textbox::ShapeKind::TextBox);
                 let (r, c) = self.sel;
                 let (cols, rows) = self.view_axes();
                 let x = cols.pos(c) + 4.0;
                 let y = rows.pos(r) + 2.0;
-                self.tb_create_kind(x, y, 160.0, 64.0, kind);
-                if let Some(i) = self.interaction.tb_sel {
-                    self.tb_open_edit(i);
+                let (dw, dh) = kind.default_size_px();
+                self.tb_create_kind(x, y, dw, dh, kind);
+            }
+            a if a.starts_with("ChangeShape:") => {
+                let tag = &a["ChangeShape:".len()..];
+                if let Some(kind) = sheetcore::textbox::ShapeKind::from_tag(tag) {
+                    self.tb_apply_quick_action(crate::shape_ui::ShapeQuickAction::ChangeKind(kind));
                 }
             }
+            a if a.starts_with("ShapePreset:") => {
+                if let Ok(idx) = a["ShapePreset:".len()..].parse::<usize>() {
+                    self.tb_apply_quick_action(crate::shape_ui::ShapeQuickAction::ApplyPreset(idx));
+                }
+            }
+            a if a.starts_with("ShapeFill:") => {
+                let v = &a["ShapeFill:".len()..];
+                let fill = if v.eq_ignore_ascii_case("None") {
+                    None
+                } else {
+                    parse_rgb_hex6(v)
+                };
+                self.tb_apply_quick_action(crate::shape_ui::ShapeQuickAction::SetFill(fill));
+            }
+            a if a.starts_with("ShapeOutline:") => {
+                let v = &a["ShapeOutline:".len()..];
+                let line = if v.eq_ignore_ascii_case("None") {
+                    None
+                } else {
+                    parse_rgb_hex6(v)
+                };
+                self.tb_apply_quick_action(crate::shape_ui::ShapeQuickAction::SetLine(line));
+            }
+            a if a.starts_with("ShapeLineWidth:") => {
+                if let Ok(pt) = a["ShapeLineWidth:".len()..].parse::<f32>() {
+                    self.tb_apply_quick_action(crate::shape_ui::ShapeQuickAction::SetLineWidth(pt));
+                }
+            }
+            a if a.starts_with("ShapeLineDash:") => {
+                let d = sheetcore::textbox::ShapeLineDash::from_ooxml(&a["ShapeLineDash:".len()..]);
+                self.tb_apply_quick_action(crate::shape_ui::ShapeQuickAction::SetLineDash(d));
+            }
+            a if a.starts_with("ShapeArrows:") => {
+                if let Some((h, t)) = a["ShapeArrows:".len()..].split_once(':') {
+                    let head = sheetcore::textbox::ShapeArrowEnd::from_ooxml(h);
+                    let tail = sheetcore::textbox::ShapeArrowEnd::from_ooxml(t);
+                    self.tb_apply_quick_action(crate::shape_ui::ShapeQuickAction::SetArrows(
+                        head, tail,
+                    ));
+                }
+            }
+            a if a.starts_with("ShapeTextColor:") => {
+                if let Some(rgb) = parse_rgb_hex6(&a["ShapeTextColor:".len()..]) {
+                    self.tb_mutate_selected("设置形状文字颜色", |tb| tb.color = rgb);
+                }
+            }
+            a if a.starts_with("DrawTextAlign:") => {
+                if let Ok(al) = a["DrawTextAlign:".len()..].parse::<u8>() {
+                    self.tb_mutate_selected("设置文字水平对齐", |tb| tb.align = al.min(2));
+                }
+            }
+            a if a.starts_with("DrawTextVAlign:") => {
+                if let Ok(val) = a["DrawTextVAlign:".len()..].parse::<u8>() {
+                    self.tb_mutate_selected("设置文字垂直对齐", |tb| tb.v_align = val.min(2));
+                }
+            }
+            a if a.starts_with("DrawAlign:") => {
+                self.tb_align_selected(&a["DrawAlign:".len()..]);
+            }
+            "DrawEditText" => {
+                self.tb_apply_quick_action(crate::shape_ui::ShapeQuickAction::EditText);
+            }
+            "DrawLockMode" => {
+                self.interaction.tb_lock_draw_mode = !self.interaction.tb_lock_draw_mode;
+                self.status = if self.interaction.tb_lock_draw_mode {
+                    "已开启锁定绘图模式：选择形状后可连续绘制，按 Esc 退出".into()
+                } else {
+                    "已关闭锁定绘图模式".into()
+                };
+            }
+            "DrawShapeShadow" => {
+                self.tb_apply_quick_action(crate::shape_ui::ShapeQuickAction::ToggleShadow);
+            }
+            "DrawTextBold" => {
+                self.tb_mutate_selected("切换形状文字粗体", |tb| tb.bold = !tb.bold);
+            }
+            "DrawTextItalic" => {
+                self.tb_mutate_selected("切换形状文字斜体", |tb| tb.italic = !tb.italic);
+            }
+            "DrawTextUnderline" => {
+                self.tb_mutate_selected("切换形状文字下划线", |tb| tb.underline = !tb.underline);
+            }
+            "DrawTextSizeUp" => {
+                self.tb_mutate_selected("增大形状字号", |tb| tb.size = (tb.size + 1.0).min(72.0));
+            }
+            "DrawTextSizeDown" => {
+                self.tb_mutate_selected("减小形状字号", |tb| tb.size = (tb.size - 1.0).max(6.0));
+            }
+            "DrawTextWrap" => {
+                self.tb_mutate_selected("切换形状自动换行", |tb| tb.wrap = !tb.wrap);
+            }
+            "DrawBringFront" => {
+                self.tb_apply_quick_action(crate::shape_ui::ShapeQuickAction::BringToFront);
+            }
+            "DrawBringForward" => {
+                self.tb_apply_quick_action(crate::shape_ui::ShapeQuickAction::BringForward);
+            }
+            "DrawSendBackward" => {
+                self.tb_apply_quick_action(crate::shape_ui::ShapeQuickAction::SendBackward);
+            }
+            "DrawSendBack" => {
+                self.tb_apply_quick_action(crate::shape_ui::ShapeQuickAction::SendToBack);
+            }
+            "DrawSnapGrid" => {
+                self.tb_apply_quick_action(crate::shape_ui::ShapeQuickAction::SnapToGrid);
+            }
+            "DrawRotateCw" => {
+                self.tb_apply_quick_action(crate::shape_ui::ShapeQuickAction::Rotate90Cw);
+            }
+            "DrawRotateCcw" => {
+                self.tb_apply_quick_action(crate::shape_ui::ShapeQuickAction::Rotate90Ccw);
+            }
+            "DrawFlipH" => {
+                self.tb_apply_quick_action(crate::shape_ui::ShapeQuickAction::FlipH);
+            }
+            "DrawFlipV" => {
+                self.tb_apply_quick_action(crate::shape_ui::ShapeQuickAction::FlipV);
+            }
+            "DrawResetRot" => {
+                self.tb_apply_quick_action(crate::shape_ui::ShapeQuickAction::ResetRotation);
+            }
+            "DrawFormatPanel" => {
+                self.tb_apply_quick_action(crate::shape_ui::ShapeQuickAction::ToggleStudio);
+            }
+            "DrawDuplicate" => {
+                self.tb_apply_quick_action(crate::shape_ui::ShapeQuickAction::Duplicate);
+            }
+            "DrawResetAdj" => {
+                self.tb_apply_quick_action(crate::shape_ui::ShapeQuickAction::ResetAdj);
+            }
+            "DrawDelete" => {
+                self.tb_apply_quick_action(crate::shape_ui::ShapeQuickAction::Delete);
+            }
             "DrawTextBox" => {
-                self.interaction.tb_insert = true;
-                self.status = "绘制文本框：在表格上拖出一个框（单击则用默认大小）".into();
+                self.tb_start_draw_mode(sheetcore::textbox::ShapeKind::TextBox);
             }
             "EditTextBox" => match self.interaction.tb_sel {
                 Some(i) => self.tb_open_edit(i),
                 None => self.status = "先选中一个文本框".into(),
             },
             "DeleteTextBox" => match self.interaction.tb_sel {
-                Some(i) => self.tb_delete(i),
+                Some(_) => self.tb_delete_selected(),
                 None => self.status = "先选中一个文本框".into(),
             },
             // ---------------------------------------------------- 迷你图
@@ -1989,4 +2219,15 @@ impl SheetApp {
             }
         }
     }
+}
+
+fn parse_rgb_hex6(hex: &str) -> Option<[u8; 3]> {
+    let s = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
+    if s.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+    Some([r, g, b])
 }

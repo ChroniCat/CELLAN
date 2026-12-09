@@ -21384,3 +21384,334 @@ fn ctx_menu_inline_insert_count_supports_custom_rows_cols_and_cell_submenu() {
         "单元格子菜单应支持一次插入 12 行（原第 12 行推到第 24 行）"
     );
 }
+
+#[test]
+fn merged_cell_multi_select_drag_shift_ctrl_and_arrow_include_last_merge() {
+    let _env = crate::test_env::TestEnv::new("merged-cell-multi-select");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    {
+        let sh = app.wb.sheet_mut(0);
+        // 纵向合并：A1:A3, A4:A6, A7:A9
+        sh.set(0, 0, number(10.0));
+        sh.merge_range(0, 0, 2, 0);
+        sh.set(3, 0, number(20.0));
+        sh.merge_range(3, 0, 5, 0);
+        sh.set(6, 0, number(30.0));
+        sh.merge_range(6, 0, 8, 0);
+        // 二维合并：C1:D2, C3:D4, C5:D6
+        sh.set(0, 2, number(1.0));
+        sh.merge_range(0, 2, 1, 3);
+        sh.set(2, 2, number(2.0));
+        sh.merge_range(2, 2, 3, 3);
+        sh.set(4, 2, number(3.0));
+        sh.merge_range(4, 2, 5, 3);
+        // 紧邻单行横向合并：F1:H1, F2:H2, F3:H3
+        sh.set(0, 5, number(100.0));
+        sh.merge_range(0, 5, 0, 7);
+        sh.set(1, 5, number(200.0));
+        sh.merge_range(1, 5, 1, 7);
+        sh.set(2, 5, number(300.0));
+        sh.merge_range(2, 5, 2, 7);
+    }
+
+    let ctrl = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    };
+    let shift = egui::Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    let ctrl_shift = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        shift: true,
+        ..Default::default()
+    };
+    let cols_snap = app.wb.sheets[0].cols.clone();
+    let rows_snap = app.wb.sheets[0].rows.clone();
+    let cell_pt = |r: u32, c: u32| {
+        egui::pos2(
+            HEAD_W + cols_snap.pos(c) + cols_snap.size(c) * 0.5,
+            HEAD_H + rows_snap.pos(r) + rows_snap.size(r) * 0.5,
+        )
+    };
+    let mut t = 1.0_f64;
+    let mut step = |app: &mut SheetApp,
+                    pos: egui::Pos2,
+                    pressed: Option<bool>,
+                    mods: egui::Modifiers| {
+        t += 0.04;
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        if let Some(pressed) = pressed {
+            events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: mods,
+            });
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(960.0, 640.0),
+            )),
+            time: Some(t),
+            modifiers: mods,
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+        });
+    };
+    step(&mut app, cell_pt(0, 0), None, Default::default());
+
+    // 1) 正向拖选跨越 A1:A3 → A7:A9，鼠标停在最后一个合并格首行 A7 即可完整包住 A7:A9；拖回可无损收缩
+    step(&mut app, cell_pt(0, 0), Some(true), Default::default());
+    step(&mut app, cell_pt(6, 0), None, Default::default());
+    assert_eq!(app.sel_rect(), (0, 0, 8, 0), "拖入最后合并格 A7:A9 首行应自动包住整块 A1:A9");
+    step(&mut app, cell_pt(3, 0), None, Default::default());
+    assert_eq!(app.sel_rect(), (0, 0, 5, 0), "往回拖到 A4:A6 时应平滑收缩为 A1:A6");
+    step(&mut app, cell_pt(1, 0), None, Default::default());
+    assert_eq!((app.sel, app.sel_end), ((0, 0), (0, 0)), "拖回起始合并格内部应收敛回单合并块");
+    step(&mut app, cell_pt(6, 0), None, Default::default());
+    step(&mut app, cell_pt(6, 0), Some(false), Default::default());
+    assert_eq!(app.sel_rect(), (0, 0, 8, 0));
+
+    // 2) 反向拖选从 C5:D6 右下角拖到 C1:D2，选区完整覆盖 C1:D6 且活动格留在 C5:D6 锚点 (4,2)
+    step(&mut app, cell_pt(5, 3), Some(true), Default::default());
+    step(&mut app, cell_pt(1, 2), None, Default::default());
+    step(&mut app, cell_pt(1, 2), Some(false), Default::default());
+    assert_eq!(app.sel, (4, 2), "反向拖选活动格应保持在起始合并块锚点 C5");
+    assert_eq!(app.sel_rect(), (0, 2, 5, 3), "反向拖选应完整覆盖首尾合并块 C1:D6");
+
+    // 3) 点击合并格非锚点子格时 >=3px 微抖不得撕裂合并块
+    let sub = cell_pt(5, 3);
+    step(&mut app, sub, Some(true), Default::default());
+    step(&mut app, egui::pos2(sub.x - 5.0, sub.y - 4.0), None, Default::default());
+    step(&mut app, egui::pos2(sub.x - 5.0, sub.y - 4.0), Some(false), Default::default());
+    assert_eq!((app.sel, app.sel_end), ((4, 2), (4, 2)));
+    assert_eq!(app.sel_rects(), vec![(4, 2, 5, 3)], "微抖后仍应完整选中 C5:D6");
+
+    // 4) Shift+点击最后一个合并格 A7:A9 任意子格，应完整覆盖 A1:A9
+    step(&mut app, cell_pt(0, 0), Some(true), Default::default());
+    step(&mut app, cell_pt(0, 0), Some(false), Default::default());
+    step(&mut app, cell_pt(7, 0), Some(true), shift);
+    step(&mut app, cell_pt(7, 0), Some(false), shift);
+    assert_eq!(app.sel_rect(), (0, 0, 8, 0), "Shift+点击最后一个合并格应包住完整 A1:A9");
+
+    // 5) Ctrl+点选 3 个二维合并格 C1:D2, C3:D4, C5:D6：最后一个也必须完整展开并支持多选复制与状态栏统计
+    step(&mut app, cell_pt(0, 2), Some(true), Default::default());
+    step(&mut app, cell_pt(0, 2), Some(false), Default::default());
+    step(&mut app, cell_pt(2, 2), Some(true), ctrl);
+    step(&mut app, cell_pt(2, 2), Some(false), ctrl);
+    step(&mut app, cell_pt(4, 2), Some(true), ctrl);
+    step(&mut app, cell_pt(4, 2), Some(false), ctrl);
+    assert_eq!(
+        app.sel_rects(),
+        vec![(0, 2, 1, 3), (2, 2, 3, 3), (4, 2, 5, 3)],
+        "Ctrl 多选合并格时最后一个合并块也必须返回完整矩形"
+    );
+    app.clip_copy(false, &ctx);
+    let clip = app.clipboard.clip.as_ref().expect("对齐的多选合并格复制必须成功");
+    assert_eq!((clip.cells.len(), clip.cells[0].len()), (6, 2));
+    let rects = app.sel_rects();
+    let area: u64 = rects
+        .iter()
+        .map(|&(r1, c1, r2, c2)| u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1))
+        .sum();
+    let stat = app.selection_stats_label(&ctx, &rects, area, 0b00_1011);
+    assert!(stat.contains("计数: 3") && stat.contains("求和: 6"), "状态栏应统计全部 3 个合并格：{stat}");
+
+    // 6) Ctrl+Shift+点击扩展合并块时完整包含最后合并块
+    step(&mut app, cell_pt(0, 2), Some(true), Default::default());
+    step(&mut app, cell_pt(0, 2), Some(false), Default::default());
+    step(&mut app, cell_pt(2, 2), Some(true), ctrl);
+    step(&mut app, cell_pt(2, 2), Some(false), ctrl);
+    step(&mut app, cell_pt(5, 2), Some(true), ctrl_shift);
+    step(&mut app, cell_pt(5, 2), Some(false), ctrl_shift);
+    assert_eq!(app.sel_rects(), vec![(0, 2, 1, 3), (2, 2, 5, 3)]);
+
+    // 7) 紧邻行合并格 F1:H1, F2:H2, F3:H3：Ctrl+点击落在 F2:H2 右下角填充柄外延 2px 处（已在 F3:H3 内）不得被吞掉
+    step(&mut app, cell_pt(0, 5), Some(true), Default::default());
+    step(&mut app, cell_pt(0, 5), Some(false), Default::default());
+    step(&mut app, cell_pt(1, 5), Some(true), ctrl);
+    step(&mut app, cell_pt(1, 5), Some(false), ctrl);
+    let f2_right_bottom = egui::pos2(HEAD_W + cols_snap.pos(8), HEAD_H + rows_snap.pos(2));
+    let near_handle_in_f3 = egui::pos2(f2_right_bottom.x - 1.0, f2_right_bottom.y + 2.0);
+    step(&mut app, near_handle_in_f3, Some(true), ctrl);
+    step(&mut app, near_handle_in_f3, Some(false), ctrl);
+    assert_eq!(
+        app.sel_rects(),
+        vec![(0, 5, 0, 7), (1, 5, 1, 7), (2, 5, 2, 7)],
+        "Ctrl+点击紧邻上一合并格填充柄外延处的最后一块 F3:H3 不得被吞掉"
+    );
+
+    // 8) Shift+方向键跨合并格扩选与回缩
+    step(&mut app, cell_pt(0, 0), Some(true), Default::default());
+    step(&mut app, cell_pt(0, 0), Some(false), Default::default());
+    run_keys(&mut app, &ctx, vec![key_event(egui::Key::ArrowDown, true)]);
+    assert_eq!(app.sel_rect(), (0, 0, 5, 0), "Shift+Down 应一次跨入完整 A4:A6");
+    run_keys(&mut app, &ctx, vec![key_event(egui::Key::ArrowDown, true)]);
+    assert_eq!(app.sel_rect(), (0, 0, 8, 0), "再次 Shift+Down 应完整包住 A7:A9");
+    run_keys(&mut app, &ctx, vec![key_event(egui::Key::ArrowUp, true)]);
+    assert_eq!(app.sel_rect(), (0, 0, 5, 0), "Shift+Up 应平滑退回 A1:A6");
+
+    // 9) 整列选区不得被跨列合并格 F1:H1 横向外扩
+    assert!(app.select_axis_header(5, true, false, false));
+    assert_eq!(app.sel_rect(), (0, 5, 1_048_575, 5));
+}
+
+#[test]
+fn frozen_pane_selection_tint_and_border_render_above_frozen_bg_including_with_merges_and_scroll() {
+    let _env = crate::test_env::TestEnv::new("frozen-selection-highlight");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let fill_sid = {
+        let mut st = app.wb.styles.get(0).clone();
+        st.fill = Some([230, 240, 250]);
+        app.wb.styles.intern(st)
+    };
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.freeze = Some((2, 2)); // 冻结前 2 行、前 2 列
+        sh.set(0, 0, text("冻结标题"));
+        sh.merge_range(0, 0, 0, 1); // A1:B1 合并
+        for c in 0..6u32 {
+            sh.set_style(0, c, fill_sid);
+        }
+        sh.set(1, 0, text("冻结行2"));
+    }
+
+    let pal = theme::palette();
+    let accent = pal.accent;
+    let grid_bg = pal.grid_bg;
+    let body_x = HEAD_W + app.wb.sheets[0].cols.pos(2);
+    let body_y = HEAD_H + app.wb.sheets[0].rows.pos(2);
+
+    let run_and_collect_rects = |app: &mut SheetApp| -> Vec<(egui::Rect, egui::Rect, egui::Color32, egui::Stroke)> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+        });
+        fn walk(
+            clip: egui::Rect,
+            shape: &egui::Shape,
+            acc: &mut Vec<(egui::Rect, egui::Rect, egui::Color32, egui::Stroke)>,
+        ) {
+            match shape {
+                egui::Shape::Rect(rs) => acc.push((clip, rs.rect, rs.fill, rs.stroke)),
+                egui::Shape::Mesh(m) => {
+                    if let Some(first) = m.vertices.first() {
+                        acc.push((clip, m.calc_bounds(), first.color, egui::Stroke::NONE));
+                    }
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk(clip, s, acc);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut rects = Vec::new();
+        for clipped in &out.shapes {
+            walk(clipped.clip_rect, &clipped.shape, &mut rects);
+        }
+        rects
+    };
+    let expected_tint = accent.gamma_multiply(match pal.theme {
+        theme::AppTheme::HighContrast => 0.22,
+        theme::AppTheme::Dark => 0.18,
+        _ => 0.13,
+    });
+    let is_selection_tint = |fill: egui::Color32| fill == expected_tint;
+
+    // 1) 选中冻结的第 1 行（含合并单元格 A1:B1 与填充色表头）：冻结上带必须出现选区着色，且绘制顺序晚于冻结底色
+    assert!(app.select_axis_header(0, false, false, false));
+    let rects = run_and_collect_rects(&mut app);
+    let last_frozen_top_bg = rects
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, (clip, r, fill, _))| {
+            *fill == grid_bg && clip.top() >= HEAD_H - 0.5 && clip.bottom() <= body_y + 0.5 && r.height() >= 10.0
+        })
+        .map(|(idx, _)| idx)
+        .expect("应绘制冻结上带底色");
+    let frozen_top_tint = rects
+        .iter()
+        .enumerate()
+        .find(|(_, (clip, r, fill, _))| {
+            is_selection_tint(*fill)
+                && clip.top() >= HEAD_H - 0.5
+                && clip.bottom() <= body_y + 0.5
+                && r.right() > body_x
+        })
+        .map(|(idx, _)| idx);
+    assert!(
+        frozen_top_tint.is_some_and(|i| i > last_frozen_top_bg),
+        "选中冻结行时必须在冻结底色之后绘制半透明高亮着色（bg={last_frozen_top_bg}, tint={frozen_top_tint:?}）"
+    );
+
+    // 2) 选中冻结的第 1 列 A:A：冻结左带与冻结角带必须出现选区着色
+    assert!(app.select_axis_header(0, true, false, false));
+    let rects = run_and_collect_rects(&mut app);
+    let last_frozen_left_bg = rects
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, (clip, _, fill, _))| {
+            *fill == grid_bg && clip.left() >= HEAD_W - 0.5 && clip.right() <= body_x + 0.5 && clip.top() >= body_y - 0.5
+        })
+        .map(|(idx, _)| idx)
+        .expect("应绘制冻结左带底色");
+    let frozen_left_tint = rects
+        .iter()
+        .enumerate()
+        .find(|(_, (clip, _, fill, _))| {
+            is_selection_tint(*fill)
+                && clip.left() >= HEAD_W - 0.5
+                && clip.right() <= body_x + 0.5
+                && clip.top() >= body_y - 0.5
+        })
+        .map(|(idx, _)| idx);
+    assert!(
+        frozen_left_tint.is_some_and(|i| i > last_frozen_left_bg),
+        "选中冻结列时必须在冻结左带底色之后绘制半透明高亮着色"
+    );
+
+    // 3) 跨冻结线选区 A1:D10 并在纵向深滚使正文行滚到冻结行之后：冻结行内的高亮着色与绿色边框仍须完整可见
+    app.sel = (0, 0);
+    app.sel_end = (9, 3);
+    app.interaction.nav_rect = None;
+    app.doc.view.scroll.y = 400.0;
+    let rects = run_and_collect_rects(&mut app);
+    assert!(
+        rects.iter().any(|(clip, _, fill, _)| {
+            is_selection_tint(*fill) && clip.top() >= HEAD_H - 0.5 && clip.bottom() <= body_y + 0.5
+        }),
+        "跨冻结线滚动后冻结区内的选区高亮底色不得消失"
+    );
+    assert!(
+        rects.iter().any(|(clip, r, fill, stroke)| {
+            let is_accent_border = (*fill == accent && (r.width() <= 2.5 || r.height() <= 2.5))
+                || (stroke.color == accent && stroke.width >= 1.5);
+            is_accent_border && clip.top() >= HEAD_H - 0.5 && clip.bottom() <= body_y + 0.5
+        }),
+        "跨冻结线滚动后冻结区内的选区绿色外框不得消失"
+    );
+}

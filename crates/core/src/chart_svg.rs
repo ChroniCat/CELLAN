@@ -4,10 +4,12 @@
 //! 瀑布/漏斗/树图/直方图/箱线图与牵引线防撞排版算法，直接生成可直接嵌入 PPT / Word / 研报的高清 `.svg`。
 
 use crate::chart_engine::{
-    compute_axis_scale, compute_box_whisker, compute_error_bar_deltas, compute_funnel,
-    compute_histogram, compute_insight_summary, compute_treemap, compute_trendline,
-    compute_waterfall, format_chart_number, format_percent, layout_pie_callouts,
-    resolve_reference_line, series_rgb, theme_spec, ResolvedRefLine, WaterfallBarKind,
+    box_whisker_is_category_grouped, chart_has_visible_data_labels, chart_label_capabilities,
+    compose_data_label, compute_axis_scale, compute_box_whisker, compute_error_bar_deltas,
+    compute_funnel, compute_histogram, compute_insight_summary, compute_treemap, compute_trendline,
+    compute_waterfall, effective_label_position, format_chart_number, format_percent,
+    layout_pie_callouts, pie_labels_use_callout, resolve_reference_line, series_rgb, theme_spec,
+    ResolvedRefLine, WaterfallBarKind,
 };
 use crate::charts::{Chart, ChartKind, LineDash, RefLineAxis, Series};
 use crate::model::DateSystem;
@@ -22,6 +24,47 @@ fn esc(s: &str) -> String {
 
 fn hex(c: [u8; 3]) -> String {
     format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])
+}
+
+fn contrast_hex(c: [u8; 3]) -> &'static str {
+    let lum = 0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32;
+    if lum > 155.0 { "#0F172A" } else { "#FFFFFF" }
+}
+
+fn svg_ser_name(s: &Series, si: usize) -> String {
+    if s.name.is_empty() {
+        format!("系列 {}", si + 1)
+    } else {
+        s.name.clone()
+    }
+}
+
+fn svg_cat_name(s: &Series, i: usize) -> String {
+    s.cats
+        .get(i)
+        .filter(|c| !c.is_empty())
+        .cloned()
+        .unwrap_or_else(|| format!("{}", i + 1))
+}
+
+fn svg_val_fmt<'a>(chart: &'a Chart, s: &Series, raw_y1_fmt: &'a str) -> &'a str {
+    if !chart.label_opts.num_fmt.is_empty() {
+        chart.label_opts.num_fmt.as_str()
+    } else if s.secondary {
+        chart.y2_axis.num_fmt.as_str()
+    } else {
+        raw_y1_fmt
+    }
+}
+
+fn svg_point_label_pos(x: f32, y: f32, pos_code: &str, offset: f32) -> (f32, f32, &'static str) {
+    match pos_code {
+        "b" | "inBase" => (x, y + offset + 7.0, "middle"),
+        "l" => (x - offset, y + 3.5, "end"),
+        "r" => (x + offset, y + 3.5, "start"),
+        "ctr" => (x, y + 3.5, "middle"),
+        _ => (x, y - offset, "middle"),
+    }
 }
 
 fn dash_attr(d: LineDash) -> &'static str {
@@ -102,60 +145,160 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
         .filter(|(_, s)| !s.hidden)
         .collect();
 
-    // 图例（底部居中）
+    // 图例（支持全部图型与 t/b/l/r 四个方位）
+    let mut left_extra = 0.0f32;
     let mut right_pad = 22.0f32;
-    if chart.legend && !vis_series.is_empty() && !matches!(chart.kind, ChartKind::Waterfall | ChartKind::Funnel | ChartKind::Treemap) {
-        if chart.legend_pos == "r" {
-            right_pad = 104.0;
-            let mut ly = top + 16.0;
-            for &(si, s) in vis_series.iter().take(10) {
-                let c = hex(series_rgb(chart, si));
-                let _ = writeln!(
-                    out,
-                    "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"10\" height=\"10\" rx=\"2\" fill=\"{c}\"/>",
-                    w - right_pad + 10.0,
-                    ly - 8.0
-                );
-                let _ = writeln!(
-                    out,
-                    "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" fill=\"{}\">{}</text>",
-                    w - right_pad + 24.0,
-                    ly + 1.0,
-                    hex(th.text_fg),
-                    esc(if s.name.is_empty() { "系列" } else { &s.name })
-                );
-                ly += 18.0;
-            }
-        } else {
-            let mut lx = 24.0f32;
-            let ly = bottom - 4.0;
-            for &(si, s) in vis_series.iter().take(8) {
-                let c = hex(series_rgb(chart, si));
-                let name = if s.name.is_empty() { "系列" } else { s.name.as_str() };
-                let _ = writeln!(
-                    out,
-                    "<rect x=\"{lx:.1}\" y=\"{:.1}\" width=\"10\" height=\"10\" rx=\"2\" fill=\"{c}\"/>",
-                    ly - 9.0
-                );
-                let _ = writeln!(
-                    out,
-                    "<text x=\"{:.1}\" y=\"{ly:.1}\" font-size=\"11\" fill=\"{}\">{}</text>",
-                    lx + 14.0,
-                    hex(th.text_fg),
-                    esc(name)
-                );
-                lx += 26.0 + (name.chars().count() as f32 * 9.0).min(110.0);
-                if lx > w - 60.0 {
-                    break;
+    if chart.legend && !vis_series.is_empty() && !matches!(chart.kind, ChartKind::Unknown) {
+        let mut leg_entries: Vec<(String, String)> = Vec::new();
+        match chart.kind {
+            ChartKind::Pie | ChartKind::Doughnut => {
+                if let Some((_, s)) = vis_series.first() {
+                    for (i, &v) in s.vals.iter().enumerate() {
+                        if !v.is_finite() || v <= 0.0 {
+                            continue;
+                        }
+                        let lbl = s
+                            .cats
+                            .get(i)
+                            .filter(|c| !c.is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| format!("项 {}", i + 1));
+                        leg_entries.push((lbl, hex(th.palette[i % th.palette.len()])));
+                        if leg_entries.len() >= 10 {
+                            break;
+                        }
+                    }
                 }
             }
-            bottom -= 22.0;
+            ChartKind::Waterfall => {
+                leg_entries.push(("增加".into(), hex(th.pos_color)));
+                leg_entries.push(("减少".into(), hex(th.neg_color)));
+                leg_entries.push(("汇总".into(), hex(th.total_color)));
+            }
+            ChartKind::Funnel => {
+                if let Some((_, s)) = vis_series.first() {
+                    for (i, st) in compute_funnel(s).into_iter().take(10).enumerate() {
+                        leg_entries.push((st.label, hex(th.palette[i % th.palette.len()])));
+                    }
+                }
+            }
+            ChartKind::Treemap => {
+                if let Some((_, s)) = vis_series.first() {
+                    for (i, t) in compute_treemap(s, 0.0, 0.0, 100.0, 100.0).into_iter().take(10).enumerate() {
+                        leg_entries.push((t.label, hex(th.palette[i % th.palette.len()])));
+                    }
+                }
+            }
+            ChartKind::Histogram => {
+                if let Some((_, s)) = vis_series.first() {
+                    let lbl = if s.name.is_empty() { "频数".into() } else { s.name.clone() };
+                    leg_entries.push((lbl, hex(series_rgb(chart, 0))));
+                    if chart.analytics.show_pareto_line {
+                        leg_entries.push(("累积占比".into(), hex(th.palette[1])));
+                    }
+                }
+            }
+            _ => {
+                for &(si, s) in vis_series.iter().take(10) {
+                    leg_entries.push((svg_ser_name(s, si), hex(series_rgb(chart, si))));
+                }
+            }
+        }
+        if !leg_entries.is_empty() {
+            match chart.legend_pos.as_str() {
+                "r" => {
+                    right_pad = 104.0;
+                    let mut ly = top + 16.0;
+                    for (name, c) in &leg_entries {
+                        let _ = writeln!(
+                            out,
+                            "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"10\" height=\"10\" rx=\"2\" fill=\"{c}\"/>",
+                            w - right_pad + 10.0,
+                            ly - 8.0
+                        );
+                        let _ = writeln!(
+                            out,
+                            "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" fill=\"{}\">{}</text>",
+                            w - right_pad + 24.0,
+                            ly + 1.0,
+                            hex(th.text_fg),
+                            esc(name)
+                        );
+                        ly += 18.0;
+                    }
+                }
+                "l" => {
+                    left_extra = 96.0;
+                    let mut ly = top + 16.0;
+                    for (name, c) in &leg_entries {
+                        let _ = writeln!(
+                            out,
+                            "<rect x=\"12.0\" y=\"{:.1}\" width=\"10\" height=\"10\" rx=\"2\" fill=\"{c}\"/>",
+                            ly - 8.0
+                        );
+                        let _ = writeln!(
+                            out,
+                            "<text x=\"26.0\" y=\"{:.1}\" font-size=\"11\" fill=\"{}\">{}</text>",
+                            ly + 1.0,
+                            hex(th.text_fg),
+                            esc(name)
+                        );
+                        ly += 18.0;
+                    }
+                }
+                "t" => {
+                    let mut lx = 24.0f32;
+                    let ly = top + 12.0;
+                    for (name, c) in leg_entries.iter().take(8) {
+                        let _ = writeln!(
+                            out,
+                            "<rect x=\"{lx:.1}\" y=\"{:.1}\" width=\"10\" height=\"10\" rx=\"2\" fill=\"{c}\"/>",
+                            ly - 9.0
+                        );
+                        let _ = writeln!(
+                            out,
+                            "<text x=\"{:.1}\" y=\"{ly:.1}\" font-size=\"11\" fill=\"{}\">{}</text>",
+                            lx + 14.0,
+                            hex(th.text_fg),
+                            esc(name)
+                        );
+                        lx += 26.0 + (name.chars().count() as f32 * 9.0).min(110.0);
+                        if lx > w - 60.0 {
+                            break;
+                        }
+                    }
+                    top += 22.0;
+                }
+                _ => {
+                    let mut lx = 24.0f32;
+                    let ly = bottom - 4.0;
+                    for (name, c) in leg_entries.iter().take(8) {
+                        let _ = writeln!(
+                            out,
+                            "<rect x=\"{lx:.1}\" y=\"{:.1}\" width=\"10\" height=\"10\" rx=\"2\" fill=\"{c}\"/>",
+                            ly - 9.0
+                        );
+                        let _ = writeln!(
+                            out,
+                            "<text x=\"{:.1}\" y=\"{ly:.1}\" font-size=\"11\" fill=\"{}\">{}</text>",
+                            lx + 14.0,
+                            hex(th.text_fg),
+                            esc(name)
+                        );
+                        lx += 26.0 + (name.chars().count() as f32 * 9.0).min(110.0);
+                        if lx > w - 60.0 {
+                            break;
+                        }
+                    }
+                    bottom -= 22.0;
+                }
+            }
         }
     }
 
     let has_y2 = chart.has_secondary_axis()
         && matches!(chart.kind, ChartKind::Combo | ChartKind::Column | ChartKind::Line);
-    let left_pad = if chart.kind.is_horizontal() { 82.0 } else { 58.0 };
+    let left_pad = left_extra + if chart.kind.is_horizontal() { 82.0 } else { 58.0 };
     if has_y2 {
         right_pad = right_pad.max(56.0);
     }
@@ -171,8 +314,16 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
         ChartKind::Treemap => {
             if let Some((_, s)) = vis_series.first() {
                 let tiles = compute_treemap(s, px0, py0, pw, ph);
+                let caps = chart_label_capabilities(chart);
+                let has_lbl = chart_has_visible_data_labels(chart);
+                let pos_code = effective_label_position(chart.kind, &chart.label_opts.position);
+                let raw_y_fmt = chart.effective_y_axis().num_fmt;
+                let val_fmt = svg_val_fmt(chart, s, &raw_y_fmt);
+                let ser_name = svg_ser_name(s, 0);
                 for (i, t) in tiles.iter().enumerate() {
-                    let c = hex(th.palette[i % th.palette.len()]);
+                    let col_rgb = th.palette[i % th.palette.len()];
+                    let c = hex(col_rgb);
+                    let fg = contrast_hex(col_rgb);
                     let _ = writeln!(
                         out,
                         "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" rx=\"3\" fill=\"{c}\" stroke=\"{}\" stroke-width=\"1.5\"/>",
@@ -182,22 +333,64 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
                         t.h.max(1.0),
                         hex(th.bg)
                     );
-                    if t.w > 40.0 && t.h > 22.0 {
-                        let _ = writeln!(
-                            out,
-                            "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"600\" fill=\"#FFFFFF\">{}</text>",
-                            t.x + t.w * 0.5,
-                            t.y + t.h * 0.5 - 2.0,
-                            esc(&t.label)
-                        );
-                        if t.h > 36.0 {
+                    if has_lbl && t.w > 28.0 && t.h > 18.0 {
+                        let mut l1 = Vec::new();
+                        if caps.supports_series && chart.label_opts.show_ser {
+                            l1.push(ser_name.as_str());
+                        }
+                        if caps.supports_category && chart.label_opts.show_cat && !t.label.is_empty() {
+                            l1.push(t.label.as_str());
+                        }
+                        let line1 = l1.join(" · ");
+                        let val_s = format_chart_number(t.value, val_fmt, sys);
+                        let pct_s = format_percent(t.share);
+                        let mut l2 = Vec::new();
+                        if caps.supports_value && chart.show_labels {
+                            l2.push(val_s.as_str());
+                        }
+                        if caps.supports_percent && chart.label_opts.show_pct {
+                            l2.push(pct_s.as_str());
+                        }
+                        let line2 = l2.join(" · ");
+                        let (y1, y2) = match pos_code {
+                            "inEnd" => (t.y + 14.0, t.y + 27.0),
+                            "inBase" => (t.y + t.h - 19.0, t.y + t.h - 6.0),
+                            _ => (t.y + t.h * 0.5 - 2.0, t.y + t.h * 0.5 + 12.0),
+                        };
+                        if !line1.is_empty() && !line2.is_empty() && t.h > 32.0 {
                             let _ = writeln!(
                                 out,
-                                "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"10\" fill=\"#FFFFFF\" fill-opacity=\"0.88\">{}</text>",
+                                "<text x=\"{:.1}\" y=\"{y1:.1}\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"600\" fill=\"{fg}\">{}</text>",
                                 t.x + t.w * 0.5,
-                                t.y + t.h * 0.5 + 12.0,
-                                format_percent(t.share)
+                                esc(&line1)
                             );
+                            let _ = writeln!(
+                                out,
+                                "<text x=\"{:.1}\" y=\"{y2:.1}\" text-anchor=\"middle\" font-size=\"10\" fill=\"{fg}\" fill-opacity=\"0.88\">{}</text>",
+                                t.x + t.w * 0.5,
+                                esc(&line2)
+                            );
+                        } else {
+                            let single = if !line1.is_empty() && !line2.is_empty() {
+                                format!("{line1} · {line2}")
+                            } else if !line1.is_empty() {
+                                line1
+                            } else {
+                                line2
+                            };
+                            if !single.is_empty() {
+                                let y = match pos_code {
+                                    "inEnd" => t.y + 14.0,
+                                    "inBase" => t.y + t.h - 6.0,
+                                    _ => t.y + t.h * 0.5 + 4.0,
+                                };
+                                let _ = writeln!(
+                                    out,
+                                    "<text x=\"{:.1}\" y=\"{y:.1}\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"600\" fill=\"{fg}\">{}</text>",
+                                    t.x + t.w * 0.5,
+                                    esc(&single)
+                                );
+                            }
                         }
                     }
                 }
@@ -210,15 +403,22 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
                 let row_h = (ph / n as f32).min(48.0);
                 let y_off = py0 + (ph - row_h * n as f32) * 0.5;
                 let cx = px0 + pw * 0.5;
+                let caps = chart_label_capabilities(chart);
+                let has_lbl = chart_has_visible_data_labels(chart);
+                let pos_code = effective_label_position(chart.kind, &chart.label_opts.position);
+                let raw_y_fmt = chart.effective_y_axis().num_fmt;
+                let val_fmt = svg_val_fmt(chart, s, &raw_y_fmt);
+                let ser_name = svg_ser_name(s, 0);
                 for (i, st) in stages.iter().enumerate() {
-                    let w_top = pw * 0.72 * st.width_frac as f32;
+                    let w_top = pw * 0.68 * st.width_frac as f32;
                     let w_bot = stages
                         .get(i + 1)
-                        .map(|nx| pw * 0.72 * nx.width_frac as f32)
+                        .map(|nx| pw * 0.68 * nx.width_frac as f32)
                         .unwrap_or(w_top * 0.82);
                     let y1 = y_off + i as f32 * row_h + 2.0;
                     let y2 = y1 + row_h - 4.0;
-                    let c = hex(th.palette[i % th.palette.len()]);
+                    let col_rgb = th.palette[i % th.palette.len()];
+                    let c = hex(col_rgb);
                     let _ = writeln!(
                         out,
                         "<polygon points=\"{:.1},{:.1} {:.1},{:.1} {:.1},{:.1} {:.1},{:.1}\" fill=\"{c}\"/>",
@@ -231,24 +431,47 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
                         cx - w_bot * 0.5,
                         y2
                     );
-                    let val_s = format_chart_number(st.value, &chart.effective_y_axis().num_fmt, sys);
-                    let conv = st
-                        .step_conv
-                        .map(|c| format!(" ({})", format_percent(c)))
-                        .unwrap_or_default();
-                    let _ = writeln!(
-                        out,
-                        "<text x=\"{cx:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"600\" fill=\"#FFFFFF\">{} · {}{}</text>",
-                        (y1 + y2) * 0.5 + 4.0,
-                        esc(&st.label),
-                        esc(&val_s),
-                        esc(&conv)
-                    );
+                    if has_lbl {
+                        let val_s = format_chart_number(st.value, val_fmt, sys);
+                        let pct_s = st
+                            .step_conv
+                            .map(|cv| format!("转化 {}", format_percent(cv)))
+                            .or_else(|| st.total_conv.map(format_percent));
+                        let txt = compose_data_label(
+                            chart,
+                            caps,
+                            Some(&ser_name),
+                            Some(&st.label),
+                            Some(&val_s),
+                            pct_s.as_deref(),
+                            " · ",
+                        );
+                        if !txt.is_empty() {
+                            if pos_code == "outEnd" {
+                                let _ = writeln!(
+                                    out,
+                                    "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"start\" font-size=\"10.5\" fill=\"{}\">{}</text>",
+                                    cx + w_top.max(w_bot) * 0.5 + 8.0,
+                                    (y1 + y2) * 0.5 + 3.5,
+                                    hex(th.text_fg),
+                                    esc(&txt)
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    out,
+                                    "<text x=\"{cx:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"600\" fill=\"{}\">{}</text>",
+                                    (y1 + y2) * 0.5 + 4.0,
+                                    contrast_hex(col_rgb),
+                                    esc(&txt)
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
         ChartKind::Radar => {
-            render_radar_svg(&mut out, chart, &vis_series, px0, py0, pw, ph);
+            render_radar_svg(&mut out, chart, &vis_series, px0, py0, pw, ph, sys);
         }
         ChartKind::Waterfall => {
             if let Some((_, s)) = vis_series.first() {
@@ -265,6 +488,11 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
                 let n = bars.len().max(1);
                 let slot = pw / n as f32;
                 let bw = (slot * 0.62).max(6.0);
+                let caps = chart_label_capabilities(chart);
+                let has_lbl = chart_has_visible_data_labels(chart);
+                let pos_code = effective_label_position(chart.kind, &chart.label_opts.position);
+                let val_fmt = svg_val_fmt(chart, s, &y_ax.num_fmt);
+                let ser_name = svg_ser_name(s, 0);
                 for (i, b) in bars.iter().enumerate() {
                     let bx = px0 + i as f32 * slot + (slot - bw) * 0.5;
                     let ya = py0 + ph * (1.0 - sc.norm(b.y_start));
@@ -299,16 +527,42 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
                         hex(th.text_fg),
                         esc(&b.label)
                     );
-                    if chart.show_labels {
-                        let lbl = format_chart_number(b.delta, &y_ax.num_fmt, sys);
-                        let _ = writeln!(
-                            out,
-                            "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"10\" font-weight=\"600\" fill=\"{}\">{}</text>",
-                            bx + bw * 0.5,
-                            top_y - 4.0,
-                            hex(th.title_fg),
-                            esc(&lbl)
+                    if has_lbl {
+                        let prefix = match b.kind {
+                            WaterfallBarKind::Increase if b.delta > 0.0 => "+",
+                            _ => "",
+                        };
+                        let val_s = format!("{prefix}{}", format_chart_number(b.delta, val_fmt, sys));
+                        let lbl = compose_data_label(
+                            chart,
+                            caps,
+                            Some(&ser_name),
+                            Some(&b.label),
+                            Some(&val_s),
+                            None,
+                            " · ",
                         );
+                        if !lbl.is_empty() {
+                            let (ly, fill) = match pos_code {
+                                "ctr" => (top_y + bh * 0.5 + 3.5, contrast_hex(col).to_string()),
+                                "inEnd" => (top_y + 12.0, contrast_hex(col).to_string()),
+                                "inBase" => (top_y + bh - 4.0, contrast_hex(col).to_string()),
+                                _ => (
+                                    if b.kind == WaterfallBarKind::Decrease {
+                                        top_y + bh + 11.0
+                                    } else {
+                                        top_y - 4.0
+                                    },
+                                    hex(col),
+                                ),
+                            };
+                            let _ = writeln!(
+                                out,
+                                "<text x=\"{:.1}\" y=\"{ly:.1}\" text-anchor=\"middle\" font-size=\"10\" font-weight=\"600\" fill=\"{fill}\">{}</text>",
+                                bx + bw * 0.5,
+                                esc(&lbl)
+                            );
+                        }
                     }
                 }
             }
@@ -317,23 +571,55 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
             if let Some((_, s)) = vis_series.first() {
                 let bins = compute_histogram(s, chart.analytics.hist_bins, chart.analytics.show_pareto_line);
                 let max_c = bins.iter().map(|b| b.count).max().unwrap_or(1) as f64;
+                let total_c = bins.iter().map(|b| b.count).sum::<usize>().max(1) as f64;
                 let y_ax = chart.effective_y_axis();
                 let sc = compute_axis_scale(0.0, max_c, &y_ax, true, 6);
                 draw_cartesian_grid_svg(&mut out, chart, &sc, px0, py0, pw, ph, sys);
                 let n = bins.len().max(1);
                 let slot = pw / n as f32;
-                let col = hex(series_rgb(chart, 0));
+                let col_rgb = series_rgb(chart, 0);
+                let col = hex(col_rgb);
+                let caps = chart_label_capabilities(chart);
+                let has_lbl = chart_has_visible_data_labels(chart);
+                let pos_code = effective_label_position(chart.kind, &chart.label_opts.position);
+                let ser_name = if s.name.is_empty() { "频数".to_string() } else { s.name.clone() };
                 let mut pareto_pts = String::new();
                 for (i, b) in bins.iter().enumerate() {
                     let bx = px0 + i as f32 * slot + 1.5;
                     let bw = (slot - 3.0).max(2.0);
                     let vy = py0 + ph * (1.0 - sc.norm(b.count as f64));
+                    let bh = (py0 + ph - vy).max(1.0);
                     let _ = writeln!(
                         out,
-                        "<rect x=\"{bx:.1}\" y=\"{vy:.1}\" width=\"{bw:.1}\" height=\"{:.1}\" rx=\"2\" fill=\"{col}\"/>",
-                        (py0 + ph - vy).max(1.0)
+                        "<rect x=\"{bx:.1}\" y=\"{vy:.1}\" width=\"{bw:.1}\" height=\"{bh:.1}\" rx=\"2\" fill=\"{col}\"/>"
                     );
                     let cx = bx + bw * 0.5;
+                    if has_lbl {
+                        let cnt_s = b.count.to_string();
+                        let pct_s = format_percent(b.count as f64 / total_c);
+                        let lbl = compose_data_label(
+                            chart,
+                            caps,
+                            Some(&ser_name),
+                            Some(&b.label),
+                            Some(&cnt_s),
+                            Some(&pct_s),
+                            " · ",
+                        );
+                        if !lbl.is_empty() {
+                            let (ly, fill) = match pos_code {
+                                "ctr" => (vy + bh * 0.5 + 3.5, contrast_hex(col_rgb).to_string()),
+                                "inEnd" => (vy + 12.0, contrast_hex(col_rgb).to_string()),
+                                "inBase" => (vy + bh - 4.0, contrast_hex(col_rgb).to_string()),
+                                _ => (vy - 4.0, hex(th.text_fg)),
+                            };
+                            let _ = writeln!(
+                                out,
+                                "<text x=\"{cx:.1}\" y=\"{ly:.1}\" text-anchor=\"middle\" font-size=\"10\" fill=\"{fill}\">{}</text>",
+                                esc(&lbl)
+                            );
+                        }
+                    }
                     if chart.analytics.show_pareto_line {
                         let py = py0 + ph * (1.0 - b.cum_pct as f32);
                         let _ = write!(pareto_pts, "{cx:.1},{py:.1} ");
@@ -375,6 +661,19 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
             let n = boxes.len().max(1);
             let slot = pw / n as f32;
             let bw = (slot * 0.44).clamp(12.0, 56.0);
+            let caps = chart_label_capabilities(chart);
+            let has_lbl = chart_has_visible_data_labels(chart);
+            let pos_code = effective_label_position(chart.kind, &chart.label_opts.position);
+            let grouped = box_whisker_is_category_grouped(chart);
+            let single_ser = vis_series
+                .first()
+                .map(|&(si, s)| svg_ser_name(s, si))
+                .unwrap_or_default();
+            let val_fmt = if !chart.label_opts.num_fmt.is_empty() {
+                chart.label_opts.num_fmt.as_str()
+            } else {
+                y_ax.num_fmt.as_str()
+            };
             for (i, b) in boxes.iter().enumerate() {
                 let cx = px0 + (i as f32 + 0.5) * slot;
                 let y_of = |v: f64| py0 + ph * (1.0 - sc.norm(v));
@@ -424,6 +723,27 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
                         out,
                         "<circle cx=\"{cx:.1}\" cy=\"{yo:.1}\" r=\"3\" fill=\"{col}\"/>"
                     );
+                }
+                if has_lbl {
+                    let val_s = format_chart_number(b.median, val_fmt, sys);
+                    let ser_s = if grouped { single_ser.as_str() } else { b.label.as_str() };
+                    let cat_opt = grouped.then_some(b.label.as_str());
+                    let lbl = compose_data_label(chart, caps, Some(ser_s), cat_opt, Some(&val_s), None, " · ");
+                    if !lbl.is_empty() {
+                        let (lx, ly, anchor) = match pos_code {
+                            "b" => (cx, y_lo + 12.0, "middle"),
+                            "l" => (cx - bw * 0.5 - 4.0, y_med + 3.5, "end"),
+                            "r" => (cx + bw * 0.5 + 4.0, y_med + 3.5, "start"),
+                            "ctr" => (cx, y_med + 3.5, "middle"),
+                            _ => (cx, y_hi - 5.0, "middle"),
+                        };
+                        let _ = writeln!(
+                            out,
+                            "<text x=\"{lx:.1}\" y=\"{ly:.1}\" text-anchor=\"{anchor}\" font-size=\"10\" fill=\"{}\">{}</text>",
+                            hex(th.text_fg),
+                            esc(&lbl)
+                        );
+                    }
                 }
                 let _ = writeln!(
                     out,
@@ -625,8 +945,15 @@ fn render_cartesian_svg(
                     .max(1e-12)
             })
             .collect();
+        let caps = chart_label_capabilities(chart);
+        let has_lbl = chart_has_visible_data_labels(chart);
+        let pos_code = effective_label_position(chart.kind, &chart.label_opts.position);
+        let lbl_stride = (n / 32).max(1);
         for (pos_i, &(si, s)) in vis.iter().enumerate() {
-            let col = hex(series_rgb(chart, si));
+            let col_rgb = series_rgb(chart, si);
+            let col = hex(col_rgb);
+            let ser_name = svg_ser_name(s, si);
+            let val_fmt = svg_val_fmt(chart, s, &y_ax.num_fmt);
             for (i, &raw) in s.vals.iter().enumerate().take(n) {
                 if !raw.is_finite() {
                     continue;
@@ -636,7 +963,7 @@ fn render_cartesian_svg(
                 } else {
                     raw
                 };
-                if chart.kind.is_stacked() {
+                let (bx, by, bw, bh) = if chart.kind.is_stacked() {
                     let (v0, v1) = if v >= 0.0 {
                         let a = pos_acc[i];
                         pos_acc[i] += v;
@@ -650,22 +977,69 @@ fn render_cartesian_svg(
                     let x1 = px0 + pw * sc1.norm(v1);
                     let bh = (row_slot * 0.68).max(2.0);
                     let y = py0 + i as f32 * row_slot + (row_slot - bh) * 0.5;
+                    let x = x0.min(x1);
+                    let bw = (x1 - x0).abs().max(1.0);
                     let _ = writeln!(
                         out,
-                        "<rect x=\"{:.1}\" y=\"{y:.1}\" width=\"{:.1}\" height=\"{bh:.1}\" fill=\"{col}\"/>",
-                        x0.min(x1),
-                        (x1 - x0).abs().max(1.0)
+                        "<rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{bw:.1}\" height=\"{bh:.1}\" fill=\"{col}\"/>"
                     );
+                    (x, y, bw, bh)
                 } else {
                     let bh = (row_slot * 0.76 / vis.len().max(1) as f32).max(2.0);
                     let y = py0 + i as f32 * row_slot + row_slot * 0.12 + bh * pos_i as f32;
                     let vx = px0 + pw * sc1.norm(v);
+                    let x = zero_x.min(vx);
+                    let bw = (vx - zero_x).abs().max(1.0);
                     let _ = writeln!(
                         out,
-                        "<rect x=\"{:.1}\" y=\"{y:.1}\" width=\"{:.1}\" height=\"{bh:.1}\" rx=\"2\" fill=\"{col}\"/>",
-                        zero_x.min(vx),
-                        (vx - zero_x).abs().max(1.0)
+                        "<rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{bw:.1}\" height=\"{bh:.1}\" rx=\"2\" fill=\"{col}\"/>"
                     );
+                    (x, y, bw, bh)
+                };
+                if has_lbl && i % lbl_stride == 0 {
+                    let cat_s = svg_cat_name(s, i);
+                    let val_s = format_chart_number(raw, val_fmt, sys);
+                    let pct_s = chart.kind.is_stacked().then(|| format_percent(raw.abs() / totals[i]));
+                    let lbl = compose_data_label(
+                        chart,
+                        caps,
+                        Some(&ser_name),
+                        Some(&cat_s),
+                        Some(&val_s),
+                        pct_s.as_deref(),
+                        " · ",
+                    );
+                    if !lbl.is_empty() {
+                        let eff = if pos_code.is_empty() {
+                            if chart.kind.is_stacked() { "ctr" } else { "outEnd" }
+                        } else {
+                            pos_code
+                        };
+                        let (lx, anchor, fill) = match eff {
+                            "ctr" => (bx + bw * 0.5, "middle", contrast_hex(col_rgb).to_string()),
+                            "inEnd" => (
+                                if raw >= 0.0 { bx + bw - 4.0 } else { bx + 4.0 },
+                                if raw >= 0.0 { "end" } else { "start" },
+                                contrast_hex(col_rgb).to_string(),
+                            ),
+                            "inBase" => (
+                                if raw >= 0.0 { bx + 4.0 } else { bx + bw - 4.0 },
+                                if raw >= 0.0 { "start" } else { "end" },
+                                contrast_hex(col_rgb).to_string(),
+                            ),
+                            _ => (
+                                if raw >= 0.0 { bx + bw + 4.0 } else { bx - 4.0 },
+                                if raw >= 0.0 { "start" } else { "end" },
+                                hex(th.text_fg),
+                            ),
+                        };
+                        let _ = writeln!(
+                            out,
+                            "<text x=\"{lx:.1}\" y=\"{:.1}\" text-anchor=\"{anchor}\" font-size=\"10\" fill=\"{fill}\">{}</text>",
+                            by + bh * 0.5 + 3.5,
+                            esc(&lbl)
+                        );
+                    }
                 }
             }
         }
@@ -776,10 +1150,18 @@ fn render_cartesian_svg(
     let mut neg_acc = vec![0.0f64; n];
     let zero_y = py0 + ph * (1.0 - sc1.zero_norm());
 
+    let caps = chart_label_capabilities(chart);
+    let has_lbl = chart_has_visible_data_labels(chart);
+    let pos_code = effective_label_position(chart.kind, &chart.label_opts.position);
+    let lbl_stride = (n / 32).max(1);
+
     for (vis_idx, &(si, s)) in vis.iter().enumerate() {
-        let skind = s.kind.unwrap_or(chart.kind);
+        let skind = s.effective_kind(chart.kind);
         let sc = if s.secondary { &sc2 } else { &sc1 };
-        let col = hex(series_rgb(chart, si));
+        let col_rgb = series_rgb(chart, si);
+        let col = hex(col_rgb);
+        let ser_name = svg_ser_name(s, si);
+        let val_fmt = svg_val_fmt(chart, s, &y_ax.num_fmt);
         let y_of = |v: f64| py0 + ph * (1.0 - sc.norm(v));
         if matches!(skind, ChartKind::Line | ChartKind::LineStacked | ChartKind::Area | ChartKind::AreaStacked | ChartKind::AreaStacked100) {
             let mut poly = String::new();
@@ -789,7 +1171,8 @@ fn render_cartesian_svg(
                     continue;
                 }
                 let v = if skind.is_percent_stacked() {
-                    raw / totals[i]
+                    pos_acc[i] += raw / totals[i];
+                    pos_acc[i]
                 } else if skind.is_stacked() {
                     pos_acc[i] += raw;
                     pos_acc[i]
@@ -798,14 +1181,14 @@ fn render_cartesian_svg(
                 };
                 let x = px0 + (i as f32 + 0.5) * slot;
                 let y = y_of(v);
-                pts.push((x, y, raw));
+                pts.push((i, x, y, raw));
                 let _ = write!(poly, "{x:.1},{y:.1} ");
             }
             if matches!(skind, ChartKind::Area | ChartKind::AreaStacked | ChartKind::AreaStacked100)
                 && pts.len() >= 2
             {
-                let first_x = pts[0].0;
-                let last_x = pts[pts.len() - 1].0;
+                let first_x = pts[0].1;
+                let last_x = pts[pts.len() - 1].1;
                 let _ = writeln!(
                     out,
                     "<polygon points=\"{first_x:.1},{zero_y:.1} {poly}{last_x:.1},{zero_y:.1}\" fill=\"{col}\" fill-opacity=\"0.22\"/>"
@@ -820,11 +1203,36 @@ fn render_cartesian_svg(
                 );
             }
             if pts.len() <= 40 {
-                for &(x, y, _) in &pts {
+                for &(_, x, y, _) in &pts {
                     let _ = writeln!(
                         out,
                         "<circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"3\" fill=\"#FFFFFF\" stroke=\"{col}\" stroke-width=\"1.8\"/>"
                     );
+                }
+            }
+            if has_lbl {
+                for &(idx, x, y, raw) in pts.iter().step_by(lbl_stride) {
+                    let cat_s = svg_cat_name(s, idx);
+                    let val_s = format_chart_number(raw, val_fmt, sys);
+                    let pct_s = skind.is_stacked().then(|| format_percent(raw.abs() / totals[idx]));
+                    let lbl = compose_data_label(
+                        chart,
+                        caps,
+                        Some(&ser_name),
+                        Some(&cat_s),
+                        Some(&val_s),
+                        pct_s.as_deref(),
+                        " · ",
+                    );
+                    if !lbl.is_empty() {
+                        let (lx, ly, anchor) = svg_point_label_pos(x, y, pos_code, 7.0);
+                        let _ = writeln!(
+                            out,
+                            "<text x=\"{lx:.1}\" y=\"{ly:.1}\" text-anchor=\"{anchor}\" font-size=\"10\" fill=\"{}\">{}</text>",
+                            hex(th.text_fg),
+                            esc(&lbl)
+                        );
+                    }
                 }
             }
         } else {
@@ -840,7 +1248,7 @@ fn render_cartesian_svg(
                 } else {
                     raw
                 };
-                if skind.is_stacked() {
+                let (bx, by, bw, bh) = if skind.is_stacked() {
                     let (v0, v1) = if v >= 0.0 {
                         let a = pos_acc[i];
                         pos_acc[i] += v;
@@ -854,22 +1262,66 @@ fn render_cartesian_svg(
                     let bx = px0 + i as f32 * slot + (slot - bw) * 0.5;
                     let y0 = y_of(v0);
                     let y1 = y_of(v1);
+                    let by = y0.min(y1);
+                    let bh = (y1 - y0).abs().max(1.0);
                     let _ = writeln!(
                         out,
-                        "<rect x=\"{bx:.1}\" y=\"{:.1}\" width=\"{bw:.1}\" height=\"{:.1}\" fill=\"{col}\"/>",
-                        y0.min(y1),
-                        (y1 - y0).abs().max(1.0)
+                        "<rect x=\"{bx:.1}\" y=\"{by:.1}\" width=\"{bw:.1}\" height=\"{bh:.1}\" fill=\"{col}\"/>"
                     );
+                    (bx, by, bw, bh)
                 } else {
                     let bw = (slot * 0.72 / b_cnt as f32).max(2.0);
                     let bx = px0 + i as f32 * slot + slot * 0.14 + bw * b_pos as f32;
                     let vy = y_of(v);
+                    let by = zero_y.min(vy);
+                    let bh = (vy - zero_y).abs().max(1.0);
                     let _ = writeln!(
                         out,
-                        "<rect x=\"{bx:.1}\" y=\"{:.1}\" width=\"{bw:.1}\" height=\"{:.1}\" rx=\"{rx}\" fill=\"{col}\"/>",
-                        zero_y.min(vy),
-                        (vy - zero_y).abs().max(1.0)
+                        "<rect x=\"{bx:.1}\" y=\"{by:.1}\" width=\"{bw:.1}\" height=\"{bh:.1}\" rx=\"{rx}\" fill=\"{col}\"/>"
                     );
+                    (bx, by, bw, bh)
+                };
+                if has_lbl && i % lbl_stride == 0 {
+                    let cat_s = svg_cat_name(s, i);
+                    let val_s = format_chart_number(raw, val_fmt, sys);
+                    let pct_s = skind.is_stacked().then(|| format_percent(raw.abs() / totals[i]));
+                    let lbl = compose_data_label(
+                        chart,
+                        caps,
+                        Some(&ser_name),
+                        Some(&cat_s),
+                        Some(&val_s),
+                        pct_s.as_deref(),
+                        " · ",
+                    );
+                    if !lbl.is_empty() {
+                        let eff = if pos_code.is_empty() {
+                            if skind.is_stacked() { "ctr" } else { "outEnd" }
+                        } else {
+                            pos_code
+                        };
+                        let (ly, fill) = match eff {
+                            "ctr" => (by + bh * 0.5 + 3.5, contrast_hex(col_rgb).to_string()),
+                            "inEnd" => (
+                                if raw >= 0.0 { by + 11.5 } else { by + bh - 3.5 },
+                                contrast_hex(col_rgb).to_string(),
+                            ),
+                            "inBase" => (
+                                if raw >= 0.0 { by + bh - 3.5 } else { by + 11.5 },
+                                contrast_hex(col_rgb).to_string(),
+                            ),
+                            _ => (
+                                if raw >= 0.0 { by - 4.0 } else { by + bh + 11.0 },
+                                hex(th.text_fg),
+                            ),
+                        };
+                        let _ = writeln!(
+                            out,
+                            "<text x=\"{:.1}\" y=\"{ly:.1}\" text-anchor=\"middle\" font-size=\"10\" fill=\"{fill}\">{}</text>",
+                            bx + bw * 0.5,
+                            esc(&lbl)
+                        );
+                    }
                 }
             }
         }
@@ -1006,8 +1458,16 @@ fn render_scatter_bubble_svg(
         );
     }
     let is_bubble = chart.kind == ChartKind::Bubble;
+    let caps = chart_label_capabilities(chart);
+    let has_lbl = chart_has_visible_data_labels(chart);
+    let pos_code = effective_label_position(chart.kind, &chart.label_opts.position);
+    let raw_y_fmt = chart.effective_y_axis().num_fmt;
+    let x_fmt = chart.effective_x_axis().num_fmt;
     for &(si, s) in vis {
         let col = hex(series_rgb(chart, si));
+        let ser_name = svg_ser_name(s, si);
+        let val_fmt = svg_val_fmt(chart, s, &raw_y_fmt);
+        let lbl_stride = (s.vals.len() / 32).max(1);
         let has_x = s.xv.len() == s.vals.len() && !s.xv.is_empty();
         for (i, &y) in s.vals.iter().enumerate() {
             let x = if has_x { s.xv[i] } else { (i + 1) as f64 };
@@ -1027,6 +1487,33 @@ fn render_scatter_bubble_svg(
                 out,
                 "<circle cx=\"{cx:.1}\" cy=\"{cy:.1}\" r=\"{r:.1}\" fill=\"{col}\" fill-opacity=\"{op}\" stroke=\"{col}\" stroke-width=\"1.2\"/>"
             );
+            if has_lbl && i % lbl_stride == 0 {
+                let cat_s = s
+                    .cats
+                    .get(i)
+                    .filter(|c| !c.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| format_chart_number(x, &x_fmt, sys));
+                let val_s = format_chart_number(y, val_fmt, sys);
+                let lbl = compose_data_label(
+                    chart,
+                    caps,
+                    Some(&ser_name),
+                    Some(&cat_s),
+                    Some(&val_s),
+                    None,
+                    " · ",
+                );
+                if !lbl.is_empty() {
+                    let (lx, ly, anchor) = svg_point_label_pos(cx, cy, pos_code, r + 4.0);
+                    let _ = writeln!(
+                        out,
+                        "<text x=\"{lx:.1}\" y=\"{ly:.1}\" text-anchor=\"{anchor}\" font-size=\"10\" fill=\"{}\">{}</text>",
+                        hex(th.text_fg),
+                        esc(&lbl)
+                    );
+                }
+            }
         }
     }
 }
@@ -1055,15 +1542,24 @@ fn render_pie_svg(
     }
     let cx = px0 + pw * 0.5;
     let cy = py0 + ph * 0.5;
-    let radius = pw.min(ph) * 0.36;
+    let caps = chart_label_capabilities(chart);
+    let any_label = chart_has_visible_data_labels(chart);
+    let pos_code = effective_label_position(chart.kind, &chart.label_opts.position);
+    let show_callout = pie_labels_use_callout(chart);
+    let inside_slice = any_label && !show_callout;
+    let radius = pw.min(ph) * if show_callout { 0.34 } else { 0.40 };
     let inner = if chart.kind == ChartKind::Doughnut {
         radius * (chart.style.hole_size.clamp(10, 88) as f32 / 100.0)
     } else {
         0.0
     };
+    let raw_y_fmt = chart.effective_y_axis().num_fmt;
+    let val_fmt = svg_val_fmt(chart, s, &raw_y_fmt);
+    let ser_name = svg_ser_name(s, 0);
     let mut start = -std::f32::consts::FRAC_PI_2
         + (chart.style.first_slice_ang as f32).to_radians();
     let mut callout_inputs = Vec::new();
+    let mut inside_labels: Vec<(f32, f32, String, &'static str)> = Vec::new();
     for (i, &v) in s.vals.iter().enumerate() {
         if !v.is_finite() || v <= 0.0 {
             continue;
@@ -1075,7 +1571,8 @@ fn render_pie_svg(
         let ox = cx + exp_off * mid.cos();
         let oy = cy + exp_off * mid.sin();
         let large = if sweep > std::f32::consts::PI { 1 } else { 0 };
-        let col = hex(th.palette[i % th.palette.len()]);
+        let col_rgb = th.palette[i % th.palette.len()];
+        let col = hex(col_rgb);
         if inner <= 0.5 {
             let x1 = ox + radius * start.cos();
             let y1 = oy + radius * start.sin();
@@ -1101,17 +1598,53 @@ fn render_pie_svg(
                 hex(th.bg)
             );
         }
-        if chart.show_labels || chart.label_opts.show_pct || chart.label_opts.show_cat {
-            let cat = s.cats.get(i).map(String::as_str).unwrap_or("");
-            let pct = format_percent(v / total);
-            let lbl = if !cat.is_empty() {
-                format!("{cat} {pct}")
-            } else {
-                pct
-            };
-            callout_inputs.push((i, mid, lbl));
+        if any_label {
+            let cat_s = s
+                .cats
+                .get(i)
+                .filter(|c| !c.is_empty())
+                .cloned()
+                .unwrap_or_else(|| format!("项 {}", i + 1));
+            let val_s = format_chart_number(v, val_fmt, sys);
+            let pct_s = format_percent(v / total);
+            let lbl = compose_data_label(
+                chart,
+                caps,
+                Some(&ser_name),
+                Some(&cat_s),
+                Some(&val_s),
+                Some(&pct_s),
+                " ",
+            );
+            if !lbl.is_empty() {
+                if show_callout {
+                    callout_inputs.push((i, mid, lbl));
+                } else if inside_slice {
+                    let r_lbl = if pos_code == "inEnd" {
+                        inner + (radius - inner) * 0.76
+                    } else if inner <= 0.5 {
+                        radius * 0.58
+                    } else {
+                        (inner + radius) * 0.5
+                    };
+                    inside_labels.push((
+                        ox + r_lbl * mid.cos(),
+                        oy + r_lbl * mid.sin(),
+                        lbl,
+                        contrast_hex(col_rgb),
+                    ));
+                }
+            }
         }
         start += sweep;
+    }
+    for (lx, ly, txt, fg) in inside_labels {
+        let _ = writeln!(
+            out,
+            "<text x=\"{lx:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"10\" fill=\"{fg}\">{}</text>",
+            ly + 3.5,
+            esc(&txt)
+        );
     }
     if !callout_inputs.is_empty() {
         let callouts = layout_pie_callouts(
@@ -1124,19 +1657,26 @@ fn render_pie_svg(
             14.0,
         );
         for c in callouts {
-            let _ = writeln!(
-                out,
-                "<polyline fill=\"none\" stroke=\"{}\" stroke-width=\"0.9\" points=\"{:.1},{:.1} {:.1},{:.1} {:.1},{:.1}\"/>",
-                hex(th.axis_line),
-                c.anchor_x,
-                c.anchor_y,
-                c.elbow_x,
-                c.elbow_y,
-                c.label_x,
-                c.label_y
-            );
+            let lx = if chart.label_opts.leader_lines {
+                let _ = writeln!(
+                    out,
+                    "<polyline fill=\"none\" stroke=\"{}\" stroke-width=\"0.9\" points=\"{:.1},{:.1} {:.1},{:.1} {:.1},{:.1}\"/>",
+                    hex(th.axis_line),
+                    c.anchor_x,
+                    c.anchor_y,
+                    c.elbow_x,
+                    c.elbow_y,
+                    c.label_x,
+                    c.label_y
+                );
+                c.label_x
+            } else if c.on_right {
+                cx + radius + 6.0
+            } else {
+                cx - radius - 6.0
+            };
             let align = if c.on_right { "start" } else { "end" };
-            let tx = if c.on_right { c.label_x + 3.0 } else { c.label_x - 3.0 };
+            let tx = if c.on_right { lx + 3.0 } else { lx - 3.0 };
             let _ = writeln!(
                 out,
                 "<text x=\"{tx:.1}\" y=\"{:.1}\" text-anchor=\"{align}\" font-size=\"10\" fill=\"{}\">{}</text>",
@@ -1147,7 +1687,7 @@ fn render_pie_svg(
         }
     }
     if chart.kind == ChartKind::Doughnut && chart.analytics.show_center_kpi {
-        let kpi_val = format_chart_number(total, &chart.effective_y_axis().num_fmt, sys);
+        let kpi_val = format_chart_number(total, &raw_y_fmt, sys);
         let kpi_lbl = if chart.analytics.center_kpi_title.is_empty() {
             "总计"
         } else {
@@ -1178,6 +1718,7 @@ fn render_radar_svg(
     py0: f32,
     pw: f32,
     ph: f32,
+    sys: DateSystem,
 ) {
     let n = vis
         .iter()
@@ -1231,9 +1772,16 @@ fn render_radar_svg(
             );
         }
     }
+    let caps = chart_label_capabilities(chart);
+    let has_lbl = chart_has_visible_data_labels(chart);
+    let pos_code = effective_label_position(chart.kind, &chart.label_opts.position);
+    let raw_y_fmt = chart.effective_y_axis().num_fmt;
     for &(si, s) in vis {
         let col = hex(series_rgb(chart, si));
+        let ser_name = svg_ser_name(s, si);
+        let val_fmt = svg_val_fmt(chart, s, &raw_y_fmt);
         let mut pts = String::new();
+        let mut lbl_pts: Vec<(f32, f32, f32, usize, f64)> = Vec::new();
         for k in 0..n {
             let v = s.vals.get(k).copied().unwrap_or(0.0);
             let frac = if v.is_finite() {
@@ -1242,17 +1790,39 @@ fn render_radar_svg(
                 0.0
             };
             let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * k as f32 / n as f32;
-            let _ = write!(
-                pts,
-                "{:.1},{:.1} ",
-                cx + rad * frac * a.cos(),
-                cy + rad * frac * a.sin()
-            );
+            let px = cx + rad * frac * a.cos();
+            let py = cy + rad * frac * a.sin();
+            let _ = write!(pts, "{px:.1},{py:.1} ");
+            if has_lbl && v.is_finite() {
+                lbl_pts.push((px, py, a, k, v));
+            }
         }
         let fill_op = if chart.radar_style == "filled" { "0.35" } else { "0.10" };
         let _ = writeln!(
             out,
             "<polygon points=\"{pts}\" fill=\"{col}\" fill-opacity=\"{fill_op}\" stroke=\"{col}\" stroke-width=\"2\"/>"
         );
+        for (px, py, a, k, v) in lbl_pts {
+            let cat_s = cats
+                .get(k)
+                .filter(|c| !c.is_empty())
+                .cloned()
+                .unwrap_or_else(|| format!("维度 {}", k + 1));
+            let val_s = format_chart_number(v, val_fmt, sys);
+            let lbl = compose_data_label(chart, caps, Some(&ser_name), Some(&cat_s), Some(&val_s), None, " · ");
+            if !lbl.is_empty() {
+                let (lx, ly, anchor) = if pos_code.is_empty() {
+                    (px + 10.0 * a.cos(), py + 10.0 * a.sin() + 3.5, "middle")
+                } else {
+                    svg_point_label_pos(px, py, pos_code, 7.0)
+                };
+                let _ = writeln!(
+                    out,
+                    "<text x=\"{lx:.1}\" y=\"{ly:.1}\" text-anchor=\"{anchor}\" font-size=\"9.5\" fill=\"{}\">{}</text>",
+                    hex(th.text_fg),
+                    esc(&lbl)
+                );
+            }
+        }
     }
 }

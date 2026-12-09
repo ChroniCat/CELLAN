@@ -67,6 +67,42 @@ mod tests {
     }
 
     #[test]
+    fn textbox_screen_rect_roundtrips_at_zoom_and_frozen_panes() {
+        let cols = Axis::new(72.);
+        let rows = Axis::new(22.);
+        let zoom = 1.5_f32;
+        let rect = Rect::from_min_size(pos2(0., 120.), vec2(1200., 620.));
+        let header = vec2(46., 22.);
+        let body = pos2(
+            rect.left() + header.x + cols.pos(2) * zoom,
+            rect.top() + header.y + rows.pos(2) * zoom,
+        );
+        let view = GridViewport::new(
+            rect,
+            header,
+            body,
+            (&cols, &rows),
+            (2, 2),
+            vec2(120., 60.),
+            vec2(0., 0.),
+            false,
+            None,
+            zoom,
+        );
+        let target = Rect::from_min_size(pos2(360., 300.), vec2(180., 96.));
+        let mut tb = sheetcore::textbox::TextBox::default();
+        view.set_textbox_screen_rect(&mut tb, target);
+        let roundtrip = view.textbox_rect(&tb);
+        assert!(
+            (roundtrip.left() - target.left()).abs() < 1.5
+                && (roundtrip.top() - target.top()).abs() < 1.5
+                && (roundtrip.width() - target.width()).abs() < 1.5
+                && (roundtrip.height() - target.height()).abs() < 1.5,
+            "zoom/frozen screen rect mismatch: expected={target:?} actual={roundtrip:?}"
+        );
+    }
+
+    #[test]
     fn selection_hit_zones_prevent_blind_spots_and_keep_cell_center_safe() {
         let clip = Rect::from_min_max(pos2(35., 20.), pos2(800., 600.));
         // Standard 72x18 cell at A1
@@ -512,6 +548,114 @@ impl<'a> GridViewport<'a> {
             egui::pos2(self.x.position(c1), self.y.position(r1)),
             egui::pos2(self.x.position(c2), self.y.position(r2)),
         )
+    }
+
+    /// 可编辑形状/文本框的精确屏幕矩形（完整适配缩放比例、滚动与冻结窗格）。
+    pub(super) fn textbox_rect(&self, tb: &sheetcore::textbox::TextBox) -> Rect {
+        let offset = |emu: i64| emu as f32 / 9525.0 * self.zoom;
+        let x1 = self.x.position(tb.from.0) + offset(tb.from.1);
+        let y1 = self.y.position(tb.from.2) + offset(tb.from.3);
+        let x2 = self.x.position(tb.to.0) + offset(tb.to.1);
+        let y2 = self.y.position(tb.to.2) + offset(tb.to.3);
+        if tb.kind.is_line_like() {
+            Rect::from_min_max(
+                egui::pos2(x1.min(x2), y1.min(y2)),
+                egui::pos2(x1.max(x2), y1.max(y2)),
+            )
+        } else {
+            let min_w = 8.0 * self.zoom;
+            let min_h = 8.0 * self.zoom;
+            Rect::from_min_size(
+                egui::pos2(x1, y1),
+                egui::Vec2::new((x2 - x1).max(min_w), (y2 - y1).max(min_h)),
+            )
+        }
+    }
+
+    /// 只读连接线/组合子形状的精确屏幕矩形。
+    pub(super) fn display_shape_rect(&self, ds: &sheetcore::textbox::DisplayShape) -> Rect {
+        let offset = |emu: i64| emu as f32 / 9525.0 * self.zoom;
+        let x1 = self.x.position(ds.from.0) + offset(ds.from.1);
+        let y1 = self.y.position(ds.from.2) + offset(ds.from.3);
+        let x2 = self.x.position(ds.to.0) + offset(ds.to.1);
+        let y2 = self.y.position(ds.to.2) + offset(ds.to.3);
+        let gx = x1.min(x2);
+        let gy = y1.min(y2);
+        let gw = (x2 - x1).abs();
+        let gh = (y2 - y1).abs();
+        if let Some([fx0, fy0, fx1, fy1]) = ds.sub_rect {
+            let sx = gx + gw * fx0;
+            let sy = gy + gh * fy0;
+            let sw = (gw * (fx1 - fx0)).abs();
+            let sh = (gh * (fy1 - fy0)).abs();
+            if ds.is_connector {
+                Rect::from_min_size(egui::pos2(sx, sy), egui::Vec2::new(sw, sh))
+            } else {
+                Rect::from_min_size(egui::pos2(sx, sy), egui::Vec2::new(sw.max(4.0), sh.max(4.0)))
+            }
+        } else if ds.is_connector {
+            Rect::from_min_size(egui::pos2(gx, gy), egui::Vec2::new(gw, gh))
+        } else {
+            Rect::from_min_size(egui::pos2(gx, gy), egui::Vec2::new(gw.max(8.0), gh.max(8.0)))
+        }
+    }
+
+    /// 屏幕像素坐标 → OOXML 锚点 `(col, colOff_emu, row, rowOff_emu)`。
+    pub(super) fn anchor_of_screen_pos(&self, p: Pos2) -> (u32, i64, u32, i64) {
+        let z = self.zoom.max(0.05);
+        let c = self.x.index_at(p.x).min(16_383);
+        let r = self.y.index_at(p.y).min(1_048_575);
+        let dx = ((p.x - self.x.position(c)).max(0.0) * 9525.0 / z).round() as i64;
+        let dy = ((p.y - self.y.position(r)).max(0.0) * 9525.0 / z).round() as i64;
+        (c, dx, r, dy)
+    }
+
+    /// 吸附屏幕坐标到最近的单元格网格线交点（按住 Alt 时生效）。
+    pub(super) fn snap_screen_pos_to_grid(&self, p: Pos2) -> Pos2 {
+        let c = self.x.index_at(p.x).min(16_383);
+        let cx0 = self.x.position(c);
+        let cx1 = self.x.end_position(c);
+        let sx = if (p.x - cx0).abs() <= (cx1 - p.x).abs() { cx0 } else { cx1 };
+
+        let r = self.y.index_at(p.y).min(1_048_575);
+        let ry0 = self.y.position(r);
+        let ry1 = self.y.end_position(r);
+        let sy = if (p.y - ry0).abs() <= (ry1 - p.y).abs() { ry0 } else { ry1 };
+        egui::pos2(sx, sy)
+    }
+
+    /// 将屏幕矩形写回 `TextBox` 的 `from`/`to` 锚点。
+    pub(super) fn set_textbox_screen_rect(&self, tb: &mut sheetcore::textbox::TextBox, rect: Rect) {
+        let z = self.zoom.max(0.05);
+        let (x0, y0, x1, y1) = if tb.kind.is_line_like() {
+            (
+                rect.left(),
+                rect.top(),
+                rect.right().max(rect.left()),
+                rect.bottom().max(rect.top()),
+            )
+        } else {
+            let min_w = 16.0 * z;
+            let min_h = 12.0 * z;
+            (
+                rect.left(),
+                rect.top(),
+                rect.right().max(rect.left() + min_w),
+                rect.bottom().max(rect.top() + min_h),
+            )
+        };
+        let from = self.anchor_of_screen_pos(egui::pos2(x0, y0));
+        let mut to = self.anchor_of_screen_pos(egui::pos2(x1, y1));
+        if to.0 < from.0 || (to.0 == from.0 && to.1 < from.1) {
+            to.0 = from.0;
+            to.1 = from.1;
+        }
+        if to.2 < from.2 || (to.2 == from.2 && to.3 < from.3) {
+            to.2 = from.2;
+            to.3 = from.3;
+        }
+        tb.from = from;
+        tb.to = to;
     }
 
     /// A chart is behind the picture at its stored depth.

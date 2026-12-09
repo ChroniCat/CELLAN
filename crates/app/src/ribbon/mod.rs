@@ -952,7 +952,11 @@ pub(crate) mod tests {
     fn parses_and_ids_are_unique() {
         let r = load();
         assert_eq!(r.tabs.len(), 9, "页签数");
-        assert_eq!(r.context.len(), 5, "上下文页签数（表设计 / 迷你图 / 图表工具 / 透视表分析 / 透视表设计）");
+        assert_eq!(
+            r.context.len(),
+            6,
+            "上下文页签数（表设计 / 迷你图 / 图表工具 / 透视表分析 / 透视表设计 / 绘图工具）"
+        );
         let ids = all_ids(&r);
         let mut seen = BTreeSet::new();
         for id in &ids {
@@ -975,6 +979,7 @@ pub(crate) mod tests {
         assert_eq!(r.context[2].tab.label, "图表工具");
         assert_eq!(r.context[3].tab.label, "透视表分析");
         assert_eq!(r.context[4].tab.label, "透视表设计");
+        assert_eq!(r.context[5].tab.label, "绘图工具");
     }
 
     /// 从 ribbon_action 的 match 臂里抽出「精确命令名」集合。
@@ -1106,6 +1111,18 @@ pub(crate) mod tests {
                 || a.starts_with("scale:")
                 || a.starts_with("TableTotalsFn:")
                 || a.starts_with("InsertShape:")
+                || a.starts_with("DrawShape:")
+                || a.starts_with("ChangeShape:")
+                || a.starts_with("ShapePreset:")
+                || a.starts_with("ShapeFill:")
+                || a.starts_with("ShapeOutline:")
+                || a.starts_with("ShapeLineWidth:")
+                || a.starts_with("ShapeLineDash:")
+                || a.starts_with("ShapeArrows:")
+                || a.starts_with("ShapeTextColor:")
+                || a.starts_with("DrawTextAlign:")
+                || a.starts_with("DrawTextVAlign:")
+                || a.starts_with("DrawAlign:")
                 || a.strip_prefix("AccountingCur:")
                     .is_some_and(|code| sheetcore::currency::find_by_code(code).is_some())
                 || a.strip_prefix("CurrencyCur:")
