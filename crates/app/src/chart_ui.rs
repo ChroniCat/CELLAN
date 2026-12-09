@@ -178,6 +178,18 @@ const AXIS_NUM_FMT_PRESETS: &[(&str, &str)] = &[
     ("科学计数", "0.00E+00"),
 ];
 
+const CHART_SOURCE_CAT_COLOR: Color32 = Color32::from_rgb(139, 92, 246);
+const CHART_SOURCE_NAME_COLOR: Color32 = Color32::from_rgb(16, 185, 129);
+const CHART_SOURCE_VAL_COLOR: Color32 = Color32::from_rgb(37, 99, 235);
+const CHART_SOURCE_SIZE_COLOR: Color32 = Color32::from_rgb(245, 158, 11);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChartSourceHighlightBox {
+    pub(crate) rect: (u32, u32, u32, u32),
+    pub(crate) color: Color32,
+    pub(crate) fill_alpha: u8,
+}
+
 #[inline]
 fn rgb(c: [u8; 3]) -> Color32 {
     Color32::from_rgb(c[0], c[1], c[2])
@@ -1047,6 +1059,7 @@ impl SheetApp {
         self.pivot_ui.sidebar_open = false;
         self.chart_studio.sidebar_open = true;
         self.chart_studio.selected_series = 0;
+        self.chrome.ribbon_tab = 101;
         if self.net.is_some() {
             self.set_status_info(if is_en() {
                 format!(
@@ -1556,7 +1569,88 @@ impl SheetApp {
         }
     }
 
-    /// 选中图表时，在工作表网格上用彩色边框与轻透填充高亮其分类、系列名、数值与气泡源区域（对齐并超越 Excel）。
+    /// 计算当前选中图表在工作表网格上需要绘制的源区域高亮框。
+    ///
+    /// 设计约束：
+    /// - 源区域高亮严格使用固定语义色，**绝不读取图表的配色主题或系列颜色（`series_rgb`）**，
+    ///   因此切换图表套色/主题或修改系列颜色时，工作表上的原数据区与透视表绝不会跟着变色。
+    /// - 联动数据透视图（`!ch.pivot_source.is_empty()`）对齐 Excel：不在透视表单元格上叠加高亮框。
+    /// - 普通图表若引用了（原生或外部）透视表内的局部单元格，仅绘制固定语义色的细外框（`fill_alpha = 0`），
+    ///   不叠加半透明底色遮罩，避免染变原透视表配色。
+    pub(crate) fn collect_selected_chart_source_highlights(&self) -> Vec<ChartSourceHighlightBox> {
+        let Some(ch) = self.chart_at_sel() else {
+            return Vec::new();
+        };
+        if matches!(ch.kind, ChartKind::Unknown) || !ch.pivot_source.is_empty() {
+            return Vec::new();
+        }
+        let cur_sheet = &self.wb.sheet(self.sheet_idx).name;
+        let pivot_rects = self.excluded_pivot_rects_on_sheet(self.sheet_idx);
+        let fill_alpha_for = |rect: (u32, u32, u32, u32), base_alpha: u8| -> u8 {
+            if pivot_rects
+                .iter()
+                .any(|&pr| crate::pivot_ui::rect_overlaps(rect, pr))
+            {
+                0
+            } else {
+                base_alpha
+            }
+        };
+
+        let mut out = Vec::new();
+        let mut drawn_cats = std::collections::HashSet::new();
+        let mut drawn_names = std::collections::HashSet::new();
+        let mut drawn_vals = std::collections::HashSet::new();
+        let mut drawn_sizes = std::collections::HashSet::new();
+        for s in &ch.series {
+            if s.hidden {
+                continue;
+            }
+            if let Some((sh_opt, rect)) = sheetcore::charts::parse_ref_rect(&s.cat_ref)
+                && sh_opt.as_deref().is_none_or(|n| n.eq_ignore_ascii_case(cur_sheet))
+                && drawn_cats.insert(rect)
+            {
+                out.push(ChartSourceHighlightBox {
+                    rect,
+                    color: CHART_SOURCE_CAT_COLOR,
+                    fill_alpha: fill_alpha_for(rect, 18),
+                });
+            }
+            if let Some((sh_opt, rect)) = sheetcore::charts::parse_ref_rect(&s.name_ref)
+                && sh_opt.as_deref().is_none_or(|n| n.eq_ignore_ascii_case(cur_sheet))
+                && drawn_names.insert(rect)
+            {
+                out.push(ChartSourceHighlightBox {
+                    rect,
+                    color: CHART_SOURCE_NAME_COLOR,
+                    fill_alpha: fill_alpha_for(rect, 22),
+                });
+            }
+            if let Some((sh_opt, rect)) = sheetcore::charts::parse_ref_rect(&s.val_ref)
+                && sh_opt.as_deref().is_none_or(|n| n.eq_ignore_ascii_case(cur_sheet))
+                && drawn_vals.insert(rect)
+            {
+                out.push(ChartSourceHighlightBox {
+                    rect,
+                    color: CHART_SOURCE_VAL_COLOR,
+                    fill_alpha: fill_alpha_for(rect, 20),
+                });
+            }
+            if let Some((sh_opt, rect)) = sheetcore::charts::parse_ref_rect(&s.size_ref)
+                && sh_opt.as_deref().is_none_or(|n| n.eq_ignore_ascii_case(cur_sheet))
+                && drawn_sizes.insert(rect)
+            {
+                out.push(ChartSourceHighlightBox {
+                    rect,
+                    color: CHART_SOURCE_SIZE_COLOR,
+                    fill_alpha: fill_alpha_for(rect, 20),
+                });
+            }
+        }
+        out
+    }
+
+    /// 选中图表时，在工作表网格上用固定语义色框出其源区域（与图表自身外观配色完全解耦）。
     pub(crate) fn paint_selected_chart_source_highlight(
         &self,
         painter: &egui::Painter,
@@ -1564,58 +1658,35 @@ impl SheetApp {
         px_of: &dyn Fn(u32) -> f32,
         py_of: &dyn Fn(u32) -> f32,
     ) {
-        let Some(ch) = self.chart_at_sel() else {
-            return;
-        };
-        if matches!(ch.kind, ChartKind::Unknown) {
+        let boxes = self.collect_selected_chart_source_highlights();
+        if boxes.is_empty() {
             return;
         }
-        let cur_sheet = &self.wb.sheet(self.sheet_idx).name;
         let p = painter.with_clip_rect(clip);
-        let draw_box = |r1: u32, c1: u32, r2: u32, c2: u32, color: Color32, fill_alpha: u8| {
+        for item in boxes {
+            let (r1, c1, r2, c2) = item.rect;
             let rect = Rect::from_min_max(
                 Pos2::new(px_of(c1), py_of(r1)),
                 Pos2::new(px_of(c2 + 1), py_of(r2 + 1)),
             );
             if !rect.intersects(clip) {
-                return;
-            }
-            let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), fill_alpha);
-            p.rect_filled(rect, 0.0, fill);
-            p.rect_stroke(rect, 0.0, Stroke::new(1.75_f32, color), egui::StrokeKind::Inside);
-        };
-
-        let mut drawn_cats = std::collections::HashSet::new();
-        for (si, s) in ch.series.iter().enumerate() {
-            if s.hidden {
                 continue;
             }
-            let sc = rgb(series_rgb(ch, si));
-            if let Some((sh_opt, (r1, c1, r2, c2))) =
-                sheetcore::charts::parse_ref_rect(&s.cat_ref)
-                && sh_opt.as_deref().is_none_or(|n| n.eq_ignore_ascii_case(cur_sheet))
-                && drawn_cats.insert((r1, c1, r2, c2))
-            {
-                draw_box(r1, c1, r2, c2, Color32::from_rgb(139, 92, 246), 18);
+            if item.fill_alpha > 0 {
+                let fill = Color32::from_rgba_unmultiplied(
+                    item.color.r(),
+                    item.color.g(),
+                    item.color.b(),
+                    item.fill_alpha,
+                );
+                p.rect_filled(rect, 0.0, fill);
             }
-            if let Some((sh_opt, (r1, c1, r2, c2))) =
-                sheetcore::charts::parse_ref_rect(&s.name_ref)
-                && sh_opt.as_deref().is_none_or(|n| n.eq_ignore_ascii_case(cur_sheet))
-            {
-                draw_box(r1, c1, r2, c2, Color32::from_rgb(16, 185, 129), 22);
-            }
-            if let Some((sh_opt, (r1, c1, r2, c2))) =
-                sheetcore::charts::parse_ref_rect(&s.val_ref)
-                && sh_opt.as_deref().is_none_or(|n| n.eq_ignore_ascii_case(cur_sheet))
-            {
-                draw_box(r1, c1, r2, c2, sc, 24);
-            }
-            if let Some((sh_opt, (r1, c1, r2, c2))) =
-                sheetcore::charts::parse_ref_rect(&s.size_ref)
-                && sh_opt.as_deref().is_none_or(|n| n.eq_ignore_ascii_case(cur_sheet))
-            {
-                draw_box(r1, c1, r2, c2, Color32::from_rgb(245, 158, 11), 20);
-            }
+            p.rect_stroke(
+                rect,
+                0.0,
+                Stroke::new(1.75_f32, item.color),
+                egui::StrokeKind::Inside,
+            );
         }
     }
 
@@ -4580,5 +4651,260 @@ mod tests {
         app.delete_chart_at(0);
         assert_eq!(app.wb.sheet(0).charts.len(), 1);
         assert_eq!(app.wb.sheet(0).charts[0].title, "可编辑瀑布图");
+    }
+
+    #[test]
+    fn chart_theme_and_series_color_never_recolor_source_or_pivot_table() {
+        let _env = TestEnv::new("chart-theme-pivot-no-recolor");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.seed_pivot_demo_workbook();
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+
+        let p0 = app.wb.pivots[0].clone();
+        let pivot_sheet = p0.target_sheet;
+        let (pr1, pc1, pr2, pc2) = p0.rect;
+        assert_eq!(app.sheet_idx, pivot_sheet);
+
+        let snapshot_pivot_visuals = |a: &SheetApp| {
+            let p = &a.wb.pivots[0];
+            let sh = a.wb.sheet(pivot_sheet);
+            let mut cells = Vec::new();
+            for r in pr1..=pr2 {
+                for c in pc1..=pc2 {
+                    cells.push((r, c, sh.style_of(r, c), p.render_cell_style(r, c)));
+                }
+            }
+            (p.options.style_theme, p.options.style_name.clone(), cells)
+        };
+        let baseline_pivot = snapshot_pivot_visuals(&app);
+
+        // 1) 选中透视表的一部分数据生成图表（联动透视图路径）：
+        //    插入后自动切到「图表工具」、隐藏「透视表设计」，且不在透视表上叠加彩色源区遮罩。
+        app.sel = (pr1 + 2, pc1);
+        app.sel_end = ((pr1 + 4).min(pr2), (pc1 + 2).min(pc2));
+        app.chrome.ribbon_tab = 104; // 模拟此前停留在「透视表设计」
+        app.open_chart_create_wizard(None);
+        let wiz = app.chart_studio.wizard.take().expect("wizard opened on pivot subset");
+        assert!(!wiz.pivot_source.is_empty());
+        let linked_ci = app
+            .insert_chart_in_memory(wiz.preview_chart)
+            .expect("insert linked pivot chart");
+        assert_eq!(app.chrome.ribbon_tab, 101, "插入图表后应切换到图表工具");
+        assert!(crate::ribbon::ui::context_tab_visible(&app, "TabSetChartTools"));
+        assert!(
+            !crate::ribbon::ui::context_tab_visible(&app, "TabSetPivotDesign"),
+            "选中图表时不得显示透视表设计页签，防止误改原透视表配色"
+        );
+        assert!(
+            !crate::palette::entries(&app)
+                .iter()
+                .any(|e| e.action.starts_with("PivotStyle") || e.action.starts_with("PivotApplyStyle:")),
+            "选中图表时命令面板也不应暴露透视表配色动作"
+        );
+        assert!(
+            app.collect_selected_chart_source_highlights().is_empty(),
+            "联动透视图选中时不应在原透视表上叠加彩色遮罩"
+        );
+
+        // 依次切换全部 8 套出版配色主题并修改系列自定义色：透视表样式与高亮输出均零变化
+        for &tid in ChartThemeId::all() {
+            app.mutate_chart_at(linked_ci, "切换图表主题", |ch| {
+                ch.style.theme = tid;
+                true
+            });
+            assert!(app.collect_selected_chart_source_highlights().is_empty());
+            assert_eq!(
+                snapshot_pivot_visuals(&app),
+                baseline_pivot,
+                "切换图表主题 {:?} 不得改变原透视表配色",
+                tid
+            );
+        }
+        app.mutate_chart_at(linked_ci, "修改系列颜色", |ch| {
+            if let Some(s) = ch.series.first_mut() {
+                s.color = Some([220, 38, 38]);
+            }
+            true
+        });
+        assert!(app.collect_selected_chart_source_highlights().is_empty());
+        assert_eq!(snapshot_pivot_visuals(&app), baseline_pivot);
+
+        // 1b) 实际渲染网格验证：把图表放到透视表右侧，切换图表主题时透视表区域的绘制矩形色值必须逐项一致
+        app.mutate_chart_at(linked_ci, "移开透视图以便验证网格绘制", |ch| {
+            ch.anchor = (1, pc2 + 3, 14, pc2 + 10);
+            ch.style.theme = ChartThemeId::CellanModern;
+            for s in &mut ch.series {
+                s.color = None;
+            }
+            true
+        });
+        let capture_pivot_area_rects = |a: &mut SheetApp| -> Vec<(Color32, Color32)> {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        a.draw_grid_pane(ui, ctx, false);
+                    });
+                },
+            );
+            // 取透视表所在左侧区域（远小于图表所在列 pc2 + 3）的全部矩形填充/描边颜色
+            let mut rects = Vec::new();
+            let visit = |s: &egui::Shape, out_vec: &mut Vec<(Color32, Color32)>| {
+                if let egui::Shape::Rect(r) = s
+                    && r.rect.max.x < 460.0
+                    && r.rect.min.y > 24.0
+                {
+                    out_vec.push((r.fill, r.stroke.color));
+                }
+            };
+            for clipped in &out.shapes {
+                match &clipped.shape {
+                    egui::Shape::Vec(v) => {
+                        for inner in v {
+                            visit(inner, &mut rects);
+                        }
+                    }
+                    other => visit(other, &mut rects),
+                }
+            }
+            rects
+        };
+        let rendered_modern = capture_pivot_area_rects(&mut app);
+        assert!(!rendered_modern.is_empty(), "应采集到透视表区域的绘制矩形");
+        for &tid in &[
+            ChartThemeId::Financial,
+            ChartThemeId::DarkBi,
+            ChartThemeId::OfficeClassic,
+        ] {
+            app.mutate_chart_at(linked_ci, "切换图表主题", |ch| {
+                ch.style.theme = tid;
+                true
+            });
+            let rendered_after = capture_pivot_area_rects(&mut app);
+            assert_eq!(
+                rendered_after, rendered_modern,
+                "切换图表主题 {:?} 后，网格上透视表区域的实际绘制颜色必须完全一致",
+                tid
+            );
+        }
+
+        // 若外部把 ribbon_tab 拨到 104（透视表设计），渲染功能区主体时应自动弹回 101（图表工具）
+        app.chrome.ribbon_tab = 104;
+        let run_raw = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(run_raw(), |ctx| {
+            egui::TopBottomPanel::top("test_ribbon_pivot_guard").show(ctx, |ui| {
+                crate::ribbon::ui::body(&mut app, ui);
+            });
+        });
+        assert_eq!(app.chrome.ribbon_tab, 101, "选中图表时不得停留在透视表设计页签");
+
+        // 2) 非联动普通图表直接引用透视表的一部分单元格：
+        //    仅绘制固定语义色细边框（fill_alpha == 0，不染原透视表底色），且切换 8 套主题/系列色时零变化。
+        let sh_name = app.wb.sheet(pivot_sheet).name.clone();
+        let sub_rect = (pr1 + 2, pc1, (pr1 + 4).min(pr2), (pc1 + 2).min(pc2));
+        let mut unlinked = build_smart_chart(
+            app.wb.sheet(pivot_sheet),
+            &sh_name,
+            sub_rect,
+            "局部透视数据图",
+            ChartKind::Column,
+            false,
+            Some(&app.wb.styles),
+            app.wb.date_system,
+        );
+        unlinked.pivot_source.clear();
+        assert!(!unlinked.series.is_empty(), "应从局部透视数据构建出系列");
+        let unlinked_ci = app
+            .insert_chart_in_memory(unlinked)
+            .expect("insert unlinked chart referencing pivot subset");
+        assert!(
+            !crate::ribbon::ui::context_tab_visible(&app, "TabSetPivotDesign")
+                && !crate::ribbon::ui::context_tab_visible(&app, "TabSetPivotAnalyze"),
+            "选中普通图表时应隐藏所有透视表上下文页签"
+        );
+        let unlinked_hl = app.collect_selected_chart_source_highlights();
+        assert!(!unlinked_hl.is_empty());
+        assert!(
+            unlinked_hl.iter().all(|b| b.fill_alpha == 0),
+            "引用透视表局部单元格时不得叠加半透明底色填充: {:?}",
+            unlinked_hl
+        );
+        assert!(
+            unlinked_hl.iter().any(|b| b.color == CHART_SOURCE_VAL_COLOR),
+            "数值源区应使用固定参考蓝色，而非图表套色"
+        );
+        for &tid in ChartThemeId::all() {
+            app.mutate_chart_at(unlinked_ci, "切换图表主题", |ch| {
+                ch.style.theme = tid;
+                true
+            });
+            assert_eq!(
+                app.collect_selected_chart_source_highlights(),
+                unlinked_hl,
+                "切换图表主题 {:?} 不得改变透视表局部源区高亮颜色",
+                tid
+            );
+            assert_eq!(snapshot_pivot_visuals(&app), baseline_pivot);
+        }
+        app.mutate_chart_at(unlinked_ci, "修改系列颜色", |ch| {
+            for s in &mut ch.series {
+                s.color = Some([239, 68, 68]);
+            }
+            true
+        });
+        assert_eq!(
+            app.collect_selected_chart_source_highlights(),
+            unlinked_hl,
+            "修改系列自定义色不得改变透视表局部源区高亮颜色"
+        );
+        assert_eq!(snapshot_pivot_visuals(&app), baseline_pivot);
+
+        // 取消选中图表后，光标仍在透视表内，应恢复「透视表设计」与「透视表分析」页签
+        app.interaction.chart_sel = None;
+        assert!(crate::ribbon::ui::context_tab_visible(&app, "TabSetPivotDesign"));
+        assert!(crate::ribbon::ui::context_tab_visible(&app, "TabSetPivotAnalyze"));
+        assert!(!crate::ribbon::ui::context_tab_visible(&app, "TabSetChartTools"));
+
+        // 3) 普通非透视表数据区图表：源区高亮保持固定语义色，切换 8 套主题与系列颜色时高亮色不变
+        let mut plain_app = SheetApp::new_with_context(&ctx, None);
+        seed_sales_sheet(&mut plain_app);
+        plain_app.sel = (0, 0);
+        plain_app.sel_end = (4, 2);
+        plain_app.open_chart_create_wizard(Some(ChartKind::Column));
+        let pwiz = plain_app.chart_studio.wizard.take().unwrap();
+        let plain_ci = plain_app.insert_chart_in_memory(pwiz.preview_chart).unwrap();
+        let plain_hl = plain_app.collect_selected_chart_source_highlights();
+        assert!(!plain_hl.is_empty());
+        assert!(plain_hl.iter().any(|b| b.color == CHART_SOURCE_VAL_COLOR && b.fill_alpha > 0));
+        for &tid in ChartThemeId::all() {
+            plain_app.mutate_chart_at(plain_ci, "切换图表主题", |ch| {
+                ch.style.theme = tid;
+                true
+            });
+            assert_eq!(
+                plain_app.collect_selected_chart_source_highlights(),
+                plain_hl,
+                "普通数据表源区高亮颜色不得随图表主题 {:?} 变化",
+                tid
+            );
+        }
+        plain_app.mutate_chart_at(plain_ci, "修改系列颜色", |ch| {
+            ch.series[0].color = Some([12, 200, 90]);
+            true
+        });
+        assert_eq!(
+            plain_app.collect_selected_chart_source_highlights(),
+            plain_hl,
+            "普通数据表源区高亮颜色不得随系列自定义色变化"
+        );
     }
 }
