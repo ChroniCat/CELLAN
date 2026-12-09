@@ -12567,14 +12567,18 @@ fn elide(s: &str, max_chars: usize) -> String {
     /// 切换文档或重置工作簿时统一清理全部单文档瞬态 UI、对象选区、重复动作、对话框与查找任务。
     /// `preserve_edit == true` 用于跨工作簿公式点选 / 函数向导区域拾取，必须保留 `editing`、`edit_*` 与 `fn_wizard`/`wiz_pick*`。
     pub(crate) fn clear_transient_state_on_doc_switch(&mut self, preserve_edit: bool) {
+        // 先丢弃旧文档未落盘的滑块预览撤销草稿，再关闭文档绑定侧边栏：
+        // `close_tab` / `new_from_template` / `open_transferred_workbook_in_new_tab` 等路径会先用新工作簿替换 `self.wb`
+        // 再调用本方法；若先调用 `close_non_ai_sidebar` 触发 flush，会把旧文档快照误写入新工作簿撤销栈并置脏 `wb.dirty`。
+        self.chart_studio.pending_undo = None;
+        self.chart_studio.inline_title_modal = None;
+        self.dialogs.collab_chart_app.shape_studio_pending_undo = None;
         if let Some(slot) = self.app.non_ai_sidebar()
             && slot.is_doc_bound()
         {
             self.close_non_ai_sidebar(slot, app_state::CloseReason::Preempted);
         }
         self.pivot_ui.clear_transient_on_doc_switch();
-        self.chart_studio.pending_undo = None;
-        self.chart_studio.inline_title_modal = None;
         self.cancel_layout_drags();
         self.drop_merge_confirmation();
         self.interaction.on_doc_switch_reset();
