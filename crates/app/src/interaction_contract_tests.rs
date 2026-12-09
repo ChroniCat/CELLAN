@@ -303,7 +303,6 @@ fn snapshot_region_render(
 /// vertical category merges + AutoFilter header arrows + General/explicit/WPS-万元 numbers +
 /// native PivotTable + linked Chart + WPS Shape, driven by real headless `egui::RawInput`.
 struct DirtyFinanceSheetFixture {
-    _env: crate::test_env::TestEnv,
     ctx: egui::Context,
     app: SheetApp,
     frame: eframe::Frame,
@@ -316,6 +315,9 @@ struct DirtyFinanceSheetFixture {
     ordinary_cell: (u32, u32),
     blank_cell: (u32, u32),
     title_fill_sid: u16,
+    /// Must stay the LAST field: Rust drops fields in declaration order, so `app`/`ctx`
+    /// drop while `TestEnv` still holds `ENV_LOCK` and isolates `LOCALAPPDATA`/`TEMP`.
+    _env: crate::test_env::TestEnv,
 }
 
 impl DirtyFinanceSheetFixture {
@@ -567,7 +569,6 @@ impl DirtyFinanceSheetFixture {
         app.set_zoom(zoom);
 
         let mut fx = Self {
-            _env: env,
             ctx,
             app,
             frame: eframe::Frame::_new_kittest(),
@@ -580,6 +581,7 @@ impl DirtyFinanceSheetFixture {
             ordinary_cell,
             blank_cell,
             title_fill_sid,
+            _env: env,
         };
         // Settle 2 full frames to populate `last_grid_hit` and `last_grid_origin`
         let _ = fx.settle(2);
@@ -841,7 +843,8 @@ impl DirtyFinanceSheetFixture {
     }
 
     fn press_key(&mut self, key: Key, mods: Modifiers) -> egui::FullOutput {
-        self.run_full_frame(vec![key_ev(key, true, mods)], mods)
+        // Pair press + release so egui `keys_down` never stays stuck and turns later presses into `repeat: true`.
+        self.run_full_frame(vec![key_ev(key, true, mods), key_ev(key, false, mods)], mods)
     }
 
     /// Count how many non-AI right sidebars are simultaneously open.
@@ -935,7 +938,6 @@ impl DirtyFinanceSheetFixture {
 /// Shared Fixture B: 11,738-row alternating financial ledger producing 5,869 disjoint blank
 /// selection rectangles via the real Go To Blanks (`SpecialTarget::Blanks`) path.
 struct FragmentedSelectionFixture {
-    _env: crate::test_env::TestEnv,
     ctx: egui::Context,
     app: SheetApp,
     frame: eframe::Frame,
@@ -944,6 +946,8 @@ struct FragmentedSelectionFixture {
     total_rows: u32,
     expected_blanks: usize,
     row_amount: f64,
+    /// Must stay the LAST field so `app`/`ctx` drop before `TestEnv` releases `ENV_LOCK`.
+    _env: crate::test_env::TestEnv,
 }
 
 impl FragmentedSelectionFixture {
@@ -1009,7 +1013,6 @@ impl FragmentedSelectionFixture {
         );
 
         let mut fx = Self {
-            _env: env,
             ctx,
             app,
             frame: eframe::Frame::_new_kittest(),
@@ -1018,6 +1021,7 @@ impl FragmentedSelectionFixture {
             total_rows,
             expected_blanks,
             row_amount,
+            _env: env,
         };
         let _ = fx.run_full_frame(vec![], Modifiers::NONE);
         fx
@@ -1597,7 +1601,6 @@ fn interaction_contract_dirty_sheet_ui_kit_textedit_ime_and_context_menu() {
     let mut input_changed = false;
     let mut submitted_by_primary = false;
     let mut modal_open = true;
-    let mut t = 10.0_f64;
 
     let run_dialog = |events: Vec<egui::Event>,
                       draft: &mut String,
@@ -1611,7 +1614,9 @@ fn interaction_contract_dirty_sheet_ui_kit_textedit_ime_and_context_menu() {
                       t: &mut f64|
      -> egui::FullOutput {
         *t += 0.05;
-        ctx.run(
+        *input_focused = false;
+        let mut body_ran = false;
+        let out = ctx.run(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 620.0))),
                 time: Some(*t),
@@ -1623,6 +1628,7 @@ fn interaction_contract_dirty_sheet_ui_kit_textedit_ime_and_context_menu() {
                     .id_salt("interaction_contract_ui_kit_textedit_dlg")
                     .open(modal_open)
                     .show(ctx, |ui| {
+                        body_ran = true;
                         let r1 = ui_kit::text_input(ui, draft, "请输入科目备注");
                         *input_rect = r1.rect;
                         *input_focused = r1.has_focus();
@@ -1638,7 +1644,9 @@ fn interaction_contract_dirty_sheet_ui_kit_textedit_ime_and_context_menu() {
                         }
                     });
             },
-        )
+        );
+        assert!(body_ran && *modal_open, "测试弹窗体必须保持打开渲染态");
+        out
     };
 
     let click_in_dlg = |pos: Pos2,
@@ -1701,7 +1709,7 @@ fn interaction_contract_dirty_sheet_ui_kit_textedit_ime_and_context_menu() {
             &mut input_changed,
             &mut submitted_by_primary,
             &mut modal_open,
-            &mut t,
+            &mut fx.time,
         );
     }
 
@@ -1718,7 +1726,7 @@ fn interaction_contract_dirty_sheet_ui_kit_textedit_ime_and_context_menu() {
         &mut input_changed,
         &mut submitted_by_primary,
         &mut modal_open,
-        &mut t,
+        &mut fx.time,
     );
     let paste_btn = find_text_rect(&menu_paste.shapes, "粘贴", true)
         .expect("共享输入框右键菜单必须包含「粘贴」");
@@ -1736,7 +1744,7 @@ fn interaction_contract_dirty_sheet_ui_kit_textedit_ime_and_context_menu() {
         &mut input_changed,
         &mut submitted_by_primary,
         &mut modal_open,
-        &mut t,
+        &mut fx.time,
     );
     assert_eq!(draft, "2026Q1财务复核");
     assert!(input_changed, "右键粘贴必须触发 response.changed()");
@@ -1752,7 +1760,7 @@ fn interaction_contract_dirty_sheet_ui_kit_textedit_ime_and_context_menu() {
         &mut input_changed,
         &mut submitted_by_primary,
         &mut modal_open,
-        &mut t,
+        &mut fx.time,
     );
     let menu_sa = click_in_dlg(
         input_rect.center(),
@@ -1765,7 +1773,7 @@ fn interaction_contract_dirty_sheet_ui_kit_textedit_ime_and_context_menu() {
         &mut input_changed,
         &mut submitted_by_primary,
         &mut modal_open,
-        &mut t,
+        &mut fx.time,
     );
     let sa_btn = find_text_rect(&menu_sa.shapes, "全选", true).expect("应显示「全选」");
     let _ = click_in_dlg(
@@ -1779,7 +1787,7 @@ fn interaction_contract_dirty_sheet_ui_kit_textedit_ime_and_context_menu() {
         &mut input_changed,
         &mut submitted_by_primary,
         &mut modal_open,
-        &mut t,
+        &mut fx.time,
     );
     let _ = run_dialog(
         vec![],
@@ -1791,7 +1799,7 @@ fn interaction_contract_dirty_sheet_ui_kit_textedit_ime_and_context_menu() {
         &mut input_changed,
         &mut submitted_by_primary,
         &mut modal_open,
-        &mut t,
+        &mut fx.time,
     );
     let menu_copy = click_in_dlg(
         input_rect.center(),
@@ -1804,7 +1812,7 @@ fn interaction_contract_dirty_sheet_ui_kit_textedit_ime_and_context_menu() {
         &mut input_changed,
         &mut submitted_by_primary,
         &mut modal_open,
-        &mut t,
+        &mut fx.time,
     );
     let copy_btn = find_text_rect(&menu_copy.shapes, "复制", true).expect("应显示「复制」");
     let out_copy = click_in_dlg(
@@ -1818,7 +1826,7 @@ fn interaction_contract_dirty_sheet_ui_kit_textedit_ime_and_context_menu() {
         &mut input_changed,
         &mut submitted_by_primary,
         &mut modal_open,
-        &mut t,
+        &mut fx.time,
     );
     assert_eq!(copied_texts(&out_copy), vec!["2026Q1财务复核".to_string()]);
     assert_eq!(draft, "2026Q1财务复核", "右键复制不应清空输入框内容");
@@ -1834,7 +1842,7 @@ fn interaction_contract_dirty_sheet_ui_kit_textedit_ime_and_context_menu() {
         &mut input_changed,
         &mut submitted_by_primary,
         &mut modal_open,
-        &mut t,
+        &mut fx.time,
     );
     let menu_sa2 = click_in_dlg(
         input_rect.center(),
@@ -1847,7 +1855,7 @@ fn interaction_contract_dirty_sheet_ui_kit_textedit_ime_and_context_menu() {
         &mut input_changed,
         &mut submitted_by_primary,
         &mut modal_open,
-        &mut t,
+        &mut fx.time,
     );
     let sa_btn2 = find_text_rect(&menu_sa2.shapes, "全选", true).expect("应显示「全选」");
     let _ = click_in_dlg(
@@ -1861,7 +1869,7 @@ fn interaction_contract_dirty_sheet_ui_kit_textedit_ime_and_context_menu() {
         &mut input_changed,
         &mut submitted_by_primary,
         &mut modal_open,
-        &mut t,
+        &mut fx.time,
     );
     let _ = run_dialog(
         vec![],
@@ -1873,7 +1881,7 @@ fn interaction_contract_dirty_sheet_ui_kit_textedit_ime_and_context_menu() {
         &mut input_changed,
         &mut submitted_by_primary,
         &mut modal_open,
-        &mut t,
+        &mut fx.time,
     );
     let menu_cut = click_in_dlg(
         input_rect.center(),
@@ -1886,7 +1894,7 @@ fn interaction_contract_dirty_sheet_ui_kit_textedit_ime_and_context_menu() {
         &mut input_changed,
         &mut submitted_by_primary,
         &mut modal_open,
-        &mut t,
+        &mut fx.time,
     );
     let cut_btn = find_text_rect(&menu_cut.shapes, "剪切", true).expect("应显示「剪切」");
     let out_cut = click_in_dlg(
@@ -1900,13 +1908,269 @@ fn interaction_contract_dirty_sheet_ui_kit_textedit_ime_and_context_menu() {
         &mut input_changed,
         &mut submitted_by_primary,
         &mut modal_open,
-        &mut t,
+        &mut fx.time,
     );
     assert_eq!(copied_texts(&out_cut), vec!["2026Q1财务复核".to_string()]);
     assert!(draft.is_empty(), "全选后右键剪切应清空输入框");
 
-    // 4) Chinese IME Enter guard in shared ui_kit::text_input inside modal dialog:
-    //    Enter while composing Chinese pinyin MUST NOT surrender focus or trigger dialog primary button!
+    // 3b) Masked password_input right-click paste works, while Copy & Cut must NEVER leak secrets
+    let _ = run_dialog(
+        vec![],
+        &mut draft,
+        &mut secret,
+        &mut input_rect,
+        &mut pw_rect,
+        &mut input_focused,
+        &mut input_changed,
+        &mut submitted_by_primary,
+        &mut modal_open,
+        &mut fx.time,
+    );
+    crate::set_test_clipboard("sk-finance-secret\r\n");
+    let pw_click = egui::pos2(pw_rect.left() + 40.0, pw_rect.center().y);
+    let menu_pw_paste = click_in_dlg(
+        pw_click,
+        PointerButton::Secondary,
+        &mut draft,
+        &mut secret,
+        &mut input_rect,
+        &mut pw_rect,
+        &mut input_focused,
+        &mut input_changed,
+        &mut submitted_by_primary,
+        &mut modal_open,
+        &mut fx.time,
+    );
+    let pw_paste_btn = find_text_rect(&menu_pw_paste.shapes, "粘贴", true)
+        .expect("密文输入框右键菜单应包含「粘贴」");
+    let _ = click_in_dlg(
+        pw_paste_btn.center(),
+        PointerButton::Primary,
+        &mut draft,
+        &mut secret,
+        &mut input_rect,
+        &mut pw_rect,
+        &mut input_focused,
+        &mut input_changed,
+        &mut submitted_by_primary,
+        &mut modal_open,
+        &mut fx.time,
+    );
+    assert_eq!(
+        secret, "sk-finance-secret",
+        "密文框右键粘贴应写入文本并剔除换行"
+    );
+    for act_label in ["复制", "剪切"] {
+        let _ = run_dialog(
+            vec![],
+            &mut draft,
+            &mut secret,
+            &mut input_rect,
+            &mut pw_rect,
+            &mut input_focused,
+            &mut input_changed,
+            &mut submitted_by_primary,
+            &mut modal_open,
+            &mut fx.time,
+        );
+        let menu_pw_sa = click_in_dlg(
+            pw_click,
+            PointerButton::Secondary,
+            &mut draft,
+            &mut secret,
+            &mut input_rect,
+            &mut pw_rect,
+            &mut input_focused,
+            &mut input_changed,
+            &mut submitted_by_primary,
+            &mut modal_open,
+            &mut fx.time,
+        );
+        let pw_sa_btn = find_text_rect(&menu_pw_sa.shapes, "全选", true).expect("应显示「全选」");
+        let _ = click_in_dlg(
+            pw_sa_btn.center(),
+            PointerButton::Primary,
+            &mut draft,
+            &mut secret,
+            &mut input_rect,
+            &mut pw_rect,
+            &mut input_focused,
+            &mut input_changed,
+            &mut submitted_by_primary,
+            &mut modal_open,
+            &mut fx.time,
+        );
+        let _ = run_dialog(
+            vec![],
+            &mut draft,
+            &mut secret,
+            &mut input_rect,
+            &mut pw_rect,
+            &mut input_focused,
+            &mut input_changed,
+            &mut submitted_by_primary,
+            &mut modal_open,
+            &mut fx.time,
+        );
+        let menu_pw_guard = click_in_dlg(
+            pw_click,
+            PointerButton::Secondary,
+            &mut draft,
+            &mut secret,
+            &mut input_rect,
+            &mut pw_rect,
+            &mut input_focused,
+            &mut input_changed,
+            &mut submitted_by_primary,
+            &mut modal_open,
+            &mut fx.time,
+        );
+        let guard_btn = find_text_rect(&menu_pw_guard.shapes, act_label, true)
+            .unwrap_or_else(|| panic!("密文框右键菜单应渲染「{act_label}」项"));
+        let out_guard = click_in_dlg(
+            guard_btn.center(),
+            PointerButton::Primary,
+            &mut draft,
+            &mut secret,
+            &mut input_rect,
+            &mut pw_rect,
+            &mut input_focused,
+            &mut input_changed,
+            &mut submitted_by_primary,
+            &mut modal_open,
+            &mut fx.time,
+        );
+        assert!(
+            copied_texts(&out_guard).is_empty(),
+            "密文状态下右键「{act_label}」绝不得向剪贴板泄露密钥"
+        );
+        assert_eq!(
+            secret, "sk-finance-secret",
+            "密文状态下右键「{act_label}」不得篡改或清空密钥"
+        );
+        // Dismiss context menu cleanly without pressing Escape (which closes ui_kit::window).
+        let after_dismiss = click_in_dlg(
+            input_rect.center(),
+            PointerButton::Primary,
+            &mut draft,
+            &mut secret,
+            &mut input_rect,
+            &mut pw_rect,
+            &mut input_focused,
+            &mut input_changed,
+            &mut submitted_by_primary,
+            &mut modal_open,
+            &mut fx.time,
+        );
+        assert!(
+            find_text_rect(&after_dismiss.shapes, "全选", true).is_none(),
+            "点击弹窗内空白/其他输入框应关闭密文右键菜单"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Part B: Chinese IME Enter guard & post-commit plain Enter submit on
+    //         DirtyFinanceSheetFixture grid & formula bar editors
+    // ------------------------------------------------------------------
+    for (idx, spot) in [EditSpot::Grid, EditSpot::FormulaBar].into_iter().enumerate() {
+        let target = (fx.ordinary_cell.0 + 1 + idx as u32, fx.ordinary_cell.1);
+        fx.app.sel = target;
+        fx.app.sel_end = target;
+
+        // B1) Formula input: Preedit + Enter must NOT accept formula autocomplete or commit cell
+        fx.app.begin_edit_at(Some("=SU".into()), spot);
+        let _ = fx.run_full_frame(vec![], Modifiers::NONE);
+        let _ = fx.run_full_frame(
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Enabled),
+                egui::Event::Ime(egui::ImeEvent::Preedit("caiwu".into())),
+                key_ev(Key::Enter, true, Modifiers::NONE),
+                key_ev(Key::Enter, false, Modifiers::NONE),
+            ],
+            Modifiers::NONE,
+        );
+        assert!(
+            fx.app.editing.is_some(),
+            "[{spot:?}] 公式中文 IME 组字期按 Enter 不得提前提交单元格编辑"
+        );
+        assert!(
+            !fx.app.editing.as_ref().unwrap().buf.contains('('),
+            "[{spot:?}] 中文 IME 候选期 Enter 不得误选中公式补全"
+        );
+        fx.app.cancel_edit();
+
+        // B2) Plain text input: Preedit + Enter is guarded; after Commit + Disabled,
+        //     a subsequent plain Enter MUST unlock and commit the Chinese text into the sheet!
+        fx.app.sel = target;
+        fx.app.sel_end = target;
+        fx.app.begin_edit_at(Some(String::new()), spot);
+        let _ = fx.run_full_frame(vec![], Modifiers::NONE);
+        let _ = fx.run_full_frame(
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Enabled),
+                egui::Event::Ime(egui::ImeEvent::Preedit("caiwu".into())),
+                key_ev(Key::Enter, true, Modifiers::NONE),
+                key_ev(Key::Enter, false, Modifiers::NONE),
+            ],
+            Modifiers::NONE,
+        );
+        assert!(
+            fx.app.editing.is_some(),
+            "[{spot:?}] 文本中文 IME 组字期按 Enter 不得提前提交"
+        );
+        let _ = fx.run_full_frame(
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Preedit(String::new())),
+                egui::Event::Ime(egui::ImeEvent::Commit("财务".into())),
+                egui::Event::Ime(egui::ImeEvent::Disabled),
+            ],
+            Modifiers::NONE,
+        );
+        assert!(
+            fx.app.editing.is_some(),
+            "[{spot:?}] 候选词上屏后应仍保持编辑态等待继续输入或回车提交"
+        );
+        assert_eq!(
+            fx.app.editing.as_ref().map(|e| e.buf.as_str()),
+            Some("财务"),
+            "[{spot:?}] 候选词上屏内容应精确为「财务」"
+        );
+        // Subsequent plain Enter must NOT remain wedged by the IME guard; it must commit to sheet
+        let _ = fx.run_full_frame(
+            vec![
+                key_ev(Key::Enter, true, Modifiers::NONE),
+                key_ev(Key::Enter, false, Modifiers::NONE),
+            ],
+            Modifiers::NONE,
+        );
+        assert!(
+            fx.app.editing.is_none(),
+            "[{spot:?}] IME 提交解除后的普通 Enter 必须正常提交并退出编辑态"
+        );
+        assert_eq!(
+            fx.app.wb.sheet(0).value(target.0, target.1),
+            Value::Text("财务".into()),
+            "[{spot:?}] 普通 Enter 提交后单元格必须落盘「财务」"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Part C: Chinese IME Enter guard in shared ui_kit::text_input inside modal dialog:
+    //         Enter while composing Chinese pinyin MUST NOT surrender focus or trigger
+    //         the dialog's primary submit button!
+    // ------------------------------------------------------------------
+    let _ = run_dialog(
+        vec![],
+        &mut draft,
+        &mut secret,
+        &mut input_rect,
+        &mut pw_rect,
+        &mut input_focused,
+        &mut input_changed,
+        &mut submitted_by_primary,
+        &mut modal_open,
+        &mut fx.time,
+    );
     let _ = click_in_dlg(
         input_rect.center(),
         PointerButton::Primary,
@@ -1918,7 +2182,7 @@ fn interaction_contract_dirty_sheet_ui_kit_textedit_ime_and_context_menu() {
         &mut input_changed,
         &mut submitted_by_primary,
         &mut modal_open,
-        &mut t,
+        &mut fx.time,
     );
     assert!(input_focused, "点击共享输入框后应获得焦点");
     submitted_by_primary = false;
@@ -1935,13 +2199,14 @@ fn interaction_contract_dirty_sheet_ui_kit_textedit_ime_and_context_menu() {
         &mut input_changed,
         &mut submitted_by_primary,
         &mut modal_open,
-        &mut t,
+        &mut fx.time,
     );
     assert!(input_focused, "IME 组字期间共享输入框应保持焦点");
     let _ = run_dialog(
         vec![
             egui::Event::Ime(egui::ImeEvent::Preedit("caiwu".into())),
             key_ev(Key::Enter, true, Modifiers::NONE),
+            key_ev(Key::Enter, false, Modifiers::NONE),
         ],
         &mut draft,
         &mut secret,
@@ -1951,7 +2216,7 @@ fn interaction_contract_dirty_sheet_ui_kit_textedit_ime_and_context_menu() {
         &mut input_changed,
         &mut submitted_by_primary,
         &mut modal_open,
-        &mut t,
+        &mut fx.time,
     );
     assert!(
         input_focused,
@@ -1961,47 +2226,6 @@ fn interaction_contract_dirty_sheet_ui_kit_textedit_ime_and_context_menu() {
         !submitted_by_primary,
         "中文 IME 组字期间按 Enter 不得误触弹窗主确定按钮提前提交"
     );
-
-    // ------------------------------------------------------------------
-    // Part B: Chinese IME Enter guard on DirtyFinanceSheetFixture grid & formula bar editors
-    // ------------------------------------------------------------------
-    for spot in [EditSpot::Grid, EditSpot::FormulaBar] {
-        let target = (fx.ordinary_cell.0 + 1, fx.ordinary_cell.1);
-        fx.app.sel = target;
-        fx.app.sel_end = target;
-        fx.app.begin_edit_at(Some("=SU".into()), spot);
-        let _ = fx.run_full_frame(vec![], Modifiers::NONE);
-
-        // Preedit + Enter must NOT commit cell or accept formula autocomplete
-        let _ = fx.run_full_frame(
-            vec![
-                egui::Event::Ime(egui::ImeEvent::Enabled),
-                egui::Event::Ime(egui::ImeEvent::Preedit("caiwu".into())),
-                key_ev(Key::Enter, true, Modifiers::NONE),
-            ],
-            Modifiers::NONE,
-        );
-        assert!(
-            fx.app.editing.is_some(),
-            "[{spot:?}] 中文 IME 组字期按 Enter 不得提前提交单元格编辑"
-        );
-        assert!(
-            !fx.app.editing.as_ref().unwrap().buf.contains('('),
-            "[{spot:?}] 中文 IME 候选期 Enter 不得误选中公式补全"
-        );
-
-        // Commit Chinese candidate cleanly -> still editing; subsequent plain Enter commits to sheet
-        let _ = fx.run_full_frame(
-            vec![
-                egui::Event::Ime(egui::ImeEvent::Preedit(String::new())),
-                egui::Event::Ime(egui::ImeEvent::Commit("财务".into())),
-                egui::Event::Ime(egui::ImeEvent::Disabled),
-            ],
-            Modifiers::NONE,
-        );
-        assert!(fx.app.editing.is_some());
-        fx.app.cancel_edit();
-    }
 }
 
 // ============================================================================
@@ -2237,7 +2461,13 @@ fn interaction_contract_fragmented_selection_render_stats_menu_and_fill_budget()
         "5,869 离散选区打开右键菜单预检耗时过长: {menu_elapsed:?}"
     );
     // Dismiss context menu via Escape
-    let _ = fx.run_full_frame(vec![key_ev(Key::Escape, true, Modifiers::NONE)], Modifiers::NONE);
+    let _ = fx.run_full_frame(
+        vec![
+            key_ev(Key::Escape, true, Modifiers::NONE),
+            key_ev(Key::Escape, false, Modifiers::NONE),
+        ],
+        Modifiers::NONE,
+    );
     assert!(fx.app.interaction.ctx_menu.is_none());
 
     // 3) Real Ctrl+Enter batch fill (`=A1`) across all 5,869 disjoint blank rects
@@ -2249,7 +2479,13 @@ fn interaction_contract_fragmented_selection_render_stats_menu_and_fill_budget()
         ..Default::default()
     };
     let t_fill = Instant::now();
-    let _ = fx.run_full_frame(vec![key_ev(Key::Enter, true, ctrl)], ctrl);
+    let _ = fx.run_full_frame(
+        vec![
+            key_ev(Key::Enter, true, ctrl),
+            key_ev(Key::Enter, false, ctrl),
+        ],
+        ctrl,
+    );
     let fill_elapsed = t_fill.elapsed();
     assert!(
         fx.app.editing.is_none(),
