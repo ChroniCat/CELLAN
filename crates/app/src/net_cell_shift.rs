@@ -118,7 +118,7 @@ pub(super) struct CellShiftHost {
     pub(super) meta_log: Arc<Mutex<Vec<(usize, sheetcore::sync::SheetMetaKind)>>>,
     pub(super) acked_ts: Arc<Mutex<HashMap<u32, u64>>>,
     pub(super) transactions: Mutex<ShiftJournal>,
-    pub(super) seed: Mutex<Option<(u64, Arc<CellShiftOverlay>)>>,
+    pub(super) seed: Mutex<Option<(u64, u64, Arc<CellShiftOverlay>)>>,
     pub(super) has_app: AtomicBool,
 }
 
@@ -1222,7 +1222,7 @@ impl CellShiftHost {
             }
         }
         if let Some(ov) = fresh_overlay {
-            *lock_unpoison(&self.seed) = Some((seq, Arc::new(ov)));
+            *lock_unpoison(&self.seed) = Some((seq, wm.save_gen, Arc::new(ov)));
         }
         drop(wm);
         self.broadcast_pivot_sync_to_peers(site, id, first_ts, seq, &patch);
@@ -1384,9 +1384,9 @@ impl CellShiftHost {
                 values.remove_cow(&key);
             }
         }
-        let seq = wm.seq;
+        let (seq, save_gen) = (wm.seq, wm.save_gen);
         if let Some(ov) = fresh_overlay {
-            *lock_unpoison(&self.seed) = Some((seq, Arc::new(ov)));
+            *lock_unpoison(&self.seed) = Some((seq, save_gen, Arc::new(ov)));
         }
     }
 
@@ -1453,22 +1453,30 @@ impl CellShiftHost {
             }
             let supports_current_overlay = caps.supports_current_overlay();
             if !self.has_app.load(Ordering::Acquire) {
-                let wm = lock_unpoison(&self.wm).seq;
+                let (wm, save_gen) = {
+                    let g = lock_unpoison(&self.wm);
+                    (g.seq, g.save_gen)
+                };
                 let seed = lock_unpoison(&self.seed);
-                if seq == 0 || !caps.cell_shifts || seed.as_ref().is_some_and(|(seed_wm, _)| *seed_wm == wm) {
+                let seed_fresh = seed
+                    .as_ref()
+                    .is_some_and(|(seed_wm, seed_save_gen, _)| {
+                        *seed_wm == wm && *seed_save_gen == save_gen
+                    });
+                if seq == 0 || !caps.cell_shifts || seed_fresh {
                     let mut intro = ShiftIntro {
                         overlay: None,
                         receipt,
                         seq: coord_ack_seq,
                     };
-                    if let Some((seed_wm, overlay)) = seed.as_ref() {
+                    if let Some((seed_wm, seed_save_gen, overlay)) = seed.as_ref() {
                         if !caps.table_image_sync && overlay.has_cell_images() {
                             return Err("此工作簿含单元格图片，请升级客户端后加入".into());
                         }
                         if !supports_current_overlay {
                             overlay.check_legacy_v190_compatibility()?;
                         }
-                        if caps.cell_shifts && *seed_wm == wm {
+                        if caps.cell_shifts && *seed_wm == wm && *seed_save_gen == save_gen {
                             intro.overlay = Some(overlay.clone());
                         }
                     }
@@ -1477,7 +1485,10 @@ impl CellShiftHost {
             }
             // A live host can change workbook metadata without advancing the room clock.
             // Check the current workbook even when the peer itself cannot consume overlays.
-            let wm = lock_unpoison(&self.wm).seq;
+            let (wm, save_gen) = {
+                let g = lock_unpoison(&self.wm);
+                (g.seq, g.save_gen)
+            };
             let (tx, rx) = channel();
             self.events
                 .send(NetEvent::CaptureCellShiftOverlay(tx))
@@ -1487,7 +1498,11 @@ impl CellShiftHost {
                 .recv_timeout(Duration::from_secs(12))
                 .map_err(|_| "无法取得宿主元数据快照，请重试".to_string())?;
             order = lock_unpoison(&self.order);
-            if lock_unpoison(&self.wm).seq == wm {
+            let (cur_wm, cur_save_gen) = {
+                let g = lock_unpoison(&self.wm);
+                (g.seq, g.save_gen)
+            };
+            if cur_wm == wm && cur_save_gen == save_gen {
                 if !caps.table_image_sync && overlay.has_cell_images() {
                     return Err("此工作簿含单元格图片，请升级客户端后加入".into());
                 }

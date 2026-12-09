@@ -474,6 +474,8 @@ pub(crate) fn open_path_plain(host: &mut impl DocIoHost, path: PathBuf) {
                         Ok((wb, diag)) => {
                             let base_hash = if diag.is_complete() && !wb.load_incomplete {
                                 session_lock::file_base_hash(&path)
+                            } else if sheetcore::xlsx::is_biff8_seamless_open(&wb, &diag) {
+                                wb.biff8_source.map(hex::encode).unwrap_or_default()
                             } else {
                                 String::new()
                             };
@@ -521,9 +523,16 @@ pub(crate) fn open_path_plain(host: &mut impl DocIoHost, path: PathBuf) {
                     if prof {
                         eprintln!("[open] load {:.2}s", t0.elapsed().as_secs_f64());
                     }
-                    let need_hash = diag.is_complete() && !wb.load_incomplete;
-                    let (base_hash, aux_worker) =
-                        hash_job.resolve(need_hash, wait_hash_for_share, &path, hash_tx);
+                    let seamless_biff8 = sheetcore::xlsx::is_biff8_seamless_open(&wb, &diag);
+                    let (base_hash, aux_worker) = if seamless_biff8
+                        && let Some(digest) = wb.biff8_source
+                    {
+                        let _ = hash_job.resolve(false, false, &path, hash_tx);
+                        (hex::encode(digest), None)
+                    } else {
+                        let need_hash = diag.is_complete() && !wb.load_incomplete;
+                        hash_job.resolve(need_hash, wait_hash_for_share, &path, hash_tx)
+                    };
                     let aux = aux_tx.map(|aux_tx| {
                         let wb_path = wb.path.clone().or_else(|| Some(path.clone()));
                         let views_key = wb_path
@@ -615,6 +624,8 @@ pub(crate) fn open_path_with_password_inner(
                 Ok((wb, diag)) => {
                     let base_hash = if diag.is_complete() && !wb.load_incomplete {
                         session_lock::file_base_hash(&path)
+                    } else if sheetcore::xlsx::is_biff8_seamless_open(&wb, &diag) {
+                        wb.biff8_source.map(hex::encode).unwrap_or_default()
                     } else {
                         String::new()
                     };

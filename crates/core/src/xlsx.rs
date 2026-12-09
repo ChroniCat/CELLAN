@@ -2220,83 +2220,29 @@ impl SaveReceipt {
         }
     }
 
+    pub fn biff8_source(&self) -> Option<[u8; 32]> {
+        self.biff8_source
+    }
+
+    pub fn biff8_committed_row_ops(&self) -> &[crate::model::BiffRowOp] {
+        &self.biff8_committed_row_ops
+    }
+
     pub fn apply_to(&self, wb: &mut Workbook) {
         wb.source_encryption.clone_from(&self.source_encryption);
         wb.package_revision.set(self.package_revision.clone());
         wb.xlsb_source=self.xlsb_source;
         wb.biff8_source = self.biff8_source;
         if self.biff8_source.is_some() {
-            let row_ops_prefix_matched = wb
-                .biff8_row_ops
-                .starts_with(&self.biff8_committed_row_ops);
-            if row_ops_prefix_matched {
-                wb.biff8_row_ops
-                    .drain(..self.biff8_committed_row_ops.len());
-            } else {
-                // Live journal diverged from the committed snapshot (e.g., an uncommitted row op
-                // was undone while the async save was in flight): rebase live ops relative to the
-                // newly committed disk baseline.
-                let common = self
-                    .biff8_committed_row_ops
-                    .iter()
-                    .zip(&wb.biff8_row_ops)
-                    .take_while(|(a, b)| a == b)
-                    .count();
-                let mut rebased = Vec::with_capacity(
-                    (self.biff8_committed_row_ops.len() - common)
-                        + (wb.biff8_row_ops.len() - common),
-                );
-                for op in self.biff8_committed_row_ops[common..].iter().rev() {
-                    rebased.push(match *op {
-                        crate::model::BiffRowOp::InsertRows {
-                            sheet_idx,
-                            at,
-                            count,
-                        } => crate::model::BiffRowOp::DeleteRows {
-                            sheet_idx,
-                            at,
-                            count,
-                        },
-                        crate::model::BiffRowOp::DeleteRows {
-                            sheet_idx,
-                            at,
-                            count,
-                        } => crate::model::BiffRowOp::InsertRows {
-                            sheet_idx,
-                            at,
-                            count,
-                        },
-                    });
-                }
-                rebased.extend_from_slice(&wb.biff8_row_ops[common..]);
-                wb.biff8_row_ops = rebased;
-            }
+            let row_ops_prefix_matched = crate::model::rebase_biff8_row_ops(
+                &mut wb.biff8_row_ops,
+                &self.biff8_committed_row_ops,
+            );
 
-            let pivot_prefix_matched = wb
-                .pivot_shifts
-                .starts_with(&self.biff8_committed_pivot_shifts);
-            if pivot_prefix_matched {
-                wb.pivot_shifts
-                    .drain(..self.biff8_committed_pivot_shifts.len());
-            } else {
-                let common = self
-                    .biff8_committed_pivot_shifts
-                    .iter()
-                    .zip(&wb.pivot_shifts)
-                    .take_while(|(a, b)| a == b)
-                    .count();
-                let mut rebased = Vec::with_capacity(
-                    (self.biff8_committed_pivot_shifts.len() - common)
-                        + (wb.pivot_shifts.len() - common),
-                );
-                for (sheet, axis, at, n, delete) in
-                    self.biff8_committed_pivot_shifts[common..].iter().rev()
-                {
-                    rebased.push((sheet.clone(), *axis, *at, *n, !*delete));
-                }
-                rebased.extend_from_slice(&wb.pivot_shifts[common..]);
-                wb.pivot_shifts = rebased;
-            }
+            let pivot_prefix_matched = crate::model::rebase_pivot_shifts(
+                &mut wb.pivot_shifts,
+                &self.biff8_committed_pivot_shifts,
+            );
 
             if row_ops_prefix_matched
                 && pivot_prefix_matched

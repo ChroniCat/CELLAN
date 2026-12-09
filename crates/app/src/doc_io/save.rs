@@ -22,6 +22,59 @@ pub(crate) fn receive_host_save(host: &mut impl DocIoHost, clock: u64) {
     receive_host_save_with_watermark(host, clock, None);
 }
 
+pub(crate) fn receive_host_save_with_biff8(
+    host: &mut impl DocIoHost,
+    clock: u64,
+    watermark_seq: Option<u64>,
+    biff8_receipt: Option<sheetcore::sync::Biff8SaveReceipt>,
+) {
+    // Phase A: Keep shared-file BIFF8 peers aligned with the host's updated on-disk `.xls`
+    // digest and rebase committed `biff8_row_ops` even when concurrent post-save edits keep
+    // `wb.dirty == true` or `wm_ok == false`.
+    if host.is_delegated_collab_client()
+        && let Some(biff8) = biff8_receipt.as_ref()
+    {
+        let (c, _) = host.io_mut();
+        if c.tasks.saving.is_none() && c.wb.biff8_source.is_some() {
+            let matches_prev = match biff8.prev_source {
+                Some(prev) => c.wb.biff8_source == Some(prev),
+                None => c.wb.biff8_source != Some(biff8.new_source),
+            };
+            if matches_prev {
+                let prev_pivots_synced = c.doc.collab.shift_intro.synced_pivots_digest
+                    == Some(sheetcore::pivot_sync::pivots_digest(c.wb));
+                sheetcore::model::rebase_biff8_row_ops(
+                    &mut c.wb.biff8_row_ops,
+                    &biff8.committed_row_ops,
+                );
+                if !biff8.committed_row_ops.is_empty() {
+                    let committed_shifts = sheetcore::model::biff8_row_ops_to_pivot_shifts(
+                        &c.wb.sheets,
+                        &biff8.committed_row_ops,
+                    );
+                    sheetcore::model::rebase_pivot_shifts(
+                        &mut c.wb.pivot_shifts,
+                        &committed_shifts,
+                    );
+                    let new_pd = sheetcore::pivot_sync::pivots_digest(c.wb);
+                    if prev_pivots_synced {
+                        c.doc.collab.shift_intro.synced_pivots_digest = Some(new_pd);
+                    }
+                    c.doc.collab.shift_intro.last_known_pivots_digest = Some(new_pd);
+                }
+                c.wb.biff8_source = Some(biff8.new_source);
+                c.doc.collab.wb_base_hash = hex::encode(biff8.new_source);
+                c.tasks.autosave_paused_for_format = None;
+            } else if c.wb.biff8_source == Some(biff8.new_source)
+                && c.doc.collab.wb_base_hash.is_empty()
+            {
+                c.doc.collab.wb_base_hash = hex::encode(biff8.new_source);
+            }
+        }
+    }
+    receive_host_save_with_watermark(host, clock, watermark_seq);
+}
+
 pub(crate) fn receive_host_save_with_watermark(
     host: &mut impl DocIoHost,
     clock: u64,
@@ -43,6 +96,7 @@ pub(crate) fn receive_host_save_with_watermark(
         && covers
         && wm_ok
         && c.tasks.saving.is_none()
+        && c.wb.biff8_row_ops.is_empty()
         && c.doc.collab.peer.as_ref().is_some_and(|p| p.clock <= clock)
         && (c.wb.dirty || was_waiting)
     {
@@ -663,6 +717,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                     }
                     // 另存成功后新文件是按当前已知内容完整写出的；诊断清掉，
                     // 后续对这份新文件的覆盖保存不再被旧文件的缺口挡住。
+                    let biff8_receipt = c.tasks.last_biff8_save_receipt.take();
                     if c.wb.path.as_deref() == Some(path.as_path()) {
                         if c.wb.xlsb_source.is_none() && c.wb.biff8_source.is_none() {
                             c.doc.load.load_diag = None;
@@ -670,12 +725,11 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                             c.wb.load_incomplete = false;
                             clear_load_incomplete = true;
                         }
+                        if let Some(ref biff8) = biff8_receipt {
+                            c.doc.collab.wb_base_hash = hex::encode(biff8.new_source);
+                        }
                         if let (Some(net), Some((clock, cursor))) = (&*c.net, saved_host) {
-                            if cursor.is_some() {
-                                net.broadcast_saved_with_cursor(clock, cursor);
-                            } else {
-                                net.broadcast_saved(clock);
-                            }
+                            net.notify_saved_receipt_with_biff8(clock, cursor, biff8_receipt);
                         }
                     }
                     if !c.wb.dirty {
@@ -808,6 +862,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                             .into_owned();
                         // 挂起的文档保存成功同样要解除旧诊断：否则切回来还会拿
                         // 已经修好的旧缺口挡住保存。
+                        let biff8_receipt = doc.core.tasks.last_biff8_save_receipt.take();
                         if doc.core.wb.path.as_deref() == Some(path.as_path()) {
                             if doc.core.wb.xlsb_source.is_none()
                                 && doc.core.wb.biff8_source.is_none()
@@ -825,10 +880,13 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                                     doc.state.load.notice = None;
                                 }
                             }
+                            if let Some(ref biff8) = biff8_receipt {
+                                doc.state.collab.wb_base_hash = hex::encode(biff8.new_source);
+                            }
                             if let (Some(net), Some((clock, cursor))) =
                                 (doc.core.net.as_ref(), saved_host)
                             {
-                                net.notify_saved_receipt(clock, cursor);
+                                net.notify_saved_receipt_with_biff8(clock, cursor, biff8_receipt);
                             }
                         }
                         if !doc.core.wb.dirty {
@@ -1008,18 +1066,23 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
                 let last_typing = a.last_typing_input;
                 let active_bg_recalc = c.doc.calc.bg_recalc_rx.is_some();
                 let due = match &mut c.workspace.tabs[index] {
-                    TabSlot::Active => c.tasks.autosave_due_while_editing_and_recalc(
+                    TabSlot::Active => c.tasks.autosave_due_for_doc(
                         c.wb,
+                        c.doc.load.load_diag.as_ref(),
+                        Some(*c.doc_gen),
                         ctx,
                         is_editing,
                         last_typing,
                         active_bg_recalc,
                     ),
-                    TabSlot::Parked(doc) => doc.core.tasks.autosave_due_while_editing(
+                    TabSlot::Parked(doc) => doc.core.tasks.autosave_due_for_doc(
                         &doc.core.wb,
+                        doc.state.load.load_diag.as_ref(),
+                        Some(doc.core.doc_gen),
                         ctx,
                         is_editing,
                         last_typing,
+                        false,
                     ),
                 };
                 (active, due)

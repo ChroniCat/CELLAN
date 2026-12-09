@@ -50,7 +50,9 @@ try {
         "manual_cut_keeps_cached_formula_results_on_wire_and_through_undo",
         "native_xlsb_import_reads_brt_calc_prop_full_precision",
         "transform_text_in_rect_uses_authored_input_and_skips_spills_and_non_text",
-        "tx_commit_contract_is_exact_across_noop_style_value_mixed_rich_and_remote")
+        "tx_commit_contract_is_exact_across_noop_style_value_mixed_rich_and_remote",
+        "biff8_saved_receipt_and_row_op_rebase_roundtrip_and_compat",
+        "overlay_propagates_biff8_source_and_row_ops_to_shared_peer_but_not_blank_guest")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "audit_extra_dist") @(
         "dated_cash_flows_keep_amounts_and_dates_on_the_same_row",
         "ols_limits_scratch_and_work_before_solving",
@@ -299,7 +301,13 @@ try {
         "m55_threshold_async_replace_t_minus_1_t_t_plus_1",
         "m55_threshold_collab_outbox_frame_budget_t_minus_1_t_t_plus_1",
         "m55_threshold_cow_batch_history_t_minus_1_t_t_plus_1",
-        "m55_threshold_sync_async_recalc_and_style_chunk_t_minus_1_t_t_plus_1")
+        "m55_threshold_sync_async_recalc_and_style_chunk_t_minus_1_t_t_plus_1",
+        "biff8_seamless_autosave_works_for_single_user_host_active_and_parked_tabs_and_blocks_unsafe_docs",
+        "biff8_autosave_format_ceiling_pauses_without_spinning_preserves_dirty_and_resumes_on_edit",
+        "biff8_shared_drive_delta_sync_and_failover_after_single_and_double_host_save",
+        "biff8_shared_drive_parked_tab_host_save_and_parked_peer_failover",
+        "biff8_shared_drive_failover_after_prejoin_row_ops_over_delta_and_full_snapshot_and_undo",
+        "biff8_shared_drive_failover_save_then_unsaved_row_op_and_watermark_race")
     # Preserve individual assertions, even if an unrelated test was added in
     # the same commit. Check the tests actually executed, not the filter count.
     if ($env:CELLAN_ARCH_DIFF_BASE) {

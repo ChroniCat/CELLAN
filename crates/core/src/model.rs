@@ -3064,10 +3064,146 @@ impl PackageRevision {
 
 /// Whole-row structural operation recorded against an active `biff8_source` baseline
 /// so `biff8_native` can replay row shifts + post-structural edits in pure Rust.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BiffRowOp {
     InsertRows { sheet_idx: usize, at: u32, count: u32 },
     DeleteRows { sheet_idx: usize, at: u32, count: u32 },
+}
+
+impl BiffRowOp {
+    #[inline]
+    pub const fn invert(self) -> Self {
+        match self {
+            Self::InsertRows {
+                sheet_idx,
+                at,
+                count,
+            } => Self::DeleteRows {
+                sheet_idx,
+                at,
+                count,
+            },
+            Self::DeleteRows {
+                sheet_idx,
+                at,
+                count,
+            } => Self::InsertRows {
+                sheet_idx,
+                at,
+                count,
+            },
+        }
+    }
+
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        let (sheet_idx, at, count) = match *self {
+            Self::InsertRows {
+                sheet_idx,
+                at,
+                count,
+            }
+            | Self::DeleteRows {
+                sheet_idx,
+                at,
+                count,
+            } => (sheet_idx, at, count),
+        };
+        sheet_idx < crate::sync::MAX_SHEET_INDEX
+            && count >= 1
+            && at < crate::sync::MAX_ROWS
+            && (u64::from(at) + u64::from(count)) <= u64::from(crate::sync::MAX_ROWS)
+    }
+
+    #[inline]
+    pub fn is_valid_for_sheets(&self, sheet_count: usize) -> bool {
+        let sheet_idx = match *self {
+            Self::InsertRows { sheet_idx, .. } | Self::DeleteRows { sheet_idx, .. } => sheet_idx,
+        };
+        sheet_idx < sheet_count && self.is_valid()
+    }
+}
+
+/// Rebase `live` BIFF8 row ops relative to a newly saved disk baseline that already
+/// incorporates `committed` row ops. Returns `true` when `live` started with `committed`
+/// (normal prefix drain), or `false` when live ops diverged and required inverse rebasing.
+pub fn rebase_biff8_row_ops(live: &mut Vec<BiffRowOp>, committed: &[BiffRowOp]) -> bool {
+    if live.starts_with(committed) {
+        live.drain(..committed.len());
+        true
+    } else {
+        let common = committed
+            .iter()
+            .zip(live.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut rebased =
+            Vec::with_capacity((committed.len() - common) + (live.len() - common));
+        for op in committed[common..].iter().rev() {
+            rebased.push(op.invert());
+        }
+        rebased.extend_from_slice(&live[common..]);
+        *live = rebased;
+        false
+    }
+}
+
+/// Project committed BIFF8 row operations to their corresponding `Workbook::pivot_shifts`
+/// tuples `(sheet_name, axis=0, at, count, is_delete)`.
+pub fn biff8_row_ops_to_pivot_shifts(
+    sheets: &[Sheet],
+    ops: &[BiffRowOp],
+) -> Vec<(String, u8, u32, u32, bool)> {
+    let mut out = Vec::with_capacity(ops.len());
+    for &op in ops {
+        match op {
+            BiffRowOp::InsertRows {
+                sheet_idx,
+                at,
+                count,
+            } => {
+                if let Some(sh) = sheets.get(sheet_idx) {
+                    out.push((sh.name.clone(), 0u8, at, count, false));
+                }
+            }
+            BiffRowOp::DeleteRows {
+                sheet_idx,
+                at,
+                count,
+            } => {
+                if let Some(sh) = sheets.get(sheet_idx) {
+                    out.push((sh.name.clone(), 0u8, at, count, true));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Rebase `live` `Workbook::pivot_shifts` relative to a newly saved disk baseline that
+/// already incorporates `committed` shifts. Returns `true` on exact prefix drain.
+pub fn rebase_pivot_shifts(
+    live: &mut Vec<(String, u8, u32, u32, bool)>,
+    committed: &[(String, u8, u32, u32, bool)],
+) -> bool {
+    if live.starts_with(committed) {
+        live.drain(..committed.len());
+        true
+    } else {
+        let common = committed
+            .iter()
+            .zip(live.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut rebased =
+            Vec::with_capacity((committed.len() - common) + (live.len() - common));
+        for (sheet, axis, at, n, delete) in committed[common..].iter().rev() {
+            rebased.push((sheet.clone(), *axis, *at, *n, !*delete));
+        }
+        rebased.extend_from_slice(&live[common..]);
+        *live = rebased;
+        false
+    }
 }
 
 #[derive(Clone, Debug, Default)]

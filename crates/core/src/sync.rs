@@ -1466,6 +1466,28 @@ pub const fn infer_legacy_protocol_gen(raw_protocol_gen: u16, reorder_tx: bool) 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CellShiftPhase { #[default] Forward, Undo, Redo }
 
+/// Authoritative BIFF8 in-place save receipt carried on `Msg::Saved` so shared-file peers
+/// stay aligned with the host's updated on-disk `.xls` digest and rebase committed row ops
+/// without discarding concurrent post-save edits.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Biff8SaveReceipt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_source: Option<[u8; 32]>,
+    pub new_source: [u8; 32],
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub committed_row_ops: Vec<crate::model::BiffRowOp>,
+}
+
+impl Biff8SaveReceipt {
+    pub fn is_valid(&self) -> bool {
+        self.committed_row_ops.len() <= MAX_BATCH_ITEMS
+            && self
+                .committed_row_ops
+                .iter()
+                .all(crate::model::BiffRowOp::is_valid)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "t")]
 pub enum Msg {
@@ -1726,6 +1748,9 @@ pub enum Msg {
         /// 本次保存快照覆盖的宿主权威房间水位（含列宽/行高/样式/合并等非单元格元数据）；`None` 兼容旧版宿主。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         watermark_seq: Option<u64>,
+        /// 宿主原位写回 BIFF8 `.xls` 后的新文件摘要与已落盘整行结构记录；非 BIFF8 或旧版宿主省略。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        biff8: Option<Biff8SaveReceipt>,
     },
     /// 协作成员宣告自己持有经过官方公钥签名的新版可执行文件（供房间内旧版成员无感接力更新）
     UpdateAnnounce {
@@ -2376,8 +2401,10 @@ impl Msg {
                         cell_in_bounds(*sheet, r1, c1) && cell_in_bounds(*sheet, r2, c2)
                     })
             }
-            Msg::Saved { clock, watermark_seq, .. } => {
-                ts_ok(*clock) && watermark_seq.is_none_or(ts_ok)
+            Msg::Saved { clock, watermark_seq, biff8, .. } => {
+                ts_ok(*clock)
+                    && watermark_seq.is_none_or(ts_ok)
+                    && biff8.as_ref().is_none_or(Biff8SaveReceipt::is_valid)
             }
             Msg::UpdateAnnounce {
                 version,
@@ -5057,5 +5084,78 @@ mod tests {
             session: "x".repeat(MAX_SHORT_TEXT + 1),
         };
         assert!(!oversized.is_within_limits());
+    }
+
+    #[test]
+    fn biff8_saved_receipt_and_row_op_rebase_roundtrip_and_compat() {
+        use crate::model::{BiffRowOp, rebase_biff8_row_ops};
+
+        let op1 = BiffRowOp::InsertRows { sheet_idx: 0, at: 5, count: 1 };
+        let op2 = BiffRowOp::DeleteRows { sheet_idx: 0, at: 12, count: 2 };
+        let receipt = Biff8SaveReceipt {
+            prev_source: Some([0x11; 32]),
+            new_source: [0x22; 32],
+            committed_row_ops: vec![op1],
+        };
+        let msg = Msg::Saved {
+            site: 1,
+            clock: 42,
+            watermark_seq: Some(9),
+            biff8: Some(receipt.clone()),
+        };
+        assert!(msg.is_within_limits());
+
+        // JSON and compact v3 roundtrip preserve Biff8SaveReceipt identically.
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(json.contains("\"biff8\""));
+        let decoded: Msg = serde_json::from_str(&json).unwrap();
+        match decoded {
+            Msg::Saved { site, clock, watermark_seq, biff8 } => {
+                assert_eq!(site, 1);
+                assert_eq!(clock, 42);
+                assert_eq!(watermark_seq, Some(9));
+                assert_eq!(biff8, Some(receipt.clone()));
+            }
+            other => panic!("expected Saved, got {other:?}"),
+        }
+        let compact = encode_msg_compact(&msg);
+        match decode_msg_compact(&compact) {
+            Some(Msg::Saved { biff8, .. }) => assert_eq!(biff8, Some(receipt)),
+            other => panic!("expected compact Saved, got {other:?}"),
+        }
+
+        // Legacy Saved without biff8 deserializes cleanly, and non-BIFF8 Saved omits "biff8".
+        let legacy: Msg = serde_json::from_str(r#"{"t":"Saved","site":1,"clock":7}"#).unwrap();
+        match legacy {
+            Msg::Saved { site, clock, watermark_seq, biff8 } => {
+                assert_eq!((site, clock, watermark_seq, biff8), (1, 7, None, None));
+            }
+            other => panic!("expected legacy Saved, got {other:?}"),
+        }
+        let plain_saved = Msg::Saved { site: 1, clock: 7, watermark_seq: Some(3), biff8: None };
+        assert!(!serde_json::to_string(&plain_saved).unwrap().contains("\"biff8\""));
+
+        // Invalid row op (count=0 or out-of-range row) rejected by is_within_limits.
+        let bad_saved = Msg::Saved {
+            site: 1,
+            clock: 1,
+            watermark_seq: None,
+            biff8: Some(Biff8SaveReceipt {
+                prev_source: None,
+                new_source: [0x33; 32],
+                committed_row_ops: vec![BiffRowOp::InsertRows { sheet_idx: 0, at: 0, count: 0 }],
+            }),
+        };
+        assert!(!bad_saved.is_within_limits());
+
+        // Rebase drains only committed prefix and preserves concurrent post-save ops.
+        let mut live = vec![op1, op2];
+        assert!(rebase_biff8_row_ops(&mut live, &[op1]));
+        assert_eq!(live, vec![op2]);
+
+        // Rebase on diverged journal (op1 undone while save was in flight) emits inverse.
+        let mut diverged = Vec::new();
+        assert!(!rebase_biff8_row_ops(&mut diverged, &[op1]));
+        assert_eq!(diverged, vec![op1.invert()]);
     }
 }

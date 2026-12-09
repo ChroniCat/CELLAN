@@ -172,7 +172,11 @@ pub enum NetEvent {
     /// 协作者请求宿主将权威状态写回原文件
     SaveRequested { site: u32, name: String },
     /// 宿主已完成原文件保存，通知在线成员清除脏状态
-    Saved { clock: u64, watermark_seq: Option<u64> },
+    Saved {
+        clock: u64,
+        watermark_seq: Option<u64>,
+        biff8: Option<sheetcore::sync::Biff8SaveReceipt>,
+    },
     /// 房间内有成员持有经过官方公钥校验的新版本可执行文件
     PeerUpdateOffer {
         peer_site: u32,
@@ -1596,6 +1600,9 @@ impl PreparedGuestSnapshot {
 #[derive(Clone, Debug)]
 struct HostWatermark {
     seq: u64,
+    /// Monotonic counter incremented on every host `Saved` broadcast so `capture_intro`
+    /// retries if an in-place save completes concurrently with overlay capture.
+    save_gen: u64,
     op_seqs: SeqMap,
     style_seqs: SeqMap,
     log_floor_seq: u64,
@@ -1618,6 +1625,7 @@ impl Default for HostWatermark {
     fn default() -> Self {
         Self {
             seq: 1,
+            save_gen: 0,
             op_seqs: SeqMap::new(),
             style_seqs: SeqMap::new(),
             log_floor_seq: 0,
@@ -4609,7 +4617,8 @@ impl Net {
         let _order = self.room_order.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         *self.sheet_names.lock().unwrap_or_else(|e| e.into_inner()) = workbook.sheets.iter().map(|s| s.name.clone()).collect();
         if let Some(host)=&self.shift_host {
-            *lock_unpoison(&host.seed)= Some((lock_unpoison(&host.wm).seq, Arc::new(CellShiftOverlay::capture(workbook))));
+            let wm = lock_unpoison(&host.wm);
+            *lock_unpoison(&host.seed)= Some((wm.seq, wm.save_gen, Arc::new(CellShiftOverlay::capture(workbook))));
         }
         if let Some(hb) = &self.host_baseline {
             let base = peer
@@ -5575,7 +5584,7 @@ impl Net {
     /// 使用拍保存快照时刻捕获的 `(wm_seq, struct_rev)` 异步校验文件 `(len, modified)` 稳定后登记检查点并广播 `Saved`。
     #[allow(dead_code)]
     pub fn broadcast_saved_with_cursor(&self, clock: u64, cursor: Option<(u64, usize)>) {
-        self.send_saved_receipt_impl(clock, cursor, true);
+        self.send_saved_receipt_impl(clock, cursor, true, None);
     }
 
     fn send_saved_receipt_impl(
@@ -5583,18 +5592,39 @@ impl Net {
         clock: u64,
         cursor: Option<(u64, usize)>,
         explicit_cursor: bool,
+        biff8: Option<sheetcore::sync::Biff8SaveReceipt>,
     ) {
         if !self.hosting {
             return;
         }
+        let _order = self
+            .room_order
+            .as_ref()
+            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         {
             let mut staged = self.staged_save_cursor.lock().unwrap_or_else(|e| e.into_inner());
             if staged.is_some_and(|(c, _, _)| c <= clock) {
                 *staged = None;
             }
         }
-        if let (Some((saved_seq, saved_srev)), Some(hp), Some(wm)) =
-            (cursor, &self.host_file_path, &self.host_watermark)
+        let mut recorded_biff8_checkpoint = false;
+        if let Some(wm) = &self.host_watermark {
+            let mut w = wm.lock().unwrap_or_else(|e| e.into_inner());
+            w.save_gen = w.save_gen.saturating_add(1);
+            if let (Some((saved_seq, saved_srev)), Some(biff8_rcpt)) = (cursor, biff8.as_ref()) {
+                let cur_srev = self
+                    .host_structs
+                    .as_ref()
+                    .map_or(0, |h| h.lock().unwrap_or_else(|e| e.into_inner()).len());
+                if explicit_cursor || (w.seq == saved_seq && cur_srev == saved_srev) {
+                    w.record_checkpoint(hex::encode(biff8_rcpt.new_source), saved_seq, saved_srev);
+                    recorded_biff8_checkpoint = true;
+                }
+            }
+        }
+        if !recorded_biff8_checkpoint
+            && let (Some((saved_seq, saved_srev)), Some(hp), Some(wm)) =
+                (cursor, &self.host_file_path, &self.host_watermark)
             && let Some(path) = hp.lock().unwrap_or_else(|e| e.into_inner()).clone()
         {
             let wm_clone = wm.clone();
@@ -5659,8 +5689,11 @@ impl Net {
             site: self.site,
             clock,
             watermark_seq,
+            biff8,
         };
-        if let Ok(s) = serde_json::to_string(&msg) {
+        if let Some(roster) = &self.host_roster {
+            queue_room_change(&self.cmd, roster, None, RoomChange::Message(msg));
+        } else if let Ok(s) = serde_json::to_string(&msg) {
             let _ = self.cmd.send(Cmd::Broadcast(s));
         }
     }
@@ -5668,18 +5701,32 @@ impl Net {
     /// 宿主保存完成后的统一回执广播入口（按是否持有快照时刻游标自动分派，供活动与后台宿主复用）。
     #[allow(dead_code)]
     pub fn notify_saved_receipt(&self, clock: u64, cursor: Option<(u64, usize)>) {
+        self.notify_saved_receipt_with_biff8(clock, cursor, None);
+    }
+
+    /// 宿主保存完成后的统一回执广播入口（支持随附 BIFF8 `.xls` 新摘要与已落盘整行记录）。
+    pub fn notify_saved_receipt_with_biff8(
+        &self,
+        clock: u64,
+        cursor: Option<(u64, usize)>,
+        biff8: Option<sheetcore::sync::Biff8SaveReceipt>,
+    ) {
         if cursor.is_some() {
-            self.send_saved_receipt_impl(clock, cursor, true);
+            self.send_saved_receipt_impl(clock, cursor, true, biff8);
         } else {
-            self.send_saved_receipt_auto(clock);
+            self.send_saved_receipt_auto(clock, biff8);
         }
     }
 
     pub fn broadcast_saved(&self, clock: u64) {
-        self.send_saved_receipt_auto(clock);
+        self.send_saved_receipt_auto(clock, None);
     }
 
-    fn send_saved_receipt_auto(&self, clock: u64) {
+    fn send_saved_receipt_auto(
+        &self,
+        clock: u64,
+        biff8: Option<sheetcore::sync::Biff8SaveReceipt>,
+    ) {
         if !self.hosting {
             return;
         }
@@ -5692,7 +5739,7 @@ impl Net {
             }
         };
         if let Some(cur) = staged {
-            self.send_saved_receipt_impl(clock, Some(cur), true);
+            self.send_saved_receipt_impl(clock, Some(cur), true, biff8);
             return;
         }
         let cursor = (|| {
@@ -5709,7 +5756,7 @@ impl Net {
             // 未显式调 `note_save_snapshot` 时，仅在写盘期间逻辑时钟与房间水位均未越过快照时刻 `clock` 时才登记检查点
             (max_clk <= clock && wm_seq <= clock.max(1)).then_some((wm_seq, srev))
         })();
-        self.send_saved_receipt_impl(clock, cursor, false);
+        self.send_saved_receipt_impl(clock, cursor, false, biff8);
     }
 
     /// 广播格式变更（自动启用调色板字典编码，消除数十万格重复序列化 `CellStyle`）
@@ -11003,8 +11050,8 @@ fn join_session(
                         Msg::LockRelease { site, sheet, row, col } => {
                             let _ = evt_tx.send(NetEvent::LockRelease { site, sheet, row, col });
                         }
-                        Msg::Saved { clock, watermark_seq, .. } => {
-                            let _ = evt_tx.send(NetEvent::Saved { clock, watermark_seq });
+                        Msg::Saved { clock, watermark_seq, biff8, .. } => {
+                            let _ = evt_tx.send(NetEvent::Saved { clock, watermark_seq, biff8 });
                         }
                         Msg::CursorMsg(c) => {
                             let _ = evt_tx.send_cursor(NetEvent::Cursor(c));

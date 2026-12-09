@@ -46,19 +46,27 @@ fn xls_autosave_avoids_typing_storm_and_backs_off_smoothly() {
     //    - Initial idle threshold <= 5s (preserves 6s idle test in document_tests.rs:4940)
     //    - Active typing cap = 30s (never spawns COM every 2s-5s mid-typing)
     //    - Scales cleanly after slow COM/binary saves.
+    //    - Realistic seamless BIFF8 `.xls` carries `load_incomplete = true` + `biff8_relocatable = true`.
     let mut biff_wb = Workbook::new_blank();
     biff_wb.path = Some(PathBuf::from("complex.xls"));
     biff_wb.biff8_source = Some([7u8; 32]);
+    biff_wb.load_incomplete = true;
     biff_wb.dirty = true;
+    let mut seamless_diag = sheetcore::xlsx::LoadDiag::default();
+    seamless_diag.biff8_relocatable = true;
+    let non_seamless_diag = sheetcore::xlsx::LoadDiag::default();
     tasks.last_save_ms = None;
     assert_eq!(tasks.autosave_windows(&biff_wb), (5_000, 30_000));
     // Continuous typing for 10s with recent edit must not fire.
     tasks.last_edit = Some(Instant::now());
     tasks.autosave_dirty_since = Some(Instant::now() - Duration::from_secs(10));
-    assert!(!tasks.autosave_due(&biff_wb, None));
-    // Idle for 6s fires promptly.
+    assert!(!tasks.autosave_due_with_diag(&biff_wb, Some(&seamless_diag), None));
+    // Idle for 6s fires promptly for seamless BIFF8 even with `load_incomplete = true`.
     tasks.last_edit = Some(Instant::now() - Duration::from_secs(6));
-    assert!(tasks.autosave_due(&biff_wb, None));
+    assert!(tasks.autosave_due_with_diag(&biff_wb, Some(&seamless_diag), None));
+    // Without seamless BIFF8 diagnostics, `load_incomplete = true` remains strictly blocked.
+    assert!(!tasks.autosave_due_with_diag(&biff_wb, Some(&non_seamless_diag), None));
+    assert!(!tasks.autosave_due(&biff_wb, None));
     // After a 2.5s save -> 15s idle / 30s continuous; after a 6s save -> 30s idle / 60s continuous.
     tasks.last_save_ms = Some(2_500);
     assert_eq!(tasks.autosave_windows(&biff_wb), (15_000, 30_000));
@@ -390,5 +398,872 @@ fn open_formula_cache_reuse_honors_declared_current_and_nonfatal_notices() {
         };
         assert_eq!(wb.sheets[0].value(0, 1), Value::Number(20.0));
         assert_eq!(wb.sheets[0].value(0, 2), Value::Number(2.0));
+    }
+}
+
+fn copy_xls_fixture(env: &TestEnv, fixture_rel: &str, dest_rel: &str) -> PathBuf {
+    let dest = env.path(dest_rel);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture_rel);
+    std::fs::copy(&src, &dest).unwrap_or_else(|e| {
+        panic!("copy fixture {} -> {}: {e}", src.display(), dest.display())
+    });
+    dest
+}
+
+fn new_test_app(name: &str) -> SheetApp {
+    let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+    app.app.my_name = name.into();
+    app.app.autosave = true;
+    app
+}
+
+fn open_path_until_ready(app: &mut SheetApp, path: PathBuf) {
+    app.open_path(path);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while (app.tasks.open_rx.is_some() || app.tasks.open_aux_rx.is_some())
+        && Instant::now() < deadline
+    {
+        app.poll_open();
+        app.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        app.tasks.open_rx.is_none() && app.tasks.open_aux_rx.is_none(),
+        "open_path timed out waiting for load/aux completion"
+    );
+    let _ = app
+        .tasks
+        .poll_base_hash(&app.wb, &mut app.doc.collab.wb_base_hash);
+}
+
+fn wait_for_saves_idle(app: &mut SheetApp) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while app.has_pending_save() && Instant::now() < deadline {
+        app.poll_save();
+        app.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!app.has_pending_save(), "timed out waiting for save completion");
+}
+
+fn edit_cell_text(app: &mut SheetApp, row: u32, col: u32, text: &str) {
+    app.sel = (row, col);
+    app.sel_end = (row, col);
+    app.begin_edit(Some(text.into()));
+    assert!(app.commit_edit(None), "commit_edit failed at ({row}, {col})");
+}
+
+fn pump_pair_until(
+    a: &mut SheetApp,
+    b: &mut SheetApp,
+    timeout_secs: u64,
+    what: &str,
+    pred: impl Fn(&SheetApp, &SheetApp) -> bool,
+) {
+    let ctx = egui::Context::default();
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    while !pred(a, b) && Instant::now() < deadline {
+        a.poll_net();
+        a.poll_save();
+        a.tick_session_monitor(&ctx);
+        b.poll_net();
+        b.poll_save();
+        b.tick_session_monitor(&ctx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(pred(a, b), "timed out waiting for: {what}");
+}
+
+fn promote_peer_to_host(peer: &mut SheetApp) {
+    let ctx = egui::Context::default();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while peer.net.as_ref().is_some_and(|n| !n.hosting) && !peer.doc.collab.room_lost {
+        peer.poll_net();
+        peer.tick_session_monitor(&ctx);
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if !peer.net.as_ref().is_some_and(|n| n.hosting) {
+        peer.promote_to_host();
+    }
+    let deadline2 = Instant::now() + Duration::from_secs(15);
+    while !peer.net.as_ref().is_some_and(|n| n.hosting) && Instant::now() < deadline2 {
+        peer.tick_session_monitor(&ctx);
+        peer.poll_net();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        peer.net.as_ref().is_some_and(|n| n.hosting),
+        "peer failed to promote to host, status={}",
+        peer.status
+    );
+}
+
+#[test]
+fn biff8_seamless_autosave_works_for_single_user_host_active_and_parked_tabs_and_blocks_unsafe_docs() {
+    let env = TestEnv::new("biff8-seamless-autosave");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let xls = copy_xls_fixture(
+        &env,
+        "../core/tests/fixtures/xls-m0/wps_invoice_ledger.xls",
+        "single/wps_invoice_ledger.xls",
+    );
+
+    // 1. Single-user active tab: real seamless BIFF8 open carries load_incomplete=true,
+    //    biff8_relocatable=true, and non-empty wb_base_hash, and autosaves cleanly.
+    let mut app = new_test_app("单机用户");
+    open_path_until_ready(&mut app, xls.clone());
+    assert!(app.wb.load_incomplete, "fixture must exercise realistic load_incomplete=true");
+    let d0 = app.wb.biff8_source.expect("fixture must bind biff8_source");
+    let diag = app.doc.load.load_diag.as_ref().expect("fixture must retain load_diag");
+    assert!(doc_io::open::is_biff8_seamless_open(&app.wb, diag));
+    assert_eq!(app.doc.collab.wb_base_hash, hex::encode(d0));
+
+    edit_cell_text(&mut app, 5, 0, "AUTOSAVE-ACTIVE-1");
+    assert!(app.wb.dirty);
+    let old = Instant::now() - Duration::from_secs(8);
+    app.tasks.last_edit = Some(old);
+    app.tasks.autosave_dirty_since = Some(old);
+    app.tick_autosave(None);
+    assert!(app.tasks.saving.is_some(), "active seamless BIFF8 tab must start autosave");
+    wait_for_saves_idle(&mut app);
+    assert!(!app.wb.dirty, "active seamless BIFF8 autosave must clear dirty");
+    let d1 = app.wb.biff8_source.expect("biff8_source must stay bound");
+    assert_ne!(d1, d0);
+    assert_eq!(app.doc.collab.wb_base_hash, hex::encode(d1));
+    assert_eq!(
+        sheetcore::xlsx::load_diag(&xls).unwrap().0.sheets[0].value(5, 0),
+        Value::Text("AUTOSAVE-ACTIVE-1".into())
+    );
+
+    // 2. Single-user parked tab: editing Tab 0 then switching to Tab 1 still autosaves Tab 0.
+    edit_cell_text(&mut app, 6, 0, "AUTOSAVE-PARKED-2");
+    app.tasks.last_edit = Some(Instant::now() - Duration::from_secs(8));
+    app.tasks.autosave_dirty_since = Some(Instant::now() - Duration::from_secs(8));
+    app.open_in_new_tab(PathBuf::new());
+    app.tick_autosave(None);
+    let parked_saving = matches!(&app.workspace.tabs[0], TabSlot::Parked(doc) if doc.core.tasks.saving.is_some());
+    assert!(parked_saving, "parked seamless BIFF8 tab must start autosave");
+    wait_for_saves_idle(&mut app);
+    let TabSlot::Parked(doc) = &app.workspace.tabs[0] else {
+        panic!("tab 0 must remain parked");
+    };
+    assert!(!doc.core.wb.dirty, "parked seamless BIFF8 autosave must clear dirty");
+    let d2 = doc.core.wb.biff8_source.expect("parked biff8_source must stay bound");
+    assert_ne!(d2, d1);
+    assert_eq!(doc.state.collab.wb_base_hash, hex::encode(d2));
+    assert_eq!(
+        sheetcore::xlsx::load_diag(&xls).unwrap().0.sheets[0].value(6, 0),
+        Value::Text("AUTOSAVE-PARKED-2".into())
+    );
+
+    // 3. Host shared-drive autosave on seamless BIFF8 `.xls`.
+    let shared_xls = copy_xls_fixture(
+        &env,
+        "../core/tests/fixtures/xls-m0/wps_invoice_ledger.xls",
+        "shared/host_autosave.xls",
+    );
+    session_lock::set_dir_marked_shared(&shared_xls, true).unwrap();
+    let mut host = new_test_app("甲");
+    open_path_until_ready(&mut host, shared_xls.clone());
+    assert!(host.net.as_ref().is_some_and(|n| n.hosting), "shared dir must auto-host");
+    let hd0 = host.wb.biff8_source.unwrap();
+    edit_cell_text(&mut host, 5, 0, "HOST-AUTOSAVE-1");
+    host.tasks.last_edit = Some(Instant::now() - Duration::from_secs(8));
+    host.tasks.autosave_dirty_since = Some(Instant::now() - Duration::from_secs(8));
+    host.tick_autosave(None);
+    assert!(host.tasks.saving.is_some(), "shared host seamless BIFF8 must start autosave");
+    wait_for_saves_idle(&mut host);
+    assert!(!host.wb.dirty);
+    assert_ne!(host.wb.biff8_source.unwrap(), hd0);
+    assert_eq!(
+        sheetcore::xlsx::load_diag(&shared_xls).unwrap().0.sheets[0].value(5, 0),
+        Value::Text("HOST-AUTOSAVE-1".into())
+    );
+    host.leave_session();
+
+    // 4. Strictly BLOCKED unsafe docs: damaged BIFF8, non-seamless BIFF8, pseudo-.xls,
+    //    password-encrypted, and digitally signed workbooks must NEVER autosave.
+    let mut tasks = DocumentTasks::default();
+    let old = Instant::now() - Duration::from_secs(12);
+    tasks.last_edit = Some(old);
+    tasks.autosave_dirty_since = Some(old);
+
+    let (mut base_wb, mut base_diag) = sheetcore::xlsx::load_diag(&xls).unwrap();
+    base_wb.dirty = true;
+    assert!(tasks.autosave_due_with_diag(&base_wb, Some(&base_diag), None));
+
+    // 4a. Damaged BIFF8 (fatal unknown diagnostic alongside biff8_relocatable=true)
+    let mut damaged_diag = base_diag.clone();
+    damaged_diag.push(Some("Sheet1"), "BIFF8", "损坏流", "fatal corruption".into(), true);
+    assert!(!tasks.autosave_due_with_diag(&base_wb, Some(&damaged_diag), None));
+
+    // 4b. Non-seamless BIFF8 (`biff8_relocatable = false`, e.g. opaque vendor stream)
+    base_diag.biff8_relocatable = false;
+    assert!(!tasks.autosave_due_with_diag(&base_wb, Some(&base_diag), None));
+
+    // 4c. Pseudo-.xls (GBK HTML with .xls extension)
+    let pseudo_path = env.path("pseudo/erp_export.xls");
+    std::fs::create_dir_all(pseudo_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &pseudo_path,
+        b"<html><body><table><tr><td>A</td><td>1</td></tr></table></body></html>",
+    )
+    .unwrap();
+    let (mut pseudo_wb, pseudo_diag) = sheetcore::xlsx::load_diag(&pseudo_path).unwrap();
+    pseudo_wb.dirty = true;
+    assert!(pseudo_wb.load_incomplete && pseudo_wb.biff8_source.is_none());
+    assert!(!tasks.autosave_due_with_diag(&pseudo_wb, Some(&pseudo_diag), None));
+
+    // 4d. Password-protected / write-reserved seamless BIFF8
+    let mut enc_wb = base_wb.clone();
+    let mut enc_diag = sheetcore::xlsx::LoadDiag::default();
+    enc_diag.biff8_relocatable = true;
+    enc_wb.file_sharing = Some(sheetcore::file_sharing::FileSharing::new(
+        false,
+        "Admin".into(),
+        Some(0x1234),
+    ));
+    assert!(!tasks.autosave_due_with_diag(&enc_wb, Some(&enc_diag), None));
+
+    // 4e. Digitally signed seamless BIFF8
+    let mut signed_wb = base_wb.clone();
+    signed_wb.document_signature_source = Some([9u8; 32]);
+    assert!(!tasks.autosave_due_with_diag(&signed_wb, Some(&enc_diag), None));
+}
+
+#[test]
+fn biff8_autosave_format_ceiling_pauses_without_spinning_preserves_dirty_and_resumes_on_edit() {
+    let env = TestEnv::new("biff8-autosave-ceiling-pause");
+    let xls = copy_xls_fixture(
+        &env,
+        "../core/tests/fixtures/office-compat/metadata.xls",
+        "metadata.xls",
+    );
+    let orig_bytes = std::fs::read(&xls).unwrap();
+
+    let mut app = new_test_app("甲");
+    open_path_until_ready(&mut app, xls.clone());
+    assert!(app.wb.biff8_source.is_some());
+    assert!(
+        app.doc
+            .load
+            .load_diag
+            .as_ref()
+            .is_some_and(|d| doc_io::open::is_biff8_seamless_open(&app.wb, d)),
+        "metadata.xls must open as seamless BIFF8"
+    );
+
+    // Trigger deterministic BIFF8 format ceiling via DV mutation (unsupported for in-place .xls).
+    app.wb.sheets[0].dv.push(sheetcore::dv::DataValidation {
+        ranges: vec![(0, 0, 3, 0)],
+        kind: sheetcore::dv::DvKind::Whole,
+        op: sheetcore::dv::DvOp::Between,
+        f1: "1".into(),
+        f2: "100".into(),
+        ..Default::default()
+    });
+    app.wb.sheets[0].dv_dirty = true;
+    app.wb.dirty = true;
+    app.doc_gen = app.doc_gen.wrapping_add(1);
+    let old = Instant::now() - Duration::from_secs(8);
+    app.tasks.last_edit = Some(old);
+    app.tasks.autosave_dirty_since = Some(old);
+
+    app.tick_autosave(None);
+    assert!(app.tasks.saving.is_some(), "first autosave attempt should start");
+    wait_for_saves_idle(&mut app);
+
+    // Must preserve dirty state, keep disk untouched, show save_err notice, and pause autosave.
+    assert!(app.wb.dirty, "failed autosave must NOT lose dirty state");
+    assert_eq!(std::fs::read(&xls).unwrap(), orig_bytes, "failed save must keep disk bytes intact");
+    assert!(
+        app.tasks.autosave_paused_for_format.is_some(),
+        "deterministic BIFF8 format ceiling must arm autosave_paused_for_format"
+    );
+    assert!(
+        app.tasks.autosave_retry_at.is_none(),
+        "deterministic BIFF8 pause must not arm periodic 12s retry timer"
+    );
+    assert!(
+        app.doc
+            .load
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.tag == Some("save_err") && n.detail.contains("数据验证")),
+        "save_err notice should surface DV guidance: {:?}",
+        app.doc.load.notice
+    );
+
+    // Subsequent autosave ticks (even far in the future) must NOT spin.
+    for _ in 0..5 {
+        app.tick_autosave(None);
+        assert!(app.tasks.saving.is_none(), "paused BIFF8 autosave must not spin endlessly");
+    }
+
+    // Reverting the unsupported DV edit and making a supported cell edit must unpause and succeed.
+    app.wb.sheets[0].dv.pop();
+    app.wb.sheets[0].dv_dirty = false;
+    edit_cell_text(&mut app, 0, 0, "RECOVERED-AFTER-PAUSE");
+    let old2 = Instant::now() - Duration::from_secs(8);
+    app.tasks.last_edit = Some(old2);
+    app.tasks.autosave_dirty_since = Some(old2);
+    app.tick_autosave(None);
+    assert!(app.tasks.saving.is_some(), "new edit must clear format pause and resume autosave");
+    wait_for_saves_idle(&mut app);
+    assert!(!app.wb.dirty, "recovered autosave must succeed and clear dirty");
+    assert!(app.tasks.autosave_paused_for_format.is_none());
+    assert_eq!(
+        sheetcore::xlsx::load_diag(&xls).unwrap().0.sheets[0].value(0, 0),
+        Value::Text("RECOVERED-AFTER-PAUSE".into())
+    );
+}
+
+#[test]
+fn biff8_shared_drive_delta_sync_and_failover_after_single_and_double_host_save() {
+    let env = TestEnv::new("biff8-delta-and-double-save-failover");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let xls = copy_xls_fixture(
+        &env,
+        "../core/tests/fixtures/xls-m0/wps_invoice_ledger.xls",
+        "shared/container_tracker.xls",
+    );
+    session_lock::set_dir_marked_shared(&xls, true).unwrap();
+
+    // 1. Host A opens seamless BIFF8 `.xls` -> non-empty wb_base_hash == hex(biff8_source) + hosts.
+    let mut host_a = new_test_app("甲");
+    open_path_until_ready(&mut host_a, xls.clone());
+    let d0 = host_a.wb.biff8_source.expect("host_a must have biff8_source");
+    assert_eq!(host_a.doc.collab.wb_base_hash, hex::encode(d0));
+    assert!(host_a.net.as_ref().is_some_and(|n| n.hosting));
+
+    // 2. Peer B opens same `.xls` -> hits fast delta-sync (`snapshot_is_delta == true`).
+    let mut peer_b = new_test_app("乙");
+    open_path_until_ready(&mut peer_b, xls.clone());
+    assert_eq!(peer_b.doc.collab.wb_base_hash, hex::encode(d0));
+    pump_pair_until(&mut host_a, &mut peer_b, 10, "peer_b delta join", |_, b| {
+        b.doc.collab.joined_doc
+    });
+    assert!(
+        peer_b.doc.collab.snapshot_is_delta,
+        "seamless BIFF8 peer opening same shared file must use fast delta-sync"
+    );
+    assert_eq!(peer_b.wb.biff8_source, Some(d0));
+
+    // 3. Host A edits and saves ONCE (D0 -> D1) -> Peer B receives updated biff8_source & wb_base_hash.
+    edit_cell_text(&mut host_a, 5, 0, "HOST-SAVE-1");
+    pump_pair_until(&mut host_a, &mut peer_b, 10, "edit 1 sync", |_, b| {
+        b.wb.sheet(0).value(5, 0) == Value::Text("HOST-SAVE-1".into())
+    });
+    host_a.save(false);
+    pump_pair_until(&mut host_a, &mut peer_b, 15, "save 1 receipt sync", |a, b| {
+        !a.has_pending_save()
+            && !a.wb.dirty
+            && a.wb.biff8_source.is_some_and(|d| d != d0)
+            && b.wb.biff8_source == a.wb.biff8_source
+            && !b.wb.dirty
+    });
+    let d1 = host_a.wb.biff8_source.unwrap();
+    assert_ne!(d1, d0);
+    assert_eq!(peer_b.wb.biff8_source, Some(d1));
+    assert_eq!(peer_b.doc.collab.wb_base_hash, hex::encode(d1));
+
+    // 4. Host A inserts a row + edits and saves a SECOND time (D1 -> D2).
+    //    Verifies BOTH `biff8_row_ops` AND `pivot_shifts` drain cleanly on Peer B!
+    host_a.structural(sheetcore::structural::Structural::InsertRows { at: 10, n: 1 });
+    edit_cell_text(&mut host_a, 10, 0, "HOST-SAVE-2-ROW");
+    pump_pair_until(&mut host_a, &mut peer_b, 10, "edit 2 + row op sync", |_, b| {
+        b.wb.sheet(0).value(10, 0) == Value::Text("HOST-SAVE-2-ROW".into())
+            && b.wb.biff8_row_ops.len() == 1
+            && b.wb.pivot_shifts.len() == 1
+    });
+    host_a.save(false);
+    pump_pair_until(&mut host_a, &mut peer_b, 15, "save 2 receipt sync", |a, b| {
+        !a.has_pending_save()
+            && !a.wb.dirty
+            && a.wb.biff8_source.is_some_and(|d| d != d1)
+            && b.wb.biff8_source == a.wb.biff8_source
+            && b.wb.biff8_row_ops.is_empty()
+            && b.wb.pivot_shifts.is_empty()
+    });
+    let d2 = host_a.wb.biff8_source.unwrap();
+    assert_ne!(d2, d1);
+    assert_eq!(peer_b.wb.biff8_source, Some(d2));
+    assert_eq!(peer_b.doc.collab.wb_base_hash, hex::encode(d2));
+    assert!(peer_b.wb.biff8_row_ops.is_empty(), "Save #2 must drain committed biff8_row_ops on Peer B");
+    assert!(peer_b.wb.pivot_shifts.is_empty(), "Save #2 must drain committed pivot_shifts on Peer B");
+
+    // 5. Peer C joining AFTER Host A's two saves still hits fast delta-sync against D2!
+    let mut peer_c = new_test_app("丙");
+    open_path_until_ready(&mut peer_c, xls.clone());
+    assert_eq!(peer_c.wb.biff8_source, Some(d2));
+    assert_eq!(peer_c.doc.collab.wb_base_hash, hex::encode(d2));
+    pump_pair_until(&mut host_a, &mut peer_c, 10, "peer_c post-save delta join", |_, c| {
+        c.doc.collab.joined_doc
+    });
+    assert!(
+        peer_c.doc.collab.snapshot_is_delta,
+        "peer joining from updated D2 after Host saves must still use fast delta-sync"
+    );
+    peer_c.leave_session();
+
+    // 6. Host A closes -> Peer B promotes to Host -> Peer B edits & saves in-place (D2 -> D3).
+    host_a.leave_session();
+    promote_peer_to_host(&mut peer_b);
+    assert_eq!(peer_b.wb.biff8_source, Some(d2));
+    edit_cell_text(&mut peer_b, 7, 0, "FAILOVER-HOST-B");
+    peer_b.save(false);
+    wait_for_saves_idle(&mut peer_b);
+    assert!(
+        !peer_b.wb.dirty,
+        "promoted Host B save must succeed without '来源已被其他进程修改': notice={:?}",
+        peer_b.doc.load.notice
+    );
+    assert!(
+        !peer_b
+            .doc
+            .load
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.tag == Some("save_err")),
+        "promoted Host B must not emit save_err: {:?}",
+        peer_b.doc.load.notice
+    );
+    let d3 = peer_b.wb.biff8_source.unwrap();
+    assert_ne!(d3, d2);
+
+    peer_b.leave_session();
+
+    let (reopened, _) = sheetcore::xlsx::load_diag(&xls).unwrap();
+    assert_eq!(reopened.sheets[0].value(5, 0), Value::Text("HOST-SAVE-1".into()));
+    assert_eq!(reopened.sheets[0].value(10, 0), Value::Text("HOST-SAVE-2-ROW".into()));
+    assert_eq!(reopened.sheets[0].value(7, 0), Value::Text("FAILOVER-HOST-B".into()));
+    assert_eq!(
+        reopened.sheets[0].get(43, 7).and_then(|c| c.formula.as_deref().map(str::to_owned)),
+        Some("=SUM(H5:H43)".to_owned())
+    );
+}
+
+#[test]
+fn biff8_shared_drive_parked_tab_host_save_and_parked_peer_failover() {
+    let env = TestEnv::new("biff8-parked-tab-save-and-failover");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let xls = copy_xls_fixture(
+        &env,
+        "../core/tests/fixtures/xls-m0/wps_invoice_ledger.xls",
+        "shared/parked_tracker.xls",
+    );
+    session_lock::set_dir_marked_shared(&xls, true).unwrap();
+
+    let mut host_a = new_test_app("甲");
+    open_path_until_ready(&mut host_a, xls.clone());
+    let d0 = host_a.wb.biff8_source.unwrap();
+
+    let mut peer_b = new_test_app("乙");
+    open_path_until_ready(&mut peer_b, xls.clone());
+    pump_pair_until(&mut host_a, &mut peer_b, 10, "parked test join", |_, b| {
+        b.doc.collab.joined_doc
+    });
+    assert!(peer_b.doc.collab.snapshot_is_delta);
+
+    // Host A edits Tab 0 then parks it behind Tab 1; Peer B also parks Tab 0 behind Tab 1.
+    edit_cell_text(&mut host_a, 5, 0, "PARKED-HOST-AUTOSAVE");
+    pump_pair_until(&mut host_a, &mut peer_b, 10, "sync before park", |_, b| {
+        b.wb.sheet(0).value(5, 0) == Value::Text("PARKED-HOST-AUTOSAVE".into())
+    });
+    host_a.tasks.last_edit = Some(Instant::now() - Duration::from_secs(8));
+    host_a.tasks.autosave_dirty_since = Some(Instant::now() - Duration::from_secs(8));
+    host_a.open_in_new_tab(PathBuf::new());
+    peer_b.open_in_new_tab(PathBuf::new());
+
+    // Host A autosaves parked Tab 0; Peer B receives Msg::Saved while parked in Tab 0!
+    host_a.tick_autosave(None);
+    assert!(
+        matches!(&host_a.workspace.tabs[0], TabSlot::Parked(doc) if doc.core.tasks.saving.is_some()),
+        "parked shared host BIFF8 tab must start autosave"
+    );
+    pump_pair_until(&mut host_a, &mut peer_b, 15, "parked save & peer receipt", |a, b| {
+        let host_d1 = match &a.workspace.tabs[0] {
+            TabSlot::Parked(doc) => {
+                if doc.core.tasks.saving.is_some() || doc.core.wb.dirty {
+                    return false;
+                }
+                doc.core.wb.biff8_source
+            }
+            TabSlot::Active => return false,
+        };
+        let Some(hd1) = host_d1.filter(|d| *d != d0) else {
+            return false;
+        };
+        match &b.workspace.tabs[0] {
+            TabSlot::Parked(doc) => {
+                doc.core.wb.biff8_source == Some(hd1)
+                    && doc.state.collab.wb_base_hash == hex::encode(hd1)
+                    && !doc.core.wb.dirty
+            }
+            TabSlot::Active => false,
+        }
+    });
+
+    // Switch back to Tab 0, close Host A, promote Peer B, edit and save in-place.
+    host_a.switch_tab(0);
+    host_a.leave_session();
+    peer_b.switch_tab(0);
+    promote_peer_to_host(&mut peer_b);
+    edit_cell_text(&mut peer_b, 6, 0, "PARKED-FAILOVER-SAVE");
+    peer_b.save(false);
+    wait_for_saves_idle(&mut peer_b);
+    assert!(
+        !peer_b.wb.dirty,
+        "failover save after parked-tab receipt must succeed: {:?}",
+        peer_b.doc.load.notice
+    );
+    peer_b.leave_session();
+
+    let (reopened, _) = sheetcore::xlsx::load_diag(&xls).unwrap();
+    assert_eq!(reopened.sheets[0].value(5, 0), Value::Text("PARKED-HOST-AUTOSAVE".into()));
+    assert_eq!(reopened.sheets[0].value(6, 0), Value::Text("PARKED-FAILOVER-SAVE".into()));
+}
+
+#[test]
+fn biff8_shared_drive_failover_after_prejoin_row_ops_over_delta_and_full_snapshot_and_undo() {
+    let env = TestEnv::new("biff8-prejoin-row-ops-failover");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+
+    // --- 4C-Delta: Host A inserts row (unsaved) BEFORE Peer B joins via fast delta-sync ---
+    {
+        let xls = copy_xls_fixture(
+            &env,
+            "../core/tests/fixtures/xls-m0/wps_invoice_ledger.xls",
+            "case_delta/ledger.xls",
+        );
+        session_lock::set_dir_marked_shared(&xls, true).unwrap();
+
+        let mut host_a = new_test_app("甲");
+        open_path_until_ready(&mut host_a, xls.clone());
+        assert_eq!(
+            host_a.wb.sheet(0).get(42, 7).and_then(|c| c.formula.as_deref().map(str::to_owned)),
+            Some("=SUM(H5:H42)".to_owned())
+        );
+        host_a.structural(sheetcore::structural::Structural::InsertRows { at: 10, n: 1 });
+        edit_cell_text(&mut host_a, 10, 0, "PREJOIN-DELTA-ROW");
+        assert_eq!(
+            host_a.wb.biff8_row_ops,
+            vec![sheetcore::model::BiffRowOp::InsertRows {
+                sheet_idx: 0,
+                at: 10,
+                count: 1,
+            }]
+        );
+
+        let mut peer_b = new_test_app("乙");
+        open_path_until_ready(&mut peer_b, xls.clone());
+        pump_pair_until(&mut host_a, &mut peer_b, 10, "4C-Delta join", |_, b| {
+            b.doc.collab.joined_doc
+        });
+        assert!(peer_b.doc.collab.snapshot_is_delta, "4C-Delta must take delta-sync path");
+        assert_eq!(peer_b.wb.biff8_row_ops, host_a.wb.biff8_row_ops);
+        assert_eq!(peer_b.wb.biff8_source, host_a.wb.biff8_source);
+
+        host_a.leave_session();
+        promote_peer_to_host(&mut peer_b);
+        peer_b.save(false);
+        wait_for_saves_idle(&mut peer_b);
+        assert!(!peer_b.wb.dirty, "4C-Delta failover save failed: {:?}", peer_b.doc.load.notice);
+        assert!(peer_b.wb.biff8_row_ops.is_empty());
+        peer_b.leave_session();
+
+        let (reopened, _) = sheetcore::xlsx::load_diag(&xls).unwrap();
+        assert_eq!(reopened.sheets[0].value(10, 0), Value::Text("PREJOIN-DELTA-ROW".into()));
+        assert_eq!(
+            reopened.sheets[0].get(43, 7).and_then(|c| c.formula.as_deref().map(str::to_owned)),
+            Some("=SUM(H5:H43)".to_owned())
+        );
+    }
+
+    // --- 4C-FullSnapshot: Host A inserts & deletes rows (unsaved) BEFORE Peer B joins via full snapshot ---
+    {
+        let xls = copy_xls_fixture(
+            &env,
+            "../core/tests/fixtures/xls-m0/wps_invoice_ledger.xls",
+            "case_full/ledger.xls",
+        );
+        session_lock::set_dir_marked_shared(&xls, true).unwrap();
+
+        let mut host_a = new_test_app("甲");
+        open_path_until_ready(&mut host_a, xls.clone());
+        host_a.structural(sheetcore::structural::Structural::InsertRows { at: 10, n: 2 });
+        host_a.structural(sheetcore::structural::Structural::DeleteRows { at: 11, n: 1 });
+        edit_cell_text(&mut host_a, 10, 0, "PREJOIN-FULL-ROW");
+        assert_eq!(
+            host_a.wb.biff8_row_ops,
+            vec![
+                sheetcore::model::BiffRowOp::InsertRows { sheet_idx: 0, at: 10, count: 2 },
+                sheetcore::model::BiffRowOp::DeleteRows { sheet_idx: 0, at: 11, count: 1 },
+            ]
+        );
+
+        // Open on Peer B without auto-join, clear wb_base_hash to force full snapshot, then join.
+        let (peer_wb, peer_diag) = sheetcore::xlsx::load_diag(&xls).unwrap();
+        let mut peer_b = new_test_app("乙");
+        peer_b.wb = peer_wb;
+        peer_b.doc.load.load_diag = Some(peer_diag);
+        peer_b.doc.collab.wb_base_hash.clear();
+        peer_b.try_auto_join();
+        pump_pair_until(&mut host_a, &mut peer_b, 10, "4C-Full join", |_, b| {
+            b.doc.collab.joined_doc
+        });
+        assert!(
+            !peer_b.doc.collab.snapshot_is_delta,
+            "4C-Full must exercise full-snapshot path"
+        );
+        assert_eq!(peer_b.wb.biff8_row_ops, host_a.wb.biff8_row_ops);
+        assert_eq!(peer_b.wb.biff8_source, host_a.wb.biff8_source);
+
+        host_a.leave_session();
+        promote_peer_to_host(&mut peer_b);
+        peer_b.save(false);
+        wait_for_saves_idle(&mut peer_b);
+        assert!(!peer_b.wb.dirty, "4C-Full failover save failed: {:?}", peer_b.doc.load.notice);
+        assert!(peer_b.wb.biff8_row_ops.is_empty());
+        peer_b.leave_session();
+
+        let (reopened, _) = sheetcore::xlsx::load_diag(&xls).unwrap();
+        assert_eq!(reopened.sheets[0].value(10, 0), Value::Text("PREJOIN-FULL-ROW".into()));
+        assert_eq!(
+            reopened.sheets[0].get(43, 7).and_then(|c| c.formula.as_deref().map(str::to_owned)),
+            Some("=SUM(H5:H43)".to_owned())
+        );
+    }
+
+    // --- 4C-Undo: Single-user InsertRows + Save + Undo -> Host -> Peer B joins -> Failover Save ---
+    {
+        let xls = copy_xls_fixture(
+            &env,
+            "../core/tests/fixtures/xls-m0/wps_invoice_ledger.xls",
+            "case_undo/ledger.xls",
+        );
+
+        let mut host_a = new_test_app("甲");
+        open_path_until_ready(&mut host_a, xls.clone());
+        host_a.structural(sheetcore::structural::Structural::InsertRows { at: 10, n: 1 });
+        edit_cell_text(&mut host_a, 10, 0, "TO-BE-UNDONE");
+        host_a.save(false);
+        wait_for_saves_idle(&mut host_a);
+        assert!(host_a.wb.biff8_row_ops.is_empty());
+        // Undo edit cell, then Undo InsertRows -> leaves DeleteRows in biff8_row_ops!
+        host_a.do_undo(false);
+        host_a.do_undo(false);
+        assert_eq!(
+            host_a.wb.biff8_row_ops,
+            vec![sheetcore::model::BiffRowOp::DeleteRows {
+                sheet_idx: 0,
+                at: 10,
+                count: 1,
+            }]
+        );
+
+        // Now share the directory and start hosting with the unsaved post-undo DeleteRows.
+        session_lock::set_dir_marked_shared(&xls, true).unwrap();
+        host_a.start_host();
+        assert!(host_a.net.as_ref().is_some_and(|n| n.hosting));
+
+        let mut peer_b = new_test_app("乙");
+        open_path_until_ready(&mut peer_b, xls.clone());
+        pump_pair_until(&mut host_a, &mut peer_b, 10, "4C-Undo join", |_, b| {
+            b.doc.collab.joined_doc
+        });
+        assert_eq!(peer_b.wb.biff8_row_ops, host_a.wb.biff8_row_ops);
+        assert_eq!(peer_b.wb.biff8_source, host_a.wb.biff8_source);
+
+        host_a.leave_session();
+        promote_peer_to_host(&mut peer_b);
+        peer_b.save(false);
+        wait_for_saves_idle(&mut peer_b);
+        assert!(!peer_b.wb.dirty, "4C-Undo failover save failed: {:?}", peer_b.doc.load.notice);
+        peer_b.leave_session();
+
+        let (reopened, _) = sheetcore::xlsx::load_diag(&xls).unwrap();
+        assert_ne!(reopened.sheets[0].value(10, 0), Value::Text("TO-BE-UNDONE".into()));
+        assert_eq!(
+            reopened.sheets[0].get(42, 7).and_then(|c| c.formula.as_deref().map(str::to_owned)),
+            Some("=SUM(H5:H42)".to_owned())
+        );
+    }
+}
+
+#[test]
+fn biff8_shared_drive_failover_save_then_unsaved_row_op_and_watermark_race() {
+    let env = TestEnv::new("biff8-4e-and-watermark-race");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+
+    // --- Part A (Scenario 4E): Host A inserts op1 -> saves D0->D1 -> inserts unsaved op2 ->
+    //     Peer B opens D1 & joins -> Host A closes -> Peer B promotes, inserts op3 & saves D1->D2 ---
+    {
+        let xls = copy_xls_fixture(
+            &env,
+            "../core/tests/fixtures/xls-m0/wps_invoice_ledger.xls",
+            "case_4e/ledger.xls",
+        );
+        session_lock::set_dir_marked_shared(&xls, true).unwrap();
+
+        let mut host_a = new_test_app("甲");
+        open_path_until_ready(&mut host_a, xls.clone());
+        let d0 = host_a.wb.biff8_source.unwrap();
+        host_a.structural(sheetcore::structural::Structural::InsertRows { at: 10, n: 1 });
+        edit_cell_text(&mut host_a, 10, 0, "4E-OP1");
+        host_a.save(false);
+        wait_for_saves_idle(&mut host_a);
+        let d1 = host_a.wb.biff8_source.unwrap();
+        assert_ne!(d1, d0);
+        assert!(host_a.wb.biff8_row_ops.is_empty());
+
+        host_a.structural(sheetcore::structural::Structural::InsertRows { at: 15, n: 1 });
+        edit_cell_text(&mut host_a, 15, 0, "4E-OP2");
+        assert_eq!(
+            host_a.wb.biff8_row_ops,
+            vec![sheetcore::model::BiffRowOp::InsertRows {
+                sheet_idx: 0,
+                at: 15,
+                count: 1,
+            }]
+        );
+
+        let mut peer_b = new_test_app("乙");
+        open_path_until_ready(&mut peer_b, xls.clone());
+        assert_eq!(peer_b.wb.biff8_source, Some(d1));
+        pump_pair_until(&mut host_a, &mut peer_b, 10, "4E join", |_, b| {
+            b.doc.collab.joined_doc
+        });
+        assert!(peer_b.doc.collab.snapshot_is_delta, "4E peer opening D1 must hit delta-sync");
+        assert_eq!(peer_b.wb.biff8_source, Some(d1));
+        assert_eq!(peer_b.wb.biff8_row_ops, host_a.wb.biff8_row_ops);
+
+        host_a.leave_session();
+        promote_peer_to_host(&mut peer_b);
+        peer_b.structural(sheetcore::structural::Structural::InsertRows { at: 20, n: 1 });
+        edit_cell_text(&mut peer_b, 20, 0, "4E-OP3");
+        peer_b.save(false);
+        wait_for_saves_idle(&mut peer_b);
+        assert!(!peer_b.wb.dirty, "4E failover save failed: {:?}", peer_b.doc.load.notice);
+        assert!(peer_b.wb.biff8_row_ops.is_empty());
+        peer_b.leave_session();
+
+        let (reopened, _) = sheetcore::xlsx::load_diag(&xls).unwrap();
+        assert_eq!(reopened.sheets[0].value(10, 0), Value::Text("4E-OP1".into()));
+        assert_eq!(reopened.sheets[0].value(15, 0), Value::Text("4E-OP2".into()));
+        assert_eq!(reopened.sheets[0].value(20, 0), Value::Text("4E-OP3".into()));
+        assert_eq!(
+            reopened.sheets[0].get(45, 7).and_then(|c| c.formula.as_deref().map(str::to_owned)),
+            Some("=SUM(H5:H45)".to_owned())
+        );
+    }
+
+    // --- Part B (Watermark / Concurrent Post-Save Race + Duplicate Saved Idempotency): ---
+    // Host A starts saving D0+op1 while live concurrent op2 + cell edit is broadcast before
+    // Host A's Saved(prev=D0, new=D1, committed=[op1]) arrives at Peer B!
+    {
+        let xls = copy_xls_fixture(
+            &env,
+            "../core/tests/fixtures/xls-m0/wps_invoice_ledger.xls",
+            "case_race/ledger.xls",
+        );
+        session_lock::set_dir_marked_shared(&xls, true).unwrap();
+
+        let mut host_a = new_test_app("甲");
+        open_path_until_ready(&mut host_a, xls.clone());
+        let d0 = host_a.wb.biff8_source.unwrap();
+
+        let mut peer_b = new_test_app("乙");
+        open_path_until_ready(&mut peer_b, xls.clone());
+        pump_pair_until(&mut host_a, &mut peer_b, 10, "race join", |_, b| {
+            b.doc.collab.joined_doc
+        });
+
+        let op1 = sheetcore::model::BiffRowOp::InsertRows { sheet_idx: 0, at: 10, count: 1 };
+        let op2 = sheetcore::model::BiffRowOp::InsertRows { sheet_idx: 0, at: 15, count: 1 };
+
+        // Apply op1 on Host A and replicate to Peer B.
+        host_a.structural(sheetcore::structural::Structural::InsertRows { at: 10, n: 1 });
+        edit_cell_text(&mut host_a, 10, 0, "RACE-OP1");
+        pump_pair_until(&mut host_a, &mut peer_b, 10, "op1 sync", |_, b| {
+            b.wb.biff8_row_ops == vec![op1] && b.wb.sheet(0).value(10, 0) == Value::Text("RACE-OP1".into())
+        });
+
+        // Start async Save #1 on Host A (snapshots D0 + op1), then IMMEDIATELY apply op2 + edit
+        // on live Host A BEFORE poll_save adopts Save #1!
+        host_a.save(false);
+        assert!(host_a.tasks.saving.is_some());
+        host_a.structural(sheetcore::structural::Structural::InsertRows { at: 15, n: 1 });
+        edit_cell_text(&mut host_a, 15, 0, "RACE-OP2");
+
+        // Let Peer B receive op2 over TCP BEFORE Host A runs poll_save() to adopt Save #1
+        // and broadcast Msg::Saved (guarantees deterministic watermark/post-save race!).
+        let race_deadline = Instant::now() + Duration::from_secs(10);
+        while !(peer_b.wb.biff8_row_ops == vec![op1, op2]
+            && peer_b.wb.sheet(0).value(15, 0) == Value::Text("RACE-OP2".into()))
+            && Instant::now() < race_deadline
+        {
+            host_a.poll_net();
+            peer_b.poll_net();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(peer_b.wb.biff8_row_ops, vec![op1, op2]);
+        assert_eq!(peer_b.wb.sheet(0).value(15, 0), Value::Text("RACE-OP2".into()));
+        // Now pump both (including host_a.poll_save()) so Host A adopts Save #1 and broadcasts
+        // Saved(prev=D0, new=D1, committed=[op1]) while Peer B already holds [op1, op2].
+        pump_pair_until(&mut host_a, &mut peer_b, 15, "race Saved receipt rebase", |a, b| {
+            !a.has_pending_save()
+                && a.wb.biff8_source.is_some_and(|d| d != d0)
+                && b.wb.biff8_source == a.wb.biff8_source
+        });
+
+        let d1 = host_a.wb.biff8_source.unwrap();
+        assert_ne!(d1, d0);
+        // Both Host A and Peer B MUST retain ONLY post-save op2 and stay dirty!
+        assert_eq!(host_a.wb.biff8_row_ops, vec![op2]);
+        assert!(host_a.wb.dirty);
+        assert_eq!(peer_b.wb.biff8_source, Some(d1));
+        assert_eq!(peer_b.doc.collab.wb_base_hash, hex::encode(d1));
+        assert_eq!(peer_b.wb.biff8_row_ops, vec![op2]);
+        assert!(peer_b.wb.dirty, "post-save concurrent op2 must keep Peer B dirty");
+
+        // Duplicate / delayed Saved(prev=d0, new=d1, committed=[op1]) must be a strict no-op
+        // and MUST NOT corrupt op2 or clear dirty even with clock=u64::MAX!
+        doc_io::save::receive_host_save_with_biff8(
+            &mut peer_b,
+            u64::MAX,
+            None,
+            Some(sheetcore::sync::Biff8SaveReceipt {
+                prev_source: Some(d0),
+                new_source: d1,
+                committed_row_ops: vec![op1],
+            }),
+        );
+        assert_eq!(peer_b.wb.biff8_source, Some(d1));
+        assert_eq!(peer_b.wb.biff8_row_ops, vec![op2]);
+        assert!(peer_b.wb.dirty);
+
+        // Host A closes WITHOUT saving op2 -> Peer B promotes and saves op2 onto D1 cleanly!
+        host_a.leave_session();
+        promote_peer_to_host(&mut peer_b);
+        peer_b.save(false);
+        wait_for_saves_idle(&mut peer_b);
+        assert!(!peer_b.wb.dirty, "race failover save failed: {:?}", peer_b.doc.load.notice);
+        assert!(peer_b.wb.biff8_row_ops.is_empty());
+        peer_b.leave_session();
+
+        let (reopened, _) = sheetcore::xlsx::load_diag(&xls).unwrap();
+        assert_eq!(reopened.sheets[0].value(10, 0), Value::Text("RACE-OP1".into()));
+        assert_eq!(reopened.sheets[0].value(15, 0), Value::Text("RACE-OP2".into()));
+        assert_eq!(
+            reopened.sheets[0].get(44, 7).and_then(|c| c.formula.as_deref().map(str::to_owned)),
+            Some("=SUM(H5:H44)".to_owned())
+        );
     }
 }

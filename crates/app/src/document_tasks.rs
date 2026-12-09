@@ -205,6 +205,14 @@ impl OpenBaselineFingerprint {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AutosaveFormatPause {
+    pub(crate) doc_gen: Option<u64>,
+    pub(crate) last_edit: Option<Instant>,
+    pub(crate) target: PathBuf,
+    pub(crate) biff8_source: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct AutosaveCanSaveCache {
     path: PathBuf,
     load_incomplete: bool,
@@ -299,6 +307,10 @@ pub(crate) struct DocumentTasks {
     pub(crate) bg_recalc_debouncing: bool,
     pub autosave_dirty_since: Option<Instant>,
     pub autosave_retry_at: Option<Instant>,
+    /// When a BIFF8 `.xls` save hits a deterministic format ceiling or unsupported metadata
+    /// error, pause automatic retries until the user edits the workbook, updates its source
+    /// baseline, or triggers an explicit manual save.
+    pub(crate) autosave_paused_for_format: Option<AutosaveFormatPause>,
     /// Cached result of `can_save_document_to(wb, wb.path)` for non-OOXML/non-XLS extensions so
     /// per-frame `autosave_due` never repeats filesystem `canonicalize()` or `lossy_features()` scans.
     autosave_can_save_cache: Option<AutosaveCanSaveCache>,
@@ -355,6 +367,11 @@ pub(crate) struct DocumentTasks {
     pub(crate) save_poll_deps: Option<std::sync::Arc<sheetcore::formula::deps::Deps>>,
     /// Outcome of calculated-snapshot adoption from the most recent completed `poll_save`.
     pub(crate) last_save_adoption: SaveCalcAdoption,
+    /// Document generation captured when the current background save started.
+    save_start_generation: Option<u64>,
+    /// BIFF8 in-place save receipt from the most recent completed `poll_save`, consumed by
+    /// `doc_io::save::poll_save` to sync `wb_base_hash` and broadcast `Msg::Saved`.
+    pub(crate) last_biff8_save_receipt: Option<sheetcore::sync::Biff8SaveReceipt>,
 }
 
 impl DocumentTasks {
@@ -377,6 +394,59 @@ fn is_legacy_binary_path(path: &Path) -> bool {
             || ext.eq_ignore_ascii_case("et")
             || ext.eq_ignore_ascii_case("ett")
     })
+}
+
+fn is_deterministic_biff8_save_error(wb: &Workbook, target: &Path, error: &str) -> bool {
+    let is_xls = wb.biff8_source.is_some()
+        || target
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("xls"));
+    if !is_xls {
+        return false;
+    }
+    const TRANSIENT_HINTS: &[&str] = &[
+        "文件可能正被其他程序",
+        "没有写入权限",
+        "找不到目标目录或路径",
+        "目标磁盘空间不足",
+        "目标路径过长或包含非法字符",
+        "正在主持此文件的实时协作",
+        "已由其他标签页打开或正在保存",
+        "无法启动后台保存线程",
+        "保存线程意外退出",
+    ];
+    if TRANSIENT_HINTS.iter().any(|hint| error.contains(hint)) {
+        return false;
+    }
+    const DETERMINISTIC_HINTS: &[&str] = &[
+        "原包写回",
+        "原包结构写回",
+        "工作簿的保护、设置或对象已改变",
+        "超出",
+        "超过 .xls",
+        "上限",
+        "另存",
+        "不支持",
+        "无法保留",
+        "无法原包",
+        "来源已被其他进程修改",
+        "原文件已被其他进程修改",
+        "只能对普通工作表",
+        "手动计算工作簿不能保证缓存更新",
+        "缺少可验证的自动重算记录",
+        "富文本",
+        "未完整解析",
+        "工作表数据读取不完整",
+        "打开不完整",
+        "已禁止覆盖保存",
+        "文件含加密",
+        "工作簿已受保护",
+        "文件设置了修改权限",
+        "最多 255",
+        "受限写回",
+    ];
+    DETERMINISTIC_HINTS.iter().any(|hint| error.contains(hint))
 }
 
 pub(crate) struct PendingSave {
@@ -854,6 +924,17 @@ impl DocumentTasks {
         self.autosave_due_while_editing(wb, ctx, false, None)
     }
 
+    /// Diagnostic-aware `autosave_due` for seamless BIFF8 `.xls` and test coverage.
+    #[cfg(test)]
+    pub(crate) fn autosave_due_with_diag(
+        &mut self,
+        wb: &Workbook,
+        load_diag: Option<&sheetcore::xlsx::LoadDiag>,
+        ctx: Option<&egui::Context>,
+    ) -> bool {
+        self.autosave_due_for_doc(wb, load_diag, None, ctx, false, None, false)
+    }
+
     /// Editing-aware autosave scheduler: defers background `wb.clone()` + ZIP save while
     /// the user is actively typing or editing a cell (bounded by a 30s safety ceiling so
     /// continuous typing cannot starve durability), while explicit Ctrl+S always runs immediately.
@@ -878,18 +959,56 @@ impl DocumentTasks {
         last_typing_input: Option<Instant>,
         bg_recalc_active: bool,
     ) -> bool {
+        self.autosave_due_for_doc(
+            wb,
+            None,
+            None,
+            ctx,
+            is_editing,
+            last_typing_input,
+            bg_recalc_active,
+        )
+    }
+
+    /// Full document-aware autosave scheduler supporting seamless BIFF8 `.xls` workbooks
+    /// (`is_biff8_seamless_open`) and deterministic format-ceiling retry pausing.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn autosave_due_for_doc(
+        &mut self,
+        wb: &Workbook,
+        load_diag: Option<&sheetcore::xlsx::LoadDiag>,
+        doc_gen: Option<u64>,
+        ctx: Option<&egui::Context>,
+        is_editing: bool,
+        last_typing_input: Option<Instant>,
+        bg_recalc_active: bool,
+    ) -> bool {
         // A second Ctrl+S while the first save is running must reach the same
         // source/diagnostic checks as an immediate manual save of a binary edit.
         let queued_binary_save =
             self.manual_save_queued && (wb.xlsb_source.is_some() || wb.biff8_source.is_some());
+        let seamless_biff8 =
+            load_diag.is_some_and(|d| crate::doc_io::open::is_biff8_seamless_open(wb, d));
         if !wb.dirty
             || wb.document_signature_source.is_some()
             || wb.file_sharing.as_ref().is_some_and(|f| f.requires_password())
-            || (wb.load_incomplete && !queued_binary_save)
+            || (wb.load_incomplete && !queued_binary_save && !seamless_biff8)
             || !self.can_save_original(wb)
         {
             self.autosave_dirty_since = None;
             return false;
+        }
+        if !self.manual_save_queued
+            && let Some(pause) = self.autosave_paused_for_format.as_ref()
+        {
+            let still_same_state = wb.path.as_deref() == Some(pause.target.as_path())
+                && pause.last_edit == self.last_edit
+                && pause.doc_gen == doc_gen
+                && pause.biff8_source == wb.biff8_source;
+            if still_same_state {
+                return false;
+            }
+            self.autosave_paused_for_format = None;
         }
         let now = Instant::now();
         let first = *self.autosave_dirty_since.get_or_insert(now);
@@ -1025,6 +1144,9 @@ impl DocumentTasks {
             used_dirty_graph,
             host: None,
         });
+        self.save_start_generation = generation;
+        self.autosave_paused_for_format = None;
+        self.last_biff8_save_receipt = None;
         // Subsequent edits set this back to true. Completion never clears it.
         wb.dirty = false;
         self.autosave_dirty_since = None;
@@ -1450,6 +1572,7 @@ impl DocumentTasks {
             Err(TryRecvError::Disconnected) => Err("保存线程意外退出，改动尚未保存".into()),
         };
         let pending = self.saving.take().unwrap();
+        let save_start_gen = self.save_start_generation.take();
         let audit_rx = self.audit_baseline_rx.take();
         self.save_recalculating = false;
         let tracked_revs = std::mem::take(&mut self.save_tracked_revs);
@@ -1457,10 +1580,12 @@ impl DocumentTasks {
         let concurrent_overflow = std::mem::take(&mut self.save_concurrent_edits_overflow);
         let poll_deps = self.save_poll_deps.take();
         self.last_save_adoption = SaveCalcAdoption::None;
+        self.last_biff8_save_receipt = None;
         Some(match result {
             Ok((receipt, calculated, workbook_time)) => {
                 self.last_save_ms = Some(workbook_time.as_millis() as u64);
                 self.autosave_retry_at = None;
+                self.autosave_paused_for_format = None;
                 if wb.path.as_ref() != Some(&pending.target)
                     || (self.autosave_after_detach == Some(true) && !wb.dirty)
                 {
@@ -1533,6 +1658,14 @@ impl DocumentTasks {
                     self.needs_full = false;
                     self.dirty_recalc_seeds.clear();
                 }
+                let prev_biff8_source = wb.biff8_source;
+                self.last_biff8_save_receipt = receipt.biff8_source().map(|new_source| {
+                    sheetcore::sync::Biff8SaveReceipt {
+                        prev_source: prev_biff8_source,
+                        new_source,
+                        committed_row_ops: receipt.biff8_committed_row_ops().to_vec(),
+                    }
+                });
                 let retired = receipt.adopt_document_disposing_old(
                     wb,
                     &pending.target,
@@ -1552,7 +1685,17 @@ impl DocumentTasks {
             Err(error) => {
                 wb.dirty = true;
                 self.manual_save_queued = false;
-                self.autosave_retry_at = Some(Instant::now() + Duration::from_secs(12));
+                if is_deterministic_biff8_save_error(wb, &pending.target, &error) {
+                    self.autosave_paused_for_format = Some(AutosaveFormatPause {
+                        doc_gen: save_start_gen,
+                        last_edit: self.last_edit,
+                        target: pending.target,
+                        biff8_source: wb.biff8_source,
+                    });
+                    self.autosave_retry_at = None;
+                } else {
+                    self.autosave_retry_at = Some(Instant::now() + Duration::from_secs(12));
+                }
                 Err(error)
             }
         })

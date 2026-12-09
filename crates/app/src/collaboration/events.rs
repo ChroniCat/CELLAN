@@ -1100,7 +1100,8 @@ impl SheetApp {
                     //    避免 clear_orphan_spill_tails 伤及新单元格，并保留旧版 overlay 未覆盖的表格/布局偏移。
                     // 2) 若收到新版 format_version>=1 权威 TxOverlay（已完整覆盖全部 16 类 CoordParticipant），
                     //    直接装入当前单元格与完整 overlay，并将 StructuralHistory 整体退休，避免 sync_history 二次偏移。
-                    if !self.doc.collab.snapshot_is_delta && !has_full_overlay && !self.doc.collab.struct_history.is_empty() {
+                    let mut legacy_struct_start = self.doc.collab.struct_history.len();
+                    if !self.doc.collab.snapshot_is_delta && !self.doc.collab.struct_history.is_empty() {
                         if self.workspace.wb_epoch != self.doc.collab.history_last_epoch {
                             self.doc.collab.history_planted = 0;
                             self.doc.collab.history_last_epoch = self.workspace.wb_epoch;
@@ -1109,7 +1110,10 @@ impl SheetApp {
                             .doc.collab.shift_intro
                             .baseline_struct_rev
                             .min(self.doc.collab.struct_history.len());
-                        let start = self.doc.collab.history_planted.max(baseline_skip);
+                        legacy_struct_start = self.doc.collab.history_planted.max(baseline_skip);
+                    }
+                    if !self.doc.collab.snapshot_is_delta && !has_full_overlay && !self.doc.collab.struct_history.is_empty() {
+                        let start = legacy_struct_start;
                         if start < self.doc.collab.struct_history.len() {
                             let items: Vec<(usize, sheetcore::structural::Structural)> =
                                 self.doc.collab.struct_history[start..].to_vec();
@@ -1118,6 +1122,42 @@ impl SheetApp {
                                     self.wb
                                         .sheet_mut(*sheet)
                                         .apply_structural_structure_only(op);
+                                }
+                            }
+                            if self.wb.biff8_source.is_some() && self.wb.path.is_some() {
+                                for (sheet, op) in items.iter() {
+                                    if *sheet < self.wb.sheets.len() {
+                                        let sh_name = self.wb.sheets[*sheet].name.clone();
+                                        match *op {
+                                            sheetcore::structural::Structural::InsertRows {
+                                                at,
+                                                n,
+                                            } if n > 0 => {
+                                                self.wb.biff8_row_ops.push(
+                                                    sheetcore::model::BiffRowOp::InsertRows {
+                                                        sheet_idx: *sheet,
+                                                        at,
+                                                        count: n,
+                                                    },
+                                                );
+                                                self.wb.pivot_shifts.push((sh_name, 0, at, n, false));
+                                            }
+                                            sheetcore::structural::Structural::DeleteRows {
+                                                at,
+                                                n,
+                                            } if n > 0 => {
+                                                self.wb.biff8_row_ops.push(
+                                                    sheetcore::model::BiffRowOp::DeleteRows {
+                                                        sheet_idx: *sheet,
+                                                        at,
+                                                        count: n,
+                                                    },
+                                                );
+                                                self.wb.pivot_shifts.push((sh_name, 0, at, n, true));
+                                            }
+                                            _ => {}
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1153,7 +1193,7 @@ impl SheetApp {
                             std::collections::BTreeMap<u32, sheetcore::style::CellStyle>,
                             std::collections::BTreeMap<u32, sheetcore::style::CellStyle>,
                         ),
-                    > = if !self.doc.collab.snapshot_is_delta && pending_overlay.is_some() {
+                    > = if pending_overlay.is_some() {
                         let styles = &self.wb.styles;
                         self.wb
                             .sheets
@@ -1197,6 +1237,47 @@ impl SheetApp {
                         };
                         if applied {
                             overlay_applied = true;
+                            if !adopt_host_sheets && self.wb.biff8_source.is_some() {
+                                if let Some(host_biff8_digest) = overlay.biff8_source() {
+                                    self.doc.collab.wb_base_hash = hex::encode(host_biff8_digest);
+                                } else if !self.doc.collab.snapshot_is_delta
+                                    && legacy_struct_start < self.doc.collab.struct_history.len()
+                                {
+                                    for (sheet, op) in
+                                        &self.doc.collab.struct_history[legacy_struct_start..]
+                                    {
+                                        if *sheet < self.wb.sheets.len() {
+                                            match *op {
+                                                sheetcore::structural::Structural::InsertRows {
+                                                    at,
+                                                    n,
+                                                } if n > 0 => {
+                                                    self.wb.biff8_row_ops.push(
+                                                        sheetcore::model::BiffRowOp::InsertRows {
+                                                            sheet_idx: *sheet,
+                                                            at,
+                                                            count: n,
+                                                        },
+                                                    );
+                                                }
+                                                sheetcore::structural::Structural::DeleteRows {
+                                                    at,
+                                                    n,
+                                                } if n > 0 => {
+                                                    self.wb.biff8_row_ops.push(
+                                                        sheetcore::model::BiffRowOp::DeleteRows {
+                                                            sheet_idx: *sheet,
+                                                            at,
+                                                            count: n,
+                                                        },
+                                                    );
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             if !pre_snap_axis_styles.is_empty() {
                                 let styles = &self.wb.styles;
                                 for sh in &mut self.wb.sheets {
@@ -1987,17 +2068,20 @@ impl SheetApp {
                             if let Some(net) = self.net.as_ref() {
                                 let clk = self.doc.collab.peer.as_ref().map(|p| p.clock).unwrap_or(0);
                                 let cur = net.current_watermark_cursor();
-                                if cur.is_some() {
-                                    net.broadcast_saved_with_cursor(clk, cur);
-                                } else {
-                                    net.broadcast_saved(clk);
-                                }
+                                let biff8_receipt = self.wb.biff8_source.map(|source| {
+                                    sheetcore::sync::Biff8SaveReceipt {
+                                        prev_source: Some(source),
+                                        new_source: source,
+                                        committed_row_ops: Vec::new(),
+                                    }
+                                });
+                                net.notify_saved_receipt_with_biff8(clk, cur, biff8_receipt);
                             }
                         }
                     }
                 }
-                net::NetEvent::Saved { clock, watermark_seq } => {
-                    self.receive_host_save_with_watermark(clock, watermark_seq)
+                net::NetEvent::Saved { clock, watermark_seq, biff8 } => {
+                    doc_io::save::receive_host_save_with_biff8(self, clock, watermark_seq, biff8)
                 }
                 net::NetEvent::PeerAuditIdentity { site, author } => {
                     self.doc.audit.audit_state.peer_identities.insert(site, author);

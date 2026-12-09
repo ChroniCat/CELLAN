@@ -1117,6 +1117,12 @@ pub struct CellShiftOverlay {
     /// 快照捕获期间因超限或原图无法读取而未能随同发送的图片数量（用于向访客显式提示，不再静默丢图）。
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     skipped_pictures: u32,
+    /// 宿主当前绑定的 BIFF8 `.xls` 原文件 SHA-256 摘要（非 BIFF8 与旧版宿主省略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    biff8_source: Option<[u8; 32]>,
+    /// 宿主相对于 `biff8_source` 尚未写回磁盘的整行增删记录（供共享盘成员顺延接管时无损写回）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    biff8_row_ops: Vec<crate::model::BiffRowOp>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1252,6 +1258,14 @@ impl CellShiftOverlay {
         self.skipped_pictures
     }
 
+    pub fn biff8_source(&self) -> Option<[u8; 32]> {
+        self.biff8_source
+    }
+
+    pub fn biff8_row_ops(&self) -> &[crate::model::BiffRowOp] {
+        &self.biff8_row_ops
+    }
+
     pub fn chart_ref_count(&self) -> usize {
         self.sheets.iter().map(|s| s.chart_refs.len()).sum()
     }
@@ -1367,7 +1381,8 @@ impl CellShiftOverlay {
             }))
             .saturating_add(self.pivots_removed_parts.len())
             .saturating_add(self.pivot_calc_fields.len())
-            .saturating_add(self.pivot_shifts.len());
+            .saturating_add(self.pivot_shifts.len())
+            .saturating_add(self.biff8_row_ops.len());
 
         let sheet_count = self.sheets.len();
         sheet_count <= crate::sync::MAX_SHEET_INDEX
@@ -1476,6 +1491,11 @@ impl CellShiftOverlay {
                         *at < lim && *n <= lim
                     }
             })
+            && (self.biff8_source.is_some() || self.biff8_row_ops.is_empty())
+            && self
+                .biff8_row_ops
+                .iter()
+                .all(|op| op.is_valid_for_sheets(sheet_count))
     }
 
     pub fn capture(wb: &Workbook) -> Self {
@@ -1660,6 +1680,12 @@ impl CellShiftOverlay {
                 .then_some(wb.calc_max_change),
             has_protection_state: true,
             skipped_pictures,
+            biff8_source: wb.biff8_source,
+            biff8_row_ops: if wb.biff8_source.is_some() {
+                wb.biff8_row_ops.clone()
+            } else {
+                Vec::new()
+            },
         };
         let mut ids = HashMap::new();
         for participant in CoordParticipant::ALL {
@@ -2187,6 +2213,13 @@ impl CellShiftOverlay {
         } else if adopt_sheets {
             wb.calc_max_change = 0.001;
         }
+        if !adopt_sheets
+            && wb.biff8_source.is_some()
+            && let Some(host_biff8_source) = self.biff8_source
+        {
+            wb.biff8_source = Some(host_biff8_source);
+            wb.biff8_row_ops.clone_from(&self.biff8_row_ops);
+        }
         wb.bump_coord_epoch();
         wb.dirty = true;
         true
@@ -2613,5 +2646,57 @@ mod pivot_overlay_tests {
         assert_eq!(blank_guest.sheets[1].name, "销售明细");
         assert!(blank_guest.sheets[1].charts.is_empty());
         assert!(blank_guest.sheets[1].source_part.is_none());
+    }
+
+    #[test]
+    fn overlay_propagates_biff8_source_and_row_ops_to_shared_peer_but_not_blank_guest() {
+        use crate::model::BiffRowOp;
+
+        let mut host = make_sales_wb();
+        host.biff8_source = Some([0xAB; 32]);
+        host.biff8_row_ops = vec![
+            BiffRowOp::InsertRows { sheet_idx: 0, at: 2, count: 1 },
+            BiffRowOp::DeleteRows { sheet_idx: 0, at: 5, count: 2 },
+        ];
+
+        let overlay = CellShiftOverlay::capture(&host);
+        assert!(overlay.wire_valid());
+        assert_eq!(overlay.biff8_source(), Some([0xAB; 32]));
+        assert_eq!(overlay.biff8_row_ops(), host.biff8_row_ops.as_slice());
+
+        let json = serde_json::to_string(&overlay).unwrap();
+        let decoded: CellShiftOverlay = serde_json::from_str(&json).unwrap();
+        assert!(decoded.wire_valid());
+
+        // Disk-backed shared-file BIFF8 peer adopts authoritative digest + row ops.
+        let mut shared_peer = make_sales_wb();
+        shared_peer.biff8_source = Some([0x01; 32]);
+        shared_peer.biff8_row_ops = vec![BiffRowOp::InsertRows { sheet_idx: 0, at: 99, count: 1 }];
+        assert!(decoded.apply_to(&mut shared_peer));
+        assert_eq!(shared_peer.biff8_source, Some([0xAB; 32]));
+        assert_eq!(shared_peer.biff8_row_ops, host.biff8_row_ops);
+
+        // Blank invite guest (adopting sheets, no local .xls file) must NOT bind biff8_source.
+        let mut blank_guest = Workbook::new_blank();
+        assert!(decoded.reconcile_sheets(&mut blank_guest, false));
+        assert!(decoded.apply_to_adopting_sheets(&mut blank_guest));
+        assert!(blank_guest.biff8_source.is_none());
+        assert!(blank_guest.biff8_row_ops.is_empty());
+
+        // Non-BIFF8 host omits biff8 fields on the wire and leaves peer untouched.
+        let mut xlsx_host = make_sales_wb();
+        xlsx_host.biff8_source = None;
+        let xlsx_overlay = CellShiftOverlay::capture(&xlsx_host);
+        let xlsx_json = serde_json::to_string(&xlsx_overlay).unwrap();
+        assert!(!xlsx_json.contains("biff8_source"));
+        assert!(!xlsx_json.contains("biff8_row_ops"));
+
+        // Invalid biff8_row_ops without biff8_source or out-of-bounds sheet index is rejected.
+        let mut bad = decoded.clone();
+        bad.biff8_source = None;
+        assert!(!bad.wire_valid());
+        let mut bad_sheet = decoded;
+        bad_sheet.biff8_row_ops = vec![BiffRowOp::InsertRows { sheet_idx: 9, at: 0, count: 1 }];
+        assert!(!bad_sheet.wire_valid());
     }
 }
