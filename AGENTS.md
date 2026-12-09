@@ -56,7 +56,7 @@
 
 以下约束由 `crates/app/src/arch_guard_tests.rs` 自动门禁并已接入 `scripts/test-data-integrity.ps1`（每次发版自动强制执行）：
 
-1. **右侧侧边栏统一入口与单一槽位契约**：所有功能侧边栏必须使用 `ui_kit::side_panel_card`（内置防撑宽/防回弹宽度锁定与统一外框），禁止在业务模块散写 `egui::SidePanel::right(...)`。画布对象焦点与非 AI 右侧栏须通过统一焦点/槽位真源管理，严禁靠多组独立 bool 事后互猜状态，区分被顶掉（`Preempted`）与用户手动点 `×` 关闭（`UserDismiss`）。
+1. **右侧侧边栏统一入口与单一槽位契约**：所有功能侧边栏必须使用 `ui_kit::side_panel_card`（内置防撑宽/防回弹宽度锁定与统一外框），禁止在业务模块散写 `egui::SidePanel::right(...)`。画布对象焦点与非 AI 右侧栏须分别通过 `CanvasFocusSlot`（`CanvasFocus` + `set_canvas_focus`/`clear_canvas_focus`）与 `NonAiSidebarSlot`（`RightSidebarSlot` + `open_non_ai_sidebar`/`close_non_ai_sidebar`）管理，显式区分被顶掉（`CloseReason::Preempted`）与用户手动点 `×` 关闭（`CloseReason::UserDismiss`），由 `legacy_scattered_focus_and_sidebar_fields_must_not_reappear` 自动拦截旧分散字段回流。
 2. **滚动区、筛选列表与输入框统一交互**：所有 `egui::ScrollArea` 必须显式设置 `.auto_shrink(...)`（常规列表弹窗与侧栏统一 `[false, false]` 以保证全宽滚轮响应）；筛选下拉列表统一使用 `ui_kit::filter_list_box`；文本输入框统一走 `ui_kit` 封装（自带右键剪切/复制/粘贴/全选与中文 IME 守卫），由 `bare_text_edit_must_use_ui_kit` 棘轮锁死存量、零新增裸 `TextEdit`。
 3. **面向用户的单元格展示格式与多变体能力矩阵**：弹窗、切片器、标签、预览、透视筛选项等展示入口统一使用 `Workbook::display_cell` 或 `sheetcore::style::format_cell_display`，禁止对可能含日期/数字格式的单元格裸调 `Value::display()`；图表与 52 种形状的属性控件须分别查询 `ChartLabelCapabilities` / `ShapeCapabilities` 单一真源，杜绝无效果的假按钮。
 4. **单一透视表架构**：透视表统一收敛在 `pivot_engine` + `pivot_parts2` + `pivot_xml` + `pivot_ui`，禁止重新引入已退场的旧 1 代/2 代结构（`pivots_pending*`、`pivot_parts.rs`、`pivot_dialog` / `pivot2_dialog` 等）。

@@ -9,7 +9,7 @@
 //!   `extra_sel` rectangles through the real Go To Blanks path.
 
 use super::*;
-use crate::app_state::NonAiSidebar;
+use crate::app_state::{CanvasFocus, CloseReason, RightSidebarSlot};
 use crate::selection_stats::StatNumberSep;
 use eframe::egui::{self, Color32, Key, Modifiers, PointerButton, Pos2, Rect, Stroke, Vec2};
 use sheetcore::chart_engine::build_smart_chart;
@@ -555,10 +555,10 @@ impl DirtyFinanceSheetFixture {
         // Reset focus cleanly to an ordinary cell below the pivot table with no object/sidebar active
         let ordinary_cell = (pivot_rect.2 + 2, 1);
         let blank_cell = (pivot_rect.2 + 2, 0);
-        app.interaction.chart_sel = None;
-        app.chart_studio.sidebar_open = false;
-        app.tb_select_single(None);
-        app.pivot_ui.sidebar_open = false;
+        app.clear_canvas_focus();
+        if let Some(slot) = app.active_non_ai_sidebar() {
+            app.close_non_ai_sidebar(slot, CloseReason::Preempted);
+        }
         app.pivot_ui.sidebar_dismissed_id = None;
         app.pivot_ui.active_pivot_id = None;
         app.sel = ordinary_cell;
@@ -848,37 +848,22 @@ impl DirtyFinanceSheetFixture {
     }
 
     /// Count how many non-AI right sidebars are simultaneously open.
-    fn open_non_ai_sidebars(&self) -> Vec<NonAiSidebar> {
-        let mut out = Vec::new();
-        if self.app.app.tree_open {
-            out.push(NonAiSidebar::Files);
-        }
-        if self.app.comments_panel.open {
-            out.push(NonAiSidebar::Comments);
-        }
-        if self.app.chart_studio.sidebar_open {
-            out.push(NonAiSidebar::ChartStudio);
-        }
-        if self.app.dialogs.collab_chart_app.shape_studio_open {
-            out.push(NonAiSidebar::ShapeStudio);
-        }
-        let has_ext_pivot = self.app.active_pivot().is_none()
-            && self.app.external_pivot_at(self.app.sel).is_some();
-        if self.app.pivot_ui.sidebar_open
-            || (has_ext_pivot && self.app.pivot_ui.desktop_sidebar_open())
-        {
-            out.push(NonAiSidebar::PivotFields);
-        }
-        if self.app.app.version_history.open {
-            out.push(NonAiSidebar::VersionHistory);
-        }
-        if self.app.app.recovery_dlg_open {
-            out.push(NonAiSidebar::Recovery);
-        }
-        out
+    fn open_non_ai_sidebars(&self) -> Vec<RightSidebarSlot> {
+        let all = [
+            RightSidebarSlot::Files,
+            RightSidebarSlot::Comments,
+            RightSidebarSlot::ChartStudio,
+            RightSidebarSlot::ShapeStudio,
+            RightSidebarSlot::PivotFields,
+            RightSidebarSlot::VersionHistory,
+            RightSidebarSlot::Recovery,
+        ];
+        all.into_iter()
+            .filter(|&slot| self.app.is_non_ai_sidebar_open(slot))
+            .collect()
     }
 
-    fn assert_single_sidebar_slot(&self, expected: Option<NonAiSidebar>, step: &str) {
+    fn assert_single_sidebar_slot(&self, expected: Option<RightSidebarSlot>, step: &str) {
         let open = self.open_non_ai_sidebars();
         assert!(
             open.len() <= 1,
@@ -890,8 +875,12 @@ impl DirtyFinanceSheetFixture {
             "[{step}] 右侧栏实际打开集合不符合预期: open={open:?}, expected={expected:?}"
         );
         assert_eq!(
-            self.app.app.active_non_ai_sidebar, expected,
+            self.app.active_non_ai_sidebar(), expected,
             "[{step}] active_non_ai_sidebar 必须与实际打开槽位一致"
+        );
+        assert_eq!(
+            self.app.center_chrome_key().non_ai_sidebar, expected,
+            "[{step}] CenterChromeKey.non_ai_sidebar 必须与单一槽位同步"
         );
     }
 
@@ -1434,9 +1423,10 @@ fn interaction_contract_dirty_sheet_focus_ribbon_sidebar_roundtrip() {
     let _ = fx.click_pos(fx.cell_center(ordinary.0, ordinary.1), Modifiers::NONE);
     assert_eq!(fx.app.sel, ordinary);
     assert!(fx.app.active_pivot().is_none());
-    assert!(fx.app.interaction.chart_sel.is_none());
-    assert!(fx.app.interaction.tb_sel.is_none());
-    assert!(fx.app.interaction.pic_sel.is_none());
+    assert_eq!(fx.app.canvas_focus(), &CanvasFocus::Grid);
+    assert!(fx.app.interaction.selected_chart().is_none());
+    assert!(fx.app.interaction.selected_shape().is_none());
+    assert!(fx.app.interaction.selected_picture().is_none());
     fx.assert_context_tabs(false, false, false, false, "Step1: 普通格");
     fx.assert_single_sidebar_slot(None, "Step1: 普通格");
 
@@ -1456,10 +1446,11 @@ fn interaction_contract_dirty_sheet_focus_ribbon_sidebar_roundtrip() {
     );
     assert_eq!(fx.app.sel, piv_a);
     assert!(fx.app.active_pivot().is_some());
-    assert!(fx.app.interaction.chart_sel.is_none());
-    assert!(fx.app.interaction.tb_sel.is_none());
+    assert_eq!(fx.app.canvas_focus(), &CanvasFocus::Grid);
+    assert!(fx.app.interaction.selected_chart().is_none());
+    assert!(fx.app.interaction.selected_shape().is_none());
     fx.assert_context_tabs(false, true, true, false, "Step2: 编辑中2px手抖点透视表");
-    fx.assert_single_sidebar_slot(Some(NonAiSidebar::PivotFields), "Step2: 透视表");
+    fx.assert_single_sidebar_slot(Some(RightSidebarSlot::PivotFields), "Step2: 透视表");
     assert!(
         find_text_rect(&out_piv.shapes, "透视表字段", false).is_some(),
         "Step2: 透视表字段侧边栏必须同帧/零滞后渲染可见"
@@ -1468,11 +1459,12 @@ fn interaction_contract_dirty_sheet_focus_ribbon_sidebar_roundtrip() {
     // Step 3: 透视表 -> 图表（双击图表打开 Chart Studio，互斥顶掉透视表侧栏但不写 dismissed）
     let chart_pos = fx.chart_rect(fx.chart_idx).center();
     let out_chart = fx.double_click_pos(chart_pos, Modifiers::NONE);
-    assert_eq!(fx.app.interaction.chart_sel, Some(fx.chart_idx));
-    assert!(fx.app.interaction.tb_sel.is_none());
-    assert!(fx.app.interaction.pic_sel.is_none());
+    assert_eq!(fx.app.canvas_focus(), &CanvasFocus::Chart(fx.chart_idx));
+    assert_eq!(fx.app.interaction.selected_chart(), Some(fx.chart_idx));
+    assert!(fx.app.interaction.selected_shape().is_none());
+    assert!(fx.app.interaction.selected_picture().is_none());
     fx.assert_context_tabs(true, false, false, false, "Step3: 图表");
-    fx.assert_single_sidebar_slot(Some(NonAiSidebar::ChartStudio), "Step3: 图表");
+    fx.assert_single_sidebar_slot(Some(RightSidebarSlot::ChartStudio), "Step3: 图表");
     assert_eq!(
         fx.app.pivot_ui.sidebar_dismissed_id, None,
         "Step3: 透视表侧栏被 Chart Studio 顶掉绝不能写入 sidebar_dismissed_id"
@@ -1485,16 +1477,17 @@ fn interaction_contract_dirty_sheet_focus_ribbon_sidebar_roundtrip() {
     // Step 4: 图表 -> 形状（点击形状自动清图表与 Chart Studio，开启 Shape Studio 占唯一右侧栏槽位）
     let shape_pos = fx.shape_rect(fx.shape_idx).center();
     let _ = fx.click_pos(shape_pos, Modifiers::NONE);
-    assert_eq!(fx.app.interaction.tb_sel, Some(fx.shape_idx));
-    assert!(fx.app.interaction.chart_sel.is_none());
-    assert!(fx.app.interaction.pic_sel.is_none());
+    assert_eq!(fx.app.canvas_focus(), &CanvasFocus::shape_single(fx.shape_idx));
+    assert_eq!(fx.app.interaction.selected_shape(), Some(fx.shape_idx));
+    assert!(fx.app.interaction.selected_chart().is_none());
+    assert!(fx.app.interaction.selected_picture().is_none());
     fx.assert_context_tabs(false, false, false, true, "Step4: 形状单击");
     fx.assert_single_sidebar_slot(None, "Step4: 形状单击后 Chart Studio 应已收起");
     fx.app.ribbon_action("DrawFormatPanel", &fx.ctx);
     let out_shape = fx.run_full_frame(vec![], Modifiers::NONE);
-    assert_eq!(fx.app.interaction.tb_sel, Some(fx.shape_idx));
+    assert_eq!(fx.app.interaction.selected_shape(), Some(fx.shape_idx));
     fx.assert_context_tabs(false, false, false, true, "Step4: 形状+格式侧栏");
-    fx.assert_single_sidebar_slot(Some(NonAiSidebar::ShapeStudio), "Step4: 形状格式侧栏");
+    fx.assert_single_sidebar_slot(Some(RightSidebarSlot::ShapeStudio), "Step4: 形状格式侧栏");
     assert!(
         find_text_rect(&out_shape.shapes, "设置对象格式", false).is_some()
             || find_text_rect(&out_shape.shapes, "填充与线条", false).is_some(),
@@ -1504,9 +1497,10 @@ fn interaction_contract_dirty_sheet_focus_ribbon_sidebar_roundtrip() {
     // Step 5: 形状 -> 空白格（清形状焦点、收形状侧栏、退所有上下文页签）
     let _ = fx.click_pos(fx.cell_center(blank.0, blank.1), Modifiers::NONE);
     assert_eq!(fx.app.sel, blank);
-    assert!(fx.app.interaction.tb_sel.is_none());
-    assert!(fx.app.interaction.chart_sel.is_none());
-    assert!(fx.app.interaction.pic_sel.is_none());
+    assert_eq!(fx.app.canvas_focus(), &CanvasFocus::Grid);
+    assert!(fx.app.interaction.selected_shape().is_none());
+    assert!(fx.app.interaction.selected_chart().is_none());
+    assert!(fx.app.interaction.selected_picture().is_none());
     assert!(fx.app.active_pivot().is_none());
     fx.assert_context_tabs(false, false, false, false, "Step5: 空白格");
     fx.assert_single_sidebar_slot(None, "Step5: 空白格");
@@ -1516,7 +1510,7 @@ fn interaction_contract_dirty_sheet_focus_ribbon_sidebar_roundtrip() {
     assert_eq!(fx.app.sel, piv_a);
     assert!(fx.app.active_pivot().is_some());
     fx.assert_context_tabs(false, true, true, false, "Step6: 回到透视表");
-    fx.assert_single_sidebar_slot(Some(NonAiSidebar::PivotFields), "Step6: 回到透视表");
+    fx.assert_single_sidebar_slot(Some(RightSidebarSlot::PivotFields), "Step6: 回到透视表");
     assert!(
         find_text_rect(&out_back_piv.shapes, "透视表字段", false).is_some(),
         "Step6: 回到透视表后侧栏必须零滞后渲染"
@@ -1550,7 +1544,7 @@ fn interaction_contract_dirty_sheet_focus_ribbon_sidebar_roundtrip() {
     let out_reenter = fx.click_pos(fx.cell_center(piv_a.0, piv_a.1), Modifiers::NONE);
     assert_eq!(fx.app.sel, piv_a);
     fx.assert_context_tabs(false, true, true, false, "Step8b: 离开重进透视表");
-    fx.assert_single_sidebar_slot(Some(NonAiSidebar::PivotFields), "Step8b: 离开重进透视表");
+    fx.assert_single_sidebar_slot(Some(RightSidebarSlot::PivotFields), "Step8b: 离开重进透视表");
     assert!(
         find_text_rect(&out_reenter.shapes, "透视表字段", false).is_some(),
         "Step8b: 离开重进透视表侧栏必须零滞后弹出"
@@ -1560,9 +1554,10 @@ fn interaction_contract_dirty_sheet_focus_ribbon_sidebar_roundtrip() {
     fx.app.open_in_new_tab(PathBuf::new());
     let out_doc2 = fx.run_full_frame(vec![], Modifiers::NONE);
     assert!(fx.app.active_pivot().is_none());
-    assert!(fx.app.interaction.chart_sel.is_none());
-    assert!(fx.app.interaction.tb_sel.is_none());
-    assert!(fx.app.interaction.pic_sel.is_none());
+    assert_eq!(fx.app.canvas_focus(), &CanvasFocus::Grid);
+    assert!(fx.app.interaction.selected_chart().is_none());
+    assert!(fx.app.interaction.selected_shape().is_none());
+    assert!(fx.app.interaction.selected_picture().is_none());
     assert_eq!(fx.app.pivot_ui.sidebar_dismissed_id, None);
     fx.assert_context_tabs(false, false, false, false, "Step9: 切到新文档");
     fx.assert_single_sidebar_slot(None, "Step9: 切到新文档");
@@ -1577,7 +1572,7 @@ fn interaction_contract_dirty_sheet_focus_ribbon_sidebar_roundtrip() {
     assert_eq!(fx.app.sel, piv_a);
     assert!(fx.app.active_pivot().is_some());
     fx.assert_context_tabs(false, true, true, false, "Step9b: 切回原文档");
-    fx.assert_single_sidebar_slot(Some(NonAiSidebar::PivotFields), "Step9b: 切回原文档");
+    fx.assert_single_sidebar_slot(Some(RightSidebarSlot::PivotFields), "Step9b: 切回原文档");
 }
 
 // ============================================================================
@@ -2243,7 +2238,7 @@ fn interaction_contract_dirty_sheet_capability_to_render_no_dead_controls() {
     let ci = fx.chart_idx;
     let chart_rect = fx.chart_rect(ci);
     let _ = fx.click_pos(chart_rect.center(), Modifiers::NONE);
-    assert_eq!(fx.app.interaction.chart_sel, Some(ci));
+    assert_eq!(fx.app.interaction.selected_chart(), Some(ci));
     // Park pointer outside chart so hover quick-bar/tooltip state stays identical across snapshots
     fx.park_pointer();
 
@@ -2306,7 +2301,7 @@ fn interaction_contract_dirty_sheet_capability_to_render_no_dead_controls() {
     let si = fx.shape_idx;
     let shape_rect = fx.shape_rect(si).expand(16.0);
     let _ = fx.click_pos(fx.shape_rect(si).center(), Modifiers::NONE);
-    assert_eq!(fx.app.interaction.tb_sel, Some(si));
+    assert_eq!(fx.app.interaction.selected_shape(), Some(si));
     fx.park_pointer();
 
     let baseline_shape = snapshot_region_render(&fx.settle(2).shapes, shape_rect);
@@ -2377,6 +2372,70 @@ fn interaction_contract_dirty_sheet_capability_to_render_no_dead_controls() {
     assert_ne!(
         line_both_arrows, line_no_arrows,
         "切换连接线起止箭头开关（ShapeArrows）后，真实渲染输出必须发生变化"
+    );
+
+    // 2f) ShapeCapabilities UI gating in ShapeStudio: no dead controls across closed vs line vs deformable shapes
+    // ArrowLine (open stroke, no fill/text/rotation/adj, supports arrows) -> Text tab auto-falls back to 0, Fill/Text/No-Outline hidden, Arrows visible
+    fx.app.set_canvas_focus(CanvasFocus::shape_single(line_idx));
+    fx.app.dialogs.collab_chart_app.shape_studio_tab = 2;
+    fx.app.open_non_ai_sidebar(RightSidebarSlot::ShapeStudio);
+    let out_line_studio = fx.settle(2);
+    assert_eq!(
+        fx.app.dialogs.collab_chart_app.shape_studio_tab, 0,
+        "不支持文本的线条形状在 ShapeStudio 停留在文本页签时必须自动回退到填充与线条页签"
+    );
+    assert!(
+        find_text_rect(&out_line_studio.shapes, "文本选项", false).is_none(),
+        "线条形状不得暴露空壳「文本选项」页签"
+    );
+    assert!(
+        find_text_rect(&out_line_studio.shapes, "形状填充", false).is_none(),
+        "开放线条形状不得暴露无效果的「形状填充」区块"
+    );
+    assert!(
+        find_text_rect(&out_line_studio.shapes, "无轮廓", false).is_none(),
+        "开放线条形状不得暴露「无轮廓」选项"
+    );
+    assert!(
+        find_text_rect(&out_line_studio.shapes, "起点箭头", false).is_some()
+            && find_text_rect(&out_line_studio.shapes, "终点箭头", false).is_some(),
+        "线条形状必须暴露真实生效的起止箭头控件"
+    );
+
+    // Closed Diamond shape (supports fill/text/rotation/no-outline, no arrows, no adj) -> Fill/Text/No-Outline visible, Arrows hidden, Deformation hidden on Tab 1
+    fx.app.set_canvas_focus(CanvasFocus::shape_single(si));
+    fx.app.dialogs.collab_chart_app.shape_studio_tab = 0;
+    let out_diamond_tab0 = fx.settle(1);
+    assert!(
+        find_text_rect(&out_diamond_tab0.shapes, "形状填充", false).is_some()
+            && find_text_rect(&out_diamond_tab0.shapes, "文本选项", false).is_some(),
+        "闭合形状必须暴露「形状填充」与「文本选项」"
+    );
+    assert!(
+        find_text_rect(&out_diamond_tab0.shapes, "起点箭头", false).is_none(),
+        "闭合形状不得暴露无效果的「起点箭头」控件"
+    );
+    fx.app.dialogs.collab_chart_app.shape_studio_tab = 1;
+    let out_diamond_tab1 = fx.settle(1);
+    assert!(
+        find_text_rect(&out_diamond_tab1.shapes, "形状变形控制", false).is_none(),
+        "无调节点的菱形不得暴露「形状变形控制」区块"
+    );
+
+    // Switch to RoundedRect (supports_adj1 == true) -> Deformation control appears and genuinely changes rendered shape
+    fx.app.ribbon_action("ChangeShape:RoundedRect", &fx.ctx);
+    assert_eq!(fx.app.wb.sheet(0).textboxes[si].kind, ShapeKind::RoundedRect);
+    let out_round_tab1 = fx.settle(1);
+    assert!(
+        find_text_rect(&out_round_tab1.shapes, "形状变形控制", false).is_some(),
+        "支持调节点的圆角矩形必须在大小与变形页签暴露「形状变形控制」"
+    );
+    let round_before_adj = snapshot_region_render(&out_round_tab1.shapes, shape_rect);
+    fx.app.wb.sheets[0].textboxes[si].adj1 = Some(0.45);
+    let round_after_adj = snapshot_region_render(&fx.settle(1).shapes, shape_rect);
+    assert_ne!(
+        round_after_adj, round_before_adj,
+        "调节圆角矩形 adj1 变形参数后真实渲染输出必须发生变化"
     );
 }
 

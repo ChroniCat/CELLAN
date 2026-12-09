@@ -489,6 +489,7 @@ pub(crate) fn draw_shape_float_toolbar(
     studio_open: bool,
 ) -> Option<ShapeQuickAction> {
     let mut act: Option<ShapeQuickAction> = None;
+    let caps = tb.capabilities();
     let bar_w = 430.0_f32;
     let bar_y = (anchor_rect.top() - 56.0).max(grid_bounds.top() + 4.0);
     let bar_x = anchor_rect
@@ -520,7 +521,7 @@ pub(crate) fn draw_shape_float_toolbar(
                                     .strong()
                                     .color(pal.accent),
                             );
-                        } else if !tb.kind.is_line_like()
+                        } else if caps.supports_text
                             && ui.small_button(pick("编辑文字", "Text")).clicked()
                         {
                             act = Some(ShapeQuickAction::EditText);
@@ -531,7 +532,7 @@ pub(crate) fn draw_shape_float_toolbar(
                                 chg_resp.rect.left_bottom(),
                             ));
                         }
-                        if !tb.kind.is_line_like()
+                        if caps.supports_rotation
                             && ui.small_button(pick("旋转90°", "Rot 90°")).clicked()
                         {
                             act = Some(ShapeQuickAction::Rotate90Cw);
@@ -576,6 +577,7 @@ pub(crate) fn draw_shape_context_menu(
 ) -> (Option<ShapeQuickAction>, bool) {
     let mut act: Option<ShapeQuickAction> = None;
     let mut close = false;
+    let caps = tb.capabilities();
     let screen = ctx.screen_rect().shrink(6.0);
     let area = egui::Area::new(egui::Id::new("shape_ctx_menu_popup"))
         .fixed_pos(pos)
@@ -613,7 +615,7 @@ pub(crate) fn draw_shape_context_menu(
                     }
                 };
 
-                if !tb.kind.is_line_like() {
+                if caps.supports_text {
                     item(ui, pick("编辑文字", "Edit Text"), "F2", ShapeQuickAction::EditText);
                 }
                 item(
@@ -632,7 +634,7 @@ pub(crate) fn draw_shape_context_menu(
                 item(ui, pick("下移一层", "Send Backward"), "", ShapeQuickAction::SendBackward);
                 item(ui, pick("置于底层", "Send to Back"), "", ShapeQuickAction::SendToBack);
                 ui.separator();
-                if !tb.kind.is_line_like() {
+                if caps.supports_rotation {
                     item(ui, pick("向右旋转 90°", "Rotate Right 90°"), "", ShapeQuickAction::Rotate90Cw);
                     item(ui, pick("向左旋转 90°", "Rotate Left 90°"), "", ShapeQuickAction::Rotate90Ccw);
                 }
@@ -677,6 +679,10 @@ pub(crate) fn draw_shape_studio_panel(
     let mut out = ShapeStudioOutput::default();
     let en = is_en();
     let pal = theme::palette();
+    let caps = tb.capabilities();
+    if !caps.supports_text && *active_tab == 2 {
+        *active_tab = 0;
+    }
 
     ui_kit::side_panel_card("shape_studio_panel", 296.0, 260.0..=380.0).show(ctx, |ui, _inner_w| {
         // 顶部标题栏
@@ -704,13 +710,15 @@ pub(crate) fn draw_shape_studio_panel(
         });
         ui.add_space(4.0);
 
-        // 3 页签：填充与线条 / 大小与属性 / 文本
+        // 页签：填充与线条 / 大小与变形（仅支持正文的形状显示「文本选项」，避免线条类暴露空壳页签）
         ui.horizontal(|ui| {
-            let tabs = [
+            let mut tabs = vec![
                 (0u8, pick("填充与线条", "Fill & Line")),
                 (1u8, pick("大小与变形", "Size & Shape")),
-                (2u8, pick("文本选项", "Text")),
             ];
+            if caps.supports_text {
+                tabs.push((2u8, pick("文本选项", "Text")));
+            }
             for (idx, lbl) in tabs {
                 if ui.selectable_label(*active_tab == idx, lbl).clicked() {
                     *active_tab = idx;
@@ -738,8 +746,8 @@ pub(crate) fn draw_shape_studio_panel(
                         }
                         ui.separator();
 
-                        // 2. 填充
-                        if !tb.kind.is_open_stroke() {
+                        // 2. 填充（查询 ShapeCapabilities 单一真源，开放轮廓线条/大括号不显示无效填充）
+                        if caps.supports_fill {
                             ui.label(
                                 egui::RichText::new(pick("形状填充", "Fill"))
                                     .size(11.5)
@@ -788,7 +796,7 @@ pub(crate) fn draw_shape_studio_panel(
                         if let Some(next_line) = draw_color_palette(
                             ui,
                             tb.line,
-                            !tb.kind.is_open_stroke(),
+                            caps.supports_no_outline,
                             pick("无轮廓", "No Outline"),
                         ) {
                             tb.line = next_line;
@@ -822,7 +830,7 @@ pub(crate) fn draw_shape_studio_panel(
                                     }
                                 }
                             });
-                            if tb.kind.is_line_like() {
+                            if caps.supports_arrows {
                                 ui.horizontal(|ui| {
                                     ui.label(egui::RichText::new(pick("起点箭头", "Start")).size(11.5).weak());
                                     egui::ComboBox::from_id_salt("shape_head_arrow")
@@ -934,7 +942,7 @@ pub(crate) fn draw_shape_studio_panel(
                                 .strong()
                                 .color(pal.text_weak),
                         );
-                        if !tb.kind.is_line_like() {
+                        if caps.supports_rotation {
                             let sl = ui.add(
                                 egui::Slider::new(&mut tb.rot_deg, 0.0..=359.0)
                                     .suffix("°")
@@ -968,8 +976,11 @@ pub(crate) fn draw_shape_studio_panel(
                             }
                         });
 
-                        // 3. 黄色控制点变形参数
-                        if let (Some(def1), def2) = tb.kind.default_adjs() {
+                        // 3. 黄色控制点变形参数（区间直接来自 ShapeCapabilities 单一真源）
+                        if caps.supports_adj1
+                            && let Some((min1, max1)) = caps.adj1_range
+                        {
+                            let (def1, def2) = tb.kind.default_adjs();
                             ui.separator();
                             ui.label(
                                 egui::RichText::new(pick("形状变形控制（也可拖画布黄点）", "Shape Deformation"))
@@ -977,41 +988,7 @@ pub(crate) fn draw_shape_studio_panel(
                                     .strong()
                                     .color(pal.text_weak),
                             );
-                            let mut v1 = tb.adj1.unwrap_or(def1);
-                            let (min1, max1) = if matches!(
-                                tb.kind,
-                                ShapeKind::Callout
-                                    | ShapeKind::RectCallout
-                                    | ShapeKind::OvalCallout
-                                    | ShapeKind::CloudCallout
-                            ) {
-                                (-2.0, 2.0)
-                            } else if tb.kind == ShapeKind::Triangle {
-                                (0.0, 1.0)
-                            } else if matches!(
-                                tb.kind,
-                                ShapeKind::Star4
-                                    | ShapeKind::Star5
-                                    | ShapeKind::Star6
-                                    | ShapeKind::Star8
-                                    | ShapeKind::Plus
-                            ) {
-                                (0.12, 0.85)
-                            } else if matches!(
-                                tb.kind,
-                                ShapeKind::RightArrow
-                                    | ShapeKind::LeftArrow
-                                    | ShapeKind::UpArrow
-                                    | ShapeKind::DownArrow
-                                    | ShapeKind::LeftRightArrow
-                                    | ShapeKind::UpDownArrow
-                            ) {
-                                (0.15, 0.92)
-                            } else if tb.kind.is_line_like() {
-                                (0.05, 0.95)
-                            } else {
-                                (0.0, 0.5)
-                            };
+                            let mut v1 = tb.adj1.unwrap_or_else(|| def1.unwrap_or(min1));
                             let sl1 = ui.add(
                                 egui::Slider::new(&mut v1, min1..=max1)
                                     .text(pick("参数 1", "Adj 1"))
@@ -1024,19 +1001,10 @@ pub(crate) fn draw_shape_studio_panel(
                             if sl1.drag_stopped() || sl1.lost_focus() {
                                 out.commit_now = true;
                             }
-                            if let Some(d2) = def2 {
-                                let mut v2 = tb.adj2.unwrap_or(d2);
-                                let (min2, max2) = if matches!(
-                                    tb.kind,
-                                    ShapeKind::Callout
-                                        | ShapeKind::RectCallout
-                                        | ShapeKind::OvalCallout
-                                        | ShapeKind::CloudCallout
-                                ) {
-                                    (-2.0, 2.0)
-                                } else {
-                                    (0.10, 0.85)
-                                };
+                            if caps.supports_adj2
+                                && let Some((min2, max2)) = caps.adj2_range
+                            {
+                                let mut v2 = tb.adj2.unwrap_or_else(|| def2.unwrap_or(min2));
                                 let sl2 = ui.add(
                                     egui::Slider::new(&mut v2, min2..=max2)
                                         .text(pick("参数 2", "Adj 2"))
@@ -1078,19 +1046,21 @@ pub(crate) fn draw_shape_studio_panel(
                             }
                         });
                     }
-                    _ => {
-                        // 文本选项页签
+                    _ if caps.supports_text => {
+                        // 文本选项页签（走 ui_kit::multiline_edit，自带右键菜单与中文 IME 守卫）
                         ui.label(
                             egui::RichText::new(pick("形状文字（双击画布形状也可直接编辑）", "Shape Text"))
                                 .size(11.5)
                                 .strong()
                                 .color(pal.text_weak),
                         );
-                        let te = ui.add(
-                            egui::TextEdit::multiline(&mut tb.text)
-                                .desired_rows(4)
-                                .desired_width(ui.available_width() - 4.0)
-                                .hint_text(pick("输入形状内文字，支持多行", "Type shape text…")),
+                        let text_w = ui.available_width() - 4.0;
+                        let te = ui_kit::multiline_input(
+                            ui,
+                            &mut tb.text,
+                            text_w,
+                            4,
+                            pick("输入形状内文字，支持多行", "Type shape text…"),
                         );
                         if te.changed() {
                             out.changed = true;
@@ -1167,6 +1137,7 @@ pub(crate) fn draw_shape_studio_panel(
                             out.commit_now = true;
                         }
                     }
+                    _ => {}
                 }
             });
     });

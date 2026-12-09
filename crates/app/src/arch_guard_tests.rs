@@ -2235,7 +2235,6 @@ const BARE_TEXT_EDIT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/pivot_ui/wps_interact.rs", 6),
     ("crates/app/src/print_studio.rs", 4),
     ("crates/app/src/ribbon/ui.rs", 3),
-    ("crates/app/src/shape_ui.rs", 1),
     ("crates/app/src/small_dialogs/cell_sheet.rs", 11),
     ("crates/app/src/small_dialogs/review_security.rs", 1),
     ("crates/app/src/small_dialogs/what_if_formula.rs", 14),
@@ -2600,6 +2599,7 @@ fn bare_text_edit_must_use_ui_kit() {
         "crates/app/src/wps_dialogs.rs",
         "crates/app/src/pivot_ui/grid_filter.rs",
         "crates/app/src/pivot_ui/grid_filter/dialogs.rs",
+        "crates/app/src/shape_ui.rs",
     ] {
         assert!(
             !BARE_TEXT_EDIT_BASELINE.iter().any(|&(f, _)| f == migrated),
@@ -2608,6 +2608,144 @@ fn bare_text_edit_must_use_ui_kit() {
     }
 
     enforce_ratchet("bare_text_edit_must_use_ui_kit", BARE_TEXT_EDIT_BASELINE, &observed);
+}
+
+/// 检测生产代码中回流的分散画布焦点字段或分散右侧栏开关字段（字段访问 / 结构体字段声明 / 结构体字面量）。
+fn find_legacy_focus_and_sidebar_hits(parsed: &ParsedSource<'_>) -> Vec<Hit> {
+    const BANNED_FIELDS: &[&str] = &[
+        "tb_sel",
+        "tb_multi_sel",
+        "chart_sel",
+        "pic_sel",
+        "sidebar_open",
+        "shape_studio_open",
+        "tree_open",
+        "recovery_dlg_open",
+    ];
+    const BANNED_SIDEBAR_OPEN_RECEIVERS: &[&str] = &[
+        "comments_panel",
+        "version_history",
+        "chart_studio",
+    ];
+    let tokens = &parsed.tokens;
+    let mut hits = Vec::new();
+    for i in 0..tokens.len() {
+        let TokenKind::Ident(ident) = tokens[i].kind else {
+            continue;
+        };
+        if BANNED_FIELDS.contains(&ident) {
+            let is_field_access = i > 0 && tokens[i - 1].kind == TokenKind::Dot;
+            let is_field_decl_or_init = i + 1 < tokens.len()
+                && tokens[i + 1].kind == TokenKind::Colon
+                && !(i > 0
+                    && matches!(
+                        tokens[i - 1].kind,
+                        TokenKind::Ident("let") | TokenKind::Ident("mut")
+                    ));
+            if is_field_access {
+                hits.push(Hit {
+                    line: tokens[i - 1].line,
+                    end_line: tokens[i].line,
+                    detail: format!(".{ident}"),
+                });
+            } else if is_field_decl_or_init {
+                hits.push(Hit {
+                    line: tokens[i].line,
+                    end_line: tokens[i + 1].line,
+                    detail: format!("{ident}:"),
+                });
+            }
+        } else if BANNED_SIDEBAR_OPEN_RECEIVERS.contains(&ident)
+            && i + 2 < tokens.len()
+            && tokens[i + 1].kind == TokenKind::Dot
+            && tokens[i + 2].kind == TokenKind::Ident("open")
+        {
+            hits.push(Hit {
+                line: tokens[i].line,
+                end_line: tokens[i + 2].line,
+                detail: format!("{ident}.open"),
+            });
+        }
+    }
+    hits
+}
+
+/// 统一画布焦点（`CanvasFocusSlot`）与单一非 AI 右侧栏槽位（`NonAiSidebarSlot`）防回流静态守卫：
+/// 1. 禁止生产代码重新声明或访问旧分散焦点/侧栏字段（`tb_sel`/`tb_multi_sel`/`chart_sel`/`pic_sel`/
+///    `sidebar_open`/`shape_studio_open`/`tree_open`/`recovery_dlg_open`/`*.open`）；
+/// 2. 锁定各状态结构体字段契约，确保 `CanvasFocusSlot` 与 `NonAiSidebarSlot` 为唯一真源。
+#[test]
+fn legacy_scattered_focus_and_sidebar_fields_must_not_reappear() {
+    let root = repo_root();
+
+    let schema_checks: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "crates/app/src/app_state.rs",
+            "GridInteractionState",
+            &["canvas_focus"],
+            &["tb_sel", "tb_multi_sel", "chart_sel", "pic_sel"],
+        ),
+        (
+            "crates/app/src/app_state.rs",
+            "AppRuntimeState",
+            &["active_non_ai_sidebar"],
+            &["tree_open", "recovery_dlg_open"],
+        ),
+        (
+            "crates/app/src/app_state.rs",
+            "CollabChartAppDialogsState",
+            &[],
+            &["shape_studio_open"],
+        ),
+        ("crates/app/src/pivot_ui.rs", "PivotUiState", &[], &["sidebar_open"]),
+        ("crates/app/src/pivot_desktop.rs", "DesktopState", &[], &["open", "sidebar_open"]),
+        ("crates/app/src/chart_ui.rs", "ChartStudioState", &[], &["open", "sidebar_open"]),
+        ("crates/app/src/comments_panel.rs", "CommentsPanelState", &[], &["open", "sidebar_open"]),
+        ("crates/app/src/version_history.rs", "HistoryPanel", &[], &["open", "sidebar_open"]),
+    ];
+
+    let mut violations = Vec::new();
+    for &(rel, struct_name, required, forbidden) in schema_checks {
+        let src = fs::read_to_string(root.join(rel)).expect("read state struct file");
+        let parsed = parse_production_source(&src);
+        let fields = extract_struct_field_names(&parsed, struct_name)
+            .unwrap_or_else(|| panic!("未找到结构体 `{struct_name}`（位于 `{rel}`）"));
+        for &req in required {
+            if !fields.iter().any(|f| *f == req) {
+                violations.push(format!("{rel} struct {struct_name}: 缺失单一真源字段 `{req}`"));
+            }
+        }
+        for &ban in forbidden {
+            if fields.iter().any(|f| *f == ban) {
+                violations.push(format!("{rel} struct {struct_name}: 禁止回流旧分散字段 `{ban}`"));
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    collect_rs_files(&root.join("crates/app/src"), &mut files);
+    for path in files {
+        let rel = rel_posix(&root, &path);
+        if is_test_only_file(&rel) {
+            continue;
+        }
+        let content = fs::read_to_string(&path).expect("read rs file");
+        let parsed = parse_production_source(&content);
+        for hit in find_legacy_focus_and_sidebar_hits(&parsed) {
+            violations.push(format!(
+                "{rel}:{} [{}]: {}",
+                hit.line,
+                hit.detail,
+                parsed.snippet(hit.line)
+            ));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "发现回流的旧分散画布焦点/侧边栏开关字段，必须统一走 `CanvasFocusSlot` / `NonAiSidebarSlot`（`set_canvas_focus` / `open_non_ai_sidebar` / `close_non_ai_sidebar`）：\n{}",
+        violations.join("\n")
+    );
 }
 
 #[test]
@@ -4718,5 +4856,65 @@ fn test_only(ui: &mut egui::Ui, buf: &mut String) {
             ".text_edit_multiline(",
         ],
         "unexpected bare TextEdit hits: {hits:?}"
+    );
+}
+
+#[test]
+fn guard_engine_legacy_focus_and_sidebar_matcher_detects_bypass_and_ignores_tests() {
+    let src = r##"
+// self.interaction.tb_sel = Some(0); self.pivot_ui.sidebar_open = true;
+const NOTE: &str = "chart_sel: None, comments_panel.open";
+
+struct Clean {
+    canvas_focus: CanvasFocusSlot,
+    non_ai_sidebar: NonAiSidebarSlot,
+}
+
+fn allowed_local(app: &SheetApp) {
+    let chart_sel: Option<usize> = app.interaction.selected_chart();
+    let _ = chart_sel;
+}
+
+struct Bad {
+    tb_sel: Option<usize>,
+    sidebar_open: bool,
+}
+
+fn bad_accesses(app: &mut SheetApp) {
+    app.interaction
+        .chart_sel = Some(0);
+    app.interaction.pic_sel = None;
+    app.comments_panel.open = true;
+    app.app.version_history.open = false;
+    app.app.tree_open = true;
+}
+
+#[cfg(test)]
+mod tests {
+    struct TestOnly {
+        tb_sel: Option<usize>,
+        sidebar_open: bool,
+    }
+    fn ignore_in_test(t: &mut TestOnly) {
+        t.tb_sel = Some(1);
+        t.sidebar_open = true;
+    }
+}
+"##;
+    let parsed = parse_production_source(src);
+    let hits = find_legacy_focus_and_sidebar_hits(&parsed);
+    let details: Vec<&str> = hits.iter().map(|h| h.detail.as_str()).collect();
+    assert_eq!(
+        details,
+        vec![
+            "tb_sel:",
+            "sidebar_open:",
+            ".chart_sel",
+            ".pic_sel",
+            "comments_panel.open",
+            "version_history.open",
+            ".tree_open",
+        ],
+        "unexpected legacy focus/sidebar hits: {hits:?}"
     );
 }

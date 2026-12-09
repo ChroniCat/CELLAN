@@ -19,6 +19,7 @@ cargo test --offline -p app --no-default-features --features glow --bin app -- a
 - `scroll_areas_must_set_auto_shrink`（全仓 `ScrollArea` 强制 `.auto_shrink(...)`）
 - `ui_modules_must_not_call_bare_value_display`（UI 展示模块禁止裸调 `Value::display()`）
 - `bare_text_edit_must_use_ui_kit`（输入框统一走 `ui_kit` 封装，零新增裸 `TextEdit`）
+- `legacy_scattered_focus_and_sidebar_fields_must_not_reappear`（画布焦点统一走 `CanvasFocusSlot`，非 AI 侧边栏统一走 `NonAiSidebarSlot`，禁止回流 `tb_sel`/`chart_sel`/`pic_sel`/`sidebar_open` 等分散字段）
 - `legacy_pivot_v1_v2_must_not_reappear`（旧 1/2 代透视代码禁止回流）
 
 ### 2. 发版数据完整性门禁（`publish.ps1` 会自动复跑）

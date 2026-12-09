@@ -55,6 +55,7 @@ try {
         "overlay_propagates_biff8_source_and_row_ops_to_shared_peer_but_not_blank_guest",
         "skips_straddling_merges_and_retains_the_full_extent_of_empty_columns",
         "wps_all_52_shapes_and_rich_properties_roundtrip_ooxml",
+        "shape_capabilities_cover_all_52_shapes_and_match_geometry_and_ooxml",
         "wps_unit_scaling_and_bang_escape_formats",
         "all_catalog_presets_format_and_inspect_cleanly",
         "simple_fill_pattern_xlsx_fresh_delta_and_biff8_roundtrip",
@@ -353,7 +354,13 @@ try {
         "interaction_contract_dirty_sheet_focus_ribbon_sidebar_roundtrip",
         "interaction_contract_dirty_sheet_ui_kit_textedit_ime_and_context_menu",
         "interaction_contract_dirty_sheet_capability_to_render_no_dead_controls",
-        "interaction_contract_fragmented_selection_render_stats_menu_and_fill_budget")
+        "interaction_contract_fragmented_selection_render_stats_menu_and_fill_budget",
+        "unified_canvas_focus_and_right_sidebar_slot_state_machine_contract",
+        "closing_tab_with_studio_pending_undo_does_not_contaminate_new_blank_workbook",
+        "singleline_and_multiline_inputs_guard_ime_enter_and_expose_context_menu",
+        "modal_window_text_input_ime_enter_does_not_blur_or_trigger_primary_button",
+        "bare_text_edit_must_use_ui_kit",
+        "legacy_scattered_focus_and_sidebar_fields_must_not_reappear")
     # Preserve individual assertions, even if an unrelated test was added in
     # the same commit. Check the tests actually executed, not the filter count.
     if ($env:CELLAN_ARCH_DIFF_BASE) {
