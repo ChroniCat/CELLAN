@@ -337,18 +337,90 @@ pub const CUSTOM_TOKENS: &[(&str, &str, &str)] = &[
     ("@", "文本占位", "Text slot"),
 ];
 
-/// 按格式代码匹配「特殊」分类的 `(group_idx, sub_idx)`。
-pub fn match_special_format(fmt: &str) -> Option<(usize, usize)> {
-    let t = fmt.trim();
-    if t.is_empty() {
-        return None;
+/// 将 Excel/WPS 写盘的转义小数点与纯中文单位引号归一化，用于「特殊」格式与 Ribbon 标签识别（不改动原格式串）。
+/// 例如：`0\.0,"万元"`、`0"."0,"万元"`、`0\.0,万元`、`[$-804]0\.0,"万元"` 均归一化为 `0!.0,万元`。
+fn canonical_special_code(fmt: &str) -> String {
+    let mut s = fmt.trim();
+    while let Some(rest) = s.strip_prefix("[$") {
+        let Some(close) = rest.find(']') else {
+            break;
+        };
+        let inner = &rest[..close];
+        if inner.starts_with('-') {
+            s = rest[close + 1..].trim_start();
+        } else {
+            break;
+        }
     }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' | '!' => {
+                if let Some(c2) = chars.next() {
+                    if c2 == '.' {
+                        out.push_str("!.");
+                    } else {
+                        out.push(c);
+                        out.push(c2);
+                    }
+                }
+            }
+            '"' => {
+                let mut quoted = String::new();
+                let mut closed = false;
+                for c2 in chars.by_ref() {
+                    if c2 == '"' {
+                        closed = true;
+                        break;
+                    }
+                    quoted.push(c2);
+                }
+                if closed && quoted == "." {
+                    out.push_str("!.");
+                } else if closed && !quoted.is_empty() && quoted.chars().all(|ch| !ch.is_ascii()) {
+                    out.push_str(&quoted);
+                } else {
+                    out.push('"');
+                    out.push_str(&quoted);
+                    if closed {
+                        out.push('"');
+                    }
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn match_special_table_exact_or_canonical(t: &str) -> Option<(usize, usize)> {
     for (gi, grp) in SPECIAL_GROUPS.iter().enumerate() {
         for (si, opt) in grp.options.iter().enumerate() {
             if opt.code == t {
                 return Some((gi, si));
             }
         }
+    }
+    let canon = canonical_special_code(t);
+    for (gi, grp) in SPECIAL_GROUPS.iter().enumerate() {
+        for (si, opt) in grp.options.iter().enumerate() {
+            if canonical_special_code(opt.code) == canon {
+                return Some((gi, si));
+            }
+        }
+    }
+    None
+}
+
+/// 按格式代码匹配「特殊」分类的 `(group_idx, sub_idx)`。
+pub fn match_special_format(fmt: &str) -> Option<(usize, usize)> {
+    let t = fmt.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(hit) = match_special_table_exact_or_canonical(t) {
+        return Some(hit);
     }
     // 兼容历史/Excel 变体写法
     let low = t.to_ascii_lowercase();
@@ -454,14 +526,11 @@ pub fn build_scientific_format(dec: u8, engineering: bool) -> String {
 /// 查找预置特殊格式对应的简明中文 Ribbon 标签。
 pub fn special_ribbon_label(fmt: &str) -> Option<&'static str> {
     let t = fmt.trim();
-    for grp in SPECIAL_GROUPS {
-        for opt in grp.options {
-            if opt.code == t {
-                return Some(opt.ribbon_zh);
-            }
-        }
+    if t.is_empty() {
+        return None;
     }
-    None
+    let (gi, si) = match_special_table_exact_or_canonical(t)?;
+    Some(SPECIAL_GROUPS[gi].options[si].ribbon_zh)
 }
 
 #[cfg(test)]
@@ -517,13 +586,69 @@ mod tests {
                 950.5,
                 "950.50元",
             ),
+            // 2) Excel/WPS .xlsx 实际落盘写法（`\.` / `"."` / 无引号单位 / `[$-804]` / 精确半入与千分位掩码）
+            ("0\\.0,\"万元\"", 75_400.0, "7.5万元"),
+            ("0\\.0,\"万元\"", 271_464.0, "27.1万元"),
+            ("0\\.0,\"万元\"", 75_500.0, "7.6万元"),
+            ("0\".\"0,\"万元\"", 75_400.0, "7.5万元"),
+            ("0\".\"0,\"万元\"", 271_464.0, "27.1万元"),
+            ("0!.0,\"万元\"", 75_400.0, "7.5万元"),
+            ("0\\.0,万元", 75_400.0, "7.5万元"),
+            ("[$-804]0\\.0,\"万元\"", 75_400.0, "7.5万元"),
+            ("0\\.00,,\"亿元\"", 1_500_000.0, "0.02亿元"),
+            ("0!.00,,\"亿元\"", 1_500_000.0, "0.02亿元"),
+            // 千分位 + 转义小数点 + 缩放逗号
+            ("#,##0!.0,\"万元\"", 0.0, "0.0万元"),
+            ("#,##0!.0,\"万元\"", 5_000.0, "0.5万元"),
+            ("#,##0!.0,\"万元\"", 75_400.0, "7.5万元"),
+            ("#,##0\\.0,\"万元\"", 271_464.0, "27.1万元"),
+            ("#,##0\".\"0,\"万元\"", 1_234_567.0, "123.5万元"),
+            ("#,##0!.0,\"万元\"", 12_345_678.0, "1,234.6万元"),
+            ("#,##0\\.0,\"万元\"", 123_456_789.0, "12,345.7万元"),
+            ("¥#,##0!.0,\"万元\"", 12_345_678.0, "¥1,234.6万元"),
+            ("#,##0!.00,,\"亿元\"", 1_000_000.0, "0.01亿元"),
+            ("#,##0\\.00,,\"亿元\"", 1_500_000.0, "0.02亿元"),
+            ("#,##0!.00,,\"亿元\"", 123_456_789_000.0, "1,234.57亿元"),
+            // 两位小数万元常见自定义写法（双逗号百分号换行 / 四位转义换行 / 四位转义小数）
+            ("0.00,,\"万元\"\n%", 75_400.0, "7.54万元\n%"),
+            ("0.00,,\"万元\"\n%", 271_464.0, "27.15万元\n%"),
+            ("0!.00\"万元\"\n00", 75_400.0, "7.54万元\n00"),
+            ("#,##0!.00\"万元\"\n00", 12_345_678.0, "1,234.56万元\n78"),
+            ("0!.0000\"万元\"", 75_400.0, "7.5400万元"),
         ];
         for &(fmt, num, expected) in cases {
             let actual = format_value(&Value::Number(num), fmt);
             assert_eq!(actual, expected, "fmt={fmt} num={num}");
         }
 
-        // 2) `!` 单字符转义在日期、普通数字与中文常规格式中的行为
+        // 3) Excel/WPS 写盘变体应正确回显到「特殊 -> 单位：万元」与 Ribbon 标签
+        for variant in [
+            "0\\.0,\"万元\"",
+            "0\".\"0,\"万元\"",
+            "0\\.0,万元",
+            "[$-804]0\\.0,\"万元\"",
+        ] {
+            assert_eq!(match_special_format(variant), Some((5, 4)), "variant={variant}");
+            assert_eq!(special_ribbon_label(variant), Some("单位：万元"), "variant={variant}");
+            assert_eq!(inspect_number_format(variant).category, 10, "variant={variant}");
+        }
+        assert_eq!(match_special_format("0\\.00,,\"亿元\""), Some((5, 7)));
+        assert_eq!(special_ribbon_label("0\\.00,,\"亿元\""), Some("单位：亿元"));
+        assert_eq!(inspect_number_format("0\\.00,,\"亿元\"").category, 10);
+
+        // 非预置自定义缩放格式应归入「自定义」(cat=11)，避免误识别为普通数值或百分比
+        for custom in [
+            "#,##0!.0,\"万元\"",
+            "#,##0\\.0,\"万元\"",
+            "0\\.00,\"万元\"",
+            "0.00,,\"万元\"\n%",
+            "0!.0000\"万元\"",
+            "0\"天\"",
+        ] {
+            assert_eq!(inspect_number_format(custom).category, 11, "custom={custom}");
+        }
+
+        // 4) `!` 单字符转义在日期、普通数字与中文常规格式中的行为
         let d_serial = 46113.0; // 2026-04-01
         assert_eq!(
             format_value(&Value::Number(d_serial), "yyyy!年m!月d!日"),

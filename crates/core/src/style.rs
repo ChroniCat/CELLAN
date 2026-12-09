@@ -1546,12 +1546,14 @@ enum MaskTok {
     Lit(String),
 }
 
-/// 掩码数字格式（如 `000-0000`、`0000 0000`、`000-00-0000`、`(000) 000-0000`、`0!.0,"万元"`、`0!.00,,"亿元"`）：
+/// 掩码数字格式（如 `000-0000`、`0000 0000`、`000-00-0000`、`(000) 000-0000`、`0!.0,"万元"`、`0\.0,"万元"`、`#,##0!.0,"万元"`、`0!.00,,"亿元"`）：
 /// 无未转义小数点且数字占位符被字面量分隔为多段时，按右对齐逐位填槽，超出部分挂到最左数字槽前；
-/// 支持紧跟末段数字之后的千位缩放逗号（每个 `,` 除以 1000，与 Excel/WPS 万元/亿元格式完全一致）。
+/// 支持首段千分位分组（如 `#,##0!.0,"万元"`）以及紧跟末段数字之后的千位缩放逗号（每个 `,` 除以 1000，与 Excel/WPS 万元/亿元格式一致）。
 struct MaskSection {
     tokens: Vec<MaskTok>,
     digit_count: usize,
+    first_run_slots: usize,
+    thousands: bool,
     has_zero: bool,
     scale: f64,
 }
@@ -1560,8 +1562,10 @@ impl MaskSection {
     fn from_pattern(sec: &str, scale: f64) -> Option<Self> {
         let mut tokens: Vec<MaskTok> = Vec::new();
         let mut digit_count = 0usize;
+        let mut first_run_slots = 0usize;
         let mut digit_runs = 0usize;
         let mut in_run = false;
+        let mut thousands = false;
         let mut has_zero = false;
         let mut has_dot = false;
         let mut scale_commas = 0i32;
@@ -1621,6 +1625,9 @@ impl MaskSection {
                         digit_runs += 1;
                         in_run = true;
                     }
+                    if digit_runs == 1 {
+                        first_run_slots += 1;
+                    }
                     if c == '0' {
                         has_zero = true;
                     }
@@ -1628,7 +1635,9 @@ impl MaskSection {
                     tokens.push(MaskTok::Digit(c));
                 }
                 ',' if in_run => {
-                    // 连续逗号若紧跟数字占位符则为千分位分组（交给 NumberSection）；
+                    // 连续逗号若紧跟数字占位符：仅当位于首段整数占位符且为单个 `,` 时视为千分位分组
+                    // （支持 `#,##0!.0,"万元"`、`#,##0\.0,"万元"`、`#,##0!.00,,"亿元"`）；
+                    // 纯 `#,##0` / `#,##0,"千"` 仅有 1 段数字，末尾 `digit_runs < 2` 会回退给 NumberSection。
                     // 否则为 Excel/WPS 末尾千倍缩放逗号（如 `0!.0,"万"`、`0!.00,,"亿元"`）。
                     let mut commas = 1i32;
                     while matches!(it.peek(), Some(&',')) {
@@ -1636,10 +1645,15 @@ impl MaskSection {
                         commas += 1;
                     }
                     if matches!(it.peek(), Some(&('0' | '#' | '?'))) {
-                        return None;
+                        if digit_runs == 1 && commas == 1 {
+                            thousands = true;
+                        } else {
+                            return None;
+                        }
+                    } else {
+                        scale_commas += commas;
+                        in_run = false;
                     }
-                    scale_commas += commas;
-                    in_run = false;
                 }
                 '@' => {
                     in_run = false;
@@ -1657,18 +1671,30 @@ impl MaskSection {
         Some(Self {
             tokens,
             digit_count,
+            first_run_slots,
+            thousands,
             has_zero,
             scale: scale / 1000f64.powi(scale_commas),
         })
     }
 
     #[inline]
+    fn scaled_rounded_abs(&self, val: f64) -> f64 {
+        let scaled = (val * self.scale).abs();
+        if scaled.is_finite() && scaled < 1e15 {
+            crate::formula::functions::round_sig15(scaled).round()
+        } else {
+            scaled.round()
+        }
+    }
+
+    #[inline]
     fn rounds_to_zero(&self, val: f64) -> bool {
-        (val * self.scale).abs().round() == 0.0
+        self.scaled_rounded_abs(val) == 0.0
     }
 
     fn render(&self, val: f64) -> String {
-        let a = (val * self.scale).abs().round();
+        let a = self.scaled_rounded_abs(val);
         let digits: Vec<char> = if a == 0.0 && !self.has_zero {
             Vec::new()
         } else {
@@ -1677,30 +1703,45 @@ impl MaskSection {
         let n_slots = self.digit_count;
         let overflow = digits.len().saturating_sub(n_slots);
         let pad = n_slots.saturating_sub(digits.len());
-        let mut out = String::with_capacity(self.tokens.len() + overflow + 4);
+        let mut out = String::with_capacity(self.tokens.len() + overflow + 8);
+        let mut run1_buf = if self.thousands {
+            String::with_capacity(self.first_run_slots + overflow + 4)
+        } else {
+            String::new()
+        };
         let mut slot_idx = 0usize;
         for tok in &self.tokens {
             match tok {
                 MaskTok::Lit(s) => out.push_str(s),
                 MaskTok::Digit(kind) => {
+                    let target = if self.thousands && slot_idx < self.first_run_slots {
+                        &mut run1_buf
+                    } else {
+                        &mut out
+                    };
                     if slot_idx == 0 && overflow > 0 {
                         for &ch in &digits[..overflow] {
-                            out.push(ch);
+                            target.push(ch);
                         }
                     }
                     if slot_idx < pad {
                         match kind {
-                            '0' => out.push('0'),
-                            '?' => out.push(' '),
+                            '0' => target.push('0'),
+                            '?' => target.push(' '),
                             _ => {}
                         }
                     } else {
                         let di = overflow + (slot_idx - pad);
                         if let Some(&ch) = digits.get(di) {
-                            out.push(ch);
+                            target.push(ch);
                         }
                     }
                     slot_idx += 1;
+                    if self.thousands && slot_idx == self.first_run_slots && !run1_buf.is_empty() {
+                        let lead_spaces = run1_buf.bytes().take_while(|&b| b == b' ').count();
+                        out.push_str(&run1_buf[..lead_spaces]);
+                        push_grouped_ascii(&mut out, &run1_buf[lead_spaces..]);
+                    }
                 }
             }
         }

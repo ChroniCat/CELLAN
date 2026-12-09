@@ -516,8 +516,14 @@ pub fn inspect_number_format(fmt: &str) -> FormatInspection {
 
     let unquoted = strip_quotes_and_brackets(first_sec);
 
-    // 百分比
+    // 百分比（排除带千倍缩放逗号或换行的自定义万元技巧，如 `0.00,,"万元"\n%`）
     if unquoted.contains('%') {
+        if has_scaling_comma(&unquoted) || first_sec.contains('\n') {
+            return FormatInspection {
+                category: 11,
+                ..Default::default()
+            };
+        }
         let pct_style = detect_pct_style(trimmed);
         return FormatInspection {
             category: 6,
@@ -583,8 +589,18 @@ pub fn inspect_number_format(fmt: &str) -> FormatInspection {
         };
     }
 
-    // 数值
+    // 数值（若带自定义单位字面量、转义小数点掩码或末尾缩放逗号且未命中内置「特殊」预设，归入「自定义」避免误覆盖）
     if unquoted.contains('0') || unquoted.contains('#') {
+        let lit = extract_literal_prefix_and_suffix(first_sec);
+        let has_custom_lit = lit
+            .chars()
+            .any(|c| !matches!(c, ' ' | '-' | '+' | '(' | ')'));
+        if has_custom_lit || has_scaling_comma(&unquoted) {
+            return FormatInspection {
+                category: 11,
+                ..Default::default()
+            };
+        }
         return FormatInspection {
             category: 1,
             decimals,
@@ -611,7 +627,7 @@ pub fn detect_currency_in_format(fmt: &str) -> Option<(usize, CurrencyDisplayMod
     while let Some(ch) = chars.next() {
         match ch {
             '"' => in_quote = !in_quote,
-            '\\' if !in_quote => {
+            '\\' | '!' if !in_quote => {
                 let _ = chars.next();
             }
             '[' if !in_quote => {
@@ -1146,6 +1162,27 @@ fn has_unquoted_char(sec: &str, needle: char) -> bool {
             }
             x if x == needle => return true,
             _ => {}
+        }
+    }
+    false
+}
+
+fn has_scaling_comma(unquoted: &str) -> bool {
+    let mut it = unquoted.chars().peekable();
+    let mut after_digit = false;
+    while let Some(c) = it.next() {
+        match c {
+            '0' | '#' | '?' => after_digit = true,
+            ',' if after_digit => {
+                while matches!(it.peek(), Some(&',')) {
+                    let _ = it.next();
+                }
+                if !matches!(it.peek(), Some(&('0' | '#' | '?'))) {
+                    return true;
+                }
+            }
+            '.' => {}
+            _ => after_digit = false,
         }
     }
     false
