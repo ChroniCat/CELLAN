@@ -4048,6 +4048,7 @@ impl SheetApp {
         let mut open_slicers = false;
         let mut create_chart = false;
         let mut open_timeline = false;
+        let mut open_filter_req: Option<(PivotFilterTarget, Pos2)> = None;
         let mut defer_toggled: Option<bool> = None;
         let mut auto_refresh_toggled: Option<bool> = None;
 
@@ -4488,6 +4489,7 @@ impl SheetApp {
                                         &mut placement,
                                         &mut changed_label,
                                         &mut open_calc_field,
+                                        &mut open_filter_req,
                                     );
                                 });
                                 ui.vertical(|ui| {
@@ -4513,6 +4515,7 @@ impl SheetApp {
                                         &mut placement,
                                         &mut changed_label,
                                         &mut open_settings_req,
+                                        &mut open_filter_req,
                                     );
                                 });
                             });
@@ -4533,6 +4536,7 @@ impl SheetApp {
                                     &mut placement,
                                     &mut changed_label,
                                     &mut open_calc_field,
+                                    &mut open_filter_req,
                                 );
                                 if show_zones_pane {
                                     ui.add_space(6.0);
@@ -4573,6 +4577,7 @@ impl SheetApp {
                                     &mut placement,
                                     &mut changed_label,
                                     &mut open_settings_req,
+                                    &mut open_filter_req,
                                 );
                             }
                         }
@@ -4840,6 +4845,9 @@ impl SheetApp {
         if open_slicers {
             self.run_pivot_command("PivotInsertSlicer");
         }
+        if let Some((target, pos)) = open_filter_req {
+            self.open_pivot_grid_filter(pid, target, pos);
+        }
         if let Some(lbl) = dirty_label {
             self.apply_pivot_field_layout(pidx, edit_model, &lbl, false);
         } else if manual_refresh && self.pivot_ui.deferred_field_layouts.contains_key(&pid) {
@@ -4861,6 +4869,7 @@ impl SheetApp {
         placement: &mut Option<(PivotDragPayload, PivotZone, Option<usize>)>,
         changed_label: &mut Option<String>,
         open_calc_field: &mut bool,
+        open_filter_req: &mut Option<(PivotFilterTarget, Pos2)>,
     ) {
         let pal = theme::palette();
         egui::Frame::NONE
@@ -4882,11 +4891,34 @@ impl SheetApp {
                             if !q.is_empty() && !prof.name.to_lowercase().contains(&q) {
                                 continue;
                             }
-                            let in_row = edit_model.spec.rows.iter().any(|f| f.col == prof.col);
-                            let in_col = edit_model.spec.cols.iter().any(|f| f.col == prof.col);
+                            let row_idx = edit_model.spec.rows.iter().position(|f| f.col == prof.col);
+                            let col_idx = edit_model.spec.cols.iter().position(|f| f.col == prof.col);
                             let in_val = edit_model.spec.values.iter().any(|f| f.col == prof.col);
-                            let in_flt = edit_model.spec.filters.iter().any(|f| f.col == prof.col);
-                            let mut checked = in_row || in_col || in_val || in_flt;
+                            let flt_idx = edit_model.spec.filters.iter().position(|f| f.col == prof.col);
+                            let mut checked =
+                                row_idx.is_some() || col_idx.is_some() || in_val || flt_idx.is_some();
+                            let filter_target = row_idx
+                                .map(PivotFilterTarget::RowField)
+                                .or_else(|| col_idx.map(PivotFilterTarget::ColField))
+                                .or_else(|| flt_idx.map(PivotFilterTarget::PageFilter));
+                            let is_field_filtered = match filter_target {
+                                Some(PivotFilterTarget::RowField(i)) => edit_model
+                                    .options
+                                    .row_ext
+                                    .get(i)
+                                    .is_some_and(AxisFieldExt::is_filtered),
+                                Some(PivotFilterTarget::ColField(i)) => edit_model
+                                    .options
+                                    .col_ext
+                                    .get(i)
+                                    .is_some_and(AxisFieldExt::is_filtered),
+                                Some(PivotFilterTarget::PageFilter(i)) => edit_model
+                                    .spec
+                                    .filters
+                                    .get(i)
+                                    .is_some_and(|f| !f.keep.is_empty()),
+                                None => false,
+                            };
 
                             ui.horizontal(|ui| {
                                 let payload = PivotDragPayload {
@@ -4900,7 +4932,10 @@ impl SheetApp {
                                     FieldKind::Date => pal.info_fg,
                                     FieldKind::Text => pal.text_weak,
                                 };
-                                let drag_lbl = ui.add(
+                                let filter_btn_w = if filter_target.is_some() { 20.0 } else { 0.0 };
+                                let lbl_max_w = (ui.available_width() - filter_btn_w - 4.0).max(40.0);
+                                let drag_lbl = ui.add_sized(
+                                    [lbl_max_w, 18.0],
                                     egui::Label::new(
                                         egui::RichText::new(format!(
                                             "[{}] {}",
@@ -4915,6 +4950,44 @@ impl SheetApp {
                                     .selectable(false)
                                     .sense(Sense::click_and_drag()),
                                 );
+                                if let Some(ft) = filter_target {
+                                    let (frect, fresp) =
+                                        ui.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::click());
+                                    if is_field_filtered {
+                                        ui.painter().rect_filled(frect, 3.0, pal.accent_tint);
+                                    } else if fresp.hovered() {
+                                        ui.painter().rect_filled(frect, 3.0, pal.hover);
+                                    }
+                                    if fresp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    let fg = if is_field_filtered { pal.accent } else { pal.text_weak };
+                                    if is_field_filtered {
+                                        crate::ui_icons::draw_mono(
+                                            ui.painter(),
+                                            frect.shrink(3.0),
+                                            crate::ui_icons::Icon::Filter,
+                                            fg,
+                                        );
+                                    } else {
+                                        ui_kit::caret(ui, frect.center(), fg);
+                                    }
+                                    if fresp
+                                        .on_hover_text(crate::i18n::pick(
+                                            "打开字段筛选与排序菜单",
+                                            "Open field filter & sort menu",
+                                        ))
+                                        .clicked()
+                                    {
+                                        *open_filter_req = Some((
+                                            ft,
+                                            Pos2::new(
+                                                (frect.left() - 300.0).max(8.0),
+                                                frect.top(),
+                                            ),
+                                        ));
+                                    }
+                                }
                                 if drag_lbl.hovered() {
                                     ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                                 }
@@ -5111,6 +5184,7 @@ impl SheetApp {
         placement: &mut Option<(PivotDragPayload, PivotZone, Option<usize>)>,
         changed_label: &mut Option<String>,
         open_settings_req: &mut Option<FieldSettingsPopup>,
+        open_filter_req: &mut Option<(PivotFilterTarget, Pos2)>,
     ) {
         let zone_gap = 6.0;
         let card_w = if stacked_1x4 {
@@ -5124,297 +5198,414 @@ impl SheetApp {
             ((total_h - zone_gap) * 0.5).clamp(54.0, 180.0)
         };
 
-        let draw_filter = |this: &mut SheetApp, ui: &mut egui::Ui, edit_model: &mut PivotTableModel, chip_mids: &mut Vec<f32>, placement: &mut Option<_>, changed_label: &mut Option<String>, open_settings_req: &mut Option<FieldSettingsPopup>| {
-            Self::draw_drop_zone_card(ui, crate::i18n::pick("筛选", "Filters"), PivotZone::Filter, card_w, card_h, is_dragging, pointer_pos, |ui| {
-                let n = edit_model.spec.filters.len();
-                for i in 0..n {
-                    let col = edit_model.spec.filters[i].col;
-                    let fname = this.field_header_name(edit_model, col);
-                    let keep_n = edit_model.spec.filters[i].keep.len();
-                    let chip_txt = if keep_n == 0 {
-                        fname.clone()
-                    } else {
-                        format!("{fname} ({keep_n})")
-                    };
-                    let (act, mid_y) = draw_zone_chip(
-                        ui,
-                        &chip_txt,
-                        keep_n > 0,
-                        &mut this.pivot_ui.drag,
-                        (PivotZone::Filter, i, n),
-                        col,
-                        &fname,
-                        placement,
-                    );
-                    chip_mids.push(mid_y);
-                    match act {
-                        ChipAct::Click => {
-                            let items = this.distinct_items_for_col(edit_model, col, &GroupBy::None);
-                            let keep = &edit_model.spec.filters[i].keep;
-                            let selected = grid_filter::selected_member_keys(&items, keep, true);
-                            *open_settings_req = Some(FieldSettingsPopup::Filter {
-                                pivot_id: pid,
-                                filter_idx: i,
-                                selected,
-                                search: String::new(),
-                                distinct_items: items,
-                            });
-                        }
-                        ChipAct::Remove => {
-                            remove_from_zone(edit_model, PivotZone::Filter, i);
-                            *changed_label = Some(format!("移除筛选字段「{fname}」"));
-                            break;
-                        }
-                        ChipAct::None => {}
-                    }
-                }
-            })
-        };
-
-        let draw_col = |this: &mut SheetApp, ui: &mut egui::Ui, edit_model: &mut PivotTableModel, chip_mids: &mut Vec<f32>, placement: &mut Option<_>, changed_label: &mut Option<String>, open_settings_req: &mut Option<FieldSettingsPopup>| {
-            Self::draw_drop_zone_card(ui, crate::i18n::pick("列", "Columns"), PivotZone::Col, card_w, card_h, is_dragging, pointer_pos, |ui| {
-                let n = edit_model.spec.cols.len();
-                let vis_n = n + usize::from(show_val_in_col);
-                for slot in 0..=n {
-                    if show_val_in_col && slot == val_col_slot {
-                        let mid_y = draw_values_virtual_chip(
-                            ui,
-                            virtual_label,
-                            &mut this.pivot_ui.drag,
-                            PivotZone::Col,
-                            slot,
-                            vis_n,
-                            placement,
-                        );
-                        chip_mids.push(mid_y);
-                    }
-                    if slot == n {
-                        break;
-                    }
-                    let i = slot;
-                    let col = edit_model.spec.cols[i].col;
-                    let grp = edit_model.spec.cols[i].group.clone();
-                    let fname = this.field_header_name(edit_model, col);
-                    let ext = edit_model.options.col_ext.get(i).cloned().unwrap_or_default();
-                    let filtered = ext.is_filtered();
-                    let chip_txt = if grp == GroupBy::None {
-                        fname.clone()
-                    } else {
-                        format!("{fname} ({})", crate::i18n::tr_dyn(&grp.label()))
-                    };
-                    let (act, mid_y) = draw_zone_chip(
-                        ui,
-                        &chip_txt,
-                        filtered,
-                        &mut this.pivot_ui.drag,
-                        (PivotZone::Col, i, n),
-                        col,
-                        &fname,
-                        placement,
-                    );
-                    chip_mids.push(mid_y);
-                    match act {
-                        ChipAct::Click => {
-                            let items = this.distinct_items_for_col(edit_model, col, &grp);
-                            let step = match grp {
-                                GroupBy::Bucket(w) => format!("{w}"),
-                                GroupBy::BoundedBucket { step, .. } => format!("{step}"),
-                                _ => "100".into(),
-                            };
-                            let tn = ext
-                                .top_n
-                                .map(|t| t.threshold.to_string())
-                                .unwrap_or_else(|| "10".into());
-                            let fkind = profiles
-                                .iter()
-                                .find(|p| p.col == col)
-                                .map(|p| p.kind)
-                                .unwrap_or(FieldKind::Text);
-                            *open_settings_req = Some(FieldSettingsPopup::Axis {
-                                pivot_id: pid,
-                                is_row: false,
-                                field_idx: i,
-                                field: edit_model.spec.cols[i].clone(),
-                                ext,
-                                field_kind: fkind,
-                                bucket_step: step,
-                                top_n_count: tn,
-                                search: String::new(),
-                                distinct_items: items,
-                            });
-                        }
-                        ChipAct::Remove => {
-                            remove_from_zone(edit_model, PivotZone::Col, i);
-                            *changed_label = Some(format!("移除列字段「{fname}」"));
-                            break;
-                        }
-                        ChipAct::None => {}
-                    }
-                }
-            })
-        };
-
-        let draw_row = |this: &mut SheetApp, ui: &mut egui::Ui, edit_model: &mut PivotTableModel, chip_mids: &mut Vec<f32>, placement: &mut Option<_>, changed_label: &mut Option<String>, open_settings_req: &mut Option<FieldSettingsPopup>| {
-            Self::draw_drop_zone_card(ui, crate::i18n::pick("行", "Rows"), PivotZone::Row, card_w, card_h, is_dragging, pointer_pos, |ui| {
-                let n = edit_model.spec.rows.len();
-                let vis_n = n + usize::from(show_val_in_row);
-                for slot in 0..=n {
-                    if show_val_in_row && slot == val_row_slot {
-                        let mid_y = draw_values_virtual_chip(
-                            ui,
-                            virtual_label,
-                            &mut this.pivot_ui.drag,
-                            PivotZone::Row,
-                            slot,
-                            vis_n,
-                            placement,
-                        );
-                        chip_mids.push(mid_y);
-                    }
-                    if slot == n {
-                        break;
-                    }
-                    let i = slot;
-                    let col = edit_model.spec.rows[i].col;
-                    let grp = edit_model.spec.rows[i].group.clone();
-                    let fname = this.field_header_name(edit_model, col);
-                    let ext = edit_model.options.row_ext.get(i).cloned().unwrap_or_default();
-                    let filtered = ext.is_filtered();
-                    let chip_txt = if grp == GroupBy::None {
-                        fname.clone()
-                    } else {
-                        format!("{fname} ({})", crate::i18n::tr_dyn(&grp.label()))
-                    };
-                    let (act, mid_y) = draw_zone_chip(
-                        ui,
-                        &chip_txt,
-                        filtered,
-                        &mut this.pivot_ui.drag,
-                        (PivotZone::Row, i, n),
-                        col,
-                        &fname,
-                        placement,
-                    );
-                    chip_mids.push(mid_y);
-                    match act {
-                        ChipAct::Click => {
-                            let items = this.distinct_items_for_col(edit_model, col, &grp);
-                            let step = match grp {
-                                GroupBy::Bucket(w) => format!("{w}"),
-                                GroupBy::BoundedBucket { step, .. } => format!("{step}"),
-                                _ => "100".into(),
-                            };
-                            let tn = ext
-                                .top_n
-                                .map(|t| t.threshold.to_string())
-                                .unwrap_or_else(|| "10".into());
-                            let fkind = profiles
-                                .iter()
-                                .find(|p| p.col == col)
-                                .map(|p| p.kind)
-                                .unwrap_or(FieldKind::Text);
-                            *open_settings_req = Some(FieldSettingsPopup::Axis {
-                                pivot_id: pid,
-                                is_row: true,
-                                field_idx: i,
-                                field: edit_model.spec.rows[i].clone(),
-                                ext,
-                                field_kind: fkind,
-                                bucket_step: step,
-                                top_n_count: tn,
-                                search: String::new(),
-                                distinct_items: items,
-                            });
-                        }
-                        ChipAct::Remove => {
-                            remove_from_zone(edit_model, PivotZone::Row, i);
-                            *changed_label = Some(format!("移除行字段「{fname}」"));
-                            break;
-                        }
-                        ChipAct::None => {}
-                    }
-                }
-            })
-        };
-
-        let draw_val = |this: &mut SheetApp, ui: &mut egui::Ui, edit_model: &mut PivotTableModel, chip_mids: &mut Vec<f32>, placement: &mut Option<_>, changed_label: &mut Option<String>, open_settings_req: &mut Option<FieldSettingsPopup>| {
-            Self::draw_drop_zone_card(ui, crate::i18n::pick("值", "Values"), PivotZone::Value, card_w, card_h, is_dragging, pointer_pos, |ui| {
-                let n = edit_model.spec.values.len();
-                for i in 0..n {
-                    let vf = &edit_model.spec.values[i];
-                    let col = vf.col;
-                    let fname = this.field_header_name(edit_model, col);
-                    let caption = value_captions.get(i).cloned().unwrap_or_else(|| fname.clone());
-                    let has_bar = edit_model
-                        .options
-                        .val_ext
-                        .get(i)
-                        .is_some_and(|e| e.data_bar);
-                    let chip_txt = if vf.show_as != ShowAs::Normal {
-                        format!("{caption} [{}]", crate::i18n::tr(vf.show_as.label()))
-                    } else {
-                        caption
-                    };
-                    let (act, mid_y) = draw_zone_chip(
-                        ui,
-                        &chip_txt,
-                        has_bar || vf.show_as != ShowAs::Normal,
-                        &mut this.pivot_ui.drag,
-                        (PivotZone::Value, i, n),
-                        col,
-                        &fname,
-                        placement,
-                    );
-                    chip_mids.push(mid_y);
-                    match act {
-                        ChipAct::Click => {
-                            let fmt = edit_model
-                                .options
-                                .val_ext
-                                .get(i)
-                                .and_then(|e| e.num_format.clone())
-                                .unwrap_or_default();
-                            *open_settings_req = Some(FieldSettingsPopup::Value {
-                                pivot_id: pid,
-                                val_idx: i,
-                                name_draft: vf.label.clone().unwrap_or_default(),
-                                fmt_draft: fmt,
-                                field: vf.clone(),
-                                extra: edit_model.options.val_ext.get(i).cloned().unwrap_or_default(),
-                            });
-                        }
-                        ChipAct::Remove => {
-                            remove_from_zone(edit_model, PivotZone::Value, i);
-                            *changed_label = Some(format!("移除值字段「{fname}」"));
-                            break;
-                        }
-                        ChipAct::None => {}
-                    }
-                }
-            })
-        };
-
         if stacked_1x4 {
-            zone_rects[0].1 = draw_filter(self, ui, edit_model, &mut chip_mid_ys[0], placement, changed_label, open_settings_req);
+            zone_rects[0].1 = self.draw_sidebar_filter_zone(
+                ui, pid, card_w, card_h, is_dragging, pointer_pos, edit_model,
+                &mut chip_mid_ys[0], placement, changed_label, open_settings_req, open_filter_req,
+            );
             ui.add_space(zone_gap);
-            zone_rects[1].1 = draw_col(self, ui, edit_model, &mut chip_mid_ys[1], placement, changed_label, open_settings_req);
+            zone_rects[1].1 = self.draw_sidebar_col_zone(
+                ui, pid, card_w, card_h, is_dragging, pointer_pos, profiles, edit_model,
+                show_val_in_col, val_col_slot, virtual_label,
+                &mut chip_mid_ys[1], placement, changed_label, open_settings_req, open_filter_req,
+            );
             ui.add_space(zone_gap);
-            zone_rects[2].1 = draw_row(self, ui, edit_model, &mut chip_mid_ys[2], placement, changed_label, open_settings_req);
+            zone_rects[2].1 = self.draw_sidebar_row_zone(
+                ui, pid, card_w, card_h, is_dragging, pointer_pos, profiles, edit_model,
+                show_val_in_row, val_row_slot, virtual_label,
+                &mut chip_mid_ys[2], placement, changed_label, open_settings_req, open_filter_req,
+            );
             ui.add_space(zone_gap);
-            zone_rects[3].1 = draw_val(self, ui, edit_model, &mut chip_mid_ys[3], placement, changed_label, open_settings_req);
+            zone_rects[3].1 = self.draw_sidebar_val_zone(
+                ui, pid, card_w, card_h, is_dragging, pointer_pos, value_captions, edit_model,
+                &mut chip_mid_ys[3], placement, changed_label, open_settings_req,
+            );
         } else {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = zone_gap;
-                zone_rects[0].1 = draw_filter(self, ui, edit_model, &mut chip_mid_ys[0], placement, changed_label, open_settings_req);
-                zone_rects[1].1 = draw_col(self, ui, edit_model, &mut chip_mid_ys[1], placement, changed_label, open_settings_req);
+                zone_rects[0].1 = self.draw_sidebar_filter_zone(
+                    ui, pid, card_w, card_h, is_dragging, pointer_pos, edit_model,
+                    &mut chip_mid_ys[0], placement, changed_label, open_settings_req, open_filter_req,
+                );
+                zone_rects[1].1 = self.draw_sidebar_col_zone(
+                    ui, pid, card_w, card_h, is_dragging, pointer_pos, profiles, edit_model,
+                    show_val_in_col, val_col_slot, virtual_label,
+                    &mut chip_mid_ys[1], placement, changed_label, open_settings_req, open_filter_req,
+                );
             });
             ui.add_space(zone_gap);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = zone_gap;
-                zone_rects[2].1 = draw_row(self, ui, edit_model, &mut chip_mid_ys[2], placement, changed_label, open_settings_req);
-                zone_rects[3].1 = draw_val(self, ui, edit_model, &mut chip_mid_ys[3], placement, changed_label, open_settings_req);
+                zone_rects[2].1 = self.draw_sidebar_row_zone(
+                    ui, pid, card_w, card_h, is_dragging, pointer_pos, profiles, edit_model,
+                    show_val_in_row, val_row_slot, virtual_label,
+                    &mut chip_mid_ys[2], placement, changed_label, open_settings_req, open_filter_req,
+                );
+                zone_rects[3].1 = self.draw_sidebar_val_zone(
+                    ui, pid, card_w, card_h, is_dragging, pointer_pos, value_captions, edit_model,
+                    &mut chip_mid_ys[3], placement, changed_label, open_settings_req,
+                );
             });
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_sidebar_filter_zone(
+        &mut self,
+        ui: &mut egui::Ui,
+        pid: u64,
+        card_w: f32,
+        card_h: f32,
+        is_dragging: bool,
+        pointer_pos: Option<Pos2>,
+        edit_model: &mut PivotTableModel,
+        chip_mids: &mut Vec<f32>,
+        placement: &mut Option<(PivotDragPayload, PivotZone, Option<usize>)>,
+        changed_label: &mut Option<String>,
+        open_settings_req: &mut Option<FieldSettingsPopup>,
+        open_filter_req: &mut Option<(PivotFilterTarget, Pos2)>,
+    ) -> Rect {
+        Self::draw_drop_zone_card(ui, crate::i18n::pick("筛选", "Filters"), PivotZone::Filter, card_w, card_h, is_dragging, pointer_pos, |ui| {
+            let n = edit_model.spec.filters.len();
+            for i in 0..n {
+                let col = edit_model.spec.filters[i].col;
+                let fname = self.field_header_name(edit_model, col);
+                let keep_n = edit_model.spec.filters[i].keep.len();
+                let chip_txt = if keep_n == 0 {
+                    fname.clone()
+                } else {
+                    format!("{fname} ({keep_n})")
+                };
+                let (act, mid_y) = draw_zone_chip(
+                    ui,
+                    &chip_txt,
+                    keep_n > 0,
+                    &mut self.pivot_ui.drag,
+                    (PivotZone::Filter, i, n),
+                    col,
+                    &fname,
+                    placement,
+                );
+                chip_mids.push(mid_y);
+                match act {
+                    ChipAct::Click => {
+                        let items = self.distinct_items_for_col(edit_model, col, &GroupBy::None);
+                        let keep = &edit_model.spec.filters[i].keep;
+                        let selected = grid_filter::selected_member_keys(&items, keep, true);
+                        *open_settings_req = Some(FieldSettingsPopup::Filter {
+                            pivot_id: pid,
+                            filter_idx: i,
+                            selected,
+                            search: String::new(),
+                            distinct_items: items,
+                        });
+                    }
+                    ChipAct::FilterSort => {
+                        let anchor = pointer_pos.unwrap_or(Pos2::new(280.0, 200.0));
+                        *open_filter_req = Some((
+                            PivotFilterTarget::PageFilter(i),
+                            Pos2::new((anchor.x - 300.0).max(8.0), anchor.y),
+                        ));
+                    }
+                    ChipAct::Remove => {
+                        remove_from_zone(edit_model, PivotZone::Filter, i);
+                        *changed_label = Some(format!("移除筛选字段「{fname}」"));
+                        break;
+                    }
+                    ChipAct::None => {}
+                }
+            }
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_sidebar_col_zone(
+        &mut self,
+        ui: &mut egui::Ui,
+        pid: u64,
+        card_w: f32,
+        card_h: f32,
+        is_dragging: bool,
+        pointer_pos: Option<Pos2>,
+        profiles: &[FieldProfile],
+        edit_model: &mut PivotTableModel,
+        show_val_in_col: bool,
+        val_col_slot: usize,
+        virtual_label: &str,
+        chip_mids: &mut Vec<f32>,
+        placement: &mut Option<(PivotDragPayload, PivotZone, Option<usize>)>,
+        changed_label: &mut Option<String>,
+        open_settings_req: &mut Option<FieldSettingsPopup>,
+        open_filter_req: &mut Option<(PivotFilterTarget, Pos2)>,
+    ) -> Rect {
+        Self::draw_drop_zone_card(ui, crate::i18n::pick("列", "Columns"), PivotZone::Col, card_w, card_h, is_dragging, pointer_pos, |ui| {
+            let n = edit_model.spec.cols.len();
+            let vis_n = n + usize::from(show_val_in_col);
+            for slot in 0..=n {
+                if show_val_in_col && slot == val_col_slot {
+                    let mid_y = draw_values_virtual_chip(
+                        ui,
+                        virtual_label,
+                        &mut self.pivot_ui.drag,
+                        PivotZone::Col,
+                        slot,
+                        vis_n,
+                        placement,
+                    );
+                    chip_mids.push(mid_y);
+                }
+                if slot == n {
+                    break;
+                }
+                let i = slot;
+                let col = edit_model.spec.cols[i].col;
+                let grp = edit_model.spec.cols[i].group.clone();
+                let fname = self.field_header_name(edit_model, col);
+                let ext = edit_model.options.col_ext.get(i).cloned().unwrap_or_default();
+                let filtered = ext.is_filtered();
+                let chip_txt = if grp == GroupBy::None {
+                    fname.clone()
+                } else {
+                    format!("{fname} ({})", crate::i18n::tr_dyn(&grp.label()))
+                };
+                let (act, mid_y) = draw_zone_chip(
+                    ui,
+                    &chip_txt,
+                    filtered,
+                    &mut self.pivot_ui.drag,
+                    (PivotZone::Col, i, n),
+                    col,
+                    &fname,
+                    placement,
+                );
+                chip_mids.push(mid_y);
+                match act {
+                    ChipAct::Click => {
+                        let items = self.distinct_items_for_col(edit_model, col, &grp);
+                        let step = match grp {
+                            GroupBy::Bucket(w) => format!("{w}"),
+                            GroupBy::BoundedBucket { step, .. } => format!("{step}"),
+                            _ => "100".into(),
+                        };
+                        let tn = ext
+                            .top_n
+                            .map(|t| t.threshold.to_string())
+                            .unwrap_or_else(|| "10".into());
+                        let fkind = profiles
+                            .iter()
+                            .find(|p| p.col == col)
+                            .map(|p| p.kind)
+                            .unwrap_or(FieldKind::Text);
+                        *open_settings_req = Some(FieldSettingsPopup::Axis {
+                            pivot_id: pid,
+                            is_row: false,
+                            field_idx: i,
+                            field: edit_model.spec.cols[i].clone(),
+                            ext,
+                            field_kind: fkind,
+                            bucket_step: step,
+                            top_n_count: tn,
+                            search: String::new(),
+                            distinct_items: items,
+                        });
+                    }
+                    ChipAct::FilterSort => {
+                        let anchor = pointer_pos.unwrap_or(Pos2::new(280.0, 200.0));
+                        *open_filter_req = Some((
+                            PivotFilterTarget::ColField(i),
+                            Pos2::new((anchor.x - 300.0).max(8.0), anchor.y),
+                        ));
+                    }
+                    ChipAct::Remove => {
+                        remove_from_zone(edit_model, PivotZone::Col, i);
+                        *changed_label = Some(format!("移除列字段「{fname}」"));
+                        break;
+                    }
+                    ChipAct::None => {}
+                }
+            }
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_sidebar_row_zone(
+        &mut self,
+        ui: &mut egui::Ui,
+        pid: u64,
+        card_w: f32,
+        card_h: f32,
+        is_dragging: bool,
+        pointer_pos: Option<Pos2>,
+        profiles: &[FieldProfile],
+        edit_model: &mut PivotTableModel,
+        show_val_in_row: bool,
+        val_row_slot: usize,
+        virtual_label: &str,
+        chip_mids: &mut Vec<f32>,
+        placement: &mut Option<(PivotDragPayload, PivotZone, Option<usize>)>,
+        changed_label: &mut Option<String>,
+        open_settings_req: &mut Option<FieldSettingsPopup>,
+        open_filter_req: &mut Option<(PivotFilterTarget, Pos2)>,
+    ) -> Rect {
+        Self::draw_drop_zone_card(ui, crate::i18n::pick("行", "Rows"), PivotZone::Row, card_w, card_h, is_dragging, pointer_pos, |ui| {
+            let n = edit_model.spec.rows.len();
+            let vis_n = n + usize::from(show_val_in_row);
+            for slot in 0..=n {
+                if show_val_in_row && slot == val_row_slot {
+                    let mid_y = draw_values_virtual_chip(
+                        ui,
+                        virtual_label,
+                        &mut self.pivot_ui.drag,
+                        PivotZone::Row,
+                        slot,
+                        vis_n,
+                        placement,
+                    );
+                    chip_mids.push(mid_y);
+                }
+                if slot == n {
+                    break;
+                }
+                let i = slot;
+                let col = edit_model.spec.rows[i].col;
+                let grp = edit_model.spec.rows[i].group.clone();
+                let fname = self.field_header_name(edit_model, col);
+                let ext = edit_model.options.row_ext.get(i).cloned().unwrap_or_default();
+                let filtered = ext.is_filtered();
+                let chip_txt = if grp == GroupBy::None {
+                    fname.clone()
+                } else {
+                    format!("{fname} ({})", crate::i18n::tr_dyn(&grp.label()))
+                };
+                let (act, mid_y) = draw_zone_chip(
+                    ui,
+                    &chip_txt,
+                    filtered,
+                    &mut self.pivot_ui.drag,
+                    (PivotZone::Row, i, n),
+                    col,
+                    &fname,
+                    placement,
+                );
+                chip_mids.push(mid_y);
+                match act {
+                    ChipAct::Click => {
+                        let items = self.distinct_items_for_col(edit_model, col, &grp);
+                        let step = match grp {
+                            GroupBy::Bucket(w) => format!("{w}"),
+                            GroupBy::BoundedBucket { step, .. } => format!("{step}"),
+                            _ => "100".into(),
+                        };
+                        let tn = ext
+                            .top_n
+                            .map(|t| t.threshold.to_string())
+                            .unwrap_or_else(|| "10".into());
+                        let fkind = profiles
+                            .iter()
+                            .find(|p| p.col == col)
+                            .map(|p| p.kind)
+                            .unwrap_or(FieldKind::Text);
+                        *open_settings_req = Some(FieldSettingsPopup::Axis {
+                            pivot_id: pid,
+                            is_row: true,
+                            field_idx: i,
+                            field: edit_model.spec.rows[i].clone(),
+                            ext,
+                            field_kind: fkind,
+                            bucket_step: step,
+                            top_n_count: tn,
+                            search: String::new(),
+                            distinct_items: items,
+                        });
+                    }
+                    ChipAct::FilterSort => {
+                        let anchor = pointer_pos.unwrap_or(Pos2::new(280.0, 200.0));
+                        *open_filter_req = Some((
+                            PivotFilterTarget::RowField(i),
+                            Pos2::new((anchor.x - 300.0).max(8.0), anchor.y),
+                        ));
+                    }
+                    ChipAct::Remove => {
+                        remove_from_zone(edit_model, PivotZone::Row, i);
+                        *changed_label = Some(format!("移除行字段「{fname}」"));
+                        break;
+                    }
+                    ChipAct::None => {}
+                }
+            }
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_sidebar_val_zone(
+        &mut self,
+        ui: &mut egui::Ui,
+        pid: u64,
+        card_w: f32,
+        card_h: f32,
+        is_dragging: bool,
+        pointer_pos: Option<Pos2>,
+        value_captions: &[String],
+        edit_model: &mut PivotTableModel,
+        chip_mids: &mut Vec<f32>,
+        placement: &mut Option<(PivotDragPayload, PivotZone, Option<usize>)>,
+        changed_label: &mut Option<String>,
+        open_settings_req: &mut Option<FieldSettingsPopup>,
+    ) -> Rect {
+        Self::draw_drop_zone_card(ui, crate::i18n::pick("值", "Values"), PivotZone::Value, card_w, card_h, is_dragging, pointer_pos, |ui| {
+            let n = edit_model.spec.values.len();
+            for i in 0..n {
+                let vf = &edit_model.spec.values[i];
+                let col = vf.col;
+                let fname = self.field_header_name(edit_model, col);
+                let caption = value_captions.get(i).cloned().unwrap_or_else(|| fname.clone());
+                let has_bar = edit_model
+                    .options
+                    .val_ext
+                    .get(i)
+                    .is_some_and(|e| e.data_bar);
+                let chip_txt = if vf.show_as != ShowAs::Normal {
+                    format!("{caption} [{}]", crate::i18n::tr(vf.show_as.label()))
+                } else {
+                    caption
+                };
+                let (act, mid_y) = draw_zone_chip(
+                    ui,
+                    &chip_txt,
+                    has_bar || vf.show_as != ShowAs::Normal,
+                    &mut self.pivot_ui.drag,
+                    (PivotZone::Value, i, n),
+                    col,
+                    &fname,
+                    placement,
+                );
+                chip_mids.push(mid_y);
+                match act {
+                    ChipAct::Click => {
+                        let fmt = edit_model
+                            .options
+                            .val_ext
+                            .get(i)
+                            .and_then(|e| e.num_format.clone())
+                            .unwrap_or_default();
+                        *open_settings_req = Some(FieldSettingsPopup::Value {
+                            pivot_id: pid,
+                            val_idx: i,
+                            name_draft: vf.label.clone().unwrap_or_default(),
+                            fmt_draft: fmt,
+                            field: vf.clone(),
+                            extra: edit_model.options.val_ext.get(i).cloned().unwrap_or_default(),
+                        });
+                    }
+                    ChipAct::Remove => {
+                        remove_from_zone(edit_model, PivotZone::Value, i);
+                        *changed_label = Some(format!("移除值字段「{fname}」"));
+                        break;
+                    }
+                    ChipAct::FilterSort | ChipAct::None => {}
+                }
+            }
+        })
     }
 
     fn pivot_fields_edit_blocked(&mut self, index: usize) -> bool {
@@ -6106,7 +6297,7 @@ impl SheetApp {
                 let model_snap = Self::clone_pivot_light(&edited);
                 let fname = self.field_header_name(&model_snap, field.col);
                 let val_names = self.source_sheet_index_of(&model_snap)
-                    .map(|si| model_snap.value_captions(self.wb.sheet(si))).unwrap_or_default();
+                    .map(|si| model_snap.all_value_captions(self.wb.sheet(si))).unwrap_or_default();
                 let mut group_changed = false;
                 let mut quick_ym = false;
 
@@ -7516,7 +7707,11 @@ impl SheetApp {
                 }
             }
 
-            // 3. 页筛选与行列标题 ▾ 下拉筛选/排序按钮
+            // 3. 页筛选与行列标题 ▾ 下拉筛选/排序按钮（支持漏斗 + 排序箭头指示与详细悬浮摘要）
+            let overlay_val_caps = self
+                .source_sheet_index_of(model)
+                .map(|si| model.all_value_captions(self.wb.sheet(si)))
+                .unwrap_or_default();
             for (fi, fb) in meta.filter_buttons.iter().enumerate() {
                 let w = cols.size(fb.col) * scale;
                 let h = rows.size(fb.row) * scale;
@@ -7537,45 +7732,71 @@ impl SheetApp {
                 if !clip.intersects(btn) {
                     continue;
                 }
+                let axis_ext = match fb.target {
+                    PivotFilterTarget::RowField(i) => model.options.row_ext.get(i),
+                    PivotFilterTarget::ColField(i) => model.options.col_ext.get(i),
+                    PivotFilterTarget::PageFilter(_) => None,
+                };
+                // 识别显著排序态（降序 / 按值升序 / 按值降序）以便按钮绘制方向小箭头
+                let sort_dir: i8 = match axis_ext.map(|e| e.sort) {
+                    Some(FieldSortMode::PinyinDesc | FieldSortMode::ValueDesc(_)) => -1,
+                    Some(FieldSortMode::ValueAsc(_)) => 1,
+                    _ => 0,
+                };
+                let highlighted = fb.active || sort_dir != 0;
                 let cp = painter.with_clip_rect(clip);
-                let bg = if fb.active { pal.accent_tint } else { pal.card_bg };
-                let bd = if fb.active { pal.accent } else { pal.card_border };
-                let fg = if fb.active { pal.accent } else { pal.text_weak };
+                let bg = if highlighted { pal.accent_tint } else { pal.card_bg };
+                let bd = if highlighted { pal.accent } else { pal.card_border };
+                let fg = if highlighted { pal.accent } else { pal.text_weak };
                 cp.rect(btn, 2.5, bg, Stroke::new(1.0_f32, bd), egui::StrokeKind::Inside);
                 let cx = btn.center().x;
                 let cy = btn.center().y;
                 let k = btn_sz / 15.0;
                 if fb.active {
                     // 矢量漏斗符号（激活筛选态，无字体缺字风险）
+                    let fx = if sort_dir != 0 { cx - 1.6 * k } else { cx };
                     cp.add(egui::Shape::convex_polygon(
                         vec![
-                            Pos2::new(cx - 4.0 * k, cy - 3.2 * k),
-                            Pos2::new(cx + 4.0 * k, cy - 3.2 * k),
-                            Pos2::new(cx + 1.2 * k, cy + 0.5 * k),
-                            Pos2::new(cx - 1.2 * k, cy + 0.5 * k),
+                            Pos2::new(fx - 3.6 * k, cy - 3.2 * k),
+                            Pos2::new(fx + 3.6 * k, cy - 3.2 * k),
+                            Pos2::new(fx + 1.0 * k, cy + 0.5 * k),
+                            Pos2::new(fx - 1.0 * k, cy + 0.5 * k),
                         ],
                         fg,
                         Stroke::NONE,
                     ));
                     cp.rect_filled(
                         Rect::from_min_max(
-                            Pos2::new(cx - 1.0 * k, cy + 0.5 * k),
-                            Pos2::new(cx + 1.0 * k, cy + 3.8 * k),
+                            Pos2::new(fx - 0.9 * k, cy + 0.5 * k),
+                            Pos2::new(fx + 0.9 * k, cy + 3.6 * k),
                         ),
                         0.0,
                         fg,
                     );
                 } else {
                     // 矢量下拉实心小三角（高 DPI 锐利，无字体缺字风险）
+                    let tx = if sort_dir != 0 { cx - 1.8 * k } else { cx };
                     cp.add(egui::Shape::convex_polygon(
                         vec![
-                            Pos2::new(cx - 3.6 * k, cy - 1.6 * k),
-                            Pos2::new(cx + 3.6 * k, cy - 1.6 * k),
-                            Pos2::new(cx, cy + 2.6 * k),
+                            Pos2::new(tx - 3.2 * k, cy - 1.4 * k),
+                            Pos2::new(tx + 3.2 * k, cy - 1.4 * k),
+                            Pos2::new(tx, cy + 2.4 * k),
                         ],
                         fg,
                         Stroke::NONE,
                     ));
+                }
+                if sort_dir != 0 {
+                    let ax = cx + 3.4 * k;
+                    let st = Stroke::new((1.2 * k).max(1.0), fg);
+                    cp.line_segment([Pos2::new(ax, cy - 3.2 * k), Pos2::new(ax, cy + 3.2 * k)], st);
+                    if sort_dir > 0 {
+                        cp.line_segment([Pos2::new(ax - 1.8 * k, cy - 1.2 * k), Pos2::new(ax, cy - 3.2 * k)], st);
+                        cp.line_segment([Pos2::new(ax + 1.8 * k, cy - 1.2 * k), Pos2::new(ax, cy - 3.2 * k)], st);
+                    } else {
+                        cp.line_segment([Pos2::new(ax - 1.8 * k, cy + 1.2 * k), Pos2::new(ax, cy + 3.2 * k)], st);
+                        cp.line_segment([Pos2::new(ax + 1.8 * k, cy + 1.2 * k), Pos2::new(ax, cy + 3.2 * k)], st);
+                    }
                 }
                 if !readonly {
                     let hit = btn.expand(2.0).intersect(clip);
@@ -7589,8 +7810,59 @@ impl SheetApp {
                         if resp.hovered() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
+                        let tip = {
+                            let mut lines = vec![format!("筛选 / 排序「{}」", fb.label)];
+                            if let Some(ext) = axis_ext {
+                                let sort_desc = match ext.sort {
+                                    FieldSortMode::PinyinAsc => None,
+                                    FieldSortMode::PinyinDesc => Some("排序：降序 (Z→A)".to_owned()),
+                                    FieldSortMode::ValueDesc(vi) => Some(format!(
+                                        "排序：按「{}」降序",
+                                        overlay_val_caps.get(vi).map(String::as_str).unwrap_or("值")
+                                    )),
+                                    FieldSortMode::ValueAsc(vi) => Some(format!(
+                                        "排序：按「{}」升序",
+                                        overlay_val_caps.get(vi).map(String::as_str).unwrap_or("值")
+                                    )),
+                                    FieldSortMode::Manual => Some("排序：手动排序".to_owned()),
+                                    FieldSortMode::Source => Some("排序：数据源顺序".to_owned()),
+                                };
+                                if let Some(sd) = sort_desc {
+                                    lines.push(sd);
+                                }
+                                let mut flts: Vec<String> = Vec::new();
+                                if !ext.hidden_items.is_empty() {
+                                    flts.push(format!("已隐藏 {} 项", ext.hidden_items.len()));
+                                }
+                                if ext.label_filter.is_some() {
+                                    flts.push("标签筛选".to_owned());
+                                }
+                                if ext.date_filter.is_some() {
+                                    flts.push("日期筛选".to_owned());
+                                }
+                                if let Some((vi, _)) = &ext.value_filter {
+                                    flts.push(format!(
+                                        "值筛选({})",
+                                        overlay_val_caps.get(*vi).map(String::as_str).unwrap_or("值")
+                                    ));
+                                }
+                                if let Some(tn) = ext.top_n {
+                                    flts.push(format!(
+                                        "{} {}",
+                                        if tn.kind == TopNKind::Top { "前" } else { "后" },
+                                        tn.threshold
+                                    ));
+                                }
+                                if !flts.is_empty() {
+                                    lines.push(format!("筛选：{}", flts.join(" · ")));
+                                }
+                            } else if fb.active {
+                                lines.push("筛选：已应用页筛选".to_owned());
+                            }
+                            lines.join("\n")
+                        };
                         if resp
-                            .on_hover_text(format!("筛选 / 排序「{}」", fb.label))
+                            .on_hover_text(tip)
                             .clicked()
                             && self.pivot_ui.grid_filter_closed_pass != pass_nr
                         {

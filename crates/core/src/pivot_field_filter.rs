@@ -29,6 +29,32 @@ pub const OPERATORS: &[(CmpOp, bool, &str, &str)] = &[
     (CmpOp::Between, true, "不介于", "NotBetween"),
 ];
 
+pub fn operator_label(op: CmpOp, inverted: bool, en: bool) -> &'static str {
+    if !en {
+        return OPERATORS
+            .iter()
+            .find(|e| e.0 == op && e.1 == inverted)
+            .map_or("", |e| e.2);
+    }
+    match (op, inverted) {
+        (CmpOp::Eq, false) => "Equals",
+        (CmpOp::Ne, false) => "Does Not Equal",
+        (CmpOp::Contains, false) => "Contains",
+        (CmpOp::NotContains, false) => "Does Not Contain",
+        (CmpOp::Begins, false) => "Begins With",
+        (CmpOp::Begins, true) => "Does Not Begin With",
+        (CmpOp::Ends, false) => "Ends With",
+        (CmpOp::Ends, true) => "Does Not End With",
+        (CmpOp::Gt, false) => "Greater Than",
+        (CmpOp::Ge, false) => "Greater Than Or Equal To",
+        (CmpOp::Lt, false) => "Less Than",
+        (CmpOp::Le, false) => "Less Than Or Equal To",
+        (CmpOp::Between, false) => "Between",
+        (CmpOp::Between, true) => "Not Between",
+        _ => "",
+    }
+}
+
 impl PivotPredicate {
     pub fn new(op: CmpOp, value: impl Into<String>) -> Self {
         Self {

@@ -53,6 +53,7 @@ type Placement = (PivotDragPayload, PivotZone, Option<usize>);
 pub(super) enum ChipAct {
     None,
     Click,
+    FilterSort,
     Remove,
 }
 
@@ -100,6 +101,14 @@ fn draw_zone_chip_menu(
     payload: impl Fn() -> PivotDragPayload,
     (zone, index, count): (PivotZone, usize, usize),
 ) {
+    if zone != PivotZone::Value
+        && ui
+            .button(crate::i18n::pick("筛选与排序…", "Filter & Sort…"))
+            .clicked()
+    {
+        *action = ChipAct::FilterSort;
+        ui.close_menu();
+    }
     if ui
         .button(if zone == PivotZone::Value {
             crate::i18n::pick("值字段设置…", "Value Field Settings…")

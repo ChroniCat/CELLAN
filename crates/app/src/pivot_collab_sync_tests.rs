@@ -1653,3 +1653,76 @@ fn pivot_collab_pivot_chart_edit_drag_reorder_delete_and_autorefresh_link_sync()
     guest.leave_session();
     host.leave_session();
 }
+
+#[test]
+fn pivot_collab_enhanced_filter_and_more_sort_sync_to_peer_and_undo() {
+    let env = crate::test_env::TestEnv::new("pivot-collab-filter-more-sort");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+
+    let (mut host, addr) = start_room_host(make_sales_workbook(), 1, "Host", "pw");
+    let pid = create_pivot_via_wizard(&mut host, false, "E1");
+    let mut guest = join_room_guest(
+        Workbook::new_blank(),
+        2,
+        "Guest",
+        &addr,
+        "pw",
+        &host.wb.title(),
+    );
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        apps[1].wb.pivots.len() == 1 && pivots_digest(&apps[0].wb) == pivots_digest(&apps[1].wb)
+    });
+    assert_peers_converged(&host, &guest, "initial pivot sync");
+
+    // 1) Host applies Value Filter on calculated field `DoubleAmt` (vi=1) + value sort via unified pivot tx
+    host.capture_pivot_undo_before();
+    host.wb.pivots[0].ensure_ext_synced();
+    host.wb.pivots[0].options.row_ext[0].value_filter = Some((
+        1,
+        sheetcore::pivot_field_filter::PivotPredicate::new(
+            sheetcore::sort_filter::CmpOp::Gt,
+            "400",
+        ),
+    ));
+    host.wb.pivots[0].options.row_ext[0].sort =
+        sheetcore::pivot_engine::FieldSortMode::ValueDesc(1);
+    assert!(host.recompute_pivot_by_id_checked(pid, "按计算字段值筛选并降序", true));
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        apps[1].wb.pivots[0].options.row_ext[0].value_filter.is_some()
+            && pivots_digest(&apps[0].wb) == pivots_digest(&apps[1].wb)
+    });
+    assert_peers_converged(&host, &guest, "after calc-field value filter and sort");
+
+    // 2) Host switches to Manual sort order + Top-N filter and verifies peer converges
+    host.capture_pivot_undo_before();
+    host.wb.pivots[0].options.row_ext[0].value_filter = None;
+    host.wb.pivots[0].options.row_ext[0].top_n = Some(
+        sheetcore::pivot_engine::TopNFilter::items(
+            sheetcore::pivot_engine::TopNKind::Top,
+            1,
+            1,
+        ),
+    );
+    host.wb.pivots[0].options.row_ext[0].sort = sheetcore::pivot_engine::FieldSortMode::Manual;
+    host.wb.pivots[0].options.row_ext[0].manual_order = vec!["South".into(), "North".into()];
+    assert!(host.recompute_pivot_by_id_checked(pid, "前1项与手动排序", true));
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        apps[1].wb.pivots[0].options.row_ext[0].sort
+            == sheetcore::pivot_engine::FieldSortMode::Manual
+            && apps[1].wb.pivots[0].options.row_ext[0].top_n.is_some()
+            && pivots_digest(&apps[0].wb) == pivots_digest(&apps[1].wb)
+    });
+    assert_peers_converged(&host, &guest, "after top-n and manual sort");
+
+    // 3) Host Undo reverts cleanly on both Host and Guest
+    host.do_undo(false);
+    poll_all(&mut [&mut host, &mut guest], |apps| {
+        apps[1].wb.pivots[0].options.row_ext[0].top_n.is_none()
+            && apps[1].wb.pivots[0].options.row_ext[0].value_filter.is_some()
+            && pivots_digest(&apps[0].wb) == pivots_digest(&apps[1].wb)
+    });
+    assert_peers_converged(&host, &guest, "after undo of manual sort and top-n");
+
+    guest.leave_session();
+    host.leave_session();
+}

@@ -121,6 +121,8 @@ try {
         "ordinary_and_compressed_history_equivalence_on_spill_pure_style_edits_and_conflicts",
         "undo_conflict_rejects_regenerated_spill_tail_when_expecting_authored_literal",
         "compressed_history_preserves_styled_spill_tail_redo_and_style_conflict_parity")
+    Invoke-RequiredTests @("-p", "sheetcore", "--test", "pivot_filter_conditions") @(
+        "custom_list_sort_wildcard_search_counts_and_calc_field_value_sort_filter")
     Invoke-RequiredTests @("-p", "app", "--no-default-features", "--features", "glow", "--bin", "app") @(
         "merge_preserves_all_note_owners_through_undo_redo_and_save",
         "merge_confirm_dialog_actions_join_text_cancel_and_across",
@@ -311,7 +313,10 @@ try {
         "biff8_bottom_pinned_cf_formula_multisave_and_rich_structural_host_receipt_coverage",
         "security_zero_fs_worker_parent_os_calls_heartbeats_junctions_and_unmounted_probes",
         "warm_sandbox_session_persistence_error_recovery_timeouts_cancel_and_zero_orphans",
-        "wb_insert_images_parallel_batch_order_fits_limits_xlsx_roundtrip_and_undo")
+        "wb_insert_images_parallel_batch_order_fits_limits_xlsx_roundtrip_and_undo",
+        "wps_grid_filter_value_topn_date_period_invert_only_and_roundtrip",
+        "wps_more_sort_dialog_manual_reorder_value_calc_sort_custom_list_and_roundtrip",
+        "pivot_collab_enhanced_filter_and_more_sort_sync_to_peer_and_undo")
     # Preserve individual assertions, even if an unrelated test was added in
     # the same commit. Check the tests actually executed, not the filter count.
     if ($env:CELLAN_ARCH_DIFF_BASE) {

@@ -1,8 +1,14 @@
+use crate::i18n::{is_en, pick};
+use crate::ui_kit;
 use eframe::egui;
 use sheetcore::{
     model::DateSystem,
-    pivot_field_filter::date::{CHOICES, DateFilter, DateFilterKind, format_input, parse_input},
+    pivot_field_filter::date::{
+        DateFilter, DateFilterKind, DateUnit, choice_label, format_input, parse_input,
+    },
 };
+
+use super::dialogs::{menu_row, menu_separator};
 
 #[derive(Clone, Debug)]
 pub(super) struct DateDraft {
@@ -11,6 +17,13 @@ pub(super) struct DateDraft {
     pub(super) first: String,
     pub(super) last: String,
     initial: Option<DateFilter>,
+}
+
+pub(super) enum DateSubmenuAction {
+    None,
+    OpenDialog(DateFilterKind),
+    ApplyImmediate(DateFilter),
+    Clear,
 }
 
 impl DateDraft {
@@ -23,6 +36,19 @@ impl DateDraft {
             last: display(initial.and_then(|f| f.last)),
             initial,
         }
+    }
+
+    pub(super) fn set_filter(&mut self, filter: Option<DateFilter>) {
+        self.kind = filter.map(|f| f.kind);
+        self.first = filter
+            .and_then(|f| f.first)
+            .map(|n| format_input(self.system, n))
+            .unwrap_or_default();
+        self.last = filter
+            .and_then(|f| f.last)
+            .map(|n| format_input(self.system, n))
+            .unwrap_or_default();
+        self.initial = filter;
     }
 
     pub(super) fn value(&self) -> Option<DateFilter> {
@@ -54,84 +80,172 @@ impl DateDraft {
         self.kind.is_none() || self.value().is_some()
     }
 
-    pub(super) fn draw(&mut self, ui: &mut egui::Ui) {
-        let text = CHOICES
-            .iter()
-            .find(|(k, _, _)| self.kind == Some(*k))
-            .map_or("无", |entry| entry.1);
-        ui.horizontal(|ui| {
-            ui.label("日期筛选");
-            let cb_w = ui.available_width().clamp(120.0, 190.0);
-            let sub_open_id = ui.make_persistent_id("pivot_date_filter_sub_open");
-            let mut sub_open = ui
-                .ctx()
-                .data(|d| d.get_temp::<bool>(sub_open_id).unwrap_or(false));
-            let mut picked: Option<Option<DateFilterKind>> = None;
-            crate::ui_kit::combo_box_custom(ui, "pivot_date_filter", text, cb_w, |ui, close| {
-                let row_w = (cb_w - 12.0).max(128.0);
-                if crate::ui_kit::combo_option_row(ui, "无", self.kind.is_none(), row_w).clicked()
-                {
-                    picked = Some(None);
-                    *close = true;
-                }
-                for &(kind, label, _) in CHOICES.iter().filter(|(k, _, _)| {
-                    !matches!(k, DateFilterKind::InQuarter(_) | DateFilterKind::InMonth(_))
-                }) {
-                    if crate::ui_kit::combo_option_row(ui, label, self.kind == Some(kind), row_w)
-                        .clicked()
-                    {
-                        picked = Some(Some(kind));
-                        *close = true;
-                    }
-                }
-                crate::ui_kit::disclosure_header(ui, &mut sub_open, "各月和季度");
-                if sub_open {
-                    for &(kind, label, _) in CHOICES.iter().filter(|(k, _, _)| {
-                        matches!(k, DateFilterKind::InQuarter(_) | DateFilterKind::InMonth(_))
-                    }) {
-                        if crate::ui_kit::combo_option_row(
-                            ui,
-                            label,
-                            self.kind == Some(kind),
-                            row_w,
-                        )
-                        .clicked()
-                        {
-                            picked = Some(Some(kind));
-                            *close = true;
-                        }
-                    }
-                }
-            });
-            ui.ctx().data_mut(|d| d.insert_temp(sub_open_id, sub_open));
-            if let Some(k) = picked {
-                self.kind = k;
+    /// Render the cascading Date Filter submenu (WPS/Excel order: fixed comparisons,
+    /// relative periods, and "All Dates in the Period" flyout).
+    pub(super) fn draw_submenu(
+        &self,
+        ui: &mut egui::Ui,
+        opens_right: bool,
+        period_open: &mut bool,
+        period_anchor: &mut egui::Pos2,
+    ) -> DateSubmenuAction {
+        use DateFilterKind as K;
+        use DateUnit as U;
+        let en = is_en();
+        let mut act = DateSubmenuAction::None;
+
+        let fixed_groups: &[&[DateFilterKind]] = &[
+            &[K::Equal, K::NotEqual],
+            &[K::Before, K::OnOrBefore, K::After, K::OnOrAfter],
+            &[K::Between, K::NotBetween],
+        ];
+        for (gi, grp) in fixed_groups.iter().enumerate() {
+            if gi > 0 {
+                menu_separator(ui);
             }
-        });
-        let operands = self.kind.map_or(0, DateFilterKind::operands);
-        if operands > 0 {
-            ui.horizontal(|ui| {
-                let avail = ui.available_width();
-                let width = if operands == 2 {
-                    ((avail - 28.0) * 0.5).clamp(72.0, 114.0)
-                } else {
-                    avail.clamp(120.0, 256.0)
-                };
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.first)
-                        .hint_text("年-月-日")
-                        .desired_width(width),
-                )
-                .on_hover_text("可输入日期或日期和时间，如 2026-12-02 13:30");
-                if operands == 2 {
-                    ui.label("至");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.last)
-                            .hint_text("年-月-日")
-                            .desired_width(width),
-                    );
+            for &k in *grp {
+                let lbl = format!("{}…", choice_label(k, en));
+                let resp = menu_row(ui, &lbl, true, None, self.kind == Some(k), None, None, false);
+                if resp.hovered() {
+                    *period_open = false;
                 }
-            });
+                if resp.clicked() {
+                    act = DateSubmenuAction::OpenDialog(k);
+                }
+            }
         }
+
+        let rel_groups: &[&[DateFilterKind]] = &[
+            &[K::Relative(U::Day, 1), K::Relative(U::Day, 0), K::Relative(U::Day, -1)],
+            &[K::Relative(U::Week, 1), K::Relative(U::Week, 0), K::Relative(U::Week, -1)],
+            &[K::Relative(U::Month, 1), K::Relative(U::Month, 0), K::Relative(U::Month, -1)],
+            &[K::Relative(U::Quarter, 1), K::Relative(U::Quarter, 0), K::Relative(U::Quarter, -1)],
+            &[K::Relative(U::Year, 1), K::Relative(U::Year, 0), K::Relative(U::Year, -1), K::YearToDate],
+        ];
+        for grp in rel_groups {
+            menu_separator(ui);
+            for &k in *grp {
+                let lbl = choice_label(k, en);
+                let resp = menu_row(ui, lbl, true, None, self.kind == Some(k), None, None, false);
+                if resp.hovered() {
+                    *period_open = false;
+                }
+                if resp.clicked() {
+                    act = DateSubmenuAction::ApplyImmediate(DateFilter {
+                        kind: k,
+                        first: None,
+                        last: None,
+                    });
+                }
+            }
+        }
+
+        menu_separator(ui);
+        let in_period = matches!(self.kind, Some(K::InQuarter(_) | K::InMonth(_)));
+        let arrow = Some(if opens_right {
+            egui::Direction::LeftToRight
+        } else {
+            egui::Direction::RightToLeft
+        });
+        let p_resp = menu_row(
+            ui,
+            pick("此期间内的所有日期", "All Dates in the Period"),
+            true,
+            None,
+            in_period,
+            None,
+            arrow,
+            *period_open,
+        );
+        *period_anchor = p_resp.rect.right_top();
+        if p_resp.hovered() || p_resp.clicked() {
+            *period_open = true;
+        }
+
+        if self.kind.is_some() {
+            menu_separator(ui);
+            let c_resp = menu_row(
+                ui,
+                pick("清除日期筛选", "Clear Date Filter"),
+                true,
+                Some(crate::ui_icons::Icon::Eraser),
+                false,
+                None,
+                None,
+                false,
+            );
+            if c_resp.hovered() {
+                *period_open = false;
+            }
+            if c_resp.clicked() {
+                act = DateSubmenuAction::Clear;
+            }
+        }
+        act
     }
+
+    /// Render the nested 2nd-level flyout for Q1..Q4 and Jan..Dec.
+    pub(super) fn draw_period_submenu(&self, ui: &mut egui::Ui) -> DateSubmenuAction {
+        use DateFilterKind as K;
+        let en = is_en();
+        let mut act = DateSubmenuAction::None;
+        for q in 1u8..=4 {
+            let k = K::InQuarter(q);
+            if menu_row(ui, choice_label(k, en), true, None, self.kind == Some(k), None, None, false)
+                .clicked()
+            {
+                act = DateSubmenuAction::ApplyImmediate(DateFilter {
+                    kind: k,
+                    first: None,
+                    last: None,
+                });
+            }
+        }
+        menu_separator(ui);
+        for m in 1u8..=12 {
+            let k = K::InMonth(m);
+            if menu_row(ui, choice_label(k, en), true, None, self.kind == Some(k), None, None, false)
+                .clicked()
+            {
+                act = DateSubmenuAction::ApplyImmediate(DateFilter {
+                    kind: k,
+                    first: None,
+                    last: None,
+                });
+            }
+        }
+        act
+    }
+}
+
+/// Draw a subtle segmented toggle for Date Hierarchy vs Raw Values.
+pub(super) fn draw_date_view_toggle(ui: &mut egui::Ui, date_tree_mode: &mut bool) {
+    let pal = crate::theme::palette();
+    ui.horizontal(|ui| {
+        ui.add_space(6.0);
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.visuals_mut().selection.bg_fill = pal.accent_tint;
+        ui.visuals_mut().selection.stroke.color = pal.text;
+        for (mode, label) in [
+            (true, pick("按年/月日期", "Date Hierarchy")),
+            (false, pick("按原始值", "Raw Values")),
+        ] {
+            let selected = *date_tree_mode == mode;
+            let btn = ui.selectable_label(
+                selected,
+                egui::RichText::new(label)
+                    .size(11.0)
+                    .color(if selected { pal.accent } else { pal.text_weak }),
+            );
+            ui_kit::a11y_role(
+                &btn,
+                label,
+                egui::accesskit::Role::RadioButton,
+                Some(selected),
+            );
+            if btn.clicked() {
+                *date_tree_mode = mode;
+            }
+        }
+    });
 }
