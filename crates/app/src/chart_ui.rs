@@ -9,8 +9,10 @@ use crate::i18n::{is_en, pick};
 use crate::{cell_name, chart_view, ui_kit, SheetApp};
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use sheetcore::chart_engine::{
-    analyze_selection, build_smart_chart, infer_source_rect, series_rgb, switch_row_column,
-    theme_spec, ChartRecommendation, SelectionProfile,
+    analyze_selection, build_smart_chart, chart_has_visible_data_labels, chart_label_capabilities,
+    clear_all_data_labels, effective_label_position, enable_default_data_labels, infer_source_rect,
+    pie_labels_use_callout, series_rgb, switch_row_column, theme_spec, ChartRecommendation,
+    SelectionProfile,
 };
 use sheetcore::charts::{
     AxisConfig, BlankPolicy, Chart, ChartKind, ChartThemeId, ErrorBar, ErrorBarDir, ErrorBarKind,
@@ -388,6 +390,44 @@ fn rec_reason_text(rec: &ChartRecommendation, profile: &SelectionProfile) -> Str
             ),
             _ => rec.reason.clone(),
         },
+    }
+}
+
+fn label_position_display(kind: ChartKind, code: &str) -> &'static str {
+    match code {
+        "outEnd" => match kind {
+            ChartKind::Pie | ChartKind::Doughnut => pick("外侧牵引", "Outside End"),
+            ChartKind::Funnel => pick("外侧右侧", "Outside Right"),
+            ChartKind::Bar | ChartKind::BarStacked | ChartKind::BarStacked100 => {
+                pick("外侧末端", "Outside End")
+            }
+            _ => pick("外侧顶端", "Outside End"),
+        },
+        "ctr" => match kind {
+            ChartKind::Pie | ChartKind::Doughnut => pick("扇区居中", "Center"),
+            _ => pick("居中", "Center"),
+        },
+        "inEnd" => match kind {
+            ChartKind::Pie | ChartKind::Doughnut => pick("扇区靠外", "Inside End"),
+            ChartKind::Treemap => pick("顶部对齐", "Top Inside"),
+            ChartKind::Bar | ChartKind::BarStacked | ChartKind::BarStacked100 => {
+                pick("内侧末端", "Inside End")
+            }
+            _ => pick("内侧顶端", "Inside End"),
+        },
+        "inBase" => match kind {
+            ChartKind::Treemap => pick("底部对齐", "Bottom Inside"),
+            ChartKind::Bar | ChartKind::BarStacked | ChartKind::BarStacked100 => {
+                pick("内侧基端", "Inside Base")
+            }
+            _ => pick("内侧底端", "Inside Base"),
+        },
+        "t" => pick("上方", "Above"),
+        "b" => pick("下方", "Below"),
+        "l" => pick("左侧", "Left"),
+        "r" => pick("右侧", "Right"),
+        "" if kind == ChartKind::Radar => pick("沿辐射方向", "Radial"),
+        _ => pick("自动", "Auto"),
     }
 }
 
@@ -1381,8 +1421,21 @@ impl SheetApp {
     pub(crate) fn toggle_selected_chart_labels(&mut self) {
         let mut now_on = false;
         let ok = self.mutate_selected_chart("切换数据标签", |ch| {
-            ch.show_labels = !ch.show_labels;
-            now_on = ch.show_labels;
+            let caps = chart_label_capabilities(ch);
+            if !caps.supports_value
+                && !caps.supports_category
+                && !caps.supports_series
+                && !caps.supports_percent
+            {
+                return false;
+            }
+            if chart_has_visible_data_labels(ch) {
+                clear_all_data_labels(ch);
+                now_on = false;
+            } else {
+                enable_default_data_labels(ch);
+                now_on = true;
+            }
             true
         });
         if ok {
@@ -2457,8 +2510,16 @@ impl SheetApp {
                             if k == ChartKind::Doughnut {
                                 ch.analytics.show_center_kpi = true;
                             }
-                            if matches!(k, ChartKind::Waterfall | ChartKind::Funnel) {
-                                ch.show_labels = true;
+                            if matches!(
+                                k,
+                                ChartKind::Waterfall
+                                    | ChartKind::Funnel
+                                    | ChartKind::Treemap
+                                    | ChartKind::Pie
+                                    | ChartKind::Doughnut
+                            ) && !chart_has_visible_data_labels(ch)
+                            {
+                                enable_default_data_labels(ch);
                             }
                             true
                         });
@@ -3334,17 +3395,43 @@ impl SheetApp {
     fn draw_studio_tab_labels(&mut self, ui: &mut egui::Ui, ci: usize, snap: &Chart) {
         let pal = crate::theme::palette();
         let en = is_en();
+        let caps = chart_label_capabilities(snap);
+        let any_label = chart_has_visible_data_labels(snap);
+
         ui.label(egui::RichText::new(pick("图例设置", "Legend")).strong().size(12.0));
-        ui.label(
-            egui::RichText::new(pick(
+        let legend_tip = if caps.legend_is_series_interactive {
+            pick(
                 "提示：画布上单击图例项可显隐该系列，双击可单独聚焦",
                 "Tip: Click a legend item to toggle visibility, or double-click to isolate.",
-            ))
-            .size(11.0)
-            .color(pal.text_weak),
+            )
+        } else if caps.supports_legend {
+            pick(
+                "提示：图例展示各分类或语义项对应的配色说明",
+                "Tip: Legend displays color keys for categories or chart items.",
+            )
+        } else {
+            pick(
+                "当前图表暂无可显示的图例数据",
+                "No legend items available for the current chart data.",
+            )
+        };
+        ui.label(
+            egui::RichText::new(legend_tip)
+                .size(11.0)
+                .color(pal.text_weak),
         );
-        let mut show_leg = snap.legend;
-        if ui.checkbox(&mut show_leg, pick("显示图例", "Show Legend")).changed() {
+        let mut show_leg = caps.supports_legend && snap.legend;
+        if ui
+            .add_enabled(
+                caps.supports_legend,
+                egui::Checkbox::new(&mut show_leg, pick("显示图例", "Show Legend")),
+            )
+            .on_disabled_hover_text(pick(
+                "当前图表无可用图例项",
+                "No legend items available for this chart.",
+            ))
+            .changed()
+        {
             self.mutate_chart_at(ci, "切换图例显示", |ch| {
                 ch.legend = show_leg;
                 if show_leg && ch.legend_pos.is_empty() {
@@ -3353,7 +3440,12 @@ impl SheetApp {
                 true
             });
         }
-        if show_leg {
+        if caps.supports_legend && show_leg {
+            let cur_leg_pos = if snap.legend_pos.is_empty() {
+                "b"
+            } else {
+                snap.legend_pos.as_str()
+            };
             ui.horizontal(|ui| {
                 for (code, lbl) in [
                     ("t", pick("顶部", "Top")),
@@ -3361,7 +3453,7 @@ impl SheetApp {
                     ("l", pick("左侧", "Left")),
                     ("r", pick("右侧", "Right")),
                 ] {
-                    if ui.selectable_label(snap.legend_pos == code, lbl).clicked() {
+                    if ui.selectable_label(cur_leg_pos == code, lbl).clicked() {
                         self.mutate_chart_at(ci, "修改图例位置", |ch| {
                             ch.legend_pos = code.to_string();
                             ch.legend = true;
@@ -3376,33 +3468,81 @@ impl SheetApp {
         ui.separator();
         ui.add_space(6.0);
         ui.label(egui::RichText::new(pick("数据标签", "Data Labels")).strong().size(12.0));
-        let mut show_val = snap.show_labels;
-        if ui.checkbox(&mut show_val, pick("显示数值标签", "Value")).changed() {
+
+        let mut show_val = caps.supports_value && snap.show_labels;
+        if ui
+            .add_enabled(
+                caps.supports_value,
+                egui::Checkbox::new(&mut show_val, pick("显示数值标签", "Value")),
+            )
+            .on_disabled_hover_text(pick(
+                "当前图表无可用数值数据",
+                "No numeric values available for this chart.",
+            ))
+            .changed()
+        {
             self.mutate_chart_at(ci, "切换数值标签", |ch| {
                 ch.show_labels = show_val;
                 true
             });
         }
-        let mut show_cat = snap.label_opts.show_cat;
-        if ui.checkbox(&mut show_cat, pick("显示类别名称", "Category Name")).changed() {
+
+        let mut show_cat = caps.supports_category && snap.label_opts.show_cat;
+        let cat_lbl = if matches!(snap.kind, ChartKind::Scatter | ChartKind::Bubble) {
+            pick("显示类别 / X 值", "Category / X Value")
+        } else {
+            pick("显示类别名称", "Category Name")
+        };
+        let cat_disabled_tip = if snap.kind == ChartKind::BoxWhisker {
+            pick(
+                "当前箱线图按系列分箱，请勾选「显示系列名称」",
+                "This Box & Whisker chart groups by series; use Series Name instead.",
+            )
+        } else {
+            pick(
+                "当前图表无可用类别标签",
+                "Category labels are unavailable for this chart.",
+            )
+        };
+        if ui
+            .add_enabled(caps.supports_category, egui::Checkbox::new(&mut show_cat, cat_lbl))
+            .on_disabled_hover_text(cat_disabled_tip)
+            .changed()
+        {
             self.mutate_chart_at(ci, "切换类别标签", |ch| {
                 ch.label_opts.show_cat = show_cat;
                 true
             });
         }
-        let mut show_ser = snap.label_opts.show_ser;
-        if ui.checkbox(&mut show_ser, pick("显示系列名称", "Series Name")).changed() {
+
+        let mut show_ser = caps.supports_series && snap.label_opts.show_ser;
+        if ui
+            .add_enabled(
+                caps.supports_series,
+                egui::Checkbox::new(&mut show_ser, pick("显示系列名称", "Series Name")),
+            )
+            .on_disabled_hover_text(pick(
+                "当前图表无可用系列标签",
+                "Series labels are unavailable for this chart.",
+            ))
+            .changed()
+        {
             self.mutate_chart_at(ci, "切换系列标签", |ch| {
                 ch.label_opts.show_ser = show_ser;
                 true
             });
         }
-        let mut show_pct = snap.label_opts.show_pct;
+
+        let mut show_pct = caps.supports_percent && snap.label_opts.show_pct;
         if ui
-            .checkbox(
-                &mut show_pct,
-                pick("显示占比百分比（饼/环/漏斗/树图）", "Percentage (Pie / Doughnut / Funnel / Treemap)"),
+            .add_enabled(
+                caps.supports_percent,
+                egui::Checkbox::new(&mut show_pct, pick("显示占比百分比", "Percentage")),
             )
+            .on_disabled_hover_text(pick(
+                "占比百分比仅适用于饼图、圆环图、堆积图、漏斗图、矩形树图与直方图",
+                "Percentage labels apply to Pie, Doughnut, Stacked, Funnel, Treemap, and Histogram charts.",
+            ))
             .changed()
         {
             self.mutate_chart_at(ci, "切换百分比标签", |ch| {
@@ -3410,41 +3550,93 @@ impl SheetApp {
                 true
             });
         }
-        let mut leader = snap.label_opts.leader_lines;
-        if ui.checkbox(&mut leader, pick("显示防撞引导线", "Show leader lines")).changed() {
+
+        let leader_enabled = caps.supports_leader_lines && pie_labels_use_callout(snap);
+        let mut leader = leader_enabled && snap.label_opts.leader_lines;
+        let leader_disabled_tip = if !caps.supports_leader_lines {
+            pick(
+                "防撞引导线仅适用于饼图与圆环图的外侧标签",
+                "Leader lines apply only to outside labels on Pie and Doughnut charts.",
+            )
+        } else if !any_label {
+            pick(
+                "请先勾选至少一项数据标签后再启用引导线",
+                "Enable at least one data label before showing leader lines.",
+            )
+        } else {
+            pick(
+                "当前标签位于扇区内部，切换位置为「外侧牵引」后可显示引导线",
+                "Labels are inside slices; switch position to Outside End to show leader lines.",
+            )
+        };
+        if ui
+            .add_enabled(
+                leader_enabled,
+                egui::Checkbox::new(&mut leader, pick("显示防撞引导线", "Show leader lines")),
+            )
+            .on_disabled_hover_text(leader_disabled_tip)
+            .changed()
+        {
             self.mutate_chart_at(ci, "切换标签引导线", |ch| {
                 ch.label_opts.leader_lines = leader;
                 true
             });
         }
+
+        let pos_enabled = !caps.allowed_positions.is_empty() && any_label;
+        let pos_disabled_tip = if caps.allowed_positions.is_empty() {
+            pick(
+                "当前图表不支持调整标签位置",
+                "Label position cannot be adjusted for this chart.",
+            )
+        } else {
+            pick(
+                "请先勾选至少一项数据标签后再调整位置",
+                "Enable at least one data label before changing position.",
+            )
+        };
         ui.horizontal(|ui| {
             ui.label(pick("标签位置", "Label Position"));
-            let mut lp = match snap.label_opts.position.as_str() {
-                "outEnd" => "outEnd",
-                "ctr" => "ctr",
-                "inEnd" => "inEnd",
-                "inBase" => "inBase",
-                _ => "",
+            let mut lp = effective_label_position(snap.kind, &snap.label_opts.position);
+            let options: Vec<(&str, &str)> = if caps.allowed_positions.is_empty() {
+                vec![("", pick("自动", "Auto"))]
+            } else {
+                caps.allowed_positions
+                    .iter()
+                    .map(|&code| (code, label_position_display(snap.kind, code)))
+                    .collect()
             };
-            if ui_kit::combo_box(
-                ui,
-                "studio_lbl_pos",
-                &mut lp,
-                &[
-                    ("", pick("自动", "Auto")),
-                    ("outEnd", pick("外侧顶端", "Outside End")),
-                    ("ctr", pick("居中", "Center")),
-                    ("inEnd", pick("内侧顶端", "Inside End")),
-                    ("inBase", pick("内侧底端", "Inside Base")),
-                ],
-                if en { 132.0_f32 } else { 120.0_f32 },
-            ) {
-                self.mutate_chart_at(ci, "修改标签位置", |ch| {
-                    ch.label_opts.position = lp.to_string();
-                    true
-                });
+            let resp = ui
+                .add_enabled_ui(pos_enabled, |ui| {
+                    if ui_kit::combo_box(
+                        ui,
+                        "studio_lbl_pos",
+                        &mut lp,
+                        &options,
+                        if en { 132.0_f32 } else { 120.0_f32 },
+                    ) {
+                        self.mutate_chart_at(ci, "修改标签位置", |ch| {
+                            ch.label_opts.position = lp.to_string();
+                            true
+                        });
+                    }
+                })
+                .response;
+            if !pos_enabled {
+                resp.on_disabled_hover_text(pos_disabled_tip);
             }
         });
+        if !any_label && !caps.allowed_positions.is_empty() {
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new(pick(
+                    "提示：请先勾选上方至少一项数据标签内容，再调整引导线或位置",
+                    "Tip: Enable at least one data label option above to adjust leader lines or position.",
+                ))
+                .size(11.0)
+                .color(pal.text_weak),
+            );
+        }
     }
 
     fn draw_studio_tab_analytics(
@@ -4197,6 +4389,20 @@ impl SheetApp {
         if let Some((i, k)) = retype
             && self.mutate_chart_at(i, "切换图表类型", |ch| {
                 ch.kind = k;
+                if k == ChartKind::Doughnut {
+                    ch.analytics.show_center_kpi = true;
+                }
+                if matches!(
+                    k,
+                    ChartKind::Waterfall
+                        | ChartKind::Funnel
+                        | ChartKind::Treemap
+                        | ChartKind::Pie
+                        | ChartKind::Doughnut
+                ) && !chart_has_visible_data_labels(ch)
+                {
+                    enable_default_data_labels(ch);
+                }
                 true
             })
         {
@@ -4580,5 +4786,82 @@ mod tests {
         app.delete_chart_at(0);
         assert_eq!(app.wb.sheet(0).charts.len(), 1);
         assert_eq!(app.wb.sheet(0).charts[0].title, "可编辑瀑布图");
+    }
+
+    #[test]
+    fn chart_labels_toggle_ribbon_state_and_studio_panel_cover_all_22_kinds() {
+        let _env = TestEnv::new("chart-labels-ui-contract");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        seed_sales_sheet(&mut app);
+
+        let run_raw = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        };
+
+        // 1) 插入饼图：默认开启类别+百分比+引导线；快捷/功能区标签切换可完整关掉并撤销恢复
+        app.sel = (0, 0);
+        app.sel_end = (4, 1);
+        app.open_chart_create_wizard(Some(ChartKind::Pie));
+        let wiz = app.chart_studio.wizard.take().unwrap();
+        assert!(wiz.preview_chart.label_opts.show_cat);
+        assert!(wiz.preview_chart.label_opts.show_pct);
+        assert!(wiz.preview_chart.label_opts.leader_lines);
+        app.insert_chart_in_memory(wiz.preview_chart);
+
+        let st_on = app.ctl_state("ChartToggleLabels");
+        assert!(st_on.enabled && st_on.checked, "Pie defaults should mark ChartToggleLabels checked");
+
+        app.toggle_selected_chart_labels();
+        assert!(!chart_has_visible_data_labels(&app.wb.sheet(0).charts[0]));
+        assert!(!app.ctl_state("ChartToggleLabels").checked);
+
+        // 撤销应恢复默认标签组合
+        assert!(app.apply_undo(false));
+        assert!(chart_has_visible_data_labels(&app.wb.sheet(0).charts[0]));
+        assert!(app.wb.sheet(0).charts[0].label_opts.show_cat);
+        assert!(app.wb.sheet(0).charts[0].label_opts.show_pct);
+
+        // 再次切换关闭后再开启，应恢复饼图默认组合
+        app.toggle_selected_chart_labels();
+        assert!(!chart_has_visible_data_labels(&app.wb.sheet(0).charts[0]));
+        app.toggle_selected_chart_labels();
+        assert!(app.wb.sheet(0).charts[0].label_opts.show_cat);
+        assert!(app.wb.sheet(0).charts[0].label_opts.show_pct);
+
+        // 2) 遍历全部 22 种图型渲染「标签」页签，并覆盖空图、扇区内部位置与分类箱线图
+        app.chart_studio.sidebar_open = true;
+        app.chart_studio.active_tab = ChartStudioTab::Labels;
+        for &kind in ChartKind::all_creatable() {
+            app.mutate_chart_at(0, "切换图型测试", |ch| {
+                ch.kind = kind;
+                if kind == ChartKind::Pie {
+                    ch.label_opts.position = "ctr".into();
+                } else {
+                    ch.label_opts.position.clear();
+                }
+                true
+            });
+            let _ = ctx.run(run_raw(), |ctx| {
+                app.draw_chart_studio_sidebar(ctx);
+            });
+        }
+
+        // 3) 无有效数据图表应禁用功能区标签开关，且 toggle 不改变状态也不写入撤销栈
+        app.mutate_chart_at(0, "清空数据测试", |ch| {
+            ch.kind = ChartKind::Column;
+            ch.series.clear();
+            true
+        });
+        let st_empty = app.ctl_state("ChartToggleLabels");
+        assert!(!st_empty.enabled, "empty-data chart must disable ChartToggleLabels");
+        let gen_before = app.doc_gen;
+        app.toggle_selected_chart_labels();
+        assert_eq!(app.doc_gen, gen_before, "toggle on empty-data chart must be a no-op");
+        let _ = ctx.run(run_raw(), |ctx| {
+            app.draw_chart_studio_sidebar(ctx);
+        });
     }
 }
