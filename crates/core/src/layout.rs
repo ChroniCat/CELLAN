@@ -245,6 +245,20 @@ impl HiddenIndices {
         pos > 0 && self.intervals[pos - 1].1 >= start
     }
 
+    /// O(log intervals) full range coverage test: returns `true` if `start > end`
+    /// or every index in `start..=end` is hidden.
+    #[inline]
+    pub fn covers_range(&self, start: u32, end: u32) -> bool {
+        if start > end {
+            return true;
+        }
+        if self.intervals.is_empty() {
+            return false;
+        }
+        let pos = self.intervals.partition_point(|&(lo, _)| lo <= start);
+        pos > 0 && self.intervals[pos - 1].1 >= end
+    }
+
     pub fn clear(&mut self) {
         if self.len == 0 {
             return;
@@ -1827,5 +1841,49 @@ mod tests {
             assert_eq!(a.size(i), orig.size(i));
             assert!((a.pos(i) - orig.pos(i)).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn hidden_indices_covers_range_edge_cases() {
+        let empty = HiddenIndices::new();
+        assert!(empty.covers_range(5, 4), "empty range start > end is vacuously covered");
+        assert!(empty.covers_range(1, 0));
+        assert!(!empty.covers_range(0, 0));
+        assert!(!empty.covers_range(0, 100));
+
+        let mut h = HiddenIndices::from_intervals([(2, 5), (7, 10), (20, 20), (100, 1_048_575)]);
+        assert!(h.covers_range(10, 5), "inverted range always covered");
+        assert!(h.covers_range(2, 5));
+        assert!(h.covers_range(3, 4));
+        assert!(h.covers_range(2, 2));
+        assert!(h.covers_range(5, 5));
+        assert!(!h.covers_range(1, 5));
+        assert!(!h.covers_range(2, 6));
+        assert!(!h.covers_range(2, 10), "gap at 6 breaks coverage");
+        assert!(!h.covers_range(6, 6));
+        assert!(h.covers_range(7, 10));
+        assert!(h.covers_range(20, 20));
+        assert!(!h.covers_range(19, 20));
+        assert!(!h.covers_range(20, 21));
+        assert!(h.covers_range(100, 1_048_575));
+        assert!(h.covers_range(500_000, 900_000));
+        assert!(!h.covers_range(99, 1_048_575));
+
+        // Inserting the bridge index coalesces [2, 5] and [7, 10] into [2, 10].
+        assert!(h.insert(6));
+        assert!(h.covers_range(2, 10));
+        assert!(h.covers_range(5, 7));
+
+        // Removing an interior index splits coverage immediately.
+        assert!(h.remove(&8));
+        assert!(!h.covers_range(2, 10));
+        assert!(h.covers_range(2, 7));
+        assert!(h.covers_range(9, 10));
+
+        // u32::MAX boundary without overflow.
+        let hi_max = HiddenIndices::from_intervals([(u32::MAX - 2, u32::MAX)]);
+        assert!(hi_max.covers_range(u32::MAX - 2, u32::MAX));
+        assert!(hi_max.covers_range(u32::MAX, u32::MAX));
+        assert!(!hi_max.covers_range(u32::MAX - 3, u32::MAX));
     }
 }

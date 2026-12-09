@@ -1461,6 +1461,14 @@ pub(super) struct Rules {
     /// Cached active-cell & grid-summary AccessKit strings (reused across typing/blink frames).
     pub(crate) cell_a11y_cache: Option<CellA11yCache>,
     pub(crate) grid_a11y_cache: Option<GridA11yCache>,
+    /// Cached spatial index & merged-interval summary for multi-area selections (`Arc` allows `&self` reads).
+    pub(crate) selection_index: std::cell::RefCell<Option<Arc<crate::selection_index::SelectionIndex>>>,
+    /// Cached per-selection boolean predicates (`is_edit_blocked`, `selection_has_merge`, `selection_has_comment`).
+    pub(crate) selection_preds: std::cell::RefCell<crate::selection_index::SelectionPredicatesCache>,
+    /// Cached `DvIndex` per sheet avoiding per-frame O(N) linear `dv::find` + `.cloned()`.
+    pub(crate) dv_index: std::cell::RefCell<Option<crate::selection_index::DvIndexCache>>,
+    /// Last time `StatsWorker` was submitted while actively dragging a selection (for smooth drag debounce).
+    pub(crate) stats_drag_last_submit: Option<std::time::Instant>,
 }
 
 /// Result of `Rules::refresh_responsive`: distinguishes a full cache wipe (definitions,
@@ -1753,7 +1761,7 @@ impl Rules {
         let ext_expr = self.cross_expressions || (self.expressions && has_wb_names);
         let mut stats_changed = false;
         if has_rules && (local_changed || definitions_changed || forced) && self.stat_area > 0 {
-            let offload = !dumping && sh.len() > 16_384 && self.stat_area > 16_384;
+            let offload = !dumping && self.stat_area > 8_192;
             if offload {
                 let target = (sh.identity, sh.cell_version().clone());
                 let worker = self.cf_worker.get_or_insert_with(CfStatsWorker::new);

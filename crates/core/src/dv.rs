@@ -359,7 +359,13 @@ impl DvIndex {
         Self { ranges, ends }
     }
 
-    pub fn find<'a>(&self, list: &'a [DataValidation], r: u32, c: u32) -> Option<&'a DataValidation> {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    #[inline]
+    pub fn find_idx(&self, r: u32, c: u32) -> Option<usize> {
         if self.ranges.is_empty() {
             return None;
         }
@@ -371,7 +377,26 @@ impl DvIndex {
                 best = Some(best.map_or(idx, |cur| cur.min(idx)));
             }
         }
-        best.and_then(|idx| list.get(idx))
+        best
+    }
+
+    pub fn find<'a>(&self, list: &'a [DataValidation], r: u32, c: u32) -> Option<&'a DataValidation> {
+        self.find_idx(r, c).and_then(|idx| list.get(idx))
+    }
+
+    /// O(log M) range-overlap test against all indexed validation ranges.
+    pub fn any_overlapping_rect(&self, r1: u32, c1: u32, r2: u32, c2: u32) -> bool {
+        if r1 > r2 || c1 > c2 || self.ranges.is_empty() {
+            return false;
+        }
+        let start = self.ends.partition_point(|&end| end < r1);
+        let end = self.ranges.partition_point(|&(a1, _, _, _, _)| a1 <= r2);
+        if start >= end {
+            return false;
+        }
+        self.ranges[start..end]
+            .iter()
+            .any(|&(_, a2, b1, b2, _)| a2 >= r1 && b1 <= c2 && b2 >= c1)
     }
 }
 
@@ -2512,5 +2537,41 @@ mod wave5_dv_cache_tests {
             let mut membership = ListMembership::new(&wb, 0, &dv);
             assert_eq!(membership.contains(&Value::Text("1".into()), 0, 0), None);
         }
+    }
+
+    #[test]
+    fn dv_index_lookup_precedence_and_rect_overlap() {
+        let empty = DvIndex::new(&[]);
+        assert!(empty.is_empty());
+        assert_eq!(empty.find(&[], 0, 0), None);
+        assert!(!empty.any_overlapping_rect(0, 0, 100, 100));
+
+        let list = vec![
+            DataValidation {
+                ranges: vec![(10, 2, 20, 4)],
+                f1: "rule0".into(),
+                ..Default::default()
+            },
+            DataValidation {
+                ranges: vec![(5, 1, 15, 3), (1000, 0, 11_737, 0)],
+                f1: "rule1".into(),
+                ..Default::default()
+            },
+        ];
+        let idx = DvIndex::new(&list);
+        assert!(!idx.is_empty());
+        // Overlapping cell (12, 2) must return earliest rule (rule0).
+        assert_eq!(idx.find_idx(12, 2), Some(0));
+        assert_eq!(idx.find(&list, 12, 2).map(|d| d.f1.as_str()), Some("rule0"));
+        assert_eq!(idx.find(&list, 6, 1).map(|d| d.f1.as_str()), Some("rule1"));
+        assert_eq!(idx.find(&list, 11_737, 0).map(|d| d.f1.as_str()), Some("rule1"));
+        assert_eq!(idx.find(&list, 11_738, 0), None);
+        assert_eq!(idx.find(&list, 0, 0), None);
+
+        assert!(idx.any_overlapping_rect(0, 0, 5, 1));
+        assert!(!idx.any_overlapping_rect(0, 0, 4, 10));
+        assert!(idx.any_overlapping_rect(500, 0, 1000, 0));
+        assert!(!idx.any_overlapping_rect(500, 1, 2000, 5));
+        assert!(!idx.any_overlapping_rect(20, 0, 10, 5)); // inverted
     }
 }

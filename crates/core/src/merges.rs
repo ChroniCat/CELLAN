@@ -990,6 +990,71 @@ mod tests {
         assert_eq!(actual.at(0, 10), None);
         assert_eq!(actual.at(0, 20), None);
     }
+
+    #[test]
+    fn merges_overlapping_rect_matches_bruteforce_including_multipage_tall_and_overflow() {
+        let rects: Vec<MergeRect> = vec![
+            (0, 0, 1, 2),                // page 0
+            (254, 1, 260, 3),            // spans pages 0..=1 (multi-page dedup!)
+            (510, 4, 1025, 5),           // spans pages 1..=4
+            (100, 10, 20_000, 12),       // tall merge (>16 pages)
+            (1_048_570, 0, 1_048_600, 2), // crosses MAX_DENSE_PAGES (4096) into overflow
+            (2_000_000, 3, 2_000_010, 5), // deep overflow bucket
+        ];
+        let merges = Merges::from(rects.clone());
+        let mut idx = MergeIndex::default();
+        idx.refresh_merges(&merges);
+
+        let queries = [
+            (0, 0, 0, 0),
+            (0, 0, 500, 20),
+            (255, 0, 257, 5),
+            (256, 2, 256, 2),
+            (300, 0, 509, 9),
+            (500, 11, 15_000, 11),
+            (0, 0, 1_048_575, 16_383),
+            (1_048_500, 0, 1_048_700, 5),
+            (1_999_999, 0, 2_000_020, 6),
+            (3_000_000, 0, 3_000_100, 10),
+            (5, 5, 4, 5), // inverted r1 > r2
+            (5, 6, 10, 5), // inverted c1 > c2
+        ];
+        for (r1, c1, r2, c2) in queries {
+            let expected: Vec<MergeRect> = if r1 > r2 || c1 > c2 {
+                Vec::new()
+            } else {
+                rects
+                    .iter()
+                    .copied()
+                    .filter(|&m| rects_overlap(m, (r1, c1, r2, c2)))
+                    .collect()
+            };
+            assert_eq!(
+                merges.any_overlapping_rect(r1, c1, r2, c2),
+                !expected.is_empty(),
+                "any_overlapping_rect mismatch for ({r1},{c1},{r2},{c2})"
+            );
+            assert_eq!(
+                idx.any_overlapping_rect(r1, c1, r2, c2),
+                !expected.is_empty(),
+                "MergeIndex::any_overlapping_rect mismatch for ({r1},{c1},{r2},{c2})"
+            );
+            assert_eq!(
+                merges.overlapping_rect(r1, c1, r2, c2),
+                expected,
+                "overlapping_rect mismatch for ({r1},{c1},{r2},{c2})"
+            );
+            assert_eq!(
+                idx.overlapping_rect(r1, c1, r2, c2),
+                expected,
+                "MergeIndex::overlapping_rect mismatch for ({r1},{c1},{r2},{c2})"
+            );
+        }
+        assert_eq!(merges.max_row(), Some(2_000_010));
+        assert_eq!(merges.max_col(), Some(12));
+        assert!(!Merges::new().any_overlapping_rect(0, 0, 100, 100));
+        assert!(Merges::new().overlapping_rect(0, 0, 100, 100).is_empty());
+    }
 }
 
 
@@ -1149,6 +1214,158 @@ impl MergesMeta {
             }
         }
         best.map(|(_, rect)| rect)
+    }
+
+    fn any_overlapping_rect(&self, r1: u32, c1: u32, r2: u32, c2: u32) -> bool {
+        if r1 > r2 || c1 > c2 {
+            return false;
+        }
+        let Some(max_r) = self.max_row else {
+            return false;
+        };
+        let Some(max_c) = self.max_col else {
+            return false;
+        };
+        if r1 > max_r || c1 > max_c {
+            return false;
+        }
+        let query = (r1, c1, r2, c2);
+        for &(_, rect) in &self.tall {
+            if rects_overlap(rect, query) {
+                return true;
+            }
+        }
+        let r2_clamped = r2.min(max_r);
+        let p1 = r1 >> MERGE_PAGE_SHIFT;
+        let p2 = r2_clamped >> MERGE_PAGE_SHIFT;
+        let bucket_hits = |bucket: &PageBucket| -> bool {
+            let entries = &bucket.entries;
+            if entries.is_empty() {
+                return false;
+            }
+            let slice = if entries.len() <= 8 {
+                entries.as_slice()
+            } else {
+                let start = bucket.ends.partition_point(|&end| end < r1);
+                let end = entries.partition_point(|&(_, rect)| rect.0 <= r2_clamped);
+                if start < end {
+                    &entries[start..end]
+                } else {
+                    &[]
+                }
+            };
+            slice.iter().any(|&(_, rect)| rects_overlap(rect, query))
+        };
+
+        if !self.dense_buckets.is_empty() {
+            let dense_hi = p2.min((self.dense_buckets.len() - 1) as u32);
+            if p1 <= dense_hi {
+                for p in p1..=dense_hi {
+                    if bucket_hits(&self.dense_buckets[p as usize]) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if !self.overflow_buckets.is_empty() {
+            let ov_p1 = p1.max(self.dense_buckets.len() as u32);
+            if ov_p1 <= p2 {
+                let span = (p2 - ov_p1) as usize;
+                if self.overflow_buckets.len() <= span {
+                    for (&p, bucket) in &self.overflow_buckets {
+                        if p >= ov_p1 && p <= p2 && bucket_hits(bucket) {
+                            return true;
+                        }
+                    }
+                } else {
+                    for p in ov_p1..=p2 {
+                        if let Some(bucket) = self.overflow_buckets.get(&p)
+                            && bucket_hits(bucket)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn overlapping_rect(&self, r1: u32, c1: u32, r2: u32, c2: u32) -> Vec<MergeRect> {
+        if r1 > r2 || c1 > c2 {
+            return Vec::new();
+        }
+        let Some(max_r) = self.max_row else {
+            return Vec::new();
+        };
+        let Some(max_c) = self.max_col else {
+            return Vec::new();
+        };
+        if r1 > max_r || c1 > max_c {
+            return Vec::new();
+        }
+        let query = (r1, c1, r2, c2);
+        let r2_clamped = r2.min(max_r);
+        let p1 = r1 >> MERGE_PAGE_SHIFT;
+        let p2 = r2_clamped >> MERGE_PAGE_SHIFT;
+        let mut hits: Vec<(usize, MergeRect)> = Vec::new();
+        for &(idx, rect) in &self.tall {
+            if rects_overlap(rect, query) {
+                hits.push((idx, rect));
+            }
+        }
+        let mut collect_bucket = |p: u32, bucket: &PageBucket| {
+            let entries = &bucket.entries;
+            if entries.is_empty() {
+                return;
+            }
+            let slice = if entries.len() <= 8 {
+                entries.as_slice()
+            } else {
+                let start = bucket.ends.partition_point(|&end| end < r1);
+                let end = entries.partition_point(|&(_, rect)| rect.0 <= r2_clamped);
+                if start < end {
+                    &entries[start..end]
+                } else {
+                    &[]
+                }
+            };
+            for &(idx, rect) in slice {
+                if (p == p1 || (rect.0 >> MERGE_PAGE_SHIFT) == p) && rects_overlap(rect, query) {
+                    hits.push((idx, rect));
+                }
+            }
+        };
+
+        if !self.dense_buckets.is_empty() {
+            let dense_hi = p2.min((self.dense_buckets.len() - 1) as u32);
+            if p1 <= dense_hi {
+                for p in p1..=dense_hi {
+                    collect_bucket(p, &self.dense_buckets[p as usize]);
+                }
+            }
+        }
+        if !self.overflow_buckets.is_empty() {
+            let ov_p1 = p1.max(self.dense_buckets.len() as u32);
+            if ov_p1 <= p2 {
+                let span = (p2 - ov_p1) as usize;
+                if self.overflow_buckets.len() <= span {
+                    for (&p, bucket) in &self.overflow_buckets {
+                        if p >= ov_p1 && p <= p2 {
+                            collect_bucket(p, bucket);
+                        }
+                    }
+                } else {
+                    for p in ov_p1..=p2 {
+                        if let Some(bucket) = self.overflow_buckets.get(&p) {
+                            collect_bucket(p, bucket);
+                        }
+                    }
+                }
+            }
+        }
+        hits.sort_unstable_by_key(|&(idx, _)| idx);
+        hits.into_iter().map(|(_, rect)| rect).collect()
     }
 }
 
@@ -1352,6 +1569,24 @@ impl Merges {
             return None;
         }
         self.meta().at(r, c)
+    }
+
+    /// Spatial range overlap test using 256-row page buckets (`O(pages_hit * log M_page + |tall|)`).
+    #[inline]
+    pub fn any_overlapping_rect(&self, r1: u32, c1: u32, r2: u32, c2: u32) -> bool {
+        if self.0.rects.is_empty() || r1 > r2 || c1 > c2 {
+            return false;
+        }
+        self.meta().any_overlapping_rect(r1, c1, r2, c2)
+    }
+
+    /// Return all merges overlapping `(r1, c1, r2, c2)` in their original list order, without
+    /// scanning merges outside the queried row pages (except `tall` merges spanning >=16 pages).
+    pub fn overlapping_rect(&self, r1: u32, c1: u32, r2: u32, c2: u32) -> Vec<MergeRect> {
+        if self.0.rects.is_empty() || r1 > r2 || c1 > c2 {
+            return Vec::new();
+        }
+        self.meta().overlapping_rect(r1, c1, r2, c2)
     }
 
     pub fn merge_range(&mut self, r1: u32, c1: u32, r2: u32, c2: u32) -> bool {
@@ -1595,5 +1830,14 @@ impl MergeIndex {
     #[inline]
     pub fn at(&self, r: u32, c: u32) -> Option<MergeRect> {
         self.active_meta().at(r, c)
+    }
+
+    #[inline]
+    pub fn any_overlapping_rect(&self, r1: u32, c1: u32, r2: u32, c2: u32) -> bool {
+        self.active_meta().any_overlapping_rect(r1, c1, r2, c2)
+    }
+
+    pub fn overlapping_rect(&self, r1: u32, c1: u32, r2: u32, c2: u32) -> Vec<MergeRect> {
+        self.active_meta().overlapping_rect(r1, c1, r2, c2)
     }
 }

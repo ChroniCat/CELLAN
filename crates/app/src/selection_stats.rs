@@ -291,10 +291,27 @@ fn visit_stats_values(
     sheet: &sheetcore::model::Sheet,
     rects: &[(u32, u32, u32, u32)],
     cancel: Option<&std::sync::atomic::AtomicBool>,
+    visit: impl FnMut(Option<f64>),
+) {
+    visit_stats_values_with_disjoint(sheet, rects, false, cancel, visit);
+}
+
+fn visit_stats_values_with_disjoint(
+    sheet: &sheetcore::model::Sheet,
+    rects: &[(u32, u32, u32, u32)],
+    known_disjoint: bool,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     mut visit: impl FnMut(Option<f64>),
 ) {
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+        return;
+    }
     let compiled_filters: Vec<_> = stats_filters(sheet, rects)
-        .map(|f| filter_choices::CompiledFilter::new(sheet, f)).collect();
+        .map(|f| filter_choices::CompiledFilter::new(sheet, f))
+        .collect();
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+        return;
+    }
     let has_any_hidden = sheet_has_zero_height_rows(sheet)
         || !sheet.hidden_rows.is_empty()
         || !sheet.hidden_rows_user.is_empty()
@@ -312,6 +329,12 @@ fn visit_stats_values(
         compiled_filters.iter().any(|cf| cf.row_hidden(sheet, r))
     };
 
+    let disjoint = known_disjoint
+        || rects.len() <= 1
+        || crate::selection_index::rects_are_pairwise_disjoint(rects);
+    let mut seen_coords: Option<std::collections::HashSet<(u32, u32)>> =
+        (!disjoint && rects.len() > 8).then(std::collections::HashSet::new);
+
     for (i, &rect) in rects.iter().enumerate() {
         let mut previous_row = None;
         let mut hidden = false;
@@ -325,7 +348,13 @@ fn visit_stats_values(
                     return;
                 }
             }
-            if i == 0
+            if disjoint {
+                visit(view.as_f64());
+            } else if let Some(seen) = seen_coords.as_mut() {
+                if seen.insert((r, c)) {
+                    visit(view.as_f64());
+                }
+            } else if i == 0
                 || !rects[..i].iter().any(|&(r1, c1, r2, c2)| {
                     r1 <= r && r <= r2 && c1 <= c && c <= c2
                 })
@@ -337,8 +366,15 @@ fn visit_stats_values(
         let area = (u64::from(r2.saturating_sub(r1)) + 1)
             * (u64::from(c2.saturating_sub(c1)) + 1);
         if area <= 4096 {
+            let mut ticks = 0u32;
             for r in r1..=r2 {
                 for c in c1..=c2 {
+                    ticks = ticks.wrapping_add(1);
+                    if (ticks & 255) == 0
+                        && cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+                    {
+                        return;
+                    }
                     if let Some(view) = sheet.get_view(r, c).filter(|v| !v.is_blank()) {
                         add(r, c, view);
                     }
@@ -361,9 +397,19 @@ fn visit_stats_values(
 }
 
 /// 并行状态栏选区统计累加器：对大单矩形按 `PAGE_ROWS` 页带多核扫描并归约 `StatsAcc`。
+#[cfg(test)]
 fn compute_stats_acc(
     sheet: &sheetcore::model::Sheet,
     rects: &[(u32, u32, u32, u32)],
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> StatsAcc {
+    compute_stats_acc_with_disjoint(sheet, rects, false, cancel)
+}
+
+fn compute_stats_acc_with_disjoint(
+    sheet: &sheetcore::model::Sheet,
+    rects: &[(u32, u32, u32, u32)],
+    known_disjoint: bool,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> StatsAcc {
     if rects.len() == 1 && sheet.len() >= 32_768 {
@@ -418,17 +464,27 @@ fn compute_stats_acc(
         }
     }
     let mut acc = StatsAcc::default();
-    visit_stats_values(sheet, rects, cancel, |v| acc.add(v));
+    visit_stats_values_with_disjoint(sheet, rects, known_disjoint, cancel, |v| acc.add(v));
     acc
 }
 
 /// O(spans_live + spans_old) 检测两份行高 `Axis::spans()` 中「行高 <= 0」区间的对称差是否与选区重叠。
+#[cfg(test)]
 fn zero_size_diff_overlaps(
     live_spans: &[sheetcore::layout::Span],
     old_spans: &[sheetcore::layout::Span],
     rects: &[(u32, u32, u32, u32)],
 ) -> bool {
-    let overlaps = |lo: u32, hi: u32| rects.iter().any(|&(r1, _, r2, _)| lo <= r2 && hi >= r1);
+    zero_size_diff_overlaps_with(live_spans, old_spans, |lo, hi| {
+        rects.iter().any(|&(r1, _, r2, _)| lo <= r2 && hi >= r1)
+    })
+}
+
+fn zero_size_diff_overlaps_with(
+    live_spans: &[sheetcore::layout::Span],
+    old_spans: &[sheetcore::layout::Span],
+    overlaps: impl Fn(u32, u32) -> bool,
+) -> bool {
     let mut a: Vec<(u32, u32)> = live_spans
         .iter()
         .filter(|s| s.size <= 0.0)
@@ -537,33 +593,114 @@ pub(super) fn status_stats_text(
 }
 
 #[derive(Clone)]
+enum StatsRects {
+    Indexed(std::sync::Arc<crate::selection_index::SelectionIndex>),
+    #[cfg(test)]
+    Raw(Vec<(u32, u32, u32, u32)>),
+}
+
+impl StatsRects {
+    #[inline]
+    fn as_slice(&self) -> &[(u32, u32, u32, u32)] {
+        match self {
+            Self::Indexed(idx) => idx.all_sorted_raw(),
+            #[cfg(test)]
+            Self::Raw(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn known_disjoint(&self) -> bool {
+        match self {
+            Self::Indexed(idx) => idx.known_disjoint(),
+            #[cfg(test)]
+            Self::Raw(_) => false,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct StatsKey {
     document: u64,
     sheet: u64,
     cells: sheetcore::store::CellVersion,
     rows: u64,
     visibility: (u64, u64),
-    rects: Vec<(u32, u32, u32, u32)>,
+    rects: StatsRects,
     filters: Vec<sheetcore::sort_filter::Filter>,
 }
 
 fn stats_filters<'a>(
     sheet: &'a sheetcore::Sheet, rects: &'a [(u32, u32, u32, u32)],
 ) -> impl Iterator<Item = &'a sheetcore::sort_filter::Filter> {
-    sheet.filters().filter(move |f| sheet.hidden_rows.is_empty() &&
-        (!f.allows.is_empty() || !f.criteria.is_empty()) &&
-        rects.iter().any(|&(r1,_,r2,_)| r2 > f.range.0 && r1 <= f.range.2))
+    let enabled = sheet.hidden_rows.is_empty();
+    sheet.filters().filter(move |f| {
+        enabled
+            && (!f.allows.is_empty() || !f.criteria.is_empty())
+            && rects.iter().any(|&(r1, _, r2, _)| r2 > f.range.0 && r1 <= f.range.2)
+    })
+}
+
+fn stats_filters_indexed<'a>(
+    sheet: &'a sheetcore::Sheet,
+    sel_idx: &'a crate::selection_index::SelectionIndex,
+) -> impl Iterator<Item = &'a sheetcore::sort_filter::Filter> {
+    let enabled = sheet.hidden_rows.is_empty();
+    sheet.filters().filter(move |f| {
+        enabled
+            && (!f.allows.is_empty() || !f.criteria.is_empty())
+            && f.range.0 < u32::MAX
+            && f.range.0 < f.range.2
+            && sel_idx.overlaps_rect(f.range.0 + 1, 0, f.range.2, u32::MAX)
+    })
 }
 
 impl StatsKey {
-    fn current(&mut self, doc: u64, live: &sheetcore::Sheet, rects: &[(u32,u32,u32,u32)],
-        source: Option<&sheetcore::Sheet>) -> bool {
-        let same_filters = match source {
-            Some(old) => stats_filters(old, rects).eq(stats_filters(live, rects)),
-            None => self.filters.iter().eq(stats_filters(live, rects)),
+    #[cfg(test)]
+    fn matches_selection_raw(&self, rects: &[(u32, u32, u32, u32)]) -> bool {
+        self.rects.as_slice() == rects
+    }
+
+    fn matches_selection_indexed(&self, sel_idx: &crate::selection_index::SelectionIndex) -> bool {
+        match &self.rects {
+            StatsRects::Indexed(prev) => {
+                prev.key() == sel_idx.key()
+                    || (prev.fingerprint() == sel_idx.fingerprint()
+                        && prev.all_sorted_raw() == sel_idx.all_sorted_raw())
+            }
+            #[cfg(test)]
+            StatsRects::Raw(v) => v.as_slice() == sel_idx.all_sorted_raw(),
+        }
+    }
+
+    #[cfg(test)]
+    fn current(
+        &mut self,
+        doc: u64,
+        live: &sheetcore::Sheet,
+        rects: &[(u32, u32, u32, u32)],
+        source: Option<&sheetcore::Sheet>,
+    ) -> bool {
+        if self.document != doc
+            || self.sheet != live.identity
+            || !self.matches_selection_raw(rects)
+        {
+            return false;
+        }
+        let same_filters = if !live.hidden_rows.is_empty()
+            && source.is_none_or(|old| !old.hidden_rows.is_empty())
+            && self.filters.is_empty()
+        {
+            true
+        } else {
+            match source {
+                Some(old) => stats_filters(old, rects).eq(stats_filters(live, rects)),
+                None => self.filters.iter().eq(stats_filters(live, rects)),
+            }
         };
-        if self.document != doc || self.sheet != live.identity || self.rects != rects
-            || !same_filters { return false; }
+        if !same_filters {
+            return false;
+        }
         let rows = live.rows.revision();
         let visibility = (live.hidden_rows.revision(), live.hidden_rows_user.revision());
         if self.rows != rows || self.visibility != visibility {
@@ -573,7 +710,7 @@ impl StatsKey {
                 if (live.rows.default_size() <= 0.0) != (old.rows.default_size() <= 0.0) {
                     return false;
                 }
-                if zero_size_diff_overlaps(live.rows.spans(), old.rows.spans(), rects) {
+                if zero_size_diff_overlaps_with(live.rows.spans(), old.rows.spans(), &overlaps) {
                     return false;
                 }
             }
@@ -590,19 +727,118 @@ impl StatsKey {
         }
         if self.cells != *live.cell_version() {
             let Some(old) = source else { return false; };
-            if !live.same_cells_in(old, rects, false) { return false; }
+            // Avoid synchronous UI-thread multi-thousand rect scan; let StatsWorker recompute.
+            if rects.len() > 64 {
+                return false;
+            }
+            if !live.same_cells_in(old, rects, false) {
+                return false;
+            }
             // A filter column can be outside the selection and still hide one of its rows.
             for f in stats_filters(live, rects) {
                 let mut columns = Vec::new();
-                for &(r1,_,r2,_) in rects {
+                for &(r1, _, r2, _) in rects {
                     let start = r1.max(f.range.0.saturating_add(1));
                     let end = r2.min(f.range.2);
                     if start <= end {
-                        columns.extend(f.allows.keys().chain(f.criteria.keys()).filter(|&&c| f.range.1 <= c && c <= f.range.3)
-                            .map(|&c| (start,c,end,c)));
+                        columns.extend(
+                            f.allows
+                                .keys()
+                                .chain(f.criteria.keys())
+                                .filter(|&&c| f.range.1 <= c && c <= f.range.3)
+                                .map(|&c| (start, c, end, c)),
+                        );
                     }
                 }
-                if !columns.is_empty() && !live.same_cells_in(old, &columns, false) { return false; }
+                if !columns.is_empty() && !live.same_cells_in(old, &columns, false) {
+                    return false;
+                }
+            }
+        }
+        self.cells = live.cell_version().clone();
+        self.rows = rows;
+        self.visibility = visibility;
+        true
+    }
+
+    fn current_indexed(
+        &mut self,
+        doc: u64,
+        live: &sheetcore::Sheet,
+        sel_idx: &crate::selection_index::SelectionIndex,
+        source: Option<&sheetcore::Sheet>,
+    ) -> bool {
+        if self.document != doc
+            || self.sheet != live.identity
+            || !self.matches_selection_indexed(sel_idx)
+        {
+            return false;
+        }
+        let same_filters = if !live.hidden_rows.is_empty()
+            && source.is_none_or(|old| !old.hidden_rows.is_empty())
+            && self.filters.is_empty()
+        {
+            true
+        } else {
+            match source {
+                Some(old) => stats_filters_indexed(old, sel_idx).eq(stats_filters_indexed(live, sel_idx)),
+                None => self.filters.iter().eq(stats_filters_indexed(live, sel_idx)),
+            }
+        };
+        if !same_filters {
+            return false;
+        }
+        let rows = live.rows.revision();
+        let visibility = (live.hidden_rows.revision(), live.hidden_rows_user.revision());
+        if self.rows != rows || self.visibility != visibility {
+            let Some(old) = source else { return false; };
+            let overlaps = |lo: u32, hi: u32| sel_idx.overlaps_rect(lo, 0, hi, u32::MAX);
+            if self.rows != rows && live.rows.zero_size_revision() != old.rows.zero_size_revision() {
+                if (live.rows.default_size() <= 0.0) != (old.rows.default_size() <= 0.0) {
+                    return false;
+                }
+                if zero_size_diff_overlaps_with(live.rows.spans(), old.rows.spans(), &overlaps) {
+                    return false;
+                }
+            }
+            for (before, after) in [(&old.hidden_rows, &live.hidden_rows), (&old.hidden_rows_user, &live.hidden_rows_user)] {
+                if before.revision() != after.revision()
+                    && before
+                        .symmetric_difference_intervals(after)
+                        .into_iter()
+                        .any(|(lo, hi)| overlaps(lo, hi))
+                {
+                    return false;
+                }
+            }
+        }
+        if self.cells != *live.cell_version() {
+            let Some(old) = source else { return false; };
+            let rects = sel_idx.all_sorted_raw();
+            if rects.len() > 64 {
+                return false;
+            }
+            if !live.same_cells_in(old, rects, false) {
+                return false;
+            }
+            for f in stats_filters_indexed(live, sel_idx) {
+                let mut columns = Vec::new();
+                for &(r1, _, r2, _) in rects {
+                    let start = r1.max(f.range.0.saturating_add(1));
+                    let end = r2.min(f.range.2);
+                    if start <= end {
+                        columns.extend(
+                            f.allows
+                                .keys()
+                                .chain(f.criteria.keys())
+                                .filter(|&&c| f.range.1 <= c && c <= f.range.3)
+                                .map(|&c| (start, c, end, c)),
+                        );
+                    }
+                }
+                if !columns.is_empty() && !live.same_cells_in(old, &columns, false) {
+                    return false;
+                }
             }
         }
         self.cells = live.cell_version().clone();
@@ -615,7 +851,7 @@ impl StatsKey {
 struct StatsWorkItem {
     id: u64,
     snapshot: std::sync::Arc<sheetcore::Sheet>,
-    rects: Vec<(u32, u32, u32, u32)>,
+    rects: StatsRects,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     wake: egui::Context,
 }
@@ -659,7 +895,12 @@ impl StatsWorker {
                 if item.cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     continue;
                 }
-                let acc = compute_stats_acc(&item.snapshot, &item.rects, Some(&item.cancel));
+                let acc = compute_stats_acc_with_disjoint(
+                    &item.snapshot,
+                    item.rects.as_slice(),
+                    item.rects.known_disjoint(),
+                    Some(&item.cancel),
+                );
                 if item.cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     continue;
                 }
@@ -679,7 +920,7 @@ impl StatsWorker {
     fn submit(
         &mut self,
         snapshot: std::sync::Arc<sheetcore::Sheet>,
-        rects: Vec<(u32, u32, u32, u32)>,
+        rects: StatsRects,
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
         wake: egui::Context,
     ) -> u64 {
@@ -728,6 +969,142 @@ impl Drop for StatsJob {
 }
 
 impl SheetApp {
+    /// Zero-clone per-frame status-bar selection stats backed by cached `SelectionIndex`.
+    /// Debounces snapshot/worker submissions while actively dragging a large selection.
+    pub(super) fn selection_stats_label_cached_with_area(
+        &mut self,
+        ctx: &egui::Context,
+        mask: u8,
+    ) -> (String, u64) {
+        use std::sync::atomic::Ordering;
+        let sel_idx = self.selection_index();
+        let area = sel_idx.total_area();
+        let rect_count = sel_idx.rect_count();
+        let sheet = self.wb.sheet(self.sheet_idx);
+        let mut completed: Option<(u64, StatsAcc)> = None;
+        if let Some(worker) = self.caches.stats_worker.as_ref() {
+            while let Ok(msg) = worker.rx.try_recv() {
+                completed = Some(msg);
+            }
+        }
+        if let Some(job) = self.caches.stats_job.as_mut() {
+            let current =
+                job.key
+                    .current_indexed(self.doc_uid, sheet, &sel_idx, Some(&job.snapshot));
+            if !current {
+                job.cancel.store(true, Ordering::Relaxed);
+                self.caches.stats_job = None;
+            } else if let Some((done_id, acc)) = completed.filter(|(id, _)| *id == job.id) {
+                let _ = done_id;
+                let finished = self.caches.stats_job.take().unwrap();
+                if !finished.cancel.load(Ordering::Relaxed) {
+                    self.caches.stat_cache =
+                        Some((finished.key.clone(), acc, Some(finished.snapshot.clone())));
+                }
+            }
+        }
+        if mask == 0 || area == 0 {
+            return (String::new(), area);
+        }
+        if let Some((key, acc, snapshot)) = self.caches.stat_cache.as_mut() {
+            if key.current_indexed(self.doc_uid, sheet, &sel_idx, snapshot.as_deref()) {
+                return (acc.text(mask), area);
+            }
+        }
+        let dragging_sel =
+            self.interaction.grid_press.is_some() || self.interaction.header_sel_drag.is_some();
+        let offload = area > 4096 || rect_count > 64 || (dragging_sel && area > 512);
+        if offload && self.caches.stats_job.is_some() {
+            return (crate::i18n::pick("计算中…", "Calculating…").into(), area);
+        }
+        if !dragging_sel {
+            self.caches.cf_inputs.stats_drag_last_submit = None;
+        } else if offload {
+            const DRAG_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(80);
+            if let Some(last) = self.caches.cf_inputs.stats_drag_last_submit {
+                let elapsed = last.elapsed();
+                if elapsed < DRAG_DEBOUNCE {
+                    ctx.request_repaint_after(DRAG_DEBOUNCE - elapsed);
+                    if self
+                        .caches
+                        .stat_cache
+                        .as_ref()
+                        .is_some_and(|(k, _, _)| {
+                            k.document != self.doc_uid || k.sheet != sheet.identity
+                        })
+                    {
+                        self.caches.stat_cache = None;
+                    }
+                    let text = self
+                        .caches
+                        .stat_cache
+                        .as_ref()
+                        .map(|(_, acc, _)| acc.text(mask))
+                        .unwrap_or_default();
+                    return (text, area);
+                }
+            }
+            self.caches.cf_inputs.stats_drag_last_submit = Some(std::time::Instant::now());
+        }
+        let has_active_filter = stats_filters_indexed(sheet, &sel_idx).next().is_some();
+        let key = StatsKey {
+            document: self.doc_uid,
+            sheet: sheet.identity,
+            cells: sheet.cell_version().clone(),
+            rows: sheet.rows.revision(),
+            visibility: (
+                sheet.hidden_rows.revision(),
+                sheet.hidden_rows_user.revision(),
+            ),
+            rects: StatsRects::Indexed(std::sync::Arc::clone(&sel_idx)),
+            filters: if !offload && has_active_filter {
+                stats_filters_indexed(sheet, &sel_idx).cloned().collect()
+            } else {
+                Vec::new()
+            },
+        };
+        if !offload {
+            let acc = compute_stats_acc_with_disjoint(
+                sheet,
+                sel_idx.all_sorted_raw(),
+                sel_idx.known_disjoint(),
+                None,
+            );
+            let result = acc.text(mask);
+            self.caches.stat_cache = Some((key, acc, None));
+            return (result, area);
+        }
+        if self.caches.stats_job.is_none() {
+            let snapshot =
+                std::sync::Arc::new(sheet.selection_stats_snapshot_with_filter(has_active_filter));
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let worker = self.caches.stats_worker.get_or_insert_with(StatsWorker::new);
+            let id = worker.submit(
+                snapshot.clone(),
+                StatsRects::Indexed(std::sync::Arc::clone(&sel_idx)),
+                cancel.clone(),
+                ctx.clone(),
+            );
+            self.caches.stats_job = Some(StatsJob {
+                id,
+                key,
+                snapshot,
+                cancel,
+            });
+        }
+        (crate::i18n::pick("计算中…", "Calculating…").into(), area)
+    }
+
+    #[cfg(test)]
+    pub(super) fn selection_stats_label_cached(
+        &mut self,
+        ctx: &egui::Context,
+        mask: u8,
+    ) -> String {
+        self.selection_stats_label_cached_with_area(ctx, mask).0
+    }
+
+    #[cfg(test)]
     pub(super) fn selection_stats_label(
         &mut self, ctx: &egui::Context, rects: &[(u32, u32, u32, u32)], area: u64, mask: u8,
     ) -> String {
@@ -756,15 +1133,16 @@ impl SheetApp {
         if let Some((key, acc, snapshot)) = self.caches.stat_cache.as_mut() {
             if key.current(self.doc_uid, sheet, rects, snapshot.as_deref()) { return acc.text(mask); }
         }
-        if area > 4096 && self.caches.stats_job.is_some() {
+        let offload = area > 4096 || rects.len() > 64;
+        if offload && self.caches.stats_job.is_some() {
             return crate::i18n::pick("计算中…", "Calculating…").into();
         }
         let key = StatsKey {
             document: self.doc_uid, sheet: sheet.identity, cells: sheet.cell_version().clone(),
             rows: sheet.rows.revision(), visibility: (sheet.hidden_rows.revision(), sheet.hidden_rows_user.revision()),
-            rects: rects.to_vec(), filters: if area <= 4096 { stats_filters(sheet, rects).cloned().collect() } else { Vec::new() },
+            rects: StatsRects::Raw(rects.to_vec()), filters: if !offload { stats_filters(sheet, rects).cloned().collect() } else { Vec::new() },
         };
-        if area <= 4096 {
+        if !offload {
             let acc = compute_stats_acc(sheet, rects, None);
             let result = acc.text(mask);
             self.caches.stat_cache = Some((key, acc, None));
@@ -776,7 +1154,7 @@ impl SheetApp {
             let worker = self.caches.stats_worker.get_or_insert_with(StatsWorker::new);
             let id = worker.submit(
                 snapshot.clone(),
-                rects.to_vec(),
+                StatsRects::Raw(rects.to_vec()),
                 cancel.clone(),
                 ctx.clone(),
             );

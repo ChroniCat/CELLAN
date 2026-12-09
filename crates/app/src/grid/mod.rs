@@ -1877,7 +1877,7 @@ impl SheetApp {
             false
         };
 
-        self.draw_audit_and_selection_overlays(ui, ctx, &surface);
+        self.draw_audit_and_selection_overlays(ui, ctx, &surface, visible);
 
         // 复制/剪切选区蚂蚁线（按冻结象限拆分裁剪，避免跨冻结线滚动错位或压盖冻结带；聚焦且 20s 内 6Hz 步进，失焦或超时后静止 0Hz 保空闲休眠）
         if !readonly {
@@ -2866,9 +2866,11 @@ impl SheetApp {
                 let in_row_head = view.in_row_header(p);
                 if in_col_head {
                     let c = view.x.index_at(p.x);
-                    let in_whole_col_sel = self.sel_rects().into_iter().any(|(r1, c1, r2, c2)| {
-                        r1 == 0 && r2 == sheetcore::sync::MAX_ROWS - 1 && c >= c1 && c <= c2
-                    });
+                    let in_whole_col_sel = std::iter::once(self.sel_rect())
+                        .chain(self.doc.view.extra_sel.iter().copied())
+                        .any(|(r1, c1, r2, c2)| {
+                            r1 == 0 && r2 == sheetcore::sync::MAX_ROWS - 1 && c >= c1 && c <= c2
+                        });
                     if !in_whole_col_sel {
                         self.select_axis_header(c, true, false, false);
                     }
@@ -2884,9 +2886,11 @@ impl SheetApp {
                     ui.ctx().request_repaint();
                 } else if in_row_head {
                     let r = view.y.index_at(p.y);
-                    let in_whole_row_sel = self.sel_rects().into_iter().any(|(r1, c1, r2, c2)| {
-                        c1 == 0 && c2 == sheetcore::sync::MAX_COLS - 1 && r >= r1 && r <= r2
-                    });
+                    let in_whole_row_sel = std::iter::once(self.sel_rect())
+                        .chain(self.doc.view.extra_sel.iter().copied())
+                        .any(|(r1, c1, r2, c2)| {
+                            c1 == 0 && c2 == sheetcore::sync::MAX_COLS - 1 && r >= r1 && r <= r2
+                        });
                     if !in_whole_row_sel {
                         self.select_axis_header(r, false, false, false);
                     }
@@ -2945,7 +2949,7 @@ impl SheetApp {
         if !readonly && self.editing.is_none() && self.interaction.dv_open != Some(self.sel) {
             let tip = {
                 let sh = self.wb.sheet(self.sheet_idx);
-                sheetcore::dv::find(&sh.dv, self.sel.0, self.sel.1)
+                self.dv_find_cached(sh, self.sel.0, self.sel.1)
                     .and_then(|d| d.prompt_text())
             };
             if let Some(tip) = tip {

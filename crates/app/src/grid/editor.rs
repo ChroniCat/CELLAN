@@ -919,10 +919,22 @@ impl SheetApp {
             resp.rect.max,
         )
         .intersect(painter.clip_rect());
-        // 序列下拉：选中格有 list 验证时在单元格右侧外缘绘制 Fluent 下拉触发按钮
-        let sel_dv = {
+        // 序列下拉：选中格有 list 验证时在单元格右侧外缘绘制 Fluent 下拉触发按钮（走缓存 DvIndex 零克隆）
+        let (has_list_dropdown, dump_list_count) = {
             let sheet = self.wb.sheet(self.sheet_idx);
-            sheetcore::dv::find(&sheet.dv, self.sel.0, self.sel.1).cloned()
+            match self.dv_find_cached(sheet, self.sel.0, self.sel.1) {
+                Some(dv) if dv.kind == sheetcore::dv::DvKind::List && dv.show_dropdown => {
+                    let cnt = if dumping {
+                        sheetcore::dv::list_items_wb(&self.wb, self.sheet_idx, dv, self.sel.0, self.sel.1)
+                            .map(|v| v.len())
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    (true, cnt)
+                }
+                _ => (false, 0),
+            }
         };
         let mut toggle_list = false;
         let arrow_allowed = !readonly
@@ -931,25 +943,23 @@ impl SheetApp {
             && !self.chrome.file_menu_open
             && !painter_was_active
             && self.clipboard.format_painter.is_none();
-        if let Some(dv) = &sel_dv {
-            if dv.kind == sheetcore::dv::DvKind::List && dv.show_dropdown
-                && let Some(btn) = outside_dropdown_button_rect(sel_box, grid_clip)
-            {
-                let hovered = arrow_allowed && resp.hover_pos().is_some_and(|p| btn.contains(p));
-                let open = self.interaction.dv_open == Some(self.sel);
-                let btn_painter = painter.with_clip_rect(grid_clip);
-                paint_outside_dropdown_button(&btn_painter, btn, hovered, open);
-                if dumping {
-                    dump.push(format!("dv-arrow ({},{}) at=({:.0},{:.0}) 选项数={}", self.sel.0, self.sel.1, btn.center().x, btn.center().y, sheetcore::dv::list_items_wb(&self.wb, self.sheet_idx, dv, self.sel.0, self.sel.1).map(|v| v.len()).unwrap_or(0)));
-                }
-                if hovered {
-                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                if arrow_allowed && (resp.clicked() || resp.double_clicked()) {
-                    if let Some(pos) = resp.interact_pointer_pos() {
-                        if btn.contains(pos) {
-                            toggle_list = true;
-                        }
+        if has_list_dropdown
+            && let Some(btn) = outside_dropdown_button_rect(sel_box, grid_clip)
+        {
+            let hovered = arrow_allowed && resp.hover_pos().is_some_and(|p| btn.contains(p));
+            let open = self.interaction.dv_open == Some(self.sel);
+            let btn_painter = painter.with_clip_rect(grid_clip);
+            paint_outside_dropdown_button(&btn_painter, btn, hovered, open);
+            if dumping {
+                dump.push(format!("dv-arrow ({},{}) at=({:.0},{:.0}) 选项数={}", self.sel.0, self.sel.1, btn.center().x, btn.center().y, dump_list_count));
+            }
+            if hovered {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if arrow_allowed && (resp.clicked() || resp.double_clicked()) {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    if btn.contains(pos) {
+                        toggle_list = true;
                     }
                 }
             }

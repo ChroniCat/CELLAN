@@ -2153,3 +2153,314 @@ fn phase2_filter_popup_background_meta_and_lightweight_snapshot_matches_sync() {
     assert_eq!(bg_meta.font_colors, sync_meta.font_colors);
     assert_eq!(popup.list.items.len(), 15);
 }
+
+#[test]
+fn goto_blanks_drag_selection_11738_rows_debounces_stats_and_settles_exact() {
+    use crate::test_env::TestEnv;
+    let _env = TestEnv::new("goto-blanks-drag-stats");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let total_rows = 11_738u32;
+    let mut expected_sum = 0.0f64;
+    let mut expected_count = 0u64;
+    {
+        let sh = app.wb.sheet_mut(0);
+        for r in 0..total_rows {
+            if r % 2 == 0 {
+                let v = (r / 2 + 1) as f64;
+                sh.set(r, 0, sheetcore::Cell { value: sheetcore::Value::Number(v), formula: None });
+                expected_sum += v;
+                expected_count += 1;
+            }
+        }
+    }
+    app.doc_gen += 1;
+
+    // Simulate active mouse drag extending from row 0 down to row 11,737 across 40 frames.
+    app.sel = (0, 0);
+    app.interaction.grid_press = Some((0, 0));
+    let t_drag = Instant::now();
+    for step in 1..=40u32 {
+        let end_r = ((total_rows - 1) * step / 40).min(total_rows - 1);
+        app.sel_end = (end_r, 0);
+        let _ = app.selection_stats_label_cached(&ctx, 0b111111);
+    }
+    assert!(
+        t_drag.elapsed() < Duration::from_secs(2),
+        "40 drag-selection frames on 11,738 rows must stay non-blocking, took {:?}",
+        t_drag.elapsed()
+    );
+    assert!(
+        app.caches.cf_inputs.stats_drag_last_submit.is_some(),
+        "active drag should arm stats debounce timestamp"
+    );
+
+    // Release drag and verify stats immediately submits and settles to exact values.
+    app.interaction.grid_press = None;
+    app.sel_end = (total_rows - 1, 0);
+    let mut expected_acc = selection_stats::StatsAcc::default();
+    for k in 1..=expected_count {
+        expected_acc.add(Some(k as f64));
+    }
+    let expected_text = expected_acc.text(0b111111);
+    assert_eq!(expected_acc.sum, expected_sum);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut got = String::new();
+    while Instant::now() < deadline {
+        got = app.selection_stats_label_cached(&ctx, 0b111111);
+        if got == expected_text {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(got, expected_text, "settled drag stats must match exact Sum/Count/Avg/Min/Max");
+    assert!(
+        app.caches.cf_inputs.stats_drag_last_submit.is_none(),
+        "releasing drag must clear debounce timestamp"
+    );
+}
+
+#[test]
+fn goto_blanks_5869_disjoint_extra_sel_steady_state_render_and_index_cache() {
+    use crate::test_env::TestEnv;
+    let _env = TestEnv::new("goto-blanks-5869-render");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let total_rows = 11_738u32;
+    {
+        let sh = app.wb.sheet_mut(0);
+        for r in 0..total_rows {
+            if r % 2 == 0 {
+                sh.set(r, 0, sheetcore::Cell { value: sheetcore::Value::Number(r as f64), formula: None });
+            }
+        }
+    }
+    app.doc_gen += 1;
+
+    // 5,869 disjoint odd-row blank selections (row 1 primary + 5,868 extra_sel).
+    app.sel = (1, 0);
+    app.sel_end = (1, 0);
+    app.doc.view.extra_sel = (1..5_869u32)
+        .map(|k| {
+            let r = k * 2 + 1;
+            (r, 0, r, 0)
+        })
+        .collect();
+    app.doc.view.bump_extra_sel_rev();
+
+    let idx1 = app.selection_index();
+    let idx2 = app.selection_index();
+    assert!(std::sync::Arc::ptr_eq(&idx1, &idx2), "SelectionIndex must cache-hit by Arc pointer");
+    assert_eq!(idx1.rect_count(), 5_869);
+    assert!(idx1.known_disjoint());
+    assert!(idx1.contains_cell(11_737, 0));
+    assert!(!idx1.contains_cell(11_736, 0));
+    assert!(idx1.expanded_contains_cell(5_001, 0));
+    assert!(!idx1.expanded_contains_cell(5_000, 0));
+
+    let mut visited_in_viewport = 0usize;
+    idx1.visit_extra_in_row_bands(Some((0, 40)), None, |_| {
+        visited_in_viewport += 1;
+    });
+    assert_eq!(
+        visited_in_viewport, 19,
+        "viewport row band 0..=40 should visit only visible odd extra rows (3..=39), not all 5,868"
+    );
+
+    assert!(find_replace::has_multi_cell_selection(
+        &app.wb,
+        app.sheet_idx,
+        app.sel_rect(),
+        &app.doc.view.extra_sel
+    ));
+
+    // Warmup + steady-state grid-only and full frames.
+    let _ = run_grid_only_frame(&mut app, &ctx);
+    let mut max_grid_shapes = 0usize;
+    let t_grid = Instant::now();
+    for _ in 0..15 {
+        let (_, _, shapes_len) = run_grid_only_frame(&mut app, &ctx);
+        max_grid_shapes = max_grid_shapes.max(shapes_len);
+    }
+    assert!(
+        max_grid_shapes < 1_500,
+        "viewport culling + Mesh batching must bound shapes (got {max_grid_shapes}, unfixed would emit >11,700)"
+    );
+    assert!(
+        t_grid.elapsed() < Duration::from_secs(10),
+        "15 grid frames with 5,869 disjoint selections took too long: {:?}",
+        t_grid.elapsed()
+    );
+
+    let mut max_full_shapes = 0usize;
+    for _ in 0..5 {
+        let (_, _, shapes_len, _, _) = run_full_frame(&mut app, &ctx);
+        max_full_shapes = max_full_shapes.max(shapes_len);
+    }
+    assert!(
+        max_full_shapes < 2_500,
+        "full frame shapes must stay bounded with 5,869 disjoint selections (got {max_full_shapes})"
+    );
+    assert!(
+        std::sync::Arc::ptr_eq(&idx1, &app.selection_index()),
+        "steady-state frames must reuse the exact same SelectionIndex without rebuilding"
+    );
+}
+
+#[test]
+fn goto_blanks_post_fill_5869_disjoint_rects_stats_and_overlap_dedup() {
+    use crate::test_env::TestEnv;
+    let _env = TestEnv::new("goto-blanks-5869-stats");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let total_rects = 5_869u32;
+
+    // Fill all 5,869 odd rows with 10.0 while keeping all 5,869 disjoint rects selected (post Ctrl+Enter).
+    {
+        let sh = app.wb.sheet_mut(0);
+        for k in 0..total_rects {
+            let r = k * 2 + 1;
+            sh.set(r, 0, sheetcore::Cell { value: sheetcore::Value::Number(10.0), formula: None });
+        }
+    }
+    app.doc_gen += 1;
+    app.sel = (1, 0);
+    app.sel_end = (1, 0);
+    app.doc.view.extra_sel = (1..total_rects)
+        .map(|k| {
+            let r = k * 2 + 1;
+            (r, 0, r, 0)
+        })
+        .collect();
+    app.doc.view.bump_extra_sel_rev();
+
+    let mut expected_acc = selection_stats::StatsAcc::default();
+    for _ in 0..total_rects {
+        expected_acc.add(Some(10.0));
+    }
+    let expected_text = expected_acc.text(0b111111);
+
+    let t0 = Instant::now();
+    let deadline = t0 + Duration::from_secs(10);
+    let mut got = String::new();
+    while Instant::now() < deadline {
+        got = app.selection_stats_label_cached(&ctx, 0b111111);
+        if got == expected_text {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        got, expected_text,
+        "post-fill stats for 5,869 disjoint rects must settle to exact Count=5869 and Sum=58690"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "disjoint O(K) stats calculation took too long: {:?}",
+        t0.elapsed()
+    );
+
+    // Also verify HashSet dedup path when > 8 overlapping rects are selected.
+    {
+        let sh = app.wb.sheet_mut(0);
+        for r in 0..30u32 {
+            sh.set(r, 1, sheetcore::Cell { value: sheetcore::Value::Number(1.0), formula: None });
+        }
+    }
+    app.doc_gen += 1;
+    app.sel = (0, 1);
+    app.sel_end = (9, 1);
+    app.doc.view.extra_sel = (1..20u32).map(|start| (start, 1, start + 10, 1)).collect();
+    app.doc.view.bump_extra_sel_rev();
+    assert!(!app.selection_index().known_disjoint());
+
+    let mut overlap_acc = selection_stats::StatsAcc::default();
+    for _ in 0..30 {
+        overlap_acc.add(Some(1.0));
+    }
+    let overlap_expected = overlap_acc.text(0b111111);
+    let deadline2 = Instant::now() + Duration::from_secs(10);
+    let mut got_overlap = String::new();
+    while Instant::now() < deadline2 {
+        got_overlap = app.selection_stats_label_cached(&ctx, 0b111111);
+        if got_overlap == overlap_expected {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        got_overlap, overlap_expected,
+        "overlapping >8 rects must deduplicate cells via HashSet without double counting"
+    );
+}
+
+#[test]
+fn goto_blanks_protected_sheet_edit_blocked_cache_dv_index_and_outline_covers() {
+    use crate::test_env::TestEnv;
+    let _env = TestEnv::new("goto-blanks-prot-dv");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    let unlocked_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+        locked: false,
+        ..Default::default()
+    });
+    let locked_sid = app.wb.styles.intern(sheetcore::style::CellStyle {
+        locked: true,
+        ..Default::default()
+    });
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.protection = Some(sheetcore::protection::SheetProtection::default());
+        sh.col_styles.insert(0, unlocked_sid);
+        sh.dv.push(sheetcore::dv::DataValidation {
+            ranges: vec![(0, 0, 11_737, 0)],
+            kind: sheetcore::dv::DvKind::List,
+            f1: "\"Yes,No\"".into(),
+            ..Default::default()
+        });
+        for r in 0..=10_000u32 {
+            sh.row_levels.insert(r, 1);
+        }
+        sh.hidden_rows_user.insert_range(0, 10_000);
+    }
+    app.doc_gen += 1;
+
+    app.sel = (1, 0);
+    app.sel_end = (1, 0);
+    app.doc.view.extra_sel = (1..5_869u32)
+        .map(|k| {
+            let r = k * 2 + 1;
+            (r, 0, r, 0)
+        })
+        .collect();
+    app.doc.view.bump_extra_sel_rev();
+
+    // Protected sheet with unlocked col 0 -> not blocked; repeated calls hit predicate cache.
+    assert!(!app.is_edit_blocked());
+    let t_repeat = Instant::now();
+    for _ in 0..200 {
+        assert!(!app.is_edit_blocked());
+    }
+    assert!(
+        t_repeat.elapsed() < Duration::from_millis(500),
+        "cached is_edit_blocked repeated 200 times should be near-instant, took {:?}",
+        t_repeat.elapsed()
+    );
+
+    // Lock one cell inside selection -> cache invalidates via doc_gen and reports blocked = true.
+    app.wb.sheet_mut(0).set_style(7_777, 0, locked_sid);
+    app.doc_gen += 1;
+    assert!(app.is_edit_blocked());
+
+    // DataValidation cached spatial index lookup.
+    assert!(app.dv_find_cached(app.wb.sheet(0), 7_777, 0).is_some());
+    assert!(app.dv_find_cached(app.wb.sheet(0), 7_777, 1).is_none());
+    assert!(app.dv_find_cached(app.wb.sheet(0), 11_737, 0).is_some());
+    assert!(app.dv_find_cached(app.wb.sheet(0), 11_738, 0).is_none());
+
+    // Outline group HiddenIndices::covers_range O(log K) verification + grid paint sanity.
+    assert!(app.wb.sheet(0).hidden_rows_user.covers_range(0, 10_000));
+    assert!(!app.wb.sheet(0).hidden_rows_user.covers_range(0, 10_001));
+    let _ = run_grid_only_frame(&mut app, &ctx);
+}
