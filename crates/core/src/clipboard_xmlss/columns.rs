@@ -216,7 +216,8 @@ fn write_cell(xml: &mut String, cell: Option<&Cell>, r: u32, c: u32, quote: bool
 }
 
 /// Encode the entire logical selection with ss:Index on occupied rows/cells.
-/// No matrix is allocated. A merge straddling the selection is not representable.
+/// No matrix is allocated. Merges straddling the column boundary are omitted as merge tags
+/// while their cells inside `c1..=c2` remain encoded (matching WPS/Excel).
 pub fn sparse_column_xmlss(wb: &Workbook, si: usize, rect: (u32, u32, u32, u32)) -> Option<String> {
     let (r1, c1, r2, c2) = rect;
     if (r1, r2) != (0, LAST_ROW) || c1 > c2 || c2 >= 16_384 {
@@ -232,10 +233,10 @@ pub fn sparse_column_xmlss(wb: &Workbook, si: usize, rect: (u32, u32, u32, u32))
     }
     let mut merges = Vec::new();
     for &(a, b, z, d) in &sh.merges {
-        if d < c1 || b > c2 {
+        if d < c1 || b > c2 || b < c1 || d > c2 {
             continue;
         }
-        if b < c1 || d > c2 || a > z || z > LAST_ROW {
+        if a > z || z > LAST_ROW {
             return None;
         }
         rows.entry(a).or_default().push(b);
@@ -511,10 +512,17 @@ mod tests {
     }
 
     #[test]
-    fn refuses_partial_merges_and_retains_the_full_extent_of_empty_columns() {
+    fn skips_straddling_merges_and_retains_the_full_extent_of_empty_columns() {
         let mut wb = Workbook::new_blank();
-        wb.sheets[0].merge_range(0, 2, 0, 4);
-        assert!(sparse_column_xmlss(&wb, 0, (0, 1, LAST_ROW, 3)).is_none());
+        wb.sheets[0].set(0, 2, Cell { value: Value::Text("Title".into()), formula: None });
+        wb.sheets[0].merge_range(0, 2, 0, 4); // C1:E1 straddles B:D
+        wb.sheets[0].set(1, 2, Cell { value: Value::Text("Group".into()), formula: None });
+        wb.sheets[0].merge_range(1, 2, 3, 2); // C2:C4 wholly contained in B:D
+        let partial = sparse_column_xmlss(&wb, 0, (0, 1, LAST_ROW, 3)).unwrap();
+        assert!(partial.contains(r#"ss:ExpandedColumnCount="3" ss:ExpandedRowCount="1048576""#));
+        assert!(partial.contains("Title"));
+        assert!(!partial.contains(r#"ss:MergeAcross="2""#));
+        assert!(partial.contains(r#"ss:MergeDown="2""#));
         let xml = sparse_column_xmlss(&wb, 0, (0, 5, LAST_ROW, 5)).unwrap();
         assert!(xml.contains(r#"ss:ExpandedColumnCount="1" ss:ExpandedRowCount="1048576""#));
         assert!(!xml.contains("<Row "));

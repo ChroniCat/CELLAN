@@ -401,7 +401,7 @@ impl SheetApp {
             self.status = format!("已合并复制 {} 个区域（{h} 行 × {w} 列）", rects.len());
             return;
         }
-        let (r1, c1, r2, c2) = self.sel_rect();
+        let (r1, c1, r2, c2) = self.expand_single_merge_rect(self.sel_rect());
         let rect = (r1, c1, r2, c2);
         let full_columns = !cut && office_clipboard::delayed::is_full_columns(rect);
         let area = u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1);
@@ -427,9 +427,9 @@ impl SheetApp {
             return;
         }
         if full_columns && self.wb.sheet(si).merges.iter().any(|&(top, left, bottom, right)| {
-            left <= c2 && right >= c1 && (left < c1 || right > c2 || top > bottom || bottom >= sheetcore::sync::MAX_ROWS)
+            left <= c2 && right >= c1 && (top > bottom || bottom >= sheetcore::sync::MAX_ROWS)
         }) {
-            self.status = "整列选区不能完整表示合并单元格，请确认合并范围并选中涉及的全部列".into();
+            self.status = "整列选区包含无效合并单元格范围".into();
             return;
         }
         if full_columns && filtered {
