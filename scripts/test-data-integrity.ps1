@@ -316,7 +316,8 @@ try {
         "wb_insert_images_parallel_batch_order_fits_limits_xlsx_roundtrip_and_undo",
         "wps_grid_filter_value_topn_date_period_invert_only_and_roundtrip",
         "wps_more_sort_dialog_manual_reorder_value_calc_sort_custom_list_and_roundtrip",
-        "pivot_collab_enhanced_filter_and_more_sort_sync_to_peer_and_undo")
+        "pivot_collab_enhanced_filter_and_more_sort_sync_to_peer_and_undo",
+        "pivot_sidebar_reliably_reopens_on_click_after_dismiss_slot_displacement_chart_edit_and_external")
     # Preserve individual assertions, even if an unrelated test was added in
     # the same commit. Check the tests actually executed, not the filter count.
     if ($env:CELLAN_ARCH_DIFF_BASE) {

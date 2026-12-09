@@ -1217,8 +1217,22 @@ impl SheetApp {
                             self.editor.pick_drag = FormulaPickDrag::Cells;
                         }
                     }
-                    // 正在编辑时不在按下这一拍改选区：草稿被数据验证拒绝时要留在原格；
-                    // 仅函数向导区域拾取（wiz_pick）允许在表格上框选区域。
+                    // 非公式编辑时点按其他单元格先尝试提交草稿：
+                    // 若数据验证拒绝则 `finish_pending_edit()` 返回 false，仍停留在原格；
+                    // 若提交成功则立刻在按下拍完成选区切换，避免轻微手抖导致点击落空（例如点进透视表不弹侧边栏）。
+                    if inside
+                        && !on_dropdown_btn
+                        && !on_border
+                        && !on_handle
+                        && !on_canvas_object
+                        && !on_editor
+                        && self.editing.is_some()
+                        && self.editor.wiz_pick.is_none()
+                        && !editing_formula
+                    {
+                        let _ = self.finish_pending_edit();
+                    }
+                    // 仅函数向导区域拾取（wiz_pick）允许在保留编辑态的前提下框选区域。
                     if inside
                         && !on_dropdown_btn
                         && !on_border
@@ -1227,6 +1241,13 @@ impl SheetApp {
                         && !on_editor
                         && (self.editing.is_none() || self.editor.wiz_pick.is_some())
                     {
+                        // 按下在网格正文（非画布对象）上时立即取消图表/图片选中并收起 Chart Studio，
+                        // 避免轻微手抖未触发 `clicked()` 或同帧侧栏槽位竞争导致透视表侧边栏不弹出。
+                        if self.editor.wiz_pick.is_none() {
+                            self.interaction.chart_sel = None;
+                            self.chart_studio.sidebar_open = false;
+                            self.interaction.pic_sel = None;
+                        }
                         let c = view.x.index_at(p.x);
                         let r = view.y.index_at(p.y);
                         let hit = match self.caches.cf_inputs.merges.at(r, c) {
@@ -1243,6 +1264,8 @@ impl SheetApp {
                                 self.interaction.grid_press_mode = mode;
                                 if self.editor.wiz_pick.is_some() {
                                     self.editor.wiz_pick_armed = true;
+                                } else {
+                                    self.on_pivot_cell_clicked();
                                 }
                                 ctx.request_repaint();
                             }
@@ -1382,9 +1405,15 @@ impl SheetApp {
                             } else if let Some(link) = self.hyperlink_at_cell(hit) {
                                 self.open_hyperlink(&link);
                             } else if self.apply_cell_selection_press(hit, true, false).is_some() {
+                                if self.editor.wiz_pick.is_none() {
+                                    self.on_pivot_cell_clicked();
+                                }
                                 ctx.request_repaint();
                             }
                         } else if self.apply_cell_selection_press(hit, ctrl_click, shift).is_some() {
+                            if self.editor.wiz_pick.is_none() {
+                                self.on_pivot_cell_clicked();
+                            }
                             ctx.request_repaint();
                         }
                     }

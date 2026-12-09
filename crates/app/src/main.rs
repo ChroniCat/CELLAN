@@ -12016,9 +12016,10 @@ fn elide(s: &str, max_chars: usize) -> String {
                 }
                 if chosen != NonAiSidebar::PivotFields {
                     if self.pivot_ui.sidebar_open {
+                        // 被其它非 AI 侧边栏互斥收起并非用户手动点击 ×，不写入 sidebar_dismissed_id，
+                        // 以便再次点击透视表单元格或离开再进入时侧边栏能够稳定重新展开。
                         self.pivot_ui.sidebar_open = false;
                         self.pivot_ui.sidebar_pinned = false;
-                        self.pivot_ui.sidebar_dismissed_id = self.pivot_ui.active_pivot_id;
                     }
                     if has_ext_pivot {
                         self.pivot_ui.close_desktop_sidebar();
@@ -13245,8 +13246,12 @@ impl SheetApp {
             | ((self.dialogs.collab_chart_app.delete_sheet_confirm.is_some() as u64) << 54)
             | ((self.dialogs.collab_chart_app.name_onboarding.is_some() as u64) << 55)
             | ((self.app.status_history_open as u64) << 56)
-            | ((self.dialogs.collab_chart_app.macro_result_dlg.is_some() as u64) << 57);
+            | ((self.dialogs.collab_chart_app.macro_result_dlg.is_some() as u64) << 57)
+            | (((self.pivot_ui.desktop_sidebar_open() && self.external_pivot_at(self.sel).is_some())
+                as u64)
+                << 58);
         mix(bits2);
+        mix(self.pivot_ui.active_pivot_id.unwrap_or(0));
         mix(self.find.tab as u64);
         mix(self.app.backstage_page as u64);
         mix(self.chrome.keytip_tab.map_or(u64::MAX, |t| t as u64));
@@ -13629,6 +13634,7 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
     fn home_page(&mut self, ui: &mut egui::Ui) { SheetApp::home_page(self, ui); }
     fn handle_keys(&mut self, ctx: &egui::Context) { SheetApp::handle_keys(self, ctx); }
     fn draw_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) { SheetApp::draw_grid(self, ui, ctx); }
+    fn sync_pivot_sidebar_selection(&mut self) { SheetApp::sync_pivot_sidebar_selection(self); }
     fn backstage_ui(&mut self, ctx: &egui::Context) { SheetApp::backstage_ui(self, ctx); }
 
     fn commit_edit_before_close(&mut self, ctx: &egui::Context) { SheetApp::commit_edit_before_close(self, ctx); }

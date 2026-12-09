@@ -41,6 +41,7 @@ pub(super) struct DesktopState {
     field: String,
     orientation: i32,
     table: Option<(u64, String)>,
+    pub(super) dismissed_table: Option<(u64, String)>,
     pending: Option<Receiver<Result<DesktopResult, String>>>,
     preview: Option<(u64, u64)>,
     control: String,
@@ -57,6 +58,7 @@ impl Default for DesktopState {
             field: String::new(),
             orientation: 0,
             table: None,
+            dismissed_table: None,
             pending: None,
             preview: None,
             control: String::new(),
@@ -64,6 +66,14 @@ impl Default for DesktopState {
             start: String::new(),
             end: String::new(),
         }
+    }
+}
+
+impl DesktopState {
+    pub(super) fn reset_on_doc_switch(&mut self) {
+        self.open = true;
+        self.table = None;
+        self.dismissed_table = None;
     }
 }
 
@@ -90,6 +100,11 @@ impl SheetApp {
         if action == "PivotFieldList" {
             self.select_external_pivot();
             self.pivot_ui.desktop.open = !self.pivot_ui.desktop.open;
+            self.pivot_ui.desktop.dismissed_table = if self.pivot_ui.desktop.open {
+                None
+            } else {
+                self.pivot_ui.desktop.table.clone()
+            };
             if self.pivot_ui.desktop.open {
                 self.pivot_ui.desktop.op = Operation::Layout;
             }
@@ -139,6 +154,7 @@ impl SheetApp {
                 self.wb.pivots_removed_parts.push(ext.part.clone());
             }
             self.pivot_ui.desktop.table = None;
+            self.pivot_ui.desktop.dismissed_table = None;
             self.wb.dirty = true;
             self.doc_gen = self.doc_gen.wrapping_add(1);
             self.recalc_all_and_deps_adaptive();
@@ -192,12 +208,16 @@ impl SheetApp {
         };
         self.select_external_pivot();
         self.pivot_ui.desktop.open = true;
+        self.pivot_ui.desktop.dismissed_table = None;
         self.pivot_ui.desktop.op = op;
         true
     }
 
-    fn select_external_pivot(&mut self) {
+    pub(super) fn select_external_pivot(&mut self) {
         let Some(p) = self.external_pivot_at(self.sel) else {
+            // 离开外部透视表区域时清空当前表键与关闭抑制，确保再次点入时侧边栏可靠恢复展开
+            self.pivot_ui.desktop.table = None;
+            self.pivot_ui.desktop.dismissed_table = None;
             return;
         };
         let key = (self.doc_uid, p.part.clone());
@@ -209,7 +229,10 @@ impl SheetApp {
                 .map(|f| f.name.clone())
                 .unwrap_or_default();
             let state = &mut self.pivot_ui.desktop;
-            state.open = true;
+            if state.dismissed_table.as_ref() != Some(&key) {
+                state.dismissed_table = None;
+                state.open = true;
+            }
             state.table = Some(key);
             state.op = Operation::Refresh;
             state.orientation = 1;
@@ -679,6 +702,7 @@ impl DesktopState {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if crate::ui_kit::close_icon_button(ui, "关闭字段列表").clicked() {
                     self.open = false;
+                    self.dismissed_table = self.table.clone();
                 }
             });
         });
