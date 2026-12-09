@@ -52,7 +52,8 @@ try {
         "transform_text_in_rect_uses_authored_input_and_skips_spills_and_non_text",
         "tx_commit_contract_is_exact_across_noop_style_value_mixed_rich_and_remote",
         "biff8_saved_receipt_and_row_op_rebase_roundtrip_and_compat",
-        "overlay_propagates_biff8_source_and_row_ops_to_shared_peer_but_not_blank_guest")
+        "overlay_propagates_biff8_source_and_row_ops_to_shared_peer_but_not_blank_guest",
+        "wps_all_52_shapes_and_rich_properties_roundtrip_ooxml")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "audit_extra_dist") @(
         "dated_cash_flows_keep_amounts_and_dates_on_the_same_row",
         "ols_limits_scratch_and_work_before_solving",
@@ -311,7 +312,12 @@ try {
         "biff8_bottom_pinned_cf_formula_multisave_and_rich_structural_host_receipt_coverage",
         "security_zero_fs_worker_parent_os_calls_heartbeats_junctions_and_unmounted_probes",
         "warm_sandbox_session_persistence_error_recovery_timeouts_cancel_and_zero_orphans",
-        "wb_insert_images_parallel_batch_order_fits_limits_xlsx_roundtrip_and_undo")
+        "wb_insert_images_parallel_batch_order_fits_limits_xlsx_roundtrip_and_undo",
+        "wps_shapes_all_52_insert_change_style_undo_redo_and_xlsx_roundtrip",
+        "wps_shapes_zoom_frozen_coords_draw_mode_and_esc_cancel",
+        "wps_shapes_multiselect_align_zorder_clipboard_nudge_inline_edit_and_studio",
+        "wps_shapes_protection_denial_and_allow_objects_leave_zero_residue",
+        "textbox_screen_rect_roundtrips_at_zoom_and_frozen_panes")
     # Preserve individual assertions, even if an unrelated test was added in
     # the same commit. Check the tests actually executed, not the filter count.
     if ($env:CELLAN_ARCH_DIFF_BASE) {

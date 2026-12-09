@@ -1035,8 +1035,8 @@ impl SheetApp {
             }
         }
 
-        // 单元格右键菜单：Excel 365 的条目与几何（自绘，见 ctx_menu_window）
-        if !secondary_in_head && resp.secondary_clicked() {
+        // 单元格右键菜单：Excel 365 的条目与几何（自绘，见 ctx_menu_window）；命中形状右键菜单时让路
+        if !secondary_in_head && self.interaction.tb_ctx_menu.is_none() && resp.secondary_clicked() {
             if self.editing.is_some() && !self.finish_pending_edit() {
                 return true;
             }
@@ -1262,9 +1262,10 @@ impl SheetApp {
             self.editor.pick_drag = FormulaPickDrag::None;
         }
 
-        // 图表浮在单元格之上：先判断点是否落在图表里（直接借用只读切片，消除 `charts.clone()` 深拷贝）
+        // 图表、图片、矢量形状浮在单元格之上：先判断点是否落在对象里
         let mut chart_hit = chart_ui_consumed;
         let mut pic_hit = false;
+        let mut tb_hit = false;
         if grid_input_enabled && resp.clicked() && !chart_ui_consumed {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let sh = self.wb.sheet(self.sheet_idx);
@@ -1273,6 +1274,7 @@ impl SheetApp {
                 if let Some((i, title)) = found_chart {
                     chart_hit = true;
                     self.interaction.chart_sel = Some(i);
+                    self.tb_select_single(None);
                     self.status = format!(
                         "已选中图表：{}（点击右上角「设计」可打开 Chart Studio，Delete 可删除）",
                         if title.is_empty() { "未命名图表" } else { title.as_str() }
@@ -1301,10 +1303,57 @@ impl SheetApp {
                         });
                     if let Some((i, name)) = found_pic {
                         pic_hit = true;
+                        self.tb_select_single(None);
                         self.interaction.pic_sel = Some(i);
                         self.status = format!("已选中{name}（Delete 删除，拖动移动，右下角缩放）");
                     } else {
                         self.interaction.pic_sel = None;
+                        // 命中可编辑矢量形状/文本框：支持单选与 Shift/Ctrl 多选
+                        let found_tb = {
+                            let tbs = &self.wb.sheet(self.sheet_idx).textboxes;
+                            let handle_hit = self.interaction.tb_sel.and_then(|si| {
+                                tb_rects.iter().find(|(k, _)| *k == si).and_then(|&(_, r)| {
+                                    tbs.get(si)
+                                        .filter(|tb| {
+                                            crate::shape_geometry::hit_test_handles(r, tb, pos).is_some()
+                                        })
+                                        .map(|_| si)
+                                })
+                            });
+                            handle_hit.or_else(|| {
+                                tb_rects.iter().rev().find_map(|&(i, r)| {
+                                    tbs.get(i)
+                                        .is_some_and(|tb| {
+                                            crate::shape_geometry::hit_test_shape_body(r, tb, pos)
+                                        })
+                                        .then_some(i)
+                                })
+                            })
+                        };
+                        if let Some(i) = found_tb {
+                            tb_hit = true;
+                            let mod_multi = ui.input(|inp| {
+                                inp.modifiers.shift || inp.modifiers.ctrl || inp.modifiers.command
+                            });
+                            if mod_multi && self.interaction.tb_sel.is_some() {
+                                self.tb_toggle_multi_select(i);
+                            } else {
+                                self.tb_select_single(Some(i));
+                            }
+                            if let Some(tb) = self.wb.sheet(self.sheet_idx).textboxes.get(i) {
+                                let cnt = self.tb_selected_indices().len();
+                                if cnt > 1 {
+                                    self.status = format!("已多选 {cnt} 个形状（可同步移动/对齐/设置样式，Delete 删除）");
+                                } else {
+                                    self.status = format!(
+                                        "已选中{}（拖手柄变形、顶柄旋转、双击原地改字、右键更多操作）",
+                                        tb.name
+                                    );
+                                }
+                            }
+                        } else if self.interaction.tb_sel.is_some() {
+                            self.tb_select_single(None);
+                        }
                     }
                 }
             }
@@ -1315,6 +1364,7 @@ impl SheetApp {
             && resp.clicked()
             && !chart_hit
             && !pic_hit
+            && !tb_hit
             && !resp
                 .interact_pointer_pos()
                 .is_some_and(|p| editor_hit_rect.is_some_and(|r| r.contains(p)))

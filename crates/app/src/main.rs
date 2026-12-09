@@ -85,6 +85,8 @@ mod grid;
 mod cell_edit;
 mod cell_edit_ops;
 mod canvas_objects;
+mod shape_geometry;
+mod shape_ui;
 mod app_dialogs;
 mod collaboration;
 mod grid_render_cache;
@@ -1074,15 +1076,23 @@ pub(crate) struct ConsDlg {
     msg: String,
 }
 
-/// 文本框拖动/缩放：记下按下时的矩形与动作前的模型（松手时进撤销栈）
+/// 文本框/矢量形状拖动、缩放、旋转、变形控制点与拖拽绘制会话（松手时统一进撤销栈）
 #[derive(Clone)]
 pub(crate) struct TbDrag {
-    idx: usize,
-    /// 0 = 移动，1..8 = 八个手柄（顺序同 chart_handle_at）
-    mode: u8,
-    start: egui::Pos2,
-    rect: (f32, f32, f32, f32),
-    before: Vec<sheetcore::textbox::TextBox>,
+    pub(crate) idx: usize,
+    /// 0 = 移动，1..=8 = 八向缩放，10 = 旋转，11 = 黄点变形(0)，12 = 黄点变形(1)，13 = 线起点，14 = 线终点，20 = 拖拽绘制新形状
+    pub(crate) mode: u8,
+    pub(crate) start: egui::Pos2,
+    pub(crate) rect: (f32, f32, f32, f32),
+    pub(crate) before: Vec<sheetcore::textbox::TextBox>,
+    pub(crate) multi_rects: Vec<(usize, (f32, f32, f32, f32))>,
+    pub(crate) orig_rot_deg: f32,
+    pub(crate) orig_flip_h: bool,
+    pub(crate) orig_flip_v: bool,
+    pub(crate) ctrl_copy_idx: Option<usize>,
+    pub(crate) draw_kind: Option<sheetcore::textbox::ShapeKind>,
+    pub(crate) hud_text: String,
+    pub(crate) screen_space: bool,
 }
 
 #[derive(Clone)]
@@ -2573,6 +2583,7 @@ impl SheetApp {
                 clip_runs: Default::default(),
                 clip_pic: None,
                 pic_clip_obj: None,
+                tb_clip_objs: Vec::new(),
                 eager_cut_source: None,
                 clip_stamp: None,
                 clip_generation: 0,
@@ -2615,8 +2626,16 @@ impl SheetApp {
                 layout_drag_target: None,
                 split_drag: None,
                 tb_sel: None,
+                tb_multi_sel: Vec::new(),
                 tb_drag: None,
                 tb_insert: false,
+                tb_insert_kind: None,
+                tb_lock_draw_mode: false,
+                tb_inline_edit: None,
+                tb_recent_shapes: sheetcore::textbox::ShapeKind::DEFAULT_RECENT.to_vec(),
+                tb_align_guides: Vec::new(),
+                tb_ctx_menu: None,
+                tb_change_picker: None,
                 chart_sel: None,
                 chart_drag: None,
                 pic_sel: None,
@@ -2923,6 +2942,9 @@ impl SheetApp {
                     chart_reload_src: false,
                     chart_mgr: false,
                     tb_dlg: None,
+                    shape_studio_open: false,
+                    shape_studio_tab: 0,
+                    shape_studio_pending_undo: None,
                     pic_crop_dlg: None,
                     macro_win: None,
                     macro_run_dlg: None,
@@ -7285,6 +7307,11 @@ impl SheetApp {
             KeyTipsOutcome, KeyTipsState, PostKeyTipsIntent, PreModalAction,
         };
 
+        // 画布形状原地文字编辑态期间，所有按键直接交给内联 TextEdit（Esc/Ctrl+Enter 由其自身处理）
+        if self.interaction.tb_inline_edit.is_some() {
+            return;
+        }
+
         let mut dispatch_ctx = KeyDispatchContext {
             editing: self.editing.is_some(),
             editing_is_formula: self.editing.as_ref().is_some_and(|ed| ed.buf.starts_with('=')),
@@ -7301,7 +7328,8 @@ impl SheetApp {
             has_active_drag: self.interaction.cell_move.is_some()
                 || self.interaction.cell_move_armed.is_some()
                 || self.interaction.fill_drag.is_some()
-                || self.interaction.header_move.is_some(),
+                || self.interaction.header_move.is_some()
+                || self.interaction.tb_drag.is_some(),
             has_painter_or_merge_pending: self.clipboard.format_painter.is_some()
                 || self.editor.merge_pending.is_some()
                 || self.dialogs.format.fmt_merge_pending.is_some(),
@@ -7388,6 +7416,16 @@ impl SheetApp {
             }
             PreModalAction::BlockForContextMenu | PreModalAction::YieldToFocusedWidget => return,
             PreModalAction::CancelActiveDrag => {
+                if let Some(d) = self.interaction.tb_drag.take() {
+                    self.wb.preview_sheet_textboxes(self.sheet_idx, d.before);
+                    self.interaction.tb_align_guides.clear();
+                    self.clear_grid_press();
+                    if ctx.input(|i| i.pointer.any_down()) {
+                        self.interaction.drag_cancelled_until_release = true;
+                    }
+                    self.status = "已取消形状调整".into();
+                    return;
+                }
                 let msg = if self.interaction.cell_move.is_some() || self.interaction.cell_move_armed.is_some() {
                     "已取消移动单元格"
                 } else if self.interaction.fill_drag.is_some() {
@@ -7731,8 +7769,8 @@ impl SheetApp {
                 return;
             }
             GridShortcutIntent::DeleteSelectedTextbox => {
-                if let Some(i) = self.interaction.tb_sel {
-                    self.tb_delete(i);
+                if self.interaction.tb_sel.is_some() {
+                    self.tb_delete_selected();
                     return;
                 }
             }
@@ -7774,6 +7812,24 @@ impl SheetApp {
             );
         }
 
+        // Esc 优先退出形状绘制模式 / 关闭形状浮层 / 取消形状选中
+        if !self.chrome.dialog_modal && self.editing.is_none() && snap.key_pressed(Key::Escape) {
+            if self.interaction.tb_insert {
+                self.tb_cancel_draw_mode();
+                self.status = "已退出绘图模式".into();
+                return;
+            }
+            if self.interaction.tb_ctx_menu.is_some() || self.interaction.tb_change_picker.is_some() {
+                self.interaction.tb_ctx_menu = None;
+                self.interaction.tb_change_picker = None;
+                return;
+            }
+            if self.interaction.tb_sel.is_some() {
+                self.tb_select_single(None);
+                return;
+            }
+        }
+
         // 阶段 4：剪贴板、查找、整页/边缘跳转与填充快捷键
         let post = key_dispatch::classify_post_keytips(&snap);
         if post.toggle_show_formulas {
@@ -7790,25 +7846,37 @@ impl SheetApp {
         }
         match post.intent {
             PostKeyTipsIntent::Copy => {
+                if self.interaction.tb_sel.is_some() && self.tb_copy_selected(false) {
+                    return;
+                }
                 if let Some(pi) = self.interaction.pic_sel {
                     if let Some(pic) = self.wb.sheet(self.sheet_idx).pictures.get(pi).cloned() {
                         self.clipboard.pic_clip_obj = Some(pic);
+                        self.clipboard.tb_clip_objs.clear();
                         self.clear_internal_clip();
                         self.status = "已复制图片（Ctrl+V 可粘贴到当前单元格）".into();
                         return;
                     }
                 }
                 self.clipboard.pic_clip_obj = None;
+                self.clipboard.tb_clip_objs.clear();
                 self.clip_copy(false, ctx);
                 return;
             }
             PostKeyTipsIntent::Cut => {
+                if self.interaction.tb_sel.is_some() && self.tb_copy_selected(true) {
+                    return;
+                }
                 self.clipboard.pic_clip_obj = None;
+                self.clipboard.tb_clip_objs.clear();
                 self.clip_copy(true, ctx);
                 return;
             }
             PostKeyTipsIntent::Paste { values_only } => {
                 if !values_only && self.clipboard.clip.is_none() {
+                    if !self.clipboard.tb_clip_objs.is_empty() && self.tb_paste_clipboard() {
+                        return;
+                    }
                     if let Some(mut pic) = self.clipboard.pic_clip_obj.clone() {
                         if !self.prot_denied(sheetcore::protection::ProtOp::EditObjects, "粘贴图片")
                             && !self.block_unsynced_guest_edit("粘贴图片")
@@ -7949,6 +8017,10 @@ impl SheetApp {
                 return;
             }
             PostKeyTipsIntent::FillCmd { down } => {
+                if down && self.interaction.tb_sel.is_some() {
+                    self.tb_duplicate_selected();
+                    return;
+                }
                 self.fill_cmd(down);
                 return;
             }
@@ -7957,6 +8029,30 @@ impl SheetApp {
                 return;
             }
             PostKeyTipsIntent::None => {}
+        }
+
+        // 阶段 5：选中形状时的方向键微调与 F2/Enter 原地文字编辑（对标 WPS 键盘体验）
+        if let Some(sel_i) = self.interaction.tb_sel {
+            let (ctrl_mod, shift_mod) = ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
+            let motion_tb = key_dispatch::classify_grid_motion(&snap);
+            if motion_tb.start_edit || (motion_tb.commit && motion_tb.dr == 1 && motion_tb.dc == 0) {
+                ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, Key::F2);
+                });
+                self.tb_begin_inline_edit(sel_i);
+                return;
+            }
+            if !motion_tb.commit && (motion_tb.dr != 0 || motion_tb.dc != 0) {
+                let step = if ctrl_mod {
+                    1.0
+                } else if shift_mod {
+                    16.0
+                } else {
+                    4.0
+                };
+                self.tb_nudge_selected(motion_tb.dc as f32 * step, motion_tb.dr as f32 * step);
+                return;
+            }
         }
 
         // 阶段 5：网格方向键 / Enter / Tab / Delete / Backspace / F2 与直接键入
@@ -11975,7 +12071,12 @@ fn elide(s: &str, max_chars: usize) -> String {
                 .interaction
                 .chart_sel
                 .is_some_and(|ci| ci < self.wb.sheet(self.sheet_idx).charts.len());
-        let mut open_non_ai = Vec::with_capacity(6);
+        let shape_open = self.dialogs.collab_chart_app.shape_studio_open
+            && self
+                .interaction
+                .tb_sel
+                .is_some_and(|ti| ti < self.wb.sheet(self.sheet_idx).textboxes.len());
+        let mut open_non_ai = Vec::with_capacity(7);
         if self.app.tree_open {
             open_non_ai.push(NonAiSidebar::Files);
         }
@@ -11984,6 +12085,9 @@ fn elide(s: &str, max_chars: usize) -> String {
         }
         if chart_open {
             open_non_ai.push(NonAiSidebar::ChartStudio);
+        }
+        if shape_open {
+            open_non_ai.push(NonAiSidebar::ShapeStudio);
         }
         if pivot_open {
             open_non_ai.push(NonAiSidebar::PivotFields);
@@ -12013,6 +12117,9 @@ fn elide(s: &str, max_chars: usize) -> String {
                 }
                 if chosen != NonAiSidebar::ChartStudio {
                     self.chart_studio.sidebar_open = false;
+                }
+                if chosen != NonAiSidebar::ShapeStudio {
+                    self.dialogs.collab_chart_app.shape_studio_open = false;
                 }
                 if chosen != NonAiSidebar::PivotFields {
                     if self.pivot_ui.sidebar_open {
@@ -13084,6 +13191,10 @@ impl SheetApp {
             || self.dialogs.data.adv_filter_dlg.is_some()
             || self.dialogs.cell_sheet.spark_dlg.is_some()
             || self.dialogs.collab_chart_app.tb_dlg.is_some()
+            || self.dialogs.collab_chart_app.shape_studio_open
+            || self.interaction.tb_inline_edit.is_some()
+            || self.interaction.tb_ctx_menu.is_some()
+            || self.interaction.tb_change_picker.is_some()
             || self.dialogs.data.fc_dlg.is_some()
             || self.dialogs.data.st_dlg.is_some()
             || self.dialogs.data.ff_dlg.is_some()
@@ -13245,7 +13356,11 @@ impl SheetApp {
             | ((self.dialogs.collab_chart_app.delete_sheet_confirm.is_some() as u64) << 54)
             | ((self.dialogs.collab_chart_app.name_onboarding.is_some() as u64) << 55)
             | ((self.app.status_history_open as u64) << 56)
-            | ((self.dialogs.collab_chart_app.macro_result_dlg.is_some() as u64) << 57);
+            | ((self.dialogs.collab_chart_app.macro_result_dlg.is_some() as u64) << 57)
+            | ((self.dialogs.collab_chart_app.shape_studio_open as u64) << 58)
+            | ((self.interaction.tb_inline_edit.is_some() as u64) << 59)
+            | ((self.interaction.tb_ctx_menu.is_some() as u64) << 60)
+            | ((self.interaction.tb_change_picker.is_some() as u64) << 61);
         mix(bits2);
         mix(self.find.tab as u64);
         mix(self.app.backstage_page as u64);
@@ -13622,6 +13737,7 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
     fn draw_comments_panel(&mut self, ctx: &egui::Context) { SheetApp::draw_comments_panel(self, ctx); }
     fn draw_pivot_sidebar(&mut self, ctx: &egui::Context) { SheetApp::draw_pivot_sidebar(self, ctx); }
     fn draw_chart_studio_sidebar(&mut self, ctx: &egui::Context) { SheetApp::draw_chart_studio_sidebar(self, ctx); }
+    fn draw_shape_studio_sidebar(&mut self, ctx: &egui::Context) { SheetApp::draw_shape_studio_sidebar(self, ctx); }
 
     fn has_any_non_grid_overlay(&self) -> bool { SheetApp::has_any_non_grid_overlay(self) }
     fn center_chrome_key(&self) -> CenterChromeKey { SheetApp::center_chrome_key(self) }

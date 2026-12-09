@@ -130,6 +130,7 @@ pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
         ("TabSetSparklineTools", 102, app.spark_at_sel().is_some()),
         ("TabSetPivotAnalyze", 103, pivot || ext_pivot),
         ("TabSetPivotDesign", 104, pivot),
+        ("TabSetDrawingTools", 105, app.interaction.tb_sel.is_some()),
     ] {
         if present {
             if let Some(context) = ribbon.context.iter().find(|c| c.set_id == id) {
@@ -150,6 +151,7 @@ pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
     let mut remaining = available - 28.0 - active_width;
     let mut hidden = Vec::new();
     let mut pivot_ctx_rect: Option<Rect> = None;
+    let mut draw_ctx_rect: Option<Rect> = None;
     for ((i, tab), layout) in tabs.into_iter().zip(layouts) {
         let (_, width) = &layout;
         let active = i == app.chrome.ribbon_tab;
@@ -166,6 +168,8 @@ pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
                 Some(r) => r.union(resp.rect),
                 None => resp.rect,
             });
+        } else if i == 105 {
+            draw_ctx_rect = Some(resp.rect);
         }
         let tab_disp = crate::i18n::tr_ribbon_label(&tab.id, &tab.label, false);
         ui_kit::a11y_role(&resp, tab_disp, egui::accesskit::Role::Tab, Some(active));
@@ -209,8 +213,8 @@ pub fn tabs(app: &mut SheetApp, ui: &mut egui::Ui) {
             select_tab(app, i, collapse);
         }
     }
-    // 上下文分组顶部细强调条（「透视表分析 + 透视表设计」共用上方强调顶条，不压字）
-    if let Some(cr) = pivot_ctx_rect {
+    // 上下文分组顶部细强调条（「透视表分析 + 透视表设计」与「绘图工具」各自带上方强调顶条，不压字）
+    for cr in [pivot_ctx_rect, draw_ctx_rect].into_iter().flatten() {
         let pal = crate::theme::palette();
         let bar = Rect::from_min_max(
             egui::pos2(cr.left() + 4.0, cr.top()),
@@ -327,6 +331,9 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
         {
             app.chrome.ribbon_tab = 1;
         }
+        if app.chrome.ribbon_tab == 105 && app.interaction.tb_sel.is_none() {
+            app.chrome.ribbon_tab = 1;
+        }
     }
     let cur_style = app.current_style();
     let a11y_active = ui_kit::is_accesskit_active(ui.ctx());
@@ -358,6 +365,11 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
             .context
             .iter()
             .find(|c| c.set_id == "TabSetPivotDesign")
+            .map(|c| &c.tab),
+        105 => ribbon
+            .context
+            .iter()
+            .find(|c| c.set_id == "TabSetDrawingTools")
             .map(|c| &c.tab),
         n if n < ribbon.tabs.len() => Some(&ribbon.tabs[n]),
         _ => None,
@@ -1522,7 +1534,7 @@ fn menu_a11y(
         let w = ctl.width.unwrap_or(min_large).max(tw + 14.0);
         let ic = icon.unwrap_or(Icon::Grid);
         let r = ui.add_enabled_ui(enabled, |ui| {
-            let resp = if ctl.id == "InsertShapesMenu" {
+            let resp = if ctl.id == "InsertShapesMenu" || ctl.id == "DrawInsertShapesMenu" {
                 let pal = crate::theme::palette();
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 76.0), Sense::click());
                 let bg = ui_kit::anim_state_bg(
@@ -2462,8 +2474,22 @@ fn popup(app: &mut SheetApp, ui: &mut egui::Ui) {
     let max_height = (bounds.height() - margin.y).clamp(1.0, 390.0);
     let (width, scroll_key) = match &p.kind {
         PopupKind::Menu(m) => {
-            let min_w = if m.ctl.id == "PasteMenu" { 216.0 } else if menu_has_gutter(m) { 192.0 } else { 176.0 };
-            (measure_menu_width(app, ui, m, min_w), m.ctl.id.as_str())
+            let w = match m.ctl.id.as_str() {
+                "InsertShapesMenu" | "DrawInsertShapesMenu" | "DrawChangeShapeMenu" => 348.0,
+                "DrawShapeStylesMenu" => 224.0,
+                "DrawShapeFillMenu" | "DrawShapeOutlineMenu" | "DrawTextColorMenu" => 214.0,
+                _ => {
+                    let min_w = if m.ctl.id == "PasteMenu" {
+                        216.0
+                    } else if menu_has_gutter(m) {
+                        192.0
+                    } else {
+                        176.0
+                    };
+                    measure_menu_width(app, ui, m, min_w)
+                }
+            };
+            (w, m.ctl.id.as_str())
         }
         PopupKind::Items(items) => (measure_items_width(ui, items), items.first().map_or("", |i| i.id.as_str())),
     };
@@ -2496,22 +2522,151 @@ fn popup(app: &mut SheetApp, ui: &mut egui::Ui) {
                     match &p.kind {
                         PopupKind::Menu(m) => {
                             let gutter = menu_has_gutter(m);
-                            if m.ctl.id == "PasteMenu" {
-                                paste_visual_grid(app, ui, inner_w, &mut fire, &mut close);
+                            match m.ctl.id.as_str() {
+                                "InsertShapesMenu" | "DrawInsertShapesMenu" => {
+                                    if let Some(outcome) = crate::shape_ui::draw_shapes_gallery(
+                                        ui,
+                                        &app.interaction.tb_recent_shapes,
+                                        None,
+                                        false,
+                                        app.interaction.tb_lock_draw_mode,
+                                    ) {
+                                        match outcome {
+                                            crate::shape_ui::ShapeGalleryOutcome::PickShape(k) => {
+                                                fire = Some(format!("DrawShape:{}", k.tag()));
+                                                close = true;
+                                            }
+                                            crate::shape_ui::ShapeGalleryOutcome::ToggleLockDrawMode => {
+                                                app.interaction.tb_lock_draw_mode =
+                                                    !app.interaction.tb_lock_draw_mode;
+                                            }
+                                            crate::shape_ui::ShapeGalleryOutcome::QuickInsertTextBox => {
+                                                fire = Some("InsertTextBox".to_string());
+                                                close = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                "DrawChangeShapeMenu" => {
+                                    let cur_kind = app
+                                        .interaction
+                                        .tb_sel
+                                        .and_then(|i| app.wb.sheet(app.sheet_idx).textboxes.get(i))
+                                        .map(|tb| tb.kind);
+                                    if let Some(crate::shape_ui::ShapeGalleryOutcome::PickShape(k)) =
+                                        crate::shape_ui::draw_shapes_gallery(
+                                            ui,
+                                            &app.interaction.tb_recent_shapes,
+                                            cur_kind,
+                                            true,
+                                            false,
+                                        )
+                                    {
+                                        fire = Some(format!("ChangeShape:{}", k.tag()));
+                                        close = true;
+                                    }
+                                }
+                                "DrawShapeStylesMenu" => {
+                                    let cur_tb = app
+                                        .interaction
+                                        .tb_sel
+                                        .and_then(|i| app.wb.sheet(app.sheet_idx).textboxes.get(i));
+                                    ui.add_space(2.0);
+                                    if let Some(pidx) =
+                                        crate::shape_ui::draw_shape_style_presets_grid(ui, cur_tb)
+                                    {
+                                        fire = Some(format!("ShapePreset:{pidx}"));
+                                        close = true;
+                                    }
+                                }
+                                "DrawShapeFillMenu" => {
+                                    let cur_fill = app
+                                        .interaction
+                                        .tb_sel
+                                        .and_then(|i| app.wb.sheet(app.sheet_idx).textboxes.get(i))
+                                        .and_then(|tb| tb.fill);
+                                    if let Some(choice) = crate::shape_ui::draw_color_palette(
+                                        ui,
+                                        cur_fill,
+                                        true,
+                                        crate::i18n::pick("无填充", "No Fill"),
+                                    ) {
+                                        fire = Some(match choice {
+                                            None => "ShapeFill:None".to_string(),
+                                            Some(c) => format!("ShapeFill:{:02X}{:02X}{:02X}", c[0], c[1], c[2]),
+                                        });
+                                        close = true;
+                                    }
+                                }
+                                "DrawShapeOutlineMenu" => {
+                                    let cur_line = app
+                                        .interaction
+                                        .tb_sel
+                                        .and_then(|i| app.wb.sheet(app.sheet_idx).textboxes.get(i))
+                                        .and_then(|tb| tb.line);
+                                    if let Some(choice) = crate::shape_ui::draw_color_palette(
+                                        ui,
+                                        cur_line,
+                                        true,
+                                        crate::i18n::pick("无轮廓", "No Outline"),
+                                    ) {
+                                        fire = Some(match choice {
+                                            None => "ShapeOutline:None".to_string(),
+                                            Some(c) => format!("ShapeOutline:{:02X}{:02X}{:02X}", c[0], c[1], c[2]),
+                                        });
+                                        close = true;
+                                    }
+                                    ui.add_space(4.0);
+                                    ui.separator();
+                                    draw_menu_nodes(
+                                        app,
+                                        ui,
+                                        &m.ctl.id,
+                                        &m.items,
+                                        inner_w,
+                                        gutter,
+                                        active_sub_id.as_deref(),
+                                        &mut fire,
+                                        &mut close,
+                                        &mut want_sub,
+                                        &mut hover_non_sub,
+                                    );
+                                }
+                                "DrawTextColorMenu" => {
+                                    let cur_col = app
+                                        .interaction
+                                        .tb_sel
+                                        .and_then(|i| app.wb.sheet(app.sheet_idx).textboxes.get(i))
+                                        .map(|tb| tb.color);
+                                    if let Some(Some(c)) =
+                                        crate::shape_ui::draw_color_palette(ui, cur_col, false, "")
+                                    {
+                                        fire = Some(format!(
+                                            "ShapeTextColor:{:02X}{:02X}{:02X}",
+                                            c[0], c[1], c[2]
+                                        ));
+                                        close = true;
+                                    }
+                                }
+                                _ => {
+                                    if m.ctl.id == "PasteMenu" {
+                                        paste_visual_grid(app, ui, inner_w, &mut fire, &mut close);
+                                    }
+                                    draw_menu_nodes(
+                                        app,
+                                        ui,
+                                        &m.ctl.id,
+                                        &m.items,
+                                        inner_w,
+                                        gutter,
+                                        active_sub_id.as_deref(),
+                                        &mut fire,
+                                        &mut close,
+                                        &mut want_sub,
+                                        &mut hover_non_sub,
+                                    );
+                                }
                             }
-                            draw_menu_nodes(
-                                app,
-                                ui,
-                                &m.ctl.id,
-                                &m.items,
-                                inner_w,
-                                gutter,
-                                active_sub_id.as_deref(),
-                                &mut fire,
-                                &mut close,
-                                &mut want_sub,
-                                &mut hover_non_sub,
-                            );
                         }
                         PopupKind::Items(items) => {
                             let is_styles = items.first().is_some_and(|i| i.id.starts_with("Style"));

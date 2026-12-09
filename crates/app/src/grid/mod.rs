@@ -2950,16 +2950,24 @@ impl SheetApp {
         tb_rects: &[(usize, Rect)],
         p: egui::Pos2,
     ) -> bool {
-        if tb_rects.iter().any(|(i, r)| {
-            if self.interaction.tb_sel == Some(*i) {
-                r.expand(4.0).contains(p)
-            } else {
-                r.contains(p)
-            }
-        }) {
+        if self.interaction.tb_insert {
             return true;
         }
         let sh = self.wb.sheet(self.sheet_idx);
+        if let Some(ti) = self.interaction.tb_sel
+            && let Some((_, tr)) = tb_rects.iter().find(|(k, _)| *k == ti)
+            && let Some(tb) = sh.textboxes.get(ti)
+            && crate::shape_geometry::hit_test_handles(*tr, tb, p).is_some()
+        {
+            return true;
+        }
+        if tb_rects.iter().any(|(i, r)| {
+            sh.textboxes
+                .get(*i)
+                .is_some_and(|tb| crate::shape_geometry::hit_test_shape_body(*r, tb, p))
+        }) {
+            return true;
+        }
         if view.top_object(sh, p).is_some() {
             return true;
         }

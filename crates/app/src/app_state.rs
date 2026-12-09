@@ -96,6 +96,7 @@ pub(crate) enum NonAiSidebar {
     Files,
     Comments,
     ChartStudio,
+    ShapeStudio,
     PivotFields,
     VersionHistory,
     Recovery,
@@ -517,6 +518,8 @@ pub(crate) struct ClipboardState {
     pub(crate) clip_pic: Option<(u32, u32, Vec<u8>)>,
     /// 内部图片对象剪贴板（保留旋转角度与裁剪参数）
     pub(crate) pic_clip_obj: Option<sheetcore::pic::Picture>,
+    /// 内部形状/文本框对象剪贴板（支持跨表 Ctrl+C / Ctrl+X / Ctrl+V）
+    pub(crate) tb_clip_objs: Vec<sheetcore::textbox::TextBox>,
     pub(crate) eager_cut_source: Option<Box<office_clipboard::delayed::Range>>,
     pub(crate) clip_stamp: Option<String>,
     pub(crate) clip_generation: u64,
@@ -585,8 +588,24 @@ pub(crate) struct GridInteractionState {
     pub(crate) layout_drag_target: Option<sheet_edit_target::SheetEditTarget>,
     pub(crate) split_drag: Option<u8>,
     pub(crate) tb_sel: Option<usize>,
+    /// 多选形状索引列表（含主选中项，Shift/Ctrl 点击增删）
+    pub(crate) tb_multi_sel: Vec<usize>,
     pub(crate) tb_drag: Option<TbDrag>,
     pub(crate) tb_insert: bool,
+    /// 当前拖拽绘制模式对应的目标形状类型（WPS 点击形状库后进入十字绘制模式）
+    pub(crate) tb_insert_kind: Option<sheetcore::textbox::ShapeKind>,
+    /// 锁定绘图模式（连续绘制多个同类形状，按 Esc 退出）
+    pub(crate) tb_lock_draw_mode: bool,
+    /// 画布原地文字编辑会话 `(shape_idx, draft_text, undo_before_snapshot)`
+    pub(crate) tb_inline_edit: Option<(usize, String, Vec<sheetcore::textbox::TextBox>)>,
+    /// 最近使用的形状历史（显示在形状库顶部）
+    pub(crate) tb_recent_shapes: Vec<sheetcore::textbox::ShapeKind>,
+    /// 拖拽/缩放期间的实时智能对齐参考线 `(is_vertical, screen_coord)`
+    pub(crate) tb_align_guides: Vec<(bool, f32)>,
+    /// 形状专属右键菜单锚点 `(shape_idx, screen_pos)`
+    pub(crate) tb_ctx_menu: Option<(usize, Pos2)>,
+    /// 浮动「更改形状」选择器弹窗 `(shape_idx, screen_pos)`
+    pub(crate) tb_change_picker: Option<(usize, Pos2)>,
     pub(crate) chart_sel: Option<usize>,
     pub(crate) chart_drag: Option<ChartDrag>,
     pub(crate) pic_sel: Option<usize>,
@@ -615,8 +634,14 @@ impl GridInteractionState {
         self.dv_query.clear();
         self.dv_hilite = 0;
         self.tb_sel = None;
+        self.tb_multi_sel.clear();
         self.tb_drag = None;
         self.tb_insert = false;
+        self.tb_insert_kind = None;
+        self.tb_inline_edit = None;
+        self.tb_align_guides.clear();
+        self.tb_ctx_menu = None;
+        self.tb_change_picker = None;
         self.chart_sel = None;
         self.chart_drag = None;
         self.pic_sel = None;
@@ -872,6 +897,9 @@ pub(crate) struct CollabChartAppDialogsState {
     pub(crate) chart_reload_src: bool,
     pub(crate) chart_mgr: bool,
     pub(crate) tb_dlg: Option<(usize, sheetcore::textbox::TextBox)>,
+    pub(crate) shape_studio_open: bool,
+    pub(crate) shape_studio_tab: u8,
+    pub(crate) shape_studio_pending_undo: Option<(usize, String, Vec<sheetcore::textbox::TextBox>)>,
     pub(crate) pic_crop_dlg: Option<usize>,
     pub(crate) macro_win: Option<(Vec<sheetcore::vba_src::VbaModule>, usize)>,
     pub(crate) macro_run_dlg: Option<String>,
@@ -996,6 +1024,8 @@ impl DialogsState {
         self.security.enc_dlg = None;
 
         self.collab_chart_app.tb_dlg = None;
+        self.collab_chart_app.shape_studio_open = false;
+        self.collab_chart_app.shape_studio_pending_undo = None;
         self.collab_chart_app.pic_crop_dlg = None;
         self.collab_chart_app.chart_edit = None;
         self.collab_chart_app.chart_mgr = false;

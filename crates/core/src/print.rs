@@ -3424,7 +3424,7 @@ fn draw_objects(
         if !contains(r1, c1) {
             continue;
         }
-        let (x, yy, w, h) = grid_rect_in_page(
+        let (x, yy, raw_w, raw_h) = grid_rect_in_page(
             sheet,
             span,
             r1,
@@ -3436,23 +3436,92 @@ fn draw_objects(
             sy,
             px,
         );
-        let w = w.max(8.0);
-        let h = h.max(8.0);
+        let stroke_w = (tb.line_width_pt * (px / 0.75)).clamp(0.4, 8.0);
+        if tb.kind.is_line_like() {
+            let lc = bw_color(tb.line.unwrap_or([0x2F, 0x55, 0x97]), setup.black_and_white);
+            let mut x0 = x;
+            let mut y0 = yy + raw_h;
+            let mut x1 = x + raw_w;
+            let mut y1 = yy;
+            if tb.flip_h {
+                std::mem::swap(&mut x0, &mut x1);
+            }
+            if tb.flip_v {
+                std::mem::swap(&mut y0, &mut y1);
+            }
+            if matches!(
+                tb.kind,
+                crate::textbox::ShapeKind::ElbowConnector
+                    | crate::textbox::ShapeKind::ElbowArrowConnector
+                    | crate::textbox::ShapeKind::CurvedConnector
+            ) {
+                let mid_x = x0 + (x1 - x0) * tb.eff_adj1().unwrap_or(0.5).clamp(0.05, 0.95);
+                out.lines.push((x0, y0, mid_x, y0, stroke_w, lc));
+                out.lines.push((mid_x, y0, mid_x, y1, stroke_w, lc));
+                out.lines.push((mid_x, y1, x1, y1, stroke_w, lc));
+            } else {
+                out.lines.push((x0, y0, x1, y1, stroke_w, lc));
+            }
+            let emit_tip = |out: &mut Out, tip_x: f32, tip_y: f32, from_x: f32, from_y: f32| {
+                let dx = tip_x - from_x;
+                let dy = tip_y - from_y;
+                let len = dx.hypot(dy);
+                if len > 2.0 {
+                    let (ux, uy) = (dx / len, dy / len);
+                    let (px_n, py_n) = (-uy, ux);
+                    let sz = (5.0 + stroke_w * 2.0).min(len * 0.4);
+                    let bx = tip_x - ux * sz;
+                    let by = tip_y - uy * sz;
+                    out.lines.push((tip_x, tip_y, bx + px_n * (sz * 0.5), by + py_n * (sz * 0.5), stroke_w, lc));
+                    out.lines.push((tip_x, tip_y, bx - px_n * (sz * 0.5), by - py_n * (sz * 0.5), stroke_w, lc));
+                }
+            };
+            if tb.head_arrow != crate::textbox::ShapeArrowEnd::None {
+                emit_tip(out, x0, y0, x1, y1);
+            }
+            if tb.tail_arrow != crate::textbox::ShapeArrowEnd::None {
+                emit_tip(out, x1, y1, x0, y0);
+            }
+            continue;
+        }
+        let w = raw_w.max(8.0);
+        let h = raw_h.max(8.0);
         if !setup.black_and_white
             && !setup.draft
+            && !tb.kind.is_open_stroke()
             && let Some(fill) = tb.fill
         {
             out.rects.push((x, yy, w, h, fill));
+        }
+        if let Some(line_rgb) = tb.line {
+            let lc = bw_color(line_rgb, setup.black_and_white);
+            out.lines.push((x, yy, x + w, yy, stroke_w, lc));
+            out.lines.push((x + w, yy, x + w, yy + h, stroke_w, lc));
+            out.lines.push((x + w, yy + h, x, yy + h, stroke_w, lc));
+            out.lines.push((x, yy + h, x, yy, stroke_w, lc));
         }
         let size = tb.size.max(4.0);
         let (tb_asc, tb_desc) = match &out.vmetric {
             Some(f) => f(size),
             None => (size * 0.92, size * 0.26),
         };
-        let mut ty = yy + h - tb_asc;
-        for line in display::wrap_lines_with(&tb.text, (w - 4.0).max(4.0), size, out.metric.as_deref()) {
+        let wrapped = display::wrap_lines_with(&tb.text, (w - 4.0).max(4.0), size, out.metric.as_deref());
+        let line_h = tb_asc + tb_desc;
+        let total_h = wrapped.len() as f32 * line_h;
+        let mut ty = match tb.v_align {
+            1 => yy + h * 0.5 + total_h * 0.5 - tb_asc,
+            2 => yy + total_h - tb_asc + 2.0,
+            _ => yy + h - tb_asc - 2.0,
+        };
+        for line in wrapped {
+            let lw = out.tw(&line, size);
+            let tx = match tb.align {
+                1 => x + (w - lw) * 0.5,
+                2 => x + w - 2.0 - lw,
+                _ => x + 2.0,
+            };
             out.texts.push(TextOp {
-                x: x + 2.0,
+                x: tx,
                 baseline: ty,
                 size,
                 text: line,
@@ -3460,13 +3529,13 @@ fn draw_objects(
                 bold: tb.bold,
                 italic: tb.italic,
                 rotation: 0.0,
-                underline: false,
+                underline: tb.underline,
                 double_underline: false,
                 strikethrough: false,
                 clip: Some([x, yy, w, h]),
                 alpha: 1.0,
             });
-            ty -= tb_asc + tb_desc;
+            ty -= line_h;
         }
     }
 }

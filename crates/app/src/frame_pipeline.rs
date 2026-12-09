@@ -431,6 +431,7 @@ pub(crate) trait FramePipelineHost {
     fn draw_comments_panel(&mut self, ctx: &egui::Context);
     fn draw_pivot_sidebar(&mut self, ctx: &egui::Context);
     fn draw_chart_studio_sidebar(&mut self, ctx: &egui::Context);
+    fn draw_shape_studio_sidebar(&mut self, ctx: &egui::Context);
 
     // Phase 5 hooks
     fn has_any_non_grid_overlay(&self) -> bool;
@@ -4404,6 +4405,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
     if show_sidebars {
         host.draw_pivot_sidebar(ctx);
         host.draw_chart_studio_sidebar(ctx);
+        host.draw_shape_studio_sidebar(ctx);
     }
 }
 

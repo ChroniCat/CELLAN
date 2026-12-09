@@ -544,7 +544,7 @@
       <tab id="TabInsert" label="插入" keytip="N">
         <group id="GroupHeaderFooter" label="文本">
           <button id="InsertTextBox" label="文本框" size="large" imageMso="TextBox" screentip="在当前单元格上放一个文本框" onAction="InsertTextBox" keytip="X"/>
-          <menu id="InsertShapesMenu" label="形状" size="large" imageMso="TextBox" screentip="插入矢量形状（矩形/圆角矩形/箭头/直线/椭圆/菱形/标注框）" keytip="SH">
+          <menu id="InsertShapesMenu" label="形状" size="large" imageMso="TextBox" screentip="插入 WPS 52 种矢量形状（线条/矩形/基本形状/箭头总汇/流程图/星与旗帜/标注），支持拖拽绘制与自由变形" keytip="SH">
             <button id="ShapeRect" label="矩形" onAction="InsertShape:Rect"/>
             <button id="ShapeRoundRect" label="圆角矩形" onAction="InsertShape:RoundedRect"/>
             <button id="ShapeRightArrow" label="右箭头" onAction="InsertShape:RightArrow"/>
@@ -1333,6 +1333,125 @@
               <toggleButton id="PivotStyleAmber" label="暖阳橙" imageMso="Fill" onAction="PivotStyleAmber" sizeString="84"/>
               <toggleButton id="PivotStyleDark" label="深邃暗" imageMso="Fill" onAction="PivotStyleDark" sizeString="84"/>
               <toggleButton id="PivotStyleMinimal" label="极简线" imageMso="Borders" onAction="PivotStyleMinimal" sizeString="84"/>
+            </box>
+          </group>
+        </tab>
+      </tabSet>
+      <tabSet idMso="TabSetDrawingTools" label="绘图工具">
+        <tab id="TabDrawingTools" label="绘图工具">
+          <group id="GroupDrawInsert" label="插入形状">
+            <menu id="DrawInsertShapesMenu" label="插入形状" size="large" imageMso="TextBox" screentip="打开 52 种 WPS 形状图库，拖拽绘制新形状">
+              <button id="DrawQuickRect" label="矩形" onAction="DrawShape:Rect"/>
+            </menu>
+            <box boxStyle="vertical">
+              <menu id="DrawChangeShapeMenu" label="更改形状" imageMso="TextBoxDraw" screentip="将当前选中形状原地切换为其他 52 种几何图形（保留文字与配色）" sizeString="104">
+                <button id="DrawChgRect" label="矩形" onAction="ChangeShape:Rect"/>
+              </menu>
+              <button id="DrawEditText" label="编辑文字" imageMso="FontColor" screentip="直接在画布形状内原地输入和编辑文字（F2 / 双击）" onAction="DrawEditText" sizeString="104"/>
+              <toggleButton id="DrawLockMode" label="锁定绘图" imageMso="Pin" screentip="开启后可连续绘制多个同类形状，按 Esc 退出" onAction="DrawLockMode" sizeString="104"/>
+            </box>
+          </group>
+          <group id="GroupDrawStyles" label="形状样式">
+            <menu id="DrawShapeStylesMenu" label="快捷样式" size="large" imageMso="Fill" screentip="一键套用 8 套 WPS 商务形状主题样式">
+              <button id="DrawPreset0" label="商务蓝" onAction="ShapePreset:0"/>
+            </menu>
+            <box boxStyle="vertical">
+              <menu id="DrawShapeFillMenu" label="形状填充" imageMso="Fill" screentip="设置形状填充颜色或无填充" sizeString="96">
+                <button id="DrawFillNone" label="无填充" onAction="ShapeFill:None"/>
+              </menu>
+              <menu id="DrawShapeOutlineMenu" label="形状轮廓" imageMso="Borders" screentip="设置轮廓颜色、粗细、虚线线型及线条箭头" sizeString="96">
+                <button id="DrawLineW075" label="粗细：0.75 磅（细线）" onAction="ShapeLineWidth:0.75"/>
+                <button id="DrawLineW125" label="粗细：1.25 磅（标准）" onAction="ShapeLineWidth:1.25"/>
+                <button id="DrawLineW225" label="粗细：2.25 磅（较粗）" onAction="ShapeLineWidth:2.25"/>
+                <button id="DrawLineW350" label="粗细：3.5 磅（粗线）" onAction="ShapeLineWidth:3.5"/>
+                <menuSeparator id="DrawLineSepDash"/>
+                <button id="DrawDashSolid" label="线型：实线" onAction="ShapeLineDash:solid"/>
+                <button id="DrawDashDash" label="线型：短虚线" onAction="ShapeLineDash:dash"/>
+                <button id="DrawDashDot" label="线型：点线" onAction="ShapeLineDash:dot"/>
+                <button id="DrawDashDashDot" label="线型：点划线" onAction="ShapeLineDash:dashDot"/>
+                <button id="DrawDashLong" label="线型：长虚线" onAction="ShapeLineDash:lgDash"/>
+                <menuSeparator id="DrawLineSepArrow"/>
+                <button id="DrawArrowNone" label="箭头：无箭头" onAction="ShapeArrows:none:none"/>
+                <button id="DrawArrowTail" label="箭头：末端三角箭头 →" onAction="ShapeArrows:none:triangle"/>
+                <button id="DrawArrowBoth" label="箭头：双向箭头 ↔" onAction="ShapeArrows:triangle:triangle"/>
+                <button id="DrawArrowStealth" label="箭头：末端燕尾箭头 ➤" onAction="ShapeArrows:none:stealth"/>
+                <button id="DrawArrowOval" label="箭头：圆点起点 + 箭头 ●→" onAction="ShapeArrows:oval:triangle"/>
+              </menu>
+              <toggleButton id="DrawShapeShadow" label="形状阴影" imageMso="SparkEdit" screentip="切换柔和外阴影效果" onAction="DrawShapeShadow" sizeString="96"/>
+            </box>
+          </group>
+          <group id="GroupDrawText" label="文本样式">
+            <box boxStyle="vertical">
+              <menu id="DrawTextColorMenu" label="字体颜色" imageMso="FontColor" screentip="设置形状内文字颜色" sizeString="92">
+                <button id="DrawTxtColBlack" label="黑色" onAction="ShapeTextColor:000000"/>
+              </menu>
+              <box boxStyle="horizontal">
+                <toggleButton id="DrawTextBold" label="B" screentip="文字加粗" onAction="DrawTextBold" sizeString="26"/>
+                <toggleButton id="DrawTextItalic" label="I" screentip="文字倾斜" onAction="DrawTextItalic" sizeString="26"/>
+                <toggleButton id="DrawTextUnderline" label="U" screentip="文字下划线" onAction="DrawTextUnderline" sizeString="26"/>
+              </box>
+              <box boxStyle="horizontal">
+                <button id="DrawTextSizeUp" label="A+" screentip="增大字号" onAction="DrawTextSizeUp" sizeString="36"/>
+                <button id="DrawTextSizeDown" label="A-" screentip="减小字号" onAction="DrawTextSizeDown" sizeString="36"/>
+              </box>
+            </box>
+            <box boxStyle="vertical">
+              <menu id="DrawAlignHMenu" label="水平对齐" imageMso="AlignL" sizeString="90">
+                <button id="DrawAlignHL" label="左对齐" onAction="DrawTextAlign:0"/>
+                <button id="DrawAlignHC" label="水平居中" onAction="DrawTextAlign:1"/>
+                <button id="DrawAlignHR" label="右对齐" onAction="DrawTextAlign:2"/>
+              </menu>
+              <menu id="DrawAlignVMenu" label="垂直对齐" imageMso="Top" sizeString="90">
+                <button id="DrawAlignVT" label="顶端对齐" onAction="DrawTextVAlign:0"/>
+                <button id="DrawAlignVM" label="垂直居中" onAction="DrawTextVAlign:1"/>
+                <button id="DrawAlignVB" label="底端对齐" onAction="DrawTextVAlign:2"/>
+              </menu>
+              <toggleButton id="DrawTextWrap" label="自动换行" imageMso="Wrap" onAction="DrawTextWrap" sizeString="90"/>
+            </box>
+          </group>
+          <group id="GroupDrawArrange" label="排列">
+            <box boxStyle="vertical">
+              <button id="DrawBringFront" label="置于顶层" imageMso="Top" screentip="将所选形状移至最上层" onAction="DrawBringFront" sizeString="86"/>
+              <button id="DrawBringForward" label="上移一层" imageMso="ShowDetail" screentip="上移一个叠放层级" onAction="DrawBringForward" sizeString="86"/>
+              <button id="DrawSendBackward" label="下移一层" imageMso="HideDetail" screentip="下移一个叠放层级" onAction="DrawSendBackward" sizeString="86"/>
+            </box>
+            <box boxStyle="vertical">
+              <button id="DrawSendBack" label="置于底层" imageMso="Bottom" screentip="将所选形状移至最底层" onAction="DrawSendBack" sizeString="86"/>
+              <menu id="DrawAlignMenu" label="对齐" imageMso="AlignL" screentip="多个形状对齐/均匀分布，或吸附到单元格网格" sizeString="86">
+                <button id="DrawAlLeft" label="左对齐" onAction="DrawAlign:Left"/>
+                <button id="DrawAlCenter" label="水平居中" onAction="DrawAlign:Center"/>
+                <button id="DrawAlRight" label="右对齐" onAction="DrawAlign:Right"/>
+                <menuSeparator id="DrawAlSep1"/>
+                <button id="DrawAlTop" label="顶端对齐" onAction="DrawAlign:Top"/>
+                <button id="DrawAlMiddle" label="垂直居中" onAction="DrawAlign:Middle"/>
+                <button id="DrawAlBottom" label="底端对齐" onAction="DrawAlign:Bottom"/>
+                <menuSeparator id="DrawAlSep2"/>
+                <button id="DrawAlDistH" label="横向均匀分布（需多选 ≥3 个）" onAction="DrawAlign:DistH"/>
+                <button id="DrawAlDistV" label="纵向均匀分布（需多选 ≥3 个）" onAction="DrawAlign:DistV"/>
+                <menuSeparator id="DrawAlSep3"/>
+                <button id="DrawAlSnap" label="吸附到单元格网格 (Alt)" onAction="DrawSnapGrid"/>
+              </menu>
+              <menu id="DrawRotateMenu" label="旋转" imageMso="Refresh" screentip="旋转 90°、水平/垂直翻转或重置旋转" sizeString="86">
+                <button id="DrawRotCw" label="向右旋转 90°" onAction="DrawRotateCw"/>
+                <button id="DrawRotCcw" label="向左旋转 90°" onAction="DrawRotateCcw"/>
+                <menuSeparator id="DrawRotSep"/>
+                <button id="DrawRotFlipH" label="水平翻转" onAction="DrawFlipH"/>
+                <button id="DrawRotFlipV" label="垂直翻转" onAction="DrawFlipV"/>
+                <menuSeparator id="DrawRotSep2"/>
+                <button id="DrawRotReset" label="重置旋转与翻转" onAction="DrawResetRot"/>
+              </menu>
+            </box>
+          </group>
+          <group id="GroupDrawSize" label="大小与属性">
+            <toggleButton id="DrawFormatPanel" label="对象格式" size="large" imageMso="ViewPane" screentip="打开右侧「设置对象格式」设计面板（填充/透明度/线宽/虚线/箭头/精确尺寸/变形控制点）" onAction="DrawFormatPanel"/>
+            <box boxStyle="vertical">
+              <button id="DrawDuplicate" label="复制一份" imageMso="Copy" screentip="快速克隆选中形状（Ctrl+D）" onAction="DrawDuplicate" sizeString="86"/>
+              <button id="DrawResetAdj" label="恢复形态" imageMso="Refresh" screentip="将黄色变形控制点还原为默认几何形态" onAction="DrawResetAdj" sizeString="86"/>
+              <button id="DrawDelete" label="删除形状" imageMso="Close" screentip="删除选中形状（Delete，可撤销）" onAction="DrawDelete" sizeString="86"/>
+            </box>
+            <box boxStyle="vertical">
+              <labelControl id="DrawShapeMeta" fontSize="11"/>
+              <labelControl id="DrawShapeSize" style="weak" fontSize="11"/>
             </box>
           </group>
         </tab>
