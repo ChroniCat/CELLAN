@@ -1,6 +1,8 @@
 use sheetcore::chart_engine::{
-    analyze_selection, build_smart_chart, compute_box_whisker, compute_error_bar_deltas,
+    analyze_selection, build_smart_chart, chart_has_visible_data_labels, chart_label_capabilities,
+    clear_all_data_labels, compose_data_label, compute_box_whisker, compute_error_bar_deltas,
     compute_funnel, compute_histogram, compute_treemap, compute_trendline, compute_waterfall,
+    effective_label_position, enable_default_data_labels, pie_labels_use_callout,
     switch_row_column,
 };
 use sheetcore::chart_svg::render_chart_svg;
@@ -555,4 +557,220 @@ fn svg_export_and_pdf_print_support_all_advanced_chart_kinds() {
             "{kind:?} PDF page_ops should emit drawing ops"
         );
     }
+}
+
+#[test]
+fn all_22_chart_kinds_label_capabilities_svg_and_print_reflect_every_option() {
+    let make_chart = |kind: ChartKind| -> Chart {
+        Chart {
+            kind,
+            title: format!("标签测试-{}", kind.label()),
+            series: vec![
+                Series {
+                    name: "营收".into(),
+                    cats: vec!["Q1".into(), "Q2".into(), "Q3".into(), "Q4".into()],
+                    vals: vec![120.0, 180.0, 150.0, 210.0],
+                    xv: vec![10.0, 25.0, 40.0, 55.0],
+                    sizes: vec![12.0, 24.0, 18.0, 32.0],
+                    ..Default::default()
+                },
+                Series {
+                    name: "利润".into(),
+                    cats: vec!["Q1".into(), "Q2".into(), "Q3".into(), "Q4".into()],
+                    vals: vec![40.0, 65.0, 52.0, 88.0],
+                    xv: vec![12.0, 28.0, 44.0, 60.0],
+                    sizes: vec![8.0, 16.0, 14.0, 22.0],
+                    kind: (kind == ChartKind::Combo).then_some(ChartKind::Line),
+                    secondary: kind == ChartKind::Combo,
+                    ..Default::default()
+                },
+            ],
+            legend: false,
+            legend_pos: "b".into(),
+            anchor: (0, 0, 14, 9),
+            ..Default::default()
+        }
+    };
+
+    // 1. 空图表与 Unknown 图表不应声明可用数据标签能力
+    let empty_col = Chart { kind: ChartKind::Column, ..Default::default() };
+    let empty_caps = chart_label_capabilities(&empty_col);
+    assert!(!empty_caps.supports_legend);
+    assert!(!empty_caps.supports_value && !empty_caps.supports_category && !empty_caps.supports_series);
+    assert!(empty_caps.allowed_positions.is_empty());
+
+    let unknown_ch = make_chart(ChartKind::Unknown);
+    assert!(chart_label_capabilities(&unknown_ch).allowed_positions.is_empty());
+
+    // 2. 箱线图按系列分箱 vs 按重复分类分箱的类别能力区分
+    let bw_series = make_chart(ChartKind::BoxWhisker);
+    let bw_series_caps = chart_label_capabilities(&bw_series);
+    assert!(!bw_series_caps.supports_category);
+    assert!(bw_series_caps.supports_series);
+
+    let bw_cat = Chart {
+        kind: ChartKind::BoxWhisker,
+        series: vec![Series {
+            name: "耗时".into(),
+            cats: vec!["A组".into(), "A组".into(), "B组".into(), "B组".into()],
+            vals: vec![10.0, 14.0, 22.0, 30.0],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let bw_cat_caps = chart_label_capabilities(&bw_cat);
+    assert!(bw_cat_caps.supports_category);
+    assert!(bw_cat_caps.supports_series);
+
+    // 3. 饼图外侧牵引 vs 扇区内部的引导线能力联动
+    let mut pie = make_chart(ChartKind::Pie);
+    assert!(!pie_labels_use_callout(&pie));
+    enable_default_data_labels(&mut pie);
+    assert!(pie_labels_use_callout(&pie));
+    pie.label_opts.position = "ctr".into();
+    assert!(!pie_labels_use_callout(&pie));
+    pie.label_opts.position = "outEnd".into();
+    assert!(pie_labels_use_callout(&pie));
+
+    // 4. 遍历全部 22 种可创建图型：校验能力矩阵、SVG 每个开关及位置切换均产生真实变化
+    for &kind in ChartKind::all_creatable() {
+        let mut base = make_chart(kind);
+        clear_all_data_labels(&mut base);
+        let caps = chart_label_capabilities(&base);
+        assert!(caps.supports_legend, "{kind:?} should support legend");
+        assert!(!chart_has_visible_data_labels(&base), "{kind:?} baseline should have no labels");
+        assert!(
+            caps.allowed_positions.contains(&effective_label_position(kind, "")),
+            "{kind:?} effective default position must be in allowed_positions"
+        );
+
+        let svg_base = render_chart_svg(&base, 720.0, 420.0, DateSystem::D1900);
+
+        // 图例开关与方位切换
+        let mut with_leg = base.clone();
+        with_leg.legend = true;
+        with_leg.legend_pos = "b".into();
+        let svg_leg_b = render_chart_svg(&with_leg, 720.0, 420.0, DateSystem::D1900);
+        assert_ne!(svg_leg_b, svg_base, "{kind:?} enabling legend must change SVG");
+        with_leg.legend_pos = "t".into();
+        let svg_leg_t = render_chart_svg(&with_leg, 720.0, 420.0, DateSystem::D1900);
+        with_leg.legend_pos = "r".into();
+        let svg_leg_r = render_chart_svg(&with_leg, 720.0, 420.0, DateSystem::D1900);
+        assert_ne!(svg_leg_b, svg_leg_t, "{kind:?} legend pos b vs t");
+        assert_ne!(svg_leg_b, svg_leg_r, "{kind:?} legend pos b vs r");
+
+        // 逐个勾选受支持的数据标签内容
+        if caps.supports_value {
+            let mut ch = base.clone();
+            ch.show_labels = true;
+            assert!(chart_has_visible_data_labels(&ch));
+            let svg = render_chart_svg(&ch, 720.0, 420.0, DateSystem::D1900);
+            assert_ne!(svg, svg_base, "{kind:?} show_labels must change SVG");
+        }
+        if caps.supports_category {
+            let mut ch = base.clone();
+            ch.label_opts.show_cat = true;
+            assert!(chart_has_visible_data_labels(&ch));
+            let svg = render_chart_svg(&ch, 720.0, 420.0, DateSystem::D1900);
+            assert_ne!(svg, svg_base, "{kind:?} show_cat must change SVG");
+        }
+        if caps.supports_series {
+            let mut ch = base.clone();
+            ch.label_opts.show_ser = true;
+            assert!(chart_has_visible_data_labels(&ch));
+            let svg = render_chart_svg(&ch, 720.0, 420.0, DateSystem::D1900);
+            assert_ne!(svg, svg_base, "{kind:?} show_ser must change SVG");
+        }
+        if caps.supports_percent {
+            let mut ch = base.clone();
+            ch.label_opts.show_pct = true;
+            assert!(chart_has_visible_data_labels(&ch));
+            let svg = render_chart_svg(&ch, 720.0, 420.0, DateSystem::D1900);
+            assert_ne!(svg, svg_base, "{kind:?} show_pct must change SVG");
+        }
+        if caps.supports_leader_lines {
+            let mut ch = base.clone();
+            ch.label_opts.show_pct = true;
+            ch.label_opts.position = "outEnd".into();
+            ch.label_opts.leader_lines = false;
+            let svg_no_lead = render_chart_svg(&ch, 720.0, 420.0, DateSystem::D1900);
+            ch.label_opts.leader_lines = true;
+            let svg_lead = render_chart_svg(&ch, 720.0, 420.0, DateSystem::D1900);
+            assert_ne!(svg_no_lead, svg_lead, "{kind:?} leader_lines toggle must change SVG");
+        }
+
+        // 所有允许的标签位置在 SVG 中必须两两不同
+        let mut pos_svgs = Vec::new();
+        for &pos in caps.allowed_positions {
+            let mut ch = base.clone();
+            ch.show_labels = true;
+            ch.label_opts.position = pos.into();
+            let svg = render_chart_svg(&ch, 720.0, 420.0, DateSystem::D1900);
+            pos_svgs.push((pos, svg));
+        }
+        for i in 0..pos_svgs.len() {
+            for j in (i + 1)..pos_svgs.len() {
+                assert_ne!(
+                    pos_svgs[i].1, pos_svgs[j].1,
+                    "{kind:?} SVG label position '{}' vs '{}' must differ",
+                    pos_svgs[i].0, pos_svgs[j].0
+                );
+            }
+        }
+    }
+
+    // 5. 100% 堆积图数值标签应显示原始数值而非乘以 100 的百分比；PDF 打印亦遵守标签开关
+    for kind in [ChartKind::ColumnStacked100, ChartKind::AreaStacked100] {
+        let mut ch = make_chart(kind);
+        clear_all_data_labels(&mut ch);
+        ch.show_labels = true;
+        let svg = render_chart_svg(&ch, 720.0, 420.0, DateSystem::D1900);
+        assert!(svg.contains(">120<"), "{kind:?} should render raw value 120 in SVG");
+        assert!(!svg.contains("12000%"), "{kind:?} must not format raw value as 12000%");
+    }
+
+    for kind in [
+        ChartKind::Pie,
+        ChartKind::Funnel,
+        ChartKind::Treemap,
+        ChartKind::Scatter,
+        ChartKind::Radar,
+        ChartKind::BoxWhisker,
+        ChartKind::ColumnStacked100,
+    ] {
+        let mut off = make_chart(kind);
+        clear_all_data_labels(&mut off);
+        let mut on = off.clone();
+        on.show_labels = true;
+        on.label_opts.show_ser = true;
+
+        let mut wb_off = Workbook::new_blank();
+        wb_off.sheets[0].set(0, 0, txt("x"));
+        wb_off.sheets[0].charts.push(off);
+        let ops_off = page_ops(&wb_off, 0, &paginate(&wb_off.sheets[0], &wb_off.sheets[0].page), 0);
+
+        let mut wb_on = Workbook::new_blank();
+        wb_on.sheets[0].set(0, 0, txt("x"));
+        wb_on.sheets[0].charts.push(on);
+        let ops_on = page_ops(&wb_on, 0, &paginate(&wb_on.sheets[0], &wb_on.sheets[0].page), 0);
+
+        assert!(
+            ops_on.texts.len() > ops_off.texts.len(),
+            "{kind:?} PDF print should emit more text ops when labels enabled ({} vs {})",
+            ops_on.texts.len(),
+            ops_off.texts.len()
+        );
+    }
+
+    // compose_data_label 顺序与裁剪契约
+    let mut ch = make_chart(ChartKind::ColumnStacked);
+    ch.show_labels = true;
+    ch.label_opts.show_ser = true;
+    ch.label_opts.show_cat = true;
+    ch.label_opts.show_pct = true;
+    let caps = chart_label_capabilities(&ch);
+    assert_eq!(
+        compose_data_label(&ch, caps, Some("营收"), Some("Q1"), Some("120"), Some("75%"), " · "),
+        "营收 · Q1 · 120 · 75%"
+    );
 }
