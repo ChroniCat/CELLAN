@@ -73,6 +73,7 @@ pub mod pivot_xml;
 pub mod qtable;
 pub mod model;
 pub mod currency;
+pub mod number_format_catalog;
 pub mod input_parse;
 pub mod style;
 pub mod style_ext;

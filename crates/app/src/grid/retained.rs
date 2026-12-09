@@ -444,17 +444,25 @@ impl SheetApp {
             return;
         }
         let fg = pat.fg.unwrap_or([120, 128, 138]);
-        let col = Color32::from_rgba_unmultiplied(fg[0], fg[1], fg[2], 170);
-        let step = 5.0f32;
+        let is_dark = kind.starts_with("dark");
+        let is_medium = kind.starts_with("medium");
+        let alpha = if is_dark { 220 } else if is_medium { 185 } else { 170 };
+        let col = Color32::from_rgba_unmultiplied(fg[0], fg[1], fg[2], alpha);
+        let stroke_w = if is_dark { 1.6f32 } else { 0.85f32 };
+        let step = if is_dark { 5.0f32 } else { 4.5f32 };
         let horiz = kind.contains("Horizontal") || kind.contains("Grid");
         let vert = kind.contains("Vertical") || kind.contains("Grid");
         let diag_up = kind.contains("Up") || kind.contains("Trellis");
         let diag_dn = kind.contains("Down") || kind.contains("Trellis");
+        let line_style = if is_dark { 2u8 } else { 7u8 };
         if horiz {
             let mut y = rect.min.y + step * 0.5;
             while y < rect.max.y {
                 mesh.add_colored_rect(
-                    Rect::from_min_max(egui::pos2(rect.min.x, y), egui::pos2(rect.max.x, (y + 0.8).min(rect.max.y))),
+                    Rect::from_min_max(
+                        egui::pos2(rect.min.x, y),
+                        egui::pos2(rect.max.x, (y + stroke_w).min(rect.max.y)),
+                    ),
                     col,
                 );
                 y += step;
@@ -464,7 +472,10 @@ impl SheetApp {
             let mut x = rect.min.x + step * 0.5;
             while x < rect.max.x {
                 mesh.add_colored_rect(
-                    Rect::from_min_max(egui::pos2(x, rect.min.y), egui::pos2((x + 0.8).min(rect.max.x), rect.max.y)),
+                    Rect::from_min_max(
+                        egui::pos2(x, rect.min.y),
+                        egui::pos2((x + stroke_w).min(rect.max.x), rect.max.y),
+                    ),
                     col,
                 );
                 x += step;
@@ -481,30 +492,42 @@ impl SheetApp {
                     let p1 = egui::pos2(rect.min.x + (d - ch).max(0.0), rect.min.y + d.min(ch));
                     let p2 = egui::pos2(rect.min.x + d.min(cw), rect.min.y + (d - cw).max(0.0));
                     if p1.distance_sq(p2) > 0.25 {
-                        border_lines::append_to_mesh(mesh, p1, p2, 7, col, 1.0);
+                        border_lines::append_to_mesh(mesh, p1, p2, line_style, col, 1.0);
                     }
                 }
                 if diag_dn {
                     let p1 = egui::pos2(rect.min.x + (d - ch).max(0.0), rect.max.y - d.min(ch));
                     let p2 = egui::pos2(rect.min.x + d.min(cw), rect.max.y - (d - cw).max(0.0));
                     if p1.distance_sq(p2) > 0.25 {
-                        border_lines::append_to_mesh(mesh, p1, p2, 7, col, 1.0);
+                        border_lines::append_to_mesh(mesh, p1, p2, line_style, col, 1.0);
                     }
                 }
                 d += dstep;
             }
         }
         if !horiz && !vert && !diag_up && !diag_dn {
-            let dot_step = if kind.contains("0625") { 6.0f32 } else { 4.0f32 };
+            // 区分 5 档网点密度：darkGray (75%) / mediumGray (50%) / lightGray (25%) / gray125 (12.5%) / gray0625 (6.25%)
+            let (dot_step, dot_sz) = match kind {
+                "darkGray" => (2.5f32, 1.8f32),
+                "mediumGray" => (3.0f32, 1.5f32),
+                "lightGray" => (4.0f32, 1.2f32),
+                "gray125" => (5.0f32, 1.1f32),
+                "gray0625" => (6.5f32, 1.0f32),
+                _ => (4.0f32, 1.1f32),
+            };
             let mut row = 0usize;
-            let mut y = rect.min.y + 1.5;
-            while y < rect.max.y - 1.0 {
-                let mut x = rect.min.x + if row % 2 == 0 { 1.5 } else { 1.5 + dot_step * 0.5 };
-                while x < rect.max.x - 1.0 {
-                    mesh.add_colored_rect(
-                        Rect::from_min_size(egui::pos2(x, y), egui::vec2(1.1, 1.1)),
-                        col,
-                    );
+            let mut y = rect.min.y + 1.0;
+            while y < rect.max.y - 0.5 {
+                let mut x = rect.min.x + if row % 2 == 0 { 1.0 } else { 1.0 + dot_step * 0.5 };
+                while x < rect.max.x - 0.5 {
+                    let w = dot_sz.min((rect.max.x - x).max(0.0));
+                    let h = dot_sz.min((rect.max.y - y).max(0.0));
+                    if w > 0.1 && h > 0.1 {
+                        mesh.add_colored_rect(
+                            Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)),
+                            col,
+                        );
+                    }
                     x += dot_step;
                 }
                 y += dot_step;
@@ -526,7 +549,11 @@ impl SheetApp {
         let ov = rc.cf_map.get(&(r, c));
         let sid = sh.style_of(r, c);
         let st = rc.wb.styles.get(sid);
-        let pattern = rc.wb.styles.pattern_of(sid).cloned();
+        let pattern = rc
+            .wb
+            .styles
+            .effective_pattern_of(sid)
+            .map(std::borrow::Cow::into_owned);
         let (table_header, table_fill) = if sh.tables.is_empty() {
             (false, None)
         } else if let Some(t) = sh
@@ -566,9 +593,18 @@ impl SheetApp {
                 .find(|p| p.target_sheet == rc.sheet_idx && p.last_meta.contains(r, c))
                 .and_then(|p| p.render_cell_style(r, c))
         };
+        let cell_bg = if let Some(p) = &pattern {
+            if !p.kind.is_empty() && p.kind != "solid" && p.kind != "none" {
+                p.bg
+            } else {
+                st.fill
+            }
+        } else {
+            st.fill
+        };
         let bg_fill = ov
             .and_then(|o| o.fill)
-            .or(st.fill)
+            .or(cell_bg)
             .map(|rgb| Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
             .or(table_fill)
             .or_else(|| {

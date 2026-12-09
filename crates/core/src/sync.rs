@@ -1946,6 +1946,9 @@ pub fn cell_style_hash(s: &crate::style::CellStyle) -> u64 {
     s.size.to_bits().hash(&mut h);
     s.color.hash(&mut h);
     s.fill.hash(&mut h);
+    if let Some(fp) = s.fill_pattern {
+        fp.hash(&mut h);
+    }
     s.halign.hash(&mut h);
     s.valign.hash(&mut h);
     s.wrap.hash(&mut h);

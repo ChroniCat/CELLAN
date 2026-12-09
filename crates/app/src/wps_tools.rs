@@ -60,7 +60,10 @@ impl SheetApp {
             self.clipboard.last_fill_color = c;
             self.push_recent_color(c);
         }
-        self.apply_style(move |s| s.fill = rgb);
+        self.apply_style(move |s| {
+            s.fill = rgb;
+            s.fill_pattern = Some(sheetcore::style_ext::SimpleFillPattern::CLEAR);
+        });
         self.set_repeat_action(crate::RepeatAction::FillColor(rgb));
     }
 

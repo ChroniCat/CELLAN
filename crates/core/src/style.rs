@@ -61,18 +61,30 @@ impl Border {
     }
 }
 
-/// 字体下拉的候选：内嵌四款 + 系统四款。
+/// 字体下拉的候选：内嵌四款 + 常用中英文系统字体（与 `system_fonts` 零拷贝映射表对齐）。
 ///
-/// 系统那四款（宋体/黑体/微软雅黑/等线）没有内嵌字形，绘制时按 `font_class`
-/// 映射到内嵌子集，保证「选了就有字形」；写盘时仍写用户选的原名。
+/// 系统字体在 Windows 上按需零拷贝加载，缺失时按 `font_class` 回退到最接近的内嵌字族；
+/// 写盘时始终保留用户选择的原字体名。
 pub const FONT_CHOICES: &[&str] = &[
     "",
     "宋体",
     "黑体",
     "微软雅黑",
     "等线",
+    "楷体",
+    "仿宋",
     "思源黑体",
     "思源宋体",
+    "Arial",
+    "Calibri",
+    "Times New Roman",
+    "Cambria",
+    "Consolas",
+    "Segoe UI",
+    "Verdana",
+    "Tahoma",
+    "Georgia",
+    "Courier New",
     "Inter",
     "JetBrains Mono",
 ];
@@ -88,8 +100,20 @@ pub fn normalize_font(name: &str) -> String {
         "simhei" | "黑体" => "黑体".into(),
         "microsoft yahei" | "微软雅黑" => "微软雅黑".into(),
         "dengxian" | "等线" => "等线".into(),
+        "kaiti" | "楷体" | "楷体_gb2312" => "楷体".into(),
+        "fangsong" | "仿宋" | "仿宋_gb2312" => "仿宋".into(),
         "noto sans sc" | "source han sans sc" | "思源黑体" => "思源黑体".into(),
         "noto serif sc" | "source han serif sc" | "思源宋体" => "思源宋体".into(),
+        "arial" => "Arial".into(),
+        "calibri" => "Calibri".into(),
+        "times new roman" => "Times New Roman".into(),
+        "cambria" => "Cambria".into(),
+        "consolas" => "Consolas".into(),
+        "segoe ui" => "Segoe UI".into(),
+        "verdana" => "Verdana".into(),
+        "tahoma" => "Tahoma".into(),
+        "georgia" => "Georgia".into(),
+        "courier new" => "Courier New".into(),
         "inter" => "Inter".into(),
         "jetbrains mono" => "JetBrains Mono".into(),
         _ => t.to_string(),
@@ -103,11 +127,11 @@ pub enum FontClass {
     Default,
     /// 黑体系：思源黑体 / 黑体 / 微软雅黑 / 等线
     Sans,
-    /// 宋体系：思源宋体 / 宋体
+    /// 宋体系：思源宋体 / 宋体 / 楷体 / 仿宋 / Times New Roman / Cambria / Georgia
     Serif,
-    /// 英文正文：Inter
+    /// 英文正文：Inter / Arial / Calibri / Segoe UI / Verdana / Tahoma
     Latin,
-    /// 等宽：JetBrains Mono
+    /// 等宽：JetBrains Mono / Consolas / Courier New
     Mono,
 }
 
@@ -123,14 +147,16 @@ impl FontClass {
     }
 }
 
-/// 名字 → 字体族：四款系统字体映射到最接近的内嵌子集，未知字体回退默认。
+/// 名字 → 字体族：常用系统字体映射到最接近的内嵌子集，未知字体回退默认。
 pub fn font_class(name: &str) -> FontClass {
     match normalize_font(name).as_str() {
         "" => FontClass::Default,
-        "宋体" | "思源宋体" => FontClass::Serif,
+        "宋体" | "思源宋体" | "楷体" | "仿宋" | "Times New Roman" | "Cambria" | "Georgia" => {
+            FontClass::Serif
+        }
         "黑体" | "微软雅黑" | "等线" | "思源黑体" => FontClass::Sans,
-        "Inter" => FontClass::Latin,
-        "JetBrains Mono" => FontClass::Mono,
+        "Inter" | "Arial" | "Calibri" | "Segoe UI" | "Verdana" | "Tahoma" => FontClass::Latin,
+        "JetBrains Mono" | "Consolas" | "Courier New" => FontClass::Mono,
         _ => FontClass::Default,
     }
 }
@@ -168,6 +194,9 @@ pub struct CellStyle {
     pub color: [u8; 3],
     /// 底色，None 表示无填充
     pub fill: Option<[u8; 3]>,
+    /// 图案填充（非纯色条纹/网点，与 `fill` 底色可叠加；`None` 表示无图案）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_pattern: Option<crate::style_ext::SimpleFillPattern>,
     /// 0 常规 1 左 2 中 3 右 4 跨列居中 5 分散对齐
     pub halign: u8,
     /// 0 常规 1 上 2 中 3 下
@@ -213,6 +242,7 @@ impl Default for CellStyle {
             size: 0.0,
             color: [0, 0, 0],
             fill: None,
+            fill_pattern: None,
             halign: 0,
             valign: 0,
             wrap: false,
@@ -296,6 +326,9 @@ fn hash_of(s: &CellStyle) -> u64 {
     s.size.to_bits().hash(&mut h);
     s.color.hash(&mut h);
     s.fill.hash(&mut h);
+    if let Some(fp) = s.fill_pattern {
+        fp.hash(&mut h);
+    }
     s.halign.hash(&mut h);
     s.valign.hash(&mut h);
     s.wrap.hash(&mut h);
@@ -372,7 +405,10 @@ impl StyleTable {
         })
     }
 
-    pub fn intern(&mut self, s: CellStyle) -> u16 {
+    pub fn intern(&mut self, mut s: CellStyle) -> u16 {
+        if s.fill_pattern.is_some_and(|p| p.kind == 0) {
+            s.fill_pattern = None;
+        }
         let k = hash_of(&s);
         if let Some(&id) = self.0.index.get(&k) {
             if self.0.styles[id as usize] == s
@@ -427,11 +463,14 @@ impl StyleTable {
     /// 完整保留扩展元数据（主题色、图案填充、quotePrefix）的样式驻留。
     pub fn intern_with_ext(
         &mut self,
-        s: CellStyle,
+        mut s: CellStyle,
         theme: crate::style_theme::XfTheme,
         pattern: Option<crate::style_ext::FillPattern>,
         quote: bool,
     ) -> u16 {
+        if s.fill_pattern.is_some_and(|p| p.kind == 0) {
+            s.fill_pattern = None;
+        }
         let is_plain = theme == crate::style_theme::XfTheme::default()
             && pattern.is_none()
             && !quote;
@@ -474,19 +513,29 @@ impl StyleTable {
     }
 
     /// 基于已有样式 ID 派生修改后的新样式：凡未改动的颜色/填充/前导撇号，自动继承原主题色、图案与 quotePrefix。
-    pub fn intern_derived(&mut self, base_id: u16, s: CellStyle) -> u16 {
+    pub fn intern_derived(&mut self, base_id: u16, mut s: CellStyle) -> u16 {
+        let clear_pattern = s.fill_pattern.is_some_and(|p| p.kind == 0);
+        if clear_pattern {
+            s.fill_pattern = None;
+        }
         let base = self.get(base_id).clone();
-        if s == base {
+        if s == base
+            && (!clear_pattern
+                || (self.pattern_of(base_id).is_none() && self.theme_of(base_id).fill.is_none()))
+        {
             return base_id;
         }
         let mut theme = self.theme_of(base_id);
         if s.color != base.color {
             theme.font = None;
         }
-        if s.fill != base.fill {
+        if clear_pattern || s.fill != base.fill || s.fill_pattern != base.fill_pattern {
             theme.fill = None;
         }
-        let pattern = if s.fill != base.fill {
+        // 若调用方显式清除图案（`SimpleFillPattern::CLEAR`）、改动背景色或设置了新的 `fill_pattern`，
+        // 撤销旧的外部平行图案表条目；若 `s.fill_pattern` 为 `Some`（如 Ctrl+1 图案页保持图案仅换背景色），
+        // 保留 `s.fill_pattern` 使背景色与图案共存。
+        let pattern = if clear_pattern || s.fill_pattern.is_some() || s.fill != base.fill {
             None
         } else {
             self.pattern_of(base_id).cloned()
@@ -570,6 +619,18 @@ impl StyleTable {
 
     pub fn pattern_of(&self, id: u16) -> Option<&crate::style_ext::FillPattern> {
         self.0.patterns.get(id as usize).and_then(|p| p.as_ref())
+    }
+
+    /// 统一的生效图案填充视图：优先返回平行表中的无损外部图案（保留主题色/索引色），
+    /// 否则将用户在 `CellStyle.fill_pattern` 中设置的图案转换为 `FillPattern`。
+    pub fn effective_pattern_of(&self, id: u16) -> Option<std::borrow::Cow<'_, crate::style_ext::FillPattern>> {
+        if let Some(p) = self.pattern_of(id) {
+            return Some(std::borrow::Cow::Borrowed(p));
+        }
+        let st = self.0.styles.get(id as usize)?;
+        st.fill_pattern
+            .filter(|fp| fp.kind != 0)
+            .map(|fp| std::borrow::Cow::Owned(fp.to_fill_pattern(st.fill)))
     }
 
     pub fn set_diag(&mut self, id: u16, d: crate::style_ext::DiagBorder) {
@@ -938,9 +999,15 @@ pub fn format_value_in_fit(
     crate::formula::with_date_system(sys, || format_value_fit(v, fmt, cap))
 }
 
+#[inline]
+fn is_general_format_code(s: &str) -> bool {
+    s.eq_ignore_ascii_case("general") || s.eq_ignore_ascii_case("g/通用格式")
+}
+
 pub fn format_value_fit(v: &crate::model::Value, fmt: &str, cap: usize) -> String {
     use crate::model::Value;
-    if fmt.trim().is_empty() || fmt.eq_ignore_ascii_case("general") {
+    let trimmed = fmt.trim();
+    if trimmed.is_empty() || is_general_format_code(trimmed) {
         return match v {
             Value::Number(n) => general_display(*n, cap),
             other => other.display(),
@@ -993,7 +1060,7 @@ fn find_accounting_star(raw: &str) -> Option<(usize, char, usize)> {
                     }
                 }
             }
-            '\\' | '_' => {
+            '\\' | '!' | '_' => {
                 let _ = it.next();
             }
             '[' => {
@@ -1111,7 +1178,7 @@ impl FormatSection {
                 prefix,
                 suffix,
             }
-        } else if cleaned_for_neg.trim().eq_ignore_ascii_case("general") {
+        } else if is_general_format_code(cleaned_for_neg.trim()) {
             SectionKind::General
         } else {
             let sec = cleaned_for_neg.trim();
@@ -1223,7 +1290,7 @@ fn dbnum_general_affixes(sec: &str) -> Option<(String, String)> {
                     }
                 }
             }
-            '\\' | '_' | '*' => {
+            '\\' | '!' | '_' | '*' => {
                 let _ = it.next();
             }
             '0' | '#' | '?' | '%' | '‰' => return None,
@@ -1275,7 +1342,7 @@ fn find_numeric_pattern_span(sec: &str) -> Option<(usize, usize)> {
                     }
                 }
             }
-            '\\' | '_' | '*' => {
+            '\\' | '!' | '_' | '*' => {
                 let _ = it.next();
             }
             '.' if matches!(it.peek(), Some(&(_, '0' | '#' | '?'))) => {
@@ -1311,7 +1378,7 @@ fn find_unquoted_exp(sec: &str) -> Option<usize> {
                     }
                 }
             }
-            '\\' | '_' | '*' => {
+            '\\' | '!' | '_' | '*' => {
                 let _ = it.next();
             }
             'E' | 'e' => {
@@ -1338,7 +1405,7 @@ fn count_unquoted(sec: &str, needle: char) -> usize {
                     }
                 }
             }
-            '\\' | '_' | '*' => {
+            '\\' | '!' | '_' | '*' => {
                 let _ = it.next();
             }
             x if x == needle => n += 1,
@@ -1359,7 +1426,7 @@ fn section_cond(sec: &str) -> Option<SectionCond> {
                     }
                 }
             }
-            '\\' => {
+            '\\' | '!' => {
                 let _ = chars.next();
             }
             '[' => {
@@ -1432,8 +1499,9 @@ enum MaskTok {
     Lit(String),
 }
 
-/// 掩码数字格式（如 `000-0000`、`0000 0000`、`000-00-0000`、`(000) 000-0000`）：
-/// 无小数点且数字占位符被字面量分隔为多段时，按右对齐逐位填槽，超出部分挂到最左数字槽前。
+/// 掩码数字格式（如 `000-0000`、`0000 0000`、`000-00-0000`、`(000) 000-0000`、`0!.0,"万元"`、`0!.00,,"亿元"`）：
+/// 无未转义小数点且数字占位符被字面量分隔为多段时，按右对齐逐位填槽，超出部分挂到最左数字槽前；
+/// 支持紧跟末段数字之后的千位缩放逗号（每个 `,` 除以 1000，与 Excel/WPS 万元/亿元格式完全一致）。
 struct MaskSection {
     tokens: Vec<MaskTok>,
     digit_count: usize,
@@ -1449,6 +1517,7 @@ impl MaskSection {
         let mut in_run = false;
         let mut has_zero = false;
         let mut has_dot = false;
+        let mut scale_commas = 0i32;
         let mut lit_buf = String::new();
         let flush_lit = |buf: &mut String, toks: &mut Vec<MaskTok>| {
             if !buf.is_empty() {
@@ -1467,7 +1536,7 @@ impl MaskSection {
                         lit_buf.push(c2);
                     }
                 }
-                '\\' => {
+                '\\' | '!' => {
                     in_run = false;
                     if let Some(c2) = it.next() {
                         lit_buf.push(c2);
@@ -1512,8 +1581,18 @@ impl MaskSection {
                     tokens.push(MaskTok::Digit(c));
                 }
                 ',' if in_run => {
-                    // 千分位逗号不属于掩码分隔，交由普通 NumberSection 处理
-                    return None;
+                    // 连续逗号若紧跟数字占位符则为千分位分组（交给 NumberSection）；
+                    // 否则为 Excel/WPS 末尾千倍缩放逗号（如 `0!.0,"万"`、`0!.00,,"亿元"`）。
+                    let mut commas = 1i32;
+                    while matches!(it.peek(), Some(&',')) {
+                        let _ = it.next();
+                        commas += 1;
+                    }
+                    if matches!(it.peek(), Some(&('0' | '#' | '?'))) {
+                        return None;
+                    }
+                    scale_commas += commas;
+                    in_run = false;
                 }
                 '@' => {
                     in_run = false;
@@ -1532,8 +1611,13 @@ impl MaskSection {
             tokens,
             digit_count,
             has_zero,
-            scale,
+            scale: scale / 1000f64.powi(scale_commas),
         })
+    }
+
+    #[inline]
+    fn rounds_to_zero(&self, val: f64) -> bool {
+        (val * self.scale).abs().round() == 0.0
     }
 
     fn render(&self, val: f64) -> String {
@@ -1895,7 +1979,7 @@ fn format_sections(fmt: &str) -> std::rc::Rc<[FormatSection]> {
 /// Numeric value consumed by dependent formulas in an Excel precision-as-displayed workbook.
 pub(crate) fn displayed_precision(n: f64, fmt: &str) -> f64 {
     let n = crate::formula::functions::round_sig15(n);
-    if n == 0.0 || !n.is_finite() || fmt.is_empty() || fmt.eq_ignore_ascii_case("General") {
+    if n == 0.0 || !n.is_finite() || fmt.is_empty() || is_general_format_code(fmt.trim()) {
         return n;
     }
     let sections = format_sections(fmt);
@@ -1940,7 +2024,7 @@ fn has_unquoted_at(sec: &str) -> bool {
                     }
                 }
             }
-            '\\' | '_' | '*' => {
+            '\\' | '!' | '_' | '*' => {
                 let _ = chars.next();
             }
             '[' => {
@@ -1977,7 +2061,7 @@ fn format_value_core(
         if fmt.is_empty() {
             return Ok(String::new());
         }
-        if fmt.eq_ignore_ascii_case("general") {
+        if is_general_format_code(fmt.trim()) {
             return Ok(match v {
                 Value::Number(n) => text_general_number(*n),
                 Value::Empty => "0".to_string(),
@@ -1991,7 +2075,7 @@ fn format_value_core(
                 other => other.display(),
             });
         }
-    } else if fmt.trim().is_empty() || fmt.eq_ignore_ascii_case("general") {
+    } else if fmt.trim().is_empty() || is_general_format_code(fmt.trim()) {
         return Ok(match v {
             Value::Number(n) => general_display(*n, 11),
             other => other.display(),
@@ -2109,6 +2193,9 @@ fn format_value_sections(
                     }
                 }
                 SectionKind::Mask(mask) => {
+                    if need_minus && mask.rounds_to_zero(val) {
+                        need_minus = false;
+                    }
                     let s = mask.render(val);
                     match sec.dbnum {
                         Some(kind) => crate::dbnum::map_digits_for_number(&s, kind),
@@ -2419,7 +2506,7 @@ fn section_color(sec: &str) -> Option<[u8; 3]> {
             }
             continue;
         }
-        if c == '\\' {
+        if c == '\\' || c == '!' {
             let _ = chars.next();
             continue;
         }
@@ -2471,7 +2558,7 @@ fn split_sections(fmt: &str) -> Vec<String> {
                 in_quote = !in_quote;
                 cur.push(c);
             }
-            '\\' => {
+            '\\' | '!' => {
                 cur.push(c);
                 if let Some(n) = chars.next() {
                     cur.push(n);
@@ -2510,7 +2597,7 @@ fn render_text_section(text: &str, sec: &str) -> String {
                     out.push(c2);
                 }
             }
-            '\\' => {
+            '\\' | '!' => {
                 if let Some(c2) = chars.next() {
                     out.push(c2);
                 }
@@ -2550,7 +2637,7 @@ fn strip_brackets(s: &str) -> String {
         if c == '"' {
             in_quote = !in_quote;
             out.push(c);
-        } else if !in_quote && c == '\\' {
+        } else if !in_quote && (c == '\\' || c == '!') {
             out.push(c);
             if let Some(c2) = chars.next() {
                 out.push(c2);
@@ -2955,7 +3042,7 @@ fn render_literals(s: &str) -> String {
                     out.push(c2);
                 }
             }
-            '\\' => {
+            '\\' | '!' => {
                 if let Some(c2) = chars.next() {
                     out.push(c2);
                 }
@@ -3052,7 +3139,7 @@ fn strip_literals(fmt: &str) -> String {
                     }
                 }
             }
-            '\\' | '_' | '*' => {
+            '\\' | '!' | '_' | '*' => {
                 let _ = chars.next();
             }
             '[' => {
@@ -3296,7 +3383,7 @@ impl DateSection {
                 after_sec = false;
                 continue;
             }
-            if c == '\\' {
+            if c == '\\' || c == '!' {
                 i += 1;
                 if let Some(esc) = fmt[i..].chars().next() {
                     push_lit_char(&mut lits, &mut tokens, esc);

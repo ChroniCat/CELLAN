@@ -287,10 +287,11 @@ impl SheetApp {
                         (false, if en { "None" } else { "无" }, &[][..]),
                         (false, if en { "Outline" } else { "外边框" }, &[0, 1, 2, 3][..]),
                         (true, if en { "Inside" } else { "内部" }, &[4, 5][..]),
+                        (false, if en { "All" } else { "所有框线" }, &[0, 1, 2, 3, 4, 5][..]),
                     ] {
                         ui.add_enabled_ui(!is_inside || h || v, |ui| {
                             ui.vertical(|ui| {
-                                ui.set_width(if en { 62.0_f32 } else { 55.0_f32 });
+                                ui.set_width(if en { 58.0_f32 } else { 54.0_f32 });
                                 let clicked = icon(ui, edges, 32., name, None).clicked();
                                 if ui
                                     .add(egui::Label::new(name).sense(Sense::click()))
@@ -313,6 +314,36 @@ impl SheetApp {
                             });
                         });
                     }
+                    // 财务报表一键预置：中粗外框 + 细实线内框（单格仅设中粗外框）
+                    ui.vertical(|ui| {
+                        let name = if en { "Box+Grid" } else { "粗外细内" };
+                        ui.set_width(if en { 64.0_f32 } else { 56.0_f32 });
+                        let clicked = icon(ui, &[0, 1, 2, 3, 4, 5], 32., name, None)
+                            .on_hover_text(if en {
+                                "Apply medium outer border and thin inner grid lines"
+                            } else {
+                                "外框设为中等实线，内部设为细实线（财务报表常用）"
+                            })
+                            .clicked();
+                        if ui
+                            .add(egui::Label::new(name).sense(Sense::click()))
+                            .clicked()
+                            || clicked
+                        {
+                            let color = self.dialogs.format.fmt_border_color;
+                            let outer_pen = Border { style: 2, color };
+                            let inner_pen = Border { style: 1, color };
+                            for i in 0..4 {
+                                self.set_draft_line(i, outer_pen);
+                            }
+                            if h {
+                                self.set_draft_line(4, inner_pen);
+                            }
+                            if v {
+                                self.set_draft_line(5, inner_pen);
+                            }
+                        }
+                    });
                 });
                 crate::dlg_section(ui, if en { "Border" } else { "边框" });
                 ui.horizontal(|ui| {

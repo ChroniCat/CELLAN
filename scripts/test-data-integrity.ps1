@@ -52,7 +52,10 @@ try {
         "transform_text_in_rect_uses_authored_input_and_skips_spills_and_non_text",
         "tx_commit_contract_is_exact_across_noop_style_value_mixed_rich_and_remote",
         "biff8_saved_receipt_and_row_op_rebase_roundtrip_and_compat",
-        "overlay_propagates_biff8_source_and_row_ops_to_shared_peer_but_not_blank_guest")
+        "overlay_propagates_biff8_source_and_row_ops_to_shared_peer_but_not_blank_guest",
+        "wps_unit_scaling_and_bang_escape_formats",
+        "all_catalog_presets_format_and_inspect_cleanly",
+        "simple_fill_pattern_xlsx_fresh_delta_and_biff8_roundtrip")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "audit_extra_dist") @(
         "dated_cash_flows_keep_amounts_and_dates_on_the_same_row",
         "ols_limits_scratch_and_work_before_solving",
@@ -311,7 +314,8 @@ try {
         "biff8_bottom_pinned_cf_formula_multisave_and_rich_structural_host_receipt_coverage",
         "security_zero_fs_worker_parent_os_calls_heartbeats_junctions_and_unmounted_probes",
         "warm_sandbox_session_persistence_error_recovery_timeouts_cancel_and_zero_orphans",
-        "wb_insert_images_parallel_batch_order_fits_limits_xlsx_roundtrip_and_undo")
+        "wb_insert_images_parallel_batch_order_fits_limits_xlsx_roundtrip_and_undo",
+        "format_cells_wps_enhanced_all_six_tabs_roundtrip_and_undo")
     # Preserve individual assertions, even if an unrelated test was added in
     # the same commit. Check the tests actually executed, not the filter count.
     if ($env:CELLAN_ARCH_DIFF_BASE) {

@@ -686,7 +686,7 @@ impl ChromeState {
     }
 }
 
-/// 8a. 单元格格式对话框状态（19 字段）。
+/// 8a. 单元格格式对话框状态。
 pub(crate) struct FormatDialogState {
     pub(crate) fmt_dlg: bool,
     pub(crate) fmt_merge_pending: Option<bool>,
@@ -702,6 +702,20 @@ pub(crate) struct FormatDialogState {
     pub(crate) fmt_num_sym: usize,
     pub(crate) fmt_num_cur_mode: sheetcore::currency::CurrencyDisplayMode,
     pub(crate) fmt_num_sym_search: String,
+    /// 数值分类零值显示模式：0=默认(0)，1=横线("-")，2=隐藏("")
+    pub(crate) fmt_num_zero: u8,
+    /// 百分比分类风格：0=常规，1=正负号，2=红涨绿跌，3=绿涨红跌
+    pub(crate) fmt_num_pct_style: u8,
+    /// 科学记数分类：false=标准科学计数，true=工程计数法
+    pub(crate) fmt_num_sci_eng: bool,
+    /// 日期分类筛选组：0=全部，1=中文常用，2=国际格式，3=日期时间
+    pub(crate) fmt_num_date_group: u8,
+    /// 特殊分类左侧选中的类型组索引（如 5 = 单位：万元）
+    pub(crate) fmt_num_special_group: usize,
+    /// 自定义分类模板搜索词
+    pub(crate) fmt_num_custom_search: String,
+    /// 字体页签搜索过滤词
+    pub(crate) fmt_font_search: String,
     pub(crate) fmt_lines: [sheetcore::style::Border; 8],
     pub(crate) fmt_line_edits: [bool; 8],
     pub(crate) fmt_border_style: u8,

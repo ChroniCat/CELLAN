@@ -7,6 +7,82 @@
 use crate::style::StyleTable;
 use std::path::Path;
 
+/// 全部 17 种标准 OOXML / WPS / Excel 非纯色填充图案（ECMA-376 §18.18.55 `ST_PatternType`），
+/// 元组格式：`(OOXML 名称, 中文名称, 英文名称, BIFF8 fls 编码)`。
+pub const PATTERN_STYLES: &[(&str, &str, &str, u8)] = &[
+    ("darkGray", "75% 灰色", "75% Gray", 3),
+    ("mediumGray", "50% 灰色", "50% Gray", 2),
+    ("lightGray", "25% 灰色", "25% Gray", 4),
+    ("gray125", "12.5% 灰色", "12.5% Gray", 17),
+    ("gray0625", "6.25% 灰色", "6.25% Gray", 18),
+    ("darkHorizontal", "水平条纹", "Horizontal Stripe", 5),
+    ("darkVertical", "垂直条纹", "Vertical Stripe", 6),
+    ("darkDown", "逆对角线条纹", "Reverse Diagonal Stripe", 7),
+    ("darkUp", "对角线条纹", "Diagonal Stripe", 8),
+    ("darkGrid", "对角线剖面线", "Diagonal Crosshatch", 9),
+    ("darkTrellis", "粗对角线剖面线", "Thick Diagonal Crosshatch", 10),
+    ("lightHorizontal", "细水平条纹", "Thin Horizontal Stripe", 11),
+    ("lightVertical", "细垂直条纹", "Thin Vertical Stripe", 12),
+    ("lightDown", "细逆对角线条纹", "Thin Reverse Diagonal Stripe", 13),
+    ("lightUp", "细对角线条纹", "Thin Diagonal Stripe", 14),
+    ("lightGrid", "细水平剖面线", "Thin Horizontal Crosshatch", 15),
+    ("lightTrellis", "细对角线剖面线", "Thin Diagonal Crosshatch", 16),
+];
+
+/// 用户在「设置单元格格式 → 填充/图案」中设置的紧凑图案填充（1..=17 对应 `PATTERN_STYLES`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct SimpleFillPattern {
+    /// 1..=17 对应 `PATTERN_STYLES[kind - 1]`；0 表示无图案。
+    pub kind: u8,
+    /// 图案前景色 RGB。
+    pub fg: [u8; 3],
+}
+
+impl SimpleFillPattern {
+    /// 供 `StyleTable::intern_derived` 识别的瞬态清除哨兵（驻留后统一归一化为 `None` 并清除外部平行图案表条目）。
+    pub const CLEAR: Self = Self {
+        kind: 0,
+        fg: [0, 0, 0],
+    };
+
+    #[inline]
+    pub fn ooxml_name(self) -> &'static str {
+        self.kind
+            .checked_sub(1)
+            .and_then(|i| PATTERN_STYLES.get(i as usize))
+            .map_or("none", |entry| entry.0)
+    }
+
+    #[inline]
+    pub fn biff_fls(self) -> u8 {
+        self.kind
+            .checked_sub(1)
+            .and_then(|i| PATTERN_STYLES.get(i as usize))
+            .map_or(0, |entry| entry.3)
+    }
+
+    #[inline]
+    pub fn from_ooxml_name(name: &str) -> u8 {
+        PATTERN_STYLES
+            .iter()
+            .position(|entry| entry.0.eq_ignore_ascii_case(name))
+            .map_or(0, |i| (i + 1) as u8)
+    }
+
+    #[inline]
+    pub fn to_fill_pattern(self, bg: Option<[u8; 3]>) -> FillPattern {
+        FillPattern {
+            kind: self.ooxml_name().to_string(),
+            fg: Some(self.fg),
+            bg,
+            fg_theme: None,
+            bg_theme: None,
+            fg_indexed: None,
+            bg_indexed: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FillPattern {
     /// `patternType` 原值：gray125、lightGrid、darkTrellis…

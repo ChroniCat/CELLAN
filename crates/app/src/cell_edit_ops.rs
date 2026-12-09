@@ -156,6 +156,23 @@ pub(crate) fn open_format_dialog(host: &mut impl CellStyleHost) {
     open_format_dialog_on_tab(host, 0);
 }
 
+/// 从样式表解析单元格的有效背景色与非纯色图案填充（统一兼容 `CellStyle.fill_pattern` 与外部无损 `StyleTable::pattern_of`）。
+fn resolve_fill_and_pattern(
+    styles: &sheetcore::style::StyleTable,
+    id: u16,
+) -> (Option<[u8; 3]>, u8, [u8; 3]) {
+    let st = styles.get(id);
+    if let Some(p) = styles.effective_pattern_of(id) {
+        if !p.kind.is_empty() && p.kind != "solid" && p.kind != "none" {
+            let kind = sheetcore::style_ext::SimpleFillPattern::from_ooxml_name(&p.kind);
+            if kind != 0 {
+                return (p.bg, kind, p.fg.unwrap_or([0, 0, 0]));
+            }
+        }
+    }
+    (st.fill, 0, [0, 0, 0])
+}
+
 /// 打开单元格格式对话框并定位到指定页签（0=数字，1=对齐，2=字体，3=边框，4=填充，5=保护）。
 pub(crate) fn open_format_dialog_on_tab(host: &mut impl CellStyleHost, tab: u8) {
     {
@@ -163,6 +180,7 @@ pub(crate) fn open_format_dialog_on_tab(host: &mut impl CellStyleHost, tab: u8) 
         let (r, c) = *ctx.sel;
         let id = ctx.wb.sheet(ctx.sheet_idx).style_of(r, c);
         let st = ctx.wb.styles.get(id).clone();
+        let (eff_fill, pattern_style, pattern_color) = resolve_fill_and_pattern(&ctx.wb.styles, id);
         ctx.format_dlg.fmt_tab = tab.min(5);
         ctx.format_dlg.fmt_state = FmtState {
             font: st.font.clone(),
@@ -173,10 +191,13 @@ pub(crate) fn open_format_dialog_on_tab(host: &mut impl CellStyleHost, tab: u8) 
             accounting_underline: st.accounting_underline,
             vertical_text: st.vertical_text,
             strikethrough: st.strikethrough,
+            vert_align: st.vert_align,
             rotation: st.rotation,
             size: st.size,
             color: st.color,
-            fill: st.fill,
+            fill: eff_fill,
+            pattern_style,
+            pattern_color,
             halign: st.halign,
             valign: st.valign,
             wrap: st.wrap,
@@ -199,9 +220,18 @@ pub(crate) fn open_format_dialog_on_tab(host: &mut impl CellStyleHost, tab: u8) 
         ctx.format_dlg.fmt_num_dec = insp.decimals;
         ctx.format_dlg.fmt_num_sep = insp.thousands_sep;
         ctx.format_dlg.fmt_num_neg = insp.neg_style;
+        ctx.format_dlg.fmt_num_zero = insp.zero_mode;
+        ctx.format_dlg.fmt_num_pct_style = insp.pct_style;
+        ctx.format_dlg.fmt_num_sci_eng = insp.engineering;
+        ctx.format_dlg.fmt_num_date_group = 0;
+        ctx.format_dlg.fmt_num_special_group =
+            sheetcore::number_format_catalog::match_special_format(&st.format)
+                .map_or(sheetcore::number_format_catalog::SPECIAL_UNIT_GROUP_IDX, |(g, _)| g);
         ctx.format_dlg.fmt_num_sym = insp.currency_idx;
         ctx.format_dlg.fmt_num_cur_mode = insp.currency_mode;
         ctx.format_dlg.fmt_num_sym_search.clear();
+        ctx.format_dlg.fmt_num_custom_search.clear();
+        ctx.format_dlg.fmt_font_search.clear();
         ctx.format_dlg.fmt_border_style = 1;
         ctx.format_dlg.fmt_border_color = [0, 0, 0];
     }
@@ -259,6 +289,8 @@ pub(crate) fn fmt_mixed_for_rect(
     let sh = wb.sheet(sheet_idx);
     let first_id = sh.style_of(r1, c1);
     let first = wb.styles.get(first_id).clone();
+    let (first_fill, first_pat_style, first_pat_color) =
+        resolve_fill_and_pattern(&wb.styles, first_id);
     let mut m = FmtMixed::default();
     let mut seen: u32 = 0;
     'outer: for r in r1..=r2 {
@@ -272,6 +304,8 @@ pub(crate) fn fmt_mixed_for_rect(
                 continue;
             }
             let s = wb.styles.get(id);
+            let (cur_fill, cur_pat_style, cur_pat_color) =
+                resolve_fill_and_pattern(&wb.styles, id);
             m.font |= s.font != first.font;
             m.size |= (s.size - first.size).abs() > f32::EPSILON;
             m.bold |= s.bold != first.bold;
@@ -281,9 +315,12 @@ pub(crate) fn fmt_mixed_for_rect(
             m.double_underline |= s.double_underline != first.double_underline;
             m.vertical_text |= s.vertical_text != first.vertical_text;
             m.strikethrough |= s.strikethrough != first.strikethrough;
+            m.vert_align |= s.vert_align != first.vert_align;
             m.rotation |= s.rotation != first.rotation;
             m.color |= s.color != first.color;
-            m.fill |= s.fill != first.fill;
+            m.fill |= cur_fill != first_fill;
+            m.pattern_style |= cur_pat_style != first_pat_style;
+            m.pattern_color |= cur_pat_color != first_pat_color;
             m.halign |= s.halign != first.halign;
             m.valign |= s.valign != first.valign;
             m.wrap |= s.wrap != first.wrap;
@@ -301,6 +338,7 @@ pub(crate) fn fmt_mixed_for_rect(
 }
 
 /// 格式对话框的“当前值”预览：用活动格真实值和草稿格式渲染。
+#[allow(dead_code)]
 pub(crate) fn format_dialog_preview(
     wb: &sheetcore::Workbook,
     sheet_idx: usize,
@@ -311,6 +349,42 @@ pub(crate) fn format_dialog_preview(
     sheetcore::style::format_value_in(wb.date_system, &v, format)
 }
 
+/// 格式对话框带着色与智能示例值的增强预览：返回 `(预览文本, 格式颜色, 是否使用了示例值)`。
+/// 活动格非空时严格使用真实单元格值；活动格为空时按分类提供直观的金融/日期示例值，避免示例框空白。
+pub(crate) fn format_dialog_sample_with_color(
+    wb: &sheetcore::Workbook,
+    sheet_idx: usize,
+    sel: (u32, u32),
+    cat: u8,
+    special_group: usize,
+    format: &str,
+) -> (String, Option<[u8; 3]>, bool) {
+    let real = wb.sheet(sheet_idx).value(sel.0, sel.1).clone();
+    if !matches!(real, sheetcore::model::Value::Empty) {
+        let text = sheetcore::style::format_value_in(wb.date_system, &real, format);
+        let color = sheetcore::style::format_color(&real, format);
+        return (text, color, false);
+    }
+    let sample = match cat {
+        4 => sheetcore::model::Value::Number(46095.56313657407), // 2026-03-14 13:30:55
+        5 => sheetcore::model::Value::Number(1.563136574074074), // 37:30:55 / 13:30:55
+        6 => sheetcore::model::Value::Number(0.1234),
+        7 => sheetcore::model::Value::Number(0.25),
+        8 => sheetcore::model::Value::Number(123456.78),
+        9 => sheetcore::model::Value::Text("文本示例 00123".into()),
+        10 => match special_group {
+            0 => sheetcore::model::Value::Number(100080.0),
+            5 => sheetcore::model::Value::Number(123_456_789.0),
+            7 => sheetcore::model::Value::Number(138_0013_8000.0),
+            _ => sheetcore::model::Value::Number(12345.67),
+        },
+        _ => sheetcore::model::Value::Number(12345.67),
+    };
+    let text = sheetcore::style::format_value_in(wb.date_system, &sample, format);
+    let color = sheetcore::style::format_color(&sample, format);
+    (text, color, true)
+}
+
 /// 取消格式对话框：草稿只存在于 `fmt_state`，不碰文档/撤销/脏标记。
 pub(crate) fn cancel_format_dialog(format_dlg: &mut FormatDialogState) {
     format_dlg.fmt_merge_pending = None;
@@ -319,11 +393,12 @@ pub(crate) fn cancel_format_dialog(format_dlg: &mut FormatDialogState) {
 
 /// 提交格式对话框：只覆盖用户改过的字段；未改直接确定不产生事务。
 pub(crate) fn apply_format_dialog(host: &mut impl CellStyleHost) {
-    let (st, orig, touched, edited, mut lines, pen) = {
+    let (st, orig, mixed, touched, edited, mut lines, pen) = {
         let ctx = host.ctx_mut();
         (
             ctx.format_dlg.fmt_state.clone(),
             ctx.format_dlg.fmt_orig.clone(),
+            ctx.format_dlg.fmt_mixed.clone(),
             ctx.format_dlg.fmt_touched.clone(),
             ctx.format_dlg.fmt_line_edits,
             ctx.format_dlg.fmt_lines,
@@ -343,10 +418,15 @@ pub(crate) fn apply_format_dialog(host: &mut impl CellStyleHost) {
     let want_double_u = st.double_underline != orig.double_underline || touched.double_underline;
     let want_vertical = st.vertical_text != orig.vertical_text || touched.vertical_text;
     let want_strike = st.strikethrough != orig.strikethrough || touched.strikethrough;
+    let want_vert_align = st.vert_align != orig.vert_align || touched.vert_align;
     let want_rotation = st.rotation != orig.rotation || touched.rotation;
     let want_size = (st.size - orig.size).abs() > f32::EPSILON || touched.size;
     let want_color = st.color != orig.color || touched.color;
     let want_fill = st.fill != orig.fill || touched.fill;
+    let want_pattern = st.pattern_style != orig.pattern_style
+        || touched.pattern_style
+        || (st.pattern_style != 0
+            && (st.pattern_color != orig.pattern_color || touched.pattern_color));
     let want_halign = st.halign != orig.halign || touched.halign;
     let want_valign = st.valign != orig.valign || touched.valign;
     let want_wrap = st.wrap != orig.wrap || touched.wrap;
@@ -370,10 +450,12 @@ pub(crate) fn apply_format_dialog(host: &mut impl CellStyleHost) {
         || want_double_u
         || want_vertical
         || want_strike
+        || want_vert_align
         || want_rotation
         || want_size
         || want_color
         || want_fill
+        || want_pattern
         || want_halign
         || want_valign
         || want_wrap
@@ -443,10 +525,32 @@ pub(crate) fn apply_format_dialog(host: &mut impl CellStyleHost) {
             if want_double_u { s.double_underline = st.double_underline; }
             if want_vertical { s.vertical_text = st.vertical_text; }
             if want_strike { s.strikethrough = st.strikethrough; }
+            if want_vert_align { s.vert_align = st.vert_align; }
             if want_rotation { s.rotation = st.rotation; }
             if want_size { s.size = st.size; }
             if want_color { s.color = st.color; }
             if want_fill { s.fill = st.fill; }
+            if want_pattern {
+                if !want_fill && !mixed.fill {
+                    // 从外部 `.xlsx` 加载的图案格其 `s.fill` 可能存着 calamine 兼容前景色；
+                    // 在非混合背景选区上切换/清除图案时，同步保留对话框解析出的真实背景色。
+                    s.fill = st.fill;
+                }
+                s.fill_pattern = if st.pattern_style == 0 {
+                    Some(sheetcore::style_ext::SimpleFillPattern::CLEAR)
+                } else {
+                    Some(sheetcore::style_ext::SimpleFillPattern {
+                        kind: st.pattern_style,
+                        fg: st.pattern_color,
+                    })
+                };
+            } else if want_fill && st.pattern_style != 0 {
+                // 在「填充/图案」页签仅修改背景色且当前已启用图案时，保持背景色与图案共存。
+                s.fill_pattern = Some(sheetcore::style_ext::SimpleFillPattern {
+                    kind: st.pattern_style,
+                    fg: st.pattern_color,
+                });
+            }
             if want_halign { s.halign = st.halign; }
             if want_valign { s.valign = st.valign; }
             if want_wrap { s.wrap = st.wrap; }
@@ -513,7 +617,7 @@ pub(crate) fn adjust_format_decimals(fmt: &str, delta: i32) -> Option<String> {
     let mut chars = fmt.char_indices().peekable();
     while let Some((i, ch)) = chars.next() {
         match ch {
-            '\\' | '_' | '*' if !in_quote && !in_bracket => {
+            '\\' | '!' | '_' | '*' if !in_quote && !in_bracket => {
                 let _ = chars.next();
             }
             '"' if !in_bracket => in_quote = !in_quote,
@@ -559,7 +663,7 @@ fn adjust_section_decimals(sec: &str, delta: i32) -> Option<String> {
     let mut chars = sec.char_indices().peekable();
     while let Some((i, ch)) = chars.next() {
         match ch {
-            '\\' | '_' | '*' if !in_quote && !in_bracket => {
+            '\\' | '!' | '_' | '*' if !in_quote && !in_bracket => {
                 let _ = chars.next();
             }
             '"' if !in_bracket => in_quote = !in_quote,
@@ -1303,9 +1407,10 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
             let before_st = ctx.wb.styles.get(old).clone();
             let mut st = before_st.clone();
             f(&mut st, r, c);
-            let id = ctx.wb.styles.intern_derived(old, st.clone());
+            let id = ctx.wb.styles.intern_derived(old, st);
             ctx.wb.sheet_mut(si).set_style(r, c, id);
-            wire.push((r, c, before_st, st));
+            let after_st = ctx.wb.styles.get(id).clone();
+            wire.push((r, c, before_st, after_st));
         }
         (before_main, before_extras, wire)
     };
@@ -1325,10 +1430,11 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
                 let before_st = ctx.wb.styles.get(old).clone();
                 let mut st = before_st.clone();
                 f(&mut st, r, c);
-                let id = ctx.wb.styles.intern_derived(old, st.clone());
+                let id = ctx.wb.styles.intern_derived(old, st);
                 ctx.wb.sheet_mut(osi).set_style(r, c, id);
                 if collect_extra_wire {
-                    ewire.push((r, c, before_st, st));
+                    let after_st = ctx.wb.styles.get(id).clone();
+                    ewire.push((r, c, before_st, after_st));
                 }
             }
             ewire
@@ -2810,6 +2916,13 @@ mod tests {
                     fmt_num_sym: sheetcore::currency::CURRENCY_CNY_IDX,
                     fmt_num_cur_mode: sheetcore::currency::CurrencyDisplayMode::Symbol,
                     fmt_num_sym_search: String::new(),
+                    fmt_num_zero: 0,
+                    fmt_num_pct_style: 0,
+                    fmt_num_sci_eng: false,
+                    fmt_num_date_group: 0,
+                    fmt_num_special_group: sheetcore::number_format_catalog::SPECIAL_UNIT_GROUP_IDX,
+                    fmt_num_custom_search: String::new(),
+                    fmt_font_search: String::new(),
                     fmt_lines: [Default::default(); 8],
                     fmt_line_edits: [false; 8],
                     fmt_border_style: 1,

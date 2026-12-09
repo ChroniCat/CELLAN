@@ -455,10 +455,13 @@ pub(crate) struct FmtState {
     accounting_underline: bool,
     vertical_text: bool,
     strikethrough: bool,
+    vert_align: u8,
     rotation: i16,
     size: f32,
     color: [u8; 3],
     fill: Option<[u8; 3]>,
+    pattern_style: u8,
+    pattern_color: [u8; 3],
     halign: u8,
     valign: u8,
     wrap: bool,
@@ -484,9 +487,12 @@ pub(crate) struct FmtMixed {
     accounting_underline: bool,
     vertical_text: bool,
     strikethrough: bool,
+    vert_align: bool,
     rotation: bool,
     color: bool,
     fill: bool,
+    pattern_style: bool,
+    pattern_color: bool,
     halign: bool,
     valign: bool,
     wrap: bool,
@@ -510,9 +516,12 @@ pub(crate) struct FmtTouched {
     accounting_underline: bool,
     vertical_text: bool,
     strikethrough: bool,
+    vert_align: bool,
     rotation: bool,
     color: bool,
     fill: bool,
+    pattern_style: bool,
+    pattern_color: bool,
     halign: bool,
     valign: bool,
     wrap: bool,
@@ -2772,6 +2781,13 @@ impl SheetApp {
                     fmt_num_sym: sheetcore::currency::CURRENCY_CNY_IDX,
                     fmt_num_cur_mode: sheetcore::currency::CurrencyDisplayMode::Symbol,
                     fmt_num_sym_search: String::new(),
+                    fmt_num_zero: 0,
+                    fmt_num_pct_style: 0,
+                    fmt_num_sci_eng: false,
+                    fmt_num_date_group: 0,
+                    fmt_num_special_group: sheetcore::number_format_catalog::SPECIAL_UNIT_GROUP_IDX,
+                    fmt_num_custom_search: String::new(),
+                    fmt_font_search: String::new(),
                     fmt_lines: [Default::default(); 8],
                     fmt_line_edits: [false; 8],
                     fmt_border_style: 1,
@@ -6101,7 +6117,10 @@ impl SheetApp {
             RepeatAction::ToggleStrike => self.ribbon_action("StrikeThrough", ctx),
             RepeatAction::ToggleWrap => self.ribbon_action("WrapText", ctx),
             RepeatAction::FillColor(col) => {
-                self.apply_style(move |s| s.fill = col);
+                self.apply_style(move |s| {
+                    s.fill = col;
+                    s.fill_pattern = Some(sheetcore::style_ext::SimpleFillPattern::CLEAR);
+                });
                 self.set_repeat_action(RepeatAction::FillColor(col));
             }
             RepeatAction::FontColor(col) => {
@@ -6167,6 +6186,7 @@ impl SheetApp {
     }
 
     /// 格式对话框的“当前值”预览：用活动格真实值和草稿格式渲染。
+    #[allow(dead_code)]
     fn format_dialog_preview(&self) -> String {
         cell_edit_ops::format_dialog_preview(
             &self.wb,
@@ -13952,8 +13972,10 @@ fn style_visual_eq(a: &sheetcore::style::CellStyle, b: &sheetcore::style::CellSt
         && a.size == b.size
         && a.bold == b.bold
         && a.italic == b.italic
+        && a.vert_align == b.vert_align
         && a.color == b.color
         && a.fill == b.fill
+        && a.fill_pattern == b.fill_pattern
         && a.halign == b.halign
         && a.wrap == b.wrap
         && a.format == b.format

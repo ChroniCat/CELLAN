@@ -364,7 +364,7 @@ pub fn search_indices(query: &str) -> Vec<usize> {
 }
 
 /// 构造标准「货币」数字格式串。
-/// - `neg`: `0` = `-¥1,234.10`，`1` = `[Red]-¥1,234.10`，`2` = `(¥1,234.10)`，`3` = `[Red](¥1,234.10)`
+/// - `neg`: `0` = `-¥1,234.10`，`1` = `[Red]-¥1,234.10`，`2` = `(¥1,234.10)`，`3` = `[Red](¥1,234.10)`，`4` = `[Red]¥1,234.10`
 pub fn build_currency_format(
     idx: usize,
     mode: CurrencyDisplayMode,
@@ -386,6 +386,7 @@ pub fn build_currency_format(
         1 => format!("{pfx}{base};[Red]-{pfx}{base}"),
         2 => format!("{pfx}{base};({pfx}{base})"),
         3 => format!("{pfx}{base};[Red]({pfx}{base})"),
+        4 => format!("{pfx}{base};[Red]{pfx}{base}"),
         _ => format!("{pfx}{base}"),
     }
 }
@@ -395,7 +396,7 @@ pub fn build_accounting_format(idx: usize, mode: CurrencyDisplayMode, decimals: 
     let spec = get(idx);
     let base = decimal_base(decimals, true);
     let tok = spec.format_token(mode);
-    let zero_q = "?".repeat((decimals as usize).min(10));
+    let zero_q = "?".repeat((decimals as usize).min(15));
     if tok.is_empty() {
         format!("_-* {base}_-;-* {base}_-;_-* \"-\"{zero_q}_-;_-@_-")
     } else {
@@ -422,7 +423,7 @@ fn decimal_base(decimals: u8, thousands: bool) -> String {
     if decimals == 0 {
         int_part.to_string()
     } else {
-        format!("{int_part}.{}", "0".repeat((decimals as usize).min(10)))
+        format!("{int_part}.{}", "0".repeat((decimals as usize).min(15)))
     }
 }
 
@@ -435,8 +436,14 @@ pub struct FormatInspection {
     pub decimals: u8,
     /// 是否含千分位分隔符
     pub thousands_sep: bool,
-    /// 负数风格（0: `-x`, 1: `[Red]-x`, 2: `(x)`, 3: `[Red](x)`）
+    /// 负数风格（0: `-x`, 1: `[Red]-x`, 2: `(x)`, 3: `[Red](x)`, 4: `[Red]x`）
     pub neg_style: u8,
+    /// 零值显示模式（0: 默认 0, 1: 横线 "-", 2: 隐藏 ""）
+    pub zero_mode: u8,
+    /// 百分比风格（0: 常规, 1: 正负号, 2: 红涨绿跌, 3: 绿涨红跌）
+    pub pct_style: u8,
+    /// 科学记数是否为工程计数法（`##0` 开头）
+    pub engineering: bool,
     /// 匹配到的币种索引（货币/会计模式下有效；其他模式下默认 `CURRENCY_CNY_IDX`）
     pub currency_idx: usize,
     /// 匹配到的币种显示模式（符号 / ISO 代码）
@@ -450,6 +457,9 @@ impl Default for FormatInspection {
             decimals: 2,
             thousands_sep: true,
             neg_style: 0,
+            zero_mode: 0,
+            pct_style: 0,
+            engineering: false,
             currency_idx: CURRENCY_CNY_IDX,
             currency_mode: CurrencyDisplayMode::Symbol,
         }
@@ -460,7 +470,10 @@ impl Default for FormatInspection {
 /// 用于 `Ctrl+1` 设置单元格格式对话框回显与 Ribbon 数字格式显示标签。
 pub fn inspect_number_format(fmt: &str) -> FormatInspection {
     let trimmed = fmt.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("general") {
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("general")
+        || trimmed.eq_ignore_ascii_case("g/通用格式")
+    {
         return FormatInspection::default();
     }
     if trimmed == "@" {
@@ -472,35 +485,9 @@ pub fn inspect_number_format(fmt: &str) -> FormatInspection {
 
     let first_sec = first_section(trimmed);
     let lower_first = first_sec.to_ascii_lowercase();
-    if lower_first.contains("[dbnum") {
-        return FormatInspection {
-            category: 10,
-            ..Default::default()
-        };
-    }
-
-    let unquoted = strip_quotes_and_brackets(first_sec);
-    let unquoted_lower = unquoted.to_ascii_lowercase();
-
-    // 百分比
-    if unquoted.contains('%') {
-        return FormatInspection {
-            category: 6,
-            decimals: parse_decimals(first_sec).unwrap_or(0),
-            thousands_sep: unquoted.contains(','),
-            ..Default::default()
-        };
-    }
-    // 科学记数
-    if has_scientific_exp(&unquoted) {
-        return FormatInspection {
-            category: 8,
-            decimals: parse_decimals(first_sec).unwrap_or(2),
-            ..Default::default()
-        };
-    }
-    // 日期 / 时间（使用 style::is_date_format，已经跳过引号和方括号，不会误判 [$USD]/[$AED]）
     if is_date_format(first_sec) {
+        let unquoted = strip_quotes_and_brackets(first_sec);
+        let unquoted_lower = unquoted.to_ascii_lowercase();
         let has_date_tok = unquoted_lower.contains('y')
             || unquoted_lower.contains('d')
             || unquoted_lower.contains("aaa")
@@ -520,11 +507,43 @@ pub fn inspect_number_format(fmt: &str) -> FormatInspection {
         };
     }
 
+    if lower_first.contains("[dbnum") || crate::number_format_catalog::is_primary_special_format(trimmed) {
+        return FormatInspection {
+            category: 10,
+            ..Default::default()
+        };
+    }
+
+    let unquoted = strip_quotes_and_brackets(first_sec);
+
+    // 百分比
+    if unquoted.contains('%') {
+        let pct_style = detect_pct_style(trimmed);
+        return FormatInspection {
+            category: 6,
+            decimals: parse_decimals(first_sec).unwrap_or(0),
+            thousands_sep: unquoted.contains(','),
+            pct_style,
+            ..Default::default()
+        };
+    }
+    // 科学记数
+    if has_scientific_exp(&unquoted) {
+        let engineering = unquoted.trim_start().starts_with("##0");
+        return FormatInspection {
+            category: 8,
+            decimals: parse_decimals(first_sec).unwrap_or(0),
+            engineering,
+            ..Default::default()
+        };
+    }
+
     let has_accounting_star = has_unquoted_char(first_sec, '*');
     let detected_currency = detect_currency_in_format(first_sec);
     let decimals = parse_decimals(first_sec).unwrap_or(0);
     let thousands_sep = unquoted.contains(',');
     let neg_style = detect_neg_style(trimmed);
+    let zero_mode = detect_zero_mode(trimmed);
 
     // 会计专用（含未加引号的 `*<ch>` 重复填充，如 `_ ¥* #,##0.00_ ` 或 `_-* #,##0.00_-`）
     // 必须在分数判断之前，因为会计零值段通常含 `"-"??`
@@ -538,6 +557,7 @@ pub fn inspect_number_format(fmt: &str) -> FormatInspection {
             neg_style: 0,
             currency_idx,
             currency_mode,
+            ..Default::default()
         };
     }
 
@@ -556,8 +576,10 @@ pub fn inspect_number_format(fmt: &str) -> FormatInspection {
             decimals,
             thousands_sep,
             neg_style,
+            zero_mode,
             currency_idx,
             currency_mode,
+            ..Default::default()
         };
     }
 
@@ -568,6 +590,7 @@ pub fn inspect_number_format(fmt: &str) -> FormatInspection {
             decimals,
             thousands_sep,
             neg_style,
+            zero_mode,
             ..Default::default()
         };
     }
@@ -748,7 +771,7 @@ fn match_literal_currency(lit: &str) -> Option<(usize, CurrencyDisplayMode)> {
 /// 供 Ribbon「数字格式」下拉框显示的简明中文标签。
 pub fn friendly_format_label(code: &str) -> String {
     match code {
-        "" => "常规".to_string(),
+        "" | "General" | "G/通用格式" => "常规".to_string(),
         "#,##0.00" => "数值".to_string(),
         "¥#,##0.00" => "货币".to_string(),
         "0%" => "百分比".to_string(),
@@ -765,6 +788,9 @@ pub fn friendly_format_label(code: &str) -> String {
         "# ?/?" => "分数".to_string(),
         "@" => "文本".to_string(),
         other => {
+            if let Some(lbl) = crate::number_format_catalog::special_ribbon_label(other) {
+                return lbl.to_string();
+            }
             let info = inspect_number_format(other);
             match info.category {
                 2 => {
@@ -958,7 +984,7 @@ fn first_section(fmt: &str) -> &str {
     while let Some((idx, ch)) = chars.next() {
         match ch {
             '"' => in_quote = !in_quote,
-            '\\' => {
+            '\\' | '!' => {
                 let _ = chars.next();
             }
             '[' if !in_quote => in_bracket = true,
@@ -978,7 +1004,7 @@ fn second_section(fmt: &str) -> Option<&str> {
     while let Some((idx, ch)) = chars.next() {
         match ch {
             '"' => in_quote = !in_quote,
-            '\\' => {
+            '\\' | '!' => {
                 let _ = chars.next();
             }
             '[' if !in_quote => in_bracket = true,
@@ -995,6 +1021,34 @@ fn second_section(fmt: &str) -> Option<&str> {
     first_semi.map(|s1| &fmt[s1 + 1..])
 }
 
+fn third_section(fmt: &str) -> Option<&str> {
+    let mut in_quote = false;
+    let mut in_bracket = false;
+    let mut semis = 0u8;
+    let mut start = None;
+    let mut chars = fmt.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '"' => in_quote = !in_quote,
+            '\\' | '!' => {
+                let _ = chars.next();
+            }
+            '[' if !in_quote => in_bracket = true,
+            ']' if !in_quote => in_bracket = false,
+            ';' if !in_quote && !in_bracket => {
+                semis += 1;
+                if semis == 2 {
+                    start = Some(idx + 1);
+                } else if semis == 3 {
+                    return start.map(|s| &fmt[s..idx]);
+                }
+            }
+            _ => {}
+        }
+    }
+    start.map(|s| &fmt[s..])
+}
+
 fn detect_neg_style(fmt: &str) -> u8 {
     let Some(sec2) = second_section(fmt) else {
         return 0;
@@ -1002,11 +1056,42 @@ fn detect_neg_style(fmt: &str) -> u8 {
     let low = sec2.to_ascii_lowercase();
     let is_red = low.contains("[red]");
     let has_parens = has_unquoted_char(sec2, '(') && has_unquoted_char(sec2, ')');
-    match (is_red, has_parens) {
-        (true, true) => 3,
-        (false, true) => 2,
-        (true, false) => 1,
-        (false, false) => 0,
+    let has_minus = has_unquoted_char(sec2, '-');
+    match (is_red, has_parens, has_minus) {
+        (true, true, _) => 3,
+        (false, true, _) => 2,
+        (true, false, true) => 1,
+        (true, false, false) => 4,
+        (false, false, _) => 0,
+    }
+}
+
+fn detect_zero_mode(fmt: &str) -> u8 {
+    let Some(sec3) = third_section(fmt) else {
+        return 0;
+    };
+    let t = sec3.trim();
+    if t == "\"-\"" || t == "-" {
+        1
+    } else if t.is_empty() || t == "\"\"" {
+        2
+    } else {
+        0
+    }
+}
+
+fn detect_pct_style(fmt: &str) -> u8 {
+    let sec1 = first_section(fmt);
+    let low1 = sec1.to_ascii_lowercase();
+    let low2 = second_section(fmt).unwrap_or("").to_ascii_lowercase();
+    if low1.contains("[red]") && (low2.contains("[color10]") || low2.contains("[green]")) {
+        2
+    } else if (low1.contains("[color10]") || low1.contains("[green]")) && low2.contains("[red]") {
+        3
+    } else if has_unquoted_char(sec1, '+') && !low2.is_empty() {
+        1
+    } else {
+        0
     }
 }
 
@@ -1022,7 +1107,7 @@ fn strip_quotes_and_brackets(sec: &str) -> String {
                     }
                 }
             }
-            '\\' | '_' | '*' => {
+            '\\' | '!' | '_' | '*' => {
                 let _ = chars.next();
             }
             '[' => {
@@ -1049,7 +1134,7 @@ fn has_unquoted_char(sec: &str, needle: char) -> bool {
                     }
                 }
             }
-            '\\' => {
+            '\\' | '!' => {
                 let _ = chars.next();
             }
             '[' => {
@@ -1083,7 +1168,7 @@ fn parse_decimals(sec: &str) -> Option<u8> {
         .chars()
         .take_while(|c| matches!(c, '0' | '#' | '?'))
         .count();
-    Some(cnt.min(10) as u8)
+    Some(cnt.min(15) as u8)
 }
 
 fn extract_literal_prefix_and_suffix(sec: &str) -> String {
@@ -1099,7 +1184,7 @@ fn extract_literal_prefix_and_suffix(sec: &str) -> String {
                     out.push(c2);
                 }
             }
-            '\\' => {
+            '\\' | '!' => {
                 if let Some(c2) = chars.next() {
                     out.push(c2);
                 }

@@ -3133,7 +3133,8 @@ impl FreshStyles {
             };
 
             // 3. Fill
-            let fill_id = if format_fill_xml(st, &theme, wb.styles.pattern_of(sid), "", &mut scratch)
+            let eff_pat = wb.styles.effective_pattern_of(sid);
+            let fill_id = if format_fill_xml(st, &theme, eff_pat.as_deref(), "", &mut scratch)
             {
                 if let Some(&id) = fill_map.get(&scratch) {
                     id
@@ -3547,10 +3548,11 @@ impl StyleAppender {
         let font_id = self.fonts.intern(self.scratch.clone(), "字体数量超限")?;
 
         // 3. Fill
+        let eff_pat = wb.styles.effective_pattern_of(sid);
         let fill_id = if format_fill_xml(
             st,
             &theme,
-            wb.styles.pattern_of(sid),
+            eff_pat.as_deref(),
             &self.prefix,
             &mut self.scratch,
         ) {

@@ -251,6 +251,13 @@ impl<'a> Pattern<'a> {
                 bg: Paint::model(p.bg, p.bg_theme, p.bg_indexed)?,
             });
         }
+        if let Some(sp) = styles.get(id).fill_pattern.filter(|fp| fp.kind != 0) {
+            return Some(Self {
+                kind: sp.ooxml_name(),
+                fg: Some(Paint::Rgb(sp.fg)),
+                bg: styles.get(id).fill.map(Paint::Rgb),
+            });
+        }
         let fg = theme
             .map(|(i, t)| Paint::Theme(i, t))
             .or_else(|| styles.get(id).fill.map(Paint::Rgb));
@@ -976,6 +983,7 @@ impl<'a> Styles<'a> {
         expected.vert_align = new.vert_align;
         expected.color = new.color;
         expected.fill = new.fill;
+        expected.fill_pattern = new.fill_pattern;
         expected.format.clone_from(&new.format);
         expected.wrap = new.wrap;
         expected.shrink_to_fit = new.shrink_to_fit;
@@ -991,6 +999,7 @@ impl<'a> Styles<'a> {
         let was_theme = styles.theme_of(old_id);
         let want_theme = styles.theme_of(id);
         let fill_changed = old.fill != new.fill
+            || old.fill_pattern != new.fill_pattern
             || was_theme.fill != want_theme.fill
             || styles.pattern_of(old_id) != styles.pattern_of(id);
         if expected != *new || (old == new && !fill_changed && was_theme == want_theme) {

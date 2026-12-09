@@ -2744,6 +2744,7 @@ impl StyleAppender {
             && st.format.is_empty()
             && st.locked
             && st.fill.is_none()
+            && st.fill_pattern.is_none()
             && st.diagonal.is_none()
             && st.border.iter().all(|b| b.style == 0)
     }
@@ -2788,6 +2789,11 @@ impl StyleAppender {
             } else {
                 d.style = crate::style::Border::ooxml_name(crate::xls_style::map_border(code)).into();
                 d.color_theme = None;
+            }
+        }
+        if let Some(fp) = &mut out.fill_pattern {
+            if fp.biff_fls() == 0 {
+                out.fill_pattern = None;
             }
         }
         out
@@ -2974,12 +2980,22 @@ impl StyleAppender {
             quant.rotation.min(90) as u8
         };
         b[8] = quant.indent.min(15) | (u8::from(quant.shrink_to_fit) << 4);
+        let (biff_fls, fill_fore, fill_back) = if let Some(fp) = quant.fill_pattern.filter(|p| p.biff_fls() != 0) {
+            let (fg_icv, _) = self.palette_for_border(fp.fg);
+            let bg_icv = fill_resolved.map_or(0x41u16, |(icv, _)| icv);
+            (fp.biff_fls(), fg_icv, bg_icv)
+        } else if let Some((icv, _)) = fill_resolved {
+            (1u8, icv, 0x41u16)
+        } else {
+            (0u8, 0x40u16, 0x41u16)
+        };
+        let has_biff_fill = biff_fls != 0;
         // CRITICAL: xls_style.rs only decodes valign when bit 0x10 (fAtrAlc) is set!
         b[9] = 0x04
             | 0x08
             | (if quant.valign != 0 { 0x10 } else { 0 })
             | 0x20
-            | (if fill_resolved.is_some() { 0x40 } else { 0 })
+            | (if has_biff_fill { 0x40 } else { 0 })
             | (if !quant.locked || quant.hidden { 0x80 } else { 0 });
 
         let [left, right, top, bottom] = border_codes.map(u32::from);
@@ -2996,11 +3012,10 @@ impl StyleAppender {
             | (bc << 7)
             | (u32::from(diag_icv) << 14)
             | (u32::from(diag_kind) << 21)
-            | (u32::from(fill_resolved.is_some()) << 26);
+            | (u32::from(biff_fls & 0x3F) << 26);
         b[10..14].copy_from_slice(&edges.to_le_bytes());
         b[14..18].copy_from_slice(&border_fill.to_le_bytes());
-        let fill_fore = fill_resolved.map_or(0x40u16, |(icv, _)| icv);
-        let fill_colors = (fill_fore & 0x007F) | (0x41 << 7);
+        let fill_colors = (fill_fore & 0x007F) | ((fill_back & 0x007F) << 7);
         b[18..20].copy_from_slice(&fill_colors.to_le_bytes());
 
         let new_ixfe = u16::try_from(self.decoded_xfs.len()).context("XF 索引超出 u16")?;

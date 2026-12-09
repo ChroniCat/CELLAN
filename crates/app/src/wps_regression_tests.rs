@@ -5127,3 +5127,181 @@ fn multi_currency_dialog_ribbon_input_and_roundtrip() {
     assert!(app.dialogs.format.fmt_dlg && app.dialogs.format.fmt_num_cat == 3);
     app.cancel_format_dialog();
 }
+
+#[test]
+fn format_cells_wps_enhanced_all_six_tabs_roundtrip_and_undo() {
+    let env = crate::test_env::TestEnv::new("format_cells_wps_enhanced_e2e");
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    let mut app = wps_app(&ctx);
+    let mut frame = eframe::Frame::_new_kittest();
+
+    // 准备 A1 = 1_000_000（对标 WPS 截图 0.01亿元）和 B1 = 250_000
+    {
+        let sh = app.wb.sheet_mut(0);
+        sh.set(0, 0, Cell { value: Value::Number(1_000_000.0), formula: None });
+        sh.set(0, 1, Cell { value: Value::Number(250_000.0), formula: None });
+    }
+    app.wb.dirty = false;
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+
+    // 1) 无头渲染 Ctrl+1 全部 6 个页签 + 12 个数字分类 + 亮/暗主题 + 中/英文界面均无 panic
+    app.open_format_dialog();
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0))),
+        ..Default::default()
+    };
+    for tab in 0..=5u8 {
+        app.dialogs.format.fmt_tab = tab;
+        if tab == 0 {
+            for cat in 0..=11u8 {
+                app.dialogs.format.fmt_num_cat = cat;
+                if cat == 10 {
+                    app.dialogs.format.fmt_num_special_group =
+                        sheetcore::number_format_catalog::SPECIAL_UNIT_GROUP_IDX;
+                }
+                let _ = ctx.run(raw.clone(), |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+            }
+        } else {
+            let _ = ctx.run(raw.clone(), |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+        }
+    }
+    // 暗色主题 + 英文界面渲染验证
+    app.app.prefs.theme = theme::AppTheme::Dark as u8;
+    app.app.prefs.lang = i18n::AppLang::EnUs as u8;
+    i18n::set_current_lang(i18n::AppLang::EnUs);
+    for tab in [0u8, 1, 2, 4, 5] {
+        app.dialogs.format.fmt_tab = tab;
+        let _ = ctx.run(raw.clone(), |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    }
+    app.app.prefs.theme = theme::AppTheme::Light as u8;
+    app.app.prefs.lang = i18n::AppLang::ZhCn as u8;
+    i18n::set_current_lang(i18n::AppLang::ZhCn);
+
+    // 2) 未做任何修改直接点确定（strict no-op）：不得污染 dirty 或压入撤销栈
+    let undo_before = app.undo.undo_label().map(str::to_string);
+    app.apply_format_dialog();
+    assert!(!app.dialogs.format.fmt_dlg);
+    assert!(!app.wb.dirty, "未改动时确认格式对话框不得标记 dirty");
+    assert_eq!(app.undo.undo_label().map(str::to_string), undo_before);
+
+    // 3) 应用组合增强格式：特殊->单位:亿元 + 旋转33° + 上标 + 背景色 + lightUp 图案 + 楷体
+    let kind_light_up = sheetcore::style_ext::SimpleFillPattern::from_ooxml_name("lightUp");
+    app.open_format_dialog();
+    {
+        let dlg = &mut app.dialogs.format;
+        dlg.fmt_state.format = "0!.00,,\"亿元\"".into();
+        dlg.fmt_touched.format = true;
+        dlg.fmt_state.rotation = 33;
+        dlg.fmt_touched.rotation = true;
+        dlg.fmt_state.font = "楷体".into();
+        dlg.fmt_touched.font = true;
+        dlg.fmt_state.vert_align = 1; // 上标
+        dlg.fmt_touched.vert_align = true;
+        dlg.fmt_state.fill = Some([255, 242, 204]);
+        dlg.fmt_touched.fill = true;
+        dlg.fmt_state.pattern_style = kind_light_up;
+        dlg.fmt_touched.pattern_style = true;
+        dlg.fmt_state.pattern_color = [68, 114, 196];
+        dlg.fmt_touched.pattern_color = true;
+    }
+    app.apply_format_dialog();
+    assert!(app.wb.dirty);
+    assert_eq!(app.wb.display_cell(0, 0, 0), "0.01亿元");
+    assert_eq!(app.ctl_state("NumberFormat").text.as_deref(), Some("单位：亿元"));
+
+    // 验证重开 Ctrl+1 能精确回显全部增强字段
+    app.open_format_dialog();
+    assert_eq!(app.dialogs.format.fmt_num_cat, 10);
+    assert_eq!(
+        app.dialogs.format.fmt_num_special_group,
+        sheetcore::number_format_catalog::SPECIAL_UNIT_GROUP_IDX
+    );
+    assert_eq!(app.dialogs.format.fmt_state.rotation, 33);
+    assert_eq!(app.dialogs.format.fmt_state.font, "楷体");
+    assert_eq!(app.dialogs.format.fmt_state.vert_align, 1);
+    assert_eq!(app.dialogs.format.fmt_state.fill, Some([255, 242, 204]));
+    assert_eq!(app.dialogs.format.fmt_state.pattern_style, kind_light_up);
+    assert_eq!(app.dialogs.format.fmt_state.pattern_color, [68, 114, 196]);
+    app.cancel_format_dialog();
+
+    // 4) 仅修改背景色时保持现有图案不丢失
+    app.open_format_dialog_on_tab(4);
+    app.dialogs.format.fmt_state.fill = Some([226, 239, 218]);
+    app.dialogs.format.fmt_touched.fill = true;
+    app.apply_format_dialog();
+    {
+        let sid = app.wb.sheet(0).style_of(0, 0);
+        let pat = app.wb.styles.effective_pattern_of(sid).expect("仅换背景色应保留图案");
+        assert_eq!(pat.kind, "lightUp");
+        assert_eq!(pat.fg, Some([68, 114, 196]));
+        assert_eq!(pat.bg, Some([226, 239, 218]));
+    }
+
+    // 5) 混合选区检测：A1:B1（A1 有上标+图案，B1 为默认样式）必须标出 vert_align / pattern_style 混合
+    app.sel = (0, 0);
+    app.sel_end = (0, 1);
+    app.open_format_dialog();
+    assert!(app.dialogs.format.fmt_mixed.vert_align);
+    assert!(app.dialogs.format.fmt_mixed.pattern_style);
+    assert!(app.dialogs.format.fmt_mixed.rotation);
+    app.cancel_format_dialog();
+    app.sel = (0, 0);
+    app.sel_end = (0, 0);
+
+    // 6) 撤销与重做：回退仅换背景色 -> 回退整套增强格式 -> 再重做恢复
+    assert!(app.apply_undo(false));
+    assert_eq!(
+        app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).fill,
+        Some([255, 242, 204])
+    );
+    assert!(app.apply_undo(false));
+    assert_eq!(app.wb.display_cell(0, 0, 0), "1000000");
+    assert_eq!(app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).vert_align, 0);
+    assert!(app.wb.styles.effective_pattern_of(app.wb.sheet(0).style_of(0, 0)).is_none());
+    assert!(app.apply_undo(true));
+    assert_eq!(app.wb.display_cell(0, 0, 0), "0.01亿元");
+    assert_eq!(app.wb.styles.get(app.wb.sheet(0).style_of(0, 0)).vert_align, 1);
+    assert!(app.wb.styles.effective_pattern_of(app.wb.sheet(0).style_of(0, 0)).is_some());
+
+    // 7) .xlsx 保存并重开 -> 再次渲染网格与 Ctrl+1 回显 -> 清除外部加载图案并校验
+    let xlsx_path = env.path("format_cells_enhanced.xlsx");
+    sheetcore::xlsx::save(&xlsx_path, &app.wb).expect("保存增强格式工作簿");
+    let reloaded = sheetcore::xlsx::load(&xlsx_path).expect("重载增强格式工作簿");
+    app.wb = reloaded;
+    app.undo.clear();
+    assert_eq!(app.wb.display_cell(0, 0, 0), "0.01亿元");
+    app.open_format_dialog();
+    assert_eq!(app.dialogs.format.fmt_num_cat, 10);
+    assert_eq!(app.dialogs.format.fmt_state.vert_align, 1);
+    assert_eq!(app.dialogs.format.fmt_state.rotation, 33);
+    assert_eq!(app.dialogs.format.fmt_state.fill, Some([255, 242, 204]));
+    assert_eq!(app.dialogs.format.fmt_state.pattern_style, kind_light_up);
+    assert_eq!(app.dialogs.format.fmt_state.pattern_color, [68, 114, 196]);
+    // 清除重载后的外部图案，保留背景色
+    app.dialogs.format.fmt_state.pattern_style = 0;
+    app.dialogs.format.fmt_touched.pattern_style = true;
+    app.apply_format_dialog();
+    {
+        let sid = app.wb.sheet(0).style_of(0, 0);
+        assert!(app.wb.styles.effective_pattern_of(sid).is_none(), "选择无图案必须清除外部加载图案");
+        assert_eq!(app.wb.styles.get(sid).fill, Some([255, 242, 204]));
+    }
+
+    // 8) 受保护工作表未授予 FormatCells 权限时拒写且零状态残留
+    let mut prot = sheetcore::protection::SheetProtection::new_with_password("pw");
+    prot.perms.format_cells = false;
+    app.wb.sheet_mut(0).protection = Some(prot);
+    let sid_before = app.wb.sheet(0).style_of(0, 0);
+    let undo_id_before = app.undo.top_undo_id();
+    app.open_format_dialog();
+    app.dialogs.format.fmt_state.format = "0!.0,\"万元\"".into();
+    app.dialogs.format.fmt_touched.format = true;
+    app.dialogs.format.fmt_state.vert_align = 2;
+    app.dialogs.format.fmt_touched.vert_align = true;
+    app.apply_format_dialog();
+    assert_eq!(app.wb.sheet(0).style_of(0, 0), sid_before, "受保护表拒写不得改样式");
+    assert_eq!(app.undo.top_undo_id(), undo_id_before, "受保护表拒写不得压入撤销");
+    assert_eq!(app.wb.display_cell(0, 0, 0), "0.01亿元");
+}
