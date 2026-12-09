@@ -568,39 +568,40 @@ pub(super) fn draw_rule_dialog(
                         if *op == CmpOp::Between {
                             let sep_w = if en { 28.0 } else { 20.0 };
                             let half = ((rem - sep_w - 12.0) * 0.5).max(70.0);
-                            let r1 = ui.add(
-                                egui::TextEdit::singleline(val1)
-                                    .desired_width(half)
-                                    .hint_text(pick("起始值", "From")),
+                            let r1 = ui_kit::singleline_input(
+                                ui,
+                                val1,
+                                half,
+                                pick("起始值", "From"),
                             );
                             if *focus_first {
                                 r1.request_focus();
                                 *focus_first = false;
                             }
                             ui.label(pick("至", "and"));
-                            let r2 = ui.add(
-                                egui::TextEdit::singleline(val2)
-                                    .desired_width(half)
-                                    .hint_text(pick("结束值", "To")),
+                            let r2 = ui_kit::singleline_input(
+                                ui,
+                                val2,
+                                half,
+                                pick("结束值", "To"),
                             );
-                            if (r1.has_focus() || r2.has_focus())
-                                && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter))
+                            if ui_kit::text_edit_enter_submitted(ui, &r1)
+                                || ui_kit::text_edit_enter_submitted(ui, &r2)
                             {
                                 enter_ok = true;
                             }
                         } else {
-                            let r1 = ui.add(
-                                egui::TextEdit::singleline(val1)
-                                    .desired_width(rem)
-                                    .hint_text(pick("输入标签内容…", "Enter label text…")),
+                            let r1 = ui_kit::singleline_input(
+                                ui,
+                                val1,
+                                rem,
+                                pick("输入标签内容…", "Enter label text…"),
                             );
                             if *focus_first {
                                 r1.request_focus();
                                 *focus_first = false;
                             }
-                            if r1.has_focus()
-                                && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter))
-                            {
+                            if ui_kit::text_edit_enter_submitted(ui, &r1) {
                                 enter_ok = true;
                             }
                         }
@@ -809,39 +810,40 @@ pub(super) fn draw_rule_dialog(
                                 if *op == CmpOp::Between {
                                     let sep_w = if en { 28.0 } else { 20.0 };
                                     let half = ((rem - sep_w - 12.0) * 0.5).max(58.0);
-                                    let r1 = ui.add(
-                                        egui::TextEdit::singleline(val1)
-                                            .desired_width(half)
-                                            .hint_text(pick("下限", "Min")),
+                                    let r1 = ui_kit::singleline_input(
+                                        ui,
+                                        val1,
+                                        half,
+                                        pick("下限", "Min"),
                                     );
                                     if *focus_first {
                                         r1.request_focus();
                                         *focus_first = false;
                                     }
                                     ui.label(pick("至", "and"));
-                                    let r2 = ui.add(
-                                        egui::TextEdit::singleline(val2)
-                                            .desired_width(half)
-                                            .hint_text(pick("上限", "Max")),
+                                    let r2 = ui_kit::singleline_input(
+                                        ui,
+                                        val2,
+                                        half,
+                                        pick("上限", "Max"),
                                     );
-                                    if (r1.has_focus() || r2.has_focus())
-                                        && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter))
+                                    if ui_kit::text_edit_enter_submitted(ui, &r1)
+                                        || ui_kit::text_edit_enter_submitted(ui, &r2)
                                     {
                                         enter_ok = true;
                                     }
                                 } else {
-                                    let r1 = ui.add(
-                                        egui::TextEdit::singleline(val1)
-                                            .desired_width(rem)
-                                            .hint_text(pick("输入数值…", "Enter number…")),
+                                    let r1 = ui_kit::singleline_input(
+                                        ui,
+                                        val1,
+                                        rem,
+                                        pick("输入数值…", "Enter number…"),
                                     );
                                     if *focus_first {
                                         r1.request_focus();
                                         *focus_first = false;
                                     }
-                                    if r1.has_focus()
-                                        && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter))
-                                    {
+                                    if ui_kit::text_edit_enter_submitted(ui, &r1) {
                                         enter_ok = true;
                                     }
                                 }
@@ -940,16 +942,12 @@ pub(super) fn draw_rule_dialog(
                             ],
                             if en { 86.0_f32 } else { 74.0_f32 },
                         );
-                        let r_num = ui.add(
-                            egui::TextEdit::singleline(threshold)
-                                .desired_width(68.0)
-                                .hint_text("10"),
-                        );
+                        let r_num = ui_kit::singleline_input(ui, threshold, 68.0, "10");
                         if *focus_first {
                             r_num.request_focus();
                             *focus_first = false;
                         }
-                        if r_num.has_focus() && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if ui_kit::text_edit_enter_submitted(ui, &r_num) {
                             enter_ok = true;
                         }
                         ui_kit::combo_box(
@@ -1151,39 +1149,40 @@ pub(super) fn draw_rule_dialog(
                         if kind.operands() == 2 {
                             let sep_w = if en { 28.0 } else { 20.0 };
                             let half = ((rem - sep_w - 12.0) * 0.5).max(70.0);
-                            let r1 = ui.add(
-                                egui::TextEdit::singleline(first)
-                                    .desired_width(half)
-                                    .hint_text(pick("年-月-日", "YYYY-MM-DD")),
+                            let r1 = ui_kit::singleline_input(
+                                ui,
+                                first,
+                                half,
+                                pick("年-月-日", "YYYY-MM-DD"),
                             );
                             if *focus_first {
                                 r1.request_focus();
                                 *focus_first = false;
                             }
                             ui.label(pick("至", "and"));
-                            let r2 = ui.add(
-                                egui::TextEdit::singleline(last)
-                                    .desired_width(half)
-                                    .hint_text(pick("年-月-日", "YYYY-MM-DD")),
+                            let r2 = ui_kit::singleline_input(
+                                ui,
+                                last,
+                                half,
+                                pick("年-月-日", "YYYY-MM-DD"),
                             );
-                            if (r1.has_focus() || r2.has_focus())
-                                && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter))
+                            if ui_kit::text_edit_enter_submitted(ui, &r1)
+                                || ui_kit::text_edit_enter_submitted(ui, &r2)
                             {
                                 enter_ok = true;
                             }
                         } else {
-                            let r1 = ui.add(
-                                egui::TextEdit::singleline(first)
-                                    .desired_width(rem)
-                                    .hint_text(pick("年-月-日", "YYYY-MM-DD")),
+                            let r1 = ui_kit::singleline_input(
+                                ui,
+                                first,
+                                rem,
+                                pick("年-月-日", "YYYY-MM-DD"),
                             );
                             if *focus_first {
                                 r1.request_focus();
                                 *focus_first = false;
                             }
-                            if r1.has_focus()
-                                && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter))
-                            {
+                            if ui_kit::text_edit_enter_submitted(ui, &r1) {
                                 enter_ok = true;
                             }
                         }

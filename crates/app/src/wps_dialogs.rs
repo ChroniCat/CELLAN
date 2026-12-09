@@ -502,15 +502,15 @@ pub(crate) fn draw_currency_picker(
 
                         ui.horizontal(|ui| {
                             let clear_w = if search.is_empty() { 0.0 } else { 24.0 };
-                            let mut search_resp = ui.add(
-                                egui::TextEdit::singleline(search)
-                                    .desired_width((inner_w - clear_w - 4.0).max(140.0))
-                                    .hint_text(tr(
-                                        "搜索：符号 / ISO代码 / 中文 / 英文（如 港币、HKD、£）",
-                                        "Search symbol, ISO code, or name (e.g. USD, EUR, £)",
-                                    )),
+                            let search_resp = ui_kit::singleline_input(
+                                ui,
+                                search,
+                                (inner_w - clear_w - 4.0).max(140.0),
+                                tr(
+                                    "搜索：符号 / ISO代码 / 中文 / 英文（如 港币、HKD、£）",
+                                    "Search symbol, ISO code, or name (e.g. USD, EUR, £)",
+                                ),
                             );
-                            ui_kit::text_edit_context_menu(ui, &mut search_resp, search, false, false);
                             if just_opened {
                                 search_resp.request_focus();
                             }
@@ -1989,22 +1989,15 @@ impl SheetApp {
                                                     .color(pal.text_weak),
                                             );
                                             let mut custom = self.dialogs.format.fmt_state.format.clone();
-                                            let mut custom_resp = ui.add(
-                                                egui::TextEdit::singleline(&mut custom)
-                                                    .desired_width(ui.available_width())
+                                            let avail_w = ui.available_width();
+                                            let custom_resp = ui_kit::singleline_edit(ui, &mut custom, |te| {
+                                                te.desired_width(avail_w)
                                                     .font(egui::TextStyle::Monospace)
                                                     .hint_text(tr(
                                                         "例如 #,##0.00;[Red]-#,##0.00;\"-\"",
                                                         "e.g. #,##0.00;[Red]-#,##0.00;\"-\"",
-                                                    )),
-                                            );
-                                            ui_kit::text_edit_context_menu(
-                                                ui,
-                                                &mut custom_resp,
-                                                &mut custom,
-                                                false,
-                                                false,
-                                            );
+                                                    ))
+                                            });
                                             if custom_resp.changed() {
                                                 self.dialogs.format.fmt_state.format = custom;
                                                 self.dialogs.format.fmt_touched.format = true;
@@ -2067,20 +2060,14 @@ impl SheetApp {
                                             } else {
                                                 24.0
                                             };
-                                            let mut sr = ui.add(
-                                                egui::TextEdit::singleline(&mut self.dialogs.format.fmt_num_custom_search)
-                                                    .desired_width((ui.available_width() - clear_w).max(100.0))
-                                                    .hint_text(tr(
-                                                        "筛选内置模板（如 万元、红、日期、0.00、%）",
-                                                        "Filter built-in templates (e.g. Red, 0.00, %)",
-                                                    )),
-                                            );
-                                            ui_kit::text_edit_context_menu(
+                                            let _sr = ui_kit::singleline_input(
                                                 ui,
-                                                &mut sr,
                                                 &mut self.dialogs.format.fmt_num_custom_search,
-                                                false,
-                                                false,
+                                                (ui.available_width() - clear_w).max(100.0),
+                                                tr(
+                                                    "筛选内置模板（如 万元、红、日期、0.00、%）",
+                                                    "Filter built-in templates (e.g. Red, 0.00, %)",
+                                                ),
                                             );
                                             if !self.dialogs.format.fmt_num_custom_search.is_empty()
                                                 && ui.small_button("×").clicked()
@@ -2481,17 +2468,11 @@ impl SheetApp {
                                     .size(ui_kit::T_BODY)
                                     .strong(),
                                 );
-                                let mut fsr = ui.add(
-                                    egui::TextEdit::singleline(&mut self.dialogs.format.fmt_font_search)
-                                        .desired_width(246.0)
-                                        .hint_text(tr("搜索字体（如 微软雅黑 / Arial / 楷体）", "Search font...")),
-                                );
-                                ui_kit::text_edit_context_menu(
+                                let _fsr = ui_kit::singleline_input(
                                     ui,
-                                    &mut fsr,
                                     &mut self.dialogs.format.fmt_font_search,
-                                    false,
-                                    false,
+                                    246.0,
+                                    tr("搜索字体（如 微软雅黑 / Arial / 楷体）", "Search font..."),
                                 );
                                 let fq = self.dialogs.format.fmt_font_search.trim().to_lowercase();
                                 egui::Frame::NONE

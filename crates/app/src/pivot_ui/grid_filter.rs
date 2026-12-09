@@ -299,24 +299,17 @@ fn draw_search_box(
                         ui_icons::draw_mono(ui.painter(), ir.shrink(1.0), Icon::Find, pal.text_weak);
                     }
                     let edit_w = ui.available_width().max(60.0);
-                    let mut te = ui.add(
-                        egui::TextEdit::singleline(search)
-                            .frame(false)
+                    let te = ui_kit::singleline_edit(ui, search, |te| {
+                        te.frame(false)
                             .desired_width(edit_w)
                             .font(FontId::proportional(12.0))
-                            .hint_text(hint),
-                    );
-                    ui_kit::text_edit_context_menu(ui, &mut te, search, false, false);
+                            .hint_text(hint)
+                    });
                     if *focus_search {
                         te.request_focus();
                         *focus_search = false;
                     }
-                    if allow_enter
-                        && (te.has_focus() || te.lost_focus())
-                        && ui
-                            .ctx()
-                            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
-                    {
+                    if allow_enter && ui_kit::text_edit_enter_submitted(ui, &te) {
                         enter_pressed = true;
                     }
                 });

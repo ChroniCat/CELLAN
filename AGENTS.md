@@ -56,11 +56,11 @@
 
 以下约束由 `crates/app/src/arch_guard_tests.rs` 自动门禁并已接入 `scripts/test-data-integrity.ps1`（每次发版自动强制执行）：
 
-1. **右侧侧边栏统一入口**：所有功能侧边栏必须使用 `ui_kit::side_panel_card`（内置防撑宽/防回弹宽度锁定与统一外框），禁止在业务模块散写 `egui::SidePanel::right(...)`。
-2. **滚动区与筛选列表统一交互**：所有 `egui::ScrollArea` 必须显式设置 `.auto_shrink(...)`（常规列表弹窗与侧栏统一 `[false, false]` 以保证全宽滚轮响应）；筛选下拉列表统一使用 `ui_kit::filter_list_box`。
-3. **面向用户的单元格展示格式**：弹窗、切片器、标签、预览、透视筛选项等展示入口统一使用 `Workbook::display_cell` 或 `sheetcore::style::format_cell_display`，禁止对可能含日期/数字格式的单元格裸调 `Value::display()`。
+1. **右侧侧边栏统一入口与单一槽位契约**：所有功能侧边栏必须使用 `ui_kit::side_panel_card`（内置防撑宽/防回弹宽度锁定与统一外框），禁止在业务模块散写 `egui::SidePanel::right(...)`。画布对象焦点与非 AI 右侧栏须通过统一焦点/槽位真源管理，严禁靠多组独立 bool 事后互猜状态，区分被顶掉（`Preempted`）与用户手动点 `×` 关闭（`UserDismiss`）。
+2. **滚动区、筛选列表与输入框统一交互**：所有 `egui::ScrollArea` 必须显式设置 `.auto_shrink(...)`（常规列表弹窗与侧栏统一 `[false, false]` 以保证全宽滚轮响应）；筛选下拉列表统一使用 `ui_kit::filter_list_box`；文本输入框统一走 `ui_kit` 封装（自带右键剪切/复制/粘贴/全选与中文 IME 守卫），由 `bare_text_edit_must_use_ui_kit` 棘轮锁死存量、零新增裸 `TextEdit`。
+3. **面向用户的单元格展示格式与多变体能力矩阵**：弹窗、切片器、标签、预览、透视筛选项等展示入口统一使用 `Workbook::display_cell` 或 `sheetcore::style::format_cell_display`，禁止对可能含日期/数字格式的单元格裸调 `Value::display()`；图表与 52 种形状的属性控件须分别查询 `ChartLabelCapabilities` / `ShapeCapabilities` 单一真源，杜绝无效果的假按钮。
 4. **单一透视表架构**：透视表统一收敛在 `pivot_engine` + `pivot_parts2` + `pivot_xml` + `pivot_ui`，禁止重新引入已退场的旧 1 代/2 代结构（`pivots_pending*`、`pivot_parts.rs`、`pivot_dialog` / `pivot2_dialog` 等）。
-5. **典型 `.xlsx` 端到端验收**：大改或发版前，按 `docs/ACCEPTANCE_CHECKLIST.md` 使用 `python scripts/acceptance_e2e.py` 对本机外置样本目录（默认 `D:\CELLAN-acceptance`，**严禁将业务 `.xlsx` 提交进仓库**）跑一遍“打开 → 交互/重算/透视刷新 → 保存 → Excel 重开”验证，并过一遍 5 分钟人工 UI 冒烟清单。
+5. **交互准入自检与典型 `.xlsx` 端到端验收**：新增或改动 UI/手势/弹窗前须逐项对照 [新增编辑功能指南](docs/feature-development-guide.md) 的「交互层准入自检（6 条）」；大改或发版前，按 `docs/ACCEPTANCE_CHECKLIST.md`（含「复合交互场景回归矩阵」）使用 `python scripts/acceptance_e2e.py` 对本机外置样本目录（默认 `D:\CELLAN-acceptance`，**严禁将业务 `.xlsx` 提交进仓库**）跑一遍“打开 → 交互/重算/透视刷新 → 保存 → Excel 重开”验证，并过一遍 5 分钟人工 UI 冒烟清单。
 6. **架构治理路线图与 M0–M6 分级自动化门禁**见 `docs/architecture-roadmap.md`。Fast、Gate、Release 使用隔离环境、锁定依赖和严格架构检查。
    - **每次合入必跑（结构防退化 + 严格棘轮全量不变量与契约门禁）**：
      ```powershell
