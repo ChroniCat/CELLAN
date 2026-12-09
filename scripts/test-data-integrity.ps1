@@ -58,6 +58,9 @@ try {
         "wps_unit_scaling_and_bang_escape_formats",
         "all_catalog_presets_format_and_inspect_cleanly",
         "simple_fill_pattern_xlsx_fresh_delta_and_biff8_roundtrip",
+        "general_wide_columns_preserve_tiny_nonzero_values",
+        "table_calculated_column_formulas_match_ordered_insertions",
+        "subtotal_inserts_keep_cross_sheet_ranges_and_biff8_journal_in_sync",
         "general_display_caps_wide_precision_and_shortens_decimals_for_narrow_cols")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "audit_extra_dist") @(
         "dated_cash_flows_keep_amounts_and_dates_on_the_same_row",
@@ -100,6 +103,8 @@ try {
         "cf12_fail_closed_guards_reject_malformed_overflow_and_continue_frt",
         "features_xls_cf12_colorscale_insert_and_delete_rows_end_to_end")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "biff8_incremental_patch") @(
+        "biff8_manual_range_overflow_is_refused_but_structural_pinning_survives_resaves",
+        "biff8_pattern_fills_roundtrip_fresh_and_incremental_without_xf_growth",
         "formula_edits_shrfmla_master_slave_split_cross_sheet_and_xlfn_roundtrip",
         "style_edits_append_xfs_sync_xfcrc_and_etextdata_preserve_streams_and_save_twice",
         "layout_merges_freeze_zoom_and_existing_note_text_roundtrip",
@@ -128,6 +133,8 @@ try {
         "undo_conflict_rejects_regenerated_spill_tail_when_expecting_authored_literal",
         "compressed_history_preserves_styled_spill_tail_redo_and_style_conflict_parity")
     Invoke-RequiredTests @("-p", "sheetcore", "--test", "pivot_filter_conditions") @(
+        "renamed_axis_filters_match_preview_and_drill_through",
+        "mixed_week_labels_have_a_stable_custom_order",
         "custom_list_sort_wildcard_search_counts_and_calc_field_value_sort_filter")
     Invoke-RequiredTests @("-p", "app", "--no-default-features", "--features", "glow", "--bin", "app") @(
         "merge_preserves_all_note_owners_through_undo_redo_and_save",
@@ -332,6 +339,13 @@ try {
         "wps_more_sort_dialog_manual_reorder_value_calc_sort_custom_list_and_roundtrip",
         "pivot_collab_enhanced_filter_and_more_sort_sync_to_peer_and_undo",
         "pivot_sidebar_reliably_reopens_on_click_after_dismiss_slot_displacement_chart_edit_and_external",
+        "biff8_legacy_overlay_replays_each_structural_row_op_once",
+        "biff8_room_baseline_and_pending_formulas_pin_the_source_grid",
+        "quick_sort_ignores_uncommitted_filter_drafts",
+        "more_sort_rejects_stale_fields_and_custom_lists",
+        "compact_grid_filter_switches_fields_from_the_header_and_cancels_sort",
+        "format_cells_mixed_pattern_edits_preserve_untouched_dimensions",
+        "format_cells_imported_pattern_colors_survive_independent_edits",
         "format_cells_wps_enhanced_all_six_tabs_roundtrip_and_undo",
         "general_long_decimal_auto_rounds_without_hashes_and_col_divider_dblclick_autofits")
     # Preserve individual assertions, even if an unrelated test was added in

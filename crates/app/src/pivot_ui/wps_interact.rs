@@ -80,9 +80,8 @@ pub(crate) struct PivotMoreSortDialog {
     pub drag_from_idx: Option<usize>,
     pub manual_search: String,
     pub use_custom_lists: bool,
-    pub orig_sort: FieldSortMode,
-    pub orig_manual_order: Vec<String>,
-    pub orig_use_custom_lists: bool,
+    // Shared across UI frames. This snapshot omits the large computed grid metadata.
+    base: Arc<PivotTableModel>,
 }
 
 #[derive(Clone, Debug)]
@@ -1370,9 +1369,7 @@ impl SheetApp {
             drag_from_idx: None,
             manual_search: String::new(),
             use_custom_lists,
-            orig_sort: sort,
-            orig_manual_order: ext.manual_order,
-            orig_use_custom_lists: use_custom_lists,
+            base: Arc::new(model_snap),
         });
     }
 
@@ -1549,17 +1546,8 @@ impl SheetApp {
                                             .clicked()
                                         {
                                             let use_cl = dlg.use_custom_lists;
-                                            dlg.manual_items.sort_by(|a, b| {
-                                                if use_cl
-                                                    && let (Some((la, ra)), Some((lb, rb))) = (
-                                                        sheetcore::pivot_engine::custom_list_rank(&a.1),
-                                                        sheetcore::pivot_engine::custom_list_rank(&b.1),
-                                                    )
-                                                    && la == lb
-                                                {
-                                                    return ra.cmp(&rb);
-                                                }
-                                                sheetcore::collate::cmp_pinyin(&a.1, &b.1)
+                                            dlg.manual_items.sort_by_cached_key(|(_, label)| {
+                                                sheetcore::pivot_engine::pivot_caption_sort_key(label, use_cl)
                                             });
                                             dlg.selected_manual_idx = None;
                                         }
@@ -1814,53 +1802,69 @@ impl SheetApp {
         }
         if apply {
             self.pivot_ui.more_sort = None;
-            if let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == dlg.pivot_id) {
-                let mode = match dlg.direction {
-                    0 => FieldSortMode::Manual,
-                    1 => match dlg.asc_by_value {
-                        None => FieldSortMode::PinyinAsc,
-                        Some(vi) => FieldSortMode::ValueAsc(vi),
-                    },
-                    2 => match dlg.desc_by_value {
-                        None => FieldSortMode::PinyinDesc,
-                        Some(vi) => FieldSortMode::ValueDesc(vi),
-                    },
-                    _ => FieldSortMode::Source,
-                };
-                let new_manual: Vec<String> = if mode == FieldSortMode::Manual {
-                    dlg.manual_items.iter().map(|(k, _)| k.clone()).collect()
-                } else {
-                    dlg.orig_manual_order.clone()
-                };
-                let changed = mode != dlg.orig_sort
-                    || (mode == FieldSortMode::Manual && new_manual != dlg.orig_manual_order)
-                    || dlg.use_custom_lists != dlg.orig_use_custom_lists;
-                if !changed {
-                    return;
-                }
-                self.capture_pivot_undo_before();
-                self.wb.pivots[pidx].ensure_ext_synced();
-                self.wb.pivots[pidx].options.use_custom_lists = dlg.use_custom_lists;
-                let ext = if dlg.is_row {
-                    self.wb.pivots[pidx].options.row_ext.get_mut(dlg.field_idx)
-                } else {
-                    self.wb.pivots[pidx].options.col_ext.get_mut(dlg.field_idx)
-                };
-                if let Some(ext) = ext {
-                    ext.sort = mode;
-                    if mode == FieldSortMode::Manual {
-                        ext.manual_order = new_manual;
-                    }
-                }
-                self.recompute_pivot_by_id(
-                    dlg.pivot_id,
-                    crate::i18n::pick("应用透视排序选项", "Apply PivotTable Sort Options"),
-                    true,
-                );
-            }
+            self.apply_pivot_more_sort(dlg);
             return;
         }
         self.pivot_ui.more_sort = Some(dlg);
+    }
+
+    pub(super) fn apply_pivot_more_sort(&mut self, dlg: PivotMoreSortDialog) {
+        let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == dlg.pivot_id) else {
+            return;
+        };
+        let live = &self.wb.pivots[pidx];
+        let base = &dlg.base;
+        // An index alone may now identify a different field or measure after a remote edit.
+        if base.spec != live.spec || base.options != live.options
+            || base.source_sheet != live.source_sheet || base.source_sheet_id != live.source_sheet_id
+            || base.source_name != live.source_name || base.target_sheet != live.target_sheet
+            || base.anchor != live.anchor || live.target_sheet != self.sheet_idx
+        {
+            self.status = crate::i18n::pick(
+                "透视表字段已更改，请重新打开排序选项",
+                "PivotTable fields changed. Please reopen the sort options.",
+            ).into();
+            return;
+        }
+        let mode = match dlg.direction {
+            0 => FieldSortMode::Manual,
+            1 => dlg.asc_by_value.map_or(FieldSortMode::PinyinAsc, FieldSortMode::ValueAsc),
+            2 => dlg.desc_by_value.map_or(FieldSortMode::PinyinDesc, FieldSortMode::ValueDesc),
+            _ => FieldSortMode::Source,
+        };
+        let original = if dlg.is_row {
+            base.options.row_ext.get(dlg.field_idx)
+        } else {
+            base.options.col_ext.get(dlg.field_idx)
+        };
+        let manual_order = (mode == FieldSortMode::Manual)
+            .then(|| dlg.manual_items.into_iter().map(|(k, _)| k).collect::<Vec<_>>());
+        let changed = mode != original.map(|e| e.sort).unwrap_or_default()
+            || manual_order.as_deref().is_some_and(|keys| {
+                keys != original.map_or(&[][..], |e| e.manual_order.as_slice())
+            })
+            || dlg.use_custom_lists != base.options.use_custom_lists;
+        if !changed || self.pivot_fields_edit_blocked(pidx) {
+            return;
+        }
+        self.capture_pivot_undo_before();
+        let model = &mut self.wb.pivots[pidx];
+        model.ensure_ext_synced();
+        model.options.use_custom_lists = dlg.use_custom_lists;
+        let ext = if dlg.is_row {
+            &mut model.options.row_ext[dlg.field_idx]
+        } else {
+            &mut model.options.col_ext[dlg.field_idx]
+        };
+        ext.sort = mode;
+        if let Some(keys) = manual_order {
+            ext.manual_order = keys;
+        }
+        self.recompute_pivot_by_id(
+            dlg.pivot_id,
+            crate::i18n::pick("应用透视排序选项", "Apply PivotTable Sort Options"),
+            true,
+        );
     }
 
     // =========================================================================

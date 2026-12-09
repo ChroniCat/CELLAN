@@ -2298,6 +2298,22 @@ pub fn custom_list_rank(caption: &str) -> Option<(usize, i64)> {
     None
 }
 
+/// A single key keeps custom-list and ordinary labels transitive even in mixed fields.
+/// Recognized lists sort by list and position, then ordinary captions by collation.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub struct PivotCaptionSortKey {
+    rank: (usize, i64),
+    collation: Vec<u8>,
+}
+
+pub fn pivot_caption_sort_key(caption: &str, custom_lists: bool) -> PivotCaptionSortKey {
+    PivotCaptionSortKey {
+        rank: if custom_lists { custom_list_rank(caption) } else { None }
+            .unwrap_or((usize::MAX, 0)),
+        collation: crate::collate::sort_key(caption),
+    }
+}
+
 fn parse_year_month_label(s: &str) -> Option<(i32, u32)> {
     let body = s.strip_suffix('月').unwrap_or(s);
     let (y_part, m_part) = if let Some((y, m)) = body.split_once('年') {
@@ -2351,9 +2367,9 @@ fn parse_year_quarter_label(s: &str) -> Option<(i32, u32)> {
 fn parse_week_only_label(s: &str) -> Option<u32> {
     let num_str = if let Some(inner) = s.strip_suffix('周') {
         inner.strip_prefix('第').unwrap_or(inner).trim()
-    } else if let Some(rest) = s.strip_prefix('W').or_else(|| s.strip_prefix('w')) {
-        rest.trim()
     } else if let Some(rest) = s.strip_prefix("Week").or_else(|| s.strip_prefix("week")) {
+        rest.trim()
+    } else if let Some(rest) = s.strip_prefix('W').or_else(|| s.strip_prefix('w')) {
         rest.trim()
     } else {
         return None;
@@ -4035,7 +4051,9 @@ pub fn distinct_field_values(
         .collect()
 }
 
-fn compare_members(a: &str, b: &str, sort_a: &[u8], sort_b: &[u8]) -> std::cmp::Ordering {
+fn compare_members(
+    a: &str, b: &str, sort_a: &PivotCaptionSortKey, sort_b: &PivotCaptionSortKey,
+) -> std::cmp::Ordering {
     member_class(a).cmp(&member_class(b)).then_with(|| {
         match (member_number(a), member_number(b)) {
             (Some(x), Some(y)) => x.total_cmp(&y),
@@ -4239,11 +4257,23 @@ impl<'a> PageFilterEval<'a> {
     }
 }
 
+/// Match the same caption as the checklist and the rendered axis, keeping the typed
+/// member key for grouping, manual filters and drill-through.
+fn matches_axis_label(ext: Option<&AxisFieldExt>, key: &str, date_col: bool, group: &GroupBy) -> bool {
+    let Some(ext) = ext else { return true };
+    let Some(filter) = &ext.label_filter else { return true };
+    if let Some(alias) = ext.item_captions.get(key).filter(|s| !s.is_empty()) {
+        filter.matches_caption(alias)
+    } else {
+        filter.matches_caption(&fmt_pivot_key(date_col, group, key))
+    }
+}
+
 struct AxisFieldEncoder<'a> {
     col: u32,
     group: &'a GroupBy,
     hidden: &'a FxHashSet<&'a str>,
-    label_filter: Option<&'a crate::pivot_field_filter::PivotPredicate>,
+    ext: Option<&'a AxisFieldExt>,
     fmt_is_date_col: bool,
     keys: Vec<String>,
     key_to_id: FxHashMap<String, u32>,
@@ -4264,14 +4294,14 @@ impl<'a> AxisFieldEncoder<'a> {
         col: u32,
         group: &'a GroupBy,
         hidden: &'a FxHashSet<&'a str>,
-        label_filter: Option<&'a crate::pivot_field_filter::PivotPredicate>,
+        ext: Option<&'a AxisFieldExt>,
         fmt_is_date_col: bool,
     ) -> Self {
         Self {
             col,
             group,
             hidden,
-            label_filter,
+            ext,
             fmt_is_date_col,
             keys: Vec::new(),
             key_to_id: Default::default(),
@@ -4292,11 +4322,8 @@ impl<'a> AxisFieldEncoder<'a> {
         if !self.hidden.is_empty() && member_is_selected(&k, self.hidden) {
             return Self::REJECTED;
         }
-        if let Some(lf) = self.label_filter {
-            let cap = fmt_pivot_key(self.fmt_is_date_col, self.group, &k);
-            if !lf.matches_caption(&cap) {
-                return Self::REJECTED;
-            }
+        if !matches_axis_label(self.ext, &k, self.fmt_is_date_col, self.group) {
+            return Self::REJECTED;
         }
         let id = self.keys.len() as u32;
         self.keys.push(k.clone());
@@ -4740,9 +4767,9 @@ pub(crate) fn compute_table_inner(
                 let mut rpath = Vec::with_capacity(spec.rows.len());
                 for (i, rf) in spec.rows.iter().enumerate() {
                     let k = cached_source_key(source_sheet, date_styles.as_ref(), r, rf.col, &rf.group);
-                    if opts.row_ext.get(i).and_then(|e| e.label_filter.as_ref())
-                        .is_some_and(|f| !f.matches_caption(&fmt_row_key(i, &k)))
-                    {
+                    if !matches_axis_label(
+                        opts.row_ext.get(i), &k, date_cols.contains(&rf.col), &rf.group,
+                    ) {
                         pass = false;
                         break;
                     }
@@ -4757,9 +4784,9 @@ pub(crate) fn compute_table_inner(
                 let mut cpath = Vec::with_capacity(spec.cols.len());
                 for (i, cf) in spec.cols.iter().enumerate() {
                     let k = cached_source_key(source_sheet, date_styles.as_ref(), r, cf.col, &cf.group);
-                    if opts.col_ext.get(i).and_then(|e| e.label_filter.as_ref())
-                        .is_some_and(|f| !f.matches_caption(&fmt_col_key(i, &k)))
-                    {
+                    if !matches_axis_label(
+                        opts.col_ext.get(i), &k, date_cols.contains(&cf.col), &cf.group,
+                    ) {
                         pass = false;
                         break;
                     }
@@ -4880,7 +4907,7 @@ pub(crate) fn compute_table_inner(
                                 rf.col,
                                 &rf.group,
                                 &row_hidden[i],
-                                opts.row_ext.get(i).and_then(|e| e.label_filter.as_ref()),
+                                opts.row_ext.get(i),
                                 row_fmt_date_col[i],
                             )
                         })
@@ -4894,7 +4921,7 @@ pub(crate) fn compute_table_inner(
                                 cf.col,
                                 &cf.group,
                                 &col_hidden[i],
-                                opts.col_ext.get(i).and_then(|e| e.label_filter.as_ref()),
+                                opts.col_ext.get(i),
                                 col_fmt_date_col[i],
                             )
                         })
@@ -5784,7 +5811,12 @@ pub(crate) fn compute_table_inner(
             &spec.rows[0].group,
         );
         for (idx, it) in items.into_iter().enumerate() {
-            if member_is_selected(&it.key, &row_hidden[0]) {
+            let field = &spec.rows[0];
+            if member_is_selected(&it.key, &row_hidden[0])
+                || !matches_axis_label(
+                    opts.row_ext.first(), &it.key, date_cols.contains(&field.col), &field.group,
+                )
+            {
                 continue;
             }
             let rp = vec![it.key];
@@ -5804,7 +5836,12 @@ pub(crate) fn compute_table_inner(
             &spec.cols[0].group,
         );
         for (idx, it) in items.into_iter().enumerate() {
-            if member_is_selected(&it.key, &col_hidden[0]) {
+            let field = &spec.cols[0];
+            if member_is_selected(&it.key, &col_hidden[0])
+                || !matches_axis_label(
+                    opts.col_ext.first(), &it.key, date_cols.contains(&field.col), &field.group,
+                )
+            {
                 continue;
             }
             let cp = vec![it.key];
@@ -5911,7 +5948,7 @@ pub(crate) fn compute_table_inner(
                 FieldSortMode::PinyinAsc | FieldSortMode::PinyinDesc
             )
         });
-        let mut pinyin_keys: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut pinyin_keys: HashMap<String, PivotCaptionSortKey> = HashMap::new();
         if needs_pinyin {
             for p in &paths {
                 for d in 0..depth {
@@ -5920,7 +5957,8 @@ pub(crate) fn compute_table_inner(
                         FieldSortMode::PinyinAsc | FieldSortMode::PinyinDesc
                     ) && !pinyin_keys.contains_key(&p[d])
                     {
-                        pinyin_keys.insert(p[d].clone(), crate::collate::sort_key(&member_caption(&p[d])));
+                        let key = pivot_caption_sort_key(&member_caption(&p[d]), opts.use_custom_lists);
+                        pinyin_keys.insert(p[d].clone(), key);
                     }
                 }
             }
@@ -5948,35 +5986,11 @@ pub(crate) fn compute_table_inner(
                 let pa: &[String] = &a[..=d];
                 let pb: &[String] = &b[..=d];
                 let ord = match mode {
-                    FieldSortMode::PinyinAsc => {
-                        if opts.use_custom_lists
-                            && let (Some((la, ia)), Some((lb, ib))) = (
-                                custom_list_rank(&member_caption(&a[d])),
-                                custom_list_rank(&member_caption(&b[d])),
-                            )
-                            && la == lb
-                        {
-                            ia.cmp(&ib)
-                        } else {
-                            let ka = pinyin_keys.get(&a[d]).map(Vec::as_slice).unwrap_or(&[]);
-                            let kb = pinyin_keys.get(&b[d]).map(Vec::as_slice).unwrap_or(&[]);
-                            compare_members(&a[d], &b[d], ka, kb)
-                        }
-                    }
-                    FieldSortMode::PinyinDesc => {
-                        if opts.use_custom_lists
-                            && let (Some((la, ia)), Some((lb, ib))) = (
-                                custom_list_rank(&member_caption(&a[d])),
-                                custom_list_rank(&member_caption(&b[d])),
-                            )
-                            && la == lb
-                        {
-                            ib.cmp(&ia)
-                        } else {
-                            let ka = pinyin_keys.get(&a[d]).map(Vec::as_slice).unwrap_or(&[]);
-                            let kb = pinyin_keys.get(&b[d]).map(Vec::as_slice).unwrap_or(&[]);
-                            compare_members(&b[d], &a[d], kb, ka)
-                        }
+                    FieldSortMode::PinyinAsc | FieldSortMode::PinyinDesc => {
+                        let order = compare_members(
+                            &a[d], &b[d], &pinyin_keys[&a[d]], &pinyin_keys[&b[d]],
+                        );
+                        if mode == FieldSortMode::PinyinDesc { order.reverse() } else { order }
                     }
                     FieldSortMode::ValueDesc(vi) => {
                         let va = prefix_bucket

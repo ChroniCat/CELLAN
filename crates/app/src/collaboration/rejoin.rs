@@ -51,7 +51,9 @@ impl SheetApp {
                         item.row = nr;
                         item.col = nc;
                     }
-                    if let Some(new_formula) = item.shifted_formula(&shifts) {
+                    if let Some(new_formula) = item.shifted_formula_for_source(
+                        &shifts, self.wb.biff8_source.is_some(),
+                    ) {
                         item.formula = Some(std::sync::Arc::from(new_formula));
                     }
                     shifted.push(item);
@@ -231,10 +233,11 @@ impl SheetApp {
         self.doc.collab.locks.shift_structural(sheet, op);
         if let Some(peer) = self.doc.collab.peer.as_mut() {
             let names: Vec<_> = self.wb.sheets.iter().map(|sheet| sheet.name.clone()).collect();
-            peer.shift_structural_with_formulas(&names, sheet, op);
+            let biff8 = self.wb.biff8_source.is_some();
+            peer.shift_structural_for_source(&names, sheet, op, biff8);
             if !self.doc.collab.outbox.is_empty() && let Some(net) = &self.net {
                 self.doc.collab.outbox.shift_structural(
-                    self.doc_uid, &net.outbox_session_id(), &names, sheet, op,
+                    self.doc_uid, &net.outbox_session_id(), &names, sheet, op, biff8,
                 );
             }
         }

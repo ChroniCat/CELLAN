@@ -2167,7 +2167,7 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/clipboard/run_history.rs", 1),
     ("crates/app/src/clipboard/sparse.rs", 27),
     ("crates/app/src/clipboard/special.rs", 5),
-    ("crates/app/src/collaboration/events.rs", 11),
+    ("crates/app/src/collaboration/events.rs", 10),
     ("crates/app/src/collaboration/rejoin.rs", 2),
     ("crates/app/src/column_clip.rs", 3),
     ("crates/app/src/comments_panel.rs", 12),

@@ -2815,6 +2815,109 @@ fn phase7_r1_cross_frame_structural_history_and_legacy_v0_overlay_ordering() {
 }
 
 #[test]
+fn biff8_legacy_overlay_replays_each_structural_row_op_once() {
+    use sheetcore::{cell_shift_patch::CellShiftOverlay, model::BiffRowOp, structural::Structural};
+    use crate::net::NetEvent;
+
+    let env = crate::test_env::TestEnv::new("biff8-legacy-row-history");
+    let history = vec![
+        (0, Structural::InsertRows { at: 10, n: 2 }),
+        (0, Structural::DeleteRows { at: 11, n: 1 }),
+    ];
+    let expected = [
+        BiffRowOp::InsertRows { sheet_idx: 0, at: 10, count: 2 },
+        BiffRowOp::DeleteRows { sheet_idx: 0, at: 11, count: 1 },
+    ];
+    for mode in ["partial", "full", "none", "current"] {
+        let path = env.path(&format!("legacy-{mode}.xls"));
+        // Use the same preserved-container fixture as the shared-drive failover tests.
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../core/tests/fixtures/xls-m0/wps_invoice_ledger.xls");
+        std::fs::copy(fixture, &path).unwrap();
+        let mut host = sheetcore::xlsx::load(&path).unwrap();
+        let source = host.biff8_source.expect("fixture must bind the original BIFF8 container");
+        let len = host.sheet(0).len();
+        let originals = [9, 10, 11].map(|r| host.sheet(0).value(r, 0));
+        assert_ne!(originals[1], sheetcore::Value::Empty);
+        let check_rows = |book: &sheetcore::Workbook| {
+            let sh = book.sheet(0);
+            assert_eq!(sh.len(), len, "{mode}");
+            assert_eq!(sh.value(9, 0), originals[0], "{mode}");
+            assert_eq!(sh.value(10, 0), sheetcore::Value::Empty, "{mode}");
+            assert_eq!(sh.value(11, 0), originals[1], "{mode}");
+            assert_eq!(sh.value(12, 0), originals[2], "{mode}");
+            assert_eq!(sh.get(43, 7).unwrap().formula.as_deref(), Some("=SUM(H5:H43)"), "{mode}");
+        };
+        for (si, op) in &history {
+            sheetcore::structural::apply_structural_wb(&mut host, *si, op);
+        }
+        check_rows(&host);
+        let mut json = serde_json::to_value(CellShiftOverlay::capture(&host)).unwrap();
+        let obj = json.as_object_mut().unwrap();
+        if mode != "current" {
+            obj.remove("biff8_source");
+            obj.remove("biff8_row_ops");
+        }
+        if mode == "partial" {
+            obj.remove("format_version");
+            obj.remove("pivot_shifts");
+        }
+        let ov: CellShiftOverlay = serde_json::from_value(json).unwrap();
+        assert!(ov.wire_valid());
+        let (port, _srv) = spawn_silent_listener();
+        let mut guest = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        guest.wb = sheetcore::xlsx::load(&path).unwrap();
+        guest.wb.path = Some(path.clone());
+        guest.net = Some(crate::net::join(
+            2, "Guest".into(), "doc".into(), &format!("127.0.0.1:{port}"), "pw".into(),
+        ).unwrap());
+        guest.doc.collab.peer = Some(sheetcore::sync::Peer::new(2));
+        guest.undo.set_site(2);
+        let net = guest.net.as_ref().unwrap();
+        net.inject_event_for_test(NetEvent::Welcome {
+            peers: vec![(1, "Host".into(), 1)], delta_sync: false, clock: 10,
+        });
+        net.inject_event_for_test(NetEvent::StructuralHistory(history.clone()));
+        net.inject_event_for_test(NetEvent::Ops(ops_from_workbook(&host, 1)));
+        // The host streams cell styles in new coordinates even without a structural overlay.
+        let mut items = Vec::new();
+        for (si, sh) in host.sheets.iter().enumerate() {
+            for (pos, &id) in sh.styles.iter() {
+                items.push((si, pos.row, pos.col, host.styles.get(id).clone()));
+            }
+        }
+        net.inject_event_for_test(NetEvent::Styles { site: 0, items, snapshot: true });
+        if mode != "none" {
+            net.inject_event_for_test(NetEvent::CellShiftOverlay {
+                overlay: std::sync::Arc::new(ov), seq: 0,
+            });
+        }
+        net.inject_event_for_test(NetEvent::SnapshotDone);
+        tick_ui_frame(&mut guest);
+        tick_ui_frame(&mut guest);
+        assert!(guest.doc.collab.joined_doc, "{mode}");
+        assert_eq!(guest.wb.biff8_row_ops, expected, "{mode}");
+        assert_eq!(guest.wb.pivot_shifts, host.pivot_shifts, "{mode}");
+        assert_eq!(guest.wb.biff8_source, Some(source), "{mode}");
+        assert_eq!(guest.wb.names, host.names, "{mode}");
+        check_rows(&guest.wb);
+        let total_style = |book: &sheetcore::Workbook| {
+            book.styles.get(book.sheet(0).style_of(43, 4)).clone()
+        };
+        assert_eq!(total_style(&guest.wb), total_style(&host), "{mode}");
+        let receipt = sheetcore::xlsx::save_atomic_with_receipt(&path, &guest.wb)
+            .unwrap_or_else(|e| panic!("{mode}: {e:?}"));
+        assert_eq!(receipt.biff8_committed_row_ops(), expected.as_slice(), "{mode}");
+        let reopened = sheetcore::xlsx::load(&path).unwrap();
+        assert_ne!(receipt.biff8_source(), Some(source), "{mode}");
+        assert_eq!(reopened.biff8_source, receipt.biff8_source(), "{mode}");
+        assert!(reopened.biff8_source.is_some(), "{mode}");
+        check_rows(&reopened);
+        assert_eq!(total_style(&reopened), total_style(&host), "{mode}");
+    }
+}
+
+#[test]
 fn phase7_r1_full_rejoin_after_structural_and_axis_permute_plus_live_structural_op() {
     use sheetcore::structural::Structural;
     let env = crate::test_env::TestEnv::new("p7-r1-rejoin-live");

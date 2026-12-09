@@ -3785,7 +3785,7 @@ impl Workbook {
                     let id = if collect_wire {
                         let id = styles.intern_derived(old, st.clone());
                         if id != old {
-                            res.axis_patch.rows.push((r, (id != 0).then_some(st)));
+                            res.axis_patch.rows.push((r, (id != 0).then(|| styles.get(id).clone())));
                         }
                         id
                     } else {
@@ -3825,7 +3825,7 @@ impl Workbook {
                     let id = if collect_wire {
                         let id = styles.intern_derived(old, st.clone());
                         if id != old {
-                            res.axis_patch.cols.push((c, (id != 0).then_some(st)));
+                            res.axis_patch.cols.push((c, (id != 0).then(|| styles.get(id).clone())));
                         }
                         id
                     } else {
@@ -3893,7 +3893,7 @@ impl Workbook {
                         if id != old {
                             sheet.set_style(r, c, id);
                             if collect_wire {
-                                res.sparse_wire.push((r, c, st));
+                                res.sparse_wire.push((r, c, styles.get(id).clone()));
                             }
                         }
                     }

@@ -160,6 +160,124 @@ fn extract_sheet_records_by_tag(stream: &[u8], sheet_idx: usize, tag: u16) -> Ve
 }
 
 #[test]
+fn biff8_manual_range_overflow_is_refused_but_structural_pinning_survives_resaves() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("range_edges.xls");
+    std::fs::copy(FIXTURE_INVOICE, &path).unwrap();
+    let mut wb = xlsx::load(&path).unwrap();
+    assert!(wb.biff8_source.is_some());
+    let formula = |text: &str| Cell {
+        value: Value::Number(0.0),
+        formula: Some(text.into()),
+    };
+    wb.sheets[0].set(45, 1, formula("=ROWS(A2:A65536)"));
+    wb.sheets[0].set(45, 2, formula("=COLUMNS(B2:IV2)"));
+    wb.sheets[0].set(45, 3, formula("=ROWS(A2:A500)"));
+    xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+
+    let original = sha256_file(&path);
+    for (col, text) in [(1, "=ROWS(A2:A65537)"), (2, "=COLUMNS(B2:IW2)")] {
+        let mut edited = xlsx::load(&path).unwrap();
+        edited.sheets[0].set(45, col, formula(text));
+        assert!(xlsx::save_atomic_with_receipt(&path, &edited).is_err(), "{text}");
+        assert_eq!(sha256_file(&path), original);
+    }
+
+    let mut wb = xlsx::load(&path).unwrap();
+    let op = Structural::InsertRows { at: 40, n: 1 };
+    apply_structural_wb(&mut wb, 0, &op);
+    let check = |book: &sheetcore::Workbook| {
+        let sh = book.sheet(0);
+        assert!(sh.get(46, 1).unwrap().formula.as_deref().unwrap().contains("A65536"));
+        assert!(sh.get(46, 3).unwrap().formula.as_deref().unwrap().contains("A501"));
+    };
+    check(&wb);
+    xlsx::save_atomic_with_receipt(&path, &wb).unwrap().apply_to(&mut wb);
+    wb.sheets[0].set(40, 0, Cell { value: Value::Number(72.0), formula: None });
+    xlsx::save_atomic_with_receipt(&path, &wb).unwrap().apply_to(&mut wb);
+    check(&xlsx::load(&path).unwrap());
+    let saved = sha256_file(&path);
+    wb.sheets[0].set(46, 1, formula("=ROWS(A2:A65537)"));
+    assert!(xlsx::save_atomic_with_receipt(&path, &wb).is_err());
+    assert_eq!(sha256_file(&path), saved);
+
+    // The grid boundary belongs to the original BIFF8 container only.
+    let mut standard = sheetcore::Workbook::new_blank();
+    standard.sheets[0].set(45, 1, formula("=ROWS(A2:A65536)"));
+    apply_structural_wb(&mut standard, 0, &op);
+    assert!(standard.sheets[0].get(46, 1).unwrap().formula.as_deref().unwrap().contains("A65537"));
+}
+
+#[test]
+fn biff8_pattern_fills_roundtrip_fresh_and_incremental_without_xf_growth() {
+    use sheetcore::style_ext::{PATTERN_STYLES, SimpleFillPattern};
+
+    let dir = tempfile::tempdir().unwrap();
+    let fresh = dir.path().join("patterns.xls");
+    let mut wb = sheetcore::Workbook::new_blank();
+    for (i, &(name, _, _, _)) in PATTERN_STYLES.iter().enumerate() {
+        let sid = wb.styles.intern(CellStyle {
+            fill: (i % 2 == 0).then_some([255, 255, 0]),
+            fill_pattern: Some(SimpleFillPattern {
+                kind: SimpleFillPattern::from_ooxml_name(name),
+                fg: [231, 37, 11],
+            }),
+            ..Default::default()
+        });
+        wb.sheets[0].set(i as u32, 0, Cell { value: Value::Number(1.0), formula: None });
+        wb.sheets[0].set_style(i as u32, 0, sid);
+    }
+    xlsx::save(&fresh, &wb).unwrap();
+    let reopened = xlsx::load(&fresh).unwrap();
+    for (i, &(name, _, _, _)) in PATTERN_STYLES.iter().enumerate() {
+        let sid = reopened.sheet(0).style_of(i as u32, 0);
+        let pattern = reopened.styles.effective_pattern_of(sid).unwrap();
+        assert_eq!(pattern.kind, name);
+        assert_eq!(pattern.fg, Some([231, 37, 11]));
+        assert_eq!(pattern.bg, (i % 2 == 0).then_some([255, 255, 0]));
+    }
+
+    let path = dir.path().join("wps_patterns.xls");
+    std::fs::copy(FIXTURE_INVOICE, &path).unwrap();
+    let mut wb = xlsx::load(&path).unwrap();
+    assert!(wb.biff8_source.is_some());
+    for (col, fg, bg) in [
+        (3, [255, 0, 0], Some([255, 255, 0])),
+        (4, [0, 0, 0], None),
+        (5, [254, 1, 1], Some([254, 254, 1])),
+    ] {
+        let mut style = wb.styles.get(wb.sheet(0).style_of(4, col)).clone();
+        style.fill = bg;
+        style.fill_pattern = Some(SimpleFillPattern {
+            kind: SimpleFillPattern::from_ooxml_name("lightUp"),
+            fg,
+        });
+        let sid = wb.styles.intern(style);
+        wb.sheets[0].set_style(4, col, sid);
+    }
+    let mut prior_xfs = None;
+    for n in 1..=2 {
+        wb.sheets[0].set(45, 1, Cell { value: Value::Number(n as f64), formula: None });
+        xlsx::save_atomic_with_receipt(&path, &wb).unwrap().apply_to(&mut wb);
+        let count = globals_xf_count_and_xfcrc(&read_workbook_stream(&path)).0;
+        assert_eq!(etextdata_xf_count(&path), Some(count));
+        if let Some(prior) = prior_xfs {
+            assert_eq!(count, prior, "resaving the same palette projection added XFs");
+        }
+        prior_xfs = Some(count);
+        let re = xlsx::load(&path).unwrap();
+        assert_eq!(re.sheet(0).value(45, 1), Value::Number(n as f64));
+        for col in [3, 4, 5] {
+            let sid = re.sheet(0).style_of(4, col);
+            let pattern = re.styles.effective_pattern_of(sid).unwrap();
+            assert_eq!(pattern.kind, "lightUp");
+            assert_eq!(pattern.fg, Some(if col == 4 { [0, 0, 0] } else { [255, 0, 0] }));
+            assert_eq!(pattern.bg, (col != 4).then_some([255, 255, 0]));
+        }
+    }
+}
+
+#[test]
 fn formula_edits_shrfmla_master_slave_split_cross_sheet_and_xlfn_roundtrip() {
     assert!(!sheetcore::office_compat::enabled());
     let dir = tempfile::tempdir().unwrap();

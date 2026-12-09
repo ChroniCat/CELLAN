@@ -1477,18 +1477,7 @@ fn load_rust(path:&Path,ctrl:Option<std::sync::Arc<LoadControl>>)->Result<(Workb
         let mut loaded_style_id = |idx: u16, styles: &mut crate::style::StyleTable| {
             *style_ids.entry(idx).or_insert_with(|| {
                 if let Some(h) = &header {
-                    let (cs, theme_xf, pattern, quote) = h.parsed_styles.resolve_xf(idx as usize);
-                    let id = styles.intern(cs);
-                    if (idx as usize) < h.parsed_styles.xf_count() {
-                        styles.set_theme(id, theme_xf);
-                    }
-                    if let Some(p) = pattern {
-                        styles.set_pattern(id, p);
-                    }
-                    if quote {
-                        styles.set_quote(id, true);
-                    }
-                    id
+                    h.parsed_styles.intern_xf(styles, idx)
                 } else {
                     let mut cs = ooxml_styles.get(idx as usize).map(convert_style)
                         .unwrap_or_else(|| crate::style::CellStyle { size: 11.0, color: [0, 0, 0], ..Default::default() });
@@ -4883,18 +4872,7 @@ fn try_load_ooxml_from_memory(
         let wb_styles = &mut wb.styles;
         let mut loaded_style_id = |idx: u16, styles: &mut crate::style::StyleTable| {
             *style_ids.entry(idx).or_insert_with(|| {
-                let (cs, theme_xf, pattern, quote) = header.parsed_styles.resolve_xf(idx as usize);
-                let id = styles.intern(cs);
-                if (idx as usize) < header.parsed_styles.xf_count() {
-                    styles.set_theme(id, theme_xf);
-                }
-                if let Some(p) = pattern {
-                    styles.set_pattern(id, p);
-                }
-                if quote {
-                    styles.set_quote(id, true);
-                }
-                id
+                header.parsed_styles.intern_xf(styles, idx)
             })
         };
         for sheet in wb_sheets.iter_mut() {

@@ -1305,48 +1305,8 @@ impl SheetApp {
                         if start < self.doc.collab.struct_history.len() {
                             let items: Vec<(usize, sheetcore::structural::Structural)> =
                                 self.doc.collab.struct_history[start..].to_vec();
-                            for (sheet, op) in items.iter() {
-                                if *sheet < self.wb.sheets.len() {
-                                    self.wb
-                                        .sheet_mut(*sheet)
-                                        .apply_structural_structure_only(op);
-                                }
-                            }
-                            if self.wb.biff8_source.is_some() && self.wb.path.is_some() {
-                                for (sheet, op) in items.iter() {
-                                    if *sheet < self.wb.sheets.len() {
-                                        let sh_name = self.wb.sheets[*sheet].name.clone();
-                                        match *op {
-                                            sheetcore::structural::Structural::InsertRows {
-                                                at,
-                                                n,
-                                            } if n > 0 => {
-                                                self.wb.biff8_row_ops.push(
-                                                    sheetcore::model::BiffRowOp::InsertRows {
-                                                        sheet_idx: *sheet,
-                                                        at,
-                                                        count: n,
-                                                    },
-                                                );
-                                                self.wb.pivot_shifts.push((sh_name, 0, at, n, false));
-                                            }
-                                            sheetcore::structural::Structural::DeleteRows {
-                                                at,
-                                                n,
-                                            } if n > 0 => {
-                                                self.wb.biff8_row_ops.push(
-                                                    sheetcore::model::BiffRowOp::DeleteRows {
-                                                        sheet_idx: *sheet,
-                                                        at,
-                                                        count: n,
-                                                    },
-                                                );
-                                                self.wb.pivot_shifts.push((sh_name, 0, at, n, true));
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
+                            for (sheet, op) in &items {
+                                self.wb.replay_snapshot_structure(*sheet, op);
                             }
                         }
                     }
@@ -1434,42 +1394,16 @@ impl SheetApp {
                             if !adopt_host_sheets && self.wb.biff8_source.is_some() {
                                 if let Some(host_biff8_digest) = overlay.biff8_source() {
                                     self.doc.collab.wb_base_hash = hex::encode(host_biff8_digest);
-                                } else if !self.doc.collab.snapshot_is_delta
+                                } else if has_full_overlay && !self.doc.collab.snapshot_is_delta
                                     && legacy_struct_start < self.doc.collab.struct_history.len()
                                 {
-                                    for (sheet, op) in
-                                        &self.doc.collab.struct_history[legacy_struct_start..]
-                                    {
-                                        if *sheet < self.wb.sheets.len() {
-                                            match *op {
-                                                sheetcore::structural::Structural::InsertRows {
-                                                    at,
-                                                    n,
-                                                } if n > 0 => {
-                                                    self.wb.biff8_row_ops.push(
-                                                        sheetcore::model::BiffRowOp::InsertRows {
-                                                            sheet_idx: *sheet,
-                                                            at,
-                                                            count: n,
-                                                        },
-                                                    );
-                                                }
-                                                sheetcore::structural::Structural::DeleteRows {
-                                                    at,
-                                                    n,
-                                                } if n > 0 => {
-                                                    self.wb.biff8_row_ops.push(
-                                                        sheetcore::model::BiffRowOp::DeleteRows {
-                                                            sheet_idx: *sheet,
-                                                            at,
-                                                            count: n,
-                                                        },
-                                                    );
-                                                }
-                                                _ => {}
-                                            }
-                                        }
-                                    }
+                                    // Full overlays supply pivot shifts but older hosts omit the
+                                    // BIFF8 journal. Partial v0 snapshots already replayed both above.
+                                    let sheet_count = self.wb.sheets.len();
+                                    let ops = self.doc.collab.struct_history[legacy_struct_start..].iter()
+                                        .filter(|(sheet, _)| *sheet < sheet_count)
+                                        .filter_map(|(sheet, op)| sheetcore::structural::biff8_row_op(*sheet, op));
+                                    self.wb.biff8_row_ops.extend(ops);
                                 }
                             }
                             if !pre_snap_axis_styles.is_empty() {

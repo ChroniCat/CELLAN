@@ -104,7 +104,7 @@ impl SheetApp {
                 dump.push(format!("pivot-fill ({},{}) rect=({:.0},{:.0},{:.0},{:.0}) rgb={:?}", r, c, rect.min.x, rect.min.y, rect.max.x, rect.max.y, pfill));
             }
         }
-        let eff_pattern = self.wb.styles.effective_pattern_of(sid);
+        let eff_pattern = self.wb.styles.display_pattern_of(sid);
         let non_solid_pat = eff_pattern
             .as_deref()
             .filter(|p| !p.kind.is_empty() && p.kind != "solid" && p.kind != "none");

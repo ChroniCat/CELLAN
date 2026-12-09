@@ -542,13 +542,21 @@ impl CollabOutbox {
     /// position, including formulas on other sheets referencing this sheet.
     pub(crate) fn shift_structural(
         &mut self, doc_uid: u64, session: &str, names: &[String], sheet: usize,
-        op: &sheetcore::structural::Structural,
+        op: &sheetcore::structural::Structural, biff8: bool,
     ) {
-        self.rebase_coordinates(doc_uid, session, names, &CoordTransform::from_structural(sheet, op));
+        self.rebase_coordinates_for_source(
+            doc_uid, session, names, &CoordTransform::from_structural(sheet, op), biff8,
+        );
     }
 
     pub(crate) fn rebase_coordinates(
         &mut self, doc_uid: u64, session: &str, names: &[String], shift: &CoordTransform,
+    ) {
+        self.rebase_coordinates_for_source(doc_uid, session, names, shift, false);
+    }
+
+    fn rebase_coordinates_for_source(
+        &mut self, doc_uid: u64, session: &str, names: &[String], shift: &CoordTransform, biff8: bool,
     ) {
         let sheet = shift.target_sheet();
         let Some(target) = names.get(sheet) else { return };
@@ -565,7 +573,7 @@ impl CollabOutbox {
                             }
                         }
                         if let Some(f) = &cell.formula && let Some(own) = names.get(cell.sheet) {
-                            let next = shift.rewrite_formula(f, target, own);
+                            let next = shift.rewrite_formula_for_source(f, target, own, biff8);
                             if next != f.as_ref() { Arc::make_mut(cell).formula = Some(next.into()); }
                         }
                         true
@@ -818,6 +826,7 @@ mod tests {
         outbox.shift_structural(
             3, "active", &["Data".to_owned(), "Report".to_owned()], 0,
             &sheetcore::structural::Structural::DeleteRows { at: 1, n: 1 },
+            false,
         );
         let report = outbox.drain_matching(3, "active", None, |payload| {
             let OutboxPayload::Cells(ops) = payload else { panic!("expected cells") };

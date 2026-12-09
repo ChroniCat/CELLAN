@@ -141,8 +141,25 @@ fn write_style(xml: &mut String, id: u16, styles: &StyleTable) {
         xml.push_str(" ss:StrikeThrough=\"1\"");
     }
     xml.push_str("/>");
-    let pattern = styles
-        .pattern_of(id)
+    write_interior(xml, styles, id);
+    if !s.format.is_empty() {
+        write!(xml, "<NumberFormat ss:Format=\"{}\"/>", escaped(&s.format)).unwrap();
+    }
+    write!(
+        xml,
+        "<Protection ss:Protected=\"{}\" x:HideFormula=\"{}\"/></Style>",
+        u8::from(s.locked),
+        u8::from(s.hidden)
+    )
+    .unwrap();
+}
+
+/// Write the same SpreadsheetML fill for rectangular and whole-column copies.
+pub fn write_interior(xml: &mut String, styles: &StyleTable, id: u16) {
+    let s = styles.get(id);
+    let effective = styles.display_pattern_of(id);
+    let pattern = effective
+        .as_deref()
         .and_then(|p| Some((p, pattern_name(&p.kind)?)));
     if let Some((p, name)) = pattern.filter(|(_, name)| *name != "Solid") {
         write!(xml, "<Interior ss:Pattern=\"{name}\"").unwrap();
@@ -150,7 +167,7 @@ fn write_style(xml: &mut String, id: u16, styles: &StyleTable) {
         if let Some(bg) = p.bg {
             write!(xml, " ss:Color=\"{}\"", rgb(bg)).unwrap();
         }
-        if let Some(fg) = p.fg.or(s.fill) {
+        if let Some(fg) = p.fg {
             write!(xml, " ss:PatternColor=\"{}\"", rgb(fg)).unwrap();
         }
         xml.push_str("/>");
@@ -162,16 +179,6 @@ fn write_style(xml: &mut String, id: u16, styles: &StyleTable) {
         )
         .unwrap();
     }
-    if !s.format.is_empty() {
-        write!(xml, "<NumberFormat ss:Format=\"{}\"/>", escaped(&s.format)).unwrap();
-    }
-    write!(
-        xml,
-        "<Protection ss:Protected=\"{}\" x:HideFormula=\"{}\"/></Style>",
-        u8::from(s.locked),
-        u8::from(s.hidden)
-    )
-    .unwrap();
 }
 
 fn style_attr(xml: &mut String, ids: &mut BTreeSet<u16>, id: u16) {

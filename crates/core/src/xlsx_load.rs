@@ -551,6 +551,16 @@ impl ParsedStylesBook {
         self.xfs.len()
     }
 
+    /// Intern the complete XF once. In particular, applying an external pattern
+    /// after interning a plain style can otherwise mutate a previously loaded cell.
+    pub(super) fn intern_xf(&self, styles: &mut crate::style::StyleTable, xf: u16) -> u16 {
+        let (mut cs, theme, pattern, quote) = self.resolve_xf(xf as usize);
+        if let Some(p) = &pattern {
+            styles.project_pattern(&mut cs, p);
+        }
+        styles.intern_with_ext(cs, theme, pattern, quote)
+    }
+
     pub(super) fn resolve_xf(
         &self,
         index: usize,
@@ -1530,10 +1540,11 @@ pub(super) struct StyleLookup<'a> {
 
 impl<'a> StyleLookup<'a> {
     pub(super) fn new(
-        styles: crate::style::StyleTable,
+        mut styles: crate::style::StyleTable,
         ids: HashMap<u16, u16>,
         parsed: &'a ParsedStylesBook,
     ) -> Self {
+        styles.set_fill_palette(&parsed.theme_palette, parsed.indexed_palette);
         let cap = parsed.xf_count().saturating_add(16).max(64);
         let cache: Vec<AtomicU16> = (0..cap).map(|_| AtomicU16::new(u16::MAX)).collect();
         let canonical_cache: Vec<AtomicU8> = (0..cap).map(|_| AtomicU8::new(0)).collect();
@@ -1577,20 +1588,7 @@ impl<'a> StyleLookup<'a> {
     fn resolve_slow(&self, xf: u16) -> (u16, bool) {
         let mut guard = self.inner.lock().unwrap();
         let (styles, ids, canonical_xf) = &mut *guard;
-        let id = *ids.entry(xf).or_insert_with(|| {
-            let (cs, theme_xf, pattern, quote) = self.parsed.resolve_xf(xf as usize);
-            let id = styles.intern(cs);
-            if (xf as usize) < self.parsed.xf_count() {
-                styles.set_theme(id, theme_xf);
-            }
-            if let Some(p) = pattern {
-                styles.set_pattern(id, p);
-            }
-            if quote {
-                styles.set_quote(id, true);
-            }
-            id
-        });
+        let id = *ids.entry(xf).or_insert_with(|| self.parsed.intern_xf(styles, xf));
         let canon = *canonical_xf.entry(id).or_insert(xf);
         let is_non_canon = canon != xf;
         if let Some(cslot) = self.canonical_cache.get(xf as usize) {

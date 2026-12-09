@@ -200,6 +200,7 @@ impl MappedShift<'_> {
 /// 内部轴映射器：统一支持普通结构位移、批量插入，以及整行/整列移动的区间置换。
 enum AxisMapper<'a> {
     Mapped(&'a MappedShift<'a>),
+    Biff8RowInsert(&'a MappedShift<'a>),
     Permute {
         shift: &'a Shift,
         from: u32,
@@ -271,7 +272,7 @@ impl std::ops::Deref for AxisMapper<'_> {
     type Target = Shift;
     fn deref(&self) -> &Shift {
         match self {
-            AxisMapper::Mapped(ms) => ms.shift,
+            AxisMapper::Mapped(ms) | AxisMapper::Biff8RowInsert(ms) => ms.shift,
             AxisMapper::Permute { shift, .. } | AxisMapper::LiftBiff8Bottom { shift, .. } => shift,
         }
     }
@@ -280,7 +281,7 @@ impl std::ops::Deref for AxisMapper<'_> {
 impl AxisMapper<'_> {
     fn map_reference(&self, index: u32) -> Option<u32> {
         match self {
-            AxisMapper::Mapped(ms) => ms.map_reference(index),
+            AxisMapper::Mapped(ms) | AxisMapper::Biff8RowInsert(ms) => ms.map_reference(index),
             AxisMapper::Permute { from, n, at, .. } => Some(permute_index(index, *from, *n, *at)),
             AxisMapper::LiftBiff8Bottom { .. } => Some(index),
         }
@@ -289,6 +290,19 @@ impl AxisMapper<'_> {
     fn map_reference_range(&self, a: u32, b: u32) -> Option<(u32, u32)> {
         match self {
             AxisMapper::Mapped(ms) => ms.map_reference_range(a, b),
+            AxisMapper::Biff8RowInsert(ms) => {
+                let (first, last) = ms.map_reference_range(a, b)?;
+                let bottom = u32::from(u16::MAX);
+                // Only an existing range ending at the BIFF8 grid edge is pinned.
+                // Never project a typed overflow or silently move an off-grid start.
+                if a.min(b) == 0 && a.max(b) == bottom {
+                    Some((0, bottom))
+                } else if a.max(b) == bottom && first <= bottom {
+                    Some((first, last.min(bottom)))
+                } else {
+                    Some((first, last))
+                }
+            }
             AxisMapper::Permute { from, n, at, .. } => {
                 let (a, b) = if a <= b { (a, b) } else { (b, a) };
                 let lo = (*from).min(*at);
@@ -1698,6 +1712,20 @@ pub fn rewrite(formula: &str, sh: &Shift) -> String {
 
 pub(crate) fn rewrite_mapped(formula: &str, sh: &MappedShift) -> String {
     rewrite_with(formula, &AxisMapper::Mapped(sh))
+}
+
+pub(crate) fn rewrite_cell_for_source(formula: &str, sh: &Shift, biff8: bool) -> String {
+    rewrite_mapped_cell_for_source(formula, &MappedShift { shift: sh, insertions: &[] }, biff8)
+}
+
+pub(crate) fn rewrite_mapped_cell_for_source(formula: &str, sh: &MappedShift, biff8: bool) -> String {
+    if biff8 && sh.axis == Axis::Row && !sh.delete && sh.col_filter.is_none()
+        && sh.translate.is_none()
+    {
+        rewrite_with(formula, &AxisMapper::Biff8RowInsert(sh))
+    } else {
+        rewrite_mapped(formula, sh)
+    }
 }
 
 fn rewrite_with(formula: &str, sh: &AxisMapper) -> String {

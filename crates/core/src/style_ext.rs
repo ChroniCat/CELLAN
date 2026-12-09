@@ -83,7 +83,36 @@ impl SimpleFillPattern {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+/// An edit to the independent fill controls. An absent field inherits from each
+/// source style. An explicit empty background or kind zero clears that layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FillEdit {
+    pub background: Option<Option<[u8; 3]>>,
+    pub kind: Option<u8>,
+    pub foreground: Option<[u8; 3]>,
+}
+
+impl FillEdit {
+    /// Merge only touched controls into the individual cell's projected style.
+    pub fn apply_to(self, style: &mut crate::style::CellStyle) {
+        if let Some(bg) = self.background {
+            style.fill = bg;
+        }
+        if let Some(kind) = self.kind {
+            if kind == 0 {
+                style.fill_pattern = Some(SimpleFillPattern::CLEAR);
+                return;
+            }
+            let fg = style.fill_pattern.map_or([0; 3], |p| p.fg);
+            style.fill_pattern = Some(SimpleFillPattern { kind, fg });
+        }
+        if let (Some(fg), Some(pattern)) = (self.foreground, style.fill_pattern.as_mut()) {
+            pattern.fg = fg;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FillPattern {
     /// `patternType` 原值：gray125、lightGrid、darkTrellis…
     pub kind: String,

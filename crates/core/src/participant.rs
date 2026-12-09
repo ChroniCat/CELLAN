@@ -855,7 +855,9 @@ impl CoordParticipant {
             }
             Self::CellsAndStyles => {
                 for sheet in &mut wb.sheets {
-                    tx.rewrite_sheet_cell_formulas(sheet, &ctx.target_name);
+                    tx.rewrite_sheet_cell_formulas_for_source(
+                        sheet, &ctx.target_name, wb.biff8_source.is_some(),
+                    );
                 }
             }
             Self::ConditionalAndValidation => {

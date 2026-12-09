@@ -1441,14 +1441,14 @@ fn biff8_bottom_pinned_cf_formula_multisave_and_rich_structural_host_receipt_cov
         );
         assert!(!app.wb.dirty);
 
-        // Save #1 after InsertRows (in-memory bottom-pinned CF/cell/name shifts 65536 -> 65537 while disk clamps 65536!)
+        // Save #1 after InsertRows. Cell ranges ending on the last BIFF8 row must stay pinned.
         app.structural(sheetcore::structural::Structural::InsertRows { at: 5, n: 1 });
         edit_cell_text(&mut app, 5, 0, "PINNED-SAVE-1");
         app.save(false);
         wait_for_saves_idle(&mut app);
         assert!(!app.wb.dirty, "Save #1 failed: {:?}", app.doc.load.notice);
 
-        // Save #2 (pure cell edit while in-memory still holds $A$65537 vs disk D1 $A$65536!)
+        // Save #2 must match the pinned reference on disk after a pure cell edit.
         edit_cell_text(&mut app, 6, 2, "250");
         app.save(false);
         wait_for_saves_idle(&mut app);
@@ -1593,8 +1593,7 @@ fn biff8_bottom_pinned_cf_formula_multisave_and_rich_structural_host_receipt_cov
             );
         }
 
-        // Bug #5: Clean Late Peer C joining clean Host A on D1 (where Host A still holds shifted
-        // bottom-pinned 65537 in memory vs D1's clamped 65536 on disk!) MUST stay `!dirty`!
+        // A late peer opening D1 must stay clean after joining the host with pinned ranges.
         let mut peer_c = new_test_app("丙");
         open_path_until_ready(&mut peer_c, xls.clone());
         assert_eq!(peer_c.wb.biff8_source, Some(d1));

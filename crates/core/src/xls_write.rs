@@ -623,7 +623,8 @@ struct XfKey {
     border_colors: [u8; 4],
     // Down/up flags, BIFF8 line style and palette index.
     diagonal: (u8, u8, u8),
-    fill: Option<u8>,
+    // BIFF8 pattern code, foreground palette index, background palette index.
+    fill: (u8, u8, u8),
     /// UI-15.2：XF 的保护位 bit0=locked（受保护表里未锁定的格子要能编辑）
     locked: bool,
     hidden: bool,
@@ -847,6 +848,27 @@ impl Tables {
         id
     }
 
+    fn xf_for_id(&mut self, styles: &crate::style::StyleTable, sid: u16) -> u16 {
+        let st = styles.get(sid);
+        // Imported OOXML fills retain theme/index metadata in a parallel table.
+        if styles.pattern_of(sid).is_some()
+            && let Some(pattern) = styles.display_pattern_of(sid)
+        {
+            let kind = crate::style_ext::SimpleFillPattern::from_ooxml_name(&pattern.kind);
+            if kind != 0 {
+                return self.xf(&CellStyle {
+                    fill: pattern.bg,
+                    fill_pattern: Some(crate::style_ext::SimpleFillPattern {
+                        kind,
+                        fg: pattern.fg.unwrap_or([0, 0, 0]),
+                    }),
+                    ..st.clone()
+                });
+            }
+        }
+        self.xf(st)
+    }
+
     fn xf(&mut self, st: &CellStyle) -> u16 {
         let font = self.font(st, false);
         let format = self.format(&st.format);
@@ -881,7 +903,17 @@ impl Tables {
                     self.palette.index(d.color),
                 )
             }),
-            fill: st.fill.map(|rgb| self.palette.index(rgb)),
+            fill: if let Some(fp) = st.fill_pattern.filter(|p| p.biff_fls() != 0) {
+                (
+                    fp.biff_fls(),
+                    self.palette.index(fp.fg),
+                    st.fill.map_or(0x41, |rgb| self.palette.index(rgb)),
+                )
+            } else if let Some(rgb) = st.fill {
+                (1, self.palette.index(rgb), 0x41)
+            } else {
+                (0, 0x40, 0x41)
+            },
             locked: st.locked,
             hidden: st.hidden,
         };
@@ -936,7 +968,8 @@ fn xf_record(x: &XfKey) -> Vec<u8> {
     b[6] = (x.halign & 7) | (u8::from(x.wrap) << 3) | (vertical << 4);
     b[7] = x.rotation;
     b[8] = x.indent | (u8::from(x.shrink_to_fit) << 4);
-    b[9] = 0x20 | if x.valign != 0 { 0x10 } else { 0 };
+    let (fls, fore, back) = x.fill;
+    b[9] = 0x20 | (u8::from(x.valign != 0) << 4) | (u8::from(fls != 0) << 6);
     let [left, right, top, bottom] = x.borders.map(u32::from);
     let [lc, rc, tc, bc] = x.border_colors.map(u32::from);
     let (flags, diag, dc) = x.diagonal;
@@ -951,10 +984,10 @@ fn xf_record(x: &XfKey) -> Vec<u8> {
         | (bc << 7)
         | (u32::from(dc) << 14)
         | (u32::from(diag) << 21)
-        | (u32::from(x.fill.is_some()) << 26);
+        | (u32::from(fls) << 26);
     b[10..14].copy_from_slice(&edges.to_le_bytes());
     b[14..18].copy_from_slice(&border_fill.to_le_bytes());
-    let fill_colors = u16::from(x.fill.unwrap_or(0x40)) | (0x41 << 7);
+    let fill_colors = u16::from(fore) | (u16::from(back) << 7);
     b[18..20].copy_from_slice(&fill_colors.to_le_bytes());
     rec_body(XF, b)
 }
@@ -1012,7 +1045,7 @@ fn sheet_stream(
             styles_cache.resize(index + 1, u16::MAX);
         }
         if styles_cache[index] == u16::MAX {
-            styles_cache[index] = tables.xf(style_table.get(sid));
+            styles_cache[index] = tables.xf_for_id(style_table, sid);
         }
         styles_cache[index]
     };
@@ -1933,7 +1966,7 @@ pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
                 cache.resize(idx + 1, u16::MAX);
             }
             if cache[idx] == u16::MAX {
-                cache[idx] = tables.xf(wb.styles.get(sid));
+                cache[idx] = tables.xf_for_id(&wb.styles, sid);
             }
         };
         ensure_sid(0);

@@ -618,7 +618,7 @@ impl SheetApp {
         let pattern = rc
             .wb
             .styles
-            .effective_pattern_of(sid)
+            .display_pattern_of(sid)
             .map(std::borrow::Cow::into_owned);
         let (table_header, table_fill) = if sh.tables.is_empty() {
             (false, None)

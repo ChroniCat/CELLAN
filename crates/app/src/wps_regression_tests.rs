@@ -5307,6 +5307,187 @@ fn format_cells_wps_enhanced_all_six_tabs_roundtrip_and_undo() {
 }
 
 #[test]
+fn format_cells_mixed_pattern_edits_preserve_untouched_dimensions() {
+    use sheetcore::style::CellStyle;
+    use sheetcore::style_ext::SimpleFillPattern;
+    let env = crate::test_env::TestEnv::new("format_cells_mixed_pattern");
+    let mut app = wps_app(&egui::Context::default());
+    let kinds = ["darkVertical", "lightGrid"];
+    let inks = [[192, 0, 0], [0, 0, 192]];
+    let bases = [[240, 250, 210], [250, 210, 240]];
+    for i in 0..2 {
+        let id = app.wb.styles.intern(CellStyle {
+            fill: Some(bases[i]),
+            fill_pattern: Some(SimpleFillPattern {
+                kind: SimpleFillPattern::from_ooxml_name(kinds[i]),
+                fg: inks[i],
+            }),
+            ..Default::default()
+        });
+        app.wb.sheet_mut(0).set_style(0, i as u32, id);
+    }
+    for c in 0..3 {
+        app.wb.sheet_mut(0).set(0, c, Cell { value: Value::Number(c as f64), formula: None });
+    }
+    app.sel = (0, 0);
+    app.sel_end = (0, 2);
+    app.open_format_dialog_on_tab(4);
+    assert!(app.dialogs.format.fmt_mixed.pattern_color && app.dialogs.format.fmt_mixed.pattern_style);
+    app.dialogs.format.fmt_state.fill = Some([11, 22, 33]);
+    app.dialogs.format.fmt_touched.fill = true;
+    app.apply_format_dialog();
+    for i in 0..2 {
+        let p = app.wb.styles.effective_pattern_of(app.wb.sheet(0).style_of(0, i as u32)).unwrap();
+        assert_eq!((p.kind.as_str(), p.fg, p.bg), (kinds[i], Some(inks[i]), Some([11, 22, 33])));
+    }
+    let plain = app.wb.sheet(0).style_of(0, 2);
+    assert!(app.wb.styles.effective_pattern_of(plain).is_none());
+    assert_eq!(app.wb.styles.get(plain).fill, Some([11, 22, 33]));
+    for xml in [
+        office_clipboard::selection_xmlss(&app.wb, 0, (0, 0, 0, 2)),
+        office_clipboard::selection_xmlss_filtered(&app.wb, 0, (0, 0, 0, 2), &[0]),
+        office_clipboard::sparse_column_xmlss(&app.wb, 0, (0, 0, 1_048_575, 2)).unwrap(),
+    ] {
+        for (pat, ink) in [("VertStripe", "#C00000"), ("ThinHorzCross", "#0000C0")] {
+            assert!(xml.contains(&format!(
+                r##"ss:Pattern="{pat}" ss:Color="#0B1621" ss:PatternColor="{ink}""##
+            )));
+        }
+    }
+    assert!(app.apply_undo(false));
+    let path = env.path("mixed-pattern.xlsx");
+    sheetcore::xlsx::save(&path, &app.wb).unwrap();
+    app.wb = sheetcore::xlsx::load(&path).unwrap();
+    app.undo.clear();
+
+    // A plain primary selection cannot suppress edits on a disjoint patterned cell.
+    app.sel = (0, 2);
+    app.sel_end = app.sel;
+    app.doc.view.extra_sel.push((0, 0, 0, 0));
+    app.open_format_dialog_on_tab(4);
+    app.dialogs.format.fmt_state.pattern_color = [7, 8, 9];
+    app.dialogs.format.fmt_touched.pattern_color = true;
+    app.apply_format_dialog();
+    let changed = app.wb.styles.effective_pattern_of(app.wb.sheet(0).style_of(0, 0)).unwrap();
+    assert_eq!((changed.kind.as_str(), changed.fg, changed.bg), (kinds[0], Some([7, 8, 9]), Some(bases[0])));
+    assert!(app.wb.styles.effective_pattern_of(app.wb.sheet(0).style_of(0, 2)).is_none());
+    app.doc.view.extra_sel.clear();
+    assert!(app.apply_undo(false));
+
+    // The active cell is now plain. A color-only edit still reaches the patterned
+    // cells and the large selection goes through the cached remapping path.
+    app.sel = (0, 2);
+    app.sel_end = (400, 0);
+    app.open_format_dialog_on_tab(4);
+    app.dialogs.format.fmt_state.pattern_color = [17, 93, 111];
+    app.dialogs.format.fmt_touched.pattern_color = true;
+    app.apply_format_dialog();
+    for i in 0..2 {
+        let p = app.wb.styles.effective_pattern_of(app.wb.sheet(0).style_of(0, i as u32)).unwrap();
+        assert_eq!((p.kind.as_str(), p.fg, p.bg), (kinds[i], Some([17, 93, 111]), Some(bases[i])));
+    }
+    assert!(app.wb.styles.effective_pattern_of(app.wb.sheet(0).style_of(0, 2)).is_none());
+    assert!(app.apply_undo(false));
+
+    // Clearing the pattern must recover each imported bgColor, never the
+    // compatibility foreground cached in CellStyle.fill by the XLSX loader.
+    app.sel = (0, 0);
+    app.sel_end = (0, 1);
+    app.open_format_dialog_on_tab(4);
+    app.dialogs.format.fmt_state.pattern_style = 0;
+    app.dialogs.format.fmt_touched.pattern_style = true;
+    app.apply_format_dialog();
+    for i in 0..2 {
+        let id = app.wb.sheet(0).style_of(0, i as u32);
+        assert!(app.wb.styles.effective_pattern_of(id).is_none());
+        assert_eq!(app.wb.styles.get(id).fill, Some(bases[i]));
+    }
+}
+
+#[test]
+fn format_cells_imported_pattern_colors_survive_independent_edits() {
+    use sheetcore::style_ext::{FillPattern, SimpleFillPattern};
+    let env = crate::test_env::TestEnv::new("format_cells_imported_pattern");
+    let mut app = wps_app(&egui::Context::default());
+    let pat = FillPattern {
+        kind: "lightGrid".into(),
+        fg_theme: Some((4, 0.25)),
+        bg_indexed: Some(13),
+        ..Default::default()
+    };
+    let id = app.wb.styles.intern_with_ext(Default::default(), Default::default(), Some(pat), false);
+    for c in 0..3 {
+        app.wb.sheet_mut(0).set(0, c, Cell { value: Value::Number(42.0), formula: None });
+        app.wb.sheet_mut(0).set_style(0, c, id);
+    }
+    let path = env.path("theme-indexed.xlsx");
+    sheetcore::xlsx::save(&path, &app.wb).unwrap();
+    app.wb = sheetcore::xlsx::load(&path).unwrap();
+    // A peer only receives CellStyle. Verify the imported fill survives this
+    // transport both after a font-only edit and when undo restores the old XF.
+    app.sel = (0, 0);
+    app.sel_end = app.sel;
+    app.apply_style(|s| s.bold = true);
+    for is_bold in [true, false] {
+        if !is_bold {
+            assert!(app.apply_undo(false));
+        }
+        let sid = app.wb.sheet(0).style_of(0, 0);
+        let style = app.wb.styles.get(sid).clone();
+        let (palette, items) = sheetcore::sync::encode_style_palette(&[(0, 0, style)]);
+        let json = serde_json::to_vec(&palette).unwrap();
+        let received: Vec<sheetcore::style::CellStyle> = serde_json::from_slice(&json).unwrap();
+        let mut changes = sheetcore::sync::decode_style_palette(&received, &items).unwrap();
+        let mut peer = sheetcore::style::StyleTable::new();
+        let peer_id = peer.intern(changes.pop().unwrap().2);
+        let ink = app.wb.styles.display_pattern_of(sid).unwrap().fg;
+        let imported = peer.effective_pattern_of(peer_id).unwrap();
+        assert_eq!(peer.get(peer_id).bold, is_bold);
+        assert_eq!((imported.kind.as_str(), imported.fg, imported.bg), ("lightGrid", ink, Some([255, 255, 0])));
+    }
+    for c in 0..3 {
+        app.sel = (0, c);
+        app.sel_end = app.sel;
+        app.open_format_dialog_on_tab(4);
+        let dlg = &mut app.dialogs.format;
+        assert_eq!(dlg.fmt_state.fill, Some([255, 255, 0]));
+        assert_ne!(dlg.fmt_state.pattern_color, [0; 3]);
+        match c {
+            0 => {
+                dlg.fmt_state.fill = Some([20, 40, 60]);
+                dlg.fmt_touched.fill = true;
+            }
+            1 => {
+                dlg.fmt_state.pattern_color = [90, 80, 70];
+                dlg.fmt_touched.pattern_color = true;
+            }
+            _ => {
+                dlg.fmt_state.pattern_style = SimpleFillPattern::from_ooxml_name("darkDown");
+                dlg.fmt_touched.pattern_style = true;
+            }
+        }
+        app.apply_format_dialog();
+    }
+    // A later non-fill edit must keep the raw references on the derived style.
+    app.sel = (0, 0);
+    app.sel_end = (0, 2);
+    app.apply_style(|s| s.bold = true);
+    let output = env.path("theme-indexed-edited.xlsx");
+    sheetcore::xlsx::save(&output, &app.wb).unwrap();
+    let wb = sheetcore::xlsx::load(&output).unwrap();
+    let pattern = |c| wb.styles.pattern_of(wb.sheet(0).style_of(0, c)).unwrap();
+    assert_eq!(pattern(0).fg_theme, Some((4, 0.25)));
+    assert_eq!(pattern(0).bg, Some([20, 40, 60]));
+    assert_eq!(pattern(0).bg_indexed, None);
+    assert_eq!(pattern(1).fg, Some([90, 80, 70]));
+    assert_eq!(pattern(1).fg_theme, None);
+    assert_eq!(pattern(1).bg_indexed, Some(13));
+    assert_eq!(pattern(2).kind, "darkDown");
+    assert_eq!(pattern(2).fg_theme, Some((4, 0.25)));
+    assert_eq!(pattern(2).bg_indexed, Some(13));
+}
+
+#[test]
 fn general_long_decimal_auto_rounds_without_hashes_and_col_divider_dblclick_autofits() {
     let _env = crate::test_env::TestEnv::new("general_decimal_and_col_dblclick_autofit");
     let ctx = egui::Context::default();

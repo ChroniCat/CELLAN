@@ -1341,7 +1341,6 @@ pub(crate) struct PivotFilterPopupState {
 }
 
 impl PivotFilterPopupState {
-    #[cfg(test)]
     pub(super) fn active_field(&self) -> &GridFilterField {
         &self.fields[self.active]
     }
@@ -1518,13 +1517,26 @@ impl SheetApp {
         }
     }
 
-    fn apply_grid_filters(&mut self, pidx: usize, st: &PivotFilterPopupState) {
+    fn apply_grid_filters(
+        &mut self,
+        pidx: usize,
+        st: &PivotFilterPopupState,
+        quick_sort: Option<FieldSortMode>,
+    ) {
         let mut changes = Vec::new();
         for field in &st.fields {
-            if !field.valid() {
-                return;
-            }
-            let settings = field.settings();
+            let settings = if let Some(sort) = quick_sort {
+                // Sorting acts on the live field only. Search and checkboxes remain drafts until OK.
+                if field.target != st.active_field().target {
+                    continue;
+                }
+                FieldFilterSettings { sort, ..field.original.clone() }
+            } else {
+                if !field.valid() {
+                    return;
+                }
+                field.settings()
+            };
             if settings == field.original {
                 continue;
             }
@@ -1540,7 +1552,7 @@ impl SheetApp {
             }
             changes.push((field.target, settings));
         }
-        if changes.is_empty() || self.edit_blocked() {
+        if changes.is_empty() || self.pivot_fields_edit_blocked(pidx) {
             return;
         }
         self.capture_pivot_undo_before();
@@ -1642,6 +1654,7 @@ impl SheetApp {
         let mut is_resizing = false;
         let mut open_more_sort = false;
         let mut immediate_apply = false;
+        let mut quick_sort = None;
         let child_popup_open = ctx.memory(|m| m.any_popup_open());
         let modal_open = st.active_dialog.is_some();
 
@@ -1764,8 +1777,7 @@ impl SheetApp {
                                 st.date_period_open = false;
                             }
                             if r_asc.clicked() {
-                                field.sort = FieldSortMode::PinyinAsc;
-                                immediate_apply = true;
+                                quick_sort = Some(FieldSortMode::PinyinAsc);
                             }
 
                             let r_desc = menu_row(
@@ -1783,8 +1795,7 @@ impl SheetApp {
                                 st.date_period_open = false;
                             }
                             if r_desc.clicked() {
-                                field.sort = FieldSortMode::PinyinDesc;
-                                immediate_apply = true;
+                                quick_sort = Some(FieldSortMode::PinyinDesc);
                             }
 
                             let sort_badge = match field.sort {
@@ -2736,8 +2747,8 @@ impl SheetApp {
         if close {
             return;
         }
-        if confirm || immediate_apply {
-            self.apply_grid_filters(pidx, &st);
+        if confirm || immediate_apply || quick_sort.is_some() {
+            self.apply_grid_filters(pidx, &st, quick_sort);
         } else {
             if chosen != target {
                 self.select_grid_filter_field(&mut st, pidx, chosen);
@@ -2917,7 +2928,7 @@ mod tests {
         );
         menu.fields[0].selected = HashSet::from([text_key]);
         menu.fields[0].selection_changed = true;
-        app.apply_grid_filters(0, &menu);
+        app.apply_grid_filters(0, &menu, None);
         let p = &app.wb.pivots[0];
         let total = (p.rect.2, p.rect.3);
         assert_eq!(p.last_meta.matched_row_count, 1);
@@ -3010,6 +3021,71 @@ mod tests {
     }
 
     #[test]
+    fn quick_sort_ignores_uncommitted_filter_drafts() {
+        let _env = TestEnv::new("pivot-quick-sort-drafts");
+        let (mut app, pid) = sample(&egui::Context::default());
+        let depth = app.undo.depth();
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(0), Pos2::ZERO);
+        let mut menu = app.pivot_ui.grid_filter.take().unwrap();
+        menu.fields[0].search = "North".into();
+        app.select_grid_filter_field(&mut menu, 0, PivotFilterTarget::RowField(1));
+        let product = &mut menu.fields[menu.active];
+        product.search = "no such product".into();
+        product.selected.clear();
+        product.mark_selection_changed();
+        assert!(!product.valid());
+        app.apply_grid_filters(0, &menu, Some(FieldSortMode::PinyinDesc));
+        let report = &app.wb.pivots[0];
+        assert_eq!(report.options.row_ext[1].sort, FieldSortMode::PinyinDesc);
+        assert!(report.options.row_ext.iter().all(|e| !e.is_filtered()));
+        assert_eq!(report.last_meta.matched_row_count, 3);
+        assert_eq!(app.undo.depth(), (depth.0 + 1, 0));
+        app.do_undo(false);
+        assert_eq!(app.wb.pivots[0].options.row_ext[1].sort, FieldSortMode::PinyinAsc);
+        assert_eq!(app.wb.pivots[0].last_meta.matched_row_count, 3);
+
+        // The preview and the committed label rule both match the user-facing alias.
+        app.wb.pivots[0].options.row_ext[0].item_captions.insert("North".into(), "一区".into());
+        app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(0), Pos2::ZERO);
+        let mut menu = app.pivot_ui.grid_filter.take().unwrap();
+        let rule = PivotPredicate::new(CmpOp::Eq, "一区");
+        let matches: Vec<_> = menu.active_field().items.iter()
+            .filter(|item| rule.matches_caption(&item.label))
+            .map(|item| item.key.as_str())
+            .collect();
+        assert_eq!(matches, ["North"]);
+        menu.fields[0].label_filter = Some(rule);
+        app.apply_grid_filters(0, &menu, None);
+        assert_eq!(app.wb.pivots[0].last_meta.matched_row_count, 2);
+    }
+
+    #[test]
+    fn more_sort_rejects_stale_fields_and_custom_lists() {
+        let _env = TestEnv::new("pivot-stale-more-sort");
+        let (mut app, pid) = sample(&egui::Context::default());
+        let depth = app.undo.depth();
+        for change in 0..4 {
+            app.pivot_open_more_sort_dialog_for_target(pid, true, 0);
+            let mut dlg = app.pivot_ui.more_sort.take().unwrap();
+            dlg.direction = 0;
+            dlg.manual_items.reverse();
+            // Simulate a received layout, measure, or ordering update while the dialog is open.
+            let live = &mut app.wb.pivots[0];
+            match change {
+                0 => live.spec.rows.swap(0, 1),
+                1 => live.options.use_custom_lists = !live.options.use_custom_lists,
+                2 => live.options.row_ext[0].manual_order = vec!["Coffee".into(), "Tea".into()],
+                _ => live.spec.values[0].label = Some("Updated".into()),
+            }
+            let expected = live.clone();
+            app.apply_pivot_more_sort(dlg);
+            assert_eq!(app.wb.pivots[0], expected);
+            assert_eq!(app.undo.depth(), depth);
+            assert!(app.pivot_ui.pending_undo_pivots_before.is_none());
+        }
+    }
+
+    #[test]
     fn compact_grid_filter_commits_visited_fields_once_and_rejects_empty_selection() {
         let _env = TestEnv::new("pivot-grid-filter-transaction");
         let (mut app, pid) = sample(&egui::Context::default());
@@ -3029,13 +3105,13 @@ mod tests {
         inside.selected.clear();
         inside.selection_changed = true;
         assert!(!inside.valid());
-        app.apply_grid_filters(0, &menu);
+        app.apply_grid_filters(0, &menu, None);
         assert_eq!(app.undo.depth(), depth);
         menu.fields[menu.active].selected.insert("Tea".into());
         menu.fields[menu.active].value_filter = Some((0, PivotPredicate::new(CmpOp::Gt, "1")));
         app.select_grid_filter_field(&mut menu, 0, PivotFilterTarget::RowField(0));
         assert_eq!(menu.active_field().sort, FieldSortMode::PinyinDesc);
-        app.apply_grid_filters(0, &menu);
+        app.apply_grid_filters(0, &menu, None);
         assert_eq!(app.undo.depth(), (depth.0 + 1, 0));
         let model = &app.wb.pivots[0];
         assert_eq!(model.options.row_ext[0].sort, FieldSortMode::PinyinDesc);
@@ -3139,12 +3215,15 @@ mod tests {
         );
         assert_eq!(app.undo.depth(), depth);
 
-        // 点击「降序(O)」立即按标签降序并支持一键撤销
+        // 点击「降序(O)」立即按标签降序，不提交搜索内容，并支持一键撤销
         app.open_pivot_grid_filter(pid, PivotFilterTarget::RowField(1), egui::pos2(50.0, 50.0));
+        app.pivot_ui.grid_filter.as_mut().unwrap().fields[0].search = "Tea".into();
         draw(&mut app, vec![]);
         let output = draw(&mut app, vec![]);
         click(&mut app, label_position(&output, "降序(O)"));
         assert!(app.pivot_ui.grid_filter.is_none());
+        assert!(app.wb.pivots[0].options.row_ext[1].hidden_items.is_empty());
+        assert_eq!(app.wb.pivots[0].last_meta.matched_row_count, 3);
         assert_eq!(
             app.wb.pivots[0].options.row_ext[1].sort,
             FieldSortMode::PinyinDesc

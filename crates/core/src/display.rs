@@ -139,7 +139,7 @@ pub(crate) fn view_with_merge(
     let cell = sheet.get_view(r, c);
     let sid = sheet.style_of(r, c);
     let st: &CellStyle = wb.styles.get(sid);
-    let pattern = wb.styles.effective_pattern_of(sid).map(std::borrow::Cow::into_owned);
+    let pattern = wb.styles.display_pattern_of(sid).map(std::borrow::Cow::into_owned);
     let pivot_vis = if wb.pivots.is_empty()
         || !wb.pivots.iter().any(|p| p.last_meta.contains(r, c))
     {

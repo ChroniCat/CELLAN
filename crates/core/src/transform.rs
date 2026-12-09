@@ -786,6 +786,12 @@ impl CoordTransform {
     /// Rewrite A1/range/whole-row/whole-col references in `formula` targeting
     /// `target_sheet` from a formula living on `own_sheet`.
     pub fn rewrite_formula(&self, formula: &str, target_sheet: &str, own_sheet: &str) -> String {
+        self.rewrite_formula_for_source(formula, target_sheet, own_sheet, false)
+    }
+
+    pub fn rewrite_formula_for_source(
+        &self, formula: &str, target_sheet: &str, own_sheet: &str, biff8: bool,
+    ) -> String {
         if self.is_noop() {
             return formula.to_string();
         }
@@ -813,7 +819,7 @@ impl CoordTransform {
                     row_filter,
                     col_filter,
                 };
-                crate::refs::rewrite(formula, &sh)
+                crate::refs::rewrite_cell_for_source(formula, &sh, biff8)
             }
             Self::AxisPermute {
                 axis,
@@ -847,7 +853,7 @@ impl CoordTransform {
                     shift: &sh,
                     insertions: positions,
                 };
-                crate::refs::rewrite_mapped(formula, &ms)
+                crate::refs::rewrite_mapped_cell_for_source(formula, &ms, biff8)
             }
         }
     }
@@ -1014,6 +1020,15 @@ impl CoordTransform {
 
     /// Rewrite all cell formulas on `sheet` referencing `target_sheet`.
     pub(crate) fn rewrite_sheet_cell_formulas(&self, sheet: &mut Sheet, target_sheet: &str) {
+        self.rewrite_sheet_cell_formulas_for_source(sheet, target_sheet, false);
+    }
+
+    pub(crate) fn rewrite_sheet_cell_formulas_for_source(
+        &self,
+        sheet: &mut Sheet,
+        target_sheet: &str,
+        biff8: bool,
+    ) {
         if self.is_noop() {
             return;
         }
@@ -1066,7 +1081,7 @@ impl CoordTransform {
                         if !formula_may_be_affected_from(old, axis, min_at) {
                             return None;
                         }
-                        let new = crate::refs::rewrite_mapped(old, &ms);
+                        let new = crate::refs::rewrite_mapped_cell_for_source(old, &ms, biff8);
                         (new != old).then(|| new.into())
                     })
             }

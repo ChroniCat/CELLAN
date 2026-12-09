@@ -12,7 +12,7 @@
 //! 所以"带公式的粘贴"不需要解 OLE/BIFF：把 R1C1 折成 A1 就够了。
 
 mod columns;
-pub use columns::sparse_column_xmlss;
+pub use columns::{sparse_column_xmlss, write_interior};
 
 use quick_xml::events::Event;
 use quick_xml::Reader;

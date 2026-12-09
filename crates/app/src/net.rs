@@ -3285,12 +3285,13 @@ fn shift_state(
 ) {
     let map = |r: u32, c: u32| sheetcore::sync::shift_structural_coord(r, c, op);
     base_hash.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    {
+    let biff8 = {
         let mut base_guard = baseline.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(base_arc) = base_guard.as_mut() {
             Arc::make_mut(base_arc).shift_structural(sheet, op);
         }
-    }
+        base_guard.as_ref().is_some_and(|base| base.biff8)
+    };
     let shifts = sheetcore::sync::structural_reference_shifts(names, sheet, op);
     let active_formulas: Vec<(usize, u32, u32)> = {
         let mut fk = formula_keys.lock().unwrap_or_else(|e| e.into_inner());
@@ -3308,7 +3309,7 @@ fn shift_state(
             let mut updates = Vec::new();
             for &key in &active_formulas {
                 if let Some(cell) = grid.get(&key) {
-                    if let Some(formula) = cell.shifted_formula(&shifts) {
+                    if let Some(formula) = cell.shifted_formula_for_source(&shifts, biff8) {
                         let mut changed = (**cell).clone();
                         changed.formula = Some(Arc::from(formula));
                         updates.push((key, Arc::new(changed)));
@@ -11432,6 +11433,52 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn biff8_room_baseline_and_pending_formulas_pin_the_source_grid() {
+        use crate::collab_outbox::{CollabOutbox, OutboxPayload};
+        use sheetcore::structural::{Structural, apply_structural_wb};
+        use sheetcore::sync::Peer;
+        let _env = crate::test_env::TestEnv::new("biff8-room-pinned-formulas");
+        let (host, _) = host_for_test(1, "Owner", "Doc", "");
+        let mut wb = sheetcore::Workbook::new_blank();
+        wb.biff8_source = Some([7; 32]);
+        wb.sheets[0].name = "Data".into();
+        wb.sheets.push(sheetcore::Sheet::new("Report"));
+        let cell = |text: &str| sheetcore::Cell {
+            formula: Some(text.into()),
+            value: sheetcore::Value::Number(0.0),
+        };
+        wb.sheets[1].set(0, 0, cell("=ROWS(Data!A1:A65536)"));
+        let mut peer = Peer::new(1);
+        peer.seed_workbook(&wb);
+        let pending = cell("=ROWS(Data!A2:A65536)");
+        wb.sheets[1].set(1, 0, pending.clone());
+        let mut outbox = CollabOutbox::new();
+        outbox.enqueue_cells(3, "room", vec![peer.local_set_shared(1, 1, 0, &pending)]);
+        host.seed_snapshot(&peer, &wb, Cursor {
+            site: 1, name: "Owner".into(), color: 1, sheet: 0, row: 0, col: 0,
+            end_row: None, end_col: None,
+        });
+        let names = ["Data".to_owned(), "Report".to_owned()];
+        let insert = Structural::InsertRows { at: 0, n: 1 };
+        host.broadcast_structural(0, &insert).unwrap();
+        apply_structural_wb(&mut wb, 0, &insert);
+        peer.shift_structural_with_formulas(&names, 0, &insert);
+        outbox.shift_structural(3, "room", &names, 0, &insert, true);
+        for (r, text) in [(0, "=ROWS(Data!A1:A65536)"), (1, "=ROWS(Data!A3:A65536)")] {
+            let snap = latest_cell_op(host.host_baseline.as_ref(), host.state.as_ref().unwrap(), 1, r, 0).unwrap();
+            assert_eq!(snap.formula.as_deref(), Some(text));
+            assert_eq!(peer.cells.get(&(1, r, 0)).unwrap().formula.as_deref(), Some(text));
+            assert_eq!(wb.sheet(1).get(r, 0).unwrap().formula.as_deref(), Some(text));
+        }
+        let report = outbox.drain_matching(3, "room", None, |payload| {
+            let OutboxPayload::Cells(ops) = payload else { panic!("expected cells") };
+            assert_eq!(ops[0].formula.as_deref(), Some("=ROWS(Data!A3:A65536)"));
+            Ok(())
+        });
+        assert_eq!(report.dispatched_ops, 1);
     }
 
     #[test]

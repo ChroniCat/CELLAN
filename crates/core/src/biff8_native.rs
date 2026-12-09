@@ -634,9 +634,9 @@ fn formulas_biff8_structural_equiv(a: &str, b: &str) -> bool {
 }
 
 #[inline]
-fn opt_formulas_biff8_structural_equiv(a: Option<&str>, b: Option<&str>) -> bool {
+fn same_cell_formula(a: Option<&str>, b: Option<&str>) -> bool {
     match (a, b) {
-        (Some(fa), Some(fb)) => fa == fb || formulas_biff8_structural_equiv(fa, fb),
+        (Some(fa), Some(fb)) => formulas_biff8_equiv(fa, fb),
         (None, None) => true,
         _ => false,
     }
@@ -661,9 +661,8 @@ fn formulas_biff8_equiv(a: &str, b: &str) -> bool {
     }
     let ta = a.trim().trim_start_matches('=');
     let tb = b.trim().trim_start_matches('=');
-    if ta.eq_ignore_ascii_case(tb) {
-        return true;
-    }
+    // String literals are case-sensitive. Normalize function and reference names
+    // through the AST, never by folding the entire formula text.
     match (crate::formula::parse(ta), crate::formula::parse(tb)) {
         (Ok(na), Ok(nb)) => {
             normalize_node_for_biff8_equiv(&na) == normalize_node_for_biff8_equiv(&nb)
@@ -1121,7 +1120,7 @@ fn diff_sheet_incremental(
             Some(old) => {
                 let fa = c.formula();
                 let fb = old.formula();
-                if !opt_formulas_biff8_structural_equiv(fa, fb) {
+                if !same_cell_formula(fa, fb) {
                     if let Some(formula) = fa {
                         diff.has_formula_edits = true;
                         diff.has_value_or_formula_edits = true;
@@ -1522,7 +1521,7 @@ fn changes(
         match before.get_view(pos.row, pos.col) {
             Some(old) => {
                 ensure!(
-                    opt_formulas_biff8_structural_equiv(c.formula(), old.formula()),
+                    same_cell_formula(c.formula(), old.formula()),
                     "原包写回不改写公式"
                 );
                 if c.formula().is_none() {
@@ -1664,7 +1663,7 @@ fn structural_changes(
         match expected.get_view(pos.row, pos.col) {
             Some(old) => {
                 ensure!(
-                    opt_formulas_biff8_structural_equiv(c.formula(), old.formula()),
+                    same_cell_formula(c.formula(), old.formula()),
                     "原包结构写回不改写已有行的公式"
                 );
                 if c.formula().is_none() {
@@ -1793,11 +1792,13 @@ fn lift_expected_biff8_bottom_pinned(expected: &mut Workbook, ops: &[BiffRowOp])
 
 fn replay_row_ops(
     base: &Workbook,
-    ops: &[BiffRowOp],
+    live: &Workbook,
     pin_bottom_on_delete: bool,
 ) -> Result<(Workbook, Vec<HashSet<u32>>, Vec<HashMap<Pos, u16>>)> {
+    let ops = &live.biff8_row_ops;
     let mut expected = base.clone();
-    expected.biff8_source = None;
+    // Replay the same bottom-pinning transform as the live BIFF8 workbook.
+    expected.biff8_source = live.biff8_source;
     expected.biff8_row_ops.clear();
     if pin_bottom_on_delete {
         lift_expected_biff8_bottom_pinned(&mut expected, ops);
@@ -1931,6 +1932,8 @@ fn replay_row_ops(
             }
         }
     }
+    expected.biff8_source = None;
+    expected.biff8_row_ops.clear();
     Ok((expected, inserted_rows, style_origins))
 }
 
@@ -2251,7 +2254,7 @@ fn verify_incremental_roundtrip(
             } else if c_wb.formula().is_some() && c_rt.formula().is_some() {
                 let (fa, fb) = (c_wb.formula().unwrap(), c_rt.formula().unwrap());
                 ensure!(
-                    formulas_biff8_structural_equiv(fa, fb),
+                    formulas_biff8_equiv(fa, fb),
                     "复开后工作表「{}」单元格 ({}, {}) 公式不一致 (expected=`{fa}`, actual=`{fb}`)",
                     s_wb.name,
                     pos.row + 1,
@@ -2647,7 +2650,7 @@ fn stage_structural_row_ops(
     let execute_with_pin = |pin_bottom_on_delete: bool| -> std::result::Result<[u8; 32], (anyhow::Error, bool)> {
         let build_plan = |candidate_base: &Workbook, candidate_diag: &LoadDiag| -> Result<StructuralPlan> {
             let (mut expected_base, inserted_rows, style_origins) =
-                replay_row_ops(candidate_base, &wb.biff8_row_ops, pin_bottom_on_delete)?;
+                replay_row_ops(candidate_base, wb, pin_bottom_on_delete)?;
             check_wb_struct_invariants(&expected_base, candidate_diag)?;
             let restored = reconcile_restored_links(candidate_base, &mut expected_base, wb);
 
@@ -2782,7 +2785,7 @@ fn stage_structural_row_ops(
                         // If M3 failed only because an inserted-row formula needed a new EXTERNSHEET
                         // or _xlfn.* stub, fall back to Stage A (empty user edits) + Stage B Phase 2!
                         let (mut expected_base, inserted_rows, _) =
-                            replay_row_ops(base, &wb.biff8_row_ops, pin_bottom_on_delete)
+                            replay_row_ops(base, wb, pin_bottom_on_delete)
                                 .map_err(|e| (e, false))?;
                         let restored2 = reconcile_restored_links(base, &mut expected_base, wb);
                         let mut stage_a_edits = Vec::with_capacity(wb.sheets.len());

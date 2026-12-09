@@ -516,6 +516,31 @@ mod tests {
     }
 
     #[test]
+    fn subtotal_inserts_keep_cross_sheet_ranges_and_biff8_journal_in_sync() {
+        let mut wb = Workbook::new_blank();
+        wb.biff8_source = Some([1; 32]);
+        wb.sheets[0].name = "Data".into();
+        wb.sheets.push(Sheet::new("Totals"));
+        for (col, expr) in ["=ROWS(Data!A2:A65536)", "=SUM(Data!B2:B10)"].iter().enumerate() {
+            wb.sheets[1].set(0, col as u32, Cell {
+                formula: Some((*expr).into()), value: Value::Empty,
+            });
+        }
+        let mut serial = wb.clone();
+        for at in [6, 6, 4, 2] {
+            crate::structural::apply_structural_wb(&mut serial, 0, &Structural::InsertRows { at, n: 1 });
+        }
+        crate::structural::insert_subtotal_rows(&mut wb, 0, &[2, 4, 6, 6]);
+        assert_eq!(wb.biff8_row_ops, serial.biff8_row_ops);
+        assert_eq!(wb.pivot_shifts, serial.pivot_shifts);
+        for (col, expected) in ["=ROWS(Data!A2:A65536)", "=SUM(Data!B2:B14)"].iter().enumerate() {
+            let cell = wb.sheets[1].get(0, col as u32).unwrap();
+            assert_eq!(cell.formula.as_deref(), Some(*expected));
+            assert_eq!(Some(cell), serial.sheets[1].get(0, col as u32));
+        }
+    }
+
+    #[test]
     fn rejects_subtotals_that_would_displace_formatting_off_the_sheet() {
         let mut wb = Workbook::new_blank();
         wb.sheets[0] = sheet_with(&[("A", 1.0), ("B", 2.0)]);

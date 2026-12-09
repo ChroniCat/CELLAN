@@ -287,8 +287,16 @@ struct StyleTableInner {
     themes: Vec<crate::style_theme::XfTheme>,
     /// 与 styles 同长：图案填充（未进 CellStyle，保存时按原 patternType 写回）
     patterns: Vec<Option<crate::style_ext::FillPattern>>,
+    /// Workbook palettes for rendering and editing raw OOXML fill references.
+    fill_palette: Option<Box<FillPalette>>,
     /// 与 styles 同长：该样式是否带 quotePrefix（未建模属性，保存后单独补）
     quotes: Vec<bool>,
+}
+
+#[derive(Clone, Debug)]
+struct FillPalette {
+    theme: Vec<[u8; 3]>,
+    indexed: [[u8; 3]; 64],
 }
 
 /// Copy-on-write style table: cloning a `Workbook` or snapshot only bumps an `Arc`.
@@ -529,19 +537,137 @@ impl StyleTable {
         if s.color != base.color {
             theme.font = None;
         }
-        if clear_pattern || s.fill != base.fill || s.fill_pattern != base.fill_pattern {
-            theme.fill = None;
-        }
-        // 若调用方显式清除图案（`SimpleFillPattern::CLEAR`）、改动背景色或设置了新的 `fill_pattern`，
-        // 撤销旧的外部平行图案表条目；若 `s.fill_pattern` 为 `Some`（如 Ctrl+1 图案页保持图案仅换背景色），
-        // 保留 `s.fill_pattern` 使背景色与图案共存。
-        let pattern = if clear_pattern || s.fill_pattern.is_some() || s.fill != base.fill {
-            None
-        } else {
+        let changed = clear_pattern || s.fill != base.fill || s.fill_pattern != base.fill_pattern;
+        let pattern = if !changed {
             self.pattern_of(base_id).cloned()
+        } else if self.pattern_of(base_id).is_some() || theme.fill.is_some() {
+            // The dialog edits the RGB projection. Retain raw OOXML references
+            // independently for every unchanged layer, including mixed selections.
+            let edit = crate::style_ext::FillEdit {
+                background: (s.fill != base.fill).then_some(s.fill),
+                kind: (clear_pattern || s.fill_pattern.map(|p| p.kind) != base.fill_pattern.map(|p| p.kind))
+                    .then(|| s.fill_pattern.map_or(0, |p| p.kind)),
+                foreground: s.fill_pattern.filter(|p| Some(p.fg) != base.fill_pattern.map(|b| b.fg)).map(|p| p.fg),
+            };
+            let pattern = self.apply_fill_edit(base_id, &mut s, edit);
+            theme.fill = pattern.as_ref().and_then(|p| p.fg_theme)
+                .map(|(idx, tint)| crate::style_theme::ThemeRef { idx, tint });
+            pattern
+        } else {
+            None
         };
         let quote = self.quote_of(base_id);
         self.intern_with_ext(s, theme, pattern, quote)
+    }
+
+    pub(crate) fn set_fill_palette(&mut self, theme: &[[u8; 3]], indexed: [[u8; 3]; 64]) {
+        std::sync::Arc::make_mut(&mut self.0).fill_palette = Some(Box::new(FillPalette {
+            theme: theme.to_vec(),
+            indexed,
+        }));
+    }
+
+    fn fill_rgb(
+        &self,
+        rgb: Option<[u8; 3]>,
+        theme: Option<(u8, f32)>,
+        indexed: Option<u8>,
+    ) -> Option<[u8; 3]> {
+        use crate::style_theme::{DEFAULT_INDEXED_PALETTE, DEFAULT_THEME_PALETTE, scheme_index, tint_rgb};
+        let palette = self.0.fill_palette.as_deref();
+        if let Some((idx, tint)) = theme {
+            let colors = palette.map_or(DEFAULT_THEME_PALETTE.as_slice(), |p| p.theme.as_slice());
+            return colors.get(scheme_index(idx)).map(|&c| tint_rgb(c, tint)).or(rgb);
+        }
+        if let Some(i) = indexed {
+            let colors = palette.map_or(&DEFAULT_INDEXED_PALETTE, |p| &p.indexed);
+            return colors.get(i as usize).copied().or(rgb);
+        }
+        rgb
+    }
+
+    /// Project a non-solid OOXML fill for style-only snapshots and peers that
+    /// receive CellStyle without the source workbook's parallel metadata.
+    pub(crate) fn project_pattern(&self, s: &mut CellStyle, p: &crate::style_ext::FillPattern) {
+        use crate::style_ext::SimpleFillPattern;
+        let kind = SimpleFillPattern::from_ooxml_name(&p.kind);
+        if kind != 0 {
+            s.fill = self.fill_rgb(p.bg, p.bg_theme, p.bg_indexed);
+            s.fill_pattern = Some(SimpleFillPattern {
+                kind,
+                fg: self.fill_rgb(p.fg, p.fg_theme, p.fg_indexed).unwrap_or([0; 3]),
+            });
+        }
+    }
+
+    /// Resolve a display copy only. Writers must keep using the original OOXML references.
+    pub fn display_pattern_of(&self, id: u16) -> Option<std::borrow::Cow<'_, crate::style_ext::FillPattern>> {
+        let mut p = self.effective_pattern_of(id)?;
+        if p.fg_theme.is_some() || p.fg_indexed.is_some() {
+            p.to_mut().fg = self.fill_rgb(p.fg, p.fg_theme, p.fg_indexed);
+        }
+        if p.bg_theme.is_some() || p.bg_indexed.is_some() {
+            p.to_mut().bg = self.fill_rgb(p.bg, p.bg_theme, p.bg_indexed);
+        }
+        Some(p)
+    }
+
+    /// Merge individual controls with this cell's own fill. OOXML solid fills store
+    /// their only color in fgColor, whereas patterned fills use bgColor for the base.
+    fn apply_fill_edit(
+        &self,
+        id: u16,
+        s: &mut CellStyle,
+        edit: crate::style_ext::FillEdit,
+    ) -> Option<crate::style_ext::FillPattern> {
+        use crate::style_ext::{FillPattern, SimpleFillPattern};
+        let old = self.effective_pattern_of(id);
+        let was_patterned = old.as_deref().is_some_and(|p| !matches!(p.kind.as_str(), "" | "solid" | "none"));
+        let mut p = if was_patterned {
+            old.unwrap().into_owned()
+        } else {
+            let mut p = FillPattern::default();
+            if let Some(solid) = old.as_deref().filter(|p| p.kind == "solid") {
+                p.bg = solid.fg;
+                p.bg_theme = solid.fg_theme;
+                p.bg_indexed = solid.fg_indexed;
+            } else if let Some(t) = self.theme_of(id).fill {
+                p.bg_theme = Some((t.idx, t.tint));
+            } else {
+                p.bg = s.fill;
+            }
+            p.fg = Some([0, 0, 0]);
+            p
+        };
+        if let Some(bg) = edit.background {
+            p.bg = bg;
+            p.bg_theme = None;
+            p.bg_indexed = None;
+        }
+        if let Some(kind) = edit.kind {
+            p.kind = SimpleFillPattern { kind, fg: [0; 3] }.ooxml_name().into();
+        }
+        s.fill = self.fill_rgb(p.bg, p.bg_theme, p.bg_indexed);
+        if matches!(p.kind.as_str(), "" | "none" | "solid") {
+            s.fill_pattern = None;
+            return (p.bg_theme.is_some() || p.bg_indexed.is_some()).then(|| FillPattern {
+                kind: "solid".into(),
+                fg: p.bg,
+                fg_theme: p.bg_theme,
+                fg_indexed: p.bg_indexed,
+                ..Default::default()
+            });
+        }
+        if let Some(fg) = edit.foreground {
+            p.fg = Some(fg);
+            p.fg_theme = None;
+            p.fg_indexed = None;
+        }
+        self.project_pattern(s, &p);
+        // The compact RGB projection also travels over the existing style wire.
+        // Retain a parallel entry whenever that projection would lose information.
+        (s.fill_pattern.is_none() || p.fg.is_none() || p.bg_theme.is_some() || p.bg_indexed.is_some()
+            || p.fg_theme.is_some() || p.fg_indexed.is_some()).then_some(p)
     }
 
     /// 将另一工作簿的样式 ID（含主题色、图案填充、quotePrefix）迁移驻留到本样式表。
@@ -953,14 +1079,16 @@ pub fn general_display(n: f64, cap: usize) -> String {
             write_sci_into(&mut out_buf, a, exp, decimals);
         }
     } else {
-        let decimals_avail = avail.saturating_sub(2);
+        // Use the actual fixed-point budget before choosing between decimal and
+        // scientific notation. A wider column must never round 1E-16 to zero.
+        let decimals_avail = avail.saturating_sub(2).min(15);
         let leading = (-exp - 1) as usize;
         // 固定小数至少能写出 3 位有效数字，否则 Excel 改科学计数；
         // 极窄列（连最短科学计数 1E-01 都放不下）若能显示 `0.x` 则优先保留定点数。
         let narrow_fixed_ok =
             leading == 0 && decimals_avail >= 1 && sci_avail < 1 + exp_chars;
         if leading + 3 <= decimals_avail || narrow_fixed_ok {
-            let decimals = decimals_avail.min(15);
+            let decimals = decimals_avail;
             let _ = write!(out_buf, "{a:.decimals$}");
             out_buf.trim_decimal_zeros_from(body_start);
             if out_buf.len == body_start {
@@ -993,16 +1121,19 @@ fn trim_zeros(mut s: String) -> String {
 fn write_sci_into<const N: usize>(out: &mut StackFmt<N>, a: f64, mut exp: i32, decimals: usize) {
     use std::fmt::Write;
     let mut m_buf = StackFmt::<32>::new();
-    let mant = a / 10f64.powi(exp);
+    // powi(-309) can underflow while computing the reciprocal of 10^309.
+    let mant = if exp < -308 {
+        (a * 1e300) / 10f64.powi(exp + 300)
+    } else {
+        a / 10f64.powi(exp)
+    };
     let _ = write!(m_buf, "{mant:.decimals$}");
     m_buf.trim_decimal_zeros_from(0);
     // 9.999…E+10 四舍五入后会变成 10 -> 1E+11，指数要进位
     if m_buf.as_str().starts_with("10") {
         exp += 1;
         m_buf.len = 0;
-        let mant2 = a / 10f64.powi(exp);
-        let _ = write!(m_buf, "{mant2:.decimals$}");
-        m_buf.trim_decimal_zeros_from(0);
+        let _ = m_buf.write_str("1");
     }
     let _ = write!(
         out,
@@ -3933,6 +4064,21 @@ mod tests {
             );
         }
         assert_eq!(format_value_fit(&n(10.0 / 3.0), "0.000000", 4), "3.333333");
+    }
+
+    #[test]
+    fn general_wide_columns_preserve_tiny_nonzero_values() {
+        for fmt in ["", "General", "G/通用格式", "General;General;General;@"] {
+            for cap in [11, 18, 19, 20, 21, 40, 80] {
+                for n in [1e-16, 4.9e-16, 1e-15, 1e-14, 1e-309, f64::from_bits(1)] {
+                    let text = format_value_fit(&Value::Number(n), fmt, cap);
+                    assert_eq!(text.parse::<f64>(), Ok(n), "fmt={fmt} cap={cap} value={n:e} text={text}");
+                }
+            }
+        }
+        assert_eq!(general_display(-4.9e-16, 40), "-4.9E-16");
+        assert_eq!(general_display(0.0, 40), "0");
+        assert_eq!(general_display(1.23e-13, 40), "0.000000000000123");
     }
 
     #[test]

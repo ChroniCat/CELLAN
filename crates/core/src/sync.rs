@@ -3289,6 +3289,8 @@ pub struct BaselineBook {
     pub site: u32,
     pub sheets: Vec<Sheet>,
     pub styles: Arc<crate::style::StyleTable>,
+    /// Source grid for rewriting formulas in the room snapshot, never sent as a capability.
+    pub biff8: bool,
 }
 
 impl BaselineBook {
@@ -3297,6 +3299,7 @@ impl BaselineBook {
             site,
             sheets: wb.sheets.iter().map(Sheet::search_snapshot).collect(),
             styles: Arc::new(wb.styles.clone()),
+            biff8: wb.biff8_source.is_some(),
         }
     }
 
@@ -3367,8 +3370,10 @@ impl BaselineBook {
     }
 
     pub fn shift_structural(&mut self, target_sheet: usize, op: &crate::structural::Structural) {
-        let names: Vec<String> = self.sheets.iter().map(|s| s.name.clone()).collect();
-        let shifts = structural_reference_shifts(&names, target_sheet, op);
+        let Some(target_name) = self.sheets.get(target_sheet).map(|s| s.name.clone()) else {
+            return;
+        };
+        let transform = crate::transform::CoordTransform::from_structural(target_sheet, op);
         if let Some(sh) = self.sheets.get_mut(target_sheet) {
             use crate::structural::Structural as S;
             match *op {
@@ -3438,10 +3443,9 @@ impl BaselineBook {
                 }
             }
         }
-        for (si, sh) in self.sheets.iter_mut().enumerate() {
-            if let Some(shift) = shifts.get(si) {
-                sh.rewrite_references(shift);
-            }
+        for sh in &mut self.sheets {
+            transform.rewrite_sheet_cell_formulas_for_source(sh, &target_name, self.biff8);
+            transform.rewrite_sheet_cf_dv(sh, &target_name);
         }
     }
 
@@ -3854,9 +3858,13 @@ impl CellOps {
 
     /// 仅对实际含公式的覆盖单元格执行引用改写，跳过全部纯数值/文本格
     pub fn rewrite_formulas(&mut self, shifts: &[crate::refs::Shift]) {
+        self.rewrite_formulas_for_source(shifts, self.baseline.as_ref().is_some_and(|b| b.biff8));
+    }
+
+    fn rewrite_formulas_for_source(&mut self, shifts: &[crate::refs::Shift], biff8: bool) {
         for &key in &self.formula_keys {
             if let Some(cell) = self.overlay.get_mut(&key) {
-                if let Some(formula) = cell.shifted_formula(shifts) {
+                if let Some(formula) = cell.shifted_formula_for_source(shifts, biff8) {
                     Arc::make_mut(cell).formula = Some(Arc::from(formula));
                 }
             }
@@ -3984,8 +3992,12 @@ pub fn structural_reference_shifts(names: &[String], target: usize, op: &crate::
 
 impl Op {
     pub fn shifted_formula(&self, shifts: &[crate::refs::Shift]) -> Option<String> {
+        self.shifted_formula_for_source(shifts, false)
+    }
+
+    pub fn shifted_formula_for_source(&self, shifts: &[crate::refs::Shift], biff8: bool) -> Option<String> {
         let formula = self.formula.as_deref()?;
-        let rewritten = crate::refs::rewrite(formula,shifts.get(self.sheet)?);
+        let rewritten = crate::refs::rewrite_cell_for_source(formula, shifts.get(self.sheet)?, biff8);
         (rewritten != formula).then_some(rewritten)
     }
 
@@ -4150,9 +4162,20 @@ impl Peer {
         sheet: usize,
         op: &crate::structural::Structural,
     ) {
+        let biff8 = self.cells.baseline().is_some_and(|b| b.biff8);
+        self.shift_structural_for_source(names, sheet, op, biff8);
+    }
+
+    pub fn shift_structural_for_source(
+        &mut self,
+        names: &[String],
+        sheet: usize,
+        op: &crate::structural::Structural,
+        biff8: bool,
+    ) {
         shift_cell_ops(&mut self.cells, sheet, op);
         let shifts = structural_reference_shifts(names, sheet, op);
-        self.cells.rewrite_formulas(&shifts);
+        self.cells.rewrite_formulas_for_source(&shifts, biff8);
     }
 
     /// 整行/整列块移动后同步双射置换副本状态坐标

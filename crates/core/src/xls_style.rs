@@ -317,7 +317,21 @@ impl BiffStyleBuilder {
             .map(|(index, xf)| {
                 let fi = xf.font as usize;
                 let f = fonts.get(fi).unwrap_or(&default_font);
-                let fill = if xf.has_fill_bytes {
+                let fill_pattern = crate::style_ext::PATTERN_STYLES
+                    .iter()
+                    .position(|p| p.3 == xf.fill_fls)
+                    .map(|i| crate::style_ext::SimpleFillPattern {
+                        kind: (i + 1) as u8,
+                        fg: lookup_palette(&palette, xf.fill_icv_fore),
+                    });
+                let fill = if fill_pattern.is_some() {
+                    // For a patterned XF, icvFore is the ink and icvBack the background.
+                    // 0x41 denotes the system window background, not an explicit white fill.
+                    match xf.fill_icv_back {
+                        0..=64 => Some(lookup_palette(&palette, xf.fill_icv_back)),
+                        _ => None,
+                    }
+                } else if xf.has_fill_bytes {
                     if xf.fill_fls == 0 {
                         None
                     } else if xf.fill_fls == 1 {
@@ -348,6 +362,7 @@ impl BiffStyleBuilder {
                     vert_align: f.vert_align,
                     color: f.color,
                     fill,
+                    fill_pattern,
                     font: f.norm_name.clone(),
                     size: if f.height_twips > 0 {
                         (f.height_twips as f32 / 20.0 * 4.0).round() / 4.0
@@ -393,7 +408,14 @@ impl BiffStyleBuilder {
                 if let Some(colors) = self.ext_colors.get(&index) {
                     for &(kind, rgb) in colors {
                         match kind {
-                            4 => st.fill = Some(rgb),
+                            4 => {
+                                if let Some(pattern) = &mut st.fill_pattern {
+                                    pattern.fg = rgb;
+                                } else {
+                                    st.fill = Some(rgb);
+                                }
+                            }
+                            5 if st.fill_pattern.is_some() => st.fill = Some(rgb),
                             7 => st.border[2].color = rgb,
                             8 => st.border[3].color = rgb,
                             9 => st.border[0].color = rgb,
@@ -425,6 +447,7 @@ impl BiffStyleBuilder {
                         && st.format.is_empty()
                         && st.locked
                         && st.fill.is_none()
+                        && st.fill_pattern.is_none()
                         && st.diagonal.is_none()
                         && st.border.iter().all(|b| b.style == 0);
                     if same {

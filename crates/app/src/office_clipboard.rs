@@ -1243,7 +1243,7 @@ pub fn build_xmlss_rows(
     use std::fmt::Write as _;
     let (r1, c1, r2, c2) = rect;
     let sh = wb.sheet(si);
-    let mut ids: BTreeMap<String, usize> = BTreeMap::new();
+    let mut ids: BTreeMap<(String, Option<u16>), usize> = BTreeMap::new();
     let mut style_xml = String::new();
     let mut style_ids: HashMap<u16, usize> = HashMap::new();
     let merges: Vec<_> = if visible_rows.is_some() {
@@ -1258,12 +1258,14 @@ pub fn build_xmlss_rows(
     let mut merge_index = sheetcore::merges::MergeIndex::default();
     merge_index.refresh(&merges);
 
-    let mut style_idx_of = |style: u16, ids: &mut BTreeMap<String, usize>| -> usize {
+    let mut style_idx_of = |style: u16, ids: &mut BTreeMap<(String, Option<u16>), usize>| -> usize {
         if let Some(&idx) = style_ids.get(&style) {
             return idx;
         }
         let st = wb.styles.get(style);
-        let key = style_key(st);
+        // Imported patterns can differ solely in StyleTable's parallel metadata.
+        let patterned = st.fill_pattern.is_some() || wb.styles.pattern_of(style).is_some();
+        let key = (style_key(st), patterned.then_some(style));
         let idx = if let Some(&i) = ids.get(&key) {
             i
         } else {
@@ -1326,13 +1328,7 @@ pub fn build_xmlss_rows(
                 "\" ss:Size=\"{size}\"{bold}{italic}{underline}{strike} ss:Color=\"#{:02X}{:02X}{:02X}\"/>",
                 c[0], c[1], c[2]
             );
-            if let Some(f) = st.fill {
-                let _ = write!(
-                    style_xml,
-                    "<Interior ss:Color=\"#{:02X}{:02X}{:02X}\" ss:Pattern=\"Solid\"/>",
-                    f[0], f[1], f[2]
-                );
-            }
+            sheetcore::clipboard_xmlss::write_interior(&mut style_xml, &wb.styles, style);
             if !st.format.trim().is_empty() {
                 style_xml.push_str("<NumberFormat ss:Format=\"");
                 xml_escape_into(&mut style_xml, &st.format);

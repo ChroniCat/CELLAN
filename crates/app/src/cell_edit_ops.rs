@@ -6,6 +6,7 @@
 //! - `CellStyleCtx` 保留原始 `wb` 与 `undo` 字段名，确保既有 `wb.sheet_mut(` / `wb.dirty = true` 裸写计数与 `arch_guard_tests` 棘轮 1:1 对齐，不借封装逃逸检测。
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use sheetcore::style_ext::FillEdit;
 
 use crate::app_state::FormatDialogState;
 use crate::{
@@ -162,7 +163,7 @@ fn resolve_fill_and_pattern(
     id: u16,
 ) -> (Option<[u8; 3]>, u8, [u8; 3]) {
     let st = styles.get(id);
-    if let Some(p) = styles.effective_pattern_of(id) {
+    if let Some(p) = styles.display_pattern_of(id) {
         if !p.kind.is_empty() && p.kind != "solid" && p.kind != "none" {
             let kind = sheetcore::style_ext::SimpleFillPattern::from_ooxml_name(&p.kind);
             if kind != 0 {
@@ -482,12 +483,11 @@ pub(crate) fn cancel_format_dialog(format_dlg: &mut FormatDialogState) {
 
 /// 提交格式对话框：只覆盖用户改过的字段；未改直接确定不产生事务。
 pub(crate) fn apply_format_dialog(host: &mut impl CellStyleHost) {
-    let (st, orig, mixed, touched, edited, mut lines, pen) = {
+    let (st, orig, touched, edited, mut lines, pen) = {
         let ctx = host.ctx_mut();
         (
             ctx.format_dlg.fmt_state.clone(),
             ctx.format_dlg.fmt_orig.clone(),
-            ctx.format_dlg.fmt_mixed.clone(),
             ctx.format_dlg.fmt_touched.clone(),
             ctx.format_dlg.fmt_line_edits,
             ctx.format_dlg.fmt_lines,
@@ -512,10 +512,13 @@ pub(crate) fn apply_format_dialog(host: &mut impl CellStyleHost) {
     let want_size = (st.size - orig.size).abs() > f32::EPSILON || touched.size;
     let want_color = st.color != orig.color || touched.color;
     let want_fill = st.fill != orig.fill || touched.fill;
-    let want_pattern = st.pattern_style != orig.pattern_style
-        || touched.pattern_style
-        || (st.pattern_style != 0
-            && (st.pattern_color != orig.pattern_color || touched.pattern_color));
+    let want_kind = st.pattern_style != orig.pattern_style || touched.pattern_style;
+    let want_ink = st.pattern_color != orig.pattern_color || touched.pattern_color;
+    let fill_edit = FillEdit {
+        background: want_fill.then_some(st.fill),
+        kind: want_kind.then_some(st.pattern_style),
+        foreground: want_ink.then_some(st.pattern_color),
+    };
     let want_halign = st.halign != orig.halign || touched.halign;
     let want_valign = st.valign != orig.valign || touched.valign;
     let want_wrap = st.wrap != orig.wrap || touched.wrap;
@@ -544,7 +547,8 @@ pub(crate) fn apply_format_dialog(host: &mut impl CellStyleHost) {
         || want_size
         || want_color
         || want_fill
-        || want_pattern
+        || want_kind
+        || want_ink
         || want_halign
         || want_valign
         || want_wrap
@@ -618,28 +622,6 @@ pub(crate) fn apply_format_dialog(host: &mut impl CellStyleHost) {
             if want_rotation { s.rotation = st.rotation; }
             if want_size { s.size = st.size; }
             if want_color { s.color = st.color; }
-            if want_fill { s.fill = st.fill; }
-            if want_pattern {
-                if !want_fill && !mixed.fill {
-                    // 从外部 `.xlsx` 加载的图案格其 `s.fill` 可能存着 calamine 兼容前景色；
-                    // 在非混合背景选区上切换/清除图案时，同步保留对话框解析出的真实背景色。
-                    s.fill = st.fill;
-                }
-                s.fill_pattern = if st.pattern_style == 0 {
-                    Some(sheetcore::style_ext::SimpleFillPattern::CLEAR)
-                } else {
-                    Some(sheetcore::style_ext::SimpleFillPattern {
-                        kind: st.pattern_style,
-                        fg: st.pattern_color,
-                    })
-                };
-            } else if want_fill && st.pattern_style != 0 {
-                // 在「填充/图案」页签仅修改背景色且当前已启用图案时，保持背景色与图案共存。
-                s.fill_pattern = Some(sheetcore::style_ext::SimpleFillPattern {
-                    kind: st.pattern_style,
-                    fg: st.pattern_color,
-                });
-            }
             if want_halign { s.halign = st.halign; }
             if want_valign { s.valign = st.valign; }
             if want_wrap { s.wrap = st.wrap; }
@@ -648,6 +630,7 @@ pub(crate) fn apply_format_dialog(host: &mut impl CellStyleHost) {
             if want_format { s.format = format.clone(); }
             if want_locked { s.locked = st.locked; }
             if want_hidden { s.hidden = st.hidden; }
+            fill_edit.apply_to(s);
         };
         let applied = if !any_border_edge {
             apply_style_cached(host, apply_non_edge)
@@ -1582,6 +1565,7 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
             let mut st = before_st.clone();
             f(&mut st, r, c);
             let id = ctx.wb.styles.intern_derived(old, st);
+            if id == old { continue; }
             ctx.wb.sheet_mut(si).set_style(r, c, id);
             let after_st = ctx.wb.styles.get(id).clone();
             wire.push((r, c, before_st, after_st));
@@ -1605,6 +1589,7 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
                 let mut st = before_st.clone();
                 f(&mut st, r, c);
                 let id = ctx.wb.styles.intern_derived(old, st);
+                if id == old { continue; }
                 ctx.wb.sheet_mut(osi).set_style(r, c, id);
                 if collect_extra_wire {
                     let after_st = ctx.wb.styles.get(id).clone();
@@ -1623,6 +1608,7 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
         }
         all_deltas
     };
+    if all_deltas.is_empty() { return true; }
     host.record_deltas("设置格式", all_deltas);
     if host.ctx_mut().wb.precision_as_displayed {
         host.recalc_all_and_deps_adaptive();

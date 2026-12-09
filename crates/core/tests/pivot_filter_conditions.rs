@@ -88,6 +88,85 @@ fn check(source: &Sheet, model: &mut PivotTableModel, total: f64, detail: &[u32]
 }
 
 #[test]
+fn renamed_axis_filters_match_preview_and_drill_through() {
+    for is_row in [true, false] {
+        let (wb, mut model) = sales();
+        model.spec.rows.truncate(1);
+        if !is_row {
+            model.spec.cols = std::mem::take(&mut model.spec.rows);
+        }
+        model.ensure_ext_synced();
+        let ext = if is_row {
+            &mut model.options.row_ext[0]
+        } else {
+            &mut model.options.col_ext[0]
+        };
+        ext.item_captions.insert("North".into(), "一区".into());
+        ext.label_filter = Some(PivotPredicate::new(CmpOp::Eq, "一区"));
+        check(wb.sheet(0), &mut model, 13.0, &[1, 2]);
+
+        // Showing empty categories must not reintroduce labels rejected by the predicate.
+        let ext = if is_row {
+            &mut model.options.row_ext[0]
+        } else {
+            &mut model.options.col_ext[0]
+        };
+        ext.show_all_items = true;
+        check(wb.sheet(0), &mut model, 13.0, &[1, 2]);
+        model.options.subtotal_hidden_items = true;
+        let ext = if is_row {
+            &mut model.options.row_ext[0]
+        } else {
+            &mut model.options.col_ext[0]
+        };
+        ext.hidden_items.push("South".into());
+        check(wb.sheet(0), &mut model, 13.0, &[1, 2]);
+    }
+}
+
+#[test]
+fn mixed_week_labels_have_a_stable_custom_order() {
+    use sheetcore::pivot_engine::{FieldSortMode, custom_list_rank, pivot_caption_sort_key};
+    assert_eq!(custom_list_rank("Week 2"), Some((12, 2)));
+    assert_eq!(custom_list_rank("week 10"), Some((12, 10)));
+    assert_eq!(custom_list_rank("2025-Week 2"), custom_list_rank("2025-W02"));
+    let (mut wb, mut model) = sales();
+    model.spec.rows.truncate(1);
+    model.ensure_ext_synced();
+    model.options.use_custom_lists = true;
+    for mut labels in [
+        ["W2", "W10", "W15a", "W9"],
+        ["W15a", "W10", "W9", "W2"],
+        ["Week 10", "Week 15a", "Week 2", "Week 9"],
+    ] {
+        let expected = if labels[0].starts_with("Week") {
+            ["Week 2", "Week 9", "Week 10", "Week 15a"]
+        } else {
+            ["W2", "W9", "W10", "W15a"]
+        };
+        for (index, &label) in labels.iter().enumerate() {
+            wb.sheet_mut(0).set(index as u32 + 1, 0, Cell {
+                value: Value::text(label),
+                formula: None,
+            });
+        }
+        labels.sort_by_cached_key(|label| pivot_caption_sort_key(label, true));
+        assert_eq!(labels, expected);
+        for mode in [FieldSortMode::PinyinAsc, FieldSortMode::PinyinDesc] {
+            model.options.row_ext[0].sort = mode;
+            let result = compute_table(wb.sheet(0), &model);
+            let mut actual: Vec<_> = result.meta.row_paths_by_grid_row.iter().flatten()
+                .filter_map(|path| path.first().map(String::as_str))
+                .collect();
+            if mode == FieldSortMode::PinyinDesc {
+                actual.reverse();
+            }
+            assert_eq!(actual, expected);
+        }
+    }
+}
+
+#[test]
 fn caption_and_nested_metric_filter_use_aggregates_and_survive_xlsx_refresh() {
     let (mut wb, mut p) = sales();
     p.options.row_ext[1].label_filter = Some(PivotPredicate::new(CmpOp::Contains, "a"));

@@ -2913,6 +2913,12 @@ impl StyleAppender {
         quant.color = font_rgb;
         let fill_resolved = quant.fill.map(|rgb| self.palette_for_fill(rgb));
         quant.fill = fill_resolved.map(|(_, rgb)| rgb);
+        // Matching, roundtrip verification and encoding must use the same palette projection.
+        let pattern_fore = quant.fill_pattern.as_mut().map(|fp| {
+            let (icv, rgb) = self.palette_for_border(fp.fg);
+            fp.fg = rgb;
+            icv
+        });
         let mut border_codes = [0u8; 4];
         let mut border_icvs = [0x40u16; 4];
         for k in 0..4 {
@@ -2980,8 +2986,7 @@ impl StyleAppender {
             quant.rotation.min(90) as u8
         };
         b[8] = quant.indent.min(15) | (u8::from(quant.shrink_to_fit) << 4);
-        let (biff_fls, fill_fore, fill_back) = if let Some(fp) = quant.fill_pattern.filter(|p| p.biff_fls() != 0) {
-            let (fg_icv, _) = self.palette_for_border(fp.fg);
+        let (biff_fls, fill_fore, fill_back) = if let (Some(fp), Some(fg_icv)) = (quant.fill_pattern, pattern_fore) {
             let bg_icv = fill_resolved.map_or(0x41u16, |(icv, _)| icv);
             (fp.biff_fls(), fg_icv, bg_icv)
         } else if let Some((icv, _)) = fill_resolved {

@@ -2951,6 +2951,31 @@ pub fn apply_cell_shift_wb(
     CellShift::new(rect, direction, insert).update_references(wb, sheet_idx);
 }
 
+pub fn biff8_row_op(sheet_idx: usize, op: &Structural) -> Option<crate::model::BiffRowOp> {
+    use crate::model::BiffRowOp;
+    match *op {
+        Structural::InsertRows { at, n } if n > 0 => Some(BiffRowOp::InsertRows { sheet_idx, at, count: n }),
+        Structural::DeleteRows { at, n } if n > 0 => Some(BiffRowOp::DeleteRows { sheet_idx, at, count: n }),
+        _ => None,
+    }
+}
+
+impl crate::model::Workbook {
+    /// Replay missing metadata before installing the host's cells. Legacy BIFF8
+    /// snapshots may omit defined names and other workbook references as well as
+    /// the row journal. The reference pass also records pivot shifts exactly once.
+    pub fn replay_snapshot_structure(&mut self, sheet_idx: usize, op: &Structural) {
+        let Some(sheet) = self.sheets.get_mut(sheet_idx) else { return };
+        sheet.apply_structural_structure_only(op);
+        if self.biff8_source.is_some() && self.path.is_some()
+            && let Some(row_op) = biff8_row_op(sheet_idx, op)
+        {
+            crate::transform::CoordTransform::from_structural(sheet_idx, op).apply_workbook_references(self);
+            self.biff8_row_ops.push(row_op);
+        }
+    }
+}
+
 pub fn apply_structural_wb(wb: &mut crate::model::Workbook, sheet_idx: usize, op: &Structural) {
     let tx = crate::transform::CoordTransform::from_structural(sheet_idx, op);
     if tx.is_noop() || tx.preflight(wb).is_err() {
@@ -2968,23 +2993,7 @@ pub fn apply_structural_wb(wb: &mut crate::model::Workbook, sheet_idx: usize, op
         wb.sheets[sheet_idx].apply_table_row_fills(deferred_fills);
     }
     if wb.biff8_source.is_some() {
-        match *op {
-            Structural::InsertRows { at, n } if n > 0 => {
-                wb.biff8_row_ops.push(crate::model::BiffRowOp::InsertRows {
-                    sheet_idx,
-                    at,
-                    count: n,
-                });
-            }
-            Structural::DeleteRows { at, n } if n > 0 => {
-                wb.biff8_row_ops.push(crate::model::BiffRowOp::DeleteRows {
-                    sheet_idx,
-                    at,
-                    count: n,
-                });
-            }
-            _ => {}
-        }
+        wb.biff8_row_ops.extend(biff8_row_op(sheet_idx, op));
     }
 }
 
@@ -3038,12 +3047,16 @@ pub(crate) fn insert_subtotal_rows(wb: &mut crate::model::Workbook, sheet_idx: u
         let mut fills = Vec::new();
         if inherits {
             for (i, &row) in grouped.iter().enumerate() {
-                // Translate from the pre-insertion source, then apply this and all
-                // earlier boundaries to the generated formula exactly once.
-                let prefix = MappedShift { shift: &shift, insertions: &grouped[..=i] };
+                // Single insertions install their fills AFTER rewriting existing references.
+                // The template already accounts for lower boundaries. Only rows inserted
+                // above this new cell afterwards can shift its translated formula.
                 for mut fill in sheet.capture_table_row_fills(row, 1, &grouped[i + 1..]) {
                     fill.row += i as u32;
-                    fill.formula = crate::refs::rewrite_mapped(&fill.formula, &prefix).into();
+                    if i != 0 {
+                        // An empty MappedShift represents one ordinary insertion, not identity.
+                        let prefix = MappedShift { shift: &shift, insertions: &grouped[..i] };
+                        fill.formula = crate::refs::rewrite_mapped(&fill.formula, &prefix).into();
+                    }
                     fills.push(fill);
                 }
             }
@@ -3068,6 +3081,13 @@ pub(crate) fn insert_subtotal_rows(wb: &mut crate::model::Workbook, sheet_idx: u
             grouped.to_vec(),
         )
         .apply_workbook_references(wb);
+        if wb.biff8_source.is_some() {
+            // Match CoordTransform::record_pivot_shifts: positions are expressed in
+            // the original coordinates, so journal inserts from bottom to top.
+            wb.biff8_row_ops.extend(grouped.iter().rev().map(|&at| {
+                crate::model::BiffRowOp::InsertRows { sheet_idx, at, count: 1 }
+            }));
+        }
         wb.sheets[sheet_idx].apply_table_row_fills(fills);
         wb.refresh_table_filter_rows(sheet_idx);
     }
