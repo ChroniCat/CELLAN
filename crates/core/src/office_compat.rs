@@ -420,7 +420,8 @@ pub(crate) fn inspect_project(path: &Path, project: bool) -> Result<()> {
             match tag {
                 0x85 => ensure!(body.get(5) == Some(&0), "只支持普通工作表"),
                 0x1ae => ensure!(
-                    body.len() == 4 && body[2..] == [1, 4],
+                    (body.len() == 4 && body[2..] == [1, 4])
+                        || crate::xls_formula::is_same_sheet_supbook(body),
                     "文件含外部或加载项引用"
                 ),
                 0x18 if body.len() >= 2 => {
@@ -1807,5 +1808,114 @@ mod tests {
         crate::ole_write::write(&diff, &build_stream(&rec(0x089C, &diff_hf))).unwrap();
         let pf_diff = preflight_biff(&diff).unwrap().unwrap();
         assert!(pf_diff.needs_office, "diff-first 0x089C must trigger Office conversion");
+    }
+
+    fn build_biff_with_supbook(path: &Path, supbook_body: &[u8]) {
+        let mut cf = cfb::create(path).unwrap();
+        let push = |out: &mut Vec<u8>, tag: u16, body: &[u8]| {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            out.extend_from_slice(body);
+        };
+        let mut wb = Vec::new();
+        let mut bof_wb = [0u8; 16];
+        bof_wb[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+        bof_wb[2..4].copy_from_slice(&0x0005u16.to_le_bytes());
+        push(&mut wb, 0x0809, &bof_wb);
+        let mut bs = vec![0u8; 10];
+        bs[6] = 2;
+        bs[8] = b'S';
+        bs[9] = b'1';
+        push(&mut wb, 0x0085, &bs);
+        push(&mut wb, 0x01ae, &[1, 0, 1, 4]); // self-book SUPBOOK
+        push(&mut wb, 0x01ae, supbook_body);
+        push(&mut wb, 0x000a, &[]);
+        cf.create_stream("/Workbook").unwrap().write_all(&wb).unwrap();
+    }
+
+    #[test]
+    fn inspect_and_preflight_accept_same_sheet_supbook_and_reject_external_or_addin() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. CELLAN-written .xls with a workbook-scoped sheetless NAME emits a
+        //    compressed same-sheet SUPBOOK ([0, 0, 1, 0, 0, 0]) and must pass
+        //    preflight_biff, inspect, and inspect_project.
+        let path = dir.path().join("workbook_scoped_name.xls");
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].name = "First".into();
+        wb.sheets[0].set(0, 0, crate::Cell { value: crate::Value::Number(10.0), formula: None });
+        wb.sheets[0].set(0, 1, crate::Cell { value: crate::Value::Empty, formula: Some("=TotalBase*2".into()) });
+        let mut second = crate::Sheet::new("Second");
+        second.set(0, 0, crate::Cell { value: crate::Value::Number(25.0), formula: None });
+        second.set(0, 1, crate::Cell { value: crate::Value::Empty, formula: Some("=TotalBase*2".into()) });
+        wb.sheets.push(second);
+        wb.names.push(("TotalBase".into(), None, "$A$1".into()));
+        crate::formula::recalc_all(&mut wb);
+        crate::xls_write::write(&path, &wb).expect("write workbook-scoped name .xls");
+
+        let stream = crate::cfb::read_workbook_stream_file(&path).expect("read /Workbook stream");
+        let mut saw_same_sheet_supbook = false;
+        let mut off = 0usize;
+        while let Some(head) = stream.get(off..off + 4) {
+            let tag = u16::from_le_bytes([head[0], head[1]]);
+            let size = usize::from(u16::from_le_bytes([head[2], head[3]]));
+            let body = &stream[off + 4..off + 4 + size];
+            if tag == 0x000A {
+                break;
+            }
+            if tag == 0x01AE && body == [0, 0, 1, 0, 0, 0] {
+                saw_same_sheet_supbook = true;
+            }
+            off += 4 + size;
+        }
+        assert!(
+            saw_same_sheet_supbook,
+            "CELLAN-written .xls with workbook-scoped sheetless NAME must contain same-sheet SUPBOOK [0, 0, 1, 0, 0, 0]"
+        );
+
+        let pf = preflight_biff(&path).unwrap().unwrap();
+        assert!(pf.inspect_raw.is_ok(), "preflight inspect_raw must accept same-sheet SUPBOOK: {:?}", pf.inspect_raw);
+        assert!(pf.inspect_stream.is_ok(), "preflight inspect_stream must accept same-sheet SUPBOOK: {:?}", pf.inspect_stream);
+        assert!(!pf.preserved_references_only, "same-sheet SUPBOOK must not trigger preserved_references_only");
+        assert!(!pf.has_unsafe_formula);
+        inspect(&path).expect("inspect must accept CELLAN-written same-sheet SUPBOOK");
+        inspect_project(&path, false).expect("inspect_project(false) must accept same-sheet SUPBOOK");
+        inspect_project(&path, true).expect("inspect_project(true) must accept same-sheet SUPBOOK");
+
+        // 2. Wide-encoded same-sheet SUPBOOK ([0, 0, 1, 0, 1, 0, 0]) must also pass.
+        let wide_path = dir.path().join("wide_same_sheet_supbook.xls");
+        build_biff_with_supbook(&wide_path, &[0, 0, 1, 0, 1, 0, 0]);
+        let pf_wide = preflight_biff(&wide_path).unwrap().unwrap();
+        assert!(pf_wide.inspect_raw.is_ok(), "preflight inspect_raw must accept wide same-sheet SUPBOOK");
+        assert!(pf_wide.inspect_stream.is_ok(), "preflight inspect_stream must accept wide same-sheet SUPBOOK");
+        inspect(&wide_path).expect("inspect must accept wide same-sheet SUPBOOK");
+        inspect_project(&wide_path, false).expect("inspect_project(false) must accept wide same-sheet SUPBOOK");
+        inspect_project(&wide_path, true).expect("inspect_project(true) must accept wide same-sheet SUPBOOK");
+
+        // 3. Genuine external, add-in, DDE/OLE, unused-link, and malformed SUPBOOKs must still be rejected.
+        for (file, body) in [
+            ("external.xls", b"\x01\x00\x09\x00\x00Other.xls\x04\x00\x00Data".as_slice()),
+            ("addin.xls", &[1, 0, 1, 0x3a]),
+            ("dde.xls", b"\x00\x00\x03\x00\x00a\x03b".as_slice()),
+            ("unused.xls", &[0, 0, 1, 0, 0, b' ']),
+            ("malformed_same_sheet.xls", &[0, 0, 1, 0, 0, 0, 0]),
+        ] {
+            let p = dir.path().join(file);
+            build_biff_with_supbook(&p, body);
+            let err = inspect(&p).expect_err(&format!("{file} must be rejected by inspect"));
+            assert!(
+                format!("{err:#}").contains("文件含外部或加载项引用"),
+                "{file}: unexpected inspect error: {err:#}"
+            );
+            assert!(
+                inspect_project(&p, true).is_err(),
+                "{file} must be rejected by inspect_project(true)"
+            );
+            let pf_bad = preflight_biff(&p).unwrap().unwrap();
+            assert!(
+                pf_bad.inspect_raw.is_err() && pf_bad.inspect_stream.is_err(),
+                "{file} must be rejected by preflight_biff"
+            );
+        }
     }
 }

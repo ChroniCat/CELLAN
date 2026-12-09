@@ -159,8 +159,18 @@ fn workbook_scoped_sheetless_ref_and_area_recalc_across_sheets() {
     assert_eq!(tba.itab, 0);
     assert_eq!(tba.rgce[0], 0x3B, "TotalBareArea must emit PtgArea3dR (0x3B)");
 
-    // 2. Reopen via xlsx::load, verify wb.names stays sheetless, and recalc_all preserves cross-sheet values
-    let mut loaded = xlsx::load(&path).expect("reload .xls");
+    // 2. Reopen via xlsx::load_diag, verify same-sheet SUPBOOK is not flagged as an external/add-in
+    //    reference, wb.names stays sheetless, and recalc_all preserves cross-sheet values
+    let (mut loaded, diag) = xlsx::load_diag(&path).expect("reload .xls");
+    assert!(
+        !diag.problems.iter().any(|p| {
+            p.what == "原生部件未完整建模"
+                || p.detail.contains("外部")
+                || p.detail.contains("加载项")
+        }),
+        "workbook-scoped sheetless NAME (.xls with same-sheet SUPBOOK) must not be flagged as an external/add-in link: {:?}",
+        diag.problems
+    );
     assert_eq!(
         loaded.names,
         vec![
