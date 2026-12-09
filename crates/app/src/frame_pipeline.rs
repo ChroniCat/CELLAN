@@ -62,6 +62,75 @@ pub(crate) enum ChromeSyncAction {
     None,
 }
 
+/// 计算状态栏右侧加载诊断标签（纯函数，便于直接单测无感打开与告警分层）。
+pub(crate) fn status_bar_load_tag_with_policy(
+    wb: &sheetcore::Workbook,
+    diag: &sheetcore::xlsx::LoadDiag,
+    biff8_seamless: bool,
+    biff8_compat_inplace: bool,
+    status_pal: theme::ThemePalette,
+) -> Option<(String, crate::app_state::StatusLevel, Color32)> {
+    if diag.is_complete() {
+        return None;
+    }
+    if biff8_seamless {
+        // 健康纯 Rust BIFF8 按 `.xlsx` 无感打开：不渲染兼容告警胶囊；
+        // 仅在存在离线外部引用/加载项导致自动重算暂挂时，显示普通「公式待重算」信息提示。
+        if wb.calc_pending
+            && !wb.calc_manual
+            && sheetcore::xlsx::is_preserved_biff_reference_warning(wb, diag)
+        {
+            return Some((
+                crate::i18n::pick("公式待重算", "Formulas pending").into(),
+                crate::app_state::StatusLevel::Info,
+                status_pal.text,
+            ));
+        }
+        return None;
+    }
+    if sheetcore::xlsx::is_preserved_biff_reference_warning(wb, diag) {
+        let label = if wb.calc_pending {
+            "公式待重算 · 原格式保存限制"
+        } else {
+            "原格式保存限制"
+        };
+        Some((label.into(), crate::app_state::StatusLevel::Info, status_pal.text))
+    } else if biff8_compat_inplace {
+        Some((
+            format!("原格式受限兼容 {}", diag.problems.len()),
+            crate::app_state::StatusLevel::Warn,
+            status_pal.warn_fg,
+        ))
+    } else if diag.has_fatal() {
+        Some((
+            format!("加载问题 {}", diag.problems.len()),
+            crate::app_state::StatusLevel::Error,
+            status_pal.err_fg,
+        ))
+    } else {
+        Some((
+            format!("加载提示 {}", diag.problems.len()),
+            crate::app_state::StatusLevel::Warn,
+            status_pal.warn_fg,
+        ))
+    }
+}
+
+pub(crate) fn status_bar_load_tag(
+    wb: &sheetcore::Workbook,
+    diag: &sheetcore::xlsx::LoadDiag,
+    biff8_compat_inplace: bool,
+    status_pal: theme::ThemePalette,
+) -> Option<(String, crate::app_state::StatusLevel, Color32)> {
+    status_bar_load_tag_with_policy(
+        wb,
+        diag,
+        crate::doc_io::open::is_biff8_seamless_open(wb, diag),
+        biff8_compat_inplace,
+        status_pal,
+    )
+}
+
 /// 判定中央网格渲染后是否需要同帧 discard 或下一帧 repaint。
 pub(crate) fn decide_chrome_sync(
     pre: &CenterChromeKey,
@@ -3763,39 +3832,14 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                     }
                     let load_tag: Option<(String, crate::app_state::StatusLevel, Color32)> = {
                         let rd = host.ctx();
-                        rd.doc
-                            .load
-                            .load_diag
-                            .as_ref()
-                            .filter(|d| !d.is_complete())
-                            .map(|d| {
-                                if sheetcore::xlsx::is_preserved_biff_reference_warning(rd.wb, d) {
-                                    let label = if rd.wb.calc_pending {
-                                        "公式待重算 · 原格式保存限制"
-                                    } else {
-                                        "原格式保存限制"
-                                    };
-                                    (label.into(), crate::app_state::StatusLevel::Info, status_pal.text)
-                                } else if host.is_biff8_compat_inplace_open(d) {
-                                    (
-                                        format!("原格式受限兼容 {}", d.problems.len()),
-                                        crate::app_state::StatusLevel::Warn,
-                                        status_pal.warn_fg,
-                                    )
-                                } else if d.has_fatal() {
-                                    (
-                                        format!("加载问题 {}", d.problems.len()),
-                                        crate::app_state::StatusLevel::Error,
-                                        status_pal.err_fg,
-                                    )
-                                } else {
-                                    (
-                                        format!("加载提示 {}", d.problems.len()),
-                                        crate::app_state::StatusLevel::Warn,
-                                        status_pal.warn_fg,
-                                    )
-                                }
-                            })
+                        rd.doc.load.load_diag.as_ref().and_then(|d| {
+                            status_bar_load_tag(
+                                rd.wb,
+                                d,
+                                host.is_biff8_compat_inplace_open(d),
+                                status_pal,
+                            )
+                        })
                     };
                     if let Some((tag, lvl, col)) = load_tag {
                         ui.add_space(8.0);
