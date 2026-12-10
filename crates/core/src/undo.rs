@@ -455,7 +455,7 @@ const HISTORY_PAYLOAD_BUDGET: usize = 256 * 1024 * 1024;
 static NEXT_ENTRY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 struct EntryStamp {
-    added_image: Option<Box<(String, crate::cell_images::CellImage)>>,
+    added_images: Option<Box<crate::cell_images::Assets>>,
     link_source: Option<Box<crate::external::Source>>,
     move_refs: Option<Box<MoveReferences>>,
     sort_created: Option<u64>,
@@ -465,7 +465,7 @@ struct EntryStamp {
 }
 
 fn next_entry(payload_bytes: usize) -> EntryStamp {
-    EntryStamp { added_image: None, link_source: None, move_refs: None, sort_created: None, sort_replay: None, id: NEXT_ENTRY.fetch_add(1, std::sync::atomic::Ordering::Relaxed), payload_bytes }
+    EntryStamp { added_images: None, link_source: None, move_refs: None, sort_created: None, sort_replay: None, id: NEXT_ENTRY.fetch_add(1, std::sync::atomic::Ordering::Relaxed), payload_bytes }
 }
 
 impl EntryStamp {
@@ -476,14 +476,16 @@ impl EntryStamp {
     }
 
     fn replay_image(&self, wb: &mut Workbook, redo: bool) {
-        if let Some((id, asset)) = self.added_image.as_deref() {
-            if redo {
+        let Some(images) = self.added_images.as_deref() else { return };
+        if redo {
+            for (id, asset) in images {
                 wb.retired_cell_images.remove(id);
                 wb.cell_images.insert(id.clone(), asset.clone());
                 wb.cell_image_catalog.insert(id.clone());
-            } else {
-                crate::cell_images::undo_image_additions(wb, std::iter::once(id.clone()));
             }
+        } else {
+            // Resolve surviving references once for the entire operation.
+            crate::cell_images::undo_image_additions(wb, images.keys().cloned());
         }
     }
 
@@ -1598,6 +1600,35 @@ impl Entry {
         }
     }
 
+    /// A DISPIMG batch owns its formulas and bytes together. Refuse stale input,
+    /// style or image identities before ordinary per-cell replay can skip a subset.
+    fn image_replay_matches(
+        &self, wb: &Workbook, redo: bool, guard: &mut impl FnMut(usize,u32,u32,&Cell) -> bool,
+    ) -> bool {
+        let Some(images) = self.stamp().added_images.as_deref() else { return true };
+        let Self::Tx(_, TxAction { delta: crate::tx::TxDelta::CellBatch {
+            deltas, sheet_ids, rich, overwritten_spills, inherited_before,
+        }, .. }) = self else { return true }; // Legacy object actions have their own replay guards.
+        images.iter().all(|(id, asset)| match wb.cell_images.get(id) {
+            Some(current) => current == asset,
+            None => redo,
+        }) && sheet_ids.iter().all(|(i, id)| wb.sheets.get(*i).is_some_and(|s| s.identity == *id))
+            && deltas.iter().all(|d| {
+                let Some(sh) = wb.sheets.get(d.sheet) else { return false };
+                let key = CellRef::new(d.row, d.col);
+                let spill = overwritten_spills.binary_search(&(d.sheet, d.row, d.col)).is_ok();
+                let inherited = inherited_before.iter().any(|(si, mask)| *si == d.sheet && mask.contains(&key));
+                (!spill || sh.spilled.contains(&key) == redo)
+                    && (!inherited || sh.explicit_style_of(d.row, d.col).is_none() == redo)
+                    && d.can_replay_with_spill(sh, redo, redo && spill, guard)
+            })
+            && rich.iter().all(|d| {
+                let Some(sh) = wb.sheets.get(d.sheet) else { return false };
+                let runs = if redo { &d.before_runs } else { &d.after_runs };
+                sh.rich.get(&(d.row, d.col)) == runs.as_ref()
+            })
+    }
+
     /// Moving workbook references and their cells is one edit. Check the entire
     /// input before undoing the first cell or removing the history entry.
     fn can_replay_move(&self, wb: &Workbook, redo: bool, guard: &mut impl FnMut(usize,u32,u32,&Cell) -> bool) -> bool {
@@ -1748,7 +1779,7 @@ impl TxAction {
         let mut touched = Vec::with_capacity(deltas.len());
         // These sets only reconcile side metadata with partially replayed cells.
         // Ordinary batches already have an ordered touched list.
-        let track_applied = !rich.is_empty() || !overwritten_spills.is_empty() || inherited_before.is_some();
+        let track_applied = !rich.is_empty() || !overwritten_spills.is_empty() || !inherited_before.is_empty();
         let mut style_changes = Vec::new();
         let mut touched_spilled = false;
         let mut any_input_changed = false;
@@ -1762,7 +1793,7 @@ impl TxAction {
                 .is_none_or(|&(_, id)| sh.identity == id)
         };
         let was_inherited = |d: &CellDelta| {
-            d.before_style != d.after_style && inherited_before.as_ref().is_some_and(|(si, mask)| {
+            d.before_style != d.after_style && inherited_before.iter().any(|(si, mask)| {
                 *si == d.sheet && mask.contains(&CellRef::new(d.row, d.col))
             })
         };
@@ -1902,7 +1933,7 @@ impl TxAction {
         let skipped = excluded.len() + standalone_rich_skipped;
         if !excluded.is_empty() {
             overwritten_spills.retain(|pos| applied_coords.contains(pos));
-            if let Some((si, mask)) = inherited_before {
+            for (si, mask) in inherited_before {
                 mask.retain(|pos| applied_coords.contains(&(*si, pos.row, pos.col)));
             }
             let mut i = 0usize;
@@ -4982,7 +5013,7 @@ impl UndoStack {
                         .sum::<usize>()
                     + rich_bytes
                     + overwritten_spills.capacity() * size_of::<(usize, u32, u32)>()
-                    + inherited_before.as_ref().map_or(0, |(_, mask)| mask.payload_bytes())
+                    + inherited_before.iter().map(|(_, mask)| mask.payload_bytes()).sum::<usize>()
             }
             TxDelta::Structure(history) => history.initial_bytes,
             TxDelta::RoomPatch { patch, .. } => {
@@ -5157,21 +5188,45 @@ impl UndoStack {
             self.set_site(site);
             return;
         }
-        let keep = self.undone.iter().rev().take_while(|entry|entry.stamp().added_image.is_some()).count();
+        let keep = self.undone.iter().rev().take_while(|entry|entry.stamp().added_images.is_some()).count();
         let images = self.undone.split_off(self.undone.len() - keep);
         self.set_site(site);
         self.undone = images;
     }
 
-    pub fn pending_local_image_redo(&self, wb: &Workbook) -> Option<Result<(u64, CellDelta, String, crate::cell_images::CellImage), &'static str>> {
+    pub fn pending_local_image_redo(
+        &self, wb: &Workbook,
+    ) -> Option<Result<(u64, crate::cell_shift_patch::ConditionalPastePatch), &'static str>> {
         let entry = self.undone.last()?;
-        let (id, asset) = entry.stamp().added_image.as_deref()?;
-        let Entry::Tx(_, action) = entry else { return Some(Err("图片历史记录不完整")) };
-        let crate::tx::TxDelta::CellBatch { deltas, sheet_ids, .. } = &action.delta else { return Some(Err("图片历史记录不完整")) };
-        let [d] = deltas.as_slice() else { return Some(Err("图片历史记录不完整")) };
-        let valid = sheet_ids.iter().all(|(i,id)| wb.sheets.get(*i).is_some_and(|s| s.identity==*id))
-            && wb.sheets.get(d.sheet).is_some_and(|s| d.can_replay(s,true,&mut |_,_,_,_|true));
-        Some(if valid { Ok((entry.id(),d.clone(),id.clone(),asset.clone())) } else { Err("原单元格已发生变化，未重做图片") })
+        let images = entry.stamp().added_images.as_deref()?;
+        let Entry::Tx(_, TxAction { delta: crate::tx::TxDelta::CellBatch {
+            deltas, overwritten_spills, .. }, .. }) = entry else {
+            return Some(Err("图片历史记录不完整"));
+        };
+        if !entry.image_replay_matches(wb, true, &mut |_, _, _, _| true) {
+            return Some(Err("原单元格已发生变化，未重做图片"));
+        }
+        let mut draft = wb.clone();
+        entry.stamp().replay_image(&mut draft, true);
+        let mut style_changes = Vec::new();
+        for d in deltas.iter() {
+            let spill = overwritten_spills.binary_search(&(d.sheet, d.row, d.col)).is_ok();
+            d.replay_with_spill(draft.sheet_mut(d.sheet), true, spill.then_some(false), false, &mut style_changes);
+        }
+        let mut sheets = deltas.iter().filter(|d| d.after.formula.as_deref()
+            .is_some_and(|f| f.contains("DISPIMG("))).map(|d| d.sheet);
+        let Some(destination) = sheets.next() else { return Some(Err("图片历史记录不完整")) };
+        if sheets.any(|si| si != destination) {
+            return Some(Err("协作模式无法一次重做多个工作表中的嵌入图片，原修改已保留"));
+        }
+        let patch = crate::cell_shift_patch::ConditionalPastePatch::between(wb, &draft, destination, false, false);
+        Some(match patch {
+            Some(p) if {
+                let keys: std::collections::BTreeSet<_> = p.image_assets().map(|(id, _)| id).collect();
+                images.keys().all(|id| keys.contains(id))
+            } => Ok((entry.id(), p)),
+            _ => Err("无法完整同步图片重做，原修改已保留"),
+        })
     }
 
     /// Convert a locally undone insertion to its first authenticated room receipt.
@@ -5187,12 +5242,34 @@ impl UndoStack {
     }
 
     pub fn attach_added_image(&mut self, entry_id: u64, id: String, asset: crate::cell_images::CellImage) {
+        self.attach_added_images(entry_id, [(id, asset)].into_iter().collect());
+    }
+
+    /// Attach only assets first introduced by this transaction. Sharing an Arc with
+    /// the live gallery keeps redo cheap, while still charging the history budget.
+    pub fn attach_added_images(&mut self, entry_id: u64, images: crate::cell_images::Assets) {
+        if images.is_empty() { return; }
         if let Some(entry) = self.done.last_mut().filter(|entry| entry.id() == entry_id) {
             let stamp = entry.stamp_mut();
-            stamp.payload_bytes += id.len() + asset.data.len() + asset.alt.len();
-            stamp.added_image = Some(Box::new((id, asset)));
+            let added = stamp.added_images.get_or_insert_with(Default::default);
+            for (id, asset) in images {
+                if !added.contains_key(&id) {
+                    stamp.payload_bytes += id.len() + asset.data.len() + asset.alt.len() + asset.ext.len();
+                    added.insert(id, asset);
+                }
+            }
             self.trim_history(HISTORY_PAYLOAD_BUDGET);
         }
+    }
+
+    /// Resolve the receipt by transaction ID, even if an unrelated edit was
+    /// recorded between the room acknowledgement and the next UI poll.
+    pub fn room_tx_undo_id(&self, transaction: u64) -> Option<u64> {
+        self.done.iter().rev().find_map(|entry| match entry {
+            Entry::Tx(stamp, TxAction { delta: crate::tx::TxDelta::RoomPatch { transaction: id, .. }, .. })
+                if *id == transaction => Some(stamp.id),
+            _ => None,
+        })
     }
 
     /// Attach changed source-column widths to the freshly recorded paste. A stale
@@ -6054,7 +6131,8 @@ impl UndoStack {
             }
             if !self.done.last()?.stamp().link_matches(wb, false) { return None; }
             let entry = self.done.last()?;
-            if !entry.can_replay_move(wb, false, &mut guard) { return None; }
+            if !entry.can_replay_move(wb, false, &mut guard)
+                || !entry.image_replay_matches(wb, false, &mut guard) { return None; }
             let entry_id = entry.id();
             let result = self.undo(&mut wb.sheets, guard)?;
             self.rebuild_filter_visibility(wb);
@@ -6115,7 +6193,8 @@ impl UndoStack {
             }
             if !self.undone.last()?.stamp().link_matches(wb, true) { return None; }
             let entry = self.undone.last()?;
-            if !entry.can_replay_move(wb, true, &mut guard) { return None; }
+            if !entry.can_replay_move(wb, true, &mut guard)
+                || !entry.image_replay_matches(wb, true, &mut guard) { return None; }
             let entry_id = entry.id();
             let result = self.redo(&mut wb.sheets, guard)?;
             self.rebuild_filter_visibility(wb);

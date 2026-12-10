@@ -261,10 +261,56 @@ impl fmt::Display for SandboxError {
 
 impl std::error::Error for SandboxError {}
 
+/// Measure only the parent callback, excluding the worker's IPC round trip.
+/// Keep sub-millisecond calls in the sum until the final conversion.
+#[derive(Default)]
+struct HostTiming(Duration);
+
+impl HostTiming {
+    fn call(&mut self, host: &mut dyn SandboxHost, op: HostRequest) -> HostResponse {
+        let started = Instant::now();
+        let reply = host.handle_call(op);
+        self.0 += started.elapsed();
+        reply
+    }
+}
+
+fn with_host_timing(
+    config: &SandboxConfig,
+    run: impl FnOnce(&mut HostTiming) -> Result<SandboxResult, SandboxError>,
+) -> Result<SandboxResult, SandboxError> {
+    if let Some(progress) = &config.progress {
+        progress.set_host_elapsed_ms(0);
+    }
+    let started = Instant::now();
+    let mut timing = HostTiming::default();
+    let mut outcome = run(&mut timing);
+    let host_ms = timing.0.as_millis() as u64;
+    if let Some(progress) = &config.progress {
+        progress.set_host_elapsed_ms(host_ms);
+    }
+    match &mut outcome {
+        Ok(SandboxResult { stats, .. })
+        | Err(SandboxError::MemoryLimitExceeded { stats, .. })
+        | Err(SandboxError::ScriptError { stats, .. })
+        | Err(SandboxError::WorkerFailed { stats, .. }) => {
+            // Some IPC failures have no worker telemetry.
+            if stats.elapsed_ms == 0 && host_ms > 0 {
+                stats.elapsed_ms = started.elapsed().as_millis() as u64;
+            }
+            stats.host_elapsed_ms = host_ms;
+        }
+        Err(
+            SandboxError::Cancelled | SandboxError::Timeout { .. } | SandboxError::InvalidConfig(_),
+        ) => {}
+    }
+    outcome
+}
+
 /// Persistent warm `--sandbox-worker` subprocess backed by `MontyRepl`.
 ///
-/// Variables, functions, and imports persist across normal `exec()` calls (and
-/// recoverable `ScriptError`s) while ALL `OsCall` filesystem operations stay
+/// Variables, functions, and imports persist across successful `exec()` calls.
+/// Rejected or failed snippets roll back before reuse. ALL `OsCall` operations stay
 /// strictly inside the parent process via `ReadOnlyMounts`. Dropping the session
 /// sends `Shutdown` and closes the Windows Job Object with zero orphan processes.
 pub struct SandboxSession {
@@ -272,12 +318,19 @@ pub struct SandboxSession {
     mounts: ReadOnlyMounts,
     max_process_memory_bytes: usize,
     worker_pid: u32,
+    process: SessionProcess,
+    rollback_pending: bool,
+    background_cleanup: bool,
+}
+
+/// Own all blocking shutdown operations together so the UI can hand them off.
+#[derive(Default)]
+struct SessionProcess {
     child: Option<Child>,
     guard: Option<Arc<ProcessGuard>>,
     child_stdin: Option<ChildStdin>,
     child_stdout: Option<BufReader<ChildStdout>>,
     stderr_handle: Option<thread::JoinHandle<String>>,
-    alive: bool,
 }
 
 #[allow(dead_code)]
@@ -463,12 +516,15 @@ impl SandboxSession {
                     mounts,
                     max_process_memory_bytes,
                     worker_pid,
-                    child: Some(child),
-                    guard: Some(guard),
-                    child_stdin: Some(child_stdin),
-                    child_stdout: Some(reader),
-                    stderr_handle,
-                    alive: true,
+                    process: SessionProcess {
+                        child: Some(child),
+                        guard: Some(guard),
+                        child_stdin: Some(child_stdin),
+                        child_stdout: Some(reader),
+                        stderr_handle,
+                    },
+                    rollback_pending: false,
+                    background_cleanup: false,
                 })
             }
             handshake_res => {
@@ -544,16 +600,42 @@ impl SandboxSession {
         self.input_mounts == input_mounts
     }
 
-    /// Returns `true` if the warm worker subprocess is alive and ready for another `exec()`.
+    /// Checks the session handles without querying the worker's exit status.
     #[must_use]
     pub fn is_alive(&self) -> bool {
-        self.alive && self.child_stdin.is_some() && self.child_stdout.is_some()
+        self.process.guard.is_some()
+            && self.process.child_stdin.is_some()
+            && self.process.child_stdout.is_some()
+    }
+
+    /// A worker may have exited while the UI was awaiting a network retry.
+    /// Leave all handles with the session for its normal background teardown.
+    #[must_use]
+    pub(crate) fn ready_for_retry(&mut self) -> bool {
+        self.is_alive()
+            && self
+                .process
+                .child
+                .as_mut()
+                .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+    }
+
+    /// Called if Python succeeded but its staged workbook patch was rejected.
+    /// No IPC on the UI thread: the next execution restores the last checkpoint.
+    pub(crate) fn reject_last_exec(&mut self) {
+        self.rollback_pending = true;
+    }
+
+    /// Enable before sending a live session to the UI, including through a
+    /// channel whose receiver may be dropped before the result is polled.
+    pub(crate) fn enable_background_cleanup(&mut self) {
+        self.background_cleanup = true;
     }
 
     /// Executes `config.code` inside this warm `MontyRepl` session.
     ///
     /// - On normal completion or recoverable `ScriptError`, the session stays alive (`is_alive() == true`)
-    ///   with variables and imports preserved for subsequent calls.
+    ///   with only successfully committed state preserved for subsequent calls.
     /// - On `Timeout`, `MemoryLimitExceeded`, `Cancelled`, `Fatal`, or IPC failure, the Job Object
     ///   is immediately terminated and `is_alive()` becomes `false`.
     pub fn exec(
@@ -562,9 +644,21 @@ impl SandboxSession {
         host: &mut dyn SandboxHost,
         cancel: &SandboxCancel,
     ) -> Result<SandboxResult, SandboxError> {
+        with_host_timing(config, |timing| {
+            self.exec_timed(config, host, cancel, timing)
+        })
+    }
+
+    fn exec_timed(
+        &mut self,
+        config: &SandboxConfig,
+        host: &mut dyn SandboxHost,
+        cancel: &SandboxCancel,
+        timing: &mut HostTiming,
+    ) -> Result<SandboxResult, SandboxError> {
         validate_config(config)?;
         if cancel.is_cancelled() {
-            let _ = self.teardown(true);
+            let _ = self.process.teardown(true);
             return Err(SandboxError::Cancelled);
         }
         if !self.is_alive() {
@@ -592,10 +686,9 @@ impl SandboxSession {
         progress.touch_activity();
 
         let effective_proc_mem_limit = self.effective_proc_mem_limit(config);
-        let guard = match self.guard.as_ref() {
+        let guard = match self.process.guard.as_ref() {
             Some(g) => Arc::clone(g),
             None => {
-                self.alive = false;
                 return Err(SandboxError::WorkerFailed {
                     message: "sandbox session process guard missing".into(),
                     stdout: String::new(),
@@ -610,7 +703,7 @@ impl SandboxSession {
         // Drain any stale IOCP notifications before attaching the fresh per-exec watchdog.
         guard.drain_oom_events();
         if guard.is_oom_violated() {
-            let (_, peak_mem, _) = self.teardown(true);
+            let (_, peak_mem, _) = self.process.teardown(true);
             let stats = SandboxStats {
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 worker_pid: Some(self.worker_pid),
@@ -636,15 +729,20 @@ impl SandboxSession {
         );
 
         let exec_req = build_exec_request(config, host);
+        let request = if std::mem::take(&mut self.rollback_pending) {
+            ParentMsg::RollbackAndExec(exec_req)
+        } else {
+            ParentMsg::Exec(exec_req)
+        };
         let worker_pid = self.worker_pid;
 
         let ipc_outcome: Result<Result<SandboxResult, SandboxError>, io::Error> = {
-            let child_stdin = self.child_stdin.as_mut().expect("checked alive");
-            let reader = self.child_stdout.as_mut().expect("checked alive");
+            let child_stdin = self.process.child_stdin.as_mut().expect("checked alive");
+            let reader = self.process.child_stdout.as_mut().expect("checked alive");
             let mounts = &mut self.mounts;
 
             (|| {
-                write_frame(child_stdin, &ParentMsg::Exec(exec_req))?;
+                write_frame(child_stdin, &request)?;
 
                 // Main lockstep HostCall / OsCall <-> Reply loop.
                 loop {
@@ -687,7 +785,7 @@ impl SandboxSession {
                                 guard.terminate();
                                 return Ok(Err(SandboxError::Cancelled));
                             }
-                            let reply = host.handle_call(op);
+                            let reply = timing.call(host, op);
                             if cancel.is_cancelled() {
                                 record_kill_reason(&kill_reason, KILL_CANCELLED);
                                 guard.terminate();
@@ -844,18 +942,18 @@ impl SandboxSession {
         match ipc_outcome {
             Ok(Ok(res)) => {
                 if oom_violated || reason == KILL_OOM {
-                    let (_, peak_mem, _) = self.teardown(true);
+                    let (_, peak_mem, _) = self.process.teardown(true);
                     let mut stats = res.stats;
                     stats.peak_process_memory_bytes = peak_mem.or(stats.peak_process_memory_bytes);
                     return Err(make_oom_error(effective_proc_mem_limit, res.stdout, stats));
                 }
                 if reason == KILL_CANCELLED {
-                    let _ = self.teardown(true);
+                    let _ = self.process.teardown(true);
                     return Err(SandboxError::Cancelled);
                 }
                 if reason != KILL_NONE {
                     // Watchdog fired right as `Finished` landed; worker was already terminated.
-                    let _ = self.teardown(true);
+                    let _ = self.process.teardown(true);
                 }
                 Ok(res)
             }
@@ -864,8 +962,10 @@ impl SandboxSession {
                 let keep_alive = matches!(err, SandboxError::ScriptError { .. })
                     && reason == KILL_NONE
                     && !oom_violated;
-                if !keep_alive {
-                    let (_, peak_mem, _) = self.teardown(true);
+                if keep_alive {
+                    self.reject_last_exec();
+                } else {
+                    let (_, peak_mem, _) = self.process.teardown(true);
                     if oom_violated || reason == KILL_OOM {
                         let stats = SandboxStats {
                             elapsed_ms: started.elapsed().as_millis() as u64,
@@ -883,7 +983,7 @@ impl SandboxSession {
                 Err(err)
             }
             Err(io_err) => {
-                let (exit_status, peak_mem, captured_stderr) = self.teardown(true);
+                let (exit_status, peak_mem, captured_stderr) = self.process.teardown(true);
                 if reason == KILL_CANCELLED || cancel.is_cancelled() {
                     return Err(SandboxError::Cancelled);
                 }
@@ -954,7 +1054,9 @@ impl SandboxSession {
             _ => 0,
         }
     }
+}
 
+impl SessionProcess {
     /// Tears down the worker subprocess, closes pipes, reaps child, joins stderr, and drops Job Object.
     ///
     /// When `force_kill` is `false` and the session is still alive, sends `ParentMsg::Shutdown`
@@ -963,12 +1065,9 @@ impl SandboxSession {
         &mut self,
         force_kill: bool,
     ) -> (Option<std::process::ExitStatus>, Option<usize>, String) {
-        if !force_kill && self.alive {
-            if let Some(stdin) = self.child_stdin.as_mut() {
-                let _ = write_frame(stdin, &ParentMsg::Shutdown);
-            }
+        if !force_kill && let Some(stdin) = self.child_stdin.as_mut() {
+            let _ = write_frame(stdin, &ParentMsg::Shutdown);
         }
-        self.alive = false;
         drop(self.child_stdin.take());
         drop(self.child_stdout.take());
 
@@ -1009,9 +1108,24 @@ impl SandboxSession {
     }
 }
 
+impl Drop for SessionProcess {
+    fn drop(&mut self) {
+        if self.child.is_some() {
+            let _ = self.teardown(false);
+        }
+    }
+}
+
 impl Drop for SandboxSession {
     fn drop(&mut self) {
-        let _ = self.teardown(false);
+        if self.background_cleanup && self.process.child.is_some() {
+            // If thread creation fails, dropping the closure still reaps the
+            // process synchronously. A busy machine must never orphan a worker.
+            let process = std::mem::take(&mut self.process);
+            let _ = thread::Builder::new()
+                .name("ai-sandbox-reaper".into())
+                .spawn(move || drop(process));
+        }
     }
 }
 
@@ -1026,22 +1140,24 @@ pub fn run_sandbox_subprocess(
     host: &mut dyn SandboxHost,
     cancel: &SandboxCancel,
 ) -> Result<SandboxResult, SandboxError> {
-    validate_config(config)?;
-    if cancel.is_cancelled() {
-        return Err(SandboxError::Cancelled);
-    }
+    with_host_timing(config, |timing| {
+        validate_config(config)?;
+        if cancel.is_cancelled() {
+            return Err(SandboxError::Cancelled);
+        }
 
-    let mut session = SandboxSession::spawn_internal(
-        config.input_mounts.clone(),
-        config.limits.max_process_memory_bytes,
-        config.worker_exe.as_deref(),
-        &config.worker_args,
-        Some(cancel),
-    )?;
-    let outcome = session.exec(config, host, cancel);
-    // Explicitly shut down & reap before returning so worker PID is guaranteed dead on return.
-    drop(session);
-    outcome
+        let mut session = SandboxSession::spawn_internal(
+            config.input_mounts.clone(),
+            config.limits.max_process_memory_bytes,
+            config.worker_exe.as_deref(),
+            &config.worker_args,
+            Some(cancel),
+        )?;
+        let outcome = session.exec_timed(config, host, cancel, timing);
+        // Explicitly reap before returning so the worker PID is guaranteed dead.
+        drop(session);
+        outcome
+    })
 }
 
 /// Runs the exact same worker + IPC protocol in-process over in-memory byte pipes
@@ -1051,6 +1167,17 @@ pub fn run_sandbox_in_process(
     config: &SandboxConfig,
     host: &mut dyn SandboxHost,
     cancel: &SandboxCancel,
+) -> Result<SandboxResult, SandboxError> {
+    with_host_timing(config, |timing| {
+        run_in_process_timed(config, host, cancel, timing)
+    })
+}
+
+fn run_in_process_timed(
+    config: &SandboxConfig,
+    host: &mut dyn SandboxHost,
+    cancel: &SandboxCancel,
+    timing: &mut HostTiming,
 ) -> Result<SandboxResult, SandboxError> {
     validate_config(config)?;
     if cancel.is_cancelled() {
@@ -1164,7 +1291,7 @@ pub fn run_sandbox_in_process(
             match msg {
                 WorkerMsg::HostCall { id, op } => {
                     progress.inc_host_calls();
-                    let reply = host.handle_call(op);
+                    let reply = timing.call(host, op);
                     progress.touch_activity();
                     send_host_reply(&mut parent_writer, id, reply, &mounts).map_err(|e| {
                         SandboxError::WorkerFailed {
@@ -2345,6 +2472,12 @@ except BaseException:
             "DEFAULT_HOST_FUNCTIONS must register wb_insert_images"
         );
 
+        let legacy_stats: SandboxStats = serde_json::from_value(json!({
+            "elapsed_ms": 7, "suspensions": 2, "host_calls": 1, "os_calls": 0
+        }))
+        .unwrap();
+        assert_eq!(legacy_stats.host_elapsed_ms, 0);
+
         let limits = SandboxLimits::default();
         assert_eq!(limits.wall_timeout_ms, 300_000);
         assert_eq!(limits.idle_timeout_ms, DEFAULT_IDLE_TIMEOUT_MS);
@@ -2492,6 +2625,130 @@ except BaseException:
     }
 
     #[test]
+    fn core_warm_session_rolls_back_failed_and_rejected_snippets_without_replaying_host_calls() {
+        let _env = TestEnv::new("sbx_core_warm_rollback");
+        let mut sess = SandboxSession::spawn(vec![], 192 * 1024 * 1024).unwrap();
+        let mut host = EchoHost { calls: 0 };
+        let cancel = SandboxCancel::new();
+        let mut run = |session: &mut SandboxSession, code: &str| {
+            session.exec(&SandboxConfig::new(code), &mut host, &cancel)
+        };
+
+        // A failed first feed must restore even an entirely empty namespace.
+        let err = run(&mut sess, "uncommitted = 5\n1 / 0").unwrap_err();
+        assert!(matches!(err, SandboxError::ScriptError { .. }));
+        let err = run(&mut sess, "uncommitted").unwrap_err();
+        assert!(matches!(err, SandboxError::ScriptError { ref message, .. }
+            if message.contains("NameError")));
+
+        let first = run(
+            &mut sess,
+            "import os\ntotal = echo_add(5, 5)['sum']\nitems = [1]\nalias = items\ntotal",
+        )
+        .unwrap();
+        assert_eq!(first.value, json!(10));
+        let err = run(
+            &mut sess,
+            "total += 100\nalias.append(99)\necho_add(1, 2)\nraise ValueError('stop')",
+        )
+        .unwrap_err();
+        assert!(matches!(err, SandboxError::ScriptError { .. }));
+
+        let rejected = run(&mut sess, "total += 100\nitems.append(2)\n[total, alias]").unwrap();
+        assert_eq!(rejected.value, json!([110, [1, 2]]));
+        sess.reject_last_exec();
+        let retry = run(
+            &mut sess,
+            "total += 100\nalias.append(3)\n[total, items, os.path.join('a', 'b')]",
+        )
+        .unwrap();
+        assert_eq!(retry.value, json!([110, [1, 3], "a/b"]));
+        assert_eq!(retry.stats.worker_pid, first.stats.worker_pid);
+        assert_eq!(run(&mut sess, "total").unwrap().value, json!(110));
+        assert_eq!(host.calls, 2, "rollback must never replay prior host calls");
+    }
+
+    #[test]
+    fn core_retry_checks_worker_exit_without_consuming_cleanup_handles() {
+        let _env = TestEnv::new("sbx_retry_exit");
+        let mut sess = SandboxSession::spawn(vec![], 192 * 1024 * 1024).unwrap();
+        sess.enable_background_cleanup();
+        assert!(sess.ready_for_retry());
+        write_frame(
+            sess.process.child_stdin.as_mut().unwrap(),
+            &ParentMsg::Shutdown,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sess.ready_for_retry() {
+            assert!(Instant::now() < deadline, "worker did not exit");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            sess.is_alive(),
+            "pipes should still be owned by the session"
+        );
+        let child = sess.process.child.as_mut().unwrap();
+        assert!(child.try_wait().unwrap().is_some());
+        assert!(sess.process.stderr_handle.is_some());
+    }
+
+    #[test]
+    fn core_background_cleanup_returns_before_stderr_join_and_reaps_worker() {
+        use std::sync::mpsc;
+
+        let _env = TestEnv::new("sbx_background_reap");
+        let mut sess = SandboxSession::spawn(vec![], 192 * 1024 * 1024).unwrap();
+        sess.enable_background_cleanup();
+        #[cfg(windows)]
+        let child_handle = {
+            use std::os::windows::io::AsHandle;
+            sess.process
+                .child
+                .as_ref()
+                .unwrap()
+                .as_handle()
+                .try_clone_to_owned()
+                .unwrap()
+        };
+        let stderr = sess.process.stderr_handle.take().unwrap();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        // Block teardown at its final join deterministically instead of relying
+        // on a wall-clock threshold for a naturally fast subprocess exit.
+        sess.process.stderr_handle = Some(thread::spawn(move || {
+            let captured = stderr.join().unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            done_tx.send(()).unwrap();
+            captured
+        }));
+        let (returned_tx, returned_rx) = mpsc::channel();
+        let owner = thread::spawn(move || {
+            drop(sess);
+            returned_tx.send(()).unwrap();
+        });
+        let returned = returned_rx.recv_timeout(Duration::from_secs(3));
+        let _ = release_tx.send(());
+        owner.join().unwrap();
+        returned.expect("dropping the UI session must not wait for stderr cleanup");
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker must close its pipes");
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+            // SAFETY: the duplicated handle stays owned until after this bounded wait.
+            let status = unsafe { WaitForSingleObject(child_handle.as_raw_handle(), 5000) };
+            assert_eq!(
+                status, WAIT_OBJECT_0,
+                "background cleanup left a live worker"
+            );
+        }
+    }
+
+    #[test]
     fn core_subprocess_idle_timeout_kills_hung_worker() {
         let _env = TestEnv::new("sbx_core_idle_timeout");
         // Complete one host call so subprocess startup is finished before measuring idle spin.
@@ -2569,6 +2826,61 @@ except BaseException:
     }
 
     #[test]
+    fn core_host_time_counts_failed_calls_and_resets_across_warm_executions() {
+        struct ProbeHost(SandboxCancel);
+        impl SandboxHost for ProbeHost {
+            fn handle_call(&mut self, req: HostRequest) -> HostResponse {
+                thread::sleep(Duration::from_millis(20));
+                match req.name.as_str() {
+                    "plan_image_batches" => HostResponse::ok_none(),
+                    "verify_files" => {
+                        if req.arg_i64(0, "cancel") == Some(1) {
+                            self.0.cancel();
+                        }
+                        HostResponse::value_error("probe failed")
+                    }
+                    _ => panic!("unexpected host call"),
+                }
+            }
+        }
+
+        let _env = TestEnv::new("sbx_host_elapsed");
+        let progress = Arc::new(SandboxProgress::new());
+        let cancel = SandboxCancel::new();
+        let mut host = ProbeHost(cancel.clone());
+        let mut cfg = SandboxConfig::new(
+            "plan_image_batches()\ntry:\n    verify_files()\nexcept ValueError:\n    pass\n42",
+        );
+        cfg.progress = Some(Arc::clone(&progress));
+        let out = run_sandbox_in_process(&cfg, &mut host, &cancel).unwrap();
+        assert_eq!(out.value, json!(42));
+        assert_eq!(out.stats.host_calls, 2);
+        assert!(out.stats.host_elapsed_ms >= 30);
+        assert!(out.stats.host_elapsed_ms <= out.stats.elapsed_ms);
+        assert_eq!(progress.host_elapsed_ms(), out.stats.host_elapsed_ms);
+
+        let mut sess = SandboxSession::spawn(vec![], 192 * 1024 * 1024).unwrap();
+        cfg.code = "verify_files()".into();
+        let err = sess.exec(&cfg, &mut host, &cancel).unwrap_err();
+        let SandboxError::ScriptError { stats, .. } = err else {
+            panic!("expected uncaught host error");
+        };
+        assert!(stats.host_elapsed_ms >= 15);
+        assert!(stats.host_elapsed_ms <= stats.elapsed_ms);
+        assert_eq!(progress.host_elapsed_ms(), stats.host_elapsed_ms);
+
+        cfg.code = "42".into();
+        let out = sess.exec(&cfg, &mut host, &cancel).unwrap();
+        assert_eq!(out.stats.host_elapsed_ms, 0);
+        assert_eq!(progress.host_elapsed_ms(), 0);
+
+        cfg.code = "verify_files(1)".into();
+        let err = sess.exec(&cfg, &mut host, &cancel).unwrap_err();
+        assert!(matches!(err, SandboxError::Cancelled));
+        assert!(progress.host_elapsed_ms() >= 15);
+    }
+
+    #[test]
     fn core_subprocess_active_host_calls_survive_past_idle_timeout() {
         let _env = TestEnv::new("sbx_core_idle_alive");
         let progress = Arc::new(SandboxProgress::new());
@@ -2600,6 +2912,9 @@ total
             t0.elapsed()
         );
         assert_eq!(out.value, json!(15));
+        assert!(out.stats.host_elapsed_ms >= 500);
+        assert!(out.stats.host_elapsed_ms <= out.stats.elapsed_ms);
+        assert_eq!(progress.host_elapsed_ms(), out.stats.host_elapsed_ms);
         let snap = progress.snapshot();
         assert_eq!(snap.host_calls, 6);
         assert_eq!(snap.cells_written, 60);

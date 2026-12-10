@@ -16,7 +16,7 @@ use std::panic;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use monty::{MontyRepl, ReplProgress, ReplStartError};
+use monty::{Dump, MontyRepl, ReplProgress, ReplStartError, Session, SessionRef, dump};
 use monty_types::unstable::{self, MontyNode};
 use monty_types::{
     CallArgs, CompileOptions, ExcType, ExtFunctionResult, MontyException, MontyObject,
@@ -33,6 +33,7 @@ const MAX_CONVERT_DEPTH: usize = 64;
 const MAX_CONVERT_NODES: usize = 250_000;
 const DEFAULT_STDOUT_CAP_BYTES: usize = 64 * 1024;
 const MAX_FATAL_MESSAGE_BYTES: usize = 4 * 1024;
+const SCRIPT_NAME: &str = "cellan_script.py";
 
 static FATAL_FRAME_SENT: AtomicBool = AtomicBool::new(false);
 
@@ -116,7 +117,7 @@ pub fn run_worker_over_streams<R: BufRead, W: Write>(
         ..OsPolicy::default()
     };
     let mut repl = MontyRepl::new(
-        "cellan_script.py",
+        SCRIPT_NAME,
         ResourceTracker::default(),
         CompileOptions::default(),
     )
@@ -128,19 +129,34 @@ pub fn run_worker_over_streams<R: BufRead, W: Write>(
             write_frame(&mut writer, &WorkerMsg::Ready { pid })
                 .map_err(|e| format!("failed to write Ready frame: {e}"))?;
 
+            // The next request carries the parent's commit decision. Keep one
+            // pre-feed snapshot, so a rejected patch and a Python exception
+            // both undo in-place mutations, without replaying any host calls.
+            let mut checkpoint = None;
             loop {
                 let next_msg = read_frame::<_, ParentMsg>(&mut reader, false)
                     .map_err(|e| format!("failed to read session ParentMsg: {e}"))?;
-                match next_msg {
+                let req = match next_msg {
                     Some(ParentMsg::Exec(req)) => {
-                        repl = execute_repl_request(
-                            repl,
-                            req,
-                            pid,
-                            &mut next_call_id,
-                            &mut reader,
-                            &mut writer,
-                        )?;
+                        drop(checkpoint.take());
+                        checkpoint = Some(
+                            dump(SCRIPT_NAME, None, &[], SessionRef::Idle(&repl))
+                                .map_err(|e| format!("failed to checkpoint Python session: {e}"))?,
+                        );
+                        req
+                    }
+                    Some(ParentMsg::RollbackAndExec(req)) => {
+                        let bytes = checkpoint.as_deref().ok_or("missing Python checkpoint")?;
+                        // Free the rejected heap before decoding. Repeated failures
+                        // can reuse the same, locally produced immutable snapshot.
+                        drop(repl);
+                        let saved = Dump::load(bytes)
+                            .map_err(|e| format!("failed to restore Python session: {e}"))?;
+                        let Session::Idle(previous) = saved.state else {
+                            return Err("expected an idle Python checkpoint".into());
+                        };
+                        repl = *previous;
+                        req
                     }
                     Some(ParentMsg::Shutdown) | None => {
                         return Ok(());
@@ -158,7 +174,15 @@ pub fn run_worker_over_streams<R: BufRead, W: Write>(
                         );
                         return Err(msg);
                     }
-                }
+                };
+                repl = execute_repl_request(
+                    repl,
+                    req,
+                    pid,
+                    &mut next_call_id,
+                    &mut reader,
+                    &mut writer,
+                )?;
             }
         }
         Some(ParentMsg::Start(start_req)) => {
@@ -200,6 +224,7 @@ fn parent_msg_kind(msg: &ParentMsg) -> &'static str {
     match msg {
         ParentMsg::StartSession => "StartSession",
         ParentMsg::Exec(_) => "Exec",
+        ParentMsg::RollbackAndExec(_) => "RollbackAndExec",
         ParentMsg::Shutdown => "Shutdown",
         ParentMsg::Start(_) => "Start",
         ParentMsg::HostReply { .. } => "HostReply",

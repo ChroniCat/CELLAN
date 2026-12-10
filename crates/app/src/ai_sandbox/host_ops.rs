@@ -71,6 +71,9 @@ pub struct HostBridgeStats {
 #[derive(Clone, Debug)]
 pub struct CommitReceipt {
     pub undo_ids: Vec<u64>,
+    /// A shared image patch is authoritative only after the matching room receipt.
+    pub pending_room_tx: Option<u64>,
+    pub pending_room_sheet: Option<u64>,
     pub stats: HostBridgeStats,
     pub active_sheet: String,
     pub created_sheets: Vec<String>,
@@ -195,6 +198,18 @@ impl StagedWorkbookPatch {
         &self.exported_files
     }
 
+    pub(crate) fn requires_image_receipt(&self) -> bool {
+        self.cell_edits.values().any(|edits| edits.values().any(|e| e.embed_image_id.is_some()))
+    }
+
+    pub(crate) fn discard_sheet_switch(&mut self) {
+        self.final_active_sheet = None;
+    }
+
+    pub(crate) fn requested_sheet_switch(&self) -> bool {
+        self.final_active_sheet.is_some()
+    }
+
     /// Human-readable Chinese summary items for AI tool logs and receipts.
     #[allow(dead_code)]
     pub fn summary_lines(&self) -> Vec<String> {
@@ -234,6 +249,9 @@ impl StagedWorkbookPatch {
         // Both interactive tab changes and switch_sheet_view() can commit live input.
         // A pure switch has no sheet_ops. Check it before admitting any other writes.
         let switches_sheet = self.final_active_sheet.is_some_and(|si| si != app.sheet_idx);
+        if self.final_active_sheet.and_then(|si| app.wb.sheets.get(si)).is_some_and(Sheet::is_hidden) {
+            return Err("目标工作表已隐藏，已取消本次操作".into());
+        }
         if (!self.sheet_ops.is_empty() || switches_sheet)
             && (app.editing.is_some() || app.editor.dv_alert.is_some())
         {
@@ -413,6 +431,8 @@ impl StagedWorkbookPatch {
                 .unwrap_or_default();
             return Ok(CommitReceipt {
                 undo_ids: Vec::new(),
+                pending_room_tx: None,
+                pending_room_sheet: None,
                 stats: self.stats,
                 active_sheet,
                 created_sheets: Vec::new(),
@@ -425,58 +445,61 @@ impl StagedWorkbookPatch {
 
         // All protection, lock, and sheet-name checks happen before ANY live mutation.
         let planned_tabs = self.preflight_on_app(app)?;
-        // Partition newly introduced embedded image IDs into per-ID commits so each
-        // newly added `CellImage` attaches to its own `UndoStack` entry (`attach_added_image`)
-        // and one-click AI Undo cleanly reverts BOTH formulas AND `wb.cell_images`.
-        let mut regular_edits: BTreeMap<usize, Vec<((u32, u32), StagedCellEdit)>> =
-            BTreeMap::new();
-        let mut new_embed_groups: BTreeMap<
-            String,
-            BTreeMap<usize, Vec<((u32, u32), StagedCellEdit)>>,
-        > = BTreeMap::new();
-
-        for (si, edits) in self.cell_edits {
-            if edits.is_empty() {
-                continue;
-            }
-            for ((r, c), edit) in edits {
-                if let Some(ref id) = edit.embed_image_id
-                    && self.cell_images.contains_key(id)
-                    && !app.wb.cell_image_catalog.contains(id)
-                {
-                    new_embed_groups
-                        .entry(id.clone())
-                        .or_default()
-                        .entry(si)
-                        .or_default()
-                        .push(((r, c), edit));
-                } else {
-                    regular_edits.entry(si).or_default().push(((r, c), edit));
-                }
-            }
-        }
-
-        // Resolve styles in a private copy-on-write table. A failure in a later
-        // sheet (including an embedded-image batch) must not leak any live style IDs.
+        // Resolve only final cell owners. An image overwritten by a later script
+        // write must neither enter the gallery nor be resurrected on redo.
+        let mut images = BTreeMap::new();
+        let mut image_sheets = BTreeSet::new();
         let mut styles = app.wb.styles.clone();
-        let mut prepare = |si, edits, label| {
-            Self::prepare_cell_edits_batch(app, planned_tabs.as_ref(), &mut styles, si, edits, label)
-        };
-        let mut regular_batches = Vec::new();
-        for (si, edits) in regular_edits {
-            if let Some(batch) = prepare(si, edits, "AI Python 脚本写入")? {
-                regular_batches.push(batch);
+        let mut batches = Vec::new();
+        for (si, edits) in self.cell_edits {
+            for id in edits.values().filter_map(|edit| edit.embed_image_id.as_ref()) {
+                let asset = self.cell_images.get(id).ok_or("单元格图片数据缺失，已取消本次操作")?;
+                if app.wb.cell_images.get(id).is_some_and(|live| live.data != asset.data) {
+                    return Err("原工作簿中的图片已改变，请重新执行".into());
+                }
+                image_sheets.insert(si);
+                images.entry(id.clone()).or_insert_with(|| asset.clone());
+            }
+            if let Some(batch) = Self::prepare_cell_edits_batch(
+                app, planned_tabs.as_ref(), &mut styles, si, edits.into_iter().collect(), "AI Python 脚本写入",
+            )? {
+                batches.push(batch);
             }
         }
-        let mut embed_batches = Vec::new();
-        for (id, per_sheet) in new_embed_groups {
-            let mut batches = Vec::new();
-            for (si, edits) in per_sheet {
-                if let Some(batch) = prepare(si, edits, "AI Python 插入单元格图片")? {
-                    batches.push(batch);
-                }
+        if let Some(&destination) = image_sheets.first()
+            && (app.net.is_some() || app.doc.collab.room_lost)
+        {
+            // ConditionalPaste carries one image destination and column widths.
+            // It cannot atomically transport row heights or floating drawings.
+            if image_sheets.len() != 1 || !self.sheet_ops.is_empty()
+                || self.pictures.values().any(|pics| !pics.is_empty())
+                || self.row_heights.iter().any(|(&si, rows)| rows.iter().any(|(&r, &h)| {
+                    (app.wb.sheet(si).rows.size(r) - h).abs() > 0.01
+                }))
+            {
+                return Err("协作模式请按工作表分别嵌入图片，行高、浮动图片和工作表操作请分开执行。本次未写入。".into());
             }
-            embed_batches.push((id, batches));
+            let pending_room_tx = app.submit_sandbox_image_batches(
+                batches, images, destination, styles, &self.col_widths,
+            )?;
+            let pending_room_sheet = self.final_active_sheet.map(|si| app.wb.sheet(si).identity);
+            if pending_room_tx.is_none() && let Some(si) = self.final_active_sheet
+                && !app.switch_sheet_view(si)
+            {
+                return Err("无法切换目标工作表，已保留当前视图".into());
+            }
+            return Ok(CommitReceipt {
+                undo_ids: Vec::new(),
+                pending_room_tx,
+                pending_room_sheet,
+                stats: self.stats,
+                active_sheet: app.wb.sheet(app.sheet_idx).name.clone(),
+                created_sheets: Vec::new(),
+                renamed_sheets: Vec::new(),
+                exported_files: self.exported_files,
+                output_root: self.output_root,
+                mutated_workbook: false,
+            });
         }
 
         let checkpoint = app.undo.checkpoint();
@@ -530,53 +553,14 @@ impl StagedWorkbookPatch {
         // B. All batches have passed the same permission, lock and coordinate
         // checks as ordinary writes. Consume them synchronously on this UI turn.
         app.wb.styles = styles;
-        for batch in regular_batches {
-            if app.commit_sandbox_cell_batch(batch, "AI Python 脚本写入")?.is_some() {
-                mutated = true;
-            }
-        }
-
-        for (id, batches) in embed_batches {
-            let Some(asset) = self.cell_images.get(&id).cloned() else {
-                continue;
-            };
-            let existed_in_assets = app.wb.cell_images.contains_key(&id);
-            let was_retired = app.wb.retired_cell_images.remove(&id);
-            app.wb.cell_images.insert(id.clone(), asset.clone());
-            let mut attached = false;
+        if images.is_empty() {
             for batch in batches {
-                match app.commit_sandbox_cell_batch(batch, "AI Python 插入单元格图片") {
-                    Ok(Some(entry_id)) => {
-                        if !attached {
-                            if app.wb.cell_image_catalog.insert(id.clone()) {
-                                app.undo.attach_added_image(entry_id, id.clone(), asset.clone());
-                            }
-                            attached = true;
-                        }
-                        mutated = true;
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        if !attached {
-                            if !existed_in_assets {
-                                app.wb.cell_images.remove(&id);
-                            }
-                            if was_retired {
-                                app.wb.retired_cell_images.insert(id);
-                            }
-                        }
-                        return Err(err);
-                    }
+                if app.commit_sandbox_cell_batch(batch, "AI Python 脚本写入")?.is_some() {
+                    mutated = true;
                 }
             }
-            if !attached {
-                if !existed_in_assets {
-                    app.wb.cell_images.remove(&id);
-                }
-                if was_retired {
-                    app.wb.retired_cell_images.insert(id);
-                }
-            }
+        } else {
+            mutated |= app.commit_sandbox_image_batches(batches, images)?;
         }
 
         // C. Row heights and column widths (one combined MetaEdit per touched sheet).
@@ -726,6 +710,8 @@ impl StagedWorkbookPatch {
 
         Ok(CommitReceipt {
             undo_ids,
+            pending_room_tx: None,
+            pending_room_sheet: None,
             stats: self.stats,
             active_sheet,
             created_sheets,
@@ -737,10 +723,22 @@ impl StagedWorkbookPatch {
     }
 }
 
-/// Thread-safe (`Send`) host bridge that handles all 16 Python sandbox host calls
+mod file_workflow;
+
+#[cfg(test)]
+mod image_batch_tests;
+
+/// Thread-safe (`Send`) host bridge that handles Python sandbox host calls
 /// against a private CoW workbook snapshot and stages every mutation cleanly.
 pub struct WorkbookBridge {
     working_wb: Workbook,
+    // File-only scripts never request a workbook. A read-only snapshot is moved
+    // back to the turn cache, never cloned or shared with a mutable script.
+    snapshot_request: Option<Box<dyn FnOnce() -> Option<Box<Workbook>> + Send>>,
+    snapshot_reusable: bool,
+    range_reads: BTreeMap<(usize, (u32, u32, u32, u32)), u64>,
+    read_tabs: bool,
+    export_events: Option<std::sync::mpsc::Sender<(PathBuf, CreatedOutputFile)>>,
     active_sheet_idx: usize,
     orig_sheet_ids: Vec<u64>,
     mounts: ReadOnlyMounts,
@@ -753,6 +751,9 @@ pub struct WorkbookBridge {
     pictures: BTreeMap<usize, Vec<StagedPicture>>,
     final_active_sheet: Option<usize>,
     total_image_bytes: usize,
+    image_cache: io_helpers::ImageCache,
+    file_usage: file_workflow::FileUsage,
+    list_files_warning: Option<&'static str>,
     layout_edit_count: usize,
     stats: HostBridgeStats,
     progress: Option<Arc<SandboxProgress>>,
@@ -767,23 +768,69 @@ impl WorkbookBridge {
         input_mounts: &[MountSpec],
         output_dir: Option<OutputDirSpec>,
     ) -> Result<Self, GuardError> {
+        Self::from_calculated_workbook(wb, wb, active_sheet_idx, input_mounts, output_dir)
+    }
+
+    pub(crate) fn from_calculated_workbook(
+        wb: &Workbook,
+        live: &Workbook,
+        active_sheet_idx: usize,
+        input_mounts: &[MountSpec],
+        output_dir: Option<OutputDirSpec>,
+    ) -> Result<Self, GuardError> {
         let mounts = ReadOnlyMounts::from_specs(input_mounts)?;
         let output_guard = match output_dir {
             Some(spec) => Some(CreateOnlyOutputDir::new(spec)?),
             None => None,
         };
+        Self::with_snapshot(Self::capture_workbook(wb, live), active_sheet_idx, mounts, output_guard)
+    }
+
+    pub(crate) fn capture_workbook(wb: &Workbook, live: &Workbook) -> Workbook {
         let mut working_wb = sheetcore::sync::calc_snapshot_workbook(wb);
-        working_wb.decrypted = wb.decrypted.clone();
+        working_wb.decrypted = live.decrypted.clone();
         // `calc_snapshot_workbook` omits drawing pictures, rich text, and freeze panes;
         // clone these lightweight Arc-backed fields so `export_sheet_image` and
         // `export_filtered_xlsx` preserve them faithfully.
-        for (dst, src) in working_wb.sheets.iter_mut().zip(&wb.sheets) {
+        for (idx, dst) in working_wb.sheets.iter_mut().enumerate() {
+            let Some(src) = live.sheets.get(idx).filter(|src| src.identity == dst.identity)
+                .or_else(|| live.sheets.iter().find(|src| src.identity == dst.identity))
+            else { continue };
             dst.pictures = src.pictures.clone();
             dst.pictures_dirty = src.pictures_dirty;
             dst.rich = src.rich.clone();
             dst.freeze = src.freeze;
+            if dst.rows.revision() != src.rows.revision() {
+                dst.rows = src.rows.clone();
+            }
+            if dst.cols.revision() != src.cols.revision() {
+                dst.cols = src.cols.clone();
+            }
         }
-        let orig_sheet_ids: Vec<u64> = wb.sheets.iter().map(|s| s.identity).collect();
+        working_wb
+    }
+
+    pub(crate) fn deferred(
+        active_sheet_idx: usize,
+        input_mounts: &[MountSpec],
+        output_dir: Option<OutputDirSpec>,
+        request: impl FnOnce() -> Option<Box<Workbook>> + Send + 'static,
+    ) -> Result<Self, GuardError> {
+        let mounts = ReadOnlyMounts::from_specs(input_mounts)?;
+        let output = output_dir.map(CreateOnlyOutputDir::new).transpose()?;
+        let mut bridge = Self::with_snapshot(Workbook::new_blank(), 0, mounts, output)?;
+        bridge.active_sheet_idx = active_sheet_idx;
+        bridge.snapshot_request = Some(Box::new(request));
+        Ok(bridge)
+    }
+
+    fn with_snapshot(
+        working_wb: Workbook,
+        active_sheet_idx: usize,
+        mounts: ReadOnlyMounts,
+        output_guard: Option<CreateOnlyOutputDir>,
+    ) -> Result<Self, GuardError> {
+        let orig_sheet_ids: Vec<u64> = working_wb.sheets.iter().map(|s| s.identity).collect();
         let active_sheet_idx = if working_wb.sheets.is_empty() {
             0
         } else {
@@ -791,6 +838,11 @@ impl WorkbookBridge {
         };
         Ok(Self {
             working_wb,
+            snapshot_request: None,
+            snapshot_reusable: false,
+            range_reads: Default::default(),
+            read_tabs: false,
+            export_events: None,
             active_sheet_idx,
             orig_sheet_ids,
             mounts,
@@ -803,11 +855,52 @@ impl WorkbookBridge {
             pictures: BTreeMap::new(),
             final_active_sheet: None,
             total_image_bytes: 0,
+            image_cache: io_helpers::ImageCache::new(),
+            file_usage: Default::default(),
+            list_files_warning: None,
             layout_edit_count: 0,
             stats: HostBridgeStats::default(),
             progress: None,
             cancel: None,
         })
+    }
+
+    pub(crate) fn with_export_events(mut self, tx: std::sync::mpsc::Sender<(PathBuf, CreatedOutputFile)>) -> Self {
+        self.export_events = Some(tx);
+        self
+    }
+
+    fn prepare_workbook_call(&mut self, name: &str) -> Result<(), HostResponse> {
+        if let Some(request) = self.snapshot_request.take() {
+            let Some(snapshot) = request() else {
+                // A cancelled UI request must never fall back to a blank workbook.
+                self.snapshot_request = Some(Box::new(|| None));
+                return Err(HostResponse::runtime_error("workbook snapshot unavailable"));
+            };
+            self.working_wb = *snapshot;
+            self.orig_sheet_ids = self.working_wb.sheets.iter().map(|s| s.identity).collect();
+            self.snapshot_reusable = true;
+        }
+        self.snapshot_reusable &= matches!(name,
+            "wb_read_range" | "wb_sheets" | "export_filtered_xlsx" | "export_sheet_image");
+        Ok(())
+    }
+
+    pub(crate) fn take_read_only_snapshot(&mut self) -> Option<Box<Workbook>> {
+        std::mem::take(&mut self.snapshot_reusable)
+            .then(|| Box::new(std::mem::replace(&mut self.working_wb, Workbook::new_blank())))
+    }
+
+    pub(crate) fn range_reads(&self) -> impl Iterator<Item = (usize, (u32, u32, u32, u32), u64)> + '_ {
+        self.range_reads.iter().map(|(&(si, rect), &hash)| (si, rect, hash))
+    }
+
+    pub(crate) fn read_tabs(&self) -> bool {
+        self.read_tabs
+    }
+
+    pub(crate) fn output_root(&self) -> Option<&std::path::Path> {
+        self.output_dir.as_ref().map(|o| o.host_root_path())
     }
 
     /// Convenience constructor capturing `&app.wb` and `app.sheet_idx`.
@@ -1048,6 +1141,7 @@ impl WorkbookBridge {
     fn apply_staged_cell(&mut self, si: usize, r: u32, c: u32, edit: StagedCellEdit) {
         if let Some(ref cell) = edit.cell {
             self.working_wb.sheet_mut(si).set(r, c, cell.clone());
+            self.file_usage.remove_embedded((si, r, c));
         }
         if edit.has_style() {
             let sid = self.working_wb.sheet(si).style_of(r, c);
@@ -1068,6 +1162,11 @@ impl WorkbookBridge {
     // Host Call Handlers
     // ---------------------------------------------------------------------
 
+    /// A legacy array cannot carry truncation metadata. Surface it in the tool receipt.
+    pub(crate) fn list_files_warning(&self) -> Option<&'static str> {
+        self.list_files_warning
+    }
+
     fn op_list_files(&mut self, req: &HostRequest) -> HostResponse {
         let dir_val = req
             .param(0, "virtual_dir")
@@ -1078,7 +1177,9 @@ impl WorkbookBridge {
             Some(JsonValue::String(s)) if !s.trim().is_empty() => s.clone(),
             Some(JsonValue::String(_)) => self.mounts.default_list_dir().to_owned(),
             Some(_) => {
-                return HostResponse::type_error("parameter 'virtual_dir' must be a string or None");
+                return HostResponse::type_error(
+                    "parameter 'virtual_dir' must be a string or None",
+                );
             }
         };
         let recursive = match Self::parse_optional_bool_param(req, 1, "recursive") {
@@ -1114,18 +1215,71 @@ impl WorkbookBridge {
             Ok(v) => v.unwrap_or(false),
             Err(e) => return e,
         };
-        match io_helpers::list_files_json_with_progress(
-            &mut self.mounts,
+        let paged = req.name == "list_files_page";
+        let mut offset = 0;
+        let mut limit = io_helpers::MAX_LIST_FILES_ENTRIES;
+        if paged {
+            if let Some(v) = req.param(4, "offset") {
+                let Some(n) = v.as_u64().and_then(|n| usize::try_from(n).ok()) else {
+                    return HostResponse::value_error("offset must be a non-negative integer");
+                };
+                offset = n;
+            }
+            if let Some(v) = req.param(5, "limit") {
+                let Some(n) = v
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|n| (1..=io_helpers::MAX_LIST_FILES_ENTRIES).contains(n))
+                else {
+                    return HostResponse::value_error(format!(
+                        "limit must be an integer from 1 to {}",
+                        io_helpers::MAX_LIST_FILES_ENTRIES
+                    ));
+                };
+                limit = n;
+            }
+        }
+        let mut page = match self.mounts.list_files_page(
             &virtual_dir,
             recursive,
             exts.as_deref(),
+            limit,
             include_dirs,
+            offset,
             self.progress.as_deref(),
             self.cancel.as_ref(),
         ) {
-            Ok(v) => HostResponse::ok(v),
-            Err(e) => e.into(),
+            Ok(page) => page,
+            Err(e) => return e.into(),
+        };
+        let warning = if page.incomplete {
+            Some(
+                "目录扫描达到深度或目录数量上限，或部分条目无法读取。请缩小范围，分子目录检查，勿将结果视为完整清单。",
+            )
+        } else if page.has_more && !paged {
+            Some(
+                "list_files 仅返回前 5000 项。请用 list_files_page 从 offset=0 开始，按 next_offset 继续，勿将本次结果视为完整清单。",
+            )
+        } else {
+            None
+        };
+        if warning.is_some() {
+            self.list_files_warning = warning;
         }
+        if !paged {
+            page.entries.sort_by(|a, b| a.path.cmp(&b.path));
+            return HostResponse::ok(io_helpers::file_entries_json(page.entries));
+        }
+        let next_offset = page
+            .has_more
+            .then(|| offset.saturating_add(page.entries.len()));
+        let mut result = json!({
+            "truncated": page.has_more || page.incomplete,
+            "next_offset": next_offset,
+            "warning": warning,
+        });
+        result["entries"] = io_helpers::file_entries_json(page.entries);
+        HostResponse::ok(result)
     }
 
     fn op_read_text(&mut self, req: &HostRequest) -> HostResponse {
@@ -1205,7 +1359,8 @@ impl WorkbookBridge {
         }
     }
 
-    fn op_wb_sheets(&self) -> HostResponse {
+    fn op_wb_sheets(&mut self) -> HostResponse {
+        self.read_tabs = true;
         let names: Vec<&str> = self
             .working_wb
             .sheets
@@ -1223,7 +1378,7 @@ impl WorkbookBridge {
         }))
     }
 
-    fn op_wb_read_range(&self, req: &HostRequest) -> HostResponse {
+    fn op_wb_read_range(&mut self, req: &HostRequest) -> HostResponse {
         let mut sheet_param = match Self::parse_optional_str_param(req, 0, "sheet") {
             Ok(s) => s,
             Err(e) => return e,
@@ -1255,10 +1410,16 @@ impl WorkbookBridge {
             .filter(|s| !s.is_empty())
             .unwrap_or("A1:Z50");
 
-        let (r1, c1, r2, c2) = if range_str.eq_ignore_ascii_case("used") {
+        // A "used" read also depends on cells added beyond the previous bounds,
+        // including the first insertion into an initially empty sheet.
+        let used = range_str.eq_ignore_ascii_case("used");
+        let whole_sheet = (0, 0, 1_048_575, 16_383);
+        let (r1, c1, r2, c2) = if used {
             match sh.used_bounds() {
                 Some(bounds) => bounds,
                 None => {
+                    self.range_reads.entry((si, whole_sheet)).or_insert_with(||
+                        crate::ai_agent::python_range_hash(&self.working_wb, si, whole_sheet));
                     return HostResponse::ok(json!({
                         "sheet": sh.name,
                         "range": "",
@@ -1288,6 +1449,9 @@ impl WorkbookBridge {
             ));
         }
 
+        let observed = if used { whole_sheet } else { (r1, c1, r2, c2) };
+        self.range_reads.entry((si, observed)).or_insert_with(||
+            crate::ai_agent::python_range_hash(&self.working_wb, si, observed));
         let mut values = Vec::with_capacity(row_count as usize);
         let mut formulas = Vec::with_capacity(row_count as usize);
         for r in r1..=r2 {
@@ -1773,7 +1937,7 @@ impl WorkbookBridge {
 
         if fit_mode == "embed" {
             let alt = file_label.unwrap_or_else(|| "image".to_owned());
-            let data_arc = Arc::new(prepared.bytes);
+            let data_arc = prepared.bytes;
             let mut hash = Sha256::new();
             hash.update(data_arc.as_slice());
             hash.update(alt.as_bytes());
@@ -1815,6 +1979,7 @@ impl WorkbookBridge {
                     ..Default::default()
                 },
             );
+            self.file_usage.record_image(vpath, Some((si, r, c)));
             self.total_image_bytes += byte_len;
             self.stats.images_inserted += 1;
             if let Some(p) = &self.progress {
@@ -1883,7 +2048,7 @@ impl WorkbookBridge {
             rect,
             off,
             part,
-            data: Some(Arc::new(prepared.bytes)),
+            data: Some(prepared.bytes),
             ext: prepared.ext.clone(),
             name: pic_name,
             rot_deg: 0.0,
@@ -1894,6 +2059,7 @@ impl WorkbookBridge {
             picture,
             contain_dims,
         });
+        self.file_usage.record_image(vpath, None);
         self.total_image_bytes += byte_len;
         self.stats.images_inserted += 1;
         if let Some(p) = &self.progress {
@@ -1914,7 +2080,7 @@ impl WorkbookBridge {
     fn op_wb_insert_image(&mut self, req: &HostRequest) -> HostResponse {
         if self.stats.images_inserted >= MAX_IMAGES_PER_SCRIPT {
             return HostResponse::value_error(format!(
-                "image insertion limit exceeded ({MAX_IMAGES_PER_SCRIPT} images per script)"
+                "IMAGE_COUNT_LIMIT: image insertion limit exceeded ({MAX_IMAGES_PER_SCRIPT} images per script). Use plan_image_batches(paths) and a separate run_python call per batch."
             ));
         }
         let Some(row_v) = req.param(0, "row") else {
@@ -1956,27 +2122,17 @@ impl WorkbookBridge {
             Err(e) => return e,
         };
 
-        let prepared = match io_helpers::prepare_image_for_workbook_with_progress(
+        let prepared = match io_helpers::prepare_images_batch_parallel(
             &mut self.mounts,
-            vpath,
-            max_dim_px,
+            &[(vpath.to_owned(), max_dim_px)],
+            &mut self.image_cache,
+            MAX_TOTAL_IMAGE_BYTES.saturating_sub(self.total_image_bytes),
             self.progress.as_deref(),
             self.cancel.as_ref(),
         ) {
-            Ok(p) => p,
+            Ok(mut items) => items.pop().expect("one requested image"),
             Err(e) => return e.into(),
         };
-
-        if self
-            .total_image_bytes
-            .saturating_add(prepared.bytes.len())
-            > MAX_TOTAL_IMAGE_BYTES
-        {
-            return HostResponse::value_error(format!(
-                "total inserted image payload exceeds {} MiB limit",
-                MAX_TOTAL_IMAGE_BYTES / (1024 * 1024)
-            ));
-        }
 
         let summary = self.stage_prepared_image(si, r, c, vpath, fit_mode, prepared);
         HostResponse::ok(summary)
@@ -2025,7 +2181,7 @@ impl WorkbookBridge {
         }
         if self.stats.images_inserted.saturating_add(items.len()) > MAX_IMAGES_PER_SCRIPT {
             return HostResponse::value_error(format!(
-                "image insertion limit exceeded (max {MAX_IMAGES_PER_SCRIPT} images per script)"
+                "IMAGE_COUNT_LIMIT: image insertion limit exceeded (max {MAX_IMAGES_PER_SCRIPT} images per script). Use plan_image_batches(paths) and a separate run_python call per batch."
             ));
         }
 
@@ -2130,22 +2286,14 @@ impl WorkbookBridge {
         let prepared_list = match io_helpers::prepare_images_batch_parallel(
             &mut self.mounts,
             &prep_inputs,
+            &mut self.image_cache,
+            MAX_TOTAL_IMAGE_BYTES.saturating_sub(self.total_image_bytes),
             self.progress.as_deref(),
             self.cancel.as_ref(),
         ) {
             Ok(list) => list,
             Err(e) => return e.into(),
         };
-
-        let batch_bytes: usize = prepared_list
-            .iter()
-            .fold(0usize, |acc, p| acc.saturating_add(p.bytes.len()));
-        if self.total_image_bytes.saturating_add(batch_bytes) > MAX_TOTAL_IMAGE_BYTES {
-            return HostResponse::value_error(format!(
-                "total inserted image payload exceeds {} MiB limit",
-                MAX_TOTAL_IMAGE_BYTES / (1024 * 1024)
-            ));
-        }
 
         let mut summaries = Vec::with_capacity(parsed.len());
         for (item, prepared) in parsed.into_iter().zip(prepared_list) {
@@ -2271,31 +2419,12 @@ impl WorkbookBridge {
                 "create-only output directory is not authorized for this session",
             );
         };
-        let staged_wb;
-        let export_src = if let Some(staged) = self.pictures.get(&si)
-            && !staged.is_empty()
-        {
-            let mut wb_copy = self.working_wb.clone();
-            wb_copy.sheets = wb_copy
-                .sheets
-                .into_iter()
-                .enumerate()
-                .map(|(idx, mut sh)| {
-                    if idx == si {
-                        sh.pictures.extend(staged.iter().map(|sp| sp.picture.clone()));
-                    }
-                    sh
-                })
-                .collect();
-            staged_wb = wb_copy;
-            &staged_wb
-        } else {
-            &self.working_wb
-        };
+        let staged = self.pictures.get(&si).into_iter().flatten().map(|sp| &sp.picture);
         match io_helpers::export_filtered_xlsx_file(
             output_dir,
-            export_src,
+            &self.working_wb,
             si,
+            staged,
             rel_path,
             &row_indices,
             header_rows,
@@ -2382,8 +2511,16 @@ impl SandboxHost for WorkbookBridge {
         if self.is_cancelled() {
             return HostResponse::runtime_error("operation cancelled");
         }
-        match req.name.as_str() {
-            "list_files" => self.op_list_files(&req),
+        if (req.name.starts_with("wb_")
+            || matches!(req.name.as_str(), "export_filtered_xlsx" | "export_sheet_image"))
+            && let Err(err) = self.prepare_workbook_call(&req.name)
+        {
+            return err;
+        }
+        let before = self.exported_files().len();
+        let response = match req.name.as_str() {
+            "list_files" | "list_files_page" => self.op_list_files(&req),
+            "plan_image_batches" | "verify_files" => self.op_file_workflow(&req),
             "read_text" => self.op_read_text(&req),
             "read_table" => self.op_read_table(&req),
             "image_info" => self.op_image_info(&req),
@@ -2403,7 +2540,19 @@ impl SandboxHost for WorkbookBridge {
                 HostExcType::NameError,
                 format!("unknown sandbox host function: '{other}'"),
             ),
+        };
+        if matches!(req.name.as_str(), "read_text" | "read_table")
+            && matches!(&response, HostResponse::Ok { .. })
+            && let Some(path) = req.arg_str(0, "virtual_path")
+        {
+            self.file_usage.record_read(path);
         }
+        if let (Some(tx), Some(root)) = (&self.export_events, self.output_root()) {
+            for output in &self.exported_files()[before..] {
+                let _ = tx.send((root.to_owned(), output.clone()));
+            }
+        }
+        response
     }
 }
 
@@ -2462,6 +2611,233 @@ mod unit_tests {
         let mut cur = Cursor::new(Vec::new());
         img.write_to(&mut cur, image::ImageFormat::WebP).unwrap();
         cur.into_inner()
+    }
+
+    #[test]
+    fn list_files_page_resumes_filtered_scans_and_warns_legacy_callers() {
+        let env = crate::test_env::TestEnv::new("sbx-page");
+        let root = env.path("input");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        for path in ["a.png", "b.txt", "c.png", "sub/d.PNG", "sub/e.png"] {
+            std::fs::write(root.join(path), []).unwrap();
+        }
+        let mounts = mount_specs_from_paths(std::slice::from_ref(&root));
+        let mut bridge =
+            WorkbookBridge::from_workbook(&Workbook::new_blank(), 0, &mounts, None).unwrap();
+        // Run the new host function through the real Python worker as well.
+        let mut cfg = crate::ai_sandbox::SandboxConfig::new(
+            r#"
+offset = 0
+names = []
+while offset is not None:
+    page = list_files_page('/input', recursive=True, exts=['png'], offset=offset, limit=2)
+    names.extend([x['name'] for x in page['entries']])
+    offset = page['next_offset']
+names
+"#,
+        );
+        cfg.input_mounts = mounts.clone();
+        let result =
+            crate::ai_sandbox::run_sandbox_subprocess(&cfg, &mut bridge, &SandboxCancel::new())
+                .unwrap();
+        assert_eq!(result.value, json!(["a.png", "c.png", "d.PNG", "e.png"]));
+        let scan = |offset, limit| {
+            req(
+                "list_files_page",
+                vec![json!("/input"), json!(true), json!([".png"])],
+                vec![("offset", json!(offset)), ("limit", json!(limit))],
+            )
+        };
+        let first = unwrap_ok(bridge.handle_call(scan(0, 2)));
+        assert_eq!(first["entries"][0]["name"], "a.png");
+        assert_eq!(first["entries"][1]["name"], "c.png");
+        assert_eq!(first["next_offset"], 2);
+        assert_eq!(first["truncated"], true);
+        let last = unwrap_ok(bridge.handle_call(scan(2, 2)));
+        assert_eq!(last["entries"][0]["name"], "d.PNG");
+        assert_eq!(last["entries"][1]["name"], "e.png");
+        assert_eq!(last["truncated"], false, "exactly full last page");
+        assert!(last["next_offset"].is_null());
+        assert!(bridge.list_files_warning().is_none());
+        for (offset, limit) in [(-1, 1), (0, 0), (0, 5001)] {
+            assert_eq!(
+                unwrap_err(bridge.handle_call(scan(offset, limit))).0,
+                HostExcType::ValueError
+            );
+        }
+
+        // Exercise the actual public limit, with a directory counting as one item.
+        for i in 4..io_helpers::MAX_LIST_FILES_ENTRIES {
+            std::fs::File::create(root.join(format!("z{i}.txt"))).unwrap();
+        }
+        let legacy = || {
+            req(
+                "list_files",
+                vec![json!("/input")],
+                vec![("include_dirs", json!(true))],
+            )
+        };
+        let exact = unwrap_ok(bridge.handle_call(legacy()));
+        assert_eq!(
+            exact.as_array().unwrap().len(),
+            io_helpers::MAX_LIST_FILES_ENTRIES
+        );
+        assert!(bridge.list_files_warning().is_none());
+        std::fs::File::create(root.join("zz.txt")).unwrap();
+        let capped = unwrap_ok(bridge.handle_call(legacy()));
+        assert_eq!(capped, exact);
+        assert!(
+            bridge
+                .list_files_warning()
+                .unwrap()
+                .contains("list_files_page")
+        );
+        let tail = unwrap_ok(bridge.handle_call(req(
+            "list_files_page",
+            vec![json!("/input")],
+            vec![("include_dirs", json!(true)), ("offset", json!(5000))],
+        )));
+        assert_eq!(tail["entries"][0]["name"], "zz.txt");
+        assert_eq!(tail["truncated"], false);
+    }
+
+    #[test]
+    fn image_budget_rejects_early_and_cache_shares_bytes_without_stale_reuse() {
+        let env = crate::test_env::TestEnv::new("sbx-image-cache");
+        let root = env.path("input");
+        std::fs::create_dir_all(&root).unwrap();
+        let bytes = make_png(64, 32);
+        std::fs::write(root.join("a.png"), &bytes).unwrap();
+        std::fs::write(root.join("copy.png"), &bytes).unwrap();
+        let mounts = mount_specs_from_paths(std::slice::from_ref(&root));
+        let mut bridge =
+            WorkbookBridge::from_workbook(&Workbook::new_blank(), 0, &mounts, None).unwrap();
+        let single = |row| {
+            req(
+                "wb_insert_image",
+                vec![json!(row), json!(1), json!("/input/a.png")],
+                vec![],
+            )
+        };
+        // Budget is per placement even on cache hits. Reject before attempting later missing paths.
+        bridge.total_image_bytes = MAX_TOTAL_IMAGE_BYTES - 2 * bytes.len() + 1;
+        let err = unwrap_err(bridge.handle_call(req(
+            "wb_insert_images",
+            vec![json!([
+                {"cell":"A1","path":"/input/a.png"},
+                {"cell":"A2","path":"/input/a.png"},
+                {"cell":"A3","path":"/input/missing.png"}
+            ])],
+            vec![],
+        )));
+        assert_eq!(err.0, HostExcType::ValueError);
+        assert!(err.1.contains("MiB"));
+        assert!(bridge.image_cache.is_empty());
+        assert_eq!(bridge.stats().images_inserted, 0);
+        bridge.total_image_bytes = MAX_TOTAL_IMAGE_BYTES - 2 * bytes.len();
+        unwrap_ok(bridge.handle_call(single(1)));
+        unwrap_ok(bridge.handle_call(single(2)));
+        assert_eq!(bridge.total_image_bytes, MAX_TOTAL_IMAGE_BYTES);
+        assert_eq!(
+            unwrap_err(bridge.handle_call(single(3))).0,
+            HostExcType::ValueError
+        );
+        assert_eq!(bridge.stats().images_inserted, 2);
+        bridge.total_image_bytes = 2 * bytes.len();
+
+        unwrap_ok(bridge.handle_call(req(
+            "wb_insert_images",
+            vec![json!([
+                {"cell":"A3","path":"/input/copy.png"},
+                {"cell":"A4","path":"/input/a.png","max_dim_px":16},
+                {"cell":"A5","path":"/input/copy.png","max_dim_px":16}
+            ])],
+            vec![],
+        )));
+        assert_eq!(bridge.image_cache.len(), 2);
+        let pics = &bridge.pictures[&0];
+        let data = |i: usize| pics[i].picture.data.as_ref().unwrap();
+        assert!(Arc::ptr_eq(data(0), data(1)) && Arc::ptr_eq(data(0), data(2)));
+        assert!(Arc::ptr_eq(data(3), data(4)));
+        assert!(!Arc::ptr_eq(data(0), data(3)));
+        std::fs::write(root.join("a.png"), make_png(128, 32)).unwrap();
+        let changed = unwrap_ok(bridge.handle_call(single(6)));
+        assert_eq!(changed["width"], 128);
+        assert_eq!(bridge.image_cache.len(), 3);
+
+        // Two full worker groups plus a final single job, all in request order.
+        let jobs: Vec<_> = (0u32..9)
+            .map(|i| json!({"row": i + 7, "col": 1, "path": "/input/a.png", "max_dim_px": 20 + i}))
+            .collect();
+        let result = unwrap_ok(bridge.handle_call(req(
+            "wb_insert_images",
+            vec![JsonValue::Array(jobs)],
+            vec![],
+        )));
+        for (i, image) in result["images"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(image["stored_width"], 20 + i);
+            assert_eq!(image["row"], 7 + i);
+        }
+        assert_eq!(bridge.stats().images_inserted, 15);
+    }
+
+    #[test]
+    fn filtered_export_borrows_staged_pictures_and_respects_image_switch() {
+        let env = crate::test_env::TestEnv::new("sbx-staged-export");
+        let root = env.path("input");
+        let out = env.path("output");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        let png = make_png(48, 24);
+        std::fs::write(root.join("a.png"), &png).unwrap();
+        let mounts = mount_specs_from_paths(&[root]);
+        let mut bridge = WorkbookBridge::from_workbook(
+            &Workbook::new_blank(),
+            0,
+            &mounts,
+            Some(OutputDirSpec::new(out.clone())),
+        )
+        .unwrap();
+        unwrap_ok(bridge.handle_call(req(
+            "wb_set_cell",
+            vec![json!(3), json!(1), json!("kept")],
+            vec![],
+        )));
+        unwrap_ok(bridge.handle_call(req(
+            "wb_insert_images",
+            vec![json!([{"cell":"B3","path":"/input/a.png"},{"cell":"C4","path":"/input/a.png"}])],
+            vec![],
+        )));
+        for (name, include) in [("with.xlsx", true), ("without.xlsx", false)] {
+            let receipt = unwrap_ok(bridge.handle_call(req(
+                "export_filtered_xlsx",
+                vec![json!(name), json!([3])],
+                vec![
+                    ("include_images", json!(include)),
+                    ("header_rows", json!(0)),
+                ],
+            )));
+            assert_eq!(receipt["images"], usize::from(include));
+            let loaded = sheetcore::xlsx::load(&out.join(name)).unwrap();
+            assert_eq!(loaded.sheet(0).value(0, 0), Value::Text("kept".into()));
+            assert_eq!(loaded.sheet(0).pictures.len(), usize::from(include));
+            if include {
+                let pic = &loaded.sheet(0).pictures[0];
+                assert_eq!((pic.rect.0, pic.rect.1), (0, 1));
+                assert_eq!(
+                    sheetcore::pic::read_part(&out.join(name), &pic.part).unwrap(),
+                    png
+                );
+            }
+        }
+        assert!(bridge.working_wb.sheet(0).pictures.is_empty());
+        assert_eq!(bridge.pictures[&0].len(), 2);
+        unwrap_ok(bridge.handle_call(req(
+            "export_sheet_image",
+            vec![json!("copy.png"), json!("B3")],
+            vec![],
+        )));
+        assert_eq!(std::fs::read(out.join("copy.png")).unwrap(), png);
     }
 
     #[test]

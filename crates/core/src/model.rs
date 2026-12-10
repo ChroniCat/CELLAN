@@ -1145,6 +1145,67 @@ pub enum SheetVisibility {
     VeryHidden,
 }
 
+/// Builds an independent, row-filtered export. Only a newly allocated sheet can be
+/// populated here. Callers supply the projected formula or cached value for each cell.
+pub struct FilteredSheetBuilder(Sheet);
+
+impl FilteredSheetBuilder {
+    pub fn new(src_sh: &Sheet, kept_rows: &[u32], header_rows: u32) -> Self {
+        let mut dst_sh = Sheet::new(src_sh.name.clone());
+        dst_sh.cols = src_sh.cols.clone();
+        dst_sh.hidden_cols = src_sh.hidden_cols.clone();
+        dst_sh.col_styles = src_sh.col_styles.clone();
+        if !dst_sh.col_styles.is_empty() {
+            dst_sh.col_styles_dirty = true;
+        }
+
+        dst_sh.rows = crate::layout::Axis::new(src_sh.rows.default_size());
+        for (dst_idx, &src_r) in kept_rows.iter().enumerate() {
+            let dst_r = dst_idx as u32;
+            dst_sh.rows.set(dst_r, src_sh.rows.size(src_r));
+            if let Some(&rsid) = src_sh.row_styles.get(&src_r) {
+                dst_sh.row_styles.insert(dst_r, rsid);
+                dst_sh.row_styles_dirty = true;
+            }
+        }
+        dst_sh.layout_dirty = true;
+
+        if let Some((fr, fc)) = src_sh.freeze
+            && (fr == 0 || fr <= header_rows)
+        {
+            dst_sh.freeze = Some((fr, fc));
+            dst_sh.freeze_dirty = true;
+        }
+
+        Self(dst_sh)
+    }
+
+    pub fn push_cell(
+        &mut self,
+        row: u32,
+        col: u32,
+        cell: Cell,
+        rich: Option<&Vec<crate::richtext::RichRun>>,
+    ) {
+        if !cell.is_blank() {
+            self.0.set(row, col, cell);
+        }
+        if let Some(runs) = rich {
+            self.0.rich.insert((row, col), runs.clone());
+            self.0.rich_dirty = true;
+        }
+    }
+
+    pub fn push_style(&mut self, row: u32, col: u32, sid: u16) {
+        self.0.set_style(row, col, sid);
+        self.0.styles_dirty = true;
+    }
+
+    pub fn finish(self) -> Sheet {
+        self.0
+    }
+}
+
 impl Sheet {
     pub fn new(name: impl Into<String>) -> Self {
         Self {

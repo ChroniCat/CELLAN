@@ -9,8 +9,10 @@
 use std::collections::HashMap;
 use std::io::{BufReader, Cursor};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use sha2::{Digest, Sha256};
 
 use image::ImageFormat;
 use serde_json::{Value as JsonValue, json};
@@ -108,7 +110,7 @@ pub(crate) fn compute_contain_picture_off(
 /// Decoded and optionally downscaled/transcoded image ready for OOXML insertion.
 #[derive(Clone, Debug)]
 pub struct PreparedImage {
-    pub bytes: Vec<u8>,
+    pub bytes: Arc<Vec<u8>>,
     /// Normalized OOXML drawing extension: `"png"`, `"jpeg"`, `"gif"`, or `"bmp"`.
     pub ext: String,
     pub orig_width: u32,
@@ -385,53 +387,8 @@ fn parse_target_image_format(ext: &str) -> Option<(ImageFormat, &'static str)> {
 // Read-Only Mount Helpers
 // =========================================================================
 
-/// List files (and optionally subdirectories when `include_dirs` is `true`) under a
-/// mounted virtual directory (`list_files`).
-#[allow(dead_code)]
-pub fn list_files_json(
-    mounts: &mut ReadOnlyMounts,
-    virtual_dir: &str,
-    recursive: bool,
-    exts: Option<&[String]>,
-    include_dirs: bool,
-) -> Result<JsonValue, GuardError> {
-    list_files_json_with_progress(mounts, virtual_dir, recursive, exts, include_dirs, None, None)
-}
-
-/// Same as [`list_files_json`], emitting activity heartbeats and checking cancellation.
-#[allow(clippy::too_many_arguments)]
-pub fn list_files_json_with_progress(
-    mounts: &mut ReadOnlyMounts,
-    virtual_dir: &str,
-    recursive: bool,
-    exts: Option<&[String]>,
-    include_dirs: bool,
-    progress: Option<&SandboxProgress>,
-    cancel: Option<&SandboxCancel>,
-) -> Result<JsonValue, GuardError> {
-    if is_cancelled(cancel) {
-        return Err(cancelled_guard_error());
-    }
-    touch_progress(progress);
-    let normalized_exts: Option<Vec<String>> = exts.map(|list| {
-        list.iter()
-            .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
-            .filter(|e| !e.is_empty())
-            .collect()
-    });
-    let mut entries = mounts.list_files_with_progress(
-        virtual_dir,
-        recursive,
-        normalized_exts.as_deref(),
-        MAX_LIST_FILES_ENTRIES,
-        include_dirs,
-        progress,
-        cancel,
-    )?;
-    if !include_dirs {
-        entries.retain(|e| e.is_file);
-    }
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
+/// Preserve the original list_files entry schema for both APIs.
+pub(super) fn file_entries_json(entries: Vec<super::fs_guard::VirtualFileEntry>) -> JsonValue {
     let out: Vec<JsonValue> = entries
         .into_iter()
         .map(|e| {
@@ -446,8 +403,7 @@ pub fn list_files_json_with_progress(
             })
         })
         .collect();
-    touch_progress(progress);
-    Ok(JsonValue::Array(out))
+    JsonValue::Array(out)
 }
 
 /// Read text from a read-only mounted file with automatic UTF-8 / UTF-16 / GB18030(GBK) decoding.
@@ -695,6 +651,21 @@ pub fn image_info_json_with_progress(
     progress: Option<&SandboxProgress>,
     cancel: Option<&SandboxCancel>,
 ) -> Result<JsonValue, GuardError> {
+    let (header, file_size) = mounted_image_header(mounts, virtual_path, progress, cancel)?;
+    Ok(json!({
+        "width": header.width,
+        "height": header.height,
+        "format": header.ext,
+        "size": file_size,
+    }))
+}
+
+fn mounted_image_header(
+    mounts: &mut ReadOnlyMounts,
+    virtual_path: &str,
+    progress: Option<&SandboxProgress>,
+    cancel: Option<&SandboxCancel>,
+) -> Result<(ImageHeader, usize), GuardError> {
     if is_cancelled(cancel) {
         return Err(cancelled_guard_error());
     }
@@ -738,12 +709,42 @@ pub fn image_info_json_with_progress(
         ));
     }
     touch_progress(progress);
-    Ok(json!({
-        "width": w,
-        "height": h,
-        "format": fmt_str,
-        "size": file_size,
-    }))
+    Ok((
+        ImageHeader {
+            format: fmt,
+            ext: fmt_str,
+            width: w,
+            height: h,
+        },
+        file_size as usize,
+    ))
+}
+
+/// Plan from the mounted file header, never from model-supplied size metadata.
+/// Native, unscaled images are stored byte-for-byte. For other inputs reserve
+/// an estimated pixel payload plus encoding overhead; insertion always rechecks
+/// the actual encoded size, including repeated placements.
+pub(super) fn image_placement_estimate(
+    mounts: &mut ReadOnlyMounts,
+    virtual_path: &str,
+    max_dim_px: u32,
+    progress: Option<&SandboxProgress>,
+    cancel: Option<&SandboxCancel>,
+) -> Result<(usize, bool), GuardError> {
+    let (header, file_size) = mounted_image_header(mounts, virtual_path, progress, cancel)?;
+    if header.can_reuse_source(max_dim_px) {
+        return Ok((file_size, false));
+    }
+    let scale = header.width.max(header.height).max(max_dim_px);
+    let scaled = |n: u32| (n * max_dim_px).div_ceil(scale) as usize;
+    let pixels = scaled(header.width) * scaled(header.height);
+    // JPEG is converted to RGB8; PNG can carry up to four 16-bit channels.
+    let bytes_per_pixel = if header.format == ImageFormat::Jpeg {
+        3
+    } else {
+        8
+    };
+    Ok((pixels * bytes_per_pixel + 64 * 1024, true))
 }
 
 /// Decode, validate, and optionally downscale/transcode an image from a read-only mount
@@ -757,24 +758,36 @@ pub fn prepare_image_for_workbook(
     prepare_image_for_workbook_with_progress(mounts, virtual_path, max_dim_px, None, None)
 }
 
-fn prepare_image_bytes(
-    virtual_path: &str,
-    bytes: Vec<u8>,
-    max_dim_px: u32,
-    progress: Option<&SandboxProgress>,
-    cancel: Option<&SandboxCancel>,
-) -> Result<PreparedImage, GuardError> {
-    if is_cancelled(cancel) {
-        return Err(cancelled_guard_error());
+#[derive(Clone, Copy)]
+struct ImageHeader {
+    format: ImageFormat,
+    ext: &'static str,
+    width: u32,
+    height: u32,
+}
+
+impl ImageHeader {
+    fn can_reuse_source(self, max_dim_px: u32) -> bool {
+        self.width.max(self.height) <= max_dim_px
+            && matches!(
+                self.format,
+                ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::Bmp
+            )
     }
-    touch_progress(progress);
+}
+
+fn inspect_image(
+    virtual_path: &str,
+    bytes: &[u8],
+    max_dim_px: u32,
+) -> Result<ImageHeader, GuardError> {
     if !(MIN_MAX_DIM_PX..=HARD_MAX_DIM_PX).contains(&max_dim_px) {
         return Err(guard_err(
             HostExcType::ValueError,
             format!("max_dim_px must be between {MIN_MAX_DIM_PX} and {HARD_MAX_DIM_PX}"),
         ));
     }
-    let reader = image::ImageReader::new(Cursor::new(&bytes))
+    let reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|_| {
             guard_err(
@@ -812,6 +825,28 @@ fn prepare_image_bytes(
         ));
     }
 
+    Ok(ImageHeader {
+        format: fmt,
+        ext: fmt_str,
+        width: orig_width,
+        height: orig_height,
+    })
+}
+
+fn prepare_image_bytes(
+    virtual_path: &str,
+    bytes: Vec<u8>,
+    max_dim_px: u32,
+    header: ImageHeader,
+    progress: Option<&SandboxProgress>,
+    cancel: Option<&SandboxCancel>,
+) -> Result<PreparedImage, GuardError> {
+    let ImageHeader {
+        format: fmt,
+        ext: fmt_str,
+        width: orig_width,
+        height: orig_height,
+    } = header;
     if is_cancelled(cancel) {
         return Err(cancelled_guard_error());
     }
@@ -838,14 +873,9 @@ fn prepare_image_bytes(
     touch_progress(progress);
 
     let needs_resize = orig_width > max_dim_px || orig_height > max_dim_px;
-    let is_ooxml_native = matches!(
-        fmt,
-        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::Bmp
-    );
-
-    if !needs_resize && is_ooxml_native {
+    if header.can_reuse_source(max_dim_px) {
         return Ok(PreparedImage {
-            bytes,
+            bytes: Arc::new(bytes),
             ext: fmt_str.to_owned(),
             orig_width,
             orig_height,
@@ -874,15 +904,12 @@ fn prepare_image_bytes(
     let (encoded_bytes, out_ext) = if fmt == ImageFormat::Jpeg {
         let mut buf = Vec::new();
         let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 85);
-        resized
-            .to_rgb8()
-            .write_with_encoder(encoder)
-            .map_err(|_| {
-                guard_err(
-                    HostExcType::RuntimeError,
-                    format!("failed to encode JPEG image for '{virtual_path}'"),
-                )
-            })?;
+        resized.to_rgb8().write_with_encoder(encoder).map_err(|_| {
+            guard_err(
+                HostExcType::RuntimeError,
+                format!("failed to encode JPEG image for '{virtual_path}'"),
+            )
+        })?;
         (buf, "jpeg".to_owned())
     } else {
         let mut cursor = Cursor::new(Vec::new());
@@ -899,7 +926,7 @@ fn prepare_image_bytes(
     touch_progress(progress);
 
     Ok(PreparedImage {
-        bytes: encoded_bytes,
+        bytes: Arc::new(encoded_bytes),
         ext: out_ext,
         orig_width,
         orig_height,
@@ -928,126 +955,156 @@ pub(crate) fn prepare_image_for_workbook_with_progress(
         ));
     }
     let bytes = mounts.read_bytes(virtual_path, MAX_IMAGE_FILE_BYTES)?;
-    prepare_image_bytes(virtual_path, bytes, max_dim_px, progress, cancel)
+    let header = inspect_image(virtual_path, &bytes, max_dim_px)?;
+    prepare_image_bytes(virtual_path, bytes, max_dim_px, header, progress, cancel)
 }
 
-/// Sequentially reads raw bytes through `ReadOnlyMounts` (confined, bounded by
-/// `MAX_IMAGE_FILE_BYTES` & `cancel`), then decodes/validates/resizes/encodes images
-/// in parallel across up to 4 worker threads, returning [`PreparedImage`] values in
-/// exact input order.
-pub(crate) fn prepare_images_batch_parallel(
+/// Content-based across calls so replacing a mounted file (even with the same
+/// size and timestamp) cannot return an old image. All cached payloads are Arcs
+/// shared with successfully staged images, and live for this one script only.
+type ImageKey = ([u8; 32], u32);
+pub(super) type ImageCache = HashMap<ImageKey, PreparedImage>;
+
+fn charge_image_budget(
+    remaining: &mut usize,
+    bytes: usize,
+    copies: usize,
+) -> Result<(), GuardError> {
+    *remaining = remaining
+        .checked_sub(bytes.saturating_mul(copies))
+        .ok_or_else(|| {
+            guard_err(
+                HostExcType::ValueError,
+                format!(
+                    "IMAGE_BYTES_LIMIT: total inserted image payload exceeds {} MiB limit. Use plan_image_batches(paths), split across run_python calls or reduce max_dim_px.",
+                    super::host_ops::MAX_TOTAL_IMAGE_BYTES / (1024 * 1024)
+                ),
+            )
+        })?;
+    Ok(())
+}
+
+/// Preserve input order and per-placement quotas while preparing each distinct
+/// image once. Never retain a failed batch in the per-script cache.
+pub(super) fn prepare_images_batch_parallel(
     mounts: &mut ReadOnlyMounts,
     items: &[(String, u32)],
+    cache: &mut ImageCache,
+    mut remaining: usize,
     progress: Option<&SandboxProgress>,
     cancel: Option<&SandboxCancel>,
 ) -> Result<Vec<PreparedImage>, GuardError> {
-    const MAX_PARALLEL_THREADS: usize = 4;
-    const PARALLEL_CHUNK_SIZE: usize = 32;
-
-    if items.is_empty() {
-        return Ok(Vec::new());
+    // At most four bounded input files in flight (previously 32). Decode large
+    // sources serially to avoid simultaneous full-resolution pixel buffers.
+    const MAX_JOBS: usize = 4;
+    const PARALLEL_PIXEL_BUDGET: u64 = 16_000_000;
+    let mut positions = HashMap::new();
+    let mut unique = Vec::<(&str, u32, usize)>::new();
+    let mut order = Vec::with_capacity(items.len());
+    for (path, dim) in items {
+        let idx = *positions.entry((path.as_str(), *dim)).or_insert_with(|| {
+            unique.push((path, *dim, 0));
+            unique.len() - 1
+        });
+        unique[idx].2 += 1;
+        order.push(idx);
     }
+
+    let mut fresh = ImageCache::new();
+    let mut keys = Vec::with_capacity(unique.len());
+    // Reuse workers across all bounded chunks. Each ordered channel holds at
+    // most one job or one result and is dropped on cancellation or failure.
+    std::thread::scope(|scope| -> Result<(), GuardError> {
+        let mut workers = Vec::new();
+        let interrupted = || guard_err(HostExcType::RuntimeError, "image processing interrupted");
+        for chunk in unique.chunks(MAX_JOBS) {
+            let mut pending = Vec::new();
+            let mut deferred = HashMap::new();
+            let mut pixels = 0u64;
+            for &(path, dim, count) in chunk {
+                if is_cancelled(cancel) {
+                    return Err(cancelled_guard_error());
+                }
+                touch_progress(progress);
+                let bytes = mounts.read_bytes(path, MAX_IMAGE_FILE_BYTES)?;
+                let key: ImageKey = (Sha256::digest(&bytes).into(), dim);
+                keys.push(key);
+                if let Some(img) = cache.get(&key).or_else(|| fresh.get(&key)) {
+                    charge_image_budget(&mut remaining, img.bytes.len(), count)?;
+                    continue;
+                }
+                let header = inspect_image(path, &bytes, dim)?;
+                if header.can_reuse_source(dim) {
+                    // Exact encoded size is known before any pixel allocation.
+                    charge_image_budget(&mut remaining, bytes.len(), count)?;
+                } else {
+                    // Charge the actual encoded size after resize, never the
+                    // original file size, which may be much larger.
+                    *deferred.entry(key).or_insert(0usize) += count;
+                }
+                if !pending.iter().any(|(k, _, _, _)| *k == key) {
+                    pixels += u64::from(header.width) * u64::from(header.height);
+                    pending.push((key, path, bytes, header));
+                }
+            }
+            // A high bit-depth output may need eight bytes/pixel. Near the
+            // remaining quota charge each conversion before starting the next one.
+            let serial = pending.len() < 2
+                || pixels > PARALLEL_PIXEL_BUDGET
+                || (!deferred.is_empty() && pixels * 8 > remaining as u64);
+            let mut store = |key, img: PreparedImage| -> Result<(), GuardError> {
+                if let Some(&count) = deferred.get(&key) {
+                    charge_image_budget(&mut remaining, img.bytes.len(), count)?;
+                }
+                fresh.insert(key, img);
+                Ok(())
+            };
+            if serial {
+                for (key, path, bytes, header) in pending {
+                    let img = prepare_image_bytes(path, bytes, key.1, header, progress, cancel)?;
+                    store(key, img)?;
+                }
+            } else {
+                let count = pending.len();
+                while workers.len() < count {
+                    let (send, jobs) =
+                        std::sync::mpsc::sync_channel::<(ImageKey, &str, Vec<u8>, ImageHeader)>(1);
+                    let (results, receive) = std::sync::mpsc::sync_channel(1);
+                    std::thread::Builder::new()
+                        .name("ai-image-prepare".into())
+                        .spawn_scoped(scope, move || {
+                            for (key, path, bytes, header) in jobs {
+                                let image = prepare_image_bytes(
+                                    path, bytes, key.1, header, progress, cancel,
+                                );
+                                if results.send((key, image)).is_err() {
+                                    break;
+                                }
+                            }
+                        })
+                        .map_err(|_| interrupted())?;
+                    workers.push((send, receive));
+                }
+                for ((send, _), job) in workers.iter().zip(pending) {
+                    send.send(job).map_err(|_| interrupted())?;
+                }
+                for (_, receive) in workers.iter().take(count) {
+                    let (key, image) = receive.recv().map_err(|_| interrupted())?;
+                    store(key, image?)?;
+                }
+            }
+        }
+        Ok(())
+    })?;
     if is_cancelled(cancel) {
         return Err(cancelled_guard_error());
     }
     touch_progress(progress);
-
-    for &(_, max_dim_px) in items {
-        if !(MIN_MAX_DIM_PX..=HARD_MAX_DIM_PX).contains(&max_dim_px) {
-            return Err(guard_err(
-                HostExcType::ValueError,
-                format!("max_dim_px must be between {MIN_MAX_DIM_PX} and {HARD_MAX_DIM_PX}"),
-            ));
-        }
-    }
-
-    let mut prepared_all = Vec::with_capacity(items.len());
-    for chunk in items.chunks(PARALLEL_CHUNK_SIZE) {
-        if is_cancelled(cancel) {
-            return Err(cancelled_guard_error());
-        }
-        touch_progress(progress);
-
-        // Phase 1: Sequentially read raw bytes strictly through confined `ReadOnlyMounts`.
-        let mut raw_slots: Vec<Mutex<Option<(String, Vec<u8>, u32)>>> =
-            Vec::with_capacity(chunk.len());
-        for (vpath, max_dim_px) in chunk {
-            if is_cancelled(cancel) {
-                return Err(cancelled_guard_error());
-            }
-            touch_progress(progress);
-            let bytes = mounts.read_bytes(vpath, MAX_IMAGE_FILE_BYTES)?;
-            raw_slots.push(Mutex::new(Some((vpath.clone(), bytes, *max_dim_px))));
-        }
-
-        if raw_slots.len() == 1 {
-            let (vpath, bytes, max_dim_px) = raw_slots[0]
-                .get_mut()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-                .expect("single raw slot present");
-            let img = prepare_image_bytes(&vpath, bytes, max_dim_px, progress, cancel)?;
-            prepared_all.push(img);
-            continue;
-        }
-
-        // Phase 2: Decode, validate, resize, and encode in parallel across up to 4 threads.
-        let out_slots: Vec<Mutex<Option<Result<PreparedImage, GuardError>>>> =
-            (0..raw_slots.len()).map(|_| Mutex::new(None)).collect();
-        let next_idx = AtomicUsize::new(0);
-        let failed = AtomicBool::new(false);
-        let thread_count = MAX_PARALLEL_THREADS.min(raw_slots.len());
-
-        std::thread::scope(|scope| {
-            for _ in 0..thread_count {
-                scope.spawn(|| {
-                    loop {
-                        if failed.load(Ordering::Acquire) || is_cancelled(cancel) {
-                            break;
-                        }
-                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if idx >= raw_slots.len() {
-                            break;
-                        }
-                        let Some((vpath, bytes, max_dim_px)) =
-                            raw_slots[idx].lock().unwrap_or_else(|e| e.into_inner()).take()
-                        else {
-                            continue;
-                        };
-                        let res = prepare_image_bytes(&vpath, bytes, max_dim_px, progress, cancel);
-                        if res.is_err() {
-                            failed.store(true, Ordering::Release);
-                        }
-                        *out_slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
-                    }
-                });
-            }
-        });
-
-        let mut first_err: Option<GuardError> = None;
-        let mut chunk_prepared = Vec::with_capacity(out_slots.len());
-        for slot in out_slots {
-            match slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                Some(Ok(img)) => chunk_prepared.push(img),
-                Some(Err(err)) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
-                None => {}
-            }
-        }
-        if is_cancelled(cancel) {
-            return Err(cancelled_guard_error());
-        }
-        if let Some(err) = first_err {
-            return Err(err);
-        }
-        prepared_all.extend(chunk_prepared);
-    }
-
-    touch_progress(progress);
-    Ok(prepared_all)
+    cache.extend(fresh);
+    Ok(order
+        .into_iter()
+        .map(|idx| cache[&keys[idx]].clone())
+        .collect())
 }
 
 // =========================================================================
@@ -1434,10 +1491,11 @@ fn fvalue_to_value(fv: sheetcore::formula::FValue) -> Value {
 /// cells, floating pictures (with lazy disk bytes loaded), and referenced `DISPIMG`
 /// embedded cell images.
 #[allow(clippy::too_many_arguments)]
-pub fn export_filtered_xlsx_file(
+pub fn export_filtered_xlsx_file<'a>(
     output_dir: &mut CreateOnlyOutputDir,
-    src_wb: &Workbook,
+    src_wb: &'a Workbook,
     sheet_idx: usize,
+    staged: impl Iterator<Item = &'a sheetcore::pic::Picture>,
     rel_path: &str,
     row_indices_1based: &[u32],
     header_rows: u32,
@@ -1522,31 +1580,7 @@ pub fn export_filtered_xlsx_file(
     out_wb.precision_as_displayed = src_wb.precision_as_displayed;
     out_wb.sheets.clear();
 
-    let mut dst_sh = Sheet::new(sheet_name.clone());
-    dst_sh.cols = src_sh.cols.clone();
-    dst_sh.hidden_cols = src_sh.hidden_cols.clone();
-    dst_sh.col_styles = src_sh.col_styles.clone();
-    if !dst_sh.col_styles.is_empty() {
-        dst_sh.col_styles_dirty = true;
-    }
-
-    dst_sh.rows = sheetcore::layout::Axis::new(src_sh.rows.default_size());
-    for (dst_idx, &src_r) in kept_rows.iter().enumerate() {
-        let dst_r = dst_idx as u32;
-        dst_sh.rows.set(dst_r, src_sh.rows.size(src_r));
-        if let Some(&rsid) = src_sh.row_styles.get(&src_r) {
-            dst_sh.row_styles.insert(dst_r, rsid);
-            dst_sh.row_styles_dirty = true;
-        }
-    }
-    dst_sh.layout_dirty = true;
-
-    if let Some((fr, fc)) = src_sh.freeze
-        && (fr == 0 || fr <= header_rows)
-    {
-        dst_sh.freeze = Some((fr, fc));
-        dst_sh.freeze_dirty = true;
-    }
+    let mut projected = sheetcore::model::FilteredSheetBuilder::new(src_sh, &kept_rows, header_rows);
 
     // Copy cells, styles, rich text, and referenced embedded DISPIMG cell images.
     let mut calc: Option<sheetcore::formula::Calc<'_>> = None;
@@ -1555,7 +1589,6 @@ pub fn export_filtered_xlsx_file(
     });
     let mut formulas_as_values = 0usize;
     let mut copied_cells = 0usize;
-    let mut any_explicit_style = false;
 
     for (pos, cell_view, explicit_style) in src_sh.iter_with_styles() {
         let Some(&dst_r) = src_to_dst.get(&pos.row) else {
@@ -1625,27 +1658,16 @@ pub fn export_filtered_xlsx_file(
                 cell.clone()
             };
 
-            if !out_cell.is_blank() {
-                dst_sh.set(dst_r, c, out_cell);
-            }
-            if (!values_only || cell.formula.is_none())
-                && let Some(runs) = src_sh.rich.get(&(pos.row, c))
-            {
-                dst_sh.rich.insert((dst_r, c), runs.clone());
-                dst_sh.rich_dirty = true;
-            }
+            let rich = (!values_only || cell.formula.is_none())
+                .then(|| src_sh.rich.get(&(pos.row, c)))
+                .flatten();
+            projected.push_cell(dst_r, c, out_cell, rich);
         }
-
-        if let Some(sid) = explicit_style
-            && sid != 0
-        {
-            dst_sh.set_style(dst_r, c, sid);
-            any_explicit_style = true;
+        if let Some(sid) = explicit_style.filter(|sid| *sid != 0) {
+            projected.push_style(dst_r, c, sid);
         }
     }
-    if any_explicit_style {
-        dst_sh.styles_dirty = true;
-    }
+    let mut dst_sh = projected.finish();
 
     // Preserve merged cell ranges lying wholly within header or a contiguous block of kept rows.
     let mut dst_merges: Vec<(u32, u32, u32, u32)> = Vec::new();
@@ -1684,7 +1706,7 @@ pub fn export_filtered_xlsx_file(
     // Copy floating pictures anchored within kept rows (loading lazy disk bytes when needed).
     let mut floating_copied = 0usize;
     if include_images {
-        for pic in &src_sh.pictures {
+        for pic in src_sh.pictures.iter().chain(staged) {
             let (r1, c1, r2, c2) = pic.rect;
             let new_rect = if r1 == r2 {
                 // Single-row anchor (e.g. fit="contain" with positive dy2 > dy1)
@@ -1741,7 +1763,7 @@ pub fn export_filtered_xlsx_file(
                 rect: new_rect,
                 off: pic.off,
                 part,
-                data: Some(Arc::new(bytes)),
+                data: Some(bytes),
                 ext: pic.ext.clone(),
                 name: pic.name.clone(),
                 rot_deg: pic.rot_deg,
@@ -1790,14 +1812,14 @@ pub fn export_filtered_xlsx_file(
     })
 }
 
-fn load_picture_bytes(wb: &Workbook, pic: &sheetcore::pic::Picture) -> Option<Vec<u8>> {
+fn load_picture_bytes(wb: &Workbook, pic: &sheetcore::pic::Picture) -> Option<Arc<Vec<u8>>> {
     if let Some(data) = pic.data.as_ref() {
-        return Some(data.as_ref().clone());
+        return Some(Arc::clone(data));
     }
     if !pic.part.is_empty()
         && let Some(path) = wb.decrypted.as_deref().or(wb.path.as_deref())
     {
-        return sheetcore::pic::read_part(path, &pic.part);
+        return sheetcore::pic::read_part(path, &pic.part).map(Arc::new);
     }
     None
 }
@@ -1807,7 +1829,7 @@ fn find_sheet_image_bytes(
     sheet_idx: usize,
     index_or_cell: &JsonValue,
     extra_pictures: &[&sheetcore::pic::Picture],
-) -> Result<Vec<u8>, GuardError> {
+) -> Result<Arc<Vec<u8>>, GuardError> {
     let sh = wb.sheet(sheet_idx);
     if let Some(idx) = index_or_cell.as_i64() {
         if idx < 0 {
@@ -1915,7 +1937,7 @@ fn find_sheet_image_bytes(
         && !spec.remote
         && let Some(asset) = wb.cell_images.get(&spec.source)
     {
-        return Ok(asset.data.as_ref().clone());
+        return Ok(Arc::clone(&asset.data));
     }
 
     Err(guard_err(
@@ -1968,7 +1990,7 @@ pub(crate) fn export_sheet_image_file_with_extra_pictures(
     };
 
     let raw_bytes = find_sheet_image_bytes(wb, sheet_idx, index_or_cell, extra_pictures)?;
-    let reader = image::ImageReader::new(Cursor::new(&raw_bytes))
+    let reader = image::ImageReader::new(Cursor::new(raw_bytes.as_slice()))
         .with_guessed_format()
         .map_err(|_| {
             guard_err(
@@ -1999,7 +2021,7 @@ pub(crate) fn export_sheet_image_file_with_extra_pictures(
                         "failed to encode exported JPEG image",
                     )
                 })?;
-            buf
+            Arc::new(buf)
         } else {
             let mut cursor = Cursor::new(Vec::new());
             decoded.write_to(&mut cursor, target_fmt).map_err(|_| {
@@ -2008,7 +2030,7 @@ pub(crate) fn export_sheet_image_file_with_extra_pictures(
                     format!("failed to encode exported {norm_ext} image"),
                 )
             })?;
-            cursor.into_inner()
+            Arc::new(cursor.into_inner())
         }
     };
 

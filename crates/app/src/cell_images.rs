@@ -180,7 +180,7 @@ impl SheetApp {
     }
     pub(super) fn replay_local_image_in_room(&mut self) -> Option<bool> {
         let next = self.undo.pending_local_image_redo(&self.wb)?;
-        let (entry, cell, key, asset) = match next {
+        let (entry, patch) = match next {
             Ok(next) => next,
             Err(reason) => { self.status=reason.into(); return Some(false); }
         };
@@ -188,13 +188,6 @@ impl SheetApp {
             self.status="正在等待宿主确认图片重做".into();
             return Some(true);
         }
-        let mut draft = self.wb.clone();
-        draft.cell_images.insert(key,asset);
-        draft.sheet_mut(cell.sheet).set(cell.row,cell.col,cell.after);
-        let Some(patch)=sheetcore::cell_shift_patch::ConditionalPastePatch::between(&self.wb,&draft,cell.sheet,false,false) else {
-            self.status="图片重做所依赖的单元格已变化".into();
-            return Some(false);
-        };
         let Ok(id)=getrandom::u64() else { self.status="无法创建图片协作事务".into(); return Some(false) };
         let submitted=self.queue_room_paste(id,sheetcore::sync::CellShiftPhase::Forward,
             Arc::new(sheetcore::tx::RoomTxPatch::ConditionalPaste(patch)),None);

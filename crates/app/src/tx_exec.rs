@@ -1586,6 +1586,59 @@ impl SheetApp {
         }
     }
 
+    /// Apply the final DISPIMG formulas, original inputs, styles and gallery additions
+    /// as one edit. All gates are verified before the first write, including other sheets.
+    pub(crate) fn commit_sandbox_image_batches(
+        &mut self,
+        batches: Vec<PreparedEdit>,
+        images: sheetcore::cell_images::Assets,
+    ) -> Result<bool, String> {
+        let Some(first) = batches.first().map(|batch| &batch.intent) else { return Ok(false) };
+        let Some(write) = first.writes.first() else { return Ok(false) };
+        let focus = (first.sheet, write.row, write.col);
+        for batch in &batches {
+            batch.guard.verify(self).map_err(|e| e.message().to_owned())?;
+        }
+        let (commit, added) = self.wb.apply_cell_image_batches(
+            batches.into_iter().map(|b| b.intent).collect(), images, focus,
+        ).map_err(|e| e.message().to_owned())?;
+        if commit.is_noop() { return Ok(false); }
+        let outcome = self.finalize_local_commit(commit, LocalCommitOptions::local_only());
+        self.undo.attach_added_images(outcome.entry_id, added);
+        Ok(true)
+    }
+
+    /// Shared images travel in the existing conditional paste protocol. Never publish
+    /// a standalone DISPIMG formula before peers have the matching image bytes.
+    pub(crate) fn submit_sandbox_image_batches(
+        &mut self,
+        batches: Vec<PreparedEdit>,
+        images: sheetcore::cell_images::Assets,
+        destination: usize,
+        styles: sheetcore::style::StyleTable,
+        widths: &std::collections::BTreeMap<usize, std::collections::BTreeMap<u32, f32>>,
+    ) -> Result<Option<u64>, String> {
+        if !self.net.as_ref().is_some_and(|net| net.hosting && net.is_live())
+            || self.doc.collab.room_lost || !self.doc.collab.shift_intro.conditional_queue.is_empty()
+        {
+            return Err("请等待协作连接和之前的编辑确认后再插入图片".into());
+        }
+        for batch in &batches {
+            batch.guard.verify(self).map_err(|e| e.message().to_owned())?;
+        }
+        let patch = self.wb.prepare_cell_image_paste(
+            batches.into_iter().map(|b| b.intent).collect(), images, destination, styles, widths,
+        ).map_err(|e| e.message().to_owned())?;
+        if patch.is_empty() { return Ok(None); }
+        let id = getrandom::u64().map_err(|_| "无法生成图片协作事务编号")?;
+        let patch = std::sync::Arc::new(sheetcore::tx::RoomTxPatch::ConditionalPaste(patch));
+        if self.queue_room_paste(id, sheetcore::sync::CellShiftPhase::Forward, patch, None) {
+            Ok(Some(id))
+        } else {
+            Err(self.status.clone())
+        }
+    }
+
     pub(crate) fn commit_sandbox_cell_batch(
         &mut self,
         batch: PreparedCellBatch,

@@ -961,9 +961,9 @@ pub enum TxDelta {
         rich: Vec<CellRichDelta>,
         /// Sorted coordinates whose cached spill output was replaced by a user input.
         overwritten_spills: Vec<(usize, u32, u32)>,
-        /// A local CellBatchIntent writes one sheet. Record only changed styles that
-        /// inherited an axis default, since CellDelta stores effective style IDs.
-        inherited_before: Option<(usize, crate::model::CellJournal)>,
+        /// Only changed styles inherited from an axis default need an ownership mask.
+        /// A compound batch may target more than one sheet.
+        inherited_before: Vec<(usize, crate::model::CellJournal)>,
     },
 }
 
@@ -1168,7 +1168,7 @@ impl TxCommit {
                 sheet_ids,
                 rich,
                 overwritten_spills,
-                inherited_before: None,
+                inherited_before: Vec::new(),
             },
             changes,
             collab_sync,
@@ -1522,6 +1522,69 @@ impl TxCommit {
         scratch
             .undo_workbook(wb, |_, _, _, _| true)
             .is_some_and(|applied| applied.skipped == 0)
+    }
+}
+
+impl Workbook {
+    /// Apply final DISPIMG writes through the ordinary multi-sheet transaction,
+    /// retaining only newly introduced assets for the corresponding undo entry.
+    pub fn apply_cell_image_batches(
+        &mut self,
+        batches: Vec<CellBatchIntent>,
+        images: crate::cell_images::Assets,
+        focus: (usize, u32, u32),
+    ) -> Result<(TxCommit, crate::cell_images::Assets), TxError> {
+        if images.iter().any(|(id, asset)| self.cell_images.get(id).is_some_and(|live| live.data != asset.data)) {
+            return Err(TxError::WriteBlocked);
+        }
+        let commit = WorkbookTx::execute_cell_batches(
+            self, batches, "AI Python 插入单元格图片".into(), focus,
+        )?;
+        let mut added = crate::cell_images::Assets::new();
+        if !commit.is_noop() {
+            for (id, asset) in images {
+                if self.cell_image_catalog.contains(&id) && self.cell_images.contains_key(&id) {
+                    continue;
+                }
+                self.retired_cell_images.remove(&id);
+                self.cell_images.insert(id.clone(), asset.clone());
+                if self.cell_image_catalog.insert(id.clone()) {
+                    added.insert(id, asset);
+                }
+            }
+        }
+        Ok((commit, added))
+    }
+
+    /// Build the same edit on a private draft. Widths belong to the conditional
+    /// paste receipt and the live workbook remains untouched until acceptance.
+    pub fn prepare_cell_image_paste(
+        &self,
+        batches: Vec<CellBatchIntent>,
+        images: crate::cell_images::Assets,
+        destination: usize,
+        styles: crate::style::StyleTable,
+        widths: &std::collections::BTreeMap<usize, std::collections::BTreeMap<u32, f32>>,
+    ) -> Result<crate::cell_shift_patch::ConditionalPastePatch, TxError> {
+        if destination >= self.sheets.len() { return Err(TxError::InvalidSheet); }
+        let mut draft = self.clone();
+        draft.styles = styles;
+        let (_, added) = draft.apply_cell_image_batches(batches, images, (destination, 0, 0))?;
+        for (&si, cols) in widths {
+            let sheet = draft.sheets.get_mut(si).ok_or(TxError::InvalidSheet)?;
+            if cols.iter().any(|(&c, &w)| c >= crate::sync::MAX_COLS || !w.is_finite() || w <= 0.) {
+                return Err(TxError::InvalidCellCoord);
+            }
+            sheet.cols.set_many(cols.iter().map(|(&c, &w)| (c, w)));
+        }
+        let patch = crate::cell_shift_patch::ConditionalPastePatch::between(
+            self, &draft, destination, false, false,
+        ).ok_or(TxError::CollabRejected)?;
+        let keys: std::collections::BTreeSet<_> = patch.image_assets().map(|(key, _)| key).collect();
+        if added.keys().any(|id| !keys.contains(id)) {
+            return Err(TxError::CollabRejected);
+        }
+        Ok(patch)
     }
 }
 
@@ -2363,6 +2426,54 @@ impl WorkbookTx {
         })
     }
 
+    /// Combine disjoint sheet batches into a single history, revision and sync receipt.
+    /// Validate every coordinate before the first write. The same sheet cannot appear
+    /// twice because the replay journal must capture each input exactly once.
+    pub fn execute_cell_batches(
+        wb: &mut Workbook,
+        batches: Vec<CellBatchIntent>,
+        label: String,
+        focus: (usize, u32, u32),
+    ) -> Result<TxCommit, TxError> {
+        let mut seen = std::collections::BTreeSet::new();
+        let intents: Vec<_> = batches.into_iter().map(TxIntent::CellBatch).collect();
+        for intent in &intents {
+            Self::preflight(wb, intent)?;
+            let TxIntent::CellBatch(batch) = intent else { unreachable!() };
+            if !seen.insert(batch.sheet) {
+                return Err(TxError::InvalidSheet);
+            }
+        }
+        let mut deltas = Vec::new();
+        let mut sheet_ids = Vec::new();
+        let mut rich = Vec::new();
+        let mut spills = Vec::new();
+        let mut inherited = Vec::new();
+        for intent in intents {
+            let TxIntent::CellBatch(batch) = intent else { unreachable!() };
+            let commit = Self::execute_cell_batch(wb, batch, label.clone(), focus)?;
+            if seen.len() == 1 {
+                return Ok(commit);
+            }
+            let TxDelta::CellBatch {
+                deltas: part, sheet_ids: ids, rich: runs, overwritten_spills, inherited_before,
+            } = commit.delta else { unreachable!() };
+            drop(commit.effects);
+            deltas.extend(Arc::unwrap_or_clone(part));
+            sheet_ids.extend(ids);
+            rich.extend(runs);
+            spills.extend(overwritten_spills);
+            inherited.extend(inherited_before);
+        }
+        let mut commit = TxCommit::from_cell_batch(
+            label, focus, deltas, sheet_ids, rich, spills, wb.precision_as_displayed,
+        );
+        if let TxDelta::CellBatch { inherited_before, .. } = &mut commit.delta {
+            *inherited_before = inherited;
+        }
+        Ok(commit)
+    }
+
     fn execute_cell_batch(
         wb: &mut Workbook,
         batch: CellBatchIntent,
@@ -2557,7 +2668,7 @@ impl WorkbookTx {
             wb.precision_as_displayed,
         );
         if let TxDelta::CellBatch { inherited_before: target, .. } = &mut commit.delta {
-            *target = inherited_before.map(|mask| (sheet_idx, mask));
+            target.extend(inherited_before.map(|mask| (sheet_idx, mask)));
         }
         commit
     }
@@ -2945,7 +3056,7 @@ impl WorkbookTx {
                 sheet_ids,
                 rich: rich_changes,
                 overwritten_spills,
-                inherited_before: None,
+                inherited_before: Vec::new(),
             },
             changes,
             collab_sync: TxCollabSync::default(),
@@ -3075,6 +3186,42 @@ fn structure_touched_sheets(
 mod tests {
     use super::*;
     use crate::{Value, formula::recalc_all_force, undo::UndoStack};
+
+    #[test]
+    fn compound_batches_validate_before_writing_and_sort_spill_ownership() {
+        let mut wb = Workbook::new_blank();
+        wb.sheets.push(Sheet::new("Second"));
+        for sh in &mut wb.sheets {
+            sh.set_with_dynamic_declaration(0, 0, Cell {
+                formula: Some("=SEQUENCE(3)".into()), value: Value::Empty,
+            }, true);
+        }
+        recalc_all_force(&mut wb);
+        let batch = |si| CellBatchIntent::new(si, vec![CellWrite::cell(1, 0, Cell {
+            formula: None, value: Value::Number(2.),
+        })]);
+        for second in [1, 2] {
+            let result = WorkbookTx::execute_cell_batches(
+                &mut wb, vec![batch(1), batch(second)], "invalid".into(), (1, 1, 0),
+            );
+            assert!(matches!(result, Err(TxError::InvalidSheet)));
+            assert!(wb.sheet(1).input_state(1, 0).is_spill_tail());
+        }
+        let commit = WorkbookTx::execute_cell_batches(
+            &mut wb, vec![batch(1), batch(0)], "compound".into(), (1, 1, 0),
+        ).unwrap();
+        assert_eq!(commit.collab_sync.overwritten_spills, [(0, 1, 0), (1, 1, 0)]);
+        assert_eq!(commit.collab_sync.cells, [(1, 1, 0), (0, 1, 0)]);
+        assert!(commit.collab_sync.wire_invariants_hold());
+        assert!(commit.changes.data.iter().all(|d| d.overwrote_spill));
+        assert!(wb.sheets.iter().all(|sh| !sh.input_state(1, 0).is_spill_tail()));
+        let mut history = UndoStack::new();
+        history.push_tx(commit);
+        assert_eq!(history.undo_workbook(&mut wb, |_,_,_,_| true).unwrap().skipped, 0);
+        assert!(wb.sheets.iter().all(|sh| sh.input_state(1, 0).is_spill_tail()));
+        assert_eq!(history.redo_workbook(&mut wb, |_,_,_,_| true).unwrap().skipped, 0);
+        assert!(wb.sheets.iter().all(|sh| !sh.input_state(1, 0).is_spill_tail()));
+    }
 
     #[test]
     fn dense_batch_threshold_and_sparse_changes_keep_history_compact() {

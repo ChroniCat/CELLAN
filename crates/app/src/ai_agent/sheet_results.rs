@@ -58,6 +58,10 @@ pub(crate) struct AiToolCalculation {
 }
 
 enum CalcKind {
+    Verification {
+        rx: mpsc::Receiver<(Box<Workbook>, Result<JsonValue, String>)>,
+        revision: (u64,u64,u64),
+    },
     ProfileWaiting { args: JsonValue, calculation: Box<AiToolCalculation> },
     Profile {
         rx: mpsc::Receiver<Result<JsonValue,String>>,
@@ -91,6 +95,30 @@ pub(super) enum CalcPoll {
 }
 
 impl SheetApp {
+    /// Compute on a private read-only snapshot. A late result is discarded if the
+    /// workbook changed, and a verified snapshot can be reused by the next script.
+    pub(super) fn start_ai_verification(&mut self, ctx: &egui::Context, args: JsonValue) -> AiToolOutput {
+        let Some(si) = self.resolve_sheet_index(args["sheet"].as_str()) else {
+            return ("核对失败".into(), json!({"ok":false,"error":"未找到核对工作表"})).into();
+        };
+        if self.ai_calculated_workbook().is_none() {
+            return ("核对失败".into(), json!({"ok":false,"error":"工作簿需要先完成重算"})).into();
+        }
+        let snapshot = self.take_python_snapshot();
+        let revision = self.ai_calc_revision();
+        let wake = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        let job = std::thread::Builder::new().name("ai-verify".into()).spawn(move || {
+            let result = super::verification::compute(&snapshot, &snapshot, si, &args);
+            let _ = tx.send((snapshot, result));
+            wake.request_repaint();
+        });
+        if job.is_err() {
+            return ("核对失败".into(), json!({"ok":false,"error":"无法启动后台核对"})).into();
+        }
+        AiToolOutput::Calculating(AiToolCalculation { kind: CalcKind::Verification { rx, revision } })
+    }
+
     pub(super) fn start_ai_profile(
         &mut self,
         ctx: &egui::Context,
@@ -179,6 +207,9 @@ impl SheetApp {
         let sheet_idx = self.sheet_idx;
         if let Some(wb) = self.ai_calculated_workbook() {
             return read(WorkbookToolView { wb, sheet_idx }).into();
+        }
+        if let Some(turn) = self.ai.active_round.as_mut() {
+            turn.start_recalculation();
         }
         if !self.wb.calc_manual {
             // Reuse the regular background recalculation instead of cancelling it and
@@ -327,6 +358,32 @@ impl SheetApp {
         ctx: &egui::Context,
     ) -> CalcPoll {
         match &mut job.kind {
+            CalcKind::Verification { rx, revision } => {
+                if *revision != self.ai_calc_revision() {
+                    return CalcPoll::Failed("业务核对期间工作簿已变化，请重新核对".into());
+                }
+                match rx.try_recv() {
+                    Ok((snapshot, output)) => {
+                        self.cache_python_snapshot(Some(snapshot));
+                        match output {
+                            Ok(result) => {
+                                let label = if result["matched"] != true {
+                                    "业务核对发现差异"
+                                } else if result["compared"] == true {
+                                    "业务核对通过"
+                                } else {
+                                    "已统计，未与来源对照"
+                                };
+                                CalcPoll::Ready(format!("{label}（{} 行）",result["actual"]["nonempty_rows"]),result)
+                            }
+                            Err(error) => CalcPoll::Ready(format!("核对失败：{error}"),
+                                json!({"ok":false,"error":error,"error_code":"invalid_arguments"})),
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => CalcPoll::Pending(None),
+                    Err(mpsc::TryRecvError::Disconnected) => CalcPoll::Failed("核对任务中断".into()),
+                }
+            }
             CalcKind::ProfileWaiting { args, calculation } => {
                 match self.poll_ai_calculation(calculation, ctx) {
                     CalcPoll::Ready(_,_) => match self.start_ai_profile(ctx,args.clone()) {
@@ -363,6 +420,9 @@ impl SheetApp {
                         return CalcPoll::Pending(self.silent_recalc_progress());
                     }
                 }
+                if let Some(turn) = self.ai.active_round.as_mut() {
+                    turn.end_recalculation();
+                }
                 let Some(read) = read.take() else {
                     return CalcPoll::Failed("公式复核任务已结束".into());
                 };
@@ -371,6 +431,9 @@ impl SheetApp {
             }
             CalcKind::Snapshot { rx, progress, revision, .. } => match rx.try_recv() {
                 Ok(((label, result), wb, deps, read)) => {
+                    if let Some(turn) = self.ai.active_round.as_mut() {
+                        turn.end_recalculation();
+                    }
                     let current = self.ai_calc_revision();
                     if revision.0 != current.0 || revision.2 != current.2 {
                         return CalcPoll::Failed("核对表格期间工作簿已切换或重新载入".into());

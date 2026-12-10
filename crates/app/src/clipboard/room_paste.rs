@@ -22,6 +22,7 @@ pub(crate) struct QueuedPaste {
     state: State,
     badge: Option<LastPasteState>,
     pub(crate) local_image_redo: Option<u64>,
+    ai_undo: Option<(usize, u64)>,
 }
 
 #[cfg(test)]
@@ -193,9 +194,45 @@ impl SheetApp {
             state,
             badge,
             local_image_redo: None,
+            ai_undo: None,
         });
         true
     }
+    /// Tool results must refer to an accepted room transaction, never the latest
+    /// unrelated local edit. A rejected AI request is retired before the tool can retry.
+    pub(crate) fn poll_sandbox_image_receipt(&mut self, id: u64) -> Option<Result<u64, String>> {
+        if let Some(undo_id) = self.undo.room_tx_undo_id(id) {
+            return Some(Ok(undo_id));
+        }
+        let queue = &mut self.doc.collab.shift_intro.conditional_queue;
+        let Some(index) = queue.iter().position(|item| item.id == id && item.phase == CellShiftPhase::Forward) else {
+            return Some(Err("未获得本次协作图片的确认，请先核对工作簿再重试".into()));
+        };
+        if let State::Conflict(reason) = &queue[index].state {
+            let reason = reason.clone();
+            queue.remove(index);
+            return Some(Err(reason));
+        }
+        None
+    }
+
+    /// Mark only the explicitly requested AI undo. Ordinary Ctrl+Z must never
+    /// start a chain of additional undo requests when its acknowledgement arrives.
+    pub(crate) fn bind_queued_ai_undo(&mut self, message: usize, entry: u64) {
+        let Some((tx, _)) = self.undo.next_room_tx_patch(false) else { return };
+        if let Some(q) = self.doc.collab.shift_intro.conditional_queue.iter_mut()
+            .find(|q| q.id == tx && q.phase == CellShiftPhase::Undo)
+        {
+            q.ai_undo = Some((message, entry));
+        }
+    }
+
+    pub(crate) fn queued_ai_undo(&self, id: u64, phase: CellShiftPhase) -> Option<(usize, u64)> {
+        self.doc.collab.shift_intro.conditional_queue.front()
+            .filter(|q| q.id == id && q.phase == phase && q.doc == self.doc_uid)
+            .and_then(|q| q.ai_undo)
+    }
+
     pub(crate) fn queued_local_image_redo(&self, id: u64) -> Option<u64> {
         self.doc.collab.shift_intro.conditional_queue.iter().find(|q|q.id==id).and_then(|q|q.local_image_redo)
     }
@@ -236,6 +273,21 @@ impl SheetApp {
         }
     }
     pub(crate) fn poll_queued_paste(&mut self) {
+        // Continue only after the preceding receipt handler has returned. Never
+        // finish a new user draft or reorder unrelated history on its behalf.
+        if let Some((message, next)) = self.doc.collab.shift_intro.resume_ai_undo.take() {
+            if self.ai.bound_doc_uid == Some(self.doc_uid) && !self.ai.busy
+                && self.editing.is_none() && self.editor.dv_alert.is_none()
+                && self.doc.collab.shift_intro.conditional_queue.is_empty()
+                && self.undo.next_undo_id() == Some(next)
+                && self.ai.messages.get(message).and_then(|m| m.undo_ids.last()) == Some(&next)
+            {
+                self.undo_ai_message(message);
+            } else if self.ai.bound_doc_uid == Some(self.doc_uid) {
+                self.ai.status_hint = "已撤销已确认的协作编辑，当前编辑或历史有变化，请核对剩余操作".into();
+            }
+            return;
+        }
         let Some(q) = self.doc.collab.shift_intro.conditional_queue.front() else {
             return;
         };

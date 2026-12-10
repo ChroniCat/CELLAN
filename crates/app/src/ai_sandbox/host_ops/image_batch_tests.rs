@@ -1,0 +1,396 @@
+use super::*;
+use crate::ai_sandbox::fs_guard::mount_specs_from_paths;
+use crate::data_reorder::{sort_apps_with_baseline, until};
+use crate::test_env::TestEnv;
+use eframe::egui;
+
+fn call(
+    bridge: &mut WorkbookBridge,
+    name: &str,
+    args: Vec<JsonValue>,
+    kwargs: JsonValue,
+) -> JsonValue {
+    let response = bridge.handle_call(HostRequest {
+        name: name.into(),
+        args,
+        kwargs: serde_json::from_value(kwargs).unwrap(),
+    });
+    match response {
+        HostResponse::Ok { value } => value,
+        HostResponse::Err { message, .. } => panic!("{name} failed: {message}"),
+    }
+}
+
+fn photos(env: &TestEnv, count: usize) -> Vec<MountSpec> {
+    let dir = env.path("photos");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut data = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([37, 125, 71, 255]))
+        .write_to(&mut data, image::ImageFormat::Png)
+        .unwrap();
+    // Different file names are part of the image identity, even for identical bytes.
+    for i in 0..count {
+        std::fs::write(dir.join(format!("{i}.png")), data.get_ref()).unwrap();
+    }
+    mount_specs_from_paths(&[dir])
+}
+
+fn stage(app: &SheetApp, mounts: &[MountSpec], count: usize) -> WorkbookBridge {
+    let mut bridge = WorkbookBridge::from_app(app, mounts, None).unwrap();
+    let items: Vec<_> = (0..count)
+        .map(|i| {
+            json!({
+                "row": i + 1, "col": 2, "path": format!("/input/{i}.png"),
+            })
+        })
+        .collect();
+    let result = call(
+        &mut bridge,
+        "wb_insert_images",
+        vec![json!(items)],
+        json!({"fit":"embed"}),
+    );
+    assert_eq!(result["inserted"], count);
+    call(
+        &mut bridge,
+        "wb_set_cell",
+        vec![json!(1), json!(2), JsonValue::Null],
+        json!({"fill_hex":"#FFEED0"}),
+    );
+    bridge
+}
+
+fn assert_embedded(wb: &Workbook, count: usize) {
+    assert_eq!(wb.cell_images.len(), count);
+    assert_eq!(wb.cell_image_catalog.len(), count);
+    assert_eq!(sheetcore::cell_images::formula_image_ids(wb).len(), count);
+    for i in 0..count {
+        let formula = wb.sheet(0).formula_of(i as u32, 1).unwrap();
+        let id = formula.split('"').nth(1).unwrap();
+        assert!(wb.cell_image_catalog.contains(id));
+        assert_eq!(wb.cell_images[id].alt, format!("{i}.png"));
+    }
+    assert_eq!(
+        wb.styles.get(wb.sheet(0).style_of(0, 1)).fill,
+        Some([255, 238, 208])
+    );
+}
+
+#[test]
+fn embedded_batches_201_and_500_roundtrip_undo_redo() {
+    let env = TestEnv::new("sbx-images-201-500");
+    let mounts = photos(&env, 500);
+    for count in [201, 500] {
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        app.ai.bound_doc_uid = Some(app.doc_uid);
+        let original = Cell {
+            value: Value::Number(42.),
+            formula: Some("=40+2".into()),
+        };
+        app.wb.sheet_mut(0).set(0, 1, original.clone());
+        let patch = stage(&app, &mounts, count).into_patch();
+        let receipt = patch.commit_to_app(&mut app).unwrap();
+        assert_eq!(receipt.undo_ids.len(), 1);
+        assert_eq!(app.undo.depth(), (1, 0));
+        assert_embedded(&app.wb, count);
+        let path = env.path(&format!("images-{count}.xlsx"));
+        sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+        assert_embedded(&sheetcore::xlsx::load(&path).unwrap(), count);
+        app.wb.path = Some(path.clone());
+        app.ai.messages.push(crate::ai_agent::AiMessage {
+            role: crate::ai_agent::AiRole::Assistant,
+            content: String::new(),
+            reasoning: String::new(),
+            reasoning_open: false,
+            tool_logs: Vec::new(),
+            error: None,
+            undo_ids: receipt.undo_ids,
+            exported_files: Vec::new(),
+        });
+        app.undo_last_ai_change();
+        assert_eq!(app.undo.depth(), (0, 1), "{}", app.ai.status_hint);
+        assert!(app.wb.cell_images.is_empty() && app.wb.cell_image_catalog.is_empty());
+        assert_eq!(app.wb.retired_cell_images.len(), count);
+        assert_eq!(
+            app.wb.sheet(0).formula_of(0, 1),
+            original.formula.as_deref()
+        );
+        assert_eq!(app.wb.sheet(0).style_of(0, 1), 0);
+        assert!((1..count).all(|r| app.wb.sheet(0).get(r as u32, 1).is_none()));
+        sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+        let undone = sheetcore::xlsx::load(&path).unwrap();
+        assert!(undone.cell_images.is_empty());
+        assert_eq!(undone.sheet(0).formula_of(0, 1), Some("=40+2"));
+        assert!(app.apply_undo(true), "{}", app.status);
+        assert!(app.wb.retired_cell_images.is_empty());
+        assert_embedded(&app.wb, count);
+        sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+        assert_embedded(&sheetcore::xlsx::load(&path).unwrap(), count);
+    }
+}
+
+#[test]
+fn embedded_batch_rejects_conflict_and_preserves_existing_assets() {
+    let env = TestEnv::new("sbx-images-history-conflict");
+    let mounts = photos(&env, 4);
+    let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+    stage(&app, &mounts, 1)
+        .into_patch()
+        .commit_to_app(&mut app)
+        .unwrap();
+    let existing = app.wb.cell_images.clone();
+    let before = (app.doc_gen, app.undo.depth(), app.wb.styles.len());
+    let noop = stage(&app, &mounts, 1)
+        .into_patch()
+        .commit_to_app(&mut app)
+        .unwrap();
+    assert!(!noop.mutated_workbook && noop.undo_ids.is_empty());
+    assert_eq!((app.doc_gen, app.undo.depth(), app.wb.styles.len()), before);
+    app.wb.sheets.push(Sheet::new("Extra"));
+    let mut hidden = stage(&app, &mounts, 3);
+    call(
+        &mut hidden,
+        "wb_manage_sheet",
+        vec![json!("switch"), json!("Extra")],
+        json!({}),
+    );
+    app.wb
+        .sheet_mut(1)
+        .set_visibility(sheetcore::model::SheetVisibility::Hidden);
+    assert!(
+        hidden
+            .into_patch()
+            .commit_to_app(&mut app)
+            .unwrap_err()
+            .contains("隐藏")
+    );
+    assert_eq!((app.doc_gen, app.undo.depth(), app.wb.styles.len()), before);
+    assert_eq!(app.wb.cell_images, existing);
+    app.wb
+        .sheet_mut(1)
+        .set_visibility(sheetcore::model::SheetVisibility::Visible);
+    let mut bridge = stage(&app, &mounts, 3);
+    call(
+        &mut bridge,
+        "wb_insert_image",
+        vec![json!(1), json!(2), json!("/input/3.png")],
+        json!({"sheet":"Extra","fit":"embed"}),
+    );
+    let patch = bridge.into_patch();
+    app.wb.sheet_mut(1).protection = Some(sheetcore::protection::SheetProtection {
+        sheet: true,
+        ..Default::default()
+    });
+    assert!(patch.commit_to_app(&mut app).is_err());
+    assert_eq!((app.doc_gen, app.undo.depth(), app.wb.styles.len()), before);
+    assert_eq!(app.wb.cell_images, existing);
+    app.wb.sheet_mut(1).protection = None;
+    let mut bridge = stage(&app, &mounts, 3);
+    call(
+        &mut bridge,
+        "wb_insert_image",
+        vec![json!(1), json!(2), json!("/input/3.png")],
+        json!({"sheet":"Extra","fit":"embed"}),
+    );
+    let receipt = bridge.into_patch().commit_to_app(&mut app).unwrap();
+    assert_eq!(receipt.undo_ids.len(), 1);
+    let last = app.wb.sheet(1).get(0, 1).unwrap().into_owned();
+    app.wb.sheet_mut(1).set(
+        0,
+        1,
+        Cell {
+            value: Value::Number(17.),
+            formula: None,
+        },
+    );
+    let depth = app.undo.depth();
+    assert!(
+        app.undo
+            .undo_workbook(&mut app.wb, |_, _, _, _| true)
+            .is_none()
+    );
+    assert_eq!(app.undo.depth(), depth);
+    assert_eq!(app.wb.cell_images.len(), 4);
+    assert!(app.wb.sheet(0).formula_of(1, 1).is_some());
+    app.wb.sheet_mut(1).set(0, 1, last);
+    assert!(app.apply_undo(false), "{}", app.status);
+    assert_eq!(app.wb.cell_images, existing);
+    assert!(app.wb.sheet(1).get(0, 1).is_none());
+    assert!(app.apply_undo(true), "{}", app.status);
+    assert_eq!(app.wb.cell_images.len(), 4);
+    assert!(app.wb.sheet(1).formula_of(0, 1).is_some());
+}
+
+#[test]
+fn embedded_batch_room_sync_undo_redo_and_guest_rejection() {
+    let env = TestEnv::new("sbx-images-room");
+    let mounts = photos(&env, 201);
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+    assert!(
+        stage(&guest, &mounts, 2)
+            .into_patch()
+            .commit_to_app(&mut guest)
+            .is_err()
+    );
+    let mut unsupported = stage(&host, &mounts, 2);
+    call(
+        &mut unsupported,
+        "wb_set_row_height",
+        vec![json!(1), json!(80)],
+        json!({}),
+    );
+    assert!(unsupported.into_patch().commit_to_app(&mut host).is_err());
+    assert!(host.wb.cell_images.is_empty() && host.undo.depth() == (0, 0));
+    assert!(host.doc.collab.shift_intro.conditional_queue.is_empty());
+    let before_width = host.wb.sheet(0).cols.size(1);
+    let mut bridge = stage(&host, &mounts, 201);
+    call(
+        &mut bridge,
+        "wb_set_col_width",
+        vec![json!(2), json!(128)],
+        json!({}),
+    );
+    let receipt = bridge.into_patch().commit_to_app(&mut host).unwrap();
+    let tx = receipt.pending_room_tx.unwrap();
+    assert!(receipt.undo_ids.is_empty() && !receipt.mutated_workbook);
+    assert!(host.poll_sandbox_image_receipt(tx).is_none());
+    until(&mut host, &mut guest, |h, g| {
+        h.wb.cell_images.len() == 201 && h.wb.cell_images == g.wb.cell_images
+    });
+    assert_eq!(
+        host.poll_sandbox_image_receipt(tx),
+        Some(Ok(host.undo.top_undo_id().unwrap()))
+    );
+    for app in [&host, &guest] {
+        assert_embedded(&app.wb, 201);
+        assert_eq!(app.wb.sheet(0).cols.size(1), 128.);
+    }
+    assert!(host.apply_undo(false), "{}", host.status);
+    until(&mut host, &mut guest, |h, g| {
+        h.wb.cell_images.is_empty() && g.wb.cell_images.is_empty()
+    });
+    for app in [&host, &guest] {
+        assert!(app.wb.sheet(0).formula_of(0, 1).is_none());
+        assert!(app.wb.cell_image_catalog.is_empty());
+        assert_eq!(app.wb.sheet(0).cols.size(1), before_width);
+    }
+    assert!(host.apply_undo(true), "{}", host.status);
+    until(&mut host, &mut guest, |h, g| {
+        h.wb.cell_images.len() == 201 && h.wb.cell_images == g.wb.cell_images
+    });
+    assert_embedded(&guest.wb, 201);
+    assert_eq!(guest.wb.sheet(0).cols.size(1), 128.);
+}
+
+#[test]
+fn embedded_batch_local_undo_then_room_redo() {
+    use sheetcore::sync::{Cursor, Peer};
+    let env = TestEnv::new("sbx-images-new-room");
+    let mounts = photos(&env, 3);
+    let mut host = SheetApp::new_with_context(&egui::Context::default(), None);
+    let mut guest = SheetApp::new_with_context(&egui::Context::default(), None);
+    host.wb.path = Some(env.path("host.xlsx"));
+    guest.wb.path = Some(env.path("guest.xlsx"));
+    stage(&host, &mounts, 3)
+        .into_patch()
+        .commit_to_app(&mut host)
+        .unwrap();
+    assert!(host.apply_undo(false));
+    let (net, port) = crate::net::host_for_test(1, "Host", "doc", "sort");
+    let mut peer = Peer::new(1);
+    peer.seed_workbook(&host.wb);
+    net.seed_snapshot(
+        &peer,
+        &host.wb,
+        Cursor {
+            site: 1,
+            name: "Host".into(),
+            color: 1,
+            sheet: 0,
+            row: 0,
+            col: 0,
+            end_row: None,
+            end_col: None,
+        },
+    );
+    host.net = Some(net);
+    host.doc.collab.peer = Some(peer);
+    host.undo.begin_host_history(1);
+    guest.net = Some(
+        crate::net::join(
+            2,
+            "Guest".into(),
+            "doc".into(),
+            &format!("127.0.0.1:{port}"),
+            "sort".into(),
+        )
+        .unwrap(),
+    );
+    guest.doc.collab.peer = Some(Peer::new(2));
+    guest.undo.set_site(2);
+    until(&mut host, &mut guest, |_, g| {
+        g.doc.collab.joined_doc && !g.doc.collab.in_snapshot
+    });
+    assert!(guest.wb.cell_images.is_empty());
+    assert!(host.apply_undo(true), "{}", host.status);
+    until(&mut host, &mut guest, |h, g| {
+        h.wb.cell_images.len() == 3 && h.wb.cell_images == g.wb.cell_images
+    });
+    assert_embedded(&guest.wb, 3);
+    assert!(host.apply_undo(false), "{}", host.status);
+    until(&mut host, &mut guest, |h, g| {
+        h.wb.cell_images.is_empty() && g.wb.cell_images.is_empty()
+    });
+}
+
+#[test]
+fn embedded_room_ai_undo_waits_for_each_receipt_and_leaves_manual_edits() {
+    let env = TestEnv::new("sbx-images-room-ai-undo");
+    let mounts = photos(&env, 3);
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
+    host.ai.bound_doc_uid = Some(host.doc_uid);
+    host.ai.messages.push(crate::ai_agent::AiMessage {
+        role: crate::ai_agent::AiRole::Assistant,
+        content: String::new(),
+        reasoning: String::new(),
+        reasoning_open: false,
+        tool_logs: Vec::new(),
+        error: None,
+        undo_ids: Vec::new(),
+        exported_files: Vec::new(),
+    });
+    for count in 1..=3 {
+        let patch = stage(&host, &mounts, count).into_patch();
+        let tx = patch
+            .commit_to_app(&mut host)
+            .unwrap()
+            .pending_room_tx
+            .unwrap();
+        until(&mut host, &mut guest, |h, g| {
+            h.wb.cell_images.len() == count && h.wb.cell_images == g.wb.cell_images
+        });
+        let entry = host.poll_sandbox_image_receipt(tx).unwrap().unwrap();
+        // The first edit precedes the AI group and must never be undone with it.
+        if count > 1 {
+            host.ai.messages[0].undo_ids.push(entry);
+        }
+    }
+    assert!(host.apply_undo(false));
+    until(&mut host, &mut guest, |h, g| {
+        h.wb.cell_images.len() == 2 && h.wb.cell_images == g.wb.cell_images
+    });
+    assert_eq!(host.ai.messages[0].undo_ids.len(), 2);
+    assert!(host.doc.collab.shift_intro.resume_ai_undo.is_none());
+    assert!(host.apply_undo(true));
+    until(&mut host, &mut guest, |h, g| {
+        h.wb.cell_images.len() == 3 && h.wb.cell_images == g.wb.cell_images
+    });
+    host.undo_last_ai_change();
+    assert_eq!(host.ai.messages[0].undo_ids.len(), 2);
+    until(&mut host, &mut guest, |h, g| {
+        h.wb.cell_images.len() == 1 && h.wb.cell_images == g.wb.cell_images
+    });
+    assert_eq!(host.undo.depth(), (1, 2));
+    assert!(host.ai.messages[0].undo_ids.is_empty());
+    assert_embedded(&host.wb, 1);
+}
